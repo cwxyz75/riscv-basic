@@ -136,11 +136,14 @@ impl KernelEnd {
     pub fn wait_readable(&self, deadline: u64) -> bool {
         let h = self.handle;
         let me = thread::current();
-        let admitted = locked_state(|s| crate::heap::nofail(|| s.objs().obs_admit(me)).is_ok());
+        let admitted = locked_state(|s| crate::heap::nofail(|| s.objs().obs_admit(me)).ok());
         assert!(
-            admitted,
+            admitted.is_some(),
             "a kernel thread's wait could not be admitted (class N)"
         );
+        let Some(rec) = admitted else {
+            return false; // (not reached: asserted above)
+        };
         let r = thread::wait_deadline_registered(
             || {
                 with_state(|s| {
@@ -158,8 +161,8 @@ impl KernelEnd {
                     match ipc::resolve(&s.reg, &s.ktable, h, None, abi::rights::Rights::NONE)
                         .map(|r| r.id)
                     {
-                        Ok(obj) => match s.objs().obs_register(
-                            me,
+                        Ok(obj) => match s.objs().obs_register_rec(
+                            rec,
                             obj,
                             kcore::observe::ObsKind::Mask(
                                 abi::signals::READABLE | abi::signals::PEER_CLOSED,
@@ -177,8 +180,7 @@ impl KernelEnd {
             deadline,
         );
         locked_state(|s| {
-            s.objs().obs_forget(me);
-            s.objs().obs_retire(me);
+            s.objs().obs_retire_rec(rec); // (forgets its registration first)
         });
         r
     }
@@ -327,55 +329,59 @@ pub struct Roots {
 impl Roots {
     /// The three handles: the two resource objects made, charged to the root job (they are its own), and a new handle to the root job's object.
     pub fn make() -> Result<Roots, Status> {
-        locked_state(|s| {
-            // (the ledger lazily: its gate for each charge alone, OBJ before it)
-            let mut jobs_l = kmem::lazy_jobs();
-            // (JBO1, OD336 (1): the root job's one object, made in `fresh_state`)
-            let root = s.root_job.ok_or(Status::BadState)?;
-            let mut q = ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT));
-            // (a new handle to the root job's one object; nothing is made or charged for it)
-            let job = ksys::roots::give_root_job(
-                &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                &mut s.ktable,
-                kmem::job_heads(),
-                root,
-                Rights::JOB,
-            )?;
-            let resource = match ipc::resource_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                &mut s.ktable,
-                &mut q,
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = s
-                        .ktable
-                        .close(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), job);
-                    return Err(e);
-                }
-            };
-            match ipc::debug_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                &mut s.ktable,
-                &mut q,
-            ) {
-                Ok(debug) => Ok(Roots {
-                    job,
-                    resource,
-                    debug,
-                }),
-                Err(e) => {
-                    let _ = s
-                        .ktable
-                        .close(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), job);
-                    let _ = s.ktable.close(
-                        &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                        resource,
-                    );
-                    Err(e)
-                }
+        locked_state(Roots::make_in)
+    }
+
+    /// `make` over the state (a frame of its own: KT13).
+    #[inline(never)]
+    fn make_in(s: &mut UserState) -> Result<Roots, Status> {
+        // (the ledger lazily: its gate for each charge alone, OBJ before it)
+        let mut jobs_l = kmem::lazy_jobs();
+        // (JBO1, OD336 (1): the root job's one object, made in `fresh_state`)
+        let root = s.root_job.ok_or(Status::BadState)?;
+        let mut q = ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT));
+        // (a new handle to the root job's one object; nothing is made or charged for it)
+        let job = ksys::roots::give_root_job(
+            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            &mut s.ktable,
+            kmem::job_heads(),
+            root,
+            Rights::JOB,
+        )?;
+        let resource = match ipc::resource_object_create_in(
+            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            &mut s.ktable,
+            &mut q,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = s
+                    .ktable
+                    .close(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), job);
+                return Err(e);
             }
-        })
+        };
+        match ipc::debug_object_create_in(
+            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            &mut s.ktable,
+            &mut q,
+        ) {
+            Ok(debug) => Ok(Roots {
+                job,
+                resource,
+                debug,
+            }),
+            Err(e) => {
+                let _ = s
+                    .ktable
+                    .close(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), job);
+                let _ = s.ktable.close(
+                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    resource,
+                );
+                Err(e)
+            }
+        }
     }
 
     /// The three handles, in the order of [`Roots::roles`].

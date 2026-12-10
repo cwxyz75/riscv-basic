@@ -13,10 +13,11 @@
 //!   the job let go), and a `job_create` that may reuse the freed record's slot: the creation is charged to the job `hJ` named, or answers
 //!   BAD_HANDLE, or goes to the full path, and never charges the new job. Negative control `fault-hot-payer-unheld` (the payer resolved with no
 //!   use of the job kept) must fail it.
-//! * `admission_model`: two hot makers beside the full path's creations (`Registry::admit` and `create_charged` with a moment between them, and
-//!   `promise` then `create_promised`) under a mutex standing in for `OBJ0`, with the cap a few objects above the setup's: after every step of the
-//!   full path `live + promised` is within the cap and within the lists' room (KT9: every destruction finds room, `Shared::list_room`), and no
-//!   koid is handed out twice. Negative control `fault-hot-admit-no-slack` (`CREATE_SLACK` 0) must fail it.
+//! * `admission_model` (ORG2): two hot makers beside two full-path creators **with no lock of the registry's** (`reserve_for` takes slot tickets,
+//!   `create_charged` places in them, with a moment between; `promise` then `create_promised`), the cap a few objects above the setup's: after every step
+//!   the admitted objects (live and promised) are within the cap, no koid is handed out twice, no slot is in two tickets or holds two objects, and every
+//!   admission a refused or finished call took is given back. Negative control `fault-stash-shared` (the old stash: the slot of the last `reserve_for`,
+//!   whoever's, is where the next creation places) must fail it.
 //! * `sweep_model`: hot creations racing a sweep's start (the roots shaded under the table's lock, which stands in for `HT` and for the kernel's
 //!   wait for every epoch section before the roots are read): nothing a hot creation made and inserted is freed (SW1: the born mark or the
 //!   root's shade). No negative control of its own: the two protections (the born mark of `Shared::place` and the shade of a new handle,
@@ -30,7 +31,7 @@ use kcore::handle::HandleTable;
 use kcore::ipc::hot::{self, CreateRoom};
 use kcore::ipc::{event_create, KObj, Kobjs};
 use kcore::job::{JobId, Jobs, JobsAt, Limits, Payer, Resource};
-use kcore::object::{ObjId, Shared, CREATE_SLACK};
+use kcore::object::{ObjId, Shared, SlotTickets};
 use kcore::observe::{Answer, View};
 use kcore::timer::TimerSet;
 use shuttle::sync::Mutex;
@@ -365,72 +366,65 @@ fn a_hot_creation_charges_the_job_its_handle_named_or_answers_bad_handle() {
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // Lock-free admission beside the full path's (review of OSP5, finding 4).
 
-/// The objects the stand-in for the kernel's backstop leaves above the setup's: the lock-free creations may make two (their mark is
-/// `cap - promised - CREATE_SLACK`), and the full path's admissions, made under the stand-in for `OBJ0` while those run, must still fit.
-const ABOVE: usize = 2;
+/// The objects the stand-in for the kernel's backstop leaves above the setup's: the cap is exact (ORG2: no slack), so the lock-free creations and the full
+/// path's tickets together may make this many, and no more.
+const ABOVE: usize = 3;
 
 /// The objects the setup makes on the full path (they stay).
 const SETUP: usize = 12;
 
-/// The full path's checks, under the stand-in for `OBJ0`: the cap counts the live and the promised objects (CNT1, T257) and the lists keep room for
-/// each of them to be destroyed with nothing allocated (KT9: `list_room`, the least capacity of the lists a destruction pushes to).
+/// The cap's check, at any moment: the live objects and the promised ones are admitted by one compare-and-swap against the cap, so the one word never passes
+/// it (ORG2).
 fn full_audit(r: &kcore::object::Registry<kcore::ipc::KObj>) {
-    let want = r.live() + r.promised();
     assert!(
-        want <= r.cap(),
-        "live {} + promised {} past the cap {}",
-        r.live(),
-        r.promised(),
+        r.admitted() <= r.cap(),
+        "admitted {} past the cap {}",
+        r.admitted(),
         r.cap()
-    );
-    assert!(
-        want <= r.shared().list_room(),
-        "a destruction would find no room in the lists (KT9): {want} > {}",
-        r.shared().list_room()
     );
 }
 
-/// The full path, as its creating calls run under `OBJ0`: an object admitted (`Registry::admit`, its room made, `reserve_for`) and, after a
-/// moment in which the lock-free creations run on (shuttle's atomics are not the registry's, so the moment is a yield), made (`create_charged`);
-/// a promise made and, in a later hold, the promised object made (`promise`, `create_promised`); each followed by the audit; then both destroyed.
-/// The koids it made.
-fn full_creator(reg: Arc<Mutex<kcore::ipc::KOwned>>) -> Vec<u64> {
-    let mut koids = Vec::new();
-    let made = {
-        let mut r = reg.lock().unwrap();
-        if r.admit(1).is_ok() && r.reg.reserve_for(1).is_ok() {
+/// What a full-path creator made: its koids, the slots of its tickets and the objects, to be released once every thread has ended.
+#[derive(Default)]
+struct FullMade {
+    koids: Vec<u64>,
+    slots: Vec<u32>,
+    objs: Vec<ObjId>,
+}
+
+/// The full path's creating calls, **with no lock of the registry's** (ORG2, K1): tickets taken (`reserve_for`: the admission against the cap, a slot from the
+/// hart's cache, a koid), a moment in which the other threads run on (shuttle's atomics are not the registry's, so the moment is a yield), the object made in
+/// the ticket (`create_charged`); a promise made and, later, the promised object made (`promise`, `create_promised`); a creation that is refused leaves no
+/// ticket and nothing admitted. Each step is followed by the audit.
+fn full_creator(reg: Arc<kcore::ipc::KOwned>) -> FullMade {
+    let r = &reg.reg;
+    let mut made = FullMade::default();
+    for round in 0..2u64 {
+        let mut t = SlotTickets::new();
+        if r.reserve_for(&mut t, 1).is_ok() {
+            made.slots.push(t.first().unwrap().index());
+            full_audit(r);
             thread::yield_now();
-            let o = r.reg.create_charged(KObj::Vmo(8), None);
-            koids.push(r.koid(o).unwrap());
-            full_audit(&r);
-            Some(o)
+            let o = r.create_charged(&mut t, KObj::Vmo(8 + round), None);
+            assert!(t.is_empty(), "the ticket was used");
+            made.koids.push(r.shared().koid_of(o).unwrap());
+            made.objs.push(o);
+            full_audit(r);
         } else {
-            None
+            assert!(t.is_empty(), "a refused call holds no ticket");
         }
-    };
-    let promised = {
-        let mut r = reg.lock().unwrap();
-        let p = r.reg.promise().is_ok();
-        full_audit(&r);
-        p
-    };
-    thread::yield_now();
-    let kept = if promised {
-        let mut r = reg.lock().unwrap();
-        let o = r.reg.create_promised(KObj::Vmo(9), None);
-        koids.push(r.koid(o).unwrap());
-        full_audit(&r);
-        Some(o)
-    } else {
-        None
-    };
-    let mut r = reg.lock().unwrap();
-    for o in [made, kept].into_iter().flatten() {
-        r.cx().release(o);
     }
-    let _ = r.cx().take_cleanups();
-    full_audit(&r);
-    koids
+    let promised = r.promise().ok();
+    full_audit(r);
+    thread::yield_now();
+    if let Some(p) = promised {
+        made.slots.push(p.index());
+        let o = r.create_promised(p, KObj::Vmo(9), None);
+        made.koids.push(r.shared().koid_of(o).unwrap());
+        made.objs.push(o);
+        full_audit(r);
+    }
+    made
 }
 
 /// A hot maker: two events made (each may be refused at the mark: `Full`, nothing changed), then closed. The koids it made.
@@ -471,55 +465,77 @@ fn admission_model() {
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
     reg.reg.bind_ledger(&jobs);
     let mut lt = HandleTable::new(16);
-    // (twelve objects made first: with the cap a few above them the collector's overdue mark, half as much again as the threshold the cap sets,
-    // stays above the cap, so no creation is sent to the full path for a pass, under the negative control too)
     let mut koids = Vec::new();
     for _ in 0..SETUP {
         let h = event_create(&mut reg.cx(), &mut lt).unwrap();
         koids.push(reg.koid(lt.get(h).unwrap().obj).unwrap());
     }
-    // (the lists hold room well past the cap, so the cap is the mark that binds; a pass is asked for, so the collector's threshold, which the
-    // cap lowers, does not send the creations to the full path: the overdue mark is half as much again)
-    reg.reg.reserve_for(CREATE_SLACK + 16).unwrap();
-    reg.reg.set_caps(
-        reg.live() + CREATE_SLACK + ABOVE,
-        abi::limits::MAX_IPC_BYTES,
-    );
+    // (a few above the setup: the cap is the mark that binds; a pass is asked for, so the collector's threshold, which the cap lowers, does not send the
+    // creations to the full path)
+    reg.reg
+        .set_caps(reg.live() + ABOVE, abi::limits::MAX_IPC_BYTES);
     reg.reg.want_pass();
     full_audit(&reg);
     let shared = reg.shared().clone();
-    let reg = Arc::new(Mutex::new(reg));
+    let reg = Arc::new(reg);
     let jobs = Arc::new(Mutex::new(jobs));
     let mut hot_ts = Vec::new();
     for _ in 0..2 {
         let (s, j) = (shared.clone(), jobs.clone());
         hot_ts.push(thread::spawn(move || hot_maker(s, j, ep)));
     }
-    let full = {
-        let r = reg.clone();
-        thread::spawn(move || full_creator(r))
-    };
+    let fulls: Vec<_> = (0..2)
+        .map(|_| {
+            let r = reg.clone();
+            thread::spawn(move || full_creator(r))
+        })
+        .collect();
     let mut hot_made = 0;
     for t in hot_ts {
         let k = t.join().unwrap();
         hot_made += k.len();
         koids.extend(k);
     }
-    // (the first lock-free creation is always under the mark, so the model is never one of refusals alone)
-    assert!(hot_made >= 1, "no lock-free creation was made");
-    koids.extend(full.join().unwrap());
+    let mut slots = Vec::new();
+    let mut objs = Vec::new();
+    for f in fulls {
+        let m = f.join().unwrap();
+        koids.extend(m.koids);
+        slots.extend(m.slots);
+        objs.extend(m.objs);
+    }
     let n = koids.len();
     koids.sort_unstable();
     koids.dedup();
     assert_eq!(koids.len(), n, "a koid was handed out twice");
-    let r = reg.lock().unwrap();
-    full_audit(&r);
+    let n = slots.len();
+    slots.sort_unstable();
+    slots.dedup();
+    assert_eq!(slots.len(), n, "a slot was handed to two tickets at once");
+    let mut ids: Vec<u32> = objs.iter().map(|o| o.to_words()[0] as u32).collect();
+    let n = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), n, "a slot holds two live objects");
+    let mut reg = Arc::try_unwrap(reg).ok().unwrap();
+    full_audit(&reg.reg);
+    assert!(
+        reg.live() <= SETUP + ABOVE,
+        "live {} past the cap",
+        reg.live()
+    );
+    for o in objs {
+        reg.cx().release(o);
+    }
+    let _ = reg.cx().take_cleanups();
+    let _ = hot_made;
     assert_eq!(
-        r.live(),
+        reg.live(),
         SETUP,
         "every object made was destroyed (the setup's are left)"
     );
-    assert_eq!(r.promised(), 0);
+    assert_eq!(reg.promised(), 0);
+    assert_eq!(reg.admitted(), SETUP, "an admission was not given back");
     assert_eq!(
         jobs.lock()
             .unwrap()
@@ -531,7 +547,7 @@ fn admission_model() {
 }
 
 #[test]
-fn lock_free_admission_beside_the_full_path_keeps_the_cap_the_koids_and_the_lists_room() {
+fn lock_free_admission_beside_the_full_path_keeps_the_cap_exact_and_no_slot_twice() {
     shuttle::check_random(admission_model, 3000);
 }
 

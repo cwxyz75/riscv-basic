@@ -753,7 +753,8 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
     );
     assert!(!entry.rights.contains(Rights::MANAGE) && !entry.rights.contains(Rights::INSPECT));
     fn sync(w: &mut W, cell: &PressureCell) {
-        ipc::sync_pressure_signals(&mut w.objs.cx(), w.jobs.pressure_level());
+        let level = w.jobs.pressure_level();
+        ipc::sync_pressure_signals(&mut w.objs.cx(), &mut w.jobs, level);
         cell.set_shown(w.jobs.pressure_level());
     }
     let sig = |w: &W, h: u64| {

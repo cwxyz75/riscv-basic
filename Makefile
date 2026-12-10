@@ -355,6 +355,10 @@ os-models-shuttle-controls:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-credit was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-binder-wake was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-bind-check-apart was not caught by port_concurrency' cargo test -p kcore --release --features fault-bind-check-apart --test port_concurrency --target-dir target/neg-shuttle -- two_binds_of_one_key
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-sync-outside-obj was not caught by cpu_list_model' cargo test -p kcore --release --features fault-cpu-sync-outside-obj --test cpu_list_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-obs-stack-no-tag was not caught by observer_concurrency' cargo test -p kcore --release --features fault-obs-stack-no-tag --test observer_concurrency --target-dir target/neg-shuttle
+	@scripts/neg_control.sh 'fault-cpu-tick-thread-only was not caught by cpu_list_concurrency' cargo test -p kcore --release --features fault-cpu-tick-thread-only --test cpu_list_concurrency
 
 # The negative controls that run on the host (no model checker) with the scheduler, sweep, hart set and port models: OSP3's sweep, the scheduler, SC2, KSC5's hart set and OF3's port and channel models (about 3.5 minutes of make on CI).
 # Split from `os-models-shuttle-controls` on 2026-12-09 (its job ran into its 10 minutes after TTB2 added six controls): the CI job `models (host, controls)`.
@@ -424,7 +428,7 @@ os-models-shuttle-runs:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test frame_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test quiesce_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --test cpu_list_model --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --test sched_offline_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
 
@@ -457,7 +461,7 @@ os-models-shuttle-runs-hot:
 	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hot_create_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-payer-unheld was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-payer-unheld --test hot_create_concurrency --target-dir target/neg-shuttle a_hot_creation_charges_the_job
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-admit-no-slack was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-admit-no-slack --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-stash-shared was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-stash-shared --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
 
 # Miri needs a nightly toolchain with the miri component (rustup toolchain install
 # nightly --profile minimal --component miri); CI runs it, `make check` does not.

@@ -304,6 +304,10 @@ pub struct Slot<T> {
     /// object (OD227 point 7). An add or a removal finds its place in O(log n) and moves at most `fmap::CHUNK` entries; one that splits, frees or
     /// merges a chunk also shifts the list of chunks, O(n / CHUNK) (in blocks: no allocation on removal).
     pub(crate) binds: Option<Binds>,
+    /// Binders that have reserved room in `binds` and not joined or given it back yet (ORG2, P2b): each `Registry::bound_reserve` adds one and makes room for
+    /// that many inserts, each join (`View::tell_bound`) or `bound_unreserve` takes one, so two binders each hold a unit of their own, and neither's insert
+    /// finds the other's room taken. Under the slot's lock with the list.
+    pub(crate) bind_reserved: u32,
     /// The stored signal word (WOB1: kept equal to what the object's state derives by `Registry::settle`, in a registry that observes) and the list of the
     /// observers waiting on the object (`kcore::observe`): head and tail records, `NIL` for none.
     pub(crate) sig: u32,
@@ -336,6 +340,7 @@ impl<T> Slot<T> {
             job: None,
             watchers: 0,
             binds: None,
+            bind_reserved: 0,
             sig: 0,
             ol: crate::obsrec::ObsList::EMPTY,
         }
@@ -605,16 +610,111 @@ impl<T: Object> Barrier for Owned<T> {
     }
 }
 
+impl<T: Object> Shared<T> {
+    /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list (made at its first bind), **for this binder alone** (ORG2, P2b): the
+    /// object's count of reserved units goes up by one and the list has room for that many inserts, so two binders at once each hold a unit and neither
+    /// insert finds the other's room taken. The unit is consumed by the join (`ObjsCx::bound_add`) or given back ([`Registry::bound_unreserve`]). A cascade
+    /// walks the list under the object's lock and needs no room of its own (OSP4 part 3). Not live: nothing reserved, `Ok`.
+    pub fn bound_reserve(&self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
+        with_slot_in(&*self.cells, obj, |s| {
+            if s.binds.is_none() {
+                s.binds = Some(
+                    crate::fbox::FBox::try_new(crate::fmap::FMap::new())
+                        .map_err(|_| crate::fmap::NoMem)?,
+                );
+            }
+            let want = s.bind_reserved.saturating_add(1);
+            let b = s.binds.as_mut().ok_or(crate::fmap::NoMem)?;
+            b.reserve(want as usize)?;
+            s.bind_reserved = want;
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+    }
+
+    /// A unit [`Registry::bound_reserve`] made that no join used (the bind was refused, or the port went): given back. A no-op for an object that is gone
+    /// (its slot's count starts again when a new object is placed in it).
+    pub fn bound_unreserve(&self, obj: ObjId) {
+        with_slot_in(&*self.cells, obj, |s| {
+            s.bind_reserved = s.bind_reserved.saturating_sub(1);
+        });
+    }
+
+    /// The removal of one binding of `obj` from `port`, in **one take** (ORG2, P2c, P2e): `obj`'s lock, and `port`'s second lock under it (the order: an
+    /// object's lock may take its ports' `PORTQ`). `f` runs on the port's queue first: it looks again at the binding it means to end (its slot's generation,
+    /// its key and its object, or that it is still dead) and, if it is still that binding, frees it and says so (`Some`); then, in the same take, the entry
+    /// leaves `obj`'s list and its count of watchers. So no cascade of `obj` (which takes the same lock) tells a slot the port has freed, and a slot the list
+    /// still names is never free. `None` when `f` did not take the binding out (another call ended it first, or the port is gone: the port's destruction
+    /// removes the entries of a port that died); then nothing changed.
+    pub fn with_bound_pair<R>(
+        &self,
+        obj: ObjId,
+        port: ObjId,
+        slot: u32,
+        f: impl FnOnce(&mut T::Q) -> Option<R>,
+    ) -> Option<R> {
+        let cells = &*self.cells;
+        let mut f = Some(f);
+        let mut out = None;
+        let reached = with_binds_in(cells, obj, |s| {
+            cells.with_q_of(port, &mut |q| {
+                if let Some(f) = f.take() {
+                    out = f(q);
+                }
+            });
+            if out.is_some()
+                && s.binds
+                    .as_mut()
+                    .and_then(|b| b.remove(&(port, slot)))
+                    .is_some()
+            {
+                s.watchers = s.watchers.saturating_sub(1);
+            }
+        });
+        if reached.is_none() {
+            // (`obj`'s slot was used again since it died: its list is another object's and holds no entry of this binding (the binding's slot was not
+            // freed, so no other binding could have taken it), so only the port's side is left to end)
+            cells.with_q_of(port, &mut |q| {
+                if let Some(f) = f.take() {
+                    out = f(q);
+                }
+            });
+        }
+        out
+    }
+
+    /// The binding of `obj`, as (port, slot), after `after` in the list's order (the first one when `after` is `None`): a walk that survives the removal of
+    /// the bindings it has passed. One take of `obj`'s lock per step (cold paths: a cascade copies the list in one take).
+    pub fn bound_next(&self, obj: ObjId, after: Option<(ObjId, u32)>) -> Option<(ObjId, u32)> {
+        use core::ops::Bound;
+        with_binds_in(&*self.cells, obj, |s| {
+            let b = s.binds.as_ref()?;
+            match after {
+                None => b.first_key_value().map(|(k, _)| *k),
+                Some(a) => b
+                    .range((Bound::Excluded(a), Bound::Unbounded))
+                    .next()
+                    .map(|(k, _)| *k),
+            }
+        })
+        .flatten()
+    }
+
+    /// A binding was added with no room made for it (a defect the audit names).
+    pub(crate) fn note_short_bind(&self) {
+        self.short_binds.fetch_add(1, Relaxed);
+    }
+
+    /// The job object `id` is charged to, if it is live and charged.
+    pub fn job_of(&self, id: ObjId) -> Option<JobId> {
+        with_slot_in(&*self.cells, id, |s| s.job).flatten()
+    }
+}
+
 pub struct Registry<T: Object> {
     pub(crate) cells: alloc::sync::Arc<dyn SlotCells<T>>,
     /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the meter, the garbage events, the sweep's phase and epoch.
     pub(crate) shared: alloc::sync::Arc<Shared<T>>,
-    /// The observers of the objects (WOB1, `kcore::observe`).
-    pub(crate) obs: alloc::boxed::Box<crate::observe::Observers>,
-    /// Vacant slots the full path took ahead of its creations (OSP5): `reserve_for` keeps at least one for every promised object and for the objects
-    /// the call is about to make, so `create_charged` takes no slot from the store's pool, which may have to grow (an allocation). Free slots of the
-    /// store's are its own ([`SlotCells::take_free`]); these are the registry's until it places objects in them.
-    stash: ChunkVec<u32>,
     /// `needs_sweep` once `live` passes this.
     threshold: usize,
     /// The job ledger a destroyed charged object's credit goes to at once (LGS3, OD342: no credit is owed): bound by the kernel when it makes its state,
@@ -633,8 +733,6 @@ pub struct Registry<T: Object> {
     cursor: usize,
     /// Where the marker's search for grey slots is up to (`next_grey`).
     grey_cursor: usize,
-    /// The live objects that have a `track_key` (T308), ordered by key: added when made (room made by `reserve_tracked`), removed when destroyed.
-    tracked: crate::fmap::FMap<(u64, ObjId), ()>,
     /// Scratch for the references of the object being scanned (kept between calls: a slice allocates only when an object holds more than before).
     scan: ChunkVec<ObjId>,
     /// Objects the current sweep has freed so far.
@@ -690,7 +788,7 @@ enum Phase {
 }
 
 /// The observer records a registry's table starts with (the host tests' registries; the kernel sizes its own at boot, `Registry::set_obs_capacity`).
-const OBS_RECS_FIRST: usize = 16;
+const OBS_RECS_FIRST: usize = 64;
 
 /// The mark bit of a **grey** object (OSP4 phase 2): shaded through [`Shared::shade`] with no `&mut Registry`, its references not followed yet. A slot's
 /// mark is `epoch` (black: reached, and followed or about to be from the marker's own list), `epoch | GREY` (grey: reached, waiting for the marker to find
@@ -739,8 +837,10 @@ pub struct Shared<T: Object> {
     /// Is a ledger bound to the registry (`Registry::bind_ledger`, LGS3)? A hot creation of a charged object needs one (its destruction credits it at
     /// once); before, the full path binds it (`ipc::Full::Unbound`).
     bound: AtomicBool,
-    /// The live objects (OSP5: an atomic, moved by the full path under `OBJ0` and by lock-free creations, [`Shared::create`], and destructions,
-    /// [`Shared::release_slot`]).
+    /// The objects admitted: the live ones and the promised ones not made yet, in one word, so that the admission against the cap is one compare-and-swap of
+    /// it alone (ORG2: a promise and a creation racing cannot both pass on a stale look at the other's count). Moved up by every admission
+    /// ([`Shared::admit_live`], a promise) and down by a destruction ([`Shared::release_slot`]) or a refusal after an admission ([`Shared::unadmit`]); a
+    /// promised object made later moves only `promised`. The live objects are this less `promised` ([`Shared::live`]).
     live: AtomicUsize,
     /// Objects whose room was promised (`Registry::promise`, T257: a thread's exception, OD155 (4)) and that are not made yet: every `reserve_for`
     /// keeps room for them too, and they count against `cap`, so a promised object is made later with nothing allocated (`create_promised`).
@@ -750,10 +850,10 @@ pub struct Shared<T: Object> {
     cap: AtomicUsize,
     /// The koid the next object gets (a counter from 1, CNT1; test builds start it high, `Registry::fast_forward_koid`).
     next_koid: AtomicU64,
-    /// KT9 for the lock-free creations (OSP5): the objects every list a pass pushes to has room for (ORG1: the registry's `mark_work` alone: a destruction
-    /// pushes nowhere that needs room, its call's dying list is linked through the slots), stored by the full path where it grows it (`Registry::reserve_tables`,
-    /// `prealloc`). [`Shared::create`] admits only below it less the promised objects and [`CREATE_SLACK`], as below the cap. ORG3 removes it with `mark_work`.
-    list_room: AtomicUsize,
+    /// A negative control's shared vector of one (`fault-stash-shared`: the full path's old `stash`, a vector of vacant slots every creating call took from
+    /// and put to with no lock): the slot the last `reserve_for` took, which the next creation, whoever's, places its object in.
+    #[cfg(feature = "fault-stash-shared")]
+    fault_stash: AtomicU64,
     /// ORG1 (KSC4): the watched objects whose peer was destroyed, per kind of watch, since the owner's reaper last took the count: a destruction that tells a
     /// watched survivor adds one (after the survivor's word is stored); the reaper swaps it to 0 and, if it was not, looks at the objects it keeps
     /// (`Object::close_watch`; a death that comes during the look adds one again, so the next look finds it).
@@ -788,19 +888,87 @@ pub struct Shared<T: Object> {
     restart_due: core::sync::atomic::AtomicBool,
 }
 
-/// How far short of the object cap and of the koids' end a lock-free creation ([`Shared::create`]) stops (OSP5): at least the most objects one
-/// call of the full path admits at once (`Registry::admit(n)` and `reserve_for(n)`: one or two, a channel's or a socket's pair), so an admission of
-/// the full path, made under `OBJ0` while lock-free creations run, still holds when its objects are made.
-#[cfg(not(feature = "fault-hot-admit-no-slack"))]
-pub const CREATE_SLACK: usize = 64;
-/// Negative control (`fault-hot-admit-no-slack`, `hot_create_concurrency`'s full-path model must fail with it): no room kept for the full path's
-/// admissions, so a lock-free creation between a full-path admission (or promise) and its creation carries `live + promised` past the cap.
-#[cfg(feature = "fault-hot-admit-no-slack")]
-pub const CREATE_SLACK: usize = 0;
+/// Room the mark list is made with beyond the objects live when a pass begins (`Registry::sweep_begin`): an object made by a hart while the pass runs is
+/// born marked and is never pushed, so the objects live at its start (and the promised ones, made later) are all that can be.
+const WORK_SLACK: usize = 16;
 
-/// The room the full path keeps in the destruction lists over the objects it admits (`Registry::reserve_tables`, OSP5): twice [`CREATE_SLACK`], so
-/// `list_room - promised - CREATE_SLACK` leaves the lock-free creations at least `CREATE_SLACK` objects of room after each growth.
-const LIST_SLACK: usize = CREATE_SLACK * 2;
+/// A vacant slot for one object, and the koid it will have (ORG2, K1): taken from the hart's cache of free slots with the admission against the cap
+/// ([`Shared::admit_live`]), so the object made in it needs nothing from any shared place. The ticket is the call's alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotTicket {
+    index: u32,
+    /// The koid, from 1 (never 0: an `Option<SlotTicket>` is as small as a ticket).
+    koid: core::num::NonZeroU64,
+}
+
+impl SlotTicket {
+    /// The slot's index (audits and the models).
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// The koid the object will get.
+    pub fn koid(&self) -> u64 {
+        self.koid.get()
+    }
+}
+
+/// The slots one creating call holds (at most two: a channel or a socket makes a pair), in its [`crate::ipc::Quota`]: taken by
+/// [`Registry::reserve_for`], used by `create_charged`, and what is left when the call is refused is given back ([`Registry::give_back`]). Kept small
+/// (a frame of the kernel's holds one: KT13): the slots' indices, the first koid (the second ticket's is the next) and how many are held.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SlotTickets {
+    idx: [u32; 2],
+    first_koid: u64,
+    held: u8,
+}
+
+impl SlotTickets {
+    pub const fn new() -> SlotTickets {
+        SlotTickets {
+            idx: [0; 2],
+            first_koid: 0,
+            held: 0,
+        }
+    }
+
+    /// How many tickets are held.
+    pub fn len(&self) -> usize {
+        usize::from(self.held)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held == 0
+    }
+
+    /// Hold `n` tickets of slots `idx` with consecutive koids from `first` (a call takes them once: it holds none yet).
+    fn fill(&mut self, idx: [u32; 2], n: u8, first: u64) {
+        debug_assert!(self.held == 0 && n <= 2, "a call takes its tickets once");
+        self.idx = idx;
+        self.first_koid = first;
+        self.held = n;
+    }
+
+    /// The ticket `i` of those held (audits).
+    fn at(&self, i: u8) -> Option<SlotTicket> {
+        let index = *self.idx.get(usize::from(i))?;
+        let koid = core::num::NonZeroU64::new(self.first_koid.saturating_add(u64::from(i)))?;
+        (i < self.held).then_some(SlotTicket { index, koid })
+    }
+
+    /// The first ticket held, if any (audits).
+    pub fn first(&self) -> Option<SlotTicket> {
+        self.at(0)
+    }
+
+    /// One ticket (the last).
+    pub fn pop(&mut self) -> Option<SlotTicket> {
+        let i = self.held.checked_sub(1)?;
+        let x = self.at(i);
+        self.held = i;
+        x
+    }
+}
 
 /// `a` moved to `f(old)` in one atomic step (a compare-and-swap loop, `SeqCst`): `Ok(old)`, or `Err(old)` and nothing changed when `f` refuses.
 fn update_usize(a: &AtomicUsize, f: impl Fn(usize) -> Option<usize>) -> Result<usize, usize> {
@@ -844,7 +1012,8 @@ impl<T: Object> Shared<T> {
             promised: AtomicUsize::new(0),
             cap: AtomicUsize::new(abi::limits::MAX_OBJECTS),
             next_koid: AtomicU64::new(1),
-            list_room: AtomicUsize::new(0),
+            #[cfg(feature = "fault-stash-shared")]
+            fault_stash: AtomicU64::new(u64::MAX),
             dead_peers: [
                 crate::sync::AtomicU64::new(0),
                 crate::sync::AtomicU64::new(0),
@@ -897,11 +1066,12 @@ impl<T: Object> Shared<T> {
             recs: self.recs.grown(cap),
             obs: self.obs.copy(),
             bound: AtomicBool::new(self.bound.load(SeqCst)),
-            live: AtomicUsize::new(self.live()),
+            live: AtomicUsize::new(self.live.load(SeqCst)),
             promised: AtomicUsize::new(self.promised.load(SeqCst)),
             cap: AtomicUsize::new(self.cap.load(SeqCst)),
             next_koid: AtomicU64::new(self.next_koid.load(SeqCst)),
-            list_room: AtomicUsize::new(self.list_room.load(SeqCst)),
+            #[cfg(feature = "fault-stash-shared")]
+            fault_stash: AtomicU64::new(self.fault_stash.load(SeqCst)),
             dead_peers: self.copy_dead_peers(),
             short_binds: core::sync::atomic::AtomicU32::new(self.short_binds.load(Relaxed)),
             slices_paid: AtomicU64::new(self.slices_paid.load(Relaxed)),
@@ -918,9 +1088,16 @@ impl<T: Object> Shared<T> {
         }
     }
 
-    /// The live objects.
-    pub fn live(&self) -> usize {
+    /// The objects admitted: the live ones and the promised ones not made yet (what the cap limits).
+    pub fn admitted(&self) -> usize {
         self.live.load(SeqCst)
+    }
+
+    /// The live objects (the admitted ones less the promised ones not made yet: two reads, so a count taken beside a promise may be one off).
+    pub fn live(&self) -> usize {
+        self.live
+            .load(SeqCst)
+            .saturating_sub(self.promised.load(SeqCst))
     }
 
     /// A promise given back or used (the full path's, under `OBJ0`).
@@ -929,54 +1106,101 @@ impl<T: Object> Shared<T> {
     }
 
     /// Make `obj` with one reference (the caller's), charged to `job` by the caller, with only `&Shared`, from any hart, beside other creations and
-    /// the full path (OSP5). `Err` and nothing changed when the full path must decide (it is exact under `OBJ0`): the live objects within
-    /// [`CREATE_SLACK`] of the cap (or of the lists' room, KT9: `list_room`) less the promised ones, or the koids within it of their end less the
-    /// promised ones (both NO_MEMORY), or no slot (the store could not grow: NO_MEMORY).
-    ///
-    /// Why the full path stays exact: this admits only while `live + 1 <= min(cap, list_room) - promised - CREATE_SLACK` (a compare-and-swap of
-    /// `live`, so two creations cannot both pass on one look), and takes a koid only while `koid + 1 + promised + CREATE_SLACK <= u64::MAX`. So these
-    /// creations never carry `live` past `cap - promised - CREATE_SLACK`, nor the koid counter past `u64::MAX - promised - CREATE_SLACK`. The full
-    /// path admits `n` (at most the slack) under `OBJ0` against the counts it reads, and lock-free creations made after its look and before its
-    /// creation end at or below those marks, so its `n` objects still fit under the cap and the koids' end; a promise it adds (one at a time, under
-    /// `OBJ0`) only lowers the marks, and its own admission counted the promise. The lists' room is the same argument: the full path reserves them for
-    /// `live + promised + n` plus twice the slack (`Registry::reserve_tables`), so its `n` objects and the lock-free ones made meanwhile fit.
-    ///
-    /// Not for an object with a `track_key` (the registry lists those under `OBJ0`): debug-asserted.
+    /// the full path (OSP5). `Err` and nothing changed when the cap is reached with the promised objects counted, or the koids are at their end (both
+    /// NO_MEMORY), or no slot (the store could not grow: NO_MEMORY). The same three steps the full path's `reserve_for` takes (ORG2): the admission is one
+    /// compare-and-swap of `live`, so two creations cannot both pass on one look, and `live` never passes `cap - promised`.
     pub fn create(&self, obj: T, job: Option<JobId>) -> Result<ObjId, abi::status::Status> {
-        if !self.admit_live(1) {
-            return Err(abi::status::Status::NoMemory);
-        }
-        let Some(index) = self.cells.take_free() else {
-            self.unadmit(1);
-            return Err(abi::status::Status::NoMemory);
-        };
-        let Some(koid) = self.take_koids(1) else {
-            // (the slot was never published: no reader can hold it, so it goes straight back)
-            self.cells.give_free(index);
-            self.unadmit(1);
-            return Err(abi::status::Status::NoMemory);
-        };
-        Ok(self.place_new(index, obj, job, koid))
+        let mut t = SlotTickets::new();
+        self.tickets_take(&mut t, 1)?;
+        Ok(self.place_ticket(&mut t, obj, job))
     }
 
-    /// The admission of `n` lock-free creations (OSP5, [`Shared::create`]): `live` moved up by `n` in one compare-and-swap if it stays at or below
-    /// `min(cap, list_room) - promised - CREATE_SLACK`. False, and nothing changed, otherwise.
-    ///
-    /// The limit is read again at every attempt of the compare-and-swap (inside its closure), so a promise, a cap or a growth of the lists made
-    /// before an attempt is seen by it. One made between an attempt's reads and its swap is not (the swap covers `live` alone): that is one
-    /// promise at most (the full path promises one at a time, under `OBJ0`) or a cap or room that moved by the full path's own admission, both
-    /// within [`CREATE_SLACK`], which is the room kept for exactly this window.
+    /// `n` tickets for the call that holds `t` (ORG2, K1, P15): the admission of `n` objects against the cap (one compare-and-swap of `live`, the promised
+    /// ones counted), then `n` vacant slots from this hart's cache (a refill or a growth of the table is `SLOTLIST` or `SLOTGROW`), then `n` koids. Nothing
+    /// is held on `Err` (NO_MEMORY). No lock of the registry's, and no vector the calls share: each call's slots are its own until it places an object in
+    /// them or gives them back.
+    pub fn tickets_take(&self, t: &mut SlotTickets, n: usize) -> Result<(), abi::status::Status> {
+        if !self.admit_live(n) {
+            return Err(abi::status::Status::NoMemory);
+        }
+        let mut idx = [0u32; 2];
+        let mut got = 0usize;
+        while got < n {
+            let Some(index) = self.cells.take_free() else {
+                // (the admission of the slots not had goes back with the ones had)
+                self.unadmit(n.saturating_sub(got));
+                for &i in idx.iter().take(got) {
+                    self.cells.give_free(i);
+                    self.unadmit(1);
+                }
+                return Err(abi::status::Status::NoMemory);
+            };
+            if let Some(e) = idx.get_mut(got) {
+                *e = index;
+            }
+            got = got.saturating_add(1);
+        }
+        let Some(first) = self.take_koids(n) else {
+            for &i in idx.iter().take(got) {
+                self.cells.give_free(i);
+                self.unadmit(1);
+            }
+            return Err(abi::status::Status::NoMemory);
+        };
+        #[cfg(feature = "fault-stash-shared")]
+        self.fault_stash.store(u64::from(idx[0]), SeqCst);
+        t.fill(idx, got as u8, first);
+        Ok(())
+    }
+
+    /// The tickets in `t` given back (a refused call, or an exception's promise unused): each slot to this hart's cache (it was never published, so no
+    /// reader can hold it: no epoch), and the admission of each. Its koid is not used again (a gap in the counter).
+    pub fn ticket_return(&self, t: &mut SlotTickets) {
+        while let Some(x) = t.pop() {
+            self.cells.give_free(x.index);
+            self.unadmit(1);
+        }
+    }
+
+    /// Place `obj` in a slot of the call's tickets: its koid and its admission were taken with it (ORG2). The ticket is used up.
+    #[allow(clippy::panic)] // INVARIANT: a creating call passes `reserve_for` first; a ticket missing here is a kernel bug that no refusal can answer
+    pub(crate) fn place_ticket(&self, t: &mut SlotTickets, obj: T, job: Option<JobId>) -> ObjId {
+        let Some(x) = t.pop() else {
+            panic!("an object made with no slot ticket");
+        };
+        self.place_ticketed(x, obj, job)
+    }
+
+    /// `place_ticket` for the ticket itself (a promised object's).
+    pub(crate) fn place_ticketed(&self, x: SlotTicket, obj: T, job: Option<JobId>) -> ObjId {
+        #[cfg(feature = "fault-stash-shared")]
+        let x = {
+            // (the old stash: the slot is the one the last taker of the shared vector left, which another creator took too)
+            let i = self.fault_stash.load(SeqCst);
+            SlotTicket {
+                index: u32::try_from(i).unwrap_or(x.index),
+                koid: x.koid,
+            }
+        };
+        self.place(x.index, obj, job, x.koid.get())
+    }
+
+    /// The admission of `n` objects (ORG2, [`Shared::tickets_take`], [`Registry::promise`]): the admitted count moved up by `n` in one compare-and-swap if it
+    /// stays at or below the cap, the promised objects in it already. False, and nothing changed, otherwise. The cap is read again at every attempt (inside
+    /// the closure), so a cap lowered meanwhile is seen. Exact: no other word is read, so no creation and promise racing it can both pass.
     pub(crate) fn admit_live(&self, n: usize) -> bool {
         update_usize(&self.live, |l| {
-            let limit = self
-                .cap
-                .load(SeqCst)
-                .min(self.list_room.load(SeqCst))
-                .saturating_sub(self.promised.load(SeqCst))
-                .saturating_sub(CREATE_SLACK);
-            l.checked_add(n).filter(|&t| t <= limit)
+            l.checked_add(n).filter(|&t| t <= self.cap.load(SeqCst))
         })
         .is_ok()
+    }
+
+    /// Would [`Shared::admit_live`] admit `n` now? A read: nothing is taken, so a concurrent creation is never refused for it.
+    pub(crate) fn would_admit(&self, n: usize) -> bool {
+        self.live
+            .load(SeqCst)
+            .checked_add(n)
+            .is_some_and(|t| t <= self.cap.load(SeqCst))
     }
 
     /// An admission ([`Shared::admit_live`]) given back: no object was made.
@@ -984,24 +1208,17 @@ impl<T: Object> Shared<T> {
         let _ = update_usize(&self.live, |l| Some(l.saturating_sub(n)));
     }
 
-    /// `n` koids for lock-free creations, the first of them (OSP5, CNT1): `None`, and nothing taken, within [`CREATE_SLACK`] and the promised objects of
-    /// the koids' end.
+    /// `n` koids, the first of them (OSP5, CNT1): `None`, and nothing taken, when they would pass the counter's end (the last value, `u64::MAX`, is never
+    /// issued: the counter refuses at its end, it does not wrap or repeat).
     pub(crate) fn take_koids(&self, n: usize) -> Option<u64> {
-        // (the limit read again at every attempt, as `admit_live` does)
-        update_u64(&self.next_koid, |k| {
-            let koid_limit = u64::MAX
-                .saturating_sub(self.promised.load(SeqCst) as u64)
-                .saturating_sub(CREATE_SLACK as u64);
-            k.checked_add(n as u64).filter(|&t| t <= koid_limit)
-        })
-        .ok()
+        update_u64(&self.next_koid, |k| k.checked_add(n as u64)).ok()
     }
 
-    /// An admitted lock-free creation placed (the caller passed [`Shared::admit_live`] and took the koid): `obj` in the vacant slot `index`, live.
+    /// An admitted hot creation placed (the caller passed [`Shared::admit_live`], took its slot and its koid): `obj` in the vacant slot `index`, live.
     pub(crate) fn place_new(&self, index: u32, obj: T, job: Option<JobId>, koid: u64) -> ObjId {
         debug_assert!(
             obj.track_key().is_none(),
-            "an object with a track key is made on the full path"
+            "an object with a track key is made with a ticket"
         );
         self.place(index, obj, job, koid)
     }
@@ -1195,11 +1412,6 @@ impl<T: Object> Shared<T> {
         with_slot_in(&*self.cells, id, |s| s.koid)
     }
 
-    /// The lists' room for objects (`list_room`, KT9).
-    pub fn list_room(&self) -> usize {
-        self.list_room.load(SeqCst)
-    }
-
     /// KSC6 with no `&mut Registry`: a reference went and its object lives on (a hot close of one handle of several).
     pub fn note_drop(&self) {
         self.note_event();
@@ -1252,6 +1464,7 @@ impl<T: Object> Shared<T> {
             if let Some(b) = slot.binds.as_mut() {
                 b.clear();
             }
+            slot.bind_reserved = 0;
             slot.sig = 0;
             slot.ol = crate::obsrec::ObsList::EMPTY;
             slot.gen
@@ -1684,11 +1897,9 @@ impl<T: Object> Registry<T> {
     /// A registry whose slots live in `cells` (an empty store: the kernel's `klock::objcells::SpinCells`, OSP4).
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the registry is made once, by `UserState::new`)
     pub fn with_cells(cells: alloc::sync::Arc<dyn SlotCells<T>>) -> Registry<T> {
-        let mut r = Registry {
+        Registry {
             shared: alloc::sync::Arc::new(Shared::new(cells.clone())),
             cells,
-            obs: Default::default(), // (boxed: the registry is made at boot, and its frame stays small, KT13)
-            stash: ChunkVec::new(),
             threshold: SWEEP_MIN,
             dying: crate::dying::Dying::new(),
             ledger: None,
@@ -1696,7 +1907,6 @@ impl<T: Object> Registry<T> {
             mark_work: ChunkVec::new(),
             cursor: 0,
             grey_cursor: 0,
-            tracked: crate::fmap::FMap::new(),
             scan: ChunkVec::with_capacity(64),
             swept: 0,
             roots_pending: false,
@@ -1713,32 +1923,7 @@ impl<T: Object> Registry<T> {
             slices: 0,
             #[cfg(feature = "fault-collect-restart")]
             restart_due: false,
-        };
-        r.prealloc();
-        r
-    }
-
-    /// The tables' first room (a frame of its own: KT13): the two work lists sized for `PREALLOC_SLOTS` objects, as before the
-    /// tables were chunked (the slots themselves are made a chunk at a time as creations need them, OSP5); `reserve_for` grows the table to the live count before
-    /// an object is made, a block of the stated order at a time (OD227 point 7). A failure here is a failure to start (boot, the tests).
-    #[inline(never)]
-    #[allow(clippy::panic)] // INVARIANT: boot and the tests make the registry; out of memory there nothing can run
-    fn prealloc(&mut self) {
-        // (OSP5: the list starts with the room a full path's `reserve_tables` adds over the live count, so the first lock-free creations have list room before
-        // any full-path creation grew it)
-        // (WOB2: every registry observes: the holder of its section turns that on, `Owned::new`, `ObjsCx::obs_enable`, once the section's answer has its room)
-        let ok = reserve_to(&mut self.mark_work, LIST_SLACK).is_ok();
-        if !ok {
-            panic!("the object registry's first room");
         }
-        self.note_list_room();
-    }
-
-    /// Store the list's room for objects (`Shared::list_room`, KT9, OSP5): the capacity of the one list a pass pushes to (ORG1: a destruction pushes none).
-    fn note_list_room(&mut self) {
-        self.shared
-            .list_room
-            .store(self.mark_work.capacity(), SeqCst);
     }
 
     /// The threshold trigger's mark, kept with its mirror (`Shared::hint_threshold`, OSP5).
@@ -1753,49 +1938,36 @@ impl<T: Object> Registry<T> {
         self.shared.hint_wanted.store(w, SeqCst);
     }
 
-    /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list (made at its first bind). A cascade walks the list under the
-    /// object's lock and needs no room of its own (OSP4 part 3).
-    pub fn bound_reserve(&mut self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
-        self.with_slot(obj, |s| {
-            if s.binds.is_none() {
-                s.binds = Some(
-                    crate::fbox::FBox::try_new(crate::fmap::FMap::new())
-                        .map_err(|_| crate::fmap::NoMem)?,
-                );
-            }
-            let b = s.binds.as_mut().ok_or(crate::fmap::NoMem)?;
-            b.reserve(1)
-        })
-        .unwrap_or(Ok(()))
+    /// [`Shared::bound_reserve`].
+    pub fn bound_reserve(&self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
+        self.shared.bound_reserve(obj)
+    }
+
+    /// [`Shared::bound_unreserve`].
+    pub fn bound_unreserve(&self, obj: ObjId) {
+        self.shared.bound_unreserve(obj);
     }
 
     /// The binding in `slot` of `port` no longer names `obj` (removal never allocates; O(log n) to find, O(n / CHUNK) when a chunk is freed or
     /// merged: `binds`): one take of `obj`'s lock. A dead `obj` has nothing to remove.
-    pub fn bound_remove(&mut self, obj: ObjId, port: ObjId, slot: u32) {
+    pub fn bound_remove(&self, obj: ObjId, port: ObjId, slot: u32) {
         bound_remove_in(&*self.cells, obj, port, slot);
     }
 
-    /// The binding of `obj`, as (port, slot), after `after` in the list's order (the first one when `after` is `None`): a walk that survives the removal of
-    /// the bindings it has passed. One take of `obj`'s lock per step (cold paths: a cascade copies the list in one take).
-    pub fn bound_next(&self, obj: ObjId, after: Option<(ObjId, u32)>) -> Option<(ObjId, u32)> {
-        use core::ops::Bound;
-        self.with_binds(obj, |s| {
-            let b = s.binds.as_ref()?;
-            match after {
-                None => b.first_key_value().map(|(k, _)| *k),
-                Some(a) => b
-                    .range((Bound::Excluded(a), Bound::Unbounded))
-                    .next()
-                    .map(|(k, _)| *k),
-            }
-        })
-        .flatten()
+    /// [`Shared::with_bound_pair`].
+    pub fn with_bound_pair<R>(
+        &self,
+        obj: ObjId,
+        port: ObjId,
+        slot: u32,
+        f: impl FnOnce(&mut T::Q) -> Option<R>,
+    ) -> Option<R> {
+        self.shared.with_bound_pair(obj, port, slot, f)
     }
 
-    /// `f` on the slot of `obj` for its list of bindings: while it lives, and after it died until its slot is used again (its bindings outlive it until the
-    /// ports end them: `end_bindings_made_through`, the prune; a new object in the slot starts with none).
-    fn with_binds<R>(&self, obj: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
-        with_binds_in(&*self.cells, obj, f)
+    /// [`Shared::bound_next`].
+    pub fn bound_next(&self, obj: ObjId, after: Option<(ObjId, u32)>) -> Option<(ObjId, u32)> {
+        self.shared.bound_next(obj, after)
     }
 
     /// Does `obj`'s list have the binding in `slot` of `port` (audits)?
@@ -1862,17 +2034,14 @@ impl<T: Object> Registry<T> {
         self.with_slot(id, |s| s.koid)
     }
 
-    /// Room for `n` more objects (the admission every creating call makes first, PL8 and CNT1): NO_MEMORY when the live and promised objects
-    /// and these would pass the cap, or when the koids left would not cover the promised objects and these (the last value, `u64::MAX`, is
-    /// never issued: the counter refuses at its end, it does not wrap or repeat). Changes nothing.
-    ///
-    /// The full path (this, then `create_charged`, under `OBJ0`, one call at a time) stays exact while lock-free creations ([`Shared::create`]) run
-    /// beside it: those stop [`CREATE_SLACK`] short of the cap and of the koids' end, and `n` is never more than the slack (a creating call makes
-    /// one or two objects), so whatever they make between this admission and the creation it admits leaves room for the `n` admitted here.
+    /// Room for `n` more objects (the early look every creating call makes first, PL8 and CNT1): NO_MEMORY when the live and promised objects and these
+    /// would pass the cap (the admission [`Shared::admit_live`] makes, with the same limit), or when the koids left would not cover `n`. Changes nothing:
+    /// the admission that holds is `reserve_for`'s, a compare-and-swap, so a call that passes this and then finds the room gone is refused there.
     pub fn admit(&self, n: usize) -> Result<(), abi::status::Status> {
-        let want = self.promised().saturating_add(n);
-        let koids_left = u64::MAX.saturating_sub(self.next_koid());
-        if self.live().saturating_add(want) > self.cap() || want as u64 > koids_left {
+        if !self.shared.would_admit(n) {
+            return Err(abi::status::Status::NoMemory);
+        }
+        if (n as u64) > u64::MAX.saturating_sub(self.next_koid()) {
             return Err(abi::status::Status::NoMemory);
         }
         Ok(())
@@ -1894,56 +2063,46 @@ impl<T: Object> Registry<T> {
         self.shared.first_gen.store(n.min(GEN_LAST), SeqCst);
     }
 
-    /// Store an object with one reference (the caller's, to be moved into a handle). It is not
-    /// charged to any job.
+    /// Store an object with one reference (the caller's, to be moved into a handle). It is not charged to any job. The convenience of the pure tests and
+    /// of the kernel's own objects made at boot: it takes its own ticket ([`Registry::reserve_for`]), which the cap may refuse (a panic: nothing runs
+    /// there to answer it).
     pub fn create(&mut self, obj: T) -> ObjId {
-        self.create_charged(obj, None)
+        self.create_charged_alone(obj, None)
     }
 
     /// Like `create`, for an object the caller has charged to `job` (one object): destroying it
     /// credits it at once (to the ledger bound, `bind_ledger`).
     pub fn create_in(&mut self, obj: T, job: JobId) -> ObjId {
-        self.create_charged(obj, Some(job))
+        self.create_charged_alone(obj, Some(job))
     }
 
-    /// `create` / `create_in` with the job as an option.
-    #[allow(clippy::expect_used)] // INVARIANT: `reserve_for`, which every kernel creating call passes first, stashed a slot for it; a host test that skips it takes one from the store, which grows (an allocation; out of memory there nothing runs)
-    pub fn create_charged(&mut self, obj: T, job: Option<JobId>) -> ObjId {
-        self.create_charged_with(|_| obj, job)
+    /// `create_charged` with a ticket of its own.
+    #[allow(clippy::expect_used)] // INVARIANT: a test or boot caller; out of room there nothing runs
+    fn create_charged_alone(&mut self, obj: T, job: Option<JobId>) -> ObjId {
+        let mut t = SlotTickets::new();
+        self.reserve_for(&mut t, 1).expect("room for an object");
+        self.create_charged(&mut t, obj, job)
     }
 
-    /// `create_charged` for an object that holds its own koid (a process object's id is its koid, KERNEL-V1-SPEC 3.3): the koid is taken first and
-    /// `make` builds the object from it. Reading `next_koid` and then creating is a race, since lock-free creations (`Shared::create`) take koids
-    /// beside this one with no lock in common (the ledger-scale fix, OD343). `make` must not panic: the koid and the live count are taken by then.
-    #[allow(clippy::expect_used)] // INVARIANT: as `create_charged`'s
+    /// Make `obj` in a slot of the call's tickets `t` (`reserve_for` took them), charged to `job` by the caller: one reference, the caller's. Takes no
+    /// lock of the registry's and nothing from any shared place (ORG2, K1): the slot, its koid and its admission are the ticket's.
+    pub fn create_charged(&self, t: &mut SlotTickets, obj: T, job: Option<JobId>) -> ObjId {
+        self.shared.place_ticket(t, obj, job)
+    }
+
+    /// `create_charged` for an object that holds its own koid (a process object's id is its koid, KERNEL-V1-SPEC 3.3): `make` builds the object from the
+    /// ticket's koid. `make` must not panic: the slot and the admission are taken by then.
+    #[allow(clippy::panic)] // INVARIANT: as `create_charged`'s
     pub fn create_charged_with(
-        &mut self,
+        &self,
+        t: &mut SlotTickets,
         make: impl FnOnce(u64) -> T,
         job: Option<JobId>,
     ) -> ObjId {
-        self.shared.live.fetch_add(1, SeqCst);
-        // (a u64 counter from 1 that never repeats, CNT1: `admit`, which every creating call passes first, refuses the creation that would need
-        // the last value, u64::MAX, so it is never issued and the counter never stops on a value it has handed out; an atomic, because lock-free
-        // creations take koids beside this, `Shared::create`)
-        let koid =
-            update_u64(&self.shared.next_koid, |k| Some(k.saturating_add(1))).unwrap_or_else(|k| k);
-        debug_assert!(
-            koid < u64::MAX,
-            "an object made past the koid admission (CNT1)"
-        );
-        let obj = make(koid);
-        let key = obj.track_key();
-        let index = self
-            .stash
-            .pop()
-            .or_else(|| self.cells.take_free())
-            .expect("a slot for the object");
-        let id = self.shared.place(index, obj, job, koid);
-        // (the room was made by `reserve_tracked`: the insert does not allocate)
-        if let Some(key) = key {
-            self.tracked.insert_reserved((key, id), ());
-        }
-        id
+        let Some(x) = t.pop() else {
+            panic!("an object made with no slot ticket");
+        };
+        self.shared.place_ticketed(x, make(x.koid.get()), job)
     }
 }
 
@@ -2061,7 +2220,7 @@ impl<T: Object> Registry<T> {
 
     /// The job a live object is charged to (`None`: it is not charged).
     pub fn job_of(&self, id: ObjId) -> Option<JobId> {
-        self.with_slot(id, |s| s.job).flatten()
+        self.shared.job_of(id)
     }
 
     /// Bind the job ledger destroyed charged objects are credited to (LGS3, OD342): the kernel's at boot; a host world's at its first charged creation
@@ -2133,6 +2292,11 @@ impl<T: Object> Registry<T> {
 
     pub fn live(&self) -> usize {
         self.shared.live()
+    }
+
+    /// The live objects and the promised ones not made yet (what the cap limits).
+    pub fn admitted(&self) -> usize {
+        self.shared.admitted()
     }
 
     pub fn refs(&self, id: ObjId) -> Option<u32> {
@@ -2231,7 +2395,6 @@ impl<T: Object> Registry<T> {
             dying,
             shared,
             timers,
-            tracked,
             ledger,
             bracket,
             ..
@@ -2239,105 +2402,58 @@ impl<T: Object> Registry<T> {
         let bracket = *bracket;
         let credit =
             |job: JobId, bytes: usize, record: u64| credit_now(ledger, bracket, job, bytes, record);
+        let unlist = |job: JobId, id: ObjId| {
+            if let Some(l) = ledger.as_ref() {
+                l.pressure_remove(job, id);
+            }
+        };
         let mut env = crate::dying::DyEnv {
             shared: &**shared,
             timers,
             ans,
             credit: &credit,
-            tracked,
+            unlist: &unlist,
         };
         f(dying, &mut env)
     }
 
-    /// Make room to list one object with a `track_key`; the caller creates it next (`job_object_create`).
-    pub fn reserve_tracked(&mut self) -> Result<(), abi::status::Status> {
-        self.tracked
-            .reserve(1)
-            .map_err(|_| abi::status::Status::NoMemory)
+    /// Tickets for one object to make next: `reserve_for` with one.
+    pub fn reserve_one(&self, t: &mut SlotTickets) -> Result<(), abi::status::Status> {
+        self.reserve_for(t, 1)
     }
 
-    /// The live object listed under `key` after `after` (from the first when `None`), in id order: a walk of one key's objects that holds no
-    /// borrow between steps, so the caller may change each object it finds.
-    pub fn tracked_next(&self, key: u64, after: Option<ObjId>) -> Option<ObjId> {
-        use core::ops::Bound::{Excluded, Included, Unbounded};
-        let lower = match after {
-            Some(a) => Excluded((key, a)),
-            None => Included((key, ObjId { index: 0, gen: 0 })),
-        };
-        self.tracked
-            .range((lower, Unbounded))
-            .next()
-            .and_then(|(&(k, id), _)| (k == key).then_some(id))
+    /// Tickets for `n` objects made together (a channel or a socket makes two): NO_MEMORY when the cap, counting the promised objects, or the koids
+    /// leave no room for them, or the store cannot grow ([`Shared::tickets_take`]). Nothing is held on `Err`. `&self`, no lock (ORG2, K1: the call's
+    /// slots are its own, not a vector of the registry's).
+    pub fn reserve_for(&self, t: &mut SlotTickets, n: usize) -> Result<(), abi::status::Status> {
+        self.shared.tickets_take(t, n)
     }
 
-    /// Every listed object (`track_key`), in key order.
-    pub fn tracked(&self) -> impl Iterator<Item = ObjId> + '_ {
-        self.tracked.keys().map(|&(_, id)| id)
-    }
-
-    /// Make room for one more object: the caller creates the object only after this returned `Ok`. (ORG1: destroying it needs no room, KT9.)
-    pub fn reserve_one(&mut self) -> Result<(), abi::status::Status> {
-        self.reserve_for(1)
-    }
-
-    /// `reserve_one` for `n` objects made together (a channel or a socket makes two).
-    pub fn reserve_for(&mut self, n: usize) -> Result<(), abi::status::Status> {
-        // (the table a pass pushes to: a place for every live object and every promised one, T257)
-        let want = self
-            .live()
-            .saturating_add(self.promised())
-            .saturating_add(n);
-        // (the tables every creation and destruction pushes to are grown here, before the object exists, by doubling, and not reserved for the
-        // most objects there can be: with the cap derived from RAM that would be 100 MB at 4 GiB, PL8)
-        self.reserve_tables(want)?;
-        // (and a vacant slot for each object to be made, promised ones included, taken now: the creation itself takes nothing from the store's pool,
-        // whose growth allocates, OSP5)
-        self.stash_slots(self.promised().saturating_add(n))
-    }
-
-    /// At least `want` vacant slots in the stash (OSP5): NO_MEMORY when the store cannot grow; the slots taken before a refusal stay stashed.
-    fn stash_slots(&mut self, want: usize) -> Result<(), abi::status::Status> {
-        reserve_to(&mut self.stash, want)?;
-        while self.stash.len() < want {
-            let Some(i) = self.cells.take_free() else {
-                return Err(abi::status::Status::NoMemory);
-            };
-            self.stash.push(i);
-        }
-        Ok(())
-    }
-
-    /// The vacant slots the registry holds for its next creations (`reserve_for`).
-    pub fn stashed(&self) -> usize {
-        self.stash.len()
-    }
-
-    /// Room in every table for `want` objects.
-    fn reserve_tables(&mut self, want: usize) -> Result<(), abi::status::Status> {
-        // (OSP5: twice the slack over what this creation needs, so the lock-free creations that `Shared::create` admits below `list_room` less the
-        // slack have room too, and a creation of the full path buys at least `CREATE_SLACK` lock-free ones before the next one must grow the list)
-        let want = want.saturating_add(LIST_SLACK);
-        reserve_to(&mut self.mark_work, want)?;
-        self.note_list_room();
-        Ok(())
+    /// What is left of a refused call's tickets goes back to the hart's cache (and their admissions).
+    pub fn give_back(&self, t: &mut SlotTickets) {
+        self.shared.ticket_return(t);
     }
 
     /// Promise the room of one object to be made later with nothing allocated (`create_promised`): NO_MEMORY when the cap, counting the live and the
-    /// promised objects, is reached or the tables cannot grow. Nothing changes on `Err`.
-    pub fn promise(&mut self) -> Result<(), abi::status::Status> {
-        self.admit(1)?;
-        self.reserve_for(1)?;
+    /// promised objects, is reached or the store cannot give a slot. Nothing changes on `Err`. The ticket is the promise's holder's until the object is
+    /// made in it ([`Registry::create_promised`]) or given back ([`Registry::unpromise`]).
+    pub fn promise(&self) -> Result<SlotTicket, abi::status::Status> {
+        let mut t = SlotTickets::new();
+        self.shared.tickets_take(&mut t, 1)?;
+        // (the admission stays: a promised object is in the admitted count until it is made or given back)
         self.shared.promised.fetch_add(1, SeqCst);
-        Ok(())
+        t.pop().ok_or(abi::status::Status::NoMemory)
     }
 
-    /// Give back a promise that will not be used.
-    pub fn unpromise(&mut self) {
+    /// Give back a promise that will not be used (its slot goes to the hart's cache; its koid is not used again).
+    pub fn unpromise(&self, ticket: SlotTicket) {
         debug_assert!(
             self.promised() > 0,
             "a promise given back that was not made"
         );
+        self.shared.cells.give_free(ticket.index);
         self.shared.unpromise();
+        self.shared.unadmit(1);
     }
 
     /// The objects promised and not made yet.
@@ -2345,14 +2461,15 @@ impl<T: Object> Registry<T> {
         self.shared.promised.load(SeqCst)
     }
 
-    /// Make an object in room `promise` made (charged to `job` by the caller, as `create_charged`): allocates nothing.
-    pub fn create_promised(&mut self, obj: T, job: Option<JobId>) -> ObjId {
+    /// Make an object in the room `promise` made (charged to `job` by the caller, as `create_charged`): allocates nothing.
+    pub fn create_promised(&self, ticket: SlotTicket, obj: T, job: Option<JobId>) -> ObjId {
         debug_assert!(
             self.promised() > 0,
             "an object made on a promise that was not made"
         );
+        // (the admission was the promise's: the object is live as the promise is given up)
         self.shared.unpromise();
-        self.create_charged(obj, job)
+        self.shared.place_ticketed(ticket, obj, job)
     }
 
     /// Has the number of live objects grown enough that the owner should call `sweep`
@@ -2567,6 +2684,16 @@ impl<T: Object> Registry<T> {
     /// message into a table would otherwise hide its object from the marker, which may already have passed the message's channel.
     pub fn sweep_begin(&mut self, roots: &[ObjId]) -> bool {
         if self.shared.phase() != Phase::Idle {
+            return false;
+        }
+        // (ORG2: the mark list's room is made here, once per pass, for the objects live now and the promised ones, which is all that can be pushed: an object
+        // born during the pass is born marked. A refusal for memory ends the pass before it begins, as an unfinished one: nothing was marked)
+        let want = self
+            .live()
+            .saturating_add(self.promised())
+            .saturating_add(WORK_SLACK);
+        if reserve_to(&mut self.mark_work, want).is_err() {
+            self.pass_unfinished();
             return false;
         }
         self.shared.epoch.fetch_add(1, SeqCst); // (a u64 counter: it does not wrap in any lifetime)
@@ -3476,15 +3603,14 @@ impl<'a, T: Object> ObjsCx<'a, T> {
     /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made) and is told `obj`'s signals, the bits set now asserted: one take
     /// of `obj`'s lock (and its peer's), its list, its count and the port's `PORTQ` under it (`View::tell_bound`: a hot mutation of `obj` on another
     /// hart is never between the look at its word and the list's join). A port destroyed meanwhile is joined to nothing.
-    pub fn bound_add(&mut self, obj: ObjId, port: ObjId, slot: u32) {
-        let short = self
-            .view()
-            .tell_bound((obj, port, slot), true, true, (|_| true, |_| {}))
-            .short;
-        if short {
-            debug_assert!(false, "a binding was added with no room made");
-            self.reg.shared.short_binds.fetch_add(1, Relaxed);
-        }
+    pub fn bound_add(
+        &mut self,
+        obj: ObjId,
+        port: ObjId,
+        slot: u32,
+        still: impl FnOnce(&mut T::Q) -> bool,
+    ) {
+        self.view().bound_add(obj, port, slot, still);
     }
 }
 

@@ -575,7 +575,9 @@ fn refusals_change_nothing() {
     }
     assert_eq!(usage(&w).0, 0);
     w.t = HandleTable::new(kcore::handle::MAX_SLOTS);
-    // the lists' room (KT9): a registry whose lists were last grown at boot admits up to their room less the slack, then the full path grows them
+    // the cap is exact (ORG2: no slack, no lists' room to wait for): hot creations stop at the cap and a close makes room again
+    let cap = w.reg.cx().live() + 3;
+    w.reg.cx().set_caps(cap, abi::limits::MAX_IPC_BYTES);
     let mut made = Vec::new();
     let refused = loop {
         match hot_event(&mut w) {
@@ -585,18 +587,9 @@ fn refusals_change_nothing() {
         assert!(made.len() < 10_000);
     };
     assert_eq!(refused, HotError::Full(Full::Refused));
-    assert_eq!(
-        w.reg.cx().live() + kcore::object::CREATE_SLACK,
-        w.reg.cx().shared().list_room(),
-        "admitted exactly up to the lists' room less the slack"
-    );
-    let live = w.reg.cx().live();
-    // a creation of the full path grows the lists; the next hot ones fit again
-    let pe = payer(&w, abi::deny::EVENT);
-    made.push(
-        event_create_in(&mut w.reg.cx(), &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap(),
-    );
-    assert!(w.reg.cx().shared().list_room() >= live + 1 + 2 * kcore::object::CREATE_SLACK);
+    assert_eq!(made.len(), 3);
+    assert_eq!(w.reg.cx().live(), cap, "admitted exactly up to the cap");
+    close_hot(&mut w, made.pop().unwrap()).unwrap();
     made.push(hot_event(&mut w).unwrap());
     for h in made {
         close_hot(&mut w, h).unwrap();
@@ -665,7 +658,10 @@ fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
     let shared = w.reg.cx().shared().clone();
     let mut given = None;
     let mut other = None;
+    let mut tickets = kcore::object::SlotTickets::new();
+    w.reg.cx().reserve_for(&mut tickets, 1).unwrap();
     let obj = w.reg.cx().create_charged_with(
+        &mut tickets,
         |koid| {
             given = Some(koid);
             other = Some(shared.create(KObj::Vmo(1), None).unwrap());

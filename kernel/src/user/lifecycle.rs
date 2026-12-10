@@ -888,8 +888,10 @@ fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
 #[inline(never)]
 fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::object::ObjId>)> {
     crate::fp::thread_gone(tid);
-    thread::set_obs_rec(tid, None);
-    s.objs().obs_retire(tid);
+    if let Some(rec) = thread::obs_rec(tid) {
+        thread::set_obs_rec(tid, None);
+        s.objs().obs_retire_rec(rec);
+    }
     let rec = s.unregister_thread(tid, &mut kmem::lazy_jobs()); // (its exception room goes back to its job: T257)
     rec.map(|r| (r.pid, r.obj))
 }

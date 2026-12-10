@@ -587,9 +587,10 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         let left = self.lq(v).homed_count();
         // (OF2: a CPU clock found at its alarm on this hart, not yet taken, goes to an online hart: no interrupt of this one will take it, and the thread that reached
         // its deadline may be blocked, so no later charge would find it again. Taken after the count, so a displaced runner's last charge is in it.)
-        if self.lq(v).take_cpu_hit() {
+        let moved = self.lq(v).take_cpu_hit();
+        if moved.any() {
             if let Some(h) = (0..self.harts()).find(|&h| self.is_online(h)) {
-                self.lq(h).raise_cpu_hit();
+                self.lq(h).merge_cpu_hit(moved);
                 self.mark(h);
             }
         }
@@ -868,8 +869,9 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         let parallel = self.masks.online_count.load(Ordering::Acquire) as u64;
         if self.clocks.any_alarm() && self.clock.is_some() {
             self.charge_all();
-            if self.take_all_cpu_hits() {
-                self.lq(hart).raise_cpu_hit();
+            let hit = self.take_all_cpu_hits();
+            if hit.any() {
+                self.lq(hart).merge_cpu_hit(hit);
             }
         }
         let mut q = self.lq(hart);
@@ -878,11 +880,11 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     }
 
     /// Take every online hart's hit (a charge found a CPU clock at its alarm): whether there was one.
-    fn take_all_cpu_hits(&self) -> bool {
-        let mut any = false;
+    fn take_all_cpu_hits(&self) -> crate::cpuclock::CpuHits {
+        let mut any = crate::cpuclock::CpuHits::NONE;
         for h in 0..self.harts() {
             if self.is_online(h) {
-                any |= self.lq(h).take_cpu_hit();
+                any.merge(self.lq(h).take_cpu_hit());
             }
         }
         any
@@ -891,7 +893,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     /// The timer interrupt of hart `h`: its running thread is charged up to now, and (OF2) whether a CPU clock is at its alarm, here or, while a process's clock has
     /// an alarm, anywhere (every hart's accounts are brought up to date, so that a clock that crossed its alarm by the time of threads running on several harts is
     /// found by whichever hart's interrupt comes first, not by the one that happened to charge last).
-    pub fn cpu_poll(&self, h: usize) -> bool {
+    pub fn cpu_poll(&self, h: usize) -> crate::cpuclock::CpuHits {
         // (hart h's running thread is charged up to now and its hit taken under one take of its queue's lock: one lock where `charge_now` and `take_cpu_hit` were two)
         let (mut hit, look) = {
             let mut q = self.lq(h);
@@ -903,13 +905,13 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         }
         if self.clocks.any_alarm() && self.clock.is_some() {
             self.charge_all();
-            hit |= self.take_all_cpu_hits();
+            hit.merge(self.take_all_cpu_hits());
         }
         hit
     }
 
     /// A charge on hart `h` found a CPU clock at its alarm since the last call (OF2): report it once.
-    pub fn take_cpu_hit(&self, h: usize) -> bool {
+    pub fn take_cpu_hit(&self, h: usize) -> crate::cpuclock::CpuHits {
         self.lq(h).take_cpu_hit()
     }
 

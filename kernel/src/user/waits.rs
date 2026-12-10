@@ -59,18 +59,31 @@ pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
 pub(super) fn admit_caller() -> Result<(), ReplyErr> {
     locked_state(|s| {
         let me = thread::current();
-        if s.objs().obs_rec_of(me).is_some() {
+        if thread::obs_rec(me).is_some() {
             return Ok(());
         }
-        s.objs().obs_admit(me).map_err(|_| Status::NoMemory)?;
-        // (OSP4 part 3: the record cached in the thread's own, for the hot calls' registrations, `user::hot`; the section that admits writes it)
-        thread::set_obs_rec(me, s.objs().obs_rec_of(me));
+        let rec = s.objs().obs_admit(me).map_err(|_| Status::NoMemory)?;
+        // (OSP4 part 3: the record cached in the thread's own, for the hot calls' registrations, `user::hot`, and for the registrations here: ORG2 (K22)
+        // keeps no map from a thread to its record; the section that admits writes it)
+        thread::set_obs_rec(me, Some(rec));
         Ok(())
     })
     .map_err(|e| (e, None, None))
 }
 
+/// The registration of thread `me`'s wait goes (it was woken another way, or its wait ended): its record from its own thread record (no map, ORG2).
+fn forget_wait(me: Tid) {
+    if let Some(rec) = thread::obs_rec(me) {
+        locked_state(|s| s.objs().obs_forget_rec(rec));
+    }
+}
+
 fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> thread::Registered {
+    // (a thread admitted before it waits: `admit_caller`, an R point of every blocking call)
+    let Some(rec) = thread::obs_rec(thread) else {
+        debug_assert!(false, "a thread registers only after it is admitted");
+        return thread::Registered::Poll;
+    };
     with_state(|s| {
         let Some(pid) = s.pid_of(thread) else {
             return thread::Registered::Yes;
@@ -85,7 +98,7 @@ fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> thread::Register
         match ipc::resolve(&s.reg, &p.handles, h, None, abi::rights::Rights::NONE).map(|r| r.id) {
             // (a port's READABLE follows what it binds: its own stored word does, kept by every binding's settle)
             Ok(obj) => match kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec)
-                .obs_register(thread, obj, kind, via)
+                .obs_register_rec(rec, obj, kind, via)
             {
                 Ok(true) => thread::Registered::Yes,
                 // (the predicate holds already, or the object went: the look is made again, no sleep)
@@ -187,7 +200,7 @@ pub(super) fn object_wait(a: [u64; 6]) -> Reply {
             || register_wait(me, h, mask),
             deadline,
         );
-        locked_state(|s| s.objs().obs_forget(me));
+        forget_wait(me);
         if let Some(s) = met {
             return ksys::object_wait_report(Ok(s), &w, take_interrupt);
         }
@@ -856,7 +869,7 @@ fn port_block(h: Handle, deadline: u64) -> Result<(), ReplyErr> {
         || register_poll_wait(me, h),
         deadline,
     );
-    locked_state(|s| s.objs().obs_forget(me));
+    forget_wait(me);
     if let Some(port) = port {
         touch_port_obj(port); // (the wake may have been the baton: it is passed on whatever the poll does, and whatever became of the handle)
     }
@@ -973,7 +986,7 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
                 || register_call_wait(me, call.ch, call.txid),
                 call.deadline,
             );
-            locked_state(|s| s.objs().obs_forget(me));
+            forget_wait(me);
         }
         let mut deferred = None;
         // (OSP4 part 3, review m4: nothing to take before the deadline: the reply the wait saw was taken or is held by another read of the end (a hot read,

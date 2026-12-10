@@ -127,7 +127,7 @@ pub(crate) fn call_end() -> bool {
         let cell = &crate::ledger::PRESSURE;
         let level = cell.level();
         if level != cell.shown() {
-            ipc::sync_pressure_signals(objs, level);
+            ipc::sync_pressure_signals(objs, &mut kmem::lazy_jobs(), level);
             cell.set_shown(level);
             // (SFU7, OD306: the level is a trigger of the collector, in the section that sees it move: LOW asks, CRITICAL asks and lifts)
             kick = super::collector::level_moved_objs(objs, level);

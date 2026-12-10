@@ -343,7 +343,7 @@ mod sched {
         );
         if reached && !clear {
             assert!(
-                s.take_cpu_hit(0) | s.take_cpu_hit(1),
+                s.take_cpu_hit(0).any() | s.take_cpu_hit(1).any(),
                 "a deadline already reached when the alarm was set raised no hit"
             );
         }

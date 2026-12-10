@@ -713,7 +713,7 @@ fn a_bind_whose_port_died_meanwhile_joins_no_list() {
     t.close(&mut reg.cx(), port).unwrap();
     assert!(!reg.cx().is_alive(port_obj), "the port is destroyed");
     reg.cx().bound_reserve(ev_obj).unwrap();
-    reg.cx().bound_add(ev_obj, port_obj, 0);
+    reg.cx().bound_add(ev_obj, port_obj, 0, |_| true);
     assert_eq!(
         reg.cx().bound_pairs(),
         0,

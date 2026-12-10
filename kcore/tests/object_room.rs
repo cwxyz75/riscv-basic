@@ -76,7 +76,7 @@ fn the_object_cap_refuses_both_constructors_and_makes_nothing() {
 
 #[test]
 fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
-    // PL8: a cap above what the registry reserves at creation is met by growing as objects are made (`reserve_one`), and the cap is what refuses
+    // PL8: a cap above what the registry reserves at creation is met by growing as objects are made (`reserve_for`), and the cap is what refuses
     use kcore::ipc::KObj;
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
@@ -158,8 +158,8 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
     let mut t = HandleTable::new(8);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
-    reg.promise().unwrap();
-    reg.promise().unwrap();
+    let p1 = reg.promise().unwrap();
+    let p2 = reg.promise().unwrap();
     assert_eq!(reg.promised(), 2);
     assert_eq!(
         reg.promise(),
@@ -171,10 +171,10 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
         Err(Status::NoMemory),
         "a constructor may not take a promised room"
     );
-    let o = reg.create_promised(KObj::Vmo(9), None);
+    let o = reg.create_promised(p1, KObj::Vmo(9), None);
     assert!(reg.is_alive(o));
     assert_eq!((reg.live(), reg.promised()), (5, 1));
-    reg.unpromise();
+    reg.unpromise(p2);
     assert_eq!(reg.promised(), 0);
     assert!(
         vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q).is_ok(),

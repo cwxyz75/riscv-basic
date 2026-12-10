@@ -593,13 +593,21 @@ fn shuttle_destroy_against_the_notice_interrupt() {
 #[test]
 #[should_panic(expected = "IO10")]
 fn shuttle_negative_control_retiring_before_the_fence_is_caught() {
-    shuttle::check_random(
-        || {
-            let s = setup();
-            let m = spawn_machine(&s);
-            move_to(&s.k, &s, 1, true);
-            finish(s, m, 1, false);
-        },
-        SCHEDULES,
-    );
+    let model = || {
+        let s = setup();
+        let m = spawn_machine(&s);
+        move_to(&s.k, &s, 1, true);
+        finish(s, m, 1, false);
+    };
+    // (T346, OD160: schedules known to show the fault, run before the random search, which alone missed it about one run in three hundred. Each is the "failing seed" a
+    // run that caught it printed; when a change moves the schedules and the control is not caught, take new ones from `--nocapture`.)
+    for seed in [
+        17555747017476255811u64,
+        2682454749928894771,
+        47961959527749382,
+        6922095420970838865,
+    ] {
+        shuttle::check_random_with_seed(model, seed, 1);
+    }
+    shuttle::check_random(model, SCHEDULES);
 }
