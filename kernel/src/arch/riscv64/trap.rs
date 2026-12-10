@@ -742,6 +742,8 @@ fn window_trap(frame: &mut TrapFrame, cause: u64) {
                 .need_resched
                 .store(true, Ordering::SeqCst);
         }
+        // (ODV1: a wake the hart still owes, from a queue made where no wake could be: one load when nothing is owed)
+        crate::deferred::kick_owed();
     } else {
         let (ipi, devices) = claim_file();
         let reasons = if ipi { crate::smp::ipi_interrupt() } else { 0 };

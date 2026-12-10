@@ -58,8 +58,15 @@ static WORKERS: [&Worker; 3] = [&DEVICE, &MEMORY, &TEARDOWN];
 /// The device worker's one item (a static: it is queued by anything that leaves device work, and runs [`crate::iommu::device_unit`]).
 static DEVICE_UNIT: Item = Item::new(run_device_unit);
 
+/// The unit made progress since the worker last ended a batch (a batch that did nothing is no completion: a waiter woken by it would only queue the unit again).
+static PROGRESS: AtomicBool = AtomicBool::new(false);
+
 fn run_device_unit(_: *const Item) -> Unit {
-    if crate::iommu::device_unit() {
+    let (progress, more) = crate::iommu::device_unit();
+    if progress {
+        PROGRESS.store(true, Ordering::SeqCst);
+    }
+    if more {
         Unit::More
     } else {
         Unit::Done
@@ -149,6 +156,11 @@ impl Worker {
     /// Sleep until the worker's completions differ from `seen` (read by the caller before it looked at what it waits for), lending the worker the caller's
     /// priority. Called with no lock held. A completion that happened already ends the wait at once.
     pub fn wait_completion(&'static self, seen: u64) {
+        self.wait_completion_until(seen, u64::MAX);
+    }
+
+    /// [`Worker::wait_completion`], but no later than `deadline` (`thread::now_ns` time).
+    pub fn wait_completion_until(&'static self, seen: u64, deadline: u64) {
         self.waits.fetch_add(1, Ordering::Relaxed);
         let me = thread::current();
         let prio = thread::effective_priority_of(me).unwrap_or(DEFERRED_PRIO);
@@ -157,11 +169,15 @@ impl Worker {
         let node = CompletionNode::new(me);
         // SAFETY: the node stays on this stack frame until `woken()` reads true: the loop at the end of this function does not return before.
         unsafe { self.waiters.push(&node) };
+        // (the item may be queued with its wake owed to a hart that has not made it yet: wake the worker ourselves, no lock is held here)
+        if !self.q.is_empty() {
+            crate::irq::off(|| self.wake());
+        }
         // (prepare first, then the look: a completion, or a finisher that took the node, after the look finds the thread prepared)
         let _ = thread::wait_prepared(
             || node.woken() || self.completions() != seen,
             || Registered::Yes,
-            u64::MAX,
+            deadline,
         );
         if !node.woken() {
             // (leaving early: take the list ourselves, which ends our node, then wait for a finisher that took it first to be done with it)
@@ -215,7 +231,10 @@ fn worker_main(i: usize) {
             crate::irq::window();
         }
         w.busy.store(false, Ordering::SeqCst);
-        w.note_completion();
+        // (a completion only when the batch did something: a worker that finds nothing to do makes none, so a waiter for a destruction another thread is finishing sleeps on)
+        if !core::ptr::eq(w, &DEVICE) || PROGRESS.swap(false, Ordering::SeqCst) {
+            w.note_completion();
+        }
     }
 }
 
@@ -244,7 +263,7 @@ pub fn stat(which: u64) -> Option<u64> {
         360 => DEVICE.queued.load(Ordering::Relaxed),
         361 => DEVICE.ran.load(Ordering::Relaxed),
         362 => DEVICE.waits.load(Ordering::Relaxed),
-        363 => u64::from(DEVICE.pending()),
+        363 => u64::from(DEVICE.pending() || crate::iommu::device_outstanding()),
         _ => return None,
     })
 }

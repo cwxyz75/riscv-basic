@@ -517,8 +517,8 @@ change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths wi
 
 `which` 360 to 363 (ODV1, admin, device worker): 360 the items newly queued to the device worker (a queue of an item already queued counts nothing), 361 the items it has run, 362 the
 completion waits `iodomain_create` has made for it (a create refused for a destruction in progress sleeps until the worker's next completion, lending it the caller's priority), and 363 one
-while its queue is not empty or an item is running, else 0. A test that reads a charge, the leak oracle or `debug_stat` 141, 146, 159 or 160 right after a close, a destroy or a refused
-grant first waits (bounded, polling `thread_yield`) for 363 to read 0. (The numbers 354 to 357 of the work item were taken by LGS2, LGS3 and TTB3 meanwhile.)
+while its queue is not empty or an item is running, or a destruction is unfinished, or a vector route waits for a hart's retire or for its charge, else 0. A test that reads a charge, the leak oracle or `debug_stat` 141, 146, 159 or 160 right after a close, a destroy or a refused
+grant first waits (bounded, napping between looks: the worker runs below a user thread, so a poll that only yields keeps it off its hart) for 363 to read 0. (The numbers 354 to 357 of the work item were taken by LGS2, LGS3 and TTB3 meanwhile.)
 
 `which` 351 to 353 (LA1, OD326): one cell of the lock census, which is on only when the kernel line has `census=on` (the harness gives it to every boot that runs user
 code, TEST-TOOLS.md). `a2` is a path id (`0..=255`: a system call's number below `abi::syscall::LIMIT`, then the traps, the return to user mode's tail, boot, the idle loop and

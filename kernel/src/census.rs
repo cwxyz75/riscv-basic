@@ -9,7 +9,7 @@
 //! the kinds of kernel thread ([`path`]). The trap handler sets the trap's id on entry and puts the interrupted code's tag back before it returns, so an
 //! interrupt over kernel code counts as the interrupt and leaves the interrupted path's tag as it was; `user::return_tail` does the same for its own;
 //! `thread::reschedule` carries the tag with the thread across a switch (a local on the thread's own stack: it is back when the thread runs again, on
-//! whichever hart), and `thread::switch_done` and `thread::reap_prev` count the switch's work after it (the thread table, the free of a dead thread) as [`path::SWITCH_REAP`], and `iommu::drain` (the tail of a call) counts its work as [`path::CALL_TAIL_DRAIN`], each putting the tag it found back; a new thread's first instruction sets its own id (`thread_bootstrap`, the id in a saved register of its first context).
+//! whichever hart), and `thread::switch_done` and `thread::reap_prev` count the switch's work after it (the thread table, the free of a dead thread) as [`path::SWITCH_REAP`], and the device worker's unit counts as [`path::DEVICE_WORKER`] (it is a thread of its own, named by `kthread_path`), each putting the tag it found back; a new thread's first instruction sets its own id (`thread_bootstrap`, the id in a saved register of its first context).
 use crate::percpu;
 use core::fmt;
 use core::sync::atomic::Ordering;

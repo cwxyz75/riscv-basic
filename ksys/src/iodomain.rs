@@ -461,16 +461,26 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
     // their identities are retired (OBJ), before the store hands the files over to be freed (IOMMU)
     let det = match e.irq_iommu(|c, mem, io| {
         let (s, _, _) = io.get();
+        let tag = s.tag_of(x.domain());
         if s.destroy_done(&x) {
             c.vecs.domain_gone(c.ids, c.harts, x.domain());
         }
-        s.destroy_complete(mem, &x)
+        (tag, s.destroy_complete(mem, &x))
     }) {
         Some(d) => d,
-        None => e.iommu(|s, mem, _, _| s.destroy_complete(mem, &x)),
+        None => e.iommu(|s, mem, _, _| (s.tag_of(x.domain()), s.destroy_complete(mem, &x))),
     };
-    let Ok(Some(mut det)) = det else {
-        return; // (another thread completed or abandoned it)
+    let (tag, det) = det;
+    let mut det = match det {
+        Ok(Some(d)) => d,
+        Ok(None) => return, // (another thread completed or abandoned it)
+        Err(_) => {
+            // (the store could not complete it: nothing more will be done for it; ended all the same, so no waiter sleeps for ever on a claimed domain)
+            if let Some(tag) = tag {
+                ended(e, x.domain(), tag);
+            }
+            return;
+        }
     };
     // (the release in steps, with an interrupt window between them: OD168)
     while let Some(rel) = det.next_record() {
@@ -1486,12 +1496,16 @@ pub fn vector_closed<P: PhysMem64, R: Regs>(
 /// domains), the moves a hart's evacuation began (at most 64 vectors), then the vectors' revokes whose fences are outstanding (at most 16: each waited for with
 /// no lock held, then the file freed and the identities ended) and the charges of the routes whose identities are all free. **Nothing here waits for another
 /// hart's retire**: a route whose identity is still being retired comes back with the item the hart's retire queues (`aia::deliver`). True when any of it made
-/// progress, so the caller queues the item again while a destruction is unfinished (`More`).
-pub fn device_unit<E: IoEnv>(e: &mut E) -> bool {
-    let mut progress = drain_destructions(e, 4) > 0;
-    progress |= settle_moves_n(e, 64) > 0;
-    progress |= settle_vectors_unit(e, 16) > 0;
-    progress
+/// progress, and whether a part hit its cap, so the caller queues the item again while a destruction is unfinished or a cap was hit (`More`).
+pub fn device_unit<E: IoEnv>(e: &mut E) -> (bool, bool) {
+    let (d, m, v) = (
+        drain_destructions(e, 4),
+        settle_moves_n(e, 64),
+        settle_vectors_unit(e, 16),
+    );
+    // (progress, and whether more is to do: a part stopped at its cap, the kernel adds that a destruction is unfinished: the item is queued again)
+    let progress = d.saturating_add(m).saturating_add(v) > 0;
+    (progress, d >= 4 || m >= 64 || v >= 16)
 }
 
 /// The vectors' share of the unit: every revoke whose fence is outstanding (waited for, then its file freed and its identities ended: `revoke_end`), up to
@@ -1513,7 +1527,7 @@ fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
             let _ = e.irq_iommu(|c, mem, io| c.vecs.revoke_abandon(io.get().0, mem, v));
             continue;
         }
-        let _ = e.irq_iommu(|c, mem, io| {
+        let ended = e.irq_iommu(|c, mem, io| {
             let (s, _, db) = io.get();
             let mut f = DbFrames { db, mem };
             let mut k = Counted::new(&mut f, 0);
@@ -1523,6 +1537,9 @@ fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
             c.jobs.at(|j| settle_own_io(j, 0, net));
             r
         });
+        if !matches!(ended, Some(Ok(()))) {
+            did = did.saturating_sub(1); // (a destruction's, not over: the unit does not count it)
+        }
     }
     // the charges of routes whose identities are all free: the harts' retires that finished them queued this item (a route still retiring comes back with its
     // hart's queue; the unit does not wait for it)

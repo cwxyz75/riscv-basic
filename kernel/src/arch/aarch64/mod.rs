@@ -119,7 +119,10 @@ pub mod iommu {
     pub fn closed(domain: u64) {
         unimplemented!()
     }
-    pub fn device_unit() -> bool {
+    pub fn device_unit() -> (bool, bool) {
+        unimplemented!()
+    }
+    pub fn device_outstanding() -> bool {
         unimplemented!()
     }
     pub fn directory_frames() -> usize {

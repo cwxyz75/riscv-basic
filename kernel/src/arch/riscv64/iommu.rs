@@ -877,12 +877,25 @@ pub fn closed(domain: u64) {
 /// The device worker's unit (ODV1, `deferred::DEVICE_UNIT`), run on its own kernel thread with no lock held: the destructions begun under other locks (steps 2 to 4 of
 /// IOMMU-SPEC 6.3, at most 4 domains), the moves a hart's evacuation began (at most 64), the revokes a close began and the charges of freed vectors. Nothing in it waits
 /// for another hart. True when it made progress and a destruction is still unfinished, so its item is queued again (`More`).
-pub fn device_unit() -> bool {
-    let progress = ksys::iodomain::device_unit(&mut WorkEnv);
-    progress && {
-        let g = STATE.lock();
-        g.as_ref().is_some_and(|s| s.store.unfinished())
-    }
+pub fn device_unit() -> (bool, bool) {
+    let (progress, capped) = ksys::iodomain::device_unit(&mut WorkEnv);
+    (progress, capped || progress && store_unfinished())
+}
+
+/// A destruction is begun and not ended (`IoDomains::unfinished`).
+fn store_unfinished() -> bool {
+    let g = STATE.lock();
+    g.as_ref().is_some_and(|s| s.store.unfinished())
+}
+
+/// Is device work outstanding that no queued item stands for: a destruction unfinished, or a vector route waiting for a hart's retire or for its charge (`debug_stat` 363)?
+pub fn device_outstanding() -> bool {
+    store_unfinished()
+        || ksys::iodomain::IoEnv::irq(&mut WorkEnv, |c, _| {
+            let n = c.vecs.counts();
+            n.dead + n.spent > 0
+        })
+        .unwrap_or(false)
 }
 
 /// The device unit run in place on the calling thread's own path (the negative control `fault-deferred-on-tail`: the work that moved to the worker done at the tail of

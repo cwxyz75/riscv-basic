@@ -246,7 +246,7 @@ impl<'m> IoEnv for Host<'m> {
         self.in_unit = true;
         loop {
             self.unit_again = false;
-            kio::device_unit(self);
+            let _ = kio::device_unit(self);
             if !self.unit_again {
                 break;
             }

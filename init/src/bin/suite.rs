@@ -26281,7 +26281,9 @@ fn blk_driver_restart() -> Outcome {
     let Some(rig) = blk_rig()? else {
         return Ok(());
     };
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let d = rig.spawn()?;
     let first = (|| {
@@ -26383,7 +26385,9 @@ fn blk_driver_killed_mid_write() -> Outcome {
         return Ok(());
     }
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let leaked = sys::debug_stat(158);
     let (mine, mgr, mj, dj) = start_devmgr_with_drivers(res)?;
@@ -26518,7 +26522,9 @@ fn blk_reports_read_only_io_errors_and_timeouts() -> Outcome {
     let Some(rig) = blk_rig()? else {
         return Ok(());
     };
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     // ---- the read-only disk, whose reads of BLK_BAD_SECTOR fail
     let d = rig.spawn_at(PCI_RO_SLOT)?;
@@ -27321,7 +27327,9 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
         println!("matrix: no disk, device rig skipped");
         return Ok(());
     }
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let second = Some((PCI_BLK_SLOT, PCI_BLK_ID, MBLK_AT));
     let r = with_functions(IOMMU_TEST_SLOT, PCI_RNG_ID, second, |res, f, g, pa| {
@@ -27927,6 +27935,7 @@ fn hostile_dma_after_the_domain_is_destroyed() -> Outcome {
 /// read it); when the driver dies too, the domain goes and the device reaches nothing, unreported.
 fn hostile_dma_after_its_supervisor_died() -> Outcome {
     for d in [Dut::Rng, Dut::Blk] {
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
         let domains = sys::debug_stat(159);
         with_matrix(|m| {
             let sup = match d {
@@ -28323,6 +28332,7 @@ fn hostile_learns_no_physical_address() -> Outcome {
 /// beside it) is not disturbed, before or after.
 fn hostile_maps_until_its_job_refuses() -> Outcome {
     with_claimed_hostile(|_, drv, job, _| {
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
         let doms = (sys::debug_stat(159), sys::debug_stat(160));
         let (used, limit) = (
             sys::job_usage(job, sys::Reading::IoPages).a1 as u64,
@@ -28375,7 +28385,9 @@ fn hostile_maps_until_its_job_refuses() -> Outcome {
 /// Limits row: a child job with no limits of its own is held to its parent's (the limits are hierarchical, IOMMU-SPEC 5.3). A domain
 /// charged to a child of a driver's job maps and holds vectors only up to the parent's limits; then the child's usage is gone.
 fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let r = with_test_function(|res, _, _| {
         let root = root_job()?;
@@ -28538,7 +28550,9 @@ fn dma_survives_a_dead_supervisor() -> Outcome {
     let Some(rig) = blk_rig()? else {
         return Ok(());
     };
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let leaked = sys::debug_stat(158);
     let r = (|| {
@@ -35013,6 +35027,7 @@ fn iodomain_faults_reach_the_supervisor() -> Outcome {
 /// still lands; the supervisor's destroy gives everything back. With the supervisor killed too, the last handle destroys the domain,
 /// the device is quarantined: a late write fails, reaches nothing and reports nothing.
 fn iodomain_outlives_its_makers() -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let domains = sys::debug_stat(159);
     let pages = sys::debug_stat(160);
     with_test_function(|res, f, _| {
@@ -35452,6 +35467,7 @@ fn vectors_at_baseline(live: u64, ids: u64) -> Outcome {
 /// `with_domain` with vector 0 granted: `body` gets the function, the domain, the interrupt handle and the MSI-X address. Afterwards
 /// the leak oracle.
 fn with_vector(body: impl FnOnce(&PciFn, &Domain, u64, u64) -> Outcome) -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let r = with_domain(|_, f, d, _| {
         let g = ok(sys::iodomain_grant_vector(d.sup, 0), "grant vector 0")?;
@@ -35826,6 +35842,7 @@ fn msi_forgery_faults() -> Outcome {
 /// next message is a fault and nothing is delivered; the identity and the file are given back (the leak oracle), and the index can be
 /// granted again.
 fn msi_revoke_stops_the_vector() -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let r = with_domain(|_, f, d, _| {
         let g = ok(sys::iodomain_grant_vector(d.sup, 2), "grant vector 2")?;
@@ -35880,6 +35897,7 @@ fn msi_revoke_stops_the_vector() -> Outcome {
 /// (ODV1: the device worker retires the identities and credits the charges) their identities are free again and no vector is live. The handles stay and name dead objects:
 /// `interrupt_ack` and `interrupt_deliver_here` are BAD_STATE and the objects never fire again.
 fn msi_destroy_revokes_every_vector() -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let r = with_domain(|_, f, d, _| {
         let a = ok(sys::iodomain_grant_vector(d.sup, 0), "grant vector 0")?;
@@ -35950,7 +35968,7 @@ fn msi_destroy_revokes_every_vector() -> Outcome {
 /// The census path of the device worker (`kernel/src/census.rs`: `abi::syscall::LIMIT` plus 17).
 const CENSUS_DEVICE_WORKER: usize = rt::abi::syscall::LIMIT + 17;
 
-/// ODV1: wait (bounded, polling with `thread_yield`) until the device worker has nothing queued and nothing running (`debug_stat` 363). A reading of a charge, the leak
+/// ODV1: wait (bounded, napping between looks: the worker runs below a user thread) until the device worker has nothing queued and nothing running (`debug_stat` 363). A reading of a charge, the leak
 /// oracle or `debug_stat` 146 / 159 / 160 right after a close, a destroy or a refused grant first waits for this: the rest of those is the worker's.
 fn device_worker_idle(ms: u64) -> bool {
     let t0 = sys::clock_get();
@@ -36034,7 +36052,9 @@ fn device_teardown_is_off_other_calls() -> Outcome {
         return Ok(());
     }
     with_test_function(|res, _, _| {
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
         let doms = (sys::debug_stat(159), sys::debug_stat(160));
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
         let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
         ensure!(
             device_worker_idle(5000),
@@ -36143,7 +36163,9 @@ fn device_teardown_is_off_other_calls() -> Outcome {
 /// granted vectors has it within a second, with the live-vector count and the identities back, and a second wait returns at once.
 fn iodomain_destroy_terminates() -> Outcome {
     with_test_function(|res, _, _| {
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
         let doms = (sys::debug_stat(159), sys::debug_stat(160));
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
         let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
         // no vector: nothing is left to retire
         let d = ok(

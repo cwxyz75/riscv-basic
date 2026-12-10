@@ -641,14 +641,17 @@ fn census_device_worker_has_its_own_path() -> Result<(), String> {
     let ran0 = crate::deferred::stat(361).unwrap_or(0);
     let before = crate::irq::off(crate::census::path_now);
     crate::irq::off(|| crate::census::set_path(200));
+    let seen = crate::deferred::DEVICE.completions();
     crate::deferred::queue_device_unit();
-    // (a bounded wait: the worker runs the unit on some hart and ends its batch)
+    // (a real sleep, lending the worker this thread's priority: the worker runs below it, and a yield would never hand it the hart. A batch of the unit with nothing to
+    // do ends no wait, so the wait is bounded by the clock too)
     let t0 = crate::timer::now();
     let limit = crate::timer::cycles_from_ns(5_000_000_000);
     while crate::deferred::stat(361).unwrap_or(0) == ran0
         && crate::timer::now().wrapping_sub(t0) < limit
     {
-        crate::thread::yield_now();
+        crate::deferred::DEVICE
+            .wait_completion_until(seen, crate::thread::now_ns().saturating_add(50_000_000));
     }
     let during = crate::irq::off(crate::census::path_now);
     crate::irq::off(|| crate::census::set_path(before));
