@@ -222,6 +222,83 @@ fn insert_model() {
     finish(w, tab);
 }
 
+/// Order (ORG3): `next_at_or_after` concurrent with an insert in the middle of a bucket and a removal. Always in the table: 1, 2 and 129 (1 and 129 share
+/// pid 65's bucket, 2 is in another shard). The writer puts 65 between 1 and 129 and takes 33 out (which is there at the start); the reader walks the
+/// table in order from 0: the keys it meets strictly increase, it meets 1, 2 and 129, and each key it is given is the least at or above its query among
+/// those always present or the one the writer is changing, never past an always-present one (the walk of an unsorted bucket answers 65 for the query 1).
+fn order_model() {
+    let (w, mut tab) = world();
+    assert!(tab.reserve(5).is_ok());
+    for k in [1u64, 2, 33, 129] {
+        tab.insert_reserved(k, head(k * 10), k);
+    }
+    let shared = tab.shared().clone();
+    let writer = {
+        let w = w.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(WRITER));
+            tab.insert_reserved(65, head(650), 65);
+            assert_eq!(tab.remove(33), Some(33));
+            w.domain.reclaim(|e| bury(&w, e));
+            tab
+        })
+    };
+    let helper = {
+        let w = w.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(HELPER));
+            w.domain.advance();
+            w.domain.advance();
+        })
+    };
+    let r = {
+        let w = w.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(READER));
+            let pin = w.domain.pin();
+            let mut p = 0u64;
+            let mut seen = Vec::new();
+            while let Some(h) = shared.next_at_or_after(p, &pin) {
+                let key = h.val.load(Ordering::Relaxed) / 10;
+                assert!(key >= p, "a key below the query");
+                assert!(
+                    !h.freed.load(Ordering::Relaxed),
+                    "the walk returned a reclaimed record"
+                );
+                // (nothing always present is passed over)
+                for always in [1u64, 2, 129] {
+                    assert!(
+                        !(always >= p && always < key),
+                        "key {key} answered the query {p} but {always} is in the table throughout"
+                    );
+                }
+                seen.push(key);
+                thread::yield_now();
+                p = key + 1;
+            }
+            drop(pin);
+            for always in [1u64, 2, 129] {
+                assert!(seen.contains(&always), "{always} was not met: {seen:?}");
+            }
+        })
+    };
+    let tab = writer.join().unwrap();
+    helper.join().unwrap();
+    r.join().unwrap();
+    // (at rest: every bucket is in order, so the whole walk is the reference's keys)
+    let pin = w.domain.pin();
+    let mut all = Vec::new();
+    let mut p = 0u64;
+    while let Some(h) = tab.shared().next_at_or_after(p, &pin) {
+        let key = h.val.load(Ordering::Relaxed) / 10;
+        all.push(key);
+        p = key + 1;
+    }
+    drop(pin);
+    assert_eq!(all, vec![1, 2, 65, 129]);
+    finish(w, tab);
+}
+
 /// The model's address-space cell: the shares walkers took (an `Arc`'s count less the owner's), and the process it is armed for (0: vacated).
 struct Cell {
     shares: AtomicUsize,
@@ -409,4 +486,9 @@ fn a_lookup_concurrent_with_an_insert_finds_nothing_or_the_whole_record() {
 #[test]
 fn a_walk_concurrent_with_exit_never_sees_a_vacated_cell() {
     explore(walk_model, &[1441364836849629062, 1639930990146559516]); // (`fault-ptab-vacate-no-wait`)
+}
+
+#[test]
+fn an_ordered_walk_concurrent_with_inserts_and_exits_meets_every_record_in_order() {
+    explore(order_model, &[]); // (`fault-ptab-insert-head`)
 }

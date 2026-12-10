@@ -90,6 +90,8 @@ fault-skip-overloaded = []
 fault-hartset-low-word = []
 # KSC6's negative control (`ksys`'s `collector_model` must fail with it): a pass that starts over whenever the graph changed, which churn keeps from ever ending.
 fault-collect-restart = []
+fault-lift-help-sets = []
+fault-room-read-last-first = []
 # OSP6's negative controls (OD324): the collector's trigger counts the live objects against twice their count, KSC6's, instead of the objects in flight
 # (`ksys`'s `collector_model` liveness test must fail with it: in-flight garbage beside many live objects is never asked for); a read's take-out (and a
 # handle table's insert) does not shade what it moves during an in-flight pass (`inflight_oracle` and `inflight_concurrency` must fail with it: the pass

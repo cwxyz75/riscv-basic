@@ -39,6 +39,7 @@ pub use spaces::{
 };
 pub mod fence;
 pub mod part;
+pub mod collect;
 mod state;
 pub mod swap;
 mod thread;
@@ -141,7 +142,7 @@ pub fn asks_on_refusal(n: usize) -> bool {
 /// [`ASK_ON_REFUSAL`]'s calls asks for a pass and lifts the collector (`Registry::on_refusal`), when garbage may exist. The caller wakes the collector outside the
 /// section if `wake`, and lifts it in the section if `lift`. No wait, no sweep work, no other lock: the registry's flag is set under the lock the section holds.
 pub fn ask_on_refusal(
-    objs: &mut kcore::ipc::Kobjs,
+    objs: &kcore::object::Shared<kcore::ipc::KObj>,
     n: usize,
     status: Option<Status>,
 ) -> kcore::object::Ask {

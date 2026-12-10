@@ -110,6 +110,13 @@ const IRQ_PORTS: usize = 8;
 static PROCS_SHARED: core::sync::atomic::AtomicPtr<ksys::ProcShared> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// The process table's shared index, once the user state is made: what the collector's roots walk reads processes' tables through, under the epoch (ORG3).
+pub(crate) fn proc_index() -> Option<&'static ksys::ProcShared> {
+    let p = PROCS_SHARED.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the index is never freed.
+    unsafe { p.as_ref() }
+}
+
 /// The header of process `pid` (its id, its job, its address-space and handle-table cells), found with **no lock**, inside the epoch read section `s`
 /// (`klock::kdomain::pin`); `None` when no such process is in the table, or before the table exists. The header lives as long as the section; what its
 /// cells' addresses point at is alive only as `ProcHead::aspace` says.

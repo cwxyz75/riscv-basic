@@ -6,7 +6,7 @@
 //! worklist, so a deeply nested chain cannot overflow the kernel stack), and its
 //! peer, if any, is told it is gone. Reference counting cannot free a *cycle* of
 //! objects that hold each other (two channel endpoints queued in each other's
-//! channels, with no handle to either); [`Registry::sweep`] frees those by
+//! channels, with no handle to either); [`crate::sweep::Sweep`] frees those by
 //! reachability from a set of roots (decision OD37).
 
 use crate::chunkvec::ChunkVec;
@@ -17,17 +17,8 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 
-/// Make sure `v` can hold `want` elements without growing again (amortised: the head doubles, then a block at a time: OD227 point 7).
-fn reserve_to<V>(v: &mut ChunkVec<V>, want: usize) -> Result<(), abi::status::Status> {
-    if v.capacity() < want {
-        v.try_reserve(want.saturating_sub(v.len()))
-            .map_err(|_| abi::status::Status::NoMemory)?;
-    }
-    Ok(())
-}
-
 /// The object count above which `needs_sweep` is true until the first sweep.
-const SWEEP_MIN: usize = 256;
+pub(crate) const SWEEP_MIN: usize = 256;
 
 /// An object id: a slot and the generation of that slot, so an id to a destroyed
 /// object never resolves to whatever reuses the slot.
@@ -713,10 +704,9 @@ impl<T: Object> Shared<T> {
 
 pub struct Registry<T: Object> {
     pub(crate) cells: alloc::sync::Arc<dyn SlotCells<T>>,
-    /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the meter, the garbage events, the sweep's phase and epoch.
+    /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the meter, the garbage events, the sweep's phase and epoch, and (ORG3) the
+    /// words of the collector's protocol that calls read ([`crate::collect::Words`]).
     pub(crate) shared: alloc::sync::Arc<Shared<T>>,
-    /// `needs_sweep` once `live` passes this.
-    threshold: usize,
     /// The job ledger a destroyed charged object's credit goes to at once (LGS3, OD342: no credit is owed): bound by the kernel when it makes its state,
     /// and by a host world's first charged creation (`Registry::bind_ledger`). A handle of the ledger, which takes no lock for a credit.
     ledger: Option<crate::job::Jobs>,
@@ -727,48 +717,12 @@ pub struct Registry<T: Object> {
     /// section installs its call's list when the section opens and takes it out when it ends, [`Registry::install_dying`]; between sections the registry
     /// holds none, so no call pays what another began. A host world, one thread of control, leaves its list here). Guarded by `OBJ0` like the section.
     dying: crate::dying::Dying,
-    /// Marked objects whose references have not been followed yet (the worklist of the marking phase).
-    mark_work: ChunkVec<ObjId>,
-    /// Where the freeing phase is up to in the slot table.
-    cursor: usize,
-    /// Where the marker's search for grey slots is up to (`next_grey`).
-    grey_cursor: usize,
-    /// Scratch for the references of the object being scanned (kept between calls: a slice allocates only when an object holds more than before).
-    scan: ChunkVec<ObjId>,
-    /// Objects the current sweep has freed so far.
-    swept: usize,
-    /// The roots of the running sweep are still being shaded by the caller, a slice at a time (`sweep_begin_pending`): nothing is freed until it says done.
-    roots_pending: bool,
-    /// A reference of a live object could not be followed for lack of memory (T177): the running sweep must free nothing.
-    mark_incomplete: bool,
-    /// The timers' queues (OF1; OSP4: one per hart, each under its `TIMERQ`, shared with the kernel's tick) and the CPU list (OF2, under `OBJ0` with the
-    /// registry). A timer's own state is in its object.
+    /// The timers' queues (OF1; OSP4: one per hart, each under its `TIMERQ`, shared with the kernel's tick) and the CPU list (OF2, ORG2: in buckets, each under
+    /// its `CPUTIMERS`). A timer's own state is in its object.
     pub timers: crate::timer::TimerSet,
-    /// KSC6: a pass is asked for (by a threshold, a teardown or a creation short of room) and none has begun since; cleared when a pass begins, in the section that
-    /// began it, so a request made before a pass begins is covered by it and one made after is not.
-    wanted: bool,
-    /// `events` when the running or last pass began.
-    began_at: u64,
-    /// SFU7: a refusal or CRITICAL memory asked for the collector to be lifted, and no pass that began after the request has ended (cleared by `pass_ended` and the
-    /// unfinished ends when no new request stands): the lift lasts until the pass the request asked for is done, not for one unit of it.
-    lift_for: bool,
-    /// SFU7: the last pass that ended freed nothing (or ended unfinished): a lift is not asked for again until one frees something, so a program that refuses itself
-    /// over and over cannot hold the collector above the ordinary threads (the asks stand; they run the pass at its own priority).
-    unproductive: bool,
-    /// `began_at` of the last pass that ended (cleanly or not): a creation short of room that saw `events` = n is covered once this is n or more.
-    ended_at: u64,
-    /// The objects the last pass that ended freed (0 for one that ended unfinished, T177).
-    last_freed: usize,
-    /// The passes that ended unfinished (T177: for want of memory), counted; a waiting creation is answered when one ends (KSC6).
-    unfinished: u64,
     /// KSC6: the last creating call was refused for want of room that garbage may hold (the registry's cap, the job's objects or kernel bytes), as opposed to a
     /// full handle table: set where the refusal is made (which holds the registry by `&`), read and cleared by the kernel after the call.
     short: core::sync::atomic::AtomicBool,
-    /// KSC6: the `sweep_step` calls that did work, since the registry was made (the tests bound a pass's slices and a creator's help by it).
-    slices: u64,
-    /// Negative control (`fault-collect-restart`): the graph changed since the pass began, so the pass starts over.
-    #[cfg(feature = "fault-collect-restart")]
-    restart_due: bool,
 }
 
 /// The kinds of peer-close watch (KSC4, `Object::close_watch`): a pager's request channel (the kernel's end, tagged with the pager), and a job's exception channel
@@ -779,7 +733,7 @@ pub const CLOSE_JOB_EXC: usize = 1;
 
 /// The phases of an incremental sweep (MM10, KERNEL-V1-SPEC 4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
+pub(crate) enum Phase {
     Idle = 0,
     Marking = 1,
     Freeing = 2,
@@ -866,11 +820,9 @@ pub struct Shared<T: Object> {
     /// ended. A shell is a destroyed body that stays in its slot until its references are paid (and its cleanup is handed out): it is out of `live`, the meter and
     /// the ledger, so only these counters see one that was never paid. Relaxed words, one add per destruction (as `live`'s), read as a difference.
     dy: [AtomicU64; 4],
-    /// The collector's threshold trigger as the full path last left it (`Registry::threshold`, mirrored, OSP5): a lock-free creation that would carry
-    /// the live count past it, or past the overdue mark, goes to the full path, which asks for the pass ([`Shared::trigger_due`]).
-    hint_threshold: AtomicUsize,
-    /// `Registry::wanted`, mirrored (a pass is asked for and not begun: the threshold trigger would ask nothing more).
-    hint_wanted: AtomicBool,
+    /// The collector's protocol words (ORG3, K2, K21, K26): the threshold and the asked-for flag a call reads, the pass numbers the room wait reads, the lift's
+    /// asks. Written by the collector under its own lock (the threshold, the numbers) and by calls with one atomic step (an ask); read by calls with no lock.
+    pub(crate) pass: crate::collect::Words,
     /// The generation a slot never used before starts at (0; test builds start it near the limit, `Registry::set_first_generation`).
     first_gen: AtomicU64,
     /// OSP6: the objects with a reference in a queued message (each cell's `infl` count above zero: moved on the count's rises from and falls to zero,
@@ -887,10 +839,6 @@ pub struct Shared<T: Object> {
     #[cfg(feature = "fault-collect-restart")]
     restart_due: core::sync::atomic::AtomicBool,
 }
-
-/// Room the mark list is made with beyond the objects live when a pass begins (`Registry::sweep_begin`): an object made by a hart while the pass runs is
-/// born marked and is never pushed, so the objects live at its start (and the promised ones, made later) are all that can be.
-const WORK_SLACK: usize = 16;
 
 /// A vacant slot for one object, and the koid it will have (ORG2, K1): taken from the hart's cache of free slots with the admission against the cap
 /// ([`Shared::admit_live`]), so the object made in it needs nothing from any shared place. The ticket is the call's alone.
@@ -1021,8 +969,7 @@ impl<T: Object> Shared<T> {
             short_binds: core::sync::atomic::AtomicU32::new(0),
             slices_paid: AtomicU64::new(0),
             dy: [const { AtomicU64::new(0) }; 4],
-            hint_threshold: AtomicUsize::new(SWEEP_MIN),
-            hint_wanted: AtomicBool::new(false),
+            pass: crate::collect::Words::new(SWEEP_MIN),
             first_gen: AtomicU64::new(0),
             inflight: crate::sync::AtomicUsize::new(0),
             ihead: crate::sync::AtomicU32::new(NIL),
@@ -1076,8 +1023,7 @@ impl<T: Object> Shared<T> {
             short_binds: core::sync::atomic::AtomicU32::new(self.short_binds.load(Relaxed)),
             slices_paid: AtomicU64::new(self.slices_paid.load(Relaxed)),
             dy: self.copy_dy(),
-            hint_threshold: AtomicUsize::new(self.hint_threshold.load(SeqCst)),
-            hint_wanted: AtomicBool::new(self.hint_wanted.load(SeqCst)),
+            pass: self.pass.copy(),
             first_gen: AtomicU64::new(self.first_gen.load(SeqCst)),
             inflight: crate::sync::AtomicUsize::new(self.inflight.load(SeqCst)),
             ihead: crate::sync::AtomicU32::new(self.ihead.load(SeqCst)),
@@ -1247,8 +1193,8 @@ impl<T: Object> Shared<T> {
     }
 
     fn due(&self, count: usize) -> bool {
-        let th = self.hint_threshold.load(SeqCst);
-        (self.phase() == Phase::Idle && !self.hint_wanted.load(SeqCst) && count > th)
+        let th = self.pass.threshold();
+        (self.phase() == Phase::Idle && !self.pass.wanted() && count > th)
             || count > th.saturating_add(th / 2)
     }
 
@@ -1719,7 +1665,7 @@ impl<T: Object> Shared<T> {
         &self.port_units
     }
 
-    fn phase(&self) -> Phase {
+    pub(crate) fn phase(&self) -> Phase {
         match self.phase.load(SeqCst) {
             0 => Phase::Idle,
             1 => Phase::Marking,
@@ -1733,13 +1679,18 @@ impl<T: Object> Shared<T> {
         self.phase() == Phase::Inflight
     }
 
-    fn set_phase(&self, p: Phase) {
+    pub(crate) fn set_phase(&self, p: Phase) {
         self.phase.store(p as u8, SeqCst);
     }
 
     /// The number of the current (or last) sweep.
     pub fn epoch(&self) -> u64 {
         self.epoch.load(SeqCst)
+    }
+
+    /// A new sweep's number (a u64 counter: it does not wrap in any lifetime).
+    pub(crate) fn epoch_next(&self) {
+        self.epoch.fetch_add(1, SeqCst);
     }
 
     /// Is a sweep running?
@@ -1788,7 +1739,7 @@ impl<T: Object> Shared<T> {
         }
     }
 
-    fn set_mark(&self, i: u32, m: u64) -> u64 {
+    pub(crate) fn set_mark(&self, i: u32, m: u64) -> u64 {
         let old = self.cells.swap_mark(i, m);
         if old & GREY != 0 {
             self.greys.fetch_sub(1, SeqCst);
@@ -1798,13 +1749,13 @@ impl<T: Object> Shared<T> {
 
     /// Is slot `i` reached by the running (or last) sweep (black or grey)? (Not inlined: `free_some`'s frame stays small, KT13.)
     #[inline(never)]
-    fn reached(&self, i: u32, epoch: u64) -> bool {
+    pub(crate) fn reached(&self, i: u32, epoch: u64) -> bool {
         self.cells.mark(i) & !GREY == epoch
     }
 
     /// Make slot `i` black if it is grey: true when it was (its references are the caller's to follow).
     /// (A grey mark of an earlier pass, which a pass that ended leaves nowhere, would be made white for this one.)
-    fn blacken(&self, i: u32, epoch: u64) -> bool {
+    pub(crate) fn blacken(&self, i: u32, epoch: u64) -> bool {
         let m = self.cells.mark(i);
         if m & GREY == 0 {
             return false;
@@ -1900,42 +1851,12 @@ impl<T: Object> Registry<T> {
         Registry {
             shared: alloc::sync::Arc::new(Shared::new(cells.clone())),
             cells,
-            threshold: SWEEP_MIN,
             dying: crate::dying::Dying::new(),
             ledger: None,
             bracket: None,
-            mark_work: ChunkVec::new(),
-            cursor: 0,
-            grey_cursor: 0,
-            scan: ChunkVec::with_capacity(64),
-            swept: 0,
-            roots_pending: false,
-            mark_incomplete: false,
             timers: crate::timer::TimerSet::new(),
-            wanted: false,
-            began_at: 0,
-            ended_at: 0,
-            last_freed: 0,
-            unfinished: 0,
-            lift_for: false,
-            unproductive: false,
             short: core::sync::atomic::AtomicBool::new(false),
-            slices: 0,
-            #[cfg(feature = "fault-collect-restart")]
-            restart_due: false,
         }
-    }
-
-    /// The threshold trigger's mark, kept with its mirror (`Shared::hint_threshold`, OSP5).
-    fn set_threshold(&mut self, t: usize) {
-        self.threshold = t;
-        self.shared.hint_threshold.store(t, SeqCst);
-    }
-
-    /// A pass asked for (or not), kept with its mirror (`Shared::hint_wanted`, OSP5).
-    fn set_wanted(&mut self, w: bool) {
-        self.wanted = w;
-        self.shared.hint_wanted.store(w, SeqCst);
     }
 
     /// [`Shared::bound_reserve`].
@@ -2262,10 +2183,7 @@ impl<T: Object> Registry<T> {
         self.shared.cap.store(objects, SeqCst);
         self.shared.ipc_cap.store(ipc_bytes, Relaxed);
         // (the threshold stays below the cap it was made for: a lowered cap, as a test kernel's row sets, is not one that garbage may fill before the next pass)
-        let t = self
-            .threshold
-            .min(self.cap().saturating_sub(4).saturating_sub(self.promised()));
-        self.set_threshold(t);
+        self.shared.clamp_threshold();
     }
 
     /// Bytes currently counted by the meter.
@@ -2401,7 +2319,7 @@ impl<T: Object> Registry<T> {
         } = self;
         let bracket = *bracket;
         let credit =
-            |job: JobId, bytes: usize, record: u64| credit_now(ledger, bracket, job, bytes, record);
+            |job: JobId, bytes: usize, record: u64| credit_now(ledger.as_ref(), bracket, job, bytes, record);
         let unlist = |job: JobId, id: ObjId| {
             if let Some(l) = ledger.as_ref() {
                 l.pressure_remove(job, id);
@@ -2409,7 +2327,7 @@ impl<T: Object> Registry<T> {
         };
         let mut env = crate::dying::DyEnv {
             shared: &**shared,
-            timers,
+            timers: &*timers,
             ans,
             credit: &credit,
             unlist: &unlist,
@@ -2472,128 +2390,65 @@ impl<T: Object> Registry<T> {
         self.shared.place_ticketed(ticket, obj, job)
     }
 
-    /// Has the number of live objects grown enough that the owner should call `sweep`
-    /// (with every handle table's objects as roots) before creating more? Cycles of
-    /// objects that hold each other are garbage reference counting cannot see, so a
-    /// process that makes them in a loop must not be allowed to grow memory without
-    /// bound until it dies (decision OD37).
+    /// Has the number of objects in flight grown enough that a pass is due ([`Shared::needs_sweep`])?
     pub fn needs_sweep(&self) -> bool {
-        self.trigger_count() > self.threshold
+        self.shared.needs_sweep()
     }
 
-    /// What the collector's trigger counts (OSP6, OD324): the objects with a reference in a queued message (garbage that counting cannot free is
-    /// always among them: a cycle is closed only through queues), or, under the negative control `fault-collect-live-trigger`, KSC6's live objects.
+    /// What the collector's trigger counts ([`Shared::trigger_count`]).
     pub fn trigger_count(&self) -> usize {
-        if LIVE_TRIGGER {
-            self.live()
-        } else {
-            self.shared.inflight()
-        }
-    }
-
-    /// The trigger's mark after a pass (OD37 as OSP6 has it): twice what the trigger counts, at least `SWEEP_MIN`, never so close to the cap that every
-    /// creation asks while the objects are all reachable (the promised objects take their room from the cap too: T257).
-    pub(crate) fn reset_threshold(&mut self) {
-        let t = SWEEP_MIN
-            .max(self.trigger_count().saturating_mul(2))
-            .min(self.cap().saturating_sub(4).saturating_sub(self.promised()));
-        self.set_threshold(t);
+        self.shared.trigger_count()
     }
 
     /// The trigger's mark (OSP6: of the objects in flight).
     pub fn threshold(&self) -> usize {
-        self.threshold
+        self.shared.pass.threshold()
     }
 
-    /// Ask for a pass (KSC6: a trigger only asks; the collector thread, or a creation short of room, begins it). True when the asking is new, so the caller
-    /// wakes the collector (a request already made has woken it, and a pass that has not begun yet will cover this one too).
-    pub fn want_pass(&mut self) -> bool {
-        let was = self.wanted;
-        self.set_wanted(true);
-        !was
+    /// Ask for a pass (KSC6: a trigger only asks; the collector thread, or a creation short of room, begins it): [`Shared::want_pass`]. `&self`, no lock (ORG3).
+    pub fn want_pass(&self) -> bool {
+        self.shared.want_pass()
     }
 
     /// Is a pass asked for and not begun?
     pub fn pass_wanted(&self) -> bool {
-        self.wanted
+        self.shared.pass.wanted()
     }
 
-    /// Has garbage outrun the passes? (the count has passed half as much again as the threshold the last pass left: the collector is lifted above the ordinary threads until a pass ends, KSC6, OD301.)
+    /// Has garbage outrun the passes? ([`Shared::overdue`].)
     pub fn overdue(&self) -> bool {
-        self.trigger_count() > self.threshold.saturating_add(self.threshold / 2)
+        self.shared.overdue()
     }
 
-    /// Can a pass that begins now free anything it could not before? Garbage is made only by an event (a reference dropped while its object lives on, a handle
-    /// moved into a message), and a pass that began after the last one has seen all the garbage there is; so a pass is worth asking for exactly when an event
-    /// came after the latest pass began (SFU7: the triggers that ask for want of memory ask only then, so a caller that is refused over and over, or a machine
-    /// that stays short of memory with nothing to collect, does not keep the collector running).
+    /// Can a pass that begins now free anything it could not before? ([`Shared::garbage_possible`].)
     pub fn garbage_possible(&self) -> bool {
-        self.shared.events() != self.began_at
+        self.shared.garbage_possible()
     }
 
-    /// The memory-pressure trigger (SFU7, OD306), called in a section of a creating call and where the pressure level is brought to the objects: at LOW or CRITICAL
-    /// (the levels memd reads, `pressure::Level`; no frame-count threshold of its own) a pass is asked for if garbage may exist, and at CRITICAL (a refusal is close) the
-    /// collector is lifted as well. LOW only asks: the machine has time, and the thread at its background priority runs the pass when a hart has nothing better to do.
-    pub fn on_pressure(&mut self, level: crate::pressure::Level) -> Ask {
-        if level == crate::pressure::Level::Normal {
-            return Ask::default();
-        }
-        self.ask_and_lift(level == crate::pressure::Level::Critical)
+    /// The memory-pressure trigger (SFU7, OD306): [`Shared::on_pressure`].
+    pub fn on_pressure(&self, level: crate::pressure::Level) -> Ask {
+        self.shared.on_pressure(level)
     }
 
-    /// The trigger of a refusal (SFU7, OD306): `vmo_create`, `process_create`, `thread_spawn`, `job_create` and a `channel_write` against the queue meter answer QUOTA or
-    /// NO_MEMORY at once and wait for nothing; called in the section that refused the call, it asks for a pass (if garbage may exist) and lifts the collector, so
-    /// the caller's retry meets what the pass freed. **Does no sweep work.**
-    pub fn on_refusal(&mut self) -> Ask {
-        self.ask_and_lift(true)
+    /// The trigger of a refusal (SFU7, OD306): [`Shared::on_refusal`].
+    pub fn on_refusal(&self) -> Ask {
+        self.shared.on_refusal()
     }
 
-    /// The common rule: a pass is asked for only when an event came after the latest pass began; the collector is lifted (if `lift`) when there is a pass to hurry,
-    /// that is one asked for or **already running** (a pass that began before the request is not hurried by asking for another), unless the last pass freed nothing.
-    fn ask_and_lift(&mut self, lift: bool) -> Ask {
-        let possible = self.garbage_possible();
-        let running = self.sweep_active() || self.wanted;
-        if !possible && !running {
-            return Ask::default();
-        }
-        let wake = possible && self.want_pass();
-        let lift = lift && !self.unproductive;
-        self.lift_for |= lift;
-        Ask { wake, lift }
+    /// The threshold trigger: [`Shared::collect_due`].
+    pub fn collect_due(&self) -> bool {
+        self.shared.collect_due()
     }
 
-    /// Is the lift still wanted? (Garbage has outrun the passes, or memory is CRITICAL: the collector goes back to its own priority when this is false, or a pass ends.)
-    pub fn lift_wanted(&self, level: crate::pressure::Level) -> bool {
-        self.lift_for
-            || (!self.unproductive && (self.overdue() || level == crate::pressure::Level::Critical))
-    }
-
-    /// The threshold trigger (called by a creating call, in the section that created): garbage may have piled up when the count has passed the threshold of the
-    /// last pass (`max(live * 2, SWEEP_MIN)` of its end, kept below the cap, OD37), and no pass runs (a running one resets the threshold when it ends). Asks for a
-    /// pass; true when the caller must wake the collector. **Does no sweep work.**
-    pub fn collect_due(&mut self) -> bool {
-        self.shared.phase() == Phase::Idle && self.needs_sweep() && self.want_pass()
-    }
-
-    /// The trigger of a teardown (KSC6): `mark` is [`Registry::sweep_epoch`] read in the section that finished the drain of the dying process's handles. A pass that
-    /// began after it has the handles no longer among its roots and covers the teardown; otherwise one is asked for (an older pass, running or not, does not
-    /// cover it). True when the caller must wake the collector. **Does no sweep work and waits for nothing** (the process ends; the pass is the collector's).
-    pub fn request_pass_after(&mut self, mark: u64) -> bool {
-        self.shared.epoch() <= mark && self.want_pass()
+    /// The trigger of a teardown (KSC6): [`Shared::request_pass_after`].
+    pub fn request_pass_after(&self, mark: u64) -> bool {
+        self.shared.request_pass_after(mark)
     }
 
     /// A handle was taken out of a table to go into a message (`HandleTable::remove_for_transfer`): the object may now be held only by queues, so a cycle
     /// can have just become garbage. Counts as a garbage-making event.
-    pub fn note_transfer(&mut self) {
-        self.note_event();
-    }
-
-    fn note_event(&mut self) {
-        self.shared.note_event();
-        #[cfg(feature = "fault-collect-restart")]
-        {
-            self.restart_due = true;
-        }
+    pub fn note_transfer(&self) {
+        self.shared.note_transfer();
     }
 
     /// Note that a creation was refused for want of room that garbage may hold (the cap, a job's objects or kernel bytes: not a full handle table). `&self`: the
@@ -2615,60 +2470,17 @@ impl<T: Object> Registry<T> {
             .store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The `sweep_step` calls that did work since the registry was made.
-    pub fn slice_count(&self) -> u64 {
-        self.slices
-    }
-
     /// The objects the last pass that ended freed (0: none, or it ended unfinished).
     pub fn last_freed(&self) -> usize {
-        self.last_freed
+        self.shared.pass.last_freed()
     }
 
-    /// What a creating call that is refused for want of room does next (KSC6, OD297 layer 4): `short` says whether this refusal was for room (`take_short`).
-    /// A call is made again after a pass that **began after its shortage** has ended, and answers (the refusal stands) only when that pass freed nothing, or when
-    /// nothing has been dropped since a pass began (a pass cannot free what no drop made garbage). Until then it waits, and the kernel makes the call again
-    /// after a preemption point; each round it does at most one bounded slice of the pass (`room_wait` in the kernel).
-    pub fn room_step(&mut self, w: &mut RoomWait, short: bool) -> RoomStep {
-        if !short {
-            return RoomStep::Answer;
-        }
-        let seen = self.shared.events();
-        // (a pass that ended unfinished, for want of memory, is not a pass that looked at everything: the call is answered, NO_MEMORY being true)
-        if !w.started {
-            w.started = true;
-            w.unfinished_seen = self.unfinished as u32;
-        }
-        if self.unfinished as u32 != w.unfinished_seen {
-            return RoomStep::Answer;
-        }
-        match w.covered_by {
-            // the first refusal: wait for a pass that began after the last drop, unless one has already
-            RoomWait::NONE => {
-                if self.ended_at >= seen {
-                    return RoomStep::Answer;
-                }
-            }
-            target => {
-                if self.ended_at < target {
-                    // (the pass has not ended: still waiting)
-                    self.want_pass();
-                    return RoomStep::Wait;
-                }
-                // a pass that began after the shortage has ended and the call was refused again: answer if it freed nothing, if a new pass could free
-                // nothing more, or if the call has been through its share of passes
-                w.passes = w.passes.saturating_add(1);
-                if self.last_freed == 0 || self.ended_at >= seen || w.passes >= ROOM_PASSES {
-                    return RoomStep::Answer;
-                }
-            }
-        }
-        w.covered_by = seen;
-        self.want_pass();
-        RoomStep::Wait
+    /// What a creating call that is refused for want of room does next ([`Shared::room_step`]).
+    pub fn room_step(&self, w: &mut RoomWait, short: bool) -> RoomStep {
+        self.shared.room_step(w, short)
     }
 
-    /// Is a sweep in progress (between `sweep_begin` and its last `sweep_step`)?
+    /// Is a sweep or a pass in progress (the phase word)?
     pub fn sweep_active(&self) -> bool {
         self.shared.phase() != Phase::Idle
     }
@@ -2678,87 +2490,20 @@ impl<T: Object> Registry<T> {
         self.shared.epoch()
     }
 
-    /// Start a sweep in slices (MM10, KERNEL-V1-SPEC 4.6): mark `roots` (the objects of every handle table, as for `sweep`) and return
-    /// true, or false if a sweep is already running. Then call `sweep_step` until it says `Done`. **While a sweep runs, every new handle
-    /// to an object must be shaded** (`HandleTable::insert` does it, which is why it takes the registry): a handle moved out of a queued
-    /// message into a table would otherwise hide its object from the marker, which may already have passed the message's channel.
-    pub fn sweep_begin(&mut self, roots: &[ObjId]) -> bool {
-        if self.shared.phase() != Phase::Idle {
-            return false;
-        }
-        // (ORG2: the mark list's room is made here, once per pass, for the objects live now and the promised ones, which is all that can be pushed: an object
-        // born during the pass is born marked. A refusal for memory ends the pass before it begins, as an unfinished one: nothing was marked)
-        let want = self
-            .live()
-            .saturating_add(self.promised())
-            .saturating_add(WORK_SLACK);
-        if reserve_to(&mut self.mark_work, want).is_err() {
-            self.pass_unfinished();
-            return false;
-        }
-        self.shared.epoch.fetch_add(1, SeqCst); // (a u64 counter: it does not wrap in any lifetime)
-                                                // (KSC6: whatever asked for a pass before this moment is covered by it: the garbage it wanted gone was made by drops this pass has seen)
-        self.set_wanted(false);
-        self.began_at = self.shared.events();
-        self.shared.set_phase(Phase::Marking);
-        self.mark_work.clear();
-        self.mark_incomplete = false;
-        self.cursor = 0;
-        self.swept = 0;
-        for &r in roots {
-            self.shade(r);
-        }
-        true
+    /// Mark `id` reached if a sweep runs and it is not marked yet: the write barrier ([`Shared::shade`]), grey for the marker to find (ORG3, P21: the mark word
+    /// is the only shared state, written by compare-and-swap; the marker's own work list is the marker's). A no-op when no sweep runs or `id` is not a live object.
+    pub fn shade(&self, id: ObjId) {
+        self.shared.shade(id);
     }
 
-    /// Start a sweep whose roots the caller shades itself, a handle table at a time (`shade` for each object of a table, in as many slices as it likes, T206),
-    /// and then `sweep_roots_done`: until then `sweep_step` marks but frees nothing. The barrier of `sweep_begin` holds from this call on, so a handle
-    /// made or moved while the scan runs is a root already; a table that is closed meanwhile has nothing left to shade. Returns false if a sweep runs.
-    pub fn sweep_begin_pending(&mut self) -> bool {
-        if !self.sweep_begin(&[]) {
-            return false;
+    /// What the registry's pass or sweep reaches with no owner ([`Reach`]): its shared part, timers, ledger and credit bracket.
+    pub fn reach(&self) -> Reach<'_, T> {
+        Reach {
+            shared: &self.shared,
+            timers: &self.timers,
+            ledger: self.ledger.as_ref(),
+            bracket: self.bracket,
         }
-        self.roots_pending = true;
-        true
-    }
-
-    /// Are the roots of the running sweep still being shaded?
-    pub fn roots_are_pending(&self) -> bool {
-        self.roots_pending
-    }
-
-    /// Every root has been shaded: the sweep may free what is unmarked.
-    pub fn sweep_roots_done(&mut self) {
-        self.roots_pending = false;
-    }
-
-    /// Mark `id` reachable if a sweep is running and it is not marked yet (the write barrier of the incremental sweep; a no-op when no sweep
-    /// runs or `id` is not a live object). Its references are followed in a later slice.
-    pub fn shade(&mut self, id: ObjId) {
-        match self.shared.phase() {
-            Phase::Idle => return,
-            // (OSP6: an in-flight collector's pass has the one barrier, `Shared::shade`'s, whoever calls it)
-            Phase::Inflight => return self.shared.shade_inflight(id),
-            Phase::Marking | Phase::Freeing => {}
-        }
-        let epoch = self.shared.epoch();
-        // (the mark is a word of the cell, outside the slot's lock: a shade takes no lock, OSP4)
-        if self.cells.published(id.index) != Some(id.gen) {
-            return;
-        }
-        let m = self.cells.mark(id.index);
-        if m == epoch {
-            return;
-        }
-        if m == epoch | GREY {
-            // (grey through `Shared::shade`: blackened here and followed from the list, rather than found by the marker's scan)
-            if self.shared.blacken(id.index, epoch) {
-                self.mark_work.push(id);
-            }
-            return;
-        }
-        self.shared.set_mark(id.index, epoch);
-        self.mark_work.push(id);
     }
 
     /// What calls reach with no `&mut Registry` (OSP4 phase 2): the kernel keeps a clone.
@@ -2782,294 +2527,393 @@ impl<T: Object> Registry<T> {
         }
     }
 
-    /// Debug check of the sweep's invariant (a) (T206): while a sweep runs, an object that goes into a queued message is not white (it was shaded
-    /// by `remove_for_transfer` or born during the sweep), or a black channel could hold the only path to an object the sweep then frees.
-    pub fn debug_assert_not_white(&self, id: ObjId) {
-        debug_assert!(
-            matches!(self.shared.phase(), Phase::Idle | Phase::Inflight)
-                || self.cells.published(id.index) != Some(id.gen)
-                || self.shared.reached(id.index, self.shared.epoch()),
-            "a white object is going into a queued message during a sweep"
-        );
+    /// What a collector's unit over this registry reaches: [`Reach`], the installed dying list and the section's answer (the host's worlds step a pass or a
+    /// sweep with the registry's own, as a call's section does; the kernel's collector brings its own list and answer, with no registry).
+    pub fn collecting<R>(
+        &mut self,
+        ans: &mut Answer,
+        f: impl FnOnce(&mut Cx<'_, T>) -> R,
+    ) -> R {
+        let Registry {
+            dying,
+            shared,
+            timers,
+            ledger,
+            bracket,
+            ..
+        } = self;
+        let reach = Reach {
+            shared: &**shared,
+            timers,
+            ledger: ledger.as_ref(),
+            bracket: *bracket,
+        };
+        f(&mut Cx {
+            reach: &reach,
+            dying,
+            ans,
+        })
     }
 
-    /// One slice of the sweep: follow the references of up to `budget` marked objects, or (once everything reachable is marked) free the
-    /// unmarked objects among the next `budget` slots. Between slices anything may happen to the object graph as long as new handles are
-    /// shaded and nothing is unmarked. `More` until the last slice, which says how many objects the whole sweep freed.
-    #[allow(
-        clippy::arithmetic_side_effects,
-        clippy::expect_used,
-        clippy::indexing_slicing
-    )] // INVARIANT: ids come from the registry's own slot table and index it; the cursor is below the slot count when used
-    pub(crate) fn sweep_step_with(&mut self, ans: &mut Answer, budget: usize) -> SweepStep {
-        // (OSP6: an in-flight collector's pass is not this sweep's to step)
-        if matches!(self.shared.phase(), Phase::Idle | Phase::Inflight) {
-            return SweepStep::Done(0);
-        }
-        self.slices = self.slices.wrapping_add(1);
-        // (KSC6's negative control: a pass that starts over whenever the graph changed. Under churn that never stops, it never ends: condition 2 of the design note)
-        #[cfg(feature = "fault-collect-restart")]
-        if self.restart_due || self.shared.restart_due.swap(false, SeqCst) {
-            self.restart_due = false;
-            self.shared.epoch.fetch_add(1, SeqCst);
-            self.mark_work.clear();
-            self.cursor = 0;
-            self.swept = 0;
-            self.shared.set_phase(Phase::Marking);
-            self.roots_pending = true;
-            return SweepStep::More;
-        }
-        // marking (also after a shade that reached a white object while freeing: its references must be followed before anything is freed)
-        let left = self.mark_some(budget);
-        if !self.mark_work.is_empty() || self.roots_pending || self.shared.greys() > 0 {
-            return SweepStep::More;
-        }
-        if self.mark_incomplete {
-            // (T177: a reference could not be followed, so an unmarked object may be reachable: free nothing, and sweep again later)
-            self.mark_incomplete = false;
-            self.shared.set_phase(Phase::Idle);
-            self.swept = 0;
-            self.unfinished = self.unfinished.wrapping_add(1);
-            self.pass_unfinished();
-            return SweepStep::Done(0);
-        }
-        self.shared.set_phase(Phase::Freeing);
-        // freeing
-        self.free_some(ans, left);
-        self.release_step_with(ans, RELEASE_UNITS);
-        if self.cursor < self.cells.len() {
-            return SweepStep::More;
-        }
-        self.reset_threshold();
-        self.shared.set_phase(Phase::Idle);
-        self.pass_ended(self.swept);
-        SweepStep::Done(self.swept)
+    /// Is the lift wanted now ([`Shared::lift_wanted`])?
+    pub fn lift_wanted(&self, level: crate::pressure::Level) -> bool {
+        self.shared.lift_wanted(level)
     }
 
-    /// An in-flight collector's pass begins (OSP6, `collect::Pass::begin`): a new epoch, the phase that turns the barrier to the pass's, and the
-    /// bookkeeping of `sweep_begin` (what asked before this moment is covered by it). False when a pass of either kind runs.
-    pub(crate) fn inflight_begin(&mut self) -> bool {
-        if self.shared.phase() != Phase::Idle {
-            return false;
-        }
-        // (the epoch first, then the phase: a barrier that sees the phase compares marks with this epoch)
-        self.shared.epoch.fetch_add(1, SeqCst);
-        self.set_wanted(false);
-        self.began_at = self.shared.events();
-        self.shared.set_phase(Phase::Inflight);
-        // (a barrier of the last pass that saw its epoch is finished before the stale stack is dropped: one that counted itself in `pending` before this
-        // look is waited for, and one that did after finds the new epoch after its swap and does not push. Barriers are a few instructions with
-        // preemption off; none of this pass can push yet, its gather not having marked a candidate)
-        let mut spins = 0u64;
-        while self.shared.pending.load(SeqCst) != 0 {
-            core::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            debug_assert!(spins < 1 << 32, "a barrier never finished");
-        }
-        let _ = self.shared.take_greys();
-        true
+    /// What the collector's lift waits for: [`Shared::lift_asks`].
+    pub fn lift_asks(&self) -> u64 {
+        self.shared.pass.lift_asks()
+    }
+}
+
+/// What a pass or a sweep reaches, with no owner of the registry (ORG3, OD316 exception 2): the registry's shared part (the cells, the meter, the barrier,
+/// the pass words), its timers, and the ledger a destroyed object's credit goes to with the bracket it is made in. All shared references: the collector
+/// runs over these under its own lock, and a host world builds one from its registry ([`Registry::reach`]).
+pub struct Reach<'a, T: Object> {
+    pub shared: &'a Shared<T>,
+    pub timers: &'a crate::timer::TimerSet,
+    pub ledger: Option<&'a crate::job::Jobs>,
+    pub bracket: Option<fn(&mut dyn FnMut())>,
+}
+
+impl<T: Object> Clone for Reach<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: Object> Copy for Reach<'_, T> {}
+
+impl<'a, T: Object> Reach<'a, T> {
+    /// What a destruction reaches (the credit made at once, a pressure object leaving its job's list), over this reach and the caller's answer: `f` runs
+    /// over them. (`Registry::dy`'s environment, built from shared references.)
+    pub fn env<R>(
+        &self,
+        ans: &mut Answer,
+        f: impl FnOnce(&mut crate::dying::DyEnv<'_, T>) -> R,
+    ) -> R {
+        let ledger = self.ledger;
+        let bracket = self.bracket;
+        let credit =
+            |job: JobId, bytes: usize, record: u64| credit_now(ledger, bracket, job, bytes, record);
+        let unlist = |job: JobId, id: ObjId| {
+            if let Some(l) = ledger {
+                l.pressure_remove(job, id);
+            }
+        };
+        let mut env = crate::dying::DyEnv {
+            shared: self.shared,
+            timers: self.timers,
+            ans,
+            credit: &credit,
+            unlist: &unlist,
+        };
+        f(&mut env)
+    }
+}
+
+/// A pass's or a sweep's working set (ORG3): what it reaches ([`Reach`]), the dying list its destructions are begun on and the answer their wakes go to. The
+/// collector thread brings its own (the thread's list, a fitted answer); a creating call's `help` round brings the caller's.
+pub struct Cx<'a, T: Object> {
+    pub reach: &'a Reach<'a, T>,
+    pub dying: &'a mut crate::dying::Dying,
+    pub ans: &'a mut Answer,
+}
+
+impl<T: Object> Cx<'_, T> {
+    /// The registry's shared part.
+    pub fn shared(&self) -> &Shared<T> {
+        self.reach.shared
     }
 
-    /// An in-flight collector's pass ended, having freed `freed` objects: the threshold reset from what is in flight now, the phase back to idle, the
-    /// pass's coverage noted (`pass_ended`).
-    pub(crate) fn inflight_end(&mut self, freed: usize) {
-        self.reset_threshold();
-        self.shared.set_phase(Phase::Idle);
-        self.pass_ended(freed);
-    }
-
-    /// Count a slice of a pass (`slice_count`).
-    pub(crate) fn note_slice(&mut self) {
-        self.slices = self.slices.wrapping_add(1);
+    /// Pay up to `budget` units of the dying list (the references a pass's freeing left owed, T206). True when nothing is left to pay.
+    pub fn release_step(&mut self, budget: usize) -> bool {
+        let Cx { reach, dying, ans } = self;
+        reach.env(ans, |e| {
+            dying.pay(e, budget);
+        });
+        !dying.pending()
     }
 
     /// Doom the in-flight collector's candidate in slot `index` (OSP6, the pass of `epoch`): under its lock, the mark taken from `epoch | CAND` (one
     /// compare-and-swap: a barrier that made it live first keeps it), the object taken out and the slot's generation moved on; then its destruction begins
     /// as a last reference's does (`Dying::begin`: credit, meter, bindings, the observers and a port's queue), its peer is told, and the references its queue
-    /// held are paid by the installed dying list (ORG1): each leaves the queues and is released, those to fellow candidates too (one that is doomed
+    /// held are paid by the dying list (ORG1): each leaves the queues and is released, those to fellow candidates too (one that is doomed
     /// after finds the release stale, or is destroyed by it first and then skipped here). `None` when the slot held no candidate (or a dying object's body:
     /// no count).
-    pub(crate) fn doom_candidate(
-        &mut self,
-        ans: &mut Answer,
-        index: u32,
-        epoch: u64,
-    ) -> Option<()> {
+    pub(crate) fn doom_candidate(&mut self, index: u32, epoch: u64) -> Option<()> {
         let cand = epoch | CAND;
-        let cells = &self.cells;
-        let (id, taken) = self
-            .at(index, |slot| {
-                if !slot.is_live() {
-                    return None;
-                }
-                // (the mark decides, under this lock: a reference made outside the queues since the gather made it live through the barrier, and an
-                // object placed in the slot since its candidate went was given its born mark under this lock before it was there, `place`)
-                if !cells.cas_mark(index, cand, 0) {
-                    return None;
-                }
-                let id = ObjId {
-                    index,
-                    gen: slot.gen,
-                };
-                Some((id, take_out(slot)))
-            })
-            .flatten()?;
-        self.shared.infl_reset(index);
-        self.destroy_doomed(ans, id, taken);
+        let shared = self.reach.shared;
+        let cells = shared.cells();
+        let (id, taken) = at_in(cells, index, |slot| {
+            if !slot.is_live() {
+                return None;
+            }
+            // (the mark decides, under this lock: a reference made outside the queues since the gather made it live through the barrier, and an
+            // object placed in the slot since its candidate went was given its born mark under this lock before it was there, `place`)
+            if !cells.cas_mark(index, cand, 0) {
+                return None;
+            }
+            let id = ObjId {
+                index,
+                gen: slot.gen,
+            };
+            Some((id, take_out(slot)))
+        })
+        .flatten()?;
+        shared.infl_reset(index);
+        self.destroy_doomed(id, taken);
         Some(())
     }
 
-    /// The destruction of an object a pass doomed (its count is not 0: the sweep took it out of its slot, `take_out`): begun on the installed dying list, its
+    /// The destruction of an object a pass doomed (its count is not 0: the sweep took it out of its slot, `take_out`): begun on the dying list, its
     /// peer told. A frame of its own (KT13).
     #[inline(never)]
-    fn destroy_doomed(&mut self, ans: &mut Answer, id: ObjId, taken: Taken<T>) {
+    fn destroy_doomed(&mut self, id: ObjId, taken: Taken<T>) {
         let peer = taken.0.peer();
-        self.dy(ans, |d, e| {
-            d.begin(e, id, taken);
+        let Cx { reach, dying, ans } = self;
+        reach.env(ans, |e| {
+            dying.begin(e, id, taken);
             if let Some(peer) = peer {
-                d.tell_peer(e, peer);
+                dying.tell_peer(e, peer);
             }
         });
     }
 
+    /// Destroy the object in slot `index` as the sweep does: the slot emptied in one take of its lock (its object, its charge and its generation), then its
+    /// destruction begun on the dying list, which pays the references it held (to survivors: given back; to doomed objects: moot, their
+    /// generation moved), and its peer told.
+    pub(crate) fn doom_slot(&mut self, index: u32) {
+        let shared = self.reach.shared;
+        let Some((id, taken)) = at_in(shared.cells(), index, |slot| {
+            // (a body whose count went to 0 meanwhile is a dying object's: its destroyer's)
+            if !slot.is_live() {
+                return None;
+            }
+            let id = ObjId {
+                index,
+                gen: slot.gen,
+            };
+            Some((id, take_out(slot)))
+        })
+        .flatten() else {
+            return;
+        };
+        shared.infl_reset(index);
+        self.destroy_doomed(id, taken);
+    }
+}
+
+impl<T: Object> Shared<T> {
+    /// What the collector's trigger counts (OSP6, OD324): the objects with a reference in a queued message (garbage that counting cannot free is
+    /// always among them: a cycle is closed only through queues), or, under the negative control `fault-collect-live-trigger`, KSC6's live objects.
+    pub fn trigger_count(&self) -> usize {
+        if LIVE_TRIGGER {
+            self.live()
+        } else {
+            self.inflight()
+        }
+    }
+
+    /// Has the trigger's count passed the threshold of the last pass?
+    pub fn needs_sweep(&self) -> bool {
+        self.trigger_count() > self.pass.threshold()
+    }
+
+    /// The trigger's mark after a pass (OD37 as OSP6 has it): twice what the trigger counts, at least `SWEEP_MIN`, never so close to the cap that every
+    /// creation asks while the objects are all reachable (the promised objects take their room from the cap too: T257). The collector's, under its lock.
+    pub(crate) fn reset_threshold(&self) {
+        let t = SWEEP_MIN
+            .max(self.trigger_count().saturating_mul(2))
+            .min(self.cap.load(SeqCst).saturating_sub(4).saturating_sub(self.promised.load(SeqCst)));
+        self.pass.set_threshold(t);
+    }
+
+    /// Keep the threshold below the cap it was made for (boot, a test kernel's lowered cap).
+    pub(crate) fn clamp_threshold(&self) {
+        let t = self
+            .pass
+            .threshold()
+            .min(self.cap.load(SeqCst).saturating_sub(4).saturating_sub(self.promised.load(SeqCst)));
+        self.pass.set_threshold(t);
+    }
+
+    /// Is a pass asked for and not begun?
+    pub fn pass_wanted(&self) -> bool {
+        self.pass.wanted()
+    }
+
+    /// Ask for a pass (KSC6: a trigger only asks): one atomic store, no lock. True when the asking is new, so the caller wakes the collector **after its
+    /// locks** (a request already made has woken it, and a pass that has not begun yet will cover this one too: the collector clears the flag with a swap in
+    /// the step that begins a pass, so a request stored before that swap is covered by the pass and one after it stays for the next).
+    pub fn want_pass(&self) -> bool {
+        self.pass.want()
+    }
+
+    /// Has garbage outrun the passes? (the count has passed half as much again as the threshold the last pass left: the collector is lifted above the ordinary threads until a pass ends, KSC6, OD301.)
+    pub fn overdue(&self) -> bool {
+        let th = self.pass.threshold();
+        self.trigger_count() > th.saturating_add(th / 2)
+    }
+
+    /// Can a pass that begins now free anything it could not before? Garbage is made only by an event (a reference dropped while its object lives on, a handle
+    /// moved into a message), and a pass that began after the last one has seen all the garbage there is; so a pass is worth asking for exactly when an event
+    /// came after the latest pass began (SFU7: the triggers that ask for want of memory ask only then, so a caller that is refused over and over, or a machine
+    /// that stays short of memory with nothing to collect, does not keep the collector running).
+    pub fn garbage_possible(&self) -> bool {
+        self.events() != self.pass.began_at()
+    }
+
+    /// The memory-pressure trigger (SFU7, OD306), called in a section of a creating call and where the pressure level is brought to the objects: at LOW or CRITICAL
+    /// (the levels memd reads, `pressure::Level`; no frame-count threshold of its own) a pass is asked for if garbage may exist, and at CRITICAL (a refusal is close) the
+    /// collector is lifted as well. LOW only asks: the machine has time, and the thread at its background priority runs the pass when a hart has nothing better to do.
+    pub fn on_pressure(&self, level: crate::pressure::Level) -> Ask {
+        if level == crate::pressure::Level::Normal {
+            return Ask::default();
+        }
+        self.ask_and_lift(level == crate::pressure::Level::Critical)
+    }
+
+    /// The trigger of a refusal (SFU7, OD306): `vmo_create`, `process_create`, `thread_spawn`, `job_create` and a `channel_write` against the queue meter answer QUOTA or
+    /// NO_MEMORY at once and wait for nothing; called in the section that refused the call, it asks for a pass (if garbage may exist) and asks for the collector to be
+    /// lifted, so the caller's retry meets what the pass freed. **Does no sweep work.**
+    pub fn on_refusal(&self) -> Ask {
+        self.ask_and_lift(true)
+    }
+
+    /// Is the lift wanted now? (The collector thread asks, at the start of each unit, and sets its own priority from the answer: [`crate::collect::Boost`].) Yes
+    /// when a lift was asked for that no pass that began after it has ended, **and** a pass is asked for or running (a request nobody's pass can serve ends the
+    /// lift), or when garbage has outrun the passes (`overdue`) or memory is CRITICAL, unless the last pass freed nothing.
+    pub fn lift_wanted(&self, level: crate::pressure::Level) -> bool {
+        (self.pass.lift_pending() && (self.pass.wanted() || self.sweep_active()))
+            || (!self.pass.unproductive()
+                && (self.overdue() || level == crate::pressure::Level::Critical))
+    }
+
+    /// The common rule: a pass is asked for only when an event came after the latest pass began; the collector is asked to lift (if `lift`) when there is a pass to hurry,
+    /// that is one asked for or **already running** (a pass that began before the request is not hurried by asking for another), unless the last pass freed nothing.
+    /// The ask is one atomic add (`Words::ask_lift`); the collector thread alone sets its priority (ORG3, P11).
+    fn ask_and_lift(&self, lift: bool) -> Ask {
+        let possible = self.garbage_possible();
+        let running = self.sweep_active() || self.pass.wanted();
+        if !possible && !running {
+            return Ask::default();
+        }
+        let lift = lift && !self.pass.unproductive();
+        // (the lift's ask before the pass's: a pass that begins after this request's `want` has the ask among those it serves)
+        if lift {
+            self.pass.ask_lift();
+        }
+        let wake = possible && self.want_pass();
+        Ask { wake, lift }
+    }
+
+    /// The threshold trigger (called by a creating call): garbage may have piled up when the count has passed the threshold of the
+    /// last pass (`max(live * 2, SWEEP_MIN)` of its end, kept below the cap, OD37), and no pass runs (a running one resets the threshold when it ends). Asks for a
+    /// pass; true when the caller must wake the collector. **Does no sweep work.**
+    pub fn collect_due(&self) -> bool {
+        self.phase() == Phase::Idle && self.needs_sweep() && self.want_pass()
+    }
+
+    /// The trigger of a teardown (KSC6): `mark` is [`Registry::sweep_epoch`] read in the section that finished the drain of the dying process's handles. A pass that
+    /// began after it has the handles no longer among its roots and covers the teardown; otherwise one is asked for (an older pass, running or not, does not
+    /// cover it). True when the caller must wake the collector. **Does no sweep work and waits for nothing** (the process ends; the pass is the collector's).
+    pub fn request_pass_after(&self, mark: u64) -> bool {
+        self.epoch() <= mark && self.want_pass()
+    }
+
+    /// What a creating call that is refused for want of room does next (KSC6, OD297 layer 4): `short` says whether this refusal was for room (`take_short`).
+    /// A call is made again after a pass that **began after its shortage** has ended and freed nothing, or when nothing has been dropped since a pass began (a pass
+    /// cannot free what no drop made garbage). Until then it waits, and the kernel makes the call again after a preemption point; each round it does at most one
+    /// bounded slice of the pass (`room_wait` in the kernel). **P10 (ORG3)**: the pass's results are read once each, in the order `events`, `unfinished`,
+    /// `ended_at`, `last_freed`, and the call decides from those values: a pass that ends between the loads makes it wait one more round, never answer early.
+    pub fn room_step(&self, w: &mut RoomWait, short: bool) -> RoomStep {
+        if !short {
+            return RoomStep::Answer;
+        }
+        let seen = self.events();
+        let r = self.pass.results();
+        // (a pass that ended unfinished, for want of memory, is not a pass that looked at everything: the call is answered, NO_MEMORY being true)
+        if !w.started {
+            w.started = true;
+            w.unfinished_seen = r.unfinished as u32;
+        }
+        if r.unfinished as u32 != w.unfinished_seen {
+            return RoomStep::Answer;
+        }
+        match w.covered_by {
+            // the first refusal: wait for a pass that began after the last drop, unless one has already
+            RoomWait::NONE => {
+                if r.ended_at >= seen {
+                    return RoomStep::Answer;
+                }
+            }
+            target => {
+                if r.ended_at < target {
+                    // (the pass has not ended: still waiting)
+                    self.want_pass();
+                    return RoomStep::Wait;
+                }
+                // a pass that began after the shortage has ended and the call was refused again: answer if it freed nothing, if a new pass could free
+                // nothing more, or if the call has been through its share of passes
+                w.passes = w.passes.saturating_add(1);
+                if r.last_freed == 0 || r.ended_at >= seen || w.passes >= ROOM_PASSES {
+                    return RoomStep::Answer;
+                }
+            }
+        }
+        w.covered_by = seen;
+        self.want_pass();
+        RoomStep::Wait
+    }
+
+    /// An in-flight collector's pass begins (OSP6, `collect::Pass::begin`): a new epoch, the phase that turns the barrier to the pass's, and the
+    /// bookkeeping of a sweep's begin (what asked before this moment is covered by it). False when a pass of either kind runs. The collector's, under its lock.
+    pub(crate) fn inflight_begin(&self) -> bool {
+        if self.phase() != Phase::Idle {
+            return false;
+        }
+        // (the epoch first, then the phase: a barrier that sees the phase compares marks with this epoch)
+        self.epoch.fetch_add(1, SeqCst);
+        self.pass_begins();
+        self.set_phase(Phase::Inflight);
+        // (a barrier of the last pass that saw its epoch is finished before the stale stack is dropped: one that counted itself in `pending` before this
+        // look is waited for, and one that did after finds the new epoch after its swap and does not push. Barriers are a few instructions with
+        // preemption off; none of this pass can push yet, its gather not having marked a candidate)
+        let mut spins = 0u64;
+        while self.pending.load(SeqCst) != 0 {
+            crate::sync::spin_loop();
+            spins = spins.wrapping_add(1);
+            debug_assert!(spins < 1 << 32, "a barrier never finished");
+        }
+        let _ = self.take_greys();
+        true
+    }
+
+    /// A pass or a sweep begins (KSC6): whatever asked for one before this moment is covered by it (the flag is cleared **with a swap**, in the step that begins
+    /// the pass: a request stored before it is covered, one stored after it stays for the next), and the events it will see are noted.
+    pub(crate) fn pass_begins(&self) {
+        let _ = self.pass.take_wanted();
+        self.pass.set_began_at(self.events());
+        self.pass.begin_lift();
+    }
+
+    /// An in-flight collector's pass ended, having freed `freed` objects: the threshold reset from what is in flight now, the phase back to idle, the
+    /// pass's coverage noted (`pass_ended`).
+    pub(crate) fn inflight_end(&self, freed: usize) {
+        self.reset_threshold();
+        self.set_phase(Phase::Idle);
+        self.pass_ended(freed);
+    }
+
     /// A pass finished, having freed `freed` objects: the events it covered are covered, and a creation that waited for it may answer if the retry fails again. (A pass
     /// that ended unfinished for want of memory, T177, covers nothing: it only counts, in `unfinished`.)
-    fn pass_ended(&mut self, freed: usize) {
-        self.ended_at = self.began_at;
-        self.last_freed = freed;
-        self.unproductive = freed == 0;
-        self.lift_for &= self.wanted;
+    pub(crate) fn pass_ended(&self, freed: usize) {
+        self.pass.ended(freed);
     }
 
     /// A pass ended unfinished (T177): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays true), and it earns no lift.
-    fn pass_unfinished(&mut self) {
-        self.began_at = self.ended_at;
-        self.unproductive = true;
-        self.lift_for &= self.wanted;
-    }
-
-    /// The mark half of `sweep_step`: shade what the objects on the work list hold, up to `budget` of them. The budget left (each half a frame
-    /// of its own: KT13).
-    #[allow(
-        clippy::arithmetic_side_effects,
-        clippy::indexing_slicing,
-        clippy::expect_used
-    )] // INVARIANT: as `sweep_step`
-    fn mark_some(&mut self, budget: usize) -> usize {
-        let mut left = budget;
-        while left > 0 {
-            let Some(id) = self.mark_work.pop().or_else(|| self.next_grey(&mut left)) else {
-                break;
-            };
-            left -= 1;
-            if !self.is_alive(id) {
-                continue;
-            }
-            let mut refs = core::mem::take(&mut self.scan);
-            refs.clear();
-            // (the room first: an object that holds more references than the buffer has room for cannot be followed under memory pressure, and
-            // an incomplete mark frees nothing; the references are read under the object's lock)
-            let followed = self
-                .with_obj(id, |obj| {
-                    if refs.try_reserve(obj.held_count()).is_err() {
-                        return false;
-                    }
-                    obj.held(&mut |r| refs.push(r));
-                    true
-                })
-                .unwrap_or(true);
-            if !followed {
-                self.mark_incomplete = true;
-                self.scan = refs;
-                continue;
-            }
-            for &r in &refs {
-                self.shade(r);
-            }
-            self.scan = refs;
-        }
-        left
-    }
-
-    /// The next grey slot (shaded through [`Shared::shade`]), blackened, found from where the last search ended; each slot looked at costs a unit of
-    /// `left`. None when there are no greys or the budget ran out first.
-    fn next_grey(&mut self, left: &mut usize) -> Option<ObjId> {
-        let epoch = self.shared.epoch();
-        let len = self.cells.len();
-        let mut lap = 0usize;
-        // (at most one lap of the cells per call: a grey being shaded on another hart is counted before it is marked, and found by a later call)
-        while *left > 0 && self.shared.greys() > 0 && lap < len {
-            lap = lap.saturating_add(1);
-            if self.grey_cursor >= len {
-                self.grey_cursor = 0;
-            }
-            let i = self.grey_cursor as u32;
-            self.grey_cursor = self.grey_cursor.saturating_add(1);
-            *left = left.saturating_sub(1);
-            if self.shared.blacken(i, epoch) {
-                if let Some(gen) = self.cells.published(i) {
-                    *left = left.saturating_add(1); // (the unit is paid by the object's own follow)
-                    return Some(ObjId { index: i, gen });
-                }
-            }
-        }
-        None
-    }
-
-    /// The first slot from `from` (below `end`) that holds an object the sweep of `epoch` has not reached (a frame of its own: KT13).
-    #[inline(never)]
-    fn next_white(&self, from: usize, end: usize, epoch: u64) -> Option<usize> {
-        (from..end).find(|&i| {
-            let i = i as u32;
-            self.cells.published(i).is_some() && !self.shared.reached(i, epoch)
-        })
-    }
-
-    /// The freeing half of `sweep_step`: doom the unmarked objects from the cursor on, up to `left` slots. Each doomed object's destruction begins on the
-    /// installed dying list (ORG1: its peer told at once, the references it held paid by the list, so nothing here needs room and the sweep is never
-    /// abandoned for want of memory).
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `sweep_step`
-    fn free_some(&mut self, ans: &mut Answer, left: usize) {
-        let end = self.cells.len().min(self.cursor.saturating_add(left));
-        let epoch = self.shared.epoch();
-        let mut index = self.cursor;
-        while index < end {
-            // (the next unmarked object, found a block at a time from where the last one was: a sweep passes every slot, and an index's
-            // arithmetic per slot made the pass of a large registry several times a slice's, KT5)
-            // (the published words, read with no lock: a slot is looked at under its lock only when it is to be doomed)
-            let Some(next) = self.next_white(index, end, epoch) else {
-                break;
-            };
-            index = next;
-            self.swept += 1;
-            self.doom_slot(ans, index as u32);
-            index += 1;
-        }
-        self.cursor = end;
-    }
-
-    /// Destroy the object in slot `index` as the sweep does: the slot emptied in one take of its lock (its object, its charge and its generation), then its
-    /// destruction begun on the installed dying list, which pays the references it held (to survivors: given back; to doomed objects: moot, their
-    /// generation moved), and its peer told.
-    fn doom_slot(&mut self, ans: &mut Answer, index: u32) {
-        let Some((id, taken)) = self
-            .at(index, |slot| {
-                // (a body whose count went to 0 meanwhile is a dying object's: its destroyer's)
-                if !slot.is_live() {
-                    return None;
-                }
-                let id = ObjId {
-                    index,
-                    gen: slot.gen,
-                };
-                Some((id, take_out(slot)))
-            })
-            .flatten()
-        else {
-            return;
-        };
-        self.shared.infl_reset(index);
-        self.destroy_doomed(ans, id, taken);
+    pub(crate) fn pass_unfinished(&self) {
+        self.pass.unfinished_end();
     }
 }
 
@@ -3078,7 +2922,7 @@ impl<T: Object> Registry<T> {
 /// frame of its own (KT13).
 #[inline(never)]
 fn credit_now(
-    ledger: &Option<crate::job::Jobs>,
+    ledger: Option<&crate::job::Jobs>,
     bracket: Option<fn(&mut dyn FnMut())>,
     job: JobId,
     bytes: usize,
@@ -3473,6 +3317,20 @@ impl<'a, T: Object> ObjsCx<'a, T> {
         }
     }
 
+    /// What a unit of the collector works over (the registry's shared parts, its dying list, this answer): `f` runs over it.
+    pub fn collecting<R>(&mut self, f: impl FnOnce(&mut Cx<'_, T>) -> R) -> R {
+        let (reg, ans) = self.parts();
+        reg.collecting(ans, f)
+    }
+
+    /// A whole-graph sweep from `roots`, run to its end with a sweep state of its own (the host worlds' reference model: the kernel's collector keeps its
+    /// state under its own lock, [`crate::sweep::Sweep`]); the objects it freed.
+    pub fn sweep(&mut self, roots: &[ObjId]) -> usize {
+        let mut sweep = crate::sweep::Sweep::new();
+        let (reg, ans) = self.parts();
+        reg.collecting(ans, |cx| sweep.sweep(cx, roots))
+    }
+
     /// The registry, and the answer apart from it (split borrows).
     pub fn parts(&mut self) -> (&mut Registry<T>, &mut Answer) {
         (&mut *self.reg, &mut self.sec.ans)
@@ -3535,16 +3393,6 @@ impl<'a, T: Object> ObjsCx<'a, T> {
         self.reg.dying_step_with(&mut self.sec.ans, budget, out)
     }
 
-    /// One step of a pass over the registry (ORG1: its doomed objects' destruction is begun on the installed list, the answer is the section's).
-    pub fn sweep_step(&mut self, budget: usize) -> SweepStep {
-        self.reg.sweep_step_with(&mut self.sec.ans, budget)
-    }
-
-    /// An in-flight pass dooms the candidate at `index` (`collect::Pass::step`).
-    pub(crate) fn doom_candidate(&mut self, index: u32, epoch: u64) -> Option<()> {
-        self.reg.doom_candidate(&mut self.sec.ans, index, epoch)
-    }
-
     /// The host's stand-in for the payer, one body at a time and allocating nothing (the allocation-failure sweeps run the cleanup armed): pay the installed
     /// dying list until a body that waits for its owner's cleanup comes out, or the list is empty.
     pub fn take_cleanup(&mut self) -> Option<T> {
@@ -3575,29 +3423,6 @@ impl<'a, T: Object> ObjsCx<'a, T> {
             }
         }
         out
-    }
-
-    /// Destroy every object that is not reachable from `roots` by following held
-    /// references, and return how many that was. This is how cycles are reclaimed.
-    /// `roots` must list every object that something outside the registry (a handle
-    /// table) still refers to: **an omitted root is destroyed even though a handle to it
-    /// exists** (the handle then fails with BAD_HANDLE, never with a wrong object). The
-    /// caller passes the objects of *all* handle tables. Runs the whole sweep at once (the
-    /// slices of `sweep_begin` and `sweep_step`, back to back).
-    pub fn sweep(&mut self, roots: &[ObjId]) -> usize {
-        // (a sweep already running was started with an older set of roots: finish it, then sweep again with these; an in-flight collector's pass, OSP6,
-        // is its owner's to finish: no sweep runs beside it)
-        while matches!(self.reg.shared.phase(), Phase::Marking | Phase::Freeing) {
-            self.sweep_step(usize::MAX);
-        }
-        if !self.sweep_begin(roots) {
-            return 0;
-        }
-        loop {
-            if let SweepStep::Done(n) = self.sweep_step(usize::MAX) {
-                return n;
-            }
-        }
     }
 
     /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made) and is told `obj`'s signals, the bits set now asserted: one take
@@ -3632,6 +3457,8 @@ impl<'a, T: Object> core::ops::DerefMut for ObjsCx<'a, T> {
 pub struct Owned<T: Object> {
     pub reg: Registry<T>,
     pub sec: crate::observe::Section,
+    /// The collector's state (ORG3): a host world's one collector, beside its registry. The kernel's is a state of its own, under its own lock, not this.
+    pub col: crate::collect::Collector,
 }
 
 impl<T: Object> Owned<T> {
@@ -3649,6 +3476,7 @@ impl<T: Object> Owned<T> {
         let mut o = Owned {
             reg,
             sec: crate::observe::Section::new(),
+            col: crate::collect::Collector::new(),
         };
         if o.cx().obs_enable().is_err() {
             panic!("the object registry's first room");
@@ -3659,6 +3487,67 @@ impl<T: Object> Owned<T> {
     /// The registry over the section's answer.
     pub fn cx(&mut self) -> ObjsCx<'_, T> {
         ObjsCx::new(&mut self.reg, &mut self.sec)
+    }
+
+    /// What a unit of the collector works over (the registry's shared parts, its dying list, the section's answer): `f` runs over it. For a host that keeps
+    /// its own pass or sweep state.
+    pub fn collecting<R>(&mut self, f: impl FnOnce(&mut Cx<'_, T>) -> R) -> R {
+        let Owned { reg, sec, .. } = self;
+        reg.collecting(&mut sec.ans, f)
+    }
+
+    /// Pay up to `budget` units of the references the destructions left owed (the dying list); true when none is left.
+    pub fn release_step(&mut self, budget: usize) -> bool {
+        self.collecting(|cx| cx.release_step(budget))
+    }
+
+    /// Begin a pass of the in-flight collector over this world's registry ([`crate::collect::Pass::begin`]).
+    pub fn pass_begin(&mut self) -> bool {
+        let Owned { reg, sec, col } = self;
+        reg.collecting(&mut sec.ans, |cx| col.pass.begin(cx))
+    }
+
+    /// One slice of the running pass ([`crate::collect::Pass::step`]).
+    pub fn pass_step(&mut self, budget: usize) -> SweepStep {
+        let Owned { reg, sec, col } = self;
+        reg.collecting(&mut sec.ans, |cx| col.pass.step(cx, budget))
+    }
+
+    /// Start a whole-graph sweep from `roots`: false if a pass or a sweep runs ([`crate::sweep::Sweep::begin`]).
+    pub fn sweep_begin(&mut self, roots: &[ObjId]) -> bool {
+        self.col.sweep.begin(self.reg.shared(), roots)
+    }
+
+    /// Start a sweep whose roots are shaded by the caller ([`crate::sweep::Sweep::begin_pending`]).
+    pub fn sweep_begin_pending(&mut self) -> bool {
+        self.col.sweep.begin_pending(self.reg.shared())
+    }
+
+    /// Shade a root of the running sweep.
+    pub fn sweep_root(&mut self, id: ObjId) {
+        self.col.sweep.shade_root(self.reg.shared(), id);
+    }
+
+    /// Every root has been shaded.
+    pub fn sweep_roots_done(&mut self) {
+        self.col.sweep.roots_done();
+    }
+
+    /// Are the roots of the running sweep still being shaded?
+    pub fn roots_are_pending(&self) -> bool {
+        self.col.sweep.roots_are_pending()
+    }
+
+    /// One slice of the whole-graph sweep ([`crate::sweep::Sweep::step`]).
+    pub fn sweep_step(&mut self, budget: usize) -> SweepStep {
+        let Owned { reg, sec, col } = self;
+        reg.collecting(&mut sec.ans, |cx| col.sweep.step(cx, budget))
+    }
+
+    /// A whole sweep from `roots` ([`crate::sweep::Sweep::sweep`]): the objects it freed.
+    pub fn sweep(&mut self, roots: &[ObjId]) -> usize {
+        let Owned { reg, sec, col } = self;
+        reg.collecting(&mut sec.ans, |cx| col.sweep.sweep(cx, roots))
     }
 }
 

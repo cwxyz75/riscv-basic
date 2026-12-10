@@ -1277,7 +1277,7 @@ fn fault_alloc_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
         205 => {
             // (a pass already running began before what the caller just dropped: it is finished first, then a whole-graph sweep runs from every root, T265;
             // OSP6: the in-flight collector does not reclaim a leaked reference, which only a sweep from the roots sees)
-            super::collector::with_pass(|p| s.sweep_whole(p, SWEEP_SLICE_BUDGET));
+            super::collector::sweep_whole(s);
             return Some(0);
         }
         // 206: the registry's live objects
@@ -1337,10 +1337,6 @@ pub static QUIET_FALLBACKS_AFTER_SLEEP: AtomicU64 = AtomicU64::new(0);
 pub fn unknown_calls() -> u64 {
     UNKNOWN_CALLS.load(Ordering::Relaxed)
 }
-
-/// The marked objects or slots one slice of a pass covers (the collector's: `collector::SLICE_BUDGET`).
-#[cfg(feature = "fault-alloc")]
-const SWEEP_SLICE_BUDGET: usize = super::collector::SLICE_BUDGET;
 
 /// A user page fault resolved with **no big kernel lock** (L17 part c, KERNEL-V1-SPEC 4.5): the faulting hart takes its process's `AS` lock,
 /// then the memory locks (`VMO`, the ledger's gate) and a frame operation (no lock), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
@@ -2532,7 +2528,7 @@ pub(super) fn dispatch(
         // (KSC6, the threshold trigger: when garbage may have piled up the collector is asked, in the section that made the object. **It does no sweep work**: a
         // creation with room costs what it cost before, whatever the registry holds. SFU7: the memory-pressure level and the refusal of one of the five calls that
         // answer at once ask too, and lift the thread, here, in the section that saw them; a refusal waits for nothing)
-        let kick = super::collector::triggers(s, n, creating, status_of(&r));
+        let kick = super::collector::triggers(n, creating, status_of(&r));
         (r, kick)
     });
     if kick {

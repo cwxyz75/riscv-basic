@@ -98,7 +98,7 @@ fn deliver_irq_wakes() {
 /// The end of the outermost critical section (called by `bkl::unlock` with the object lock still held; W-SPEC amendment of 2026-12-04, items 2 and 5; WOB2):
 /// what the section's mutations left for the waiters is **taken**, to be woken after the lock is let go (`deliver_wakes`).
 /// * the room of the answer this hart's last section took goes back to the registry;
-/// * the memory-pressure objects follow the level the ledger noted (settled, so their observers are in the answer; SFU7: the collector is asked when the level calls for a pass);
+/// * a memory-pressure level that moved wakes the collector, which brings the pressure objects to it (T320, ORG3: the collector's unit, not this section);
 /// * the bindings made through the handles the section removed end (L21c: each port that lost one is settled);
 /// * the registry's answer (the thread ids whose observers' predicate a mutation made true, in the section that did it) is taken into this hart's cell.
 ///
@@ -122,15 +122,11 @@ pub(crate) fn call_end() -> bool {
             // (class N: the answer a hart held while threads were admitted elsewhere is short of their room, and its top-up cannot be refused)
             crate::heap::nofail(|| objs.recycle_notify(spent));
         }
-        // (T320) the pressure objects follow the level the ledger and the leaf noted: settled, so their observers are in the answer once per change. No lock of
-        // the ledger or the frames is taken: the level is one atomic word.
+        // (T320, ORG3) the pressure objects follow the level in the collector's own unit: a call's end that sees the level move only kicks it. No lock of the
+        // ledger or the frames is taken: the level is one atomic word.
         let cell = &crate::ledger::PRESSURE;
-        let level = cell.level();
-        if level != cell.shown() {
-            ipc::sync_pressure_signals(objs, &mut kmem::lazy_jobs(), level);
-            cell.set_shown(level);
-            // (SFU7, OD306: the level is a trigger of the collector, in the section that sees it move: LOW asks, CRITICAL asks and lifts)
-            kick = super::collector::level_moved_objs(objs, level);
+        if cell.level() != cell.shown() {
+            kick = true;
         }
         // bindings made through a handle that was just removed end (L21c); the ports they leave are settled, so their pollers are in the answer
         if objs.gone_pending() {

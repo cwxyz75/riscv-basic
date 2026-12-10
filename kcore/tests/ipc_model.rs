@@ -375,7 +375,7 @@ fn cycles_are_swept() {
         "the cycle keeps itself alive: that is the leak counting cannot see"
     );
     let roots: Vec<_> = t.objects().collect();
-    assert_eq!(reg.cx().sweep(&roots), 2);
+    assert_eq!(reg.sweep(&roots), 2);
     assert_eq!(reg.cx().live(), 0);
     // A sweep never touches what a table still reaches, including through a queue.
     let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
@@ -384,7 +384,7 @@ fn cycles_are_swept() {
     t.close(&mut reg.cx(), d).unwrap();
     let roots: Vec<_> = t.objects().collect();
     assert_eq!(
-        reg.cx().sweep(&roots),
+        reg.sweep(&roots),
         0,
         "everything is reachable from a or b"
     );
@@ -946,7 +946,7 @@ fn a_sweep_gives_back_the_references_doomed_objects_held() {
         "e and the copy queued in the cycle"
     );
     let roots: Vec<_> = t.objects().collect();
-    assert_eq!(reg.cx().sweep(&roots), 2, "the cycle a, c is garbage");
+    assert_eq!(reg.sweep(&roots), 2, "the cycle a, c is garbage");
     assert_eq!(
         reg.cx().refs(e_obj),
         Some(1),
@@ -987,7 +987,7 @@ fn a_process_cannot_grow_kernel_memory_by_making_cycles() {
     for _ in 0..5000 {
         if reg.cx().needs_sweep() {
             let roots: Vec<_> = t.objects().collect();
-            reg.cx().sweep(&roots);
+            reg.sweep(&roots);
         }
         let (x, w) = channel_create(&mut reg.cx(), &mut t).unwrap();
         let (z, y) = channel_create(&mut reg.cx(), &mut t).unwrap();
@@ -1261,7 +1261,7 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
         "counting alone frees nothing here"
     );
     let roots: Vec<_> = t.objects().collect();
-    reg.cx().sweep(&roots);
+    reg.sweep(&roots);
     let dead: Vec<u64> = reg
         .cx()
         .take_cleanups()

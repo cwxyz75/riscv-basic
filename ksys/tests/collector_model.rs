@@ -53,7 +53,7 @@ struct Creator {
 struct Model {
     us: UserState,
     /// The collector's state (OSP6: the in-flight pass, under the kernel's `Collector` lock).
-    pass: kcore::collect::Pass,
+    col: kcore::collect::Collector,
     /// The handles (in the kernel's table, the living process's roots) of garbage makers that have not closed them yet: their objects are reachable until they do.
     held: Vec<Vec<abi::Handle>>,
     dying: Vec<Dying>,
@@ -113,7 +113,7 @@ impl Model {
         us.reg.set_caps(cap, 1 << 20);
         Model {
             us,
-            pass: kcore::collect::Pass::new(),
+            col: kcore::collect::Collector::new(),
             held: Vec::new(),
             dying: Vec::new(),
             creators: Vec::new(),
@@ -135,14 +135,14 @@ impl Model {
     }
 
     fn unit(&mut self, creator: bool) -> Unit {
-        let before = self.us.reg.slice_count();
+        let before = self.col.slice_count();
         let was_active = self.us.reg.sweep_active();
         let u = if creator {
-            self.us.help_unit(&mut self.pass, self.budget)
+            self.us.help_unit(&mut self.col, self.budget)
         } else {
-            self.us.collect_unit(&mut self.pass, self.budget)
+            self.us.collect_unit(&mut self.col, self.budget)
         };
-        let did = self.us.reg.slice_count() - before;
+        let did = self.col.slice_count() - before;
         if creator {
             assert!(
                 did <= 1,
@@ -168,6 +168,7 @@ impl Model {
                 }
             }
             Unit::Idle | Unit::Release => {}
+            Unit::NeedKernel => panic!("the host world gives the unit its kernel roots"),
         }
         // a pass never restarts: the epoch is the number of passes that began
         assert_eq!(
@@ -180,12 +181,12 @@ impl Model {
 
     /// The creating call's trigger, as the kernel's `dispatch` makes it after a creation: asks, does no sweep work.
     fn after_create(&mut self) {
-        let slices = self.us.reg.slice_count();
+        let slices = self.col.slice_count();
         let epoch = self.us.reg.sweep_epoch();
         let _wake = self.us.reg.collect_due();
         assert_eq!(
             (slices, epoch),
-            (self.us.reg.slice_count(), self.us.reg.sweep_epoch()),
+            (self.col.slice_count(), self.us.reg.sweep_epoch()),
             "a trigger did sweep work"
         );
     }
@@ -195,7 +196,7 @@ impl Model {
             // the living process works
             0 | 1 => {
                 let slices =
-                    kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec).slice_count();
+                    self.col.slice_count();
                 let _ = event_create(
                     &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
                     &mut self.us.ktable,
@@ -225,7 +226,7 @@ impl Model {
                 self.after_create();
                 assert_eq!(
                     slices,
-                    self.us.reg.slice_count(),
+                    self.col.slice_count(),
                     "a creation with room did sweep work"
                 );
                 // some handles go
@@ -330,7 +331,7 @@ impl Model {
             _ => {
                 // (the whole-graph sweep (MM10, the reference model the in-flight pass replaced) begins now and then, as the audit's does: it is stepped by the same
                 // units, beside the churn, and never restarts either: negative control `fault-collect-restart`)
-                if rng.below(6) == 0 && !self.pass.active() && self.us.sweep_start() {
+                if rng.below(6) == 0 && !self.col.pass.active() && self.us.sweep_start(&mut self.col) {
                     self.begins += 1;
                     self.pass_slices = 0;
                 }
@@ -342,14 +343,14 @@ impl Model {
     }
 
     fn creator_round(&mut self, i: usize) {
-        let slices = self.us.reg.slice_count();
+        let slices = self.col.slice_count();
         let mut t = HandleTable::new(16);
         let r = channel_create(&mut self.us.objs(), &mut t);
         match r {
             Ok(_) => {
                 assert_eq!(
                     slices,
-                    self.us.reg.slice_count(),
+                    self.col.slice_count(),
                     "a creation with room did sweep work"
                 );
                 self.after_create();
@@ -945,7 +946,7 @@ fn memory_pressure_asks_for_a_pass_and_critical_lifts_the_collector() {
     assert_eq!(m.us.reg.on_pressure(Level::Normal), Ask::default());
     assert!(!m.us.reg.pass_wanted());
     // LOW: asks (wake once), does not lift
-    let (slices, epoch) = (m.us.reg.slice_count(), m.us.reg.sweep_epoch());
+    let (slices, epoch) = (m.col.slice_count(), m.us.reg.sweep_epoch());
     assert_eq!(
         m.us.reg.on_pressure(Level::Low),
         Ask {
@@ -961,7 +962,7 @@ fn memory_pressure_asks_for_a_pass_and_critical_lifts_the_collector() {
     );
     assert_eq!(
         (slices, epoch),
-        (m.us.reg.slice_count(), m.us.reg.sweep_epoch()),
+        (m.col.slice_count(), m.us.reg.sweep_epoch()),
         "the trigger did sweep work"
     );
     // CRITICAL: asks (already asked: no new wake) and lifts
@@ -1125,7 +1126,7 @@ fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
 fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
     use kcore::job::{JobId, Limits};
     let asks = |m: &mut Model, n: usize, status: Option<Status>| {
-        ksys::ask_on_refusal(&mut m.us.objs(), n, status)
+        ksys::ask_on_refusal(m.us.reg.shared(), n, status)
     };
     let yes = Ask {
         wake: true,
@@ -1145,7 +1146,7 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
     for n in ksys::ASK_ON_REFUSAL {
         for status in [Status::Quota, Status::NoMemory] {
             let mut m = with_garbage();
-            let (slices, epoch) = (m.us.reg.slice_count(), m.us.reg.sweep_epoch());
+            let (slices, epoch) = (m.col.slice_count(), m.us.reg.sweep_epoch());
             assert_eq!(
                 asks(&mut m, n, Some(status)),
                 yes,
@@ -1157,7 +1158,7 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
             );
             assert_eq!(
                 (slices, epoch),
-                (m.us.reg.slice_count(), m.us.reg.sweep_epoch()),
+                (m.col.slice_count(), m.us.reg.sweep_epoch()),
                 "the refusal ran no pass and no slice"
             );
             // a second refusal while the first request stands: lifts again (idempotent), wakes nobody twice

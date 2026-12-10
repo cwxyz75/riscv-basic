@@ -842,12 +842,13 @@ fn a_job_that_denies_channels_refuses_an_exception_channel_and_charges_nothing()
 fn a_sweep_walks_the_processes_by_a_cursor_and_survives_one_that_goes() {
     let mut w = world();
     let ended = |us: &mut UserState, drop_two: bool| {
-        assert!(us.sweep_start(), "a sweep starts");
-        assert_eq!(us.root_scan_next, 0);
+        let mut col = kcore::collect::Collector::new();
+        assert!(us.sweep_start(&mut col), "a sweep starts");
+        assert_eq!(col.sweep.root_next, 0);
         let mut seen_past_one = false;
         for _ in 0..10_000 {
-            let _ = us.sweep_slice(2);
-            if us.root_scan_next > 1 {
+            let _ = us.sweep_slice(&mut col, 2);
+            if col.sweep.root_next > 1 {
                 seen_past_one = true;
                 if drop_two {
                     us.procs.remove(&2);
@@ -887,13 +888,14 @@ fn a_part_scanned_process_that_goes_does_not_move_the_next_ones_start() {
         n1 >= 2 && n2 >= 3,
         "the tables are big enough to span slices ({n1}, {n2})"
     );
-    assert!(us.sweep_start());
-    let _ = us.sweep_slice(1); // (process 1, its first slot)
-    assert_eq!((us.root_scan_next, us.root_cursor), (1, 1));
+    let mut col = kcore::collect::Collector::new();
+    assert!(us.sweep_start(&mut col));
+    let _ = us.sweep_slice(&mut col, 1); // (process 1, its first slot)
+    assert_eq!((col.sweep.root_next, col.sweep.root_slot), (1, 1));
     us.procs.remove(&1);
-    let _ = us.sweep_slice(1); // (process 2 from its first slot)
+    let _ = us.sweep_slice(&mut col, 1); // (process 2 from its first slot)
     assert_eq!(
-        (us.root_scan_next, us.root_cursor),
+        (col.sweep.root_next, col.sweep.root_slot),
         (2, 1),
         "process 2 starts at slot 0"
     );

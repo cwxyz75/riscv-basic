@@ -5078,6 +5078,16 @@ pub fn sync_pressure_signals(
     jobs: &mut dyn JobsAt,
     level: crate::pressure::Level,
 ) {
+    sync_pressure_view(&mut reg.view(), jobs, level);
+}
+
+/// [`sync_pressure_signals`] over a view of the registry's shared part and an answer of the caller's (ORG3: the collector thread's walk, which holds no
+/// `OBJ0` and no registry owner: its own answer collects the wakes, made after its lock).
+pub fn sync_pressure_view(
+    v: &mut crate::observe::View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    level: crate::pressure::Level,
+) {
     let mut cursor = crate::job::PressureCursor::start();
     loop {
         let mut batch = [ObjId::from_parts(0, 0); PRESSURE_BATCH];
@@ -5086,12 +5096,19 @@ pub fn sync_pressure_signals(
             return;
         }
         for &o in batch.iter().take(n) {
-            obj_settled(reg, o, |obj| match obj {
-                KObj::Pressure(p) if p.level != level => {
-                    p.level = level;
-                    Some(((), 0))
+            v.with_pair_settled(o, None, |_, s, _| {
+                match s.obj.as_mut() {
+                    Some(KObj::Pressure(p)) if p.level != level => {
+                        p.level = level;
+                        Settled {
+                            out: Some(()),
+                            changed: true,
+                            asserted: 0,
+                            arrived: None,
+                        }
+                    }
+                    _ => refused(None),
                 }
-                _ => None,
             });
         }
     }

@@ -53,6 +53,7 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
     let mut rng = Rng::new(seed);
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
+    let mut sweep = kcore::sweep::Sweep::new();
     let mut living = HandleTable::new(64);
     let (keep_a, _keep_b) = channel_create(&mut reg, &mut living).unwrap();
     let _ = keep_a;
@@ -114,9 +115,9 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
             // (the collector's turn: a slice of the running pass, or the beginning of one that is asked for; a pass that began after this actor's drain and has
             // ended must have freed its cycle)
             if reg.sweep_active() {
-                let _ = reg.sweep_step(budget);
+                let _ = reg.collecting(|cx| sweep.step(cx, budget));
             } else if reg.pass_wanted() {
-                assert!(reg.sweep_begin(&roots(&living)), "{ctx}: no pass ran");
+                assert!(sweep.begin(reg.shared(), &roots(&living)), "{ctx}: no pass ran");
             }
             if reg.sweep_epoch() > mark && !reg.sweep_active() {
                 for &id in &actors[i].cycle {
@@ -130,7 +131,7 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
         } else {
             // the protocol before T265: finish a sweep another began, then begin one's own and run it to the end
             if reg.sweep_active() {
-                if let SweepStep::Done(_) = reg.sweep_step(budget) {
+                if let SweepStep::Done(_) = reg.collecting(|cx| sweep.step(cx, budget)) {
                     if actors[i].began {
                         actors[i].done = true;
                     }
@@ -138,7 +139,7 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
             } else if actors[i].began {
                 actors[i].done = true;
             } else {
-                assert!(reg.sweep_begin(&roots(&living)));
+                assert!(sweep.begin(reg.shared(), &roots(&living)));
                 actors[i].began = true;
             }
         }

@@ -934,7 +934,7 @@ fn large_section_asking<R>(
         };
         let r = f(&mut ctx);
         if let Some(status) = refusal(&r) {
-            wake = collector::refused_in_section(s, nr::VMO_CREATE, Some(status));
+            wake = collector::refused_in_section(nr::VMO_CREATE, Some(status));
         }
         Ok(r)
     });
@@ -1733,7 +1733,7 @@ pub(super) fn process_create(a: [u64; 6]) -> Reply {
     let mut wake = false;
     let r = locked_state(|s| -> Reply {
         let r = process_create_in(s, a);
-        wake = collector::refused_in_section(s, nr::PROCESS_CREATE, status_of(&r));
+        wake = collector::refused_in_section(nr::PROCESS_CREATE, status_of(&r));
         r
     });
     if wake {
@@ -1988,7 +1988,7 @@ pub(super) fn thread_spawn(a: [u64; 6]) -> Reply {
             Err((Status::NoMemory, None, None))
         };
         let status = r.as_ref().err().map(|e| e.0);
-        wake = collector::refused_in_section(s, nr::THREAD_SPAWN, status);
+        wake = collector::refused_in_section(nr::THREAD_SPAWN, status);
         r
     });
     if wake {

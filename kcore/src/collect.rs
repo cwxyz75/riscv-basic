@@ -25,14 +25,289 @@
 //! take-out, whose barrier made it live (OD324 has the argument). Objects made during a pass are born live.
 //!
 //! **Locks.** The pass takes one object's lock at a time (its own, to read its count, its references or its queue, or to doom it) and never two
-//! nested; the rest is atomics in the cells. Its state is this struct, which the kernel keeps under its own lock (class `Collector`, after `OBJ0`,
-//! before `HT`), taken by the collector thread and by a creating call short of room. Freeing needs the registry's owner (`&mut Registry`: the
-//! credits, the graveyard, the release list), under `OBJ0` until it goes.
+//! nested; the rest is atomics in the cells. Its state is [`Collector`] (this struct and the whole-graph sweep's), which the kernel keeps under its own
+//! lock (class `Collector`, exception 2: after `OBJ0`, before `HT`), taken by the collector thread and by a creating call short of room, never by any other
+//! call. The pass takes **no registry owner** (ORG3): it runs over a [`Cx`] of shared references (the cells, the meter, the barrier, the timers, the
+//! ledger), a dying list and an answer of its own, so it needs no `OBJ0`. What calls read of the protocol (the threshold, the asked-for flag, the pass
+//! numbers, the lift's asks) is [`Words`], atomics in the registry's shared part.
 //!
 //! **No allocation.** Every list is a chain through the cells' own words (`Aux::ilink`, `Aux::glink`), so a pass cannot fail for want of memory.
 
-use crate::object::{Link, Object, Registry, SweepStep, CAND, INFL_COUNT, LISTED, NIL};
-use crate::sync::Ordering::SeqCst;
+use crate::object::{at_in, Cx, Link, Object, Shared, SweepStep, CAND, INFL_COUNT, LISTED, NIL};
+use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst};
+
+/// The collector's protocol words (ORG3; K2 `threshold`, K21 `wanted` and K26's `began_at`, `ended_at`, `last_freed`, `unfinished`, `unproductive`, `lift_for`
+/// of the inventory): what a call reads or asks with no lock, kept in the registry's shared part. **Written by the collector** (under its own lock, with
+/// `Release`): the threshold, the pass numbers and the lift's served mark; **written by calls**, one atomic step each: the asked-for flag
+/// ([`Words::want`], a swap) and the lift's ask ([`Words::ask_lift`], an add). A reader sees `ended_at` new and `last_freed` old at worst: the collector stores
+/// `last_freed` before `ended_at`, so a reader that loads `ended_at` first (`Acquire`) sees the `last_freed` of that pass or a later one ([`Words::results`]).
+pub struct Words {
+    /// The trigger's mark (`needs_sweep`): the objects in flight above which a pass is due.
+    threshold: AtomicUsize,
+    /// A pass is asked for (by a threshold, a teardown or a creation short of room) and none has begun since; cleared by a swap in the step that begins a pass,
+    /// so a request made before that swap is covered by the pass and one made after it is not (KSC6).
+    wanted: AtomicBool,
+    /// `events` when the running or last pass began.
+    began_at: AtomicU64,
+    /// `began_at` of the last pass that ended (cleanly): a creation short of room that saw `events` = n is covered once this is n or more.
+    ended_at: AtomicU64,
+    /// The objects the last pass that ended freed (0 for one that ended unfinished, T177).
+    last_freed: AtomicUsize,
+    /// The passes that ended unfinished (T177: for want of memory), counted; a waiting creation is answered when one ends (KSC6).
+    unfinished: AtomicU64,
+    /// SFU7: the last pass that ended freed nothing (or ended unfinished): a lift is not asked for again until one frees something, so a program that refuses
+    /// itself over and over cannot hold the collector above the ordinary threads (the asks stand; they run the pass at its own priority).
+    unproductive: AtomicBool,
+    /// SFU7, ORG3 (K26 `lift_for`, P11): the lifts asked for since boot, one add per ask (a refusal, CRITICAL memory). The collector thread alone turns them into
+    /// its priority ([`Boost`]); `lift_began` is the count when the running or last pass began and `lift_served` the count of the last pass that ended, so a
+    /// request is served by the pass that began after it and no request made while one is stored can be lost between the collector's reading and its clearing.
+    lift_asks: AtomicU64,
+    lift_began: AtomicU64,
+    lift_served: AtomicU64,
+}
+
+/// The pass numbers a creating call's wait reads ([`Words::results`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassResults {
+    pub unfinished: u64,
+    pub ended_at: u64,
+    pub last_freed: usize,
+}
+
+impl Words {
+    /// The words of a registry whose first threshold is `threshold`.
+    pub fn new(threshold: usize) -> Words {
+        Words {
+            threshold: AtomicUsize::new(threshold),
+            wanted: AtomicBool::new(false),
+            began_at: AtomicU64::new(0),
+            ended_at: AtomicU64::new(0),
+            last_freed: AtomicUsize::new(0),
+            unfinished: AtomicU64::new(0),
+            unproductive: AtomicBool::new(false),
+            lift_asks: AtomicU64::new(0),
+            lift_began: AtomicU64::new(0),
+            lift_served: AtomicU64::new(0),
+        }
+    }
+
+    /// A copy (the registry's shared part is rebuilt while it has one owner).
+    pub(crate) fn copy(&self) -> Words {
+        let w = Words::new(self.threshold());
+        w.wanted.store(self.wanted.load(SeqCst), SeqCst);
+        w.began_at.store(self.began_at.load(SeqCst), SeqCst);
+        w.ended_at.store(self.ended_at.load(SeqCst), SeqCst);
+        w.last_freed.store(self.last_freed.load(SeqCst), SeqCst);
+        w.unfinished.store(self.unfinished.load(SeqCst), SeqCst);
+        w.unproductive
+            .store(self.unproductive.load(SeqCst), SeqCst);
+        w.lift_asks.store(self.lift_asks.load(SeqCst), SeqCst);
+        w.lift_began.store(self.lift_began.load(SeqCst), SeqCst);
+        w.lift_served.store(self.lift_served.load(SeqCst), SeqCst);
+        w
+    }
+
+    /// The trigger's mark.
+    pub fn threshold(&self) -> usize {
+        self.threshold.load(Ordering::Acquire)
+    }
+
+    /// The collector sets the mark (under its lock).
+    pub(crate) fn set_threshold(&self, t: usize) {
+        self.threshold.store(t, Ordering::Release);
+    }
+
+    /// Is a pass asked for and not begun?
+    pub fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::Acquire)
+    }
+
+    /// Ask for a pass: **one atomic step, no lock** (P10, P11 and the sleep's pair: the caller kicks the collector after its locks). True when the asking is new.
+    pub fn want(&self) -> bool {
+        !self.wanted.swap(true, Ordering::AcqRel)
+    }
+
+    /// The step that begins a pass clears the flag with a swap: what asked before it is covered by the pass, what asks after it stays for the next.
+    pub(crate) fn take_wanted(&self) -> bool {
+        self.wanted.swap(false, Ordering::AcqRel)
+    }
+
+    /// `events` when the running or last pass began.
+    pub fn began_at(&self) -> u64 {
+        self.began_at.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_began_at(&self, n: u64) {
+        self.began_at.store(n, Ordering::Release);
+    }
+
+    /// The objects the last pass that ended freed.
+    pub fn last_freed(&self) -> usize {
+        self.last_freed.load(Ordering::Acquire)
+    }
+
+    /// The passes that ended unfinished.
+    pub fn unfinished(&self) -> u64 {
+        self.unfinished.load(Ordering::Acquire)
+    }
+
+    /// Did the last pass free nothing (SFU7)?
+    pub fn unproductive(&self) -> bool {
+        self.unproductive.load(Ordering::Acquire)
+    }
+
+    /// The pass numbers a creating call's wait decides from, each loaded once, in the order `unfinished`, `ended_at`, `last_freed` (P10, b: the collector stores
+    /// them in the reverse order, `last_freed` first with the pass's end last, so a call that sees a pass ended sees its freed count or a later pass's).
+    pub fn results(&self) -> PassResults {
+        let unfinished = self.unfinished.load(Ordering::Acquire);
+        #[cfg(not(feature = "fault-room-read-last-first"))]
+        {
+            let ended_at = self.ended_at.load(Ordering::Acquire);
+            let last_freed = self.last_freed.load(Ordering::Acquire);
+            PassResults {
+                unfinished,
+                ended_at,
+                last_freed,
+            }
+        }
+        // (the negative control: `last_freed` read before `ended_at`, so a pass that ends between the two loads is seen ended with the freed count of the
+        // one before it: a call answers early on a count of zero)
+        #[cfg(feature = "fault-room-read-last-first")]
+        {
+            let last_freed = self.last_freed.load(Ordering::Acquire);
+            let ended_at = self.ended_at.load(Ordering::Acquire);
+            PassResults {
+                unfinished,
+                ended_at,
+                last_freed,
+            }
+        }
+    }
+
+    /// A pass ended, having freed `freed` objects (the collector's): `last_freed` first, then the number that says a pass ended (`Release`).
+    pub(crate) fn ended(&self, freed: usize) {
+        self.last_freed.store(freed, Ordering::Release);
+        self.unproductive.store(freed == 0, Ordering::Release);
+        self.lift_served
+            .store(self.lift_began.load(Ordering::Acquire), Ordering::Release);
+        self.ended_at
+            .store(self.began_at.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    /// A pass ended unfinished (T177: no memory to follow a reference): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays
+    /// true), it earns no lift, and the call waiting for it is answered (`unfinished` moved).
+    pub(crate) fn unfinished_end(&self) {
+        self.began_at
+            .store(self.ended_at.load(Ordering::Acquire), Ordering::Release);
+        self.unproductive.store(true, Ordering::Release);
+        self.lift_served
+            .store(self.lift_began.load(Ordering::Acquire), Ordering::Release);
+        self.unfinished.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Ask for the collector to be lifted (a refusal, CRITICAL memory): one add, no lock. The collector thread reads it ([`Boost`]); nobody else sets its priority.
+    pub fn ask_lift(&self) {
+        self.lift_asks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The lifts asked for since boot.
+    pub fn lift_asks(&self) -> u64 {
+        self.lift_asks.load(Ordering::Acquire)
+    }
+
+    /// A pass begins (the collector's): the lifts asked so far are the ones it serves.
+    pub(crate) fn begin_lift(&self) {
+        self.lift_began
+            .store(self.lift_asks.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    /// Is a lift asked for that no pass that began after it has ended?
+    pub fn lift_pending(&self) -> bool {
+        self.lift_asks.load(Ordering::Acquire) != self.lift_served.load(Ordering::Acquire)
+    }
+}
+
+/// Which thread runs a unit of the collector's work: the collector thread, or a creating call's thread that lends its time (`collector::help`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Collector,
+    Helper,
+}
+
+/// The collector thread's own priority state (ORG3, P11): the lift is **asked** with an atomic ([`Words::ask_lift`], by any call) and **applied** by the
+/// collector thread alone, at the start of each unit, to its own priority and only when it changes. One writer of the priority, so the flag and the priority
+/// cannot drift (the old `lift_in_section` set a priority from the caller's thread against the collector's own lowering). A helper never sets a priority
+/// (it would set its caller's).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Boost {
+    boosted: bool,
+}
+
+impl Boost {
+    pub const fn new() -> Boost {
+        Boost { boosted: false }
+    }
+
+    /// Is the thread lifted now?
+    pub fn boosted(&self) -> bool {
+        self.boosted
+    }
+
+    /// The start of a unit: `want` is [`Shared::lift_wanted`] (a lift asked for a pass that is asked for or running, or garbage has outrun the passes, or memory is
+    /// CRITICAL). Only the collector thread applies it: `set(true)` lifts, `set(false)` goes back to the base priority, each only when the state changes.
+    /// True when it changed.
+    pub fn apply<T: Object>(
+        &mut self,
+        role: Role,
+        sh: &Shared<T>,
+        level: crate::pressure::Level,
+        set: &mut dyn FnMut(bool),
+    ) -> bool {
+        #[cfg(not(feature = "fault-lift-help-sets"))]
+        if role != Role::Collector {
+            return false;
+        }
+        #[cfg(feature = "fault-lift-help-sets")]
+        let _ = role;
+        let want = sh.lift_wanted(level);
+        if want == self.boosted {
+            return false;
+        }
+        self.boosted = want;
+        set(want);
+        true
+    }
+}
+
+/// The collector's state (ORG3: **under the collector's own lock alone**): the in-flight pass, the whole-graph sweep (MM10, run for leaked references and by
+/// the test kernels' audit) and the thread's priority state. A host world keeps one beside its registry.
+pub struct Collector {
+    pub pass: Pass,
+    pub sweep: crate::sweep::Sweep,
+    pub boost: Boost,
+}
+
+impl Default for Collector {
+    fn default() -> Self {
+        Collector::new()
+    }
+}
+
+impl Collector {
+    pub const fn new() -> Collector {
+        Collector {
+            pass: Pass::new(),
+            sweep: crate::sweep::Sweep::new(),
+            boost: Boost::new(),
+        }
+    }
+
+    /// The slices a pass or a sweep did since the collector was made (the tests bound a pass's slices and a creator's help by it).
+    pub fn slice_count(&self) -> u64 {
+        self.pass.slices.wrapping_add(self.sweep.slice_count())
+    }
+}
+
 
 /// Where a pass is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +340,8 @@ pub struct Pass {
     /// Candidates marked, and objects freed, by the running pass.
     cands: usize,
     freed: usize,
+    /// The slices run since the pass state was made (`Collector::slice_count`).
+    pub(crate) slices: u64,
 }
 
 impl Default for Pass {
@@ -87,6 +364,7 @@ impl Pass {
             epoch: 0,
             cands: 0,
             freed: 0,
+            slices: 0,
         }
     }
 
@@ -112,12 +390,12 @@ impl Pass {
     }
 
     /// Begin a pass (false when one of either kind runs): a new epoch and the phase that turns the barrier to this pass's; the shared list taken whole.
-    pub fn begin<T: Object>(&mut self, reg: &mut crate::object::ObjsCx<'_, T>) -> bool {
-        if self.active() || !reg.inflight_begin() {
+    pub fn begin<T: Object>(&mut self, cx: &mut Cx<'_, T>) -> bool {
+        if self.active() || !cx.shared().inflight_begin() {
             return false;
         }
-        self.epoch = reg.sweep_epoch();
-        self.from_new = reg.shared().take_listed();
+        self.epoch = cx.shared().epoch();
+        self.from_new = cx.shared().take_listed();
         self.from_old = self.own;
         self.own = NIL;
         self.built = NIL;
@@ -134,14 +412,14 @@ impl Pass {
     /// until the last slice, which says how many objects the pass freed. References an earlier slice left owed are paid first (T206), a bounded number.
     pub fn step<T: Object>(
         &mut self,
-        reg: &mut crate::object::ObjsCx<'_, T>,
+        cx: &mut Cx<'_, T>,
         budget: usize,
     ) -> SweepStep {
         if !self.active() {
             return SweepStep::Done(0);
         }
-        reg.note_slice();
-        if !reg.release_step(crate::object::RELEASE_UNITS) {
+        self.slices = self.slices.wrapping_add(1);
+        if !cx.release_step(crate::object::RELEASE_UNITS) {
             return SweepStep::More;
         }
         let budget = budget.max(1);
@@ -150,40 +428,40 @@ impl Pass {
             match self.stage {
                 Stage::Idle => break,
                 Stage::Gather => {
-                    let Some(i) = self.next_gather(reg) else {
+                    let Some(i) = self.next_gather(cx) else {
                         self.own = self.built;
                         self.cur = self.own;
                         self.stage = Stage::Subtract;
                         continue;
                     };
                     units = units.saturating_add(1);
-                    self.gather(reg, i);
+                    self.gather(cx, i);
                 }
                 Stage::Subtract => {
-                    let Some(i) = self.next_own(reg) else {
+                    let Some(i) = self.next_own(cx) else {
                         self.cur = self.own;
                         self.stage = Stage::Roots;
                         continue;
                     };
                     units = units.saturating_add(1);
-                    self.subtract(reg, i);
+                    self.subtract(cx, i);
                 }
                 Stage::Roots => {
-                    let Some(i) = self.next_own(reg) else {
+                    let Some(i) = self.next_own(cx) else {
                         // (the flood begins with the next slice: a point the tests can put an operation at, its roots taken and nothing followed)
                         self.stage = Stage::Flood;
                         break;
                     };
                     units = units.saturating_add(1);
-                    self.root(reg, i);
+                    self.root(cx, i);
                 }
                 Stage::Flood => {
                     if self.work == NIL {
-                        self.work = reg.shared().take_greys();
+                        self.work = cx.shared().take_greys();
                     }
                     if self.work == NIL {
                         // (the decision: nothing to follow, nothing pushed, no barrier between its look and its push)
-                        if !reg.shared().barriers_quiet() {
+                        if !cx.shared().barriers_quiet() {
                             return SweepStep::More;
                         }
                         self.cur = self.own;
@@ -191,26 +469,26 @@ impl Pass {
                         continue;
                     }
                     let i = self.work;
-                    self.work = reg.shared().link(i, Link::Grey);
+                    self.work = cx.shared().link(i, Link::Grey);
                     units = units.saturating_add(1);
-                    self.follow(reg, i);
+                    self.follow(cx, i);
                 }
                 Stage::Free => {
-                    let Some(i) = self.next_own(reg) else {
+                    let Some(i) = self.next_own(cx) else {
                         // (a candidate made live since the decision, between two slices of the freeing, is on the barrier's stack: IF1's one way, a
                         // weak link made strong (a thread's or a process's own object put in the kernel's table), whose object holds no queue. The
                         // stack is followed and emptied before the pass ends, so the next pass finds none of this one's, and the freeing looks again;
                         // the doom skips it, its mark being live)
-                        if !reg.shared().barriers_quiet() {
+                        if !cx.shared().barriers_quiet() {
                             self.stage = Stage::Flood;
                             continue;
                         }
                         self.stage = Stage::Idle;
-                        reg.inflight_end(self.freed);
+                        cx.shared().inflight_end(self.freed);
                         return SweepStep::Done(self.freed);
                     };
                     units = units.saturating_add(1);
-                    self.free_one(reg, i);
+                    self.free_one(cx, i);
                 }
             }
         }
@@ -219,15 +497,15 @@ impl Pass {
 
     /// The freeing of cell `i`: doomed when it is still a candidate of this pass (its own function: `step`'s frame stays under the stack bound).
     #[inline(never)]
-    fn free_one<T: Object>(&mut self, reg: &mut crate::object::ObjsCx<'_, T>, i: u32) {
-        if reg.cells().mark(i) == self.epoch | CAND && reg.doom_candidate(i, self.epoch).is_some() {
+    fn free_one<T: Object>(&mut self, cx: &mut Cx<'_, T>, i: u32) {
+        if cx.shared().cells().mark(i) == self.epoch | CAND && cx.doom_candidate(i, self.epoch).is_some() {
             self.freed = self.freed.saturating_add(1);
         }
     }
 
     /// The next cell of the gather's inputs (the shared list's first, then the last pass's own list), taken off its list.
-    fn next_gather<T: Object>(&mut self, reg: &Registry<T>) -> Option<u32> {
-        let s = reg.shared();
+    fn next_gather<T: Object>(&mut self, cx: &Cx<'_, T>) -> Option<u32> {
+        let s = cx.shared();
         if self.from_new != NIL {
             let i = self.from_new;
             self.from_new = s.link(i, Link::Infl);
@@ -242,21 +520,21 @@ impl Pass {
     }
 
     /// The next cell of the own list from the cursor.
-    fn next_own<T: Object>(&mut self, reg: &Registry<T>) -> Option<u32> {
+    fn next_own<T: Object>(&mut self, cx: &Cx<'_, T>) -> Option<u32> {
         if self.cur == NIL {
             return None;
         }
         let i = self.cur;
-        self.cur = reg.shared().link(i, Link::Infl);
+        self.cur = cx.shared().link(i, Link::Infl);
         Some(i)
     }
 
     /// The gather of cell `i` (this pass owns it: it is `LISTED` and on one of the inputs): kept on the own list while its count is above zero (else
     /// let go: its `LISTED` cleared, and taken back if a writer raised the count meanwhile and did not push it), and marked a candidate when every
     /// reference of its object is in flight.
-    fn gather<T: Object>(&mut self, reg: &Registry<T>, i: u32) {
-        let s = reg.shared();
-        let keep = crate::object::aux_do(reg.cells().as_ref(), i, |a| {
+    fn gather<T: Object>(&mut self, cx: &Cx<'_, T>, i: u32) {
+        let s = cx.shared();
+        let keep = crate::object::aux_do(cx.shared().cells(), i, |a| {
             if a.infl.load(SeqCst) & INFL_COUNT != 0 {
                 return true;
             }
@@ -271,14 +549,14 @@ impl Pass {
         s.set_link(i, Link::Infl, self.built);
         self.built = i;
         let epoch = self.epoch;
-        let cells = reg.cells();
+        let shared = cx.shared();
+        let cells = shared.cells();
         // (under the object's lock: its count of references, and the in-flight count, which a take-out lowers before its barrier)
-        let marked = reg
-            .at(i, |slot| {
+        let marked = at_in(cells, i, |slot| {
                 slot.obj.as_ref()?;
                 let refs = slot.refs();
                 let infl =
-                    crate::object::aux_do(cells.as_ref(), i, |a| a.infl.load(SeqCst) & INFL_COUNT)?;
+                    crate::object::aux_do(cells, i, |a| a.infl.load(SeqCst) & INFL_COUNT)?;
                 if infl == 0 || refs != infl {
                     return None;
                 }
@@ -289,8 +567,8 @@ impl Pass {
                 if !cells.cas_mark(i, m, epoch | CAND) {
                     return None;
                 }
-                reg.shared().mark_replaced(m);
-                crate::object::aux_do(cells.as_ref(), i, |a| a.gc.store(refs, SeqCst));
+                shared.mark_replaced(m);
+                crate::object::aux_do(cells, i, |a| a.gc.store(refs, SeqCst));
                 Some(())
             })
             .flatten();
@@ -300,22 +578,23 @@ impl Pass {
     }
 
     /// Is `r` (an id from a queue) a live candidate of this pass now?
-    fn is_cand<T: Object>(reg: &Registry<T>, r: crate::object::ObjId, cand: u64) -> bool {
-        reg.cells().published(r.index()) == Some(r.gen()) && reg.cells().mark(r.index()) == cand
+    fn is_cand<T: Object>(cx: &Cx<'_, T>, r: crate::object::ObjId, cand: u64) -> bool {
+        cx.shared().cells().published(r.index()) == Some(r.gen()) && cx.shared().cells().mark(r.index()) == cand
     }
 
     /// The subtract of cell `i`: if it holds a candidate, each entry of its queue that names a candidate takes one from that candidate's trial count.
-    fn subtract<T: Object>(&mut self, reg: &Registry<T>, i: u32) {
+    fn subtract<T: Object>(&mut self, cx: &Cx<'_, T>, i: u32) {
         let cand = self.epoch | CAND;
-        if reg.cells().mark(i) != cand {
+        if cx.shared().cells().mark(i) != cand {
             return;
         }
-        let cells = reg.cells();
-        reg.at(i, |slot| {
+        let shared = cx.shared();
+        let cells = shared.cells();
+        at_in(cx.shared().cells(), i, |slot| {
             let Some(o) = slot.obj.as_ref() else { return };
             o.held(&mut |r| {
-                if Self::is_cand(reg, r, cand) {
-                    crate::object::aux_do(cells.as_ref(), r.index(), |a| {
+                if Self::is_cand(cx, r, cand) {
+                    crate::object::aux_do(cells, r.index(), |a| {
                         let g = a.gc.load(SeqCst);
                         a.gc.store(g.saturating_sub(1), SeqCst);
                     });
@@ -325,42 +604,43 @@ impl Pass {
     }
 
     /// The roots stage for cell `i`: a candidate with a reference from outside the candidates' queues is made live and pushed.
-    fn root<T: Object>(&mut self, reg: &Registry<T>, i: u32) {
+    fn root<T: Object>(&mut self, cx: &Cx<'_, T>, i: u32) {
         let cand = self.epoch | CAND;
-        if reg.cells().mark(i) != cand {
+        if cx.shared().cells().mark(i) != cand {
             return;
         }
-        let gc = crate::object::aux_do(reg.cells().as_ref(), i, |a| a.gc.load(SeqCst)).unwrap_or(0);
-        if gc > 0 && reg.cells().cas_mark(i, cand, self.epoch) {
-            self.push(reg, i);
+        let gc = crate::object::aux_do(cx.shared().cells(), i, |a| a.gc.load(SeqCst)).unwrap_or(0);
+        if gc > 0 && cx.shared().cells().cas_mark(i, cand, self.epoch) {
+            self.push(cx, i);
         }
     }
 
     /// Push `i` (made live by this pass's compare-and-swap) on the pass's list of objects to follow.
-    fn push<T: Object>(&mut self, reg: &Registry<T>, i: u32) {
-        reg.shared().set_link(i, Link::Grey, self.work);
+    fn push<T: Object>(&mut self, cx: &Cx<'_, T>, i: u32) {
+        cx.shared().set_link(i, Link::Grey, self.work);
         self.work = i;
     }
 
     /// The flood from live object `i`: each candidate its queue names is made live and pushed.
-    fn follow<T: Object>(&mut self, reg: &Registry<T>, i: u32) {
+    fn follow<T: Object>(&mut self, cx: &Cx<'_, T>, i: u32) {
         let cand = self.epoch | CAND;
         let epoch = self.epoch;
-        let cells = reg.cells();
+        let shared = cx.shared();
+        let cells = shared.cells();
         let mut found: u32 = NIL;
-        reg.at(i, |slot| {
+        at_in(cx.shared().cells(), i, |slot| {
             let Some(o) = slot.obj.as_ref() else { return };
             o.held(&mut |r| {
-                if Self::is_cand(reg, r, cand) && cells.cas_mark(r.index(), cand, epoch) {
+                if Self::is_cand(cx, r, cand) && cells.cas_mark(r.index(), cand, epoch) {
                     // (the swap's winner pushes: a chain through `glink`, joined to the work list below)
-                    reg.shared().set_link(r.index(), Link::Grey, found);
+                    cx.shared().set_link(r.index(), Link::Grey, found);
                     found = r.index();
                 }
             });
         });
         while found != NIL {
-            let next = reg.shared().link(found, Link::Grey);
-            self.push(reg, found);
+            let next = cx.shared().link(found, Link::Grey);
+            self.push(cx, found);
             found = next;
         }
     }

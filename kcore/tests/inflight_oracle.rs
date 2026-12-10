@@ -82,7 +82,7 @@ impl World {
 
     fn pay(&mut self) {
         let mut n = 0;
-        while !self.reg.cx().release_step(kcore::object::RELEASE_UNITS) {
+        while !self.reg.release_step(kcore::object::RELEASE_UNITS) {
             n += 1;
             assert!(n < 100_000, "owed references are never paid");
         }
@@ -91,12 +91,12 @@ impl World {
     /// A whole in-flight pass, then what it left owed.
     fn inflight_pass(&mut self, budget: usize) -> usize {
         assert!(
-            self.pass.begin(&mut self.reg.cx()),
+            self.reg.collecting(|cx| self.pass.begin(cx)),
             "a pass could not begin"
         );
         let mut n = 0;
         let freed = loop {
-            if let SweepStep::Done(f) = self.pass.step(&mut self.reg.cx(), budget) {
+            if let SweepStep::Done(f) = self.reg.collecting(|cx| self.pass.step(cx, budget)) {
                 break f;
             }
             n += 1;
@@ -109,7 +109,7 @@ impl World {
     /// A whole sweep from every root (the reference model), then what it left owed.
     fn sweep(&mut self) -> usize {
         let roots = self.roots();
-        let freed = self.reg.cx().sweep(&roots);
+        let freed = self.reg.sweep(&roots);
         self.pay();
         freed
     }
@@ -456,7 +456,7 @@ fn operations_between_a_passs_slices_lose_nothing() {
             apply(&mut b, &op);
         }
         for round in 0..20 {
-            assert!(a.pass.begin(&mut a.reg.cx()));
+            assert!(a.reg.collecting(|cx| a.pass.begin(cx)));
             let mut slices = 0;
             loop {
                 let what = format!("seed {seed} round {round} slice {slices}");
@@ -469,7 +469,7 @@ fn operations_between_a_passs_slices_lose_nothing() {
                     }
                 }
                 a.safe(&what);
-                if let SweepStep::Done(_) = a.pass.step(&mut a.reg.cx(), 1) {
+                if let SweepStep::Done(_) = a.reg.collecting(|cx| a.pass.step(cx, 1)) {
                     break;
                 }
                 slices += 1;
@@ -532,10 +532,10 @@ fn a_handle_read_out_of_a_queue_during_a_pass_is_not_freed() {
     .unwrap();
     w.tables[0].close(&mut w.reg.cx(), ca).unwrap();
     w.tables[0].close(&mut w.reg.cx(), xb).unwrap();
-    assert!(w.pass.begin(&mut w.reg.cx()));
+    assert!(w.reg.collecting(|cx| w.pass.begin(cx)));
     let mut n = 0;
     while !w.pass.flooding() {
-        assert!(matches!(w.pass.step(&mut w.reg.cx(), 1), SweepStep::More));
+        assert!(matches!(w.reg.collecting(|cx| w.pass.step(cx, 1)), SweepStep::More));
         n += 1;
         assert!(n < 100);
     }
@@ -547,7 +547,7 @@ fn a_handle_read_out_of_a_queue_during_a_pass_is_not_freed() {
     let cb2 = got.handles[0];
     let got = channel_read(&mut w.reg.cx(), &mut w.tables[0], cb2, 64, 4).unwrap();
     let xa2 = got.handles[0];
-    while !matches!(w.pass.step(&mut w.reg.cx(), 1), SweepStep::Done(_)) {}
+    while !matches!(w.reg.collecting(|cx| w.pass.step(cx, 1)), SweepStep::Done(_)) {}
     w.pay();
     w.safe("the reader's handles after the pass");
     let x = w.tables[0].get(xa2).unwrap().obj;
@@ -609,7 +609,7 @@ fn a_mapped_object_in_a_cycle_is_kept() {
 fn step_until(w: &mut World, at: fn(&Pass) -> bool) {
     let mut n = 0;
     while !at(&w.pass) {
-        assert!(matches!(w.pass.step(&mut w.reg.cx(), 1), SweepStep::More));
+        assert!(matches!(w.reg.collecting(|cx| w.pass.step(cx, 1)), SweepStep::More));
         n += 1;
         assert!(n < 1000, "the pass never got there");
     }
@@ -651,12 +651,12 @@ fn a_candidate_made_strong_during_the_freeing_is_kept_and_counted() {
     .unwrap();
     w.tables[0].close(&mut w.reg.cx(), pa).unwrap();
     w.tables[0].close(&mut w.reg.cx(), ra).unwrap();
-    assert!(w.pass.begin(&mut w.reg.cx()));
+    assert!(w.reg.collecting(|cx| w.pass.begin(cx)));
     step_until(&mut w, Pass::freeing);
     // (one slice of the freeing at a time until the event's holder is doomed and the event is not yet)
     let mut n = 0;
     while w.reg.cx().is_alive(holder) {
-        assert!(matches!(w.pass.step(&mut w.reg.cx(), 1), SweepStep::More));
+        assert!(matches!(w.reg.collecting(|cx| w.pass.step(cx, 1)), SweepStep::More));
         n += 1;
         assert!(n < 100);
     }
@@ -666,7 +666,7 @@ fn a_candidate_made_strong_during_the_freeing_is_kept_and_counted() {
     );
     assert!(w.reg.cx().retain(t));
     let strong = w.tables[1].insert(&mut w.reg, t, rights).unwrap();
-    while !matches!(w.pass.step(&mut w.reg.cx(), 1), SweepStep::Done(_)) {}
+    while !matches!(w.reg.collecting(|cx| w.pass.step(cx, 1)), SweepStep::Done(_)) {}
     w.pay();
     assert!(
         w.reg.cx().is_alive(t),
@@ -718,10 +718,10 @@ fn a_slot_used_again_during_a_pass_keeps_its_new_object() {
     for h in [ya, xa] {
         w.tables[0].close(&mut w.reg.cx(), h).unwrap();
     }
-    assert!(w.pass.begin(&mut w.reg.cx()));
+    assert!(w.reg.collecting(|cx| w.pass.begin(cx)));
     let mut n = 0;
     while w.pass.candidates() < 2 {
-        assert!(matches!(w.pass.step(&mut w.reg.cx(), 1), SweepStep::More));
+        assert!(matches!(w.reg.collecting(|cx| w.pass.step(cx, 1)), SweepStep::More));
         n += 1;
         assert!(n < 100);
     }
@@ -732,7 +732,7 @@ fn a_slot_used_again_during_a_pass_keeps_its_new_object() {
     for _ in 0..8 {
         event_create(&mut w.reg.cx(), &mut w.tables[1]).unwrap();
     }
-    while !matches!(w.pass.step(&mut w.reg.cx(), 1), SweepStep::Done(_)) {}
+    while !matches!(w.reg.collecting(|cx| w.pass.step(cx, 1)), SweepStep::Done(_)) {}
     w.pay();
     w.safe("the objects made during the pass");
     w.audit("after the pass");

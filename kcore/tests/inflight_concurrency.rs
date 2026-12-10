@@ -164,7 +164,7 @@ fn model() {
     let wtable = writer.join().unwrap();
     let mut reg = reg.lock().unwrap();
     let mut n = 0;
-    while !reg.cx().release_step(kcore::object::RELEASE_UNITS) {
+    while !reg.release_step(kcore::object::RELEASE_UNITS) {
         n += 1;
         assert!(n < 1000);
     }
