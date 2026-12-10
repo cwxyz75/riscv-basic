@@ -300,6 +300,144 @@ fn order_model() {
     finish(w, tab);
 }
 
+/// The ticket's model (ORG3): random inserts and removes against a `BTreeSet` reference, a reader asking `next_at_or_after` for random queries **while they run**.
+/// The writer's operations are made in advance from a seed (a fixed small generator; 10 operations on 8 pids, four of which share one bucket and two a
+/// shard), and with them the reference's state after each one (`snaps`). A query that began after `a` operations had ended and ended before `b` had begun
+/// can have met any state from `snaps[a]` to `snaps[b]`: its answer is a key at or above the query that is in one of them, and passes over no key that is in
+/// **all** of them (the ones present throughout); and a query that overlapped no operation answers exactly the reference's next key. At rest the whole walk is
+/// the reference's keys in order, so every bucket is sorted.
+#[cfg(shuttle)]
+fn random_model(seed: u64) {
+    use std::collections::BTreeSet;
+    const POOL: [u64; 8] = [1, 65, 129, 193, 2, 6, 5, 33];
+    let mut x = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut next = move || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 33) as usize
+    };
+    // the initial table, the operations and the states after them
+    let mut cur: BTreeSet<u64> = POOL.iter().copied().filter(|_| next() % 2 == 0).collect();
+    let initial = cur.clone();
+    let mut ops: Vec<(bool, u64)> = Vec::new();
+    let mut snaps = vec![cur.clone()];
+    for _ in 0..10 {
+        let k = POOL[next() % POOL.len()];
+        if cur.contains(&k) {
+            cur.remove(&k);
+            ops.push((false, k));
+        } else {
+            cur.insert(k);
+            ops.push((true, k));
+        }
+        snaps.push(cur.clone());
+    }
+    let queries: Vec<u64> = (0..6).map(|_| (next() % 200) as u64).collect();
+    let snaps = Arc::new(snaps);
+    let (w, mut tab) = world();
+    assert!(tab.reserve(ops.len() + initial.len()).is_ok());
+    for &k in &initial {
+        tab.insert_reserved(k, head(k * 10), k);
+    }
+    let shared = tab.shared().clone();
+    let started = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicUsize::new(0));
+    let writer = {
+        let (w, started, done) = (w.clone(), started.clone(), done.clone());
+        thread::spawn(move || {
+            ME.with(|m| m.set(WRITER));
+            for &(insert, k) in &ops {
+                started.fetch_add(1, Ordering::SeqCst);
+                if insert {
+                    tab.insert_reserved(k, head(k * 10), k);
+                } else {
+                    assert_eq!(tab.remove(k), Some(k));
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+                thread::yield_now();
+            }
+            w.domain.reclaim(|e| bury(&w, e));
+            tab
+        })
+    };
+    let helper = {
+        let w = w.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(HELPER));
+            w.domain.advance();
+            w.domain.advance();
+        })
+    };
+    let r = {
+        let (w, snaps, started, done) = (w.clone(), snaps.clone(), started.clone(), done.clone());
+        thread::spawn(move || {
+            ME.with(|m| m.set(READER));
+            for &q in &queries {
+                let a = done.load(Ordering::SeqCst);
+                let pin = w.domain.pin();
+                let got = shared.next_at_or_after(q, &pin).map(|h| {
+                    assert!(
+                        !h.freed.load(Ordering::Relaxed),
+                        "the walk returned a reclaimed record"
+                    );
+                    h.val.load(Ordering::Relaxed) / 10
+                });
+                drop(pin);
+                let b = started.load(Ordering::SeqCst);
+                let states = &snaps[a..=b];
+                let always = |k: u64| states.iter().all(|s| s.contains(&k));
+                let ever = |k: u64| states.iter().any(|s| s.contains(&k));
+                match got {
+                    Some(k) => {
+                        assert!(k >= q, "key {k} is below the query {q}");
+                        assert!(ever(k), "key {k} was never in the table during the query");
+                        for p in q..k {
+                            assert!(
+                                !always(p),
+                                "key {k} answered the query {q} but {p} is in the table throughout"
+                            );
+                        }
+                    }
+                    None => {
+                        for p in q..256 {
+                            assert!(!always(p), "no key answered the query {q} but {p} is in");
+                        }
+                    }
+                }
+                if a == b {
+                    let want = snaps[a].range(q..).next().copied();
+                    assert_eq!(
+                        got, want,
+                        "a query beside no operation answers the reference"
+                    );
+                }
+                thread::yield_now();
+            }
+        })
+    };
+    let tab = writer.join().unwrap();
+    helper.join().unwrap();
+    r.join().unwrap();
+    // (at rest: every bucket is in order, so the whole walk is the reference's keys)
+    let pin = w.domain.pin();
+    let mut all = Vec::new();
+    let mut p = 0u64;
+    while let Some(h) = tab.shared().next_at_or_after(p, &pin) {
+        let key = h.val.load(Ordering::Relaxed) / 10;
+        all.push(key);
+        p = key + 1;
+    }
+    drop(pin);
+    assert_eq!(
+        all,
+        snaps.last().unwrap().iter().copied().collect::<Vec<_>>()
+    );
+    finish(w, tab);
+}
+
 /// The model's address-space cell: the shares walkers took (an `Arc`'s count less the owner's), and the process it is armed for (0: vacated).
 struct Cell {
     shares: AtomicUsize,
@@ -490,6 +628,18 @@ fn a_walk_concurrent_with_exit_never_sees_a_vacated_cell() {
 }
 
 // (shuttle only: the walk loads every bucket head of every shard at each step, more branches than loom's bound; the control is in the shuttle target)
+#[cfg(shuttle)]
+#[test]
+fn random_inserts_and_removes_against_a_btreeset_keep_the_walk_in_order_and_each_answer_between_its_states(
+) {
+    // (known schedules first, as every model: the "failing seed" a run of `fault-ptab-insert-head` printed; the control is caught at the first schedule: the model's
+    // final walk, at rest, meets an unsorted bucket)
+    for seed in 0..12u64 {
+        shuttle::check_pct(move || random_model(seed), 300, 3);
+        shuttle::check_random(move || random_model(seed), 300);
+    }
+}
+
 #[cfg(shuttle)]
 #[test]
 fn an_ordered_walk_concurrent_with_inserts_and_exits_meets_every_record_in_order() {

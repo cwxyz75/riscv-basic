@@ -2193,6 +2193,15 @@ fn thread_record_text(tid: Tid) -> alloc::string::String {
 
 #[cfg(debug_assertions)]
 const WATCHDOG_PERIOD: u64 = 100 * MS;
+
+/// The debug kernel's watchdog tick is not armed (a test of a timer arm, `debug_stat` 369).
+static WD_TICK_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Stop or restore the debug kernel's own watchdog tick (`debug_stat` 369); answers the old setting as 0 or 1. It is only a timer arm: the watchdog still looks at every
+/// tick that comes. A release kernel has no such tick, and the call changes nothing there.
+pub fn set_watchdog_tick_off(off: bool) -> u64 {
+    u64::from(WD_TICK_OFF.swap(off, Ordering::Relaxed))
+}
 #[cfg(debug_assertions)]
 static WD_AT: crate::percpu::Table<AtomicU64> =
     crate::percpu::Table::new(AtomicU64::new(0), || AtomicU64::new(0));
@@ -2224,8 +2233,10 @@ pub fn program_timer() -> Option<u64> {
     if let Some(t) = crate::user::timers::next_hard(h) {
         ev = Some(ev.map_or(t, |e| e.min(t)));
     }
+    // (the debug kernel's watchdog arms a tick of its own while anything is queued on the hart, which would serve a starvation bound whether or not the timer is armed for
+    // it: a test of the arm stops it for its duration, `set_watchdog_tick_off`, as the release kernel has none)
     #[cfg(debug_assertions)]
-    if sched().queued_on(h) > 0 {
+    if sched().queued_on(h) > 0 && !WD_TICK_OFF.load(Ordering::Relaxed) {
         let at = WD_AT
             .try_get(h)
             .map_or(0, |a| a.load(Ordering::Relaxed))

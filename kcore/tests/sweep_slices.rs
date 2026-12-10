@@ -434,3 +434,35 @@ fn a_handle_moved_between_tables_behind_the_scan_is_kept_by_the_inserts_shade() 
         "the event the moved handle names was freed (handle {h:?})"
     );
 }
+
+/// SW1, **the insert's shade is not redundant** (ORG3 review): a handle made by a *duplication* (`HandleTable::duplicate`, `process_clone_handles`: a reference
+/// taken, a handle inserted, no removal and no queue) into a table the sweep has already scanned, and then the source's handle closed before the sweep scans the
+/// source's table: the object is held by the new handle alone and nothing else has shaded it. Only `insert`'s shade keeps it (`fault-insert-no-shade` loses it:
+/// the control in the Makefile). The interleaving is the test's own, in a fixed order on one thread.
+#[test]
+fn a_handle_duplicated_behind_the_scan_whose_source_is_then_closed_is_kept_by_the_inserts_shade() {
+    let mut reg = kcore::ipc::KOwned::new();
+    let mut t0 = HandleTable::new(8);
+    let mut t1 = HandleTable::new(8);
+    let ev = event_create(&mut reg.cx(), &mut t1).unwrap();
+    let obj = t1.objects().next().unwrap();
+    assert!(reg.sweep_begin_pending());
+    // table 0's roots (none), scanned
+    for o in t0.objects_in(0, t0.slot_count()) {
+        reg.cx().shade(o);
+    }
+    // the clone: a reference and a handle in the scanned table; then the source's handle is closed (the object is held by the clone alone)
+    assert!(reg.cx().retain(obj));
+    t0.reserve(1).unwrap();
+    let h = t0.insert(&mut reg, obj, Rights::ALL).unwrap();
+    t1.close(&mut reg.cx(), ev).unwrap();
+    for o in t1.objects_in(0, t1.slot_count()) {
+        reg.cx().shade(o);
+    }
+    reg.sweep_roots_done();
+    while let SweepStep::More = reg.sweep_step(1) {}
+    assert!(
+        reg.cx().is_alive(obj),
+        "the event a duplicated handle names was freed (handle {h:?}): the insert did not shade it"
+    );
+}

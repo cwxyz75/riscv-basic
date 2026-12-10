@@ -66,6 +66,8 @@ fault-deferred-on-tail = []
 fault-deferred-no-boost = []
 # ODV1 follow-up: the hart's timer is not armed for the starvation bound (`thread::program_timer` ignores `deferred::starve_deadline`): with a thread nothing preempts on every hart no tick looks at the worker, so `device_worker_is_not_starved` must fail (`make os-boot-test-smp-neg`, soak tier).
 fault-deferred-no-tick-arm = []
+fault-collector-no-boost = []
+fault-collector-no-tick-arm = []
 # T255, T271 PR B: the heap tops its headroom up and charges what an allocation lacks without charging the commit (`kcore::job::Own::Heap`); the frame ledger's audit (L7) and the exhaustion
 # boot (`make os-ktest-exhaust`) must then fail. Run by hand.
 fault-heap-uncharged = []
