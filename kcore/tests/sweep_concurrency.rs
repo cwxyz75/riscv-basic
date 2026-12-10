@@ -9,6 +9,10 @@
 //! names, while the sweep follows `qb`. After every interleaving, with the sweep finished and its owed references paid: nothing a table names is freed, no
 //! slot is left grey, and every live object's in-flight count is the number of queued entries that name it.
 //!
+//! A maker thread creates objects, closes handles and moves a handle between tables while the sweep marks and frees (the objects it makes after the sweep began are
+//! kept by their born mark and by the insert's shade, so `fault-born-white` is shown by `sweep_slices`, which makes one with no handle; the move is kept by the
+//! removal's and the insert's barriers).
+//!
 //! Negative control: `fault-shade-no-grey` (`Shared::shade` marks nothing while a sweep marks, so the marker never learns of a handle that moved after
 //! its object's holder was followed): some interleaving frees an object a table holds, and the test fails (`scripts/neg_control.sh`).
 //!
@@ -82,14 +86,23 @@ fn model() {
     let mut wtable = HandleTable::new(16);
     let (wa, _wb) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
     let ev = event_create(&mut reg.cx(), &mut wtable).unwrap();
+    let mtable = HandleTable::new(16);
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
+    let mtable = Arc::new(Mutex::new(mtable));
     let setup = Arc::new(Mutex::new(setup));
     let rtable = Arc::new(Mutex::new(rtable));
     let wtable = Arc::new(Mutex::new(wtable));
     // (the reader starts its reads when the pass has its roots: the window the barrier is for; without the gate the reads are almost always over
     // before the gather is)
     let rooted = Arc::new(AtomicBool::new(false));
+    let rooted2 = rooted.clone();
+    // (the maker has made its objects while the sweep marks: the sweep goes on to free only after)
+    let made = Arc::new(AtomicBool::new(false));
+    let made2 = made.clone();
+    // (and keeps what it made in its table until the sweep has ended: only its born mark keeps it, the table having been scanned before it was made)
+    let swept = Arc::new(AtomicBool::new(false));
+    let swept2 = swept.clone();
     // (and the pass follows `cb` once the reader has it: what is left to race is the take-out of `xa` against the flood's look at `cb`'s queue)
     let first = Arc::new(AtomicBool::new(false));
 
@@ -97,7 +110,14 @@ fn model() {
         let shared = shared.clone();
         let rooted = rooted.clone();
         let first = first.clone();
-        let tables = [setup.clone(), rtable.clone(), wtable.clone()];
+        let made = made.clone();
+        let swept = swept.clone();
+        let tables = [
+            setup.clone(),
+            rtable.clone(),
+            wtable.clone(),
+            mtable.clone(),
+        ];
         thread::spawn(move || {
             let timers = TimerSet::new();
             let reach = Reach {
@@ -124,6 +144,10 @@ fn model() {
             }
             sw.roots_done();
             rooted.store(true, Ordering::SeqCst);
+            // (the sweep's marking waits for the maker's objects: they are made while it marks)
+            while !made.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
             let mut n = 0;
             loop {
                 if let SweepStep::Done(_) = sw.step(&mut cx, 1) {
@@ -139,6 +163,7 @@ fn model() {
                 assert!(n < 400, "a sweep does not end");
                 thread::yield_now();
             }
+            swept.store(true, Ordering::SeqCst);
             let mut m = 0;
             while !cx.release_step(kcore::object::RELEASE_UNITS) {
                 m += 1;
@@ -180,11 +205,45 @@ fn model() {
             .unwrap();
         })
     };
+    // the maker: creates and closes objects and moves a handle between tables while the sweep marks and frees (the ticket's create, close and move traffic): an
+    // object made after the sweep began is born marked, a closed one is freed by count (its slot may be made again at once), and a handle moved to a table the
+    // roots walk has passed is kept by the removal's and the insert's barriers
+    let maker = {
+        let (reg, mtable, wtable, rooted, made) =
+            (reg.clone(), mtable.clone(), wtable.clone(), rooted2, made2);
+        thread::spawn(move || {
+            while !rooted.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            for _ in 0..2 {
+                let mut r = reg.lock().unwrap();
+                let mut t = mtable.lock().unwrap();
+                let e = event_create(&mut r.cx(), &mut t).unwrap();
+                t.close(&mut r.cx(), e).unwrap();
+            }
+            let kept = {
+                let mut r = reg.lock().unwrap();
+                let mut t = mtable.lock().unwrap();
+                event_create(&mut r.cx(), &mut t).unwrap()
+            };
+            made.store(true, Ordering::SeqCst);
+            while !swept.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            // (moved to the writer's table: out of one and into another, not through a queue)
+            let mut r = reg.lock().unwrap();
+            let mut t = mtable.lock().unwrap();
+            let ent = t.remove_for_transfer(&mut *r, kept).unwrap();
+            let mut w = wtable.lock().unwrap();
+            w.insert(&mut *r, ent.obj, ent.rights).unwrap();
+        })
+    };
     collector.join().unwrap();
+    maker.join().unwrap();
     reader.join().unwrap();
     writer.join().unwrap();
     let mut reg = reg.lock().unwrap();
-    for t in [&setup, &rtable, &wtable] {
+    for t in [&setup, &rtable, &wtable, &mtable] {
         for o in t.lock().unwrap().objects() {
             assert!(
                 reg.is_alive(o),

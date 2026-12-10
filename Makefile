@@ -110,6 +110,8 @@ OS_NOTHREADEND_ELF := target/os-fault-thread-end/$(KERNEL_TARGET)/debug/kernel
 OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
 OS_NOBOOST_ELF := target/os-fault-no-boost/$(KERNEL_TARGET)/debug/kernel
 OS_NOTICKARM_ELF := target/os-fault-no-tick-arm/$(KERNEL_TARGET)/debug/kernel
+OS_NOCOLLBOOST_ELF := target/os-fault-coll-no-boost/$(KERNEL_TARGET)/debug/kernel
+OS_NOCOLLTICKARM_ELF := target/os-fault-coll-no-tick-arm/$(KERNEL_TARGET)/debug/kernel
 OS_NOREPEND_ELF := target/os-fault-repend/$(KERNEL_TARGET)/debug/kernel
 OS_OVERFLOW_ELF := target/os-overflow/$(KERNEL_TARGET)/debug/kernel
 OS_FATAL_ELF := target/os-fatal/$(KERNEL_TARGET)/debug/kernel
@@ -284,6 +286,8 @@ os-models-objects-inflight:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test sweep_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-shade-no-grey was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-shade-no-grey --test sweep_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-uncounted-holder was not caught by inflight_oracle' cargo test -p kcore --features fault-uncounted-holder --test inflight_oracle --target-dir target/neg-collect
+	@scripts/neg_control.sh 'fault-born-white was not caught by sweep_slices' cargo test -p kcore --features fault-born-white --test sweep_slices --target-dir target/neg-bw
+	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade
 	@scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_oracle' cargo test -p kcore --features fault-copy-no-barrier --test inflight_oracle --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-collect-live-trigger was not caught by collector_model' cargo test -p ksys --features fault-collect-live-trigger --test collector_model --target-dir target/neg-collect
 
@@ -738,6 +742,11 @@ os-boot-test-smp-neg: kernel os-interactive
 	# ODV1 follow-up: the timer is not armed for the starvation bound: a hart running a thread nothing preempts takes no tick, and the worker waits for the hogs to end
 	cd kernel && cargo build --features fault-deferred-no-tick-arm --target-dir ../target/os-fault-no-tick-arm
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOTICKARM_ELF) device_worker_is_not_starved
+	# ORG3: the collector's starvation bound (KERNEL-V1-SPEC 4.6 item 4): no lift, and the timer not armed for it: with a CPU-bound thread on every hart no pass ends and no pressure object shows its level
+	cd kernel && cargo build --features fault-collector-no-boost --target-dir ../target/os-fault-coll-no-boost
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOCOLLBOOST_ELF) collector_is_not_starved
+	cd kernel && cargo build --features fault-collector-no-tick-arm --target-dir ../target/os-fault-coll-no-tick-arm
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOCOLLTICKARM_ELF) collector_is_not_starved
 	cd kernel && cargo build --features fault-skip-cbze --target-dir ../target/os-fault-cbze
 	OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_NOCBZE_ELF) vector_state_is_private_to_each_thread_and_process
 	cd kernel && cargo build --features fault-skip-forced-touch --target-dir ../target/os-fault-forced

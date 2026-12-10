@@ -26,8 +26,13 @@
 //!   thread). What is left under `OBJ0` until ORG4: the kernel's own handle table, which the sweep's roots read in a step of its own (`OBJ0`, then `COLLECTOR`), and
 //!   the payment of the dying list's bodies (`wake::pay_dying`).
 //! * **The lift is asked by atomics and applied by the thread** (P11): a refusal or CRITICAL memory adds to the registry's count of lifts asked
-//!   (`Words::ask_lift`); the collector thread alone, at the start of each unit, sets its own priority from `Shared::lift_wanted`, so the flag and the priority
-//!   cannot drift. A helper (a creating call's round) never sets a priority.
+//!   (`Words::ask_lift`); the collector thread, at the start and the end of each unit, decides its own lift from `Shared::lift_wanted` ([`LIFTED`]). A helper (a
+//!   creating call's round) never sets a priority.
+//! * **A busy system cannot starve it** (KERNEL-V1-SPEC 4.6 item 4, ODV1's rule: [`starve_deadline`], [`tick`]): work waiting for the thread (a kick, a unit begun or
+//!   more ready after one) is stamped ([`SINCE`]); the timer is armed for the moment it will have waited [`STARVE_NS`] (`thread::program_timer`) and the tick that finds
+//!   it past lifts the thread to [`BOOST_PRIO`] ([`STARVED`]) until a unit ends with nothing ready. The priority is a function of the two flags
+//!   ([`apply_priority`]: set until neither moved since), written by whichever of the thread and the tick moved last, so neither a late raise nor a late lowering is
+//!   left behind. Suite: `collector_is_not_starved`, negative controls `fault-collector-no-boost` and `fault-collector-no-tick-arm`.
 //! * **The pressure objects follow the level here** (T320, ORG3): a call's end that sees the level move only kicks the thread, which brings the objects up to
 //!   date (`ipc::sync_pressure_view`: one walker) and asks for a pass if the level calls for one, then notes the level shown.
 
@@ -49,6 +54,89 @@ pub const SLICE_BUDGET: usize = 256;
 
 /// The collector thread's id (0 before it is made).
 static TID: AtomicU64 = AtomicU64::new(0);
+
+/// How long the collector may have work waiting before the timer tick lifts it over the ordinary threads (KERNEL-V1-SPEC 4.6 item 4: a busy system cannot starve
+/// the collector; ODV1's rule for the deferred-work workers, the same words). Work **waiting** is a unit that is ready and not begun, or one begun and not ended.
+const STARVE_NS: u64 = 20_000_000;
+
+/// When the oldest unserved work began to wait, in `thread::now_ns` time (0: nothing waits). Stamped by a kick (compare-and-swap from 0), at the start of a unit
+/// and at its end if more is ready; cleared at the end of a unit that leaves nothing to do. Read by the tick.
+static SINCE: AtomicU64 = AtomicU64::new(0);
+/// The thread is lifted to [`BOOST_PRIO`] by the starvation bound (a flag; the lift of P11 is the thread's own decision, [`LIFTED`]).
+static STARVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The thread's own lift decision (P11), stored by the thread when its `Boost` changes.
+static LIFTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The starvation lifts made by the tick (`debug_stat` 368).
+static STARVE_LIFTS: AtomicU64 = AtomicU64::new(0);
+
+/// The starvation lifts the tick has made (`debug_stat` 368).
+pub fn starve_lifts() -> u64 {
+    STARVE_LIFTS.load(Ordering::Relaxed)
+}
+
+/// The collector thread's priority from the two flags, set until neither has moved since it was set: the thread writes [`LIFTED`] and the tick writes
+/// [`STARVED`], each then calls this, so neither a late raise nor a late lowering is lost or left behind (the rule of `deferred::Worker::apply_lift`). The priority
+/// is a function of the two words, written by whichever of the two parties moved last.
+fn apply_priority() {
+    let tid = TID.load(Ordering::Acquire);
+    if tid == 0 {
+        return;
+    }
+    loop {
+        let (l, s) = (
+            LIFTED.load(Ordering::SeqCst),
+            STARVED.load(Ordering::SeqCst),
+        );
+        thread::set_priority(tid, if l || s { BOOST_PRIO } else { COLLECTOR_PRIO });
+        kcore::sync::fence(Ordering::SeqCst);
+        if LIFTED.load(Ordering::SeqCst) == l && STARVED.load(Ordering::SeqCst) == s {
+            return;
+        }
+    }
+}
+
+/// Stamp the start of a wait, if none is stamped.
+fn stamp_wait() {
+    let _ = SINCE.compare_exchange(
+        0,
+        thread::now_ns().max(1),
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+}
+
+/// When the next timer tick must look at the collector: the moment its waiting work will have waited [`STARVE_NS`], unless it is lifted by the bound already.
+/// `None` when nothing waits. The hart's timer is armed for it (`thread::program_timer`), so the bound holds on a machine where every hart runs a thread
+/// nothing preempts.
+pub fn starve_deadline() -> Option<u64> {
+    if cfg!(any(
+        feature = "fault-collector-no-boost",
+        feature = "fault-collector-no-tick-arm"
+    )) {
+        return None;
+    }
+    let since = SINCE.load(Ordering::Acquire);
+    (since != 0 && !STARVED.load(Ordering::SeqCst)).then(|| since.saturating_add(STARVE_NS))
+}
+
+/// The timer tick's look (every hart, interrupts off, no lock held): work that has waited [`STARVE_NS`] unserved lifts the thread to [`BOOST_PRIO`] until it has run
+/// its units and found nothing left. One load when nothing waits. (Negative controls `fault-collector-no-boost`: no lift; `fault-collector-no-tick-arm`: the timer
+/// is not armed for it.)
+pub fn tick() -> bool {
+    if cfg!(feature = "fault-collector-no-boost") {
+        return false;
+    }
+    let since = SINCE.load(Ordering::Acquire);
+    if since != 0
+        && thread::now_ns().wrapping_sub(since) >= STARVE_NS
+        && !STARVED.swap(true, Ordering::AcqRel)
+    {
+        apply_priority();
+        STARVE_LIFTS.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
 
 /// What the collector's lock guards: its state (the pass, the whole-graph sweep, the thread's priority state) and the answer its units collect their wakes in
 /// (taken out for a unit and put back after the wakes are made).
@@ -105,6 +193,8 @@ pub fn start() {
 pub fn kick() {
     let tid = TID.load(Ordering::Acquire);
     if tid != 0 {
+        // (the work waits from now: the tick lifts the thread if it has not served it in time)
+        stamp_wait();
         super::wake::wake_id(tid);
     }
 }
@@ -268,10 +358,8 @@ fn run_unit(role: Role) -> ksys::Unit {
             if lift {
                 LIFTS.fetch_add(1, Ordering::Relaxed);
             }
-            thread::set_priority(
-                thread::current(),
-                if lift { BOOST_PRIO } else { COLLECTOR_PRIO },
-            );
+            LIFTED.store(lift, Ordering::SeqCst);
+            apply_priority();
         });
         let reach = kcore::object::Reach {
             shared,
@@ -292,10 +380,8 @@ fn run_unit(role: Role) -> ksys::Unit {
         // (P11: the start of the next unit would lower a lift this unit served, but the thread may sleep before it: lower it now, in the same hold)
         let level = crate::ledger::PRESSURE.level();
         g.col.boost.apply(role, shared, level, &mut |lift| {
-            thread::set_priority(
-                thread::current(),
-                if lift { BOOST_PRIO } else { COLLECTOR_PRIO },
-            );
+            LIFTED.store(lift, Ordering::SeqCst);
+            apply_priority();
         });
         thread::dying_put(dying);
         (unit, ans)
@@ -372,6 +458,8 @@ fn main(_: usize) {
         // (P12: the thread prepares to block, **then** looks (`ready`: atomics, no lock), then sleeps; every setter stores first and kicks after its locks, so a
         // request after the look finds the thread prepared and the sleep returns at once)
         thread::wait_prepared(ready, || thread::Registered::Yes, u64::MAX);
+        // (a unit begins: its wait is timed from here, so a thread a busier one preempts in the middle of its work is lifted too)
+        SINCE.store(thread::now_ns().max(1), Ordering::Release);
         let synced = sync_pressure();
         let before = crate::arch::instret();
         let u = unit(Role::Collector);
@@ -393,8 +481,26 @@ fn main(_: usize) {
         // `bkl::unlock`)
         off_path(super::wake::pay_dying());
         notify();
+        end_wait();
         // (KW1: a preemption point between two units)
         irq::window();
+    }
+}
+
+/// The end of a unit: more ready, and the next unit's wait is timed from here; nothing ready, and the wait and the starvation lift end (the lift lasts as long as
+/// the work it was for).
+fn end_wait() {
+    if ready() {
+        SINCE.store(thread::now_ns().max(1), Ordering::Release);
+    } else {
+        SINCE.store(0, Ordering::Release);
+        if STARVED.swap(false, Ordering::AcqRel) {
+            apply_priority();
+        }
+        // (work that came between the look and the clearing: timed from now)
+        if ready() {
+            stamp_wait();
+        }
     }
 }
 

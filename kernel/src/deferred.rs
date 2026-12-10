@@ -259,10 +259,11 @@ const STARVE_NS: u64 = 20_000_000;
 /// `None` when no worker has an item waiting. The hart's timer is armed for it (`thread::program_timer`), so the bound holds on a machine where every hart runs a
 /// thread nothing preempts and nothing else would make a tick.
 pub fn starve_deadline() -> Option<u64> {
+    // (the collector's bound, `collector::starve_deadline`, is armed by the same word)
+    let mut at: Option<u64> = crate::user::collector::starve_deadline();
     if cfg!(feature = "fault-deferred-no-boost") {
-        return None; // (that control has no lift, so no tick to arm)
+        return at; // (that control has no lift of the workers, so no tick to arm for them)
     }
-    let mut at: Option<u64> = None;
     for w in WORKERS {
         let since = w.since.load(Ordering::Acquire);
         if since != 0
@@ -279,9 +280,9 @@ pub fn starve_deadline() -> Option<u64> {
 /// The timer tick's look (every hart, interrupts off, no lock held): a worker whose queue has waited more than [`STARVE_NS`] unserved is lifted to the top of the
 /// ordinary priorities until it has run its batch. One load per worker when nothing waits. (Negative control `fault-deferred-no-boost`: no lift.)
 pub fn tick() -> bool {
-    let mut lifted = false;
+    let mut lifted = crate::user::collector::tick();
     if cfg!(feature = "fault-deferred-no-boost") {
-        return false;
+        return lifted;
     }
     let now = thread::now_ns();
     for w in WORKERS {

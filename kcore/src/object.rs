@@ -1386,7 +1386,7 @@ impl<T: Object> Shared<T> {
     /// (koid 0) starts at the registry's first generation; a reused one keeps the generation its last destruction moved it to.
     fn place(&self, index: u32, obj: T, job: Option<JobId>, koid: u64) -> ObjId {
         // (an object made while a sweep runs is reachable by definition: the sweep must not free it)
-        let born_mark = if self.phase() == Phase::Idle {
+        let born_mark = if self.phase() == Phase::Idle || cfg!(feature = "fault-born-white") {
             0
         } else {
             self.epoch()

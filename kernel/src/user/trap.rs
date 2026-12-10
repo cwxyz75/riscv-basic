@@ -899,6 +899,8 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         359 => super::lifecycle::SUSPEND_BLOCKS_FLAGGED.load(Ordering::Relaxed),
         // (ODV1) the device worker: 360 items newly queued, 361 items run, 362 completion waits made by `iodomain_create`, 363 one while its queue is not empty or an item runs
         360..=365 => crate::deferred::stat(which)?,
+        // (ORG3) the lifts the starvation bound made of the collector thread
+        368 => super::collector::starve_lifts(),
         _ => return None,
     })
 }

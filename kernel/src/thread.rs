@@ -2218,8 +2218,10 @@ pub fn program_timer() -> Option<u64> {
     if let Some(t) = crate::user::timers::next_hard(h) {
         ev = Some(ev.map_or(t, |e| e.min(t)));
     }
+    // (the debug kernel's watchdog arms a tick of its own while anything is queued on the hart, which would serve the starvation bound whether or not the timer is armed for
+    // it: the negative control `fault-collector-no-tick-arm` has none, as the release kernel has none)
     #[cfg(debug_assertions)]
-    if sched().queued_on(h) > 0 {
+    if sched().queued_on(h) > 0 && !cfg!(feature = "fault-collector-no-tick-arm") {
         let at = WD_AT
             .try_get(h)
             .map_or(0, |a| a.load(Ordering::Relaxed))

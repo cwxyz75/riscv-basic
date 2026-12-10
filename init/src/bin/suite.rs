@@ -36181,6 +36181,113 @@ fn device_worker_is_not_starved() -> Outcome {
     })
 }
 
+/// ORG3 (KERNEL-V1-SPEC 4.6 item 4, "a busy system cannot starve the collector"): a CPU-bound thread of the default priority runs on every hart, the collector
+/// below them. Garbage is made until a pass is asked for, and the pass must end within three seconds; then the level of memory is taken to LOW with a pressure object
+/// held, and the object must show it within three seconds (the collector's unit brings it there). Without the timer tick's lift neither would happen while the hogs
+/// run. (Negative controls: the kernel features `fault-collector-no-boost` and `fault-collector-no-tick-arm`, in `make os-boot-test-smp-neg`.)
+fn collector_is_not_starved() -> Outcome {
+    settle_collector()?;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let harts = hart_count(res).max(1) as usize;
+    let root = root_job()?;
+    let hogjob = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
+    let level_of = |h: u64| -> u32 { sys::object_signals(h).a1 as u32 & PRESSURE_ALL };
+    HOG_STOP.store(0, Ordering::SeqCst);
+    let mut hogs = [0u64; 8];
+    let mut made = 0usize;
+    let mut vmos: Vec<u64> = Vec::new();
+    let r = (|| -> Outcome {
+        // (the pass: the level is NORMAL, so only the garbage asks)
+        for slot in hogs.iter_mut().take(harts.min(8)) {
+            *slot = new_thread(hog_main, 0)?;
+            made += 1;
+        }
+        let (began, ended, lifts) = (
+            sys::debug_stat(320),
+            sys::debug_stat(324),
+            sys::debug_stat(368),
+        );
+        let mut rounds = 0u64;
+        while sys::debug_stat(367) == 0 && sys::debug_stat(320) == began {
+            ensure!(
+                rounds < 400,
+                "no pass was asked for after {rounds} rounds of garbage"
+            );
+            make_cycle()?;
+            rounds += 1;
+        }
+        // (one sleep of 300 ms, not a poll: a poll's naps would make timer ticks of their own on the harts, which would lift the thread whether or not the timer is armed for
+        // the bound. 300 ms is fifteen times the bound.)
+        let t0 = sys::clock_get();
+        static WORD: AtomicU32 = AtomicU32::new(0);
+        sys::futex_wait(WORD.as_ptr(), 0, t0 + 300);
+        println!(
+            "collector_is_not_starved: {} passes ended in {} ms beside {made} hogs ({} lifts)",
+            sys::debug_stat(324) - ended,
+            sys::clock_get() - t0,
+            sys::debug_stat(368) - lifts
+        );
+        ensure!(
+            sys::debug_stat(324) > ended && sys::debug_stat(367) == 0,
+            "the collector's pass ended though every hart runs a thread above it (began {} ended {} asked {} lifts {})",
+            sys::debug_stat(320) - began,
+            sys::debug_stat(324) - ended,
+            sys::debug_stat(367),
+            sys::debug_stat(368) - lifts
+        );
+        // (the pressure object: the level is taken to LOW, and the thread brings the object to it)
+        let marks = (sys::debug_stat(281), sys::debug_stat(284));
+        let low_at = (marks.1 + marks.0) / 2;
+        for _ in 0..64 {
+            if sys::debug_stat(280) >= 1 {
+                break;
+            }
+            let mut pages = sys::debug_stat(285).saturating_sub(low_at) + 1;
+            loop {
+                let v = sys::vmo_create_in(pages, hogjob);
+                match st(v) {
+                    Some(S::Ok) => {
+                        vmos.push(v.a1 as u64);
+                        break;
+                    }
+                    Some(_) if pages > 1 => pages /= 2,
+                    other => ensure!(false, "a create of {pages} pages: {other:?}"),
+                }
+            }
+        }
+        ensure!(sys::debug_stat(280) >= 1, "the level did not reach LOW");
+        let t1 = sys::clock_get();
+        // (one wait for the signal, for the same reason)
+        let w = sys::object_wait(p, sig::PRESSURE_LOW, t1 + 3000);
+        println!(
+            "collector_is_not_starved: the pressure object showed LOW after {} ms beside {made} hogs ({:?})",
+            sys::clock_get() - t1,
+            st(w)
+        );
+        ensure_eq!(
+            level_of(p),
+            sig::PRESSURE_LOW,
+            "a pressure object shows the level though every hart runs a thread above the collector"
+        );
+        Ok(())
+    })();
+    HOG_STOP.store(1, Ordering::SeqCst);
+    for v in vmos.drain(..) {
+        sys::handle_close(v);
+    }
+    for &h in hogs.iter().take(made) {
+        let _ = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(h);
+    }
+    sys::handle_close(p);
+    sys::handle_close(hogjob);
+    sys::handle_close(root);
+    sys::handle_close(res);
+    r?;
+    settle_collector()
+}
+
 static CHURN_RES: AtomicU64 = AtomicU64::new(0);
 static CHURN_DONE: AtomicU32 = AtomicU32::new(0);
 static CHURN_FAILED: AtomicU32 = AtomicU32::new(0);
@@ -46811,6 +46918,7 @@ pub fn app_main() -> i32 {
         ),
         ("iodomain_destroy_terminates", iodomain_destroy_terminates),
         ("device_worker_is_not_starved", device_worker_is_not_starved),
+        ("collector_is_not_starved", collector_is_not_starved),
         (
             "pci_virtio_blk_reads_through_the_iommu",
             pci_virtio_blk_reads_through_the_iommu,
