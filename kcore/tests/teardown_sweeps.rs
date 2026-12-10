@@ -117,7 +117,10 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
             if reg.sweep_active() {
                 let _ = reg.collecting(|cx| sweep.step(cx, budget));
             } else if reg.pass_wanted() {
-                assert!(sweep.begin(reg.shared(), &roots(&living)), "{ctx}: no pass ran");
+                assert!(
+                    sweep.begin(reg.shared(), &roots(&living)),
+                    "{ctx}: no pass ran"
+                );
             }
             if reg.sweep_epoch() > mark && !reg.sweep_active() {
                 for &id in &actors[i].cycle {

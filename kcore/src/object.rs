@@ -1000,6 +1000,7 @@ impl<T: Object> Shared<T> {
     }
 
     /// The same, with a table of `cap` observer records holding this one's (growth of the table, while the registry is its only owner).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the observer table grows while the registry is its only owner)
     fn with_recs(&self, cap: usize) -> Shared<T> {
         Shared {
             cells: self.cells.clone(),
@@ -1714,6 +1715,10 @@ impl<T: Object> Shared<T> {
             Phase::Inflight => return self.shade_inflight(id),
             Phase::Marking | Phase::Freeing => {}
         }
+        // (the negative control: the barrier marks nothing while a sweep marks, so a handle that moves after its holder was followed is never seen)
+        if cfg!(feature = "fault-shade-no-grey") {
+            return;
+        }
         let epoch = self.epoch();
         if self.cells.published(id.index) != Some(id.gen) {
             return;
@@ -2318,8 +2323,9 @@ impl<T: Object> Registry<T> {
             ..
         } = self;
         let bracket = *bracket;
-        let credit =
-            |job: JobId, bytes: usize, record: u64| credit_now(ledger.as_ref(), bracket, job, bytes, record);
+        let credit = |job: JobId, bytes: usize, record: u64| {
+            credit_now(ledger.as_ref(), bracket, job, bytes, record)
+        };
         let unlist = |job: JobId, id: ObjId| {
             if let Some(l) = ledger.as_ref() {
                 l.pressure_remove(job, id);
@@ -2529,11 +2535,7 @@ impl<T: Object> Registry<T> {
 
     /// What a collector's unit over this registry reaches: [`Reach`], the installed dying list and the section's answer (the host's worlds step a pass or a
     /// sweep with the registry's own, as a call's section does; the kernel's collector brings its own list and answer, with no registry).
-    pub fn collecting<R>(
-        &mut self,
-        ans: &mut Answer,
-        f: impl FnOnce(&mut Cx<'_, T>) -> R,
-    ) -> R {
+    pub fn collecting<R>(&mut self, ans: &mut Answer, f: impl FnOnce(&mut Cx<'_, T>) -> R) -> R {
         let Registry {
             dying,
             shared,
@@ -2722,18 +2724,23 @@ impl<T: Object> Shared<T> {
     /// The trigger's mark after a pass (OD37 as OSP6 has it): twice what the trigger counts, at least `SWEEP_MIN`, never so close to the cap that every
     /// creation asks while the objects are all reachable (the promised objects take their room from the cap too: T257). The collector's, under its lock.
     pub(crate) fn reset_threshold(&self) {
-        let t = SWEEP_MIN
-            .max(self.trigger_count().saturating_mul(2))
-            .min(self.cap.load(SeqCst).saturating_sub(4).saturating_sub(self.promised.load(SeqCst)));
+        let t = SWEEP_MIN.max(self.trigger_count().saturating_mul(2)).min(
+            self.cap
+                .load(SeqCst)
+                .saturating_sub(4)
+                .saturating_sub(self.promised.load(SeqCst)),
+        );
         self.pass.set_threshold(t);
     }
 
     /// Keep the threshold below the cap it was made for (boot, a test kernel's lowered cap).
     pub(crate) fn clamp_threshold(&self) {
-        let t = self
-            .pass
-            .threshold()
-            .min(self.cap.load(SeqCst).saturating_sub(4).saturating_sub(self.promised.load(SeqCst)));
+        let t = self.pass.threshold().min(
+            self.cap
+                .load(SeqCst)
+                .saturating_sub(4)
+                .saturating_sub(self.promised.load(SeqCst)),
+        );
         self.pass.set_threshold(t);
     }
 
@@ -2891,7 +2898,7 @@ impl<T: Object> Shared<T> {
 
     /// A pass or a sweep begins (KSC6): whatever asked for one before this moment is covered by it (the flag is cleared **with a swap**, in the step that begins
     /// the pass: a request stored before it is covered, one stored after it stays for the next), and the events it will see are noted.
-    pub(crate) fn pass_begins(&self) {
+    pub fn pass_begins(&self) {
         let _ = self.pass.take_wanted();
         self.pass.set_began_at(self.events());
         self.pass.begin_lift();
@@ -2907,7 +2914,7 @@ impl<T: Object> Shared<T> {
 
     /// A pass finished, having freed `freed` objects: the events it covered are covered, and a creation that waited for it may answer if the retry fails again. (A pass
     /// that ended unfinished for want of memory, T177, covers nothing: it only counts, in `unfinished`.)
-    pub(crate) fn pass_ended(&self, freed: usize) {
+    pub fn pass_ended(&self, freed: usize) {
         self.pass.ended(freed);
     }
 

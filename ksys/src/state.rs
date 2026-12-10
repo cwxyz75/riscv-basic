@@ -200,10 +200,9 @@ impl UserState {
             job_heads,
         };
         let shared = procs.shared().clone();
-        kcore::ipc::Kobjs::new(reg, sec).collecting(|cx| {
-            crate::collect::sweep_slice(col, cx, &shared, Some(&k), budget)
-        })
-        .unwrap_or(kcore::object::SweepStep::More)
+        kcore::ipc::Kobjs::new(reg, sec)
+            .collecting(|cx| crate::collect::sweep_slice(col, cx, &shared, Some(&k), budget))
+            .unwrap_or(kcore::object::SweepStep::More)
     }
 
     /// One bounded unit of the collector's work (`collect::unit`), over this state: the host worlds' collector and a creating call's round
@@ -229,9 +228,8 @@ impl UserState {
             job_heads,
         };
         let shared = procs.shared().clone();
-        kcore::ipc::Kobjs::new(reg, sec).collecting(|cx| {
-            crate::collect::unit(col, cx, &shared, Some(&k), role, budget)
-        })
+        kcore::ipc::Kobjs::new(reg, sec)
+            .collecting(|cx| crate::collect::unit(col, cx, &shared, Some(&k), role, budget))
     }
 
     /// The collector's unit (KSC6, OD297 layer 4).
@@ -261,9 +259,8 @@ impl UserState {
             job_heads,
         };
         let shared = procs.shared().clone();
-        kcore::ipc::Kobjs::new(reg, sec).collecting(|cx| {
-            crate::collect::sweep_whole(col, cx, &shared, &k, budget)
-        });
+        kcore::ipc::Kobjs::new(reg, sec)
+            .collecting(|cx| crate::collect::sweep_whole(col, cx, &shared, &k, budget));
     }
 
     /// Every object something outside the registry can still reach: all processes' handles

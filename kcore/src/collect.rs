@@ -99,8 +99,7 @@ impl Words {
         w.ended_at.store(self.ended_at.load(SeqCst), SeqCst);
         w.last_freed.store(self.last_freed.load(SeqCst), SeqCst);
         w.unfinished.store(self.unfinished.load(SeqCst), SeqCst);
-        w.unproductive
-            .store(self.unproductive.load(SeqCst), SeqCst);
+        w.unproductive.store(self.unproductive.load(SeqCst), SeqCst);
         w.lift_asks.store(self.lift_asks.load(SeqCst), SeqCst);
         w.lift_began.store(self.lift_began.load(SeqCst), SeqCst);
         w.lift_served.store(self.lift_served.load(SeqCst), SeqCst);
@@ -117,19 +116,20 @@ impl Words {
         self.threshold.store(t, Ordering::Release);
     }
 
-    /// Is a pass asked for and not begun?
+    /// Is a pass asked for and not begun? (Sequentially consistent, like the swap that sets it and the park word's: the collector's prepare is a store and
+    /// this a load after it, the requester's ask is a store and its kick a load after it; the loom model `collector_sleep` fails with anything weaker.)
     pub fn wanted(&self) -> bool {
-        self.wanted.load(Ordering::Acquire)
+        self.wanted.load(Ordering::SeqCst)
     }
 
     /// Ask for a pass: **one atomic step, no lock** (P10, P11 and the sleep's pair: the caller kicks the collector after its locks). True when the asking is new.
     pub fn want(&self) -> bool {
-        !self.wanted.swap(true, Ordering::AcqRel)
+        !self.wanted.swap(true, Ordering::SeqCst)
     }
 
     /// The step that begins a pass clears the flag with a swap: what asked before it is covered by the pass, what asks after it stays for the next.
-    pub(crate) fn take_wanted(&self) -> bool {
-        self.wanted.swap(false, Ordering::AcqRel)
+    pub fn take_wanted(&self) -> bool {
+        self.wanted.swap(false, Ordering::SeqCst)
     }
 
     /// `events` when the running or last pass began.
@@ -308,7 +308,6 @@ impl Collector {
     }
 }
 
-
 /// Where a pass is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
@@ -410,11 +409,7 @@ impl Pass {
     /// One slice of the running pass, of `budget` units (a cell looked at in a stage, an object followed: what the whole-graph sweep's marker counts, an
     /// object's queue read whole under its lock in one unit): `More`
     /// until the last slice, which says how many objects the pass freed. References an earlier slice left owed are paid first (T206), a bounded number.
-    pub fn step<T: Object>(
-        &mut self,
-        cx: &mut Cx<'_, T>,
-        budget: usize,
-    ) -> SweepStep {
+    pub fn step<T: Object>(&mut self, cx: &mut Cx<'_, T>, budget: usize) -> SweepStep {
         if !self.active() {
             return SweepStep::Done(0);
         }
@@ -498,7 +493,9 @@ impl Pass {
     /// The freeing of cell `i`: doomed when it is still a candidate of this pass (its own function: `step`'s frame stays under the stack bound).
     #[inline(never)]
     fn free_one<T: Object>(&mut self, cx: &mut Cx<'_, T>, i: u32) {
-        if cx.shared().cells().mark(i) == self.epoch | CAND && cx.doom_candidate(i, self.epoch).is_some() {
+        if cx.shared().cells().mark(i) == self.epoch | CAND
+            && cx.doom_candidate(i, self.epoch).is_some()
+        {
             self.freed = self.freed.saturating_add(1);
         }
     }
@@ -553,25 +550,24 @@ impl Pass {
         let cells = shared.cells();
         // (under the object's lock: its count of references, and the in-flight count, which a take-out lowers before its barrier)
         let marked = at_in(cells, i, |slot| {
-                slot.obj.as_ref()?;
-                let refs = slot.refs();
-                let infl =
-                    crate::object::aux_do(cells, i, |a| a.infl.load(SeqCst) & INFL_COUNT)?;
-                if infl == 0 || refs != infl {
-                    return None;
-                }
-                let m = cells.mark(i);
-                if m == epoch || m == epoch | CAND {
-                    return None;
-                }
-                if !cells.cas_mark(i, m, epoch | CAND) {
-                    return None;
-                }
-                shared.mark_replaced(m);
-                crate::object::aux_do(cells, i, |a| a.gc.store(refs, SeqCst));
-                Some(())
-            })
-            .flatten();
+            slot.obj.as_ref()?;
+            let refs = slot.refs();
+            let infl = crate::object::aux_do(cells, i, |a| a.infl.load(SeqCst) & INFL_COUNT)?;
+            if infl == 0 || refs != infl {
+                return None;
+            }
+            let m = cells.mark(i);
+            if m == epoch || m == epoch | CAND {
+                return None;
+            }
+            if !cells.cas_mark(i, m, epoch | CAND) {
+                return None;
+            }
+            shared.mark_replaced(m);
+            crate::object::aux_do(cells, i, |a| a.gc.store(refs, SeqCst));
+            Some(())
+        })
+        .flatten();
         if marked.is_some() {
             self.cands = self.cands.saturating_add(1);
         }
@@ -579,7 +575,8 @@ impl Pass {
 
     /// Is `r` (an id from a queue) a live candidate of this pass now?
     fn is_cand<T: Object>(cx: &Cx<'_, T>, r: crate::object::ObjId, cand: u64) -> bool {
-        cx.shared().cells().published(r.index()) == Some(r.gen()) && cx.shared().cells().mark(r.index()) == cand
+        cx.shared().cells().published(r.index()) == Some(r.gen())
+            && cx.shared().cells().mark(r.index()) == cand
     }
 
     /// The subtract of cell `i`: if it holds a candidate, each entry of its queue that names a candidate takes one from that candidate's trial count.

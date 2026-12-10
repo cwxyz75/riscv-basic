@@ -281,6 +281,9 @@ os-models-objects-inflight:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-takeout-no-shade was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-takeout-no-shade --test inflight_concurrency --target-dir target/neg-shuttle
+	# ORG3: the whole-graph sweep over the registry's shared part alone, beside readers and a writer: the barrier only greys; its control (a barrier that marks nothing)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test sweep_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-shade-no-grey was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-shade-no-grey --test sweep_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-uncounted-holder was not caught by inflight_oracle' cargo test -p kcore --features fault-uncounted-holder --test inflight_oracle --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_oracle' cargo test -p kcore --features fault-copy-no-barrier --test inflight_oracle --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-collect-live-trigger was not caught by collector_model' cargo test -p ksys --features fault-collect-live-trigger --test collector_model --target-dir target/neg-collect
@@ -412,6 +415,12 @@ os-models-shuttle-runs:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-deferred-kick-lost was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-deferred-kick-lost --test deferred_model --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-lift-plain-store was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-lift-plain-store --test deferred_model --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-help-try-running was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-help-try-running --test deferred_model --target-dir target/neg-shuttle
+	# ORG3: the collector's sleep (prepare first) and its lift (asked by atomics, applied by the collector thread alone), with their controls
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test collector_sleep --test collector_lift --test collector_room --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-collector-look-first was not caught by collector_sleep (shuttle)' cargo test -p kcore --release --features fault-collector-look-first --test collector_sleep --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-lift-caller-sets was not caught by collector_lift (shuttle)' cargo test -p kcore --release --features fault-lift-caller-sets --test collector_lift --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-lift-help-sets was not caught by collector_lift (shuttle)' cargo test -p kcore --release --features fault-lift-help-sets --test collector_lift --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-room-read-last-first was not caught by collector_room (shuttle)' cargo test -p kcore --release --features fault-room-read-last-first --test collector_room --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ptab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-vacate-no-wait was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-vacate-no-wait --test ptab_concurrency --target-dir target/neg-shuttle

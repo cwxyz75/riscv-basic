@@ -304,12 +304,7 @@ impl Sweep {
 
     /// The first slot from `from` (below `end`) that holds an object the sweep of `epoch` has not reached (a frame of its own: KT13).
     #[inline(never)]
-    fn next_white<T: Object>(
-        sh: &Shared<T>,
-        from: usize,
-        end: usize,
-        epoch: u64,
-    ) -> Option<usize> {
+    fn next_white<T: Object>(sh: &Shared<T>, from: usize, end: usize, epoch: u64) -> Option<usize> {
         (from..end).find(|&i| {
             let i = i as u32;
             sh.cells().published(i).is_some() && !sh.reached(i, epoch)
@@ -321,7 +316,11 @@ impl Sweep {
     /// memory).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the cursor is below the slot count when used
     fn free_some<T: Object>(&mut self, cx: &mut Cx<'_, T>, left: usize) {
-        let end = cx.shared().cells().len().min(self.cursor.saturating_add(left));
+        let end = cx
+            .shared()
+            .cells()
+            .len()
+            .min(self.cursor.saturating_add(left));
         let epoch = cx.shared().epoch();
         let mut index = self.cursor;
         while index < end {

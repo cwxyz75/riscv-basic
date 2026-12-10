@@ -5096,19 +5096,17 @@ pub fn sync_pressure_view(
             return;
         }
         for &o in batch.iter().take(n) {
-            v.with_pair_settled(o, None, |_, s, _| {
-                match s.obj.as_mut() {
-                    Some(KObj::Pressure(p)) if p.level != level => {
-                        p.level = level;
-                        Settled {
-                            out: Some(()),
-                            changed: true,
-                            asserted: 0,
-                            arrived: None,
-                        }
+            v.with_pair_settled(o, None, |_, s, _| match s.obj.as_mut() {
+                Some(KObj::Pressure(p)) if p.level != level => {
+                    p.level = level;
+                    Settled {
+                        out: Some(()),
+                        changed: true,
+                        asserted: 0,
+                        arrived: None,
                     }
-                    _ => refused(None),
                 }
+                _ => refused(None),
             });
         }
     }

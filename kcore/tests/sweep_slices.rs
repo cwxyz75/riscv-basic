@@ -199,7 +199,7 @@ fn an_object_made_while_a_sweep_runs_is_born_marked() {
     use kcore::ipc::KObj;
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-        let mut sw = Sweep::new();
+    let mut sw = Sweep::new();
     assert!(sw.begin(reg.shared(), &[]));
     // made during marking, with no handle at all: only the birth mark keeps it from being freed as unreachable
     let id = reg.create(KObj::Vmo(0));

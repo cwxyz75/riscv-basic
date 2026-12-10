@@ -195,8 +195,7 @@ impl Model {
         match rng.below(10) {
             // the living process works
             0 | 1 => {
-                let slices =
-                    self.col.slice_count();
+                let slices = self.col.slice_count();
                 let _ = event_create(
                     &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
                     &mut self.us.ktable,
@@ -331,7 +330,10 @@ impl Model {
             _ => {
                 // (the whole-graph sweep (MM10, the reference model the in-flight pass replaced) begins now and then, as the audit's does: it is stepped by the same
                 // units, beside the churn, and never restarts either: negative control `fault-collect-restart`)
-                if rng.below(6) == 0 && !self.col.pass.active() && self.us.sweep_start(&mut self.col) {
+                if rng.below(6) == 0
+                    && !self.col.pass.active()
+                    && self.us.sweep_start(&mut self.col)
+                {
                     self.begins += 1;
                     self.pass_slices = 0;
                 }

@@ -157,9 +157,8 @@ pub(super) fn refused_in_section(n: usize, status: Option<abi::status::Status>) 
 /// section): nothing is idle while a shell is outstanding, and one that no list will ever pay keeps it true (the leak oracle: the checks after it time out and
 /// name it). ORG1, review finding 3.
 pub fn busy() -> bool {
-    obj_shared().is_some_and(|sh| {
-        sh.sweep_active() || sh.pass_wanted() || sh.dying_owed() != (0, 0)
-    })
+    obj_shared()
+        .is_some_and(|sh| sh.sweep_active() || sh.pass_wanted() || sh.dying_owed() != (0, 0))
 }
 
 /// The slices of dying lists the collector and creating calls' rounds paid (`debug_stat` 334), on this hart.
@@ -213,7 +212,10 @@ fn unit_answer(
 }
 
 /// The wakes a unit's answer collected, made with the collector's lock let go (no object lock held), and the answer given back for the next unit.
-fn deliver(shared: &kcore::object::Shared<ipc::KObj>, mut ans: kcore::fbox::FBox<kcore::observe::Answer>) {
+fn deliver(
+    shared: &kcore::object::Shared<ipc::KObj>,
+    mut ans: kcore::fbox::FBox<kcore::observe::Answer>,
+) {
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(thread::wake_many);

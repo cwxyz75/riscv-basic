@@ -37,9 +37,9 @@ mod spaces;
 pub use spaces::{
     call_spaces, clone_source, spawn_target, start_target, Held, Owners, SpaceNeed, Spaces,
 };
+pub mod collect;
 pub mod fence;
 pub mod part;
-pub mod collect;
 mod state;
 pub mod swap;
 mod thread;
