@@ -67,8 +67,10 @@ impl Tab {
     /// `timer_set` on the monotonic clock.
     pub fn set(&mut self, s: u32, hart: usize, now: u64, spec: Spec) -> bool {
         let qs = self.qs.clone();
-        let c = self.body(s).set(&qs, id(s), hart, now, spec);
-        self.ts.cpu_leave(id(s));
+        let t = self.body(s);
+        let was = t.cpu_wait().map(|w| w.subject);
+        let c = t.set(&qs, id(s), hart, now, spec);
+        self.ts.cpu_sync(id(s), was, None, None);
         c
     }
     /// `timer_set` on a CPU clock.
@@ -78,20 +80,23 @@ impl Tab {
         spec: Spec,
         sub: CpuSubject,
     ) -> Result<bool, abi::status::Status> {
-        let plan = self.ts.cpu_plan(id(s), spec, sub)?;
+        let listed = self.body(s).cpu_wait().is_some();
+        let plan = self.ts.cpu_plan(id(s), spec, sub, listed)?;
         let qs = self.qs.clone();
         let t = self.body(s);
+        let was = t.cpu_wait().map(|w| w.subject);
         let c = t.set_cpu(&qs, id(s), spec, plan);
         let w = t.cpu_wait();
-        self.ts.cpu_sync(id(s), w);
+        self.ts.cpu_sync(id(s), was, w, Some(&plan));
         Ok(c)
     }
     pub fn cancel(&mut self, s: u32) -> bool {
         let qs = self.qs.clone();
         let t = self.body(s);
+        let was = t.cpu_wait().map(|w| w.subject);
         let c = t.cancel(&qs, id(s));
         let w = t.cpu_wait();
-        self.ts.cpu_sync(id(s), w);
+        self.ts.cpu_sync(id(s), was, w, None);
         c
     }
     pub fn take(&mut self, s: u32, now: u64) -> (u64, bool) {
@@ -101,9 +106,10 @@ impl Tab {
     pub fn take_on(&mut self, s: u32, hart: usize, now: u64) -> (u64, bool) {
         let qs = self.qs.clone();
         let t = self.body(s);
+        let was = t.cpu_wait().map(|w| w.subject);
         let r = t.take_on(&qs, id(s), hart, now);
         let w = t.cpu_wait();
-        self.ts.cpu_sync(id(s), w);
+        self.ts.cpu_sync(id(s), was, w, None);
         r
     }
     /// What the registry does when a timer's object is destroyed (`TimerSet::destroy`).
@@ -134,16 +140,27 @@ impl Tab {
     }
     /// `cpu_timers_expire`: the CPU list's pop, then each raise and the list after it; the timers raised in `out`.
     pub fn expire_cpu(&mut self, out: &mut [Option<ObjId>]) -> usize {
+        self.expire_cpu_for(kcore::cpuclock::CpuHits::all(), out)
+    }
+    /// `expire_cpu` for the buckets a hit names.
+    pub fn expire_cpu_for(
+        &mut self,
+        hits: kcore::cpuclock::CpuHits,
+        out: &mut [Option<ObjId>],
+    ) -> usize {
         let mut popped = [None::<Popped>; BATCH];
-        let k = self.ts.expire_cpu(&mut popped[..out.len().min(BATCH)]);
+        let k = self
+            .ts
+            .expire_cpu(hits, &mut popped[..out.len().min(BATCH)]);
         let mut n = 0;
         for p in popped.iter().take(k).flatten() {
             let Some(Some(t)) = self.bodies.get_mut(p.obj.to_words()[0] as usize) else {
                 continue;
             };
+            let was = t.cpu_wait().map(|w| w.subject);
             let up = t.raise_cpu(p.gen, p.gone);
             let w = t.cpu_wait();
-            self.ts.cpu_sync(p.obj, w);
+            self.ts.cpu_sync(p.obj, was, w, None);
             if up {
                 out[n] = Some(p.obj);
                 n += 1;

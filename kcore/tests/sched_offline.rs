@@ -332,11 +332,11 @@ fn a_cpu_hit_on_a_hart_that_goes_offline_moves_to_an_online_hart() {
     s.begin_offline(1).unwrap();
     settle(&s, 2, &[false, true]);
     assert!(
-        !s.take_cpu_hit(1),
+        !s.take_cpu_hit(1).any(),
         "the offline hart keeps a hit nobody will take"
     );
     assert!(
-        s.take_cpu_hit(0),
+        s.take_cpu_hit(0).any(),
         "the hit was lost when its hart went offline"
     );
 }

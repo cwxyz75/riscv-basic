@@ -66,9 +66,15 @@ pub(super) fn init() {
 
 /// The hot calls' timer set over the kernel's queues (boot, once, from `timers::init`, before any timer is made): the share of the queues the
 /// registry's set holds too.
-pub(super) fn set_timer_queues(qs: alloc::sync::Arc<kcore::timer::Queues>) {
+pub(super) fn set_timer_queues(
+    qs: alloc::sync::Arc<kcore::timer::Queues>,
+    cpu: alloc::sync::Arc<kcore::timer::CpuTimers>,
+) {
     let mut set = kcore::timer::TimerSet::new();
     if set.set_queues(qs).is_ok() {
+        // (the CPU list and the scheduler's clocks: the timer interrupt's CPU expiry runs over this set, with no `OBJ0`, K19)
+        set.set_cpu_timers(cpu);
+        set.set_cpu_source(crate::thread::cpu_source());
         let t = alloc::boxed::Box::leak(alloc::boxed::Box::new(set));
         HOT_TIMERS.store(t, Ordering::Release);
     }

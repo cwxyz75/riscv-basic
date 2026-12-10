@@ -415,6 +415,15 @@ pub struct CpuPlan {
     sub: Subject,
     reached: bool,
     keeps: bool,
+    /// A place in the CPU list was taken for the timer (counted, and room made in its bucket): the sync that follows uses it or gives it back.
+    owes: bool,
+}
+
+impl CpuPlan {
+    /// The subject whose bucket holds the place this plan took, if it took one.
+    pub fn owed(&self) -> Option<Subject> {
+        self.owes.then_some(self.sub)
+    }
 }
 
 /// What an expiry's first step found due: the timer, the generation of its arming, and (for the CPU list) whether its subject is gone.
@@ -1037,16 +1046,390 @@ pub enum CpuSubject {
 
 /// One timer in the CPU list.
 #[derive(Clone, Copy)]
-struct CpuEnt {
+pub struct CpuEnt {
     obj: ObjId,
     w: CpuWait,
 }
 
-/// The registry's part of the timers (`Registry::timers`): its share of the queues, and the CPU list (OF2), changed with the registry under `OBJ0`.
+/// One bucket of the CPU list: its entries, and the places promised to timers whose `timer_set` has planned and not yet synced (their room is made).
+pub struct CpuBucket {
+    ents: Vec<CpuEnt>,
+    owed: usize,
+}
+
+impl CpuBucket {
+    /// A bucket with room for `room` entries (made once, at boot).
+    pub fn with_room(room: usize) -> CpuBucket {
+        CpuBucket {
+            ents: Vec::with_capacity(room),
+            owed: 0,
+        }
+    }
+}
+
+/// The buckets the CPU list is split into (K19), by a hash of the subject.
+pub const CPU_BUCKETS: usize = 64;
+/// The room each bucket is made with at boot: the cap spread over the buckets, rounded up. A bucket that a skewed hash fills grows (by doubling, at a plan, a
+/// point where the call can fail).
+pub const CPU_BUCKET_ROOM: usize = MAX_CPU_TIMERS.div_ceil(CPU_BUCKETS);
+
+/// What the CPU list needs from its locks: run `f` on bucket `bucket` (`< CPU_BUCKETS`) with its `CPUTIMERS` held. The kernel implements it with one
+/// spinlock per bucket (class `Cputimers`, instance = the bucket); the host tests with mutexes (`kcore::stdcells::StdCpuLocks`). **Never two at once**: `f`
+/// takes no bucket's lock, and the scheduler's alarm (`TT`, `RQ`) is written inside it.
+pub trait CpuLocks: Send + Sync {
+    /// Run `f` with the bucket locked.
+    fn with(&self, bucket: usize, f: &mut dyn FnMut(&mut CpuBucket));
+}
+
+/// The bucket a subject's timers are in.
+fn cpu_bucket_of(s: Subject) -> usize {
+    let k = match s {
+        Subject::Thread(t) => t,
+        Subject::Process(tag) => u64::from(tag) ^ 0xA5A5_5A5A_C3C3_3C3C,
+        Subject::None => 0,
+    };
+    // (the top bits of a multiplicative hash: neighbouring ids spread)
+    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % CPU_BUCKETS
+}
+
+/// The CPU list (OF2; K19, ORG2): the timers armed on a CPU clock, in [`CPU_BUCKETS`] buckets by their subject, each under its own `CPUTIMERS`, at most
+/// [`MAX_CPU_TIMERS`] in all (a count admitted by compare-and-swap, so exact). Shared (an `Arc`): the registry's timer set and the timer interrupt hold it, so
+/// a CPU expiry takes the buckets of the subjects whose alarms passed and no registry lock. Each subject's timers are all in its bucket, so its earliest
+/// deadline is computed under that one lock and the scheduler's alarm written under it (two writers of one subject's alarm are ordered by its bucket).
+pub struct CpuTimers {
+    locks: Box<dyn CpuLocks>,
+    /// Entries in the list plus the places promised ([`CpuPlan::owed`]).
+    count: AtomicUsize,
+}
+
+impl CpuTimers {
+    /// An empty list over `locks`.
+    pub fn new(locks: Box<dyn CpuLocks>) -> CpuTimers {
+        CpuTimers {
+            locks,
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    /// Entries and promised places (never more than [`MAX_CPU_TIMERS`] but for a sync that found no place promised).
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    fn with(&self, b: usize, f: &mut dyn FnMut(&mut CpuBucket)) {
+        self.locks.with(b % CPU_BUCKETS, f);
+    }
+
+    /// Take one of the [`MAX_CPU_TIMERS`] places.
+    fn admit(&self) -> bool {
+        let mut n = self.count.load(Ordering::SeqCst);
+        loop {
+            if n >= MAX_CPU_TIMERS {
+                return false;
+            }
+            match self.count.compare_exchange(
+                n,
+                n.saturating_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(m) => n = m,
+            }
+        }
+    }
+
+    fn unadmit(&self, k: usize) {
+        self.count.fetch_sub(k, Ordering::SeqCst);
+    }
+
+    /// A place for a timer about to be armed on `sub`'s clock: counted, and room made in its bucket. QUOTA at the bound, NO_MEMORY if the bucket cannot grow.
+    fn promise(&self, sub: Subject) -> Result<(), Status> {
+        if !self.admit() {
+            return Err(Status::Quota);
+        }
+        let mut ok = true;
+        self.with(cpu_bucket_of(sub), &mut |b| {
+            let need = b.ents.len().saturating_add(b.owed).saturating_add(1);
+            if need > b.ents.capacity()
+                && b.ents
+                    .try_reserve(need.saturating_sub(b.ents.len()))
+                    .is_err()
+            {
+                ok = false;
+            } else {
+                b.owed = b.owed.saturating_add(1);
+            }
+        });
+        if ok {
+            Ok(())
+        } else {
+            self.unadmit(1);
+            Err(Status::NoMemory)
+        }
+    }
+
+    /// Give back a place promised and not used.
+    fn release(&self, sub: Subject) {
+        self.with(cpu_bucket_of(sub), &mut |b| {
+            b.owed = b.owed.saturating_sub(1);
+        });
+        self.unadmit(1);
+    }
+
+    /// The earliest deadline of `subject`'s timers that wait, given to the scheduler (a thread's record, a process's clock). The bucket is held.
+    fn rearm(src: &dyn CpuSource, b: &CpuBucket, subject: Subject) {
+        let at = b
+            .ents
+            .iter()
+            .filter(|e| e.w.subject == subject)
+            .map(|e| e.w.wait)
+            .min()
+            .unwrap_or(NEVER);
+        match subject {
+            Subject::Thread(t) => src.thread_alarm(t, at),
+            Subject::Process(tag) => src.process_alarm(tag, at),
+            Subject::None => {}
+        }
+    }
+
+    /// Take `obj` out of `sub`'s bucket, if it is there, and give the subject its alarm again.
+    fn leave(&self, src: Option<&dyn CpuSource>, obj: ObjId, sub: Subject) {
+        let mut gone = false;
+        self.with(cpu_bucket_of(sub), &mut |b| {
+            if let Some(at) = b.ents.iter().position(|e| e.obj == obj) {
+                let e = b.ents.swap_remove(at);
+                gone = true;
+                if let Some(src) = src {
+                    Self::rearm(src, b, e.w.subject);
+                }
+            }
+        });
+        if gone {
+            self.unadmit(1);
+        }
+    }
+
+    /// After a change to timer `obj` (under its `OBJ`, now let go): `old` the subject its record was under before the change (`None`: none), `new` what it is
+    /// now ([`Timer::cpu_wait`]). The record leaves the old subject's bucket if the subject changed or the timer is no longer armed, and is put in or updated
+    /// in the new one's; the subjects whose timers changed are given their alarms again. `plan`: the place the change promised, used or given back.
+    fn sync(
+        &self,
+        src: Option<&dyn CpuSource>,
+        obj: ObjId,
+        old: Option<Subject>,
+        new: Option<CpuWait>,
+        plan: Option<&CpuPlan>,
+    ) {
+        if let Some(os) = old {
+            if new.map(|w| w.subject) != Some(os) {
+                self.leave(src, obj, os);
+            }
+        }
+        let mut used = false;
+        if let Some(w) = new {
+            let mut added = false;
+            let mut fits = true;
+            self.with(cpu_bucket_of(w.subject), &mut |b| {
+                if let Some(e) = b.ents.iter_mut().find(|e| e.obj == obj) {
+                    e.w = w;
+                } else if plan.is_some_and(|p| p.owes && p.sub == w.subject) {
+                    b.ents.push(CpuEnt { obj, w });
+                    b.owed = b.owed.saturating_sub(1);
+                    used = true;
+                } else if b.ents.try_reserve(1).is_ok() {
+                    // (no place was promised: a record that raced a cancel; counted now, and the expiry's sync takes it out again)
+                    b.ents.push(CpuEnt { obj, w });
+                    added = true;
+                } else {
+                    fits = false;
+                }
+                if let Some(src) = src {
+                    Self::rearm(src, b, w.subject);
+                }
+            });
+            debug_assert!(fits, "a CPU timer with no room in its bucket");
+            if added {
+                self.count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if let Some(p) = plan.filter(|p| p.owes) {
+            if !used {
+                self.release(p.sub);
+            }
+        }
+    }
+
+    /// The first step of a CPU expiry for the buckets `hits` names (every bucket if it names none): the timers whose subject's clock has reached their
+    /// deadline, or whose subject is gone, are popped (their wait goes to [`NEVER`] until the raise syncs them), at most `out.len()` in all. One bucket at a time.
+    fn expire(
+        &self,
+        src: &dyn CpuSource,
+        hits: crate::cpuclock::CpuHits,
+        out: &mut [Option<Popped>],
+    ) -> usize {
+        let mut n = 0usize;
+        let mut done = [usize::MAX; 3];
+        let mut ndone = 0usize;
+        if hits.scan_all() {
+            for bucket in 0..CPU_BUCKETS {
+                if n >= out.len() {
+                    break;
+                }
+                self.scan(src, bucket, out, &mut n);
+            }
+            return n;
+        }
+        for s in hits.subjects() {
+            #[cfg(feature = "fault-cpu-tick-thread-only")]
+            if !matches!(s, Subject::Thread(_)) {
+                continue; // negative control: a process's alarm is never looked at
+            }
+            let bucket = cpu_bucket_of(s);
+            if n >= out.len() || done.iter().take(ndone).any(|&d| d == bucket) {
+                continue;
+            }
+            if let Some(d) = done.get_mut(ndone) {
+                *d = bucket;
+                ndone = ndone.saturating_add(1);
+            }
+            self.scan(src, bucket, out, &mut n);
+        }
+        n
+    }
+
+    /// One bucket's part of an expiry: its due timers are named in `out` from index `*n`.
+    fn scan(&self, src: &dyn CpuSource, bucket: usize, out: &mut [Option<Popped>], n: &mut usize) {
+        self.with(bucket, &mut |b| {
+            for e in b.ents.iter_mut() {
+                if *n >= out.len() {
+                    break;
+                }
+                if e.w.wait == NEVER {
+                    continue;
+                }
+                let now = cpu_of(src, e.w.subject);
+                if now.is_some_and(|now| e.w.wait > now) {
+                    continue;
+                }
+                e.w.wait = NEVER;
+                if let Some(o) = out.get_mut(*n) {
+                    *o = Some(Popped {
+                        obj: e.obj,
+                        gen: e.w.gen,
+                        gone: now.is_none(),
+                    });
+                }
+                *n = n.saturating_add(1);
+            }
+        });
+    }
+
+    /// The subject has ended: its timers leave its bucket and are named in `out` (at most `out.len()`), each to fire once now and be disarmed.
+    fn gone(
+        &self,
+        src: Option<&dyn CpuSource>,
+        subject: Subject,
+        out: &mut [Option<Popped>],
+    ) -> usize {
+        let mut n = 0usize;
+        let mut removed = 0usize;
+        self.with(cpu_bucket_of(subject), &mut |b| {
+            n = 0;
+            removed = 0;
+            let mut i = 0;
+            while n < out.len() {
+                let Some(e) = b.ents.get(i).copied() else {
+                    break;
+                };
+                if e.w.subject != subject {
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                b.ents.swap_remove(i);
+                removed = removed.saturating_add(1);
+                if let Some(o) = out.get_mut(n) {
+                    *o = Some(Popped {
+                        obj: e.obj,
+                        gen: e.w.gen,
+                        gone: true,
+                    });
+                }
+                n = n.saturating_add(1);
+            }
+            if n < out.len() {
+                // (the subject has no timer left: a process's clock keeps no alarm; a thread's record is gone or about to be)
+                if let (Subject::Process(tag), Some(src)) = (subject, src) {
+                    src.process_alarm(tag, NEVER);
+                }
+            }
+        });
+        self.unadmit(removed);
+        n
+    }
+
+    /// What the list keeps of `obj` (the audit; looks in every bucket).
+    fn entry(&self, obj: ObjId) -> Option<CpuWait> {
+        let mut r = None;
+        for bucket in 0..CPU_BUCKETS {
+            self.with(bucket, &mut |b| {
+                if let Some(e) = b.ents.iter().find(|e| e.obj == obj) {
+                    r = Some(e.w);
+                }
+            });
+        }
+        r
+    }
+
+    /// The list's own invariants at rest: each record in the bucket its subject hashes to, none twice, and the count the entries plus the promised places.
+    fn audit(&self) -> Result<(), alloc::string::String> {
+        let mut total = 0usize;
+        let mut seen: Vec<ObjId> = Vec::new();
+        let mut err = None;
+        for bucket in 0..CPU_BUCKETS {
+            self.with(bucket, &mut |b| {
+                total = total.saturating_add(b.ents.len()).saturating_add(b.owed);
+                for e in &b.ents {
+                    if cpu_bucket_of(e.w.subject) != bucket {
+                        err = Some(alloc::format!("timer {:?} is in bucket {bucket}", e.obj));
+                    }
+                    if seen.contains(&e.obj) {
+                        err = Some(alloc::format!("timer {:?} is in the CPU list twice", e.obj));
+                    }
+                    seen.push(e.obj);
+                }
+            });
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if total != self.count() {
+            return Err(alloc::format!(
+                "{total} CPU list records and places, counted {}",
+                self.count()
+            ));
+        }
+        if total > MAX_CPU_TIMERS {
+            return Err(alloc::format!("{total} CPU timers"));
+        }
+        Ok(())
+    }
+}
+
+/// The CPU time of a subject now, if the scheduler still has it.
+fn cpu_of(src: &dyn CpuSource, subject: Subject) -> Option<u64> {
+    match subject {
+        Subject::Thread(t) => src.thread_cpu(t),
+        Subject::Process(tag) => src.process_cpu(tag),
+        Subject::None => None,
+    }
+}
+
+/// The registry's part of the timers (`Registry::timers`): its share of the queues, and its share of the CPU list (OF2).
 pub struct TimerSet {
     queues: Option<Arc<Queues>>,
-    /// The timers armed on a CPU clock (OF2), at most [`MAX_CPU_TIMERS`] (its room is made once, in `new`).
-    cpu: Vec<CpuEnt>,
+    /// The timers armed on a CPU clock (OF2), at most [`MAX_CPU_TIMERS`]: shared with the timer interrupt (K19).
+    cpu: Option<Arc<CpuTimers>>,
     /// The scheduler as the CPU clocks' source (the kernel, once, at boot; the tests give theirs).
     src: Option<&'static dyn CpuSource>,
 }
@@ -1072,12 +1455,26 @@ fn first_queues() -> Option<Arc<Queues>> {
     }
 }
 
+/// The CPU list a new table starts with: in a host test build, over the standard mutexes; in the kernel none until it gives its own (`set_cpu_timers`).
+fn first_cpu() -> Option<Arc<CpuTimers>> {
+    #[cfg(feature = "std-cells")]
+    {
+        Some(Arc::new(CpuTimers::new(Box::new(
+            crate::stdcells::StdCpuLocks::new(),
+        ))))
+    }
+    #[cfg(not(feature = "std-cells"))]
+    {
+        None
+    }
+}
+
 impl TimerSet {
     /// An empty table.
     pub fn new() -> TimerSet {
         TimerSet {
             queues: first_queues(),
-            cpu: Vec::with_capacity(MAX_CPU_TIMERS),
+            cpu: first_cpu(),
             src: None,
         }
     }
@@ -1089,6 +1486,16 @@ impl TimerSet {
         }
         self.queues = Some(qs);
         Ok(())
+    }
+
+    /// Give the table the CPU list the timer interrupt shares (the kernel, once, at boot, over its `CPUTIMERS` locks).
+    pub fn set_cpu_timers(&mut self, c: Arc<CpuTimers>) {
+        self.cpu = Some(c);
+    }
+
+    /// The CPU list (`None` before the kernel gave it).
+    pub fn cpu_timers(&self) -> Option<&Arc<CpuTimers>> {
+        self.cpu.as_ref()
     }
 
     /// The host tests' queues for `harts` harts (at least 1, at most [`MAX_HARTS`]), over the standard mutexes: before any timer is made.
@@ -1122,7 +1529,7 @@ impl TimerSet {
 
     /// Timers armed on a CPU clock.
     pub fn cpu_armed(&self) -> usize {
-        self.cpu.len()
+        self.cpu.as_ref().map_or(0, |c| c.count())
     }
 
     /// Room for a new timer (`Queues::reserve_one`); NO_MEMORY without queues.
@@ -1139,8 +1546,8 @@ impl TimerSet {
 
     /// The timer `obj` (whose body is `t`, taken out of the registry) is destroyed: it leaves the CPU list and its queue, and its room is given back. Nothing
     /// allocates. A pop that named it finds no object to raise.
-    pub fn destroy(&mut self, obj: ObjId, t: &Timer) {
-        self.cpu_leave(obj);
+    pub fn destroy(&self, obj: ObjId, t: &Timer) {
+        self.cpu_sync(obj, t.cpu_wait().map(|w| w.subject), None, None);
         if let Some(q) = &self.queues {
             t.destroy(q, obj);
         }
@@ -1148,81 +1555,57 @@ impl TimerSet {
 
     // ---- OF2: timers on the CPU clock of a thread or of a process
 
-    /// The CPU time of a subject now, if the scheduler still has it.
-    fn cpu_of_subject(&self, subject: Subject) -> Option<u64> {
-        match subject {
-            Subject::Thread(t) => self.src?.thread_cpu(t),
-            Subject::Process(tag) => self.src?.process_cpu(tag),
-            Subject::None => None,
+    /// After a change to timer `obj` (under its `OBJ`, let go): `old` the subject its CPU record was under before the change (its [`Timer::cpu_wait`] then),
+    /// `new` what it is after. The record follows (in while it is armed on a CPU clock, out otherwise), and the subjects whose timers changed are given their
+    /// alarms again. `plan`: the `cpu_plan` of a `timer_set` that promised a place. One bucket's lock at a time.
+    pub fn cpu_sync(
+        &self,
+        obj: ObjId,
+        old: Option<Subject>,
+        new: Option<CpuWait>,
+        plan: Option<&CpuPlan>,
+    ) {
+        if let Some(c) = &self.cpu {
+            c.sync(self.src, obj, old, new, plan);
         }
     }
 
-    /// The subject's alarm again: the earliest deadline of its timers in the CPU list that are waiting ([`NEVER`] if none), given to the scheduler (a
-    /// thread's record, a process's clock). Bounded: the list has at most [`MAX_CPU_TIMERS`] entries.
-    fn cpu_rearm(&self, subject: Subject) {
-        let Some(src) = self.src else { return };
-        let at = self
-            .cpu
-            .iter()
-            .filter(|e| e.w.subject == subject)
-            .map(|e| e.w.wait)
-            .min()
-            .unwrap_or(NEVER);
-        match subject {
-            Subject::Thread(t) => src.thread_alarm(t, at),
-            Subject::Process(tag) => src.process_alarm(tag, at),
-            Subject::None => {}
-        }
-    }
-
-    /// Take `obj` out of the CPU list, if it is in it, and give its subject its alarm again.
-    pub fn cpu_leave(&mut self, obj: ObjId) {
-        let Some(at) = self.cpu.iter().position(|e| e.obj == obj) else {
-            return;
-        };
-        let e = self.cpu.swap_remove(at);
-        self.cpu_rearm(e.w.subject);
-    }
-
-    /// After a change to timer `obj` (under its `OBJ`, `w` its [`Timer::cpu_wait`] after it): the CPU list follows it (in while it is armed on a CPU clock,
-    /// out otherwise), and the subjects whose timers changed are given their alarms again. Room was checked by `cpu_plan`.
-    pub fn cpu_sync(&mut self, obj: ObjId, w: Option<CpuWait>) {
-        let at = self.cpu.iter().position(|e| e.obj == obj);
-        match (at, w) {
-            (None, None) => {}
-            (Some(_), None) => self.cpu_leave(obj),
-            (Some(i), Some(w)) => {
-                let old = self.cpu.get(i).map(|e| e.w.subject);
-                if let Some(e) = self.cpu.get_mut(i) {
-                    e.w = w;
-                }
-                if old.is_some_and(|s| s != w.subject) {
-                    if let Some(s) = old {
-                        self.cpu_rearm(s);
+    /// The timer `obj` is gone (its object was destroyed while an expiry had popped it): its record, if the list still has it, is taken out, looking in every bucket
+    /// (a rare path: a destruction's own sync usually did it).
+    pub fn cpu_forget(&self, obj: ObjId) {
+        let Some(c) = &self.cpu else { return };
+        for bucket in 0..CPU_BUCKETS {
+            let mut gone = false;
+            c.with(bucket, &mut |b| {
+                if let Some(at) = b.ents.iter().position(|e| e.obj == obj) {
+                    let e = b.ents.swap_remove(at);
+                    gone = true;
+                    if let Some(src) = self.src {
+                        CpuTimers::rearm(src, b, e.w.subject);
                     }
                 }
-                self.cpu_rearm(w.subject);
-            }
-            (None, Some(w)) => {
-                if self.cpu.len() < MAX_CPU_TIMERS {
-                    self.cpu.push(CpuEnt { obj, w });
-                } else {
-                    debug_assert!(
-                        false,
-                        "a CPU timer with no room in the list (cpu_plan checks it)"
-                    );
-                }
-                self.cpu_rearm(w.subject);
+            });
+            if gone {
+                c.unadmit(1);
+                return;
             }
         }
     }
 
     /// `timer_set` on a CPU clock, before the timer `obj` changes: the deadline is **absolute CPU time of the subject** (what `object_get_info` shows as the
     /// subject's `cpu_ns`). Works out whether the subject's clock has reached it (a subject that has ended counts as reached: the rule of `subject_gone`), and
-    /// whether the timer will wait in the CPU list. INVALID_ARGS without a CPU source or for a clock that is not a CPU clock; QUOTA when [`MAX_CPU_TIMERS`]
-    /// timers are armed already and this one would be one more. Nothing changes.
-    pub fn cpu_plan(&self, obj: ObjId, spec: Spec, subject: CpuSubject) -> Result<CpuPlan, Status> {
-        let Some(src) = self.src else {
+    /// whether the timer will wait in the CPU list, and if so (and `listed` is false: it holds no place yet) takes a place for it. INVALID_ARGS without a CPU
+    /// source or for a clock that is not a CPU clock; QUOTA when [`MAX_CPU_TIMERS`] timers are armed already and this one would be one more; NO_MEMORY if the
+    /// subject's bucket cannot grow. Nothing else changes. The place is used or given back by the `cpu_sync` that follows (`plan`).
+    pub fn cpu_plan(
+        &self,
+        obj: ObjId,
+        spec: Spec,
+        subject: CpuSubject,
+        listed: bool,
+    ) -> Result<CpuPlan, Status> {
+        let _ = obj;
+        let (Some(src), Some(cpu)) = (self.src, self.cpu.as_ref()) else {
             return Err(Status::InvalidArgs);
         };
         if spec.clock == abi::timer::CLOCK_MONOTONIC {
@@ -1237,93 +1620,43 @@ impl TimerSet {
         // refuse it)
         let now = (spec.deadline != NEVER).then(|| {
             src.sync();
-            self.cpu_of_subject(sub)
+            cpu_of(src, sub)
         });
         let reached = now.is_some_and(|n| n.is_none_or(|n| spec.deadline <= n));
         // (a periodic timer on a live subject whose deadline is reached fires now and stays armed: it keeps its place and its next periods, as on the monotonic clock)
         let keeps = reached && spec.period != 0 && now.is_some_and(|n| n.is_some());
         let waits = spec.deadline != NEVER && (!reached || keeps);
-        let listed = self.cpu.iter().any(|e| e.obj == obj);
-        if waits && !listed && self.cpu.len() >= MAX_CPU_TIMERS {
-            return Err(Status::Quota);
+        let owes = waits && !listed;
+        if owes {
+            cpu.promise(sub)?;
         }
         Ok(CpuPlan {
             sub,
             reached,
             keeps,
+            owes,
         })
     }
 
-    /// The first step of a CPU expiry (a hart whose charge found a CPU clock at its alarm, OF2): the timers in the CPU list whose subject's clock has reached
-    /// their deadline, or whose subject is gone, are popped (their wait goes to [`NEVER`] until the raise syncs them), at most `out.len()` (KW1), and named in
-    /// `out`. Returns how many; a full batch means more may be due (the caller raises the hart's hit again). The second step is [`Timer::raise_cpu`] under
-    /// each timer's `OBJ`, then `cpu_sync`. Allocates nothing; no scheduler call but the thread reads.
-    pub fn expire_cpu(&mut self, out: &mut [Option<Popped>]) -> usize {
-        if self.src.is_none() {
-            return 0;
+    /// The first step of a CPU expiry (a hart whose charge found CPU clocks at their alarms, OF2): the timers whose subject's clock has reached their deadline,
+    /// or whose subject is gone, are popped (their wait goes to [`NEVER`] until the raise syncs them), at most `out.len()` (KW1), and named in `out`. Only the
+    /// buckets `hits` names are taken, one at a time (all of them if it names none). Returns how many; a full batch means more may be due (the caller raises the
+    /// hart's hit again). The second step is [`Timer::raise_cpu`] under each timer's `OBJ`, then `cpu_sync`. Allocates nothing.
+    pub fn expire_cpu(&self, hits: crate::cpuclock::CpuHits, out: &mut [Option<Popped>]) -> usize {
+        match (self.src, &self.cpu) {
+            (Some(src), Some(c)) => c.expire(src, hits, out),
+            _ => 0,
         }
-        let mut n = 0;
-        for i in 0..self.cpu.len() {
-            if n >= out.len() {
-                break;
-            }
-            let Some(e) = self.cpu.get(i).copied() else {
-                break;
-            };
-            if e.w.wait == NEVER {
-                continue;
-            }
-            let now = self.cpu_of_subject(e.w.subject);
-            if now.is_some_and(|now| e.w.wait > now) {
-                continue;
-            }
-            if let Some(x) = self.cpu.get_mut(i) {
-                x.w.wait = NEVER;
-            }
-            if let Some(o) = out.get_mut(n) {
-                *o = Some(Popped {
-                    obj: e.obj,
-                    gen: e.w.gen,
-                    gone: now.is_none(),
-                });
-            }
-            n = n.saturating_add(1);
-        }
-        n
     }
 
     /// The subject has ended (a thread's last switch, a process's end): every timer set on it leaves the CPU list and is named in `out`, at most `out.len()`
     /// of them, to fire once now and be disarmed ([`Timer::raise_gone`]). Returns how many; **a full `out` means more may remain**: call again. This is the one
     /// rule for a subject that goes away: a waiter on the timer wakes, and the timer never fires again (no more CPU time can pass). Bounded by `out.len()`;
-    /// allocates nothing.
-    pub fn subject_gone(&mut self, subject: Subject, out: &mut [Option<Popped>]) -> usize {
-        let mut n = 0;
-        let mut i = 0;
-        while n < out.len() {
-            let Some(e) = self.cpu.get(i).copied() else {
-                break;
-            };
-            if e.w.subject != subject {
-                i = i.saturating_add(1);
-                continue;
-            }
-            self.cpu.swap_remove(i);
-            if let Some(o) = out.get_mut(n) {
-                *o = Some(Popped {
-                    obj: e.obj,
-                    gen: e.w.gen,
-                    gone: true,
-                });
-            }
-            n = n.saturating_add(1);
-        }
-        if n < out.len() {
-            // (the subject has no timer left: a process's clock keeps no alarm; a thread's record is gone or about to be)
-            if let (Subject::Process(tag), Some(src)) = (subject, self.src) {
-                src.process_alarm(tag, NEVER);
-            }
-        }
-        n
+    /// allocates nothing; takes the subject's bucket alone.
+    pub fn subject_gone(&self, subject: Subject, out: &mut [Option<Popped>]) -> usize {
+        self.cpu
+            .as_ref()
+            .map_or(0, |c| c.gone(self.src, subject, out))
     }
 
     /// The time timer `t`'s own clock shows now: `mono` for the monotonic clock, the subject's CPU time for a CPU clock (with the accounts brought up to date).
@@ -1335,12 +1668,12 @@ impl TimerSet {
             src.sync();
         }
         // (a timer whose subject has ended is not armed: nothing reads the time of its clock)
-        self.cpu_of_subject(t.subject).unwrap_or(0)
+        self.src.and_then(|src| cpu_of(src, t.subject)).unwrap_or(0)
     }
 
     /// What the CPU list keeps of `obj` (the audit).
     pub fn cpu_entry(&self, obj: ObjId) -> Option<CpuWait> {
-        self.cpu.iter().find(|e| e.obj == obj).map(|e| e.w)
+        self.cpu.as_ref()?.entry(obj)
     }
 
     /// The table's own invariants: the queues' (`Queues::audit`), and the CPU list's bound and that it names each timer once. (That each timer's entry and
@@ -1349,18 +1682,8 @@ impl TimerSet {
         if let Some(q) = &self.queues {
             q.audit()?;
         }
-        if self.cpu.len() > MAX_CPU_TIMERS {
-            return Err(alloc::format!("{} CPU timers", self.cpu.len()));
-        }
-        for (i, e) in self.cpu.iter().enumerate() {
-            if self
-                .cpu
-                .iter()
-                .skip(i.saturating_add(1))
-                .any(|x| x.obj == e.obj)
-            {
-                return Err(alloc::format!("timer {:?} is in the CPU list twice", e.obj));
-            }
+        if let Some(c) = &self.cpu {
+            c.audit()?;
         }
         Ok(())
     }
