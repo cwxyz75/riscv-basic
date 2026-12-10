@@ -381,6 +381,11 @@ impl Answer {
         self.owed = false;
     }
 
+    /// The threads named so far are forgotten (they were woken: what the answer collects next is the next wakes').
+    pub fn clear_threads(&mut self) {
+        self.notify.threads.clear();
+    }
+
     /// Notes of removed handles that found no room (zero in a correct kernel).
     pub fn gone_short(&self) -> u32 {
         self.gone_short

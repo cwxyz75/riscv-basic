@@ -398,6 +398,7 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
 #[inline(never)]
 fn finish_without_cx(ans: &mut Answer) {
     drop(ans.take_gone());
+    ans.clear_threads(); // (`deliver` woke these: only the wakes the destructions collect next are made here)
     let Some(reg) = super::registry() else { return };
     let mut dying = thread::dying_get();
     reg.release_owed_later(ans, &mut dying);

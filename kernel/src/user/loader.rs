@@ -249,7 +249,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             }
             return false;
         };
-        // (the kernel's table stays locked across the move: the collector's root walk never finds the handle in neither table)
+        // (the kernel's table stays locked across the move: the collector's root step cannot pass between the removal and the insert; the removal shades the object, SW1)
         let mut kt = s.ktable.lock();
         let entry = kt
             .remove_for_transfer(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), process_end)
