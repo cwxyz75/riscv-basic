@@ -609,22 +609,28 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let device = u32::try_from(a[1]).ok();
     let r = loop {
         let seen = e.device_completions();
-        let r = create_in(e, a, payer);
+        let mut probe = Probe::default();
+        let r = create_in(e, a, payer, &mut probe);
+        let (made, epoch) = (probe.made, probe.epoch);
+        // (a refusal after the domain was made is the create's own failure, its domain already destroyed: final, or the create's own destruction would move the count it looks at)
         let refused = match &r {
-            Err((s, _, _)) => Some(*s),
-            Ok(_) => None,
+            Err((s, _, _)) if !made && matches!(s, Status::BadState | Status::NoMemory) => Some(*s),
+            _ => None,
         };
-        let waits = refused.is_some_and(|s| matches!(s, Status::BadState | Status::NoMemory))
-            && e.iommu(|st, _, _, _| match refused {
-                Some(Status::BadState) => device.is_some_and(|d| st.destroying_on(d)),
-                _ => st.unfinished(),
-            });
-        // (a destruction that ended between the refusal and the look above, on a slow host, shows as neither: the refusal was of a state that is gone, and a
-        // completion since `seen` says so. Look again: a refusal that stands has no completion between it and the next look, so this ends)
-        if !waits
-            && matches!(refused, Some(Status::BadState | Status::NoMemory))
-            && e.device_completions() != seen
-        {
+        // (one section: the store's own count of what has ended is read with the look, so no end of a destruction falls between them unseen. The worker's count of
+        // completions follows a destruction's end by a release and more, so it alone would leave a gap, the second hand-started smoke's refusal)
+        let (waits, moved) = match refused {
+            None => (false, false),
+            Some(s) => e.iommu(|st, _, _, _| {
+                let waits = match s {
+                    Status::BadState => device.is_some_and(|d| st.destroying_on(d)),
+                    _ => st.unfinished(),
+                };
+                (waits, st.epoch() != epoch)
+            }),
+        };
+        // (a refusal of a state that has ended since it was made: look again. A refusal that stands has no end between it and the next look, so this ends)
+        if !waits && refused.is_some() && (moved || e.device_completions() != seen) {
             continue;
         }
         if !waits {
@@ -638,12 +644,21 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     r
 }
 
-fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer) -> Reply {
+/// What `create_in` saw: the store's epoch at its first look (the same section), and whether it made the domain.
+#[derive(Default)]
+struct Probe {
+    epoch: u64,
+    made: bool,
+}
+
+fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, probe: &mut Probe) -> Reply {
     let job = payer.job();
     let Ok(device) = u32::try_from(a[1]) else {
         return err(Status::InvalidArgs);
     };
-    if e.iommu(|s, _, _, _| s.domain_of(device).is_some()) {
+    let (busy, epoch) = e.iommu(|s, _, _, _| (s.domain_of(device).is_some(), s.epoch()));
+    probe.epoch = epoch;
+    if busy {
         return err(Status::BadState);
     }
     if let Err(x) = e.mem(|m, _| {
@@ -664,6 +679,7 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer) -> Reply {
         let made = s.create(mem, regs, &mut c, device, job);
         (made, c.net)
     });
+    probe.made = made.is_ok();
     // (a made domain holds its MSI table, which its job pays for: the rest of what the store kept is directory pages)
     let msi = i64::from(made.is_ok());
     e.mem(|m, _| settle_own_io(m.jobs(), DIR_PREPAY, net.saturating_sub(msi)));

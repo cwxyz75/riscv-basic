@@ -769,6 +769,10 @@ pub struct IoDomains {
     releasing: u64,
     /// Vector revokes begun whose fence nobody has completed or abandoned yet (`next_revoking`; part of `unfinished`).
     revoking: u64,
+    /// Moves on every change a refused create may have been refused for (a domain leaves its slot, a release or a revoke ends): a create reads it before
+    /// it looks and again in the same section as its look at `unfinished`, so a refusal of a state that has ended since is seen as that, with no gap between
+    /// the state's end and the caller's own count of completions (`epoch`).
+    epoch: u64,
     stats: IoStats,
     window_start: u64,
     window_lines: u32,
@@ -1427,6 +1431,7 @@ impl IoDomains {
             abandons: 0,
             releasing: 0,
             revoking: 0,
+            epoch: 0,
             stats: IoStats::default(),
             window_start: 0,
             window_lines: 0,
@@ -1490,6 +1495,7 @@ impl IoDomains {
     fn take(&mut self, i: usize) -> Option<FBox<Domain>> {
         let slot = self.slots.get_mut(i)?;
         let dom = slot.dom.take()?;
+        self.epoch = self.epoch.wrapping_add(1);
         if slot.gen < u32::MAX {
             slot.gen = slot.gen.wrapping_add(1);
             if let Ok(i) = u32::try_from(i) {
@@ -2841,6 +2847,7 @@ impl IoDomains {
         }
         free_file_frame(dom, index, frames);
         self.revoking = self.revoking.saturating_sub(1);
+        self.epoch = self.epoch.wrapping_add(1);
         self.stats.vectors = self.stats.vectors.saturating_sub(1);
         self.stats.strays = self.stats.strays.saturating_add(strays);
         Ok(Some(strays))
@@ -2867,6 +2874,7 @@ impl IoDomains {
         dom.leaks = true;
         if revoking {
             self.revoking = self.revoking.saturating_sub(1);
+            self.epoch = self.epoch.wrapping_add(1);
         }
         let s = &mut self.stats;
         s.vectors = s.vectors.saturating_sub(1);
@@ -2966,6 +2974,14 @@ impl IoDomains {
     /// The release of a `Detached` from `destroy_complete` has ended (its `finish` ran).
     pub fn destroy_released(&mut self) {
         self.releasing = self.releasing.saturating_sub(1);
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// A count that moves whenever a destruction or a revoke ends a stage a refused create may have been refused for: the slot of a domain freed, a release
+    /// over, a vector revoke ended or abandoned. Read in the same section as `destroying_on` and `unfinished`, it tells a refusal of a state that has gone
+    /// since the create's own look from one that stands (ODV1).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Is a destruction begun and not ended: a domain still detaching (its fence not yet waited for, or waited for by another

@@ -130,6 +130,11 @@ pub struct Host<'m> {
     pub unit_again: bool,
     pub completions: u64,
     pub terminated_raised: u64,
+    /// A second thread's interleaving: before the `n`th (1-based) look at the store from now, the device worker's unit runs in full (the destructions it
+    /// finds are ended on the store's side), with its completions noted late: they are counted at the creator's next wait, or by `release_notes`.
+    pub run_worker_before_iommu: Option<u32>,
+    pub late_notes: u64,
+    pub hold_notes: bool,
 }
 
 impl<'m> IoEnv for Host<'m> {
@@ -173,6 +178,18 @@ impl<'m> IoEnv for Host<'m> {
         &mut self,
         f: impl FnOnce(&mut IoDomains, &IoMem, &mut Self::R, &mut FrameDb) -> T,
     ) -> T {
+        if let Some(n) = self.run_worker_before_iommu {
+            if n <= 1 {
+                self.run_worker_before_iommu = None;
+                self.hold_notes = true;
+                let held = std::mem::replace(&mut self.worker_held, false);
+                self.queue_device_work();
+                self.worker_held = held;
+                self.hold_notes = false;
+            } else {
+                self.run_worker_before_iommu = Some(n - 1);
+            }
+        }
         kcore::order::check_take(kcore::order::After::Iommu);
         let _h = kcore::order::hold(kcore::order::After::Iommu);
         f(&mut self.store, self.io, &mut self.sim, &mut self.w.mm.db)
@@ -267,6 +284,7 @@ impl<'m> IoEnv for Host<'m> {
     }
     fn wait_device_completion(&mut self, seen: u64, _within_ns: u64) {
         self.completion_waits += 1;
+        self.release_notes();
         if self.worker_held {
             // (the worker gets its hart now: it runs what was queued)
             self.worker_held = false;
@@ -281,7 +299,11 @@ impl<'m> IoEnv for Host<'m> {
         }
     }
     fn destruction_ended(&mut self) {
-        self.completions += 1;
+        if self.hold_notes {
+            self.late_notes += 1;
+        } else {
+            self.completions += 1;
+        }
     }
     fn terminated(&mut self, tag: [u64; 2]) {
         if let Some(obj) = ObjId::from_words(tag) {
@@ -372,6 +394,9 @@ impl<'m> Host<'m> {
             unit_again: false,
             completions: 0,
             terminated_raised: 0,
+            run_worker_before_iommu: None,
+            late_notes: 0,
+            hold_notes: false,
         }
     }
 
@@ -487,6 +512,11 @@ impl<'m> Host<'m> {
             self.relax();
         }
         self.w.vmos.drain_all(&mut self.w.mm, &mut self.w.jobs);
+    }
+
+    /// The completions the worker made late (`run_worker_before_iommu`) are noted now.
+    pub fn release_notes(&mut self) {
+        self.completions += std::mem::take(&mut self.late_notes);
     }
 
     /// The harts take their messages and do their work, with no clock tick.
