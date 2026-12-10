@@ -2306,18 +2306,25 @@ pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
 /// another hart is reached by the same kick as a kill), or where it is if it is blocked in a call.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn thread_suspend_call(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
+    let (tid, raised) = locked_state(|s| -> Result<(Tid, bool), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (tid, _) = ksys::thread_suspend(s, me, thread::current(), a[0], thread::is_blocked)
-            .map_err(|e| (e, None, None))?;
+        let (tid, raised) =
+            ksys::thread_suspend(s, me, thread::current(), a[0], thread::is_blocked)
+                .map_err(|e| (e, None, None))?;
         // (KSC2: the suspend's marks are made; the word of the thread's process moves, and the harts that run a thread of it are kicked)
         if let Some(pid) = s.pid_of(tid) {
             if let Some(p) = s.procs.get(&pid) {
                 crate::smp::raise_attention(p.aspace.attention(), pid, true, || ());
             }
         }
-        Ok((None, None))
-    })
+        Ok((tid, raised))
+    })?;
+    if !raised {
+        // (the target was not blocked when it was looked at and may have gone on to block past its look at the flag: the flag is set, so a wake, made with the
+        // object lock let go, makes it look again; see `thread_suspend_hot`)
+        super::wake::wake_id(tid);
+    }
+    Ok((None, None))
 }
 
 /// `thread_resume(thread)` (EX1): lower the count; at 0 the thread runs again (a parked one is woken).

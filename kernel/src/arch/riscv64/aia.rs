@@ -83,6 +83,17 @@ struct Table {
 }
 
 static mut TABLE: Option<Table> = None;
+/// The count of vector routes owed their give-back (`Vectors::owed_gauge`), read with no lock: set once at boot with the table, and only read after.
+static mut OWED: Option<alloc::sync::Arc<core::sync::atomic::AtomicU64>> = None;
+
+/// How many vector routes are owed their give-back (identities to retire, charges to credit), read with no lock (0 without interrupt identities).
+pub fn vec_owed() -> u64 {
+    // SAFETY: `OWED` is written once at boot, before a second hart or a call exists, and only read after; the count is an atomic.
+    let gauge = unsafe { &*core::ptr::addr_of!(OWED) };
+    gauge
+        .as_ref()
+        .map_or(0, |g| g.load(core::sync::atomic::Ordering::SeqCst))
+}
 /// Per interrupt file: the hart has work in its file (an identity to open or to retire). Set under the lock before the message that
 /// says so; the hart takes the lock when it sees it.
 static mut WORK: alloc::vec::Vec<AtomicBool> = alloc::vec::Vec::new();
@@ -207,6 +218,7 @@ pub fn discover(
     };
     // SAFETY: boot code, one hart, before anything reads them.
     unsafe {
+        *core::ptr::addr_of_mut!(OWED) = Some(table.vecs.owed_gauge());
         *core::ptr::addr_of_mut!(TABLE) = Some(table);
         *core::ptr::addr_of_mut!(WORK) = (0..files).map(|_| AtomicBool::new(false)).collect();
         *core::ptr::addr_of_mut!(HART_OF_FILE) =

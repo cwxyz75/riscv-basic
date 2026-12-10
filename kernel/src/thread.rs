@@ -2788,6 +2788,11 @@ pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bo
             crate::user::suspend_blocks();
             crate::user::cow_sync();
             let _ = sched().prepare_block_on(hart());
+            if crate::user::suspend_unrecorded() {
+                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
+                let _ = sched().cancel_block_on(hart());
+                return None;
+            }
             if ready() {
                 let _ = sched().cancel_block_on(hart()); // (a wake that dequeued us after the look is spent: nothing stays prepared)
                 return Some(true);
@@ -2867,6 +2872,11 @@ pub fn wait_deadline_registered(
             // (prepared before registering: the order of 3.7 — under the big lock nothing can interleave, but the
             // protocol is the one the later locks need)
             let _ = sched().prepare_block_on(hart());
+            if crate::user::suspend_unrecorded() {
+                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
+                let _ = sched().cancel_block_on(hart());
+                return None;
+            }
             let mut registered = register();
             if registered == Registered::Met {
                 WAIT_MET.fetch_add(1, Ordering::Relaxed);
@@ -2929,6 +2939,11 @@ pub fn wait_prepared(
         let result = irq::off(|| {
             // (2) prepared, (3) then the look
             let _ = sched().prepare_block_on(hart());
+            if own_part().is_some() && crate::user::suspend_unrecorded() {
+                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
+                let _ = sched().cancel_block_on(hart());
+                return None;
+            }
             if ready() {
                 let _ = sched().cancel_block_on(hart());
                 return Some(true);

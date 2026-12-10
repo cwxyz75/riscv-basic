@@ -101,6 +101,9 @@ pub trait IoEnv {
     /// Deferred work is pending for the device worker (a destruction begun, a vector revoked or placed again, a retire that ended a route): queue its item and
     /// kick it. Legal in any context, takes no lock and allocates nothing (ODV1, `deferred::DEVICE`).
     fn queue_device_work(&mut self);
+    /// How many routes of given-up vectors are owed their give-back (identities to retire, charges to credit): read with no lock, so no take of the interrupt table's is
+    /// on a call's path for it (`Vectors::owed_gauge`). 0 on a machine without interrupt identities.
+    fn vec_owed(&self) -> u64;
     /// How many items or destructions the device worker has completed (a count that only grows): a caller that must wait for it reads this **before** it
     /// looks at what it waits for.
     fn device_completions(&self) -> u64;
@@ -608,12 +611,14 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     // destruction is in progress, no spin. Each look follows a completion, and the destructions are finite (6.3), so the loop ends)
     let device = u32::try_from(a[1]).ok();
     let (mut vec_tries, mut moved_tries) = (0u32, 0u32);
+    // (a refusal is final only when the create that made it began after a look that found nothing in progress: whatever a destruction or a give-back was still to
+    // credit when it was refused had ended by that look, each state looked at in its own section or its own atomic, so no end falls between the refusal and a look
+    // unseen, and the worker's own count of completions, which follows an end by more, is not what decides)
+    let mut clear = false;
     let r = loop {
         let seen = e.device_completions();
-        let vepoch = e.irq(|c, _| c.vecs.epoch()).unwrap_or(0);
-        let mut probe = Probe::default();
-        let r = create_in(e, a, payer, &mut probe);
-        let (made, epoch) = (probe.made, probe.epoch);
+        let mut made = false;
+        let r = create_in(e, a, payer, &mut made);
         let refused = match &r {
             Err((s, _, _)) if matches!(s, Status::BadState | Status::NoMemory | Status::Quota) => {
                 Some(*s)
@@ -623,43 +628,40 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         let Some(s) = refused else {
             break r;
         };
-        // (what a refusal waits for is looked at in the section of the state that holds it, which also says whether it ended since the refusal: the store's own
-        // counts first, then the interrupt table's. The worker's count of completions follows an end by a release and more, so it alone leaves a gap. A BAD_STATE
-        // is of the device's own slot: gone since is a retry, detaching a wait, attached final, whatever else ends elsewhere)
-        let (store_waits, store_moved, slot_gone) = e.iommu(|st, _, _, _| {
-            let detaching = device.is_some_and(|d| st.destroying_on(d));
-            let gone = device.is_some_and(|d| st.domain_of(d).is_none());
-            match s {
-                Status::BadState => (detaching, false, gone),
-                _ => (st.unfinished(), st.epoch() != epoch, false),
-            }
+        if clear && s != Status::BadState {
+            break r;
+        }
+        // (a BAD_STATE is of the device's own slot: gone since is a retry, detaching a wait, attached final, whatever else ends elsewhere)
+        let (store_waits, slot_gone) = e.iommu(|st, _, _, _| match s {
+            Status::BadState => (
+                device.is_some_and(|d| st.destroying_on(d)),
+                device.is_some_and(|d| st.domain_of(d).is_none()),
+            ),
+            _ => (st.unfinished(), false),
         });
         if store_waits {
             // (a destruction of the device's own slot is finite: no bound. A quota or a memory refusal waits for any destruction in progress, which another job's churn can
-            // keep going, and the create's own failure after its domain was made can itself end one: the waits count with the looks again, and the refusal stands at the bound)
+            // keep going, and the create's own failure after its domain was made can itself end one: the waits count with the looks, and the refusal stands at the bound)
             if s != Status::BadState {
                 if moved_tries >= MOVED_RETRIES {
                     break r;
                 }
                 moved_tries = moved_tries.saturating_add(1);
             }
+            clear = false;
             e.queue_device_work();
             e.wait_device_completion(seen, u64::MAX);
             continue;
         }
-        // (a refusal after the domain was made, its object refused, is the create's own failure and its own destruction moved what is counted: it waits for what
-        // is in progress, as above and below, but a count that moved is not a reason to look again. A BAD_STATE then is final: the slot is gone because it was ours)
         if s == Status::BadState {
+            // (after the domain was made the slot is gone because it was ours: final)
             if slot_gone && !made {
                 continue;
             }
             break r;
         }
         // (the routes of vectors given up and not yet credited: a hart's retire may never come, so the wait is bounded, as a grant's)
-        let (vec_waits, vec_moved) = e
-            .irq(|c, _| (c.vecs.settling() > 0, c.vecs.epoch() != vepoch))
-            .unwrap_or((false, false));
-        if vec_waits && vec_tries < GRANT_RETRIES && moved_tries < MOVED_RETRIES {
+        if e.vec_owed() > 0 && vec_tries < GRANT_RETRIES && moved_tries < MOVED_RETRIES {
             e.queue_device_work();
             e.wait_device_completion(seen, GRANT_WAIT_NS);
             if e.device_completions() == seen {
@@ -669,37 +671,26 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
                 // (progress, perhaps another vector's: the budget is for waits that gave nothing, and the looks are bounded as every look is)
                 moved_tries = moved_tries.saturating_add(1);
             }
+            clear = false;
             continue;
         }
-        // (a stage ended since the refusal: look again, a bounded number of times, so a refusal that stands is not made to run for ever by work elsewhere)
-        if !made
-            && (store_moved || vec_moved || e.device_completions() != seen)
-            && moved_tries < MOVED_RETRIES
-        {
-            moved_tries = moved_tries.saturating_add(1);
-            continue;
+        if made {
+            break r;
         }
-        break r;
+        // (nothing in progress at this look: one more create, which begins after it, decides)
+        clear = true;
     };
     release_job(e, payer.job());
     r
 }
 
-/// What `create_in` saw: the store's epoch at its first look (the same section), and whether it made the domain.
-#[derive(Default)]
-struct Probe {
-    epoch: u64,
-    made: bool,
-}
-
-fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, probe: &mut Probe) -> Reply {
+/// `made` is set once the store made the domain: a refusal after is the create's own failure.
+fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, made_one: &mut bool) -> Reply {
     let job = payer.job();
     let Ok(device) = u32::try_from(a[1]) else {
         return err(Status::InvalidArgs);
     };
-    let (busy, epoch) = e.iommu(|s, _, _, _| (s.domain_of(device).is_some(), s.epoch()));
-    probe.epoch = epoch;
-    if busy {
+    if e.iommu(|s, _, _, _| s.domain_of(device).is_some()) {
         return err(Status::BadState);
     }
     if let Err(x) = e.mem(|m, _| {
@@ -720,7 +711,7 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, probe: &mut Probe) 
         let made = s.create(mem, regs, &mut c, device, job);
         (made, c.net)
     });
-    probe.made = made.is_ok();
+    *made_one = made.is_ok();
     // (a made domain holds its MSI table, which its job pays for: the rest of what the store kept is directory pages)
     let msi = i64::from(made.is_ok());
     e.mem(|m, _| settle_own_io(m.jobs(), DIR_PREPAY, net.saturating_sub(msi)));
@@ -1654,6 +1645,7 @@ fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
         let more = e.irq(|c, _| {
             let (job, term) = c.vecs.take_spent_term()?;
             c.jobs.at(|j| iod::credit_vector(j, job));
+            c.vecs.credited();
             Some(term)
         });
         match more {

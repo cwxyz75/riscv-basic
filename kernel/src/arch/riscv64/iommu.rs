@@ -610,6 +610,9 @@ impl ksys::iodomain::IoEnv for Kenv {
     fn queue_device_work(&mut self) {
         crate::deferred::queue_device_unit();
     }
+    fn vec_owed(&self) -> u64 {
+        super::aia::vec_owed()
+    }
     fn device_completions(&self) -> u64 {
         crate::deferred::DEVICE.completions()
     }
@@ -735,6 +738,9 @@ impl ksys::iodomain::IoEnv for WorkEnv {
     }
     fn queue_device_work(&mut self) {
         crate::deferred::queue_device_unit();
+    }
+    fn vec_owed(&self) -> u64 {
+        super::aia::vec_owed()
     }
     fn device_completions(&self) -> u64 {
         crate::deferred::DEVICE.completions()
