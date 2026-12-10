@@ -287,12 +287,11 @@ fn pay(sec: &mut FBox<Section>) {
         thread::dying_put(sec.take_dying());
         return;
     }
-    let mut slices = 0u64;
     let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
     loop {
         let (units, more) = pay_slice(reg, sec);
         if units > 0 {
-            slices = slices.wrapping_add(1);
+            wake::publish_slice();
         }
         if !more && sec.dying().is_empty() {
             break;
@@ -302,9 +301,4 @@ fn pay(sec: &mut FBox<Section>) {
     }
     thread::paying_leave();
     crate::census::set_path_off(was);
-    irq::off(|| {
-        crate::percpu::this()
-            .slices_paid
-            .fetch_add(slices, Ordering::Relaxed)
-    });
 }

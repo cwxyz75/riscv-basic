@@ -323,6 +323,15 @@ pub(crate) fn pay_dying_for_test() {
     let _ = pay_dying_in(true);
 }
 
+/// One slice paid, counted on this hart as it is paid.
+pub(crate) fn publish_slice() {
+    irq::off(|| {
+        crate::percpu::this()
+            .slices_paid
+            .fetch_add(1, Ordering::Relaxed)
+    });
+}
+
 /// The slices paid (each a section of its own), counted on this hart (`PerHart::slices_paid`).
 fn pay_dying_in(force: bool) -> u64 {
     debug_assert!(
@@ -343,6 +352,8 @@ fn pay_dying_in(force: bool) -> u64 {
         let out = locked_state(|s| s.objs().dying_step(kcore::object::RELEASE_UNITS, &mut obj));
         if out.units > 0 {
             slices = slices.wrapping_add(1);
+            // (published as paid, not at the end: a payer that is preempted between slices is seen by `debug_stat` 333 as having paid them)
+            publish_slice();
         }
         if let Some(o) = obj {
             destroyed(o);
@@ -356,11 +367,6 @@ fn pay_dying_in(force: bool) -> u64 {
     }
     thread::paying_leave();
     crate::census::set_path_off(was);
-    irq::off(|| {
-        crate::percpu::this()
-            .slices_paid
-            .fetch_add(slices, Ordering::Relaxed)
-    });
     // (T308: the teardowns kills made from the cleanups ask for, run now that the list is paid: each is its own call's worth of work)
     if DEFERRED_PENDING.load(Ordering::SeqCst) != 0 {
         run_deferred_teardowns();

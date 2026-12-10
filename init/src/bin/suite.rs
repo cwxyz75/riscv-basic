@@ -10992,8 +10992,18 @@ fn handle_close_takes_windows_in_slices() -> Outcome {
     let (paid0, off0) = (sys::debug_stat(333), sys::debug_stat(334));
     let r = sys::handle_close(head.1);
     let mine = windows_of_last_call(); // (the call before it: read before any other call)
-    let (paid, off) = (sys::debug_stat(333) - paid0, sys::debug_stat(334) - off0);
     ensure_eq!(st(r), Some(S::Ok), "close the head");
+    // What the call left owed is paid by whoever runs next, on another hart the collector, and a slice counts when it is paid: read the counts once no one
+    // owes (red ktest 4 harts, run 48587302837: 8 slices read while the collector was still paying the rest of the chain).
+    let until = sys::clock_get() + 30_000;
+    while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
+        ensure!(
+            sys::clock_get() < until,
+            "the chain's references were never paid"
+        );
+        rt::io::nap(2);
+    }
+    let (paid, off) = (sys::debug_stat(333) - paid0, sys::debug_stat(334) - off0);
     // What a close leaves owed is the registry's, not the call's: whichever section runs next pays a slice of it, and on a second hart that is the collector
     // (it sleeps on `owed() > 0`), which takes a preemption point of its own after each slice (`collector::main`). So the call's own windows (`mine`, the
     // slices it paid less the last) are only the part of the chain's windows it paid for; the collector's slices (`off`: a share that varies with the timing,
