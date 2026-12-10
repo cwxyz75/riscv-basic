@@ -2793,8 +2793,8 @@ pub enum Registered {
 }
 
 /// `wait_deadline_private` for a wait whose waker holds no big kernel lock (L14, the futex): the thread **prepares first** and only then
-/// looks at its condition (SCHED-SMP-SPEC 3.7), so a wake that dequeues the thread after the look finds it prepared and is not lost. (Under
-/// the big lock the look could come first, as nothing could interleave; the futex's wake no longer takes it.) A thread that leaves cancels the
+/// looks at its condition (SCHED-SMP-SPEC 3.7), so a wake that dequeues the thread after the look finds it prepared and is not lost. (Every wait now prepares
+/// first, `wait_deadline_registered` too: a waker that takes no big lock, as `thread_resume`'s hot path, can come at any point.) A thread that leaves cancels the
 /// preparation, so it never runs user code with a park word set.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
