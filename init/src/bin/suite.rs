@@ -2545,12 +2545,14 @@ fn switches_and_wakes_take_no_global_lock() -> Outcome {
             SW_PING.store(n, Ordering::SeqCst);
             sys::futex_wake(SW_PING.as_ptr(), 1);
             let mut waited = 0;
-            while SW_PONG.load(Ordering::SeqCst) != n {
-                sys::futex_wait(
-                    SW_PONG.as_ptr(),
-                    SW_PONG.load(Ordering::SeqCst),
-                    sys::clock_get() + 20_000,
-                );
+            loop {
+                // (the word is read once: the wait must name the value that was found to differ. A second load between the look and the wait would take a pong that
+                // came in between as the value to wait out, and sleep through it, the wake already spent: a 20 s timeout, the stall of run 48667964037)
+                let cur = SW_PONG.load(Ordering::SeqCst);
+                if cur == n {
+                    break;
+                }
+                sys::futex_wait(SW_PONG.as_ptr(), cur, sys::clock_get() + 20_000);
                 waited += 1;
                 ensure!(waited < 100_000, "the partner never answered ping {n}");
             }
