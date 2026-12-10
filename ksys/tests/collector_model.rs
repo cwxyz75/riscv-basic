@@ -296,6 +296,12 @@ impl Model {
             }
             // the collector
             _ => {
+                // (the whole-graph sweep (MM10, the reference model the in-flight pass replaced) begins now and then, as the audit's does: it is stepped by the same
+                // units, beside the churn, and never restarts either: negative control `fault-collect-restart`)
+                if rng.below(6) == 0 && !self.pass.active() && self.us.sweep_start() {
+                    self.begins += 1;
+                    self.pass_slices = 0;
+                }
                 let _ = self.unit(false);
                 self.check_teardowns();
             }
