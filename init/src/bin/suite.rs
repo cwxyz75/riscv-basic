@@ -14449,6 +14449,40 @@ fn a_thread_started_suspended_and_resumed_at_once_runs() -> Outcome {
     Ok(())
 }
 
+/// Smoke 4 (run 48520028358, and the first smoke's): a thread made SUSPENDED and resumed by its creator at once, on another hart, is never left asleep in its first
+/// park. Its wait looked at its condition before it prepared to block, and a resume that took no big lock came between the two: its wake found the thread running
+/// and unprepared, was not remembered, and the thread slept with nothing left to wake it (`C`'s chain of a hundred joins stood behind one).
+fn a_thread_made_suspended_and_resumed_at_once_is_never_left_parked() -> Outcome {
+    EX1_EXIT.store(
+        rt::library::entry(rt::abi::syscall::THREAD_EXIT),
+        Ordering::Relaxed,
+    );
+    // (one stack, reused: each thread has ended before the next is made)
+    let top = own_stack()?;
+    let me = me()?;
+    for round in 0..6000u32 {
+        let rec = rt::SpawnArgs {
+            entry: ex1_exit_55 as *const () as usize as u64,
+            flags: rt::abi::spawn::CALLER_STACK | rt::abi::spawn::SUSPENDED,
+            sp: top,
+            ..rt::SpawnArgs::default()
+        };
+        let t = ok(sys::thread_spawn(me, &rec), "thread_spawn")?.a1 as u64;
+        // (a pause that sweeps from nothing to 200 us in steps of half a microsecond, round by round: the resume lands at every point of the new thread's start,
+        // among them the window between its look at "suspended" and its preparing to sleep)
+        let until = sys::clock_ns() + (u64::from(round) * 7919 % 400) * 500;
+        while sys::clock_ns() < until {}
+        ensure_eq!(
+            st(sys::thread_resume(t)),
+            Some(S::Ok),
+            "resume at once, round {round}"
+        );
+        wait_signal(t, sig::TERMINATED, 2000, "a thread resumed at once ended")?;
+        sys::handle_close(t);
+    }
+    Ok(())
+}
+
 /// The refusals, nesting, and a thread blocked in a call.
 fn suspend_and_state_calls_check_their_arguments_and_rights() -> Outcome {
     let (t, _) = ex1_spawn(ex1_spin_a1, 0)?;
@@ -47437,6 +47471,10 @@ pub fn app_main() -> i32 {
         (
             "a_thread_started_suspended_and_resumed_at_once_runs",
             a_thread_started_suspended_and_resumed_at_once_runs,
+        ),
+        (
+            "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked",
+            a_thread_made_suspended_and_resumed_at_once_is_never_left_parked,
         ),
         (
             "a_handler_thread_can_make_a_faulting_store_succeed_and_retry",

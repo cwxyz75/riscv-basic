@@ -1841,6 +1841,12 @@ fn reschedule() {
         0,
         "a switch inside work of no thread"
     );
+    // (a class-N scope, `heap::nofail`, never switches: its count is the hart's, and would follow it to the next thread, smoke 4)
+    debug_assert_eq!(
+        crate::percpu::this().nofail_depth.load(Ordering::Relaxed),
+        0,
+        "a switch inside a `nofail` scope"
+    );
     crate::chaos::point(crate::chaos::Point::Schedule);
     // (WOB2: wakes the section that brought this thread here still owes are made before it goes: the threads they name run before this one sleeps, and no wake is
     // made inside the switch below)
@@ -2863,19 +2869,23 @@ pub fn wait_deadline_registered(
             // big lock between its sections (ASF1, OD290), and what the look found must still hold when the thread registers and sleeps
             crate::user::suspend_blocks();
             crate::user::cow_sync();
-            if ready() {
-                return Some(true);
-            }
-            if now_ns() >= deadline {
-                return Some(false);
-            }
-            // (prepared before registering: the order of 3.7 — under the big lock nothing can interleave, but the
-            // protocol is the one the later locks need)
+            // (**prepared before the look**, the order of SCHED-SMP-SPEC 3.7: the big lock does not hold off a waker that takes none (`thread_resume`'s hot path, a
+            // `thread_interrupt`, a kill's kick), and a wake is never remembered: one that comes between the look and the preparation finds the thread running and
+            // unprepared, and is lost. Smoke 4: the first park of a thread made suspended, resumed by its creator on another hart in that window, slept for good,
+            // with its whole chain of joiners behind it)
             let _ = sched().prepare_block_on(hart());
             if crate::user::suspend_unrecorded() {
                 // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
                 let _ = sched().cancel_block_on(hart());
                 return None;
+            }
+            if ready() {
+                let _ = sched().cancel_block_on(hart()); // (a wake that came after the look is spent: nothing stays prepared)
+                return Some(true);
+            }
+            if now_ns() >= deadline {
+                let _ = sched().cancel_block_on(hart());
+                return Some(false);
             }
             let mut registered = register();
             if registered == Registered::Met {
