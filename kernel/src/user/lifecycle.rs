@@ -373,6 +373,46 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
 /// removed-handle notes of such a slice (K22).
 const TEARDOWN_HANDLES: usize = kcore::observe::SECTION_GONE;
 
+/// One slice of `teardown_objects`'s drain, in its own frame: the removed-handle notes of the slice are on this frame (K22, `TEARDOWN_HANDLES` of them), and it is gone
+/// before the slice's payment (`pay_dying`, whose chain is the deepest a thread's end takes), so the notes' room is not under it (KT13: the stack budget).
+/// `Some(mark)` when the table is drained, with the sweep number read in the section that finished it.
+#[inline(never)]
+fn drain_slice(process: &mut Process) -> Option<u64> {
+    locked_state(|s| {
+        // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
+        let done = process.handles.lock().drain_some(
+            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            TEARDOWN_HANDLES,
+        );
+        if done {
+            if let Some(end) = process.kernel_end.take() {
+                let _ = s
+                    .ktable
+                    .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
+            }
+            // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
+            // for a process whose creator has closed its handle: OD158 (5))
+            if let Some(h) = process.obj.and_then(|o| {
+                ipc::process_take_kernel_hold(
+                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    o,
+                )
+            }) {
+                let _ = s
+                    .ktable
+                    .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), h);
+            }
+            if let Some(end) = process.exc_channel.take() {
+                let _ = s
+                    .ktable
+                    .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
+            }
+            return Some(kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec).sweep_epoch());
+        }
+        None
+    })
+}
+
 #[inline(never)]
 pub(super) fn teardown_objects(process: &mut Process) {
     // (T297 fixer, soak 2026-11-30: a process that never started, with no handle and no end of a kernel channel, drops no reference by ending, so it can
@@ -387,39 +427,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
     // 1. the handles, a slice at a time: each slice is its own critical section, so the big lock is let go (and a switch taken) between them.
     // The last slice reads the sweep number (T265): any sweep that begins after it no longer has these handles among its roots.
     let mark = loop {
-        let done = locked_state(|s| {
-            // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
-            let done = process.handles.lock().drain_some(
-                &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                TEARDOWN_HANDLES,
-            );
-            if done {
-                if let Some(end) = process.kernel_end.take() {
-                    let _ = s
-                        .ktable
-                        .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
-                }
-                // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
-                // for a process whose creator has closed its handle: OD158 (5))
-                if let Some(h) = process.obj.and_then(|o| {
-                    ipc::process_take_kernel_hold(
-                        &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                        o,
-                    )
-                }) {
-                    let _ = s
-                        .ktable
-                        .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), h);
-                }
-                if let Some(end) = process.exc_channel.take() {
-                    let _ = s
-                        .ktable
-                        .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
-                }
-                return Some(kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec).sweep_epoch());
-            }
-            None
-        });
+        let done = drain_slice(process);
         // (ORG1: what the slice released is on this thread's dying list: paid here, a slice at a time, with no lock held, and a job exception channel
         // whose user end the slice freed has its kernel end reaped)
         super::wake::pay_dying();

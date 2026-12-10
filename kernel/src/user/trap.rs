@@ -2024,7 +2024,17 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     // quiet path and slept, and `cur_as` is then another thread's (arch trap.rs): it asks for no record, and it inserts no handle, so it settles nothing. A hot
     // call that slept and fell back (`after_quiet_sleep`: an `object_wait` or a `port_wait_many` ended by an interrupt or a mark, say) leaves `cur_as` the same way,
     // possibly a freed process's, and the call made again here reads no record either: its settle looks under the lock, as for a hart with no process)
-    let settles = n != abi::syscall::FUTEX_WAIT;
+    // (the calls that make no handle have none of their own to settle: a `thread_yield` (or a thread call the quiet path declined) that settled took `OBJ0` for another
+    // thread's unsettled insert, which that thread's own call settles when it ends; the obj0-registry epic's hand-started smoke, run 48481987450: `OBJ0` and `HT` taken on
+    // `THREAD_YIELD`, from here)
+    let settles = !matches!(
+        n,
+        abi::syscall::FUTEX_WAIT
+            | abi::syscall::THREAD_YIELD
+            | abi::syscall::THREAD_SUSPEND
+            | abi::syscall::THREAD_RESUME
+            | abi::syscall::THREAD_INTERRUPT
+    );
     let growth = if settles && !after_quiet_sleep {
         running_growth()
     } else {

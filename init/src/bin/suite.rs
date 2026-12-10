@@ -36176,34 +36176,51 @@ fn device_worker_is_not_starved() -> Outcome {
 static CHURN_RES: AtomicU64 = AtomicU64::new(0);
 static CHURN_DONE: AtomicU32 = AtomicU32::new(0);
 static CHURN_FAILED: AtomicU32 = AtomicU32::new(0);
+/// The first call of the churner that did not answer OK: its step (1 create, 2 vmo_create_dma_in, 3 map, 4 grant) in the high word and its status code in the low, and
+/// the round it was in; 0 while none failed.
+static CHURN_FIRST: AtomicU64 = AtomicU64::new(0);
+
+fn churn_note(round: usize, step: u64, status: i64) {
+    let _ = CHURN_FIRST.compare_exchange(
+        0,
+        (step << 56) | ((round as u64 & 0xff_ffff) << 32) | (status as u64 & 0xffff_ffff),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+}
 
 /// `device_teardown_is_off_other_calls`'s churner: `rounds` times a domain on the test function is made (it waits for the worker when the last one's destruction is not
 /// over), a DMA page mapped, a vector granted, then the vector, the VMO and the domain closed: every one of those ends in work the device worker does.
 extern "C" fn churn_main(rounds: usize) -> ! {
     let res = CHURN_RES.load(Ordering::SeqCst);
     let mut failed = 0u32;
-    for _ in 0..rounds {
+    for round in 0..rounds {
         let d = sys::iodomain_create(res, IOMMU_TEST_DID, 0);
         if d.status != 0 {
             failed += 1;
+            churn_note(round, 1, d.status as i64);
             continue;
         }
         let d = d.a1 as u64;
         let v = sys::vmo_create_dma_in(res, 1, 0);
         if v.status == 0 {
             let v = v.a1 as u64;
-            if sys::iodomain_map(d, v, 0, 1, 3).status != 0 {
+            let m = sys::iodomain_map(d, v, 0, 1, 3);
+            if m.status != 0 {
                 failed += 1;
+                churn_note(round, 3, m.status as i64);
             }
             let g = sys::iodomain_grant_vector(d, 0);
             if g.status == 0 {
                 sys::handle_close(g.a1 as u64);
             } else {
                 failed += 1;
+                churn_note(round, 4, g.status as i64);
             }
             sys::handle_close(v);
         } else {
             failed += 1;
+            churn_note(round, 2, v.status as i64);
         }
         sys::handle_close(d);
         CHURN_DONE.fetch_add(1, Ordering::SeqCst);
@@ -36270,6 +36287,7 @@ fn device_teardown_is_off_other_calls() -> Outcome {
                 CHURN_RES.store(res, Ordering::SeqCst);
                 CHURN_DONE.store(0, Ordering::SeqCst);
                 CHURN_FAILED.store(0, Ordering::SeqCst);
+                CHURN_FIRST.store(0, Ordering::SeqCst);
                 let churner = new_thread(churn_main, ROUNDS)?;
                 let mut pairs = 0u32;
                 let mut buf = [0u8; 64];
@@ -36288,10 +36306,14 @@ fn device_teardown_is_off_other_calls() -> Outcome {
                 let ended = sys::object_wait(churner, sig::TERMINATED, sys::clock_get() + 60_000);
                 sys::handle_close(churner);
                 ensure!(ended.status == 0, "the churner did not end");
+                let first = CHURN_FIRST.load(Ordering::SeqCst);
                 ensure_eq!(
                     CHURN_FAILED.load(Ordering::SeqCst),
                     0,
-                    "the churner's calls all answered OK"
+                    "the churner's calls all answered OK (the first that did not: step {} in round {} with status {})",
+                    first >> 56,
+                    (first >> 32) & 0xff_ffff,
+                    first as u32 as i32
                 );
                 ensure_eq!(
                     CHURN_DONE.load(Ordering::SeqCst),
