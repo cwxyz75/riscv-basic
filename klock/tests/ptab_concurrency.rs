@@ -624,7 +624,7 @@ fn a_lookup_concurrent_with_an_insert_finds_nothing_or_the_whole_record() {
 
 #[test]
 fn a_walk_concurrent_with_exit_never_sees_a_vacated_cell() {
-    explore(walk_model, &[1441364836849629062, 1639930990146559516]); // (`fault-ptab-vacate-no-wait`)
+    explore(walk_model, &[1450805935100117384, 15372805545610067244]); // (`fault-ptab-vacate-no-wait`)
 }
 
 // (shuttle only: the walk loads every bucket head of every shard at each step, more branches than loom's bound; the control is in the shuttle target)
@@ -643,5 +643,5 @@ fn random_inserts_and_removes_against_a_btreeset_keep_the_walk_in_order_and_each
 #[cfg(shuttle)]
 #[test]
 fn an_ordered_walk_concurrent_with_inserts_and_exits_meets_every_record_in_order() {
-    explore(order_model, &[]); // (`fault-ptab-insert-head`)
+    explore(order_model, &[304429398314410791, 5955917136766256963]); // (`fault-ptab-insert-head`)
 }

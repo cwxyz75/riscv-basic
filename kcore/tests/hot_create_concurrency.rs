@@ -358,8 +358,24 @@ fn payer_model() {
     }
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most. Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[test]
 fn a_hot_creation_charges_the_job_its_handle_named_or_answers_bad_handle() {
+    // (`fault-hot-payer-unheld`)
+    known_schedules(payer_model, &[18295957836353000023, 17587156672586604641]);
     shuttle::check_random(payer_model, 3000);
 }
 
@@ -548,6 +564,8 @@ fn admission_model() {
 
 #[test]
 fn lock_free_admission_beside_the_full_path_keeps_the_cap_exact_and_no_slot_twice() {
+    // (`fault-stash-shared`)
+    known_schedules(admission_model, &[5449523075355051981, 668672879415579160]);
     shuttle::check_random(admission_model, 3000);
 }
 

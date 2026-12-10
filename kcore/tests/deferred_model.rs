@@ -341,16 +341,32 @@ fn pending_set_model() {
     }
 }
 
-fn explore(f: fn()) {
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most. Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
+fn explore(f: fn(), seeds: &[u64]) {
     #[cfg(loom)]
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(2);
         b.max_branches = 100_000;
         b.check(f);
+        let _ = seeds;
     }
     #[cfg(shuttle)]
     {
+        known_schedules(f, seeds);
         shuttle::check_pct(f, 5000, 3);
         shuttle::check_random(f, 5000);
     }
@@ -359,7 +375,16 @@ fn explore(f: fn()) {
 #[cfg(shuttle)]
 #[test]
 fn the_worker_never_sleeps_with_a_queued_item() {
-    explore(worker_never_sleeps_with_an_item);
+    // (`fault-deferred-kick-lost`, then `fault-deferred-look-first`)
+    explore(
+        worker_never_sleeps_with_an_item,
+        &[
+            11395173081141846667,
+            9328830128526114100,
+            12214874393039082224,
+            17132118846042736833,
+        ],
+    );
 }
 
 // (loom's `SeqCst` is acquire and release: it has no total order of them, and no sequentially consistent fence. The park word's prepare-then-look against a
@@ -369,27 +394,27 @@ fn the_worker_never_sleeps_with_a_queued_item() {
 #[cfg(shuttle)]
 #[test]
 fn the_lift_is_the_highest_waiter_at_quiescence() {
-    explore(lift_one_stays);
+    explore(lift_one_stays, &[8724590111873323314, 12252682269399123104]); // (`fault-lift-plain-store`)
 }
 
 #[cfg(shuttle)]
 #[test]
 fn the_lift_is_given_back_when_every_waiter_leaves() {
-    explore(lift_both_leave);
+    explore(lift_both_leave, &[]);
 }
 
 #[test]
 fn a_helper_runs_the_units_while_the_worker_is_preempted() {
-    explore(help_helpable);
+    explore(help_helpable, &[10327027548488922955, 6417130977613759347]); // (`fault-help-try-running`)
 }
 
 #[cfg(shuttle)]
 #[test]
 fn a_helper_of_the_device_kind_sleeps_with_the_lift_and_is_woken() {
-    explore(help_device);
+    explore(help_device, &[]);
 }
 
 #[test]
 fn every_index_set_is_taken_once_or_is_still_set() {
-    explore(pending_set_model);
+    explore(pending_set_model, &[]);
 }

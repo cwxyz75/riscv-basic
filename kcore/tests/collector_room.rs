@@ -42,9 +42,13 @@ fn model() {
 
 #[test]
 fn a_call_that_sees_the_pass_ended_sees_what_it_freed() {
-    for &seed in KNOWN {
-        shuttle::check_random_with_seed(model, seed, 1);
-    }
+    // (T346, OD160: a search from a fixed seed, run first so that `fault-room-read-last-first` is caught on every run. The random scheduler does not
+    // reach it in a run's worth of schedules; the PCT scheduler from seed 0 showed it in fewer than 200 iterations, so 1000 are a few times that.)
+    shuttle::Runner::new(
+        shuttle::scheduler::PctScheduler::new_from_seed(0, 3, 1000),
+        Default::default(),
+    )
+    .run(model);
     shuttle::check_pct(model, 3000, 3);
     shuttle::check_random(model, 3000);
 }
