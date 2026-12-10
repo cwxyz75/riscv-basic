@@ -36248,6 +36248,7 @@ fn collector_is_not_starved() -> Outcome {
             sys::debug_stat(370) / 1000
         );
         // (the pressure object: the level is taken to LOW, and the thread brings the object to it)
+        let lifts2 = sys::debug_stat(368);
         let marks = (sys::debug_stat(281), sys::debug_stat(284));
         let low_at = (marks.1 + marks.0) / 2;
         for _ in 0..64 {
@@ -36281,8 +36282,9 @@ fn collector_is_not_starved() -> Outcome {
             sig::PRESSURE_LOW,
             "a pressure object shows the level though every hart runs a thread above the collector"
         );
+        // (a lift was made for this work too, or it was served with none, the thread having had a hart: then 370 is the first part's)
         ensure!(
-            sys::debug_stat(370) < 100_000_000,
+            sys::debug_stat(368) == lifts2 || sys::debug_stat(370) < 100_000_000,
             "the collector was lifted only after its work had waited {} us: the timer is not armed for the bound",
             sys::debug_stat(370) / 1000
         );

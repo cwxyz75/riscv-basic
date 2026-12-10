@@ -2923,6 +2923,11 @@ impl<T: Object> Shared<T> {
         self.pass.ended(freed);
     }
 
+    /// A creating call's round could not be made for want of memory (T177): the calls waiting for a pass are answered, and no pass's state is touched.
+    pub fn round_unmade(&self) {
+        self.pass.round_unmade();
+    }
+
     /// A pass ended unfinished (T177): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays true), and it earns no lift.
     pub fn pass_unfinished(&self) {
         self.pass.unfinished_end();

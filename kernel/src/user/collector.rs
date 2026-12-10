@@ -82,6 +82,8 @@ pub fn starve_lag() -> u64 {
 /// Does work wait for the thread: a unit runs, or one is `ready` (a stamp alone does not say: a kick whose work was served, or one that only asked for a lift, leaves
 /// one behind, and a lift for work that is not there would outlast it).
 fn waiting() -> bool {
+    // (the words `ready` reads are not all `SeqCst`: the fence makes the look one of the total order the flags are in)
+    kcore::sync::fence(Ordering::SeqCst);
     BUSY.load(Ordering::SeqCst) || ready()
 }
 
@@ -112,13 +114,12 @@ fn apply_priority() {
 }
 
 /// Stamp the start of a wait, if none is stamped.
-fn stamp_wait() {
-    let _ = SINCE.compare_exchange(
-        0,
-        thread::now_ns().max(1),
-        Ordering::SeqCst,
-        Ordering::Relaxed,
-    );
+fn stamp_wait() -> Option<u64> {
+    let t = thread::now_ns().max(1);
+    SINCE
+        .compare_exchange(0, t, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+        .then_some(t)
 }
 
 /// When the next timer tick must look at the collector: the moment its waiting work will have waited [`STARVE_NS`], unless it is lifted by the bound already.
@@ -148,8 +149,19 @@ pub fn tick() -> bool {
         return false;
     }
     if !waiting() {
-        // (a stamp nothing waits behind: cleared, so that the next work is timed from its own start)
-        let _ = SINCE.compare_exchange(since, 0, Ordering::SeqCst, Ordering::Relaxed);
+        // (a stamp nothing waits behind: cleared, with the lift it may have left (the thread asleep at the raised priority), so that the next work is timed from its own
+        // start; work that came meanwhile, whose stamp the old one refused, is timed again)
+        if SINCE
+            .compare_exchange(since, 0, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            if STARVED.swap(false, Ordering::SeqCst) {
+                apply_priority();
+            }
+            if waiting() {
+                stamp_wait();
+            }
+        }
         return false;
     }
     let lag = thread::now_ns().wrapping_sub(since);
@@ -226,7 +238,15 @@ pub fn kick() {
     if tid != 0 {
         // (the work waits from now: the tick lifts the thread if it has not served it in time; a kick that asked for no pass (a lift alone) has no work to time)
         if ready() {
-            stamp_wait();
+            if let Some(mine) = stamp_wait() {
+                // (the thread may have served the work and cleared before the stamp landed: taken back, with the look again as `end_wait` does)
+                if !waiting() {
+                    let _ = SINCE.compare_exchange(mine, 0, Ordering::SeqCst, Ordering::Relaxed);
+                    if waiting() {
+                        stamp_wait();
+                    }
+                }
+            }
         }
         super::wake::wake_id(tid);
     }
@@ -346,10 +366,10 @@ fn unit_answer(
     if g.ans.is_none() {
         g.ans = fitted;
     }
-    // (a helper's round that cannot be made answers the creating call that waits for a pass, NO_MEMORY being true, as for a pass that ends unfinished (T177); done
-    // under the lock a pass begins and ends under, and only when none runs: with one running its end answers the call, and the words of a pass running are not touched)
-    if role == Role::Helper && !shared.sweep_active() {
-        shared.pass_unfinished();
+    // (a helper's round that cannot be made answers the creating call that waits for a pass, NO_MEMORY being true, as for a pass that ends unfinished (T177); a
+    // counter only: the words of a pass that runs are not touched)
+    if role == Role::Helper {
+        shared.round_unmade();
     }
     None
 }

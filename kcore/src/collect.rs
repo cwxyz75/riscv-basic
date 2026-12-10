@@ -203,6 +203,12 @@ impl Words {
         self.unfinished.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// A round could not be made for want of memory (no answer to collect its wakes in): the calls waiting for a pass are answered (`unfinished` moved), NO_MEMORY being
+    /// true, and nothing else is touched: a pass that runs goes on (one add, no lock; the words of a pass are the collector's).
+    pub(crate) fn round_unmade(&self) {
+        self.unfinished.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// A pass ended: the lifts asked before it began are served; and when no pass is asked for, so are those asked since (a lift asked while a pass ran with no
     /// event since it began has no pass to hurry, and left pending it would lift the next, unrelated, pass). An ask that races the end with its pass's request
     /// not yet stored is served as well: a lift is a hurry, and `overdue` and CRITICAL lift on their own.
