@@ -120,6 +120,26 @@ pub struct Host<'m> {
     pub notices: u64,
     pub fired: u64,
     pub no_route: u64,
+    /// The device worker's unit is running (a queue made inside it runs it again after), the completions it counted, and TERMINATED raised.
+    /// The device worker is held off: a queue only notes it, and the first wait for a completion is what runs it (a worker that has not got its hart yet).
+    pub worker_held: bool,
+    pub pending_unit: bool,
+    /// Waits made for a completion.
+    pub completion_waits: u64,
+    pub in_unit: bool,
+    pub unit_again: bool,
+    pub completions: u64,
+    pub terminated_raised: u64,
+    /// A second thread's interleaving: before the `n`th (1-based) look at the store from now, the device worker's unit runs in full (the destructions it
+    /// finds are ended on the store's side), with its completions noted late: they are counted at the creator's next wait, or by `release_notes`.
+    pub run_worker_before_iommu: Option<u32>,
+    pub late_notes: u64,
+    pub hold_notes: bool,
+    /// Another thread's step, run before every look at the store (not while it runs itself), and the looks made outside it.
+    pub look_hook: Option<fn(&mut Host<'m>)>,
+    pub in_look_hook: bool,
+    pub looks: u64,
+    pub hook_runs: u64,
 }
 
 impl<'m> IoEnv for Host<'m> {
@@ -129,7 +149,7 @@ impl<'m> IoEnv for Host<'m> {
     fn obj<T>(&mut self, f: impl FnOnce(IoObj<'_, FakeMem>) -> T) -> Option<T> {
         let w = &mut self.w;
         Some(f(IoObj {
-            objs: &mut w.objs,
+            objs: w.objs.cx(),
             handles: &mut w.handles,
             job: w.job,
             mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -145,7 +165,7 @@ impl<'m> IoEnv for Host<'m> {
             db: &mut self.w.mm.db,
             mark: None,
         };
-        Some(f(&mut self.w.objs, &self.w.handles, self.io, &mut io))
+        Some(f(&mut self.w.objs.cx(), &self.w.handles, self.io, &mut io))
     }
     fn mem<T>(
         &mut self,
@@ -163,6 +183,24 @@ impl<'m> IoEnv for Host<'m> {
         &mut self,
         f: impl FnOnce(&mut IoDomains, &IoMem, &mut Self::R, &mut FrameDb) -> T,
     ) -> T {
+        self.looks += u64::from(!self.in_look_hook);
+        if let (Some(hook), false) = (self.look_hook, self.in_look_hook) {
+            self.in_look_hook = true;
+            hook(self);
+            self.in_look_hook = false;
+        }
+        if let Some(n) = self.run_worker_before_iommu {
+            if n <= 1 {
+                self.run_worker_before_iommu = None;
+                self.hold_notes = true;
+                let held = std::mem::replace(&mut self.worker_held, false);
+                self.queue_device_work();
+                self.worker_held = held;
+                self.hold_notes = false;
+            } else {
+                self.run_worker_before_iommu = Some(n - 1);
+            }
+        }
         kcore::order::check_take(kcore::order::After::Iommu);
         let _h = kcore::order::hold(kcore::order::After::Iommu);
         f(&mut self.store, self.io, &mut self.sim, &mut self.w.mm.db)
@@ -198,7 +236,7 @@ impl<'m> IoEnv for Host<'m> {
         let w = &mut self.w;
         Some(f(
             IrqCtx {
-                objs: &mut w.objs,
+                objs: Some(w.objs.cx()),
                 caller: Some((&mut w.handles, w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
@@ -221,7 +259,7 @@ impl<'m> IoEnv for Host<'m> {
         };
         Some(f(
             IrqCtx {
-                objs: &mut w.objs,
+                objs: Some(w.objs.cx()),
                 caller: Some((&mut w.handles, w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
@@ -231,6 +269,63 @@ impl<'m> IoEnv for Host<'m> {
             self.io,
             &mut io,
         ))
+    }
+    // (the device worker's side, run in place: the unit has no thread here. A queue made inside the unit is run again after it)
+    fn queue_device_work(&mut self) {
+        if self.worker_held {
+            self.pending_unit = true;
+            return;
+        }
+        if self.in_unit {
+            self.unit_again = true;
+            return;
+        }
+        self.in_unit = true;
+        loop {
+            self.unit_again = false;
+            let _ = kio::device_unit(self);
+            if !self.unit_again {
+                break;
+            }
+        }
+        self.in_unit = false;
+    }
+    fn vec_owed(&self) -> u64 {
+        self.vecs
+            .owed_gauge()
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn device_completions(&self) -> u64 {
+        self.completions
+    }
+    fn wait_device_completion(&mut self, seen: u64, _within_ns: u64) {
+        self.completion_waits += 1;
+        self.release_notes();
+        if self.worker_held {
+            // (the worker gets its hart now: it runs what was queued)
+            self.worker_held = false;
+            self.pending_unit = false;
+            self.queue_device_work();
+        }
+        let mut spins = 0;
+        while self.completions == seen && spins < 4 * FENCE_BOUND {
+            self.relax();
+            self.queue_device_work();
+            spins += 1;
+        }
+    }
+    fn destruction_ended(&mut self) {
+        if self.hold_notes {
+            self.late_notes += 1;
+        } else {
+            self.completions += 1;
+        }
+    }
+    fn terminated(&mut self, tag: [u64; 2]) {
+        if let Some(obj) = ObjId::from_words(tag) {
+            self.terminated_raised +=
+                u64::from(ipc::iodomain_terminated(&mut self.w.objs.cx(), obj));
+        }
     }
 }
 
@@ -308,6 +403,20 @@ impl<'m> Host<'m> {
             notices: 0,
             fired: 0,
             no_route: 0,
+            worker_held: false,
+            pending_unit: false,
+            completion_waits: 0,
+            in_unit: false,
+            unit_again: false,
+            completions: 0,
+            terminated_raised: 0,
+            run_worker_before_iommu: None,
+            late_notes: 0,
+            hold_notes: false,
+            look_hook: None,
+            in_look_hook: false,
+            looks: 0,
+            hook_runs: 0,
         }
     }
 
@@ -360,20 +469,16 @@ impl<'m> Host<'m> {
     /// The kernel's `cleanup_dead` and its tail: a dead domain object begins its destruction (6.3 step 1) and drops its use of its job.
     pub fn settle(&mut self) {
         loop {
-            let mut dead = self.w.objs.drain_dead();
-            if dead.is_empty() {
-                // (the empty vector goes back too, as the kernel's `cleanup_dead` does: otherwise the next burial would allocate, KT9)
-                self.w.objs.recycle(dead);
-                break;
-            }
-            for o in dead.drain_all() {
+            let mut any = false;
+            while let Some(o) = self.w.objs.cx().take_cleanup() {
+                any = true;
                 match o {
                     KObj::Vmo(id) => {
                         let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);
                     }
                     KObj::Job(j) => {
                         assert!(
-                    kcore::ipc::job_object_gone(&mut self.w.objs, &mut self.w.jobs, &j).is_none(),
+                    kcore::ipc::job_object_gone(&mut self.w.objs.cx(), &mut self.w.jobs, &j).is_none(),
                     "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
                 );
                     }
@@ -395,7 +500,9 @@ impl<'m> Host<'m> {
                     _ => {}
                 }
             }
-            self.w.objs.recycle(dead);
+            if !any {
+                break;
+            }
         }
         self.settle_domains();
     }
@@ -410,12 +517,26 @@ impl<'m> Host<'m> {
         for v in std::mem::take(&mut self.w.vec_dead) {
             kio::vector_closed(&mut self.vecs, &mut self.store, self.io, &mut self.sim, v);
         }
-        kio::settle_destructions(self);
-        // (IOMMU7, the kernel's `drain`: the harts' work, the moves an evacuation began, the revokes a close began, the charges given back)
-        self.relax_harts();
-        kio::settle_moves(self);
-        kio::settle_vectors(self);
+        // (ODV1, the device worker's unit: the destructions begun, the harts' work, the moves an evacuation began, the revokes a close began, the charges
+        // given back; run until nothing is left, a few bounds of the clock at most)
+        let t0 = self.clock;
+        loop {
+            self.relax_harts();
+            self.queue_device_work();
+            // (a hart's retire that ends a route queues the unit in the kernel: here the loop looks again while identities are still being retired)
+            if (!self.store.unfinished() && self.vecs.counts().dead == 0)
+                || self.clock.saturating_sub(t0) >= 4 * FENCE_BOUND
+            {
+                break;
+            }
+            self.relax();
+        }
         self.w.vmos.drain_all(&mut self.w.mm, &mut self.w.jobs);
+    }
+
+    /// The completions the worker made late (`run_worker_before_iommu`) are noted now.
+    pub fn release_notes(&mut self) {
+        self.completions += std::mem::take(&mut self.late_notes);
     }
 
     /// The harts take their messages and do their work, with no clock tick.
@@ -460,7 +581,11 @@ impl<'m> Host<'m> {
                 },
             ) => {
                 self.notices += 1;
-                if self.vecs.notice(&mut self.w.objs, &self.ids, self.io, p) == Some(true) {
+                if self
+                    .vecs
+                    .notice(&mut self.w.objs.cx(), &self.ids, self.io, p)
+                    == Some(true)
+                {
                     self.fired += 1;
                 }
             }
@@ -537,7 +662,7 @@ impl<'m> Host<'m> {
     pub fn resource(&mut self) -> u64 {
         let w = &mut self.w;
         ipc::resource_object_create_in(
-            &mut w.objs,
+            &mut w.objs.cx(),
             &mut w.handles,
             &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
@@ -548,7 +673,7 @@ impl<'m> Host<'m> {
     pub fn root_job(&mut self, rights: Rights) -> u64 {
         let w = &mut self.w;
         super::job_handle_in(
-            &mut w.objs,
+            &mut w.objs.cx(),
             &mut w.handles,
             &mut w.jobs,
             JobId::ROOT,
@@ -573,6 +698,19 @@ impl<'m> Host<'m> {
         let set =
             (if pages == u { 0 } else { IO_PAGES }) | (if vectors == u { 0 } else { IO_VECTORS });
         let rec: Vec<u8> = [u, u, u, u, u, u, 0, u, set, 0, pages, vectors]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        self.w.poke(BASE, &rec);
+        match self.call(nr::JOB_SET_LIMITS, [job, BASE, rec.len() as u64, 0, 0, 0]) {
+            Ok(_) => Status::Ok,
+            Err(e) => e.0,
+        }
+    }
+    /// `job_set_limits` with only a limit on the job's pages (so, derived, on its kernel bytes: an eighth of them, in bytes). The status.
+    pub fn set_page_limit(&mut self, job: u64, pages: u64) -> Status {
+        let u = kcore::job::UNLIMITED;
+        let rec: Vec<u8> = [u, u, pages, u, u, u, 0, u, 0, 0, u, u]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
@@ -650,7 +788,7 @@ impl<'m> Host<'m> {
                 self.store.fault(rec, self.clock, 1000)
             });
             if let Some(obj) = out.tag.and_then(ObjId::from_words) {
-                ipc::iodomain_fault_added(&mut self.w.objs, obj);
+                ipc::iodomain_fault_added(&mut self.w.objs.cx(), obj);
             }
         }
         let head = self.fq.head();

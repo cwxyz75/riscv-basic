@@ -196,11 +196,11 @@ struct LockTakes {
 }
 
 impl LockTakes {
-    const CLASSES: usize = 25;
+    const CLASSES: usize = 26;
     /// The class numbers the tests name (less one).
     const OBJ: usize = 0;
     const HT: usize = 2;
-    const AS: usize = 8;
+    const AS: usize = 9;
 
     fn read(which: u64, class: usize) -> u64 {
         let r = rt::syscall(
@@ -311,9 +311,8 @@ impl LockTakes {
 }
 
 /// LA1 (OD326): the lock census counts every take by class and by path (`debug_stat` 351 to 353; the kernel line says `census=on`: the harness gives it to every boot that
-/// runs user code). 50 `handle_duplicate` and 50 `handle_close` calls move the cells of their own paths: the entries of each rise by at least 50, and the takes of
-/// `OBJ0` outside refills by `handle_duplicate` (a full-path call: its section is one) by at least 50, while `handle_close` (a hot call since OSP5 item 5) does not
-/// take one for each. A tag set at the wrong place (every take counted as a timer interrupt, or as the previous call) fails it: the negative control sets the tag after
+/// runs user code). 50 `handle_duplicate` and 50 `handle_close` calls move the cells of their own paths: the entries of each rise by at least 50, and neither takes
+/// `OBJ0` outside refills for each (ORG4: `handle_duplicate` runs with none; `handle_close` is a hot call since OSP5 item 5). A tag set at the wrong place (every take counted as a timer interrupt, or as the previous call) fails it: the negative control sets the tag after
 /// the call's first lock take. Skipped, with a line saying so, on a kernel whose census is off.
 fn lock_census_counts_by_path() -> Outcome {
     const OBJ0: usize = 1;
@@ -376,9 +375,10 @@ fn lock_census_counts_by_path() -> Outcome {
         "entries of handle_duplicate rose by {} for {CALLS} calls",
         rose(0)
     );
+    // (ORG4: `handle_duplicate` runs with no `OBJ0` at all: its tag is at the right place, in the entries, and the global lock has none of its takes)
     ensure!(
-        rose(1) >= CALLS as u64,
-        "OBJ0 takes outside refills of handle_duplicate rose by {} for {CALLS} calls (a full-path call takes it for its section)",
+        rose(1) == 0,
+        "OBJ0 takes of handle_duplicate rose by {} for {CALLS} calls: it runs with no global lock since ORG4",
         rose(1)
     );
     ensure!(
@@ -391,6 +391,827 @@ fn lock_census_counts_by_path() -> Outcome {
         "OBJ0 takes of handle_close rose by {} for {CALLS} calls: the takes of the call before it were counted as its own",
         rose(3)
     );
+    Ok(())
+}
+
+// --- ORG5: the census paths of the shared work every call can run, and the noise that exercises them -----------------------------------------------------
+
+/// The census paths ORG5 added (`kernel/src/census.rs`: `abi::syscall::LIMIT` plus 14, 15, 16).
+const CENSUS_FP_SLOW: usize = rt::abi::syscall::LIMIT + 14;
+const CENSUS_THREAD_END: usize = rt::abi::syscall::LIMIT + 15;
+const CENSUS_OBJECT_CLEANUP: usize = rt::abi::syscall::LIMIT + 16;
+/// The lock classes' census numbers (`klock::Class`): `OBJ0`, `AIA` and `IOMMU`.
+const CLASS_OBJ0: usize = 1;
+const CLASS_AIA: usize = 5;
+const CLASS_IOMMU: usize = 19;
+
+static NOISE_STOP: AtomicU32 = AtomicU32::new(0);
+/// The rounds the noise thread has finished (each does every kind below once).
+static NOISE_ROUNDS: AtomicU32 = AtomicU32::new(0);
+/// The most rounds one noise thread makes (a bound on the loop, and on the stacks and handles it uses).
+const NOISE_MAX_ROUNDS: u32 = 40;
+
+/// A victim blocked in `object_wait` on the event `arg` (ends when it is signalled, or after three seconds).
+extern "C" fn noise_event_victim(arg: usize) -> ! {
+    sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + 3_000);
+    sys::thread_exit(0)
+}
+
+/// A victim blocked in `port_wait_many` on the port `arg`.
+extern "C" fn noise_port_victim(arg: usize) -> ! {
+    let mut pk = [rt::PortPacket::default(); 1];
+    sys::port_wait_many(arg as u64, &mut pk, sys::clock_get() + 3_000);
+    sys::thread_exit(0)
+}
+
+/// A victim blocked in `channel_call` on the channel end `arg` (its peer never answers: the call ends when the peer end is closed).
+extern "C" fn noise_call_victim(arg: usize) -> ! {
+    let req = [0u8; 8];
+    let mut reply = [0u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 8,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 3_000,
+    };
+    sys::channel_call(arg as u64, &args);
+    sys::thread_exit(0)
+}
+
+/// A reader of a page of a pager's VMO that nobody supplies: blocked on the pager until the pager is gone.
+extern "C" fn noise_pager_victim(arg: usize) -> ! {
+    let mut b = [0u8; 8];
+    for _ in 0..4 {
+        if sys::vmo_read(arg as u64, 5 * 4096, b.as_mut_ptr(), 8).status == 0 {
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+
+fn noise_end(t: u64) {
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 3_000);
+    sys::handle_close(t);
+}
+
+/// (a) A process whose thread loops `thread_yield` is killed: its thread ends on whichever call it is in.
+fn noise_kill_a_yielder() -> Outcome {
+    let (p, mine) = launch(81)?;
+    nap_ticks(2);
+    sys::process_kill(p, 9);
+    let ended = wait_ended(p, 1_000);
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    ended
+}
+
+/// (b) A pending register write on a suspended thread (applied when it next returns to user mode, on the slow return), then the resume.
+fn noise_write_state() -> Outcome {
+    let (t, _) = ex1_spawn(ex1_spin_a1, 0)?;
+    ex1_pause(2)?;
+    ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
+    ensure_eq!(
+        sys::object_wait(t, sig::SUSPENDED, sys::clock_get() + 1_000).status,
+        0,
+        "stopped"
+    );
+    let mut g = ex1_read(t)?;
+    ensure_eq!(ex1_write(t, &g), Some(S::Ok), "write the registers back");
+    g[10] = EX1_MAGIC;
+    ensure_eq!(ex1_write(t, &g), Some(S::Ok), "set a1");
+    ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "resume");
+    noise_end(t);
+    Ok(())
+}
+
+/// (c) First uses of the floating-point and the vector unit, in processes that are preempted and move between harts, and are then killed.
+fn noise_fp_and_vector() -> Outcome {
+    let (fp, m1) = launch(60 | (1 << 8) | (1 << 16))?;
+    let (vec, m2) = launch(92 | (1 << 8) | (1 << 16))?;
+    let (first, m3) = launch(61)?;
+    let (vfirst, m4) = launch(93)?;
+    let a = wait_ended(first, 3_000);
+    let b = wait_ended(vfirst, 3_000);
+    nap_ticks(4);
+    for p in [fp, vec] {
+        sys::process_kill(p, 9);
+    }
+    let c = wait_ended(fp, 3_000);
+    let d = wait_ended(vec, 3_000);
+    for h in [fp, vec, first, vfirst, m1, m2, m3, m4] {
+        sys::handle_close(h);
+    }
+    a?;
+    b?;
+    c?;
+    d
+}
+
+/// (d) The last handles of a pager and of its request channel close while a thread waits on one of its pages.
+fn noise_pager() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    let t = new_thread(noise_pager_victim, v as usize)?;
+    nap_ticks(2);
+    sys::handle_close(ch);
+    sys::handle_close(pager);
+    noise_end(t);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// (e) A device domain and a granted vector are closed (IOMMU-SPEC 6.3 step 1 on the destroyer's path).
+fn noise_device(res: u64) -> Outcome {
+    let sup = ok(
+        sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+        "iodomain_create",
+    )?
+    .a1 as u64;
+    let gv = sys::iodomain_grant_vector(sup, 0);
+    if gv.status == 0 {
+        sys::handle_close(gv.a1 as u64);
+    }
+    sys::handle_close(sup);
+    nap_ticks(1);
+    Ok(())
+}
+
+/// (f) A victim of this process blocked in `object_wait`, `port_wait_many` and `channel_call` in turn is suspended, its wait's object signalled, and resumed.
+fn noise_suspended_waiters() -> Outcome {
+    for kind in 0..3u32 {
+        let ev = event()?;
+        let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+        let (ca, cb) = channel()?;
+        let t = match kind {
+            0 => new_thread(noise_event_victim, ev as usize)?,
+            1 => new_thread(noise_port_victim, port as usize)?,
+            _ => new_thread(noise_call_victim, ca as usize)?,
+        };
+        nap_ticks(2);
+        ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
+        ensure_eq!(
+            sys::object_wait(t, sig::SUSPENDED, sys::clock_get() + 1_000).status,
+            0,
+            "SUSPENDED"
+        );
+        match kind {
+            0 => {
+                sys::event_signal(ev, 0, 1 << 24);
+            }
+            1 => {
+                sys::port_queue(port, 5, [0; 4]);
+            }
+            _ => {
+                sys::handle_close(cb);
+            }
+        }
+        nap_ticks(1);
+        ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "resume");
+        noise_end(t);
+        for h in [ev, port, ca] {
+            sys::handle_close(h);
+        }
+        if kind != 2 {
+            sys::handle_close(cb);
+        }
+    }
+    Ok(())
+}
+
+/// (g) `channel_read`, `socket_read` and `port_wait_many` into a buffer mapped in two processes: the thread's copy sync runs on those paths.
+fn noise_shared_copies() -> Outcome {
+    let (child, m) = launch(16)?;
+    let r = (|| {
+        let v = vmo(1)?;
+        let base = next_fixed(0x1_0000)?;
+        map_here(v, base, 1, PF_R | PF_W)?;
+        ensure_eq!(
+            st(sys::process_map(child, v, base, 0, 4096, PF_R | PF_W)),
+            Some(S::Ok),
+            "map the buffer in the child"
+        );
+        let (a, b) = channel()?;
+        sys::channel_write(a, b"copy".as_ptr(), 4, core::ptr::null(), 0);
+        sys::channel_read(b, base as *mut u8, 64, core::ptr::null_mut(), 0);
+        let s = ok(sys::socket_create(), "socket_create")?;
+        let (sa, sb) = (s.a1 as u64, s.a2 as u64);
+        sys::socket_write(sa, b"copy".as_ptr(), 4);
+        sys::socket_read(sb, (base + 64) as *mut u8, 64);
+        let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+        sys::port_queue(port, 1, [0; 4]);
+        // SAFETY: `base + 256` is inside the page this thread mapped just above, 8-aligned, and nothing else of this process touches it.
+        let pk = unsafe { core::slice::from_raw_parts_mut((base + 256) as *mut rt::PortPacket, 1) };
+        sys::port_wait_many(port, pk, sys::clock_get() + 1_000);
+        for h in [a, b, sa, sb, port, v] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    sys::process_kill(child, 9);
+    let ended = wait_ended(child, 1_000);
+    sys::handle_close(child);
+    sys::handle_close(m);
+    r?;
+    ended
+}
+
+fn noise_rounds(device: Option<u64>) {
+    while NOISE_STOP.load(Ordering::SeqCst) == 0
+        && NOISE_ROUNDS.load(Ordering::SeqCst) < NOISE_MAX_ROUNDS
+    {
+        // (errors are not the noise's business: the tests that run it check that it ran, by the census's entries)
+        let _ = noise_kill_a_yielder();
+        let _ = noise_write_state();
+        if NOISE_STOP.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        let _ = noise_fp_and_vector();
+        let _ = noise_pager();
+        if let Some(res) = device {
+            let _ = noise_device(res);
+        }
+        let _ = noise_suspended_waiters();
+        let _ = noise_shared_copies();
+        NOISE_ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn noise_main(_arg: usize) -> ! {
+    match pci_disks_present() {
+        Ok(true) => {
+            let _ = with_test_function(|res, _, _| {
+                noise_rounds(Some(res));
+                Ok(())
+            });
+        }
+        _ => {
+            println!("census_noise: no device-domain test function on this machine: its device noise is skipped");
+            noise_rounds(None);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// ORG5 section 3: the shared noise of the "takes no global lock" tests. A thread of this process makes rounds of the work that lands on whichever call is current:
+/// (a) the kill of a process whose thread loops `thread_yield`; (b) a register write to a suspended thread, then its resume; (c) first uses of the FP and vector units in
+/// processes that migrate between harts; (d) the close of a pager and its channel under a thread waiting for one of its pages; (e) the close of a device domain and a granted
+/// vector (only where the machine has the test function); (f) a thread suspended while it blocks in `object_wait`, `port_wait_many` and `channel_call`, its wait signalled, then
+/// resumed; (g) copies into a buffer mapped in two processes. A test starts it inside its measured window and drops it (or calls `finished`) after; at most
+/// [`NOISE_MAX_ROUNDS`] rounds. It does nothing in the measuring thread.
+struct Noise {
+    thread: u64,
+}
+
+impl Noise {
+    /// Wait (bounded) for a whole round to have been made, so that every kind ran at least once, and stop the thread.
+    fn finished(self) -> Result<u32, Detail> {
+        let until = sys::clock_get() + 60_000;
+        while NOISE_ROUNDS.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+            nap_ticks(5);
+        }
+        let rounds = NOISE_ROUNDS.load(Ordering::SeqCst);
+        drop(self);
+        ensure!(rounds > 0, "the noise made no whole round in 60 seconds");
+        Ok(rounds)
+    }
+}
+
+impl Drop for Noise {
+    fn drop(&mut self) {
+        NOISE_STOP.store(1, Ordering::SeqCst);
+        sys::object_wait(self.thread, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(self.thread);
+    }
+}
+
+fn census_noise() -> Result<Noise, Detail> {
+    NOISE_STOP.store(0, Ordering::SeqCst);
+    NOISE_ROUNDS.store(0, Ordering::SeqCst);
+    Ok(Noise {
+        thread: new_thread(noise_main, 0)?,
+    })
+}
+
+/// ORG5: the work that lands on whichever call is current (a kill, a pending register write, another call's destruction, the FP slow save, the slow return) has census paths of
+/// its own (`fp_slow`, `return_tail`, `thread_end`, `object_cleanup`), so a call that takes no `OBJ0` of its own shows none on its path. 200 rounds of `thread_yield`,
+/// `thread_suspend`, `thread_resume` and `thread_interrupt` (a thread of another process) and `object_signals`, with `census_noise()` running beside them: the takes of `OBJ0` on
+/// the four thread calls and of `AIA` and `IOMMU` on `object_signals` do not rise (the least of up to three windows, as `ledger_paths_take_no_job_lock`: a window may meet a
+/// take that is the call's own fall-back), while the entries of `thread_end` and `object_cleanup` do (the noise ran), those of `fp_slow` by at least the slow saves the kernel counted
+/// (`debug_stat` 343 and 338), and the takes of `OBJ0` on `thread_end` reach one per process the noise ended. Skipped, with a line, on a kernel whose census is off. Negative control: the
+/// kernel feature `fault-census-no-thread-end` leaves `leave` on the path it found: the end of a thread killed at its return to user mode runs inside the slow return (the path
+/// `return_tail`, whose `OBJ0` row stays), so what shows the missing wrap is `thread_end`'s takes, which fall below one per ended process.
+fn incidental_work_has_its_own_paths() -> Outcome {
+    const ROUNDS: usize = 200;
+    const WINDOWS: u32 = 3;
+    let sc = rt::abi::syscall::THREAD_YIELD;
+    if census_cell(353, sc, 0) == u64::MAX {
+        println!("incidental_work_has_its_own_paths: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let watched: [(&str, usize, usize); 6] = [
+        ("THREAD_YIELD OBJ0", sc, CLASS_OBJ0),
+        (
+            "THREAD_SUSPEND OBJ0",
+            rt::abi::syscall::THREAD_SUSPEND,
+            CLASS_OBJ0,
+        ),
+        (
+            "THREAD_RESUME OBJ0",
+            rt::abi::syscall::THREAD_RESUME,
+            CLASS_OBJ0,
+        ),
+        (
+            "THREAD_INTERRUPT OBJ0",
+            rt::abi::syscall::THREAD_INTERRUPT,
+            CLASS_OBJ0,
+        ),
+        (
+            "OBJECT_SIGNALS AIA",
+            rt::abi::syscall::OBJECT_SIGNALS,
+            CLASS_AIA,
+        ),
+        (
+            "OBJECT_SIGNALS IOMMU",
+            rt::abi::syscall::OBJECT_SIGNALS,
+            CLASS_IOMMU,
+        ),
+    ];
+    let read = || watched.map(|(_, path, class)| census_cell(351, path, class));
+    let entries = || {
+        [CENSUS_THREAD_END, CENSUS_OBJECT_CLEANUP, CENSUS_FP_SLOW].map(|p| census_cell(353, p, 0))
+    };
+    let (p, mine) = launch(71)?;
+    let t = child_thread(p, 0, 71)?;
+    ensure!(reports_arrive(mine, 500), "the child counts");
+    let mut least = [u64::MAX; 6];
+    for window in 1..=WINDOWS {
+        let end_takes = || census_cell(351, CENSUS_THREAD_END, CLASS_OBJ0);
+        let (takes0, entries0, slow0, end0) = (
+            read(),
+            entries(),
+            sys::debug_stat(343).wrapping_add(sys::debug_stat(338)),
+            end_takes(),
+        );
+        let noise = census_noise()?;
+        // (at least ROUNDS rounds, and more until the noise has made a whole round, so that the calls overlap it; at most 50 times as many)
+        let mut done = 0usize;
+        while done < ROUNDS || (NOISE_ROUNDS.load(Ordering::SeqCst) == 0 && done < 50 * ROUNDS) {
+            done += 1;
+            sys::thread_yield();
+            ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "thread_suspend");
+            ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "thread_resume");
+            ensure_eq!(
+                st(sys::thread_interrupt(t)),
+                Some(S::Ok),
+                "thread_interrupt"
+            );
+            ensure_eq!(st(sys::object_signals(p)), Some(S::Ok), "object_signals");
+        }
+        let rounds = noise.finished()?;
+        // (the counters first: a slow save counts before it enters its path, so entries read after them cannot fall behind)
+        let slow1 = sys::debug_stat(343).wrapping_add(sys::debug_stat(338));
+        let (takes, entries1, end1) = (read(), entries(), end_takes());
+        ensure!(
+            !takes.contains(&u64::MAX) && !entries1.contains(&u64::MAX),
+            "the census went off during the test"
+        );
+        let rose = |a: u64, b: u64| a.wrapping_sub(b);
+        let ended = rose(entries1[0], entries0[0]);
+        let cleaned = rose(entries1[1], entries0[1]);
+        let fp = rose(entries1[2], entries0[2]);
+        let slow = rose(slow1, slow0);
+        let end_took = rose(end1, end0);
+        println!("incidental_work_has_its_own_paths: window {window}: {rounds} noise rounds: thread_end {ended} entries and {end_took} OBJ0 takes, object_cleanup {cleaned}, fp_slow {fp} (the kernel counted {slow} slow saves and locked returns)");
+        ensure!(
+            ended > 0,
+            "no entry of thread_end in a window with {rounds} rounds of noise: the end of a thread is not on its path"
+        );
+        // (each round of the noise ends at least four processes, and an end takes the object lock at least once: `leave`'s record, on `thread_end`. The entries alone
+        // do not show the wrap of `leave` (the deferred teardowns of a cleanup enter `thread_end` too); the takes do)
+        ensure!(
+            end_took >= 4 * u64::from(rounds),
+            "{end_took} takes of OBJ0 on thread_end for {rounds} rounds of noise that ended four processes each: the end of a thread is on another path"
+        );
+        ensure!(
+            cleaned > 0,
+            "no entry of object_cleanup in a window with {rounds} rounds of noise"
+        );
+        ensure!(
+            fp >= slow,
+            "fp_slow had {fp} entries for {slow} slow FP saves and locked returns: the slow save is not on its path"
+        );
+        for (i, (&a, &b)) in takes.iter().zip(takes0.iter()).enumerate() {
+            let r = rose(a, b);
+            println!(
+                "incidental_work_has_its_own_paths: window {window}: {} rose by {r}",
+                watched[i].0
+            );
+            least[i] = least[i].min(r);
+        }
+        if least.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+    ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "kill the child");
+    wait_ended(p, 500)?;
+    for (i, (name, _, _)) in watched.iter().enumerate() {
+        ensure_eq!(
+            least[i],
+            0,
+            "takes of {name} (the least of {WINDOWS} windows): work that other calls made landed on this call's path"
+        );
+    }
+    Ok(())
+}
+
+/// A server thread of `registry_calls_take_no_global_lock`: answers each `channel_call` request on the end `arg` with a reply of [`BIG_REPLY`] bytes (more than a hot
+/// call copies out), its first word the request's transaction id, until the peer end is closed.
+extern "C" fn big_reply_server(arg: usize) -> ! {
+    let ch = arg as u64;
+    let mut req = [0u8; 64];
+    let mut rep = [0u8; BIG_REPLY];
+    loop {
+        sys::object_wait(
+            ch,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 20_000,
+        );
+        let r = sys::channel_read(ch, req.as_mut_ptr(), req.len(), core::ptr::null_mut(), 0);
+        if r.status == 0 {
+            rep[..4].copy_from_slice(&req[..4]);
+            sys::channel_write(ch, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
+        } else if st(r) != Some(S::ShouldWait) {
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+const BIG_REPLY: usize = 3000;
+
+/// A thread that signals the event `arg` after a short sleep (the waker of the blocking `object_wait` of `registry_calls_take_no_global_lock`).
+extern "C" fn late_signaller(arg: usize) -> ! {
+    nap_ticks(2);
+    sys::event_signal(arg as u64, 0, 1 << 24);
+    sys::thread_exit(0)
+}
+
+/// A thread whose **first** wait is an `object_wait` on `arg` that blocks (a thread not yet known to the observers takes the full path's wait,
+/// `waits::sleep_on_object`, whatever the object).
+extern "C" fn first_object_waiter(arg: usize) -> ! {
+    sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + 10_000);
+    sys::thread_exit(0)
+}
+
+/// A thread whose first wait is an `object_wait` on the timer `arg` until it fires (the full path's sleep, woken by the timer's expiry).
+extern "C" fn first_timer_waiter(arg: usize) -> ! {
+    sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get() + 10_000);
+    sys::thread_exit(0)
+}
+
+/// A thread whose first wait is a `port_wait_many` on the port `arg` (the full path's `waits::port_block`).
+extern "C" fn first_port_waiter(arg: usize) -> ! {
+    let mut pk = [rt::PortPacket::default(); 1];
+    sys::port_wait_many(arg as u64, &mut pk, sys::clock_get() + 10_000);
+    sys::thread_exit(0)
+}
+
+/// The three full-path sleeps of a registry round, each in a thread of its own whose first wait it is (the wait of a thread the observers do not know yet is
+/// not a hot one: `admit_caller`), woken by another thread's `event_signal`, a timer's expiry and a `port_queue`: no `OBJ0` on the sleeping, the registering,
+/// the waking or the forgetting.
+fn registry_first_waits() -> Outcome {
+    // (an `object_wait` on an event)
+    let w = event()?;
+    let th = new_thread(first_object_waiter, w as usize)?;
+    nap_ticks(2);
+    ok(sys::event_signal(w, 0, 1 << 24), "event_signal")?;
+    sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(th);
+    sys::handle_close(w);
+    // (an `object_wait` on a timer that fires monotonically)
+    let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+    let th = new_thread(first_timer_waiter, t as usize)?;
+    nap_ticks(1);
+    ok(
+        sys::timer_set(t, sys::clock_get() + 1_000, 0, 0),
+        "timer_set",
+    )?;
+    sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000);
+    let _ = sys::timer_take(t);
+    sys::handle_close(th);
+    sys::handle_close(t);
+    // (a `port_wait_many` on a port that a `port_queue` feeds)
+    let p = ok(sys::port_create(), "port_create")?.a1 as u64;
+    let th = new_thread(first_port_waiter, p as usize)?;
+    nap_ticks(2);
+    ok(sys::port_queue(p, 1, [0; 4]), "port_queue")?;
+    sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(th);
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// One round of `registry_calls_take_no_global_lock`: every call that ORG4 takes off `OBJ0` at least once. `waits`: also the blocking `object_wait` and the
+/// `channel_call` that falls back (a reply bigger than a hot call copies out).
+fn registry_round(res: u64, waits: bool, server: u64) -> Outcome {
+    // (handles: duplicate, replace, signals, name, info)
+    let e = event()?;
+    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "handle_duplicate")?.a1 as u64;
+    let r = ok(sys::handle_replace(d, Rights::SAME.0), "handle_replace")?.a1 as u64;
+    ok(sys::object_signals(e), "object_signals")?;
+    ok(
+        sys::object_get_info(e, rt::abi::info::HANDLE_BASIC, &mut [0u8; 64]),
+        "object_get_info",
+    )?;
+    sys::handle_close(r);
+    // (a port: bind, rearm, unbind)
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ok(sys::object_set_name(port, b"registry"), "object_set_name")?;
+    ok(sys::port_bind(port, e, 1 << 24, 7), "port_bind")?;
+    ok(sys::port_rearm(port, 7), "port_rearm")?;
+    ok(sys::port_unbind(port, 7), "port_unbind")?;
+    sys::handle_close(port);
+    // (a socket pair, closed)
+    let sk = ok(sys::socket_create(), "socket_create")?;
+    sys::handle_close(sk.a1 as u64);
+    sys::handle_close(sk.a2 as u64);
+    // (a timer on a CPU clock: create, set, cancel, take)
+    let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
+    ok(
+        sys::timer_set_cpu(
+            t,
+            rt::abi::timer::CLOCK_PROCESS_CPU,
+            me,
+            sys::clock_get() + 60_000,
+            0,
+        ),
+        "timer_set",
+    )?;
+    ok(sys::timer_cancel(t), "timer_cancel")?;
+    let _ = sys::timer_take(t);
+    sys::handle_close(t);
+    // (a pressure object, and the debug calls)
+    let m = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
+    sys::handle_close(m);
+    let _ = sys::debug_stat(325);
+    let _ = rt::syscall(2, [0; 6]);
+    sys::handle_close(e);
+    // (the last handle of a pager's channel end)
+    let pg = ok(sys::pager_create(), "pager_create")?;
+    sys::handle_close(pg.a2 as u64);
+    sys::handle_close(pg.a1 as u64);
+    if waits {
+        // (a wait that blocks and is woken by another thread)
+        let w = event()?;
+        let th = new_thread(late_signaller, w as usize)?;
+        let r = sys::object_wait(w, 1 << 24, sys::clock_get() + 10_000);
+        ensure_eq!(r.status, 0, "the blocking object_wait is woken");
+        sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(th);
+        sys::handle_close(w);
+        registry_first_waits()?;
+        // (a channel_call whose reply is bigger than a hot call copies out: the full path's reply half)
+        let mut req = [0u8; 8];
+        req[..4].copy_from_slice(&1u32.to_le_bytes());
+        let mut reply = [0u8; BIG_REPLY];
+        let args = CallArgs {
+            req_bytes: req.as_ptr() as u64,
+            req_handles: 0,
+            req_nbytes: 8,
+            req_nhandles: 0,
+            rep_bytes: reply.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: BIG_REPLY as u32,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 10_000,
+        };
+        let c = sys::channel_call(server, &args);
+        ensure_eq!(
+            (c.status, c.a1),
+            (0, BIG_REPLY),
+            "a channel_call with a big reply"
+        );
+    }
+    Ok(())
+}
+
+/// A second hart's share of `registry_calls_take_no_global_lock`: the same rounds in a thread of its own until told to stop.
+static REGISTRY_STOP: AtomicU32 = AtomicU32::new(0);
+static REGISTRY_ERR: AtomicU32 = AtomicU32::new(0);
+static REGISTRY_RES: AtomicU32 = AtomicU32::new(0);
+extern "C" fn registry_second(arg: usize) -> ! {
+    while REGISTRY_STOP.load(Ordering::SeqCst) == 0 {
+        if registry_round(arg as u64, false, 0).is_err() {
+            REGISTRY_ERR.store(1, Ordering::SeqCst);
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// ORG4 (acceptance): the calls of the registry take **no `OBJ0`** on their own paths, nor does anything of the work the call carries: `handle_duplicate`, `handle_replace`,
+/// `object_signals`, `object_set_name`, `object_get_info` (HANDLE_BASIC), a `port_bind` / `port_rearm` / `port_unbind` triple, `socket_create` and the close of its ends,
+/// `timer_create` / `timer_set` (a CPU clock) / `timer_cancel` / `timer_take`, `memory_pressure_create`, an `object_wait` that blocks and is woken (and, in threads whose first wait it is, the full path's three sleeps: an event, a timer's expiry and a `port_wait_many` fed by a `port_queue`), a `channel_call` whose
+/// reply is bigger than a hot call copies out (the full path's reply half), `debug_stat` 325, an unassigned call number (`SYSCALL_2`, answered BAD_SYSCALL) and the `handle_close`
+/// of the last handle of a pager's channel end. Counted with `debug_stat` 351 read before and after, over 100 rounds, a second thread making the same calls on another hart
+/// and ORG5's `census_noise()` beside them (the work that lands on whichever call is current has paths of its own): the `OBJ0` cell of each of those paths does not rise
+/// (the least of up to three windows, as `incidental_work_has_its_own_paths`: a window may meet a take that is the call's own fall-back). Fails before ORG4 on every one.
+/// Negative control: one converted call routed back through `object_call`'s section (the kernel feature `fault-registry-section`) fails it. Skipped, with a line, on a
+/// kernel whose census is off.
+fn registry_calls_take_no_global_lock() -> Outcome {
+    const ROUNDS: usize = 100;
+    const WINDOWS: u32 = 3;
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::HANDLE_DUPLICATE, 0) == u64::MAX {
+        println!("registry_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let paths: [(&str, usize); 22] = [
+        ("handle_duplicate", nr::HANDLE_DUPLICATE),
+        ("handle_replace", nr::HANDLE_REPLACE),
+        ("handle_close", nr::HANDLE_CLOSE),
+        ("object_signals", nr::OBJECT_SIGNALS),
+        ("object_set_name", nr::OBJECT_SET_NAME),
+        ("object_get_info", nr::OBJECT_GET_INFO),
+        ("port_bind", nr::PORT_BIND),
+        ("port_rearm", nr::PORT_REARM),
+        ("port_unbind", nr::PORT_UNBIND),
+        ("socket_create", nr::SOCKET_CREATE),
+        ("timer_create", nr::TIMER_CREATE),
+        ("timer_set", nr::TIMER_SET),
+        ("timer_cancel", nr::TIMER_CANCEL),
+        ("timer_take", nr::TIMER_TAKE),
+        ("memory_pressure_create", nr::MEMORY_PRESSURE_CREATE),
+        ("object_wait", nr::OBJECT_WAIT),
+        ("port_wait_many", nr::PORT_WAIT_MANY),
+        ("port_queue", nr::PORT_QUEUE),
+        ("event_signal", nr::EVENT_SIGNAL),
+        ("channel_call", nr::CHANNEL_CALL),
+        ("debug_stat", nr::DEBUG_STAT),
+        ("SYSCALL_2", 2),
+    ];
+    let read = || paths.map(|(_, path)| census_cell(351, path, CLASS_OBJ0));
+    let (ca, cb) = channel()?;
+    let server = new_thread(big_reply_server, cb as usize)?;
+    REGISTRY_STOP.store(0, Ordering::SeqCst);
+    REGISTRY_ERR.store(0, Ordering::SeqCst);
+    REGISTRY_RES.store(0, Ordering::SeqCst);
+    // (a first round outside the count: whatever the handle table and the registry grow by is charged once)
+    registry_round(res, true, ca)?;
+    let second = new_thread(registry_second, res as usize)?;
+    let mut least = [u64::MAX; 22];
+    let mut result = Ok(());
+    for window in 1..=WINDOWS {
+        let before = read();
+        let noise = census_noise()?;
+        let mut done = 0usize;
+        while done < ROUNDS || (NOISE_ROUNDS.load(Ordering::SeqCst) == 0 && done < 50 * ROUNDS) {
+            if let Err(e) = registry_round(res, done.is_multiple_of(10), ca) {
+                result = Err(e);
+                break;
+            }
+            done += 1;
+        }
+        let rounds = noise.finished()?;
+        let after = read();
+        ensure!(
+            !after.contains(&u64::MAX),
+            "the census went off during the test"
+        );
+        for (i, (&a, &b)) in after.iter().zip(before.iter()).enumerate() {
+            let r = a.wrapping_sub(b);
+            println!(
+                "registry_calls_take_no_global_lock: window {window}: {rounds} noise rounds: {} took OBJ0 {r} times",
+                paths[i].0
+            );
+            least[i] = least[i].min(r);
+        }
+        if result.is_err() || least.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+    REGISTRY_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(second, sig::TERMINATED, sys::clock_get() + 30_000);
+    sys::handle_close(second);
+    sys::handle_close(ca);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 30_000);
+    sys::handle_close(server);
+    sys::handle_close(cb);
+    result?;
+    ensure!(
+        REGISTRY_ERR.load(Ordering::SeqCst) == 0,
+        "a call failed in the second thread"
+    );
+    for (i, (name, _)) in paths.iter().enumerate() {
+        ensure_eq!(
+            least[i],
+            0,
+            "takes of OBJ0 on {name} (the least of {WINDOWS} windows): the call takes the global lock"
+        );
+    }
+    Ok(())
+}
+
+/// ORG1: a destruction is cleaned up by the call that made it, with no lock, on its own path: no call does the cleanup another call left. A thread closes the last
+/// handle of a VMO, and of a pager and its channel, over and over (the VMO's pages are freed, the pager's waiters answered and its kernel end closed, each by the closer, at the
+/// end of its call), while this thread loops `object_signals` on an event. Before ORG1 the destruction went to a registry-wide graveyard and the next call to end, whichever,
+/// took the cleanup: `object_signals` took `VMOSTORE` (the VMO's family), `IOMMU` and `AIA` on its own path. Now the takes of those classes on `object_signals` do not rise (the
+/// least of up to three windows: a window may meet a take that is the call's own fall-back), and the closer's rounds are on `object_cleanup` (its entries rise). Skipped, with a
+/// line, on a kernel whose census is off.
+fn destruction_cleans_up_in_the_closer() -> Outcome {
+    const ROUNDS: usize = 300;
+    const WINDOWS: u32 = 3;
+    const CLASS_VMOSTORE: usize = 13;
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    static ERR: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn closer(_arg: usize) -> ! {
+        while STOP.load(Ordering::SeqCst) == 0 {
+            let Ok(v) = vmo(1) else {
+                ERR.store(1, Ordering::SeqCst);
+                break;
+            };
+            // (the VMO has a mapping-free page of its own: its last handle goes with the call)
+            let mut b = [1u8; 8];
+            let _ = sys::vmo_write(v, 0, b.as_mut_ptr(), b.len());
+            sys::handle_close(v);
+            let Ok(p) = ok(sys::pager_create(), "pager_create") else {
+                ERR.store(1, Ordering::SeqCst);
+                break;
+            };
+            sys::handle_close(p.a2 as u64);
+            sys::handle_close(p.a1 as u64);
+            DONE.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::thread_exit(0)
+    }
+    let sc = rt::abi::syscall::OBJECT_SIGNALS;
+    if census_cell(353, sc, 0) == u64::MAX {
+        println!("destruction_cleans_up_in_the_closer: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let watched: [(&str, usize); 3] = [
+        ("OBJECT_SIGNALS VMOSTORE", CLASS_VMOSTORE),
+        ("OBJECT_SIGNALS IOMMU", CLASS_IOMMU),
+        ("OBJECT_SIGNALS AIA", CLASS_AIA),
+    ];
+    let read = || watched.map(|(_, class)| census_cell(351, sc, class));
+    let ev = event()?;
+    let mut least = [u64::MAX; 3];
+    for window in 1..=WINDOWS {
+        STOP.store(0, Ordering::SeqCst);
+        DONE.store(0, Ordering::SeqCst);
+        ERR.store(0, Ordering::SeqCst);
+        let (takes0, cleanup0) = (read(), census_cell(353, CENSUS_OBJECT_CLEANUP, 0));
+        let t = new_thread(closer, 0)?;
+        let mut n = 0usize;
+        // (at least ROUNDS calls, and more until the closer has made a round, so that the calls overlap it)
+        while n < ROUNDS || (DONE.load(Ordering::SeqCst) == 0 && n < 50 * ROUNDS) {
+            n += 1;
+            ensure_eq!(st(sys::object_signals(ev)), Some(S::Ok), "object_signals");
+        }
+        STOP.store(1, Ordering::SeqCst);
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+        let (takes1, cleanup1) = (read(), census_cell(353, CENSUS_OBJECT_CLEANUP, 0));
+        ensure_eq!(ERR.load(Ordering::SeqCst), 0, "the closer's calls");
+        ensure!(
+            !takes1.contains(&u64::MAX) && cleanup1 != u64::MAX,
+            "the census went off during the test"
+        );
+        let rounds = DONE.load(Ordering::SeqCst);
+        ensure!(rounds > 0, "the closer made no round");
+        let cleaned = cleanup1.wrapping_sub(cleanup0);
+        println!("destruction_cleans_up_in_the_closer: window {window}: {rounds} closer rounds, {cleaned} entries of object_cleanup");
+        ensure!(
+            cleaned > 0,
+            "no entry of object_cleanup in a window of {rounds} closer rounds: the closer's destructions are not cleaned on their own path"
+        );
+        for (i, (&a, &b)) in takes1.iter().zip(takes0.iter()).enumerate() {
+            let r = a.wrapping_sub(b);
+            println!(
+                "destruction_cleans_up_in_the_closer: window {window}: {} rose by {r}",
+                watched[i].0
+            );
+            least[i] = least[i].min(r);
+        }
+        if least.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+    sys::handle_close(ev);
+    for (i, (name, _)) in watched.iter().enumerate() {
+        ensure_eq!(
+            least[i],
+            0,
+            "takes of {name} (the least of {WINDOWS} windows): another call's cleanup landed on this call's path"
+        );
+    }
     Ok(())
 }
 
@@ -418,7 +1239,7 @@ fn lock_census_counts_by_path() -> Outcome {
 /// hart's count, and the retries, which stop once `OBJ` is exact, kept it (red epic gate 47895947248, `os-ktest-4` and the two-hart `ff=` boot). The
 /// `OBJ` counts stay the hart's, the least over attempts.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = 1; // (the duplicate's own section; the hot close adds none, the entry and the return none since OSP7)
+    const OBJ_SECTIONS: u64 = 1; // (`process_self`'s own section, a call still on the full path since ORG4 took the registry's calls off it; the hot close adds none, the entry and the return none since OSP7)
     /// The takes of `AS` charged to this thread since the watch was set (`debug_stat` 350).
     fn own_as() -> Result<u64, Detail> {
         let r = rt::syscall(
@@ -457,16 +1278,15 @@ fn lock_takes_are_counted_per_class() -> Outcome {
         [rt::debug::handle() as usize, 347, 1, 0, 0, 0],
     );
     ensure!(r.status == 0 && r.a1 == 1, "the calling thread is watched");
-    let e = event()?;
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
-    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let d = ok(sys::process_self(), "process_self")?.a1 as u64;
     ok(sys::handle_close(d), "close")?;
     // over up to eight attempts (a thread moved between harts, or another thread's takes on the same hart, which can only add): the least raw delta and
     // the least calibration delta of each bracket are kept, and the one is taken from the other
     let mut least: [Option<(LockTakes, LockTakes)>; 3] = [None, None, None];
     let byte = [1u8];
     let mut pair_of = || -> Outcome {
-        let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+        let d = ok(sys::process_self(), "process_self")?.a1 as u64;
         ok(sys::handle_close(d), "close")?;
         Ok(())
     };
@@ -583,10 +1403,10 @@ fn object_calls_take_no_global_lock() -> Outcome {
         let a = charged()?;
         f()?;
         let b = charged()?;
-        let obj0 = b.0.checked_sub(a.0).and_then(|d| d.checked_sub(2));
-        let Some(obj0) = obj0 else {
+        // (ORG4: a reading is a `debug_stat` with no `OBJ0`, so the readings take none of their own)
+        let Some(obj0) = b.0.checked_sub(a.0) else {
             return Err(detail(
-                "the readings' own two sections of OBJ0 were not counted: the watch does not count",
+                "the watched takes of OBJ0 went down: the watch does not count",
             ));
         };
         Ok((obj0, b.1.wrapping_sub(a.1)))
@@ -799,9 +1619,9 @@ fn object_calls_take_no_global_lock() -> Outcome {
             0,
         )?;
         check(
-            "a full-path call (handle_duplicate) and its return",
+            "a full-path call (process_self) and its return",
             &mut || {
-                let d = ok(sys::handle_duplicate(ev, Rights::SAME.0), "duplicate")?.a1 as u64;
+                let d = ok(sys::process_self(), "process_self")?.a1 as u64;
                 ok(sys::handle_close(d), "close")?;
                 Ok(())
             },
@@ -1135,7 +1955,7 @@ fn section_ends_take_no_heap() -> Outcome {
 }
 
 /// `klock::Class::Job` as `LockTakes` numbers the classes (the number less one): the per-job locks (LGS3, OD342), where `JOBS` stood in the order.
-const JOB_LOCK: usize = 12;
+const JOB_LOCK: usize = 13;
 
 /// The takes of every job's lock (class `JOB`) since boot, summed over the harts (KSC1, `debug_stat` 313).
 fn job_lock_takes_all() -> u64 {
@@ -1259,7 +2079,7 @@ fn ledger_charges_take_no_global_lock() -> Outcome {
 
 /// MLK3 (OD315 (4), OD347): the VMO store is off the hot paths. 1,000 each of `vmo_read` and `vmo_write` (of a present page), `vmo_create` then close, and
 /// `process_map` then `process_unmap`, on this hart while a second thread does the same on another (on one hart: this thread alone), and the lock census's takes of
-/// `VMOSTORE` (class 11, outside refills: the tags come from the hart's cache and a refill takes `SLOTLIST`) on the paths of those calls (`vmo_read`, `vmo_write`,
+/// `VMOSTORE` (class 13, outside refills: the tags come from the hart's cache and a refill takes `SLOTLIST`) on the paths of those calls (`vmo_read`, `vmo_write`,
 /// `vmo_create`, `handle_close`, `process_map`, `process_unmap`) show none: the least over three attempts (another process's call only adds). The pages a closed
 /// VMO gives back are drained on the call tail (`call_tail_drain`, where `VMOSTORE` stays until the memory worker, OMM4), which is why the count is by path and not
 /// the class's total. The positive control: a debug audit (`debug_stat` 230) takes `VMOSTORE` and is seen on the class's total. Skipped, with a line, on a kernel
@@ -1269,7 +2089,7 @@ fn vmo_calls_take_no_global_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
     static ROUNDS: AtomicU32 = AtomicU32::new(0);
     static ERR: AtomicU32 = AtomicU32::new(0);
-    const VMOSTORE: usize = 12;
+    const VMOSTORE: usize = 13;
     fn cell(which: u64, path: usize, class: usize) -> u64 {
         let r = rt::syscall(
             rt::abi::syscall::DEBUG_STAT,
@@ -1555,7 +2375,7 @@ fn user_copies_take_no_global_lock() -> Outcome {
 }
 
 /// TTB1 (OD315 (8)): the class number of `TT`, the thread table's locks (`klock::Class::Tt`), as the census counts it.
-const TT_CLASS: usize = 15;
+const TT_CLASS: usize = 16;
 
 /// The census's cell (`debug_stat` 351 outside refills, 352 in refills): the takes of class `class` on `path`, summed over the harts. `u64::MAX`: the census is off.
 fn census_takes(path: usize, class: usize) -> u64 {
@@ -1586,7 +2406,7 @@ fn census_takes(path: usize, class: usize) -> u64 {
 fn full_path_calls_take_no_thread_table_lock() -> Outcome {
     const OBJ0: usize = 1;
     const CALLS: usize = 1000;
-    let dup = rt::abi::syscall::HANDLE_DUPLICATE;
+    let dup = rt::abi::syscall::PROCESS_SELF;
     let sig = rt::abi::syscall::OBJECT_SIGNALS;
     let unassigned = 2usize;
     if census_takes(dup, TT_CLASS) == u64::MAX {
@@ -1595,7 +2415,7 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
     }
     let e = event()?;
     // (a first round outside the count: the handle table grows once)
-    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let d = ok(sys::process_self(), "process_self")?.a1 as u64;
     ok(sys::handle_close(d), "close")?;
     let mut least = [u64::MAX; 3];
     let mut obj = 0u64;
@@ -1612,7 +2432,7 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
         let mid = census_takes(dup, TT_CLASS);
         let mut made = Vec::new();
         for _ in 0..CALLS {
-            made.push(ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64);
+            made.push(ok(sys::process_self(), "process_self")?.a1 as u64);
         }
         let after_dup = census_takes(dup, TT_CLASS);
         obj = census_takes(dup, OBJ0).wrapping_sub(obj_before);
@@ -1739,9 +2559,9 @@ fn switches_and_wakes_take_no_global_lock() -> Outcome {
     Ok(())
 }
 
-/// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 22, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
+/// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 23, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
 /// take of it (`kcore::fcache::BATCH`).
-const PALLOC_LOCK: usize = 21;
+const PALLOC_LOCK: usize = 22;
 const CACHE_BATCH: u64 = 16;
 
 /// The takes of `PALLOC` since boot, over every hart (KSC1, `debug_stat` 313).
@@ -1830,11 +2650,11 @@ fn faults_take_palloc_only_per_batch() -> Outcome {
     Ok(())
 }
 
-/// The heap's lock (`klock::Class::Heap`, 21, less one), the slot lock (`Kstack`, 17) and the entropy pool's (`Entropy`, 23), as `LockTakes::read` indexes them
+/// The heap's lock (`klock::Class::Heap`, 22, less one), the slot lock (`Kstack`, 18) and the entropy pool's (`Entropy`, 24), as `LockTakes::read` indexes them
 /// (the leaf's is `PALLOC_LOCK`).
-const HEAP_LOCK: usize = 20;
-const KSTACK_LOCK: usize = 16;
-const ENTROPY_LOCK: usize = 22;
+const HEAP_LOCK: usize = 21;
+const KSTACK_LOCK: usize = 17;
+const ENTROPY_LOCK: usize = 23;
 
 /// The work a test of MLK4 runs on two harts at once (the helper thread runs it beside the test's own thread), its helper's end and its first error.
 static WORK_FN: AtomicU64 = AtomicU64::new(0);
@@ -2727,8 +3547,8 @@ fn ledger_paths_take_no_job_lock() -> Outcome {
 const CREATE_KINDS: usize = 5;
 /// Creates and closes of one kind per bracketed round.
 const CREATE_ROUND: u32 = 25;
-/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 19: `AIA` is 5 since TTB3 put `THREAD` before it, and LA1 deleted `PROCS`).
-const SLOT_GROW: usize = 18;
+/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 20: `AIA` is 5 since TTB3 put `THREAD` before it, and LA1 deleted `PROCS`).
+const SLOT_GROW: usize = 19;
 /// The most fallbacks and full tails (`debug_stat` 339 and 341, machine-wide) one kind's counted rounds may see (see the test's comment).
 const FALLBACK_NOISE: u64 = 8;
 /// The chunks the growth phase makes the slot table grow by (the kernel's chunk is 64 slots, a hart's cache 32).
@@ -5492,8 +6312,8 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
     // (room for the four VMOs and a little over: one more of eight pages is refused)
     let j = job_kb(root, u64::MAX, u64::MAX, VMOS * PAGES + 2, u64::MAX)?;
     // (the collector idle first: a pass that begins between the garbage and the first refusal would free it, and the refusal would not be one)
-    let until = sys::clock_get() + 2000;
-    while sys::debug_stat(326) != 0 {
+    let until = sys::clock_get() + 30_000;
+    while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
         ensure!(sys::clock_get() < until, "the collector never went idle");
         rt::io::nap(2);
     }
@@ -5577,8 +6397,8 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
     // as many times as one that has nothing to ask (a pass has begun since the last event)
     let tiny = job(root, u64::MAX, u64::MAX, 0)?;
     let settled = || -> Outcome {
-        let until = sys::clock_get() + 2000;
-        while sys::debug_stat(326) != 0 {
+        let until = sys::clock_get() + 30_000;
+        while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
             ensure!(sys::clock_get() < until, "the collector never went idle");
             rt::io::nap(2);
         }
@@ -10172,8 +10992,18 @@ fn handle_close_takes_windows_in_slices() -> Outcome {
     let (paid0, off0) = (sys::debug_stat(333), sys::debug_stat(334));
     let r = sys::handle_close(head.1);
     let mine = windows_of_last_call(); // (the call before it: read before any other call)
-    let (paid, off) = (sys::debug_stat(333) - paid0, sys::debug_stat(334) - off0);
     ensure_eq!(st(r), Some(S::Ok), "close the head");
+    // What the call left owed is paid by whoever runs next, on another hart the collector, and a slice counts when it is paid: read the counts once no one
+    // owes (red ktest 4 harts, run 48587302837: 8 slices read while the collector was still paying the rest of the chain).
+    let until = sys::clock_get() + 30_000;
+    while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
+        ensure!(
+            sys::clock_get() < until,
+            "the chain's references were never paid"
+        );
+        rt::io::nap(2);
+    }
+    let (paid, off) = (sys::debug_stat(333) - paid0, sys::debug_stat(334) - off0);
     // What a close leaves owed is the registry's, not the call's: whichever section runs next pays a slice of it, and on a second hart that is the collector
     // (it sleeps on `owed() > 0`), which takes a preemption point of its own after each slice (`collector::main`). So the call's own windows (`mine`, the
     // slices it paid less the last) are only the part of the chain's windows it paid for; the collector's slices (`off`: a share that varies with the timing,
@@ -12036,6 +12866,14 @@ fn pressure_start(p: u64) -> Result<u64, Detail> {
 
 fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
     let level_of = |h: u64| -> u32 { sys::object_signals(h).a1 as u32 & PRESSURE_ALL };
+    // (ORG3: the objects are brought to the level by the collector thread, after the change that made it, so the level is waited for)
+    let settled = |h: u64, want: u32| -> u32 {
+        let until = sys::clock_get() + 2000;
+        while level_of(h) != want && sys::clock_get() < until {
+            rt::io::nap(1);
+        }
+        level_of(h)
+    };
     let marks = (
         sys::debug_stat(281),
         sys::debug_stat(282),
@@ -12096,7 +12934,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
         );
         climb(&mut vmos, 1, low_at, 0)?;
         ensure_eq!(
-            (sys::debug_stat(280), level_of(p)),
+            (sys::debug_stat(280), settled(p, sig::PRESSURE_LOW)),
             (1, sig::PRESSURE_LOW),
             "committing towards the limit: LOW"
         );
@@ -12116,7 +12954,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
         sys::handle_close(p2);
         climb(&mut vmos, 2, marks.2, 1)?;
         ensure_eq!(
-            (sys::debug_stat(280), level_of(p)),
+            (sys::debug_stat(280), settled(p, sig::PRESSURE_CRITICAL)),
             (2, sig::PRESSURE_CRITICAL),
             "committing on: CRITICAL, and only that signal"
         );
@@ -12130,7 +12968,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
             rt::io::nap(1);
         }
         ensure_eq!(
-            (sys::debug_stat(280), level_of(p)),
+            (sys::debug_stat(280), settled(p, sig::PRESSURE_LOW)),
             (1, sig::PRESSURE_LOW),
             "memory given back: LOW"
         );
@@ -12143,7 +12981,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
             rt::io::nap(1);
         }
         ensure_eq!(
-            (sys::debug_stat(280), level_of(p)),
+            (sys::debug_stat(280), settled(p, sig::PRESSURE_NORMAL)),
             (0, sig::PRESSURE_NORMAL),
             "all given back: NORMAL"
         );
@@ -13906,6 +14744,40 @@ fn a_thread_started_suspended_and_resumed_at_once_runs() -> Outcome {
         0,
         "it ends"
     );
+    Ok(())
+}
+
+/// Smoke 4 (run 48520028358, and the first smoke's): a thread made SUSPENDED and resumed by its creator at once, on another hart, is never left asleep in its first
+/// park. Its wait looked at its condition before it prepared to block, and a resume that took no big lock came between the two: its wake found the thread running
+/// and unprepared, was not remembered, and the thread slept with nothing left to wake it (`C`'s chain of a hundred joins stood behind one).
+fn a_thread_made_suspended_and_resumed_at_once_is_never_left_parked() -> Outcome {
+    EX1_EXIT.store(
+        rt::library::entry(rt::abi::syscall::THREAD_EXIT),
+        Ordering::Relaxed,
+    );
+    // (one stack, reused: each thread has ended before the next is made)
+    let top = own_stack()?;
+    let me = me()?;
+    for round in 0..6000u32 {
+        let rec = rt::SpawnArgs {
+            entry: ex1_exit_55 as *const () as usize as u64,
+            flags: rt::abi::spawn::CALLER_STACK | rt::abi::spawn::SUSPENDED,
+            sp: top,
+            ..rt::SpawnArgs::default()
+        };
+        let t = ok(sys::thread_spawn(me, &rec), "thread_spawn")?.a1 as u64;
+        // (a pause that sweeps from nothing to 200 us in steps of half a microsecond, round by round: the resume lands at every point of the new thread's start,
+        // among them the window between its look at "suspended" and its preparing to sleep)
+        let until = sys::clock_ns() + (u64::from(round) * 7919 % 400) * 500;
+        while sys::clock_ns() < until {}
+        ensure_eq!(
+            st(sys::thread_resume(t)),
+            Some(S::Ok),
+            "resume at once, round {round}"
+        );
+        wait_signal(t, sig::TERMINATED, 2000, "a thread resumed at once ended")?;
+        sys::handle_close(t);
+    }
     Ok(())
 }
 
@@ -16611,7 +17483,7 @@ extern "C" fn sw_port_waiter(arg: usize) -> ! {
 
 /// A thread suspended while it is blocked in a wait and then woken stops where it is (SUSPENDED stays up) and takes no global lock to do it: the
 /// `suspend_blocks` at the head of the wait reads the thread's own flag and its own lock (`debug_stat` 357 counts the takes of the object lock made
-/// inside it). 200 rounds each of `object_wait` and `port_wait_many`: blocked, suspended, SUSPENDED observed, the wait's object signalled (the thread
+/// inside it). 200 rounds each of `object_wait` and `port_wait_many`: blocked, suspended, SUSPENDED observed, suspended again (the wake that leaves the wait's sleep with the stop owed: the positive control), the wait's object signalled (the thread
 /// wakes into the stop), resumed, the wait's end observed.
 fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
     const ROUNDS: u32 = 200;
@@ -16628,7 +17500,7 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
         Ok(r.a1 as u64)
     }
     let start = takes()?;
-    let flagged0 = sys::debug_stat(359);
+    let mut flagged = 0u32;
     for kind in 0..2 {
         SW_ENTER.store(0, Ordering::SeqCst);
         SW_DONE.store(0, Ordering::SeqCst);
@@ -16663,6 +17535,34 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
                 0,
                 "SUSPENDED is observed (kind {kind}, round {round})"
             );
+            // (the positive control, deterministic: the thread is asleep in its wait with the stop owed, and a second suspend wakes it without ending the wait
+            // (the target is stopped already, so it raises nothing and wakes the thread by id). It leaves the wait's sleep, goes round the wait's loop and meets
+            // `suspend_blocks` with its flag set: `debug_stat` 359 must rise. A wake that ends the wait (the signal below) need not: the full path's `port_wait_many`
+            // polls first and returns, and the stop is then taken at the return to user mode. A count of the signalled
+            // rounds is a timing: it was 241, then 359, of 400 in two smokes)
+            // (a wake of a thread that has not prepared to sleep is dropped, so a nudge that lands while it is between its look and its sleep, which a first
+            // suspend that came before it slept can cause, is repeated: each nudge is one more suspend, resumed below)
+            let mut nudges = 0u32;
+            let mut rose = false;
+            while nudges < 20 && !rose {
+                let before = sys::debug_stat(359);
+                ensure_eq!(
+                    st(sys::thread_suspend(t)),
+                    Some(S::Ok),
+                    "suspend again (kind {kind}, round {round})"
+                );
+                nudges += 1;
+                let until = sys::clock_get() + 100;
+                while sys::debug_stat(359) == before && sys::clock_get() < until {
+                    sys::thread_yield();
+                }
+                rose = sys::debug_stat(359) > before;
+            }
+            ensure!(
+                rose,
+                "the woken suspended waiter went through suspend_blocks with its flag set (kind {kind}, round {round}, {nudges} nudges)"
+            );
+            flagged += 1;
             // (its wait's object is signalled: the thread wakes into the stop and stays there)
             if kind == 0 {
                 ensure_eq!(st(sys::event_signal(ev, 0, 1 << 24)), Some(S::Ok), "signal");
@@ -16683,11 +17583,13 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
                 ex1_signals(t) & sig::SUSPENDED != 0,
                 "SUSPENDED stays up (kind {kind}, round {round})"
             );
-            ensure_eq!(
-                st(sys::thread_resume(t)),
-                Some(S::Ok),
-                "resume (kind {kind}, round {round})"
-            );
+            for _ in 0..=nudges {
+                ensure_eq!(
+                    st(sys::thread_resume(t)),
+                    Some(S::Ok),
+                    "resume (kind {kind}, round {round})"
+                );
+            }
             let until = sys::clock_get() + 2_000;
             while SW_DONE.load(Ordering::SeqCst) <= round && sys::clock_get() < until {
                 sys::thread_yield();
@@ -16733,12 +17635,11 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
         0,
         "the takes of the object lock inside suspend_blocks"
     );
-    // (the positive control: the waiter woken into its stop went through `suspend_blocks` with its flag set, so the zero above is of a path that ran)
-    let flagged = sys::debug_stat(359).wrapping_sub(flagged0);
-    ensure!(
-        flagged >= u64::from(2 * ROUNDS),
-        "suspend_blocks found the stop flag set only {flagged} times in {} rounds",
-        2 * ROUNDS
+    // (the positive control is per round, above: the zero of 357 is of a path that ran in every round of both kinds)
+    ensure_eq!(
+        flagged,
+        2 * ROUNDS,
+        "rounds whose waiter went through suspend_blocks with its flag set"
     );
     Ok(())
 }
@@ -16776,6 +17677,9 @@ fn thread_calls_take_no_global_lock() -> Outcome {
     ensure!(watch(0), "the watch is emptied");
     let _unwatch = Unwatch;
     ensure!(watch(1), "this thread is watched");
+    // (ORG5: the work that other calls' kills, register writes, destructions and FP saves make lands on whichever call is current: the noise runs beside the rounds, and
+    // each such take is on a path of its own, not on the call's)
+    let noise = census_noise()?;
     // (the calls, each bracketed: the rounds that took the lock, per call)
     let mut call = [
         sys::thread_suspend as fn(u64) -> rt::Ret,
@@ -16794,13 +17698,14 @@ fn thread_calls_take_no_global_lock() -> Outcome {
             let r = f(t);
             let b = charged()?;
             ensure_eq!(st(r), Some(S::Ok), "{}", names[i]);
-            // (the reading's own section is between the two)
-            if b.wrapping_sub(a).wrapping_sub(1) != 0 {
+            // (the reading takes no section of its own since ORG4: `debug_stat` 348 runs with no `OBJ0`)
+            if b.wrapping_sub(a) != 0 {
                 taken[i] += 1;
             }
         }
     }
     drop(_unwatch);
+    noise.finished()?;
     ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "kill the child");
     wait_ended(p, 500)?;
     for i in 0..3 {
@@ -25098,7 +26003,7 @@ fn collector_phases(before: u64) -> Outcome {
         sys::debug_stat(324),
     );
     let mut rounds = 0u64;
-    while sys::debug_stat(326) == 0 && sys::debug_stat(320) == began {
+    while sys::debug_stat(367) == 0 && sys::debug_stat(320) == began {
         ensure!(
             rounds < 332,
             "no pass was asked for after {rounds} rounds of garbage"
@@ -25198,13 +26103,16 @@ fn collector_phases(before: u64) -> Outcome {
     Ok(())
 }
 
-/// Wait (bounded) for the collector to have no pass running or asked for.
+/// Wait (bounded) for the collector to have no pass running or asked for and for the dying lists to owe nothing: the leak oracle of ORG1 (`debug_stat` 326, the
+/// references owed, and 366, the shells outstanding, are 0 at rest; a shell or a reference no list holds any more keeps them above 0 for good and fails here by name).
 fn settle_collector() -> Outcome {
     let mut waited = 0;
-    while sys::debug_stat(326) != 0 {
+    while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
         ensure!(
             waited < 30_000,
-            "the collector still had a pass running or asked for after {waited} ms"
+            "the collector still had a pass running or asked for, or the dying lists still owed ({} references, {} shells), after {waited} ms",
+            sys::debug_stat(326),
+            sys::debug_stat(366)
         );
         nap(5)?;
         waited += 5;
@@ -25821,7 +26729,7 @@ fn domains_at_baseline((domains, pages): (u64, u64)) -> Outcome {
     while (sys::debug_stat(159), sys::debug_stat(160)) != (domains, pages)
         && sys::clock_get() < t0 + 2000
     {
-        sys::thread_yield();
+        device_nap();
     }
     ensure_eq!(
         sys::debug_stat(159),
@@ -25843,7 +26751,9 @@ fn blk_driver_restart() -> Outcome {
     let Some(rig) = blk_rig()? else {
         return Ok(());
     };
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let d = rig.spawn()?;
     let first = (|| {
@@ -25945,7 +26855,9 @@ fn blk_driver_killed_mid_write() -> Outcome {
         return Ok(());
     }
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let leaked = sys::debug_stat(158);
     let (mine, mgr, mj, dj) = start_devmgr_with_drivers(res)?;
@@ -26080,7 +26992,9 @@ fn blk_reports_read_only_io_errors_and_timeouts() -> Outcome {
     let Some(rig) = blk_rig()? else {
         return Ok(());
     };
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     // ---- the read-only disk, whose reads of BLK_BAD_SECTOR fail
     let d = rig.spawn_at(PCI_RO_SLOT)?;
@@ -26883,7 +27797,9 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
         println!("matrix: no disk, device rig skipped");
         return Ok(());
     }
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let second = Some((PCI_BLK_SLOT, PCI_BLK_ID, MBLK_AT));
     let r = with_functions(IOMMU_TEST_SLOT, PCI_RNG_ID, second, |res, f, g, pa| {
@@ -27091,7 +28007,7 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
             ) != (0, 0)
                 && sys::clock_get() < t0 + 2000
             {
-                sys::thread_yield();
+                device_nap();
             }
             ensure_eq!(
                 (
@@ -27489,6 +28405,7 @@ fn hostile_dma_after_the_domain_is_destroyed() -> Outcome {
 /// read it); when the driver dies too, the domain goes and the device reaches nothing, unreported.
 fn hostile_dma_after_its_supervisor_died() -> Outcome {
     for d in [Dut::Rng, Dut::Blk] {
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
         let domains = sys::debug_stat(159);
         with_matrix(|m| {
             let sup = match d {
@@ -27549,7 +28466,7 @@ fn hostile_dma_after_its_supervisor_died() -> Outcome {
             drv.end();
             let t0 = sys::clock_get();
             while sys::debug_stat(159) != domains + 1 && sys::clock_get() < t0 + 2000 {
-                sys::thread_yield();
+                device_nap();
             }
             ensure_eq!(
                 sys::debug_stat(159),
@@ -27885,6 +28802,7 @@ fn hostile_learns_no_physical_address() -> Outcome {
 /// beside it) is not disturbed, before or after.
 fn hostile_maps_until_its_job_refuses() -> Outcome {
     with_claimed_hostile(|_, drv, job, _| {
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
         let doms = (sys::debug_stat(159), sys::debug_stat(160));
         let (used, limit) = (
             sys::job_usage(job, sys::Reading::IoPages).a1 as u64,
@@ -27937,7 +28855,9 @@ fn hostile_maps_until_its_job_refuses() -> Outcome {
 /// Limits row: a child job with no limits of its own is held to its parent's (the limits are hierarchical, IOMMU-SPEC 5.3). A domain
 /// charged to a child of a driver's job maps and holds vectors only up to the parent's limits; then the child's usage is gone.
 fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let r = with_test_function(|res, _, _| {
         let root = root_job()?;
@@ -28031,7 +28951,7 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
             ) != (0, 0)
                 && sys::clock_get() < t0 + 2000
             {
-                sys::thread_yield();
+                device_nap();
             }
             let back = (
                 sys::job_usage(dj, sys::Reading::IoPages).a1,
@@ -28100,7 +29020,9 @@ fn dma_survives_a_dead_supervisor() -> Outcome {
     let Some(rig) = blk_rig()? else {
         return Ok(());
     };
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let leaked = sys::debug_stat(158);
     let r = (|| {
@@ -34575,6 +35497,7 @@ fn iodomain_faults_reach_the_supervisor() -> Outcome {
 /// still lands; the supervisor's destroy gives everything back. With the supervisor killed too, the last handle destroys the domain,
 /// the device is quarantined: a late write fails, reaches nothing and reports nothing.
 fn iodomain_outlives_its_makers() -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let domains = sys::debug_stat(159);
     let pages = sys::debug_stat(160);
     with_test_function(|res, f, _| {
@@ -34656,7 +35579,7 @@ fn iodomain_outlives_its_makers() -> Outcome {
                 }
                 let t0 = sys::clock_get();
                 while sys::debug_stat(159) != domains && sys::clock_get() < t0 + 2000 {
-                    sys::thread_yield();
+                    device_nap();
                 }
                 ensure_eq!(
                     sys::debug_stat(159),
@@ -34986,12 +35909,17 @@ fn vectors_at_baseline(live: u64, ids: u64) -> Outcome {
     while (sys::debug_stat(146), sys::debug_stat(141)) != (live, ids)
         && sys::clock_get() < t0 + 1000
     {
-        sys::thread_yield();
+        device_nap();
     }
     ensure_eq!(
         sys::debug_stat(146),
         live,
-        "live vectors (debug_stat 146) back at the baseline"
+        "live vectors (debug_stat 146) back at the baseline (device worker queued {} ran {} pending {}; free identities {} want {})",
+        sys::debug_stat(360),
+        sys::debug_stat(361),
+        sys::debug_stat(363),
+        sys::debug_stat(141),
+        ids
     );
     ensure_eq!(
         sys::debug_stat(141),
@@ -35009,6 +35937,7 @@ fn vectors_at_baseline(live: u64, ids: u64) -> Outcome {
 /// `with_domain` with vector 0 granted: `body` gets the function, the domain, the interrupt handle and the MSI-X address. Afterwards
 /// the leak oracle.
 fn with_vector(body: impl FnOnce(&PciFn, &Domain, u64, u64) -> Outcome) -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let r = with_domain(|_, f, d, _| {
         let g = ok(sys::iodomain_grant_vector(d.sup, 0), "grant vector 0")?;
@@ -35383,6 +36312,7 @@ fn msi_forgery_faults() -> Outcome {
 /// next message is a fault and nothing is delivered; the identity and the file are given back (the leak oracle), and the index can be
 /// granted again.
 fn msi_revoke_stops_the_vector() -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let r = with_domain(|_, f, d, _| {
         let g = ok(sys::iodomain_grant_vector(d.sup, 2), "grant vector 2")?;
@@ -35396,6 +36326,11 @@ fn msi_revoke_stops_the_vector() -> Outcome {
         let dup = dup.a1 as u64;
         ensure_eq!(sys::debug_stat(146), live + 1, "a duplicate keeps it live");
         sys::handle_close(dup);
+        // (ODV1: the entry is invalid when the call returns; the identity's retire and the charge are the device worker's, waited for)
+        let t0 = sys::clock_get();
+        while sys::debug_stat(146) != live && sys::clock_get() < t0 + 2000 {
+            device_nap();
+        }
         ensure_eq!(sys::debug_stat(146), live, "the last handle revoked it");
         let (notices, before) = (sys::debug_stat(162), iommu_faults());
         msi_send(f, d, address, 1)?;
@@ -35428,10 +36363,11 @@ fn msi_revoke_stops_the_vector() -> Outcome {
     r.and(vectors_at_baseline(live, ids))
 }
 
-/// IOMMU-SPEC 6.3 and 10.6: destroying a domain with live vectors (one fired, one armed) revokes them all, and before the call returns
-/// (no waiting afterwards) their identities are free again and no vector is live. The handles stay and name dead objects:
+/// IOMMU-SPEC 6.3 and 10.6: destroying a domain with live vectors (one fired, one armed) revokes them all, and once the destruction is TERMINATED
+/// (ODV1: the device worker retires the identities and credits the charges) their identities are free again and no vector is live. The handles stay and name dead objects:
 /// `interrupt_ack` and `interrupt_deliver_here` are BAD_STATE and the objects never fire again.
 fn msi_destroy_revokes_every_vector() -> Outcome {
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let r = with_domain(|_, f, d, _| {
         let a = ok(sys::iodomain_grant_vector(d.sup, 0), "grant vector 0")?;
@@ -35446,15 +36382,25 @@ fn msi_destroy_revokes_every_vector() -> Outcome {
             );
             ensure_eq!(sys::debug_stat(146), live + 2, "two live vectors");
             ok(sys::iodomain_destroy(d.sup), "iodomain_destroy")?;
+            // (ODV1: the identities are retired and the charges credited by the device worker: TERMINATED says it is all done)
+            ensure_eq!(
+                st(sys::object_wait(
+                    d.sup,
+                    sig::TERMINATED,
+                    sys::clock_get() + 2000
+                )),
+                Some(S::Ok),
+                "the destruction ends (TERMINATED)"
+            );
             ensure_eq!(
                 sys::debug_stat(146),
                 live,
-                "no live vector when the destroy returns"
+                "no live vector once the destruction is TERMINATED"
             );
             ensure_eq!(
                 sys::debug_stat(141),
                 ids,
-                "every identity free when the destroy returns"
+                "every identity free once the destruction is TERMINATED"
             );
             for (h, what) in [(x, "the fired vector"), (y, "the armed vector")] {
                 ensure_eq!(
@@ -35485,6 +36431,498 @@ fn msi_destroy_revokes_every_vector() -> Outcome {
         r
     });
     r.and(vectors_at_baseline(live, ids))
+}
+
+// ---- ODV1: deferred device work runs on the device worker ------------------------------------------------------------------------
+
+/// The census path of the device worker (`kernel/src/census.rs`: `abi::syscall::LIMIT` plus 17).
+const CENSUS_DEVICE_WORKER: usize = rt::abi::syscall::LIMIT + 17;
+
+/// ODV1: wait (bounded, napping between looks: the worker runs below a user thread) until the device worker has nothing queued and nothing running (`debug_stat` 363). A reading of a charge, the leak
+/// oracle or `debug_stat` 146 / 159 / 160 right after a close, a destroy or a refused grant first waits for this: the rest of those is the worker's.
+fn device_worker_idle(ms: u64) -> bool {
+    let t0 = sys::clock_get();
+    loop {
+        if sys::debug_stat(363) == 0 {
+            return true;
+        }
+        if sys::clock_get() > t0 + ms {
+            return false;
+        }
+        device_nap();
+    }
+}
+
+/// A short sleep for a test that waits on the device worker (ODV1): the worker runs below a default user thread, so a poll that only yields would keep it off its hart; a
+/// sleep gives it the hart. (A caller that waits on a handle lends its priority; a poll on a counter has nothing to lend.)
+fn device_nap() {
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    sys::futex_wait(WORD.as_ptr(), 0, sys::clock_get() + 1);
+}
+
+static HOG_STOP: AtomicU32 = AtomicU32::new(0);
+
+/// `device_worker_is_not_starved`'s hog: a thread at the default priority that never sleeps and never yields until told to stop.
+extern "C" fn hog_main(_: usize) -> ! {
+    while HOG_STOP.load(Ordering::Relaxed) == 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// ODV1 (the starvation bound): a domain with two vectors is destroyed while a CPU-bound thread of the default priority runs on every hart. The worker runs below
+/// them; the retires and credits that TERMINATED waits for are its, so without the timer tick's lift the wait would never end. TERMINATED must rise within three
+/// seconds of the destroy. (Negative controls: the kernel features `fault-deferred-no-boost` and `fault-deferred-no-tick-arm`, in `make os-boot-test-smp-neg`.)
+fn device_worker_is_not_starved() -> Outcome {
+    if !pci_disks_present()? {
+        println!(
+            "device_worker_is_not_starved: skipped, no device-domain test function on this machine"
+        );
+        return Ok(());
+    }
+    with_test_function(|res, _, _| {
+        let _ = device_worker_idle(2000);
+        let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+        let harts = hart_count(res).max(1) as usize;
+        let d = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create",
+        )?
+        .a1 as u64;
+        let a = ok(sys::iodomain_grant_vector(d, 0), "grant vector 0")?.a1 as u64;
+        let b = ok(sys::iodomain_grant_vector(d, 1), "grant vector 1")?.a1 as u64;
+        // (more vectors than one unit's cap of revokes (16), so the work takes more than one batch, each of which has to be served under the load)
+        let mut more = [0u64; 20];
+        for (k, slot) in more.iter_mut().enumerate() {
+            *slot = ok(
+                sys::iodomain_grant_vector(d, 2 + k as u64),
+                "grant a further vector",
+            )?
+            .a1 as u64;
+        }
+        HOG_STOP.store(0, Ordering::SeqCst);
+        // (the debug kernel's own watchdog tick would serve the bound whether or not the timer is armed for it: stopped, so that the arm is what is tested)
+        let wd = sys::debug_stat2(369, 1);
+        let mut hogs = [0u64; 8];
+        let mut made = 0usize;
+        let r = (|| -> Outcome {
+            for slot in hogs.iter_mut().take(harts.min(8)) {
+                *slot = new_thread(hog_main, 0)?;
+                made += 1;
+            }
+            ok(sys::iodomain_destroy(d), "iodomain_destroy")?;
+            let t0 = sys::clock_get();
+            let w = sys::object_wait(d, sig::TERMINATED, sys::clock_get() + 3000);
+            println!(
+                "device_worker_is_not_starved: TERMINATED after {} ms beside {made} hogs",
+                sys::clock_get() - t0
+            );
+            ensure_eq!(
+                st(w),
+                Some(S::Ok),
+                "TERMINATED rises though every hart runs a thread above the worker (worker queued {} ran {} state {} lifts {} bits {:#x}; live vectors {} want {})",
+                sys::debug_stat(360),
+                sys::debug_stat(361),
+                sys::debug_stat(363),
+                sys::debug_stat(364),
+                sys::debug_stat(365),
+                sys::debug_stat(146),
+                live
+            );
+            Ok(())
+        })();
+        HOG_STOP.store(1, Ordering::SeqCst);
+        sys::debug_stat2(369, wd);
+        for &h in hogs.iter().take(made) {
+            let _ = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 10_000);
+            sys::handle_close(h);
+        }
+        for h in [a, b, d].into_iter().chain(more) {
+            sys::handle_close(h);
+        }
+        r?;
+        vectors_at_baseline(live, ids)
+    })
+}
+
+/// ORG3 (KERNEL-V1-SPEC 4.6 item 4, "a busy system cannot starve the collector"): a CPU-bound thread of the default priority runs on every hart, the collector
+/// below them. Garbage is made until a pass is asked for, and the pass must end within three seconds; then the level of memory is taken to LOW with a pressure object
+/// held, and the object must show it within three seconds (the collector's unit brings it there). Without the timer tick's lift neither would happen while the hogs
+/// run. (Negative controls: the kernel features `fault-collector-no-boost` and `fault-collector-no-tick-arm`, in `make os-boot-test-smp-neg`.)
+fn collector_is_not_starved() -> Outcome {
+    settle_collector()?;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let harts = hart_count(res).max(1) as usize;
+    let root = root_job()?;
+    let hogjob = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
+    let level_of = |h: u64| -> u32 { sys::object_signals(h).a1 as u32 & PRESSURE_ALL };
+    HOG_STOP.store(0, Ordering::SeqCst);
+    // (the debug kernel's own watchdog tick would serve the bound whether or not the timer is armed for it: stopped, so that the arm is what is tested)
+    let wd = sys::debug_stat2(369, 1);
+    let mut hogs = [0u64; 8];
+    let mut made = 0usize;
+    let mut vmos: Vec<u64> = Vec::new();
+    let r = (|| -> Outcome {
+        // (the pass: the level is NORMAL, so only the garbage asks)
+        for slot in hogs.iter_mut().take(harts.min(8)) {
+            *slot = new_thread(hog_main, 0)?;
+            made += 1;
+        }
+        let (began, ended, lifts) = (
+            sys::debug_stat(320),
+            sys::debug_stat(324),
+            sys::debug_stat(368),
+        );
+        let mut rounds = 0u64;
+        while sys::debug_stat(367) == 0 && sys::debug_stat(320) == began {
+            ensure!(
+                rounds < 400,
+                "no pass was asked for after {rounds} rounds of garbage"
+            );
+            make_cycle()?;
+            rounds += 1;
+        }
+        // (one sleep of 300 ms, not a poll: a poll's naps would make timer ticks of their own on the harts, which would lift the thread whether or not the timer is armed for
+        // the bound. 300 ms is fifteen times the bound. The sleep's own end is a tick as well, which lifts a thread whose timer was not armed: so what is checked is how
+        // long the work had waited when it was lifted (`debug_stat` 370), about 20 ms with the arm and about 300 ms without it.)
+        let t0 = sys::clock_get();
+        static WORD: AtomicU32 = AtomicU32::new(0);
+        sys::futex_wait(WORD.as_ptr(), 0, t0 + 300);
+        println!(
+            "collector_is_not_starved: {} passes ended in {} ms beside {made} hogs ({} lifts)",
+            sys::debug_stat(324) - ended,
+            sys::clock_get() - t0,
+            sys::debug_stat(368) - lifts
+        );
+        ensure!(
+            sys::debug_stat(324) > ended && sys::debug_stat(368) > lifts,
+            "the collector's pass ended though every hart runs a thread above it (began {} ended {} asked {} lifts {})",
+            sys::debug_stat(320) - began,
+            sys::debug_stat(324) - ended,
+            sys::debug_stat(367),
+            sys::debug_stat(368) - lifts
+        );
+        ensure!(
+            sys::debug_stat(370) < 100_000_000,
+            "the collector was lifted only after its work had waited {} us: the timer is not armed for the bound",
+            sys::debug_stat(370) / 1000
+        );
+        // (the pressure object: the level is taken to LOW, and the thread brings the object to it)
+        let lifts2 = sys::debug_stat(368);
+        let marks = (sys::debug_stat(281), sys::debug_stat(284));
+        let low_at = (marks.1 + marks.0) / 2;
+        for _ in 0..64 {
+            if sys::debug_stat(280) >= 1 {
+                break;
+            }
+            let mut pages = sys::debug_stat(285).saturating_sub(low_at) + 1;
+            loop {
+                let v = sys::vmo_create_in(pages, hogjob);
+                match st(v) {
+                    Some(S::Ok) => {
+                        vmos.push(v.a1 as u64);
+                        break;
+                    }
+                    Some(_) if pages > 1 => pages /= 2,
+                    other => ensure!(false, "a create of {pages} pages: {other:?}"),
+                }
+            }
+        }
+        ensure!(sys::debug_stat(280) >= 1, "the level did not reach LOW");
+        let t1 = sys::clock_get();
+        // (one wait for the signal, for the same reason)
+        let w = sys::object_wait(p, sig::PRESSURE_LOW, t1 + 3000);
+        println!(
+            "collector_is_not_starved: the pressure object showed LOW after {} ms beside {made} hogs ({:?})",
+            sys::clock_get() - t1,
+            st(w)
+        );
+        ensure_eq!(
+            level_of(p),
+            sig::PRESSURE_LOW,
+            "a pressure object shows the level though every hart runs a thread above the collector"
+        );
+        // (a lift was made for this work too, or it was served with none, the thread having had a hart: then 370 is the first part's)
+        ensure!(
+            sys::debug_stat(368) == lifts2 || sys::debug_stat(370) < 100_000_000,
+            "the collector was lifted only after its work had waited {} us: the timer is not armed for the bound",
+            sys::debug_stat(370) / 1000
+        );
+        Ok(())
+    })();
+    HOG_STOP.store(1, Ordering::SeqCst);
+    sys::debug_stat2(369, wd);
+    for v in vmos.drain(..) {
+        sys::handle_close(v);
+    }
+    for &h in hogs.iter().take(made) {
+        let _ = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(h);
+    }
+    sys::handle_close(p);
+    sys::handle_close(hogjob);
+    sys::handle_close(root);
+    sys::handle_close(res);
+    r?;
+    settle_collector()
+}
+
+static CHURN_RES: AtomicU64 = AtomicU64::new(0);
+static CHURN_DONE: AtomicU32 = AtomicU32::new(0);
+static CHURN_FAILED: AtomicU32 = AtomicU32::new(0);
+/// The first call of the churner that did not answer OK: its step (1 create, 2 vmo_create_dma_in, 3 map, 4 grant) in the high word and its status code in the low, and
+/// the round it was in; 0 while none failed.
+static CHURN_FIRST: AtomicU64 = AtomicU64::new(0);
+
+fn churn_note(round: usize, step: u64, status: i64) {
+    let _ = CHURN_FIRST.compare_exchange(
+        0,
+        (step << 56) | ((round as u64 & 0xff_ffff) << 32) | (status as u64 & 0xffff_ffff),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+}
+
+/// `device_teardown_is_off_other_calls`'s churner: `rounds` times a domain on the test function is made (it waits for the worker when the last one's destruction is not
+/// over), a DMA page mapped, a vector granted, then the vector, the VMO and the domain closed: every one of those ends in work the device worker does.
+extern "C" fn churn_main(rounds: usize) -> ! {
+    let res = CHURN_RES.load(Ordering::SeqCst);
+    let mut failed = 0u32;
+    for round in 0..rounds {
+        let d = sys::iodomain_create(res, IOMMU_TEST_DID, 0);
+        if d.status != 0 {
+            failed += 1;
+            churn_note(round, 1, d.status as i64);
+            continue;
+        }
+        let d = d.a1 as u64;
+        let v = sys::vmo_create_dma_in(res, 1, 0);
+        if v.status == 0 {
+            let v = v.a1 as u64;
+            let m = sys::iodomain_map(d, v, 0, 1, 3);
+            if m.status != 0 {
+                failed += 1;
+                churn_note(round, 3, m.status as i64);
+            }
+            let g = sys::iodomain_grant_vector(d, 0);
+            if g.status == 0 {
+                sys::handle_close(g.a1 as u64);
+            } else {
+                failed += 1;
+                churn_note(round, 4, g.status as i64);
+            }
+            sys::handle_close(v);
+        } else {
+            failed += 1;
+            churn_note(round, 2, v.status as i64);
+        }
+        sys::handle_close(d);
+        CHURN_DONE.fetch_add(1, Ordering::SeqCst);
+    }
+    CHURN_FAILED.store(failed, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// ODV1 (LA7 2.5, OD337 (2)): the destruction of device domains and the retire of vectors are the device worker's, not any call's. A thread of this process makes 50 rounds of
+/// a domain, a mapped page, a granted vector, and their closes (each create waits for the worker's end of the last destruction, with the lift); beside it this thread makes 2,000
+/// `channel_write` and `channel_read` pairs and 500 `vmo_read`s: the takes of `AIA` and `IOMMU` on those three paths do not rise (the least of up to three windows), while the
+/// worker's own path shows the work (`debug_stat` 361 and the `IOMMU` takes on `device_worker`). The device worker is idle after (`debug_stat` 363 reads 0 within 2 s), and the leak oracle
+/// (domains, I/O pages, vectors, identities) is back at its baseline. Skipped, with a line, on a kernel whose census is off or a machine with no test function. Negative control:
+/// the kernel feature `fault-deferred-on-tail` runs the unit at the tail of every call again, and the takes rise on `channel_write`, `channel_read` and `vmo_read`.
+fn device_teardown_is_off_other_calls() -> Outcome {
+    const WINDOWS: u32 = 3;
+    const ROUNDS: usize = 50;
+    let paths = [
+        rt::abi::syscall::CHANNEL_WRITE,
+        rt::abi::syscall::CHANNEL_READ,
+        rt::abi::syscall::VMO_READ,
+    ];
+    if census_cell(353, paths[0], 0) == u64::MAX {
+        println!("device_teardown_is_off_other_calls: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    if !pci_disks_present()? {
+        println!("device_teardown_is_off_other_calls: skipped, no device-domain test function on this machine");
+        return Ok(());
+    }
+    with_test_function(|res, _, _| {
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
+        let doms = (sys::debug_stat(159), sys::debug_stat(160));
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
+        let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+        ensure!(
+            device_worker_idle(5000),
+            "the device worker was busy before the test"
+        );
+        let read = || -> [u64; 6] {
+            let mut v = [0u64; 6];
+            for (i, &p) in paths.iter().enumerate() {
+                for (j, class) in [CLASS_AIA, CLASS_IOMMU].into_iter().enumerate() {
+                    v[i * 2 + j] =
+                        census_cell(351, p, class).wrapping_add(census_cell(352, p, class));
+                }
+            }
+            v
+        };
+        let worker = || {
+            (
+                census_cell(351, CENSUS_DEVICE_WORKER, CLASS_IOMMU),
+                sys::debug_stat(361),
+            )
+        };
+        let (c, d) = channel()?;
+        let blob = vmo(1)?;
+        let r = (|| -> Outcome {
+            let mut least = [u64::MAX; 6];
+            let mut worker_rose = false;
+            let waits0 = sys::debug_stat(362);
+            for window in 1..=WINDOWS {
+                let (before, w0) = (read(), worker());
+                CHURN_RES.store(res, Ordering::SeqCst);
+                CHURN_DONE.store(0, Ordering::SeqCst);
+                CHURN_FAILED.store(0, Ordering::SeqCst);
+                CHURN_FIRST.store(0, Ordering::SeqCst);
+                let churner = new_thread(churn_main, ROUNDS)?;
+                let mut pairs = 0u32;
+                let mut buf = [0u8; 64];
+                let until = sys::clock_get() + 120_000;
+                // (at least the 2,000 pairs and 500 reads, and more until the churner has made its rounds, so the calls overlap it)
+                while (pairs < 2000 || CHURN_DONE.load(Ordering::SeqCst) < ROUNDS as u32)
+                    && sys::clock_get() < until
+                {
+                    pairs += 1;
+                    sys::channel_write(c, b"x".as_ptr(), 1, core::ptr::null(), 0);
+                    sys::channel_read(d, buf.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
+                    if pairs.is_multiple_of(4) {
+                        sys::vmo_read(blob, 0, buf.as_mut_ptr(), 64);
+                    }
+                }
+                let ended = sys::object_wait(churner, sig::TERMINATED, sys::clock_get() + 60_000);
+                sys::handle_close(churner);
+                ensure!(ended.status == 0, "the churner did not end");
+                let first = CHURN_FIRST.load(Ordering::SeqCst);
+                ensure_eq!(
+                    CHURN_FAILED.load(Ordering::SeqCst),
+                    0,
+                    "the churner's calls all answered OK (the first that did not: step {} in round {} with status {})",
+                    first >> 56,
+                    (first >> 32) & 0xff_ffff,
+                    first as u32 as i32
+                );
+                ensure_eq!(
+                    CHURN_DONE.load(Ordering::SeqCst),
+                    ROUNDS as u32,
+                    "the churner made its rounds"
+                );
+                let (after, w1) = (read(), worker());
+                ensure!(
+                    !after.contains(&u64::MAX) && w1.0 != u64::MAX,
+                    "the census went off during the test"
+                );
+                for i in 0..6 {
+                    least[i] = least[i].min(after[i].wrapping_sub(before[i]));
+                }
+                let (took, ran) = (w1.0.wrapping_sub(w0.0), w1.1.wrapping_sub(w0.1));
+                println!("device_teardown_is_off_other_calls: window {window}: {pairs} pairs, takes of AIA and IOMMU on the three paths {:?}, the worker ran {ran} items and took IOMMU {took} times", core::array::from_fn::<u64, 6, _>(|i| after[i].wrapping_sub(before[i])));
+                worker_rose |= took > 0 && ran > 0;
+                if least.iter().all(|&t| t == 0) {
+                    break;
+                }
+            }
+            ensure!(
+                worker_rose,
+                "the device worker ran nothing and took no IOMMU lock under the path device_worker"
+            );
+            // (each round's create meets the destruction the last round's close began, which is the worker's: the create waits for it and says so in 362)
+            ensure!(
+                sys::debug_stat(362) > waits0,
+                "no create waited for the device worker's completion in {} rounds",
+                WINDOWS as usize * ROUNDS
+            );
+            let names = ["channel_write", "channel_read", "vmo_read"];
+            for (i, &t) in least.iter().enumerate() {
+                ensure_eq!(
+                    t,
+                    0,
+                    "takes of {} on {} (the least of {WINDOWS} windows): the device teardown landed on that call",
+                    ["AIA", "IOMMU"][i % 2],
+                    names[i / 2]
+                );
+            }
+            Ok(())
+        })();
+        sys::handle_close(blob);
+        sys::handle_close(c);
+        sys::handle_close(d);
+        r?;
+        ensure!(
+            device_worker_idle(2000),
+            "the device worker's queue did not empty within 2 s (debug_stat 363)"
+        );
+        domains_at_baseline(doms)?;
+        vectors_at_baseline(live, ids)
+    })
+}
+
+/// ODV1 (IOMMU-SPEC 4.1, 6.3): `iodomain_destroy` returns when the device is quarantined and the mappings are released; the vectors' identities are retired and their charges
+/// credited in the background, and `TERMINATED` rises on the domain object when all of it is done. A domain with no vector has it up when the destroy returns; one with two
+/// granted vectors has it within a second, with the live-vector count and the identities back, and a second wait returns at once.
+fn iodomain_destroy_terminates() -> Outcome {
+    with_test_function(|res, _, _| {
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
+        let doms = (sys::debug_stat(159), sys::debug_stat(160));
+        let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
+        let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+        // no vector: nothing is left to retire
+        let d = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create",
+        )?
+        .a1 as u64;
+        ensure_eq!(
+            sys::object_signals(d).a1 as u32 & sig::TERMINATED,
+            0,
+            "a live domain is not TERMINATED"
+        );
+        ok(sys::iodomain_destroy(d), "iodomain_destroy")?;
+        ensure_eq!(
+            sys::object_signals(d).a1 as u32 & sig::TERMINATED,
+            sig::TERMINATED,
+            "a domain with no vector is TERMINATED when the destroy returns"
+        );
+        sys::handle_close(d);
+        // two vectors: the retire and the credit are the worker's
+        let d = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create again",
+        )?
+        .a1 as u64;
+        let a = ok(sys::iodomain_grant_vector(d, 0), "grant vector 0")?.a1 as u64;
+        let b = ok(sys::iodomain_grant_vector(d, 1), "grant vector 1")?.a1 as u64;
+        ensure_eq!(sys::debug_stat(146), live + 2, "two live vectors");
+        ok(sys::iodomain_destroy(d), "iodomain_destroy with vectors")?;
+        let t0 = sys::clock_get();
+        let w = sys::object_wait(d, sig::TERMINATED, sys::clock_get() + 1000);
+        ensure_eq!(st(w), Some(S::Ok), "TERMINATED rises within a second");
+        println!(
+            "iodomain_destroy_terminates: TERMINATED after {} ms",
+            sys::clock_get() - t0
+        );
+        ensure_eq!(sys::debug_stat(146), live, "no live vector once TERMINATED");
+        ensure_eq!(
+            sys::debug_stat(141),
+            ids,
+            "every identity free once TERMINATED"
+        );
+        let again = sys::object_wait(d, sig::TERMINATED, sys::clock_get());
+        ensure_eq!(st(again), Some(S::Ok), "a second wait returns at once");
+        for h in [a, b, d] {
+            sys::handle_close(h);
+        }
+        domains_at_baseline(doms)?;
+        vectors_at_baseline(live, ids)
+    })
 }
 
 // ---- interrupts through devmgr's claim (IOMMU9; IOMMU-SPEC 8, 9 and 10) --------------------------------------------------------
@@ -37122,7 +38560,7 @@ fn act_call(a: u64) -> Result<(), i64> {
 /// attempts (another thread's work only adds). Skipped, with a line saying so, on a kernel whose census is off.
 fn a_call_takes_no_global_lock() -> Outcome {
     const OBJ: usize = 6; // (a channel's own lock: one per object, taken by every call)
-    const GLOBAL: [usize; 3] = [2, 12, 17]; // COLLECTOR, VMOSTORE, KSTACK
+    const GLOBAL: [usize; 3] = [2, 13, 18]; // COLLECTOR, VMOSTORE, KSTACK
     const CALLS: usize = 1000;
     let paths = [
         rt::abi::syscall::CHANNEL_CALL,
@@ -45855,6 +47293,13 @@ pub fn app_main() -> i32 {
         ("msi_revoke_stops_the_vector", msi_revoke_stops_the_vector),
         ("msi_destroy_revokes_every_vector", msi_destroy_revokes_every_vector),
         (
+            "device_teardown_is_off_other_calls",
+            device_teardown_is_off_other_calls,
+        ),
+        ("iodomain_destroy_terminates", iodomain_destroy_terminates),
+        ("device_worker_is_not_starved", device_worker_is_not_starved),
+        ("collector_is_not_starved", collector_is_not_starved),
+        (
             "pci_virtio_blk_reads_through_the_iommu",
             pci_virtio_blk_reads_through_the_iommu,
         ),
@@ -46482,6 +47927,10 @@ pub fn app_main() -> i32 {
             a_thread_started_suspended_and_resumed_at_once_runs,
         ),
         (
+            "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked",
+            a_thread_made_suspended_and_resumed_at_once_is_never_left_parked,
+        ),
+        (
             "a_handler_thread_can_make_a_faulting_store_succeed_and_retry",
             a_handler_thread_can_make_a_faulting_store_succeed_and_retry,
         ),
@@ -46683,6 +48132,18 @@ pub fn app_main() -> i32 {
         (
             "thread_calls_take_no_global_lock",
             thread_calls_take_no_global_lock,
+        ),
+        (
+            "incidental_work_has_its_own_paths",
+            incidental_work_has_its_own_paths,
+        ),
+        (
+            "registry_calls_take_no_global_lock",
+            registry_calls_take_no_global_lock,
+        ),
+        (
+            "destruction_cleans_up_in_the_closer",
+            destruction_cleans_up_in_the_closer,
         ),
         (
             "thread_priority_is_bounded_by_the_job",

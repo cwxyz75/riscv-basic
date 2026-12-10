@@ -102,6 +102,8 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,
@@ -159,7 +161,7 @@ fn a_threads_record_pays_for_what_it_holds() {
         .unwrap();
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
-        &mut us.objs,
+        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,
@@ -249,7 +251,7 @@ fn a_processs_record_pays_for_what_it_holds() {
     let mut vmos = Vmos::new();
     ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
     // (a process's id is its object's koid: the processes made below get koids, which must not meet the id this world gave process 1 by hand)
-    us.objs.fast_forward_koid(1000);
+    us.reg.fast_forward_koid(1000);
     let code = vmos.create(&mut jobs, 1);
     // (the first round warms the process table and the pools every kernel has from boot; it is not measured)
     for (n, measured) in [

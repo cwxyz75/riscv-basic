@@ -285,9 +285,10 @@ impl World {
         let n = self.t.expire(h, self.now, &mut wall);
         self.record(&wall[..n]);
         self.s.0.charge_now(h);
-        if self.s.0.cpu_poll(h) {
+        let hits = self.s.0.cpu_poll(h);
+        if hits.any() {
             let mut out = [None; BATCH];
-            let n = self.t.expire_cpu(&mut out);
+            let n = self.t.expire_cpu_for(hits, &mut out);
             self.record(&out[..n]);
             if n == BATCH {
                 self.s.0.raise_cpu_hit(h);
@@ -982,13 +983,14 @@ fn the_hook_on_a_charge_and_the_alarm_arming_allocate_nothing() {
 fn the_subject_handle_is_resolved_and_an_ended_subject_fires_in_the_call() {
     use abi::status::Status;
     use kcore::handle::HandleTable;
-    use kcore::ipc::{self, Kobjs, Quota};
+    use kcore::ipc::{self, Quota};
     use kcore::timer::Env;
     let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
     static STUB: Stub = Stub;
-    let mut reg = Kobjs::new();
-    reg.timers.set_harts(2).unwrap();
-    reg.timers.set_cpu_source(&STUB);
+    let mut own_reg = kcore::ipc::KOwned::new();
+    own_reg.reg.timers.set_harts(2).unwrap();
+    own_reg.reg.timers.set_cpu_source(&STUB);
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(kcore::handle::MAX_SLOTS);
     let env = Env {
         now: 1_000,
@@ -1008,10 +1010,12 @@ fn the_subject_handle_is_resolved_and_an_ended_subject_fires_in_the_call() {
         slack: None,
     };
     let (thr, prc) = (abi::timer::CLOCK_THREAD_CPU, abi::timer::CLOCK_PROCESS_CPU);
-    let set = |reg: &mut Kobjs, clock, deadline, subject: abi::Handle| {
+    let set = |reg: &mut kcore::ipc::Kobjs<'_>, clock, deadline, subject: abi::Handle| {
         ipc::timer_set_in(reg, &t, tm, &env, (spec(clock, deadline), subject.0))
     };
-    let sig = |reg: &Kobjs| ipc::signals_of(reg, &t, tm).unwrap() & abi::signals::SIGNALED != 0;
+    let sig = |reg: &kcore::object::Registry<kcore::ipc::KObj>| {
+        ipc::signals_of(reg, &t, tm).unwrap() & abi::signals::SIGNALED != 0
+    };
     // a handle that is none, the wrong kind of object, an event
     assert_eq!(
         set(&mut reg, thr, 50 * MS, abi::Handle(0)),

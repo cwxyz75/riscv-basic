@@ -15,6 +15,16 @@ iommucore = { path = "../iommucore" }
 std-cells = []
 # OSP3's negative controls: the published copy of a handle table (`kcore::hview`: `handle_concurrency`, loom and shuttle, must fail with each of the three) and the
 # shade of a new handle (`sweep_slices` must fail with it).
+# ODV1's negative controls (`deferred_model`, loom and shuttle, must fail with each): the worker looks at its queue before it prepares to sleep, an owed
+# kick is never made, the lift's reset is a plain store, a helper is refused while the worker runs an item
+# ORG2's negative controls (each must fail its test): the observer free stack's head without its tag (`observer_concurrency`, shuttle), ...
+fault-obs-stack-no-tag = []
+# ... and the port bind's check of the key in a take of its own before the one that makes the binding (`port_concurrency`, shuttle).
+fault-bind-check-apart = []
+fault-deferred-look-first = []
+fault-deferred-kick-lost = []
+fault-lift-plain-store = []
+fault-help-try-running = []
 fault-hview-no-recheck = []
 fault-hview-no-fence = []
 fault-hview-publish-first = []
@@ -80,6 +90,10 @@ fault-skip-overloaded = []
 fault-hartset-low-word = []
 # KSC6's negative control (`ksys`'s `collector_model` must fail with it): a pass that starts over whenever the graph changed, which churn keeps from ever ending.
 fault-collect-restart = []
+fault-lift-help-sets = []
+fault-collector-look-first = []
+fault-lift-caller-sets = []
+fault-room-read-last-first = []
 # OSP6's negative controls (OD324): the collector's trigger counts the live objects against twice their count, KSC6's, instead of the objects in flight
 # (`ksys`'s `collector_model` liveness test must fail with it: in-flight garbage beside many live objects is never asked for); a read's take-out (and a
 # handle table's insert) does not shade what it moves during an in-flight pass (`inflight_oracle` and `inflight_concurrency` must fail with it: the pass
@@ -90,6 +104,8 @@ fault-copy-no-barrier = []
 # OSP6's control of the take-out's shade alone (the table's insert still shades, after the take-out: too late, the pass may decide between them);
 # `tests/inflight_concurrency.rs` must fail with it under shuttle
 fault-takeout-no-shade = []
+fault-shade-no-grey = []
+fault-born-white = []
 fault-uncounted-holder = []
 # PM1's negative control: a hart going offline leaves its blocked threads (and their timers) homed there, and the HT1 and HT2 tests must fail.
 fault-offline-skip-blocked = []
@@ -109,12 +125,14 @@ fault-iommu-msi-basic = ["iommucore/fault-msi-basic"]
 # `pci_virtio_blk_interrupts_through_msix` must fail under each.
 fault-vector-no-unmask = []
 fault-vector-no-repend = []
-# OSP5's negative controls (`hot_create_concurrency`, shuttle, must fail with each): the lock-free creations keep no room for the full path's
-# admissions (`CREATE_SLACK` 0: a hot creation between a full-path admission and its creation carries `live + promised` past the cap), and a hot
-# creation's payer resolved with no use of the job kept (a close of the job's last handle and a `job_create` between the resolution and the
-# charge let the charge reach the job that reused the record's slot).
-fault-hot-admit-no-slack = []
+# OSP5's negative control (`hot_create_concurrency`, shuttle, must fail with it): a hot creation's payer resolved with no use of the job kept (a close
+# of the job's last handle and a `job_create` between the resolution and the charge let the charge reach the job that reused the record's slot).
+# ORG2's (the same test's `admission_model`): the full path's old stash, a shared vector of vacant slots every creating call took from with no lock: the
+# slot the last `reserve_for` took is where the next creation, whoever's, places its object, so two calls use one slot.
 fault-hot-payer-unheld = []
+fault-stash-shared = []
+fault-cpu-tick-thread-only = []
+fault-cpu-sync-outside-obj = []
 # JBO1's negative control (`job_head_concurrency`, loom and shuttle, must fail with it): a job's 0 -> 1 step looks at the count, adds, and takes the
 # object's reference only when it looked first (two creations that both saw 0 keep two references; one that saw a count that fell to 0 before its
 # add keeps none, and a close of the last handle then destroys the object of a job with a process).
@@ -175,6 +193,16 @@ fault-commit-drain-unmarked = []
 fault-donate-no-revalidate = []
 fault-donate-check-first = []
 fault-donate-pair-unordered = []
+
+# ORG1's negative controls. `dying_list_concurrency` (shuttle) must fail with `fault-dying-shared`: the registry keeps **one** list of destructions all calls share, a
+# section's end leaves what it holds there and the next section puts its own copy back over it (a take-out and a put-back: a reference another call pushed
+# meanwhile is lost, and one a call paid is paid again). `closed_log` (shuttle) must fail with `fault-dead-peers-store`: the reaper reads the death counter and clears it with a store,
+# not a swap (a reaper's swap between two deaths loses the second).
+# `dying_refs_oracle` (the host, the two callers' lists alternating) must fail with `fault-dying-leak-shell`: a finished body is left in its slot on no list; `live`, the
+# meter and the audit of the counts see nothing, the shells outstanding (`Shared::dying_owed`, `debug_stat` 326) do.
+fault-dying-leak-shell = []
+fault-dying-shared = []
+fault-dead-peers-store = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

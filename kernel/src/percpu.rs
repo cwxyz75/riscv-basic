@@ -164,35 +164,37 @@ impl WakeCell {
     }
 }
 
-/// A hart's spare answer for the hot calls (OSP4 part 3): touched only by its own hart with interrupts off, and only to take it out or put it back.
-pub struct AnswerCell(core::cell::UnsafeCell<Option<kcore::fbox::FBox<kcore::observe::Answer>>>);
+/// A hart's spare box of `T` (OSP4 part 3: the hot calls' answer; ORG4: a converted call's section): touched only by its own hart with interrupts off, and only
+/// to take it out or put it back.
+pub struct BoxCell<T>(core::cell::UnsafeCell<Option<kcore::fbox::FBox<T>>>);
 
-// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access.
-unsafe impl Sync for AnswerCell {}
+/// A hart's spare answer for the hot calls.
+pub type AnswerCell = BoxCell<kcore::observe::Answer>;
 
-impl AnswerCell {
-    const fn new() -> AnswerCell {
-        AnswerCell(core::cell::UnsafeCell::new(None))
+// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access; a box taken on one hart may be put back on another
+// (a call that slept), so what it holds must be `Send`.
+unsafe impl<T: Send> Sync for BoxCell<T> {}
+
+impl<T> BoxCell<T> {
+    const fn new() -> BoxCell<T> {
+        BoxCell(core::cell::UnsafeCell::new(None))
     }
 
-    /// Take this hart's answer out (`None`: a call that sleeps holds it). Interrupts must be off (checked).
-    pub fn take(&self) -> Option<kcore::fbox::FBox<kcore::observe::Answer>> {
+    /// Take this hart's box out (`None`: a call that sleeps holds it). Interrupts must be off (checked).
+    pub fn take(&self) -> Option<kcore::fbox::FBox<T>> {
         debug_assert!(
             !crate::arch::irq::enabled(),
-            "a hart's hot answer is used with interrupts on"
+            "a hart's spare box is used with interrupts on"
         );
         // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
         unsafe { (*self.0.get()).take() }
     }
 
-    /// Put an answer back if the hart has none; otherwise it is given back to the caller (to drop with no lock held).
-    pub fn put(
-        &self,
-        a: kcore::fbox::FBox<kcore::observe::Answer>,
-    ) -> Option<kcore::fbox::FBox<kcore::observe::Answer>> {
+    /// Put a box back if the hart has none; otherwise it is given back to the caller (to drop with no lock held).
+    pub fn put(&self, a: kcore::fbox::FBox<T>) -> Option<kcore::fbox::FBox<T>> {
         debug_assert!(
             !crate::arch::irq::enabled(),
-            "a hart's hot answer is used with interrupts on"
+            "a hart's spare box is used with interrupts on"
         );
         // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
         let slot = unsafe { &mut *self.0.get() };
@@ -304,6 +306,9 @@ pub struct PerHart {
     /// and never fitted again, so an interrupt allocates nothing (X8). Taken out for a fire and put back with what it collected; its wakes are made after the
     /// interrupt's locks (`user::deliver_wakes` at the end of the object lock's section, or at once when none is held), which empty it.
     pub irq_ans: AnswerCell,
+    /// The section a converted call collects its wakes, its removed-handle notes and its dying list in (ORG4: the calls that run with no `OBJ0`, `user::call`).
+    /// The call takes it out at its start and puts it back at its end, on whatever hart it ends.
+    pub cold_sec: BoxCell<kcore::observe::Section>,
     /// The longest hold of an object lock (`OBJ`, any instance; the outermost of a nested pair) on this hart since `debug_stat` 318 last read it, in
     /// the clock's units, and when the current hold began and how deep it is (OSP4 part 3: the suite's `a_big_message_is_copied_outside_the_lock`).
     pub obj_hold_max: AtomicU64,
@@ -322,6 +327,9 @@ pub struct PerHart {
     /// What this hart is doing, for the lock census (LA1: a system call's number, a trap's id, a kernel thread's kind; `census::path`): written by this hart only,
     /// with interrupts off, by plain stores; a thread's own tag goes with it across a switch (`thread::reschedule`).
     pub path: AtomicU16,
+    /// The wakes of the deferred workers this hart owes (ODV1: a bit per kind, `kcore::deferred::KIND_*`): a producer that queued work while it held a lock set the kind's
+    /// bit, and `deferred::kick_owed` makes the wake at the next point where the hart holds no lock.
+    pub kicks: kcore::deferred::KickWord,
     /// How deep this hart is in the refill or drain of a per-hart cache (LA1): a take made while it is above 0 is in the census's refill column. This hart only.
     pub refilling: AtomicU8,
     /// This hart's census table (`klock::census::Census`), null unless the kernel line has `census=on`: set once at boot, before the other harts start, and never freed.
@@ -395,6 +403,10 @@ pub struct PerHart {
     pub wake_sync: AtomicBool,
     /// The collector is to be woken after the lock is let go (the section saw the pressure level move to one that asks for a pass, SFU7).
     pub wake_kick: AtomicBool,
+    /// The slices of dying lists this hart's payers paid (`user::wake::pay_dying`, ORG1: a slice is at most `RELEASE_UNITS` references), and the part of them paid
+    /// by the collector and the creating calls' rounds: plain words written by their own hart, summed at the read (`debug_stat` 333, 334).
+    pub slices_paid: AtomicU64,
+    pub slices_off_path: AtomicU64,
     /// The value of the running process's attention word (`AsCell::attention`, KSC2) this hart last saw at a return to user mode (0: none, a new
     /// thread's first entry): a trap from user mode that finds the word unchanged has no kill, stop or suspend to look for and needs no big lock
     /// (L12b). Published beside `cur_pid`, which says whose word it is (`kcore::attention`).
@@ -579,6 +591,7 @@ impl PerHart {
             quiet_moved: AtomicBool::new(false),
             hot_ans: AnswerCell::new(),
             irq_ans: AnswerCell::new(),
+            cold_sec: BoxCell::new(),
             obj_hold_max: AtomicU64::new(0),
             obj_hold_at: AtomicU64::new(0),
             obj_hold_depth: AtomicU32::new(0),
@@ -586,6 +599,7 @@ impl PerHart {
             mem_takes: [const { AtomicU64::new(0) }; 3],
             lock_stats: klock::stats::HartStats::new(),
             path: AtomicU16::new(crate::census::path::BOOT),
+            kicks: kcore::deferred::KickWord::new(),
             refilling: AtomicU8::new(0),
             census: klock::census::Slot::new(),
             uncharged: AtomicU32::new(0),
@@ -612,6 +626,8 @@ impl PerHart {
             wakes: WakeCell::new(),
             wake_sync: AtomicBool::new(false),
             wake_kick: AtomicBool::new(false),
+            slices_paid: AtomicU64::new(0),
+            slices_off_path: AtomicU64::new(0),
             attention_seen: AtomicU64::new(0),
             attention_kicks: AtomicU64::new(0),
             attention_full: AtomicU64::new(0),

@@ -83,7 +83,7 @@ impl TableLocks {
     /// The tables of call `n` (arguments `a`, caller `me`): `ksys::call_tables`, resolved now with the object lock held.
     #[track_caller]
     pub(super) fn of_call(s: &UserState, me: u64, n: usize, a: &[u64; 6]) -> TableLocks {
-        TableLocks::need(s, ksys::call_tables(&s.objs, &s.procs, me, n, a))
+        TableLocks::need(s, ksys::call_tables(&s.reg, &s.procs, me, n, a))
     }
 
     /// `of_call` for the dispatcher, which looks the caller's record up next: when the call needs the caller's table alone (nearly every call that
@@ -92,7 +92,7 @@ impl TableLocks {
     #[track_caller]
     #[inline(never)]
     pub(super) fn of_call_or_mine(s: &UserState, me: u64, n: usize, a: &[u64; 6]) -> CallTables {
-        match ksys::call_tables(&s.objs, &s.procs, me, n, a) {
+        match ksys::call_tables(&s.reg, &s.procs, me, n, a) {
             ksys::TableNeed::One(q) if q == me => CallTables::Mine,
             ksys::TableNeed::Pair(x, y) if x == me && y == me => CallTables::Mine,
             need => CallTables::Held(TableLocks::need(s, need)),
@@ -105,4 +105,23 @@ pub(super) enum CallTables {
     /// Held to the end of the call (only its drop is used).
     Held(#[allow(dead_code)] TableLocks),
     Mine,
+}
+
+/// The kernel's own handle table, held beside the tables of a [`TableLocks`] (taken after them: its instance is the last) by a call that makes an exception room
+/// inside an address-space section, where `HT` cannot be taken: its inserts and its capacity are made under this hold (`HtCell::with_table_mut` finds it held).
+/// Declared after the `TableLocks`, so it is released first.
+pub(super) struct KernelHold {
+    _hold: Option<klock::htcell::HtHold>,
+}
+
+impl KernelHold {
+    /// The kernel's table, when a thread of process `pid` is covered by an exception channel (`ksys::exception::covered`): only then does the call make an exception
+    /// room, so a spawn in an uncovered process holds no lock of the kernel's. The object lock is held, so the answer cannot change before the call's use of it.
+    #[track_caller]
+    pub(super) fn if_covered(s: &UserState, pid: u64) -> KernelHold {
+        KernelHold {
+            // SAFETY: the kernel's table is kept for good (`user::ktable`: a leaked share), so the cell outlives the hold.
+            _hold: ksys::exception::covered(s, pid).then(|| unsafe { ktable().hold() }),
+        }
+    }
 }

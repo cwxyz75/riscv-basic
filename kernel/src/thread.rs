@@ -179,6 +179,12 @@ pub struct ThreadRec {
     /// wait by it with no look in the registry's map, `user::hot`). `u32::MAX`: not admitted. `Relaxed`: the value is the thread's own, and the retire writes it
     /// after the thread can make no call.
     obs_rec: AtomicU32,
+    /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
+    /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::with_state`),
+    /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
+    dying: [AtomicU32; 3],
+    /// The thread is inside `user::wake::pay_dying` (its cleanups run with no lock: one that pays again is a no-op, and the outer loop pays what it left).
+    paying: core::sync::atomic::AtomicBool,
     /// The addresses of the thread's saved FP and vector copies (0: none), published by the locked paths of `fp` that make, replace or drop them, for the
     /// lock-free return that loads one (OSP4 part 3, `kcore::fp::claim_quiet`). Stored with `Release` by `set_fp_bufs`, loaded with `Acquire` by the switch that
     /// runs the thread.
@@ -255,6 +261,12 @@ impl ThreadRec {
             user: UnsafeCell::new(None),
             user_pid: AtomicU64::new(0),
             obs_rec: AtomicU32::new(u32::MAX),
+            paying: core::sync::atomic::AtomicBool::new(false),
+            dying: [
+                AtomicU32::new(kcore::object::NIL),
+                AtomicU32::new(kcore::object::NIL),
+                AtomicU32::new(0),
+            ],
             fp_bufs: [AtomicUsize::new(0), AtomicUsize::new(0)],
             user_name: [
                 AtomicU64::new(0),
@@ -301,6 +313,8 @@ const _: () = assert!(
         + kcore::job::charged_bytes(
             (core::mem::size_of::<Home>() + 2 * core::mem::size_of::<usize>()) as u64
         )
+        // (ORG4: the section of the call the thread sleeps in, its room for wakes given back while it sleeps: one per thread, as a thread is in one call)
+        + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
         <= kcore::job::KERNEL_THREAD_BYTES
 );
 
@@ -562,6 +576,49 @@ pub fn running_fp_bufs() -> [usize; 2] {
         h.run_fp_bufs[0].load(Ordering::Relaxed),
         h.run_fp_bufs[1].load(Ordering::Relaxed),
     ]
+}
+
+/// The running thread's list of destructions (ORG1; no lock): empty for a hart that runs no thread record yet (boot).
+pub fn dying_get() -> kcore::dying::Dying {
+    let was = irq::save_and_disable();
+    let d = running_rec_opt().map_or(kcore::dying::Dying::new(), |r| {
+        kcore::dying::Dying::from_words([
+            r.dying[0].load(Ordering::Relaxed),
+            r.dying[1].load(Ordering::Relaxed),
+            r.dying[2].load(Ordering::Relaxed),
+        ])
+    });
+    irq::restore(was);
+    d
+}
+
+/// Store the running thread's list of destructions (`dying_get`). A hart that runs no record keeps nothing: the list was empty (boot).
+pub fn dying_put(d: kcore::dying::Dying) {
+    let was = irq::save_and_disable();
+    if let Some(r) = running_rec_opt() {
+        let w = d.to_words();
+        for (cell, v) in r.dying.iter().zip(w) {
+            cell.store(v, Ordering::Relaxed);
+        }
+    }
+    irq::restore(was);
+}
+
+/// Enter the payment of the running thread's dying list: false if the thread is paying already (further up its stack).
+pub fn paying_enter() -> bool {
+    let was = irq::save_and_disable();
+    let ok = running_rec_opt().is_some_and(|r| !r.paying.swap(true, Ordering::Relaxed));
+    irq::restore(was);
+    ok
+}
+
+/// Leave the payment (`paying_enter`).
+pub fn paying_leave() {
+    let was = irq::save_and_disable();
+    if let Some(r) = running_rec_opt() {
+        r.paying.store(false, Ordering::Relaxed);
+    }
+    irq::restore(was);
 }
 
 /// Thread `tid`'s cached observer record (`None`: not admitted; no lock).
@@ -907,6 +964,8 @@ fn idle_main(_: usize) {
             core::hint::spin_loop();
             continue;
         }
+        // (ODV1: a wake this hart owes a deferred-work worker, made where no lock is held: idle entry is one of the points, and before the looks below, so the worker it wakes is seen)
+        crate::deferred::kick_owed();
         // (a switch that a tick or a reschedule IPI over this thread found owed and left to this loop, `idle_interrupted`: made here, with no lock;
         // the interrupt's handler made it itself before, under the big lock, OD322)
         if sched().current_on(hart()) != running_here() {
@@ -1189,6 +1248,20 @@ fn hart_change(
         }
         crate::smp::send_ipi(v, crate::percpu::IPI_RESCHED);
         sleep_ns(100_000);
+    }
+    if !online {
+        // (ODV1, defensive: an offline hart stays in its idle loop and keeps arming and serving the starvation bound itself, so nothing is lost here; the other online
+        // harts also re-program their timers now, so a worker still waiting is looked at by more than one. A reschedule interrupt ends in `program_timer`, which includes
+        // `deferred::starve_deadline`)
+        if crate::deferred::starve_deadline().is_some() {
+            for i in (0..crate::smp::started()).filter(|&i| i != v) {
+                if crate::percpu::hart(i).hart_state.load(Ordering::Acquire)
+                    == crate::percpu::HART_ONLINE
+                {
+                    crate::smp::send_ipi(i, crate::percpu::IPI_RESCHED);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1590,6 +1663,8 @@ fn switch_done() {
     crate::census::set_path(was);
     send_pokes(h);
     program_timer();
+    // (ODV1: the switch is a point where this hart holds no lock: a wake it owes a deferred-work worker is made here)
+    crate::deferred::kick_owed();
     // a mark that is still set (a wake that came after this hart's last settle) must not be left without its flag
     if sched().resched_pending(h) {
         crate::percpu::this()
@@ -1767,6 +1842,12 @@ fn reschedule() {
         crate::percpu::this().uncharged.load(Ordering::Relaxed),
         0,
         "a switch inside work of no thread"
+    );
+    // (a class-N scope, `heap::nofail`, never switches: its count is the hart's, and would follow it to the next thread, smoke 4)
+    debug_assert_eq!(
+        crate::percpu::this().nofail_depth.load(Ordering::Relaxed),
+        0,
+        "a switch inside a `nofail` scope"
     );
     crate::chaos::point(crate::chaos::Point::Schedule);
     // (WOB2: wakes the section that brought this thread here still owes are made before it goes: the threads they name run before this one sleeps, and no wake is
@@ -2114,6 +2195,15 @@ fn thread_record_text(tid: Tid) -> alloc::string::String {
 
 #[cfg(debug_assertions)]
 const WATCHDOG_PERIOD: u64 = 100 * MS;
+
+/// The debug kernel's watchdog tick is not armed (a test of a timer arm, `debug_stat` 369).
+static WD_TICK_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Stop or restore the debug kernel's own watchdog tick (`debug_stat` 369); answers the old setting as 0 or 1. It is only a timer arm: the watchdog still looks at every
+/// tick that comes. A release kernel has no such tick, and the call changes nothing there.
+pub fn set_watchdog_tick_off(off: bool) -> u64 {
+    u64::from(WD_TICK_OFF.swap(off, Ordering::Relaxed))
+}
 #[cfg(debug_assertions)]
 static WD_AT: crate::percpu::Table<AtomicU64> =
     crate::percpu::Table::new(AtomicU64::new(0), || AtomicU64::new(0));
@@ -2140,19 +2230,26 @@ pub fn size_for(harts: usize) {
 /// Interrupts off.
 pub fn program_timer() -> Option<u64> {
     let h = hart();
-    #[allow(unused_mut)] // (`ev` is changed only in debug builds)
     let mut ev = sched().next_event_on(h);
     // (OF1) a kernel timer object's hard expiry on this hart, read from the hints with no lock
     if let Some(t) = crate::user::timers::next_hard(h) {
         ev = Some(ev.map_or(t, |e| e.min(t)));
     }
+    // (the debug kernel's watchdog arms a tick of its own while anything is queued on the hart, which would serve a starvation bound whether or not the timer is armed for
+    // it: a test of the arm stops it for its duration, `set_watchdog_tick_off`, as the release kernel has none)
     #[cfg(debug_assertions)]
-    if sched().queued_on(h) > 0 {
+    if sched().queued_on(h) > 0 && !WD_TICK_OFF.load(Ordering::Relaxed) {
         let at = WD_AT
             .try_get(h)
             .map_or(0, |a| a.load(Ordering::Relaxed))
             .saturating_add(WATCHDOG_PERIOD);
         ev = Some(ev.map_or(at, |e| e.min(at)));
+    }
+    // (ODV1: the deferred-work workers' starvation bound is looked at by the tick, which a hart running a thread nothing preempts would never take)
+    if !cfg!(feature = "fault-deferred-no-tick-arm") {
+        if let Some(t) = crate::deferred::starve_deadline() {
+            ev = Some(ev.map_or(t, |e| e.min(t)));
+        }
     }
     let ev = crate::pause::cap(ev); // (T284: a heartbeat while a timing test watches for pauses of the host)
     crate::timer::program(ev);
@@ -2173,11 +2270,16 @@ pub fn timer_interrupt() -> bool {
     if crate::user::timers::due(h, now) {
         crate::user::timers::tick(h, now);
     }
+    // (ODV1: the deferred-work workers' starvation bound, and a wake this hart still owes one, at every tick on every hart: before the designation below, so a worker
+    // lifted over the running thread is the one it picks)
+    crate::deferred::kick_owed();
+    let _ = crate::deferred::tick();
     // (OF2) a CPU clock at its alarm: `cpu_poll` charges the running thread up to now, and if that, or a switch since the last interrupt, found a thread's or a process's
     // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one take of its
     // own hart's queue lock and a flag test.
-    if sched().cpu_poll(h) {
-        crate::user::timers::cpu_tick(h);
+    let hits = sched().cpu_poll(h);
+    if hits.any() {
+        crate::user::timers::cpu_tick(h, hits);
     }
     let switch = {
         let sc = sched();
@@ -2514,7 +2616,7 @@ pub fn set_priority(tid: Tid, prio: Prio) {
     });
 }
 
-/// A thread's base priority changes (interrupts off, big lock held): the scheduler's record first (it writes the base as the effective priority too), then the
+/// A thread's base priority changes (interrupts off, no big lock needed): the scheduler's record first (it writes the base as the effective priority too), then the
 /// graph (the effective priority is the larger of the new base and what is donated to it), then the effective priority the graph has, in every case: the
 /// graph's change list is empty when the donated priority was already the larger one, and a boosted owner must not fall back to its base.
 fn set_priority_held(tid: Tid, prio: Prio) {
@@ -2543,6 +2645,10 @@ pub fn exit() -> ! {
     // (and its record goes here, with any room it kept: the stack `reschedule` would carry it on is never resumed, OD285 (11))
     let owed = crate::percpu::owed(|_, o| core::mem::take(o));
     debug_assert!(!owed.is_pending(), "a thread ends owing a copy sync");
+    debug_assert!(
+        dying_get().is_empty(),
+        "a thread ends with destructions unpaid on its dying list (ORG1)"
+    );
     // (a pager need it left and never took goes with it: the count of needs held goes down)
     if owed.has_need() {
         crate::vmofam::need_dropped();
@@ -2673,7 +2779,7 @@ pub fn join(tid: Tid) -> bool {
 /// other waiters that are woken by id). `ready` runs with interrupts off with the big lock held, so
 /// checking and sleeping are one step against any waker. Returns whether `ready()` held.
 pub fn wait_deadline_private(ready: impl FnMut() -> bool, deadline: u64) -> bool {
-    wait_deadline_registered(ready, || Registered::Yes, deadline)
+    wait_deadline_registered_held(ready, || Registered::Yes, deadline)
 }
 
 /// What a `wait_deadline_registered` registration did.
@@ -2689,8 +2795,8 @@ pub enum Registered {
 }
 
 /// `wait_deadline_private` for a wait whose waker holds no big kernel lock (L14, the futex): the thread **prepares first** and only then
-/// looks at its condition (SCHED-SMP-SPEC 3.7), so a wake that dequeues the thread after the look finds it prepared and is not lost. (Under
-/// the big lock the look could come first, as nothing could interleave; the futex's wake no longer takes it.) A thread that leaves cancels the
+/// looks at its condition (SCHED-SMP-SPEC 3.7), so a wake that dequeues the thread after the look finds it prepared and is not lost. (Every wait now prepares
+/// first, `wait_deadline_registered` too: a waker that takes no big lock, as `thread_resume`'s hot path, can come at any point.) A thread that leaves cancels the
 /// preparation, so it never runs user code with a park word set.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
@@ -2701,6 +2807,11 @@ pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bo
             crate::user::suspend_blocks();
             crate::user::cow_sync();
             let _ = sched().prepare_block_on(hart());
+            if crate::user::suspend_unrecorded() {
+                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
+                let _ = sched().cancel_block_on(hart());
+                return None;
+            }
             if ready() {
                 let _ = sched().cancel_block_on(hart()); // (a wake that dequeued us after the look is spent: nothing stays prepared)
                 return Some(true);
@@ -2751,13 +2862,14 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
     }
 }
 
-/// `wait_deadline_private`, calling `register` (in the same interrupts-off region, with the lock held)
+/// The wait of a caller that holds `OBJ0` (ORG4: the calls that run with none wait with [`wait_prepared`], the one prepare-first sleep): `wait_deadline_private`,
+/// calling `register` (in the same interrupts-off region, with the lock held)
 /// just before each sleep, after `ready` was false and the thread prepared to block (PK1): the waiter's registration as an observer of the object, so that the
 /// mutation that makes its condition true wakes exactly it, in its own section. The caller removes the registration after the wait returns.
 /// `register` says what it did ([`Registered`]): a registration that could not be made for want of memory (a `channel_call`'s map entry) is not waited for:
 /// the thread sleeps for a millisecond at most and looks again, as a poll; one that found the predicate already true is not slept on at all.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
-pub fn wait_deadline_registered(
+pub fn wait_deadline_registered_held(
     mut ready: impl FnMut() -> bool,
     mut register: impl FnMut() -> Registered,
     deadline: u64,
@@ -2771,15 +2883,24 @@ pub fn wait_deadline_registered(
             // big lock between its sections (ASF1, OD290), and what the look found must still hold when the thread registers and sleeps
             crate::user::suspend_blocks();
             crate::user::cow_sync();
+            // (**prepared before the look**, the order of SCHED-SMP-SPEC 3.7: the big lock does not hold off a waker that takes none (`thread_resume`'s hot path, a
+            // `thread_interrupt`, a kill's kick), and a wake is never remembered: one that comes between the look and the preparation finds the thread running and
+            // unprepared, and is lost. Smoke 4: the first park of a thread made suspended, resumed by its creator on another hart in that window, slept for good,
+            // with its whole chain of joiners behind it)
+            let _ = sched().prepare_block_on(hart());
+            if crate::user::suspend_unrecorded() {
+                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
+                let _ = sched().cancel_block_on(hart());
+                return None;
+            }
             if ready() {
+                let _ = sched().cancel_block_on(hart()); // (a wake that came after the look is spent: nothing stays prepared)
                 return Some(true);
             }
             if now_ns() >= deadline {
+                let _ = sched().cancel_block_on(hart());
                 return Some(false);
             }
-            // (prepared before registering: the order of 3.7 — under the big lock nothing can interleave, but the
-            // protocol is the one the later locks need)
-            let _ = sched().prepare_block_on(hart());
             let mut registered = register();
             if registered == Registered::Met {
                 WAIT_MET.fetch_add(1, Ordering::Relaxed);
@@ -2797,6 +2918,80 @@ pub fn wait_deadline_registered(
             } else {
                 met_run = 0;
             }
+            count_sleep(&mut slept);
+            let until = if registered == Registered::Yes {
+                deadline
+            } else {
+                deadline.min(now_ns().saturating_add(MS))
+            };
+            if sched()
+                .sleep_until_on(hart(), until)
+                .expect("running thread")
+            {
+                reschedule();
+            }
+            None
+        });
+        if let Some(r) = result {
+            return r;
+        }
+    }
+}
+
+/// The plan's one **prepare-first** sleep (ODV1, SCHED-SMP-SPEC 3.7), for a waiter whose condition and waker take **no object lock** (the deferred-work workers' idle
+/// sleep and a caller's wait for their completions; lock-free waiters of later items use it too): the thread prepares to block, **then** looks at `ready`, then
+/// registers (`register`, as `wait_deadline_registered`'s: `Met` looks again, `Poll` sleeps a millisecond at most), then sleeps until woken or `deadline`. A wake that
+/// dequeues the thread after the look finds it prepared and is not lost. A thread that leaves cancels the preparation.
+///
+/// `ready` and `register` run with interrupts off and **no lock held by this function** (not the object lock: the point of it). A user thread first syncs what it owes
+/// (a stop, the copies' translations: `suspend_blocks`, `cow_sync`, with interrupts on, before it prepares: they can block it); a kernel thread has none to sync.
+/// Returns whether `ready` held.
+#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
+pub fn wait_prepared(
+    mut ready: impl FnMut() -> bool,
+    mut register: impl FnMut() -> Registered,
+    deadline: u64,
+) -> bool {
+    let mut slept = false;
+    let mut met_run = 0u32;
+    loop {
+        // (1) what the thread owes, with interrupts on and before it prepares: a user thread's only
+        if own_part().is_some() {
+            crate::user::suspend_blocks();
+            crate::user::cow_sync();
+        }
+        let result = irq::off(|| {
+            // (2) prepared, (3) then the look
+            let _ = sched().prepare_block_on(hart());
+            if own_part().is_some() && crate::user::suspend_unrecorded() {
+                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
+                let _ = sched().cancel_block_on(hart());
+                return None;
+            }
+            if ready() {
+                let _ = sched().cancel_block_on(hart());
+                return Some(true);
+            }
+            if now_ns() >= deadline {
+                let _ = sched().cancel_block_on(hart());
+                return Some(false);
+            }
+            // (4) the registration
+            let mut registered = register();
+            if registered == Registered::Met {
+                WAIT_MET.fetch_add(1, Ordering::Relaxed);
+                met_run = met_run.saturating_add(1);
+                if met_run < MET_RUN {
+                    let _ = sched().cancel_block_on(hart());
+                    return None;
+                }
+                WAIT_MET_POLLS.fetch_add(1, Ordering::Relaxed);
+                met_run = 0;
+                registered = Registered::Poll;
+            } else {
+                met_run = 0;
+            }
+            // (5) the sleep
             count_sleep(&mut slept);
             let until = if registered == Registered::Yes {
                 deadline
@@ -2902,7 +3097,7 @@ fn lock_path_stat(which: u64) -> u64 {
         342 => crate::user::obj_shared().map_or(0, |s| s.cells().chunks() as u64),
         343 => crate::fp::SLOW_SAVES.load(Relaxed),
         344 => crate::user::SLOW_RETURNS.load(Relaxed),
-        345 => crate::user::QUIET_NOTIFIES.load(Relaxed),
+        345 => 0, // (ORG1 deleted the quiet-notify counter: a call has no cleaning to skip)
         346 => crate::user::timers::TICK_RAISES.load(Relaxed),
         356 => crate::user::QUIET_FALLBACKS_AFTER_SLEEP.load(Relaxed),
         _ => 0,

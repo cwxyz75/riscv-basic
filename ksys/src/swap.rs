@@ -93,6 +93,24 @@ fn attach_area<M: PhysMem>(
     }
 }
 
+/// `swap_attach`'s scope job (0: none), by its handle. A frame of its own (KT13).
+#[inline(never)]
+fn attach_scope(
+    us: &UserState,
+    caller: &crate::Process,
+    h: u64,
+) -> Result<Option<kcore::job::JobId>, Status> {
+    if h == 0 {
+        return Ok(None);
+    }
+    Ok(Some(ipc::job_of(
+        &us.reg,
+        &caller.handles,
+        Handle(h),
+        JobRights::SET_LIMITS,
+    )?))
+}
+
 /// `swap_attach`'s arguments, checked: the pager, the window VMO, the counts and the scope job. A frame of its own (KT13).
 #[allow(clippy::type_complexity)]
 #[inline(never)]
@@ -102,24 +120,15 @@ fn attach_args(
     a: &[u64; 6],
 ) -> Result<(u64, u64, u64, u64, Option<kcore::job::JobId>), Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    ipc::swap_of(&us.objs, &caller.handles, Handle(a[0]))?;
-    let pager = ipc::pager_of(&us.objs, &caller.handles, Handle(a[1]), Rights::MANAGE)?;
+    ipc::swap_of(&us.reg, &caller.handles, Handle(a[0]))?;
+    let pager = ipc::pager_of(&us.reg, &caller.handles, Handle(a[1]), Rights::MANAGE)?;
     let vmo = ipc::vmo_of(
-        &us.objs,
+        &us.reg,
         &caller.handles,
         Handle(a[2]),
         Rights(Rights::READ.0 | Rights::WRITE.0),
     )?;
-    let scope = if a[5] == 0 {
-        None
-    } else {
-        Some(ipc::job_of(
-            &us.objs,
-            &caller.handles,
-            Handle(a[5]),
-            JobRights::SET_LIMITS,
-        )?)
-    };
+    let scope = attach_scope(us, caller, a[5])?;
     let (pages, slots) = (a[3], a[4]);
     if pages == 0 || pages > abi::swap::WINDOW_MAX || slots == 0 || slots > abi::swap::SLOTS_MAX {
         return Err(Status::InvalidArgs);
@@ -202,7 +211,7 @@ pub fn swap_done<M: PhysMem>(
     a: [u64; 6],
 ) -> Result<(), Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let pager = ipc::pager_of(&us.objs, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
+    let pager = ipc::pager_of(&us.reg, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
     if !us.swap.is_area(pager) {
         return Err(Status::BadState);
     }

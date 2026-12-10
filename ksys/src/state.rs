@@ -5,7 +5,6 @@ use crate::part::{PartDir, UThread, UserPart};
 use crate::proc::SpawnStack;
 use alloc::string::String;
 use alloc::vec::Vec;
-use kcore::handle::HandleTable;
 use kcore::ipc::Kobjs;
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
@@ -54,14 +53,12 @@ pub type FenceLinks = kcore::fmap::FMap<Tid, FenceLink>;
 pub struct UserState {
     // ======== domain SLOTS ========
     // The slot allocator and koids: what hands out numbers and cells. Its future lock: per-hart caches refilled in batches, and an atomic for what is global
-    // (OSP5, OD316); until then the one `OBJ`. Accessors: `take_call_id`, `take_token`, `asid_allocator`, `as_cells`.
+    // (OSP5, OD316); until then the one `OBJ`. Accessors: `take_token`, `asid_allocator`, `as_cells`.
     /// Vacant address-space cells, made at boot (KT9, T177: an `Arc` cannot be made fallibly, so `process_create` arms one of these and teardown gives it
     /// back). Its capacity never changes after `fill_as_pool`.
     pub as_pool: kcore::chunkvec::ChunkVec<alloc::sync::Arc<klock::aslock::AsCell>>,
     /// The address-space identifier allocator (L18): every process holds a tag from it.
     pub asids: kcore::asid::Asids,
-    /// The next call number.
-    pub next_call: u64,
     pub next_token: usize,
     /// The next pager id.
     pub next_pager: u64,
@@ -73,32 +70,24 @@ pub struct UserState {
     // The handle tables: one per process (in `procs`, behind `Process::handles`) and the kernel's own. Their future lock: `HT`, one per table, after `OBJ`
     // is replaced by per-object locks and before `AS` (OD276, SCHED-SMP-SPEC amendment (b)). Accessors: `kernel_handles`, `handles_of`.
     /// Handles the kernel itself holds (the creator's ends of bootstrap channels).
-    pub ktable: HandleTable,
-    /// Where a running sweep's walk of the processes' handle tables stands (T206, T335 F): the processes with an id at or above this are yet to be shaded, in id
-    /// order, the kernel's own table last. A cursor by process id (ids are never reused) instead of a list of them, so it costs nothing in memory, whatever
-    /// the number of processes; a process made meanwhile is shaded too (its handles are shaded as made anyway), one that has gone is skipped.
-    pub root_scan_next: u64,
-    /// The slot of the table (of the process the cursor is at, or the kernel's own) a root scan has reached (T206).
-    pub root_cursor: usize,
-    /// SW1 (OSP4 part 3): the grace period the running pass's start began (`klock::kdomain::grace_begin`), until it has ended; the roots are read only
-    /// after it.
-    pub sweep_grace: Option<Option<u64>>,
+    /// A share of the kernel's table: the cell is kept for good by `user::ktable()` (so no `&mut UserState` ever covers the cell a reader reaches through it).
+    pub ktable: alloc::sync::Arc<klock::htcell::HtCell>,
     // ======== domain OBJ ========
     // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers' waits, swap areas,
     // the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
     // ready list, `TIMERQ` for the timers; what has no owner stays under the residual lock of the epic that removes it (OSP2 to OSP6). OSP5 item 4 gave three
     // their owners: a pager's request-channel end is in its object (`ipc::PagerObj`), a job's exception channel in its job's record (`kcore::job::Jobs`), and
     // the owner of each interrupt source is a word read with no lock (`irq_owners`). Accessors: `objects`, `objects_mut`, `timers`, `timers_mut`.
-    pub objs: Kobjs,
+    pub reg: alloc::sync::Arc<kcore::object::Registry<kcore::ipc::KObj>>,
+    /// The answer the sections under `OBJ0` collect in (ORG1, LA3 K22): one for the one holder of the lock, never the registry's. Reached with the registry as
+    /// `objs()`, an `ObjsCx` whose methods keep the registry's names; a converted call (ORG4) brings its own answer.
+    pub sec: kcore::observe::Section,
     /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object and IPC ones live in the registry.
     pub backstops: kcore::limits::Backstops,
     /// Pagers (each with its object, which keeps its request channel's kernel end: `ipc::PagerObj`) and the threads waiting for their pages (MM9).
     pub pagers: kcore::pager::Pagers,
     /// The swap areas and the I/O in flight on them (T324): an area is a pager that was registered with `swap_attach`.
     pub swap: kcore::swap::Swap,
-    /// The creating calls that are short of room (KSC6): what each has waited through (`Registry::room_step`), by thread, kept across the attempts of one call and
-    /// gone when it is answered, succeeds or the thread ends (`unregister_thread`). Filled only by a refusal (an allocation that fails answers the call at once).
-    pub room_waits: kcore::fmap::FMap<Tid, kcore::object::RoomWait>,
     /// The VMOs a walk over their mappings fences (T335 C, OD284), by id: the walker and its sleepers (`crate::fence`). Room is made before the call
     /// that puts the fence up (NO_MEMORY, nothing changed), the record made in the section that puts it up, and taken away once the walk's sleepers are
     /// woken.
@@ -119,14 +108,13 @@ pub struct UserState {
     /// ledger with this state sets from it; a fresh, empty table otherwise. Read by the whole-graph sweep for its roots: a job object held only by its
     /// structure reference (`JobHeads::held_objects`) is reachable.
     pub job_heads: alloc::sync::Arc<kcore::jobhead::JobHeads>,
-    /// The slices of owed references the collector's units and creating calls' rounds paid (not the loops of `handle_close`, exits and teardowns, which pay their
-    /// own): with the registry's `slices_paid`, what tells a test whose slice was whose (`debug_stat` 333, 334).
-    pub off_path_slices: u64,
     // ======== domain PROCS ========
     // The process table and the per-thread records: processes (their handle tables, address-space cells, jobs), the user threads' records, thread starts and
     // teardown queues. Their future lock: the process table's own (`PROCS`, planned order row 3) with `HT` below it for a process's table; thread records
     // move to the thread tables of TTB. Accessors: `process_table`, `process_table_mut`, `process`, `process_mut`, `thread`, `thread_mut`.
     pub procs: crate::ProcTable,
+    /// The top of the stack of never-started processes whose teardown a destruction's kill left to the outermost payer (T308, ORG1; through `Process::teardown_next`).
+    pub deferred_head: Option<u64>,
     /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
     /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
     pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
@@ -138,13 +126,7 @@ pub struct UserState {
     pub fence_links: FenceLinks,
     /// Thread starts waiting for their thread to run, by token.
     pub starts: kcore::fmap::FMap<usize, ThreadStart>,
-    /// The kernel threads (no record in `threads`) that are inside `cleanup_dead`.
-    pub kernel_cleaning: kcore::fmap::FSet<Tid>,
-    /// Processes that a kill made from inside `cleanup_dead` is to tear down (T308): the cleaner does it when its own loop is over, so the
-    /// teardown's own cleanup is not skipped as a recursion and the process's objects are released before its job is credited and it is
-    /// TERMINATED.
-    pub deferred_teardowns: Vec<u64>,
-    /// The threads running `deferred_teardowns` (T308): a teardown's own cleanup on such a thread leaves what it adds to that thread's loop, so
+    /// The threads running the deferred teardowns (T308: `Process::teardown_deferred`): a teardown's own cleanup on such a thread leaves what it adds to that thread's loop, so
     /// teardowns run from the list never nest more than one deep. The list is one for all threads: a cleanup loop takes the big lock for each
     /// step and adds a pid and finishes without letting it go in between, and a teardown is taken once (`teardown_take`), so whichever runner
     /// takes a pid, it is torn down once; until then the process is `Created` with its code set and no handle names it.
@@ -153,8 +135,6 @@ pub struct UserState {
     // The boot self-test's output and tally (no lock of its own: boot and tests).
     /// Output of user programs, assembled into lines.
     pub line: String,
-    pub pass: u32,
-    pub fail: u32,
 }
 
 impl UserState {
@@ -178,191 +158,102 @@ impl UserState {
         }
     }
 
-    /// Start a sweep with its roots to be shaded a process table per slice (T206; `sweep_slice` does it): false if one runs.
-    pub fn sweep_start(&mut self) -> bool {
-        // (T335 F: no list of roots is made: the walk is a cursor by process id, so a sweep allocates nothing and the kill of a process cannot be refused for it)
-        if self.objs.sweep_active() {
-            return false;
+    /// The kernel's own roots (its handle table, the root job, the structure-held jobs), for the root walk of a sweep.
+    pub fn kernel_roots(&self) -> crate::collect::KernelRoots<'_> {
+        crate::collect::KernelRoots {
+            ktable: &self.ktable,
+            root_job: self.root_job,
+            job_heads: &self.job_heads,
         }
-        if !self.objs.sweep_begin_pending() {
-            return false;
-        }
-        self.root_scan_next = 0;
-        self.root_cursor = 0;
-        // (SW1 with no `OBJ0`: a hot read moves a handle from a message to its table inside one epoch read section; a section that began before the
-        // phase was published may have taken a handle out unshaded, so the roots are read only once every such section has ended: the grace period)
-        self.sweep_grace = Some(klock::kdomain::grace_begin());
-        true
     }
 
-    /// One slice of the running sweep: while roots are pending, shade the handles of the next process (a process that has gone since has none), then the
-    /// kernel's own; after that, `Registry::sweep_step`. A handle made or moved while this runs shades its object (`HandleTable::insert`,
-    /// `remove_for_transfer`).
-    pub fn sweep_slice(&mut self, budget: usize) -> kcore::object::SweepStep {
-        // (T206: references an earlier slice left owed are paid first, a bounded number per slice)
-        if !self.objs.release_step(kcore::object::RELEASE_UNITS) {
-            return kcore::object::SweepStep::More;
-        }
-        if self.objs.sweep_active() && self.objs.roots_are_pending() {
-            if let Some(tag) = self.sweep_grace {
-                if !klock::kdomain::grace_over(tag) {
-                    return kcore::object::SweepStep::More;
-                }
-                self.sweep_grace = None;
-            }
-            // (T206: at most `budget` slots of one table per slice, the cursor kept between slices; a table with thousands of slots is not one section)
-            match self
-                .procs
-                .range(self.root_scan_next..)
-                .next()
-                .map(|(&p, _)| p)
-            {
-                Some(pid) => {
-                    // (the slot offset belongs to the process it was made for: `root_scan_next` names that process while its table is part-way; if it went between
-                    // slices, the next process starts at its first slot)
-                    let from = if pid == self.root_scan_next {
-                        self.root_cursor
-                    } else {
-                        0
-                    };
-                    let len = self
-                        .procs
-                        .get(&pid)
-                        .map_or(0, |q| q.handles.with_table(|t| t.slot_count()));
-                    let to = len.min(from.saturating_add(budget));
-                    if let Some(q) = self.procs.get(&pid) {
-                        // (under the table's lock: a handle inserted meanwhile shades its object itself, SW1)
-                        q.handles.with_table(|t| {
-                            for o in t.objects_in(from, to) {
-                                self.objs.shade(o);
-                            }
-                        });
-                    }
-                    if to >= len {
-                        self.root_scan_next = pid.saturating_add(1);
-                        self.root_cursor = 0;
-                    } else {
-                        self.root_scan_next = pid;
-                        self.root_cursor = to;
-                    }
-                }
-                None => {
-                    // (the kernel's own table: `u64::MAX`, which no process id is, owns the offset)
-                    let from = if self.root_scan_next == u64::MAX {
-                        self.root_cursor
-                    } else {
-                        0
-                    };
-                    self.root_scan_next = u64::MAX;
-                    let len = self.ktable.slot_count();
-                    let to = len.min(from.saturating_add(budget));
-                    for o in self.ktable.objects_in(from, to) {
-                        self.objs.shade(o);
-                    }
-                    if to >= len {
-                        self.root_cursor = 0;
-                        // (JBO1: the kernel's own references, the last roots: the root job's object, and each job object its structure reference holds,
-                        // a job with a process or a live child job object; a bounded walk of the heads, `MAX_JOBS`, after every table)
-                        self.shade_kernel_held();
-                        self.objs.sweep_roots_done();
-                    } else {
-                        self.root_cursor = to;
-                    }
-                }
-            }
-            return kcore::object::SweepStep::More;
-        }
-        self.objs.sweep_step(budget)
+    /// Start a sweep with its roots to be shaded a process table per slice (T206): false if one runs.
+    pub fn sweep_start(&mut self, col: &mut kcore::collect::Collector) -> bool {
+        crate::collect::sweep_start(&mut col.sweep, self.reg.shared())
     }
 
-    /// One bounded unit of the collector's work (KSC6, OD297 layer 4; OSP6: the in-flight collector's pass, `kcore::collect::Pass`, whose state is the
-    /// caller's, under the kernel's `Collector` lock): begin a pass if none runs and one is asked for, or else one slice of the running pass.
-    /// A unit is one critical section: the caller passes a preemption point (KW1) before the next.
-    pub fn collect_unit(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        let before = self.objs.slices_paid();
-        let unit = self.collect_unit_inner(pass, budget);
-        self.off_path_slices = self
-            .off_path_slices
-            .wrapping_add(self.objs.slices_paid().wrapping_sub(before));
-        unit
+    /// One slice of the running sweep (`collect::sweep_slice`, with the kernel's roots from this state).
+    pub fn sweep_slice(
+        &mut self,
+        col: &mut kcore::collect::Collector,
+        budget: usize,
+    ) -> kcore::object::SweepStep {
+        let UserState {
+            reg,
+            sec,
+            procs,
+            ktable,
+            root_job,
+            job_heads,
+            ..
+        } = self;
+        let k = crate::collect::KernelRoots {
+            ktable: &*ktable,
+            root_job: *root_job,
+            job_heads,
+        };
+        let shared = procs.shared().clone();
+        kcore::ipc::Kobjs::new(reg, sec)
+            .collecting(|cx| crate::collect::sweep_slice(col, cx, &shared, Some(&k), budget))
+            .unwrap_or(kcore::object::SweepStep::More)
     }
 
-    fn collect_unit_inner(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        if pass.active() {
-            return Unit::Slice(pass.step(&mut self.objs, budget));
-        }
-        // (OSP6: a whole-graph sweep (MM10) that runs: one begun for leaked references)
-        if self.objs.sweep_active() {
-            return Unit::Slice(self.sweep_slice(budget));
-        }
-        // (a reference leaked for want of room on the release list (KT9) keeps its object's count above its in-flight count for ever: no in-flight
-        // pass takes it, and only a sweep from the roots reclaims it. Rare: the list's room is reserved for every live object)
-        if self.objs.leaks_unswept() && self.sweep_start() {
-            self.objs.note_leaks_swept();
-            return Unit::Began;
-        }
-        if self.objs.pass_wanted() && pass.begin(&mut self.objs) {
-            return Unit::Began;
-        }
-        // (what a pass's freeing left owed and its slices did not pay: a bounded part, so that no handle_close or exit has to pay for a pass)
-        if self.objs.owed() > 0 {
-            self.objs.release_step(kcore::object::RELEASE_UNITS);
-            return Unit::Release;
-        }
-        Unit::Idle
+    /// One bounded unit of the collector's work (`collect::unit`), over this state: the host worlds' collector and a creating call's round
+    /// (`kcore::collect::Role`).
+    pub fn unit(
+        &mut self,
+        col: &mut kcore::collect::Collector,
+        role: kcore::collect::Role,
+        budget: usize,
+    ) -> Unit {
+        let UserState {
+            reg,
+            sec,
+            procs,
+            ktable,
+            root_job,
+            job_heads,
+            ..
+        } = self;
+        let k = crate::collect::KernelRoots {
+            ktable: &*ktable,
+            root_job: *root_job,
+            job_heads,
+        };
+        let shared = procs.shared().clone();
+        kcore::ipc::Kobjs::new(reg, sec)
+            .collecting(|cx| crate::collect::unit(col, cx, &shared, Some(&k), role, budget))
     }
 
-    /// One round of a creating call that is short of room (KSC6): the collector's unit with a pass begun if none runs (the call has asked for one, and the
-    /// collector, which has the priority it has, may not have begun it): **at most one slice** of a running pass, never the rest of it (the call is made
-    /// again after a preemption point, and the pass is the collector's: it asks nothing of this call but that bounded help).
-    pub fn help_unit(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        let before = self.objs.slices_paid();
-        let unit = self.help_unit_inner(pass, budget);
-        self.off_path_slices = self
-            .off_path_slices
-            .wrapping_add(self.objs.slices_paid().wrapping_sub(before));
-        unit
+    /// The collector's unit (KSC6, OD297 layer 4).
+    pub fn collect_unit(&mut self, col: &mut kcore::collect::Collector, budget: usize) -> Unit {
+        self.unit(col, kcore::collect::Role::Collector, budget)
     }
 
-    fn help_unit_inner(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        if pass.active() {
-            #[cfg(feature = "fault-collect-help-whole")]
-            {
-                // (the negative control: the call finishes the pass itself, so its work between two preemption points is a pass)
-                loop {
-                    if let kcore::object::SweepStep::Done(n) = pass.step(&mut self.objs, budget) {
-                        return Unit::Slice(kcore::object::SweepStep::Done(n));
-                    }
-                }
-            }
-            #[cfg(not(feature = "fault-collect-help-whole"))]
-            return Unit::Slice(pass.step(&mut self.objs, budget));
-        }
-        if self.objs.sweep_active() {
-            return Unit::Slice(self.sweep_slice(budget));
-        }
-        if pass.begin(&mut self.objs) {
-            return Unit::Began;
-        }
-        Unit::Idle
+    /// One round of a creating call that is short of room (KSC6): see `collect::unit`.
+    pub fn help_unit(&mut self, col: &mut kcore::collect::Collector, budget: usize) -> Unit {
+        self.unit(col, kcore::collect::Role::Helper, budget)
     }
 
-    /// Finish a running in-flight pass (`pass`), then run a whole-graph sweep (MM10, the reference model OSP6 keeps) from every root, to its end: the
-    /// test kernels' audit (`debug_stat` 205: a destruction that found no memory leaks its references, which only a sweep from the roots reclaims).
-    pub fn sweep_whole(&mut self, pass: &mut kcore::collect::Pass, budget: usize) {
-        while pass.active()
-            && !matches!(
-                pass.step(&mut self.objs, budget),
-                kcore::object::SweepStep::Done(_)
-            )
-        {}
-        while self.objs.sweep_active()
-            && !matches!(self.sweep_slice(budget), kcore::object::SweepStep::Done(_))
-        {}
-        self.sweep_start();
-        while self.objs.sweep_active()
-            && !matches!(self.sweep_slice(budget), kcore::object::SweepStep::Done(_))
-        {}
+    /// Finish a running pass, then run a whole-graph sweep from every root, to its end (`collect::sweep_whole`).
+    pub fn sweep_whole(&mut self, col: &mut kcore::collect::Collector, budget: usize) {
+        let UserState {
+            reg,
+            sec,
+            procs,
+            ktable,
+            root_job,
+            job_heads,
+            ..
+        } = self;
+        let k = crate::collect::KernelRoots {
+            ktable: &*ktable,
+            root_job: *root_job,
+            job_heads,
+        };
+        let shared = procs.shared().clone();
+        kcore::ipc::Kobjs::new(reg, sec)
+            .collecting(|cx| crate::collect::sweep_whole(col, cx, &shared, &k, budget));
     }
 
     /// Every object something outside the registry can still reach: all processes' handles
@@ -373,22 +264,10 @@ impl UserState {
         for q in self.procs.values() {
             q.handles.with_table(|t| all.extend(t.objects()));
         }
-        all.extend(self.ktable.objects());
+        self.ktable.with_table(|t| all.extend(t.objects()));
         all.extend(self.root_job);
         all.extend(self.job_heads.held_objects());
         all
-    }
-
-    /// The objects the kernel holds with no handle, shaded as roots of a sweep (JBO1): the root job's object (its permanent reference) and every job
-    /// object held by its structure reference. A job whose count rises after its look here was made live by a creation through a handle, which the
-    /// table walk before this, or that handle's insert barrier, shaded.
-    fn shade_kernel_held(&mut self) {
-        if let Some(r) = self.root_job {
-            self.objs.shade(r);
-        }
-        for o in self.job_heads.held_objects() {
-            self.objs.shade(o);
-        }
     }
 }
 
@@ -424,24 +303,22 @@ impl UserState {
         )
     }
 
-    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
+    #[allow(clippy::large_stack_frames)]
+    // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
+    #[allow(clippy::panic)] // INVARIANT: a failure to get the first room is a failure to start (boot, the tests)
     fn over(
         cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
         parts: &'static dyn crate::part::PartDir,
     ) -> UserState {
         let mut s = UserState {
-            objs: Kobjs::with_cells(cells),
+            reg: alloc::sync::Arc::new(kcore::object::Registry::with_cells(cells)),
+            sec: kcore::observe::Section::new(),
             procs: crate::ProcTable::new(),
+            deferred_head: None,
             as_pool: kcore::chunkvec::ChunkVec::new(),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
-            next_call: 1,
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
-            root_scan_next: 0,
-            root_cursor: 0,
-            sweep_grace: None,
-            off_path_slices: 0,
-            room_waits: kcore::fmap::FMap::new(),
             pagers: kcore::pager::Pagers::new(),
             next_pager: 1,
             swap: kcore::swap::Swap::new(),
@@ -450,24 +327,29 @@ impl UserState {
             parts,
             fence_links: kcore::fmap::FMap::new(),
             walkers: kcore::fmap::FMap::new(),
-            kernel_cleaning: kcore::fmap::FSet::new(),
-            deferred_teardowns: Vec::new(),
             deferred_runners: kcore::fmap::FSet::new(),
             next_token: 1,
             // (one end of each process's and job's exception channel lives here, and the creators' ends of bootstrap channels: bounded by the
             // object cap, whose charges the objects themselves carry)
-            ktable: HandleTable::new(abi::limits::MAX_OBJECTS),
+            ktable: alloc::sync::Arc::new(klock::htcell::HtCell::new(
+                u64::from(u32::MAX),
+                abi::limits::MAX_OBJECTS,
+                alloc::sync::Arc::new(kcore::handle::Growth::new()),
+                alloc::sync::Arc::new(klock::htdir::Dir::new()),
+            )),
             backstops: kcore::limits::Backstops::DEFAULT,
             irq_owners: alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(0)),
             dtb_vmo: None,
             root_job: None,
             job_heads: alloc::sync::Arc::new(kcore::jobhead::JobHeads::new()),
             line: String::new(),
-            pass: 0,
-            fail: 0,
         };
         // (the host tests' worlds and the kernel until it knows its RAM: a few vacant cells; the kernel refills to its process backstop)
         s.fill_as_pool(16);
+        // (WOB2: every registry observes: the section's answer has its room first)
+        if s.objs().obs_enable().is_err() {
+            panic!("the object registry's first room");
+        }
         s
     }
 }
@@ -477,13 +359,6 @@ impl UserState {
 /// and a borrow of two domains at once, `&mut objs` with `&procs`, is how most of the syscall layer works); **new code asks for a domain by its accessor**.
 impl UserState {
     // ---- the slot allocator and koids (future: per-hart caches, refilled a batch at a time, and an atomic for the global counter: OSP5, OD316) ----
-
-    /// The next call number of a `channel_call` (a counter; future lock: an atomic, with per-hart blocks).
-    pub fn take_call_id(&mut self) -> u64 {
-        let id = self.next_call;
-        self.next_call = id.wrapping_add(1);
-        id
-    }
 
     /// The next thread-start token (future lock: an atomic).
     pub fn take_token(&mut self) -> usize {
@@ -507,13 +382,8 @@ impl UserState {
     // ---- the handle tables (future lock: `HT`, one per table; after the object locks are per object, before `AS`) ----
 
     /// The kernel's own handle table (future lock: its own `HT` instance, the lowest, as the kernel's table is the last the sweep's cursor reaches).
-    pub fn kernel_handles(&self) -> &HandleTable {
+    pub fn kernel_handles(&self) -> &klock::htcell::HtCell {
         &self.ktable
-    }
-
-    /// The kernel's own handle table, to change (future lock: `HT` held for the change).
-    pub fn kernel_handles_mut(&mut self) -> &mut HandleTable {
-        &mut self.ktable
     }
 
     /// The handle table of process `pid`, behind its `HT` lock: a lookup through it takes none, a change takes it (`HtCell`).
@@ -530,23 +400,31 @@ impl UserState {
 
     /// The object registry, to read (future lock: the object's own `OBJ`, taken through `kcore::ipc::resolve`; the registry's slot map under the lock of the
     /// epic that gives it one).
-    pub fn objects(&self) -> &Kobjs {
-        &self.objs
+    pub fn objects(&self) -> &kcore::object::Registry<kcore::ipc::KObj> {
+        &self.reg
+    }
+
+    /// The registry with the section's answer (ORG1, K22): what the calls take (`&mut s.objs()`). Its methods keep the registry's names.
+    pub fn objs(&mut self) -> Kobjs<'_> {
+        Kobjs::new(&self.reg, &mut self.sec)
     }
 
     /// The object registry, to change (future lock: the `OBJ` of each object touched, two in `ObjId` order).
-    pub fn objects_mut(&mut self) -> &mut Kobjs {
-        &mut self.objs
+    pub fn objects_mut(&mut self) -> Kobjs<'_> {
+        self.objs()
+    }
+
+    /// The registry, to change: boot and the host tests only, while no call holds a share of it (ORG4: the kernel keeps one for good once it is made, so every
+    /// call over it holds `&Registry`). A share held elsewhere is a kernel bug.
+    #[allow(clippy::expect_used)] // INVARIANT: boot, before the kernel keeps its share
+    pub fn reg_boot(&mut self) -> &mut kcore::object::Registry<kcore::ipc::KObj> {
+        alloc::sync::Arc::get_mut(&mut self.reg)
+            .expect("the registry is changed while a call holds it")
     }
 
     /// The registry's timers, to read (future lock: `TIMERQ`, one per hart's queue).
     pub fn timers(&self) -> &kcore::timer::TimerSet {
-        &self.objs.timers
-    }
-
-    /// The registry's timers, to change (future lock: `TIMERQ` of the queue changed).
-    pub fn timers_mut(&mut self) -> &mut kcore::timer::TimerSet {
-        &mut self.objs.timers
+        &self.reg.timers
     }
 
     // ---- the process table (future lock: `PROCS`, with `HT` below it for a process's handle table) ----
@@ -602,29 +480,6 @@ impl UserState {
         self.with_thread(tid, |t| t.suspend_mut().map(f)).flatten()
     }
 
-    /// The thread begins `cleanup_dead`: false if it is already inside one (the guard against recursing into itself, T63). A kernel thread has no
-    /// record, so its flag is a set entry; if that cannot be made the cleanup runs unguarded (it only guards a recursion).
-    pub fn begin_cleaning(&mut self, tid: Tid) -> bool {
-        if let Some(r) = self.with_thread(tid, |t| !core::mem::replace(&mut t.cleaning, true)) {
-            return r;
-        }
-        self.kernel_cleaning.try_insert(tid).unwrap_or(true)
-    }
-
-    /// Is the thread inside `cleanup_dead` (between `begin_cleaning` and `end_cleaning`)?
-    pub fn is_cleaning(&self, tid: Tid) -> bool {
-        match self.with_thread(tid, |t| t.cleaning) {
-            Some(c) => c,
-            None => self.kernel_cleaning.contains(&tid),
-        }
-    }
-
-    pub fn end_cleaning(&mut self, tid: Tid) {
-        if self.with_thread(tid, |t| t.cleaning = false).is_none() {
-            self.kernel_cleaning.remove(&tid);
-        }
-    }
-
     /// Set or clear the thread's pending-interrupt flag (its own atomic: no lock); true if it was set. The interrupter wakes the thread by id **after**
     /// storing (PK1: the sleeper prepared its park before it looked at the flag).
     pub fn set_interrupt(&self, tid: Tid, on: bool) -> bool {
@@ -673,7 +528,7 @@ impl UserState {
         let part = room.fill_with(|| UserPart::new(pid, 0, false, UThread::new(obj, None)));
         self.register_thread(tid, pid, Some(part), None);
         if let Some(o) = obj {
-            kcore::ipc::thread_set_tid(&mut self.objs, o, tid);
+            kcore::ipc::thread_set_tid(&mut self.objs(), o, tid);
         }
         Ok(())
     }
@@ -689,13 +544,17 @@ impl UserState {
         tid: Tid,
         jobs: &mut dyn kcore::job::JobsAt,
     ) -> Option<Left> {
-        self.drop_room_wait(tid);
         let left = self.mark_ended(tid)?;
         self.unregister_rest(tid, left.pid, jobs);
         let mut left = left;
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = left.exc_room.take() {
-            crate::exception::room_release(&mut self.objs, &mut self.ktable, jobs, room);
+            crate::exception::room_release(
+                &mut kcore::ipc::Kobjs::new(&self.reg, &mut self.sec),
+                &self.ktable,
+                jobs,
+                room,
+            );
         }
         self.parts.forget(tid);
         Some(left)
@@ -726,12 +585,6 @@ impl UserState {
             });
         });
         out
-    }
-
-    /// A thread's wait for room goes with it (a frame of its own: KT13).
-    #[inline(never)]
-    fn drop_room_wait(&mut self, tid: Tid) {
-        self.room_waits.remove(&tid);
     }
 
     /// `unregister_thread`'s accounts of the thread that ended (a frame of its own: KT13).
@@ -790,8 +643,8 @@ pub fn host_cells() -> alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc:
 
 /// A registry over [`host_cells`] (the host tests' worlds that build their own).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a test world's registry)
-pub fn host_kobjs() -> Kobjs {
-    Kobjs::with_cells(host_cells())
+pub fn host_kobjs() -> kcore::ipc::KOwned {
+    kcore::ipc::KOwned::with(kcore::object::Registry::with_cells(host_cells()))
 }
 
 #[cfg(feature = "host")]
@@ -811,6 +664,8 @@ pub enum Unit {
     Idle,
     /// A pass began.
     Began,
+    /// The sweep's roots reached the kernel's own table, which the caller must bring under `OBJ0` (`collect::unit` with no kernel roots).
+    NeedKernel,
     /// A slice of the running pass was run.
     Slice(kcore::object::SweepStep),
 }

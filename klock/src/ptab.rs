@@ -260,9 +260,38 @@ impl<H, M: Machine> Shared<H, M> {
             if r.pid == pid {
                 return Some(&r.head);
             }
+            // (sorted: past the place it would be)
+            if r.pid > pid {
+                return None;
+            }
             p = r.next.load(Ordering::Acquire);
         }
         None
+    }
+
+    /// The header with the lowest pid at or above `pid`, over every shard and bucket (ORG3: the plan's one ordered walk of the process table; the roots'
+    /// walk, the report of the processes). No lock; for the length of the section `_s`. Each bucket's list is sorted, so each yields its first record at or
+    /// above `pid` and the lowest of those is the answer: a pass costs the buckets and the records below `pid` in them. A record inserted or removed
+    /// meanwhile is seen or not; one that is in the table throughout the walk is seen. The walker takes `pid + 1` of what it was given for the next step.
+    pub fn next_at_or_after<'a, S: Section>(&'a self, pid: u64, _s: &'a S) -> Option<&'a H> {
+        let mut best: Option<(u64, &'a H)> = None;
+        for shard in self.shards.iter() {
+            for b in shard.buckets.iter() {
+                let mut p = b.load(Ordering::Acquire);
+                while p != 0 {
+                    // SAFETY: as `head`: published by an insert, freed only through the epoch after it is unlinked, so alive until the section ends.
+                    let r = unsafe { &*(p as *const Rec<H>) };
+                    if r.pid >= pid {
+                        if best.is_none_or(|(k, _)| r.pid < k) {
+                            best = Some((r.pid, &r.head));
+                        }
+                        break;
+                    }
+                    p = r.next.load(Ordering::Acquire);
+                }
+            }
+        }
+        best.map(|(_, h)| h)
     }
 
     /// How many records the shards hold (each shard's count: an administrative look).
@@ -364,7 +393,28 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
         let rec = self.make_rec(pid, head);
         let (shard, b) = self.shared.bucket(pid);
         {
-            let first = b.load(Ordering::Relaxed);
+            // (ORG3: every bucket list is kept sorted by pid, so `next_at_or_after` can stop at the first record at or above a pid. The record goes in before the
+            // first one that is above it, found from the head: a process made later has a larger id, so it is the tail's neighbour and the walk is the
+            // bucket's length. The writer is the owner alone, so no link changes under it; a reader that is standing on a record before the place goes on to the
+            // new one or to the old successor, and either way meets every record above its place in order)
+            let mut link: &AtomicUsize = b;
+            loop {
+                // (the negative control: the head, as before the walk was ordered; the model check of the walk must catch it)
+                #[cfg(feature = "fault-ptab-insert-head")]
+                break;
+                #[allow(unreachable_code)]
+                let p = link.load(Ordering::Relaxed);
+                if p == 0 {
+                    break;
+                }
+                // SAFETY: `p` is a record linked in this bucket, which only the owner (this `&mut`) unlinks: it lives.
+                let r = unsafe { &*(p as *const Rec<H>) };
+                if r.pid > pid {
+                    break;
+                }
+                link = &r.next;
+            }
+            let first = link.load(Ordering::Relaxed);
             // SAFETY: `rec` was made just above and is not published: this is its only reference.
             unsafe { &*(rec as *const Rec<H>) }
                 .next
@@ -372,9 +422,9 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
             // (the record is whole before its address is: a reader's `Acquire` of the link sees every write above. The negative control publishes it
             // `Relaxed`, which the model check must catch)
             #[cfg(not(feature = "fault-ptab-publish-relaxed"))]
-            b.store(rec, Ordering::Release);
+            link.store(rec, Ordering::Release);
             #[cfg(feature = "fault-ptab-publish-relaxed")]
-            b.store(rec, Ordering::Relaxed);
+            link.store(rec, Ordering::Relaxed);
             shard.count.store(
                 shard.count.load(Ordering::Relaxed).saturating_add(1),
                 Ordering::Relaxed,
@@ -557,6 +607,17 @@ impl ProcHead {
             Arc::increment_strong_count(self.aspace);
             Arc::from_raw(self.aspace)
         }
+    }
+
+    /// The process's handle-table cell, for the length of the epoch read section `_s` the header was found in (ORG3: the roots' walk takes the table's `HT`
+    /// under it, `COLLECTOR` before `HT`). Safe because the header is found only through [`Shared::head`] and [`Shared::next_at_or_after`] inside such a section,
+    /// and the process's teardown removes the header first and then waits for a grace period ([`wait_walkers`], PT2) before its table is dropped: so the cell
+    /// is alive until the section ends. The caller must be a user of that protocol: a header of a table whose owner drops a process's cells without it is not
+    /// safe to use here (the model checks keep the protocol).
+    pub fn handles_in<'a, S: Section>(&'a self, _s: &'a S) -> &'a crate::htcell::HtCell {
+        // SAFETY: as the doc comment: the section `_s` is open, so no teardown that removed the header after it began has dropped the table (it waits for the
+        // section); a header found in the index belongs to a process that is in the table or was removed after the section began.
+        unsafe { &*self.handles }
     }
 
     /// The process's handle-table cell.

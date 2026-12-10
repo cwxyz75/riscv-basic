@@ -26,7 +26,7 @@ use common::Rng;
 use kcore::collect::Pass;
 use kcore::handle::HandleTable;
 use kcore::ipc::{
-    channel_create, channel_read, channel_read_txid, channel_write_from, event_create, hot, Kobjs,
+    channel_create, channel_read, channel_read_txid, channel_write_from, event_create, hot,
 };
 use kcore::job::Jobs;
 use kcore::object::{ObjId, Object, SweepStep};
@@ -41,7 +41,7 @@ const TABLES: usize = 3;
 const COUNTED: bool = !cfg!(feature = "fault-uncounted-holder");
 
 struct World {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     tables: Vec<HandleTable>,
     maps: Vec<ObjId>,
     pass: Pass,
@@ -50,10 +50,8 @@ struct World {
 
 impl World {
     fn new() -> World {
-        let mut reg = Kobjs::new();
-        reg.obs_enable().unwrap();
         World {
-            reg,
+            reg: kcore::ipc::KOwned::new(),
             tables: (0..TABLES).map(|_| HandleTable::new(48)).collect(),
             maps: Vec::new(),
             pass: Pass::new(),
@@ -64,15 +62,21 @@ impl World {
     /// Every root: the tables' objects and the mappings' (live ones).
     fn roots(&self) -> Vec<ObjId> {
         let mut r: Vec<ObjId> = self.tables.iter().flat_map(|t| t.objects()).collect();
-        r.extend(self.maps.iter().copied().filter(|&o| self.reg.is_alive(o)));
+        r.extend(
+            self.maps
+                .iter()
+                .copied()
+                .filter(|&o| self.reg.reg.is_alive(o)),
+        );
         r
     }
 
     fn koids(&self) -> BTreeSet<u64> {
         self.reg
+            .reg
             .live_ids()
             .iter()
-            .filter_map(|&id| self.reg.koid(id))
+            .filter_map(|&id| self.reg.reg.koid(id))
             .collect()
     }
 
@@ -86,10 +90,13 @@ impl World {
 
     /// A whole in-flight pass, then what it left owed.
     fn inflight_pass(&mut self, budget: usize) -> usize {
-        assert!(self.pass.begin(&mut self.reg), "a pass could not begin");
+        assert!(
+            self.reg.collecting(|cx| self.pass.begin(cx)),
+            "a pass could not begin"
+        );
         let mut n = 0;
         let freed = loop {
-            if let SweepStep::Done(f) = self.pass.step(&mut self.reg, budget) {
+            if let SweepStep::Done(f) = self.reg.collecting(|cx| self.pass.step(cx, budget)) {
                 break f;
             }
             n += 1;
@@ -110,13 +117,13 @@ impl World {
     /// IF1: every live object's in-flight count is the number of queued entries that name it; the count of objects in flight is the number with one.
     fn audit(&self, what: &str) {
         let mut queued: BTreeMap<ObjId, u32> = BTreeMap::new();
-        let live = self.reg.live_ids();
+        let live = self.reg.reg.live_ids();
         for &id in live.iter() {
-            self.reg.with_obj(id, |o| {
+            self.reg.reg.with_obj(id, |o| {
                 o.held(&mut |r| *queued.entry(r).or_default() += 1);
             });
         }
-        let shared = self.reg.shared();
+        let shared = self.reg.reg.shared();
         let mut objs = 0;
         for &id in live.iter() {
             let want = queued.get(&id).copied().unwrap_or(0);
@@ -141,14 +148,17 @@ impl World {
         for (k, t) in self.tables.iter().enumerate() {
             for o in t.objects() {
                 assert!(
-                    self.reg.is_alive(o),
+                    self.reg.reg.is_alive(o),
                     "{what}: table {k} names {o:?}, which was freed"
                 );
             }
         }
         if COUNTED {
             for &o in &self.maps {
-                assert!(self.reg.is_alive(o), "{what}: a mapping's object was freed");
+                assert!(
+                    self.reg.reg.is_alive(o),
+                    "{what}: a mapping's object was freed"
+                );
             }
         }
     }
@@ -256,25 +266,39 @@ fn choose(rng: &mut Rng, a: &World) -> Op {
 fn apply(w: &mut World, op: &Op) {
     match op.clone() {
         Op::Channel(t) => {
-            let _ = channel_create(&mut w.reg, &mut w.tables[t]);
+            let _ = channel_create(&mut w.reg.cx(), &mut w.tables[t]);
         }
         Op::Event(t) => {
-            let _ = event_create(&mut w.reg, &mut w.tables[t]);
+            let _ = event_create(&mut w.reg.cx(), &mut w.tables[t]);
         }
         Op::Cycle(t, mut give) => {
             // (two pairs, each one's far end in the other's queue: a channel's own ends cannot go into it)
-            let p = channel_create(&mut w.reg, &mut w.tables[t]);
-            let q = channel_create(&mut w.reg, &mut w.tables[t]);
+            let p = channel_create(&mut w.reg.cx(), &mut w.tables[t]);
+            let q = channel_create(&mut w.reg.cx(), &mut w.tables[t]);
             if let (Ok((a1, b1)), Ok((a2, b2))) = (p, q) {
                 give.insert(0, b2);
                 give.dedup();
                 let jobs = &mut w.jobs;
-                let _ =
-                    channel_write_from(&mut w.reg, &mut w.tables[t], a1, b"", &give, jobs, None);
-                let _ =
-                    channel_write_from(&mut w.reg, &mut w.tables[t], a2, b"", &[b1], jobs, None);
+                let _ = channel_write_from(
+                    &mut w.reg.cx(),
+                    &mut w.tables[t],
+                    a1,
+                    b"",
+                    &give,
+                    jobs,
+                    None,
+                );
+                let _ = channel_write_from(
+                    &mut w.reg.cx(),
+                    &mut w.tables[t],
+                    a2,
+                    b"",
+                    &[b1],
+                    jobs,
+                    None,
+                );
                 for h in [a1, a2, b1, b2] {
-                    let _ = w.tables[t].close(&mut w.reg, h);
+                    let _ = w.tables[t].close(&mut w.reg.cx(), h);
                 }
             }
         }
@@ -287,7 +311,7 @@ fn apply(w: &mut World, op: &Op) {
         } => {
             let caller = call.then_some((7, 1));
             let _ = channel_write_from(
-                &mut w.reg,
+                &mut w.reg.cx(),
                 &mut w.tables[t],
                 h,
                 &data,
@@ -297,14 +321,14 @@ fn apply(w: &mut World, op: &Op) {
             );
         }
         Op::Read { t, h, handles } => {
-            let _ = channel_read(&mut w.reg, &mut w.tables[t], h, 64, handles);
+            let _ = channel_read(&mut w.reg.cx(), &mut w.tables[t], h, 64, handles);
         }
         Op::ReadTxid { t, h, txid } => {
-            let _ = channel_read_txid(&mut w.reg, &mut w.tables[t], h, txid, 64, 4);
+            let _ = channel_read_txid(&mut w.reg.cx(), &mut w.tables[t], h, txid, 64, 4);
         }
         Op::ReadFails { t, h } => {
             let r = hot::channel_read(
-                &mut w.reg.view(),
+                &mut w.reg.cx().view(),
                 &mut w.tables[t],
                 h,
                 None,
@@ -323,16 +347,16 @@ fn apply(w: &mut World, op: &Op) {
                 &mut |_| {},
             );
             let _ = r;
-            w.reg.release_noted();
+            w.reg.cx().release_noted();
         }
         Op::Dup(t, h) => {
-            let _ = w.tables[t].duplicate(&mut w.reg, h, abi::rights::Rights::SAME);
+            let _ = w.tables[t].duplicate(&mut w.reg.cx(), h, abi::rights::Rights::SAME);
         }
         Op::Close(t, h) => {
-            let _ = w.tables[t].close(&mut w.reg, h);
+            let _ = w.tables[t].close(&mut w.reg.cx(), h);
         }
         Op::Kill(t) => {
-            w.tables[t].drain(&mut w.reg);
+            w.tables[t].drain(&mut w.reg.cx());
         }
         Op::Clone(from, to) => {
             if from != to && w.tables[to].is_empty() {
@@ -345,14 +369,14 @@ fn apply(w: &mut World, op: &Op) {
                         (&y[0], &mut x[to])
                     };
                     let _ = a;
-                    let _ = b.install_clone(&mut w.reg, plan, |_| Ok(()));
+                    let _ = b.install_clone(&mut w.reg.cx(), plan, |_| Ok(()));
                 }
             }
         }
         Op::Map(t, h) => {
             if let Ok(e) = w.tables[t].get(h) {
                 if COUNTED {
-                    assert!(w.reg.retain(e.obj));
+                    assert!(w.reg.cx().retain(e.obj));
                 }
                 w.maps.push(e.obj);
             }
@@ -361,7 +385,7 @@ fn apply(w: &mut World, op: &Op) {
             if i < w.maps.len() {
                 let o = w.maps.swap_remove(i);
                 if COUNTED {
-                    w.reg.release(o);
+                    w.reg.cx().release(o);
                 }
             }
         }
@@ -397,10 +421,10 @@ fn a_pass_frees_exactly_what_the_sweep_frees() {
             b.audit(&what);
             same_tables(&a, &b);
             let budget = [1, 3, 64][(step % 3) as usize];
-            let before = a.reg.live();
+            let before = a.reg.cx().live();
             let fa = a.inflight_pass(budget);
             let fb = b.sweep();
-            freed_total += before - a.reg.live();
+            freed_total += before - a.reg.cx().live();
             a.audit(&what);
             b.audit(&what);
             a.safe(&what);
@@ -432,7 +456,7 @@ fn operations_between_a_passs_slices_lose_nothing() {
             apply(&mut b, &op);
         }
         for round in 0..20 {
-            assert!(a.pass.begin(&mut a.reg));
+            assert!(a.reg.collecting(|cx| a.pass.begin(cx)));
             let mut slices = 0;
             loop {
                 let what = format!("seed {seed} round {round} slice {slices}");
@@ -445,7 +469,7 @@ fn operations_between_a_passs_slices_lose_nothing() {
                     }
                 }
                 a.safe(&what);
-                if let SweepStep::Done(_) = a.pass.step(&mut a.reg, 1) {
+                if let SweepStep::Done(_) = a.reg.collecting(|cx| a.pass.step(cx, 1)) {
                     break;
                 }
                 slices += 1;
@@ -474,7 +498,7 @@ fn operations_between_a_passs_slices_lose_nothing() {
 
 /// The ends of a pair made in `t`, and its objects.
 fn pair(w: &mut World, t: usize) -> (Handle, Handle) {
-    channel_create(&mut w.reg, &mut w.tables[t]).unwrap()
+    channel_create(&mut w.reg.cx(), &mut w.tables[t]).unwrap()
 }
 
 /// The take-out's barrier: `cb` sits in `qb`'s queue (a table holds `qb`) and `xa` in `cb`'s; the pass finds both all in flight, `cb` a root (its
@@ -487,7 +511,7 @@ fn a_handle_read_out_of_a_queue_during_a_pass_is_not_freed() {
     let (ca, cb) = pair(&mut w, 0);
     let (xa, xb) = pair(&mut w, 0);
     channel_write_from(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &mut w.tables[0],
         ca,
         b"",
@@ -497,7 +521,7 @@ fn a_handle_read_out_of_a_queue_during_a_pass_is_not_freed() {
     )
     .unwrap();
     channel_write_from(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &mut w.tables[0],
         qa,
         b"",
@@ -506,29 +530,35 @@ fn a_handle_read_out_of_a_queue_during_a_pass_is_not_freed() {
         None,
     )
     .unwrap();
-    w.tables[0].close(&mut w.reg, ca).unwrap();
-    w.tables[0].close(&mut w.reg, xb).unwrap();
-    assert!(w.pass.begin(&mut w.reg));
+    w.tables[0].close(&mut w.reg.cx(), ca).unwrap();
+    w.tables[0].close(&mut w.reg.cx(), xb).unwrap();
+    assert!(w.reg.collecting(|cx| w.pass.begin(cx)));
     let mut n = 0;
     while !w.pass.flooding() {
-        assert!(matches!(w.pass.step(&mut w.reg, 1), SweepStep::More));
+        assert!(matches!(
+            w.reg.collecting(|cx| w.pass.step(cx, 1)),
+            SweepStep::More
+        ));
         n += 1;
         assert!(n < 100);
     }
     assert!(w.pass.candidates() >= 2, "cb and xa are candidates");
     // the reader: cb out of qb, then xa out of cb
-    let got = channel_read(&mut w.reg, &mut w.tables[1], qb, 64, 4);
+    let got = channel_read(&mut w.reg.cx(), &mut w.tables[1], qb, 64, 4);
     assert!(got.is_err(), "qb is table 0's");
-    let got = channel_read(&mut w.reg, &mut w.tables[0], qb, 64, 4).unwrap();
+    let got = channel_read(&mut w.reg.cx(), &mut w.tables[0], qb, 64, 4).unwrap();
     let cb2 = got.handles[0];
-    let got = channel_read(&mut w.reg, &mut w.tables[0], cb2, 64, 4).unwrap();
+    let got = channel_read(&mut w.reg.cx(), &mut w.tables[0], cb2, 64, 4).unwrap();
     let xa2 = got.handles[0];
-    while !matches!(w.pass.step(&mut w.reg, 1), SweepStep::Done(_)) {}
+    while !matches!(
+        w.reg.collecting(|cx| w.pass.step(cx, 1)),
+        SweepStep::Done(_)
+    ) {}
     w.pay();
     w.safe("the reader's handles after the pass");
     let x = w.tables[0].get(xa2).unwrap().obj;
     assert!(
-        w.reg.is_alive(x),
+        w.reg.cx().is_alive(x),
         "the pass freed the object the reader moved out of a queue"
     );
     w.audit("after the pass");
@@ -545,11 +575,11 @@ fn a_mapped_object_in_a_cycle_is_kept() {
         // (the mapping holds rb; rb and pb hold each other through their queues, and every handle goes)
         let rb_obj = w.tables[0].get(rb).unwrap().obj;
         if COUNTED {
-            assert!(w.reg.retain(rb_obj));
+            assert!(w.reg.cx().retain(rb_obj));
         }
         w.maps.push(rb_obj);
         channel_write_from(
-            &mut w.reg,
+            &mut w.reg.cx(),
             &mut w.tables[0],
             pa,
             b"",
@@ -559,7 +589,7 @@ fn a_mapped_object_in_a_cycle_is_kept() {
         )
         .unwrap();
         channel_write_from(
-            &mut w.reg,
+            &mut w.reg.cx(),
             &mut w.tables[0],
             ra,
             b"",
@@ -568,8 +598,8 @@ fn a_mapped_object_in_a_cycle_is_kept() {
             None,
         )
         .unwrap();
-        w.tables[0].close(&mut w.reg, pa).unwrap();
-        w.tables[0].close(&mut w.reg, ra).unwrap();
+        w.tables[0].close(&mut w.reg.cx(), pa).unwrap();
+        w.tables[0].close(&mut w.reg.cx(), ra).unwrap();
     }
     a.inflight_pass(2);
     b.sweep();
@@ -585,7 +615,10 @@ fn a_mapped_object_in_a_cycle_is_kept() {
 fn step_until(w: &mut World, at: fn(&Pass) -> bool) {
     let mut n = 0;
     while !at(&w.pass) {
-        assert!(matches!(w.pass.step(&mut w.reg, 1), SweepStep::More));
+        assert!(matches!(
+            w.reg.collecting(|cx| w.pass.step(cx, 1)),
+            SweepStep::More
+        ));
         n += 1;
         assert!(n < 1000, "the pass never got there");
     }
@@ -600,13 +633,13 @@ fn a_candidate_made_strong_during_the_freeing_is_kept_and_counted() {
     // (an event in a cycle's queues, with every handle gone: a candidate)
     let (pa, pb) = pair(&mut w, 0);
     let (ra, rb) = pair(&mut w, 0);
-    let ev = event_create(&mut w.reg, &mut w.tables[0]).unwrap();
+    let ev = event_create(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
     let e = w.tables[0].get(ev).unwrap();
     let (t, rights) = (e.obj, e.rights);
     let holder = w.tables[0].get(pb).unwrap().obj;
     // (pb in flight first: the pass's freeing takes its cells in the order they first went into flight, so pb, the event's holder, goes first)
     channel_write_from(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &mut w.tables[0],
         ra,
         b"",
@@ -616,7 +649,7 @@ fn a_candidate_made_strong_during_the_freeing_is_kept_and_counted() {
     )
     .unwrap();
     channel_write_from(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &mut w.tables[0],
         pa,
         b"",
@@ -625,38 +658,47 @@ fn a_candidate_made_strong_during_the_freeing_is_kept_and_counted() {
         None,
     )
     .unwrap();
-    w.tables[0].close(&mut w.reg, pa).unwrap();
-    w.tables[0].close(&mut w.reg, ra).unwrap();
-    assert!(w.pass.begin(&mut w.reg));
+    w.tables[0].close(&mut w.reg.cx(), pa).unwrap();
+    w.tables[0].close(&mut w.reg.cx(), ra).unwrap();
+    assert!(w.reg.collecting(|cx| w.pass.begin(cx)));
     step_until(&mut w, Pass::freeing);
     // (one slice of the freeing at a time until the event's holder is doomed and the event is not yet)
     let mut n = 0;
-    while w.reg.is_alive(holder) {
-        assert!(matches!(w.pass.step(&mut w.reg, 1), SweepStep::More));
+    while w.reg.cx().is_alive(holder) {
+        assert!(matches!(
+            w.reg.collecting(|cx| w.pass.step(cx, 1)),
+            SweepStep::More
+        ));
         n += 1;
         assert!(n < 100);
     }
     assert!(
-        w.reg.is_alive(t),
+        w.reg.cx().is_alive(t),
         "the test meant to make the event strong before its doom"
     );
-    assert!(w.reg.retain(t));
+    assert!(w.reg.cx().retain(t));
     let strong = w.tables[1].insert(&mut w.reg, t, rights).unwrap();
-    while !matches!(w.pass.step(&mut w.reg, 1), SweepStep::Done(_)) {}
+    while !matches!(
+        w.reg.collecting(|cx| w.pass.step(cx, 1)),
+        SweepStep::Done(_)
+    ) {}
     w.pay();
-    assert!(w.reg.is_alive(t), "the pass freed an object a table holds");
+    assert!(
+        w.reg.cx().is_alive(t),
+        "the pass freed an object a table holds"
+    );
     w.audit("after the pass");
     assert_eq!(
-        w.reg.shared().infl(t),
+        w.reg.cx().shared().infl(t),
         0,
         "the doomed queues' entries stayed counted"
     );
     // (the next pass ends, and leaves only the event)
     w.inflight_pass(1);
-    assert_eq!(w.reg.live(), 1);
-    w.tables[1].close(&mut w.reg, strong).unwrap();
+    assert_eq!(w.reg.cx().live(), 1);
+    w.tables[1].close(&mut w.reg.cx(), strong).unwrap();
     w.pay();
-    assert_eq!(w.reg.live(), 0);
+    assert_eq!(w.reg.cx().live(), 0);
 }
 
 /// A candidate that dies by reference count while the pass runs, and whose slot a creation takes again before the freeing: the new object is never
@@ -669,7 +711,7 @@ fn a_slot_used_again_during_a_pass_keeps_its_new_object() {
     let (ya, yb) = pair(&mut w, 0);
     let (xa, xb) = pair(&mut w, 0);
     channel_write_from(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &mut w.tables[0],
         ya,
         b"",
@@ -679,7 +721,7 @@ fn a_slot_used_again_during_a_pass_keeps_its_new_object() {
     )
     .unwrap();
     channel_write_from(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &mut w.tables[0],
         la,
         b"",
@@ -689,25 +731,31 @@ fn a_slot_used_again_during_a_pass_keeps_its_new_object() {
     )
     .unwrap();
     for h in [ya, xa] {
-        w.tables[0].close(&mut w.reg, h).unwrap();
+        w.tables[0].close(&mut w.reg.cx(), h).unwrap();
     }
-    assert!(w.pass.begin(&mut w.reg));
+    assert!(w.reg.collecting(|cx| w.pass.begin(cx)));
     let mut n = 0;
     while w.pass.candidates() < 2 {
-        assert!(matches!(w.pass.step(&mut w.reg, 1), SweepStep::More));
+        assert!(matches!(
+            w.reg.collecting(|cx| w.pass.step(cx, 1)),
+            SweepStep::More
+        ));
         n += 1;
         assert!(n < 100);
     }
     // (lb goes: y and x die by reference count, and their slots are made again)
-    w.tables[0].close(&mut w.reg, lb).unwrap();
-    w.tables[0].close(&mut w.reg, la).unwrap();
+    w.tables[0].close(&mut w.reg.cx(), lb).unwrap();
+    w.tables[0].close(&mut w.reg.cx(), la).unwrap();
     w.pay();
     for _ in 0..8 {
-        event_create(&mut w.reg, &mut w.tables[1]).unwrap();
+        event_create(&mut w.reg.cx(), &mut w.tables[1]).unwrap();
     }
-    while !matches!(w.pass.step(&mut w.reg, 1), SweepStep::Done(_)) {}
+    while !matches!(
+        w.reg.collecting(|cx| w.pass.step(cx, 1)),
+        SweepStep::Done(_)
+    ) {}
     w.pay();
     w.safe("the objects made during the pass");
     w.audit("after the pass");
-    assert_eq!(w.reg.live(), 8);
+    assert_eq!(w.reg.cx().live(), 8);
 }

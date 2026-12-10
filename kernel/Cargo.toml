@@ -58,6 +58,20 @@ chaos = []
 # Negative controls for the SMP tests (S5d): each disables one safety mechanism, and the test
 # that guards it must then fail (the harness runs these builds and requires that).
 fault-skip-shootdown = []
+# ORG5: `lifecycle::leave` does not enter the census path `thread_end`, so the end of a thread is counted on the path it found (the slow return's, for a killed thread); the suite's
+# `incidental_work_has_its_own_paths` must then fail on the takes of `thread_end` (`make os-boot-test-smp-neg`, soak tier).
+fault-census-no-thread-end = []
+# ODV1: `cow_sync` runs the device unit at the call's tail again (the work that moved to the device worker), so `device_teardown_is_off_other_calls` must fail (`make os-boot-test-smp-neg`, soak tier).
+# ORG4: `object_signals` is routed back through the object lock's section, so the suite's `registry_calls_take_no_global_lock` must fail (`make os-boot-test-smp-neg`, soak tier).
+fault-registry-section = []
+# ORG4 (review): the full path's sleeps (`waits::sleep_on_object`, `port_block`) take the object lock's section again, so the suite's `registry_calls_take_no_global_lock` must fail on the first waits of its threads (`make os-boot-test-smp-neg`, soak tier).
+fault-registry-wait-section = []
+fault-deferred-on-tail = []
+fault-deferred-no-boost = []
+# ODV1 follow-up: the hart's timer is not armed for the starvation bound (`thread::program_timer` ignores `deferred::starve_deadline`): with a thread nothing preempts on every hart no tick looks at the worker, so `device_worker_is_not_starved` must fail (`make os-boot-test-smp-neg`, soak tier).
+fault-deferred-no-tick-arm = []
+fault-collector-no-boost = []
+fault-collector-no-tick-arm = []
 # T255, T271 PR B: the heap tops its headroom up and charges what an allocation lacks without charging the commit (`kcore::job::Own::Heap`); the frame ledger's audit (L7) and the exhaustion
 # boot (`make os-ktest-exhaust`) must then fail. Run by hand.
 fault-heap-uncharged = []

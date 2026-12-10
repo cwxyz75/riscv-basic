@@ -28,11 +28,15 @@ TEST_FILE = re.compile(r"(_tests|selftest)\.rs$")
 # Boot-only and test-only functions outside the test files: (file, function). A new entry is a claim a reviewer checks: the function runs once
 # at boot on the boot stack (or only in a test build, or only on a test's failure), never on a path a user thread or an interrupt takes.
 BOOT = {
+    # ORG3: the observer table's growth, while the registry is its only owner (boot and the tests)
+    ("kcore/src/object.rs", "with_recs"),
     ("kernel/src/main.rs", "kmain"),
     ("kernel/src/interactive.rs", "run"),
     ("kernel/src/kmem.rs", "init"),
     # T343: the one ledger, made in `kmem::init` at boot
     ("kcore/src/job.rs", "new"),
+    # ORG1 (K22): the user state's registry and its section answer, made once at boot (`ksys::UserState::over`; the tests' worlds)
+    ("kcore/src/object.rs", "with"),
     # LGS2: the same ledger on the machine's state (`Jobs::new` and the kernel's `kmem::init` call it)
     ("kcore/src/job.rs", "with_machine"),
     # LGS3: the same ledger with its stocks and per-job locks given (`with_machine` and the kernel's `kmem::init` call it)

@@ -60,7 +60,7 @@ impl Harts for HState {
 
 /// The state under the object lock (with the ledger reached inside it, as object quotas are).
 struct Obj {
-    objs: Kobjs,
+    objs: kcore::ipc::KOwned,
     table: HandleTable,
     ids: MsiIds,
     vecs: Vectors,
@@ -208,7 +208,7 @@ fn take_one(o: &mut Obj, mem: &IoMem, p: Place) {
                 moved: true,
             },
         ) => {
-            let _ = o.vecs.notice(&mut o.objs, &o.ids, mem, p);
+            let _ = o.vecs.notice(&mut o.objs.cx(), &o.ids, mem, p);
         }
         Some(Slot::Retiring { moved: false, .. }) => {}
         s => panic!("IO10: a message taken on {p:?}, which is {s:?}"),
@@ -287,7 +287,9 @@ fn setup() -> Setup {
         mem,
         obj: Mutex::new(Obj {
             // (the registry is behind the model's own `obj` lock: cells of the standard library's, which add no scheduling point inside it)
-            objs: Kobjs::with_cells(std::sync::Arc::new(kcore::stdcells::SerialCells::new())),
+            objs: kcore::ipc::KOwned::with(kcore::object::Registry::with_cells(
+                std::sync::Arc::new(kcore::stdcells::SerialCells::new()),
+            )),
             table: HandleTable::new(1000),
             ids,
             vecs: Vectors::new(64).unwrap(),
@@ -331,13 +333,13 @@ fn setup() -> Setup {
             Ok(true)
         );
         let (h, obj) = ipc::vector_object_create_in(
-            &mut o.objs,
+            &mut o.objs.cx(),
             &mut o.table,
             v,
             &mut Quota::new(&mut o.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
-        assert!(o.vecs.attach(&mut o.objs, mem, v, obj));
+        assert!(o.vecs.attach(&mut o.objs.cx(), mem, v, obj));
         (obj, h)
     });
     Setup {
@@ -405,8 +407,8 @@ fn finish(s: Setup, machine: Vec<thread::JoinHandle<()>>, live: u64, destroyed: 
 fn revoke(k: &Kernel, s: &Setup) {
     let here = 1;
     k.with_obj_iommu(here, |o, i, _| {
-        o.table.close(&mut o.objs, s.h).unwrap();
-        for dead in o.objs.drain_dead() {
+        o.table.close(&mut o.objs.cx(), s.h).unwrap();
+        for dead in o.objs.cx().take_cleanups() {
             let KObj::Interrupt(x) = dead else { panic!() };
             let Iommu { sim, store } = i;
             assert!(o
@@ -549,7 +551,7 @@ fn shuttle_move_against_an_acknowledgement() {
             let (k, obj, v) = (s.k.clone(), s.obj, s.v);
             let t = thread::spawn(move || {
                 for _ in 0..3 {
-                    let _ = k.with_obj(0, |o| o.vecs.ack(&mut o.objs, k.mem, obj, v));
+                    let _ = k.with_obj(0, |o| o.vecs.ack(&mut o.objs.cx(), k.mem, obj, v));
                     thread::yield_now();
                 }
             });
@@ -591,13 +593,21 @@ fn shuttle_destroy_against_the_notice_interrupt() {
 #[test]
 #[should_panic(expected = "IO10")]
 fn shuttle_negative_control_retiring_before_the_fence_is_caught() {
-    shuttle::check_random(
-        || {
-            let s = setup();
-            let m = spawn_machine(&s);
-            move_to(&s.k, &s, 1, true);
-            finish(s, m, 1, false);
-        },
-        SCHEDULES,
-    );
+    let model = || {
+        let s = setup();
+        let m = spawn_machine(&s);
+        move_to(&s.k, &s, 1, true);
+        finish(s, m, 1, false);
+    };
+    // (T346, OD160: schedules known to show the fault, run before the random search, which alone missed it about one run in three hundred. Each is the "failing seed" a
+    // run that caught it printed; when a change moves the schedules and the control is not caught, take new ones from `--nocapture`.)
+    for seed in [
+        17555747017476255811u64,
+        2682454749928894771,
+        47961959527749382,
+        6922095420970838865,
+    ] {
+        shuttle::check_random_with_seed(model, seed, 1);
+    }
+    shuttle::check_random(model, SCHEDULES);
 }

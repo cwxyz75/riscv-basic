@@ -26,7 +26,9 @@ use crate::ipc::{self, Kobjs, VectorRef};
 use crate::job::JobId;
 use crate::msiid::{MsiIds, Place, Route, Slot};
 use crate::object::ObjId;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use iommucore::msi::Mrif;
 use iommucore::{PhysMem64, Regs, TableFrames};
 
@@ -81,6 +83,9 @@ struct VecRoute {
     busy: bool,
     /// The first `object_wait` or `interrupt_ack` placed it (8.5).
     placed: bool,
+    /// The domain's destruction is over (`Vectors::domain_released`) and this route was one of its last: the name of the domain's object, to be told
+    /// TERMINATED when the last such route is given back (`Vectors::take_spent_term`, ODV1).
+    term: Option<[u64; 2]>,
 }
 
 // (by hand, not derived: the derived `fmt` builds arrays of every field's name and value, over KT13's 1 KiB frame in an unoptimised build)
@@ -112,6 +117,7 @@ fn debug_vecroute_1(s: &VecRoute, d: &mut core::fmt::DebugStruct<'_, '_>) {
     d.field("target", &s.target);
     d.field("busy", &s.busy);
     d.field("placed", &s.placed);
+    d.field("term", &s.term);
 }
 
 const FREE: VecRoute = VecRoute {
@@ -126,6 +132,7 @@ const FREE: VecRoute = VecRoute {
     target: None,
     busy: false,
     placed: true,
+    term: None,
 };
 
 /// A step that cannot go on: try again later (`Busy`: another move is in flight; `NotReady`: an identity is not open yet).
@@ -163,6 +170,10 @@ pub struct Vectors {
     /// A fence completed naming an identity its route had already moved away from (a hart went offline during a grant or a move):
     /// the caller runs the settle of the moves (`take_resettle`).
     resettle: bool,
+    /// Routes whose give-back is owed: ended (revoking or dead) or spent, up to the call to [`Vectors::credited`] that follows the credit of the charge. The same count as
+    /// `settling` until a spent route's charge is credited, kept in an atomic a caller reads with no lock (`owed_gauge`): the device-domain create looks at it on a
+    /// refusal for quota or memory, and takes no lock of the interrupt table's for that (SCHED-SMP-SPEC (g)). Written under the table's lock, with the state it counts.
+    owed: Arc<AtomicU64>,
 }
 
 /// The file protocol of a notice (8.5) on an armed vector: whether the object fires. Atomic operations only, no lock.
@@ -241,6 +252,7 @@ impl Vectors {
             unplaced: 0,
             spent: 0,
             resettle: false,
+            owed: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -280,6 +292,24 @@ impl Vectors {
     pub fn current(&self, ids: &MsiIds, v: VectorRef) -> Option<(Place, bool)> {
         self.at(v)?;
         current(ids, v.n)
+    }
+
+    /// Routes whose give-back is under way: revoking (the fence), dead (the harts' retires) or spent (the charge): what the device worker has yet to finish.
+    pub fn settling(&self) -> u64 {
+        self.routes
+            .iter()
+            .filter(|r| matches!(r.state, RState::Revoking | RState::Dead | RState::Spent))
+            .count() as u64
+    }
+
+    /// The count of routes whose give-back is owed (see the field), to be read with no lock.
+    pub fn owed_gauge(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.owed)
+    }
+
+    /// The charge of a route [`Vectors::take_spent_term`] returned is credited: it is no longer owed. Called after the credit, in the same section as the take.
+    pub fn credited(&mut self) {
+        self.owed.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Routes in use, live vectors, leaked ones, stray bits counted at acknowledgement, vectors not yet placed, routes spent.
@@ -488,6 +518,7 @@ impl Vectors {
         if matches!(r.state, RState::Leaked | RState::Spent | RState::Dead) {
             return;
         }
+        let was_revoking = r.state == RState::Revoking;
         if let Ok(f) = Mrif::new(r.file) {
             let _ = f.disable(mem, VECTOR_DATA);
         }
@@ -495,6 +526,10 @@ impl Vectors {
         r.busy = false;
         let unplaced = !r.placed;
         r.placed = true;
+        if was_revoking {
+            // (a leaked route is not given back: nothing is owed for it any more)
+            self.owed.fetch_sub(1, Ordering::SeqCst);
+        }
         self.leaked = self.leaked.saturating_add(1);
         if unplaced {
             self.unplaced = self.unplaced.saturating_sub(1);
@@ -610,7 +645,11 @@ impl Vectors {
 
     /// The first `object_wait` on vector object `obj` (8.5, placement): `Some(route)` the first time (the caller moves it to the
     /// calling hart), `None` after, or for a wired source or a dead vector.
-    pub fn first_wait(&mut self, objs: &Kobjs, obj: ObjId) -> Option<VectorRef> {
+    pub fn first_wait(
+        &mut self,
+        objs: &crate::object::Registry<crate::ipc::KObj>,
+        obj: ObjId,
+    ) -> Option<VectorRef> {
         let v = ipc::interrupt_vector(objs, obj)?;
         let r = self.at(v)?;
         if r.placed || r.state != RState::Live || r.obj != Some(obj) {
@@ -789,6 +828,7 @@ impl Vectors {
         let t = store.vector_revoke(mem, regs, d, index)?;
         if let Some(r) = self.at_mut(v) {
             r.state = RState::Revoking;
+            self.owed.fetch_add(1, Ordering::SeqCst);
         }
         Some(t)
     }
@@ -853,11 +893,18 @@ impl Vectors {
         // (each hart once, without allocating: this path cannot fail, KT9. A route has a handful of places, so "no earlier place is on this hart" is the set; a
         // `u64` mask would stop at hart 63, OD279)
         ask_each_hart(ids, h, route);
+        let counted = self
+            .at(v)
+            .is_some_and(|r| matches!(r.state, RState::Revoking | RState::Dead | RState::Spent));
         if let Some(r) = self.at_mut(v) {
             r.state = RState::Dead;
             r.busy = false;
             r.named = None;
             r.target = None;
+            if !counted {
+                // (a route that was revoking was counted when its revoke began)
+                self.owed.fetch_add(1, Ordering::SeqCst);
+            }
         }
         self.placed(v);
         self.check_spent(ids, v);
@@ -888,18 +935,54 @@ impl Vectors {
     /// A spent route: freed now (its generation moves on, so its object is dead for good); its job is returned, for the caller to
     /// give back the vector's charge (`credit_vector`, the ledger under `OBJ`).
     pub fn take_spent(&mut self) -> Option<JobId> {
+        let r = self.take_spent_term().map(|(job, _)| job);
+        if r.is_some() {
+            // (this taker's caller credits at once: the count of what is owed follows)
+            self.credited();
+        }
+        r
+    }
+
+    /// [`Vectors::take_spent`], and also the name of the domain's object when this was the last route of a domain whose destruction is over: the object is
+    /// then TERMINATED (the destruction, every vector's identity retired and every charge credited, is complete).
+    pub fn take_spent_term(&mut self) -> Option<(JobId, Option<[u64; 2]>)> {
         if self.spent == 0 {
             return None;
         }
-        let r = self.routes.iter_mut().find(|r| r.state == RState::Spent)?;
-        let job = r.job;
+        let k = self.routes.iter().position(|r| r.state == RState::Spent)?;
+        let r = self.routes.get_mut(k)?;
+        let (job, domain, term) = (r.job, r.domain, r.term);
         *r = VecRoute {
             gen: r.gen.wrapping_add(1),
             ..FREE
         };
         self.spent = self.spent.saturating_sub(1);
         self.used = self.used.saturating_sub(1);
-        Some(job)
+        let last = term.filter(|_| self.routes_of(domain) == 0);
+        Some((job, last))
+    }
+
+    /// The routes of the domain whose raw id is `domain` that still wait for their identities or their charge (every state but free and leaked).
+    fn routes_of(&self, domain: u64) -> usize {
+        self.routes
+            .iter()
+            .filter(|r| r.domain == domain && !matches!(r.state, RState::Free | RState::Leaked))
+            .count()
+    }
+
+    /// Domain `d`'s destruction is over on the store's side (its records released and its tables freed, or its fence abandoned: `finish_destroy`), and `tag`
+    /// names its object. When none of its routes is left (no vector was ever granted, or every one has been given back), the answer is the tag: the caller
+    /// raises TERMINATED now. Otherwise each route that is left remembers the tag, and the one that is given back last
+    /// ([`Vectors::take_spent_term`]) says it. Exactly one of the two says it, whichever finishes last.
+    pub fn domain_released(&mut self, d: DomainId, tag: [u64; 2]) -> Option<[u64; 2]> {
+        let mut any = false;
+        for r in self.routes.iter_mut() {
+            if r.domain == d.raw() && !matches!(r.state, RState::Free | RState::Leaked) {
+                r.term = Some(tag);
+                any = true;
+            }
+        }
+        (!any).then_some(tag)
     }
 
     /// Domain `d`'s destruction fence has completed (6.3, 10.6 step 4; before the store releases its files): every route of the

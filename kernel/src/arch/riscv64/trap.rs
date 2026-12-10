@@ -742,6 +742,8 @@ fn window_trap(frame: &mut TrapFrame, cause: u64) {
                 .need_resched
                 .store(true, Ordering::SeqCst);
         }
+        // (ODV1: a wake the hart still owes, from a queue made where no wake could be: one load when nothing is owed)
+        crate::deferred::kick_owed();
     } else {
         let (ipi, devices) = claim_file();
         let reasons = if ipi { crate::smp::ipi_interrupt() } else { 0 };
@@ -749,6 +751,8 @@ fn window_trap(frame: &mut TrapFrame, cause: u64) {
         if devices || crate::aia::has_work() {
             // (no object lock: the route table's own lock, then each interrupt object's, OSP7)
             crate::aia::deliver(crate::user::irq_fired);
+            // (ODV1: the device worker's wake a queue made under the route table's lock owed)
+            crate::deferred::kick_owed();
             ask = true;
         }
         if ask {
@@ -826,6 +830,7 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
         // placed on an online hart and poked like any wake; this hart does not schedule or service the heap from it (it is draining or
         // parked, and a switch made here left a runnable thread unserved). The inter-hart part then takes its usual path.
         crate::aia::deliver(crate::user::irq_fired);
+        crate::deferred::kick_owed();
         if ipi {
             ipi_trap(frame);
         }
@@ -839,6 +844,8 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
         crate::fp::entry_save(frame);
     }
     let any = crate::aia::deliver(crate::user::irq_fired);
+    // (ODV1: the device worker's wake a queue made under the route table's lock owed: no lock is held here)
+    crate::deferred::kick_owed();
     let switch =
         (any || reasons & crate::percpu::IPI_RESCHED != 0) && crate::thread::scheduler_ready();
     if from_user {

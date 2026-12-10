@@ -9,6 +9,10 @@ abi = { path = "../abi" }
 kcore = { path = "../kcore" }
 rngcore = { path = "../rngcore" }
 
+[dev-dependencies]
+# (`tests/htcell.rs` builds objects on the host: `kcore`'s cells that stand in for the kernel's)
+kcore = { path = "../kcore", features = ["std-cells"] }
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 
@@ -22,6 +26,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)", "c
 # TTB3: `hostcell::Single`, a `RefCell` made `Sync` for the host tests' one thread of control (`ksys`'s `host` feature turns it on, for its tests only; the kernel never does).
 host-cell = []
 # Negative controls (the model check in `tests/epoch_concurrency.rs` must FAIL with each; `make os-models-loom`, `make os-models-shuttle`).
+# (ORG4: `tests/aslock.rs` must FAIL with it) the attention bump made before the mark, as `kcore`'s control of the same name
+fault-attention-bump-first = ["kcore/fault-attention-bump-first", "kcore/std-cells"]
 fault-epoch-reclaim-early = []
 fault-epoch-no-fence = []
 fault-epoch-ignore-participant = []
@@ -38,6 +44,7 @@ fault-slot-drain-unlocked = []
 # (OSP5 item 3: `tests/ptab_concurrency.rs` must FAIL with each) a removed process-table record freed at once, not through the epoch; a record
 # published with a `Relaxed` store
 fault-ptab-free-early = []
+fault-ptab-insert-head = []
 fault-ptab-publish-relaxed = []
 # (OSP5 item 3, PT2: `tests/ptab_concurrency.rs` must FAIL with it) a teardown takes a process's cell back without waiting for the walkers that
 # found its header (`ptab::wait_walkers` returns at once)
@@ -51,3 +58,6 @@ fault-famtab-hint-order = []
 # (TTB1, `tests/ttab_concurrency.rs` must FAIL with each) a removed thread-table record freed at once, not through the epoch; a record published with a `Relaxed` store
 fault-ttab-free-early = []
 fault-ttab-publish-relaxed = []
+# (ODV1: `tests/workq.rs` must FAIL with each) an item's state cleared after its `run` instead of before; no once-only guard on a queue
+fault-workq-idle-after-run = []
+fault-workq-no-guard = []

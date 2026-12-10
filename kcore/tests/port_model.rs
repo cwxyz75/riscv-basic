@@ -15,7 +15,7 @@ use abi::status::Status;
 use abi::Handle;
 use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, Kobjs, PortItem, PACKET_COST};
+use kcore::ipc::{self, PortItem, PACKET_COST};
 use kcore::job::{JobId, Jobs, Limits, Payer, Resource, UNLIMITED};
 
 const MASK: u32 = 1 << 24;
@@ -115,7 +115,7 @@ impl Model {
 }
 
 struct World {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
     jobs: Jobs,
     job: JobId,
@@ -135,7 +135,8 @@ fn limits(ipc_bytes: u64) -> Limits {
 fn world(limit: u64) -> (World, Model) {
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, limits(limit)).unwrap();
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut table = HandleTable::new(4000);
     let (port, evh) = {
@@ -171,7 +172,7 @@ fn world(limit: u64) -> (World, Model) {
     };
     (
         World {
-            reg,
+            reg: own_reg,
             table,
             jobs,
             job,
@@ -209,19 +210,19 @@ fn check(w: &mut World, m: &Model, step: u64, seed: u64, what: &str) {
     let po = w.port_obj();
     // before the commit: the signal is worked out from the bindings and the packets, and must already be right
     assert_eq!(
-        ipc::signals_of(&w.reg, &w.table, w.port).unwrap() & signals::READABLE != 0,
+        ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap() & signals::READABLE != 0,
         m.readable(),
         "{ctx}: the port's READABLE before the commit"
     );
     w.commit();
-    ipc::audit_bound_index(&w.reg).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+    ipc::audit_bound_index(&w.reg.reg).unwrap_or_else(|e| panic!("{ctx}: {e}"));
     // P1: the list (bindings only) equals the scan, and both equal the model's ready bindings
-    let mut listed: Vec<u64> = ipc::port_ready_list(&w.reg, po)
+    let mut listed: Vec<u64> = ipc::port_ready_list(&w.reg.reg, po)
         .iter()
         .filter(|(p, _)| !p)
         .map(|&(_, k)| k)
         .collect();
-    let mut scanned = ipc::port_scan_ready(&w.reg, po);
+    let mut scanned = ipc::port_scan_ready(&w.reg.reg, po);
     let mut model_ready: Vec<u64> = m
         .binds
         .iter()
@@ -234,7 +235,7 @@ fn check(w: &mut World, m: &Model, step: u64, seed: u64, what: &str) {
     assert_eq!(listed, scanned, "{ctx}: P1, the list against the scan");
     assert_eq!(listed, model_ready, "{ctx}: the list against the model");
     // the whole list is the model's fifo: the same entries, and in epoch order (what joined earlier comes first)
-    let list = ipc::port_ready_list(&w.reg, po);
+    let list = ipc::port_ready_list(&w.reg.reg, po);
     assert_eq!(list.len(), m.fifo.len(), "{ctx}: the list's length");
     let mut epochs = Vec::new();
     for &(is_packet, key) in &list {
@@ -258,7 +259,7 @@ fn check(w: &mut World, m: &Model, step: u64, seed: u64, what: &str) {
         "{ctx}: the list is not oldest first: {list:?} at {epochs:?}"
     );
     assert_eq!(
-        ipc::signals_of(&w.reg, &w.table, w.port).unwrap() & signals::READABLE != 0,
+        ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap() & signals::READABLE != 0,
         m.readable(),
         "{ctx}: the port's READABLE"
     );
@@ -269,7 +270,11 @@ fn check(w: &mut World, m: &Model, step: u64, seed: u64, what: &str) {
         m.binds.len(),
         m.fifo.iter().filter(|e| e.packet.is_some()).count()
     );
-    assert_eq!(w.reg.meter() as u64, m.used(), "{ctx}: the system meter");
+    assert_eq!(
+        w.reg.cx().meter() as u64,
+        m.used(),
+        "{ctx}: the system meter"
+    );
 }
 
 /// Take what the kernel took and check it against the model: oldest first (an item of the earliest epoch, a tie in any order), each binding at most once per
@@ -377,7 +382,7 @@ fn run(seed: u64) {
                 what = format!("bind {key} ev {ev} via {via} oneshot {oneshot}");
                 let flags = if oneshot { abi::port_flags::ONESHOT } else { 0 };
                 let r = ipc::port_bind_flags_in(
-                    &mut w.reg,
+                    &mut w.reg.cx(),
                     &w.table,
                     w.port,
                     w.evh[ev][via],
@@ -422,7 +427,7 @@ fn run(seed: u64) {
                     m.binds[rng.below(m.binds.len() as u64) as usize].key
                 };
                 what = format!("unbind {key}");
-                let r = ipc::port_unbind_in(&mut w.reg, &w.table, w.port, key, &mut w.jobs);
+                let r = ipc::port_unbind_in(&mut w.reg.cx(), &w.table, w.port, key, &mut w.jobs);
                 if m.binds.iter().any(|b| b.key == key) {
                     assert_eq!(r, Ok(()), "seed {seed} step {step}: {what}");
                     m.binds.retain(|b| b.key != key);
@@ -446,7 +451,7 @@ fn run(seed: u64) {
                     m.binds[rng.below(m.binds.len() as u64) as usize].key
                 };
                 what = format!("rearm {key}");
-                let r = ipc::port_rearm_in(&mut w.reg, &w.table, w.port, key, &mut w.jobs);
+                let r = ipc::port_rearm_in(&mut w.reg.cx(), &w.table, w.port, key, &mut w.jobs);
                 if let Some(b) = m.binds.iter_mut().find(|b| b.key == key) {
                     assert_eq!(r, Ok(()), "seed {seed} step {step}: {what}");
                     b.armed = true;
@@ -472,7 +477,7 @@ fn run(seed: u64) {
                 };
                 if let Some(h) = h {
                     let (clear, set) = if on { (0, MASK) } else { (MASK, 0) };
-                    ipc::event_signal(&mut w.reg, &w.table, w.evh[ev][h], clear, set).unwrap();
+                    ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[ev][h], clear, set).unwrap();
                     m.evs[ev].on = on;
                 }
             }
@@ -488,7 +493,7 @@ fn run(seed: u64) {
                     2 => (w.evh[0][0], Err(Status::WrongType)),
                     _ => (w.port, Ok(())),
                 };
-                let r = ipc::port_queue_in(&mut w.reg, &w.table, h, key, p, &mut w.jobs);
+                let r = ipc::port_queue_in(&mut w.reg.cx(), &w.table, h, key, p, &mut w.jobs);
                 match expect {
                     Err(e) if kind != 2 || m.evs[0].open[0] => {
                         assert_eq!(r, Err(e), "seed {seed} step {step}: {what}")
@@ -522,15 +527,20 @@ fn run(seed: u64) {
                 what = format!("poll max {max} user_ok {user_ok} single {single}");
                 let ctx = format!("seed {seed} step {step}: {what}");
                 let (got, status) = if single {
-                    match ipc::port_poll_one_in(&mut w.reg, &w.table, w.port, &mut w.jobs, user_ok)
-                    {
+                    match ipc::port_poll_one_in(
+                        &mut w.reg.cx(),
+                        &w.table,
+                        w.port,
+                        &mut w.jobs,
+                        user_ok,
+                    ) {
                         Ok(Some(i)) => (vec![i], None),
                         Ok(None) => (vec![], None),
                         Err(e) => (vec![], Some(e)),
                     }
                 } else {
                     match ipc::port_poll_many_in(
-                        &mut w.reg,
+                        &mut w.reg.cx(),
                         &w.table,
                         w.port,
                         &mut w.jobs,
@@ -562,9 +572,9 @@ fn run(seed: u64) {
                 let via = rng.below(2) as usize;
                 what = format!("close handle {via} of event {ev}");
                 if m.evs[ev].open[via] {
-                    w.table.close(&mut w.reg, w.evh[ev][via]).unwrap();
+                    w.table.close(&mut w.reg.cx(), w.evh[ev][via]).unwrap();
                     m.evs[ev].open[via] = false;
-                    let gone = w.reg.take_gone();
+                    let gone = w.reg.cx().take_gone();
                     // (a commit between the close and the end of the bindings: the port looks at a binding whose handle is gone, and must stay consistent)
                     w.commit();
                     if m.evs[ev].alive() {
@@ -575,7 +585,7 @@ fn run(seed: u64) {
                             .filter(|b| b.ev == ev && b.via == via)
                             .map(|b| b.key)
                             .collect();
-                        ipc::end_bindings_made_through(&mut w.reg, &mut w.jobs, &gone);
+                        ipc::end_bindings_made_through(&mut w.reg.cx(), &mut w.jobs, &gone);
                         m.binds.retain(|b| !ended.contains(&b.key));
                         m.fifo
                             .retain(|e| e.packet.is_some() || !ended.contains(&e.key));
@@ -584,7 +594,7 @@ fn run(seed: u64) {
                         // reaches the port (a teardown that closes handles in bulk): the bindings are then dead, charged until the next look at the port prunes
                         // them (and credits them), and they are not ready meanwhile
                         if rng.chance(50) {
-                            ipc::end_bindings_made_through(&mut w.reg, &mut w.jobs, &gone);
+                            ipc::end_bindings_made_through(&mut w.reg.cx(), &mut w.jobs, &gone);
                             let ended: Vec<u64> = m
                                 .binds
                                 .iter()
@@ -605,10 +615,10 @@ fn run(seed: u64) {
         check(&mut w, &m, step, seed, &what);
     }
     // the end: close the port; everything it held is credited and the meter is empty
-    w.table.close(&mut w.reg, w.port).unwrap();
-    w.table.close(&mut w.reg, w.port_ro).unwrap();
+    w.table.close(&mut w.reg.cx(), w.port).unwrap();
+    w.table.close(&mut w.reg.cx(), w.port_ro).unwrap();
     assert_eq!(
-        w.reg.meter(),
+        w.reg.cx().meter(),
         0,
         "seed {seed}: the meter after the port is gone"
     );
@@ -633,7 +643,7 @@ fn random_ports_agree_with_the_model_and_p1_holds_after_every_step() {
 fn a_ports_signal_is_exact_before_the_commit() {
     let (mut w, _m) = world(UNLIMITED);
     ipc::port_bind_flags_in(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &w.table,
         w.port,
         w.evh[0][0],
@@ -643,25 +653,25 @@ fn a_ports_signal_is_exact_before_the_commit() {
         &mut w.jobs,
     )
     .unwrap();
-    assert_eq!(ipc::signals_of(&w.reg, &w.table, w.port).unwrap(), 0);
-    ipc::event_signal(&mut w.reg, &w.table, w.evh[0][0], 0, MASK).unwrap();
+    assert_eq!(ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(), 0);
+    ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], 0, MASK).unwrap();
     // no commit yet: the touch is still in the log
     assert_eq!(
-        ipc::signals_of(&w.reg, &w.table, w.port).unwrap(),
+        ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(),
         signals::READABLE
     );
     w.commit();
     assert_eq!(
-        ipc::signals_of(&w.reg, &w.table, w.port).unwrap(),
+        ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(),
         signals::READABLE
     );
-    ipc::event_signal(&mut w.reg, &w.table, w.evh[0][0], MASK, 0).unwrap();
-    assert_eq!(ipc::signals_of(&w.reg, &w.table, w.port).unwrap(), 0);
+    ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], MASK, 0).unwrap();
+    assert_eq!(ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(), 0);
     w.commit();
-    assert_eq!(ipc::signals_of(&w.reg, &w.table, w.port).unwrap(), 0);
-    ipc::port_queue_in(&mut w.reg, &w.table, w.port, 5, [1; 32], &mut w.jobs).unwrap();
+    assert_eq!(ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(), 0);
+    ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 5, [1; 32], &mut w.jobs).unwrap();
     assert_eq!(
-        ipc::signals_of(&w.reg, &w.table, w.port).unwrap(),
+        ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(),
         signals::READABLE
     );
 }
@@ -673,7 +683,7 @@ fn a_binding_that_stays_ready_is_reported_again_only_after_the_others() {
     let (mut w, _m) = world(UNLIMITED);
     for (i, key) in [10u64, 20, 30].iter().enumerate() {
         ipc::port_bind_flags_in(
-            &mut w.reg,
+            &mut w.reg.cx(),
             &w.table,
             w.port,
             w.evh[i][0],
@@ -686,12 +696,12 @@ fn a_binding_that_stays_ready_is_reported_again_only_after_the_others() {
     }
     // they become ready in the order 2, 0, 1 (one commit after each)
     for i in [2usize, 0, 1] {
-        ipc::event_signal(&mut w.reg, &w.table, w.evh[i][0], 0, MASK).unwrap();
+        ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[i][0], 0, MASK).unwrap();
         w.commit();
     }
     let mut seen = Vec::new();
     for _ in 0..9 {
-        match ipc::port_poll_one_in(&mut w.reg, &w.table, w.port, &mut w.jobs, true).unwrap() {
+        match ipc::port_poll_one_in(&mut w.reg.cx(), &w.table, w.port, &mut w.jobs, true).unwrap() {
             Some(PortItem::Signal { key, observed }) => {
                 assert_eq!(observed, MASK);
                 seen.push(key);
@@ -704,7 +714,8 @@ fn a_binding_that_stays_ready_is_reported_again_only_after_the_others() {
         }
         if seen.len() == 4 {
             // queued now: behind the three that are waiting (10, 20, 30, in that order after the fourth report), ahead of everything reported later
-            ipc::port_queue_in(&mut w.reg, &w.table, w.port, 77, [9; 32], &mut w.jobs).unwrap();
+            ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 77, [9; 32], &mut w.jobs)
+                .unwrap();
         }
     }
     // the order they became ready: 30, 10, 20, then the same again; the packet comes after the three waiting at the time it was queued, once; and the
@@ -733,16 +744,17 @@ fn a_user_packet_is_taken_once_and_a_short_record_leaves_it_queued() {
     for (i, b) in p2.iter_mut().enumerate() {
         *b = i as u8;
     }
-    ipc::port_queue_in(&mut w.reg, &w.table, w.port, 5, p1, &mut w.jobs).unwrap();
-    ipc::port_queue_in(&mut w.reg, &w.table, w.port, 5, p2, &mut w.jobs).unwrap();
+    ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 5, p1, &mut w.jobs).unwrap();
+    ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 5, p2, &mut w.jobs).unwrap();
     assert_eq!(w.used(), 2 * PACKET_COST as u64);
     assert_eq!(
-        ipc::port_poll_one_in(&mut w.reg, &w.table, w.port, &mut w.jobs, false),
+        ipc::port_poll_one_in(&mut w.reg.cx(), &w.table, w.port, &mut w.jobs, false),
         Err(Status::BufferTooSmall),
         "no room for the payload: nothing is taken"
     );
     assert_eq!(w.used(), 2 * PACKET_COST as u64);
-    let got = ipc::port_poll_many_in(&mut w.reg, &w.table, w.port, &mut w.jobs, 8, true).unwrap();
+    let got =
+        ipc::port_poll_many_in(&mut w.reg.cx(), &w.table, w.port, &mut w.jobs, 8, true).unwrap();
     assert_eq!(
         got,
         vec![
@@ -759,7 +771,7 @@ fn a_user_packet_is_taken_once_and_a_short_record_leaves_it_queued() {
     );
     assert_eq!(w.used(), 0);
     assert_eq!(
-        ipc::port_poll_many_in(&mut w.reg, &w.table, w.port, &mut w.jobs, 8, true).unwrap(),
+        ipc::port_poll_many_in(&mut w.reg.cx(), &w.table, w.port, &mut w.jobs, 8, true).unwrap(),
         vec![]
     );
 }
@@ -770,37 +782,52 @@ fn a_user_packet_is_taken_once_and_a_short_record_leaves_it_queued() {
 fn a_packet_is_charged_to_the_ports_job_when_queued_and_freed_with_the_port() {
     let (mut w, _m) = world(3 * PACKET_COST as u64 + 10);
     for k in 0..3 {
-        ipc::port_queue_in(&mut w.reg, &w.table, w.port, k, [k as u8; 32], &mut w.jobs).unwrap();
+        ipc::port_queue_in(
+            &mut w.reg.cx(),
+            &w.table,
+            w.port,
+            k,
+            [k as u8; 32],
+            &mut w.jobs,
+        )
+        .unwrap();
     }
     assert_eq!(w.used(), 3 * PACKET_COST as u64);
     assert_eq!(
-        ipc::port_queue_in(&mut w.reg, &w.table, w.port, 9, [0; 32], &mut w.jobs),
+        ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 9, [0; 32], &mut w.jobs),
         Err(Status::Quota)
     );
     assert_eq!(w.used(), 3 * PACKET_COST as u64, "nothing changed");
     assert_eq!(
-        ipc::port_queue_in(&mut w.reg, &w.table, w.port_ro, 9, [0; 32], &mut w.jobs),
+        ipc::port_queue_in(
+            &mut w.reg.cx(),
+            &w.table,
+            w.port_ro,
+            9,
+            [0; 32],
+            &mut w.jobs
+        ),
         Err(Status::AccessDenied),
         "WAIT and MANAGE are not the right to queue"
     );
-    ipc::audit_bound_index(&w.reg).unwrap();
+    ipc::audit_bound_index(&w.reg.reg).unwrap();
     // the port goes with its packets: the credit is exact
-    w.table.close(&mut w.reg, w.port).unwrap();
-    w.table.close(&mut w.reg, w.port_ro).unwrap();
+    w.table.close(&mut w.reg.cx(), w.port).unwrap();
+    w.table.close(&mut w.reg.cx(), w.port_ro).unwrap();
     assert_eq!(w.used(), 0);
-    assert_eq!(w.reg.meter(), 0);
+    assert_eq!(w.reg.cx().meter(), 0);
 }
 
 /// The system-wide budget bounds packets as it bounds bindings (NO_MEMORY, checked first).
 #[test]
 fn the_system_budget_bounds_packets() {
     let (mut w, _m) = world(UNLIMITED);
-    let cap = w.reg.cap();
-    w.reg.set_caps(cap, 2 * PACKET_COST);
-    ipc::port_queue_in(&mut w.reg, &w.table, w.port, 1, [0; 32], &mut w.jobs).unwrap();
-    ipc::port_queue_in(&mut w.reg, &w.table, w.port, 2, [0; 32], &mut w.jobs).unwrap();
+    let cap = w.reg.cx().cap();
+    w.reg.cx().set_caps(cap, 2 * PACKET_COST);
+    ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 1, [0; 32], &mut w.jobs).unwrap();
+    ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 2, [0; 32], &mut w.jobs).unwrap();
     assert_eq!(
-        ipc::port_queue_in(&mut w.reg, &w.table, w.port, 3, [0; 32], &mut w.jobs),
+        ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 3, [0; 32], &mut w.jobs),
         Err(Status::NoMemory)
     );
     assert_eq!(w.used(), 2 * PACKET_COST as u64);
@@ -810,7 +837,8 @@ fn the_system_budget_bounds_packets() {
 #[test]
 fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
     let mut jobs = Jobs::new();
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut table = HandleTable::new(4000);
     let port = ipc::port_create(&mut reg, &mut table).unwrap();
@@ -872,7 +900,8 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
 fn a_poll_and_a_touch_cost_the_same_with_ten_bindings_as_with_ten_thousand() {
     fn cost(n: usize) -> (u64, u64) {
         let mut jobs = Jobs::new();
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         reg.obs_enable().unwrap();
         let mut table = HandleTable::new(20_000);
         let port = ipc::port_create(&mut reg, &mut table).unwrap();
@@ -919,9 +948,10 @@ fn a_poll_and_a_touch_cost_the_same_with_ten_bindings_as_with_ten_thousand() {
 fn queueing_a_packet_settles_the_port_so_its_waiters_wake() {
     let (mut w, _m) = world(UNLIMITED);
     let po = w.port_obj();
-    w.reg.obs_admit(5).unwrap();
+    w.reg.cx().obs_admit(5).unwrap();
     assert!(w
         .reg
+        .cx()
         .obs_register(
             5,
             po,
@@ -929,14 +959,14 @@ fn queueing_a_packet_settles_the_port_so_its_waiters_wake() {
             kcore::observe::Via::NONE
         )
         .unwrap());
-    let n = w.reg.take_notify();
-    w.reg.recycle_notify(n);
-    ipc::port_queue_in(&mut w.reg, &w.table, w.port, 1, [0; 32], &mut w.jobs).unwrap();
-    let n = w.reg.take_notify();
+    let n = w.reg.cx().take_notify();
+    w.reg.cx().recycle_notify(n);
+    ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 1, [0; 32], &mut w.jobs).unwrap();
+    let n = w.reg.cx().take_notify();
     assert_eq!(
         n.threads.to_vec(),
         vec![5],
         "the waiter of the port is woken"
     );
-    w.reg.recycle_notify(n);
+    w.reg.cx().recycle_notify(n);
 }

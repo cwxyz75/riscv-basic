@@ -40,7 +40,7 @@ fn allocs() -> usize {
 const MASK: u32 = 1 << 24;
 
 struct Rig {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     t: HandleTable,
     event: Handle,
     port: Handle,
@@ -48,8 +48,8 @@ struct Rig {
 }
 
 fn rig() -> Rig {
-    let mut reg = Kobjs::new();
-    reg.obs_enable().unwrap();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(64);
     let event = event_create(&mut reg, &mut t).unwrap();
     let port = port_create(&mut reg, &mut t).unwrap();
@@ -60,7 +60,7 @@ fn rig() -> Rig {
         reg.obs_admit(th).unwrap();
     }
     Rig {
-        reg,
+        reg: own_reg,
         t,
         event,
         port,
@@ -86,25 +86,30 @@ fn register(r: &mut Rig, dup: Handle) {
     let v = |h| via(&r.t, h);
     assert!(r
         .reg
+        .cx()
         .obs_register(1, eo, ObsKind::Mask(MASK), v(r.event))
         .unwrap());
     assert!(r
         .reg
+        .cx()
         .obs_register(2, eo, ObsKind::Mask(MASK), v(dup))
         .unwrap());
     assert!(r
         .reg
+        .cx()
         .obs_register(3, po, ObsKind::Poller(signals::READABLE), v(r.port))
         .unwrap());
     assert!(r
         .reg
+        .cx()
         .obs_register(4, po, ObsKind::Mask(signals::READABLE), v(r.port))
         .unwrap());
     assert!(r
         .reg
+        .cx()
         .obs_register(5, co, ObsKind::Call(9), v(r.chan.0))
         .unwrap());
-    assert_eq!(r.reg.obs_len(), 5);
+    assert_eq!(r.reg.cx().obs_len(), 5);
 }
 
 /// Count what `f` allocates.
@@ -117,26 +122,28 @@ fn count<R>(f: impl FnOnce() -> R) -> (R, usize) {
 #[test]
 fn a_mutation_that_wakes_observers_and_lists_a_binding_allocates_nothing() {
     let mut r = rig();
-    let dup = r.t.duplicate(&mut r.reg, r.event, Rights::SAME).unwrap();
+    let dup =
+        r.t.duplicate(&mut r.reg.cx(), r.event, Rights::SAME)
+            .unwrap();
     // one cycle first: the answer's room and the tables settle at their sizes
     register(&mut r, dup);
-    event_signal(&mut r.reg, &r.t, r.event, 0, MASK).unwrap();
-    let n = r.reg.take_notify();
-    r.reg.recycle_notify(n);
-    event_signal(&mut r.reg, &r.t, r.event, MASK, 0).unwrap();
+    event_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
+    let n = r.reg.cx().take_notify();
+    r.reg.cx().recycle_notify(n);
+    event_signal(&mut r.reg.cx(), &r.t, r.event, MASK, 0).unwrap();
     // (poll the binding off the port's list and clear the answer, as the first cycle left them)
-    let _ = port_poll(&mut r.reg, &r.t, r.port);
-    let n = r.reg.take_notify();
-    r.reg.recycle_notify(n);
+    let _ = port_poll(&mut r.reg.cx(), &r.t, r.port);
+    let n = r.reg.cx().take_notify();
+    r.reg.cx().recycle_notify(n);
     for th in 1..=8 {
-        r.reg.obs_forget(th);
+        r.reg.cx().obs_forget(th);
     }
     register(&mut r, dup);
     // the signal wakes both event waiters and lists the binding, which wakes the port's poller and its plain waiter
-    let (res, a) = count(|| event_signal(&mut r.reg, &r.t, r.event, 0, MASK));
+    let (res, a) = count(|| event_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK));
     res.unwrap();
     assert_eq!(a, 0, "a signal that wakes four waiters allocated {a} times");
-    let (n, a) = count(|| r.reg.take_notify());
+    let (n, a) = count(|| r.reg.cx().take_notify());
     assert_eq!(a, 0, "taking the answer allocated");
     let mut woke: Vec<u64> = n.threads.iter().copied().collect();
     woke.sort();
@@ -146,86 +153,92 @@ fn a_mutation_that_wakes_observers_and_lists_a_binding_allocates_nothing() {
         "(the call is not woken by a signal)"
     );
     assert_eq!(n.ports.len(), 1, "the port whose list changed");
-    let ((), a) = count(|| r.reg.recycle_notify(n));
+    let ((), a) = count(|| r.reg.cx().recycle_notify(n));
     assert_eq!(a, 0);
-    r.reg.obs_audit().unwrap();
+    r.reg.cx().obs_audit().unwrap();
 }
 
 #[test]
 fn a_handle_removal_a_reply_and_a_destruction_allocate_nothing() {
     let mut r = rig();
-    let dup = r.t.duplicate(&mut r.reg, r.event, Rights::SAME).unwrap();
+    let dup =
+        r.t.duplicate(&mut r.reg.cx(), r.event, Rights::SAME)
+            .unwrap();
     register(&mut r, dup);
-    let n = r.reg.take_notify();
-    r.reg.recycle_notify(n);
+    let n = r.reg.cx().take_notify();
+    r.reg.cx().recycle_notify(n);
     let co = r.t.get(r.chan.0).unwrap().obj;
     // the reply of the call: its caller is woken through the end's map
-    let (_, a) = count(|| r.reg.obs_call_arrived(co, 9, 0));
+    let (_, a) = count(|| r.reg.cx().obs_call_arrived(co, 9, 0));
     assert_eq!(a, 0, "the reply's wake allocated");
-    let n = r.reg.take_notify();
+    let n = r.reg.cx().take_notify();
     assert_eq!(n.threads.iter().copied().collect::<Vec<_>>(), vec![5]);
-    r.reg.recycle_notify(n);
+    r.reg.cx().recycle_notify(n);
     // a handle removed wakes only the waiter registered through it (an object no port binds: the removal's own note for the bindings made through
     // the handle is the registry's, and logs only for a bound object)
-    let e3 = event_create(&mut r.reg, &mut r.t).unwrap();
-    let e3d = r.t.duplicate(&mut r.reg, e3, Rights::SAME).unwrap();
+    let e3 = event_create(&mut r.reg.cx(), &mut r.t).unwrap();
+    let e3d = r.t.duplicate(&mut r.reg.cx(), e3, Rights::SAME).unwrap();
     let e3o = r.t.get(e3).unwrap().obj;
     assert!(r
         .reg
+        .cx()
         .obs_register(6, e3o, ObsKind::Mask(MASK), via(&r.t, e3))
         .unwrap());
     assert!(r
         .reg
+        .cx()
         .obs_register(7, e3o, ObsKind::Mask(MASK), via(&r.t, e3d))
         .unwrap());
-    let (_, a) = count(|| r.reg.handle_gone(e3o, r.t.id(), e3d.0));
+    let (_, a) = count(|| r.reg.cx().handle_gone(e3o, r.t.id(), e3d.0));
     assert_eq!(a, 0, "a handle removal's wake allocated");
-    let n = r.reg.take_notify();
+    let n = r.reg.cx().take_notify();
     assert_eq!(n.threads.iter().copied().collect::<Vec<_>>(), vec![7]);
-    r.reg.recycle_notify(n);
+    r.reg.cx().recycle_notify(n);
     assert!(
-        r.reg.obs_registration(6).is_some(),
+        r.reg.cx().obs_registration(6).is_some(),
         "the other handle's waiter stays"
     );
-    assert!(r.reg.obs_forget(6));
+    assert!(r.reg.cx().obs_forget(6));
     // the destruction of the event wakes the rest of its observers (the last handle and the binding's reference are released by the table)
-    let (_, a) = count(|| r.t.close(&mut r.reg, r.event));
+    let (_, a) = count(|| r.t.close(&mut r.reg.cx(), r.event));
     // (the release of the last reference may use the registry's own work list, which grows once; the wake is what is measured: the answer is a
     // second round of the same, after this one has sized it)
     let _ = a;
-    let n = r.reg.take_notify();
+    let n = r.reg.cx().take_notify();
     assert!(
         n.threads.contains(&1),
         "the event's last observer was woken"
     );
-    r.reg.recycle_notify(n);
-    r.reg.obs_audit().unwrap();
+    r.reg.cx().recycle_notify(n);
+    r.reg.cx().obs_audit().unwrap();
     // a second object destroyed with observers on it, with everything warmed: the wake and the removal of its bindings allocate nothing
-    let e2 = event_create(&mut r.reg, &mut r.t).unwrap();
+    let e2 = event_create(&mut r.reg.cx(), &mut r.t).unwrap();
     let e2o = r.t.get(e2).unwrap().obj;
-    port_bind(&mut r.reg, &r.t, r.port, e2, u64::from(MASK), 8).unwrap();
+    port_bind(&mut r.reg.cx(), &r.t, r.port, e2, u64::from(MASK), 8).unwrap();
     assert!(r
         .reg
+        .cx()
         .obs_register(6, e2o, ObsKind::Mask(MASK), via(&r.t, e2))
         .unwrap());
     assert!(r
         .reg
+        .cx()
         .obs_register(7, e2o, ObsKind::Mask(1 << 25), via(&r.t, e2))
         .unwrap());
     let ((), a) = count(|| {
-        r.reg.handle_gone(e2o, 0, 0); // (no such handle: nobody woken)
-        r.reg.settle(e2o);
+        r.reg.cx().handle_gone(e2o, 0, 0); // (no such handle: nobody woken)
+        r.reg.cx().settle(e2o);
     });
     assert_eq!(a, 0);
-    let n = r.reg.take_notify();
+    let n = r.reg.cx().take_notify();
     assert!(n.threads.is_empty());
-    r.reg.recycle_notify(n);
-    let (_, a) = count(|| r.t.close(&mut r.reg, e2));
+    r.reg.cx().recycle_notify(n);
+    let (_, a) = count(|| r.t.close(&mut r.reg.cx(), e2));
     assert_eq!(
         a, 0,
         "the destruction of an object with two observers and a binding allocated {a} times"
     );
-    let n = r.reg.take_notify();
+    let n = r.reg.cx().take_notify();
     let mut woke: Vec<u64> = n.threads.iter().copied().collect();
     woke.sort();
     assert_eq!(
@@ -233,27 +246,29 @@ fn a_handle_removal_a_reply_and_a_destruction_allocate_nothing() {
         vec![6, 7],
         "both observers of a destroyed object are woken"
     );
-    r.reg.recycle_notify(n);
-    r.reg.obs_audit().unwrap();
+    r.reg.cx().recycle_notify(n);
+    r.reg.cx().obs_audit().unwrap();
 }
 
 #[test]
 fn a_section_that_starts_while_an_answer_is_out_loses_nothing() {
     let mut r = rig();
-    let dup = r.t.duplicate(&mut r.reg, r.event, Rights::SAME).unwrap();
+    let dup =
+        r.t.duplicate(&mut r.reg.cx(), r.event, Rights::SAME)
+            .unwrap();
     register(&mut r, dup);
-    event_signal(&mut r.reg, &r.t, r.event, 0, MASK).unwrap();
+    event_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
     // the first answer is out (its wakes not yet made); another section changes things and takes its own
-    let first = r.reg.take_notify();
+    let first = r.reg.cx().take_notify();
     let co = r.t.get(r.chan.0).unwrap().obj;
-    r.reg.obs_call_arrived(co, 9, 0);
-    let second = r.reg.take_notify();
+    r.reg.cx().obs_call_arrived(co, 9, 0);
+    let second = r.reg.cx().take_notify();
     assert_eq!(second.threads.iter().copied().collect::<Vec<_>>(), vec![5]);
     assert_eq!(first.threads.len(), 4);
-    r.reg.recycle_notify(first);
-    r.reg.recycle_notify(second);
-    assert_eq!(r.reg.obs_lost(), 0);
-    r.reg.obs_audit().unwrap();
+    r.reg.cx().recycle_notify(first);
+    r.reg.cx().recycle_notify(second);
+    assert_eq!(r.reg.cx().obs_lost(), 0);
+    r.reg.cx().obs_audit().unwrap();
 }
 
 #[test]
@@ -261,28 +276,30 @@ fn more_answers_out_than_eight_lose_nothing_and_a_second_reply_stays_counted() {
     let mut r = rig();
     let mut out = Vec::new();
     for _ in 0..12 {
-        out.push(r.reg.take_notify());
+        out.push(r.reg.cx().take_notify());
     }
-    event_signal(&mut r.reg, &r.t, r.event, 0, MASK).unwrap();
-    assert_eq!(r.reg.obs_lost(), 0);
+    event_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
+    assert_eq!(r.reg.cx().obs_lost(), 0);
     for n in out {
-        r.reg.recycle_notify(n);
+        r.reg.cx().recycle_notify(n);
     }
-    let n = r.reg.take_notify();
-    r.reg.recycle_notify(n);
+    let n = r.reg.cx().take_notify();
+    r.reg.cx().recycle_notify(n);
     // (the signal goes down again: a registration whose predicate already holds is not made, OSP4 review finding 4)
-    event_signal(&mut r.reg, &r.t, r.event, MASK, 0).unwrap();
-    let n = r.reg.take_notify();
-    r.reg.recycle_notify(n);
+    event_signal(&mut r.reg.cx(), &r.t, r.event, MASK, 0).unwrap();
+    let n = r.reg.cx().take_notify();
+    r.reg.cx().recycle_notify(n);
     // two replies with one number: reading the first leaves the second counted
-    let dup = r.t.duplicate(&mut r.reg, r.event, Rights::SAME).unwrap();
+    let dup =
+        r.t.duplicate(&mut r.reg.cx(), r.event, Rights::SAME)
+            .unwrap();
     register(&mut r, dup);
     let co = r.t.get(r.chan.0).unwrap().obj;
-    r.reg.obs_call_arrived(co, 9, 10);
-    r.reg.obs_call_arrived(co, 9, 11);
-    r.reg.obs_call_taken(co, 9, 10);
-    assert!(r.reg.obs_call_replied(co, 9));
-    r.reg.obs_call_taken(co, 9, 11);
-    assert!(!r.reg.obs_call_replied(co, 9));
-    r.reg.obs_audit().unwrap();
+    r.reg.cx().obs_call_arrived(co, 9, 10);
+    r.reg.cx().obs_call_arrived(co, 9, 11);
+    r.reg.cx().obs_call_taken(co, 9, 10);
+    assert!(r.reg.cx().obs_call_replied(co, 9));
+    r.reg.cx().obs_call_taken(co, 9, 11);
+    assert!(!r.reg.cx().obs_call_replied(co, 9));
+    r.reg.cx().obs_audit().unwrap();
 }

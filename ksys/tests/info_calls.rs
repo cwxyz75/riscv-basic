@@ -8,7 +8,7 @@ use abi::syscall as nr;
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, Kobjs, Quota};
+use kcore::ipc::{self, Quota};
 use kcore::job::{IoResource, JobId, Limits, Resource, SchedLimits};
 use kcore::pagetable::PageTable;
 use kcore::sched::Tid;
@@ -89,7 +89,7 @@ impl Machine for Sched {
 }
 
 struct W {
-    objs: Kobjs,
+    objs: kcore::ipc::KOwned,
     procs: ksys::ProcTable,
     mm: Mm<FakeMem>,
     vmos: Vmos,
@@ -112,6 +112,8 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,
@@ -166,7 +168,7 @@ impl W {
     fn process_handle(&mut self, pid: u64) -> u64 {
         let p = self.procs.get_mut(&1).unwrap();
         ipc::process_object_create_in(
-            &mut self.objs,
+            &mut self.objs.cx(),
             p.handles.held_mut(),
             pid,
             false,
@@ -183,7 +185,7 @@ impl W {
             .unwrap();
         let p = self.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_in(
-            &mut self.objs,
+            &mut self.objs.cx(),
             p.handles.held_mut(),
             id,
             &mut Self::q(&mut self.jobs),
@@ -194,7 +196,7 @@ impl W {
     fn job_handle(&mut self, id: JobId) -> u64 {
         let p = self.procs.get_mut(&1).unwrap();
         common::job_handle_in(
-            &mut self.objs,
+            &mut self.objs.cx(),
             p.handles.held_mut(),
             &mut self.jobs,
             id,
@@ -205,7 +207,7 @@ impl W {
     fn thread(&mut self, pid: u64, tid: Tid) -> (u64, kcore::object::ObjId) {
         let p = self.procs.get_mut(&1).unwrap();
         let (h, o) = ipc::thread_object_create_in(
-            &mut self.objs,
+            &mut self.objs.cx(),
             p.handles.held_mut(),
             pid,
             &mut Self::q(&mut self.jobs),
@@ -217,7 +219,7 @@ impl W {
             .live_tids
             .try_insert(tid)
             .unwrap();
-        ipc::thread_set_tid(&mut self.objs, o, tid);
+        ipc::thread_set_tid(&mut self.objs.cx(), o, tid);
         (h.0, o)
     }
     /// A duplicate of `h` with `rights` only.
@@ -225,14 +227,14 @@ impl W {
         let p = self.procs.get_mut(&1).unwrap();
         p.handles
             .held_mut()
-            .duplicate(&mut self.objs, abi::Handle(h), rights)
+            .duplicate(&mut self.objs.cx(), abi::Handle(h), rights)
             .unwrap()
             .0
     }
     fn call(&mut self, n: usize, a: [u64; 6]) -> Reply {
         let mut c = PCtx {
             spaces: &mut ksys::Spaces::every(&self.procs).unwrap(),
-            objs: &mut self.objs,
+            objs: self.objs.cx(),
             procs: &mut self.procs,
             me: 1,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -316,11 +318,21 @@ fn objects(w: &mut W) -> Objects {
     let job = w.job_handle(child);
     let (channel, _) = {
         let p = w.procs.get_mut(&1).unwrap();
-        ipc::channel_create_in(&mut w.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap()
+        ipc::channel_create_in(
+            &mut w.objs.cx(),
+            p.handles.held_mut(),
+            &mut W::q(&mut w.jobs),
+        )
+        .unwrap()
     };
     let event = {
         let p = w.procs.get_mut(&1).unwrap();
-        ipc::event_create_in(&mut w.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap()
+        ipc::event_create_in(
+            &mut w.objs.cx(),
+            p.handles.held_mut(),
+            &mut W::q(&mut w.jobs),
+        )
+        .unwrap()
     };
     Objects {
         vmo,
@@ -513,7 +525,12 @@ fn handle_basic_names_the_object_its_peer_its_kind_and_the_rights() {
     let o = objects(&mut w);
     let (a, b) = {
         let p = w.procs.get_mut(&1).unwrap();
-        ipc::channel_create_in(&mut w.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap()
+        ipc::channel_create_in(
+            &mut w.objs.cx(),
+            p.handles.held_mut(),
+            &mut W::q(&mut w.jobs),
+        )
+        .unwrap()
     };
     let ra = HandleBasic::from_bytes(&w.record(a.0, info::HANDLE_BASIC));
     let rb = HandleBasic::from_bytes(&w.record(b.0, info::HANDLE_BASIC));
@@ -530,7 +547,7 @@ fn handle_basic_names_the_object_its_peer_its_kind_and_the_rights() {
     );
     {
         let p = w.procs.get_mut(&1).unwrap();
-        p.handles.held_mut().close(&mut w.objs, b).unwrap();
+        p.handles.held_mut().close(&mut w.objs.cx(), b).unwrap();
     }
     assert_eq!(
         HandleBasic::from_bytes(&w.record(a.0, info::HANDLE_BASIC)).peer_koid,
@@ -579,7 +596,7 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
             .vmo;
         let p = w.procs.get_mut(&1).unwrap();
         let h = ipc::vmo_object_create_in(
-            &mut w.objs,
+            &mut w.objs.cx(),
             p.handles.held_mut(),
             id,
             &mut W::q(&mut w.jobs),
@@ -601,7 +618,7 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
     let h = {
         let p = w.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_in(
-            &mut w.objs,
+            &mut w.objs.cx(),
             p.handles.held_mut(),
             id,
             &mut W::q(&mut w.jobs),
@@ -650,22 +667,22 @@ fn the_process_topic_is_the_state_the_exit_code_and_the_cpu_time() {
         }
     );
     // stopped
-    ipc::process_set_stopped(&mut w.objs, pobj, true);
+    ipc::process_set_stopped(&mut w.objs.cx(), pobj, true);
     assert_eq!(rec(&mut w).state, info::state::SUSPENDED);
-    ipc::process_set_stopped(&mut w.objs, pobj, false);
+    ipc::process_set_stopped(&mut w.objs.cx(), pobj, false);
     // thread 7 ends having run 5 us: ended plus live
     w.procs.get_mut(&target).unwrap().live_tids.remove(&7);
-    ipc::thread_cpu_final(&mut w.objs, Some(o7), Some(pobj), 5000);
+    ipc::thread_cpu_final(&mut w.objs.cx(), Some(o7), Some(pobj), 5000);
     assert_eq!(rec(&mut w).cpu_ns, 14_000);
     // a process with a CPU clock (OF2) reports the clock's total, which counts what the sum leaves out (a thread that ended before the process had an object); a stale
     // clock, or none, leaves the sum
-    ipc::process_set_clock(&mut w.objs, pobj, 3);
+    ipc::process_set_clock(&mut w.objs.cx(), pobj, 3);
     assert_eq!(rec(&mut w).cpu_ns, 3_000_000);
-    ipc::process_set_clock(&mut w.objs, pobj, 77);
+    ipc::process_set_clock(&mut w.objs.cx(), pobj, 77);
     assert_eq!(rec(&mut w).cpu_ns, 14_000);
-    ipc::process_set_clock(&mut w.objs, pobj, 3);
+    ipc::process_set_clock(&mut w.objs.cx(), pobj, 3);
     // over: the exit code (a negative one sign-extended), and the total the object keeps
-    ipc::process_mark_terminated(&mut w.objs, pobj, -1001);
+    ipc::process_mark_terminated(&mut w.objs.cx(), pobj, -1001);
     assert_eq!(
         rec(&mut w),
         ProcessInfo {
@@ -704,13 +721,13 @@ fn the_thread_topic_is_the_state_the_exit_code_the_cpu_time_the_tid_and_the_prio
             sched_flags: 1,
         }
     );
-    ipc::thread_set_suspended(&mut w.objs, o, true);
+    ipc::thread_set_suspended(&mut w.objs.cx(), o, true);
     assert_eq!(rec(&mut w).state, info::state::SUSPENDED);
-    ipc::thread_set_suspended(&mut w.objs, o, false);
+    ipc::thread_set_suspended(&mut w.objs.cx(), o, false);
     // it ends: its final time and code from the object, no priorities (the scheduler has forgotten it)
     w.procs.get_mut(&2).unwrap().live_tids.remove(&9);
-    ipc::thread_cpu_final(&mut w.objs, Some(o), None, 4321);
-    ipc::thread_mark_terminated(&mut w.objs, o, -3);
+    ipc::thread_cpu_final(&mut w.objs.cx(), Some(o), None, 4321);
+    ipc::thread_mark_terminated(&mut w.objs.cx(), o, -3);
     assert_eq!(
         rec(&mut w),
         ThreadInfo {
@@ -835,7 +852,7 @@ fn reading_charges_nothing_and_settles_first() {
         let p = w.procs.get_mut(&1).unwrap();
         p.handles
             .held_mut()
-            .close(&mut w.objs, abi::Handle(o.event))
+            .close(&mut w.objs.cx(), abi::Handle(o.event))
             .unwrap();
     }
     assert_eq!(
@@ -875,14 +892,18 @@ fn nameable(w: &mut W) -> Vec<(&'static str, u64)> {
     let o = objects(w);
     let port = {
         let p = w.procs.get_mut(&1).unwrap();
-        ipc::port_create_in(&mut w.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs))
-            .unwrap()
-            .0
+        ipc::port_create_in(
+            &mut w.objs.cx(),
+            p.handles.held_mut(),
+            &mut W::q(&mut w.jobs),
+        )
+        .unwrap()
+        .0
     };
     let timer = {
         let p = w.procs.get_mut(&1).unwrap();
         ipc::timer_create_in(
-            &mut w.objs,
+            &mut w.objs.cx(),
             p.handles.held_mut(),
             &kcore::timer::Env {
                 now: 0,
@@ -1077,7 +1098,7 @@ fn a_thread_that_has_ended_has_no_name_to_set_and_reads_empty() {
     set_name(&mut w, th, b"worker").unwrap();
     assert_eq!(name_of(&mut w, th), b"worker");
     // ended: the object says terminated
-    ipc::thread_mark_terminated(&mut w.objs, obj, 0);
+    ipc::thread_mark_terminated(&mut w.objs.cx(), obj, 0);
     assert_eq!(set_name(&mut w, th, b"late"), Err(Status::BadState));
     assert!(name_of(&mut w, th).is_empty());
     // ended with its process (the object not marked): the scheduler no longer knows the tid
@@ -1088,9 +1109,13 @@ fn a_thread_that_has_ended_has_no_name_to_set_and_reads_empty() {
     assert!(name_of(&mut w, th2).is_empty());
     // a thread with no tid yet (not registered)
     let p = w.procs.get_mut(&1).unwrap();
-    let (h3, _) =
-        ipc::thread_object_create_in(&mut w.objs, p.handles.held_mut(), 2, &mut W::q(&mut w.jobs))
-            .unwrap();
+    let (h3, _) = ipc::thread_object_create_in(
+        &mut w.objs.cx(),
+        p.handles.held_mut(),
+        2,
+        &mut W::q(&mut w.jobs),
+    )
+    .unwrap();
     assert_eq!(set_name(&mut w, h3.0, b"x"), Err(Status::BadState));
 }
 

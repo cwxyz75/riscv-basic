@@ -940,7 +940,7 @@ pub struct HartRq<N: Class> {
     demoted: BTreeSet<Tid>,
     /// A charge on this hart found a CPU clock (a thread's or a process's) at or past its alarm (OF2): the hart's next event is now, and the timer interrupt
     /// that takes it runs the CPU timers (`take_cpu_hit`).
-    cpu_hit: bool,
+    cpu_hit: crate::cpuclock::CpuHits,
     /// The CPU clocks of the processes (shared by every hart's queue).
     clocks: Option<alloc::sync::Arc<crate::cpuclock::ClockTable>>,
     /// The harts a process's threads can run on at once (the online count, set by the scheduler): a process's alarm is armed for the earliest it can be reached.
@@ -965,7 +965,7 @@ impl<N: Class> HartRq<N> {
             win: 0,
             rt_ran: 0,
             demoted: BTreeSet::new(),
-            cpu_hit: false,
+            cpu_hit: crate::cpuclock::CpuHits::NONE,
             clocks: None,
             parallel: 1,
         }
@@ -1600,7 +1600,7 @@ impl<N: Class> HartRq<N> {
                 self.charge_job(&t, dt);
                 // (OF2: a thread with no CPU timer and no process clock pays this test and nothing else: an allocation-free, lock-free hook)
                 if t.cpu_alarm != crate::cpuclock::NEVER || t.pclock != 0 {
-                    self.cpu_hit |= self.cpu_hook(&t, dt);
+                    self.cpu_note(&t, c, dt);
                 }
                 self.threads.insert(c, t);
             }
@@ -1609,11 +1609,17 @@ impl<N: Class> HartRq<N> {
         self.enforce_tick(ran, dt)
     }
 
-    /// OF2's hook on a charge: thread `t` ran `dt` more. Adds it to its process's clock, and says whether either clock has reached its alarm.
-    fn cpu_hook(&self, t: &ThreadSched, dt: Time) -> bool {
-        let thread = t.cpu >= t.cpu_alarm;
-        let process = self.clocks.as_ref().is_some_and(|c| c.charge(t.pclock, dt));
-        thread || process
+    /// OF2's hook on a charge: thread `t` (`tid`) ran `dt` more. Adds it to its process's clock, and records in the hart's hit the subject whose clock has
+    /// reached its alarm (K19: the timer interrupt then takes the buckets of those subjects, not every one). A frame of its own (KT13).
+    #[inline(never)]
+    fn cpu_note(&mut self, t: &ThreadSched, tid: Tid, dt: Time) {
+        if t.cpu >= t.cpu_alarm {
+            self.cpu_hit.add(crate::cpuclock::Subject::Thread(tid));
+        }
+        if self.clocks.as_ref().is_some_and(|c| c.charge(t.pclock, dt)) {
+            self.cpu_hit
+                .add(crate::cpuclock::Subject::Process(t.pclock));
+        }
     }
 
     /// The CPU clocks of the processes, shared by every hart's queue.
@@ -1622,13 +1628,18 @@ impl<N: Class> HartRq<N> {
     }
 
     /// A charge found a CPU clock at its alarm since the last call: report it once (the timer interrupt then runs the CPU timers).
-    pub fn take_cpu_hit(&mut self) -> bool {
+    pub fn take_cpu_hit(&mut self) -> crate::cpuclock::CpuHits {
         core::mem::take(&mut self.cpu_hit)
+    }
+
+    /// Put a hit taken elsewhere on this hart (its subjects kept): this hart's next event is now.
+    pub fn merge_cpu_hit(&mut self, h: crate::cpuclock::CpuHits) {
+        self.cpu_hit.merge(h);
     }
 
     /// Say a CPU alarm is (still) reached: this hart's next event is now (the timer table had more due than one interrupt takes).
     pub fn raise_cpu_hit(&mut self) {
-        self.cpu_hit = true;
+        self.cpu_hit = crate::cpuclock::CpuHits::all();
     }
 
     /// Give thread `tid` its CPU alarm (the CPU time at which a timer on its clock waits; `NEVER`: none).
@@ -1639,7 +1650,7 @@ impl<N: Class> HartRq<N> {
             .cpu_alarm = at;
         // (a deadline the thread's own clock has crossed already, between the table's reading and this store: this hart looks at once)
         if at != crate::cpuclock::NEVER && self.threads.get(&tid).is_some_and(|t| t.cpu >= at) {
-            self.cpu_hit = true;
+            self.cpu_hit.add(crate::cpuclock::Subject::Thread(tid));
         }
         Ok(())
     }
@@ -1665,7 +1676,7 @@ impl<N: Class> HartRq<N> {
     /// `Some(now)` while a charge's finding has not been taken.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: now plus an interval within the clock's range
     fn cpu_event(&self) -> Option<Time> {
-        if self.cpu_hit {
+        if self.cpu_hit.any() {
             return Some(self.now);
         }
         let t = self
@@ -1750,7 +1761,7 @@ impl<N: Class> HartRq<N> {
         };
         self.charge_job(&t, dt);
         if t.cpu_alarm != crate::cpuclock::NEVER || t.pclock != 0 {
-            self.cpu_hit |= self.cpu_hook(&t, dt); // (OF2: the same hook as `charge`'s)
+            self.cpu_note(&t, c, dt); // (OF2: the same hook as `charge`'s)
         }
         self.threads.insert(c, t);
         if rotate {

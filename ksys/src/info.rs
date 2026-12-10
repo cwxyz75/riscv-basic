@@ -33,9 +33,11 @@ pub struct SchedReading {
 /// threads), the VMO store and the ledger, and the machine's scheduler. The kernel builds it from the process-table call's context
 /// ([`object_get_info`]); a host test that has no process table gives an empty one.
 pub struct InfoCtx<'a, M: PhysMem, X: Machine> {
-    pub objs: &'a mut Kobjs,
+    pub objs: Kobjs<'a>,
     pub handles: &'a dyn Lookup,
-    pub procs: &'a crate::ProcTable,
+    /// The process table, for the PROCESS and THREAD topics and a process's name: `None` for a call that runs with no table (ORG4: the topics that read no process
+    /// record), which sees a table with no process in it.
+    pub procs: Option<&'a crate::ProcTable>,
     pub mem: &'a mut dyn MemAccess<M>,
     pub machine: &'a X,
 }
@@ -50,9 +52,9 @@ pub(crate) fn object_get_info<M: PhysMem, X: Machine>(
     object_get_info_in(
         a,
         &mut InfoCtx {
-            objs: &mut *c.objs,
+            objs: c.objs.reborrow(),
             handles: &caller.handles,
-            procs: &*c.procs,
+            procs: Some(&*c.procs),
             mem: &mut *c.mem,
             machine: &*c.machine,
         },
@@ -146,7 +148,7 @@ fn checked<M: PhysMem, X: Machine>(
     w: &mut Words<'_>,
 ) -> Result<Target, Status> {
     let (entry, (kind_fits, code)) =
-        ipc::resolve_with(c.objs, c.handles, h, None, Rights::NONE, |obj| {
+        ipc::resolve_with(&c.objs, c.handles, h, None, Rights::NONE, |obj| {
             let fits = matches!(
                 (topic, &*obj),
                 (info::HANDLE_BASIC, _)
@@ -169,7 +171,7 @@ fn checked<M: PhysMem, X: Machine>(
     }
     if topic == info::HANDLE_BASIC {
         // `abi::info::HandleBasic` (the identities are read with the object's lock let go: the peer's is another object's)
-        let (koid, peer_koid) = ipc::object_info(c.objs, c.handles, h)?;
+        let (koid, peer_koid) = ipc::object_info(&c.objs, c.handles, h)?;
         w.push(koid);
         w.push(peer_koid);
         w.push(code);
@@ -230,7 +232,7 @@ fn vmo<M: PhysMem, X: Machine>(
 /// of its live ones (the machine's scheduler).
 #[inline(never)]
 fn process<M: PhysMem, X: Machine>(p: &ipc::ProcessObj, c: &InfoCtx<'_, M, X>, w: &mut Words<'_>) {
-    let rec = c.procs.get(&p.pid);
+    let rec = c.procs.and_then(|t| t.get(&p.pid));
     w.push(if p.terminated {
         info::state::ENDED
     } else if p.stopped {
@@ -272,7 +274,7 @@ fn thread<M: PhysMem, X: Machine>(t: &ipc::ThreadObj, c: &InfoCtx<'_, M, X>, w: 
     let live = t.tid.filter(|tid| {
         !t.terminated
             && c.procs
-                .get(&t.pid)
+                .and_then(|table| table.get(&t.pid))
                 .is_some_and(|p| p.live_tids.contains(tid))
     });
     w.push(if t.terminated {
@@ -441,8 +443,8 @@ enum Named {
 #[inline(never)]
 fn name_target<X: Machine>(
     handles: &dyn Lookup,
-    objs: &Kobjs,
-    procs: &crate::ProcTable,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    procs: Option<&crate::ProcTable>,
     machine: &X,
     h: Handle,
     need: Rights,
@@ -480,7 +482,7 @@ fn name_target<X: Machine>(
         // while the process is in the table)
         Seen::Process(pid) => Named::Obj(
             procs
-                .get(&pid)
+                .and_then(|t| t.get(&pid))
                 .and_then(|r| r.obj)
                 .filter(|&o| ipc::is_kind(objs, o, abi::info::kind::PROCESS))
                 .unwrap_or(entry.id),
@@ -496,9 +498,9 @@ fn name_topic<M: PhysMem, X: Machine>(
     c: &mut InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
-    let target = name_target(c.handles, c.objs, c.procs, c.machine, h, Rights::INSPECT)?;
+    let target = name_target(c.handles, &c.objs, c.procs, c.machine, h, Rights::INSPECT)?;
     let name = match target {
-        Named::Obj(o) => ipc::display_name_of(c.objs, o),
+        Named::Obj(o) => ipc::display_name_of(&c.objs, o),
         Named::Vmo(id) => c.mem.fam(id).vmos.name(id),
         Named::Thread(t) => t.and_then(|t| c.machine.thread_name(t)),
     }
@@ -510,19 +512,49 @@ fn name_topic<M: PhysMem, X: Machine>(
     Ok(())
 }
 
-/// `proc_call`'s `nr::OBJECT_SET_NAME(handle, ptr, len)`: replace the display name of the object `handle` names with the `len` bytes at `ptr`, whole and atomically. The order of
-/// the checks: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no SET_NAME), INVALID_ARGS (`len` over 32, a bad pointer, or a name with a control character or that is not UTF-8), then
-/// BAD_STATE (a thread that has ended). A refusal changes nothing. **For display only (NM1).**
+/// What `object_set_name` reads and changes: the registry (a display name is kept in the object), the caller's handles, the process table when the call has
+/// one (a process's name is the one in its own object), the VMO store (a VMO's name) and the machine (a thread's name).
+pub struct NameCtx<'a, M: PhysMem, X: Machine> {
+    pub objs: Kobjs<'a>,
+    pub handles: &'a dyn Lookup,
+    pub procs: Option<&'a crate::ProcTable>,
+    pub mem: &'a mut dyn MemAccess<M>,
+    pub machine: &'a mut X,
+}
+
+/// `proc_call`'s `nr::OBJECT_SET_NAME(handle, ptr, len)`: [`object_set_name_in`] for the calling process.
 #[inline(never)]
 pub(crate) fn object_set_name<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut PCtx<'_, M, X>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
+    object_set_name_in(
+        a,
+        &mut NameCtx {
+            objs: c.objs.reborrow(),
+            handles: &caller.handles,
+            procs: Some(&*c.procs),
+            mem: &mut *c.mem,
+            machine: &mut *c.machine,
+        },
+        &mut c.spaces.of(c.me),
+    )
+}
+
+/// `object_set_name(handle, ptr, len)`: replace the display name of the object `handle` names with the `len` bytes at `ptr` of `aspace` (the caller's), whole and
+/// atomically. The order of the checks: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no SET_NAME), INVALID_ARGS (`len` over 32, a bad pointer, or a name with a
+/// control character or that is not UTF-8), then BAD_STATE (a thread that has ended). A refusal changes nothing. **For display only (NM1).**
+#[inline(never)]
+pub fn object_set_name_in<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut NameCtx<'_, M, X>,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
+) -> Result<(Option<u64>, Option<u64>), Status> {
     let target = name_target(
-        &caller.handles,
-        &*c.objs,
-        &*c.procs,
+        c.handles,
+        &c.objs,
+        c.procs,
         &*c.machine,
         Handle(a[0]),
         Rights::SET_NAME,
@@ -531,21 +563,19 @@ pub(crate) fn object_set_name<M: PhysMem, X: Machine>(
         .ok()
         .filter(|&n| n <= abi::name::MAX_BYTES)
         .ok_or(Status::InvalidArgs)?;
-    let name = name_from_user(c, a[1], len)?;
+    let name = name_from_user(c, aspace, a[1], len)?;
     store_name(c, target, name)
 }
 
 /// The `len` bytes at `ptr` of the caller's memory as a name: INVALID_ARGS for a bad pointer or a name the kernel refuses (a frame of its own, KT13).
 #[inline(never)]
 fn name_from_user<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut NameCtx<'_, M, X>,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
     ptr: u64,
     len: usize,
 ) -> Result<DisplayName, Status> {
-    if !c.procs.contains_key(&c.me) {
-        return Err(Status::BadState);
-    }
-    let bytes = kcore::usercopy::copy_from_user_in(&mut c.spaces.of(c.me), &mut *c.mem, ptr, len)?;
+    let bytes = kcore::usercopy::copy_from_user_in(aspace, &mut *c.mem, ptr, len)?;
     DisplayName::new(&bytes).map_err(|_| Status::InvalidArgs)
 }
 
@@ -553,12 +583,12 @@ fn name_from_user<M: PhysMem, X: Machine>(
 /// cannot be made (the old name stays).
 #[inline(never)]
 fn store_name<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut NameCtx<'_, M, X>,
     target: Named,
     name: DisplayName,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let done = match target {
-        Named::Obj(o) => ipc::set_display_name(c.objs, o, name),
+        Named::Obj(o) => ipc::set_display_name(&mut c.objs, o, name),
         Named::Vmo(id) => c.mem.fam(id).vmos.set_name(id, name)?,
         Named::Thread(t) => t.is_some_and(|t| c.machine.set_thread_name(t, name)),
     };

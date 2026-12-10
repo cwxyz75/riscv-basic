@@ -9,7 +9,7 @@
 //! the kinds of kernel thread ([`path`]). The trap handler sets the trap's id on entry and puts the interrupted code's tag back before it returns, so an
 //! interrupt over kernel code counts as the interrupt and leaves the interrupted path's tag as it was; `user::return_tail` does the same for its own;
 //! `thread::reschedule` carries the tag with the thread across a switch (a local on the thread's own stack: it is back when the thread runs again, on
-//! whichever hart), and `thread::switch_done` and `thread::reap_prev` count the switch's work after it (the thread table, the free of a dead thread) as [`path::SWITCH_REAP`], and `iommu::drain` (the tail of a call) counts its work as [`path::CALL_TAIL_DRAIN`], each putting the tag it found back; a new thread's first instruction sets its own id (`thread_bootstrap`, the id in a saved register of its first context).
+//! whichever hart), and `thread::switch_done` and `thread::reap_prev` count the switch's work after it (the thread table, the free of a dead thread) as [`path::SWITCH_REAP`], and the device worker's unit counts as [`path::DEVICE_WORKER`] (it is a thread of its own, named by `kthread_path`), each putting the tag it found back; a new thread's first instruction sets its own id (`thread_bootstrap`, the id in a saved register of its first context).
 use crate::percpu;
 use core::fmt;
 use core::sync::atomic::Ordering;
@@ -43,24 +43,43 @@ pub mod path {
     /// The switch's own work after it: `thread::switch_done` (the scheduler's note that the switch ended) and `thread::reap_prev`, the free of the detached thread the hart replaced (its kernel stack and record). It is the work of the
     /// switch and of no thread, so it is not charged to the path of the thread that resumed (run 47968164690: a reap counted as a take of `process_create`).
     pub const SWITCH_REAP: u16 = SYSCALLS + 11;
-    /// The deferred work at the tail of a call or a fault (`calls::cow_sync`): the device-domain drain (`iommu::drain`: the destructions a close began, the moves of a hart's
-    /// evacuation, the charges of freed vectors), the dying VMOs' pages (`drain_dying`) and the pagers' dirty notices (`send_notices`), completed on whichever call is current.
+    /// The deferred work at the tail of a call or a fault (`calls::cow_sync`): the dying VMOs' pages (`drain_dying`) and the pagers' dirty notices (`send_notices`), completed on whichever call is current.
     /// It is the work of other calls, so it is not charged to the path of the call it runs on.
     pub const CALL_TAIL_DRAIN: u16 = SYSCALLS + 12;
     /// A reclaim or swap-out pass run by a thread that met memory pressure (`calls::reclaim_pass` and `calls::swap_pass`, from `retry_after_reclaim`, a fault's retry,
     /// `swap_make_room` and the swap wait): the sweep goes over every family's queue and works on other VMOs' pages, so it is not charged to the call's path. The idle
     /// loop's own passes keep the path `idle`.
     pub const RECLAIM_PASS: u16 = SYSCALLS + 13;
+    /// The FP and vector slow ways at a trap's entry and return (`fp::entry_save`'s and `return_to_user_with`'s lock branches: the save of another thread's state from the unit
+    /// and the claim of the thread's own). It is the trap's work on the units, not the call's (ORG5, SCHED-SMP-SPEC (g)'s "FP trap").
+    pub const FP_SLOW: u16 = SYSCALLS + 14;
+    /// A thread's end and a process's teardown, wherever they run (`lifecycle::leave`, `wake::run_deferred_teardowns`): the work of ending the process, not of the call
+    /// the thread was in (ORG5, (j)).
+    pub const THREAD_END: u16 = SYSCALLS + 15;
+    /// The payment of a call's own destructions (`wake::pay_dying`: the references of the objects it destroyed, in slices, and the owners' cleanups, run with no lock held) and the reaps
+    /// of the deaths of watched peers (`wake::reap_dead_peers`: the pagers and job exception channels), the object lock's acquisition for them included (ORG5, (j); ORG1: a call does
+    /// no cleanup another call left, so this is the call's own work, kept off the path of the call proper; OD337's quarantine rows `AIA` and `IOMMU` are on it).
+    pub const OBJECT_CLEANUP: u16 = SYSCALLS + 16;
+    /// The device worker (ODV1, `deferred::DEVICE`): the destructions of device domains, the revokes and moves of vectors and the charges of freed vectors, other calls' work
+    /// completed on a kernel thread of its own.
+    pub const DEVICE_WORKER: u16 = SYSCALLS + 17;
+    /// The memory worker (`deferred::MEMORY`, OMM4): the dying VMOs' pages and the pagers' dirty notices.
+    pub const MEMORY_WORKER: u16 = SYSCALLS + 18;
+    /// The teardown worker (`deferred::TEARDOWN`, OLF3): a process's teardown after its last thread.
+    pub const TEARDOWN_WORKER: u16 = SYSCALLS + 19;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
 }
-const _: () = assert!(path::RECLAIM_PASS < path::OTHER_THREAD);
+const _: () = assert!(path::TEARDOWN_WORKER < path::OTHER_THREAD);
 
 /// The path id of the kernel thread `name` (the label `thread::spawn` and its siblings were given).
 pub fn kthread_path(name: &str) -> u16 {
     match name {
         "idle" => path::IDLE,
         "collector" => path::COLLECTOR,
+        "device_worker" => path::DEVICE_WORKER,
+        "memory_worker" => path::MEMORY_WORKER,
+        "teardown_worker" => path::TEARDOWN_WORKER,
         "serial" => path::SERIAL_BRIDGE,
         "user" => path::RETURN_TAIL,
         _ => path::OTHER_THREAD,
@@ -202,6 +221,12 @@ impl fmt::Display for PathName {
             path::SWITCH_REAP => "switch_reap",
             path::CALL_TAIL_DRAIN => "call_tail_drain",
             path::RECLAIM_PASS => "reclaim_pass",
+            path::FP_SLOW => "fp_slow",
+            path::THREAD_END => "thread_end",
+            path::OBJECT_CLEANUP => "object_cleanup",
+            path::DEVICE_WORKER => "device_worker",
+            path::MEMORY_WORKER => "memory_worker",
+            path::TEARDOWN_WORKER => "teardown_worker",
             path::OTHER_THREAD => "other_kernel_thread",
             _ => return write!(f, "path_{n}"),
         })

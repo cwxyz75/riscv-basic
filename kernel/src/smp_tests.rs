@@ -450,7 +450,7 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
 
 /// A thread that takes a pager need, as a call of any thread does at its end (`pager_after_call`): it left none of its own.
 fn need_thief(_: usize) {
-    let _ = crate::bkl::section(crate::vmofam::take_need);
+    let _ = crate::vmofam::take_need();
 }
 
 /// A pager need is its thread's (smoke 47061581984): a need this thread left is not taken by a call of another, which would wait for a page of a pager it
@@ -461,11 +461,11 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
         vmo: 8,
         page: 9,
     };
-    crate::bkl::section(|| crate::vmofam::put_need(need));
+    crate::vmofam::put_need(need);
     let t = thread::spawn("need_thief", 20, need_thief, 0);
     thread::join(t);
     let flag_after_thief = crate::vmofam::need_pending();
-    let mine = crate::bkl::section(crate::vmofam::take_need);
+    let mine = crate::vmofam::take_need();
     let flag_after_mine = crate::vmofam::need_pending();
     if mine != Some(need) {
         return Err(format!(
@@ -625,46 +625,139 @@ fn census_reclaim_pass_has_its_own_path() -> Result<(), String> {
     Ok(())
 }
 
-/// LA1: the device-domain drain at the tail of a call (`iommu::drain`) is counted under its own path, `call_tail_drain`, not under the path of the call it runs on.
-/// This thread takes the tag 200 (a call's stand-in), asks for a drain with `VECTORS_DUE` (the work a drain does when a vector's identity is free), and calls it with no
-/// lock held: its takes of the `IOMMU` lock (the drain ends with one) are on `call_tail_drain` and none is on 200; the tag is back after.
-fn census_call_tail_drain_has_its_own_path() -> Result<(), String> {
+/// ODV1 (was LA1's `census_call_tail_drain_has_its_own_path`): the device worker's unit is counted under the worker's own path, `device_worker`, not under the path of
+/// whatever queued it. This thread takes the tag 200 (a call's stand-in), queues the unit (`deferred::queue_device_unit`: no lock, one push and a wake) and waits for the worker
+/// to have run it: the takes of the `IOMMU` lock the unit makes (it ends every look at the store with one) are on `device_worker` and none is on 200; the tag is back after.
+fn census_device_worker_has_its_own_path() -> Result<(), String> {
+    deferred_kicks_are_made()?;
+    device_worker_census()
+}
+
+/// ODV1 (the kick points): a queue whose wake is only owed (made where a lock is held) is made at the next point where no lock is held. A wake owed on this hart with
+/// nothing of ours ending a section is made by the points a sleeping or idle hart reaches (a switch, the idle loop, a trap's return, the timer tick), within 50 ms. (The
+/// end of an outermost object-lock section is the suite's: every `close` of a domain or a vector queues under one.)
+fn deferred_kicks_are_made() -> Result<(), String> {
+    crate::deferred::start();
+    let ran = || crate::deferred::stat(361).unwrap_or(0);
+    // (an owed wake with no section to end)
+    let r1 = ran();
+    crate::deferred::queue_device_unit_owed();
+    // (a plain sleep, which does not wake the worker itself: only the kick points can)
+    let t = crate::thread::now_ns();
+    while ran() == r1 && crate::thread::now_ns().saturating_sub(t) < 50_000_000 {
+        crate::thread::sleep_ns(500_000);
+    }
+    if ran() == r1 {
+        return Err(String::from(
+            "a wake owed to this hart was not made within 50 ms (no switch, idle entry, trap return or tick delivered it)",
+        ));
+    }
+    Ok(())
+}
+
+fn device_worker_census() -> Result<(), String> {
     if !crate::census::on() {
         return Ok(());
     }
+    // (the smp tests run before the boot's workers are made: idempotent)
+    crate::deferred::start();
     let iommu = klock::Class::Iommu as usize;
-    let drain = usize::from(crate::census::path::CALL_TAIL_DRAIN);
+    let worker = usize::from(crate::census::path::DEVICE_WORKER);
     let t = |p: usize| crate::census::takes(p, iommu, false);
-    let (d0, o0) = (t(drain), t(200));
+    let (d0, o0) = (t(worker), t(200));
+    let ran0 = crate::deferred::stat(361).unwrap_or(0);
     let before = crate::irq::off(crate::census::path_now);
     crate::irq::off(|| crate::census::set_path(200));
-    crate::aia::mark_vectors_due();
-    crate::iommu::drain();
+    let seen = crate::deferred::DEVICE.completions();
+    crate::deferred::queue_device_unit();
+    // (a real sleep, lending the worker this thread's priority: the worker runs below it, and a yield would never hand it the hart. A batch of the unit with nothing to
+    // do ends no wait, so the wait is bounded by the clock too)
+    let t0 = crate::timer::now();
+    let limit = crate::timer::cycles_from_ns(5_000_000_000);
+    while crate::deferred::stat(361).unwrap_or(0) == ran0
+        && crate::timer::now().wrapping_sub(t0) < limit
+    {
+        crate::deferred::DEVICE
+            .wait_completion_until(seen, crate::thread::now_ns().saturating_add(50_000_000));
+    }
     let during = crate::irq::off(crate::census::path_now);
     crate::irq::off(|| crate::census::set_path(before));
     if during != 200 {
         return Err(format!(
-            "the drain left the tag {during}, not the call's 200"
+            "waiting for the worker left the tag {during}, not the call's 200"
         ));
     }
-    let (drained, charged) = (t(drain).wrapping_sub(d0), t(200).wrapping_sub(o0));
-    if drained == 0 {
+    if crate::deferred::stat(361).unwrap_or(0) == ran0 {
         return Err(String::from(
-            "the drain took no IOMMU lock under the path call_tail_drain",
+            "the device worker did not run the unit in 5 s",
+        ));
+    }
+    let (worked, charged) = (t(worker).wrapping_sub(d0), t(200).wrapping_sub(o0));
+    if worked == 0 {
+        return Err(String::from(
+            "the unit took no IOMMU lock under the path device_worker",
         ));
     }
     if charged != 0 {
         return Err(format!(
-            "{charged} takes of IOMMU by the drain were counted under the call's path"
+            "{charged} takes of IOMMU by the unit were counted under the call's path"
+        ));
+    }
+    Ok(())
+}
+
+/// ORG5: the wrappers of the census paths for the shared work every call can run (`object_cleanup`'s around `pay_dying`, `thread_end`'s around the deferred teardowns)
+/// count the take of the object lock on their own path and put the tag back. This thread takes the tag 200 (a call's stand-in) and runs each with nothing to do: after
+/// each, the hart's tag is 200 again, the take is on the wrapper's path, and none is on 200. (`fp_slow`'s and the slow return's wrappers run only at a trap's entry and
+/// return from user mode: the suite's `incidental_work_has_its_own_paths` reaches them; `leave`'s runs to the thread's end and puts nothing back.)
+fn census_paths_restore_the_tag() -> Result<(), String> {
+    if !crate::census::on() {
+        return Ok(());
+    }
+    census_wrapper_restores_the_tag(
+        "object_cleanup",
+        crate::census::path::OBJECT_CLEANUP,
+        crate::user::pay_dying_for_test,
+    )?;
+    census_wrapper_restores_the_tag(
+        "thread_end",
+        crate::census::path::THREAD_END,
+        crate::user::run_deferred_teardowns,
+    )
+}
+
+/// One wrapper of `census_paths_restore_the_tag`, run on the tag 200 (a frame of its own: KT13).
+#[inline(never)]
+fn census_wrapper_restores_the_tag(name: &str, path: u16, run: fn()) -> Result<(), String> {
+    let obj0 = klock::Class::Obj0 as usize;
+    let t = |p: usize| crate::census::takes(p, obj0, false);
+    let p = usize::from(path);
+    let before = crate::irq::off(crate::census::path_now);
+    let (p0, o0) = (t(p), t(200));
+    crate::irq::off(|| crate::census::set_path(200));
+    run();
+    let after = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(before));
+    if after != 200 {
+        return Err(format!("{name} left the tag {after}, not the call's 200"));
+    }
+    if t(p).wrapping_sub(p0) == 0 {
+        return Err(format!("{name} took no OBJ0 under its own path"));
+    }
+    let charged = t(200).wrapping_sub(o0);
+    if charged != 0 {
+        return Err(format!(
+            "{charged} takes of OBJ0 by {name} were counted under the call's path"
         ));
     }
     Ok(())
 }
 
 pub const TESTS: &[Test] = &[
+    ("census_paths_restore_the_tag", census_paths_restore_the_tag),
     (
-        "census_call_tail_drain_has_its_own_path",
-        census_call_tail_drain_has_its_own_path,
+        "census_device_worker_has_its_own_path",
+        census_device_worker_has_its_own_path,
     ),
     ("census_reap_has_its_own_path", census_reap_has_its_own_path),
     (
@@ -889,34 +982,80 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
     let n = smp::started().min(CPU_SEEN.len());
     let step = 5 * MS;
     for (h, seen_here) in CPU_SEEN.iter().enumerate().take(n) {
-        let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
-        CPU_STOP.store(false, Ordering::SeqCst);
-        CPU_WATCH.store(false, Ordering::SeqCst);
-        seen_here.store(0, Ordering::SeqCst);
-        let tid = thread::spawn_on("cpu_spin", 20, cpu_spinner, h, h);
-        thread::sleep_ns(2 * MS); // (it runs)
-        CPU_FIRED_BASE.store(fired_total(n), Ordering::SeqCst);
-        CPU_WATCH.store(true, Ordering::SeqCst);
-        thread::charge_running();
-        let deadline = thread::cpu_ns(tid) + step;
-        let armed = probe::arm_cpu(t, CpuSubject::Thread(tid), deadline);
-        let seen = wait_for(100, || seen_here.load(Ordering::SeqCst) != 0);
-        CPU_STOP.store(true, Ordering::SeqCst);
-        thread::join(tid);
-        probe::close(t);
-        armed.map_err(|e| format!("timer_set on a CPU clock: {e:?}"))?;
-        if !seen {
-            return Err(format!(
-                "the timer for {step} ns of CPU time on hart {h} did not fire in 100 ms"
-            ));
-        }
-        let at = seen_here.load(Ordering::SeqCst);
-        if at < deadline || at - deadline > CPU_TIMER_LATE_MAX {
-            return Err(format!(
-                "the thread on hart {h} had run {at} ns when its timer was seen to fire, the deadline was {deadline} ({} ns {})",
-                at.abs_diff(deadline),
-                if at < deadline { "early" } else { "late" }
-            ));
+        // (T345: the spinner's CPU time is the guest's clock while it runs, so a stop of the host's vCPU threads inside the window is charged to it and reads as a late
+        // interrupt. A window that a pause covered, two harts' interrupts more than the bound late inside it, is taken again, at most three in a row (`kcore::pause`,
+        // as `harts_go_offline_and_come_back`); no heartbeat, which would arm every hart 1 ms ahead and hide a CPU alarm that a hart took late on its own.)
+        let mut rs = kcore::pause::Resampler::new();
+        loop {
+            let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+            CPU_STOP.store(false, Ordering::SeqCst);
+            CPU_WATCH.store(false, Ordering::SeqCst);
+            seen_here.store(0, Ordering::SeqCst);
+            let tid = thread::spawn_on("cpu_spin", 20, cpu_spinner, h, h);
+            thread::sleep_ns(2 * MS); // (it runs)
+            CPU_FIRED_BASE.store(fired_total(n), Ordering::SeqCst);
+            CPU_WATCH.store(true, Ordering::SeqCst);
+            thread::charge_running();
+            let deadline = thread::cpu_ns(tid) + step;
+            let n0 = thread::now_ns();
+            let armed = probe::arm_cpu(t, CpuSubject::Thread(tid), deadline);
+            let seen = wait_for(100, || seen_here.load(Ordering::SeqCst) != 0);
+            let n1 = thread::now_ns();
+            CPU_STOP.store(true, Ordering::SeqCst);
+            thread::join(tid);
+            probe::close(t);
+            armed.map_err(|e| format!("timer_set on a CPU clock: {e:?}"))?;
+            if !seen {
+                return Err(format!(
+                    "the timer for {step} ns of CPU time on hart {h} did not fire in 100 ms; armed (us from now):{}; harts late now (us): {:?}",
+                    crate::pause::armed_report(),
+                    crate::pause::overdue_now()
+                ));
+            }
+            let at = seen_here.load(Ordering::SeqCst);
+            let bad = at < deadline || at - deadline > CPU_TIMER_LATE_MAX;
+            let pause = match crate::pause::covering(n0, n1, CPU_TIMER_LATE_MAX / 1000) {
+                kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
+                _ => None,
+            };
+            let verdict = if bad {
+                rs.judge(pause, CPU_TIMER_LATE_MAX / 1000)
+            } else {
+                kcore::pause::Verdict::Keep
+            };
+            match verdict {
+                kcore::pause::Verdict::Retake { hart, late_us } => {
+                    crate::pause::report(
+                        "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
+                        hart,
+                        late_us,
+                    );
+                    continue;
+                }
+                kcore::pause::Verdict::GiveUp { hart, late_us } => {
+                    crate::pause::report(
+                        "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
+                        hart,
+                        late_us,
+                    );
+                }
+                kcore::pause::Verdict::Keep => {}
+            }
+            if bad {
+                // (what tells a host pause from the kernel taking the alarm late: the harts' interrupts that were late inside the window, and what each has armed now)
+                return Err(format!(
+                    "the thread on hart {h} had run {at} ns when its timer was seen to fire, the deadline was {deadline} ({} ns {}); windows taken again for a host pause: {}; \
+                     host paused in the window (us, summed): {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us",
+                    at.abs_diff(deadline),
+                    if at < deadline { "early" } else { "late" },
+                    rs.retaken,
+                    crate::pause::paused_in(n0, n1),
+                    crate::pause::armed_report(),
+                    crate::pause::overdue_now(),
+                    n1.saturating_sub(n0) / 1000
+                ));
+            }
+            break;
         }
     }
     // the process: one thread per hart

@@ -20,6 +20,7 @@ mod bkl;
 mod census;
 mod chaos;
 mod console;
+mod deferred;
 mod dtb;
 mod entropy;
 mod heap;
@@ -282,6 +283,8 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     }
     // (KSC6, OD297: the collector, the kernel thread that runs the reachability passes; made before the first user thread, so it is in the threads' baseline)
     user::collector::start();
+    // (ODV1: the three deferred-work workers, kernel threads that live as long as the kernel: part of the same baseline)
+    deferred::start();
     thread::check_boot_kthreads(false); // (SFU2: the kernel threads alive are the boot hart's idle thread and the collector: the window's count, `kwindow::BOOT_THREADS_BEFORE_FIRST_USER`)
     ledger::init();
     let before = user::reported();

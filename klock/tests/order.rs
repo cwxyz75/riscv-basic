@@ -38,7 +38,7 @@ const TWO: [Class; 7] = [
 const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 25] = [
+const ORDER: [Class; 26] = [
     Class::Obj0,
     Class::Collector,
     Class::Ht,
@@ -47,6 +47,7 @@ const ORDER: [Class; 25] = [
     Class::Obj,
     Class::Portq,
     Class::Timerq,
+    Class::Cputimers,
     Class::As,
     Class::Futex,
     Class::Vmo,
@@ -118,7 +119,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 25 * 25 * 9);
+    assert_eq!(pairs, 26 * 26 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -454,8 +455,8 @@ fn a_third_address_space_is_refused() {
     assert!(h.check(Class::As, 3).is_err(), "AS 7 then AS 3: descending");
     assert_eq!(
         MAX_HELD,
-        Class::ALL.iter().map(|c| c.most_at_once()).sum::<usize>(),
-        "the held stack is the sum of the classes' limits"
+        Class::ALL.iter().map(|c| c.most_at_once()).sum::<usize>() + 1,
+        "the held stack is the sum of the classes' limits, and the kernel's table"
     );
 }
 
@@ -498,6 +499,24 @@ fn two_handle_tables_are_held_ascending_by_process_id() {
     assert!(h.check(Class::Ht, 2).is_err(), "descending");
     let h = held_with(&[(Class::Ht, 3), (Class::Ht, 9)]);
     assert!(h.check(Class::Ht, 10).is_err(), "a third table");
+    // ORG4: the kernel's own table, the last instance, is held beside the two (`process_start` makes an exception room under an address space)
+    assert!(
+        h.check(Class::Ht, klock::KERNEL_HT_INSTANCE).is_ok(),
+        "the kernel's table beside two"
+    );
+    let h = held_with(&[
+        (Class::Ht, 3),
+        (Class::Ht, 9),
+        (Class::Ht, klock::KERNEL_HT_INSTANCE),
+    ]);
+    assert!(
+        h.check(Class::Ht, klock::KERNEL_HT_INSTANCE).is_err(),
+        "the kernel's table twice"
+    );
+    assert!(
+        h.check(Class::Ht, 11).is_err(),
+        "a table after the kernel's"
+    );
 }
 
 #[test]
@@ -608,7 +627,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
 #[test]
 fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
     // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
-    assert_eq!(Class::SlotList as usize, 25);
+    assert_eq!(Class::SlotList as usize, 26);
     assert_eq!(
         *Class::ALL.last().unwrap(),
         Class::SlotList,

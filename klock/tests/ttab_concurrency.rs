@@ -317,6 +317,21 @@ fn check(f: fn()) {
 
 #[test]
 fn a_lookup_concurrent_with_a_remove_never_sees_a_freed_record() {
+    // (T346, OD160: schedules known to show `fault-ttab-free-early`, run before the random search, which alone missed it once in a smoke. Each is a "failing seed" a
+    // run that caught it printed; when a change moves the schedules and the control is not caught, take new ones from `--nocapture`.)
+    #[cfg(shuttle)]
+    for seed in [
+        1190187181138865753u64,
+        13485467545340120880,
+        13604520381192270500,
+        16658930652646679236,
+        1741357468436207277,
+        3429565422002472439,
+        4821990323677462034,
+        9031629048607954307,
+    ] {
+        shuttle::check_random_with_seed(remove_model, seed, 1);
+    }
     check(remove_model);
 }
 

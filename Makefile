@@ -106,6 +106,14 @@ OS_NOKTRIM_ELF := target/os-fault-ktrim/$(KERNEL_TARGET)/debug/kernel
 OS_NOKILL_ELF  := target/os-fault-killipi/$(KERNEL_TARGET)/debug/kernel
 OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
 OS_NOCBZE_ELF := target/os-fault-cbze/$(KERNEL_TARGET)/debug/kernel
+OS_NOTHREADEND_ELF := target/os-fault-thread-end/$(KERNEL_TARGET)/debug/kernel
+OS_NOREGSECTION_ELF := target/os-fault-registry-section/$(KERNEL_TARGET)/debug/kernel
+OS_NOREGWAIT_ELF := target/os-fault-registry-wait-section/$(KERNEL_TARGET)/debug/kernel
+OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
+OS_NOBOOST_ELF := target/os-fault-no-boost/$(KERNEL_TARGET)/debug/kernel
+OS_NOTICKARM_ELF := target/os-fault-no-tick-arm/$(KERNEL_TARGET)/debug/kernel
+OS_NOCOLLBOOST_ELF := target/os-fault-coll-no-boost/$(KERNEL_TARGET)/debug/kernel
+OS_NOCOLLTICKARM_ELF := target/os-fault-coll-no-tick-arm/$(KERNEL_TARGET)/debug/kernel
 OS_NOREPEND_ELF := target/os-fault-repend/$(KERNEL_TARGET)/debug/kernel
 OS_OVERFLOW_ELF := target/os-overflow/$(KERNEL_TARGET)/debug/kernel
 OS_FATAL_ELF := target/os-fatal/$(KERNEL_TARGET)/debug/kernel
@@ -252,6 +260,12 @@ os-models-objects-slots:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-free-early was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-free-early --test famtab_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-queue-no-flag was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-queue-no-flag --test famtab_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-hint-order was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-hint-order --test famtab_concurrency --target-dir target/neg-loom
+	# ODV1: the lock-free work queue and its completion list (a queue racing a worker's take, a queue made from inside a run, a node untouched after its owner may leave), and the helpable-help and pending-set models; negative controls: an item made idle after its run, no once-only guard, a help that runs a unit it did not take
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test workq --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-workq-idle-after-run was not caught by workq' cargo test -p klock --release --features fault-workq-idle-after-run --test workq --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-workq-no-guard was not caught by workq' cargo test -p klock --release --features fault-workq-no-guard --test workq --target-dir target/neg-loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test deferred_model --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-help-try-running was not caught by deferred_model' cargo test -p kcore --release --features fault-help-try-running --test deferred_model --target-dir target/neg-loom
 
 os-models-objects-ptab:
 	# OSP5 item 3: the process table's lookup with no lock against an exit (the record retired, the epoch moved on, reclaimed) and an insert, and a walk's share of the owner's cell against the teardown's wait (PT2); and its negative controls (a removed record freed at once, a record published with a relaxed store, a cell vacated without the wait)
@@ -270,7 +284,13 @@ os-models-objects-inflight:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-takeout-no-shade was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-takeout-no-shade --test inflight_concurrency --target-dir target/neg-shuttle
+	# ORG3: the whole-graph sweep over the registry's shared part alone, beside readers and a writer: the barrier only greys; its control (a barrier that marks nothing)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test sweep_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-shade-no-grey was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-shade-no-grey --test sweep_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-born-white was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-born-white --test sweep_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-uncounted-holder was not caught by inflight_oracle' cargo test -p kcore --features fault-uncounted-holder --test inflight_oracle --target-dir target/neg-collect
+	@scripts/neg_control.sh 'fault-born-white was not caught by sweep_slices' cargo test -p kcore --features fault-born-white --test sweep_slices --target-dir target/neg-bw
+	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade
 	@scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_oracle' cargo test -p kcore --features fault-copy-no-barrier --test inflight_oracle --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-collect-live-trigger was not caught by collector_model' cargo test -p ksys --features fault-collect-live-trigger --test collector_model --target-dir target/neg-collect
 
@@ -322,6 +342,9 @@ os-models-shuttle: os-models-shuttle-controls os-models-host-controls os-models-
 
 # The negative controls under loom and shuttle of the frame records, the stop protocol, TTB2's donation graph, OSP4's timer, OF2's CPU clocks and OF3's port (about 5 minutes of make on CI)
 os-models-shuttle-controls:
+	# ORG1's negative controls (OD353): one list of destructions that every call shares (a reference another call pushed is lost under a take-out and a put-back), and a reaper that clears the peer-death counter with a store, not a swap
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dying-shared was not caught by dying_list_concurrency (shuttle)' cargo test -p kcore --release --features fault-dying-shared --test dying_list_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dead-peers-store was not caught by closed_log (shuttle)' cargo test -p kcore --release --features fault-dead-peers-store --test closed_log --target-dir target/neg-shuttle
 	# MLK1 (OD315 (1), OD344): the frame records' and the stop protocol's negative controls (their runs are in `os-models-shuttle-runs`)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-frame-plain-store was not caught by frame_concurrency (shuttle)' cargo test -p kcore --release --features fault-frame-plain-store --test frame_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-quiesce-no-wait was not caught by quiesce_concurrency (shuttle)' cargo test -p kcore --release --features fault-quiesce-no-wait --test quiesce_concurrency --target-dir target/neg-shuttle
@@ -342,12 +365,19 @@ os-models-shuttle-controls:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-credit was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-binder-wake was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-bind-check-apart was not caught by port_concurrency' cargo test -p kcore --release --features fault-bind-check-apart --test port_concurrency --target-dir target/neg-shuttle -- two_binds_of_one_key
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-sync-outside-obj was not caught by cpu_list_model' cargo test -p kcore --release --features fault-cpu-sync-outside-obj --test cpu_list_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-obs-stack-no-tag was not caught by observer_concurrency' cargo test -p kcore --release --features fault-obs-stack-no-tag --test observer_concurrency --target-dir target/neg-shuttle
+	@scripts/neg_control.sh 'fault-cpu-tick-thread-only was not caught by cpu_list_concurrency' cargo test -p kcore --release --features fault-cpu-tick-thread-only --test cpu_list_concurrency
 
 # The negative controls that run on the host (no model checker) with the scheduler, sweep, hart set and port models: OSP3's sweep, the scheduler, SC2, KSC5's hart set and OF3's port and channel models (about 3.5 minutes of make on CI).
 # Split from `os-models-shuttle-controls` on 2026-12-09 (its job ran into its 10 minutes after TTB2 added six controls): the CI job `models (host, controls)`.
 os-models-host-controls:
+	# ORG4's negative control: the end words of a process's cell are stored before the attention bump (`kcore::attention::raise`'s order); with the bump first the test sees the word moved inside the mark
+	@scripts/neg_control.sh 'fault-attention-bump-first was not caught by klock aslock' cargo test -p klock --features fault-attention-bump-first --test aslock --target-dir target/neg-aslock
 	# OSP3's negative control: a handle table's insert that does not shade its object (the sweep's write barrier) must fail the sweep's slice tests, the one with an insert under another hart's slice included
-	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade
+	# ORG1's negative control (OD353): a finished body left in its slot on no list is out of `live`, the meter and the ledger; the shells outstanding (`Shared::dying_owed`) must show it
+	@scripts/neg_control.sh 'fault-dying-leak-shell was not caught by dying_refs_oracle' cargo test -p kcore --features fault-dying-leak-shell --test dying_refs_oracle --target-dir target/neg-leakshell
 	@scripts/neg_control.sh 'fault-offline-skip-blocked was not caught by sched_offline' cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline
 	# SC2's negative control: with no hart ever marked overloaded the masks' acceptance test must fail
 	@scripts/neg_control.sh 'fault-skip-overloaded was not caught by sched_masks' cargo test -p kcore --features fault-skip-overloaded --test sched_masks --target-dir target/neg-overloaded
@@ -383,9 +413,25 @@ os-models-shuttle-runs:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-famtab-free-early was not caught by famtab_concurrency (shuttle)' cargo test -p klock --release --features fault-famtab-free-early --test famtab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-famtab-queue-no-flag was not caught by famtab_concurrency (shuttle)' cargo test -p klock --release --features fault-famtab-queue-no-flag --test famtab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-famtab-hint-order was not caught by famtab_concurrency (shuttle)' cargo test -p klock --release --features fault-famtab-hint-order --test famtab_concurrency --target-dir target/neg-shuttle
+	# ODV1: the work queue and the deferred-work models under shuttle (the worker that never sleeps with work queued, the owed kick, the lift's raise and lower, the device kind's help), with their negative controls (loom's memory is not sequentially consistent, so the park and the lift are shuttle's alone)
+	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test workq --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-workq-idle-after-run was not caught by workq (shuttle)' cargo test -p klock --release --features fault-workq-idle-after-run --test workq --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-workq-no-guard was not caught by workq (shuttle)' cargo test -p klock --release --features fault-workq-no-guard --test workq --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test deferred_model --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-deferred-look-first was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-deferred-look-first --test deferred_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-deferred-kick-lost was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-deferred-kick-lost --test deferred_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-lift-plain-store was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-lift-plain-store --test deferred_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-help-try-running was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-help-try-running --test deferred_model --target-dir target/neg-shuttle
+	# ORG3: the collector's sleep (prepare first) and its lift (asked by atomics, applied by the collector thread alone), with their controls
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test collector_sleep --test collector_lift --test collector_room --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-collector-look-first was not caught by collector_sleep (shuttle)' cargo test -p kcore --release --features fault-collector-look-first --test collector_sleep --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-lift-caller-sets was not caught by collector_lift (shuttle)' cargo test -p kcore --release --features fault-lift-caller-sets --test collector_lift --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-lift-help-sets was not caught by collector_lift (shuttle)' cargo test -p kcore --release --features fault-lift-help-sets --test collector_lift --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-room-read-last-first was not caught by collector_room (shuttle)' cargo test -p kcore --release --features fault-room-read-last-first --test collector_room --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ptab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-vacate-no-wait was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-vacate-no-wait --test ptab_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-insert-head was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-insert-head --test ptab_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ttab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency (shuttle)' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-shuttle
 	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
@@ -400,7 +446,7 @@ os-models-shuttle-runs:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test frame_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test quiesce_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --test cpu_list_model --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --test sched_offline_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
 
@@ -433,7 +479,7 @@ os-models-shuttle-runs-hot:
 	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hot_create_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-payer-unheld was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-payer-unheld --test hot_create_concurrency --target-dir target/neg-shuttle a_hot_creation_charges_the_job
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-admit-no-slack was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-admit-no-slack --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-stash-shared was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-stash-shared --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
 
 # Miri needs a nightly toolchain with the miri component (rustup toolchain install
 # nightly --profile minimal --component miri); CI runs it, `make check` does not.
@@ -689,6 +735,29 @@ os-boot-test-smp-neg: kernel os-interactive
 	OS_SMP=4 python3 scripts/os_boot_test.py --neg $(OS_NOKILL_ELF) user_threads_run_in_parallel,kill_a_spinner_on_another_hart
 	cd kernel && cargo build --features fault-skip-fp-save --target-dir ../target/os-fault-fpsave
 	OS_SMP=2 python3 scripts/os_boot_test.py --neg $(OS_NOFPSAVE_ELF) user_threads_run_in_parallel,fp_state_is_private_to_each_thread_and_process
+	# ORG5: `leave` without its census path: the ends of the noise's processes are not on `thread_end`, whose takes of `OBJ0` fall below one per ended process
+	cd kernel && cargo build --features fault-census-no-thread-end --target-dir ../target/os-fault-thread-end
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOTHREADEND_ELF) incidental_work_has_its_own_paths
+	# ORG4: one converted call (`object_signals`) routed back through the object lock's section: the takes of `OBJ0` on it rise above zero
+	cd kernel && cargo build --features fault-registry-section --target-dir ../target/os-fault-registry-section
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGSECTION_ELF) registry_calls_take_no_global_lock
+	# ORG4 (review): the full path's sleeps (`sleep_on_object`, `port_block`) take the section again: the first waits of the suite's threads then take `OBJ0` on `OBJECT_WAIT` and `PORT_WAIT_MANY`
+	cd kernel && cargo build --features fault-registry-wait-section --target-dir ../target/os-fault-registry-wait-section
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGWAIT_ELF) registry_calls_take_no_global_lock
+	# ODV1: the device unit run at the tail of a call again (`cow_sync`): the takes of `AIA` and `IOMMU` rise on `channel_write`, `channel_read` and `vmo_read` beside the churn of domains and vectors
+	cd kernel && cargo build --features fault-deferred-on-tail --target-dir ../target/os-fault-deferred
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODEFERRED_ELF) device_teardown_is_off_other_calls
+	# ODV1: no starvation lift of the device worker: with a CPU-bound thread on every hart, TERMINATED of a domain with vectors never rises
+	cd kernel && cargo build --features fault-deferred-no-boost --target-dir ../target/os-fault-no-boost
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOBOOST_ELF) device_worker_is_not_starved
+	# ODV1 follow-up: the timer is not armed for the starvation bound: a hart running a thread nothing preempts takes no tick, and the worker waits for the hogs to end
+	cd kernel && cargo build --features fault-deferred-no-tick-arm --target-dir ../target/os-fault-no-tick-arm
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOTICKARM_ELF) device_worker_is_not_starved
+	# ORG3: the collector's starvation bound (KERNEL-V1-SPEC 4.6 item 4): no lift, and the timer not armed for it: with a CPU-bound thread on every hart no pass ends and no pressure object shows its level
+	cd kernel && cargo build --features fault-collector-no-boost --target-dir ../target/os-fault-coll-no-boost
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOCOLLBOOST_ELF) collector_is_not_starved
+	cd kernel && cargo build --features fault-collector-no-tick-arm --target-dir ../target/os-fault-coll-no-tick-arm
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOCOLLTICKARM_ELF) collector_is_not_starved
 	cd kernel && cargo build --features fault-skip-cbze --target-dir ../target/os-fault-cbze
 	OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_NOCBZE_ELF) vector_state_is_private_to_each_thread_and_process
 	cd kernel && cargo build --features fault-skip-forced-touch --target-dir ../target/os-fault-forced

@@ -809,7 +809,7 @@ fn hart_of(h: &Host<'_>, x: u64) -> u16 {
 }
 
 /// Hart `f` goes offline as `hart_set_online` takes it: its routes evacuated, then the moves settled with no lock held.
-fn offline(h: &mut Host<'_>, f: u16) -> bool {
+fn evacuate(h: &mut Host<'_>, f: u16) -> bool {
     let usable: Vec<bool> = (0..HARTS)
         .map(|g| g != f && !h.harts.offline[usize::from(g)])
         .collect();
@@ -835,6 +835,14 @@ fn offline(h: &mut Host<'_>, f: u16) -> bool {
     }
     h.harts.offline[usize::from(f)] = true;
     h.relax_harts();
+    true
+}
+
+/// Hart `f` goes offline as `offline` does, but its moves are left for the device worker's unit.
+fn offline(h: &mut Host<'_>, f: u16) -> bool {
+    if !evacuate(h, f) {
+        return false;
+    }
     kio::settle_moves(h);
     h.settle();
     true
@@ -1067,15 +1075,20 @@ fn revoke_stops_the_vector_and_gives_everything_back() {
     let (x3, _) = h.grant(d, 1);
     assert!(h.signal(13, 1).is_ok());
     assert!(h.interrupt_pending(x3));
-    // the domain's destruction revokes the rest; the handles stay, dead. Before the call returns (6.3: the call alone, without
-    // the tail a later call would run) the identities are retired and the charges given back
+    // the domain's destruction revokes the rest; the handles stay, dead. The call returns with the records released; the identities are retired
+    // and the charges given back by the device worker (ODV1), whose unit the host runs, and TERMINATED rises when all of it is done
     h.dispatch(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0])
         .expect("handled")
         .expect("destroyed");
+    h.settle_domains();
     assert_eq!(
         h.ids.free_total(),
         free_ids,
-        "every identity retired before the destroy returned"
+        "every identity retired once the worker ran"
+    );
+    assert_eq!(
+        h.terminated_raised, 1,
+        "TERMINATED raised once, on the domain"
     );
     assert_eq!(
         h.vecs.counts().dead,
@@ -1444,4 +1457,414 @@ fn the_device_domain_calls_charge_the_named_job_and_honour_its_policy() {
         "the interrupt object is charged to the domain's job"
     );
     assert_eq!(objects(&h, me), mine, "and not to the caller's");
+}
+
+// ---- ODV1 review: the device worker's cases the kernel's tests reach only by luck -----------------------------------------------------
+
+/// A create refused for a destruction that has begun and not ended waits for the worker (the lift's wait) and then succeeds: the refusal is not final, and the
+/// create is not answered BAD_STATE for the worker's lateness.
+#[test]
+fn a_create_that_meets_a_begun_destruction_waits_for_the_worker() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 31);
+    h.worker_held = true;
+    h.close(d);
+    assert!(
+        h.store.unfinished(),
+        "the destruction is begun, the worker has not run"
+    );
+    assert_eq!(h.completion_waits, 0);
+    let again = h.domain(res, 31);
+    assert!(
+        h.completion_waits >= 1,
+        "the create waited for a completion"
+    );
+    assert!(!h.worker_held);
+    h.close(again);
+    h.settle_domains();
+    assert!(!h.store.unfinished());
+}
+
+/// The create that meets a destruction the worker ends on the store's side between the create's refusal and its look (the slot gone, the release over, the
+/// completion not yet noted) is not final-refused: whichever look of the create the worker's run falls before, a domain is made (the second hand-started smoke's
+/// `device_teardown_is_off_other_calls`: BAD_STATE for a destroy this caller had just made).
+#[test]
+fn a_create_does_not_refuse_for_a_destruction_that_ends_between_its_refusal_and_its_look() {
+    for at in 1..=8u32 {
+        let mem = IoMem::default();
+        let mut h = Host::new(&mem);
+        let res = h.resource();
+        let d = h.domain(res, 33);
+        h.worker_held = true;
+        h.close(d);
+        h.worker_held = false;
+        h.pending_unit = false;
+        assert!(h.store.unfinished(), "begun, and the worker has not run");
+        h.run_worker_before_iommu = Some(at);
+        let r = h.call(nr::IODOMAIN_CREATE, [res, 33, 0, 0, 0, 0]);
+        h.run_worker_before_iommu = None;
+        h.release_notes();
+        assert!(
+            r.is_ok(),
+            "the worker ran before look {at} of the create: {:?}",
+            r.err().map(|e| e.0)
+        );
+        h.close(r.unwrap().0.unwrap());
+        h.settle_domains();
+        assert!(!h.store.unfinished());
+    }
+}
+
+/// The kernel bytes a job holds with one domain, and with one granted vector more.
+fn bytes_of_a_domain_and_a_vector() -> (u64, u64) {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let j = h.job_of(job);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 41, job, 0, 0, 0])
+        .0
+        .unwrap();
+    let alone = h.kernel_bytes(j);
+    let _ = h.grant(d, 0);
+    (alone, h.kernel_bytes(j))
+}
+
+/// A job whose kernel bytes hold one domain and one granted vector and no more (the pages limit's eighth, in bytes).
+fn tight_job(h: &mut Host<'_>) -> u64 {
+    let pages = bytes_of_a_domain_and_a_vector().1.div_ceil(512);
+    h.child_job([NONE, NONE, pages, NONE, NONE, NONE])
+}
+
+/// ODV1: a create refused QUOTA for what the job's last domain and its vector still hold, while their destruction is in progress, waits for the worker and
+/// then succeeds: the credit is the worker's, and a create right after a destroy by the same caller is not refused for its lateness.
+#[test]
+fn a_create_refused_for_quota_while_a_destruction_gives_back_waits_for_the_worker() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = tight_job(&mut h);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 41, job, 0, 0, 0])
+        .0
+        .unwrap();
+    let (v, _) = h.grant(d, 0);
+    assert_eq!(
+        h.err(nr::IODOMAIN_CREATE, [res, 42, job, 0, 0, 0]),
+        Status::Quota,
+        "the job holds one domain's worth"
+    );
+    h.worker_held = true;
+    h.close(v);
+    h.close(d);
+    h.worker_held = false;
+    h.pending_unit = false;
+    let again = h
+        .ok(nr::IODOMAIN_CREATE, [res, 42, job, 0, 0, 0])
+        .0
+        .unwrap();
+    h.close(again);
+    h.settle_domains();
+}
+
+/// The credit of a vector's charge comes after its route's identities are retired by their harts: a create refused QUOTA for it, with the store's destruction
+/// over, waits for it (bounded) and then succeeds when the hart answers.
+#[test]
+fn a_create_refused_for_quota_while_a_vector_charge_is_not_yet_credited_waits_for_it() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = tight_job(&mut h);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 41, job, 0, 0, 0])
+        .0
+        .unwrap();
+    h.harts.here = 3;
+    let (v, _) = h.grant(d, 0);
+    h.harts.deaf = Some(0);
+    h.close(v);
+    h.close(d);
+    assert!(!h.store.unfinished(), "the store's side is over");
+    assert!(
+        h.vecs.settling() > 0,
+        "the vector's identity waits for its hart"
+    );
+    // (the job's limit leaves room for a domain only once the vector's charge, not yet credited, is given back: another thread took the rest: the limit is lowered here)
+    assert!(
+        h.kernel_bytes(h.job_of(job)) > 0,
+        "the vector's charge is still held"
+    );
+    assert_eq!(
+        h.set_page_limit(job, bytes_of_a_domain_and_a_vector().0.div_ceil(512)),
+        Status::Ok
+    );
+    assert_eq!(
+        h.err(nr::IODOMAIN_CREATE, [res, 42, job, 0, 0, 0]),
+        Status::Quota,
+        "no room until the credit"
+    );
+    h.look_hook = Some(|h| h.harts.deaf = None);
+    let r = h.call(nr::IODOMAIN_CREATE, [res, 42, job, 0, 0, 0]);
+    let again = r.unwrap().0.unwrap();
+    h.look_hook = None;
+    h.close(again);
+    h.settle_domains();
+}
+
+/// A hart that never answers does not hold a create for ever: the refusal stands after the bounded wait.
+#[test]
+fn a_create_refused_for_quota_does_not_wait_for_ever_on_a_hart_that_does_not_answer() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = tight_job(&mut h);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 41, job, 0, 0, 0])
+        .0
+        .unwrap();
+    h.harts.here = 3;
+    let (v, _) = h.grant(d, 0);
+    h.harts.deaf = Some(0);
+    h.close(v);
+    h.close(d);
+    assert_eq!(
+        h.set_page_limit(job, bytes_of_a_domain_and_a_vector().0.div_ceil(512)),
+        Status::Ok
+    );
+    assert_eq!(
+        h.err(nr::IODOMAIN_CREATE, [res, 42, job, 0, 0, 0]),
+        Status::Quota
+    );
+    h.harts.deaf = None;
+    h.settle_domains();
+}
+
+/// A BAD_STATE for a device that has a live domain is final at once, whatever other devices' destructions end meanwhile (no starvation by unrelated work).
+#[test]
+fn a_create_for_a_device_with_a_live_domain_is_refused_at_once_whatever_ends_elsewhere() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let _live = h.domain(res, 43);
+    // (each look is followed by an unrelated destruction ending: a domain of a device of its own made and closed, 16 times)
+    h.look_hook = Some(|h| {
+        if h.hook_runs < 16 {
+            let res = h.resource();
+            let d = h.domain(res, 44 + h.hook_runs);
+            h.hook_runs += 1;
+            h.close(d);
+        }
+    });
+    let before = h.looks;
+    let r = h
+        .dispatch(nr::IODOMAIN_CREATE, [res, 43, 0, 0, 0, 0])
+        .unwrap();
+    assert_eq!(r.err().map(|e| e.0), Some(Status::BadState));
+    h.look_hook = None;
+    assert!(
+        h.looks - before < 8,
+        "{} looks for one refusal",
+        h.looks - before
+    );
+}
+
+/// The create's own failure, its object refused after its domain was made (the job's object limit), is answered at once and leaves nothing: it neither
+/// waits for nor retries on what its own destruction moved, whatever else ends meanwhile.
+#[test]
+fn a_create_whose_object_is_refused_after_the_domain_was_made_is_refused_at_once_and_leaves_nothing(
+) {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE, NONE, NONE, NONE, 0, NONE]);
+    let frames = h.w.mm.db.free_count();
+    h.look_hook = Some(unrelated_destruction);
+    let before = h.looks;
+    let r = h
+        .dispatch(nr::IODOMAIN_CREATE, [res, 45, job, 0, 0, 0])
+        .unwrap();
+    h.look_hook = None;
+    h.settle_domains();
+    assert!(
+        matches!(r, Err((Status::Quota | Status::NoMemory, _, _))),
+        "the object is refused: {:?}",
+        r.err().map(|e| e.0)
+    );
+    assert!(h.looks - before < 12, "{} looks", h.looks - before);
+    assert!(!h.store.unfinished());
+    assert_eq!(
+        h.w.mm.db.free_count(),
+        frames,
+        "the domain's frames are back"
+    );
+    assert!(h.store.domain_of(45).is_none(), "and the device is free");
+}
+
+/// A QUOTA that stands (the job is over its limit and nothing of it is being given back) is answered after a bounded number of looks however much unrelated
+/// work ends meanwhile: 200 destructions of other devices' domains, one at each look, do not keep it going.
+#[test]
+fn a_quota_that_stands_is_answered_in_bounded_looks_under_unrelated_churn() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE, NONE, 1, NONE, NONE, NONE]);
+    h.look_hook = Some(unrelated_destruction);
+    let before = h.looks;
+    let r = h
+        .dispatch(nr::IODOMAIN_CREATE, [res, 46, job, 0, 0, 0])
+        .unwrap();
+    h.look_hook = None;
+    assert_eq!(r.err().map(|e| e.0), Some(Status::Quota));
+    assert!(
+        h.looks - before < 100,
+        "{} looks for one refusal",
+        h.looks - before
+    );
+    assert!(
+        h.hook_runs < 100,
+        "the refusal stood after {} runs",
+        h.hook_runs
+    );
+}
+
+/// Another thread's step at every look: a domain of a device of its own made and closed, 200 times over 16 devices.
+fn unrelated_destruction(h: &mut Host<'_>) {
+    if h.hook_runs < 200 {
+        let res = h.resource();
+        let d = h.domain(res, 48 + h.hook_runs % 16);
+        h.hook_runs += 1;
+        h.close(d);
+    }
+}
+
+/// A fence that never completes abandons the destruction: its object is TERMINATED all the same (nothing more will be done for it, and a waiter must not
+/// sleep for ever).
+#[test]
+fn an_abandoned_fence_raises_terminated() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 32);
+    h.stall = true;
+    let _ = h.call(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        h.terminated_raised, 1,
+        "TERMINATED rose though the fence did not complete"
+    );
+    assert_eq!(h.timeouts, vec![Some(32)]);
+    h.stall = false;
+}
+
+/// More vectors to move than one unit's cap (64 in the kernel, 8 here: the test machine's identity pool is smaller): the unit says it stopped at its cap (`More`), and the units that follow finish the rest, none left naming the
+/// identity of an offline hart.
+#[test]
+fn more_moves_than_one_unit_does_are_all_done() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let mut xs = Vec::new();
+    'grants: for dev in 40..46u64 {
+        let d = h.domain(res, dev);
+        for k in 0..100u64 {
+            match h.call(nr::IODOMAIN_GRANT_VECTOR, [d, k, 0, 0, 0, 0]) {
+                Ok((Some(x), _)) => xs.push(x),
+                _ => break 'grants,
+            }
+        }
+    }
+    assert!(xs.len() > 24, "enough vectors to move: {}", xs.len());
+    // two harts go offline with nothing settled between: their vectors all wait for a retarget
+    assert!(evacuate(&mut h, 0));
+    assert!(evacuate(&mut h, 1));
+    let mut capped_once = false;
+    let mut rounds = 0;
+    loop {
+        let (progress, capped) = kio::device_unit_capped(&mut h, (4, 8, 16));
+        capped_once |= capped;
+        rounds += 1;
+        assert!(rounds < 20, "the units end");
+        if !progress {
+            break;
+        }
+    }
+    h.settle();
+    assert!(
+        capped_once,
+        "more moves than the cap stopped a unit at its cap"
+    );
+    for x in xs {
+        assert!(
+            hart_of(&h, x) >= 2,
+            "a vector still names an offline hart's identity"
+        );
+    }
+}
+
+/// A grant refused for the job's vector limit, right after the close of the vector that holds the limit, is not refused: the vector's give-back is the worker's, and
+/// the grant waits for it (a bounded wait on its completion) and looks again.
+#[test]
+fn a_grant_right_after_a_close_at_the_limit_is_not_refused() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    assert_eq!(h.set_io_limits(job, kcore::job::UNLIMITED, 1), Status::Ok);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 33, job, 0, 0, 0])
+        .0
+        .unwrap();
+    let (x, _) = h.grant(d, 0);
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d, 1, 0, 0, 0, 0]),
+        Status::Quota,
+        "at the limit, with nothing being given back, the refusal is final"
+    );
+    h.worker_held = true;
+    h.close(x);
+    let waits = h.completion_waits;
+    let (y, _) = h.grant(d, 1);
+    assert!(
+        h.completion_waits > waits,
+        "the grant waited for the give-back"
+    );
+    h.close(y);
+    h.close(d);
+    h.close(job);
+    h.settle_domains();
+}
+
+/// ODV1 (the device worker's batches): a domain with more vectors than one unit's cap of revokes (16) is destroyed. TERMINATED rises exactly once on its object,
+/// every route is credited and every identity is retired once the worker's units have run (the suite's `device_worker_is_not_starved` grants 22).
+#[test]
+fn a_domain_with_more_vectors_than_one_batch_is_terminated_once() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let free_ids = h.ids.free_total();
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 13, job, 0, 0, 0])
+        .0
+        .unwrap();
+    for k in 0..22u64 {
+        let _ = h.grant(d, k);
+    }
+    h.dispatch(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0])
+        .expect("handled")
+        .expect("destroyed");
+    h.settle_domains();
+    assert_eq!(
+        h.terminated_raised, 1,
+        "TERMINATED raised once, on the domain"
+    );
+    assert_eq!(
+        h.vecs.counts().dead,
+        0,
+        "no route left to credit after the destroy"
+    );
+    assert_eq!(h.ids.free_total(), free_ids, "every identity retired");
+    assert_eq!(vector_usage(&mut h, job).0, Some(0));
 }

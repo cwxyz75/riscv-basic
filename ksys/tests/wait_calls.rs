@@ -33,6 +33,164 @@ fn wake(w: &W, pid: u64, a: [u64; 6]) -> Result<Vec<u64>, Status> {
     Ok(ids)
 }
 
+// ---- the calls of `ksys::wait` as the host world has them: one `UserState`, the caller's table in its process (ORG4 gave the functions their parts) ----
+
+fn object_wait_check(us: &UserState, me: u64, a: [u64; 6]) -> Result<ksys::ObjectWait, Status> {
+    let p = us.procs.get(&me).ok_or(Status::BadState)?;
+    ksys::object_wait_check(&p.handles, a)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn port_poll_many(
+    us: &mut UserState,
+    space: &mut dyn kcore::usercopy::SpaceAt,
+    mem: &mut dyn kcore::vmofam::MemAccess<FakeMem>,
+    me: u64,
+    h: abi::Handle,
+    buf: u64,
+    cap: usize,
+    rec: usize,
+) -> Result<usize, Status> {
+    let UserState {
+        reg, sec, procs, ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
+    let p = procs.get(&me).ok_or(Status::BadState)?;
+    ksys::port_poll_many(objs, &p.handles, space, mem, h, buf, cap, rec)
+}
+
+fn channel_call_send(
+    us: &mut UserState,
+    (space, mem): (
+        &mut dyn kcore::usercopy::SpaceAt,
+        &mut dyn kcore::vmofam::MemAccess<FakeMem>,
+    ),
+    me: u64,
+    (caller, call): (u64, u64),
+    a: [u64; 6],
+    take_interrupt: impl FnOnce() -> bool,
+) -> Result<ksys::Call, Status> {
+    let UserState {
+        reg, sec, procs, ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
+    let p = procs.get(&me).ok_or(Status::BadState)?;
+    let mut handles = ksys::Handles::new(&p.handles);
+    ksys::channel_call_send(
+        objs,
+        &mut handles,
+        (space, mem),
+        (caller, call),
+        a,
+        take_interrupt,
+    )
+}
+
+fn channel_call_send_staged(
+    us: &mut UserState,
+    (space, mem): (
+        &mut dyn kcore::usercopy::SpaceAt,
+        &mut dyn kcore::vmofam::MemAccess<FakeMem>,
+    ),
+    me: u64,
+    (caller, call): (u64, u64),
+    a: [u64; 6],
+    staged: Option<ksys::Staged>,
+    take_interrupt: impl FnOnce() -> bool,
+) -> Result<ksys::Call, Status> {
+    let UserState {
+        reg, sec, procs, ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
+    let p = procs.get(&me).ok_or(Status::BadState)?;
+    let mut handles = ksys::Handles::new(&p.handles);
+    ksys::channel_call_send_staged(
+        objs,
+        &mut handles,
+        (space, mem),
+        (caller, call),
+        a,
+        staged,
+        take_interrupt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn channel_call_reply_deferred(
+    us: &mut UserState,
+    (space, mem): (
+        &mut dyn kcore::usercopy::SpaceAt,
+        &mut dyn kcore::vmofam::MemAccess<FakeMem>,
+    ),
+    me: u64,
+    c: &ksys::Call,
+    deferred: &mut Option<ksys::Deferred>,
+    defer_out: bool,
+    take_interrupt: impl FnOnce() -> bool,
+) -> ksys::Reply {
+    let UserState {
+        reg, sec, procs, ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
+    let Some(p) = procs.get(&me) else {
+        return Err((Status::BadState, None, None));
+    };
+    let mut handles = ksys::Handles::new(&p.handles);
+    ksys::channel_call_reply_deferred(
+        objs,
+        &mut handles,
+        (space, mem),
+        c,
+        deferred,
+        defer_out,
+        take_interrupt,
+    )
+}
+
+fn channel_call_reply(
+    us: &mut UserState,
+    (space, mem): (
+        &mut dyn kcore::usercopy::SpaceAt,
+        &mut dyn kcore::vmofam::MemAccess<FakeMem>,
+    ),
+    me: u64,
+    c: &ksys::Call,
+    take_interrupt: impl FnOnce() -> bool,
+) -> ksys::Reply {
+    let UserState {
+        reg, sec, procs, ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
+    let Some(p) = procs.get(&me) else {
+        return Err((Status::BadState, None, None));
+    };
+    let mut handles = ksys::Handles::new(&p.handles);
+    ksys::channel_call_reply(objs, &mut handles, (space, mem), c, take_interrupt)
+}
+
+fn channel_call_ready(us: &UserState, me: u64, c: &ksys::Call, interrupted: bool) -> bool {
+    let Some(p) = us.procs.get(&me) else {
+        return true;
+    };
+    ksys::channel_call_ready(
+        &us.reg,
+        p.handles.held_ref(),
+        c,
+        p.killed.is_some() || interrupted,
+    )
+}
+
+fn channel_call_waits_again(
+    us: &UserState,
+    me: u64,
+    c: &ksys::Call,
+    r: &ksys::Reply,
+    now_ns: u64,
+) -> bool {
+    let killed_or_gone = !us.procs.get(&me).is_some_and(|p| p.killed.is_none());
+    ksys::channel_call_waits_again(killed_or_gone, c, r, now_ns)
+}
+
 fn process(pid: u64, aspace: AddressSpace) -> Process {
     Process {
         live_tids: Default::default(),
@@ -48,6 +206,8 @@ fn process(pid: u64, aspace: AddressSpace) -> Process {
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,
@@ -98,7 +258,7 @@ impl W {
         let p = self.us.procs.get_mut(&1).unwrap();
 
         ipc::event_create_in(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut Self::q(&mut self.jobs),
         )
@@ -108,7 +268,7 @@ impl W {
     fn channel(&mut self) -> (u64, u64) {
         let p = self.us.procs.get_mut(&1).unwrap();
         let (a, b) = ipc::channel_create_in(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut Self::q(&mut self.jobs),
         )
@@ -147,14 +307,14 @@ impl W {
 fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
     let mut w = world();
     let e = w.event();
-    let ok = ksys::object_wait_check(&w.us, 1, [e, 1 << 24, 5, 0, 0, 0]).unwrap();
+    let ok = object_wait_check(&w.us, 1, [e, 1 << 24, 5, 0, 0, 0]).unwrap();
     assert_eq!((ok.mask, ok.deadline), (1 << 24, 5));
     assert_eq!(
-        ksys::object_wait_check(&w.us, 1, [1 << 32, 1 << 24, 5, 0, 0, 0]),
+        object_wait_check(&w.us, 1, [1 << 32, 1 << 24, 5, 0, 0, 0]),
         Err(Status::BadHandle)
     );
     assert_eq!(
-        ksys::object_wait_check(&w.us, 1, [0x999, 1 << 24, 5, 0, 0, 0]),
+        object_wait_check(&w.us, 1, [0x999, 1 << 24, 5, 0, 0, 0]),
         Err(Status::BadHandle)
     );
     let no_wait =
@@ -163,21 +323,25 @@ fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
             .unwrap()
             .handles
             .held_mut()
-            .duplicate(&mut w.us.objs, abi::Handle(e), Rights::SIGNAL)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                abi::Handle(e),
+                Rights::SIGNAL,
+            )
             .unwrap();
     assert_eq!(
-        ksys::object_wait_check(&w.us, 1, [no_wait.0, 1 << 24, 5, 0, 0, 0]),
+        object_wait_check(&w.us, 1, [no_wait.0, 1 << 24, 5, 0, 0, 0]),
         Err(Status::AccessDenied)
     );
     for mask in [0u64, 1 << 32, 1 << 14] {
         assert_eq!(
-            ksys::object_wait_check(&w.us, 1, [e, mask, 5, 0, 0, 0]),
+            object_wait_check(&w.us, 1, [e, mask, 5, 0, 0, 0]),
             Err(Status::InvalidArgs),
             "mask {mask:#x}"
         );
     }
     assert!(
-        ksys::object_wait_check(&w.us, 1, [e, 0x7000_0000, 5, 0, 0, 0]).is_ok(),
+        object_wait_check(&w.us, 1, [e, 0x7000_0000, 5, 0, 0, 0]).is_ok(),
         "the user signals are waitable"
     );
     // the report: signals seen win; a pending interrupt is taken only when a wait was made (deadline != 0); else TIMED_OUT with what was seen
@@ -281,12 +445,16 @@ fn port_wait_many_takes_a_full_register_handle_and_reports() {
 fn a_port_poll_finds_a_ready_binding() {
     let mut w = world();
     let p = w.us.procs.get_mut(&1).unwrap();
-    let port =
-        ipc::port_create_in(&mut w.us.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap();
+    let port = ipc::port_create_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        &mut W::q(&mut w.jobs),
+    )
+    .unwrap();
     let e = w.event();
     let p = w.us.procs.get(&1).unwrap();
     ipc::port_bind_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         &p.handles,
         port,
         abi::Handle(e),
@@ -297,7 +465,7 @@ fn a_port_poll_finds_a_ready_binding() {
     .unwrap();
     let poll = |w: &mut W, h: abi::Handle| {
         let mut own = ksys::Spaces::one(&w.us.procs, 1);
-        ksys::port_poll_many(
+        port_poll_many(
             &mut w.us,
             &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -310,7 +478,7 @@ fn a_port_poll_finds_a_ready_binding() {
     };
     assert_eq!(poll(&mut w, port), Ok(0));
     ipc::event_signal(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         &w.us.procs[&1].handles,
         abi::Handle(e),
         0,
@@ -337,13 +505,17 @@ fn a_port_poll_finds_a_ready_binding() {
 fn a_port_poll_writes_user_packets_by_the_record_size() {
     let mut w = world();
     let p = w.us.procs.get_mut(&1).unwrap();
-    let port =
-        ipc::port_create_in(&mut w.us.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap();
+    let port = ipc::port_create_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        &mut W::q(&mut w.jobs),
+    )
+    .unwrap();
     let e = w.event();
     let post = |w: &mut W, key: u64, tag: u8| {
         let p = w.us.procs.get(&1).unwrap();
         ipc::port_queue_in(
-            &mut w.us.objs,
+            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             &p.handles,
             port,
             key,
@@ -354,7 +526,7 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
     };
     let poll = |w: &mut W, cap: usize, rec: usize| {
         let mut own = ksys::Spaces::one(&w.us.procs, 1);
-        ksys::port_poll_many(
+        port_poll_many(
             &mut w.us,
             &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -399,7 +571,7 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
     // a batch: a signal, a packet, a signal: with 16-byte records the call writes the first and stops at the packet
     let p = w.us.procs.get(&1).unwrap();
     ipc::port_bind_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         &p.handles,
         port,
         abi::Handle(e),
@@ -409,7 +581,7 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
     )
     .unwrap();
     ipc::event_signal(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         &w.us.procs[&1].handles,
         abi::Handle(e),
         0,
@@ -930,7 +1102,7 @@ fn call_record(w: &mut W, ch: u64, nbytes: u32, deadline: u64) -> [u64; 6] {
 /// `channel_call`'s reply half in process 1, holding its space (as the kernel does).
 fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
     let mut own = ksys::Spaces::one(&w.us.procs, 1);
-    ksys::channel_call_reply(
+    channel_call_reply(
         &mut w.us,
         (
             &mut own.of(1),
@@ -943,15 +1115,20 @@ fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
 }
 
 fn send(w: &mut W, a: [u64; 6], interrupted: bool) -> Result<ksys::Call, Status> {
+    send_as(w, a, interrupted, 1)
+}
+
+/// `send` for the call numbered `w_next` (the kernel's counter is a static: the number is the caller's).
+fn send_as(w: &mut W, a: [u64; 6], interrupted: bool, w_next: u64) -> Result<ksys::Call, Status> {
     let mut own = ksys::Spaces::one(&w.us.procs, 1);
-    ksys::channel_call_send(
+    channel_call_send(
         &mut w.us,
         (
             &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         ),
         1,
-        7,
+        (7, w_next),
         a,
         || interrupted,
     )
@@ -965,19 +1142,16 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     let call = send(&mut w, a, false).unwrap();
     assert_eq!((call.txid, call.deadline), (7, 9));
     // the request is on the server's end; nothing is ready for the client yet
-    assert!(!ksys::channel_call_ready(&w.us, 1, &call, false));
+    assert!(!channel_call_ready(&w.us, 1, &call, false));
     assert!(
-        ksys::channel_call_ready(&w.us, 1, &call, true),
+        channel_call_ready(&w.us, 1, &call, true),
         "an interrupt ends the sleep"
     );
     w.us.procs.get_mut(&1).unwrap().killed = Some(1);
-    assert!(
-        ksys::channel_call_ready(&w.us, 1, &call, false),
-        "so does a kill"
-    );
+    assert!(channel_call_ready(&w.us, 1, &call, false), "so does a kill");
     w.us.procs.get_mut(&1).unwrap().killed = None;
     assert!(
-        ksys::channel_call_ready(&w.us, 9, &call, false),
+        channel_call_ready(&w.us, 9, &call, false),
         "and a process that is gone"
     );
     // an unrelated reply does not end it; the one with the transaction id does
@@ -993,7 +1167,7 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     let mut other = vec![8u8, 0, 0, 0];
     other.extend_from_slice(b"no");
     ipc::channel_write_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &other,
@@ -1001,11 +1175,11 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
         &mut w.jobs,
     )
     .unwrap();
-    assert!(!ksys::channel_call_ready(&w.us, 1, &call, false));
+    assert!(!channel_call_ready(&w.us, 1, &call, false));
     let mut mine = vec![7u8, 0, 0, 0];
     mine.extend_from_slice(b"yes");
     ipc::channel_write_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &mine,
@@ -1013,7 +1187,7 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
         &mut w.jobs,
     )
     .unwrap();
-    assert!(ksys::channel_call_ready(&w.us, 1, &call, false));
+    assert!(channel_call_ready(&w.us, 1, &call, false));
     let r = call_reply(&mut w, &call, false);
     assert_eq!(r, Ok((Some(7), Some(0))));
     assert_eq!(w.peek(MEM + 0x400, 7), mine);
@@ -1060,7 +1234,11 @@ fn the_request_half_checks_in_order() {
             .unwrap()
             .handles
             .held_mut()
-            .duplicate(&mut w.us.objs, abi::Handle(client), Rights::READ)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                abi::Handle(client),
+                Rights::READ,
+            )
             .unwrap();
     let a = call_record(&mut w, ro.0, 8, 9);
     assert_eq!(send(&mut w, a, false), Err(Status::AccessDenied));
@@ -1086,7 +1264,7 @@ fn the_reply_half_reports_by_what_is_there() {
     let mut big = vec![7u8, 0, 0, 0];
     big.extend_from_slice(&[0u8; 100]);
     ipc::channel_write_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &big,
@@ -1116,27 +1294,23 @@ fn the_reply_half_reports_by_what_is_there() {
     );
 }
 
-/// OSP4 part 3, review m3 (DC1): the kernel enters the call in the donation graph **before** the send queues its request, under the number `next_call`
-/// holds then (`waits::channel_call_inner`: `pi_call_begin(me, s.next_call)`, then the send), so a read that commits the request with no `OBJ0` at
-/// once finds the call begun. That needs the send to give the call exactly the number `next_call` held before it, and the request to carry it. The
+/// OSP4 part 3, review m3 (DC1): the kernel enters the call in the donation graph **before** the send queues its request, under the number the kernel's
+/// counter gave it (`waits::call_send_free`: `pi_call_begin(me, id)`, then the send), so a read that commits the request with no `OBJ0` at
+/// once finds the call begun. That needs the send to give the call exactly the number it is passed, and the request to carry it. The
 /// kernel's order itself (begin, then send) is straight-line code in one section and is not reachable from the host; its debug assertion checks the
-/// numbers match. Mutation: `call_message` numbering the call after its increment (`next_call + 1`) fails the first assert.
+/// numbers match. Mutation: the send numbering the call with another number than it was passed fails the assert.
 #[test]
-fn a_call_is_numbered_by_next_call_as_it_was_before_the_send() {
+fn a_call_is_numbered_by_the_number_it_is_given() {
     let mut w = world();
     let (client, server) = w.channel();
-    let before = w.us.next_call;
+    let before = 41u64;
     let a = call_record(&mut w, client, 8, 9);
-    send(&mut w, a, false).unwrap();
-    assert_eq!(
-        w.us.next_call,
-        before.wrapping_add(1),
-        "one number per call"
-    );
+    send_as(&mut w, a, false, before).unwrap();
     let mut lent = None;
     {
         let p = w.us.procs.get(&1).unwrap();
-        let mut v = w.us.objs.view();
+        let mut oc = kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec);
+        let mut v = oc.view();
         let r = kcore::ipc::hot::read_begin(
             &v,
             p.handles.held_ref(),
@@ -1168,7 +1342,7 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
     let mut mine = vec![7u8, 0, 0, 0];
     mine.extend_from_slice(b"yes");
     ipc::channel_write_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &mine,
@@ -1176,14 +1350,12 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
         &mut w.jobs,
     )
     .unwrap();
-    assert!(
-        ksys::channel_call_ready(&w.us, 1, &call, false),
-        "the reply came"
-    );
+    assert!(channel_call_ready(&w.us, 1, &call, false), "the reply came");
     // a sibling thread's hot read of the client's end holds the reply (between the wait's look and the reply half's take)
     let held = {
         let p = w.us.procs.get(&1).unwrap();
-        let v = w.us.objs.view();
+        let mut oc = kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec);
+        let v = oc.view();
         kcore::ipc::hot::read_begin(
             &v,
             p.handles.held_ref(),
@@ -1201,19 +1373,19 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
         "m4: the take finds nothing it may take: TIMED_OUT (the reply half waits again), not SHOULD_WAIT"
     );
     assert!(
-        ksys::channel_call_waits_again(&w.us, 1, &call, &r, 10),
+        channel_call_waits_again(&w.us, 1, &call, &r, 10),
         "before the deadline the reply half waits again"
     );
     assert!(
-        !ksys::channel_call_waits_again(&w.us, 1, &call, &r, 1_000),
+        !channel_call_waits_again(&w.us, 1, &call, &r, 1_000),
         "not at the deadline"
     );
     assert!(
-        !ksys::channel_call_waits_again(&w.us, 9, &call, &r, 10),
+        !channel_call_waits_again(&w.us, 9, &call, &r, 10),
         "nor for a process that is gone"
     );
     assert!(
-        !ksys::channel_call_waits_again(
+        !channel_call_waits_again(
             &w.us,
             1,
             &call,
@@ -1224,17 +1396,18 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
     );
     w.us.procs.get_mut(&1).unwrap().killed = Some(9);
     assert!(
-        ksys::channel_call_ready(&w.us, 1, &call, false),
+        channel_call_ready(&w.us, 1, &call, false),
         "a kill ends the wait at once"
     );
     assert!(
-        !ksys::channel_call_waits_again(&w.us, 1, &call, &r, 10),
+        !channel_call_waits_again(&w.us, 1, &call, &r, 10),
         "A1: so a killed caller leaves with the TIMED_OUT instead of waiting again for ever"
     );
     w.us.procs.get_mut(&1).unwrap().killed = None;
     // the holder's copy fails: the reply goes back and the reply half takes it
     {
-        let mut v = w.us.objs.view();
+        let mut oc = w.us.objs();
+        let mut v = oc.view();
         held.abort(&mut v);
     }
     assert_eq!(call_reply(&mut w, &call, false), Ok((Some(7), Some(0))));
@@ -1261,14 +1434,14 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         handles: Vec::new(),
     };
     let mut own = ksys::Spaces::one(&w.us.procs, 1);
-    let call = ksys::channel_call_send_staged(
+    let call = channel_call_send_staged(
         &mut w.us,
         (
             &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         ),
         1,
-        7,
+        (7, 1),
         a,
         Some(staged),
         || false,
@@ -1286,7 +1459,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     let mut reply = vec![7u8, 0, 0, 0];
     reply.extend((0..2044u32).map(|i| (i % 241) as u8));
     ipc::channel_write_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &reply,
@@ -1296,7 +1469,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     .unwrap();
     let mut deferred = None;
     let mut own = ksys::Spaces::one(&w.us.procs, 1);
-    let r = ksys::channel_call_reply_deferred(
+    let r = channel_call_reply_deferred(
         &mut w.us,
         (
             &mut own.of(1),
@@ -1321,11 +1494,17 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     // committed
     let still = |w: &W| {
         let p = w.us.procs.get(&1).unwrap();
-        still_queued(&w.us.objs, p.handles.held_ref(), client)
+        still_queued(&w.us.reg, p.handles.held_ref(), client)
     };
     assert_eq!(still(&w), Some(2048));
     {
-        let ksys::UserState { objs, procs, .. } = &mut w.us;
+        let ksys::UserState {
+            reg: objs_reg,
+            sec: objs_sec,
+            procs,
+            ..
+        } = &mut w.us;
+        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         let p = procs.get_mut(&1).unwrap();
         ksys::deferred_copy(
             p.aspace.held_mut(),
@@ -1355,7 +1534,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
 }
 
 fn still_queued(
-    objs: &ipc::Kobjs,
+    objs: &kcore::object::Registry<ipc::KObj>,
     handles: &kcore::handle::HandleTable,
     client: u64,
 ) -> Option<usize> {

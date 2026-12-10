@@ -8,7 +8,7 @@
 mod common;
 use common::{Rng, SEEDS};
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, Kobjs, Quota};
+use kcore::ipc::{self, Quota};
 use kcore::job::{JobError, JobId, Jobs, Limits, Payer, Resource, Usage};
 
 const KINDS: [u64; 12] = [
@@ -79,7 +79,8 @@ fn the_effective_mask_is_the_union_along_the_ancestors_and_only_grows() {
             own: vec![0],
         };
         // (the objects the charges below make, and the payers admitted so far: some are charged at once, some later, after the policy may have grown)
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let mut table = HandleTable::new(1000);
         let mut payers: Vec<(usize, Payer)> = Vec::new();
         for step in 0..120 {
@@ -263,7 +264,8 @@ fn a_payer_names_its_kinds_and_pays_only_for_them() {
     assert_eq!(jobs.admit(JobId::ROOT, 0), Err(JobError::Denied));
     let p = jobs.admit(JobId::ROOT, abi::deny::PORT).unwrap();
     assert_eq!((p.job(), p.kinds()), (JobId::ROOT, abi::deny::PORT));
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut table = HandleTable::new(8);
     assert!(ipc::port_create_in(&mut reg, &mut table, &mut Quota::new(&mut jobs, p)).is_ok());
     let wrong = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

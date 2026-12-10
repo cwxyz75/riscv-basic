@@ -11,7 +11,7 @@ use kcore::sched::Tid;
 
 /// `process_kill`: the pid to end. A process that has ended (or is gone) is BAD_STATE.
 pub fn kill_target(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,
     me: u64,
     ph: Handle,
@@ -51,7 +51,7 @@ pub fn stop_target(
 /// the job's subtree (`kcore::job::Walk`, holding a use of the job it stands on) and whether the caller is inside it (and so ends last). The victims
 /// are then taken one at a time with `job_kill_next`: nothing is collected, so the call cannot fail for want of memory (T248).
 pub fn job_kill_begin(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,
     jobs: &mut dyn JobsAt,
     me: u64,
@@ -72,7 +72,7 @@ pub fn job_kill_begin(
 /// at the walk's end, **or when `jh` no longer names the job with KILL for the caller** (job ids are reused once a job is gone, so the loop must not
 /// outlive the caller's authority); either way the walk has given its use back.
 pub fn job_kill_next(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,
     jobs: &mut dyn JobsAt,
     me: u64,
@@ -99,7 +99,7 @@ pub fn job_kill_next(
 
 /// The kernel thread behind a thread handle with `need`, and the process it belongs to. Handle 0 is the calling thread.
 pub fn thread_target(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,
     dir: &dyn crate::PartDir,
     me: u64,
@@ -136,7 +136,7 @@ pub fn thread_target(
 /// `thread_set_sched(thread, priority, flags)`: validate and name the thread, with the priority and flags to set. The priority may
 /// not exceed the thread's job's `max_prio`.
 pub fn thread_set_sched_target(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,
     jobs: &mut dyn JobsAt,
     me: u64,
@@ -162,7 +162,7 @@ pub fn thread_set_sched_target(
 /// `job_set_sched(job, max_prio, rt_budget_ns, cpu_weight)`: needs SET_LIMITS; no value may exceed the parent job's. Sets the job's
 /// scheduling limits and returns the job (the caller then lowers the priorities of its threads above the new maximum).
 pub fn job_set_sched(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,
     jobs: &mut dyn JobsAt,
     me: u64,

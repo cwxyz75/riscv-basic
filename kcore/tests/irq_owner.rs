@@ -45,17 +45,16 @@ fn count<R>(f: impl FnOnce() -> R) -> (R, usize) {
 const IRQ: u32 = 5;
 
 struct Rig {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     t: HandleTable,
     jobs: Jobs,
     owners: IrqOwners,
 }
 
 fn rig() -> Rig {
-    let mut reg = Kobjs::new();
-    reg.obs_enable().unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
     for th in 1..=4u64 {
-        reg.obs_admit(th).unwrap();
+        reg.cx().obs_admit(th).unwrap();
     }
     Rig {
         reg,
@@ -69,7 +68,7 @@ impl Rig {
     /// A new interrupt object of `IRQ`, its handle in the table, and the source's word naming it (as `interrupt_create` does).
     fn create(&mut self) -> (Handle, ObjId) {
         let (h, obj) = interrupt_object_create_in(
-            &mut self.reg,
+            &mut self.reg.cx(),
             &mut self.t,
             IRQ,
             &mut Quota::new(&mut self.jobs, Payer::unpoliced(JobId::ROOT)),
@@ -81,7 +80,7 @@ impl Rig {
 
     /// The source `irq` fires, through the owners' word and a view over the registry's shared part with `ans` (the external-interrupt path's shape).
     fn fire(&mut self, ans: &mut Answer, irq: u32) -> bool {
-        let mut v = View::new(self.reg.shared(), &self.reg.timers, ans);
+        let mut v = View::new(self.reg.reg.shared(), &self.reg.reg.timers, ans);
         interrupt_fire_owner(&mut v, &self.owners, irq)
     }
 
@@ -93,6 +92,7 @@ impl Rig {
         };
         assert!(self
             .reg
+            .cx()
             .obs_register(th, obj, ObsKind::Mask(signals::INTERRUPT), via)
             .unwrap());
     }
@@ -112,13 +112,16 @@ fn a_fire_reaches_the_owner_through_its_word_and_allocates_nothing() {
         vec![1],
         "the waiter's wake is in the interrupt's answer"
     );
-    assert!(interrupt_fired(&r.reg, obj));
-    assert_ne!(signals_of(&r.reg, &r.t, h).unwrap() & signals::INTERRUPT, 0);
+    assert!(interrupt_fired(&r.reg.reg, obj));
+    assert_ne!(
+        signals_of(&r.reg.reg, &r.t, h).unwrap() & signals::INTERRUPT,
+        0
+    );
     // (a second fire before the ack counts its claim and is not the first)
     let (again, a) = count(|| r.fire(&mut ans, IRQ));
     assert!(!again);
     assert_eq!(a, 0);
-    assert_eq!(interrupt_claims(&r.reg, obj), 2);
+    assert_eq!(interrupt_claims(&r.reg.reg, obj), 2);
     // (a source no object owns, and one past the table, fire nothing)
     assert!(!r.fire(&mut ans, 6));
     assert!(!r.fire(&mut ans, 99));
@@ -137,7 +140,7 @@ fn a_wake_past_the_fixed_room_is_owed_not_lost() {
     assert_eq!(a, 0);
     assert!(ans.owed(), "the answer says wakes are owed");
     let mut woken = Vec::new();
-    r.reg.shared().take_owed(&mut |t| woken.push(t));
+    r.reg.reg.shared().take_owed(&mut |t| woken.push(t));
     woken.sort_unstable();
     assert_eq!(woken, vec![1, 2], "every owed wake is made");
 }
@@ -146,27 +149,27 @@ fn a_wake_past_the_fixed_room_is_owed_not_lost() {
 fn a_destroyed_owner_s_word_is_cleared_and_fires_nothing_and_a_newer_owner_is_kept() {
     let mut r = rig();
     let (h, obj) = r.create();
-    r.t.close(&mut r.reg, h).unwrap();
-    assert!(!interrupt_owns(&r.reg, obj, IRQ), "the object went");
+    r.t.close(&mut r.reg.cx(), h).unwrap();
+    assert!(!interrupt_owns(&r.reg.reg, obj, IRQ), "the object went");
     // (the word still names the slot until the cleanup: a fire there finds no interrupt object of the source)
     let mut ans = Answer::with_room(4, 2).unwrap();
     assert!(!r.fire(&mut ans, IRQ), "a stale word fires nothing");
     // a newer owner made before the old one's cleanup ran: the cleanup keeps the word and the source
     let (h2, obj2) = r.create();
-    let cells = r.reg.shared().cells();
+    let cells = r.reg.reg.shared().cells();
     assert!(
         !r.owners
-            .release_unless_owned(cells, IRQ, |o| interrupt_owns(&r.reg, o, IRQ)),
+            .release_unless_owned(cells, IRQ, |o| interrupt_owns(&r.reg.reg, o, IRQ)),
         "a newer owner keeps the source"
     );
     assert_eq!(r.owners.owner(cells, IRQ), Some(obj2));
     assert!(r.fire(&mut ans, IRQ), "the newer owner fires");
     // its own destruction and cleanup clear the word
-    r.t.close(&mut r.reg, h2).unwrap();
-    let cells = r.reg.shared().cells();
+    r.t.close(&mut r.reg.cx(), h2).unwrap();
+    let cells = r.reg.reg.shared().cells();
     let (released, a) = count(|| {
         r.owners
-            .release_unless_owned(cells, IRQ, |o| interrupt_owns(&r.reg, o, IRQ))
+            .release_unless_owned(cells, IRQ, |o| interrupt_owns(&r.reg.reg, o, IRQ))
     });
     assert!(released, "the source is released");
     assert_eq!(a, 0, "the release allocated");

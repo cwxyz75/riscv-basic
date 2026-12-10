@@ -17,7 +17,8 @@ use kcore::observe::{ObsKind, Via};
 
 #[test]
 fn bindings_of_one_object_stay_in_blocks_of_the_stated_order() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut t = HandleTable::new(4096);
     let event = event_create(&mut reg, &mut t).unwrap();
@@ -74,7 +75,7 @@ fn bindings_of_one_object_stay_in_blocks_of_the_stated_order() {
 
 /// A held read's end on the full path: the handles moved and their numbers written (`put` fails when `fail`), then the commit.
 fn finish(
-    reg: &mut Kobjs,
+    reg: &mut kcore::ipc::Kobjs<'_>,
     t: &mut HandleTable,
     held: hot::HeldRead,
     jobs: &mut Jobs,
@@ -99,7 +100,8 @@ fn finish(
 
 #[test]
 fn a_message_held_by_one_read_is_skipped_and_each_read_takes_its_own() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut t = HandleTable::new(64);
     let mut jobs = Jobs::new();
@@ -140,7 +142,8 @@ fn a_message_held_by_one_read_is_skipped_and_each_read_takes_its_own() {
 
 #[test]
 fn a_registration_whose_predicate_already_holds_is_not_made() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut t = HandleTable::new(64);
     let ev = event_create(&mut reg, &mut t).unwrap();
@@ -177,7 +180,8 @@ fn a_registration_whose_predicate_already_holds_is_not_made() {
 /// removal of the handles, so neither may stand on a reference the other holds.
 #[test]
 fn a_sent_object_has_one_reference_per_holder_at_every_step() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut t = HandleTable::new(64);
     let mut jobs = Jobs::new();
@@ -271,7 +275,8 @@ fn a_sent_object_has_one_reference_per_holder_at_every_step() {
 /// for good once the write is made.
 #[test]
 fn a_handle_in_transfer_is_out_of_the_table_until_restored_or_finished() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(64);
     let ev = event_create(&mut reg, &mut t).unwrap();
     let e = t.detach_for_transfer(&mut reg, ev).unwrap();
@@ -309,7 +314,8 @@ fn a_handle_in_transfer_is_out_of_the_table_until_restored_or_finished() {
 /// place.
 #[test]
 fn a_read_whose_copy_fails_puts_the_handles_back_in_the_message() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut t = HandleTable::new(64);
     let mut jobs = Jobs::new();
@@ -352,7 +358,8 @@ fn a_read_whose_copy_fails_puts_the_handles_back_in_the_message() {
 /// abort puts the message back first, bytes and all.
 #[test]
 fn a_message_held_by_a_read_is_skipped_by_every_other_read() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut t = HandleTable::new(64);
     let mut jobs = Jobs::new();
@@ -391,9 +398,11 @@ fn a_message_held_by_a_read_is_skipped_by_every_other_read() {
 /// gives back what it reserved: the meter after a refused write is what it was before it, and reading everything brings it back to zero.
 #[test]
 fn the_queued_data_budget_is_never_passed_and_a_refusal_gives_its_reservation_back() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let cap = 10_000;
-    reg.set_caps(reg.cap(), cap);
+    let c0 = reg.cap();
+    reg.set_caps(c0, cap);
     let mut t = HandleTable::new(64);
     let (a, b) = channel_create(&mut reg, &mut t).unwrap();
     let (c, d) = channel_create(&mut reg, &mut t).unwrap();
@@ -425,7 +434,8 @@ fn the_queued_data_budget_is_never_passed_and_a_refusal_gives_its_reservation_ba
 #[test]
 fn a_quota_refusal_gives_back_the_reservation_and_charges_nothing() {
     use kcore::job::{JobId, Limits, Payer};
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut jobs = Jobs::new();
     let j = jobs
         .create(

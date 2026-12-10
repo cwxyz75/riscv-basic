@@ -1,7 +1,7 @@
 //! CNT1 (no kernel counter wraps): each counter is a u64 that refuses or retires at its end, never wraps. The ends are reached by
 //! starting the counter near them (the `ff=` boot arguments do the same in the kernel).
 mod common;
-use kcore::object::{Object, Registry};
+use kcore::object::Object;
 use kcore::sched::MAX_TID;
 use kcore::sched2::{Error, FixedPrio, SchedAttr};
 use kcore::sched_smp::Sched2;
@@ -44,7 +44,8 @@ fn thread_ids_pass_the_32_bit_boundary_and_stop_at_the_end() {
 
 #[test]
 fn koids_cross_2_32_and_are_never_reused() {
-    let mut r: Registry<Plain> = Registry::new();
+    let mut own: kcore::object::Owned<Plain> = kcore::object::Owned::new();
+    let mut r = own.cx();
     r.fast_forward_koid(u64::from(u32::MAX) - 1);
     let ids: Vec<_> = (0..4).map(|_| r.create(Plain)).collect();
     let koids: Vec<u64> = ids.iter().map(|&i| r.koid(i).unwrap()).collect();
@@ -68,7 +69,8 @@ fn koids_cross_2_32_and_are_never_reused() {
 
 #[test]
 fn a_slot_whose_generation_is_exhausted_is_retired_not_wrapped() {
-    let mut r: Registry<Plain> = Registry::new();
+    let mut own: kcore::object::Owned<Plain> = kcore::object::Owned::new();
+    let mut r = own.cx();
     r.set_first_generation(kcore::object::GEN_LAST - 1);
     let a = r.create(Plain);
     r.release(a);
@@ -132,9 +134,10 @@ fn a_vmo_slot_whose_generation_is_exhausted_is_retired_not_wrapped() {
 fn koid_admission_refuses_at_the_end_and_no_koid_repeats() {
     use abi::status::Status;
     use kcore::handle::HandleTable;
-    use kcore::ipc::{channel_create_in, event_create_in, Kobjs, Quota};
+    use kcore::ipc::{channel_create_in, event_create_in, Quota};
     use kcore::job::Jobs;
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(64);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
@@ -172,16 +175,22 @@ fn koid_admission_refuses_at_the_end_and_no_koid_repeats() {
         Err(Status::NoMemory)
     );
     // with two left, a channel fits but a channel and a promise do not
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.fast_forward_koid(u64::MAX - 2);
-    reg.promise().unwrap();
+    let p = reg.promise().unwrap();
     assert_eq!(
         channel_create_in(&mut reg, &mut t, &mut q).err(),
         Some(Status::NoMemory),
         "the promised object holds one of the two koids"
     );
-    reg.unpromise();
-    assert!(channel_create_in(&mut reg, &mut t, &mut q).is_ok());
+    reg.unpromise(p);
+    // (the promise took its koid when it was made, and no koid is ever used again: what is left is one, an event's)
+    assert_eq!(
+        channel_create_in(&mut reg, &mut t, &mut q).err(),
+        Some(Status::NoMemory)
+    );
+    assert!(event_create_in(&mut reg, &mut t, &mut q).is_ok());
 }
 
 /// T261 A4 (CNT1): the legacy scheduler's thread ids refuse at their end, like `Sched2`'s.

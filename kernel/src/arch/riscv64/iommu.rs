@@ -192,9 +192,6 @@ static STATE: klock::Spin<Option<State>, crate::bkl::Machine> =
 
 /// The directory is written and every device is denied (step 5 done): the device windows may be built.
 static ON: AtomicBool = AtomicBool::new(false);
-/// A destruction is begun and not ended (`IoDomains::unfinished`), as last seen under the IOMMU lock: written only while it is
-/// held, so a `drain` that reads it after its own `closed` sees true until every destruction has ended.
-static UNFINISHED: AtomicBool = AtomicBool::new(false);
 /// The counters of IOMMU-SPEC 7.3 this slice has (`debug_stat` 150 to 157, SYSCALLS.md).
 static FAULTS: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -528,7 +525,7 @@ impl ksys::iodomain::IoEnv for Kenv {
         crate::user::with_caller(|objs, handles, job| {
             let mut mem = crate::vmofam::Session::call();
             f(ksys::iodomain::IoObj {
-                objs,
+                objs: objs.reborrow(),
                 handles,
                 job,
                 mem: &mut mem,
@@ -598,48 +595,165 @@ impl ksys::iodomain::IoEnv for Kenv {
         timed_out(device);
     }
     fn irq<T>(&mut self, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct) -> T) -> Option<T> {
-        crate::user::with_caller_opt(|objs, caller| {
-            // (the ledger's gate inside `OBJ`, as object quotas are: IOMMU-SPEC 11.2; held around each charge or credit only, so an object is never taken
-            // under it: OSP4 part 2)
-            let mut jobs = crate::kmem::lazy_jobs();
-            crate::aia::with_irq(|ids, vecs, harts| {
-                f(
-                    ksys::iodomain::IrqCtx {
-                        objs,
-                        caller,
-                        jobs: &mut jobs,
-                        ids,
-                        vecs,
-                        harts,
-                    },
-                    &Direct,
-                )
-            })
-        })
+        irq_section(false, |c| f(c, &Direct))
     }
     fn irq_iommu<T>(
         &mut self,
         f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct, &mut dyn ksys::iodomain::IommuAt<Mmio>) -> T,
     ) -> Option<T> {
-        crate::user::with_caller_opt(|objs, caller| {
-            let mut jobs = crate::kmem::lazy_jobs();
-            crate::aia::with_irq(|ids, vecs, harts| {
-                // (`OBJ`, the ledger's gate, then `IOMMU` and the frame guard inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
-                let mut io = LazyIommu { held: None };
-                f(
-                    ksys::iodomain::IrqCtx {
-                        objs,
-                        caller,
-                        jobs: &mut jobs,
-                        ids,
-                        vecs,
-                        harts,
-                    },
-                    &Direct,
-                    &mut io,
-                )
+        // (`OBJ`, the ledger's gate, then `IOMMU` and the frame guard inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
+        irq_section(false, |c| {
+            let mut io = LazyIommu { held: None };
+            f(c, &Direct, &mut io)
+        })
+    }
+    fn queue_device_work(&mut self) {
+        crate::deferred::queue_device_unit();
+    }
+    fn vec_owed(&self) -> u64 {
+        super::aia::vec_owed()
+    }
+    fn device_completions(&self) -> u64 {
+        crate::deferred::DEVICE.completions()
+    }
+    fn wait_device_completion(&mut self, seen: u64, within_ns: u64) {
+        crate::deferred::DEVICE
+            .wait_completion_until(seen, crate::thread::now_ns().saturating_add(within_ns));
+    }
+    fn destruction_ended(&mut self) {
+        crate::deferred::DEVICE.note_completion();
+    }
+    fn terminated(&mut self, tag: [u64; 2]) {
+        raise_terminated(tag);
+    }
+}
+
+/// The interrupt side of a section (`ksys::iodomain::IrqCtx`): the object lock for a call (`worker` false: its objects and its caller's handles), the ledger's gate inside
+/// it (held around each charge or credit only, so an object is never taken under it: OSP4 part 2) and the interrupt table's lock; for the device worker (`worker` true: no
+/// caller, no object lock: ODV1) the same without the first.
+fn irq_section<T>(worker: bool, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>) -> T) -> Option<T> {
+    fn run<T>(
+        objs: Option<&mut kcore::ipc::Kobjs>,
+        caller: Option<(&mut kcore::handle::HandleTable, kcore::job::JobId)>,
+        f: impl FnOnce(ksys::iodomain::IrqCtx<'_>) -> T,
+    ) -> Option<T> {
+        let mut jobs = crate::kmem::lazy_jobs();
+        crate::aia::with_irq(|ids, vecs, harts| {
+            f(ksys::iodomain::IrqCtx {
+                objs: objs.map(|o| o.reborrow()),
+                caller,
+                jobs: &mut jobs,
+                ids,
+                vecs,
+                harts,
             })
         })
+    }
+    if worker {
+        run(None, None, f)
+    } else {
+        crate::user::with_caller_opt(|objs, caller| run(Some(objs), caller, f))
+    }
+}
+
+/// TERMINATED on the device-domain object `tag` names, through the object slots' view (one take of the object's own lock: no `OBJ0`, no handle table).
+/// An object that is gone is not an error: nobody is left to wait.
+fn raise_terminated(tag: [u64; 2]) {
+    if let Some(obj) = kcore::object::ObjId::from_words(tag) {
+        // (the view's answer is this hart's own: interrupts off, as the timer tick's raise has them; no lock is held here)
+        let _ = crate::irq::off(|| {
+            crate::user::with_irq_view(|v| kcore::ipc::iodomain_terminated_in(v, obj))
+        });
+    }
+}
+
+/// The device worker's environment (ODV1, `device_unit`): the same machine as [`Kenv`] with **no caller and no object lock**: its `irq` sections take the interrupt
+/// table, the ledger's gate and `IOMMU`, never `OBJ0`, and its memory session is a local one (no pager slot: a kernel thread has no call). The two calls' sections
+/// that read objects (`obj`, `obj_iommu`) are never asked of it: they answer `None`.
+struct WorkEnv;
+
+impl ksys::iodomain::IoEnv for WorkEnv {
+    type M = crate::kmem::DirectMap;
+    type P = Direct;
+    type R = Mmio;
+    fn obj<T>(&mut self, _f: impl FnOnce(ksys::iodomain::IoObj<'_, Self::M>) -> T) -> Option<T> {
+        None
+    }
+    fn obj_iommu<T>(
+        &mut self,
+        _f: impl FnOnce(
+            &mut kcore::ipc::Kobjs,
+            &kcore::handle::HandleTable,
+            &Direct,
+            &mut dyn ksys::iodomain::IommuAt<Mmio>,
+        ) -> T,
+    ) -> Option<T> {
+        None
+    }
+    fn mem<T>(
+        &mut self,
+        f: impl FnOnce(&mut dyn kcore::vmofam::MemAccess<Self::M>, &Direct) -> T,
+    ) -> T {
+        let mut mem = crate::vmofam::Session::local();
+        f(&mut mem, &Direct)
+    }
+    fn frame<T>(
+        &mut self,
+        f: impl FnOnce(&mut kcore::frame::FrameDb, &mut Self::M, &Direct) -> T,
+    ) -> T {
+        ksys::iodomain::IoEnv::frame(&mut Kenv, f)
+    }
+    fn iommu<T>(
+        &mut self,
+        f: impl FnOnce(&mut IoDomains, &Direct, &mut Mmio, &mut kcore::frame::FrameDb) -> T,
+    ) -> T {
+        ksys::iodomain::IoEnv::iommu(&mut Kenv, f)
+    }
+    fn device_ok(&self, device_id: u64) -> bool {
+        ksys::iodomain::IoEnv::device_ok(&Kenv, device_id)
+    }
+    fn now(&self) -> u64 {
+        ksys::iodomain::IoEnv::now(&Kenv)
+    }
+    fn fence_bound(&self) -> u64 {
+        ksys::iodomain::IoEnv::fence_bound(&Kenv)
+    }
+    fn relax(&mut self) {
+        ksys::iodomain::IoEnv::relax(&mut Kenv);
+    }
+    fn fence_timeout(&mut self, device: Option<u32>) {
+        timed_out(device);
+    }
+    fn irq<T>(&mut self, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct) -> T) -> Option<T> {
+        irq_section(true, |c| f(c, &Direct))
+    }
+    fn irq_iommu<T>(
+        &mut self,
+        f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct, &mut dyn ksys::iodomain::IommuAt<Mmio>) -> T,
+    ) -> Option<T> {
+        irq_section(true, |c| {
+            let mut io = LazyIommu { held: None };
+            f(c, &Direct, &mut io)
+        })
+    }
+    fn queue_device_work(&mut self) {
+        crate::deferred::queue_device_unit();
+    }
+    fn vec_owed(&self) -> u64 {
+        super::aia::vec_owed()
+    }
+    fn device_completions(&self) -> u64 {
+        crate::deferred::DEVICE.completions()
+    }
+    fn wait_device_completion(&mut self, seen: u64, within_ns: u64) {
+        crate::deferred::DEVICE
+            .wait_completion_until(seen, crate::thread::now_ns().saturating_add(within_ns));
+    }
+    fn destruction_ended(&mut self) {
+        crate::deferred::DEVICE.note_completion();
+    }
+    fn terminated(&mut self, tag: [u64; 2]) {
+        raise_terminated(tag);
     }
 }
 
@@ -718,10 +832,10 @@ pub fn vector_closed(v: kcore::ipc::VectorRef) {
         let mut g = STATE.lock();
         if let (Some(s), Some(mut r)) = (g.as_mut(), Mmio::new()) {
             ksys::iodomain::vector_closed(vecs, &mut s.store, &Direct, &mut r, v);
-            UNFINISHED.store(s.store.unfinished(), Ordering::Release);
         }
     });
-    crate::aia::VECTORS_DUE.store(true, Ordering::Release);
+    // (the rest of the revoke, the fence and the retire, is the device worker's: ODV1)
+    crate::deferred::queue_device_unit();
 }
 
 /// The first `object_wait` on an interrupt object (IOMMU-SPEC 8.5, placement): a vector is moved to the calling hart once. No lock
@@ -746,7 +860,7 @@ pub fn settle_moves() {
 /// Where the vector of interrupt handle `h` (the caller's) sends its notices: (interrupt file << 16) | identity of the fenced entry's
 /// target, `None` for anything else (`debug_stat` 148). Under the object lock.
 pub fn vector_route(
-    objs: &kcore::ipc::Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &dyn kcore::hview::Lookup,
     h: u64,
 ) -> Option<u64> {
@@ -762,34 +876,39 @@ pub fn closed(domain: u64) {
     let mut g = STATE.lock();
     if let (Some(s), Some(mut r)) = (g.as_mut(), Mmio::new()) {
         ksys::iodomain::iodomain_closed(&mut s.store, &Direct, &mut r, domain);
-        UNFINISHED.store(s.store.unfinished(), Ordering::Release);
-    }
-}
-
-/// Complete every destruction begun under another lock (6.3 steps 2 to 4), with no lock held, and wait for those other harts are
-/// completing: the tail of every call and fault, and the end of a teardown, so a close returns only when its domain is gone (6.3).
-/// One load when nothing is pending; a caller that holds the object lock leaves it to the next.
-pub fn drain() {
-    if crate::bkl::holds() {
-        return;
-    }
-    let vectors = crate::aia::VECTORS_DUE.swap(false, Ordering::AcqRel);
-    if !UNFINISHED.load(Ordering::Acquire) && !vectors {
-        return;
-    }
-    // (LA1: this is the deferred work of closes and of a hart's evacuation, often another call's, run on whichever call is current: counted under its own path, and the
-    // tag found is put back)
-    let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN); // (interrupts may be on: a teardown on a kernel thread)
-    ksys::iodomain::settle_destructions(&mut Kenv);
-    // (IOMMU7: the revokes a close began, the moves a hart's evacuation began, and the charges of vectors whose identities are free)
-    ksys::iodomain::settle_moves(&mut Kenv);
-    ksys::iodomain::settle_vectors(&mut Kenv);
-    let g = STATE.lock();
-    if let Some(s) = g.as_ref() {
-        UNFINISHED.store(s.store.unfinished(), Ordering::Release);
     }
     drop(g);
-    crate::census::set_path_off(was);
+    // (the rest of the destruction is the device worker's: ODV1)
+    crate::deferred::queue_device_unit();
+}
+
+/// The device worker's unit (ODV1, `deferred::DEVICE_UNIT`), run on its own kernel thread with no lock held: the destructions begun under other locks (steps 2 to 4 of
+/// IOMMU-SPEC 6.3, at most 4 domains), the moves a hart's evacuation began (at most 64), the revokes a close began and the charges of freed vectors. Nothing in it waits
+/// for another hart. True when it made progress and a destruction is still unfinished, so its item is queued again (`More`).
+pub fn device_unit() -> (bool, bool) {
+    let (progress, capped) = ksys::iodomain::device_unit(&mut WorkEnv);
+    (progress, capped || progress && store_unfinished())
+}
+
+/// A destruction is begun and not ended (`IoDomains::unfinished`).
+fn store_unfinished() -> bool {
+    let g = STATE.lock();
+    g.as_ref().is_some_and(|s| s.store.unfinished())
+}
+
+/// Is device work outstanding that no queued item stands for: a destruction unfinished, or a vector route waiting for a hart's retire or for its charge (`debug_stat` 363)?
+pub fn device_outstanding() -> bool {
+    store_unfinished()
+        || ksys::iodomain::IoEnv::irq(&mut WorkEnv, |c, _| c.vecs.settling() > 0).unwrap_or(false)
+}
+
+/// The device unit run in place on the calling thread's own path (the negative control `fault-deferred-on-tail`: the work that moved to the worker done at the tail of
+/// a call again, which `device_teardown_is_off_other_calls` must catch).
+#[cfg(feature = "fault-deferred-on-tail")]
+pub fn device_unit_inline() {
+    if !crate::bkl::holds() {
+        let _ = ksys::iodomain::device_unit(&mut Kenv);
+    }
 }
 
 /// Directory and table frames for the self-test: zeroed on the way in; on the way out kept off the free lists until the fence

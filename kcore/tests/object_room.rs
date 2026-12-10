@@ -4,12 +4,13 @@
 use abi::rights::Rights;
 use abi::status::Status;
 use kcore::handle::HandleTable;
-use kcore::ipc::{thread_object_create_in, vmo_object_create_with, Kobjs, Quota};
+use kcore::ipc::{thread_object_create_in, vmo_object_create_with, Quota};
 use kcore::job::Jobs;
 
 #[test]
 fn a_vmo_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(2);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
@@ -30,7 +31,8 @@ fn a_vmo_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() {
 
 #[test]
 fn a_thread_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(2);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
@@ -51,7 +53,8 @@ fn a_thread_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() 
 fn the_object_cap_refuses_both_constructors_and_makes_nothing() {
     // (the mutants "|| gives &&" before the cap test in both: with room in the table and the registry at its cap, a creation must be refused)
     use kcore::ipc::KObj;
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     for i in 0..abi::limits::MAX_OBJECTS as u64 {
         reg.create(KObj::Vmo(i));
     }
@@ -73,9 +76,10 @@ fn the_object_cap_refuses_both_constructors_and_makes_nothing() {
 
 #[test]
 fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
-    // PL8: a cap above what the registry reserves at creation is met by growing as objects are made (`reserve_one`), and the cap is what refuses
+    // PL8: a cap above what the registry reserves at creation is met by growing as objects are made (`reserve_for`), and the cap is what refuses
     use kcore::ipc::KObj;
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let cap = abi::limits::MAX_OBJECTS + 1000;
     reg.set_caps(cap, abi::limits::MAX_IPC_BYTES);
     let mut t = HandleTable::new(8);
@@ -99,7 +103,8 @@ fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
 fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
     use kcore::ipc::OBJECT_BYTES;
     use kcore::job::{Limits, Resource, VMO_RECORD_BYTES};
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(4);
     let mut jobs = Jobs::new();
     let j = jobs
@@ -113,6 +118,8 @@ fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
     assert_eq!(kb(&jobs), OBJECT_BYTES + VMO_RECORD_BYTES);
     t.close(&mut reg, h).unwrap();
     assert_eq!(kb(&jobs), 0, "the credit is the same as the charge");
+    // (the VMO's body waits for its owner's cleanup, which the kernel's payer does with no lock held)
+    assert_eq!(reg.take_cleanups().len(), 1);
     // room for the body and not the record: one page of limit is 512 bytes of kernel memory
     let small = jobs
         .create(
@@ -142,7 +149,8 @@ fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
 #[test]
 fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
     use kcore::ipc::KObj;
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     for i in 0..4u64 {
         reg.create(KObj::Vmo(i));
     }
@@ -150,8 +158,8 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
     let mut t = HandleTable::new(8);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
-    reg.promise().unwrap();
-    reg.promise().unwrap();
+    let p1 = reg.promise().unwrap();
+    let p2 = reg.promise().unwrap();
     assert_eq!(reg.promised(), 2);
     assert_eq!(
         reg.promise(),
@@ -163,10 +171,10 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
         Err(Status::NoMemory),
         "a constructor may not take a promised room"
     );
-    let o = reg.create_promised(KObj::Vmo(9), None);
+    let o = reg.create_promised(p1, KObj::Vmo(9), None);
     assert!(reg.is_alive(o));
     assert_eq!((reg.live(), reg.promised()), (5, 1));
-    reg.unpromise();
+    reg.unpromise(p2);
     assert_eq!(reg.promised(), 0);
     assert!(
         vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q).is_ok(),

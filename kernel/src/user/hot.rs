@@ -66,9 +66,15 @@ pub(super) fn init() {
 
 /// The hot calls' timer set over the kernel's queues (boot, once, from `timers::init`, before any timer is made): the share of the queues the
 /// registry's set holds too.
-pub(super) fn set_timer_queues(qs: alloc::sync::Arc<kcore::timer::Queues>) {
+pub(super) fn set_timer_queues(
+    qs: alloc::sync::Arc<kcore::timer::Queues>,
+    cpu: alloc::sync::Arc<kcore::timer::CpuTimers>,
+) {
     let mut set = kcore::timer::TimerSet::new();
     if set.set_queues(qs).is_ok() {
+        // (the CPU list and the scheduler's clocks: the timer interrupt's CPU expiry runs over this set, with no `OBJ0`, K19)
+        set.set_cpu_timers(cpu);
+        set.set_cpu_source(crate::thread::cpu_source());
         let t = alloc::boxed::Box::leak(alloc::boxed::Box::new(set));
         HOT_TIMERS.store(t, Ordering::Release);
     }
@@ -226,7 +232,7 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
         .call_windows
         .store(0, core::sync::atomic::Ordering::Relaxed);
     // (KSC4: the process's own growth record, read before anything can switch: the call settles what it added to its table, as the full path does)
-    let growth = super::trap::running_growth();
+    let growth = super::trap::growth_for(frame);
     let mut ans = match take_answer(cx.shared) {
         Some(a) => a,
         None => return false,
@@ -246,11 +252,7 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
         Out::Done(r) => r,
         Out::CallCold(call) => {
             give_answer(ans);
-            let r = call_cold(&call);
-            reply(frame, r);
-            settle_handle_table(growth);
-            full_tail(frame);
-            windows_end();
+            cold_end(frame, &call, growth);
             return true;
         }
     };
@@ -260,6 +262,20 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
     tail(frame, &cx);
     windows_end();
     true
+}
+
+/// The end of a call that ran cold (`Out::CallCold`): its reply, the settle, the full path's tail (its own frame: `hot_syscall_inner`'s is near the lint's bound).
+#[inline(never)]
+fn cold_end(
+    frame: &mut crate::trap::TrapFrame,
+    call: &ksys::Call,
+    growth: Option<&kcore::handle::Growth>,
+) {
+    let r = call_cold(call);
+    reply(frame, r);
+    settle_handle_table(growth);
+    full_tail(frame);
+    windows_end();
 }
 
 /// The preemption points of the call that ends here, for `debug_stat` 300 (AC6), on the hart the thread is on now (a switch carries its count).
@@ -354,7 +370,7 @@ fn reply_of(r: Result<(Option<u64>, Option<u64>), HotError>) -> Out {
 /// The wakes a call collected, made after its locks (W-SPEC amendment of 2026-12-04 item 2): the answer's threads (`sync`: a `channel_call` that
 /// blocks next places them on this hart, L24), the records flagged owed (a wake that found no room), then what the full path must finish (the
 /// bindings of moved handles whose objects have bindings, `Answer::gone`; references a failed copy could not give back, `Answer::release`), which it
-/// does under `OBJ0` here, before the call returns (rare).
+/// does here, with no `OBJ0`, before the call returns (rare).
 fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
     crate::heap::nofail(|| {
         for s in ans.threads().slices() {
@@ -374,36 +390,59 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
     ans.clear();
 }
 
-/// What a hot call left for the full path (`Answer::gone`, `Answer::release`), finished under `OBJ0` (cold: a moved handle whose object has
-/// bindings, a failed copy whose end was destroyed, a close the hot path does not destroy: `ipc::hot::close`). As `handle_close` pays a close (T206,
-/// KW1): each reference released with a bounded slice, what that leaves owed paid a slice per section with a window between; then the reap of the job
-/// exception channels a close may have ended (EX2, KSC4: a close watch fired), paid the same way; then `notify` (the graveyard's cleanup, the wakes).
+/// `finish_full` for a call that has no context (its process is being killed while the heap has no room for a section: `CallCx::new_patient` gave up): the
+/// references it could not give back go on the thread's own list of destructions, which its end (or its next call's end) pays, and no reference is left
+/// unpaid; the bindings of the handles it moved are not ended (a binding that outlives its handle, T61's old behaviour: `Registry::handle_gone` never promised
+/// more, and the process's teardown ends the bindings of the handles it still holds).
+#[cold]
+#[inline(never)]
+fn finish_without_cx(ans: &mut Answer) {
+    drop(ans.take_gone());
+    ans.clear_threads(); // (`deliver` woke these: only the wakes the destructions collect next are made here)
+    let Some(reg) = super::registry() else { return };
+    let mut dying = thread::dying_get();
+    reg.release_owed_later(ans, &mut dying);
+    thread::dying_put(dying);
+    // (the wakes the destructions collected, as a context's end makes them)
+    crate::heap::nofail(|| {
+        for s in ans.threads().slices() {
+            thread::wake_many(s);
+        }
+        // (a wake that found no room flagged its record owed: `deliver`'s clear would drop the flag)
+        if ans.owed() {
+            reg.shared().take_owed(&mut |t| thread::wake_many(&[t]));
+            ans.clear_owed();
+        }
+    });
+}
+
+/// What a hot call left for the full path (`Answer::gone`, `Answer::release`), finished with **no `OBJ0`** (ORG4, B1; cold: a moved handle whose object has
+/// bindings, a failed copy whose end was destroyed, a close the hot path does not destroy: `ipc::hot::close`). The call's answer becomes the answer of a call
+/// context, and `call_end` is the end of that call: the bindings of the handles it moved end, each reference it could not give back goes on the thread's list of
+/// destructions and is paid a slice at a time with a window between, then the reap of what a close may have ended (EX2, KSC4: a close watch fired), then `notify`.
 #[cold]
 #[inline(never)]
 fn finish_full(ans: &mut Answer) {
-    let units = kcore::object::RELEASE_UNITS;
-    let mut owed = locked_state(|s| {
-        s.objs.absorb_gone(ans);
-        for &o in ans.release().iter() {
-            s.objs.release_bounded(o, units);
+    match super::call::CallCx::new_patient() {
+        Ok(mut cx) => {
+            // (the notes move to the call's own answer, which stays the registry's own kind: the hart's section is kept for the next call)
+            let gone = ans.take_gone();
+            {
+                let mut objs = cx.objs();
+                let mut v = objs.view();
+                for &(o, t, h) in gone.iter() {
+                    v.handle_gone(o, t, h);
+                }
+            }
+            for &o in ans.release().iter() {
+                cx.objs().release_later(o);
+            }
+            super::call::call_end(cx);
         }
-        s.objs.owed() > 0
-    });
-    while owed {
-        crate::irq::window();
-        owed = locked_state(|s| !s.objs.release_step(units));
+        Err(_) => finish_without_cx(ans),
     }
-    if locked_state(|s| {
-        ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
-        s.objs.owed() > 0
-    }) {
-        while locked_state(|s| !s.objs.release_step(units)) {
-            crate::irq::window();
-        }
-    }
-    notify();
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
-    // completed before the call returns (IOMMU6, IOMMU7: `iommu::drain`), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`
+    // completed by the device worker (IOMMU6, IOMMU7, ODV1), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`
     // found the vector still live after a hot close. A switch it makes is seen by `tail`)
     super::calls::cow_sync();
 }
@@ -991,10 +1030,17 @@ fn thread_suspend_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     });
     match r {
         Err(e) => Out::Done(fail(e)),
-        Ok(_) => {
+        Ok(raised) => {
             // (KSC2: the suspend's marks are made; the word of the thread's process moves, and the harts that run a thread of it are kicked)
             if let Some(sp) = super::proc_space(pid) {
                 crate::smp::raise_attention(sp.attention(), pid, true, || ());
+            }
+            if !raised {
+                // (the target was not blocked when it was looked at above, and may have gone on to block since, past its own look at the flag in `suspend_blocks`:
+                // the flag is set now, so a wake makes it look again. Nothing is lost either way: a target that has prepared to block does not sleep, one that is
+                // asleep runs its wait's loop and raises SUSPENDED, one that is running sees the flag at its return to user mode. TTB3: the lock-free suspend
+                // no longer has the big lock's atomicity between its look and the target's sleep)
+                super::wake::wake_id(tid);
             }
             Out::Done(Ok((None, None)))
         }
@@ -1503,9 +1549,19 @@ fn call_wait_reply(
 #[cold]
 #[inline(never)]
 fn call_cold(call: &ksys::Call) -> Reply {
-    let r = super::waits::call_reply(call);
+    let r = match super::call::CallCx::new_patient() {
+        Ok(mut cx) => {
+            let r = super::waits::call_reply(&mut cx, call);
+            super::call::call_end(cx);
+            r
+        }
+        // (the caller's process is being killed while the heap has no room for the call's section: the request is queued and stays so; the call ends with the status)
+        Err(e) => {
+            notify();
+            fail(e)
+        }
+    };
     call_end(thread::current());
-    notify();
     r
 }
 

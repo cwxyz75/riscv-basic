@@ -1,5 +1,5 @@
 //! The in-flight collector's barrier under the checkers (OSP6, OD324; INVARIANTS SW1 and IF1): a pass (`kcore::collect::Pass`, stepped a unit at a
-//! time under the registry's lock, as KSC6's thread steps it) runs while a reader takes handles out of queues and a writer puts one into a queue, on
+//! time over the registry's shared part alone, with no registry lock and no owner, as KSC6's thread steps it, ORG3) runs while a reader takes handles out of queues and a writer puts one into a queue, on
 //! the hot paths (`ipc::hot`, no registry lock).
 //!
 //! The graph: the reader's table holds `qb`; `cb` waits in `qb`'s queue and `xa` in `cb`'s, with no other holder. Both are all in flight: candidates.
@@ -21,10 +21,11 @@
 
 use abi::Handle;
 use kcore::collect::Pass;
+use kcore::dying::Dying;
 use kcore::handle::HandleTable;
 use kcore::ipc::{channel_create, channel_write_from, event_create, hot, Kobjs};
 use kcore::job::Jobs;
-use kcore::object::{ObjId, Shared, SweepStep};
+use kcore::object::{Cx, ObjId, Reach, Shared, SweepStep};
 use kcore::observe::{Answer, View};
 use kcore::sync::{AtomicBool, Ordering};
 use kcore::timer::TimerSet;
@@ -57,7 +58,7 @@ fn read_one(shared: &Shared<kcore::ipc::KObj>, table: &mut HandleTable, ch: Hand
 }
 
 /// The objects every queue names, with their entries.
-fn queued(reg: &Kobjs) -> BTreeMap<ObjId, u32> {
+fn queued(reg: &kcore::object::Registry<kcore::ipc::KObj>) -> BTreeMap<ObjId, u32> {
     let mut q: BTreeMap<ObjId, u32> = BTreeMap::new();
     for &id in reg.live_ids().iter() {
         reg.with_obj(id, |o| {
@@ -69,24 +70,24 @@ fn queued(reg: &Kobjs) -> BTreeMap<ObjId, u32> {
 }
 
 fn model() {
-    let mut reg = Kobjs::new();
-    reg.obs_enable().unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
     let mut jobs = Jobs::new();
     let mut setup = HandleTable::new(16);
-    let (qa, qb) = channel_create(&mut reg, &mut setup).unwrap();
-    let (ca, cb) = channel_create(&mut reg, &mut setup).unwrap();
-    let (xa, xb) = channel_create(&mut reg, &mut setup).unwrap();
-    channel_write_from(&mut reg, &mut setup, ca, b"", &[xa], &mut jobs, None).unwrap();
-    channel_write_from(&mut reg, &mut setup, qa, b"", &[cb], &mut jobs, None).unwrap();
-    setup.close(&mut reg, ca).unwrap();
-    setup.close(&mut reg, xb).unwrap();
+    let (qa, qb) = channel_create(&mut reg.cx(), &mut setup).unwrap();
+    let (ca, cb) = channel_create(&mut reg.cx(), &mut setup).unwrap();
+    let (xa, xb) = channel_create(&mut reg.cx(), &mut setup).unwrap();
+    channel_write_from(&mut reg.cx(), &mut setup, ca, b"", &[xa], &mut jobs, None).unwrap();
+    channel_write_from(&mut reg.cx(), &mut setup, qa, b"", &[cb], &mut jobs, None).unwrap();
+    setup.close(&mut reg.cx(), ca).unwrap();
+    setup.close(&mut reg.cx(), xb).unwrap();
     // (the reader's table takes qb; the writer's has a pair and an event of its own)
     let mut rtable = HandleTable::new(16);
     let e = setup.remove_for_transfer(&mut reg, qb).unwrap();
     let qb = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
     let mut wtable = HandleTable::new(16);
-    let (wa, _wb) = channel_create(&mut reg, &mut wtable).unwrap();
-    let ev = event_create(&mut reg, &mut wtable).unwrap();
+    let (wa, _wb) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
+    let ev = event_create(&mut reg.cx(), &mut wtable).unwrap();
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
     // (the reader starts its reads when the pass has its roots: the window the barrier is for; without the gate the reads are almost always over
@@ -96,15 +97,32 @@ fn model() {
     let first = Arc::new(AtomicBool::new(false));
 
     let collector = {
-        let reg = reg.clone();
+        let shared = shared.clone();
         let rooted = rooted.clone();
         let first = first.clone();
         thread::spawn(move || {
+            // (ORG3: the pass runs over the registry's shared part alone, as the kernel's collector does: its own timers, dying list and answer, no registry
+            // lock and no owner; the reader and the writer run beside it with theirs)
+            let timers = TimerSet::new();
+            let reach = Reach {
+                shared: &shared,
+                timers: &timers,
+                ledger: None,
+                bracket: None,
+            };
+            let mut dying = Dying::new();
+            let mut ans = Answer::new();
+            ans.fit(&shared).unwrap();
+            let mut cx = Cx {
+                reach: &reach,
+                dying: &mut dying,
+                ans: &mut ans,
+            };
             let mut pass = Pass::new();
-            assert!(pass.begin(&mut reg.lock().unwrap()));
+            assert!(pass.begin(&mut cx));
             let mut n = 0;
             loop {
-                let done = matches!(pass.step(&mut reg.lock().unwrap(), 1), SweepStep::Done(_));
+                let done = matches!(pass.step(&mut cx, 1), SweepStep::Done(_));
                 if done || pass.flooding() {
                     rooted.store(true, Ordering::SeqCst);
                 }
@@ -119,6 +137,12 @@ fn model() {
                 n += 1;
                 assert!(n < 200, "a pass does not end");
                 thread::yield_now();
+            }
+            // (what its freeing left owed, paid by the thread that ran it)
+            let mut m = 0;
+            while !cx.release_step(kcore::object::RELEASE_UNITS) {
+                m += 1;
+                assert!(m < 1000);
             }
         })
     };
@@ -206,6 +230,9 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(2);
+        // (ORG2: a call's slots and koids come as tickets with the admission and the observers' record arena starts with 64 records, so a schedule has more atomic steps than
+        // loom's default 1,000 branches: the model is the same, its schedules longer)
+        b.max_branches = 10_000;
         b.check(f);
     }
     #[cfg(shuttle)]
@@ -222,10 +249,11 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
                 11102492361636621194,
                 10407082793478373859,
                 13253303149411875409,
-                // (LGS3 moved the schedules: `fault-takeout-no-shade`'s failing seeds over the immediate credits)
-                5127459472599674118,
-                13242797632617959229,
-                6773961719840609081,
+                // (ORG2 moved the schedules again: `fault-takeout-no-shade`'s failing seeds over the tickets)
+                11447860988153188010,
+                17435449998814111017,
+                5700340170579905917,
+                625873269971715154,
             ],
         );
         shuttle::check_random(move || f(), 1000);

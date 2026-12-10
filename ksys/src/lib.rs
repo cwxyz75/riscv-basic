@@ -25,7 +25,9 @@ mod create;
 mod handles;
 pub use handles::{call_tables, reads_handles_only, Handles, TableNeed};
 mod info;
-pub use info::{info_record, object_get_info_in, InfoCtx, SchedReading};
+pub use info::{
+    info_record, object_get_info_in, object_set_name_in, InfoCtx, NameCtx, SchedReading,
+};
 pub mod iodomain;
 mod job;
 mod lifecycle;
@@ -37,6 +39,7 @@ mod spaces;
 pub use spaces::{
     call_spaces, clone_source, spawn_target, start_target, Held, Owners, SpaceNeed, Spaces,
 };
+pub mod collect;
 pub mod fence;
 pub mod part;
 mod state;
@@ -49,7 +52,7 @@ pub use create::{
     process_create, process_create_build, process_create_charge, process_create_publish,
     process_create_unbuilt, CreateBuilt,
 };
-pub use walks::{copy_sync_all, VmoWalk, WalkEnd};
+pub use walks::{copy_sync_all, MemCtx, VmoWalk, WalkEnd, WithMem};
 pub mod exception;
 pub use job::{job_call, job_ledger_call, job_object_destroyed, job_status, process_left_job};
 pub use lifecycle::{
@@ -95,8 +98,8 @@ pub use wait::{
     futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
     futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
     futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report,
-    pi_lock_rechecking, port_poll_many, port_wait_many_check, port_wait_many_report, signals_of,
-    Call, FutexCheck, FutexFlags, FutexWord, ObjectWait, PiTry, PiWord, RequeueWord, WakeArgs,
+    pi_lock_rechecking, port_poll_many, port_wait_many_check, port_wait_many_report, Call,
+    FutexCheck, FutexFlags, FutexWord, ObjectWait, PiTry, PiWord, RequeueWord, WakeArgs,
     PI_RECHECKS,
 };
 
@@ -141,7 +144,7 @@ pub fn asks_on_refusal(n: usize) -> bool {
 /// [`ASK_ON_REFUSAL`]'s calls asks for a pass and lifts the collector (`Registry::on_refusal`), when garbage may exist. The caller wakes the collector outside the
 /// section if `wake`, and lifts it in the section if `lift`. No wait, no sweep work, no other lock: the registry's flag is set under the lock the section holds.
 pub fn ask_on_refusal(
-    objs: &mut kcore::ipc::Kobjs,
+    objs: &kcore::object::Shared<kcore::ipc::KObj>,
     n: usize,
     status: Option<Status>,
 ) -> kcore::object::Ask {
@@ -163,7 +166,7 @@ pub struct Faults {
 /// takes this context cannot reach the VMO store, the job ledger or the frame database: the kernel runs it holding none of the three memory locks
 /// (`obj_call`). The type is the proof: the host tests build it with no `Mm` at all.
 pub struct ObjCtx<'a> {
-    pub objs: &'a mut Kobjs,
+    pub objs: Kobjs<'a>,
     /// The calling process's table: lookups take no lock, the first change takes its `HT` (`Handles`).
     pub handles: Handles<'a>,
     /// The job the process's new objects are charged to (read only: a call here charges nothing).
@@ -184,7 +187,7 @@ pub struct JobCtx<'a> {
 /// goes through the real `kcore::usercopy` over whatever `PhysMem` the machine has (the direct map in the kernel, a `Vec` on the
 /// host), so pointer rules are the kernel's own rules in both.
 pub struct Ctx<'a, M: PhysMem> {
-    pub objs: &'a mut Kobjs,
+    pub objs: Kobjs<'a>,
     /// The calling process's table (see `ObjCtx::handles`; the kernel's section for these calls takes its `HT` before the locks after it).
     pub handles: Handles<'a>,
     /// The job the process's new objects are charged to (the ledger is `jobs`).
@@ -301,11 +304,11 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         nr::HANDLE_DUPLICATE => ipc_handle_duplicate(a, c),
         nr::HANDLE_REPLACE => ipc_handle_replace(a, c),
         nr::SOCKET_SHUTDOWN | nr::EVENT_SIGNAL | nr::OBJECT_SIGNALS => ipc_simple(n, a, c),
-        nr::TIMER_CANCEL => {
-            status_reply(ipc::timer_cancel_in(c.objs, &c.handles, h(a, 0)).map(|()| (None, None)))
-        }
+        nr::TIMER_CANCEL => status_reply(
+            ipc::timer_cancel_in(&mut c.objs, &c.handles, h(a, 0)).map(|()| (None, None)),
+        ),
         nr::TIMER_TAKE => status_reply(
-            ipc::timer_take_in(c.objs, &c.handles, h(a, 0), &c.timer).map(|n| (Some(n), None)),
+            ipc::timer_take_in(&mut c.objs, &c.handles, h(a, 0), &c.timer).map(|n| (Some(n), None)),
         ),
         _ => return None,
     })
@@ -322,6 +325,8 @@ pub enum LedgerCall {
     StagedWrite { channel: bool, st: Staged },
     /// `job_set_nonpaged` (the syscall number): the ledger set, no user memory.
     Job(usize),
+    /// `memory_pressure_create` (ORG4): a pressure object charged to the caller's job (or the one the call names), for a holder of the root resource.
+    Pressure,
 }
 
 /// The ledger call `n` is, with the bytes the caller staged for a write; `None` when `n` is not one (the call needs memory, or is not this
@@ -343,6 +348,7 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
         (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
         (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
         (nr::JOB_SET_NONPAGED, _) => Some(LedgerCall::Job(n)),
+        (nr::MEMORY_PRESSURE_CREATE, _) => Some(LedgerCall::Pressure),
         _ => None,
     }
 }
@@ -360,6 +366,7 @@ pub fn ledger_call(call: LedgerCall, a: [u64; 6], c: &mut JobCtx<'_>) -> Reply {
             status_reply(socket_write_staged(a, c, st).map(|n| (Some(n as u64), None)))
         }
         LedgerCall::Job(n) => job::job_ledger_call(n, a, c),
+        LedgerCall::Pressure => ipc_pressure(a, c),
     }
 }
 
@@ -386,7 +393,7 @@ fn h(a: &[u64; 6], i: usize) -> Handle {
 fn ipc_handle_close(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     c.handles
         .table()
-        .close_bounded(c.objs, h(a, 0))
+        .close_bounded(&mut c.objs, h(a, 0))
         .map(|_| (None, None))
         .map_err(|e| (e, None, None))
 }
@@ -396,7 +403,7 @@ fn ipc_handle_duplicate(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     let nh = c
         .handles
         .table()
-        .duplicate(c.objs, h(a, 0), Rights(a[1] as u32))
+        .duplicate(&mut c.objs, h(a, 0), Rights(a[1] as u32))
         .map_err(|e| (e, None, None))?;
     Ok((Some(nh.0), None))
 }
@@ -406,7 +413,7 @@ fn ipc_handle_replace(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     let nh = c
         .handles
         .table()
-        .replace(c.objs, h(a, 0), Rights(a[1] as u32))
+        .replace(&mut c.objs, h(a, 0), Rights(a[1] as u32))
         .map_err(|e| (e, None, None))?;
     // (the negative-control kernel loses the wake of the waiters registered through the replaced handle: they must then sleep on, and the test that
     // guards the wake must fail)
@@ -430,12 +437,12 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         // (not reached: `ledger_call_of` decodes only these as `Create`)
         _ => return fail(Status::BadSyscall),
     };
-    let payer = match payer_admit(c.o.objs, &c.o.handles, c.o.job, c.jobs, (a[0], kind)) {
+    let payer = match payer_admit(&c.o.objs, &c.o.handles, c.o.job, c.jobs, (a[0], kind)) {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
     let mut quota = ipc::Quota::new(c.jobs, payer);
-    let (objs, handles) = (&mut *c.o.objs, c.o.handles.table());
+    let (objs, handles) = (&mut c.o.objs, c.o.handles.table());
     let r =
         match n {
             nr::TIMER_CREATE => ipc::timer_create_in(objs, handles, &c.o.timer, &mut quota)
@@ -452,6 +459,31 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     status_reply(r)
 }
 
+/// `memory_pressure_create(resource, job)` (AC4, OD253; ORG4: over the caller's context with no `OBJ0`, as the other creations): the root resource's MANAGE right
+/// (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the job that pays and its policy, then the object. Nothing changes on an error.
+#[inline(never)]
+fn ipc_pressure(a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
+    if let Err(e) = ipc::resource_of(&c.o.objs, &c.o.handles, h(a, 0)) {
+        return fail(e);
+    }
+    let payer = match payer_admit(
+        &c.o.objs,
+        &c.o.handles,
+        c.o.job,
+        c.jobs,
+        (a[1], abi::deny::PRESSURE),
+    ) {
+        Ok(j) => j,
+        Err(e) => return fail(e),
+    };
+    let level = c.jobs.at(|j| j.pressure_shown());
+    let mut quota = ipc::Quota::new(c.jobs, payer);
+    status_reply(
+        ipc::pressure_object_create_in(&mut c.o.objs, c.o.handles.table(), level, &mut quota)
+            .map(|x| (Some(x.0), None)),
+    )
+}
+
 /// `timer_set(timer, ptr, size)` (OF1, OF2): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without SET), then the versioned record (`abi::timer`:
 /// INVALID_ARGS for a size outside it or a bad pointer, NOT_SUPPORTED for a non-zero tail past it), then its fields (INVALID_ARGS for an unknown `flags` bit or
 /// clock), then the subject handle of a CPU clock. Nothing changes on an error; on success whatever armed the timer before is replaced, and its signal and count
@@ -460,7 +492,7 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
 #[inline(never)]
 fn ipc_timer_set<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let r = timer_set_read(a, c)
-        .and_then(|rec| timer_set_apply(c.objs, &c.handles, h(a, 0), &c.timer, rec));
+        .and_then(|rec| timer_set_apply(&mut c.objs, &c.handles, h(a, 0), &c.timer, rec));
     status_reply(r.map(|()| (None, None)))
 }
 
@@ -478,7 +510,7 @@ pub fn timer_set_read<M: PhysMem>(
 ) -> Result<(kcore::timer::Spec, u64), Status> {
     use abi::timer as tm;
     const _: () = assert!(tm::V2_WORDS == 6);
-    ipc::timer_set_check(c.objs, &c.handles, h(a, 0))?;
+    ipc::timer_set_check(&c.objs, &c.handles, h(a, 0))?;
     let raw = read_versioned_in(c.aspace, &mut *c.mem, a[1], a[2], tm::MIN_BYTES, tm::BYTES)?;
     let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     if w(4) & !tm::FLAGS_KNOWN != 0 {
@@ -511,7 +543,7 @@ pub fn timer_set_apply(
 /// Nothing is charged, reserved or made: it is the first of a call's charge checks. The [`Payer`] it returns is what the call's charges take (`ipc::Quota::new`,
 /// T329), so a creating call cannot charge without it.
 pub fn payer_admit(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &dyn Lookup,
     own: JobId,
     jobs: &mut dyn JobsAt,
@@ -533,26 +565,26 @@ fn ipc_socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 
 fn socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<usize, Status> {
     let len = a[2] as usize;
-    ipc::socket_write_check(c.objs, &c.handles, h(a, 0), len)?;
+    ipc::socket_write_check(&c.objs, &c.handles, h(a, 0), len)?;
     let data = copy_from_user_in(c.aspace, &mut *c.mem, a[1], len)?;
-    ipc::socket_write_in(c.objs, &c.handles, h(a, 0), &data, c.mem.ledger())
+    ipc::socket_write_in(&mut c.objs, &c.handles, h(a, 0), &data, c.mem.ledger())
 }
 
 /// `socket_write` with its bytes staged (T215, T304): the same checks and write as [`socket_write`], over the ledger alone.
 #[inline(never)]
 fn socket_write_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<usize, Status> {
-    ipc::socket_write_check(c.o.objs, &c.o.handles, h(a, 0), a[2] as usize)?;
-    ipc::socket_write_in(c.o.objs, &c.o.handles, h(a, 0), &st.data, c.jobs)
+    ipc::socket_write_check(&c.o.objs, &c.o.handles, h(a, 0), a[2] as usize)?;
+    ipc::socket_write_in(&mut c.o.objs, &c.o.handles, h(a, 0), &st.data, c.jobs)
 }
 
 #[inline(never)]
 fn ipc_socket_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let (claim, n) = match socket_read_copy(a, c) {
         Ok((claim, n, false)) => (claim, n),
-        Ok((claim, n, true)) => return defer_socket_read(c.objs, &mut c.deferred, a, claim, n),
+        Ok((claim, n, true)) => return defer_socket_read(&c.objs, &mut c.deferred, a, claim, n),
         Err(e) => return fail(e),
     };
-    match commit_socket(c.objs, &c.handles, c.mem.ledger(), h(a, 0), &claim, n) {
+    match commit_socket(&mut c.objs, &c.handles, c.mem.ledger(), h(a, 0), &claim, n) {
         Committed::Done(r) => r,
         // (not reached: the object lock was held from the claim to here)
         Committed::Moved => fail(Status::BadState),
@@ -570,7 +602,7 @@ fn socket_read_copy<M: PhysMem>(
     c: &mut Ctx<'_, M>,
 ) -> Result<(ipc::ReadClaim, usize, bool), Status> {
     let max = a[2] as usize;
-    let (claim, n) = ipc::socket_claim(c.objs, &c.handles, h(a, 0), max)?;
+    let (claim, n) = ipc::socket_claim(&c.objs, &c.handles, h(a, 0), max)?;
     verify_writable_in(c.aspace, &mut *c.mem, a[1], n)?;
     if c.defer_out && n >= OUTSIDE_COPY_MIN {
         return Ok((claim, n, true));
@@ -589,7 +621,7 @@ fn socket_copy_out<M: PhysMem>(
     at: u64,
 ) -> Result<(), Status> {
     // (copied under the end's lock: the destination was checked writable before the claim, so the copy does not wait)
-    ipc::claimed_stream(c.objs, claim, n, |x, y| {
+    ipc::claimed_stream(&c.objs, claim, n, |x, y| {
         copy_to_user_in(c.aspace, &mut *c.mem, at, x)?;
         copy_to_user_in(c.aspace, &mut *c.mem, at + x.len() as u64, y)
     })
@@ -599,7 +631,7 @@ fn socket_copy_out<M: PhysMem>(
 /// A big socket read left for the caller to copy out with the object lock let go (T215): the claimed bytes copied into `deferred`.
 #[inline(never)]
 fn defer_socket_read(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     deferred: &mut Option<Deferred>,
     a: &[u64; 6],
     claim: ipc::ReadClaim,
@@ -629,7 +661,7 @@ fn defer_socket_read(
 #[inline(never)]
 fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     // (these calls only look handles up: `reads_handles_only`, no `HT` is held)
-    let (objs, handles) = (&mut *c.objs, &c.handles);
+    let (objs, handles) = (&mut c.objs, &c.handles);
     match n {
         nr::SOCKET_SHUTDOWN => ipc::socket_shutdown(objs, handles, h(a, 0))
             .map(|()| (None, None))
@@ -668,7 +700,7 @@ fn ipc_port_queue(
 /// A port's bind, re-arm, unbind and queue: each charges or credits a binding or a packet, and prunes (and credits) the bindings whose object has gone.
 #[inline(never)]
 fn ipc_port(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
-    let (objs, handles, jobs) = (&mut *c.o.objs, c.o.handles.table(), &mut *c.jobs);
+    let (objs, handles, jobs) = (&mut c.o.objs, c.o.handles.table(), &mut *c.jobs);
     let r = match n {
         nr::PORT_BIND => {
             ipc::port_bind_flags_in(objs, handles, h(a, 0), h(a, 1), a[2], a[3], a[4], jobs)
@@ -721,7 +753,7 @@ fn channel_write_checks(a: &[u64; 6], handles: &dyn Lookup) -> Result<(usize, us
 fn channel_write_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<(), Status> {
     channel_write_checks(a, &c.o.handles)?;
     ipc::channel_write_in(
-        c.o.objs,
+        &mut c.o.objs,
         c.o.handles.table(),
         h(a, 0),
         &st.data,
@@ -735,7 +767,7 @@ fn channel_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Sta
     let (nbytes, nhandles) = channel_write_checks(a, &c.handles)?;
     let (data, raw) = message_in(a, c, nbytes, nhandles)?;
     ipc::channel_write_in(
-        c.objs,
+        &mut c.objs,
         c.handles.table(),
         h(a, 0),
         &data,
@@ -758,7 +790,7 @@ fn ipc_channel_read<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> R
         max_handles.min(MAX_MSG_HANDLES),
     );
     read_message(
-        c.objs,
+        &mut c.objs,
         c.handles.table(),
         c.aspace,
         &mut *c.mem,

@@ -39,6 +39,65 @@ pub enum Subject {
     Process(ClockTag),
 }
 
+/// Whose alarm a hart's charge found passed (K19, P17): at most two subjects (the running thread and its process), and `all` when a third came or when the
+/// cause is not a charge (a batch that was full, an alarm set past an already reached clock, a hart going offline): the timer interrupt then takes every
+/// bucket of the CPU list rather than the ones the subjects hash to. No allocation: two words and a flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuHits {
+    subs: [Option<Subject>; 2],
+    all: bool,
+}
+
+impl CpuHits {
+    /// No hit.
+    pub const NONE: CpuHits = CpuHits {
+        subs: [None; 2],
+        all: false,
+    };
+
+    /// A hit of no subject in particular: every bucket is looked at.
+    pub const fn all() -> CpuHits {
+        CpuHits {
+            subs: [None; 2],
+            all: true,
+        }
+    }
+
+    /// Is there a hit at all?
+    pub fn any(&self) -> bool {
+        self.all || self.subs.iter().any(Option::is_some)
+    }
+
+    /// Does the hit name no subject, so that every bucket must be looked at?
+    pub fn scan_all(&self) -> bool {
+        self.all
+    }
+
+    /// The subjects named (at most two).
+    pub fn subjects(&self) -> impl Iterator<Item = Subject> + '_ {
+        self.subs.iter().flatten().copied()
+    }
+
+    /// Record a subject whose alarm passed (a third sets `all`).
+    pub fn add(&mut self, s: Subject) {
+        if self.subs.iter().flatten().any(|&x| x == s) {
+            return;
+        }
+        match self.subs.iter_mut().find(|x| x.is_none()) {
+            Some(slot) => *slot = Some(s),
+            None => self.all = true,
+        }
+    }
+
+    /// Fold another hart's hit in.
+    pub fn merge(&mut self, o: CpuHits) {
+        self.all |= o.all;
+        for s in o.subs.into_iter().flatten() {
+            self.add(s);
+        }
+    }
+}
+
 /// Names one process's record in the [`ClockTable`]: the slot and the generation of its use (0 is no clock). A tag whose slot has been reused is stale, and every
 /// call that takes one answers as for a process that is gone.
 pub type ClockTag = u32;

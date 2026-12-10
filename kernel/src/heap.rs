@@ -1069,15 +1069,19 @@ pub mod faultalloc {
 /// (the leaf's floor), and the `fault-alloc` sweep does not fail them.
 /// Each use is counted by the docs check
 /// (`scripts/check_docs.py`), so the class cannot grow silently.
+#[track_caller]
 pub fn nofail<R>(f: impl FnOnce() -> R) -> R {
-    // (the hart is the one the section starts on, and the count is put back on the same record: every use of `nofail` but the boot's is with interrupts
-    // already off, under the object lock or a scheduler lock, so the thread does not move; where it could, the count only stays a little off on the hart
-    // it started on, which is the lenient side)
-    let me = crate::percpu::this();
-    me.nofail_depth.fetch_add(1, Ordering::Relaxed);
-    let r = f();
-    me.nofail_depth.fetch_sub(1, Ordering::Relaxed);
-    r
+    // (interrupts off for the whole of `f`, so that the count is this hart's and no switch can come inside it: `irq::off` makes the switch a wake asked for at
+    // *its* end, a preempt point, and a thread that is switched away with the count raised leaves the next thread on this hart in class N with it (smoke 4:
+    // the collector's wakes made `thread::wake_many`, whose `irq::off` switched inside the scope, and a user program's 16 KiB `vmo_read` was class N). The
+    // switch point asserts the count is zero, `reschedule`. Already off, as at every use but a few: this is a no-op.)
+    irq::off(|| {
+        let me = crate::percpu::this();
+        me.nofail_depth.fetch_add(1, Ordering::Relaxed);
+        let r = f();
+        me.nofail_depth.fetch_sub(1, Ordering::Relaxed);
+        r
+    })
 }
 
 /// Run `f`, which may ask the heap for a block above the stated order (`kcore::chunkvec::BLOCK_ORDER`, OD227 point 7): a buffer that lives for

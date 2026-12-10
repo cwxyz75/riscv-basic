@@ -87,12 +87,12 @@ fn job_create<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
-    let parent = ipc::job_of(c.objs, &c.handles, Handle(a[0]), Rights::MANAGE)?;
+    let parent = ipc::job_of(&c.objs, &c.handles, Handle(a[0]), Rights::MANAGE)?;
     // (JBO1: the child's object counts in the parent from here; the caller's `HT` holds the parent's handle, so its object is alive for the reference)
-    ipc::job_direct_up(c.objs, c.mem.ledger().heads(), parent)?;
+    ipc::job_direct_up(&mut c.objs, c.mem.ledger().heads(), parent)?;
     let r = job_admit_make(a, c, parent);
     if r.is_err() {
-        ipc::job_direct_down(c.objs, c.mem.ledger().heads(), parent);
+        ipc::job_direct_down(&mut c.objs, c.mem.ledger().heads(), parent);
     }
     r
 }
@@ -130,7 +130,7 @@ fn job_make<M: PhysMem>(
     c.job_sched.reset(id.index()); // (the slot may have been used before)
     c.mem.ledger().at(|j| c.job_sched.sync_budgets(j));
     match ipc::job_object_create(
-        c.objs,
+        &mut c.objs,
         c.handles.table(),
         id,
         Rights::JOB,
@@ -180,8 +180,13 @@ pub fn job_object_destroyed(
     jobs: &mut dyn kcore::job::JobsAt,
     j: &ipc::JobObj,
 ) {
-    if let Some(end) = ipc::job_object_gone(&mut us.objs, jobs, j) {
-        let _ = us.ktable.close_bounded(&mut us.objs, end);
+    if let Some(end) =
+        ipc::job_object_gone(&mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec), jobs, j)
+    {
+        let _ = us
+            .ktable
+            .lock()
+            .close_bounded(&mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec), end);
     }
 }
 
@@ -190,8 +195,8 @@ pub fn job_object_destroyed(
 /// while it or any ancestor has it set. The handles are checked in that order, and nothing changes on an error; setting it again changes nothing.
 #[inline(never)]
 fn job_set_nonpaged(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
-    ipc::swap_of(c.o.objs, &c.o.handles, Handle(a[0]))?;
-    let job = ipc::job_of(c.o.objs, &c.o.handles, Handle(a[1]), JobRights::SET_LIMITS)?;
+    ipc::swap_of(&c.o.objs, &c.o.handles, Handle(a[0]))?;
+    let job = ipc::job_of(&c.o.objs, &c.o.handles, Handle(a[1]), JobRights::SET_LIMITS)?;
     c.jobs.at(|j| j.set_nonpaged(job)).map_err(job_status)
 }
 
@@ -200,7 +205,7 @@ fn job_set_nonpaged(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
 /// is not undone (later charges fail until it is back under).
 #[inline(never)]
 fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
-    let job = ipc::job_of(c.objs, &c.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
+    let job = ipc::job_of(&c.objs, &c.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
     let limits = read_limits(c, a[1], a[2])?;
     c.mem
         .ledger()

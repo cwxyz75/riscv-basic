@@ -9,6 +9,22 @@ use super::*;
 /// before the ledger's gate (a timer's room in the queues is reserved before its charge, and its object taken after it: OSP4 part 2).
 type KQueue = klock::Spin<kcore::timer::HartQueue, crate::bkl::Machine>;
 
+/// One bucket of the CPU-clock timer list under its `CPUTIMERS` (class `Cputimers`, instance = bucket; K19): after a timer's `OBJ` and its hart's `TIMERQ`,
+/// before `AS`; under it the scheduler's alarm (`TT`, `RQ`) is written. Never two held.
+type KCpuBucket = klock::Spin<kcore::timer::CpuBucket, crate::bkl::Machine>;
+
+/// The CPU list's buckets (K19), each reserved at boot for the cap spread over them.
+struct KCpuLocks(alloc::boxed::Box<[KCpuBucket]>);
+
+impl kcore::timer::CpuLocks for KCpuLocks {
+    fn with(&self, bucket: usize, f: &mut dyn FnMut(&mut kcore::timer::CpuBucket)) {
+        if let Some(l) = self.0.get(bucket) {
+            let mut g = l.lock();
+            f(&mut g);
+        }
+    }
+}
+
 /// The machine's timer queues, one per started hart.
 struct KQueues(alloc::boxed::Box<[KQueue]>);
 
@@ -37,7 +53,7 @@ fn queues() -> Option<&'static kcore::timer::Queues> {
 
 /// Give the registry the queues of every hart that was started, and the CPU clocks (boot, with the user state, after the secondaries are up).
 #[allow(clippy::expect_used)] // INVARIANT: boot only, before any timer is made
-pub(super) fn init(objs: &mut ipc::Kobjs) {
+pub(super) fn init(reg: &mut kcore::object::Registry<ipc::KObj>) {
     let harts = crate::smp::started().max(1);
     let locks: alloc::boxed::Box<[KQueue]> = (0..harts)
         .map(|h| {
@@ -51,17 +67,31 @@ pub(super) fn init(objs: &mut ipc::Kobjs) {
     let qs = alloc::sync::Arc::new(kcore::timer::Queues::new(alloc::boxed::Box::new(KQueues(
         locks,
     ))));
-    // (OSP5: the hot calls' set shares the queues: a hot `timer_create` enters its timer, a hot close takes it out)
-    super::hot::set_timer_queues(alloc::sync::Arc::clone(&qs));
+    let buckets: alloc::boxed::Box<[KCpuBucket]> = (0..kcore::timer::CPU_BUCKETS)
+        .map(|b| {
+            klock::Spin::new(
+                klock::Class::Cputimers,
+                u32::try_from(b).unwrap_or(u32::MAX),
+                kcore::timer::CpuBucket::with_room(kcore::timer::CPU_BUCKET_ROOM),
+            )
+        })
+        .collect();
+    let cpu = alloc::sync::Arc::new(kcore::timer::CpuTimers::new(alloc::boxed::Box::new(
+        KCpuLocks(buckets),
+    )));
+    // (OSP5: the hot calls' set shares the queues: a hot `timer_create` enters its timer, a hot close takes it out; K19: and the CPU list, which the timer
+    // interrupt's CPU expiry reaches through it)
+    super::hot::set_timer_queues(alloc::sync::Arc::clone(&qs), alloc::sync::Arc::clone(&cpu));
+    reg.timers.set_cpu_timers(cpu);
     let kept = alloc::sync::Arc::clone(&qs);
     TIMER_QUEUES.store(
         alloc::sync::Arc::into_raw(kept).cast_mut(),
         Ordering::Release,
     );
-    objs.timers
+    reg.timers
         .set_queues(qs)
         .expect("the timer queues, before any timer");
-    objs.timers.set_cpu_source(crate::thread::cpu_source()); // (OF2)
+    reg.timers.set_cpu_source(crate::thread::cpu_source()); // (OF2)
 }
 
 /// Is a timer on `hart` due at `now`? Two loads, no lock; false before the user state exists.
@@ -89,14 +119,8 @@ pub fn tick(hart: usize, now: u64) {
     // `need_resched`: this runs inside the timer interrupt, which must reach its own scheduler step on this hart and, in a window's nested trap, never
     // switches.)
     let popped = popped.get(..k).unwrap_or(&[]);
-    // (no view: the hart's interrupt answer missing, a defect a debug build asserts: the popped timers are raised under the object lock rather than
-    // dropped, OSP7 review finding 10)
-    let n =
-        super::wake::with_irq_view(|v| ipc::timers_raise_in(v, popped, now)).unwrap_or_else(|| {
-            crate::bkl::in_trap(|| {
-                with_state(|s| ipc::timers_raise_settled(&mut s.objs, popped, now))
-            })
-        });
+    // (no view: the hart's interrupt answer missing, a defect `with_irq_view` asserts in a debug build: F1, the fallback that raised under `OBJ0` is gone)
+    let n = super::wake::with_irq_view(|v| ipc::timers_raise_in(v, popped, now)).unwrap_or(0);
     if n > 0 {
         TICK_RAISES.fetch_add(n as u64, Ordering::Relaxed);
         // (a count for the boot self-test: which hart the expiry ran on)
@@ -109,13 +133,13 @@ pub fn tick(hart: usize, now: u64) {
 /// The timers the tick raised with no object lock, since boot (`debug_stat` 346, OSP7).
 pub static TICK_RAISES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// The CPU timers' tick (OF2): this hart's charge found a thread's or a process's CPU clock at its alarm. Under the object lock, taken and let go by hand
-/// (not `bkl::section`: the end of an outermost one is a preemption point, and this is the timer interrupt; the CPU list is the registry's, so this rare
-/// expiry keeps the object lock, OSP7), the timers on CPU clocks whose deadline has been reached fire (at most one batch), each raised under its own `OBJ`,
-/// their waiters woken in the same section; a full batch means more may be due, and the hart's hit is raised again so that its next event is now.
-pub fn cpu_tick(hart: usize) {
-    // (the work of no thread: not charged to the thread the hart runs, `debug_stat` 348)
-    let n = crate::bkl::in_trap_uncharged(|| with_state(|s| ipc::cpu_timers_expire(&mut s.objs)));
+/// The CPU timers' tick (OF2, K19): this hart's charge found the CPU clocks of the subjects in `hits` at their alarms. **No `OBJ0`**: the buckets of the CPU
+/// list those subjects hash to are taken one at a time (`CPUTIMERS`; every bucket if the hit names no subject), the timers whose clocks have reached their
+/// deadlines fire (at most one batch), each raised under its own `OBJ` through the hart's interrupt answer, as the monotonic tick's are, and their waiters woken
+/// after the locks. A full batch means more may be due, and the hart's hit is raised again (naming no subject) so that its next event is now.
+pub fn cpu_tick(hart: usize, hits: kcore::cpuclock::CpuHits) {
+    // (no view: the hart's interrupt answer missing, a defect a debug build asserts: nothing is armed before the user state exists)
+    let n = super::wake::with_irq_view(|v| ipc::cpu_timers_expire_in(v, hits)).unwrap_or(0);
     if n > 0 {
         crate::percpu::hart(hart)
             .timer_fired
@@ -139,8 +163,9 @@ pub fn evacuate(from: usize) -> usize {
     else {
         return 0; // (the last online hart cannot go offline: nothing to do)
     };
+    // (F3: no `OBJ0`: each timer under its own `OBJ`, one queue's `TIMERQ` at a time, through the hart's view)
     let left =
-        crate::bkl::ensure(|| with_state(|s| ipc::timers_migrate(&s.objs, from, to, BUDGET)));
+        super::wake::with_irq_view(|v| ipc::timers_migrate_in(v, from, to, BUDGET)).unwrap_or(0);
     crate::smp::send_ipi(to, crate::percpu::IPI_RESCHED);
     left
 }
@@ -156,7 +181,12 @@ pub mod probe {
         let env = crate::thread::timer_env(abi::syscall::TIMER_CREATE);
         locked_state(|s| {
             with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
-                ipc::timer_create_in(&mut s.objs, &mut s.ktable, &env, q)
+                ipc::timer_create_in(
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
+                    &mut s.ktable.lock(),
+                    &env,
+                    q,
+                )
             })
         })
     }
@@ -176,7 +206,15 @@ pub mod probe {
                 period,
                 slack: Some(0),
             };
-            locked_state(|s| ipc::timer_set_in(&mut s.objs, &s.ktable, t, &env, (spec, 0)))?;
+            locked_state(|s| {
+                ipc::timer_set_in(
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
+                    &s.ktable,
+                    t,
+                    &env,
+                    (spec, 0),
+                )
+            })?;
             crate::thread::program_timer();
             Ok(env.hart)
         })
@@ -200,7 +238,15 @@ pub mod probe {
                 period: 0,
                 slack: Some(0),
             };
-            locked_state(|s| ipc::timer_set_cpu_in(&mut s.objs, &s.ktable, t, spec, subject))?;
+            locked_state(|s| {
+                ipc::timer_set_cpu_in(
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
+                    &s.ktable,
+                    t,
+                    spec,
+                    subject,
+                )
+            })?;
             crate::thread::timer_call_done();
             Ok(())
         })
@@ -210,7 +256,14 @@ pub mod probe {
     pub fn take(t: Handle) -> Result<u64, abi::status::Status> {
         crate::irq::off(|| {
             let env = crate::thread::timer_env(abi::syscall::TIMER_TAKE);
-            let n = locked_state(|s| ipc::timer_take_in(&mut s.objs, &s.ktable, t, &env))?;
+            let n = locked_state(|s| {
+                ipc::timer_take_in(
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
+                    &s.ktable,
+                    t,
+                    &env,
+                )
+            })?;
             crate::thread::program_timer();
             Ok(n)
         })
@@ -220,7 +273,7 @@ pub mod probe {
     pub fn homed_on(t: Handle) -> Option<usize> {
         locked_state(|s| {
             let (_, hart) = ipc::resolve_with(
-                &s.objs,
+                &s.reg,
                 &s.ktable,
                 t,
                 Some(abi::info::kind::TIMER),
@@ -238,7 +291,7 @@ pub mod probe {
     /// Is `t` signalled?
     pub fn signalled(t: Handle) -> bool {
         locked_state(|s| {
-            ipc::signals_of(&s.objs, &s.ktable, t).is_ok_and(|v| v & abi::signals::SIGNALED != 0)
+            ipc::signals_of(&s.reg, &s.ktable, t).is_ok_and(|v| v & abi::signals::SIGNALED != 0)
         })
     }
 

@@ -83,14 +83,17 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
     let mut io = Host::with_world(&iomem, world);
     let mut masks: BTreeMap<u64, (ObjId, u32)> = BTreeMap::new(); // what each registered thread waits for
     for t in 1..=WAITERS {
-        io.w.objs.obs_admit(t).map_err(|_| "admit".to_string())?;
+        io.w.objs
+            .cx()
+            .obs_admit(t)
+            .map_err(|_| "admit".to_string())?;
     }
     // a handle to the root job, to give the job calls something to act on (the generator never closes it or sets limits on it)
     let jh = {
         let mut q = Quota::new(&mut io.w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
 
         ipc::job_object_create(
-            &mut io.w.objs,
+            &mut io.w.objs.cx(),
             &mut io.w.handles,
             JobId::ROOT,
             Rights::JOB,
@@ -209,15 +212,18 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
                 .collect();
             if let Some(&p) = ports.get(i / 5 % ports.len().max(1)) {
                 if i % 10 == 2 {
-                    if let Ok(Some((key, seen))) =
-                        ipc::port_poll_in(&mut io.w.objs, &io.w.handles, Handle(p), &mut io.w.jobs)
-                    {
+                    if let Ok(Some((key, seen))) = ipc::port_poll_in(
+                        &mut io.w.objs.cx(),
+                        &io.w.handles,
+                        Handle(p),
+                        &mut io.w.jobs,
+                    ) {
                         if seen == 0 {
                             return Err(format!("seed {seed}, call {i}: a poll of port {p} delivered key {key} with no signal"));
                         }
                     }
                 } else if let Ok(got) = ipc::port_poll_many_in(
-                    &mut io.w.objs,
+                    &mut io.w.objs.cx(),
                     &io.w.handles,
                     Handle(p),
                     &mut io.w.jobs,
@@ -262,16 +268,16 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
     cleanup_keep(&mut io.w);
     check_waits(&mut io.w, &mut masks, seed, calls)?;
     for t in 1..=WAITERS {
-        io.w.objs.obs_retire(t);
+        io.w.objs.cx().obs_retire(t);
     }
     io.w.objs
         .obs_audit()
         .map_err(|e| format!("seed {seed}, after the waiters left: {e}"))?;
     io.w.job = JobId::ROOT;
     // (every handle closed and the sweep run, the dead domains are destroyed before the baseline counts the frames)
-    io.w.handles.drain(&mut io.w.objs);
+    io.w.handles.drain(&mut io.w.objs.cx());
     cleanup(&mut io.w);
-    io.w.objs.sweep(&[]);
+    io.w.objs.cx().sweep(&[]);
     cleanup(&mut io.w);
     io.settle_domains();
     let st = io.store.stats();
@@ -305,7 +311,7 @@ fn check_waits(
     seed: u64,
     i: usize,
 ) -> Result<(), String> {
-    let woken = drain_answer(&mut w.objs);
+    let woken = drain_answer(&mut w.objs.cx());
     for t in &woken {
         let Some((obj, mask)) = masks.remove(t) else {
             return Err(format!(
@@ -372,6 +378,7 @@ fn check_waits(
         let mask = 1u32 << (next() % 4);
         if ipc::signals_of_object(&w.objs, obj).is_some_and(|s| s & mask == 0) {
             w.objs
+                .cx()
                 .obs_register(
                     t,
                     obj,

@@ -3,17 +3,16 @@
 #![cfg(not(any(loom, shuttle)))]
 use abi::rights::Rights;
 use kcore::hview::{CellDir, Lookup};
-use kcore::ipc::{event_create, Kobjs};
+use kcore::ipc::{event_create, KOwned};
 use klock::htcell::HtCell;
 use klock::htdir::Dir;
 use std::sync::Once;
 
 /// A registry over the kernel's kind of store of slots (OSP4), on the hook machine.
-fn objs() -> Kobjs {
-    Kobjs::with_cells(std::sync::Arc::new(klock::objcells::SpinCells::<
-        kcore::ipc::KObj,
-        klock::aslock::HookMachine,
-    >::new()))
+fn objs() -> KOwned {
+    KOwned::with(kcore::object::Registry::with_cells(std::sync::Arc::new(
+        klock::objcells::SpinCells::<kcore::ipc::KObj, klock::aslock::HookMachine>::new(),
+    )))
 }
 
 /// The kernel's domain, installed once for this binary (one participant: the host's hart 0). Every test below runs on whichever thread, all of them as hart 0
@@ -154,14 +153,14 @@ fn a_cell_looks_up_with_no_lock_and_a_change_goes_through_the_lock() {
     assert_eq!(cell.pid(), 7);
     let h = {
         let mut t = cell.lock();
-        event_create(&mut reg, &mut t).unwrap()
+        event_create(&mut reg.cx(), &mut t).unwrap()
     };
     // (no lock held here: a lookup is a read of the published cell)
     let e = Lookup::get(&cell, h).unwrap();
     assert_eq!(e.rights, Rights::EVENT);
     {
         let mut t = cell.lock();
-        t.close(&mut reg, h).unwrap();
+        t.close(&mut reg.cx(), h).unwrap();
     }
     assert_eq!(Lookup::get(&cell, h), Err(abi::status::Status::BadHandle));
     assert_eq!(Lookup::id(&cell), {
@@ -219,13 +218,13 @@ fn a_lookup_under_the_held_lock_answers_as_the_cells_do() {
     let cell = HtCell::standalone(5, 16);
     let (live, closed, stale) = {
         let mut t = cell.lock();
-        let live = event_create(&mut reg, &mut t).unwrap();
-        let closed = event_create(&mut reg, &mut t).unwrap();
-        t.close(&mut reg, closed).unwrap();
-        let stale = event_create(&mut reg, &mut t).unwrap();
-        t.close(&mut reg, stale).unwrap();
+        let live = event_create(&mut reg.cx(), &mut t).unwrap();
+        let closed = event_create(&mut reg.cx(), &mut t).unwrap();
+        t.close(&mut reg.cx(), closed).unwrap();
+        let stale = event_create(&mut reg.cx(), &mut t).unwrap();
+        t.close(&mut reg.cx(), stale).unwrap();
         // (the slot of the stale handle is used again: its generation moved on)
-        let _again = event_create(&mut reg, &mut t).unwrap();
+        let _again = event_create(&mut reg.cx(), &mut t).unwrap();
         (live, closed, stale)
     };
     let cases = [

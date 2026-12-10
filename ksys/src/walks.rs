@@ -223,9 +223,32 @@ pub fn snapshot_walk_begin<M: PhysMem, X: Machine>(
     );
 }
 
+/// What the walks that hold no address space need of a call's context: its memory (the VMOs by family, the ledger and the frames). `PCtx` has it with the
+/// rest of a process call's; [`MemCtx`] has nothing else (ORG4: the copy sync's sections take no object, no process table and no space).
+pub trait WithMem<M: PhysMem> {
+    fn mem_mut(&mut self) -> &mut dyn MemAccess<M>;
+}
+
+impl<M: PhysMem, X: Machine> WithMem<M> for PCtx<'_, M, X> {
+    fn mem_mut(&mut self) -> &mut dyn MemAccess<M> {
+        &mut *self.mem
+    }
+}
+
+/// A walk's context with **nothing but the memory**: no objects, no process table, no address space (the copy sync's begin, next and end sections).
+pub struct MemCtx<'a, M: PhysMem> {
+    pub mem: &'a mut dyn MemAccess<M>,
+}
+
+impl<M: PhysMem> WithMem<M> for MemCtx<'_, M> {
+    fn mem_mut(&mut self) -> &mut dyn MemAccess<M> {
+        &mut *self.mem
+    }
+}
+
 /// `walk_next` in a call's context (a section that holds no `AS`).
-pub fn walk_next_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &mut VmoWalk) -> WalkStep {
-    walk_next(&mut *c.mem, w)
+pub fn walk_next_in<M: PhysMem>(c: &mut impl WithMem<M>, w: &mut VmoWalk) -> WalkStep {
+    walk_next(c.mem_mut(), w)
 }
 
 /// `walk_visit` in a call's context (a section that holds `v.owner`'s space alone).
@@ -240,8 +263,8 @@ pub fn walk_visit_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &VmoWalk
 }
 
 /// `walk_end` in a call's context (a section that holds no `AS`).
-pub fn walk_end_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &VmoWalk) {
-    walk_end(&mut *c.mem, w);
+pub fn walk_end_in<M: PhysMem>(c: &mut impl WithMem<M>, w: &VmoWalk) {
+    walk_end(c.mem_mut(), w);
 }
 
 /// The copy-on-write sync's section that begins a walk (T335 slice E, OD285): under the family's lock alone (the family of VMO id `fam`), take the next
@@ -262,13 +285,13 @@ pub fn copy_next<M: PhysMem>(
 }
 
 /// `copy_next` in a call's context (a section that holds no `AS`).
-pub fn copy_next_in<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+pub fn copy_next_in<M: PhysMem>(
+    c: &mut impl WithMem<M>,
     (fam, tid): (u64, u64),
     cursor: &mut usize,
     w: &mut VmoWalk,
 ) -> CopyNext {
-    copy_next(&mut *c.mem, fam, (tid, cursor), w)
+    copy_next(c.mem_mut(), fam, (tid, cursor), w)
 }
 
 /// Thread `tid`'s whole copy sync of the family of `fam` in one section that holds every space it may visit (the host tests' one-go form of what the

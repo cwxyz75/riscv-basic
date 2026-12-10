@@ -18,7 +18,7 @@
 use abi::syscall as nr;
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
-use kcore::ipc::{self, Kobjs, Quota};
+use kcore::ipc::{self, Quota};
 use kcore::job::JobId;
 use kcore::pagetable::{PageTable, Translation};
 use kcore::usercopy::{copy_from_user, copy_to_user};
@@ -145,7 +145,7 @@ impl Machine for Harts {
 }
 
 struct World {
-    objs: Kobjs,
+    objs: kcore::ipc::KOwned,
     procs: ksys::ProcTable,
     mm: Mm<FakeMem>,
     vmos: Vmos,
@@ -170,6 +170,8 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,
@@ -206,7 +208,7 @@ fn world(skip_remote: bool) -> (World, u64) {
     };
     let p = w.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
-        &mut w.objs,
+        &mut w.objs.cx(),
         p.handles.held_mut(),
         2,
         false,
@@ -224,7 +226,7 @@ impl World {
             .unwrap();
         let p = self.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_in(
-            &mut self.objs,
+            &mut self.objs.cx(),
             p.handles.held_mut(),
             id,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -235,7 +237,7 @@ impl World {
     fn call(&mut self, n: usize, a: [u64; 6]) {
         let mut c = PCtx {
             spaces: &mut ksys::Spaces::every(&self.procs).unwrap(),
-            objs: &mut self.objs,
+            objs: self.objs.cx(),
             procs: &mut self.procs,
             me: 1,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -610,7 +612,7 @@ impl World {
             .unwrap();
         let p = self.procs.get_mut(&1).unwrap();
         let h = ipc::vmo_object_create_in(
-            &mut self.objs,
+            &mut self.objs.cx(),
             p.handles.held_mut(),
             id,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -622,7 +624,7 @@ impl World {
     fn try_call(&mut self, n: usize, a: [u64; 6]) -> Result<(), abi::status::Status> {
         let mut c = PCtx {
             spaces: &mut ksys::Spaces::every(&self.procs).unwrap(),
-            objs: &mut self.objs,
+            objs: self.objs.cx(),
             procs: &mut self.procs,
             me: 1,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -664,17 +666,15 @@ impl World {
         let p = self.procs.get_mut(&1).unwrap();
         p.handles
             .held_mut()
-            .close(&mut self.objs, abi::Handle(h))
+            .close(&mut self.objs.cx(), abi::Handle(h))
             .unwrap();
-        let mut dead = self.objs.drain_dead();
-        for o in dead.drain_all() {
+        while let Some(o) = self.objs.cx().take_cleanup() {
             if let ipc::KObj::Vmo(id) = o {
                 let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
             }
         }
-        self.objs.recycle(dead);
-        let n = self.objs.take_notify();
-        self.objs.recycle_notify(n);
+        let n = self.objs.cx().take_notify();
+        self.objs.cx().recycle_notify(n);
     }
 }
 

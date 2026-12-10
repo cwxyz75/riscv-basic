@@ -6,7 +6,6 @@ use abi::signals;
 use abi::status::Status;
 use abi::syscall as nr;
 use kcore::handle::HandleTable;
-use kcore::ipc::Kobjs;
 use kcore::job::{JobId, Jobs, Resource};
 use ksys::{
     ledger_call, ledger_call_of, obj_call, Faults, JobCtx, LedgerCall, ObjCtx, Reply, Staged,
@@ -14,7 +13,7 @@ use ksys::{
 
 /// The kernel state these calls see: a registry, one process's handles and the ledger. No memory.
 struct Bare {
-    objs: Kobjs,
+    objs: kcore::ipc::KOwned,
     handles: HandleTable,
     jobs: Jobs,
 }
@@ -32,7 +31,7 @@ impl Bare {
             n,
             a,
             &mut ObjCtx {
-                objs: &mut self.objs,
+                objs: self.objs.cx(),
                 handles: ksys::Handles::exclusive(&mut self.handles),
                 job: JobId::ROOT,
                 faults: Faults::default(),
@@ -46,7 +45,7 @@ impl Bare {
             a,
             &mut JobCtx {
                 o: ObjCtx {
-                    objs: &mut self.objs,
+                    objs: self.objs.cx(),
                     handles: ksys::Handles::exclusive(&mut self.handles),
                     job: JobId::ROOT,
                     faults: Faults::default(),

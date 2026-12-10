@@ -23,15 +23,15 @@ pub const MAX_JOBS: usize = 256;
 pub const UNLIMITED: u64 = u64::MAX;
 
 /// The kernel heap one thread record holds beyond its kernel stack (the thread, its scheduler entry, start
-/// state, wait and handle bookkeeping, and the kernel crate's own entry, `KERNEL_THREAD_BYTES`, which holds the thread's slot in the donation graph, TTB2), charged to the thread's job as `KernelBytes` for
+/// state, wait and handle bookkeeping, and the kernel crate's own entry, `KERNEL_THREAD_BYTES`, which holds the thread's slot in the donation graph, TTB2, and the section a call of the thread sleeps in, ORG4: `kcore::observe::Section`, the one the thread holds while it waits, with its room for wakes given back, `Section::idle`), charged to the thread's job as `KernelBytes` for
 /// as long as the thread lives (T294). The heap is counted as the allocator charges it (`charged_bytes`), amortised over the tables' growth.
 /// Held by `ksys/tests/record_bytes.rs` (a counting allocator, with the threads pinned, the worst case of the run queue's index, T339: 4096 fails it at 32 threads, which held 5852 each since TTB2) and, on the machine, by the suite's
 /// `kernel_records_are_charged_for_what_they_hold` (T254).
-pub const THREAD_RECORD_BYTES: u64 = 6144;
+pub const THREAD_RECORD_BYTES: u64 = 6400;
 /// The part of `THREAD_RECORD_BYTES` the kernel crate holds itself and the host cannot build: the thread's entry in the kernel's thread table
 /// (its record in the thread table, the thread's slot in the donation graph (TTB2) and its boxed context). `kernel/src/thread.rs` asserts at compile time that the
 /// parts fit (`klock::ttab::node_bytes`, `charged_bytes`); `ksys/tests/record_bytes.rs` adds it to what the host measures.
-pub const KERNEL_THREAD_BYTES: u64 = 1024;
+pub const KERNEL_THREAD_BYTES: u64 = 1280;
 /// The same for one process record (the record, its handle table, its address space and the first chunk and spare of its map of regions),
 /// charged with the process; its page tables are kernel frames (`charge_frames`). Held by `ksys/tests/record_bytes.rs` (1024 fails it).
 pub const PROCESS_RECORD_BYTES: u64 = 2048;
@@ -371,6 +371,10 @@ pub struct JobBody {
     /// alone, never an ancestor's): what `job_kill` and a job's exception channel visit, by a cursor of the job and the process id ([`Walk`]).
     /// The job's child jobs are beside it, in `Hot::children`.
     members: crate::fmap::FSet<u64>,
+    /// The memory-pressure objects this job pays for (ORG2, K18, LA3 O4): listed here by `memory_pressure_create` under this lock and unlisted by the
+    /// object's destruction, so the walk that brings them to the level ([`Jobs::pressure_next`], the collector's) finds them with no list of the registry's.
+    /// An object that is charged to no one is listed under the root job.
+    pressure_objs: crate::fmap::FSet<crate::object::ObjId>,
 }
 
 impl JobBody {
@@ -379,6 +383,7 @@ impl JobBody {
         JobBody {
             limits: Limits::UNLIMITED,
             members: crate::fmap::FSet::new(),
+            pressure_objs: crate::fmap::FSet::new(),
         }
     }
 }
@@ -507,6 +512,23 @@ fn unpack_sched(w: u64) -> SchedLimits {
 }
 
 const _: () = assert!(RT_WINDOW_NS < 1 << 39);
+
+/// Where a walk of the listed memory-pressure objects ([`Jobs::pressure_next`]) is: a job's index and the object after which to go on in it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PressureCursor {
+    job: u32,
+    after: Option<crate::object::ObjId>,
+}
+
+impl PressureCursor {
+    /// The start of a walk.
+    pub const fn start() -> PressureCursor {
+        PressureCursor {
+            job: 0,
+            after: None,
+        }
+    }
+}
 
 /// The job ledger (OD313, LGS3): the counters and the per-hart stock ([`crate::ledger::Ledger`]), the job tree's structure under per-job locks
 /// ([`JobLocks`], [`JobBody`]), the read-mostly words beside them, the job heads (JBO1) and a share of the machine's state (LGS2). Every
@@ -1358,6 +1380,64 @@ impl Jobs {
     /// Process `pid` has left the process table: it is a member of `job` no longer. The process still holds its use of `job`. The job's lock alone.
     pub fn remove_member(&self, job: JobId, pid: u64) {
         let _ = self.locked(job, |b| b.members.remove(&pid));
+    }
+
+    /// List memory-pressure object `obj` under `job` (ORG2, P16): the job's lock alone; `NoCommit` (NO_MEMORY) when the list cannot grow, an R point like
+    /// `reserve_member`'s.
+    pub fn pressure_add(&self, job: JobId, obj: crate::object::ObjId) -> Result<(), JobError> {
+        self.locked(job, |b| {
+            b.pressure_objs
+                .try_insert(obj)
+                .map(|_| ())
+                .map_err(|_| JobError::NoCommit)
+        })
+        .unwrap_or(Err(JobError::NoSuchJob))
+    }
+
+    /// Unlist pressure object `obj` from `job` (its destruction; a removal never allocates). The job's lock alone.
+    pub fn pressure_remove(&self, job: JobId, obj: crate::object::ObjId) {
+        let _ = self.locked(job, |b| b.pressure_objs.remove(&obj));
+    }
+
+    /// The next of the listed pressure objects after `cursor`, up to `out.len()` of them, copied under one job's lock at a time and **the lock let go
+    /// before this returns** (the caller settles each under its own `OBJ`, which the order puts before a job's lock). The cursor moves past what was
+    /// copied; how many were copied (0: the walk is done). A job added or freed meanwhile is seen or not, as the walk's generation check and the
+    /// creation's stamp (P16 (b)) make either right.
+    pub fn pressure_next(
+        &self,
+        cursor: &mut PressureCursor,
+        out: &mut [crate::object::ObjId],
+    ) -> usize {
+        use core::ops::Bound::{Excluded, Unbounded};
+        let mut n = 0usize;
+        while n < out.len() && (cursor.job as usize) < self.slots() {
+            let want = out.len().saturating_sub(n);
+            let after = cursor.after;
+            let got = self
+                .locked(JobId(cursor.job), |b| {
+                    let from = match after {
+                        Some(a) => Excluded(a),
+                        None => Unbounded,
+                    };
+                    let mut c = 0usize;
+                    for &id in b.pressure_objs.range((from, Unbounded)).take(want) {
+                        if let Some(slot) = out.get_mut(n.saturating_add(c)) {
+                            *slot = id;
+                            c = c.saturating_add(1);
+                            cursor.after = Some(id);
+                        }
+                    }
+                    c
+                })
+                .unwrap_or(0);
+            n = n.saturating_add(got);
+            if got < want {
+                // (this job has no more: the next)
+                cursor.job = cursor.job.saturating_add(1);
+                cursor.after = None;
+            }
+        }
+        n
     }
 
     /// The ids of `job`'s own processes, ascending (not those of the jobs below it; a test's and a report's copy, under the job's lock).
