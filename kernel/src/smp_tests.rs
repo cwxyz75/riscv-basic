@@ -805,6 +805,14 @@ pub const TESTS: &[Test] = &[
     ),
     ("user_threads_run_in_parallel", user_threads_run_in_parallel),
     (
+        "a_hart_that_holds_the_others_stopped_keeps_its_thread",
+        a_hart_that_holds_the_others_stopped_keeps_its_thread,
+    ),
+    (
+        "a_payer_of_a_dying_list_keeps_the_collector_busy",
+        a_payer_of_a_dying_list_keeps_the_collector_busy,
+    ),
+    (
         "teardown_with_threads_on_other_harts",
         teardown_with_threads_on_other_harts,
     ),
@@ -1670,6 +1678,51 @@ fn a_wake_preempts_a_lower_priority_hart() -> Result<(), String> {
     // is as good a way to displace the spinner, and the IPI it makes redundant is then not sent)
     if ipis < (TRIALS as u64) * 2 / 3 {
         return Err(format!("{ipis} reschedule IPIs for {TRIALS} wake-ups"));
+    }
+    Ok(())
+}
+
+/// The right to stop the other harts is the hart's: a switch asked for meanwhile (a wake the reading's own section ends with) waits for the end of the hold, or the
+/// thread that runs next on the hart asks for the right again and finds the hart its owner (red run 48607347662: `a hart stopping the others, stopping them again`).
+/// A switch is asked for by hand here, and the preemption point must leave it owed while the others are held and take it after.
+fn a_hart_that_holds_the_others_stopped_keeps_its_thread() -> Result<(), String> {
+    let was = crate::irq::save_and_disable();
+    let me = percpu::this();
+    let stopped = crate::quiesce::stop_others();
+    me.need_resched.store(true, Ordering::Relaxed);
+    thread::preempt_point();
+    let kept = me.need_resched.load(Ordering::Relaxed);
+    drop(stopped);
+    // (the first point after the hold takes the switch that was owed)
+    thread::preempt_point();
+    // (the point may have switched, and the thread resumed on another hart: its own flag is this hart's now)
+    let taken = !percpu::this().need_resched.load(Ordering::Relaxed);
+    crate::irq::restore(was);
+    if !kept {
+        return Err(String::from(
+            "a hart that held the others stopped took the switch a wake asked for",
+        ));
+    }
+    if !taken {
+        return Err(String::from(
+            "the switch owed during the hold was not taken at the first point after it",
+        ));
+    }
+    Ok(())
+}
+
+/// A destruction's body is counted as ended when the payer takes it out for its owner's cleanup, which then runs with no lock held: while a thread pays a dying list at
+/// all, `collector::busy` says so, or a leak check that waits for it reads the books in the middle of a cleanup (red runs of `no_process_or_vmo_survives_init`).
+fn a_payer_of_a_dying_list_keeps_the_collector_busy() -> Result<(), String> {
+    if !thread::paying_enter() {
+        return Err(String::from("this thread was paying already"));
+    }
+    let during = crate::user::collector::busy();
+    thread::paying_leave();
+    if !during {
+        return Err(String::from(
+            "a thread that pays a list left the collector idle",
+        ));
     }
     Ok(())
 }

@@ -352,11 +352,13 @@ pub fn run_all() -> Report {
         "kernel_windows_hold_what_their_formulas_say_after_init",
         windows_hold_what_their_formulas_say(),
     );
+    // (read once, where the check reads it: what a failing check prints is what it saw, not what is left by the time the report is made)
+    let pager_parts = user::pager_leftover_parts();
     push(
         "no_process_or_vmo_survives_init",
         if user::process_count() == 0
             && user::futex_sleepers() == 0
-            && user::pager_leftovers() == 0
+            && pager_parts == (0, 0, 0)
             && crate::fp::entry_count() == 0
             && crate::bkl::section(|| crate::vmofam::vmo_count() as usize) == vmos_before
             && user::job_ledger() == (1, 0, 0, 0, 0, 0)
@@ -373,12 +375,13 @@ pub fn run_all() -> Report {
             thread::report_threads(&tids_before);
             leak_reported = true;
             let summary = format!(
-                "{} processes and {} VMOs left (wanted 0 and {vmos_before}), {} futex sleepers, {} pager waiters or pagers; (jobs, \
+                "{} processes and {} VMOs left (wanted 0 and {vmos_before}), {} futex sleepers, {} pager waiters or pagers (waiting threads, live pager objects, pager table entries: {:?}); (jobs, \
                  processes, threads) {:?}, wanted (1, 0, 0, 0, 0, 0); device domains, I/O-mapped pages, leaked holds {:?}; vectors live and                  leaked {:?}",
                 user::process_count(),
                 crate::bkl::section(|| crate::vmofam::vmo_count() as usize),
                 user::futex_sleepers(),
-                user::pager_leftovers(),
+                pager_parts.0 + pager_parts.1 + pager_parts.2,
+                pager_parts,
                 user::job_ledger(),
                 [159, 160, 161].map(crate::iommu::stat),
                 [146, 149].map(crate::aia::stat)
