@@ -17239,22 +17239,30 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
             );
             // (the positive control, deterministic: the thread is asleep in its wait with the stop owed, and a second suspend wakes it without ending the wait
             // (the target is stopped already, so it raises nothing and wakes the thread by id). It leaves the wait's sleep, goes round the wait's loop and meets
-            // `suspend_blocks` with its flag set: `debug_stat` 359 must rise. A wake that ends the wait (the signal below) need not: the full path's `object_wait`
-            // and `port_wait_many` look at their condition first and return, and the stop is then taken at the return to user mode. A count of the signalled
+            // `suspend_blocks` with its flag set: `debug_stat` 359 must rise. A wake that ends the wait (the signal below) need not: the full path's `port_wait_many`
+            // polls first and returns, and the stop is then taken at the return to user mode. A count of the signalled
             // rounds is a timing: it was 241, then 359, of 400 in two smokes)
-            let flagged_round = sys::debug_stat(359);
-            ensure_eq!(
-                st(sys::thread_suspend(t)),
-                Some(S::Ok),
-                "suspend again (kind {kind}, round {round})"
-            );
-            let until = sys::clock_get() + 2_000;
-            while sys::debug_stat(359) == flagged_round && sys::clock_get() < until {
-                sys::thread_yield();
+            // (a wake of a thread that has not prepared to sleep is dropped, so a nudge that lands while it is between its look and its sleep, which a first
+            // suspend that came before it slept can cause, is repeated: each nudge is one more suspend, resumed below)
+            let mut nudges = 0u32;
+            let mut rose = false;
+            while nudges < 20 && !rose {
+                let before = sys::debug_stat(359);
+                ensure_eq!(
+                    st(sys::thread_suspend(t)),
+                    Some(S::Ok),
+                    "suspend again (kind {kind}, round {round})"
+                );
+                nudges += 1;
+                let until = sys::clock_get() + 100;
+                while sys::debug_stat(359) == before && sys::clock_get() < until {
+                    sys::thread_yield();
+                }
+                rose = sys::debug_stat(359) > before;
             }
             ensure!(
-                sys::debug_stat(359) > flagged_round,
-                "the woken suspended waiter went through suspend_blocks with its flag set (kind {kind}, round {round})"
+                rose,
+                "the woken suspended waiter went through suspend_blocks with its flag set (kind {kind}, round {round}, {nudges} nudges)"
             );
             flagged += 1;
             // (its wait's object is signalled: the thread wakes into the stop and stays there)
@@ -17277,7 +17285,7 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
                 ex1_signals(t) & sig::SUSPENDED != 0,
                 "SUSPENDED stays up (kind {kind}, round {round})"
             );
-            for _ in 0..2 {
+            for _ in 0..=nudges {
                 ensure_eq!(
                     st(sys::thread_resume(t)),
                     Some(S::Ok),
