@@ -63,105 +63,114 @@ fn with_body<R>(
 
 /// One expiry of the timer armed for 100 against `setters` rearmings and, if `end`, the end of its subject: the window is the whole model.
 fn model(rearms: &'static [u64], end: bool) {
-    shuttle::check_random(
-        move || {
-            let src: &'static Src = Box::leak(Box::new(Src(AtomicU64::new(0))));
-            let mut ts = TimerSet::new();
-            ts.set_cpu_source(src);
-            let qs = ts.queues().unwrap().clone();
-            ts.reserve().unwrap();
-            let mut t = Timer::new(0, 0);
-            t.enter(&qs, id());
-            let ts = Arc::new(ts);
-            let body = Arc::new(Mutex::new(t));
+    let f = move || {
+        let src: &'static Src = Box::leak(Box::new(Src(AtomicU64::new(0))));
+        let mut ts = TimerSet::new();
+        ts.set_cpu_source(src);
+        let qs = ts.queues().unwrap().clone();
+        ts.reserve().unwrap();
+        let mut t = Timer::new(0, 0);
+        t.enter(&qs, id());
+        let ts = Arc::new(ts);
+        let body = Arc::new(Mutex::new(t));
 
-            // (the first arming is made before the threads start: the list holds the timer when the expiry looks)
-            {
-                let plan = ts
-                    .cpu_plan(id(), spec(100), CpuSubject::Thread(1), false)
-                    .unwrap();
-                let mut t = body.lock().unwrap();
-                t.set_cpu(&qs, id(), spec(100), plan);
-                assert!(ts.cpu_sync_snapshot(id(), None, t.cpu_wait(), Some(&plan)));
-            }
-            let rearmed = Arc::new(AtomicBool::new(false));
-            let setter = {
-                let (ts, qs, body, rearmed) =
-                    (ts.clone(), qs.clone(), body.clone(), rearmed.clone());
-                thread::spawn(move || {
-                    for &d in rearms {
-                        thread::yield_now();
-                        let listed = body.lock().unwrap().cpu_wait().is_some();
-                        let plan = ts
-                            .cpu_plan(id(), spec(d), CpuSubject::Thread(1), listed)
-                            .unwrap();
+        // (the first arming is made before the threads start: the list holds the timer when the expiry looks)
+        {
+            let plan = ts
+                .cpu_plan(id(), spec(100), CpuSubject::Thread(1), false)
+                .unwrap();
+            let mut t = body.lock().unwrap();
+            t.set_cpu(&qs, id(), spec(100), plan);
+            assert!(ts.cpu_sync_snapshot(id(), None, t.cpu_wait(), Some(&plan)));
+        }
+        let rearmed = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let (ts, qs, body, rearmed) = (ts.clone(), qs.clone(), body.clone(), rearmed.clone());
+            thread::spawn(move || {
+                for &d in rearms {
+                    thread::yield_now();
+                    let listed = body.lock().unwrap().cpu_wait().is_some();
+                    let plan = ts
+                        .cpu_plan(id(), spec(d), CpuSubject::Thread(1), listed)
+                        .unwrap();
+                    with_body(&body, |t| {
+                        let was = t.cpu_wait().map(|w| w.subject);
+                        t.set_cpu(&qs, id(), spec(d), plan);
+                        let w = t.cpu_wait();
+                        let ts = ts.clone();
+                        (
+                            (),
+                            Box::new(move || drop(ts.cpu_sync_snapshot(id(), was, w, Some(&plan)))),
+                        )
+                    });
+                }
+            })
+        };
+        let expirer = {
+            let (ts, body, src, rearmed) = (ts.clone(), body.clone(), src, rearmed.clone());
+            thread::spawn(move || {
+                let mut hit = CpuHits::NONE;
+                hit.add(Subject::Thread(1));
+                for step in 1..=1u64 {
+                    src.0.store(step * 200, Ordering::SeqCst);
+                    let mut out = [None::<Popped>; BATCH];
+                    let n = ts.expire_cpu(hit, &mut out);
+                    thread::yield_now();
+                    for p in out.iter().take(n).flatten() {
                         with_body(&body, |t| {
                             let was = t.cpu_wait().map(|w| w.subject);
-                            t.set_cpu(&qs, id(), spec(d), plan);
+                            t.raise_cpu(p.gen, p.gone);
                             let w = t.cpu_wait();
-                            let ts = ts.clone();
+                            let (ts, obj) = (ts.clone(), p.obj);
                             (
                                 (),
-                                Box::new(move || {
-                                    drop(ts.cpu_sync_snapshot(id(), was, w, Some(&plan)))
-                                }),
+                                Box::new(move || drop(ts.cpu_sync_snapshot(obj, was, w, None))),
                             )
                         });
                     }
-                })
-            };
-            let expirer = {
-                let (ts, body, src, rearmed) = (ts.clone(), body.clone(), src, rearmed.clone());
-                thread::spawn(move || {
-                    let mut hit = CpuHits::NONE;
-                    hit.add(Subject::Thread(1));
-                    for step in 1..=1u64 {
-                        src.0.store(step * 200, Ordering::SeqCst);
-                        let mut out = [None::<Popped>; BATCH];
-                        let n = ts.expire_cpu(hit, &mut out);
-                        thread::yield_now();
-                        for p in out.iter().take(n).flatten() {
-                            with_body(&body, |t| {
-                                let was = t.cpu_wait().map(|w| w.subject);
-                                t.raise_cpu(p.gen, p.gone);
-                                let w = t.cpu_wait();
-                                let (ts, obj) = (ts.clone(), p.obj);
-                                (
-                                    (),
-                                    Box::new(move || drop(ts.cpu_sync_snapshot(obj, was, w, None))),
-                                )
-                            });
-                        }
-                    }
-                })
-            };
-            let ender = {
-                let (ts, body) = (ts.clone(), body.clone());
-                thread::spawn(move || {
-                    if !end {
-                        return;
-                    }
-                    let mut out = [None::<Popped>; BATCH];
-                    let n = ts.subject_gone(Subject::Thread(1), &mut out);
-                    for p in out.iter().take(n).flatten() {
-                        body.lock().unwrap().raise_gone(p.gen);
-                    }
-                })
-            };
-            setter.join().unwrap();
-            expirer.join().unwrap();
-            ender.join().unwrap();
-            let t = body.lock().unwrap();
-            assert_eq!(
-                ts.cpu_entry(id()),
-                t.cpu_wait(),
-                "the list and the body disagree at rest"
-            );
-            assert_eq!(ts.cpu_armed(), usize::from(t.cpu_wait().is_some()));
-            ts.audit().unwrap();
-        },
-        2000,
-    );
+                }
+            })
+        };
+        let ender = {
+            let (ts, body) = (ts.clone(), body.clone());
+            thread::spawn(move || {
+                if !end {
+                    return;
+                }
+                let mut out = [None::<Popped>; BATCH];
+                let n = ts.subject_gone(Subject::Thread(1), &mut out);
+                for p in out.iter().take(n).flatten() {
+                    body.lock().unwrap().raise_gone(p.gen);
+                }
+            })
+        };
+        setter.join().unwrap();
+        expirer.join().unwrap();
+        ender.join().unwrap();
+        let t = body.lock().unwrap();
+        assert_eq!(
+            ts.cpu_entry(id()),
+            t.cpu_wait(),
+            "the list and the body disagree at rest"
+        );
+        assert_eq!(ts.cpu_armed(), usize::from(t.cpu_wait().is_some()));
+        ts.audit().unwrap();
+    };
+    // (T346, OD160: schedules known to show `fault-cpu-sync-outside-obj`, each the "failing seed" a run that caught it printed, before the random search, which alone caught
+    // it on most runs and not all; when a change moves the schedules, take new ones from `--nocapture` of the control)
+    let f = std::sync::Arc::new(f);
+    for seed in [
+        10506379150357055953u64,
+        11346631901011723058u64,
+        12235824790947187355u64,
+        13086857085453626156u64,
+        14938711607634259907u64,
+        1504618406728371648u64,
+    ] {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+    shuttle::check_random(move || f(), 2000);
 }
 
 #[test]
