@@ -82,11 +82,13 @@ pub fn stop_others() -> Stopped {
         &|i| crate::smp::send_ipi(i, percpu::IPI_PAUSE),
         &|spins, what| crate::bkl::gate_watchdog(spins, what),
     );
+    percpu::this().stopping.store(true, Ordering::Relaxed);
     Stopped { was }
 }
 
 impl Drop for Stopped {
     fn drop(&mut self) {
+        percpu::this().stopping.store(false, Ordering::Relaxed);
         GATE.end();
         crate::pause::stop_ended();
         crate::irq::restore(self.was);

@@ -32,7 +32,10 @@ of `blocked_by`. If you are not given a name and an umbrella, ask the user once,
 3. Wait for the subagent. Only one runs at a time. When it reports, read the report against the ticket: a PR merged into
    the epic, the acceptance check verified (and how), the reviewer used (one review, and a re-review only as
    engineer.md's "Reviews" allows), nothing left undone. If the report is
-   incomplete, send the subagent back with what is missing. A follow-up PR you ask for on a ticket that already had its first review gets an **Opus** review, not a second Fable review (`engineer.md`, "Reviews"). Do not close the ticket yet.
+   incomplete, send the subagent back with what is missing. Copy the report's "deviations from the ticket" into your status file
+   (one line each, with the PR); a report without that section is incomplete, and a deviation that changes the design (a lock or
+   guarantee moved, weakened or left in place, a row kept) is not accepted silently: send the work back, or put it to the owner as a
+   `kind: decision` item, as the ticket's text allows. A follow-up PR you ask for on a ticket that already had its first review gets an **Opus** review, not a second Fable review (`engineer.md`, "Reviews"). Do not close the ticket yet.
 4. A spec problem or an intermittent-failure ticket in the report is not yours to resolve: note it in your status file,
    carry on with tickets it does not block, and include it in your final report.
 5. Repeat until every ticket of the epic is merged into `epic/<name>`, or the rest are blocked by decisions.
@@ -69,4 +72,5 @@ of `blocked_by`. If you are not given a name and an umbrella, ask the user once,
   ticket is blocked by a `kind: decision` item (name them); a red epic is unresolved after three fixer rounds; or a
   subagent cannot be created or CI is broken on GitHub's side for a long time.
 * Your final report: the tickets closed and their PRs, the merge commit on `main`, what ran at which hart counts, the spec
-  problems and intermittent tickets that came up, and anything left open.
+  problems and intermittent tickets that came up, **every deviation from the tickets that was reported or that you found, each with
+  what you did about it (accepted and why, sent back, or put to the owner)**, and anything left open.
