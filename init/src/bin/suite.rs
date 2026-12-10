@@ -14932,7 +14932,9 @@ fn suspend_and_state_calls_check_their_arguments_and_rights() -> Outcome {
     // a thread blocked in a call has stopped where it is: SUSPENDED rises at once, its registers can be read, not written
     let gate = event()?;
     let b = new_thread(worker_wait_event, gate as usize)?;
-    ex1_pause(4)?;
+    // (blocked, not a guess of four ticks: a thread suspended while it still runs user code stops at its return to user mode, parked, where a write is allowed: red
+    // run 48649293817 on four harts, "got Some(Ok)", the test's premise not met)
+    started_and_blocked(b)?;
     ensure_eq!(
         st(sys::thread_suspend(b)),
         Some(S::Ok),
