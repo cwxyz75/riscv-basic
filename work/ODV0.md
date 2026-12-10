@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-devices
-blocked_by: [ORG0]
+blocked_by: []
 refs: [OD312, OD325, OD326, OD328, OD329, OD335, OD337, Q-TAILDRAIN, IOMMU-SPEC, SCHED-SMP-SPEC, KERNEL-V1-SPEC, T274, docs/prompts/lock-audit.md, docs/records/notes/2026-12-08-obj0-inventory-devices.md, docs/records/notes/2026-12-08-lock-census.md]
 ---
 

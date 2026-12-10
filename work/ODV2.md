@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-devices
-blocked_by: [ORG0]
+blocked_by: []
 refs: [ODV0, ODV1, ORG4, ORG5, OD325, OD326, OD329, OD335, OD337, IOMMU-SPEC, SCHED-SMP-SPEC, INVARIANTS D5, docs/records/notes/2026-12-08-obj0-inventory-devices.md, docs/prompts/lock-audit.md]
 ---
 
