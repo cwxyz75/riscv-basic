@@ -1761,7 +1761,20 @@ fn handle_lookups_take_no_lock() -> Outcome {
             });
         }
         let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::HT));
-        if net(0) == Some(0) && net(1) == Some(0) && net(2) == Some(1) && net(3) == Some(1) {
+        // (the `AS` takes the test asserts are counted by the hart, so the hart's other work in an attempt, a worker or the collector run over the thread by a tick, adds
+        // to them as it does to the others: an attempt that already shows what is asserted for `AS` too is the one to stop at, or the first noisy one ends the loop,
+        // red run 48618665139 on the two-hart boot)
+        let no_as = |k: usize| {
+            least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::AS)) == Some(0)
+        };
+        if net(0) == Some(0)
+            && net(1) == Some(0)
+            && net(2) == Some(1)
+            && net(3) == Some(1)
+            && no_as(1)
+            && no_as(2)
+            && no_as(3)
+        {
             break;
         }
     }
@@ -2532,12 +2545,14 @@ fn switches_and_wakes_take_no_global_lock() -> Outcome {
             SW_PING.store(n, Ordering::SeqCst);
             sys::futex_wake(SW_PING.as_ptr(), 1);
             let mut waited = 0;
-            while SW_PONG.load(Ordering::SeqCst) != n {
-                sys::futex_wait(
-                    SW_PONG.as_ptr(),
-                    SW_PONG.load(Ordering::SeqCst),
-                    sys::clock_get() + 20_000,
-                );
+            loop {
+                // (the word is read once: the wait must name the value that was found to differ. A second load between the look and the wait would take a pong that
+                // came in between as the value to wait out, and sleep through it, the wake already spent: a 20 s timeout, the stall of run 48667964037)
+                let cur = SW_PONG.load(Ordering::SeqCst);
+                if cur == n {
+                    break;
+                }
+                sys::futex_wait(SW_PONG.as_ptr(), cur, sys::clock_get() + 20_000);
                 waited += 1;
                 ensure!(waited < 100_000, "the partner never answered ping {n}");
             }
@@ -14919,7 +14934,9 @@ fn suspend_and_state_calls_check_their_arguments_and_rights() -> Outcome {
     // a thread blocked in a call has stopped where it is: SUSPENDED rises at once, its registers can be read, not written
     let gate = event()?;
     let b = new_thread(worker_wait_event, gate as usize)?;
-    ex1_pause(4)?;
+    // (blocked, not a guess of four ticks: a thread suspended while it still runs user code stops at its return to user mode, parked, where a write is allowed: red
+    // run 48649293817 on four harts, "got Some(Ok)", the test's premise not met)
+    started_and_blocked(b)?;
     ensure_eq!(
         st(sys::thread_suspend(b)),
         Some(S::Ok),
@@ -37385,7 +37402,6 @@ fn pci_virtio_blk_interrupts_through_msix() -> Outcome {
             let route = placed?;
             back?;
             ensure!(route != u64::MAX, "placed on hart 0, which asked");
-            let file0 = route >> 16;
             let head = claimed_blk_submit(&mut b)?;
             ensure_eq!(
                 st(sys::object_wait(q, sig::INTERRUPT, sys::clock_get() + 2000)),
@@ -37403,7 +37419,18 @@ fn pci_virtio_blk_interrupts_through_msix() -> Outcome {
             // for it, and the route leaves hart 0's file for the file of the hart that asked; a request is delivered there
             if harts > 1 {
                 let mut moved = None;
+                let mut seen = String::new();
                 for _ in 0..50 {
+                    // (the asking thread need not still be on hart 0: it may have been displaced since the harts came back, and a thread
+                    // placed on the lowest idle hart would then land on hart 0, leaving the route where it is. So the route is brought to the
+                    // file of the hart this thread is on first, and the other thread, which cannot run on the hart this one spins on,
+                    // must leave it.)
+                    ok(
+                        sys::interrupt_deliver_here(q),
+                        "interrupt_deliver_here, here",
+                    )?;
+                    let from = vector_route(q) >> 16;
+                    let here = this_hart();
                     PLACE_RESULT.store(u64::MAX, Ordering::SeqCst);
                     let t = new_thread(place_here, q as usize)?;
                     let t0 = sys::clock_get();
@@ -37419,12 +37446,23 @@ fn pci_virtio_blk_interrupts_through_msix() -> Outcome {
                         "interrupt_deliver_here from another thread"
                     );
                     let r = vector_route(q);
-                    if r != u64::MAX && r >> 16 != file0 {
+                    seen.push_str(&format!(
+                        " [hart {here}->{}: {from:#x} -> {r:#x}]",
+                        this_hart()
+                    ));
+                    if r != u64::MAX && r >> 16 != from && this_hart() == here {
                         moved = Some(r);
                         break;
                     }
                 }
-                let moved = moved.ok_or_else(|| msg_at(line!()))?;
+                let Some(moved) = moved else {
+                    let mut d = msg_at(line!());
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut d,
+                        format_args!(" (the route never left the asking hart's file:{seen})"),
+                    );
+                    return Err(d);
+                };
                 let head = claimed_blk_submit(&mut b)?;
                 ensure_eq!(
                     st(sys::object_wait(q, sig::INTERRUPT, sys::clock_get() + 2000)),
@@ -44242,6 +44280,13 @@ fn more_threads_than_the_old_stack_window_held() -> Outcome {
     let made = ts.len() as u64;
     // (the threads are released whatever came out: they hold the process's stacks)
     let _ = sys::event_signal(ev, 0, 1 << 24);
+    progress(
+        "more_threads_than_the_old_stack_window_held",
+        format_args!(
+            "{made} threads released, {} ms in",
+            sys::clock_get() - started
+        ),
+    );
     let mut joined = 0u64;
     for &t in &ts {
         let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
@@ -44250,6 +44295,16 @@ fn more_threads_than_the_old_stack_window_held() -> Outcome {
         }
         joined += 1;
         sys::handle_close(t);
+        // (the harness ends a boot that says nothing for 180 s: a slow join says where it is)
+        if joined.is_multiple_of(4000) {
+            progress(
+                "more_threads_than_the_old_stack_window_held",
+                format_args!(
+                    "{joined} threads joined, {} ms in",
+                    sys::clock_get() - started
+                ),
+            );
+        }
     }
     progress(
         "more_threads_than_the_old_stack_window_held",

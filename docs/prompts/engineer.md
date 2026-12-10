@@ -74,7 +74,13 @@ Once the PR is merged, report back and exit. Keep the report short and in this s
 * the PR link, and the commit that merged;
 * what was verified and how: host tests or a boot, which target, and at how many harts (say plainly what was *not* run);
 * the reviewer used (Fable or Opus) and what it found;
-* deviations from the ticket, and anything left undone and why;
+* **deviations from the ticket** (its own section, never folded into another bullet; write "none" if there are none): every place the
+  merged code differs from what the ticket, the specs or the decision log say, however small, and above all any change of *design*: a
+  lock class taken or a lock held longer than the ticket says, a guarantee moved to another place or made weaker, an allow-list row kept
+  or added, a step left under a global lock, a behaviour the ticket forbids, a decision you made that the owner would want to see. Say
+  what the ticket said, what you built, why, and who owns the rest. If you are not sure whether something is a deviation, list it. A
+  deviation the manager finds that you did not report sends the work back;
+* anything left undone and why;
 * spec problems or intermittent failures found, with the ticket ids you wrote;
 * whether you believe the ticket's acceptance criterion is met.
 

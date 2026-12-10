@@ -754,8 +754,22 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
     wake_pager_waiters();
     begun?;
     // (the page came in since the call found it missing: nothing was registered)
-    if !any_state(|s| s.pagers.waiting(me)) {
-        return Ok(());
+    // (`waiting` is a wait registered with no result yet: false is also a wait that got its result in the gap between the two sections (the pager died, or supplied or failed
+    // the page, on another hart, or this thread's own flush found the channel closed), whose record is still in the table and is ended here, as the loop below ends one:
+    // a leftover record is a wait no thread will ever take out, red `no_process_or_vmo_survives_init`, `(1, 0, 0)` with the wait `=err`)
+    // (one section for the look and the ending)
+    let over = any_state(|s| {
+        if s.pagers.waiting(me) {
+            None
+        } else {
+            Some(ksys::pager::pager_wait_end(s, me))
+        }
+    });
+    if let Some(ended) = over {
+        return match ended {
+            Some(Err(e)) => Err(e),
+            _ => Ok(()),
+        };
     }
     // (the request is in the pager's channel: its reader must see it, so what this fault's handling made is woken before the thread sleeps: a fault holds the lock)
     crate::bkl::flush_wakes();
