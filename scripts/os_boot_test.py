@@ -318,6 +318,8 @@ DELIBERATE_FAULT_TESTS = {
     "msi_forgery_faults",
     "msi_revoke_stops_the_vector",
     "msi_destroy_revokes_every_vector",
+    "iodomain_destroy_terminates",
+    "device_teardown_is_off_other_calls",
     "pci_virtio_outside_its_mapping_faults",
     "pci_driver_cannot_forge_through_devmgr",
     "blk_driver_cannot_reach_outside",

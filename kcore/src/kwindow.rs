@@ -17,7 +17,7 @@ pub const GIB: u64 = 1 << 30;
 
 /// The kernel threads that have a stack in the window, counted by what creates them (OD294): the idle thread of the boot hart (the other harts idle on
 /// their boot stacks), the first thread of the program the boot loader starts as the first user process (the kernel makes it itself), and the serial
-/// bridge the interactive console starts beside it (the release kernel runs it too), and the collector (KSC6, OD297: made at boot, before the first user thread).
+/// bridge the interactive console starts beside it (the release kernel runs it too), the collector (KSC6, OD297: made at boot, before the first user thread) and the three deferred-work workers (ODV1).
 /// Each is a variant of [`BootKthread`], and the kernel makes none without one (`thread::spawn_boot`; `scripts/check_docs.py` refuses any other creation
 /// of a kernel thread outside the self-tests): [`BOOT_THREADS`] is the number of variants, so a new boot thread cannot be made without a slot for it
 /// (SFU2, OD303: the collector made the fourth thread while the constant, written by hand, stayed 3, and only the release smoke noticed). In a kernel with its
@@ -50,6 +50,11 @@ boot_kthreads! {
     SerialBridge,
     /// The collector (KSC6, OD297).
     Collector,
+    /// The deferred-work workers (ODV1): the device worker (destructions, vector settling, moves), the memory worker and the teardown worker, one thread
+    /// each, machine-wide, made at boot beside the collector.
+    DeviceWorker,
+    MemoryWorker,
+    TeardownWorker,
 }
 
 impl BootKthread {
@@ -57,7 +62,11 @@ impl BootKthread {
     /// user thread)? No wildcard: a new variant must say.
     pub const fn with_first_user(self) -> bool {
         match self {
-            BootKthread::BootIdle | BootKthread::Collector => false,
+            BootKthread::BootIdle
+            | BootKthread::Collector
+            | BootKthread::DeviceWorker
+            | BootKthread::MemoryWorker
+            | BootKthread::TeardownWorker => false,
             BootKthread::FirstUser | BootKthread::SerialBridge => true,
         }
     }
@@ -300,8 +309,8 @@ mod tests {
         }
         // the boot's kernel threads: idle, the first program, the serial bridge and the collector (a release kernel has no others, and boots with exactly these)
         assert_eq!(BOOT_THREADS, BootKthread::ALL.len() as u64);
-        assert_eq!(BOOT_THREADS, 4);
-        assert_eq!(BOOT_THREADS_BEFORE_FIRST_USER, 2);
+        assert_eq!(BOOT_THREADS, 7);
+        assert_eq!(BOOT_THREADS_BEFORE_FIRST_USER, 5);
         assert_eq!(user_slots(256 * MIB), 4096);
         assert_eq!(user_slots(4 * GIB), 65536);
         assert_eq!(user_slots(64 * GIB), 1 << 20);

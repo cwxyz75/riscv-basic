@@ -362,7 +362,7 @@ fn bury(obj: ipc::KObj) {
         // (a kill cannot be refused, and allocates nothing: an unstarted process's teardown has its sweep's room from `process_create`, T257)
         ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => request_kill(p.pid, -2000),
         // the last handle of a device domain (IOMMU-SPEC 4.5): its destruction begins (6.3 step 1, under `IOMMU`) and is completed
-        // with no lock held at the tail of this call or fault (`iommu::drain`); the object's use of its job goes
+        // with no lock held at the tail of this call or fault (the device worker, ODV1); the object's use of its job goes
         ipc::KObj::IoDomain(d) => {
             crate::iommu::closed(d.domain);
             kmem::jobs().jobs().release(d.job);

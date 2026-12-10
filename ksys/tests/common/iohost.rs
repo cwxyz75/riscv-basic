@@ -120,6 +120,11 @@ pub struct Host<'m> {
     pub notices: u64,
     pub fired: u64,
     pub no_route: u64,
+    /// The device worker's unit is running (a queue made inside it runs it again after), the completions it counted, and TERMINATED raised.
+    pub in_unit: bool,
+    pub unit_again: bool,
+    pub completions: u64,
+    pub terminated_raised: u64,
 }
 
 impl<'m> IoEnv for Host<'m> {
@@ -198,7 +203,7 @@ impl<'m> IoEnv for Host<'m> {
         let w = &mut self.w;
         Some(f(
             IrqCtx {
-                objs: &mut w.objs,
+                objs: Some(&mut w.objs),
                 caller: Some((&mut w.handles, w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
@@ -221,7 +226,7 @@ impl<'m> IoEnv for Host<'m> {
         };
         Some(f(
             IrqCtx {
-                objs: &mut w.objs,
+                objs: Some(&mut w.objs),
                 caller: Some((&mut w.handles, w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
@@ -231,6 +236,41 @@ impl<'m> IoEnv for Host<'m> {
             self.io,
             &mut io,
         ))
+    }
+    // (the device worker's side, run in place: the unit has no thread here. A queue made inside the unit is run again after it)
+    fn queue_device_work(&mut self) {
+        if self.in_unit {
+            self.unit_again = true;
+            return;
+        }
+        self.in_unit = true;
+        loop {
+            self.unit_again = false;
+            let _ = kio::device_unit(self);
+            if !self.unit_again {
+                break;
+            }
+        }
+        self.in_unit = false;
+    }
+    fn device_completions(&self) -> u64 {
+        self.completions
+    }
+    fn wait_device_completion(&mut self, seen: u64) {
+        let mut spins = 0;
+        while self.completions == seen && spins < 4 * FENCE_BOUND {
+            self.relax();
+            self.queue_device_work();
+            spins += 1;
+        }
+    }
+    fn destruction_ended(&mut self) {
+        self.completions += 1;
+    }
+    fn terminated(&mut self, tag: [u64; 2]) {
+        if let Some(obj) = ObjId::from_words(tag) {
+            self.terminated_raised += u64::from(ipc::iodomain_terminated(&mut self.w.objs, obj));
+        }
     }
 }
 
@@ -308,6 +348,10 @@ impl<'m> Host<'m> {
             notices: 0,
             fired: 0,
             no_route: 0,
+            in_unit: false,
+            unit_again: false,
+            completions: 0,
+            terminated_raised: 0,
         }
     }
 
@@ -410,11 +454,20 @@ impl<'m> Host<'m> {
         for v in std::mem::take(&mut self.w.vec_dead) {
             kio::vector_closed(&mut self.vecs, &mut self.store, self.io, &mut self.sim, v);
         }
-        kio::settle_destructions(self);
-        // (IOMMU7, the kernel's `drain`: the harts' work, the moves an evacuation began, the revokes a close began, the charges given back)
-        self.relax_harts();
-        kio::settle_moves(self);
-        kio::settle_vectors(self);
+        // (ODV1, the device worker's unit: the destructions begun, the harts' work, the moves an evacuation began, the revokes a close began, the charges
+        // given back; run until nothing is left, a few bounds of the clock at most)
+        let t0 = self.clock;
+        loop {
+            self.relax_harts();
+            self.queue_device_work();
+            // (a hart's retire that ends a route queues the unit in the kernel: here the loop looks again while identities are still being retired)
+            if (!self.store.unfinished() && self.vecs.counts().dead == 0)
+                || self.clock.saturating_sub(t0) >= 4 * FENCE_BOUND
+            {
+                break;
+            }
+            self.relax();
+        }
         self.w.vmos.drain_all(&mut self.w.mm, &mut self.w.jobs);
     }
 

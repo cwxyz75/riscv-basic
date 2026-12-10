@@ -297,6 +297,10 @@ pub fn unlock() {
     if owed {
         crate::user::deliver_wakes();
     }
+    // (ODV1: a deferred-work worker kicked inside the section has its wake owed until now, when no lock is held)
+    if outermost {
+        crate::deferred::kick_owed();
+    }
 }
 
 /// `unlock` with no wakes (a switch's release, `release_all_quiet`: what was collected stays for the next section's end, and `reschedule` made sure none was owed;

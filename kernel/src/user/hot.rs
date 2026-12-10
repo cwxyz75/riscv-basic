@@ -403,7 +403,7 @@ fn finish_full(ans: &mut Answer) {
     }
     notify();
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
-    // completed before the call returns (IOMMU6, IOMMU7: `iommu::drain`), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`
+    // completed by the device worker (IOMMU6, IOMMU7, ODV1), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`
     // found the vector still live after a hot close. A switch it makes is seen by `tail`)
     super::calls::cow_sync();
 }

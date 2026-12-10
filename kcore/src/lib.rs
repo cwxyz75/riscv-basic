@@ -36,6 +36,7 @@ pub mod collect;
 pub mod commit;
 pub mod cowsync;
 pub mod cpuclock;
+pub mod deferred;
 pub mod devwin;
 pub mod donate;
 pub mod elf;

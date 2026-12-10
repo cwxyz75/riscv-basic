@@ -282,6 +282,8 @@ pub struct IoDomainObj {
     pub fault: bool,
     /// `iodomain_destroy` was called (maps are BAD_STATE from then on; a second destroy does nothing).
     pub destroyed: bool,
+    /// The domain's destruction is over, its vectors' identities retired and their charges credited (ODV1): TERMINATED, level-triggered, never cleared.
+    pub terminated: bool,
 }
 
 /// A resolved device-domain handle.
@@ -2883,11 +2885,8 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             }
         }
         KObj::IoDomain(d) => {
-            if d.fault {
-                signals::DEVICE_FAULT
-            } else {
-                0
-            }
+            (if d.fault { signals::DEVICE_FAULT } else { 0 })
+                | (if d.terminated { signals::TERMINATED } else { 0 })
         }
         KObj::Process(p) => {
             if p.terminated {
@@ -4337,6 +4336,7 @@ pub fn iodomain_object_create_in(
             job,
             fault: false,
             destroyed: false,
+            terminated: false,
         }),
         q.job(),
     );
@@ -4388,6 +4388,37 @@ fn iodomain_fault(reg: &mut Kobjs, obj: ObjId, fault: bool, assert: bool) -> boo
         KObj::IoDomain(d) => {
             d.fault = fault;
             Some(((), if assert { signals::DEVICE_FAULT } else { 0 }))
+        }
+        _ => None,
+    })
+    .is_some()
+}
+
+/// The domain's destruction is over (its records released, its tables freed, its vectors' identities retired and their charges credited): TERMINATED is raised
+/// and asserted on the object, in one take of its lock through the view (no `OBJ0`: the device worker's, ODV1). True when it was the first; false for an
+/// object that is gone (its handle was closed first: nobody waits) or already terminated.
+pub fn iodomain_terminated_in(v: &mut View<'_, KObj>, obj: ObjId) -> bool {
+    v.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::IoDomain(d)) if !d.terminated => {
+            d.terminated = true;
+            Settled {
+                out: true,
+                changed: true,
+                asserted: signals::TERMINATED,
+                arrived: None,
+            }
+        }
+        _ => refused(false),
+    })
+    .unwrap_or(false)
+}
+
+/// [`iodomain_terminated_in`] on the registry itself (the host tests', which have no view).
+pub fn iodomain_terminated(reg: &mut Kobjs, obj: ObjId) -> bool {
+    obj_settled(reg, obj, |o| match o {
+        KObj::IoDomain(d) if !d.terminated => {
+            d.terminated = true;
+            Some(((), signals::TERMINATED))
         }
         _ => None,
     })

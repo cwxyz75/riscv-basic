@@ -515,6 +515,11 @@ thread's own, reset as each call enters and kept as it ends, and carried across 
 change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths with no big lock) leave it as it was; they make none. The suite's
 `<call>_takes_windows_in_slices` tests read it straight after the call they measure ("Execution model of a syscall").
 
+`which` 360 to 363 (ODV1, admin, device worker): 360 the items newly queued to the device worker (a queue of an item already queued counts nothing), 361 the items it has run, 362 the
+completion waits `iodomain_create` has made for it (a create refused for a destruction in progress sleeps until the worker's next completion, lending it the caller's priority), and 363 one
+while its queue is not empty or an item is running, or a destruction is unfinished, or a vector route waits for a hart's retire or for its charge, else 0. A test that reads a charge, the leak oracle or `debug_stat` 141, 146, 159 or 160 right after a close, a destroy or a refused
+grant first waits (bounded, napping between looks: the worker runs below a user thread, so a poll that only yields keeps it off its hart) for 363 to read 0. (The numbers 354 to 357 of the work item were taken by LGS2, LGS3 and TTB3 meanwhile.)
+
 `which` 351 to 353 (LA1, OD326): one cell of the lock census, which is on only when the kernel line has `census=on` (the harness gives it to every boot that runs user
 code, TEST-TOOLS.md). `a2` is a path id (`0..=255`: a system call's number below `abi::syscall::LIMIT`, then the traps, the return to user mode's tail, boot, the idle loop and
 the kernel threads, `kernel/src/census.rs`), `a3` a class number (`klock::Class` as a number, 1 to 25). 351 reads the takes of that class on that path outside a refill of a
@@ -640,7 +645,7 @@ The **swap resource** (T323, KERNEL-V1-SPEC 3.5 as amended 2026-12-01, OD253): a
 ### process_exit(code) -> does not return
 
 Ends the calling process: its threads stop, its handle table is closed (INVARIANTS H6),
-its address space is torn down.
+its address space is torn down. A device domain whose last handle was the process's is quarantined at once and destroyed in the background (`handle_close`).
 
 ### thread_yield() -> status, clock_get() -> status, nanoseconds, object_signals(handle) -> status, signals
 
@@ -999,11 +1004,14 @@ unmap under way when the domain's destruction begins returns OK: the destruction
 
 Detaches the device (it becomes Quarantined: an empty table, fault reporting off) and empties the domain: every mapping is removed,
 then the domain's tables, root and record are freed after the fence (IOMMU-SPEC 6.3), and its job credited. Needs IO_DESTROY. Errors:
-BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED. A destroyed domain's destroy is OK and does nothing. **Closing the last handle** destroys the
-domain the same way (and so does the teardown of the last process that held one), completed before the closing call returns to user
-mode. A destroyed domain's other handles stay valid: `iodomain_map`, `iodomain_unmap` and `iodomain_grant_vector` are BAD_STATE. The
-destruction revokes the domain's vectors (their objects stay, dead: IOMMU-SPEC 10.6); before the call returns their identities are
-retired by their harts and their charges given back.
+BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED. A destroyed domain's destroy is OK and does nothing. The call returns when the device is
+quarantined and the domain's mappings are released (the call finishes that itself); the domain's vectors' identities are retired by
+their harts and their charges credited **in the background** (ODV1, the device worker), and `TERMINATED` rises on the domain object when all of it is
+done (immediately, when the domain has no vector). **Closing the last handle** begins the destruction the same way (and so does the teardown of the last
+process that held one): the device is quarantined at once and the call returns; the device worker ends it in the background (the mappings' holds dropped, the
+soft-context id and the tables freed, the job credited: until then the job's usage still counts it). `iodomain_create` for the same device in the meantime waits for
+the worker and does not fail with BAD_STATE for a destruction in progress. A destroyed domain's other handles stay valid: `iodomain_map`, `iodomain_unmap` and
+`iodomain_grant_vector` are BAD_STATE. The destruction revokes the domain's vectors (their objects stay, dead: IOMMU-SPEC 10.6).
 
 ### iodomain_grant_vector(domain, index) -> status, interrupt, msi_address
 
@@ -1018,12 +1026,12 @@ of kernel memory, given back when the vector's identities are all free again. Ne
 duplicate with IO_MAP and IO_UNMAP cannot). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`index` 256 or
 more); BAD_STATE (the index is granted, or the domain was destroyed); QUOTA (the job's vector limit or kernel bytes, the handle table); NO_MEMORY (no free
 identity on any online hart, a fence that did not complete, or the first vector of a group of eight when the machine's commit has no room for its
-file's frame, which is the kernel's own charge, T255): nothing is granted.
+file's frame, which is the kernel's own charge, T255): nothing is granted. A refused grant's identity and charge come back in the background (ODV1).
 
-A vector is **revoked** when the last handle to its object closes (completed before the closing call returns: the enable bit cleared,
-the entry made invalid, invalidated and fenced, then its identity retired by its hart, then the identity, the file and the charge
-freed) or when its domain is destroyed (the destruction's fence covers its entries; completed, the same way, before `iodomain_destroy`
-returns); after a destruction the remaining handles name a
+A vector is **revoked** when the last handle to its object closes (at once, before the closing call returns: the enable bit cleared and the entry
+made invalid, so the device's next message is a fault; then, in the background (ODV1, the device worker), the entry invalidated and fenced, its identity retired
+by its hart, and the identity, the file and the charge freed) or when its domain is destroyed (the destruction's fence covers its entries; the identities and
+charges in the background, as above, and `TERMINATED` on the domain says all of it is done); after a destruction the remaining handles name a
 dead object that never fires again (`interrupt_ack` and `interrupt_deliver_here` are BAD_STATE). A message to a page whose vector is
 not granted is an IOMMU fault (cause 262, the MSI entry not valid), a data word other than 1 sets a bit in the vector's own file that
 sends nothing (found and counted at the next acknowledgement, at revoke or when the domain's files are freed: `debug_stat` 147), and a
@@ -1594,7 +1602,9 @@ Tests:          the tests covering success and every error above.
 
 ### handle_close(handle) -> status
 
-Closes a handle: the slot is freed and the object loses one reference.
+Closes a handle: the slot is freed and the object loses one reference. Closing the last handle of a device domain begins its destruction (the device is quarantined
+at once) and returns; the kernel finishes it in the background (`iodomain_destroy`). Closing the last handle of a vector object revokes the vector at once (its interrupt
+file is disabled and its entry made invalid); its identities are retired and its charge credited in the background (ODV1).
 Preconditions: none beyond a valid handle. Rights: none. Blocking: never.
 Effects: the slot's generation changes. If that was the last reference the object is
 destroyed (see Object lifetime below).

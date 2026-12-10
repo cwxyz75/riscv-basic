@@ -625,37 +625,55 @@ fn census_reclaim_pass_has_its_own_path() -> Result<(), String> {
     Ok(())
 }
 
-/// LA1: the device-domain drain at the tail of a call (`iommu::drain`) is counted under its own path, `call_tail_drain`, not under the path of the call it runs on.
-/// This thread takes the tag 200 (a call's stand-in), asks for a drain with `VECTORS_DUE` (the work a drain does when a vector's identity is free), and calls it with no
-/// lock held: its takes of the `IOMMU` lock (the drain ends with one) are on `call_tail_drain` and none is on 200; the tag is back after.
-fn census_call_tail_drain_has_its_own_path() -> Result<(), String> {
+/// ODV1 (was LA1's `census_call_tail_drain_has_its_own_path`): the device worker's unit is counted under the worker's own path, `device_worker`, not under the path of
+/// whatever queued it. This thread takes the tag 200 (a call's stand-in), queues the unit (`deferred::queue_device_unit`: no lock, one push and a wake) and waits for the worker
+/// to have run it: the takes of the `IOMMU` lock the unit makes (it ends every look at the store with one) are on `device_worker` and none is on 200; the tag is back after.
+fn census_device_worker_has_its_own_path() -> Result<(), String> {
     if !crate::census::on() {
         return Ok(());
     }
+    // (the smp tests run before the boot's workers are made: idempotent)
+    crate::deferred::start();
     let iommu = klock::Class::Iommu as usize;
-    let drain = usize::from(crate::census::path::CALL_TAIL_DRAIN);
+    let worker = usize::from(crate::census::path::DEVICE_WORKER);
     let t = |p: usize| crate::census::takes(p, iommu, false);
-    let (d0, o0) = (t(drain), t(200));
+    let (d0, o0) = (t(worker), t(200));
+    let ran0 = crate::deferred::stat(361).unwrap_or(0);
     let before = crate::irq::off(crate::census::path_now);
     crate::irq::off(|| crate::census::set_path(200));
-    crate::aia::mark_vectors_due();
-    crate::iommu::drain();
+    let seen = crate::deferred::DEVICE.completions();
+    crate::deferred::queue_device_unit();
+    // (a real sleep, lending the worker this thread's priority: the worker runs below it, and a yield would never hand it the hart. A batch of the unit with nothing to
+    // do ends no wait, so the wait is bounded by the clock too)
+    let t0 = crate::timer::now();
+    let limit = crate::timer::cycles_from_ns(5_000_000_000);
+    while crate::deferred::stat(361).unwrap_or(0) == ran0
+        && crate::timer::now().wrapping_sub(t0) < limit
+    {
+        crate::deferred::DEVICE
+            .wait_completion_until(seen, crate::thread::now_ns().saturating_add(50_000_000));
+    }
     let during = crate::irq::off(crate::census::path_now);
     crate::irq::off(|| crate::census::set_path(before));
     if during != 200 {
         return Err(format!(
-            "the drain left the tag {during}, not the call's 200"
+            "waiting for the worker left the tag {during}, not the call's 200"
         ));
     }
-    let (drained, charged) = (t(drain).wrapping_sub(d0), t(200).wrapping_sub(o0));
-    if drained == 0 {
+    if crate::deferred::stat(361).unwrap_or(0) == ran0 {
         return Err(String::from(
-            "the drain took no IOMMU lock under the path call_tail_drain",
+            "the device worker did not run the unit in 5 s",
+        ));
+    }
+    let (worked, charged) = (t(worker).wrapping_sub(d0), t(200).wrapping_sub(o0));
+    if worked == 0 {
+        return Err(String::from(
+            "the unit took no IOMMU lock under the path device_worker",
         ));
     }
     if charged != 0 {
         return Err(format!(
-            "{charged} takes of IOMMU by the drain were counted under the call's path"
+            "{charged} takes of IOMMU by the unit were counted under the call's path"
         ));
     }
     Ok(())
@@ -711,8 +729,8 @@ fn census_wrapper_restores_the_tag(name: &str, path: u16, run: fn()) -> Result<(
 pub const TESTS: &[Test] = &[
     ("census_paths_restore_the_tag", census_paths_restore_the_tag),
     (
-        "census_call_tail_drain_has_its_own_path",
-        census_call_tail_drain_has_its_own_path,
+        "census_device_worker_has_its_own_path",
+        census_device_worker_has_its_own_path,
     ),
     ("census_reap_has_its_own_path", census_reap_has_its_own_path),
     (

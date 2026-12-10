@@ -2817,6 +2817,75 @@ pub fn wait_deadline_registered(
     }
 }
 
+/// The plan's one **prepare-first** sleep (ODV1, SCHED-SMP-SPEC 3.7), for a waiter whose condition and waker take **no object lock** (the deferred-work workers' idle
+/// sleep and a caller's wait for their completions; lock-free waiters of later items use it too): the thread prepares to block, **then** looks at `ready`, then
+/// registers (`register`, as `wait_deadline_registered`'s: `Met` looks again, `Poll` sleeps a millisecond at most), then sleeps until woken or `deadline`. A wake that
+/// dequeues the thread after the look finds it prepared and is not lost. A thread that leaves cancels the preparation.
+///
+/// `ready` and `register` run with interrupts off and **no lock held by this function** (not the object lock: the point of it). A user thread first syncs what it owes
+/// (a stop, the copies' translations: `suspend_blocks`, `cow_sync`, with interrupts on, before it prepares: they can block it); a kernel thread has none to sync.
+/// Returns whether `ready` held.
+#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
+pub fn wait_prepared(
+    mut ready: impl FnMut() -> bool,
+    mut register: impl FnMut() -> Registered,
+    deadline: u64,
+) -> bool {
+    let mut slept = false;
+    let mut met_run = 0u32;
+    loop {
+        // (1) what the thread owes, with interrupts on and before it prepares: a user thread's only
+        if own_part().is_some() {
+            crate::user::suspend_blocks();
+            crate::user::cow_sync();
+        }
+        let result = irq::off(|| {
+            // (2) prepared, (3) then the look
+            let _ = sched().prepare_block_on(hart());
+            if ready() {
+                let _ = sched().cancel_block_on(hart());
+                return Some(true);
+            }
+            if now_ns() >= deadline {
+                let _ = sched().cancel_block_on(hart());
+                return Some(false);
+            }
+            // (4) the registration
+            let mut registered = register();
+            if registered == Registered::Met {
+                WAIT_MET.fetch_add(1, Ordering::Relaxed);
+                met_run = met_run.saturating_add(1);
+                if met_run < MET_RUN {
+                    let _ = sched().cancel_block_on(hart());
+                    return None;
+                }
+                WAIT_MET_POLLS.fetch_add(1, Ordering::Relaxed);
+                met_run = 0;
+                registered = Registered::Poll;
+            } else {
+                met_run = 0;
+            }
+            // (5) the sleep
+            count_sleep(&mut slept);
+            let until = if registered == Registered::Yes {
+                deadline
+            } else {
+                deadline.min(now_ns().saturating_add(MS))
+            };
+            if sched()
+                .sleep_until_on(hart(), until)
+                .expect("running thread")
+            {
+                reschedule();
+            }
+            None
+        });
+        if let Some(r) = result {
+            return r;
+        }
+    }
+}
+
 /// Wake every thread in `tids` that is blocked, **then** reschedule once (SMP review finding 1, T62): all of
 /// them are runnable before any of them can run, so a woken high-priority thread cannot preempt the waker
 /// before the next one was woken (which, with a mid-priority hog on the hart, would leave the next one

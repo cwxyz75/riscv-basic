@@ -278,16 +278,6 @@ static MOVES: AtomicU64 = AtomicU64::new(0);
 /// Notices taken on a vector's identity (IOMMU7: `debug_stat` 162), and the ones that fired its object (163).
 static NOTICES: AtomicU64 = AtomicU64::new(0);
 static NOTICES_FIRED: AtomicU64 = AtomicU64::new(0);
-/// A vector route's identities are all free (its charge is due), or a hart's evacuation opened a vector's new identity (its entry is
-/// to be rewritten): work for the next drain with no lock held (`iommu::drain`).
-pub static VECTORS_DUE: AtomicBool = AtomicBool::new(false);
-
-/// Ask the next call tail's drain to place the waiting vectors (`VECTORS_DUE`), as a vector's close does: for the census test
-/// `census_call_tail_drain_has_its_own_path`, which runs on every architecture's interface (the AArch64 stub has it too).
-pub fn mark_vectors_due() {
-    VECTORS_DUE.store(true, Ordering::Release);
-}
-
 /// The delivery counters: `which` 3 taken, 4 taken off the boot hart, 5 misrouted; 140 messages with no route, 141 the free identities of
 /// every file together (read under the table's lock), 142 the highest identity a device message was taken on,
 /// 143 identities retired after a move, 144 the identities of a file (`riscv,num-ids`).
@@ -1008,9 +998,10 @@ pub fn deliver(mut fired: impl FnMut(u32) -> bool) -> bool {
                         if let Some(r) = o.retiring {
                             ask(usize::from(r.hart));
                         }
-                        // (a vector a hart's evacuation moved here: its entry is rewritten and its old identity retired by a drain)
+                        // (a vector a hart's evacuation moved here: its entry is rewritten and its old identity retired by the device worker, ODV1: queued
+                        // here, under the table's lock, the wake owed until the lock is let go)
                         if o.held.is_some() {
-                            VECTORS_DUE.store(true, Ordering::Release);
+                            crate::deferred::queue_device_unit();
                         }
                         let (Route::Wired(s) | Route::Kernel(s)) = o.route else {
                             return None;
@@ -1032,10 +1023,10 @@ pub fn deliver(mut fired: impl FnMut(u32) -> bool) -> bool {
                         any |= deliver_one(p, &mut fired);
                     }
                     with_table(|t| {
-                        // (a vector route's last identity: its charge is given back by the next drain)
+                        // (a vector route's last identity: its charge is given back by the device worker, ODV1)
                         if let Some((Route::Vector(n), _)) = t.ids.retired(p) {
                             if t.vecs.retired(&t.ids, n) {
-                                VECTORS_DUE.store(true, Ordering::Release);
+                                crate::deferred::queue_device_unit();
                             }
                         }
                     });

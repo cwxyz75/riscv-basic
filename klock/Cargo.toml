@@ -51,3 +51,6 @@ fault-famtab-hint-order = []
 # (TTB1, `tests/ttab_concurrency.rs` must FAIL with each) a removed thread-table record freed at once, not through the epoch; a record published with a `Relaxed` store
 fault-ttab-free-early = []
 fault-ttab-publish-relaxed = []
+# (ODV1: `tests/workq.rs` must FAIL with each) an item's state cleared after its `run` instead of before; no once-only guard on a queue
+fault-workq-idle-after-run = []
+fault-workq-no-guard = []

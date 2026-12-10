@@ -208,12 +208,11 @@ pub(super) fn teardown(pid: u64) -> i32 {
     let depth = crate::bkl::release_all();
     crate::chaos::point(crate::chaos::Point::Teardown);
     teardown_objects(&mut process);
-    // (IOMMU6, IOMMU-SPEC 10.2) the device domains whose last handle was the process's are detached and emptied now, before its memory
-    // goes: the cleanup begins each destruction under the object lock, the drain completes it with no lock held
+    // (IOMMU6, IOMMU-SPEC 10.2) the device domains whose last handle was the process's are quarantined now, before its memory goes: the cleanup begins each
+    // destruction under the object lock (step 1: the device is blocked at once, its mappings' holds keep the VMOs' pages); the device worker ends it (ODV1)
     crate::chaos::point(crate::chaos::Point::Teardown);
     dying::note(pid, dying::Stage::Iommu);
     super::wake::cleanup_dead();
-    crate::iommu::drain();
     dying::note(pid, dying::Stage::Memory);
     teardown_memory(pid, process);
     dying::done(pid);

@@ -1067,15 +1067,20 @@ fn revoke_stops_the_vector_and_gives_everything_back() {
     let (x3, _) = h.grant(d, 1);
     assert!(h.signal(13, 1).is_ok());
     assert!(h.interrupt_pending(x3));
-    // the domain's destruction revokes the rest; the handles stay, dead. Before the call returns (6.3: the call alone, without
-    // the tail a later call would run) the identities are retired and the charges given back
+    // the domain's destruction revokes the rest; the handles stay, dead. The call returns with the records released; the identities are retired
+    // and the charges given back by the device worker (ODV1), whose unit the host runs, and TERMINATED rises when all of it is done
     h.dispatch(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0])
         .expect("handled")
         .expect("destroyed");
+    h.settle_domains();
     assert_eq!(
         h.ids.free_total(),
         free_ids,
-        "every identity retired before the destroy returned"
+        "every identity retired once the worker ran"
+    );
+    assert_eq!(
+        h.terminated_raised, 1,
+        "TERMINATED raised once, on the domain"
     );
     assert_eq!(
         h.vecs.counts().dead,

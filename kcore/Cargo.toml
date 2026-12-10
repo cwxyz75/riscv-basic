@@ -15,6 +15,12 @@ iommucore = { path = "../iommucore" }
 std-cells = []
 # OSP3's negative controls: the published copy of a handle table (`kcore::hview`: `handle_concurrency`, loom and shuttle, must fail with each of the three) and the
 # shade of a new handle (`sweep_slices` must fail with it).
+# ODV1's negative controls (`deferred_model`, loom and shuttle, must fail with each): the worker looks at its queue before it prepares to sleep, an owed
+# kick is never made, the lift's reset is a plain store, a helper is refused while the worker runs an item
+fault-deferred-look-first = []
+fault-deferred-kick-lost = []
+fault-lift-plain-store = []
+fault-help-try-running = []
 fault-hview-no-recheck = []
 fault-hview-no-fence = []
 fault-hview-publish-first = []

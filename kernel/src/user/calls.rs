@@ -1551,8 +1551,9 @@ pub(crate) fn cow_sync() {
         drain_dying();
         crate::census::set_path_off(was);
     }
-    // (IOMMU6) a device domain whose last handle went in this call or fault is destroyed before the thread is back in user mode (6.3)
-    crate::iommu::drain();
+    // (ODV1: a device domain whose last handle went is the device worker's to finish: nothing of it is done here. The negative control does it again)
+    #[cfg(feature = "fault-deferred-on-tail")]
+    crate::iommu::device_unit_inline();
     // (T317) a pager whose VMO went dirty is told: a hint written to its channel, once, never queued
     if kcore::aspace::NOTICE_PENDING.load(core::sync::atomic::Ordering::Acquire) {
         let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
