@@ -54,9 +54,8 @@ struct Setup {
 }
 
 fn setup() -> Setup {
-    let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
-    reg.timers.set_harts(2).unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.reg.timers.set_harts(2).unwrap();
     let mut table = HandleTable::new(kcore::handle::MAX_SLOTS);
     let mut jobs = kcore::job::Jobs::new();
     let env = Env {
@@ -64,8 +63,13 @@ fn setup() -> Setup {
         hart: 0,
         slack: 0,
     };
-    let h =
-        ipc::timer_create_in(&mut reg, &mut table, &env, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let h = ipc::timer_create_in(
+        &mut reg.cx(),
+        &mut table,
+        &env,
+        &mut Quota::uncharged(&mut jobs),
+    )
+    .unwrap();
     let obj = table.get(h).unwrap().obj;
     let qs = reg.timers.queues().unwrap().clone();
     Setup {
@@ -118,7 +122,7 @@ fn cancel(w: &RwLock<World>, obj: ObjId) {
 fn close(w: &RwLock<World>, h: Handle) {
     let mut g = w.write().unwrap();
     let World { reg, table, closed } = &mut *g;
-    table.close(reg, h).unwrap();
+    table.close(&mut reg.cx(), h).unwrap();
     *closed = true;
 }
 
@@ -403,7 +407,7 @@ fn a_set_races_the_charge_of_the_thread() {
         hit: AtomicBool::new(false),
     }));
     let s = setup();
-    s.w.write().unwrap().reg.timers.set_cpu_source(sched);
+    s.w.write().unwrap().reg.reg.timers.set_cpu_source(sched);
     let hart = {
         thread::spawn(move || {
             // the thread runs for 150 ns, then the charge reads the alarm
@@ -423,12 +427,19 @@ fn a_set_races_the_charge_of_the_thread() {
     {
         let mut g = s.w.write().unwrap();
         let World { reg, table, .. } = &mut *g;
-        ipc::timer_set_cpu_in(reg, table, s.h, spec, kcore::timer::CpuSubject::Thread(1)).unwrap();
+        ipc::timer_set_cpu_in(
+            &mut reg.cx(),
+            table,
+            s.h,
+            spec,
+            kcore::timer::CpuSubject::Thread(1),
+        )
+        .unwrap();
     }
     hart.join().unwrap();
     let mut g = s.w.write().unwrap();
     if sched.hit.load(Ordering::SeqCst) {
-        ipc::cpu_timers_expire(&mut g.reg);
+        ipc::cpu_timers_expire(&mut g.reg.cx());
     }
     let World { reg, table, .. } = &*g;
     assert!(

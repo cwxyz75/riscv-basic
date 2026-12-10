@@ -138,11 +138,7 @@ pub struct UserState {
     pub fence_links: FenceLinks,
     /// Thread starts waiting for their thread to run, by token.
     pub starts: kcore::fmap::FMap<usize, ThreadStart>,
-    /// Processes that a kill made from inside `cleanup_dead` is to tear down (T308): the cleaner does it when its own loop is over, so the
-    /// teardown's own cleanup is not skipped as a recursion and the process's objects are released before its job is credited and it is
-    /// TERMINATED.
-    pub deferred_teardowns: Vec<u64>,
-    /// The threads running `deferred_teardowns` (T308): a teardown's own cleanup on such a thread leaves what it adds to that thread's loop, so
+    /// The threads running the deferred teardowns (T308: `Process::teardown_deferred`): a teardown's own cleanup on such a thread leaves what it adds to that thread's loop, so
     /// teardowns run from the list never nest more than one deep. The list is one for all threads: a cleanup loop takes the big lock for each
     /// step and adds a pid and finishes without letting it go in between, and a teardown is taken once (`teardown_take`), so whichever runner
     /// takes a pid, it is torn down once; until then the process is `Created` with its code set and no handle names it.
@@ -441,7 +437,6 @@ impl UserState {
             parts,
             fence_links: kcore::fmap::FMap::new(),
             walkers: kcore::fmap::FMap::new(),
-            deferred_teardowns: Vec::new(),
             deferred_runners: kcore::fmap::FSet::new(),
             next_token: 1,
             // (one end of each process's and job's exception channel lives here, and the creators' ends of bootstrap channels: bounded by the

@@ -810,6 +810,12 @@ pub fn pager_leftovers() -> usize {
 
 /// The number of live kernel objects (for leak checks), less the root job's one object, which is the kernel's for good (JBO1: not a leak, as
 /// `job_ledger` leaves out its charge).
+/// The leak oracle of the dying lists (ORG1, `debug_stat` 326 and 366): `(references owed, shells outstanding)` over every call's list. Both are 0 at rest.
+pub fn dying_owed() -> (u64, u64) {
+    // (read with no lock: the counters are atomics of the registry's shared part)
+    obj_shared().map_or((0, 0), |sh| sh.dying_owed())
+}
+
 pub fn live_objects() -> usize {
     locked_state(|s| {
         s.objs()

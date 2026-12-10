@@ -53,11 +53,13 @@ fn channel_reader(d: Arc<Mutex<Dom>>, y: Handle, fail_first: bool, p: Protocol, 
                 reg, table, jobs, ..
             } = &mut *g;
             match p {
-                Protocol::TakeThenCopy => match ipc::channel_read_in(reg, table, y, 64, 4, jobs) {
-                    Ok(r) => (None, r.data),
-                    Err(_) => return,
-                },
-                _ => match ipc::channel_take(reg, table, y, None, 64, 4) {
+                Protocol::TakeThenCopy => {
+                    match ipc::channel_read_in(&mut reg.cx(), table, y, 64, 4, jobs) {
+                        Ok(r) => (None, r.data),
+                        Err(_) => return,
+                    }
+                }
+                _ => match ipc::channel_take(&mut reg.cx(), table, y, None, 64, 4) {
                     Ok(h) => {
                         let b = h.data().to_vec();
                         (Some(h), b)
@@ -78,7 +80,7 @@ fn channel_reader(d: Arc<Mutex<Dom>>, y: Handle, fail_first: bool, p: Protocol, 
         if std::mem::take(&mut fail) {
             // (the copy failed: the call reports its status, the held message goes back; the caller reads again)
             if let Some(h) = held {
-                ipc::channel_abort(reg, h);
+                ipc::channel_abort(&mut reg.cx(), h);
             }
             continue;
         }
@@ -87,7 +89,8 @@ fn channel_reader(d: Arc<Mutex<Dom>>, y: Handle, fail_first: bool, p: Protocol, 
             continue;
         };
         let jobs: &mut dyn JobsAt = jobs;
-        match ipc::channel_finish_with(reg, table, h, jobs, |_, _| Ok(()), ipc::as_ledger) {
+        match ipc::channel_finish_with(&mut reg.cx(), table, h, jobs, |_, _| Ok(()), ipc::as_ledger)
+        {
             Ok(r) => {
                 assert_eq!(
                     r.data, bytes,
@@ -103,18 +106,17 @@ fn channel_reader(d: Arc<Mutex<Dom>>, y: Handle, fail_first: bool, p: Protocol, 
 
 /// `msgs` messages, two readers (the first copy of the first failing), the killer, and the peer's close when `closer`.
 fn channel_model(p: Protocol, msgs: u8, closer: bool) {
-    let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
+    let mut reg = kcore::ipc::KOwned::new();
     let mut table = HandleTable::new(64);
-    let (x, y) = ipc::channel_create(&mut reg, &mut table).unwrap();
+    let (x, y) = ipc::channel_create(&mut reg.cx(), &mut table).unwrap();
     // the readers' own handle, which the killer closes; `keep` drains what is left at the end
     let ry = table
-        .duplicate(&mut reg, y, abi::rights::Rights::CHANNEL)
+        .duplicate(&mut reg.cx(), y, abi::rights::Rights::CHANNEL)
         .unwrap();
     // (all but the last now; the writer thread sends the last while the readers run)
     for id in 0..msgs - 1 {
-        let e = ipc::event_create(&mut reg, &mut table).unwrap();
-        ipc::channel_write(&mut reg, &mut table, x, &[id; 8], &[e]).unwrap();
+        let e = ipc::event_create(&mut reg.cx(), &mut table).unwrap();
+        ipc::channel_write(&mut reg.cx(), &mut table, x, &[id; 8], &[e]).unwrap();
     }
     let d = Arc::new(Mutex::new(Dom {
         reg,
@@ -135,7 +137,7 @@ fn channel_model(p: Protocol, msgs: u8, closer: bool) {
             thread::yield_now();
             let mut g = d.lock().unwrap();
             let Dom { reg, table, .. } = &mut *g;
-            let _ = table.close(reg, ry);
+            let _ = table.close(&mut reg.cx(), ry);
         })
     };
     // the writer: the last message, then (when `closer`) the peer's close
@@ -145,14 +147,14 @@ fn channel_model(p: Protocol, msgs: u8, closer: bool) {
             {
                 let mut g = d.lock().unwrap();
                 let Dom { reg, table, .. } = &mut *g;
-                let e = ipc::event_create(reg, table).unwrap();
-                ipc::channel_write(reg, table, x, &[msgs - 1; 8], &[e]).unwrap();
+                let e = ipc::event_create(&mut reg.cx(), table).unwrap();
+                ipc::channel_write(&mut reg.cx(), table, x, &[msgs - 1; 8], &[e]).unwrap();
             }
             if closer {
                 thread::yield_now();
                 let mut g = d.lock().unwrap();
                 let Dom { reg, table, .. } = &mut *g;
-                let _ = table.close(reg, x);
+                let _ = table.close(&mut reg.cx(), x);
             }
         })
     };
@@ -168,7 +170,7 @@ fn channel_model(p: Protocol, msgs: u8, closer: bool) {
         jobs,
         delivered,
     } = &mut *g;
-    while let Ok(r) = ipc::channel_read_in(reg, table, y, 64, 4, jobs) {
+    while let Ok(r) = ipc::channel_read_in(&mut reg.cx(), table, y, 64, 4, jobs) {
         delivered.push(r.data);
     }
     // (two readers of one end: a read that skipped a held message may deliver a later one first, SYSCALLS "Two readers of one end"; each message is
@@ -180,8 +182,8 @@ fn channel_model(p: Protocol, msgs: u8, closer: bool) {
         (0..msgs).collect::<Vec<u8>>(),
         "every message delivered once (a lost message is missing here, a doubled one twice)"
     );
-    table.drain(reg);
-    while !reg.release_step(1 << 20) {}
+    table.drain(&mut reg.cx());
+    while !reg.cx().release_step(1 << 20) {}
     assert_eq!(
         reg.live(),
         0,
@@ -222,13 +224,13 @@ fn socket_reader(d: Arc<Mutex<Dom>>, t: Handle, fail_first: bool, p: Protocol) {
             delivered,
         } = &mut *g;
         if p == Protocol::CommitWithoutClaim {
-            match ipc::socket_read_in(reg, table, t, n, jobs) {
+            match ipc::socket_read_in(&mut reg.cx(), table, t, n, jobs) {
                 Ok(_) => delivered.push(copied),
                 Err(_) => return,
             }
             continue;
         }
-        match ipc::socket_commit(reg, table, t, &claim, n, jobs) {
+        match ipc::socket_commit(&mut reg.cx(), table, t, &claim, n, jobs) {
             Ok(()) => delivered.push(copied),
             Err(CommitError::Moved) => {}
             Err(_) => return,
@@ -237,15 +239,14 @@ fn socket_reader(d: Arc<Mutex<Dom>>, t: Handle, fail_first: bool, p: Protocol) {
 }
 
 fn socket_model(p: Protocol) {
-    let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
+    let mut reg = kcore::ipc::KOwned::new();
     let mut table = HandleTable::new(64);
-    let (s, t) = ipc::socket_create(&mut reg, &mut table).unwrap();
+    let (s, t) = ipc::socket_create(&mut reg.cx(), &mut table).unwrap();
     let rt = table
-        .duplicate(&mut reg, t, abi::rights::Rights::SOCKET)
+        .duplicate(&mut reg.cx(), t, abi::rights::Rights::SOCKET)
         .unwrap();
     let data: Vec<u8> = (0..STREAM).collect();
-    ipc::socket_write(&mut reg, &table, s, &data[..12]).unwrap();
+    ipc::socket_write(&mut reg.cx(), &table, s, &data[..12]).unwrap();
     let d = Arc::new(Mutex::new(Dom {
         reg,
         table,
@@ -266,7 +267,7 @@ fn socket_model(p: Protocol) {
             for chunk in rest.chunks(6) {
                 let mut g = d.lock().unwrap();
                 let Dom { reg, table, .. } = &mut *g;
-                ipc::socket_write(reg, table, s, chunk).unwrap();
+                ipc::socket_write(&mut reg.cx(), table, s, chunk).unwrap();
                 drop(g);
                 thread::yield_now();
             }
@@ -279,7 +280,7 @@ fn socket_model(p: Protocol) {
             thread::yield_now();
             let mut g = d.lock().unwrap();
             let Dom { reg, table, .. } = &mut *g;
-            let _ = table.close(reg, rt);
+            let _ = table.close(&mut reg.cx(), rt);
         })
     };
     for r in readers {
@@ -294,7 +295,7 @@ fn socket_model(p: Protocol) {
         jobs,
         delivered,
     } = &mut *g;
-    while let Ok(b) = ipc::socket_read_in(reg, table, t, 64, jobs) {
+    while let Ok(b) = ipc::socket_read_in(&mut reg.cx(), table, t, 64, jobs) {
         if b.is_empty() {
             break;
         }
@@ -305,8 +306,8 @@ fn socket_model(p: Protocol) {
         data,
         "the stream delivered once, in order, each reader's bytes the ones its commit removed"
     );
-    table.drain(reg);
-    while !reg.release_step(1 << 20) {}
+    table.drain(&mut reg.cx());
+    while !reg.cx().release_step(1 << 20) {}
     assert_eq!(reg.live(), 0);
 }
 

@@ -170,6 +170,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,

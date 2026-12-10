@@ -103,3 +103,63 @@ fn a_chunk_unmaps_no_more_than_its_budget() {
         "a budget of one mapping took only {chunks} chunks for 63 mapped pages"
     );
 }
+
+/// ORG1 (OD353): a process's end is its address space taken apart in chunks and its handle table drained in slices; the references the drain gives up are on
+/// the dying list of the caller that drains, which pays them itself in slices of `RELEASE_UNITS` (nothing is left for another call's tail). Here the table holds the
+/// head of a chain of 10,000 channels (each queues both ends of the next) beside the address space of `world`: the two teardowns are interleaved a slice at a
+/// time, no slice destroys more than twice the unit budget, the frames and pages come back as for a whole teardown, and the leak oracle (`dying_owed`: no
+/// reference owed, no shell outstanding) is 0 at the end.
+#[test]
+fn a_teardown_pays_a_chain_of_ten_thousand_in_slices_by_its_own_caller() {
+    use kcore::handle::HandleTable;
+    use kcore::ipc::{channel_create, channel_write};
+    use kcore::object::RELEASE_UNITS;
+
+    let (mut mm0, mut vmos0, mut jobs0, a0, ids0) = world();
+    a0.destroy_user(&mut mm0, &mut vmos0, &mut jobs0);
+    let want = finish(&mut mm0, &mut vmos0, &mut jobs0, &ids0);
+
+    let n = 10_000;
+    let mut own = kcore::ipc::KOwned::new();
+    let mut reg = own.cx();
+    reg.set_caps(4 * n, abi::limits::MAX_IPC_BYTES);
+    let mut t = HandleTable::new(16);
+    let mut next = None;
+    for _ in 0..n {
+        let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+        if let Some((na, nb)) = next {
+            channel_write(&mut reg, &mut t, a, b"", &[na, nb]).unwrap();
+        }
+        next = Some((a, b));
+    }
+    assert_eq!(reg.live(), 2 * n);
+
+    let (mut mm, mut vmos, mut jobs, mut a, ids) = world();
+    let (mut drained, mut unmapped, mut calls) = (false, false, 0);
+    while !(drained && unmapped && !reg.dying().pending()) {
+        calls += 1;
+        assert!(calls < 20_000, "the teardown does not end");
+        if !unmapped {
+            unmapped = a.destroy_user_chunk(&mut mm, &mut vmos, &mut jobs, 64);
+        }
+        let before = reg.live();
+        drained = t.drain_some(&mut reg, 4);
+        let freed = before.saturating_sub(reg.live());
+        assert!(
+            freed <= 2 * RELEASE_UNITS,
+            "a slice destroyed {freed}: it pays more than its own budget"
+        );
+    }
+    a.finish_destroy_user(&mut mm);
+    let got = finish(&mut mm, &mut vmos, &mut jobs, &ids);
+    assert_eq!(
+        got, want,
+        "frames and pages back differ from a whole teardown"
+    );
+    assert_eq!(reg.live(), 0, "an object of the chain survived");
+    assert_eq!(
+        reg.dying_owed(),
+        (0, 0),
+        "the leak oracle: nothing owed after the teardown"
+    );
+}

@@ -186,6 +186,9 @@ fault-donate-pair-unordered = []
 # section's end leaves what it holds there and the next section puts its own copy back over it (a take-out and a put-back: a reference another call pushed
 # meanwhile is lost, and one a call paid is paid again). `closed_log` (shuttle) must fail with `fault-dead-peers-store`: the reaper reads the death counter and clears it with a store,
 # not a swap (a reaper's swap between two deaths loses the second).
+# `dying_refs_oracle` (the host, the two callers' lists alternating) must fail with `fault-dying-leak-shell`: a finished body is left in its slot on no list; `live`, the
+# meter and the audit of the counts see nothing, the shells outstanding (`Shared::dying_owed`, `debug_stat` 326) do.
+fault-dying-leak-shell = []
 fault-dying-shared = []
 fault-dead-peers-store = []
 

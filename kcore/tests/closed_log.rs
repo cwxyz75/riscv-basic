@@ -197,7 +197,7 @@ mod concurrent {
 
     fn model() {
         let mut own_reg = kcore::ipc::KOwned::new();
-        let Nonereg = own_reg.cx();
+        let reg = own_reg.cx();
         let shared = reg.shared().clone();
         // two watched survivors; the word of each is what the owner's scan reads
         let words = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);

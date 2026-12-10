@@ -1,0 +1,1 @@
+{"rustc":4106920547260086991,"features":"[]","declared_features":"[]","target":16237281390672496391,"profile":5235999278074935933,"path":6417988834012704277,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"release/build/tap/337358fc1ac9237c/fingerprint/dep-lib-tap","fingerprint":"mtime"}}],"rustflags":["--cfg","shuttle"],"config":9396254390672932401,"compile_kind":0}

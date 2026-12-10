@@ -461,15 +461,39 @@ fn run_deferred_teardowns_in() {
         return; // (this thread runs the list further up; its loop takes what was added)
     }
     loop {
+        // (at most sixteen flags a section: the scan is of the process table and holds the lock for that long, with the count as its guard)
         let pids = any_state(|s| {
-            let pids = core::mem::take(&mut s.deferred_teardowns);
-            DEFERRED_PENDING.fetch_sub(pids.len(), Ordering::SeqCst);
-            pids
+            let mut pids = [0u64; 16];
+            let mut n = 0usize;
+            let mut more = false;
+            if DEFERRED_PENDING.load(Ordering::SeqCst) != 0 {
+                for (pid, p) in s.procs.iter_mut() {
+                    if p.teardown_deferred {
+                        p.teardown_deferred = false;
+                        if let Some(slot) = pids.get_mut(n) {
+                            *slot = *pid;
+                            n = n.saturating_add(1);
+                        }
+                        if n == pids.len() {
+                            more = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // (a scan that reached the end saw every flag, so nothing is pending: that also settles the count of a flagged process another killer tore down first)
+            if more {
+                DEFERRED_PENDING.fetch_sub(n, Ordering::SeqCst);
+            } else {
+                DEFERRED_PENDING.store(0, Ordering::SeqCst);
+            }
+            (pids, n)
         });
-        if pids.is_empty() {
+        let (pids, n) = pids;
+        if n == 0 {
             break;
         }
-        for &pid in &pids {
+        for &pid in pids.iter().take(n) {
             teardown(pid);
         }
     }
@@ -600,20 +624,19 @@ fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
         };
         r
     });
-    // (T308, ORG1: a kill made by a destruction's cleanup leaves the teardown to the outermost payer, which runs it when its list is paid; with no room to
-    // note it, it is done here, as before)
+    // (T308, ORG1: a kill made by a destruction's cleanup leaves the teardown to the outermost payer, which runs it when its list is paid. The note is a flag in the
+    // process, set in the section that marked it, so the destruction allocates nothing and cannot be refused room; the runner finds it by a scan)
     if direct && defer {
-        let pushed = any_state(|s| {
-            s.deferred_teardowns.try_reserve(1).is_ok() && {
-                s.deferred_teardowns.push(pid);
-                // (counted in the section that lists it: the runner takes the list in a section too, so the count never runs behind)
-                DEFERRED_PENDING.fetch_add(1, Ordering::SeqCst);
-                true
+        any_state(|s| {
+            if let Some(p) = s.procs.get_mut(&pid) {
+                if !p.teardown_deferred {
+                    p.teardown_deferred = true;
+                    // (counted in the section that flags it: the runner clears flags in a section too, so the count never runs behind)
+                    DEFERRED_PENDING.fetch_add(1, Ordering::SeqCst);
+                }
             }
         });
-        if pushed {
-            return false;
-        }
+        return false;
     }
     if direct {
         // (ORG5: the end of a process that never started is `thread_end`'s work, not the kill call's)

@@ -37,23 +37,23 @@ struct Call {
 
 /// One section of the object lock for `c`: its list goes in, `f` runs, what is left of the list comes back to the call.
 fn section<R>(
-    reg: &Mutex<Kobjs>,
+    reg: &Mutex<kcore::ipc::KOwned>,
     c: &mut Call,
     f: impl FnOnce(&mut Kobjs, &mut HandleTable) -> R,
 ) -> R {
     let mut g = reg.lock().unwrap();
-    let prev = g.install_dying(c.list);
+    let prev = g.reg.install_dying(c.list);
     assert!(
         prev.is_empty(),
         "a section opened with another call's list in the registry"
     );
-    let r = f(&mut g, &mut c.table);
-    c.list = g.install_dying(Dying::new());
+    let r = f(&mut g.cx(), &mut c.table);
+    c.list = g.reg.install_dying(Dying::new());
     r
 }
 
 /// The call closes `h` (the references the close frees are pushed, not paid), then pays its list a reference at a time, a section a slice, until it is empty.
-fn close_and_pay(reg: &Mutex<Kobjs>, c: &mut Call, h: Handle) {
+fn close_and_pay(reg: &Mutex<kcore::ipc::KOwned>, c: &mut Call, h: Handle) {
     section(reg, c, |r, t| {
         let e = t.close_entry(r, h).unwrap();
         r.release_later(e.obj);
@@ -77,16 +77,15 @@ fn close_and_pay(reg: &Mutex<Kobjs>, c: &mut Call, h: Handle) {
 }
 
 fn model() {
-    let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
-    reg.obs_enable().unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
     let mut setup = HandleTable::new(32);
-    let (pa, pb) = channel_create(&mut reg, &mut setup).unwrap();
-    let (qa, qb) = channel_create(&mut reg, &mut setup).unwrap();
-    let (ra, rb) = channel_create(&mut reg, &mut setup).unwrap();
+    let (pa, pb) = channel_create(&mut reg.cx(), &mut setup).unwrap();
+    let (qa, qb) = channel_create(&mut reg.cx(), &mut setup).unwrap();
+    let (ra, rb) = channel_create(&mut reg.cx(), &mut setup).unwrap();
     // qb's queue holds pb and rb (written through qa); pb's queue holds qa and ra (written through pa)
-    channel_write(&mut reg, &mut setup, qa, b"", &[pb, rb]).unwrap();
-    channel_write(&mut reg, &mut setup, pa, b"", &[qa, ra]).unwrap();
+    channel_write(&mut reg.cx(), &mut setup, qa, b"", &[pb, rb]).unwrap();
+    channel_write(&mut reg.cx(), &mut setup, pa, b"", &[qa, ra]).unwrap();
     // the callers' tables: A holds pa, B holds qb; nothing else names any of the six objects
     let mut ta = HandleTable::new(8);
     let mut tb = HandleTable::new(8);
@@ -135,6 +134,11 @@ fn model() {
         "IF1: the in-flight count ends at 0"
     );
     assert_eq!(reg.shared().meter(), 0, "the meter ends at 0");
+    assert_eq!(
+        reg.dying_owed(),
+        (0, 0),
+        "the leak oracle: (references owed, shells outstanding) with both lists paid"
+    );
 }
 
 fn explore(f: impl Fn() + Send + Sync + 'static) {

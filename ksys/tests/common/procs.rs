@@ -70,6 +70,7 @@ pub fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Proc
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,

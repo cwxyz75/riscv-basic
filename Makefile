@@ -331,6 +331,9 @@ os-models-shuttle: os-models-shuttle-controls os-models-host-controls os-models-
 
 # The negative controls under loom and shuttle of the frame records, the stop protocol, TTB2's donation graph, OSP4's timer, OF2's CPU clocks and OF3's port (about 5 minutes of make on CI)
 os-models-shuttle-controls:
+	# ORG1's negative controls (OD353): one list of destructions that every call shares (a reference another call pushed is lost under a take-out and a put-back), and a reaper that clears the peer-death counter with a store, not a swap
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dying-shared was not caught by dying_list_concurrency (shuttle)' cargo test -p kcore --release --features fault-dying-shared --test dying_list_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dead-peers-store was not caught by closed_log (shuttle)' cargo test -p kcore --release --features fault-dead-peers-store --test closed_log --target-dir target/neg-shuttle
 	# MLK1 (OD315 (1), OD344): the frame records' and the stop protocol's negative controls (their runs are in `os-models-shuttle-runs`)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-frame-plain-store was not caught by frame_concurrency (shuttle)' cargo test -p kcore --release --features fault-frame-plain-store --test frame_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-quiesce-no-wait was not caught by quiesce_concurrency (shuttle)' cargo test -p kcore --release --features fault-quiesce-no-wait --test quiesce_concurrency --target-dir target/neg-shuttle
@@ -356,6 +359,8 @@ os-models-shuttle-controls:
 # Split from `os-models-shuttle-controls` on 2026-12-09 (its job ran into its 10 minutes after TTB2 added six controls): the CI job `models (host, controls)`.
 os-models-host-controls:
 	# OSP3's negative control: a handle table's insert that does not shade its object (the sweep's write barrier) must fail the sweep's slice tests, the one with an insert under another hart's slice included
+	# ORG1's negative control (OD353): a finished body left in its slot on no list is out of `live`, the meter and the ledger; the shells outstanding (`Shared::dying_owed`) must show it
+	@scripts/neg_control.sh 'fault-dying-leak-shell was not caught by dying_refs_oracle' cargo test -p kcore --features fault-dying-leak-shell --test dying_refs_oracle --target-dir target/neg-leakshell
 	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade
 	@scripts/neg_control.sh 'fault-offline-skip-blocked was not caught by sched_offline' cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline
 	# SC2's negative control: with no hart ever marked overloaded the masks' acceptance test must fail

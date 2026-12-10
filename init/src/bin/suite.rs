@@ -6025,7 +6025,7 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
     let j = job_kb(root, u64::MAX, u64::MAX, VMOS * PAGES + 2, u64::MAX)?;
     // (the collector idle first: a pass that begins between the garbage and the first refusal would free it, and the refusal would not be one)
     let until = sys::clock_get() + 2000;
-    while sys::debug_stat(326) != 0 {
+    while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
         ensure!(sys::clock_get() < until, "the collector never went idle");
         rt::io::nap(2);
     }
@@ -6110,7 +6110,7 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
     let tiny = job(root, u64::MAX, u64::MAX, 0)?;
     let settled = || -> Outcome {
         let until = sys::clock_get() + 2000;
-        while sys::debug_stat(326) != 0 {
+        while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
             ensure!(sys::clock_get() < until, "the collector never went idle");
             rt::io::nap(2);
         }
@@ -25634,7 +25634,7 @@ fn collector_phases(before: u64) -> Outcome {
         sys::debug_stat(324),
     );
     let mut rounds = 0u64;
-    while sys::debug_stat(326) == 0 && sys::debug_stat(320) == began {
+    while sys::debug_stat(367) == 0 && sys::debug_stat(320) == began {
         ensure!(
             rounds < 332,
             "no pass was asked for after {rounds} rounds of garbage"
@@ -25734,13 +25734,16 @@ fn collector_phases(before: u64) -> Outcome {
     Ok(())
 }
 
-/// Wait (bounded) for the collector to have no pass running or asked for.
+/// Wait (bounded) for the collector to have no pass running or asked for and for the dying lists to owe nothing: the leak oracle of ORG1 (`debug_stat` 326, the
+/// references owed, and 366, the shells outstanding, are 0 at rest; a shell or a reference no list holds any more keeps them above 0 for good and fails here by name).
 fn settle_collector() -> Outcome {
     let mut waited = 0;
-    while sys::debug_stat(326) != 0 {
+    while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
         ensure!(
             waited < 30_000,
-            "the collector still had a pass running or asked for after {waited} ms"
+            "the collector still had a pass running or asked for, or the dying lists still owed ({} references, {} shells), after {waited} ms",
+            sys::debug_stat(326),
+            sys::debug_stat(366)
         );
         nap(5)?;
         waited += 5;

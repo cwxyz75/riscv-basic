@@ -309,6 +309,9 @@ pub struct Process {
     pub entry: u64,
     pub arg: u64,
     pub exit_code: Option<i32>,
+    /// A kill made by a destruction's cleanup (ORG1, T308) marked this never-started process and left its teardown to the outermost payer, which finds it by this
+    /// flag (a scan, `run_deferred_teardowns`) and clears it: the note of a deferred teardown is a bit in the process, so a destruction allocates nothing for it.
+    pub teardown_deferred: bool,
     /// The creator's end of the bootstrap channel (a handle in `UserState::ktable`), until
     /// a test or server takes it with `take_bootstrap`.
     pub kernel_end: Option<Handle>,

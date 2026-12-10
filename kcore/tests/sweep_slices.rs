@@ -300,6 +300,11 @@ fn a_close_that_frees_a_chain_is_paid_in_bounded_slices() {
             "{calls} calls for a chain of {created}"
         );
         assert_eq!(reg.live(), 0);
+        assert_eq!(
+            reg.dying_owed(),
+            (0, 0),
+            "the leak oracle: nothing owed after the chain is paid"
+        );
     }
 }
 

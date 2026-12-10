@@ -762,6 +762,10 @@ pub struct Shared<T: Object> {
     short_binds: core::sync::atomic::AtomicU32,
     /// ORG1 (K9): the slices of owed references paid since boot (`Dying::pay` over a non-empty list), a statistic (`debug_stat` 333).
     slices_paid: AtomicU64,
+    /// ORG1 (the leak oracle, `debug_stat` 326): the references the destructions begun put on dying lists (`pushed`) and those paid, and the shells begun and
+    /// ended. A shell is a destroyed body that stays in its slot until its references are paid (and its cleanup is handed out): it is out of `live`, the meter and
+    /// the ledger, so only these counters see one that was never paid. Relaxed words, one add per destruction (as `live`'s), read as a difference.
+    dy: [AtomicU64; 4],
     /// The collector's threshold trigger as the full path last left it (`Registry::threshold`, mirrored, OSP5): a lock-free creation that would carry
     /// the live count past it, or past the overdue mark, goes to the full path, which asks for the pass ([`Shared::trigger_due`]).
     hint_threshold: AtomicUsize,
@@ -847,6 +851,7 @@ impl<T: Object> Shared<T> {
             ],
             short_binds: core::sync::atomic::AtomicU32::new(0),
             slices_paid: AtomicU64::new(0),
+            dy: [const { AtomicU64::new(0) }; 4],
             hint_threshold: AtomicUsize::new(SWEEP_MIN),
             hint_wanted: AtomicBool::new(false),
             first_gen: AtomicU64::new(0),
@@ -857,6 +862,25 @@ impl<T: Object> Shared<T> {
             #[cfg(feature = "fault-collect-restart")]
             restart_due: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The peer-death counters, copied (a frame of its own, as `copy_dy`).
+    #[inline(never)]
+    fn copy_dead_peers(&self) -> [crate::sync::AtomicU64; CLOSE_KINDS] {
+        let mut peers = self.dead_peers.iter();
+        core::array::from_fn(|_| {
+            crate::sync::AtomicU64::new(peers.next().map_or(0, |p| p.load(SeqCst)))
+        })
+    }
+
+    /// The oracle's counters, copied (a frame of its own: `with_recs` builds the whole shared part on its stack).
+    #[inline(never)]
+    fn copy_dy(&self) -> [AtomicU64; 4] {
+        let mut out = [const { AtomicU64::new(0) }; 4];
+        for (o, i) in out.iter_mut().zip(&self.dy) {
+            *o.get_mut() = i.load(Relaxed);
+        }
+        out
     }
 
     /// The same, with a table of `cap` observer records holding this one's (growth of the table, while the registry is its only owner).
@@ -878,12 +902,10 @@ impl<T: Object> Shared<T> {
             cap: AtomicUsize::new(self.cap.load(SeqCst)),
             next_koid: AtomicU64::new(self.next_koid.load(SeqCst)),
             list_room: AtomicUsize::new(self.list_room.load(SeqCst)),
-            dead_peers: [
-                crate::sync::AtomicU64::new(self.dead_peers[0].load(SeqCst)),
-                crate::sync::AtomicU64::new(self.dead_peers[1].load(SeqCst)),
-            ],
+            dead_peers: self.copy_dead_peers(),
             short_binds: core::sync::atomic::AtomicU32::new(self.short_binds.load(Relaxed)),
             slices_paid: AtomicU64::new(self.slices_paid.load(Relaxed)),
+            dy: self.copy_dy(),
             hint_threshold: AtomicUsize::new(self.hint_threshold.load(SeqCst)),
             hint_wanted: AtomicBool::new(self.hint_wanted.load(SeqCst)),
             first_gen: AtomicU64::new(self.first_gen.load(SeqCst)),
@@ -1313,6 +1335,34 @@ impl<T: Object> Shared<T> {
     /// The slices of owed references paid since boot, by whoever paid them (a statistic).
     pub fn slices_paid(&self) -> u64 {
         self.slices_paid.load(Relaxed)
+    }
+
+    /// A destruction began whose body stays in its slot holding `refs` references (`Dying::begin`): one shell, `refs` references owed.
+    pub(crate) fn note_shell_begun(&self, refs: usize) {
+        self.dy[2].fetch_add(1, Relaxed);
+        self.dy[0].fetch_add(refs as u64, Relaxed);
+    }
+
+    /// `n` of the references on dying lists were released (`Dying::pay`).
+    pub(crate) fn note_refs_paid(&self, n: usize) {
+        self.dy[1].fetch_add(n as u64, Relaxed);
+    }
+
+    /// A shell ended: its body was dropped, or handed out for its owner's cleanup.
+    pub(crate) fn note_shell_ended(&self) {
+        self.dy[3].fetch_add(1, Relaxed);
+    }
+
+    /// The destructions begun and not yet paid, in any call's list: `(references owed, shells outstanding)`. Both are 0 when every list is empty; a shell or a
+    /// reference that no list holds any more (a leak) leaves them above 0 for good, which no other count shows (the shell is out of `live` and the meter).
+    /// Read without a lock: while destructions run it may be torn by one step, never at rest.
+    pub fn dying_owed(&self) -> (u64, u64) {
+        let paid = self.dy[1].load(Relaxed);
+        let ended = self.dy[3].load(Relaxed);
+        (
+            self.dy[0].load(Relaxed).saturating_sub(paid),
+            self.dy[2].load(Relaxed).saturating_sub(ended),
+        )
     }
 
     /// Adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first; a statistic).
@@ -2163,6 +2213,11 @@ impl<T: Object> Registry<T> {
     /// The slices of owed references paid since boot (a slice is at most `RELEASE_UNITS` references), by whoever paid them.
     pub fn slices_paid(&self) -> u64 {
         self.shared.slices_paid()
+    }
+
+    /// `Shared::dying_owed`: `(references owed, shells outstanding)` over every dying list.
+    pub fn dying_owed(&self) -> (u64, u64) {
+        self.shared.dying_owed()
     }
 
     /// What a destruction reaches, built from this registry's own parts (split borrows), and the installed list: `f` runs over them.

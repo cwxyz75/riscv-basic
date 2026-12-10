@@ -268,7 +268,7 @@ fn hot_create_payer(
 /// The job handle's close (its last: the object destroyed on the full path, under the stand-in for `OBJ0`, and its use of the job let go as the
 /// kernel's `bury` does), then a `job_create` that may reuse the freed record's slot. The new job.
 fn close_job_and_make_another(
-    reg: &Mutex<Kobjs>,
+    reg: &Mutex<kcore::ipc::KOwned>,
     table: &Mutex<HandleTable>,
     jobs: &Arc<Mutex<Jobs>>,
     heads: &Shares,
@@ -287,13 +287,13 @@ fn close_job_and_make_another(
     {
         let mut r = reg.lock().unwrap();
         for &o in ans.release().iter() {
-            r.release(o);
+            r.cx().release(o);
         }
-        for dead in r.take_cleanups() {
+        for dead in r.cx().take_cleanups() {
             if let KObj::Job(j) = dead {
                 assert!(
                     kcore::ipc::job_object_gone(
-                    &mut r,
+                    &mut r.cx(),
                     &mut Ledger(jobs.clone(), heads.0.clone(), heads.1.clone()),
                     &j,
                 ).is_none(),
@@ -309,16 +309,15 @@ fn close_job_and_make_another(
 }
 
 fn payer_model() {
-    let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
+    let mut reg = kcore::ipc::KOwned::new();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    reg.bind_ledger(&jobs);
+    reg.reg.bind_ledger(&jobs);
     let mut t = HandleTable::new(16);
     // (the new job's object is a live child job object of the root: one in the root's `direct`, JBO1)
-    kcore::ipc::job_direct_up(&mut reg, jobs.heads(), JobId::ROOT).unwrap();
+    kcore::ipc::job_direct_up(&mut reg.cx(), jobs.heads(), JobId::ROOT).unwrap();
     let hj = kcore::ipc::job_object_create(
-        &mut reg,
+        &mut reg.cx(),
         &mut t,
         job,
         abi::rights::Rights::JOB,
@@ -395,13 +394,13 @@ fn full_audit(r: &kcore::object::Registry<kcore::ipc::KObj>) {
 /// moment in which the lock-free creations run on (shuttle's atomics are not the registry's, so the moment is a yield), made (`create_charged`);
 /// a promise made and, in a later hold, the promised object made (`promise`, `create_promised`); each followed by the audit; then both destroyed.
 /// The koids it made.
-fn full_creator(reg: Arc<Mutex<Kobjs>>) -> Vec<u64> {
+fn full_creator(reg: Arc<Mutex<kcore::ipc::KOwned>>) -> Vec<u64> {
     let mut koids = Vec::new();
     let made = {
         let mut r = reg.lock().unwrap();
-        if r.admit(1).is_ok() && r.reserve_for(1).is_ok() {
+        if r.admit(1).is_ok() && r.reg.reserve_for(1).is_ok() {
             thread::yield_now();
-            let o = r.create_charged(KObj::Vmo(8), None);
+            let o = r.reg.create_charged(KObj::Vmo(8), None);
             koids.push(r.koid(o).unwrap());
             full_audit(&r);
             Some(o)
@@ -411,14 +410,14 @@ fn full_creator(reg: Arc<Mutex<Kobjs>>) -> Vec<u64> {
     };
     let promised = {
         let mut r = reg.lock().unwrap();
-        let p = r.promise().is_ok();
+        let p = r.reg.promise().is_ok();
         full_audit(&r);
         p
     };
     thread::yield_now();
     let kept = if promised {
         let mut r = reg.lock().unwrap();
-        let o = r.create_promised(KObj::Vmo(9), None);
+        let o = r.reg.create_promised(KObj::Vmo(9), None);
         koids.push(r.koid(o).unwrap());
         full_audit(&r);
         Some(o)
@@ -427,9 +426,9 @@ fn full_creator(reg: Arc<Mutex<Kobjs>>) -> Vec<u64> {
     };
     let mut r = reg.lock().unwrap();
     for o in [made, kept].into_iter().flatten() {
-        r.release(o);
+        r.cx().release(o);
     }
-    let _ = r.take_cleanups();
+    let _ = r.cx().take_cleanups();
     full_audit(&r);
     koids
 }
@@ -466,28 +465,27 @@ fn hot_maker(shared: Arc<Shared<KObj>>, jobs: Arc<Mutex<Jobs>>, ep: Payer) -> Ve
 }
 
 fn admission_model() {
-    let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
+    let mut reg = kcore::ipc::KOwned::new();
     let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
-    reg.bind_ledger(&jobs);
+    reg.reg.bind_ledger(&jobs);
     let mut lt = HandleTable::new(16);
     // (twelve objects made first: with the cap a few above them the collector's overdue mark, half as much again as the threshold the cap sets,
     // stays above the cap, so no creation is sent to the full path for a pass, under the negative control too)
     let mut koids = Vec::new();
     for _ in 0..SETUP {
-        let h = event_create(&mut reg, &mut lt).unwrap();
+        let h = event_create(&mut reg.cx(), &mut lt).unwrap();
         koids.push(reg.koid(lt.get(h).unwrap().obj).unwrap());
     }
     // (the lists hold room well past the cap, so the cap is the mark that binds; a pass is asked for, so the collector's threshold, which the
     // cap lowers, does not send the creations to the full path: the overdue mark is half as much again)
-    reg.reserve_for(CREATE_SLACK + 16).unwrap();
-    reg.set_caps(
+    reg.reg.reserve_for(CREATE_SLACK + 16).unwrap();
+    reg.reg.set_caps(
         reg.live() + CREATE_SLACK + ABOVE,
         abi::limits::MAX_IPC_BYTES,
     );
-    reg.want_pass();
+    reg.reg.want_pass();
     full_audit(&reg);
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
@@ -544,23 +542,23 @@ fn lock_free_admission_beside_the_full_path_keeps_the_cap_the_koids_and_the_list
 /// for both the caller's `HT` and the kernel's wait for every epoch section to end before the roots are read: a hot creation places and inserts in
 /// one hold of it, as the kernel does in one `HT` and one pin), the roots declared done and the sweep run to its end, under the stand-in for
 /// `OBJ0`.
-fn collector(reg: Arc<Mutex<Kobjs>>, table: Arc<Mutex<HandleTable>>) {
+fn collector(reg: Arc<Mutex<kcore::ipc::KOwned>>, table: Arc<Mutex<HandleTable>>) {
     let mut r = reg.lock().unwrap();
-    assert!(r.sweep_begin_pending());
+    assert!(r.reg.sweep_begin_pending());
     drop(r);
     thread::yield_now();
     {
         let roots: Vec<ObjId> = table.lock().unwrap().objects().collect();
         let mut r = reg.lock().unwrap();
         for id in roots {
-            r.shade(id);
+            r.reg.shade(id);
         }
-        r.sweep_roots_done();
+        r.reg.sweep_roots_done();
     }
     for _ in 0..64 {
         let mut r = reg.lock().unwrap();
-        if let kcore::object::SweepStep::Done(_) = r.sweep_step(4) {
-            let _ = r.take_cleanups();
+        if let kcore::object::SweepStep::Done(_) = r.cx().sweep_step(4) {
+            let _ = r.cx().take_cleanups();
             return;
         }
     }
@@ -568,13 +566,12 @@ fn collector(reg: Arc<Mutex<Kobjs>>, table: Arc<Mutex<HandleTable>>) {
 }
 
 fn sweep_model() {
-    let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
+    let mut reg = kcore::ipc::KOwned::new();
     let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
     let cp = jobs.admit(job, abi::deny::CHANNEL).unwrap();
-    reg.bind_ledger(&jobs);
+    reg.reg.bind_ledger(&jobs);
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
     let table = Arc::new(Mutex::new(HandleTable::new(16)));

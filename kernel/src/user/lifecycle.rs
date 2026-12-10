@@ -348,8 +348,9 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
     })
 }
 
-/// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held).
-const TEARDOWN_HANDLES: usize = 256;
+/// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held); the section answer's room for the
+/// removed-handle notes of such a slice (K22).
+const TEARDOWN_HANDLES: usize = kcore::observe::SECTION_GONE;
 
 #[inline(never)]
 pub(super) fn teardown_objects(process: &mut Process) {

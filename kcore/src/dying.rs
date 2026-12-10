@@ -260,6 +260,7 @@ impl Dying {
         }
         // (the body stays: the slot is the call's until it is paid, and no id names it; the object is gone for the count)
         shared.live_dec();
+        shared.note_shell_begun(obj.held_count());
         at_in(cells, id.index(), move |s| s.obj = Some(obj));
         if holds {
             self.push_head(shared, id.index());
@@ -308,6 +309,7 @@ impl Dying {
                 env.shared.infl_out(r);
                 self.release(env, r);
             }
+            env.shared.note_refs_paid(n);
             units = units.saturating_add(n);
         }
         units
@@ -318,6 +320,12 @@ impl Dying {
     fn finish<T: Object>(&mut self, env: &mut DyEnv<'_, T>, i: u32) {
         let shared = env.shared;
         self.head = shared.link(i, Link::Dying);
+        // (negative control `fault-dying-leak-shell`: every fourth finished body is left in its slot, on no list: out of `live`, the meter and the ledger,
+        // so only the shells outstanding show it)
+        #[cfg(feature = "fault-dying-leak-shell")]
+        if i % 4 == 0 {
+            return;
+        }
         let mut gone = None;
         let mut retire = false;
         let mut cleanup = false;
@@ -334,6 +342,7 @@ impl Dying {
             return;
         }
         shared.retire_slot(i, retire);
+        shared.note_shell_ended();
         drop(gone);
     }
 
@@ -352,6 +361,7 @@ impl Dying {
             *out = s.obj.take();
         });
         shared.retire_slot(i, retire);
+        shared.note_shell_ended();
         out.is_some()
     }
 

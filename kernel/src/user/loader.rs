@@ -206,6 +206,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         entry: base + parsed.entry,
         arg,
         exit_code: None,
+        teardown_deferred: false,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,

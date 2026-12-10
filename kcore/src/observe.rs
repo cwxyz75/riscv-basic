@@ -357,6 +357,9 @@ impl Answer {
     }
 }
 
+/// The removed-handle notes a section's answer has room for: the handles one slice of a teardown closes (`TEARDOWN_HANDLES`, SCHED-SMP-SPEC X4).
+pub const SECTION_GONE: usize = 256;
+
 /// The central observer state of a registry: admission (the records handed out and the map from thread to record). The answer a section collects in lives
 /// outside it (ORG1: [`Section`], owned by whoever runs sections, reached through an [`crate::object::ObjsCx`]).
 #[derive(Default)]
@@ -391,6 +394,7 @@ impl Section {
     fn fill_spares(&mut self, want: usize, t: usize, p: usize) -> Result<(), NoMem> {
         fit(&mut self.ans.notify, t, p)?;
         self.ans.baton.try_reserve(t.max(p))?;
+        self.fit_gone()?;
         while self.spares.len() < want {
             let mut n = Notify::default();
             fit(&mut n, t, p)?;
@@ -403,10 +407,20 @@ impl Section {
     #[inline(never)]
     fn refit(&mut self, t: usize, p: usize) -> Result<(), NoMem> {
         fit(&mut self.ans.notify, t, p)?;
+        self.fit_gone()?;
         for n in self.spares.iter_mut() {
             fit(n, t, p)?;
         }
         Ok(())
+    }
+
+    /// Room for the removed-handle notes of the biggest section there is: a teardown's slice closes [`SECTION_GONE`] handles (K22: the answer of such a
+    /// section is fitted for them, before any lock, so no note of a close is lost for want of room).
+    fn fit_gone(&mut self) -> Result<(), NoMem> {
+        self.ans
+            .gone
+            .try_reserve(SECTION_GONE.saturating_sub(self.ans.gone.len()))
+            .map_err(|_| NoMem)
     }
 
     /// The answer collected so far (the wakes, the removed-handle notes, the references owed).

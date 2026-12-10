@@ -1,0 +1,1 @@
+{"rustc":4106920547260086991,"features":"[]","declared_features":"[]","target":15659768403106320254,"profile":10547037455032846465,"path":3530751253995699515,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"release/build/abi/190e0b6cf4dc87a8/fingerprint/dep-lib-abi","fingerprint":"mtime"}}],"rustflags":["--cfg","shuttle"],"config":9396254390672932401,"compile_kind":0}

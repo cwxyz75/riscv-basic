@@ -170,8 +170,14 @@ pub(super) fn refused_in_section(
 }
 
 /// Is a pass running or asked for? (The end-of-suite checks and the suite's waits.)
+///
+/// Also true while a destruction's references are owed on a dying list (the collector's own, one a creating call's round is paying, or any call's in its
+/// section): nothing is idle while a shell is outstanding, and one that no list will ever pay keeps it true (the leak oracle: the checks after it time out and
+/// name it). ORG1, review finding 3.
 pub fn busy() -> bool {
-    locked_state(|s| s.objs().sweep_active() || s.objs().pass_wanted())
+    locked_state(|s| {
+        s.objs().sweep_active() || s.objs().pass_wanted() || s.reg.dying_owed() != (0, 0)
+    })
 }
 
 /// The slices of dying lists the collector and creating calls' rounds paid (`debug_stat` 334), on this hart.
@@ -255,8 +261,9 @@ fn sum_harts(f: impl Fn(&crate::percpu::PerHart) -> u64) -> u64 {
     (0..crate::percpu::count()).fold(0u64, |a, i| a.wrapping_add(f(crate::percpu::hart(i))))
 }
 
-/// `debug_stat` 320 to 326 and 328 to 331: the passes begun by the collector (320) and by creating calls (321), the slices run by each (322, 323), the passes that ended (324) and
-/// the live objects (325). `None` for any other selector.
+/// `debug_stat` 320 to 326, 328 to 331 and 333, 334, 366 and 367: the passes begun by the collector (320) and by creating calls (321), the slices run by each (322, 323), the passes
+/// that ended (324), the live objects (325), the references the dying lists owe (326: pushed minus paid, the leak oracle with 366) and the shells outstanding (366), and
+/// whether a pass runs or is asked for (367). `None` for any other selector.
 #[inline(never)]
 pub fn stat(s: &UserState, which: u64) -> Option<u64> {
     Some(match which {
@@ -266,8 +273,12 @@ pub fn stat(s: &UserState, which: u64) -> Option<u64> {
         323 => SLICES_BY_CALLERS.load(Ordering::Relaxed),
         324 => PASSES_ENDED.load(Ordering::Relaxed),
         325 => s.reg.live() as u64,
-        // 326: 1 while a pass runs or is asked for
-        326 => u64::from(s.reg.sweep_active() || s.reg.pass_wanted()),
+        // 326: the references the destructions begun have put on dying lists and no one has paid yet (ORG1: pushed minus paid; read with no lock, so it may be
+        // torn by one step while calls run, and is 0 at rest); 366: the shells outstanding (a destroyed body kept in its slot until its references are paid and its
+        // cleanup handed out: out of 325, the meter and the ledger, so only this shows one that no list holds any more); 367: 1 while a pass runs or is asked for
+        326 => s.reg.dying_owed().0,
+        366 => s.reg.dying_owed().1,
+        367 => u64::from(s.reg.sweep_active() || s.reg.pass_wanted()),
         328 => INSTRET_BY_COLLECTOR.load(Ordering::Relaxed),
         329 => REFUSAL_ASKS.load(Ordering::Relaxed),
         330 => LIFTS.load(Ordering::Relaxed),

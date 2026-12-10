@@ -460,6 +460,17 @@ pub fn run_all() -> Report {
             ))
         },
     );
+    // (ORG1, the leak oracle of the dying lists: every reference a destruction put on a list was paid and every shell was ended; a shell no list holds any
+    // more is out of the live count and the ledger, so only this check sees it)
+    push(
+        "dying_lists_owe_nothing_after_init_exited",
+        match user::dying_owed() {
+            (0, 0) => Ok(()),
+            (refs, shells) => Err(format!(
+                "{refs} references owed and {shells} shells outstanding after init exited"
+            )),
+        },
+    );
     // (T261 A5: the end-of-range counter boot stops here: the suite has taken the thread ids to their end, so no more user programs start;
     // the leak checks above are what it asks of the kernel after the counters ran out)
     #[cfg(not(feature = "release"))]
