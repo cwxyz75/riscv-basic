@@ -130,6 +130,10 @@ a try-lock of its `THREAD` (a record whose lock is held is printed as "busy"): t
   until `thread_resume`. Fails today (P14).
 - Suite `a_thread_spawned_during_a_job_channel_install_is_covered`: spawns on two harts while `job_exception_channel` runs; every thread's fault
   afterwards reaches the job's channel (P25). And `a_refused_job_channel_install_changes_nothing` at the job's kernel-byte limit.
+- Suite `a_thread_spawned_during_a_process_channel_install_is_covered`: the same as the job test above for `process_exception_channel` (a process's own
+  channel, not a job's), with `thread_spawn` on two harts and `process_start` of a process the channel is being installed on; every thread's fault reaches
+  the channel. (Today's suite covers a covered `process_start` and a covered `thread_spawn` after the channel exists, not the race; ORG4's follow-up found this
+  gap. It is also the check for `cover_one`/`room_ensure` in OLF3.)
 - Suite `a_lowered_job_maximum_caps_a_racing_thread_set_sched` (P28): 1,000 rounds; no thread above the new maximum after both return.
 - Suite `admin_calls_take_no_global_lock`: each call of 2 to 5 run 50 times, and 50 closes of the last handle of an exception channel and of an
   exception object: zero `OBJ0` on those paths and on `object_cleanup` (census cells).
