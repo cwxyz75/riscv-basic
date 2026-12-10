@@ -37308,7 +37308,6 @@ fn pci_virtio_blk_interrupts_through_msix() -> Outcome {
             let route = placed?;
             back?;
             ensure!(route != u64::MAX, "placed on hart 0, which asked");
-            let file0 = route >> 16;
             let head = claimed_blk_submit(&mut b)?;
             ensure_eq!(
                 st(sys::object_wait(q, sig::INTERRUPT, sys::clock_get() + 2000)),
@@ -37326,7 +37325,18 @@ fn pci_virtio_blk_interrupts_through_msix() -> Outcome {
             // for it, and the route leaves hart 0's file for the file of the hart that asked; a request is delivered there
             if harts > 1 {
                 let mut moved = None;
+                let mut seen = String::new();
                 for _ in 0..50 {
+                    // (the asking thread need not still be on hart 0: it may have been displaced since the harts came back, and a thread
+                    // placed on the lowest idle hart would then land on hart 0, leaving the route where it is. So the route is brought to the
+                    // file of the hart this thread is on first, and the other thread, which cannot run on the hart this one spins on,
+                    // must leave it.)
+                    ok(
+                        sys::interrupt_deliver_here(q),
+                        "interrupt_deliver_here, here",
+                    )?;
+                    let from = vector_route(q) >> 16;
+                    let here = this_hart();
                     PLACE_RESULT.store(u64::MAX, Ordering::SeqCst);
                     let t = new_thread(place_here, q as usize)?;
                     let t0 = sys::clock_get();
@@ -37342,12 +37352,23 @@ fn pci_virtio_blk_interrupts_through_msix() -> Outcome {
                         "interrupt_deliver_here from another thread"
                     );
                     let r = vector_route(q);
-                    if r != u64::MAX && r >> 16 != file0 {
+                    seen.push_str(&format!(
+                        " [hart {here}->{}: {from:#x} -> {r:#x}]",
+                        this_hart()
+                    ));
+                    if r != u64::MAX && r >> 16 != from && this_hart() == here {
                         moved = Some(r);
                         break;
                     }
                 }
-                let moved = moved.ok_or_else(|| msg_at(line!()))?;
+                let Some(moved) = moved else {
+                    let mut d = msg_at(line!());
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut d,
+                        format_args!(" (the route never left the asking hart's file:{seen})"),
+                    );
+                    return Err(d);
+                };
                 let head = claimed_blk_submit(&mut b)?;
                 ensure_eq!(
                     st(sys::object_wait(q, sig::INTERRUPT, sys::clock_get() + 2000)),
