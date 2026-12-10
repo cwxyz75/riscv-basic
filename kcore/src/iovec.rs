@@ -168,6 +168,9 @@ pub struct Vectors {
     /// A fence completed naming an identity its route had already moved away from (a hart went offline during a grant or a move):
     /// the caller runs the settle of the moves (`take_resettle`).
     resettle: bool,
+    /// Moves when a route's give-back ends (its charge is credited and the route freed, or it is leaked), in the same section as the change: a refused create reads it
+    /// before and after, with `settling`, so a credit that landed between its refusal and its look is seen as that (ODV1).
+    epoch: u64,
 }
 
 /// The file protocol of a notice (8.5) on an armed vector: whether the object fires. Atomic operations only, no lock.
@@ -246,6 +249,7 @@ impl Vectors {
             unplaced: 0,
             spent: 0,
             resettle: false,
+            epoch: 0,
         })
     }
 
@@ -293,6 +297,11 @@ impl Vectors {
             .iter()
             .filter(|r| matches!(r.state, RState::Revoking | RState::Dead | RState::Spent))
             .count() as u64
+    }
+
+    /// A count that moves when a route's give-back ends (see the field). Read with [`Vectors::settling`] in one section.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Routes in use, live vectors, leaked ones, stray bits counted at acknowledgement, vectors not yet placed, routes spent.
@@ -509,6 +518,7 @@ impl Vectors {
         let unplaced = !r.placed;
         r.placed = true;
         self.leaked = self.leaked.saturating_add(1);
+        self.epoch = self.epoch.wrapping_add(1);
         if unplaced {
             self.unplaced = self.unplaced.saturating_sub(1);
         }
@@ -924,6 +934,7 @@ impl Vectors {
         self.spent = self.spent.saturating_sub(1);
         self.used = self.used.saturating_sub(1);
         let last = term.filter(|_| self.routes_of(domain) == 0);
+        self.epoch = self.epoch.wrapping_add(1);
         Some((job, last))
     }
 

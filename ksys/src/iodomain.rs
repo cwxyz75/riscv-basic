@@ -607,38 +607,79 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     // in progress will give back, the device's own domain or a free soft-context id, waits for the worker with the lift and looks again: no refusal while a
     // destruction is in progress, no spin. Each look follows a completion, and the destructions are finite (6.3), so the loop ends)
     let device = u32::try_from(a[1]).ok();
+    let (mut vec_tries, mut moved_tries) = (0u32, 0u32);
     let r = loop {
         let seen = e.device_completions();
+        let vepoch = e.irq(|c, _| c.vecs.epoch()).unwrap_or(0);
         let mut probe = Probe::default();
         let r = create_in(e, a, payer, &mut probe);
         let (made, epoch) = (probe.made, probe.epoch);
-        // (a refusal after the domain was made is the create's own failure, its domain already destroyed: final, or the create's own destruction would move the count it looks at)
         let refused = match &r {
-            Err((s, _, _)) if !made && matches!(s, Status::BadState | Status::NoMemory) => Some(*s),
+            Err((s, _, _)) if matches!(s, Status::BadState | Status::NoMemory | Status::Quota) => {
+                Some(*s)
+            }
             _ => None,
         };
-        // (one section: the store's own count of what has ended is read with the look, so no end of a destruction falls between them unseen. The worker's count of
-        // completions follows a destruction's end by a release and more, so it alone would leave a gap, the second hand-started smoke's refusal)
-        let (waits, moved) = match refused {
-            None => (false, false),
-            Some(s) => e.iommu(|st, _, _, _| {
-                let waits = match s {
-                    Status::BadState => device.is_some_and(|d| st.destroying_on(d)),
-                    _ => st.unfinished(),
-                };
-                (waits, st.epoch() != epoch)
-            }),
+        let Some(s) = refused else {
+            break r;
         };
-        // (a refusal of a state that has ended since it was made: look again. A refusal that stands has no end between it and the next look, so this ends)
-        if !waits && refused.is_some() && (moved || e.device_completions() != seen) {
+        // (what a refusal waits for is looked at in the section of the state that holds it, which also says whether it ended since the refusal: the store's own
+        // counts first, then the interrupt table's. The worker's count of completions follows an end by a release and more, so it alone leaves a gap. A BAD_STATE
+        // is of the device's own slot: gone since is a retry, detaching a wait, attached final, whatever else ends elsewhere)
+        let (store_waits, store_moved, slot_gone) = e.iommu(|st, _, _, _| {
+            let detaching = device.is_some_and(|d| st.destroying_on(d));
+            let gone = device.is_some_and(|d| st.domain_of(d).is_none());
+            match s {
+                Status::BadState => (detaching, false, gone),
+                _ => (st.unfinished(), st.epoch() != epoch, false),
+            }
+        });
+        if store_waits {
+            // (a destruction of the device's own slot is finite: no bound. A quota or a memory refusal waits for any destruction in progress, which another job's churn can
+            // keep going, and the create's own failure after its domain was made can itself end one: the waits count with the looks again, and the refusal stands at the bound)
+            if s != Status::BadState {
+                if moved_tries >= MOVED_RETRIES {
+                    break r;
+                }
+                moved_tries = moved_tries.saturating_add(1);
+            }
+            e.queue_device_work();
+            e.wait_device_completion(seen, u64::MAX);
             continue;
         }
-        if !waits {
+        // (a refusal after the domain was made, its object refused, is the create's own failure and its own destruction moved what is counted: it waits for what
+        // is in progress, as above and below, but a count that moved is not a reason to look again. A BAD_STATE then is final: the slot is gone because it was ours)
+        if s == Status::BadState {
+            if slot_gone && !made {
+                continue;
+            }
             break r;
         }
-        // (the worker looks at the store first: a completion follows even when nothing else would queue it)
-        e.queue_device_work();
-        e.wait_device_completion(seen, u64::MAX);
+        // (the routes of vectors given up and not yet credited: a hart's retire may never come, so the wait is bounded, as a grant's)
+        let (vec_waits, vec_moved) = e
+            .irq(|c, _| (c.vecs.settling() > 0, c.vecs.epoch() != vepoch))
+            .unwrap_or((false, false));
+        if vec_waits && vec_tries < GRANT_RETRIES && moved_tries < MOVED_RETRIES {
+            e.queue_device_work();
+            e.wait_device_completion(seen, GRANT_WAIT_NS);
+            if e.device_completions() == seen {
+                // (no progress in the wait: the retire waits for a hart that does not answer, and the refusal stands after the budget is spent)
+                vec_tries = vec_tries.saturating_add(1);
+            } else {
+                // (progress, perhaps another vector's: the budget is for waits that gave nothing, and the looks are bounded as every look is)
+                moved_tries = moved_tries.saturating_add(1);
+            }
+            continue;
+        }
+        // (a stage ended since the refusal: look again, a bounded number of times, so a refusal that stands is not made to run for ever by work elsewhere)
+        if !made
+            && (store_moved || vec_moved || e.device_completions() != seen)
+            && moved_tries < MOVED_RETRIES
+        {
+            moved_tries = moved_tries.saturating_add(1);
+            continue;
+        }
+        break r;
     };
     release_job(e, payer.job());
     r
@@ -1367,6 +1408,8 @@ fn grant_begin_in(
 
 /// How many times, and for how long each, a refused grant waits for the retires and credits of vectors already given up before it answers (ODV1).
 const GRANT_RETRIES: u32 = 4;
+/// How many times a create refused for want of what a destruction or a give-back ended meanwhile looks again before the refusal stands.
+const MOVED_RETRIES: u32 = 16;
 const GRANT_WAIT_NS: u64 = 50_000_000;
 
 /// `iodomain_grant_vector(domain, index) -> (interrupt, msi_address)` (8.3; the MSI-X data word is always `abi::iodomain::MSI_DATA`,

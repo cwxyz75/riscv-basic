@@ -135,6 +135,11 @@ pub struct Host<'m> {
     pub run_worker_before_iommu: Option<u32>,
     pub late_notes: u64,
     pub hold_notes: bool,
+    /// Another thread's step, run before every look at the store (not while it runs itself), and the looks made outside it.
+    pub look_hook: Option<fn(&mut Host<'m>)>,
+    pub in_look_hook: bool,
+    pub looks: u64,
+    pub hook_runs: u64,
 }
 
 impl<'m> IoEnv for Host<'m> {
@@ -178,6 +183,12 @@ impl<'m> IoEnv for Host<'m> {
         &mut self,
         f: impl FnOnce(&mut IoDomains, &IoMem, &mut Self::R, &mut FrameDb) -> T,
     ) -> T {
+        self.looks += u64::from(!self.in_look_hook);
+        if let (Some(hook), false) = (self.look_hook, self.in_look_hook) {
+            self.in_look_hook = true;
+            hook(self);
+            self.in_look_hook = false;
+        }
         if let Some(n) = self.run_worker_before_iommu {
             if n <= 1 {
                 self.run_worker_before_iommu = None;
@@ -397,6 +408,10 @@ impl<'m> Host<'m> {
             run_worker_before_iommu: None,
             late_notes: 0,
             hold_notes: false,
+            look_hook: None,
+            in_look_hook: false,
+            looks: 0,
+            hook_runs: 0,
         }
     }
 
@@ -678,6 +693,19 @@ impl<'m> Host<'m> {
         let set =
             (if pages == u { 0 } else { IO_PAGES }) | (if vectors == u { 0 } else { IO_VECTORS });
         let rec: Vec<u8> = [u, u, u, u, u, u, 0, u, set, 0, pages, vectors]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        self.w.poke(BASE, &rec);
+        match self.call(nr::JOB_SET_LIMITS, [job, BASE, rec.len() as u64, 0, 0, 0]) {
+            Ok(_) => Status::Ok,
+            Err(e) => e.0,
+        }
+    }
+    /// `job_set_limits` with only a limit on the job's pages (so, derived, on its kernel bytes: an eighth of them, in bytes). The status.
+    pub fn set_page_limit(&mut self, job: u64, pages: u64) -> Status {
+        let u = kcore::job::UNLIMITED;
+        let rec: Vec<u8> = [u, u, pages, u, u, u, 0, u, 0, 0, u, u]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
