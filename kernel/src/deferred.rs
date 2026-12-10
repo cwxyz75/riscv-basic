@@ -144,9 +144,7 @@ impl Worker {
         if tid != 0 {
             thread::wake_many_quiet(&[tid]);
         }
-        // (a worker below the threads that run on every hart is never picked, and a hart with nothing to rotate has no timer armed: the starvation bound's look is at
-        // the timer tick, so this hart arms its timer for the bound now, or the wait for the worker would last until a thread happened to leave a hart)
-        let _ = thread::program_timer();
+        // (the wake re-programs this hart's timer through `note_resched`, which now includes `starve_deadline`: the tick that looks at the bound)
     }
 
     /// How many completions the worker has made: a caller that waits for one reads this **before** it looks at what it waits for.
@@ -261,6 +259,9 @@ const STARVE_NS: u64 = 20_000_000;
 /// `None` when no worker has an item waiting. The hart's timer is armed for it (`thread::program_timer`), so the bound holds on a machine where every hart runs a
 /// thread nothing preempts and nothing else would make a tick.
 pub fn starve_deadline() -> Option<u64> {
+    if cfg!(feature = "fault-deferred-no-boost") {
+        return None; // (that control has no lift, so no tick to arm)
+    }
     let mut at: Option<u64> = None;
     for w in WORKERS {
         let since = w.since.load(Ordering::Acquire);
@@ -286,7 +287,7 @@ pub fn tick() -> bool {
     for w in WORKERS {
         let since = w.since.load(Ordering::Acquire);
         if since != 0
-            && now.wrapping_sub(since) > STARVE_NS
+            && now.wrapping_sub(since) >= STARVE_NS
             && (!w.q.is_empty() || w.busy.load(Ordering::SeqCst))
             && !w.boosted.swap(true, Ordering::AcqRel)
         {
@@ -310,6 +311,15 @@ fn worker_main(i: usize) {
         while batch.run_next().is_some() {
             w.ran.fetch_add(1, Ordering::Relaxed);
             kick_owed();
+            // (a batch left unfinished is waiting too: timed from here, so the bound sees a worker that a thread preempts in the middle of its work)
+            if !w.q.is_empty() {
+                let _ = w.since.compare_exchange(
+                    0,
+                    thread::now_ns().max(1),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
             // (a preemption point between two items)
             crate::irq::window();
         }
@@ -322,7 +332,19 @@ fn worker_main(i: usize) {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             );
-        } else if w.boosted.swap(false, Ordering::AcqRel) {
+        } else {
+            // (nothing waits: a time left by a queue that came between the clearing and the take must not age the next one)
+            w.since.store(0, Ordering::Release);
+            if !w.q.is_empty() {
+                let _ = w.since.compare_exchange(
+                    0,
+                    thread::now_ns().max(1),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        if w.q.is_empty() && w.boosted.swap(false, Ordering::AcqRel) {
             // (the starvation bound's boost ends with the work it was for)
             w.apply_lift();
         }
