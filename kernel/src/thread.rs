@@ -1247,6 +1247,19 @@ fn hart_change(
         crate::smp::send_ipi(v, crate::percpu::IPI_RESCHED);
         sleep_ns(100_000);
     }
+    if !online {
+        // (ODV1: the starvation bound's timer may have been armed on this hart only: every other online hart re-programs its own now, so a worker still waiting is looked at
+        // by one of them. A reschedule interrupt ends in `program_timer`, which includes `deferred::starve_deadline`)
+        if crate::deferred::starve_deadline().is_some() {
+            for i in (0..crate::smp::started()).filter(|&i| i != v) {
+                if crate::percpu::hart(i).hart_state.load(Ordering::Acquire)
+                    == crate::percpu::HART_ONLINE
+                {
+                    crate::smp::send_ipi(i, crate::percpu::IPI_RESCHED);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
