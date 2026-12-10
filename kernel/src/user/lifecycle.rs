@@ -951,31 +951,21 @@ pub(super) fn settle_handle_cell(
 /// Charge the growth of the calling thread's handle table to its process's job (MM5; `HandleTable::settle_growth`): a job that cannot pay
 /// leaves the table unable to grow, so the calls that insert handles say QUOTA (OD188).
 pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
-    // (the usual syscall grew nothing in its own process's table: two loads and out, before the big lock is touched. KSC4: the record is that table's, which the
-    // call read through the hart when it began, so a table that grew anywhere else, or a thread switched to another hart meanwhile, change nothing. No record
-    // (a hart with no process published): the section looks)
+    // (the usual syscall grew nothing in its own process's table: two loads and out, before anything is touched. KSC4: the record is that table's, which the call
+    // read through the hart when it began, so a table that grew anywhere else, or a thread switched to another hart meanwhile, change nothing)
     if growth.is_some_and(|g| !g.unsettled()) {
         return;
     }
-    locked_state(|s| {
-        let Some(pid) = s.pid_of(thread::current()) else {
-            return;
-        };
-        let Some(p) = s.procs.get_mut(&pid) else {
-            return;
-        };
-        let job = p.job;
-        // (the table's lock before the ledger's gate: the call that ran may hold it still, which `with_table_mut` goes by)
-        p.handles.with_table_mut(|t| {
-            let mut j_g = kmem::jobs();
-            let j = j_g.parts();
-            t.settle_growth(|n| {
-                j.jobs
-                    .charge(job, kcore::job::Resource::KernelBytes, n)
-                    .is_ok()
-            });
-        });
-    });
+    // (ORG4: the caller's table cell and job from the process's header, with no lock: the same as a converted call's end)
+    let Some(pid) = own_pid() else {
+        return;
+    };
+    let Some((ht, job)) = super::call::own_cell(pid) else {
+        return;
+    };
+    // SAFETY: the cell is the caller's process's, found in its header; the caller is a thread of that process, so the process is not torn down while this runs
+    // (`CallCx::ht`).
+    settle_handle_cell(growth, unsafe { &*ht }, job);
 }
 
 /// The exit code the calling thread's process was told to die with (`process_kill`), if any.

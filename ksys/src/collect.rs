@@ -38,7 +38,7 @@ pub fn scan_kernel(sw: &mut Sweep, sh: &Shared<KObj>, k: &KernelRoots<'_>, budge
         0
     };
     sw.root_next = u64::MAX;
-    // (ORG4, U1: the kernel's table is read under its own `HT`, the instance 0)
+    // (ORG4, U1: the kernel's table is read under its own `HT`, the last instance)
     let g = k.ktable.lock();
     let len = g.slot_count();
     let to = len.min(from.saturating_add(budget));

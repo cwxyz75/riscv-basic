@@ -2076,14 +2076,12 @@ impl Obs<'_> {
         let t = &mut self.ans.notify.threads;
         if t.len() < t.capacity() {
             t.push(thread);
-        } else if self.ans.own {
-            // (ORG4: an admission made in a call's own section made its room there, not here: the registry's own answer grows by one, or the wake is counted lost)
-            if t.try_reserve(1).is_ok() {
-                t.push(thread);
-            } else {
-                self.oc.lost.fetch_add(1, Relaxed);
-            }
+        } else if self.ans.own && t.try_reserve(1).is_ok() {
+            // (ORG4: an admission made in a call's own section made its room there, not here: the registry's own answer grows by one)
+            t.push(thread);
         } else {
+            // (no room, and none to be had: the record is flagged owed and the caller takes it after its locks, `Shared::take_owed`; the record is off its list, so
+            // the wake must not be dropped: a call's section is fitted at its start and a thread admitted after it has no room there)
             if !self.recs.set_owed(rec) {
                 self.oc.owed.fetch_add(1, Relaxed);
             }

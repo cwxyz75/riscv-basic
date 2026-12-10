@@ -64,10 +64,8 @@ fn register_wait_kind(
             Ok(false) => thread::Registered::Met,
             Err(_) => thread::Registered::Poll,
         },
-        Err(_) => {
-            objs.obs_idle();
-            thread::Registered::Yes
-        }
+        // (the handle no longer names anything: closed since the look, which said it did. The look is made again, and finds BAD_HANDLE)
+        Err(_) => thread::Registered::Met,
     }
 }
 

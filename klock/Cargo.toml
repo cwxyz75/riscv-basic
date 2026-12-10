@@ -23,7 +23,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)", "c
 host-cell = []
 # Negative controls (the model check in `tests/epoch_concurrency.rs` must FAIL with each; `make os-models-loom`, `make os-models-shuttle`).
 # (ORG4: `tests/aslock.rs` must FAIL with it) the attention bump made before the mark, as `kcore`'s control of the same name
-fault-attention-bump-first = ["kcore/fault-attention-bump-first"]
+fault-attention-bump-first = ["kcore/fault-attention-bump-first", "kcore/std-cells"]
 fault-epoch-reclaim-early = []
 fault-epoch-no-fence = []
 fault-epoch-ignore-participant = []

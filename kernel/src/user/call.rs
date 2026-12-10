@@ -13,6 +13,18 @@ use super::*;
 use kcore::fbox::FBox;
 use kcore::observe::Section;
 
+/// The handle-table cell and the job of process `pid`, from its header with no lock (a pin of the kernel's domain): the caller's own, so the cell lives as long as the caller's
+/// call (a process is torn down only after its last thread has ended). `None`: the process is not in the table (it is being torn down).
+pub(super) fn own_cell(pid: u64) -> Option<(*const klock::htcell::HtCell, JobId)> {
+    let was = irq::save_and_disable();
+    let r = {
+        let pin = klock::kdomain::pin();
+        proc_head(pid, &pin).map(|h| (h.handles_in(&pin) as *const klock::htcell::HtCell, h.job()))
+    };
+    irq::restore(was);
+    r
+}
+
 /// What one converted call knows of itself.
 pub(super) struct CallCx {
     /// The caller's handle-table cell, from the process's header.
@@ -35,16 +47,7 @@ impl CallCx {
         let pid = own_pid().ok_or(Status::BadState)?;
         let reg = registry().ok_or(Status::BadState)?;
         let aspace = proc_space(pid).ok_or(Status::BadState)?;
-        let (ht, job) = {
-            let was = irq::save_and_disable();
-            let r = {
-                let pin = klock::kdomain::pin();
-                proc_head(pid, &pin)
-                    .map(|h| (h.handles_in(&pin) as *const klock::htcell::HtCell, h.job()))
-            };
-            irq::restore(was);
-            r.ok_or(Status::BadState)?
-        };
+        let (ht, job) = own_cell(pid).ok_or(Status::BadState)?;
         let mut sec = take_section().ok_or(Status::NoMemory)?;
         if sec.fit_call(reg.shared()).is_err() {
             give_section(sec);
@@ -182,12 +185,8 @@ pub(super) fn call_end(mut cx: CallCx) {
         // the references the call could not give back go on its list, paid below
         let owed: alloc::vec::Vec<kcore::object::ObjId> = {
             let ans = objs.answer();
-            let mut v = alloc::vec::Vec::new();
-            let _ = v.try_reserve(ans.release().len());
-            for &o in ans.release().iter() {
-                v.push(o);
-            }
-            v
+            // (the references are owed and cannot be dropped: the list's room comes from the class-N reserve if it must)
+            crate::heap::nofail(|| ans.release().iter().copied().collect())
         };
         for o in owed {
             objs.release_later(o);

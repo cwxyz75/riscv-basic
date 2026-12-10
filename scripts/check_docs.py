@@ -767,9 +767,9 @@ def check_atomics():
 # KT9 (T177, T246): class N, the allocations that cannot be refused because nobody could be told, run in `heap::nofail(..)`. The class cannot grow
 # silently: a new use is a new row here, with the reason.
 NOFAIL = {
-    "kernel/src/user/call.rs": (2, "ORG4: the call's end (`call_end`): the bindings of the removed handles ended and the destructions paid, work that cannot be refused because the call that began it has answered (as `hot.rs`'s `finish_full` did under `OBJ0`)"),
+    "kernel/src/user/call.rs": (3, "ORG4: the call's end (`call_end`; the list of the references it owes too): the bindings of the removed handles ended and the destructions paid, work that cannot be refused because the call that began it has answered (as `hot.rs`'s `finish_full` did under `OBJ0`)"),
     "kernel/src/user/collector.rs": (1, "the scheduler's: the wakes a unit's answer collected, made after the collector's lock is let go (a wake cannot be refused, as `wake.rs`'s)"),
-    "kernel/src/user/hot.rs": (1, "the scheduler's: the wakes a hot call's answer collected and the owed records' wakes, made after its locks (a wake cannot be refused, as `wake.rs`'s)"),
+    "kernel/src/user/hot.rs": (3, "the scheduler's: the wakes a hot call's answer collected and the owed records' wakes, made after its locks (a wake cannot be refused, as `wake.rs`'s); and (ORG4) the section of the call that ends a hot call the full path takes over (`finish_full`, `call_cold`): the call has been answered or its request is queued, so its end cannot be refused for want of memory"),
     "kernel/src/thread.rs": (2, "the scheduler's spawn tail and the kernel thread registration"),
     "kernel/src/user/wake.rs": (4, "the scheduler's: the wakes of an interrupt's answer (OSP5 item 4: made on the next way out of bkl, a wake cannot be refused), the wakes of a section's answer and of a kill (a wake cannot be refused), the end of the port bindings made through a removed handle, (ORG4: the top-up of the answer a hart gives back is gone: a section's answer holds its own room)"),
 }

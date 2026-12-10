@@ -3391,7 +3391,7 @@ impl<'a, T: Object> ObjsCx<'a, T> {
     pub fn install_dying(&mut self, d: crate::dying::Dying) -> crate::dying::Dying {
         #[cfg(feature = "fault-dying-shared")]
         if d.is_empty() {
-            return core::mem::take(&mut self.sec.dying);
+            return self.sec.dying; // (a copy: the list stays where it is)
         }
         core::mem::replace(&mut self.sec.dying, d)
     }

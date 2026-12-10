@@ -125,7 +125,7 @@ fn model() {
         "an object was not destroyed, or a reference was lost"
     );
     assert!(
-        !reg.dying().pending(),
+        !reg.sec.dying().pending(),
         "the registry holds a list nobody pays"
     );
     assert_eq!(

@@ -179,10 +179,8 @@ impl KernelEnd {
                             Ok(false) => thread::Registered::Met,
                             Err(_) => thread::Registered::Poll,
                         },
-                        Err(_) => {
-                            objs.obs_idle();
-                            thread::Registered::Yes
-                        }
+                        // (the end's handle is gone: the look is made again)
+                        Err(_) => thread::Registered::Met,
                     }
                 },
                 deadline,

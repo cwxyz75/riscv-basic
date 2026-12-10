@@ -2678,7 +2678,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         }
         // (a LARGE VMO is `syscall_special`'s, OMM3)
         nr::VMO_CREATE => a[2] & abi::vmo_flags::LARGE == 0,
-        _ => false,
+        // (a number the kernel does not know is refused BAD_SYSCALL: nothing of the registry is read)
+        _ => !nr::TABLE.iter().any(|&(_, m)| m == n),
     }
 }
 

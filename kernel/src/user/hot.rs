@@ -397,7 +397,8 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
 #[cold]
 #[inline(never)]
 fn finish_full(ans: &mut Answer) {
-    match super::call::CallCx::new() {
+    // (the end of a call that has been answered: its notes cannot be dropped for want of memory, so the section's room comes from the class-N reserve if it must)
+    match crate::heap::nofail(super::call::CallCx::new) {
         Ok(mut cx) => {
             // (the notes move to the call's own answer, which stays the registry's own kind: the hart's section is kept for the next call)
             let gone = ans.take_gone();
@@ -1527,7 +1528,8 @@ fn call_wait_reply(
 #[cold]
 #[inline(never)]
 fn call_cold(call: &ksys::Call) -> Reply {
-    let r = match super::call::CallCx::new() {
+    // (the request is queued: the call's own section, from the class-N reserve if it must, so that the reply half is made and the registration forgotten)
+    let r = match crate::heap::nofail(super::call::CallCx::new) {
         Ok(mut cx) => {
             let r = super::waits::call_reply(&mut cx, call);
             super::call::call_end(cx);
