@@ -65,6 +65,22 @@ impl CallCx {
         })
     }
 
+    /// `new` for the end of a call that has been answered (a hot call the full path finishes, a queued request's reply half): what it owes cannot be dropped for want
+    /// of memory (a note dropped is a reference leaked, a registration left), so a refusal for memory is tried again after a preemption point, at most 256 times
+    /// (other threads free memory meanwhile: a pass of the collector, a teardown).
+    pub(super) fn new_patient() -> Result<CallCx, Status> {
+        let mut tries = 0u32;
+        loop {
+            match CallCx::new() {
+                Err(Status::NoMemory) if tries < 256 => {
+                    tries = tries.saturating_add(1);
+                    irq::window();
+                }
+                r => return r,
+            }
+        }
+    }
+
     /// The caller's handle table.
     pub(super) fn ht(&self) -> &klock::htcell::HtCell {
         // SAFETY: the cell is the caller's process's, found in its header; the caller is a thread of that process, in this call, and a process is torn down
