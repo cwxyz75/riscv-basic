@@ -1248,8 +1248,9 @@ fn hart_change(
         sleep_ns(100_000);
     }
     if !online {
-        // (ODV1: the starvation bound's timer may have been armed on this hart only: every other online hart re-programs its own now, so a worker still waiting is looked at
-        // by one of them. A reschedule interrupt ends in `program_timer`, which includes `deferred::starve_deadline`)
+        // (ODV1, defensive: an offline hart stays in its idle loop and keeps arming and serving the starvation bound itself, so nothing is lost here; the other online
+        // harts also re-program their timers now, so a worker still waiting is looked at by more than one. A reschedule interrupt ends in `program_timer`, which includes
+        // `deferred::starve_deadline`)
         if crate::deferred::starve_deadline().is_some() {
             for i in (0..crate::smp::started()).filter(|&i| i != v) {
                 if crate::percpu::hart(i).hart_state.load(Ordering::Acquire)
