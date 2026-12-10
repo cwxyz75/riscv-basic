@@ -606,6 +606,12 @@ impl PortObj {
         }
     }
 
+    /// How many times slot `i` was taken again after it was freed (its generation, as a poll's take names it): a call that read a binding in one take and
+    /// means to end it in another checks it, so a slot freed and taken by another binding meanwhile is told apart (ORG2, P2c).
+    fn slot_gen(&self, i: u32) -> Option<u32> {
+        self.slots.get(i as usize).map(|s| s.gen)
+    }
+
     fn binding_mut(&mut self, i: u32) -> Option<&mut Binding> {
         match self.slots.get_mut(i as usize) {
             Some(PortSlot {
@@ -1519,12 +1525,6 @@ fn create_room(reg: &Registry<KObj>, table: &mut HandleTable, n: usize) -> Resul
     }
     table.reserve(n).map_err(|_| Status::NoMemory)?;
     Ok(())
-}
-
-fn credit_bytes(reg: &Registry<KObj>, jobs: &mut dyn JobsAt, obj: ObjId, n: usize) {
-    if let Some(job) = reg.job_of(obj) {
-        jobs.at(|j| j.credit(job, Resource::IpcBytes, n as u64));
-    }
 }
 
 /// The kernel bytes `channel_reserve_queue` charges for room for `n` messages on a queue (the queue's block, at the allocator's size for it).
@@ -3574,51 +3574,62 @@ pub fn port_create_in(
 /// Drop the bindings whose object has been destroyed (the spec says they disappear at once, so every operation that looks at the binding set prunes first).
 /// Each dead binding is on the port's dead chain already (`settle`'s cascade put it there when its object was destroyed); this takes the chain: one unit of work per
 /// dead binding, and none when nothing died. Allocation-free, so a pruning cannot fail for lack of memory (KT9).
-fn prune_port(reg: &mut Kobjs, jobs: &mut dyn JobsAt, port_obj: ObjId) {
+///
+/// ORG2, P2e: two calls may prune one port at once, so each takes **the head off the chain** in its own take of `PORTQ` (the binding is then this pruner's
+/// alone: it is on no chain another can find), and ends it in a take of its object's lock with `PORTQ` under it (`Registry::with_bound_pair`) that looks
+/// again at the slot (its generation, that it is still the dead binding of that object): an `unbind` that freed it meanwhile, or a bind that took the slot
+/// after that, leaves nothing for this pruner to do, and it is not counted.
+pub fn prune_port(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId) {
     let mut removed = 0usize;
     loop {
-        // (the head of the dead chain looked at, the binding taken off its object's list, then unlinked and its slot freed in a second take of the port:
-        // a slot is freed only once no object's list names it, so no cascade can tell a slot that a packet took meanwhile. The chain may have grown at
-        // its head between the takes, a hot destruction's cascade, so the binding is unlinked from where it is)
-        let step = with_port(reg, port_obj, |p| {
-            if p.dead == NIL {
+        let step = with_port_v(v, port_obj, |p| {
+            let slot = p.dead;
+            if slot == NIL {
                 return None;
             }
-            let slot = p.dead;
-            Some(p.binding(slot).map(|b| (slot, b.obj)))
+            // (a dead chain names a binding; a slot that holds none, or whose generation moved, is not a binding of the chain: the head is dropped, it
+            // is a defect the audit names)
+            let found = p
+                .binding(slot)
+                .zip(p.slot_gen(slot))
+                .map(|(b, gen)| (slot, gen, b.obj));
+            p.dead_unlink(slot);
+            Some(found)
         })
         .flatten();
-        let (slot, obj) = match step {
+        let (slot, gen, obj) = match step {
             None => break,
-            Some(None) => break, // (the audit names this; what was removed is still credited below)
+            Some(None) => {
+                debug_assert!(
+                    false,
+                    "prune_port: a dead chain named a slot with no binding"
+                );
+                continue;
+            }
             Some(Some(found)) => found,
         };
-        reg.bound_remove(obj, port_obj, slot);
-        let unlinked = with_port(reg, port_obj, |p| {
-            if !p.binding(slot).is_some_and(|b| b.dead && b.obj == obj) {
-                return false;
-            }
-            p.dead_unlink(slot);
-            p.list_remove(slot);
-            p.free_slot(slot);
-            p.bindings = p.bindings.saturating_sub(1);
-            true
-        })
-        .unwrap_or(false);
-        if !unlinked {
-            // (not reached: the dead chain changes only at its head and by this full path, which holds `OBJ0`, so the binding looked at is still there; the
-            // loop ends with what it removed credited)
-            debug_assert!(
-                false,
-                "prune_port: the dead binding it looked at left the chain"
-            );
-            break;
+        let ended = remove_binding(v, port_obj, slot, obj, |p| {
+            p.slot_gen(slot) == Some(gen) && p.binding(slot).is_some_and(|b| b.dead && b.obj == obj)
+        });
+        if ended {
+            removed = removed.saturating_add(1);
         }
-        removed = removed.saturating_add(1);
     }
-    reg.port_units_add(removed as u64);
-    reg.meter_sub(removed.saturating_mul(BINDING_COST));
-    credit_bytes(reg, jobs, port_obj, removed.saturating_mul(BINDING_COST));
+    v.shared().port_units_add(removed as u64);
+    v.shared().meter_sub(removed.saturating_mul(BINDING_COST));
+    credit_bytes_v(v, jobs, port_obj, removed.saturating_mul(BINDING_COST));
+}
+
+/// `f` on the port `id` under its second lock, over a view (`None`: not a live port).
+fn with_port_v<R>(v: &View<'_, KObj>, id: ObjId, f: impl FnOnce(&mut PortObj) -> R) -> Option<R> {
+    v.with_q(id, |q| q.port.as_mut().map(f)).flatten()
+}
+
+/// `credit_bytes` over a view.
+fn credit_bytes_v(v: &View<'_, KObj>, jobs: &mut dyn JobsAt, obj: ObjId, n: usize) {
+    if let Some(job) = v.shared().job_of(obj) {
+        jobs.at(|j| j.credit(job, Resource::IpcBytes, n as u64));
+    }
 }
 
 pub fn port_bind_in(
@@ -3647,7 +3658,15 @@ pub fn port_bind_flags_in(
     jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let route = bind_checks(reg, table, port, object, mask, flags)?;
-    bind_add(reg, jobs, &route, (table.id(), object.0), mask, key, flags)
+    port_bind_core(
+        &mut reg.view(),
+        jobs,
+        &route,
+        (table.id(), object.0),
+        mask,
+        key,
+        flags,
+    )
 }
 
 /// `port_bind_flags_in`'s checks: the port with MANAGE, the object with WAIT (not a port), the mask and the flags. The object and the port as a pair in
@@ -3680,10 +3699,11 @@ fn bind_checks(
     Ok(PairTo::new(oe.obj, port_obj))
 }
 
-/// `port_bind_flags_in`'s binding of `obj` (named through `via`) to `port_obj`, once checked: the room, the charge and the binding.
+/// `port_bind_flags_in`'s binding of `obj` (named through `via`) to `port_obj`, once checked: the room, the charge and the binding. Over a view, so that
+/// two binders can run at once with no lock of the registry's (ORG2: the pairs P2a, P2b, P2e).
 #[allow(clippy::too_many_arguments)] // (the binding's fields, as the call gave them)
-fn bind_add(
-    reg: &mut Kobjs,
+pub fn port_bind_core(
+    v: &mut View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     route: &PairTo,
     via: (u64, u64),
@@ -3694,12 +3714,12 @@ fn bind_add(
     let mask = mask as u32;
     let port_obj = route.to();
     let obj = route.from();
-    prune_port(reg, jobs, port_obj);
+    prune_port(v, jobs, port_obj);
     // (the system's budget is taken atomically first and given back on every refusal after: OSP4 re-review finding 3)
-    let over = !reg.meter_try_add(BINDING_COST);
-    let r = port_bind_made(reg, jobs, (port_obj, obj, via), mask, key, flags, over);
+    let over = !v.shared().meter_try_add(BINDING_COST);
+    let r = port_bind_made(v, jobs, (port_obj, obj, via), mask, key, flags, over);
     if r.is_err() && !over {
-        reg.meter_sub(BINDING_COST);
+        v.shared().meter_sub(BINDING_COST);
     }
     r
 }
@@ -3707,7 +3727,7 @@ fn bind_add(
 /// `bind_add` once the system's budget is taken (`over`: it was not): the binding made, or the refusal (a frame of its own: KT13).
 #[allow(clippy::too_many_arguments)] // (the binding's fields, as the call gave them)
 fn port_bind_made(
-    reg: &mut Kobjs,
+    reg: &mut View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     (port_obj, obj, via): (ObjId, ObjId, (u64, u64)),
     mask: u32,
@@ -3715,33 +3735,55 @@ fn port_bind_made(
     flags: u64,
     over: bool,
 ) -> Result<(), Status> {
-    with_port(reg, port_obj, |p| {
-        if p.find_key(key).is_some() {
-            return Err(Status::InvalidArgs);
+    // (ORG2, P2b: room in the object's list of bindings for this binder alone, a unit it uses at the join or gives back on a refusal)
+    reg.shared()
+        .bound_reserve(obj)
+        .map_err(|_| Status::NoMemory)?;
+    // (P2a: the key, the system's budget and the room are looked at in the take that charges and makes the binding, below: a bind of the same key, or one
+    // that takes the room, cannot come between the look and the make. The negative control `fault-bind-check-apart` looks in a take of its own first)
+    if cfg!(feature = "fault-bind-check-apart") {
+        let r = with_port_v(reg, port_obj, |p| {
+            if p.find_key(key).is_some() {
+                return Err(Status::InvalidArgs);
+            }
+            p.room(true).map_err(|_| Status::NoMemory)
+        })
+        .ok_or(Status::BadHandle)
+        .and_then(|r| r);
+        if let Err(e) = r {
+            reg.shared().bound_unreserve(obj);
+            return Err(e);
         }
-        // (KW1, AC7: a binding costs the system-wide queued-data backstop too, as a queued message does, so a port's list, which `port_wait_many`,
-        // `object_signals` and the commit of a bound object walk, is bounded by a figure the kernel fixes even for a job with no queued-data limit)
-        if over {
-            return Err(Status::NoMemory);
-        }
-        p.room(true).map_err(|_| Status::NoMemory)
-    })
-    .ok_or(Status::BadHandle)??;
-    reg.bound_reserve(obj).map_err(|_| Status::NoMemory)?;
+    }
     // (OF3) ready already? then it joins the list when it joins the object's (`bound_add`), behind what is waiting: it became ready when it was bound.
     // The word is looked at in that take, not here: a hot mutation of the object on another hart between a look here and the join would be lost
     // (red epic gate 47913109180). The negative control `fault-bind-told-apart` looks here.
     let early = if cfg!(feature = "fault-bind-told-apart") {
-        Some(object_signals(reg, obj))
+        Some(reg.derived_signals(obj))
     } else {
         None
     };
-    let job = reg.job_of(port_obj);
+    let job = reg.shared().job_of(port_obj);
     // (the binding is charged, made and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review.
     // A QUOTA refusal inside the take runs the port's settle with its word unchanged: harmless, and a second take to look first would cost every bind)
     let slot = reg
         .with_port_settled(port_obj, |q| {
             let p = q.port.as_mut()?;
+            if !cfg!(feature = "fault-bind-check-apart") {
+                if p.find_key(key).is_some() {
+                    return Some(Err(Status::InvalidArgs));
+                }
+                // (KW1, AC7: a binding costs the system-wide queued-data backstop too, as a queued message does, so a port's list, which `port_wait_many`,
+                // `object_signals` and the commit of a bound object walk, is bounded by a figure the kernel fixes even for a job with no queued-data limit)
+                if over {
+                    return Some(Err(Status::NoMemory));
+                }
+                if p.room(true).is_err() {
+                    return Some(Err(Status::NoMemory));
+                }
+            } else if over {
+                return Some(Err(Status::NoMemory));
+            }
             // a binding costs queued-data budget of the port's job, like a queued message would
             if let Some(j) = job {
                 if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, BINDING_COST as u64))
@@ -3771,11 +3813,26 @@ fn port_bind_made(
             if let Some(signals) = early {
                 p.note(slot, signals);
             }
-            Some(Ok(slot))
+            Some(Ok((slot, p.slot_gen(slot).unwrap_or(0))))
         })
         .flatten()
-        .ok_or(Status::BadHandle)??;
-    reg.bound_add(obj, port_obj, slot);
+        .ok_or(Status::BadHandle)
+        .and_then(|r| r);
+    let (slot, gen) = match slot {
+        Ok(made) => made,
+        Err(e) => {
+            // (refused after the reserve: the unit goes back)
+            reg.shared().bound_unreserve(obj);
+            return Err(e);
+        }
+    };
+    // (joined to the object's list in a take of its own: the binding is looked at again there, by its slot's generation and its object, because an unbind of its
+    // key may have ended it since it was made, and a join of an ended binding would leave an entry on the object's list that names a free slot)
+    reg.bound_add(obj, port_obj, slot, |q| {
+        q.port.as_ref().is_some_and(|p| {
+            p.slot_gen(slot) == Some(gen) && p.binding(slot).is_some_and(|b| b.obj == obj)
+        })
+    });
     Ok(())
 }
 
@@ -3803,7 +3860,7 @@ pub fn end_bindings_made_through(
             continue; // (its bindings were all looked at, against every gone handle of it)
         }
         last = Some(obj);
-        end_object_bindings(reg, jobs, obj, &gone);
+        end_object_bindings(&mut reg.view(), jobs, obj, &gone);
     }
 }
 
@@ -3812,52 +3869,90 @@ pub fn end_bindings_made_through(
 /// whatever the number of ports or of bindings in them. A frame of its own (KT13).
 #[inline(never)]
 fn end_object_bindings(
-    reg: &mut Kobjs,
+    reg: &mut View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     obj: ObjId,
     gone: &alloc::collections::BTreeSet<(ObjId, u64, u64)>,
 ) {
     // (the index's keys of `obj` one at a time, after the last looked at: a removal does not disturb the walk, and nothing is collected)
     let mut after = None;
-    while let Some((port, slot)) = reg.bound_next(obj, after) {
+    while let Some((port, slot)) = reg.shared().bound_next(obj, after) {
         after = Some((port, slot));
-        reg.port_units_add(1);
-        let via = with_port(reg, port, |p| p.binding(slot).map(|b| b.via)).flatten();
-        let Some(via) = via else { continue };
+        reg.shared().port_units_add(1);
+        let seen = with_port_v(reg, port, |p| {
+            p.binding(slot)
+                .zip(p.slot_gen(slot))
+                .map(|(b, g)| (b.via, g))
+        })
+        .flatten();
+        let Some((via, gen)) = seen else { continue };
         if !gone.contains(&(obj, via.0, via.1)) {
             continue;
         }
-        remove_binding(reg, port, slot, obj);
-        reg.meter_sub(BINDING_COST);
-        credit_bytes(reg, jobs, port, BINDING_COST);
-        reg.settle_port(port);
+        // (looked at again where it is ended: another call may have ended it, and a bind may have taken its slot, since the read)
+        let ended = remove_binding(reg, port, slot, obj, |p| {
+            p.slot_gen(slot) == Some(gen)
+                && p.binding(slot)
+                    .is_some_and(|b| b.obj == obj && b.via == via)
+        });
+        if ended {
+            reg.shared().meter_sub(BINDING_COST);
+            credit_bytes_v(reg, jobs, port, BINDING_COST);
+            reg.settle_port(port);
+        }
     }
 }
 
-/// Binding `slot` of `port`, which names `obj`, is removed: out of the ready list, its slot freed, its entry of the index and its watch gone (the caller
-/// settles the meter and the charge).
-fn remove_binding(reg: &mut Kobjs, port: ObjId, slot: u32, obj: ObjId) {
-    // (off the object's list first, then the slot freed: a hot cascade of `obj` tells the slots its list names, and a slot freed while the list still
-    // named it could be a queued packet by the time a cascade told it)
-    // (the negative control `fault-unbind-frees-first`: the slot freed first, as before, with `note`'s guard off. The order flipped with the guard left
-    // on is not caught by `unbind_model` under the random, seeded or PCT searches: `note` refuses a slot with no binding, and only a binding could take
-    // the freed slot, which needs OBJ0, held here until the list lets go. The order is kept all the same: it is what makes the list never name a free
-    // slot, and the guard is the second line, not the argument)
-    let frees_first = cfg!(feature = "fault-unbind-frees-first");
-    if !frees_first {
-        reg.bound_remove(obj, port, slot);
-    }
-    with_port(reg, port, |p| {
-        if p.binding(slot).is_some_and(|b| b.dead) {
-            p.dead_unlink(slot);
+/// Binding `slot` of `port`, which names `obj`, is ended **if `still` says it is the binding the caller read** (checked under the port's lock: its slot's
+/// generation, its key or its object): out of the ready list and the dead chain, its slot freed and its index entry gone, and its entry out of `obj`'s list
+/// and its count of watchers, all in one take of `obj`'s lock with the port's second lock under it ([`Registry::with_bound_pair`], ORG2 P2c). Whether it
+/// was ended (the caller settles the meter and the charge only then). A call that read the binding in an earlier take and finds it ended or its slot taken
+/// by another binding meanwhile ends nothing.
+///
+/// One take, because a hot cascade of `obj` tells exactly the slots its list names and runs under `obj`'s lock: with the list and the slot let go of
+/// together, no cascade tells a slot a packet took after it was freed. The negative control `fault-unbind-frees-first` is the take of the port first and the
+/// object's list in another, as before (with `note`'s guard off).
+fn remove_binding(
+    v: &View<'_, KObj>,
+    port: ObjId,
+    slot: u32,
+    obj: ObjId,
+    still: impl FnOnce(&PortObj) -> bool,
+) -> bool {
+    if cfg!(feature = "fault-unbind-frees-first") {
+        let freed = with_port_v(v, port, |p| {
+            if !still(p) {
+                return false;
+            }
+            if p.binding(slot).is_some_and(|b| b.dead) {
+                p.dead_unlink(slot);
+            }
+            p.list_remove(slot);
+            p.free_slot(slot);
+            p.bindings = p.bindings.saturating_sub(1);
+            true
+        })
+        .unwrap_or(false);
+        if freed {
+            crate::object::bound_remove_in(v.cells(), obj, port, slot);
         }
-        p.list_remove(slot);
-        p.free_slot(slot);
-        p.bindings = p.bindings.saturating_sub(1);
-    });
-    if frees_first {
-        reg.bound_remove(obj, port, slot);
+        return freed;
     }
+    v.shared()
+        .with_bound_pair(obj, port, slot, |q| {
+            let p = q.port.as_mut()?;
+            if !still(p) {
+                return None;
+            }
+            if p.binding(slot).is_some_and(|b| b.dead) {
+                p.dead_unlink(slot);
+            }
+            p.list_remove(slot);
+            p.free_slot(slot);
+            p.bindings = p.bindings.saturating_sub(1);
+            Some(())
+        })
+        .is_some()
 }
 
 pub fn port_unbind_in(
@@ -3868,17 +3963,40 @@ pub fn port_unbind_in(
     jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let port_obj = port_of(reg, table, port, Rights::MANAGE)?;
-    prune_port(reg, jobs, port_obj);
-    let (at, gone_obj) = with_port(reg, port_obj, |p| {
-        let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
-        Ok((at, p.binding(at).ok_or(Status::InvalidArgs)?.obj))
-    })
-    .ok_or(Status::BadHandle)??;
-    remove_binding(reg, port_obj, at, gone_obj);
-    reg.meter_sub(BINDING_COST);
-    credit_bytes(reg, jobs, port_obj, BINDING_COST);
-    reg.settle_port(port_obj);
-    Ok(())
+    port_unbind_core(&mut reg.view(), jobs, port_obj, key)
+}
+
+/// `port_unbind_in` once the port is resolved, over a view (ORG2: two callers can run it at once with no lock of the registry's).
+pub fn port_unbind_core(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    port_obj: ObjId,
+    key: u64,
+) -> Result<(), Status> {
+    prune_port(v, jobs, port_obj);
+    loop {
+        // (take 1: the binding's slot, its generation and its object, by its key; let go. Take 2, in `remove_binding`: its object's lock and the port's under
+        // it, which look again at the slot's generation and the key and end it. A mismatch means another call bound or unbound that key between the takes
+        // (progress by that call, KW1): read again. P2c)
+        let (at, gen, gone_obj) = with_port_v(v, port_obj, |p| {
+            let at = p.find_key(key)?;
+            let b = p.binding(at)?;
+            Some((at, p.slot_gen(at)?, b.obj))
+        })
+        .ok_or(Status::BadHandle)?
+        .ok_or(Status::InvalidArgs)?;
+        let ended = remove_binding(v, port_obj, at, gone_obj, |p| {
+            p.slot_gen(at) == Some(gen)
+                && p.binding(at)
+                    .is_some_and(|b| b.key == key && b.obj == gone_obj)
+        });
+        if ended {
+            v.shared().meter_sub(BINDING_COST);
+            credit_bytes_v(v, jobs, port_obj, BINDING_COST);
+            v.settle_port(port_obj);
+            return Ok(());
+        }
+    }
 }
 
 /// One item of the port's ready list, the oldest (a poll of one record): `None` if nothing is ready. Needs WAIT on the port. `user_ok` says whether the
@@ -3954,7 +4072,7 @@ pub fn port_poll_with<C: ?Sized>(
     ledger: impl Fn(&mut C) -> &mut dyn JobsAt,
 ) -> Result<usize, Status> {
     let port_obj = port_of(reg, table, port, Rights::WAIT)?;
-    prune_port(reg, ledger(cx), port_obj);
+    prune_port(&mut reg.view(), ledger(cx), port_obj);
     hot::port_poll(
         &mut reg.view(),
         table,
@@ -3982,7 +4100,7 @@ pub fn port_queue_in(
 ) -> Result<(), Status> {
     let port_obj = port_of(reg, table, port, Rights::WRITE)?;
     // (the bindings of dead objects are credited first, as every call that charges the port does: a post is not refused for room that is owed back)
-    prune_port(reg, jobs, port_obj);
+    prune_port(&mut reg.view(), jobs, port_obj);
     // (the system's budget is taken atomically first and given back on every refusal after: OSP4 re-review finding 3)
     if !reg.meter_try_add(PACKET_COST) {
         return Err(Status::NoMemory);
@@ -4047,14 +4165,14 @@ fn port_queue_made(
 /// The negative control of `port_rearm_in` (`fault-rearm-told-apart`): armed in one take, the word looked at with no lock held, the binding told in a third
 /// take, as before; a hot write that listed it between them is unlisted by a tell of the older word.
 #[inline(never)]
-fn rearm_told_apart(reg: &mut Kobjs, port_obj: ObjId, obj: ObjId, at: u32) {
-    with_port(reg, port_obj, |p| {
+fn rearm_told_apart(v: &mut View<'_, KObj>, port_obj: ObjId, obj: ObjId, at: u32) {
+    with_port_v(v, port_obj, |p| {
         if let Some(b) = p.binding_mut(at) {
             b.armed = true;
         }
     });
-    let signals = object_signals(reg, obj);
-    reg.with_port_settled(port_obj, |q| q.port.as_mut().map(|p| p.note(at, signals)));
+    let signals = v.derived_signals(obj);
+    v.with_port_settled(port_obj, |q| q.port.as_mut().map(|p| p.note(at, signals)));
 }
 
 /// Arm binding `key` again (a one-shot binding that was delivered; harmless on one that is armed): it
@@ -4067,19 +4185,29 @@ pub fn port_rearm_in(
     jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let port_obj = port_of(reg, table, port, Rights::MANAGE)?;
-    prune_port(reg, jobs, port_obj);
-    let (at, obj) = with_port(reg, port_obj, |p| {
+    port_rearm_core(&mut reg.view(), jobs, port_obj, key)
+}
+
+/// `port_rearm_in` once the port is resolved, over a view.
+pub fn port_rearm_core(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    port_obj: ObjId,
+    key: u64,
+) -> Result<(), Status> {
+    prune_port(v, jobs, port_obj);
+    let (at, obj) = with_port_v(v, port_obj, |p| {
         let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
         Ok((at, p.binding(at).ok_or(Status::InvalidArgs)?.obj))
     })
     .ok_or(Status::BadHandle)??;
     if cfg!(feature = "fault-rearm-told-apart") {
-        rearm_told_apart(reg, port_obj, obj, at);
+        rearm_told_apart(v, port_obj, obj, at);
         return Ok(());
     }
     // (armed, and ready at once if its object's signals match now, behind what is waiting: in one take of the object's lock, the port's under it, so a
     // hot mutation of the object is before the look, or after the arming and finds the binding armed)
-    let told = reg.view().tell_bound(
+    let told = v.tell_bound(
         (obj, port_obj, at),
         false,
         false,
@@ -4094,13 +4222,10 @@ pub fn port_rearm_in(
             |_| {},
         ),
     );
-    // (the binding found above is still in its slot: bindings are made and ended only on the full path, under `OBJ0`, which this call holds. What can
-    // happen meanwhile is the port's destruction on the hot path (another thread closed its last handle): then nothing is armed and the rearm answers
-    // as one that came just before the close would have, OK, with nothing left to see it)
-    debug_assert!(
-        told.ran || !reg.is_alive(port_obj),
-        "port_rearm: the binding it found under OBJ0 left its slot"
-    );
+    // (P2d: the binding found above may be gone by now: another call unbound that key between the two takes, or the port's last handle closed on the hot
+    // path. The closure of `tell_bound` looked again at the key and the object, so nothing was armed then, and the rearm answers as one that came just before
+    // the unbind would have: OK, with nothing left to see it.)
+    let _ = told;
     Ok(())
 }
 

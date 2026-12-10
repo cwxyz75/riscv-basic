@@ -17,6 +17,10 @@ std-cells = []
 # shade of a new handle (`sweep_slices` must fail with it).
 # ODV1's negative controls (`deferred_model`, loom and shuttle, must fail with each): the worker looks at its queue before it prepares to sleep, an owed
 # kick is never made, the lift's reset is a plain store, a helper is refused while the worker runs an item
+# ORG2's negative controls (each must fail its test): the observer free stack's head without its tag (`observer_concurrency`, shuttle), ...
+fault-obs-stack-no-tag = []
+# ... and the port bind's check of the key in a take of its own before the one that makes the binding (`port_concurrency`, shuttle).
+fault-bind-check-apart = []
 fault-deferred-look-first = []
 fault-deferred-kick-lost = []
 fault-lift-plain-store = []

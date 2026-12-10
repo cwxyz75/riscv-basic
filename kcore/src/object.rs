@@ -304,6 +304,10 @@ pub struct Slot<T> {
     /// object (OD227 point 7). An add or a removal finds its place in O(log n) and moves at most `fmap::CHUNK` entries; one that splits, frees or
     /// merges a chunk also shifts the list of chunks, O(n / CHUNK) (in blocks: no allocation on removal).
     pub(crate) binds: Option<Binds>,
+    /// Binders that have reserved room in `binds` and not joined or given it back yet (ORG2, P2b): each `Registry::bound_reserve` adds one and makes room for
+    /// that many inserts, each join (`View::tell_bound`) or `bound_unreserve` takes one, so two binders each hold a unit of their own, and neither's insert
+    /// finds the other's room taken. Under the slot's lock with the list.
+    pub(crate) bind_reserved: u32,
     /// The stored signal word (WOB1: kept equal to what the object's state derives by `Registry::settle`, in a registry that observes) and the list of the
     /// observers waiting on the object (`kcore::observe`): head and tail records, `NIL` for none.
     pub(crate) sig: u32,
@@ -336,6 +340,7 @@ impl<T> Slot<T> {
             job: None,
             watchers: 0,
             binds: None,
+            bind_reserved: 0,
             sig: 0,
             ol: crate::obsrec::ObsList::EMPTY,
         }
@@ -605,12 +610,111 @@ impl<T: Object> Barrier for Owned<T> {
     }
 }
 
+impl<T: Object> Shared<T> {
+    /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list (made at its first bind), **for this binder alone** (ORG2, P2b): the
+    /// object's count of reserved units goes up by one and the list has room for that many inserts, so two binders at once each hold a unit and neither
+    /// insert finds the other's room taken. The unit is consumed by the join (`ObjsCx::bound_add`) or given back ([`Registry::bound_unreserve`]). A cascade
+    /// walks the list under the object's lock and needs no room of its own (OSP4 part 3). Not live: nothing reserved, `Ok`.
+    pub fn bound_reserve(&self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
+        with_slot_in(&*self.cells, obj, |s| {
+            if s.binds.is_none() {
+                s.binds = Some(
+                    crate::fbox::FBox::try_new(crate::fmap::FMap::new())
+                        .map_err(|_| crate::fmap::NoMem)?,
+                );
+            }
+            let want = s.bind_reserved.saturating_add(1);
+            let b = s.binds.as_mut().ok_or(crate::fmap::NoMem)?;
+            b.reserve(want as usize)?;
+            s.bind_reserved = want;
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+    }
+
+    /// A unit [`Registry::bound_reserve`] made that no join used (the bind was refused, or the port went): given back. A no-op for an object that is gone
+    /// (its slot's count starts again when a new object is placed in it).
+    pub fn bound_unreserve(&self, obj: ObjId) {
+        with_slot_in(&*self.cells, obj, |s| {
+            s.bind_reserved = s.bind_reserved.saturating_sub(1);
+        });
+    }
+
+    /// The removal of one binding of `obj` from `port`, in **one take** (ORG2, P2c, P2e): `obj`'s lock, and `port`'s second lock under it (the order: an
+    /// object's lock may take its ports' `PORTQ`). `f` runs on the port's queue first: it looks again at the binding it means to end (its slot's generation,
+    /// its key and its object, or that it is still dead) and, if it is still that binding, frees it and says so (`Some`); then, in the same take, the entry
+    /// leaves `obj`'s list and its count of watchers. So no cascade of `obj` (which takes the same lock) tells a slot the port has freed, and a slot the list
+    /// still names is never free. `None` when `f` did not take the binding out (another call ended it first, or the port is gone: the port's destruction
+    /// removes the entries of a port that died); then nothing changed.
+    pub fn with_bound_pair<R>(
+        &self,
+        obj: ObjId,
+        port: ObjId,
+        slot: u32,
+        f: impl FnOnce(&mut T::Q) -> Option<R>,
+    ) -> Option<R> {
+        let cells = &*self.cells;
+        let mut f = Some(f);
+        let mut out = None;
+        let reached = with_binds_in(cells, obj, |s| {
+            cells.with_q_of(port, &mut |q| {
+                if let Some(f) = f.take() {
+                    out = f(q);
+                }
+            });
+            if out.is_some()
+                && s.binds
+                    .as_mut()
+                    .and_then(|b| b.remove(&(port, slot)))
+                    .is_some()
+            {
+                s.watchers = s.watchers.saturating_sub(1);
+            }
+        });
+        if reached.is_none() {
+            // (`obj`'s slot was used again since it died: its list is another object's and holds no entry of this binding (the binding's slot was not
+            // freed, so no other binding could have taken it), so only the port's side is left to end)
+            cells.with_q_of(port, &mut |q| {
+                if let Some(f) = f.take() {
+                    out = f(q);
+                }
+            });
+        }
+        out
+    }
+
+    /// The binding of `obj`, as (port, slot), after `after` in the list's order (the first one when `after` is `None`): a walk that survives the removal of
+    /// the bindings it has passed. One take of `obj`'s lock per step (cold paths: a cascade copies the list in one take).
+    pub fn bound_next(&self, obj: ObjId, after: Option<(ObjId, u32)>) -> Option<(ObjId, u32)> {
+        use core::ops::Bound;
+        with_binds_in(&*self.cells, obj, |s| {
+            let b = s.binds.as_ref()?;
+            match after {
+                None => b.first_key_value().map(|(k, _)| *k),
+                Some(a) => b
+                    .range((Bound::Excluded(a), Bound::Unbounded))
+                    .next()
+                    .map(|(k, _)| *k),
+            }
+        })
+        .flatten()
+    }
+
+    /// A binding was added with no room made for it (a defect the audit names).
+    pub(crate) fn note_short_bind(&self) {
+        self.short_binds.fetch_add(1, Relaxed);
+    }
+
+    /// The job object `id` is charged to, if it is live and charged.
+    pub fn job_of(&self, id: ObjId) -> Option<JobId> {
+        with_slot_in(&*self.cells, id, |s| s.job).flatten()
+    }
+}
+
 pub struct Registry<T: Object> {
     pub(crate) cells: alloc::sync::Arc<dyn SlotCells<T>>,
     /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the meter, the garbage events, the sweep's phase and epoch.
     pub(crate) shared: alloc::sync::Arc<Shared<T>>,
-    /// The observers of the objects (WOB1, `kcore::observe`).
-    pub(crate) obs: alloc::boxed::Box<crate::observe::Observers>,
     /// Vacant slots the full path took ahead of its creations (OSP5): `reserve_for` keeps at least one for every promised object and for the objects
     /// the call is about to make, so `create_charged` takes no slot from the store's pool, which may have to grow (an allocation). Free slots of the
     /// store's are its own ([`SlotCells::take_free`]); these are the registry's until it places objects in them.
@@ -690,7 +794,7 @@ enum Phase {
 }
 
 /// The observer records a registry's table starts with (the host tests' registries; the kernel sizes its own at boot, `Registry::set_obs_capacity`).
-const OBS_RECS_FIRST: usize = 16;
+const OBS_RECS_FIRST: usize = 64;
 
 /// The mark bit of a **grey** object (OSP4 phase 2): shaded through [`Shared::shade`] with no `&mut Registry`, its references not followed yet. A slot's
 /// mark is `epoch` (black: reached, and followed or about to be from the marker's own list), `epoch | GREY` (grey: reached, waiting for the marker to find
@@ -1252,6 +1356,7 @@ impl<T: Object> Shared<T> {
             if let Some(b) = slot.binds.as_mut() {
                 b.clear();
             }
+            slot.bind_reserved = 0;
             slot.sig = 0;
             slot.ol = crate::obsrec::ObsList::EMPTY;
             slot.gen
@@ -1687,7 +1792,6 @@ impl<T: Object> Registry<T> {
         let mut r = Registry {
             shared: alloc::sync::Arc::new(Shared::new(cells.clone())),
             cells,
-            obs: Default::default(), // (boxed: the registry is made at boot, and its frame stays small, KT13)
             stash: ChunkVec::new(),
             threshold: SWEEP_MIN,
             dying: crate::dying::Dying::new(),
@@ -1753,49 +1857,36 @@ impl<T: Object> Registry<T> {
         self.shared.hint_wanted.store(w, SeqCst);
     }
 
-    /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list (made at its first bind). A cascade walks the list under the
-    /// object's lock and needs no room of its own (OSP4 part 3).
-    pub fn bound_reserve(&mut self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
-        self.with_slot(obj, |s| {
-            if s.binds.is_none() {
-                s.binds = Some(
-                    crate::fbox::FBox::try_new(crate::fmap::FMap::new())
-                        .map_err(|_| crate::fmap::NoMem)?,
-                );
-            }
-            let b = s.binds.as_mut().ok_or(crate::fmap::NoMem)?;
-            b.reserve(1)
-        })
-        .unwrap_or(Ok(()))
+    /// [`Shared::bound_reserve`].
+    pub fn bound_reserve(&self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
+        self.shared.bound_reserve(obj)
+    }
+
+    /// [`Shared::bound_unreserve`].
+    pub fn bound_unreserve(&self, obj: ObjId) {
+        self.shared.bound_unreserve(obj);
     }
 
     /// The binding in `slot` of `port` no longer names `obj` (removal never allocates; O(log n) to find, O(n / CHUNK) when a chunk is freed or
     /// merged: `binds`): one take of `obj`'s lock. A dead `obj` has nothing to remove.
-    pub fn bound_remove(&mut self, obj: ObjId, port: ObjId, slot: u32) {
+    pub fn bound_remove(&self, obj: ObjId, port: ObjId, slot: u32) {
         bound_remove_in(&*self.cells, obj, port, slot);
     }
 
-    /// The binding of `obj`, as (port, slot), after `after` in the list's order (the first one when `after` is `None`): a walk that survives the removal of
-    /// the bindings it has passed. One take of `obj`'s lock per step (cold paths: a cascade copies the list in one take).
-    pub fn bound_next(&self, obj: ObjId, after: Option<(ObjId, u32)>) -> Option<(ObjId, u32)> {
-        use core::ops::Bound;
-        self.with_binds(obj, |s| {
-            let b = s.binds.as_ref()?;
-            match after {
-                None => b.first_key_value().map(|(k, _)| *k),
-                Some(a) => b
-                    .range((Bound::Excluded(a), Bound::Unbounded))
-                    .next()
-                    .map(|(k, _)| *k),
-            }
-        })
-        .flatten()
+    /// [`Shared::with_bound_pair`].
+    pub fn with_bound_pair<R>(
+        &self,
+        obj: ObjId,
+        port: ObjId,
+        slot: u32,
+        f: impl FnOnce(&mut T::Q) -> Option<R>,
+    ) -> Option<R> {
+        self.shared.with_bound_pair(obj, port, slot, f)
     }
 
-    /// `f` on the slot of `obj` for its list of bindings: while it lives, and after it died until its slot is used again (its bindings outlive it until the
-    /// ports end them: `end_bindings_made_through`, the prune; a new object in the slot starts with none).
-    fn with_binds<R>(&self, obj: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
-        with_binds_in(&*self.cells, obj, f)
+    /// [`Shared::bound_next`].
+    pub fn bound_next(&self, obj: ObjId, after: Option<(ObjId, u32)>) -> Option<(ObjId, u32)> {
+        self.shared.bound_next(obj, after)
     }
 
     /// Does `obj`'s list have the binding in `slot` of `port` (audits)?
@@ -2061,7 +2152,7 @@ impl<T: Object> Registry<T> {
 
     /// The job a live object is charged to (`None`: it is not charged).
     pub fn job_of(&self, id: ObjId) -> Option<JobId> {
-        self.with_slot(id, |s| s.job).flatten()
+        self.shared.job_of(id)
     }
 
     /// Bind the job ledger destroyed charged objects are credited to (LGS3, OD342): the kernel's at boot; a host world's at its first charged creation
@@ -3476,15 +3567,14 @@ impl<'a, T: Object> ObjsCx<'a, T> {
     /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made) and is told `obj`'s signals, the bits set now asserted: one take
     /// of `obj`'s lock (and its peer's), its list, its count and the port's `PORTQ` under it (`View::tell_bound`: a hot mutation of `obj` on another
     /// hart is never between the look at its word and the list's join). A port destroyed meanwhile is joined to nothing.
-    pub fn bound_add(&mut self, obj: ObjId, port: ObjId, slot: u32) {
-        let short = self
-            .view()
-            .tell_bound((obj, port, slot), true, true, (|_| true, |_| {}))
-            .short;
-        if short {
-            debug_assert!(false, "a binding was added with no room made");
-            self.reg.shared.short_binds.fetch_add(1, Relaxed);
-        }
+    pub fn bound_add(
+        &mut self,
+        obj: ObjId,
+        port: ObjId,
+        slot: u32,
+        still: impl FnOnce(&mut T::Q) -> bool,
+    ) {
+        self.view().bound_add(obj, port, slot, still);
     }
 }
 
