@@ -63,7 +63,7 @@ pub struct Growth {
 }
 
 impl Growth {
-    pub fn new() -> Growth {
+    pub const fn new() -> Growth {
         Growth {
             events: core::sync::atomic::AtomicU64::new(0),
             settled: core::sync::atomic::AtomicU64::new(0),

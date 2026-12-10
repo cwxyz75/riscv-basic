@@ -226,7 +226,7 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
         .call_windows
         .store(0, core::sync::atomic::Ordering::Relaxed);
     // (KSC4: the process's own growth record, read before anything can switch: the call settles what it added to its table, as the full path does)
-    let growth = super::trap::running_growth();
+    let growth = super::trap::growth_for(frame);
     let mut ans = match take_answer(cx.shared) {
         Some(a) => a,
         None => return false,
@@ -246,11 +246,7 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
         Out::Done(r) => r,
         Out::CallCold(call) => {
             give_answer(ans);
-            let r = call_cold(&call);
-            reply(frame, r);
-            settle_handle_table(growth);
-            full_tail(frame);
-            windows_end();
+            cold_end(frame, &call, growth);
             return true;
         }
     };
@@ -260,6 +256,20 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
     tail(frame, &cx);
     windows_end();
     true
+}
+
+/// The end of a call that ran cold (`Out::CallCold`): its reply, the settle, the full path's tail (its own frame: `hot_syscall_inner`'s is near the lint's bound).
+#[inline(never)]
+fn cold_end(
+    frame: &mut crate::trap::TrapFrame,
+    call: &ksys::Call,
+    growth: Option<&kcore::handle::Growth>,
+) {
+    let r = call_cold(call);
+    reply(frame, r);
+    settle_handle_table(growth);
+    full_tail(frame);
+    windows_end();
 }
 
 /// The preemption points of the call that ends here, for `debug_stat` 300 (AC6), on the hart the thread is on now (a switch carries its count).

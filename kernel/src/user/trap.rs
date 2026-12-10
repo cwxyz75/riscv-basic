@@ -101,6 +101,33 @@ fn running_word() -> Option<(&'static kcore::attention::Word, u64)> {
     Some((cell.attention(), me.attention_seen.load(Ordering::SeqCst)))
 }
 
+/// Does call `n` settle the calling process's handle table when it ends? The calls that make no handle have none of their own to settle: a settle by one would take `OBJ0`
+/// and `HT` for another thread's unsettled insert, which that thread's own call settles when it ends. Used by the full path and the hot path alike.
+pub(super) fn call_settles(n: usize) -> bool {
+    !matches!(
+        n,
+        abi::syscall::FUTEX_WAIT
+            | abi::syscall::THREAD_YIELD
+            | abi::syscall::THREAD_SUSPEND
+            | abi::syscall::THREAD_RESUME
+            | abi::syscall::THREAD_INTERRUPT
+    )
+}
+
+/// The record a call that makes no handle passes in place of its process's: one that is never unsettled, so its end-of-call settle is the two loads and out.
+static NO_GROWTH: kcore::handle::Growth = kcore::handle::Growth::new();
+
+/// `running_growth` for call `n`: the calls that settle nothing (`call_settles`) get a record that is never unsettled, so the hot path's end-of-call settle takes no lock
+/// for them (the stack frame of `hot_syscall_inner` has no room for a flag of its own).
+#[inline(always)]
+pub(super) fn growth_for(frame: &crate::trap::TrapFrame) -> Option<&'static kcore::handle::Growth> {
+    if call_settles(frame.arg(17) as usize) {
+        running_growth()
+    } else {
+        Some(&NO_GROWTH)
+    }
+}
+
 /// The running process's handle-table growth record through the hart's `cur_as` (KSC4); `None` when the hart has no process. Read at the start of a call, before anything
 /// in it can sleep: the record is the process's own, not the hart's, so it stays valid for the call wherever the thread runs after.
 pub(super) fn running_growth() -> Option<&'static kcore::handle::Growth> {
@@ -2027,14 +2054,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     // (the calls that make no handle have none of their own to settle: a `thread_yield` (or a thread call the quiet path declined) that settled took `OBJ0` for another
     // thread's unsettled insert, which that thread's own call settles when it ends; the obj0-registry epic's hand-started smoke, run 48481987450: `OBJ0` and `HT` taken on
     // `THREAD_YIELD`, from here)
-    let settles = !matches!(
-        n,
-        abi::syscall::FUTEX_WAIT
-            | abi::syscall::THREAD_YIELD
-            | abi::syscall::THREAD_SUSPEND
-            | abi::syscall::THREAD_RESUME
-            | abi::syscall::THREAD_INTERRUPT
-    );
+    let settles = call_settles(n);
     let growth = if settles && !after_quiet_sleep {
         running_growth()
     } else {
