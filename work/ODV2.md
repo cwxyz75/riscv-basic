@@ -259,9 +259,10 @@ today).
 - **Removed:**
   - `AIA device_interrupt`, `AIA INTERRUPT_ACK`, `AIA OBJECT_WAIT`;
   - `IOMMU INTERRUPT_ACK`, `IOMMU OBJECT_WAIT`;
-  - `OBJ0 device_interrupt`, `OBJ0 INTERRUPT_ACK`, `OBJ0 INTERRUPT_DELIVER_HERE`.
+  - `OBJ0 device_interrupt`, `OBJ0 INTERRUPT_ACK`, `OBJ0 INTERRUPT_DELIVER_HERE`;
+  - `OBJ0 OBJECT_WAIT` (ORG4 left it `to go: ODV2`: the first wait's `iommu::first_wait` takes `OBJ0` through `Kenv::irq`; ORG0's acceptance wanted it gone).
 
-  That is 8. The burials' `AIA` and `IOMMU` takes are on ORG5's `object_cleanup` path (`exception 3, OD337`) and `notify` has no cleanup since ORG1,
+  That is 9. The burials' `AIA` and `IOMMU` takes are on ORG5's `object_cleanup` path (`exception 3, OD337`) and `notify` has no cleanup since ORG1,
   so nothing else lands on these paths; a gate take on one of the 8 means this PR is not done.
 - **Added:** `AIA route_work` (exception 3: a route change's second half on the identity's hart). The take moved from `device_interrupt`.
 - **Relabelled:**

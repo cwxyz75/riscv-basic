@@ -101,6 +101,10 @@ removed (C1's `bkl::lock`, the 3 `with_state` lines; C3's re-take; C4's holds; D
   once whoever wins (the killer's push, a racing start's loss, two killers). Negative control: push on both the killer's and the start's side.
 - Suite `a_thread_runs_only_after_its_record_is_complete` (P6): 10,000 spawns on two harts, each new thread reading its own start at once; never a
   missing start. With the negative control feature `fault-start-after-wake` (the wake made before the start is written) it fails.
+- **The exception room's reserve-then-install** (ORG4 follow-up, INVARIANTS `HT`): `cover_one` and `room_ensure` (the room a covered process's new thread
+  or first thread gets) still lean on `OBJ0` for the pair "reserve the room, install it" when run outside `thread_spawn` and `process_start`. When this ticket
+  takes `OBJ0` off `thread_spawn`/`process_start` that is a real race: make the pair one step under the table's own lock or retry (OLF4's spawn rule), delete
+  the INVARIANTS sentence that says it leans on the section, and add the suite test named in OLF4's acceptance.
 - Suite `lifecycle_calls_take_no_global_lock`: 200 rounds of `process_create`/`process_start`/`process_kill` of a running and of a Created
   process, `thread_spawn`/`thread_exit`, `process_exit`, and 50 yielding threads killed: zero `OBJ0` on those paths and on `thread_end` and
   `teardown_worker` (census cells). Fails today.
