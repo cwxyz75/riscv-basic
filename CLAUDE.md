@@ -79,7 +79,7 @@ the OS track's crates (`abi/`, `kcore/`, `rt/`, `init/`, `kernel/`) are at the t
   debugging session now and then. **Run no tests as a routine**: not before a commit (the hook runs format, the docs check and clippy
   only), not before a push, not "the gate, locally". CI is the check. Targeted experiments are welcome at your judgement: the one test
   being written, one boot (`make kquick`) to watch an acceptance check fail and then pass, a mutation check of a new test, a
-  reproduction while debugging, static analysis. The soak tier and the long-run tier **run only when the owner asks** (OD142): never
+  reproduction while debugging, static analysis. **Owner-approved exception (2026-12-10): a change that touches kernel locking (a new or moved take of a covered lock class, a new call path, an allow-list row) runs one `make os-ktest-4` with `OS_CENSUS_OUT=<file>` and `scripts/lock_census.py check <file>` before its PR is opened, and says so in the PR** (`TESTING.md` rule 4: the census is otherwise checked only at the smoke). The soak tier and the long-run tier **run only when the owner asks** (OD142): never
   start one, locally or in CI, and never put one on a schedule or a label; do not record a run as owed per change. Smoke may be started by hand on an epic (`gh workflow run ci.yml --ref epic/<name>`) as a checkpoint after a risky
   change: sparingly. When an epic's smoke is red, `make epic-bisect` finds the commit. Kernel/security slices that get a Fable review
   keep their own small feature PR. New tests go where `TESTING.md` says: logic on the host, syscall behaviour in the suite, only what

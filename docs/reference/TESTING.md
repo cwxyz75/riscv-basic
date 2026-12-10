@@ -65,6 +65,20 @@ skips, and an allow-list that admits any of the above.
    watch an acceptance check fail and then pass (`make kquick`, or one shard), a mutation check of a new test, a
    reproduction while debugging, static analysis: all fine, at the builder's judgement. The line is between answering a
    question and running a ritual.
+
+   **Exception: a change that touches kernel locking runs the lock census before its PR is opened** (owner-approved,
+   2026-12-10). The reason: the lock census (`scripts/lock_census.py check`, `LOCK-ALLOW.md`) is checked only at the
+   epic's smoke, after the feature PR has merged, and each failure then costs a smoke round and triage. A change that
+   adds or moves a take of a covered lock class, adds a call path that takes one, or adds or removes an allow-list
+   row runs **one** targeted kernel-only boot with the census on (it is on by default in the harness): `make os-ktest-4` (that is
+   `OS_KPART=noswap OS_SHARD=k OS_SMP=4`, the kernel shard at four harts), with `OS_CENSUS_OUT=<file>` set, then
+   `scripts/lock_census.py check <file>` on that log. (The harness runs the same check on the boot itself; the file
+   gives the list of failures a second time and the census to read.) If the change touches a per-hart or wake path
+   (the per-hart caches, the run queues, wakes, timers, idle), it also runs the one-hart boot:
+   `OS_SHARD=k OS_KFAST=1 OS_SMP=1 OS_CENSUS_OUT=<file> python3 scripts/os_boot_test.py target/riscv64gc-unknown-none-elf/debug/kernel`
+   after `make kernel-main` (the path is the Makefile's `OS_ELF`), and the same `check`. The pull request says so
+   (which boots, which hart counts, the check's result). This is not a routine for other changes: a change that
+   touches no lock runs no boot, and rule 3 stands.
 5. **Smoke on an epic, by hand.** `gh workflow run ci.yml --ref epic/<name>` runs the epic gate on an epic branch. It
    is a checkpoint for a long or risky epic (after the change that reworks a lock, say), started by the owner or by the
    builder, never required and never routine: at most a few per epic.
