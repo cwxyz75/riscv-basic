@@ -1487,6 +1487,36 @@ fn a_create_that_meets_a_begun_destruction_waits_for_the_worker() {
     assert!(!h.store.unfinished());
 }
 
+/// The create that meets a destruction the worker ends on the store's side between the create's refusal and its look (the slot gone, the release over, the
+/// completion not yet noted) is not final-refused: whichever look of the create the worker's run falls before, a domain is made (the second hand-started smoke's
+/// `device_teardown_is_off_other_calls`: BAD_STATE for a destroy this caller had just made).
+#[test]
+fn a_create_does_not_refuse_for_a_destruction_that_ends_between_its_refusal_and_its_look() {
+    for at in 1..=8u32 {
+        let mem = IoMem::default();
+        let mut h = Host::new(&mem);
+        let res = h.resource();
+        let d = h.domain(res, 33);
+        h.worker_held = true;
+        h.close(d);
+        h.worker_held = false;
+        h.pending_unit = false;
+        assert!(h.store.unfinished(), "begun, and the worker has not run");
+        h.run_worker_before_iommu = Some(at);
+        let r = h.call(nr::IODOMAIN_CREATE, [res, 33, 0, 0, 0, 0]);
+        h.run_worker_before_iommu = None;
+        h.release_notes();
+        assert!(
+            r.is_ok(),
+            "the worker ran before look {at} of the create: {:?}",
+            r.err().map(|e| e.0)
+        );
+        h.close(r.unwrap().0.unwrap());
+        h.settle_domains();
+        assert!(!h.store.unfinished());
+    }
+}
+
 /// A fence that never completes abandons the destruction: its object is TERMINATED all the same (nothing more will be done for it, and a waiter must not
 /// sleep for ever).
 #[test]
