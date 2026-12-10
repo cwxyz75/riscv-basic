@@ -38043,7 +38043,7 @@ fn act_call(a: u64) -> Result<(), i64> {
 /// attempts (another thread's work only adds). Skipped, with a line saying so, on a kernel whose census is off.
 fn a_call_takes_no_global_lock() -> Outcome {
     const OBJ: usize = 6; // (a channel's own lock: one per object, taken by every call)
-    const GLOBAL: [usize; 3] = [2, 12, 17]; // COLLECTOR, VMOSTORE, KSTACK
+    const GLOBAL: [usize; 3] = [2, 13, 18]; // COLLECTOR, VMOSTORE, KSTACK
     const CALLS: usize = 1000;
     let paths = [
         rt::abi::syscall::CHANNEL_CALL,
