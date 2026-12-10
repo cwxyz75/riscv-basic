@@ -2199,7 +2199,6 @@ pub fn size_for(harts: usize) {
 /// Interrupts off.
 pub fn program_timer() -> Option<u64> {
     let h = hart();
-    #[allow(unused_mut)] // (`ev` is changed only in debug builds)
     let mut ev = sched().next_event_on(h);
     // (OF1) a kernel timer object's hard expiry on this hart, read from the hints with no lock
     if let Some(t) = crate::user::timers::next_hard(h) {
@@ -2212,6 +2211,12 @@ pub fn program_timer() -> Option<u64> {
             .map_or(0, |a| a.load(Ordering::Relaxed))
             .saturating_add(WATCHDOG_PERIOD);
         ev = Some(ev.map_or(at, |e| e.min(at)));
+    }
+    // (ODV1: the deferred-work workers' starvation bound is looked at by the tick, which a hart running a thread nothing preempts would never take)
+    if !cfg!(feature = "fault-deferred-no-tick-arm") {
+        if let Some(t) = crate::deferred::starve_deadline() {
+            ev = Some(ev.map_or(t, |e| e.min(t)));
+        }
     }
     let ev = crate::pause::cap(ev); // (T284: a heartbeat while a timing test watches for pauses of the host)
     crate::timer::program(ev);

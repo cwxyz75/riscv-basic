@@ -144,6 +144,9 @@ impl Worker {
         if tid != 0 {
             thread::wake_many_quiet(&[tid]);
         }
+        // (a worker below the threads that run on every hart is never picked, and a hart with nothing to rotate has no timer armed: the starvation bound's look is at
+        // the timer tick, so this hart arms its timer for the bound now, or the wait for the worker would last until a thread happened to leave a hart)
+        let _ = thread::program_timer();
     }
 
     /// How many completions the worker has made: a caller that waits for one reads this **before** it looks at what it waits for.
@@ -253,6 +256,24 @@ static BOOSTS: AtomicU64 = AtomicU64::new(0);
 /// How long a queued item may wait for the worker before the timer tick lifts the worker over the ordinary threads (the collector's rule: a busy machine cannot starve
 /// a background pass that something waits for, here a destruction's TERMINATED and the charges a dead job still holds).
 const STARVE_NS: u64 = 20_000_000;
+
+/// When the next timer tick must look at the workers: the earliest moment a queued item will have waited [`STARVE_NS`] while the worker is not boosted yet.
+/// `None` when no worker has an item waiting. The hart's timer is armed for it (`thread::program_timer`), so the bound holds on a machine where every hart runs a
+/// thread nothing preempts and nothing else would make a tick.
+pub fn starve_deadline() -> Option<u64> {
+    let mut at: Option<u64> = None;
+    for w in WORKERS {
+        let since = w.since.load(Ordering::Acquire);
+        if since != 0
+            && !w.boosted.load(Ordering::SeqCst)
+            && (!w.q.is_empty() || w.busy.load(Ordering::SeqCst))
+        {
+            let t = since.saturating_add(STARVE_NS);
+            at = Some(at.map_or(t, |a| a.min(t)));
+        }
+    }
+    at
+}
 
 /// The timer tick's look (every hart, interrupts off, no lock held): a worker whose queue has waited more than [`STARVE_NS`] unserved is lifted to the top of the
 /// ordinary priorities until it has run its batch. One load per worker when nothing waits. (Negative control `fault-deferred-no-boost`: no lift.)

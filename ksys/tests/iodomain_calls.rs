@@ -1582,3 +1582,36 @@ fn a_grant_right_after_a_close_at_the_limit_is_not_refused() {
     h.close(job);
     h.settle_domains();
 }
+
+/// ODV1 (the device worker's batches): a domain with more vectors than one unit's cap of revokes (16) is destroyed. TERMINATED rises exactly once on its object,
+/// every route is credited and every identity is retired once the worker's units have run (the suite's `device_worker_is_not_starved` grants 22).
+#[test]
+fn a_domain_with_more_vectors_than_one_batch_is_terminated_once() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let free_ids = h.ids.free_total();
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 13, job, 0, 0, 0])
+        .0
+        .unwrap();
+    for k in 0..22u64 {
+        let _ = h.grant(d, k);
+    }
+    h.dispatch(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0])
+        .expect("handled")
+        .expect("destroyed");
+    h.settle_domains();
+    assert_eq!(
+        h.terminated_raised, 1,
+        "TERMINATED raised once, on the domain"
+    );
+    assert_eq!(
+        h.vecs.counts().dead,
+        0,
+        "no route left to credit after the destroy"
+    );
+    assert_eq!(h.ids.free_total(), free_ids, "every identity retired");
+    assert_eq!(vector_usage(&mut h, job).0, Some(0));
+}
