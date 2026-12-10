@@ -353,7 +353,7 @@ pub fn run_all() -> Report {
         windows_hold_what_their_formulas_say(),
     );
     // (read once, where the check reads it: what a failing check prints is what it saw, not what is left by the time the report is made)
-    let pager_parts = user::pager_leftover_parts();
+    let (pager_parts, pager_text) = user::pager_leftover_parts();
     push(
         "no_process_or_vmo_survives_init",
         if user::process_count() == 0
@@ -381,7 +381,7 @@ pub fn run_all() -> Report {
                 crate::bkl::section(|| crate::vmofam::vmo_count() as usize),
                 user::futex_sleepers(),
                 pager_parts.0 + pager_parts.1 + pager_parts.2,
-                pager_parts,
+                (pager_parts, &pager_text),
                 user::job_ledger(),
                 [159, 160, 161].map(crate::iommu::stat),
                 [146, 149].map(crate::aia::stat)
