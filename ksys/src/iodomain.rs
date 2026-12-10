@@ -619,6 +619,14 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
                 Some(Status::BadState) => device.is_some_and(|d| st.destroying_on(d)),
                 _ => st.unfinished(),
             });
+        // (a destruction that ended between the refusal and the look above, on a slow host, shows as neither: the refusal was of a state that is gone, and a
+        // completion since `seen` says so. Look again: a refusal that stands has no completion between it and the next look, so this ends)
+        if !waits
+            && matches!(refused, Some(Status::BadState | Status::NoMemory))
+            && e.device_completions() != seen
+        {
+            continue;
+        }
         if !waits {
             break r;
         }
@@ -1360,9 +1368,11 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         let r = e
             .irq_iommu(|c, _, io| grant_begin_in(c, io, a, index))
             .unwrap_or(Err(Status::NotSupported));
-        let retry = matches!(r, Err(Status::Quota | Status::NoMemory))
-            && tries < GRANT_RETRIES
-            && e.irq(|c, _| c.vecs.settling() > 0).unwrap_or(false);
+        let refused = matches!(r, Err(Status::Quota | Status::NoMemory)) && tries < GRANT_RETRIES;
+        // (the work a refusal waits for may end between the refusal and the look: a completion since `seen` says the refusal was of a state that is gone)
+        let retry = refused
+            && (e.irq(|c, _| c.vecs.settling() > 0).unwrap_or(false)
+                || e.device_completions() != seen);
         if !retry {
             break r;
         }

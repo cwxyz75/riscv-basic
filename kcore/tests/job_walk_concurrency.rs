@@ -58,8 +58,24 @@ fn model() {
     );
 }
 
+/// T346 (OD160): seeds of shuttle's PCT scheduler (depth 3, 100 iterations each) that show `fault-job-walk-no-recheck`, run before the searches so that the
+/// fault's negative control is caught on every run, not on most (the random scheduler never reaches it; the PCT search alone missed it once in a CI run of
+/// the obj0-registry epic's smoke, run 48481987450). Found by running the control with seeds 1, 2, 3, ... and keeping the first that fail. Without the fault
+/// they are a few more schedules of the search. A seed names a schedule of this model over this code: when a change moves the schedules and the control is
+/// no longer caught (`scripts/neg_control.sh` says so), search again.
+const KNOWN_PCT_SEEDS: &[u64] = &[15, 21, 26];
+
+fn pct_seed(seed: u64) {
+    use shuttle::scheduler::PctScheduler;
+    use shuttle::{Config, Runner};
+    Runner::new(PctScheduler::new_from_seed(seed, 3, 100), Config::default()).run(model);
+}
+
 #[test]
 fn a_walk_never_steps_onto_a_freed_childs_slot() {
+    for &seed in KNOWN_PCT_SEEDS {
+        pct_seed(seed);
+    }
     shuttle::check_random(model, 2000);
     shuttle::check_pct(model, 2000, 3);
 }
