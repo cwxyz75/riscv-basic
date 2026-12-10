@@ -317,7 +317,7 @@ impl UserState {
             {
                 // (the negative control: the call finishes the pass itself, so its work between two preemption points is a pass)
                 loop {
-                    if let kcore::object::SweepStep::Done(n) = pass.step(&mut self.objs, budget) {
+                    if let kcore::object::SweepStep::Done(n) = pass.step(&mut self.objs(), budget) {
                         return Unit::Slice(kcore::object::SweepStep::Done(n));
                     }
                 }

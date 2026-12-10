@@ -614,7 +614,9 @@ fn a_creation_past_the_collectors_threshold_goes_to_the_full_path() {
     // (the full path's creations: the lists grow with them, and nothing asks for a pass here)
     let mut made = Vec::new();
     while w.reg.live() < 256 {
-        made.push(event_create_in(&mut w.reg, &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap());
+        made.push(
+            event_create_in(&mut w.reg.cx(), &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap(),
+        );
     }
     let live = w.reg.live();
     assert_eq!(
@@ -624,8 +626,10 @@ fn a_creation_past_the_collectors_threshold_goes_to_the_full_path() {
     );
     assert_eq!(w.reg.live(), live);
     // once a pass is asked for (the full path's creation past the threshold asks), the threshold asks nothing more (until the overdue mark)
-    made.push(event_create_in(&mut w.reg, &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap());
-    assert!(w.reg.collect_due());
+    made.push(
+        event_create_in(&mut w.reg.cx(), &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap(),
+    );
+    assert!(w.reg.reg.collect_due());
     made.push(hot_event(&mut w).unwrap());
     for h in made {
         close_hot(&mut w, h).unwrap();

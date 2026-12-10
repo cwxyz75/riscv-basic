@@ -1254,7 +1254,7 @@ fn fault_alloc_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
             return Some(0);
         }
         // 206: the registry's live objects
-        206 => return Some(s.objs.live() as u64),
+        206 => return Some(s.objs().live() as u64),
         // 204: the VMOs that exist, so a sweep can check a scenario leaves none behind
         204 => return Some(crate::vmofam::vmo_count()),
         _ => {}
