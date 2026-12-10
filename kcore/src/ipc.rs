@@ -5051,16 +5051,18 @@ pub fn pressure_object_create_in(
             _ => Status::BadState,
         });
     }
-    let now = q.jobs.at(|j| j.pressure_level());
-    if now != level {
-        obj_settled(reg, obj, |o| match o {
-            KObj::Pressure(p) if p.level != now => {
+    // (the level is read under the object's own `OBJ`, after the insert: a walk that moves the object to a newer level cannot then be overwritten by an older one)
+    let jobs = &mut *q.jobs;
+    obj_settled(reg, obj, |o| match o {
+        KObj::Pressure(p) => {
+            let now = jobs.at(|j| j.pressure_level());
+            (p.level != now).then(|| {
                 p.level = now;
-                Some(((), 0))
-            }
-            _ => None,
-        });
-    }
+                ((), 0)
+            })
+        }
+        _ => None,
+    });
     Ok(table
         .insert(reg, obj, Rights::PRESSURE)
         .expect("room was checked"))
@@ -5310,50 +5312,48 @@ fn timer_set_mono(
 ) -> Result<(ObjId, bool), Status> {
     // (the set and its settle in one take of the timer's lock, OSP4 review finding 4; WOB3: a deadline already reached fires in this call, SIGNALED
     // asserted, up or not)
-    let (obj, (changed, was)) = timer_with_settled(
+    let (obj, changed) = timer_with_settled(
         reg,
         table,
         h,
         abi::rights::TimerRights::SET,
-        |t, qs, id, _| {
+        |t, qs, id, timers| {
             let was = t.cpu_wait().map(|w| w.subject);
             let c = t.set(qs, id, env.hart, env.now, spec);
-            ((c, was), c.then_some(signals::SIGNALED))
+            // (a monotonic timer is in no CPU list: it leaves the bucket it was in, under the timer's `OBJ` still: body and list are one step)
+            if was.is_some() {
+                timers.cpu_sync(id, was, None, None);
+            }
+            (c, c.then_some(signals::SIGNALED))
         },
     )?;
-    // (a monotonic timer is in no CPU list: it leaves the bucket it was in)
-    if was.is_some() {
-        reg.timers.cpu_sync(obj, was, None, None);
-    }
     Ok((obj, changed))
 }
 
-/// `timer_set_cpu`'s change under the timer's `OBJ` (a frame of its own: KT13): whether the signal changed, the subject the record was under and what it is now.
+/// `timer_set_cpu`'s change under the timer's `OBJ` (a frame of its own: KT13), the CPU list following it in the same hold: whether the signal changed.
 #[inline(never)]
-#[allow(clippy::type_complexity)] // INVARIANT: the three words `timer_set_cpu` syncs the list with
 fn timer_set_cpu_body(
     reg: &mut Kobjs,
     obj: ObjId,
     spec: crate::timer::Spec,
     plan: crate::timer::CpuPlan,
-) -> Result<
-    (
-        bool,
-        Option<crate::timer::Subject>,
-        Option<crate::timer::CpuWait>,
-    ),
-    Status,
-> {
+) -> Result<bool, Status> {
     // (the set and its settle in one take of the timer's lock: OSP4 review finding 4)
     reg.with_pair_settled(obj, None, |cx, s, _| {
         let (Some(KObj::Timer(t)), Some(qs)) = (s.obj.as_mut(), cx.timers.queues()) else {
             return refused(None);
         };
         let was = t.timer.cpu_wait().map(|w| w.subject);
-        let c = t.timer.set_cpu(qs, obj, spec, plan);
+        let mut c = t.timer.set_cpu(qs, obj, spec, plan);
         let w = t.timer.cpu_wait();
+        // (the list follows the body under the same `OBJ`; a subject that ended since the plan takes no record: the timer fires as the end of a subject fires it)
+        if !cx.timers.cpu_sync(obj, was, w, Some(&plan)) {
+            if let Some(w) = w {
+                c |= t.timer.raise_gone(w.gen);
+            }
+        }
         Settled {
-            out: Some((c, was, w)),
+            out: Some(c),
             changed: c,
             asserted: signals::SIGNALED,
             arrived: None,
@@ -5374,11 +5374,10 @@ fn timer_set_cpu(
     // (whether the timer holds a place in the CPU list already: read before the plan, which takes one if it does not)
     let listed = with_timer(reg, obj, |t| t.timer.cpu_wait().is_some()).unwrap_or(false);
     let plan = reg.timers.cpu_plan(obj, spec, sub, listed)?;
-    let (changed, was, w) = timer_set_cpu_body(reg, obj, spec, plan).inspect_err(|_| {
+    let changed = timer_set_cpu_body(reg, obj, spec, plan).inspect_err(|_| {
         // (no timer to change: the place the plan took goes back)
         reg.timers.cpu_sync(obj, None, None, Some(&plan));
     })?;
-    reg.timers.cpu_sync(obj, was, w, Some(&plan));
     Ok(changed)
 }
 
@@ -5400,18 +5399,18 @@ pub fn timer_set_cpu_in(
 /// `timer_cancel` (OF1): disarm, clear the signal and the count. The timer's `OBJ`, then its hart's `TIMERQ` (a new generation: a pop of the old arming
 /// raises nothing, TM1).
 pub fn timer_cancel_in(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
-    let (obj, w) = timer_with_settled(
+    timer_with_settled(
         reg,
         table,
         h,
         abi::rights::TimerRights::SET,
-        |t, qs, id, _| {
+        |t, qs, id, timers| {
             let was = t.cpu_wait().map(|w| w.subject);
             let changed = t.cancel(qs, id);
-            ((was, t.cpu_wait()), changed.then_some(0))
+            timers.cpu_sync(id, was, t.cpu_wait(), None); // (the list follows the body under the same `OBJ`)
+            ((), changed.then_some(0))
         },
     )?;
-    reg.timers.cpu_sync(obj, w.0, w.1, None);
     Ok(())
 }
 
@@ -5423,7 +5422,7 @@ pub fn timer_take_in(
     h: Handle,
     env: &crate::timer::Env,
 ) -> Result<u64, Status> {
-    let (obj, (n, w)) = timer_with_settled(
+    let (_, n) = timer_with_settled(
         reg,
         table,
         h,
@@ -5432,10 +5431,10 @@ pub fn timer_take_in(
             let now = timers.clock_time(t, env.now);
             let was = t.cpu_wait().map(|w| w.subject);
             let (n, changed) = t.take_on(qs, id, env.hart, now);
-            ((n, (was, t.cpu_wait())), changed.then_some(0))
+            timers.cpu_sync(id, was, t.cpu_wait(), None); // (the list follows the body under the same `OBJ`)
+            (n, changed.then_some(0))
         },
     )?;
-    reg.timers.cpu_sync(obj, w.0, w.1, None);
     Ok(n)
 }
 
@@ -5587,20 +5586,21 @@ pub fn cpu_timers_expire_in(v: &mut View<'_, KObj>, hits: crate::cpuclock::CpuHi
     n
 }
 
-/// A CPU expiry's second step for one timer (a frame of its own: KT13): under its `OBJ`, raised if its arming is the one popped; the CPU list follows it, one
-/// bucket's lock after the timer's is let go (P17: the list and the body are two takes, and the arming generation tolerates it).
+/// A CPU expiry's second step for one timer (a frame of its own: KT13): under its `OBJ`, raised if its arming is the one popped, and the CPU list follows it in
+/// the same hold (the bucket's lock is taken under the timer's: body and list are one step, so the syncs of one timer are in the order of its changes).
 #[inline(never)]
 fn cpu_timer_raise_in(v: &mut View<'_, KObj>, p: crate::timer::Popped) {
     // (the raise and its settle in one take of the timer's lock, OSP4 review finding 4; the CPU list follows it after)
     let r = v
-        .with_pair_settled(p.obj, None, |_, s, _| {
+        .with_pair_settled(p.obj, None, |cx, s, _| {
             let Some(KObj::Timer(t)) = s.obj.as_mut() else {
                 return refused(None);
             };
             let was = t.timer.cpu_wait().map(|w| w.subject);
             let up = t.timer.raise_cpu(p.gen, p.gone);
+            cx.timers.cpu_sync(p.obj, was, t.timer.cpu_wait(), None);
             Settled {
-                out: Some((was, t.timer.cpu_wait())),
+                out: Some(()),
                 changed: up,
                 asserted: signals::SIGNALED,
                 arrived: None,
@@ -5608,12 +5608,9 @@ fn cpu_timer_raise_in(v: &mut View<'_, KObj>, p: crate::timer::Popped) {
         })
         .flatten();
     // (a timer that is gone leaves the list with its record: the destruction's own sync may have run before)
-    match r {
-        Some((was, w)) => v.timers().cpu_sync(p.obj, was, w, None),
-        None => {
-            // (the object is gone, or is not a timer: the record, if it is still in the list, is found by its place in the buckets)
-            v.timers().cpu_forget(p.obj);
-        }
+    if r.is_none() {
+        // (the object is gone, or is not a timer: the record, if it is still in the list, is found by its place in the buckets)
+        v.timers().cpu_forget(p.obj);
     }
 }
 

@@ -196,11 +196,11 @@ struct LockTakes {
 }
 
 impl LockTakes {
-    const CLASSES: usize = 25;
+    const CLASSES: usize = 26;
     /// The class numbers the tests name (less one).
     const OBJ: usize = 0;
     const HT: usize = 2;
-    const AS: usize = 8;
+    const AS: usize = 9;
 
     fn read(which: u64, class: usize) -> u64 {
         let r = rt::syscall(
@@ -403,7 +403,7 @@ const CENSUS_OBJECT_CLEANUP: usize = rt::abi::syscall::LIMIT + 16;
 /// The lock classes' census numbers (`klock::Class`): `OBJ0`, `AIA` and `IOMMU`.
 const CLASS_OBJ0: usize = 1;
 const CLASS_AIA: usize = 5;
-const CLASS_IOMMU: usize = 18;
+const CLASS_IOMMU: usize = 19;
 
 static NOISE_STOP: AtomicU32 = AtomicU32::new(0);
 /// The rounds the noise thread has finished (each does every kind below once).
@@ -837,7 +837,7 @@ fn incidental_work_has_its_own_paths() -> Outcome {
 fn destruction_cleans_up_in_the_closer() -> Outcome {
     const ROUNDS: usize = 300;
     const WINDOWS: u32 = 3;
-    const CLASS_VMOSTORE: usize = 12;
+    const CLASS_VMOSTORE: usize = 13;
     static STOP: AtomicU32 = AtomicU32::new(0);
     static DONE: AtomicU32 = AtomicU32::new(0);
     static ERR: AtomicU32 = AtomicU32::new(0);
@@ -1667,7 +1667,7 @@ fn section_ends_take_no_heap() -> Outcome {
 }
 
 /// `klock::Class::Job` as `LockTakes` numbers the classes (the number less one): the per-job locks (LGS3, OD342), where `JOBS` stood in the order.
-const JOB_LOCK: usize = 12;
+const JOB_LOCK: usize = 13;
 
 /// The takes of every job's lock (class `JOB`) since boot, summed over the harts (KSC1, `debug_stat` 313).
 fn job_lock_takes_all() -> u64 {
@@ -1801,7 +1801,7 @@ fn vmo_calls_take_no_global_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
     static ROUNDS: AtomicU32 = AtomicU32::new(0);
     static ERR: AtomicU32 = AtomicU32::new(0);
-    const VMOSTORE: usize = 12;
+    const VMOSTORE: usize = 13;
     fn cell(which: u64, path: usize, class: usize) -> u64 {
         let r = rt::syscall(
             rt::abi::syscall::DEBUG_STAT,
@@ -2087,7 +2087,7 @@ fn user_copies_take_no_global_lock() -> Outcome {
 }
 
 /// TTB1 (OD315 (8)): the class number of `TT`, the thread table's locks (`klock::Class::Tt`), as the census counts it.
-const TT_CLASS: usize = 15;
+const TT_CLASS: usize = 16;
 
 /// The census's cell (`debug_stat` 351 outside refills, 352 in refills): the takes of class `class` on `path`, summed over the harts. `u64::MAX`: the census is off.
 fn census_takes(path: usize, class: usize) -> u64 {
@@ -2273,7 +2273,7 @@ fn switches_and_wakes_take_no_global_lock() -> Outcome {
 
 /// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 22, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
 /// take of it (`kcore::fcache::BATCH`).
-const PALLOC_LOCK: usize = 21;
+const PALLOC_LOCK: usize = 22;
 const CACHE_BATCH: u64 = 16;
 
 /// The takes of `PALLOC` since boot, over every hart (KSC1, `debug_stat` 313).
@@ -2364,9 +2364,9 @@ fn faults_take_palloc_only_per_batch() -> Outcome {
 
 /// The heap's lock (`klock::Class::Heap`, 21, less one), the slot lock (`Kstack`, 17) and the entropy pool's (`Entropy`, 23), as `LockTakes::read` indexes them
 /// (the leaf's is `PALLOC_LOCK`).
-const HEAP_LOCK: usize = 20;
-const KSTACK_LOCK: usize = 16;
-const ENTROPY_LOCK: usize = 22;
+const HEAP_LOCK: usize = 21;
+const KSTACK_LOCK: usize = 17;
+const ENTROPY_LOCK: usize = 23;
 
 /// The work a test of MLK4 runs on two harts at once (the helper thread runs it beside the test's own thread), its helper's end and its first error.
 static WORK_FN: AtomicU64 = AtomicU64::new(0);
@@ -3260,7 +3260,7 @@ const CREATE_KINDS: usize = 5;
 /// Creates and closes of one kind per bracketed round.
 const CREATE_ROUND: u32 = 25;
 /// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 19: `AIA` is 5 since TTB3 put `THREAD` before it, and LA1 deleted `PROCS`).
-const SLOT_GROW: usize = 18;
+const SLOT_GROW: usize = 19;
 /// The most fallbacks and full tails (`debug_stat` 339 and 341, machine-wide) one kind's counted rounds may see (see the test's comment).
 const FALLBACK_NOISE: u64 = 8;
 /// The chunks the growth phase makes the slot table grow by (the kernel's chunk is 64 slots, a hart's cache 32).

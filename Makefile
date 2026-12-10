@@ -356,6 +356,7 @@ os-models-shuttle-controls:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-credit was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-binder-wake was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-bind-check-apart was not caught by port_concurrency' cargo test -p kcore --release --features fault-bind-check-apart --test port_concurrency --target-dir target/neg-shuttle -- two_binds_of_one_key
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-sync-outside-obj was not caught by cpu_list_model' cargo test -p kcore --release --features fault-cpu-sync-outside-obj --test cpu_list_model --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-obs-stack-no-tag was not caught by observer_concurrency' cargo test -p kcore --release --features fault-obs-stack-no-tag --test observer_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-cpu-tick-thread-only was not caught by cpu_list_concurrency' cargo test -p kcore --release --features fault-cpu-tick-thread-only --test cpu_list_concurrency
 
@@ -427,7 +428,7 @@ os-models-shuttle-runs:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test frame_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test quiesce_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --test cpu_list_model --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --test sched_offline_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
 

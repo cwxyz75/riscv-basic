@@ -76,7 +76,7 @@ fn body(ts: &TimerSet, qs: &Queues, s: u32) -> Mutex<Timer> {
     Mutex::new(t)
 }
 
-/// What `timer_set` on a CPU clock does (`kcore::ipc::timer_set_cpu`): the plan, the change under the body's lock, the list's sync after it.
+/// What `timer_set` on a CPU clock does (`kcore::ipc::timer_set_cpu`): the plan, then the change **and the list's sync under the body's lock** (the timer's `OBJ`).
 fn arm(
     ts: &TimerSet,
     qs: &Queues,
@@ -87,40 +87,36 @@ fn arm(
 ) -> Result<bool, abi::status::Status> {
     let listed = b.lock().unwrap().cpu_wait().is_some();
     let plan: CpuPlan = ts.cpu_plan(id(s), sp, sub, listed)?;
-    let (c, was, w) = {
-        let mut t = b.lock().unwrap();
-        let was = t.cpu_wait().map(|w| w.subject);
-        let c = t.set_cpu(qs, id(s), sp, plan);
-        (c, was, t.cpu_wait())
-    };
-    ts.cpu_sync(id(s), was, w, Some(&plan));
+    let mut t = b.lock().unwrap();
+    let was = t.cpu_wait().map(|w| w.subject);
+    let mut c = t.set_cpu(qs, id(s), sp, plan);
+    let w = t.cpu_wait();
+    if !ts.cpu_sync(id(s), was, w, Some(&plan)) {
+        if let Some(w) = w {
+            c |= t.raise_gone(w.gen);
+        }
+    }
     Ok(c)
 }
 
 fn cancel(ts: &TimerSet, qs: &Queues, s: u32, b: &Mutex<Timer>) {
-    let (was, w) = {
-        let mut t = b.lock().unwrap();
-        let was = t.cpu_wait().map(|w| w.subject);
-        t.cancel(qs, id(s));
-        (was, t.cpu_wait())
-    };
-    ts.cpu_sync(id(s), was, w, None);
+    let mut t = b.lock().unwrap();
+    let was = t.cpu_wait().map(|w| w.subject);
+    t.cancel(qs, id(s));
+    ts.cpu_sync(id(s), was, t.cpu_wait(), None);
 }
 
-/// The expiry's two steps for the buckets `hits` names: the pop, then each raise under the body's lock and the sync after it. Returns the slots raised.
+/// The expiry's two steps for the buckets `hits` names: the pop, then each raise and the sync after it under the body's lock. Returns the slots raised.
 fn expire(ts: &TimerSet, bodies: &[Mutex<Timer>], hits: CpuHits) -> Vec<u32> {
     let mut out = [None::<Popped>; BATCH];
     let n = ts.expire_cpu(hits, &mut out);
     let mut fired = Vec::new();
     for p in out.iter().take(n).flatten() {
         let s = p.obj.to_words()[0] as u32;
-        let (up, was, w) = {
-            let mut t = bodies[s as usize].lock().unwrap();
-            let was = t.cpu_wait().map(|w| w.subject);
-            let up = t.raise_cpu(p.gen, p.gone);
-            (up, was, t.cpu_wait())
-        };
-        ts.cpu_sync(p.obj, was, w, None);
+        let mut t = bodies[s as usize].lock().unwrap();
+        let was = t.cpu_wait().map(|w| w.subject);
+        let up = t.raise_cpu(p.gen, p.gone);
+        ts.cpu_sync(p.obj, was, t.cpu_wait(), None);
         if up {
             fired.push(s);
         }
@@ -207,13 +203,7 @@ fn arming_cancelling_and_expiring_the_timers_of_eight_subjects_fires_at_most_onc
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let workers: Vec<_> = (0..4usize)
         .map(|k| {
-            let (ts, qs, bodies, arms, fired) = (
-                ts.clone(),
-                qs.clone(),
-                bodies.clone(),
-                arms.clone(),
-                fired.clone(),
-            );
+            let (ts, qs, bodies, arms) = (ts.clone(), qs.clone(), bodies.clone(), arms.clone());
             std::thread::spawn(move || {
                 // thread k owns the timers of subjects k and k + 4
                 for round in 0..400u64 {
@@ -225,7 +215,8 @@ fn arming_cancelling_and_expiring_the_timers_of_eight_subjects_fires_at_most_onc
                                 cancel(&ts, &qs, s as u32, &bodies[s]);
                             } else {
                                 arms[s].fetch_add(1, Ordering::SeqCst);
-                                if arm(
+                                // (a deadline already reached fires in the call: not counted, the bound is on the expiry's)
+                                arm(
                                     &ts,
                                     &qs,
                                     s as u32,
@@ -233,11 +224,7 @@ fn arming_cancelling_and_expiring_the_timers_of_eight_subjects_fires_at_most_onc
                                     spec(clock, 50 + round * 7),
                                     cs,
                                 )
-                                .unwrap()
-                                {
-                                    // (a deadline already reached fires in the call)
-                                    fired[s].fetch_add(1, Ordering::SeqCst);
-                                }
+                                .unwrap();
                             }
                         }
                     }

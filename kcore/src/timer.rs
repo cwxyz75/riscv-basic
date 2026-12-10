@@ -23,9 +23,9 @@
 //! and destroy allocate nothing, and no stale entry is ever left behind: destroy takes the entry out.
 //!
 //! **CPU-clock timers (OF2)** have no wall-clock key (their entry's key is [`NEVER`]): the scheduler's alarm finds them through the CPU list
-//! ([`TimerSet`]), at most [`MAX_CPU_TIMERS`] entries that mirror each one's subject, deadline and generation. The list is the registry's
-//! (`Registry::timers`), so it is changed under `OBJ0` with the registry; it is not a hot path (only a CPU-clock `timer_set`, `take` or `cancel`, the
-//! scheduler's alarm and a subject's end reach it, and its work is bounded by [`MAX_CPU_TIMERS`]).
+//! ([`CpuTimers`]), at most [`MAX_CPU_TIMERS`] records that mirror each one's subject, deadline and generation, in [`CPU_BUCKETS`] buckets by subject, each under
+//! its own `CPUTIMERS`. A record is changed inside the hold of its timer's `OBJ`, so it follows the body; the timer interrupt takes only the buckets of the subjects
+//! whose alarms passed (ORG2, K19).
 //!
 //! **Work per call is bounded** (KW1): `pop` takes at most a batch ([`BATCH`]); the rest stay due, the hart's hint says "now", and the next interrupt
 //! takes the next batch. A move takes a budget of entries.
@@ -1210,9 +1210,12 @@ impl CpuTimers {
         }
     }
 
-    /// After a change to timer `obj` (under its `OBJ`, now let go): `old` the subject its record was under before the change (`None`: none), `new` what it is
-    /// now ([`Timer::cpu_wait`]). The record leaves the old subject's bucket if the subject changed or the timer is no longer armed, and is put in or updated
-    /// in the new one's; the subjects whose timers changed are given their alarms again. `plan`: the place the change promised, used or given back.
+    /// After a change to timer `obj`, **made under its `OBJ`, which the caller still holds** (so two syncs of one timer are in the order of its changes: the
+    /// body and the list are one step, P17 closed): `old` the subject its record was under before the change (`None`: none), `new` what it is now
+    /// ([`Timer::cpu_wait`]). The record leaves the old subject's bucket if the subject changed or the timer is no longer armed, and is updated in the new one's;
+    /// **only a `timer_set` (`plan`) puts a record in**, using the place the plan promised (or, if the cap refused it to a timer that was listed, one counted
+    /// now). The subjects whose timers changed are given their alarms again. False if `new` could not be listed (the subject has ended since the plan, or a
+    /// bucket could not grow): the caller then fires the timer as the end of a subject does ([`Timer::raise_gone`]).
     fn sync(
         &self,
         src: Option<&dyn CpuSource>,
@@ -1220,35 +1223,40 @@ impl CpuTimers {
         old: Option<Subject>,
         new: Option<CpuWait>,
         plan: Option<&CpuPlan>,
-    ) {
+    ) -> bool {
         if let Some(os) = old {
             if new.map(|w| w.subject) != Some(os) {
                 self.leave(src, obj, os);
             }
         }
         let mut used = false;
+        let mut ok = true;
         if let Some(w) = new {
+            // (a subject the scheduler no longer has takes no record: nothing would ever pop it)
+            let ended = plan.is_some() && src.is_some_and(|s| cpu_of(s, w.subject).is_none());
             let mut added = false;
-            let mut fits = true;
+            ok = false;
             self.with(cpu_bucket_of(w.subject), &mut |b| {
                 if let Some(e) = b.ents.iter_mut().find(|e| e.obj == obj) {
                     e.w = w;
-                } else if plan.is_some_and(|p| p.owes && p.sub == w.subject) {
-                    b.ents.push(CpuEnt { obj, w });
-                    b.owed = b.owed.saturating_sub(1);
-                    used = true;
-                } else if b.ents.try_reserve(1).is_ok() {
-                    // (no place was promised: a record that raced a cancel; counted now, and the expiry's sync takes it out again)
-                    b.ents.push(CpuEnt { obj, w });
-                    added = true;
-                } else {
-                    fits = false;
+                    ok = true;
+                } else if plan.is_some() && !ended {
+                    if plan.is_some_and(|p| p.owes && p.sub == w.subject) {
+                        b.ents.push(CpuEnt { obj, w });
+                        b.owed = b.owed.saturating_sub(1);
+                        used = true;
+                        ok = true;
+                    } else if b.ents.try_reserve(1).is_ok() {
+                        // (a listed timer the cap refused a second place: it keeps the one it had, counted again after its record was taken out by a tick)
+                        b.ents.push(CpuEnt { obj, w });
+                        added = true;
+                        ok = true;
+                    }
                 }
                 if let Some(src) = src {
                     Self::rearm(src, b, w.subject);
                 }
             });
-            debug_assert!(fits, "a CPU timer with no room in its bucket");
             if added {
                 self.count.fetch_add(1, Ordering::SeqCst);
             }
@@ -1258,6 +1266,7 @@ impl CpuTimers {
                 self.release(p.sub);
             }
         }
+        ok
     }
 
     /// The first step of a CPU expiry for the buckets `hits` names (every bucket if it names none): the timers whose subject's clock has reached their
@@ -1305,10 +1314,11 @@ impl CpuTimers {
                 if *n >= out.len() {
                     break;
                 }
-                if e.w.wait == NEVER {
+                let now = cpu_of(src, e.w.subject);
+                // (a record already popped waits for its raise, unless its subject has ended: that one is named again until the raise takes it out)
+                if e.w.wait == NEVER && now.is_some() {
                     continue;
                 }
-                let now = cpu_of(src, e.w.subject);
                 if now.is_some_and(|now| e.w.wait > now) {
                     continue;
                 }
@@ -1555,7 +1565,7 @@ impl TimerSet {
 
     // ---- OF2: timers on the CPU clock of a thread or of a process
 
-    /// After a change to timer `obj` (under its `OBJ`, let go): `old` the subject its CPU record was under before the change (its [`Timer::cpu_wait`] then),
+    /// After a change to timer `obj`, **under its `OBJ`, still held** (see `CpuTimers::sync`): `old` the subject its CPU record was under before the change (its [`Timer::cpu_wait`] then),
     /// `new` what it is after. The record follows (in while it is armed on a CPU clock, out otherwise), and the subjects whose timers changed are given their
     /// alarms again. `plan`: the `cpu_plan` of a `timer_set` that promised a place. One bucket's lock at a time.
     pub fn cpu_sync(
@@ -1564,10 +1574,10 @@ impl TimerSet {
         old: Option<Subject>,
         new: Option<CpuWait>,
         plan: Option<&CpuPlan>,
-    ) {
-        if let Some(c) = &self.cpu {
-            c.sync(self.src, obj, old, new, plan);
-        }
+    ) -> bool {
+        self.cpu
+            .as_ref()
+            .is_none_or(|c| c.sync(self.src, obj, old, new, plan))
     }
 
     /// The timer `obj` is gone (its object was destroyed while an expiry had popped it): its record, if the list still has it, is taken out, looking in every bucket
@@ -1626,9 +1636,15 @@ impl TimerSet {
         // (a periodic timer on a live subject whose deadline is reached fires now and stays armed: it keeps its place and its next periods, as on the monotonic clock)
         let keeps = reached && spec.period != 0 && now.is_some_and(|n| n.is_some());
         let waits = spec.deadline != NEVER && (!reached || keeps);
-        let owes = waits && !listed;
-        if owes {
-            cpu.promise(sub)?;
+        // (a place is promised whenever the timer will wait: the sync gives it back if the timer's record is in the list already. The cap refusing one to a
+        // timer that was listed a moment ago is not an error: it keeps the place it had)
+        let mut owes = false;
+        if waits {
+            match cpu.promise(sub) {
+                Ok(()) => owes = true,
+                Err(Status::Quota) if listed => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(CpuPlan {
             sub,

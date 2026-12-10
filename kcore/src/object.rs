@@ -1195,6 +1195,14 @@ impl<T: Object> Shared<T> {
         .is_ok()
     }
 
+    /// Would [`Shared::admit_live`] admit `n` now? A read: nothing is taken, so a concurrent creation is never refused for it.
+    pub(crate) fn would_admit(&self, n: usize) -> bool {
+        self.live
+            .load(SeqCst)
+            .checked_add(n)
+            .is_some_and(|t| t <= self.cap.load(SeqCst))
+    }
+
     /// An admission ([`Shared::admit_live`]) given back: no object was made.
     pub(crate) fn unadmit(&self, n: usize) {
         let _ = update_usize(&self.live, |l| Some(l.saturating_sub(n)));
@@ -2030,10 +2038,9 @@ impl<T: Object> Registry<T> {
     /// would pass the cap (the admission [`Shared::admit_live`] makes, with the same limit), or when the koids left would not cover `n`. Changes nothing:
     /// the admission that holds is `reserve_for`'s, a compare-and-swap, so a call that passes this and then finds the room gone is refused there.
     pub fn admit(&self, n: usize) -> Result<(), abi::status::Status> {
-        if !self.shared.admit_live(n) {
+        if !self.shared.would_admit(n) {
             return Err(abi::status::Status::NoMemory);
         }
-        self.shared.unadmit(n);
         if (n as u64) > u64::MAX.saturating_sub(self.next_koid()) {
             return Err(abi::status::Status::NoMemory);
         }

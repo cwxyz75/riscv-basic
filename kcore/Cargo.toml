@@ -126,6 +126,7 @@ fault-vector-no-repend = []
 fault-hot-payer-unheld = []
 fault-stash-shared = []
 fault-cpu-tick-thread-only = []
+fault-cpu-sync-outside-obj = []
 # JBO1's negative control (`job_head_concurrency`, loom and shuttle, must fail with it): a job's 0 -> 1 step looks at the count, adds, and takes the
 # object's reference only when it looked first (two creations that both saw 0 keep two references; one that saw a count that fell to 0 before its
 # add keeps none, and a close of the last handle then destroys the object of a job with a process).

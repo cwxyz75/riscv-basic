@@ -86,7 +86,7 @@ pub enum Class {
     /// One instance per bucket of the CPU-clock timer list (K19, ORG2: its index, 64 buckets by a hash of the subject): the timers armed on a CPU clock whose subject
     /// hashes there, and the scheduler's alarm of those subjects, written under it. **Never two held** (`allows_two` is false): a walk takes one bucket, lets
     /// it go, takes the next. Taken from a `timer_set`, `timer_cancel`, `timer_take`, a timer's destruction, a thread's or a process's end, and from the timer
-    /// interrupt (`cpu_tick`), with interrupts off, after a timer's `OBJ` is let go (a timer's raise and its list sync are two takes: P17); under it the
+    /// interrupt (`cpu_tick`), with interrupts off, **under the timer's `OBJ`** (a timer's change and its record's sync are one hold: P17); under it the
     /// scheduler's `TT` and `RQ` (the alarm), the heap (a bucket grows at a plan) and nothing earlier. After `TIMERQ`, before `AS`.
     Cputimers = 9,
     As = 10,
