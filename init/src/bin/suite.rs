@@ -36140,6 +36140,8 @@ fn device_worker_is_not_starved() -> Outcome {
             .a1 as u64;
         }
         HOG_STOP.store(0, Ordering::SeqCst);
+        // (the debug kernel's own watchdog tick would serve the bound whether or not the timer is armed for it: stopped, so that the arm is what is tested)
+        let wd = sys::debug_stat2(369, 1);
         let mut hogs = [0u64; 8];
         let mut made = 0usize;
         let r = (|| -> Outcome {
@@ -36169,6 +36171,7 @@ fn device_worker_is_not_starved() -> Outcome {
             Ok(())
         })();
         HOG_STOP.store(1, Ordering::SeqCst);
+        sys::debug_stat2(369, wd);
         for &h in hogs.iter().take(made) {
             let _ = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 10_000);
             sys::handle_close(h);
@@ -36194,6 +36197,8 @@ fn collector_is_not_starved() -> Outcome {
     let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
     let level_of = |h: u64| -> u32 { sys::object_signals(h).a1 as u32 & PRESSURE_ALL };
     HOG_STOP.store(0, Ordering::SeqCst);
+    // (the debug kernel's own watchdog tick would serve the bound whether or not the timer is armed for it: stopped, so that the arm is what is tested)
+    let wd = sys::debug_stat2(369, 1);
     let mut hogs = [0u64; 8];
     let mut made = 0usize;
     let mut vmos: Vec<u64> = Vec::new();
@@ -36218,7 +36223,8 @@ fn collector_is_not_starved() -> Outcome {
             rounds += 1;
         }
         // (one sleep of 300 ms, not a poll: a poll's naps would make timer ticks of their own on the harts, which would lift the thread whether or not the timer is armed for
-        // the bound. 300 ms is fifteen times the bound.)
+        // the bound. 300 ms is fifteen times the bound. The sleep's own end is a tick as well, which lifts a thread whose timer was not armed: so what is checked is how
+        // long the work had waited when it was lifted (`debug_stat` 370), about 20 ms with the arm and about 300 ms without it.)
         let t0 = sys::clock_get();
         static WORD: AtomicU32 = AtomicU32::new(0);
         sys::futex_wait(WORD.as_ptr(), 0, t0 + 300);
@@ -36229,12 +36235,17 @@ fn collector_is_not_starved() -> Outcome {
             sys::debug_stat(368) - lifts
         );
         ensure!(
-            sys::debug_stat(324) > ended && sys::debug_stat(367) == 0,
+            sys::debug_stat(324) > ended && sys::debug_stat(368) > lifts,
             "the collector's pass ended though every hart runs a thread above it (began {} ended {} asked {} lifts {})",
             sys::debug_stat(320) - began,
             sys::debug_stat(324) - ended,
             sys::debug_stat(367),
             sys::debug_stat(368) - lifts
+        );
+        ensure!(
+            sys::debug_stat(370) < 100_000_000,
+            "the collector was lifted only after its work had waited {} us: the timer is not armed for the bound",
+            sys::debug_stat(370) / 1000
         );
         // (the pressure object: the level is taken to LOW, and the thread brings the object to it)
         let marks = (sys::debug_stat(281), sys::debug_stat(284));
@@ -36270,9 +36281,15 @@ fn collector_is_not_starved() -> Outcome {
             sig::PRESSURE_LOW,
             "a pressure object shows the level though every hart runs a thread above the collector"
         );
+        ensure!(
+            sys::debug_stat(370) < 100_000_000,
+            "the collector was lifted only after its work had waited {} us: the timer is not armed for the bound",
+            sys::debug_stat(370) / 1000
+        );
         Ok(())
     })();
     HOG_STOP.store(1, Ordering::SeqCst);
+    sys::debug_stat2(369, wd);
     for v in vmos.drain(..) {
         sys::handle_close(v);
     }

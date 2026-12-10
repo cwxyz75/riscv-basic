@@ -285,6 +285,7 @@ os-models-objects-inflight:
 	# ORG3: the whole-graph sweep over the registry's shared part alone, beside readers and a writer: the barrier only greys; its control (a barrier that marks nothing)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test sweep_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-shade-no-grey was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-shade-no-grey --test sweep_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-born-white was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-born-white --test sweep_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-uncounted-holder was not caught by inflight_oracle' cargo test -p kcore --features fault-uncounted-holder --test inflight_oracle --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-born-white was not caught by sweep_slices' cargo test -p kcore --features fault-born-white --test sweep_slices --target-dir target/neg-bw
 	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade

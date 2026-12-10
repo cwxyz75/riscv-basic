@@ -901,6 +901,10 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         360..=365 => crate::deferred::stat(which)?,
         // (ORG3) the lifts the starvation bound made of the collector thread
         368 => super::collector::starve_lifts(),
+        // (ORG3) how long the work had waited at the last of them, in ns; 369: stops (`a[2]` = 1) or restores (0) the debug kernel's own watchdog tick on every hart, so that
+        // a test of the starvation bound's timer arm is not served by it (answers the old setting; no effect on a release kernel)
+        370 => super::collector::starve_lag(),
+        369 => crate::thread::set_watchdog_tick_off(a2 != 0),
         _ => return None,
     })
 }

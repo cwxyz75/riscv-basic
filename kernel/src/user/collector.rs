@@ -66,8 +66,24 @@ static SINCE: AtomicU64 = AtomicU64::new(0);
 static STARVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The thread's own lift decision (P11), stored by the thread when its `Boost` changes.
 static LIFTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// A unit is running (set before the unit, cleared at its end): the work a unit has begun waits for the thread to finish it whether or not more is `ready`.
+static BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The starvation lifts made by the tick (`debug_stat` 368).
 static STARVE_LIFTS: AtomicU64 = AtomicU64::new(0);
+/// How long the work had waited when the tick last lifted the thread, in ns (`debug_stat` 370): about [`STARVE_NS`] when the timer was armed for the deadline, as
+/// long as the next tick of another cause when it was not.
+static LAST_LAG: AtomicU64 = AtomicU64::new(0);
+
+/// How long the work had waited at the last starvation lift, in ns (`debug_stat` 370).
+pub fn starve_lag() -> u64 {
+    LAST_LAG.load(Ordering::Relaxed)
+}
+
+/// Does work wait for the thread: a unit runs, or one is `ready` (a stamp alone does not say: a kick whose work was served, or one that only asked for a lift, leaves
+/// one behind, and a lift for work that is not there would outlast it).
+fn waiting() -> bool {
+    BUSY.load(Ordering::SeqCst) || ready()
+}
 
 /// The starvation lifts the tick has made (`debug_stat` 368).
 pub fn starve_lifts() -> u64 {
@@ -100,7 +116,7 @@ fn stamp_wait() {
     let _ = SINCE.compare_exchange(
         0,
         thread::now_ns().max(1),
-        Ordering::AcqRel,
+        Ordering::SeqCst,
         Ordering::Relaxed,
     );
 }
@@ -115,8 +131,9 @@ pub fn starve_deadline() -> Option<u64> {
     )) {
         return None;
     }
-    let since = SINCE.load(Ordering::Acquire);
-    (since != 0 && !STARVED.load(Ordering::SeqCst)).then(|| since.saturating_add(STARVE_NS))
+    let since = SINCE.load(Ordering::SeqCst);
+    (since != 0 && !STARVED.load(Ordering::SeqCst) && waiting())
+        .then(|| since.saturating_add(STARVE_NS))
 }
 
 /// The timer tick's look (every hart, interrupts off, no lock held): work that has waited [`STARVE_NS`] unserved lifts the thread to [`BOOST_PRIO`] until it has run
@@ -126,11 +143,25 @@ pub fn tick() -> bool {
     if cfg!(feature = "fault-collector-no-boost") {
         return false;
     }
-    let since = SINCE.load(Ordering::Acquire);
-    if since != 0
-        && thread::now_ns().wrapping_sub(since) >= STARVE_NS
-        && !STARVED.swap(true, Ordering::AcqRel)
-    {
+    let since = SINCE.load(Ordering::SeqCst);
+    if since == 0 {
+        return false;
+    }
+    if !waiting() {
+        // (a stamp nothing waits behind: cleared, so that the next work is timed from its own start)
+        let _ = SINCE.compare_exchange(since, 0, Ordering::SeqCst, Ordering::Relaxed);
+        return false;
+    }
+    let lag = thread::now_ns().wrapping_sub(since);
+    if lag >= STARVE_NS && !STARVED.swap(true, Ordering::SeqCst) {
+        // (the thread's unit may have ended between the look and the flag: it clears the flag after clearing the stamp, so one of the two sees the other; if the work
+        // is gone the lift is taken back)
+        if SINCE.load(Ordering::SeqCst) == 0 || !waiting() {
+            STARVED.store(false, Ordering::SeqCst);
+            apply_priority();
+            return false;
+        }
+        LAST_LAG.store(lag, Ordering::Relaxed);
         apply_priority();
         STARVE_LIFTS.fetch_add(1, Ordering::Relaxed);
         return true;
@@ -193,8 +224,10 @@ pub fn start() {
 pub fn kick() {
     let tid = TID.load(Ordering::Acquire);
     if tid != 0 {
-        // (the work waits from now: the tick lifts the thread if it has not served it in time)
-        stamp_wait();
+        // (the work waits from now: the tick lifts the thread if it has not served it in time; a kick that asked for no pass (a lift alone) has no work to time)
+        if ready() {
+            stamp_wait();
+        }
         super::wake::wake_id(tid);
     }
 }
@@ -292,21 +325,33 @@ fn credit_bracket(f: &mut dyn FnMut()) {
 /// `None` when memory is short.
 fn unit_answer(
     shared: &kcore::object::Shared<ipc::KObj>,
+    role: Role,
 ) -> Option<kcore::fbox::FBox<kcore::observe::Answer>> {
     let kept = COLLECTOR.lock().ans.take();
-    let mut a = match kept {
-        Some(a) => a,
-        None => kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).ok()?,
+    let made = match kept {
+        Some(a) => Some(a),
+        None => kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).ok(),
     };
-    if a.fit(shared).is_err() {
-        // (kept for the next round: nothing is lost by a refusal)
-        let mut g = COLLECTOR.lock();
-        if g.ans.is_none() {
-            g.ans = Some(a);
+    let fitted = match made {
+        Some(mut a) => {
+            if a.fit(shared).is_ok() {
+                return Some(a);
+            }
+            Some(a)
         }
-        return None;
+        None => None,
+    };
+    // (kept for the next round: nothing is lost by a refusal)
+    let mut g = COLLECTOR.lock();
+    if g.ans.is_none() {
+        g.ans = fitted;
     }
-    Some(a)
+    // (a helper's round that cannot be made answers the creating call that waits for a pass, NO_MEMORY being true, as for a pass that ends unfinished (T177); done
+    // under the lock a pass begins and ends under, and only when none runs: with one running its end answers the call, and the words of a pass running are not touched)
+    if role == Role::Helper && !shared.sweep_active() {
+        shared.pass_unfinished();
+    }
+    None
 }
 
 /// The wakes a unit's answer collected, made with the collector's lock let go (no object lock held), and the answer given back for the next unit.
@@ -342,12 +387,10 @@ fn run_unit(role: Role) -> ksys::Unit {
     else {
         return ksys::Unit::Idle;
     };
-    let Some(mut ans) = unit_answer(shared) else {
-        // (no memory for the unit's answer: a creating call that waits for a pass is answered, NO_MEMORY being true, as for a pass that ends unfinished, T177;
-        // the collector thread sleeps a while before it tries again)
-        if role == Role::Helper {
-            shared.pass_unfinished();
-        }
+    let Some(mut ans) = unit_answer(shared, role) else {
+        // (no memory for the unit's answer: a creating call that waits for a pass is answered, NO_MEMORY being true, as for a pass that ends unfinished, T177 (done in
+        // `unit_answer`, under the collector's lock); the collector thread sleeps a while before it tries again)
+
         return ksys::Unit::Idle;
     };
     let (unit, ans) = {
@@ -459,7 +502,8 @@ fn main(_: usize) {
         // request after the look finds the thread prepared and the sleep returns at once)
         thread::wait_prepared(ready, || thread::Registered::Yes, u64::MAX);
         // (a unit begins: its wait is timed from here, so a thread a busier one preempts in the middle of its work is lifted too)
-        SINCE.store(thread::now_ns().max(1), Ordering::Release);
+        BUSY.store(true, Ordering::SeqCst);
+        SINCE.store(thread::now_ns().max(1), Ordering::SeqCst);
         let synced = sync_pressure();
         let before = crate::arch::instret();
         let u = unit(Role::Collector);
@@ -490,11 +534,12 @@ fn main(_: usize) {
 /// The end of a unit: more ready, and the next unit's wait is timed from here; nothing ready, and the wait and the starvation lift end (the lift lasts as long as
 /// the work it was for).
 fn end_wait() {
+    BUSY.store(false, Ordering::SeqCst);
     if ready() {
-        SINCE.store(thread::now_ns().max(1), Ordering::Release);
+        SINCE.store(thread::now_ns().max(1), Ordering::SeqCst);
     } else {
-        SINCE.store(0, Ordering::Release);
-        if STARVED.swap(false, Ordering::AcqRel) {
+        SINCE.store(0, Ordering::SeqCst);
+        if STARVED.swap(false, Ordering::SeqCst) {
             apply_priority();
         }
         // (work that came between the look and the clearing: timed from now)

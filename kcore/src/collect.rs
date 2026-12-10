@@ -214,7 +214,19 @@ impl Words {
         } else {
             asks
         };
-        self.lift_served.store(served, Ordering::Release);
+        // (never backwards: a pass that ended unfinished after one that served more must not make the difference an ask again)
+        let mut cur = self.lift_served.load(Ordering::Acquire);
+        while served > cur {
+            match self.lift_served.compare_exchange_weak(
+                cur,
+                served,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(c) => cur = c,
+            }
+        }
     }
 
     /// Ask for the collector to be lifted (a refusal, CRITICAL memory): one add, no lock. The collector thread reads it ([`Boost`]); nobody else sets its priority.
