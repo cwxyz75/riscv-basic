@@ -459,7 +459,7 @@ os-models-shuttle-runs-hot:
 	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hot_create_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-payer-unheld was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-payer-unheld --test hot_create_concurrency --target-dir target/neg-shuttle a_hot_creation_charges_the_job
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-admit-no-slack was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-admit-no-slack --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-stash-shared was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-stash-shared --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
 
 # Miri needs a nightly toolchain with the miri component (rustup toolchain install
 # nightly --profile minimal --component miri); CI runs it, `make check` does not.
