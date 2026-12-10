@@ -935,7 +935,12 @@ impl Vectors {
     /// A spent route: freed now (its generation moves on, so its object is dead for good); its job is returned, for the caller to
     /// give back the vector's charge (`credit_vector`, the ledger under `OBJ`).
     pub fn take_spent(&mut self) -> Option<JobId> {
-        self.take_spent_term().map(|(job, _)| job)
+        let r = self.take_spent_term().map(|(job, _)| job);
+        if r.is_some() {
+            // (this taker's caller credits at once: the count of what is owed follows)
+            self.credited();
+        }
+        r
     }
 
     /// [`Vectors::take_spent`], and also the name of the domain's object when this was the last route of a domain whose destruction is over: the object is

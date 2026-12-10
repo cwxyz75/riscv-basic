@@ -1020,6 +1020,13 @@ fn stop_pending_own() -> bool {
         && with_own(|t| t.suspend().is_some_and(|s| s.active() && !s.stopped())).unwrap_or(false)
 }
 
+/// A thread that has prepared to block and finds this true was suspended after its look at the flag in `suspend_blocks` and has not recorded its stop: it must not
+/// sleep, but cancel its preparation and go round (the head of its wait raises SUSPENDED). The suspender's wake is lost on a thread that has not prepared yet, so this
+/// look, made after the preparation, is what closes the window (TTB3: the lock-free suspend has no big lock to make its sample and the target's sleep one step).
+pub(crate) fn suspend_unrecorded() -> bool {
+    stop_pending_own()
+}
+
 /// Is the calling thread suspended (`thread_suspend`: its count is above 0)? Its own flag first: one load when nothing is, no lock.
 pub(super) fn suspended_now() -> bool {
     thread::stop_owed_own()
