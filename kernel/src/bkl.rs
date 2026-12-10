@@ -191,31 +191,6 @@ pub fn lock() {
         0 => count_take(Class::Obj0, false, 0),
         t0 => count_take(Class::Obj0, true, crate::timer::now().saturating_sub(t0)),
     }
-    {
-        // TEMP-DIAG-ORG4
-        use abi::syscall as sc;
-        let pth = percpu::this().path.load(Ordering::Relaxed) as usize;
-        if [
-            sc::HANDLE_CLOSE,
-            sc::CHANNEL_CREATE,
-            sc::EVENT_CREATE,
-            sc::PORT_CREATE,
-            sc::TIMER_CREATE,
-        ]
-        .contains(&pth)
-        {
-            use core::fmt::Write as _;
-            let l = core::panic::Location::caller();
-            let _ = writeln!(
-                crate::console::Console,
-                "TEMPDIAG5 path {} {}:{} {}",
-                pth,
-                l.file(),
-                l.line(),
-                crate::Trace
-            );
-        }
-    }
     OWNER.store(me as usize + 1, Ordering::Relaxed);
     percpu::this().bkl_takes.fetch_add(1, Ordering::Relaxed);
     #[cfg(debug_assertions)]
