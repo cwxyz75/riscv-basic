@@ -26,7 +26,7 @@ use shuttle::thread;
 
 /// The object domain: everything the object lock covers, with what the readers delivered, in commit order.
 struct Dom {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
     jobs: Jobs,
     /// (message id or first stream byte, the bytes the reader copied)
@@ -103,7 +103,8 @@ fn channel_reader(d: Arc<Mutex<Dom>>, y: Handle, fail_first: bool, p: Protocol, 
 
 /// `msgs` messages, two readers (the first copy of the first failing), the killer, and the peer's close when `closer`.
 fn channel_model(p: Protocol, msgs: u8, closer: bool) {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut table = HandleTable::new(64);
     let (x, y) = ipc::channel_create(&mut reg, &mut table).unwrap();
     // the readers' own handle, which the killer closes; `keep` drains what is left at the end
@@ -236,7 +237,8 @@ fn socket_reader(d: Arc<Mutex<Dom>>, t: Handle, fail_first: bool, p: Protocol) {
 }
 
 fn socket_model(p: Protocol) {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut table = HandleTable::new(64);
     let (s, t) = ipc::socket_create(&mut reg, &mut table).unwrap();
     let rt = table

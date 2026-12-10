@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::OnceCell;
 use kcore::aspace::AddressSpace;
-use kcore::ipc::{self, Kobjs};
+use kcore::ipc::{self};
 use klock::aslock::{AsCell, AsHold};
 
 /// The address spaces a section holds.
@@ -46,7 +46,13 @@ pub enum SpaceNeed {
 /// `process_start` and `thread_spawn` copy their record in first, holding the caller's space alone, then hold the target's: [`start_target`] and
 /// [`spawn_target`] resolve the target. Any other call: none (a call that reaches a space must be named here: the first run of one that is not panics in
 /// `Spaces::get_mut`, as every space reached without its lock does).
-pub fn call_spaces(objs: &Kobjs, procs: &ProcTable, me: u64, n: usize, a: &[u64; 6]) -> SpaceNeed {
+pub fn call_spaces(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    procs: &ProcTable,
+    me: u64,
+    n: usize,
+    a: &[u64; 6],
+) -> SpaceNeed {
     let target = |h: u64, rights: ProcessRights| -> SpaceNeed {
         match resolve(objs, procs, me, h, rights) {
             Ok(t) => SpaceNeed::One(t),
@@ -83,17 +89,32 @@ pub fn call_spaces(objs: &Kobjs, procs: &ProcTable, me: u64, n: usize, a: &[u64;
 }
 
 /// The process `process_start`'s handle `h` names (START), or `None` (the call refuses it with the same lookup).
-pub fn start_target(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Option<u64> {
+pub fn start_target(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    procs: &ProcTable,
+    me: u64,
+    h: u64,
+) -> Option<u64> {
     resolve(objs, procs, me, h, ProcessRights::START).ok()
 }
 
 /// The process `process_clone_handles`'s source handle `h` names (CLONE_FROM), or `None`.
-pub fn clone_source(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Option<u64> {
+pub fn clone_source(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    procs: &ProcTable,
+    me: u64,
+    h: u64,
+) -> Option<u64> {
     resolve(objs, procs, me, h, ProcessRights::CLONE_FROM).ok()
 }
 
 /// The process `thread_spawn`'s handle `h` names (THREADS), or `None` (the call refuses it with the same lookup).
-pub fn spawn_target(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Option<u64> {
+pub fn spawn_target(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    procs: &ProcTable,
+    me: u64,
+    h: u64,
+) -> Option<u64> {
     resolve(objs, procs, me, h, ProcessRights::THREADS).ok()
 }
 
@@ -118,7 +139,7 @@ fn cell(procs: &ProcTable, pid: u64) -> Option<Want> {
 
 /// The process the caller's handle `h` names with `rights` (`ipc::process_of`, the lookup every call that names a process makes).
 fn resolve(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &ProcTable,
     me: u64,
     h: u64,

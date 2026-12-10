@@ -57,7 +57,7 @@ fn read_one(shared: &Shared<kcore::ipc::KObj>, table: &mut HandleTable, ch: Hand
 }
 
 /// The objects every queue names, with their entries.
-fn queued(reg: &Kobjs) -> BTreeMap<ObjId, u32> {
+fn queued(reg: &kcore::object::Registry<kcore::ipc::KObj>) -> BTreeMap<ObjId, u32> {
     let mut q: BTreeMap<ObjId, u32> = BTreeMap::new();
     for &id in reg.live_ids().iter() {
         reg.with_obj(id, |o| {
@@ -69,7 +69,8 @@ fn queued(reg: &Kobjs) -> BTreeMap<ObjId, u32> {
 }
 
 fn model() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut jobs = Jobs::new();
     let mut setup = HandleTable::new(16);

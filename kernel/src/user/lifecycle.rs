@@ -237,7 +237,7 @@ fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::J
     any_state(|s| {
         // (the ledger's gate for each step alone, OSP4 part 2: the job's signals take its object, and OBJ comes before the ledger's gate; the big lock holds the steps
         // together for every reader of the ledger's counts)
-        ksys::process_left_job(&mut s.objs, &mut kmem::lazy_jobs(), job, |objs| {
+        ksys::process_left_job(&mut s.objs(), &mut kmem::lazy_jobs(), job, |objs| {
             if let Some(obj) = obj {
                 ipc::process_mark_terminated(objs, obj, code);
             }
@@ -292,24 +292,24 @@ fn end_threads(s: &mut UserState, p: &Process) {
         let tobj = s
             .unregister_thread(*tid, &mut kmem::lazy_jobs())
             .and_then(|t| t.obj);
-        ipc::thread_cpu_final(&mut s.objs, tobj, p.obj, thread::cpu_ns(*tid));
+        ipc::thread_cpu_final(&mut s.objs(), tobj, p.obj, thread::cpu_ns(*tid));
         // (OF2: a timer on the thread's CPU clock fires once, whether or not its deadline was reached, and is disarmed)
-        cpu_subject_gone(&mut s.objs, kcore::timer::Subject::Thread(*tid));
+        cpu_subject_gone(&mut s.objs(), kcore::timer::Subject::Thread(*tid));
         if let Some(o) = tobj {
-            ipc::thread_set_gone(&mut s.objs, o);
+            ipc::thread_set_gone(&mut s.objs(), o);
         }
         s.clocks.thread_ended(p.clock);
     }
     // (the process object keeps the clock's total once the record is gone: the PROCESS topic does not step back)
     if let (Some(o), Some(total)) = (p.obj, s.clocks.accrued(p.clock)) {
-        ipc::process_cpu_floor(&mut s.objs, o, total);
+        ipc::process_cpu_floor(&mut s.objs(), o, total);
     }
     // (and the process's own: its threads are all gone, no more CPU time can pass)
-    cpu_subject_gone(&mut s.objs, kcore::timer::Subject::Process(p.clock));
+    cpu_subject_gone(&mut s.objs(), kcore::timer::Subject::Process(p.clock));
     s.clocks.free(p.clock);
     // (the object lives on until the teardown ends, and the slot may be handed out again meanwhile: its tag must not name the new use)
     if let Some(o) = p.obj {
-        ipc::process_set_clock(&mut s.objs, o, kcore::cpuclock::RELEASED);
+        ipc::process_set_clock(&mut s.objs(), o, kcore::cpuclock::RELEASED);
     }
 }
 
@@ -367,26 +367,34 @@ pub(super) fn teardown_objects(process: &mut Process) {
     let mark = loop {
         let done = locked_state(|s| {
             // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
-            let done = process
-                .handles
-                .lock()
-                .drain_some(&mut s.objs, TEARDOWN_HANDLES);
+            let done = process.handles.lock().drain_some(
+                &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                TEARDOWN_HANDLES,
+            );
             if done {
                 if let Some(end) = process.kernel_end.take() {
-                    let _ = s.ktable.close_bounded(&mut s.objs, end);
+                    let _ = s
+                        .ktable
+                        .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
                 }
                 // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
                 // for a process whose creator has closed its handle: OD158 (5))
-                if let Some(h) = process
-                    .obj
-                    .and_then(|o| ipc::process_take_kernel_hold(&mut s.objs, o))
-                {
-                    let _ = s.ktable.close_bounded(&mut s.objs, h);
+                if let Some(h) = process.obj.and_then(|o| {
+                    ipc::process_take_kernel_hold(
+                        &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                        o,
+                    )
+                }) {
+                    let _ = s
+                        .ktable
+                        .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), h);
                 }
                 if let Some(end) = process.exc_channel.take() {
-                    let _ = s.ktable.close_bounded(&mut s.objs, end);
+                    let _ = s
+                        .ktable
+                        .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
                 }
-                return Some(s.objs.sweep_epoch());
+                return Some(kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec).sweep_epoch());
             }
             None
         });
@@ -404,7 +412,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
     // drain (`mark` was read in the section that finished it, T265) no longer has these handles among its roots and covers it; an older one does not, so the
     // request stays until a pass begins (T265, T278: many processes ending at once share the passes that begin after their drains). What the pass frees is
     // freed after this process is gone, which is garbage's nature: nothing can reach it.
-    if !leaves_nothing && locked_state(|s| s.objs.request_pass_after(mark)) {
+    if !leaves_nothing && locked_state(|s| s.objs().request_pass_after(mark)) {
         super::collector::kick();
     }
     // 3. what the process printed and did not end with a newline (its object is TERMINATED at the end of the teardown, after its memory and its
@@ -792,11 +800,13 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     let (pid, tobj) = retire_thread(s, tid)?;
     pi_thread_gone(s, tid, pid); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23; nothing allocated, T257)
     let UserState {
-        objs,
+        reg: objs_reg,
+        sec: objs_sec,
         procs,
         clocks,
         ..
     } = s;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let p = procs.get_mut(&pid)?;
     // A code the process was already given by a kill wins over this thread's own.
     let code = p.killed.unwrap_or(code);
@@ -849,7 +859,7 @@ fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
 fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::object::ObjId>)> {
     crate::fp::thread_gone(tid);
     thread::set_obs_rec(tid, None);
-    s.objs.obs_retire(tid);
+    s.objs().obs_retire(tid);
     let rec = s.unregister_thread(tid, &mut kmem::lazy_jobs()); // (its exception room goes back to its job: T257)
     rec.map(|r| (r.pid, r.obj))
 }

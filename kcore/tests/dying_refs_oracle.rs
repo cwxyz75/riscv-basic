@@ -8,12 +8,15 @@ mod common;
 use abi::Handle;
 use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
-use kcore::ipc::{channel_create, channel_read, channel_write, event_create, Kobjs};
+use kcore::ipc::{channel_create, channel_read, channel_write, event_create};
 use kcore::object::{ObjId, Object, RELEASE_UNITS};
 use std::collections::BTreeMap;
 
 /// What the holders say: the references each live object has from the tables and from the queues.
-fn holders(reg: &Kobjs, tables: &[&HandleTable]) -> (BTreeMap<ObjId, u32>, BTreeMap<ObjId, u32>) {
+fn holders(
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
+    tables: &[&HandleTable],
+) -> (BTreeMap<ObjId, u32>, BTreeMap<ObjId, u32>) {
     let mut held: BTreeMap<ObjId, u32> = BTreeMap::new();
     for t in tables {
         for o in t.objects() {
@@ -29,7 +32,7 @@ fn holders(reg: &Kobjs, tables: &[&HandleTable]) -> (BTreeMap<ObjId, u32>, BTree
     (held, queued)
 }
 
-fn audit(reg: &Kobjs, tables: &[&HandleTable], ctx: &str) {
+fn audit(reg: &kcore::object::Registry<kcore::ipc::KObj>, tables: &[&HandleTable], ctx: &str) {
     let (held, queued) = holders(reg, tables);
     for &id in reg.live_ids().iter() {
         let want = held.get(&id).copied().unwrap_or(0) + queued.get(&id).copied().unwrap_or(0);
@@ -56,7 +59,8 @@ fn audit(reg: &Kobjs, tables: &[&HandleTable], ctx: &str) {
 
 fn run(seed: u64) {
     let mut rng = Rng::new(seed);
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(256);
     let mut chans: Vec<Handle> = Vec::new();
     for step in 0..STEPS {

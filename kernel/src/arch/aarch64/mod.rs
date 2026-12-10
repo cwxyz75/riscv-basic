@@ -139,7 +139,7 @@ pub mod iommu {
         unimplemented!()
     }
     pub fn vector_route(
-        objs: &kcore::ipc::Kobjs,
+        objs: &kcore::object::Registry<kcore::ipc::KObj>,
         handles: &dyn kcore::hview::Lookup,
         h: u64,
     ) -> Option<u64> {

@@ -103,10 +103,13 @@ impl W {
         let p = self.us.procs.get_mut(&1).unwrap();
         p.handles
             .held_mut()
-            .close(&mut self.us.objs, Handle(pager))
+            .close(
+                &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                Handle(pager),
+            )
             .unwrap();
         let mut bodies = Vec::new();
-        for obj in self.us.objs.take_cleanups() {
+        for obj in self.us.objs().take_cleanups() {
             if let ipc::KObj::Pager(b) = obj {
                 bodies.push(b);
             }
@@ -125,7 +128,7 @@ impl W {
     fn vmo_handle(&mut self, id: u64, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_with(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             id,
             rights,
@@ -179,7 +182,7 @@ impl W {
         let p = self.us.procs.get_mut(&1).unwrap();
         let mut out = vec![];
         while let Ok(r) = ipc::channel_read_in(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             Handle(self.chan),
             64,
@@ -312,7 +315,8 @@ fn a_pager_s_request_channel_end_is_its_object_s_and_goes_with_it() {
         obj,
         "the object the caller's handle names"
     );
-    let end = ipc::pager_end(&w.us.objs, obj).expect("the object keeps its end");
+    let end = ipc::pager_end(&kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec), obj)
+        .expect("the object keeps its end");
     assert_eq!(pager_end(&w.us, 1), Some(end));
     let kobj =
         w.us.ktable
@@ -321,7 +325,7 @@ fn a_pager_s_request_channel_end_is_its_object_s_and_goes_with_it() {
             .obj;
     let user = p1.handles.held_ref().get(Handle(w.chan)).unwrap().obj;
     assert_eq!(
-        w.us.objs
+        kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec)
             .with_obj(kobj, |o| kcore::object::Object::peer(o))
             .flatten(),
         Some(user),
@@ -381,7 +385,10 @@ fn a_closed_channel_fails_the_waiters_and_a_full_one_keeps_the_request_pending()
     let p = w.us.procs.get_mut(&1).unwrap();
     p.handles
         .held_mut()
-        .close(&mut w.us.objs, Handle(w.chan))
+        .close(
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            Handle(w.chan),
+        )
         .unwrap();
     assert_eq!(w.begin(1, vmo, 1000), Err(Status::PeerClosed));
     assert!(!w.us.pagers.exists(1));
@@ -398,7 +405,10 @@ fn a_channel_closed_after_the_request_was_sent_kills_the_pager_for_waiters_and_n
     let p = w.us.procs.get_mut(&1).unwrap();
     p.handles
         .held_mut()
-        .close(&mut w.us.objs, Handle(w.chan))
+        .close(
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            Handle(w.chan),
+        )
         .unwrap();
     reap_closed_channels(
         &mut w.us,
@@ -467,7 +477,11 @@ fn supply_checks_its_arguments_in_order() {
         let p = w.us.procs.get_mut(&1).unwrap();
         p.handles
             .held_mut()
-            .duplicate(&mut w.us.objs, Handle(sh), Rights::READ)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                Handle(sh),
+                Rights::READ,
+            )
             .unwrap()
             .0
     };
@@ -952,7 +966,10 @@ fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
                     let p = w.us.procs.get_mut(&1).unwrap();
                     p.handles
                         .held_mut()
-                        .close(&mut w.us.objs, Handle(made[i].1))
+                        .close(
+                            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                            Handle(made[i].1),
+                        )
                         .unwrap();
                     open[i] = false;
                 }
@@ -981,7 +998,7 @@ fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
         }
         if !closed_pagers_scan(&w.us).is_empty() {
             assert_ne!(
-                w.us.objs
+                w.us.objs()
                     .shared()
                     .dead_peers_pending(kcore::object::CLOSE_PAGER),
                 0,
@@ -1013,7 +1030,10 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
             page: 0,
         });
         mem.jobs();
-        let ksys::UserState { objs, ktable, .. } = &mut w.us;
+        let ksys::UserState {
+            reg, sec, ktable, ..
+        } = &mut w.us;
+        let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
         let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ipc::channel_peer_closed(objs, ktable, end)
         }));

@@ -51,7 +51,7 @@ pub fn object_wait_check(us: &UserState, me: u64, a: [u64; 6]) -> Result<ObjectW
 /// The signal word of the process's handle (the error is BAD_HANDLE, WRONG_TYPE... as `signals_of` says; a handle that names nothing).
 pub fn signals_of(us: &UserState, me: u64, h: Handle) -> Result<u32, Status> {
     let p = us.procs.get(&me).ok_or(Status::BadState)?;
-    ipc::signals_of(&us.objs, &p.handles, h)
+    ipc::signals_of(&us.reg, &p.handles, h)
 }
 
 /// How `object_wait` reports once the sleep is over: the signals seen (an error if the handle went away), whether the thread was interrupted
@@ -111,7 +111,13 @@ pub fn port_poll_many<M: PhysMem>(
         Status::Retry => Status::Retry,
         _ => Status::InvalidArgs,
     })?;
-    let UserState { objs, procs, .. } = us;
+    let UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        procs,
+        ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     let mut out: Vec<ipc::PortItem> = Vec::new();
     ipc::port_poll_with(
@@ -972,11 +978,13 @@ fn call_send_record<M: PhysMem>(
 ) -> Result<Call, Status> {
     let ch = Handle(a[0]);
     let UserState {
-        objs,
+        reg: objs_reg,
+        sec: objs_sec,
         procs,
         next_call,
         ..
     } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     // An interrupt already pending ends the call before anything is sent (a retry then sends one request, not two).
     if r.deadline != 0 && take_interrupt() {
@@ -1177,7 +1185,7 @@ pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) 
     }
     !matches!(
         ipc::channel_peek(
-            &us.objs,
+            &us.reg,
             p.handles.held_ref(),
             c.ch,
             Some(c.txid),
@@ -1224,7 +1232,13 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
     defer_out: bool,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Reply {
-    let UserState { objs, procs, .. } = us;
+    let UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        procs,
+        ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let Some(p) = procs.get_mut(&me) else {
         return fail(Status::BadState);
     };

@@ -125,19 +125,19 @@ pub(super) fn triggers(
     // channel), so every call of the full path looks; a hot write past it comes here (`Full::Collect`). Under KSC6's live trigger, the negative
     // control, only the creating calls did)
     if creating || !kcore::object::LIVE_TRIGGER {
-        wake |= s.objs.collect_due();
-        lift |= s.objs.overdue();
+        wake |= s.objs().collect_due();
+        lift |= s.objs().overdue();
     }
     let level = crate::ledger::PRESSURE.level();
     if level != kcore::pressure::Level::Normal {
-        let ask = s.objs.on_pressure(level);
+        let ask = s.objs().on_pressure(level);
         if ask.wake || ask.lift {
             PRESSURE_ASKS.fetch_add(1, Ordering::Relaxed);
         }
         wake |= ask.wake;
         lift |= ask.lift;
     }
-    let ask = ksys::ask_on_refusal(&mut s.objs, n, status);
+    let ask = ksys::ask_on_refusal(&mut s.objs(), n, status);
     if ask.wake || ask.lift {
         REFUSAL_ASKS.fetch_add(1, Ordering::Relaxed);
     }
@@ -171,7 +171,7 @@ pub(super) fn refused_in_section(
 
 /// Is a pass running or asked for? (The end-of-suite checks and the suite's waits.)
 pub fn busy() -> bool {
-    locked_state(|s| s.objs.sweep_active() || s.objs.pass_wanted())
+    locked_state(|s| s.objs().sweep_active() || s.objs().pass_wanted())
 }
 
 /// The slices of dying lists the collector and creating calls' rounds paid (`debug_stat` 334), on this hart.
@@ -209,7 +209,7 @@ fn main(_: usize) {
     loop {
         // (the look and the registration of the sleep are one step against any waker: `wait_deadline_private` prepares to block first, then looks)
         thread::wait_deadline_private(
-            || with_state(|s| s.objs.sweep_active() || s.objs.pass_wanted()),
+            || with_state(|s| s.objs().sweep_active() || s.objs().pass_wanted()),
             u64::MAX,
         );
         let before = crate::arch::instret();
@@ -217,7 +217,7 @@ fn main(_: usize) {
         // it is lowered in the section that read that)
         let unit = locked_state(|s| {
             let unit = with_pass(|p| s.collect_unit(p, SLICE_BUDGET));
-            if !s.objs.lift_wanted(crate::ledger::PRESSURE.level())
+            if !s.objs().lift_wanted(crate::ledger::PRESSURE.level())
                 && BOOSTED.swap(false, Ordering::AcqRel)
             {
                 thread::set_priority(thread::current(), COLLECTOR_PRIO);
@@ -265,9 +265,9 @@ pub fn stat(s: &UserState, which: u64) -> Option<u64> {
         322 => SLICES_BY_COLLECTOR.load(Ordering::Relaxed),
         323 => SLICES_BY_CALLERS.load(Ordering::Relaxed),
         324 => PASSES_ENDED.load(Ordering::Relaxed),
-        325 => s.objs.live() as u64,
+        325 => s.reg.live() as u64,
         // 326: 1 while a pass runs or is asked for
-        326 => u64::from(s.objs.sweep_active() || s.objs.pass_wanted()),
+        326 => u64::from(s.reg.sweep_active() || s.reg.pass_wanted()),
         328 => INSTRET_BY_COLLECTOR.load(Ordering::Relaxed),
         329 => REFUSAL_ASKS.load(Ordering::Relaxed),
         330 => LIFTS.load(Ordering::Relaxed),

@@ -11,6 +11,7 @@
 
 use crate::chunkvec::ChunkVec;
 use crate::job::JobId;
+use crate::observe::Answer;
 use core::sync::atomic::{
     AtomicBool, AtomicU64, AtomicU8, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -573,15 +574,34 @@ impl<B: Barrier + ?Sized> Barrier for &mut B {
     }
 }
 
-impl<T: Object> Barrier for Registry<T> {
+impl<T: Object> Barrier for ObjsCx<'_, T> {
     fn shade(&mut self, id: ObjId) {
-        Registry::shade(self, id);
+        Registry::shade(self.reg, id);
     }
     fn note_transfer(&mut self) {
-        Registry::note_transfer(self);
+        Registry::note_transfer(self.reg);
     }
     fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
-        Registry::handle_gone(self, obj, table, handle);
+        ObjsCx::handle_gone(self, obj, table, handle);
+    }
+}
+
+impl<T: Object> core::ops::Deref for Owned<T> {
+    type Target = Registry<T>;
+    fn deref(&self) -> &Registry<T> {
+        &self.reg
+    }
+}
+
+impl<T: Object> Barrier for Owned<T> {
+    fn shade(&mut self, id: ObjId) {
+        self.cx().shade(id);
+    }
+    fn note_transfer(&mut self) {
+        self.cx().note_transfer();
+    }
+    fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
+        self.cx().handle_gone(obj, table, handle);
     }
 }
 
@@ -1655,9 +1675,8 @@ impl<T: Object> Registry<T> {
     fn prealloc(&mut self) {
         // (OSP5: the list starts with the room a full path's `reserve_tables` adds over the live count, so the first lock-free creations have list room before
         // any full-path creation grew it)
-        let ok = reserve_to(&mut self.mark_work, LIST_SLACK).is_ok()
-            // (WOB2: every registry observes; the answers' room is the registry's first, too)
-            && self.obs_enable().is_ok();
+        // (WOB2: every registry observes: the holder of its section turns that on, `Owned::new`, `ObjsCx::obs_enable`, once the section's answer has its room)
+        let ok = reserve_to(&mut self.mark_work, LIST_SLACK).is_ok();
         if !ok {
             panic!("the object registry's first room");
         }
@@ -1683,24 +1702,6 @@ impl<T: Object> Registry<T> {
         self.shared.hint_wanted.store(w, SeqCst);
     }
 
-    /// A handle to `obj` was removed (`table` is the table's identity, `handle` the value it had): the observers registered through it are woken, and if some
-    /// port binds the object the removal is noted **in the section's answer** (ORG1, K7: no list of the registry's), for the call's end to end the bindings made
-    /// through it (`ipc::end_bindings_made_through`, L21c). Never fails: a note that cannot be made leaves a binding that outlives its handle (T61's old
-    /// behaviour), not a failure of the close.
-    pub fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
-        self.view().handle_gone(obj, table, handle);
-    }
-
-    /// Has a handle been removed whose bindings have not ended yet? The section's end (`user::call_end`) ends them before the lock is let go.
-    pub fn gone_pending(&self) -> bool {
-        !self.obs.ans.gone().is_empty()
-    }
-
-    /// The handles removed since the last call (oldest first), for ending the bindings made through them: those noted in the section's answer.
-    pub fn take_gone(&mut self) -> ChunkVec<(ObjId, u64, u64)> {
-        self.obs.ans.take_gone()
-    }
-
     /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list (made at its first bind). A cascade walks the list under the
     /// object's lock and needs no room of its own (OSP4 part 3).
     pub fn bound_reserve(&mut self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
@@ -1715,20 +1716,6 @@ impl<T: Object> Registry<T> {
             b.reserve(1)
         })
         .unwrap_or(Ok(()))
-    }
-
-    /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made) and is told `obj`'s signals, the bits set now asserted: one take
-    /// of `obj`'s lock (and its peer's), its list, its count and the port's `PORTQ` under it (`View::tell_bound`: a hot mutation of `obj` on another
-    /// hart is never between the look at its word and the list's join). A port destroyed meanwhile is joined to nothing.
-    pub fn bound_add(&mut self, obj: ObjId, port: ObjId, slot: u32) {
-        let short = self
-            .view()
-            .tell_bound((obj, port, slot), true, true, (|_| true, |_| {}))
-            .short;
-        if short {
-            debug_assert!(false, "a binding was added with no room made");
-            self.shared.short_binds.fetch_add(1, Relaxed);
-        }
     }
 
     /// The binding in `slot` of `port` no longer names `obj` (removal never allocates; O(log n) to find, O(n / CHUNK) when a chunk is freed or
@@ -2109,8 +2096,8 @@ impl<T: Object> Registry<T> {
 
     /// Drop a reference; destroy the object, and whatever that frees in turn, when it was the last (ORG1: on the **installed dying list**, the call's own,
     /// [`Registry::install_dying`]; a body that needs the owner's cleanup waits on it for its payer, `dying_step`).
-    pub fn release(&mut self, id: ObjId) {
-        self.dy(|d, e| {
+    pub(crate) fn release_with(&mut self, ans: &mut Answer, id: ObjId) {
+        self.dy(ans, |d, e| {
             d.release(e, id);
             d.pay(e, usize::MAX);
         });
@@ -2118,15 +2105,20 @@ impl<T: Object> Registry<T> {
 
     /// Drop a reference and pay nothing: the object's destruction begins if it was the last, and everything it frees waits on the installed dying list for its
     /// payer (ORG1: `HandleTable::close`, a hot call's references the full path gives back).
-    pub fn release_later(&mut self, id: ObjId) {
-        self.dy(|d, e| d.release(e, id));
+    pub(crate) fn release_later_with(&mut self, ans: &mut Answer, id: ObjId) {
+        self.dy(ans, |d, e| d.release(e, id));
     }
 
     /// `release`, but pays no more than `budget` units (the reference given up, the references destroying objects frees in turn, and the bodies finished); what
     /// is left stays on the installed dying list for `release_step` (T206: a close that frees a chain of thousands is many sections, not one). Returns
     /// true when nothing is left to pay (a body waiting for its owner's cleanup is not: `dying_step`).
-    pub fn release_bounded(&mut self, id: ObjId, budget: usize) -> bool {
-        self.dy(|d, e| {
+    pub(crate) fn release_bounded_with(
+        &mut self,
+        ans: &mut Answer,
+        id: ObjId,
+        budget: usize,
+    ) -> bool {
+        self.dy(ans, |d, e| {
             d.release(e, id);
             d.pay(e, budget);
         });
@@ -2134,8 +2126,8 @@ impl<T: Object> Registry<T> {
     }
 
     /// Pay up to `budget` units of the installed dying list (see `release_bounded`). True when nothing is left to pay.
-    pub fn release_step(&mut self, budget: usize) -> bool {
-        self.dy(|d, e| {
+    pub(crate) fn release_step_with(&mut self, ans: &mut Answer, budget: usize) -> bool {
+        self.dy(ans, |d, e| {
             d.pay(e, budget);
         });
         !self.dying.pending()
@@ -2143,40 +2135,13 @@ impl<T: Object> Registry<T> {
 
     /// One slice of the call's payment (ORG1): up to `budget` units of the installed list, then, once nothing else is left to pay, **one body that needs the owner's
     /// cleanup** in `out`, its slot released. The payer runs the cleanup with **no lock held** and steps again until [`StepOut::more`] is false.
-    pub fn dying_step(&mut self, budget: usize, out: &mut Option<T>) -> crate::dying::StepOut {
-        self.dy(|d, e| d.step(e, budget, out))
-    }
-
-    /// The host's stand-in for the payer, one body at a time and allocating nothing (the allocation-failure sweeps run the cleanup armed): pay the installed
-    /// dying list until a body that waits for its owner's cleanup comes out, or the list is empty.
-    pub fn take_cleanup(&mut self) -> Option<T> {
-        loop {
-            let mut one = None;
-            let step = self.dying_step(RELEASE_UNITS, &mut one);
-            if one.is_some() {
-                return one;
-            }
-            if !step.more {
-                return None;
-            }
-        }
-    }
-
-    /// The host's stand-in for the payer: pay the installed dying list to the end and hand back every body that waits for its owner's cleanup (the kernel's
-    /// `pay_dying` does each of them with no lock held). Allocates for the answer: tests and host worlds only.
-    pub fn take_cleanups(&mut self) -> ChunkVec<T> {
-        let mut out = ChunkVec::new();
-        loop {
-            let mut one = None;
-            let step = self.dying_step(RELEASE_UNITS, &mut one);
-            if let Some(o) = one {
-                out.push(o);
-            }
-            if !step.more {
-                break;
-            }
-        }
-        out
+    pub(crate) fn dying_step_with(
+        &mut self,
+        ans: &mut Answer,
+        budget: usize,
+        out: &mut Option<T>,
+    ) -> crate::dying::StepOut {
+        self.dy(ans, |d, e| d.step(e, budget, out))
     }
 
     /// The list of destructions the section that runs now has begun (see the field).
@@ -2203,13 +2168,13 @@ impl<T: Object> Registry<T> {
     /// What a destruction reaches, built from this registry's own parts (split borrows), and the installed list: `f` runs over them.
     fn dy<R>(
         &mut self,
+        ans: &mut Answer,
         f: impl FnOnce(&mut crate::dying::Dying, &mut crate::dying::DyEnv<'_, T>) -> R,
     ) -> R {
         let Registry {
             dying,
             shared,
             timers,
-            obs,
             tracked,
             ledger,
             bracket,
@@ -2221,7 +2186,7 @@ impl<T: Object> Registry<T> {
         let mut env = crate::dying::DyEnv {
             shared: &**shared,
             timers,
-            ans: &mut obs.ans,
+            ans,
             credit: &credit,
             tracked,
         };
@@ -2530,29 +2495,6 @@ impl<T: Object> Registry<T> {
         RoomStep::Wait
     }
 
-    /// Destroy every object that is not reachable from `roots` by following held
-    /// references, and return how many that was. This is how cycles are reclaimed.
-    /// `roots` must list every object that something outside the registry (a handle
-    /// table) still refers to: **an omitted root is destroyed even though a handle to it
-    /// exists** (the handle then fails with BAD_HANDLE, never with a wrong object). The
-    /// caller passes the objects of *all* handle tables. Runs the whole sweep at once (the
-    /// slices of `sweep_begin` and `sweep_step`, back to back).
-    pub fn sweep(&mut self, roots: &[ObjId]) -> usize {
-        // (a sweep already running was started with an older set of roots: finish it, then sweep again with these; an in-flight collector's pass, OSP6,
-        // is its owner's to finish: no sweep runs beside it)
-        while matches!(self.shared.phase(), Phase::Marking | Phase::Freeing) {
-            self.sweep_step(usize::MAX);
-        }
-        if !self.sweep_begin(roots) {
-            return 0;
-        }
-        loop {
-            if let SweepStep::Done(n) = self.sweep_step(usize::MAX) {
-                return n;
-            }
-        }
-    }
-
     /// Is a sweep in progress (between `sweep_begin` and its last `sweep_step`)?
     pub fn sweep_active(&self) -> bool {
         self.shared.phase() != Phase::Idle
@@ -2676,7 +2618,7 @@ impl<T: Object> Registry<T> {
         clippy::expect_used,
         clippy::indexing_slicing
     )] // INVARIANT: ids come from the registry's own slot table and index it; the cursor is below the slot count when used
-    pub fn sweep_step(&mut self, budget: usize) -> SweepStep {
+    pub(crate) fn sweep_step_with(&mut self, ans: &mut Answer, budget: usize) -> SweepStep {
         // (OSP6: an in-flight collector's pass is not this sweep's to step)
         if matches!(self.shared.phase(), Phase::Idle | Phase::Inflight) {
             return SweepStep::Done(0);
@@ -2710,8 +2652,8 @@ impl<T: Object> Registry<T> {
         }
         self.shared.set_phase(Phase::Freeing);
         // freeing
-        self.free_some(left);
-        self.release_step(RELEASE_UNITS);
+        self.free_some(ans, left);
+        self.release_step_with(ans, RELEASE_UNITS);
         if self.cursor < self.cells.len() {
             return SweepStep::More;
         }
@@ -2764,7 +2706,12 @@ impl<T: Object> Registry<T> {
     /// held are paid by the installed dying list (ORG1): each leaves the queues and is released, those to fellow candidates too (one that is doomed
     /// after finds the release stale, or is destroyed by it first and then skipped here). `None` when the slot held no candidate (or a dying object's body:
     /// no count).
-    pub(crate) fn doom_candidate(&mut self, index: u32, epoch: u64) -> Option<()> {
+    pub(crate) fn doom_candidate(
+        &mut self,
+        ans: &mut Answer,
+        index: u32,
+        epoch: u64,
+    ) -> Option<()> {
         let cand = epoch | CAND;
         let cells = &self.cells;
         let (id, taken) = self
@@ -2785,16 +2732,16 @@ impl<T: Object> Registry<T> {
             })
             .flatten()?;
         self.shared.infl_reset(index);
-        self.destroy_doomed(id, taken);
+        self.destroy_doomed(ans, id, taken);
         Some(())
     }
 
     /// The destruction of an object a pass doomed (its count is not 0: the sweep took it out of its slot, `take_out`): begun on the installed dying list, its
     /// peer told. A frame of its own (KT13).
     #[inline(never)]
-    fn destroy_doomed(&mut self, id: ObjId, taken: Taken<T>) {
+    fn destroy_doomed(&mut self, ans: &mut Answer, id: ObjId, taken: Taken<T>) {
         let peer = taken.0.peer();
-        self.dy(|d, e| {
+        self.dy(ans, |d, e| {
             d.begin(e, id, taken);
             if let Some(peer) = peer {
                 d.tell_peer(e, peer);
@@ -2899,7 +2846,7 @@ impl<T: Object> Registry<T> {
     /// installed dying list (ORG1: its peer told at once, the references it held paid by the list, so nothing here needs room and the sweep is never
     /// abandoned for want of memory).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `sweep_step`
-    fn free_some(&mut self, left: usize) {
+    fn free_some(&mut self, ans: &mut Answer, left: usize) {
         let end = self.cells.len().min(self.cursor.saturating_add(left));
         let epoch = self.shared.epoch();
         let mut index = self.cursor;
@@ -2912,7 +2859,7 @@ impl<T: Object> Registry<T> {
             };
             index = next;
             self.swept += 1;
-            self.doom_slot(index as u32);
+            self.doom_slot(ans, index as u32);
             index += 1;
         }
         self.cursor = end;
@@ -2921,7 +2868,7 @@ impl<T: Object> Registry<T> {
     /// Destroy the object in slot `index` as the sweep does: the slot emptied in one take of its lock (its object, its charge and its generation), then its
     /// destruction begun on the installed dying list, which pays the references it held (to survivors: given back; to doomed objects: moot, their
     /// generation moved), and its peer told.
-    fn doom_slot(&mut self, index: u32) {
+    fn doom_slot(&mut self, ans: &mut Answer, index: u32) {
         let Some((id, taken)) = self
             .at(index, |slot| {
                 // (a body whose count went to 0 meanwhile is a dying object's: its destroyer's)
@@ -2939,7 +2886,7 @@ impl<T: Object> Registry<T> {
             return;
         };
         self.shared.infl_reset(index);
-        self.destroy_doomed(id, taken);
+        self.destroy_doomed(ans, id, taken);
     }
 }
 
@@ -3314,4 +3261,223 @@ fn destroy_taken<T: Object>(
         q,
         credit,
     });
+}
+
+/// The registry with the answer its section collects in (ORG1, LA3 K22): what a call over the registry holds. The registry keeps no answer of its own; the
+/// holder of `OBJ0` brings the section's ([`Section`]), a converted call its own. The methods that settle or destroy (and so wake, note a removed handle or
+/// owe a reference) are this type's; the rest are the registry's, reached by deref.
+pub struct ObjsCx<'a, T: Object> {
+    pub(crate) reg: &'a mut Registry<T>,
+    pub(crate) sec: &'a mut crate::observe::Section,
+}
+
+impl<'a, T: Object> ObjsCx<'a, T> {
+    /// The registry, shared (what the read-only calls take: no further borrow of the answer).
+    pub fn registry(&self) -> &Registry<T> {
+        self.reg
+    }
+
+    /// A registry over a section's answer.
+    pub fn new(reg: &'a mut Registry<T>, sec: &'a mut crate::observe::Section) -> Self {
+        ObjsCx { reg, sec }
+    }
+
+    /// The same registry and answer, for a shorter borrow (what a context struct holding a `Kobjs` by value is built from).
+    pub fn reborrow(&mut self) -> ObjsCx<'_, T> {
+        ObjsCx {
+            reg: &mut *self.reg,
+            sec: &mut *self.sec,
+        }
+    }
+
+    /// The registry, and the answer apart from it (split borrows).
+    pub fn parts(&mut self) -> (&mut Registry<T>, &mut Answer) {
+        (&mut *self.reg, &mut self.sec.ans)
+    }
+
+    /// The section's answer.
+    pub fn answer(&mut self) -> &mut Answer {
+        &mut self.sec.ans
+    }
+
+    /// A handle to `obj` was removed (`table` is the table's identity, `handle` the value it had): the observers registered through it are woken, and if some
+    /// port binds the object the removal is noted **in the section's answer** (ORG1, K7: no list of the registry's), for the call's end to end the bindings made
+    /// through it (`ipc::end_bindings_made_through`, L21c). Never fails: a note that cannot be made leaves a binding that outlives its handle (T61's old
+    /// behaviour), not a failure of the close.
+    pub fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
+        self.view().handle_gone(obj, table, handle);
+    }
+
+    /// Has a handle been removed whose bindings have not ended yet? The section's end ends them before the lock is let go.
+    pub fn gone_pending(&self) -> bool {
+        !self.sec.ans.gone().is_empty()
+    }
+
+    /// The handles removed since the last call (oldest first), for ending the bindings made through them: those noted in the section's answer.
+    pub fn take_gone(&mut self) -> ChunkVec<(ObjId, u64, u64)> {
+        self.sec.ans.take_gone()
+    }
+
+    /// Drop a reference; destroy the object, and whatever that frees in turn, when it was the last (ORG1: on the **installed dying list**, the call's own,
+    /// [`Registry::install_dying`]; a body that needs the owner's cleanup waits on it for its payer, `dying_step`).
+    pub fn release(&mut self, id: ObjId) {
+        self.reg.release_with(&mut self.sec.ans, id)
+    }
+
+    /// Drop a reference and pay nothing: the object's destruction begins if it was the last, and everything it frees waits on the installed dying list for its
+    /// payer (ORG1: `HandleTable::close`, a hot call's references the full path gives back).
+    pub fn release_later(&mut self, id: ObjId) {
+        self.reg.release_later_with(&mut self.sec.ans, id)
+    }
+
+    /// `release`, but pays no more than `budget` units; what is left stays on the installed dying list for `release_step` (T206). True when nothing is
+    /// left to pay.
+    pub fn release_bounded(&mut self, id: ObjId, budget: usize) -> bool {
+        self.reg.release_bounded_with(&mut self.sec.ans, id, budget)
+    }
+
+    /// Pay up to `budget` units of the installed dying list (see `release_bounded`). True when nothing is left to pay.
+    pub fn release_step(&mut self, budget: usize) -> bool {
+        self.reg.release_step_with(&mut self.sec.ans, budget)
+    }
+
+    /// One slice of the call's payment (ORG1): see [`Registry::dying_step_with`]. The payer runs the cleanup with **no lock held** and steps again until
+    /// [`crate::dying::StepOut::more`] is false.
+    pub fn dying_step(&mut self, budget: usize, out: &mut Option<T>) -> crate::dying::StepOut {
+        self.reg.dying_step_with(&mut self.sec.ans, budget, out)
+    }
+
+    /// One step of a pass over the registry (ORG1: its doomed objects' destruction is begun on the installed list, the answer is the section's).
+    pub fn sweep_step(&mut self, budget: usize) -> SweepStep {
+        self.reg.sweep_step_with(&mut self.sec.ans, budget)
+    }
+
+    /// An in-flight pass dooms the candidate at `index` (`collect::Pass::step`).
+    pub(crate) fn doom_candidate(&mut self, index: u32, epoch: u64) -> Option<()> {
+        self.reg.doom_candidate(&mut self.sec.ans, index, epoch)
+    }
+
+    /// The host's stand-in for the payer, one body at a time and allocating nothing (the allocation-failure sweeps run the cleanup armed): pay the installed
+    /// dying list until a body that waits for its owner's cleanup comes out, or the list is empty.
+    pub fn take_cleanup(&mut self) -> Option<T> {
+        loop {
+            let mut one = None;
+            let step = self.dying_step(RELEASE_UNITS, &mut one);
+            if one.is_some() {
+                return one;
+            }
+            if !step.more {
+                return None;
+            }
+        }
+    }
+
+    /// The host's stand-in for the payer: pay the installed dying list to the end and hand back every body that waits for its owner's cleanup (the kernel's
+    /// `pay_dying` does each of them with no lock held). Allocates for the answer: tests and host worlds only.
+    pub fn take_cleanups(&mut self) -> ChunkVec<T> {
+        let mut out = ChunkVec::new();
+        loop {
+            let mut one = None;
+            let step = self.dying_step(RELEASE_UNITS, &mut one);
+            if let Some(o) = one {
+                out.push(o);
+            }
+            if !step.more {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Destroy every object that is not reachable from `roots` by following held
+    /// references, and return how many that was. This is how cycles are reclaimed.
+    /// `roots` must list every object that something outside the registry (a handle
+    /// table) still refers to: **an omitted root is destroyed even though a handle to it
+    /// exists** (the handle then fails with BAD_HANDLE, never with a wrong object). The
+    /// caller passes the objects of *all* handle tables. Runs the whole sweep at once (the
+    /// slices of `sweep_begin` and `sweep_step`, back to back).
+    pub fn sweep(&mut self, roots: &[ObjId]) -> usize {
+        // (a sweep already running was started with an older set of roots: finish it, then sweep again with these; an in-flight collector's pass, OSP6,
+        // is its owner's to finish: no sweep runs beside it)
+        while matches!(self.reg.shared.phase(), Phase::Marking | Phase::Freeing) {
+            self.sweep_step(usize::MAX);
+        }
+        if !self.sweep_begin(roots) {
+            return 0;
+        }
+        loop {
+            if let SweepStep::Done(n) = self.sweep_step(usize::MAX) {
+                return n;
+            }
+        }
+    }
+
+    /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made) and is told `obj`'s signals, the bits set now asserted: one take
+    /// of `obj`'s lock (and its peer's), its list, its count and the port's `PORTQ` under it (`View::tell_bound`: a hot mutation of `obj` on another
+    /// hart is never between the look at its word and the list's join). A port destroyed meanwhile is joined to nothing.
+    pub fn bound_add(&mut self, obj: ObjId, port: ObjId, slot: u32) {
+        let short = self
+            .view()
+            .tell_bound((obj, port, slot), true, true, (|_| true, |_| {}))
+            .short;
+        if short {
+            debug_assert!(false, "a binding was added with no room made");
+            self.reg.shared.short_binds.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+impl<'a, T: Object> core::ops::Deref for ObjsCx<'a, T> {
+    type Target = Registry<T>;
+    fn deref(&self) -> &Registry<T> {
+        self.reg
+    }
+}
+
+impl<'a, T: Object> core::ops::DerefMut for ObjsCx<'a, T> {
+    fn deref_mut(&mut self) -> &mut Registry<T> {
+        self.reg
+    }
+}
+
+/// A registry with its section answer, owned together: what a holder of `OBJ0` keeps (the kernel's user state) and what a host test's world is (ORG1, K22). It
+/// observes from the start (WOB2). [`Owned::cx`] is the registry with the answer, for the calls.
+pub struct Owned<T: Object> {
+    pub reg: Registry<T>,
+    pub sec: crate::observe::Section,
+}
+
+impl<T: Object> Owned<T> {
+    /// A registry (`Registry::new`) and a section answer with its room made, observing. A failure to get the first room is a failure to start (boot, the tests).
+    #[cfg(feature = "std-cells")]
+    #[allow(clippy::panic)] // INVARIANT: as `Registry::prealloc`
+    pub fn new() -> Self {
+        Owned::with(Registry::new())
+    }
+
+    /// `reg` with a section answer, observing.
+    #[allow(clippy::panic)] // INVARIANT: as `Registry::prealloc`
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the one registry is made once, at boot)
+    pub fn with(reg: Registry<T>) -> Self {
+        let mut o = Owned {
+            reg,
+            sec: crate::observe::Section::new(),
+        };
+        if o.cx().obs_enable().is_err() {
+            panic!("the object registry's first room");
+        }
+        o
+    }
+
+    /// The registry over the section's answer.
+    pub fn cx(&mut self) -> ObjsCx<'_, T> {
+        ObjsCx::new(&mut self.reg, &mut self.sec)
+    }
+}
+
+#[cfg(feature = "std-cells")]
+impl<T: Object> Default for Owned<T> {
+    fn default() -> Self {
+        Owned::new()
+    }
 }

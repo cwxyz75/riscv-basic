@@ -104,7 +104,7 @@ fn deliver_irq_wakes() {
 ///
 /// Returns whether threads are to be woken. Interrupts are off; allocates nothing (KT9). No wake is decided here and none is looked for: the log that was
 /// committed at this point is gone.
-pub(crate) fn collect_wakes() -> bool {
+pub(crate) fn call_end() -> bool {
     if !super::USER_READY.load(Ordering::Acquire) {
         return false;
     }
@@ -112,7 +112,12 @@ pub(crate) fn collect_wakes() -> bool {
     let mut owed = false;
     let mut kick = false;
     with_state(|s| {
-        let UserState { objs, .. } = s;
+        let UserState {
+            reg: objs_reg,
+            sec: objs_sec,
+            ..
+        } = s;
+        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         if let Some(spent) = me.wakes.with(|c| c.take()) {
             // (class N: the answer a hart held while threads were admitted elsewhere is short of their room, and its top-up cannot be refused)
             crate::heap::nofail(|| objs.recycle_notify(spent));
@@ -165,7 +170,7 @@ pub(crate) fn wakes_owed() -> bool {
     if !super::USER_READY.load(Ordering::Acquire) {
         return false;
     }
-    with_state(|s| s.objs.notify_pending() || s.objs.gone_pending())
+    with_state(|s| s.objs().notify_pending() || s.objs().gone_pending())
         || pressure_moved()
         || irq_wakes_pending()
 }
@@ -175,7 +180,7 @@ fn pressure_moved() -> bool {
     crate::ledger::PRESSURE.moved()
 }
 
-/// Make the wakes `collect_wakes` took, with the object lock let go (interrupts still off): the ids are woken as one batch (every woken thread is runnable before
+/// Make the wakes `call_end` took, with the object lock let go (interrupts still off): the ids are woken as one batch (every woken thread is runnable before
 /// any of them runs, T62), then the reschedule the wakes asked for is the caller's next preemption point. A `channel_call` that queued its request and blocks next
 /// asked for a direct hand-off (L24): the threads are placed on this hart.
 pub(crate) fn deliver_wakes() {
@@ -335,7 +340,7 @@ fn pay_dying_in(force: bool) -> u64 {
     let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
     loop {
         let mut obj: Option<ipc::KObj> = None;
-        let out = locked_state(|s| s.objs.dying_step(kcore::object::RELEASE_UNITS, &mut obj));
+        let out = locked_state(|s| s.objs().dying_step(kcore::object::RELEASE_UNITS, &mut obj));
         if out.units > 0 {
             slices = slices.wrapping_add(1);
         }
@@ -421,7 +426,7 @@ fn destroyed_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
         ipc::KObj::Interrupt(ref i) => {
             // mask the source and end its route (its identity is retired by its hart) unless a newer object already owns it (OSP5 item 4: the source's
             // word, cleared by a compare-and-swap; the newer owner is a live interrupt object of the source, checked under its own lock)
-            let objs = &s.objs;
+            let objs = &s.reg;
             if s.irq_owners
                 .release_unless_owned(objs.shared().cells(), i.irq, |o| {
                     ipc::interrupt_owns(objs, o, i.irq)

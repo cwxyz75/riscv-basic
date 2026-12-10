@@ -203,7 +203,7 @@ pub(crate) fn with_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
 /// section releases are the thread's to pay and no other call's (`Registry::install_dying`).
 #[inline]
 fn install_dying(s: &mut UserState) {
-    let prev = s.objs.install_dying(thread::dying_get());
+    let prev = s.objs().install_dying(thread::dying_get());
     debug_assert!(
         prev.is_empty(),
         "a section opened with a list of destructions installed: another call's was left in the registry"
@@ -213,7 +213,7 @@ fn install_dying(s: &mut UserState) {
 /// The section ends: the list goes back to the thread (the registry holds the empty one between sections).
 #[inline]
 fn remove_dying(s: &mut UserState) {
-    thread::dying_put(s.objs.install_dying(kcore::dying::Dying::new()));
+    thread::dying_put(s.objs().install_dying(kcore::dying::Dying::new()));
 }
 
 /// A safe point of the epoch domain (OSP3, OD319; OSP5): this hart holds the object lock and is inside no read section (a section is one lookup, and
@@ -324,7 +324,13 @@ pub(crate) fn with_caller<R>(
     // (the caller's process with no lock, `own_pid`: the thread's own record, not the thread table)
     let pid = own_pid()?;
     locked_state(|s| {
-        let UserState { objs, procs, .. } = s;
+        let UserState {
+            reg: objs_reg,
+            sec: objs_sec,
+            procs,
+            ..
+        } = s;
+        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         let p = procs.get_mut(&pid)?;
         let job = p.job;
         // (the caller's table, locked for the section unless the call that is running holds it: `HT` after the object lock)
@@ -341,7 +347,13 @@ pub(crate) fn with_caller_opt<R>(
     // never reused), and the lookup below finds none: the step runs with no caller, as it did when the thread table no longer had the thread)
     let pid = own_pid();
     locked_state(|s| {
-        let UserState { objs, procs, .. } = s;
+        let UserState {
+            reg: objs_reg,
+            sec: objs_sec,
+            procs,
+            ..
+        } = s;
+        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         match pid.and_then(|pid| procs.get_mut(&pid)) {
             Some(p) => {
                 let job = p.job;
@@ -354,7 +366,7 @@ pub(crate) fn with_caller_opt<R>(
 
 /// The object registry, under the object lock this hart already holds (the IOMMU's fault interrupt raises DEVICE_FAULT through it).
 pub(crate) fn with_objs<R>(f: impl FnOnce(&mut ipc::Kobjs) -> R) -> R {
-    with_state(|s| f(&mut s.objs))
+    with_state(|s| f(&mut s.objs()))
 }
 
 /// `with_state` for the code that does not hold the object lock yet (a kernel thread, a boot-time check): it takes the lock for the closure.
@@ -431,16 +443,16 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     s.clocks = thread::clock_table();
     // (KT9, T177: the address-space cells `process_create` arms, one per process the backstop allows)
     s.fill_as_pool(b.processes);
-    s.objs.set_caps(b.objects, b.ipc_bytes);
+    s.objs().set_caps(b.objects, b.ipc_bytes);
     // (OSP4 phase 2) an observer record for every thread the kernel-stack window can hold (user and kernel): sized now, while the registry owns its shared part
     // alone, then one share is kept for good (`obj_shared`)
-    if s.objs
+    if s.objs()
         .set_obs_capacity(crate::kstack::max_slots() as usize)
         .is_err()
     {
         panic!("the observer records");
     }
-    let shared = alloc::sync::Arc::clone(s.objs.shared());
+    let shared = alloc::sync::Arc::clone(s.objs().shared());
     OBJ_SHARED.store(
         alloc::sync::Arc::into_raw(shared).cast_mut(),
         core::sync::atomic::Ordering::Release,
@@ -483,10 +495,10 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     trap::publish_asid_generation(s.asids.generation_cell());
     // AB3 (test builds): counters that start near a boundary, `ff=koid:..,objgen:..,handlegen:..`
     if let Some(n) = crate::dtb::ff_value("koid") {
-        s.objs.fast_forward_koid(n);
+        s.objs().fast_forward_koid(n);
     }
     if let Some(n) = crate::dtb::ff_value("objgen") {
-        s.objs.set_first_generation(n);
+        s.objs().set_first_generation(n);
     }
     if let Some(n) = crate::dtb::ff_value("handlegen") {
         s.first_handle_gen = n;
@@ -496,19 +508,19 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // (`Roots::make`)
     s.job_heads = kmem::job_heads_shared();
     // (LGS3, OD342: a destroyed object's charges go back to the kernel's ledger at once, from wherever its last reference went)
-    s.objs.bind_ledger(kmem::ledger());
+    s.objs().bind_ledger(kmem::ledger());
     // (a destruction's credit inside the ledger's gate, as every charge and credit: the frame ledger's audit reads between none of its steps)
-    s.objs.bind_ledger_bracket(|f| {
+    s.objs().bind_ledger_bracket(|f| {
         let _gate = kmem::ledger_gate(false);
         f();
     });
     match with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
-        ksys::roots::make_root_job_in(&mut s.objs, q)
+        ksys::roots::make_root_job_in(&mut s.objs(), q)
     }) {
         Ok(root) => s.root_job = Some(root),
         Err(_) => panic!("no memory for the root job's object at boot"),
     }
-    timers::init(&mut s.objs);
+    timers::init(&mut s.objs());
     USER_READY.store(true, Ordering::Release);
     slot.insert(s)
 }
@@ -566,7 +578,7 @@ pub fn process_count() -> usize {
 /// The number of the last reachability sweep begun (a leak report's count of the sweeps a teardown storm ran, T265).
 #[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests`)
 pub fn sweep_epoch() -> u64 {
-    locked_state(|s| s.objs.sweep_epoch())
+    locked_state(|s| s.objs().sweep_epoch())
 }
 
 /// The kinds of kernel object a leak report counts, by [`kind_index`] (the last: a handle whose object is gone).
@@ -604,14 +616,14 @@ pub fn report_processes() {
         // handle is what keeps a process alive)
         let mut live = [0usize; KIND_NAMES.len()];
         let mut process_objs = alloc::vec::Vec::new();
-        for o in s.objs.live_ids() {
-            let Some(k) = ipc::kind_index_of(&s.objs, o) else {
+        for o in s.objs().live_ids() {
+            let Some(k) = ipc::kind_index_of(&s.objs(), o) else {
                 continue;
             };
             if let Some(c) = live.get_mut(k) {
                 *c = c.saturating_add(1);
             }
-            if let Some((pid, ended)) = ipc::process_object_state(&s.objs, o) {
+            if let Some((pid, ended)) = ipc::process_object_state(&s.objs(), o) {
                 process_objs.push((o, pid, ended));
             }
         }
@@ -633,7 +645,7 @@ pub fn report_processes() {
                 // (what its handles name, by kind: a fingerprint of which program it is, since a process has no name)
                 let mut kinds = [0usize; KIND_NAMES.len()];
                 for o in p.handles.with_table(|t| t.objects().collect::<alloc::vec::Vec<_>>()) {
-                    let k = ipc::kind_index_of(&s.objs, o).unwrap_or(KIND_GONE);
+                    let k = ipc::kind_index_of(&s.reg, o).unwrap_or(KIND_GONE);
                     if let Some(c) = kinds.get_mut(k) {
                         *c = c.saturating_add(1);
                     }
@@ -695,10 +707,10 @@ pub fn report_stall() {
 /// `report_stall`'s lines for the threads registered on an object (a frame of its own, KT13).
 #[inline(never)]
 fn stall_waits(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
-    for (t, o, k, via) in s.objs.obs_registrations() {
-        let kind = ipc::kind_index_of(&s.objs, o)
+    for (t, o, k, via) in s.reg.obs_registrations() {
+        let kind = ipc::kind_index_of(&s.reg, o)
             .map_or("gone", |k| KIND_NAMES.get(k).copied().unwrap_or("?"));
-        let sig = ipc::signals_of_object(&s.objs, o);
+        let sig = ipc::signals_of_object(&s.reg, o);
         v.push(alloc::format!(
             "waiter thread {t} on {kind} {o:?}: {k:?} through {via:?} (the object's signals now {sig:?})"
         ));
@@ -710,7 +722,7 @@ fn process_name(s: &UserState, pid: u64) -> kcore::name::DisplayName {
     s.procs
         .get(&pid)
         .and_then(|p| p.obj)
-        .and_then(|o| ipc::display_name_of(&s.objs, o))
+        .and_then(|o| ipc::display_name_of(&s.reg, o))
         .unwrap_or_default()
 }
 
@@ -784,10 +796,10 @@ pub fn futex_sleepers() -> usize {
 pub fn pager_leftovers() -> usize {
     locked_state(|s| {
         let ends = s
-            .objs
+            .objs()
             .live_ids()
             .iter()
-            .filter(|&&o| ipc::pager_end(&s.objs, o).is_some())
+            .filter(|&&o| ipc::pager_end(&s.objs(), o).is_some())
             .count();
         s.pagers
             .waits()
@@ -800,7 +812,7 @@ pub fn pager_leftovers() -> usize {
 /// `job_ledger` leaves out its charge).
 pub fn live_objects() -> usize {
     locked_state(|s| {
-        s.objs
+        s.objs()
             .live()
             .saturating_sub(usize::from(s.root_job.is_some()))
     })

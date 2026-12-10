@@ -58,7 +58,7 @@ struct Waiter {
 
 /// What the object lock covers.
 struct Objects {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
     event: ObjId,
     h: [Handle; 2],
@@ -233,7 +233,8 @@ fn closer(w: Arc<World>) {
 }
 
 fn model(v: Variant) {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut table = HandleTable::new(8);
     let h0 = event_create(&mut reg, &mut table).unwrap();

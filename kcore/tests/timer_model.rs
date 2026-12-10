@@ -618,9 +618,9 @@ fn migrate_moves_every_timer_and_the_hints_follow() {
 
 // ---- the object calls ----
 
-fn world() -> (Kobjs, HandleTable, Env) {
-    let mut reg = Kobjs::new();
-    reg.timers.set_harts(HARTS).unwrap();
+fn world() -> (kcore::ipc::KOwned, HandleTable, Env) {
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.reg.timers.set_harts(HARTS).unwrap();
     (
         reg,
         HandleTable::new(kcore::handle::MAX_SLOTS),
@@ -632,22 +632,22 @@ fn world() -> (Kobjs, HandleTable, Env) {
     )
 }
 
-fn make(reg: &mut Kobjs, t: &mut HandleTable, env: &Env) -> abi::Handle {
+fn make(reg: &mut kcore::ipc::Kobjs<'_>, t: &mut HandleTable, env: &Env) -> abi::Handle {
     let mut jobs = kcore::job::Jobs::new();
     timer_create_in(reg, t, env, &mut Quota::uncharged(&mut jobs)).unwrap()
 }
 
-fn sig(reg: &Kobjs, t: &HandleTable, h: abi::Handle) -> u32 {
+fn sig(reg: &kcore::object::Registry<kcore::ipc::KObj>, t: &HandleTable, h: abi::Handle) -> u32 {
     signals_of(reg, t, h).unwrap()
 }
 
 #[test]
 fn the_object_signal_follows_expiry_take_set_and_cancel() {
     let (mut reg, mut t, mut env) = world();
-    let h = make(&mut reg, &mut t, &env);
+    let h = make(&mut reg.cx(), &mut t, &env);
     assert_eq!(t.get(h).unwrap().rights, Rights::TIMER);
     assert_eq!(
-        reg.with_obj(t.get(h).unwrap().obj, |o| o.kind_code()),
+        reg.cx().with_obj(t.get(h).unwrap().obj, |o| o.kind_code()),
         Some(abi::info::kind::TIMER)
     );
     let one_shot = |deadline| Spec {
@@ -656,63 +656,63 @@ fn the_object_signal_follows_expiry_take_set_and_cancel() {
         period: 0,
         slack: Some(0),
     };
-    assert_eq!(sig(&reg, &t, h), 0);
+    assert_eq!(sig(&reg.reg, &t, h), 0);
     assert_eq!(
-        timer_reading(&reg, &t, h, env.now).unwrap().slack,
+        timer_reading(&reg.reg, &t, h, env.now).unwrap().slack,
         50_000,
         "the creating thread's slack"
     );
-    timer_set_in(&mut reg, &t, h, &env, (one_shot(5_000), 0)).unwrap();
-    assert_eq!(sig(&reg, &t, h), 0, "armed, not due");
+    timer_set_in(&mut reg.cx(), &t, h, &env, (one_shot(5_000), 0)).unwrap();
+    assert_eq!(sig(&reg.reg, &t, h), 0, "armed, not due");
     env.now = 5_000;
-    assert_eq!(timers_expire(&mut reg, 1, env.now), 1);
-    assert_eq!(sig(&reg, &t, h), signals::SIGNALED);
+    assert_eq!(timers_expire(&mut reg.cx(), 1, env.now), 1);
+    assert_eq!(sig(&reg.reg, &t, h), signals::SIGNALED);
     assert_eq!(
-        reg.stored_signals(t.get(h).unwrap().obj),
+        reg.cx().stored_signals(t.get(h).unwrap().obj),
         Some(signals::SIGNALED),
         "the expiry settled the timer's word, so its observers were notified in the section"
     );
-    assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(1));
-    assert_eq!(sig(&reg, &t, h), 0, "taking clears the level");
-    assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(0));
+    assert_eq!(timer_take_in(&mut reg.cx(), &t, h, &env), Ok(1));
+    assert_eq!(sig(&reg.reg, &t, h), 0, "taking clears the level");
+    assert_eq!(timer_take_in(&mut reg.cx(), &t, h, &env), Ok(0));
     // a deadline in the past fires at once, in the call
-    timer_set_in(&mut reg, &t, h, &env, (one_shot(10), 0)).unwrap();
-    assert_eq!(sig(&reg, &t, h), signals::SIGNALED);
+    timer_set_in(&mut reg.cx(), &t, h, &env, (one_shot(10), 0)).unwrap();
+    assert_eq!(sig(&reg.reg, &t, h), signals::SIGNALED);
     // setting again replaces the arming and clears the signal and the count
-    timer_set_in(&mut reg, &t, h, &env, (one_shot(9_000), 0)).unwrap();
-    assert_eq!(sig(&reg, &t, h), 0);
-    assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(0));
+    timer_set_in(&mut reg.cx(), &t, h, &env, (one_shot(9_000), 0)).unwrap();
+    assert_eq!(sig(&reg.reg, &t, h), 0);
+    assert_eq!(timer_take_in(&mut reg.cx(), &t, h, &env), Ok(0));
     // cancel clears the signal and the count
     env.now = 9_000;
-    timers_expire(&mut reg, 1, env.now);
-    assert_eq!(sig(&reg, &t, h), signals::SIGNALED);
-    timer_cancel_in(&mut reg, &t, h).unwrap();
-    assert_eq!(sig(&reg, &t, h), 0);
-    assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(0));
+    timers_expire(&mut reg.cx(), 1, env.now);
+    assert_eq!(sig(&reg.reg, &t, h), signals::SIGNALED);
+    timer_cancel_in(&mut reg.cx(), &t, h).unwrap();
+    assert_eq!(sig(&reg.reg, &t, h), 0);
+    assert_eq!(timer_take_in(&mut reg.cx(), &t, h, &env), Ok(0));
     assert_eq!(
-        timers_expire(&mut reg, 1, u64::MAX - 1),
+        timers_expire(&mut reg.cx(), 1, u64::MAX - 1),
         0,
         "a cancelled timer never fires"
     );
     // the slack stays what the last set gave (SLACK_KEEP keeps it)
-    let info = timer_reading(&reg, &t, h, env.now).unwrap();
+    let info = timer_reading(&reg.reg, &t, h, env.now).unwrap();
     assert_eq!((info.slack, info.armed, info.deadline), (0, false, 9_000));
 }
 
 #[test]
 fn a_closed_timer_never_fires_and_leaves_no_queue_entry() {
     let (mut reg, mut t, env) = world();
-    let h = make(&mut reg, &mut t, &env);
-    let keep = make(&mut reg, &mut t, &env);
+    let h = make(&mut reg.cx(), &mut t, &env);
+    let keep = make(&mut reg.cx(), &mut t, &env);
     let sp = Spec {
         clock: 0,
         deadline: 2_000,
         period: 0,
         slack: Some(0),
     };
-    timer_set_in(&mut reg, &t, h, &env, (sp, 0)).unwrap();
+    timer_set_in(&mut reg.cx(), &t, h, &env, (sp, 0)).unwrap();
     timer_set_in(
-        &mut reg,
+        &mut reg.cx(),
         &t,
         keep,
         &env,
@@ -726,31 +726,31 @@ fn a_closed_timer_never_fires_and_leaves_no_queue_entry() {
     )
     .unwrap();
     assert_eq!(reg.timers.live(), 2);
-    t.close(&mut reg, h).unwrap();
+    t.close(&mut reg.cx(), h).unwrap();
     assert_eq!(
         reg.timers.live(),
         1,
         "the destroyed timer left its queue with the object"
     );
-    timers_audit(&reg).unwrap();
+    timers_audit(&reg.reg).unwrap();
     assert_eq!(
-        timers_expire(&mut reg, 1, 2_100),
+        timers_expire(&mut reg.cx(), 1, 2_100),
         0,
         "nothing fires for the closed one"
     );
-    assert_eq!(timers_expire(&mut reg, 1, 2_600), 1);
-    assert_eq!(sig(&reg, &t, keep), signals::SIGNALED);
+    assert_eq!(timers_expire(&mut reg.cx(), 1, 2_600), 1);
+    assert_eq!(sig(&reg.reg, &t, keep), signals::SIGNALED);
     // the slot is reused by the next timer, which starts clean
-    let again = make(&mut reg, &mut t, &env);
-    assert_eq!(sig(&reg, &t, again), 0);
-    assert_eq!(timer_take_in(&mut reg, &t, again, &env), Ok(0));
+    let again = make(&mut reg.cx(), &mut t, &env);
+    assert_eq!(sig(&reg.reg, &t, again), 0);
+    assert_eq!(timer_take_in(&mut reg.cx(), &t, again, &env), Ok(0));
 }
 
 #[test]
 fn the_calls_check_the_handle_and_its_rights_in_order() {
     let (mut reg, mut t, env) = world();
-    let h = make(&mut reg, &mut t, &env);
-    let ev = event_create(&mut reg, &mut t).unwrap();
+    let h = make(&mut reg.cx(), &mut t, &env);
+    let ev = event_create(&mut reg.cx(), &mut t).unwrap();
     let sp = Spec {
         clock: 0,
         deadline: 5_000,
@@ -768,52 +768,56 @@ fn the_calls_check_the_handle_and_its_rights_in_order() {
     };
     for (r, want) in [
         (
-            timer_set_in(&mut reg, &t, abi::Handle(0), &env, (sp, 0)),
+            timer_set_in(&mut reg.cx(), &t, abi::Handle(0), &env, (sp, 0)),
             Status::BadHandle,
         ),
         (
-            timer_set_in(&mut reg, &t, ev, &env, (sp, 0)),
+            timer_set_in(&mut reg.cx(), &t, ev, &env, (sp, 0)),
             Status::WrongType,
         ),
         (
-            timer_set_in(&mut reg, &t, weak, &env, (sp, 0)),
+            timer_set_in(&mut reg.cx(), &t, weak, &env, (sp, 0)),
             Status::AccessDenied,
         ),
-        (timer_cancel_in(&mut reg, &t, ev), Status::WrongType),
-        (timer_cancel_in(&mut reg, &t, weak), Status::AccessDenied),
+        (timer_cancel_in(&mut reg.cx(), &t, ev), Status::WrongType),
         (
-            timer_take_in(&mut reg, &t, weak, &env).map(|_| ()),
+            timer_cancel_in(&mut reg.cx(), &t, weak),
             Status::AccessDenied,
         ),
         (
-            timer_take_in(&mut reg, &t, ev, &env).map(|_| ()),
+            timer_take_in(&mut reg.cx(), &t, weak, &env).map(|_| ()),
+            Status::AccessDenied,
+        ),
+        (
+            timer_take_in(&mut reg.cx(), &t, ev, &env).map(|_| ()),
             Status::WrongType,
         ),
         (
-            timer_set_in(&mut reg, &t, h, &env, (Spec { clock: 3, ..sp }, 0)),
+            timer_set_in(&mut reg.cx(), &t, h, &env, (Spec { clock: 3, ..sp }, 0)),
             Status::InvalidArgs,
         ),
         (
             // (a subject on the monotonic clock is refused; a CPU clock with no subject is a bad handle)
-            timer_set_in(&mut reg, &t, h, &env, (sp, 7)),
+            timer_set_in(&mut reg.cx(), &t, h, &env, (sp, 7)),
             Status::InvalidArgs,
         ),
         (
-            timer_set_in(&mut reg, &t, h, &env, (Spec { clock: 1, ..sp }, 0)),
+            timer_set_in(&mut reg.cx(), &t, h, &env, (Spec { clock: 1, ..sp }, 0)),
             Status::BadHandle,
         ),
     ] {
         assert_eq!(r, Err(want));
     }
     // the weak handle still waits and inspects
-    assert_eq!(sig(&reg, &t, weak), 0);
-    assert!(timer_reading(&reg, &t, weak, 0).is_ok());
-    assert_eq!(timer_reading(&reg, &t, ev, 0), Err(Status::WrongType));
+    assert_eq!(sig(&reg.reg, &t, weak), 0);
+    assert!(timer_reading(&reg.reg, &t, weak, 0).is_ok());
+    assert_eq!(timer_reading(&reg.reg, &t, ev, 0), Err(Status::WrongType));
 }
 
 #[test]
 fn creation_is_charged_and_destruction_credits_it() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.timers.set_harts(2).unwrap();
     let mut t = HandleTable::new(kcore::handle::MAX_SLOTS);
     let env = Env {

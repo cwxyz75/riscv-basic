@@ -39,7 +39,7 @@ const SPEC: Spec = Spec {
 /// The registry and the table of handles: the calls on one timer take the world shared (their own locks are the timer's `OBJ` and the queues' `TIMERQ`); a
 /// close takes it exclusive.
 struct World {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
     /// The close of the timer completed (set in the close's exclusive section).
     closed: bool,
@@ -54,7 +54,8 @@ struct Setup {
 }
 
 fn setup() -> Setup {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.timers.set_harts(2).unwrap();
     let mut table = HandleTable::new(kcore::handle::MAX_SLOTS);
     let mut jobs = kcore::job::Jobs::new();
@@ -92,7 +93,7 @@ fn clone(s: &Setup) -> Setup {
 
 /// Run `f` on the timer `obj` under its `OBJ`, with the queues (what `timer_set`, `timer_cancel` and `timer_take` do inside their one take of the object).
 fn on_timer<R>(
-    reg: &Kobjs,
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
     obj: ObjId,
     f: impl FnOnce(&mut kcore::timer::Timer, &Queues) -> R,
 ) -> Option<R> {

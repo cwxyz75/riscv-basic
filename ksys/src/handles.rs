@@ -14,7 +14,6 @@ use abi::syscall as nr;
 use abi::Handle;
 use kcore::handle::{Entry, HandleTable};
 use kcore::hview::Lookup;
-use kcore::ipc::Kobjs;
 use klock::htcell::HtCell;
 
 enum Backing<'a> {
@@ -108,7 +107,7 @@ pub fn reads_handles_only(n: usize) -> bool {
 /// process's table and the caller's, `process_clone_handles` the source's and the target's (the caller's is only looked up in), every other call the
 /// caller's. A handle that does not resolve holds the caller's alone: the call refuses it with the same lookup.
 pub fn call_tables(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,
     me: u64,
     n: usize,

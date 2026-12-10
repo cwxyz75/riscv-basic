@@ -387,10 +387,10 @@ fn finish_full(ans: &mut Answer) {
         let gone = ans.take_gone();
         if !gone.is_empty() {
             let mut jobs = kmem::lazy_jobs();
-            ipc::end_bindings_made_through(&mut s.objs, &mut jobs, &gone);
+            ipc::end_bindings_made_through(&mut s.objs(), &mut jobs, &gone);
         }
         for &o in ans.release().iter() {
-            s.objs.release_later(o);
+            s.objs().release_later(o);
         }
     });
     notify();

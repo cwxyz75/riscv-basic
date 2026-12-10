@@ -77,7 +77,8 @@ fn close_and_pay(reg: &Mutex<Kobjs>, c: &mut Call, h: Handle) {
 }
 
 fn model() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut setup = HandleTable::new(32);
     let (pa, pb) = channel_create(&mut reg, &mut setup).unwrap();

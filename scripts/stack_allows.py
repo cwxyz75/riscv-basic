@@ -33,6 +33,8 @@ BOOT = {
     ("kernel/src/kmem.rs", "init"),
     # T343: the one ledger, made in `kmem::init` at boot
     ("kcore/src/job.rs", "new"),
+    # ORG1 (K22): the user state's registry and its section answer, made once at boot (`ksys::UserState::over`; the tests' worlds)
+    ("kcore/src/object.rs", "with"),
     # LGS2: the same ledger on the machine's state (`Jobs::new` and the kernel's `kmem::init` call it)
     ("kcore/src/job.rs", "with_machine"),
     # LGS3: the same ledger with its stocks and per-job locks given (`with_machine` and the kernel's `kmem::init` call it)

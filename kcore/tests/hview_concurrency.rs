@@ -107,7 +107,7 @@ fn shuttle_cell_reuse_is_never_torn() {
 /// A table with a directory the readers share, and the writer's side of it.
 #[cfg(shuttle)]
 struct Writer {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
 }
 
@@ -118,7 +118,7 @@ fn setup() -> (Arc<FixedDir>, Writer) {
     (
         dir,
         Writer {
-            reg: Kobjs::new(),
+            reg: kcore::ipc::KOwned::new(),
             table,
         },
     )

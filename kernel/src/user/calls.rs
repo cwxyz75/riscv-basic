@@ -174,10 +174,10 @@ impl KernelMachine {
     /// `read_cpu` for a thread handle: its CPU time and scheduling state, if it lives. A frame of its own (KT13).
     #[inline(never)]
     fn read_thread(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
-        let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
+        let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.reg, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = ipc::thread_object_tid(&s.objs, obj)
+        let tid = ipc::thread_object_tid(&s.reg, obj)
             .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
         if let Some(t) = tid {
             if !self.room(1) {
@@ -191,10 +191,10 @@ impl KernelMachine {
     /// `read_cpu` for the NAME topic on a handle: the display name of the thread it names, if it names a live one. A frame of its own (KT13).
     #[inline(never)]
     fn read_thread_label(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
-        let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
+        let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.reg, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = ipc::thread_object_tid(&s.objs, obj)
+        let tid = ipc::thread_object_tid(&s.reg, obj)
             .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
         if let Some(t) = tid {
             if let Some(n) = thread::user_name(t) {
@@ -206,7 +206,7 @@ impl KernelMachine {
     /// `read_cpu` for a process handle: the CPU time of each of its live threads. A frame of its own (KT13).
     #[inline(never)]
     fn read_process(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
-        let Ok((pid, ..)) = ipc::process_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
+        let Ok((pid, ..)) = ipc::process_cpu_info(&s.reg, handles, h, Rights::INSPECT) else {
             return;
         };
         if let Some(p) = s.procs.get(&pid) {
@@ -345,7 +345,7 @@ fn map_info_call(a: [u64; 6]) -> Reply {
         let mut machine = KernelMachine::default();
         let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
-            objs: &mut s.objs,
+            objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
             procs: &mut s.procs,
             spaces: held,
             me,
@@ -437,7 +437,7 @@ fn range_section<R>(
         let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
-            objs: &mut s.objs,
+            objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
             procs: &mut s.procs,
             spaces: &mut held,
             me,
@@ -611,7 +611,7 @@ fn reclaim_in<R>(
     };
     let mut mem = crate::vmofam::Session::local();
     let mut ctx = ksys::PCtx {
-        objs: &mut s.objs,
+        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: &mut held,
         me: 0,
@@ -925,7 +925,7 @@ fn large_section_asking<R>(
         let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
-            objs: &mut s.objs,
+            objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
             procs: &mut s.procs,
             spaces: &mut held,
             me,
@@ -1043,7 +1043,7 @@ fn in_spaces<R>(
     let mut machine = KernelMachine::default();
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
-        objs: &mut s.objs,
+        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: held,
         me,
@@ -1216,7 +1216,7 @@ fn map_slice_in(
 ) -> Result<bool, Status> {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
-        objs: &mut s.objs,
+        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: held,
         me,
@@ -1271,7 +1271,7 @@ fn map_final_in(
     }
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
-        objs: &mut s.objs,
+        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: held,
         me,
@@ -1312,7 +1312,7 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
             let mut held = AsLocks::one(s, call.tpid);
             let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
-                objs: &mut s.objs,
+                objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
                 procs: &mut s.procs,
                 spaces: &mut held,
                 me,
@@ -1377,7 +1377,7 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
             let mut held = AsLocks::one(s, call.tpid);
             let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
-                objs: &mut s.objs,
+                objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
                 procs: &mut s.procs,
                 spaces: &mut held,
                 me,
@@ -1527,7 +1527,7 @@ fn proc_call_in(
 ) -> Reply {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
-        objs: &mut s.objs,
+        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: held,
         me,
@@ -1707,7 +1707,7 @@ fn copy_section<R>(f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMac
         let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::local();
         let mut ctx = ksys::PCtx {
-            objs: &mut s.objs,
+            objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
             procs: &mut s.procs,
             spaces: &mut held,
             me,
@@ -1900,7 +1900,7 @@ pub(super) fn process_kill(a: [u64; 6]) -> Reply {
     let code = a[1] as i32;
     let (tpid, me) = locked_state(|s| -> Result<(u64, u64), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let tpid = ksys::kill_target(&s.objs, &s.procs, me, ph).map_err(|e| (e, None, None))?;
+        let tpid = ksys::kill_target(&s.reg, &s.procs, me, ph).map_err(|e| (e, None, None))?;
         Ok((tpid, me))
     })?;
     if tpid == me {
@@ -1920,8 +1920,14 @@ pub(super) fn process_stop(a: [u64; 6], stop: bool) -> Reply {
     let ph = Handle(a[0]);
     let tpid = locked_state(|s| -> Result<u64, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let tpid = ksys::stop_target(&mut s.objs, &mut s.procs, me, ph, stop)
-            .map_err(|e| (e, None, None))?;
+        let tpid = ksys::stop_target(
+            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            &mut s.procs,
+            me,
+            ph,
+            stop,
+        )
+        .map_err(|e| (e, None, None))?;
         // (KSC2: the process's word moves after the mark, which `stop_target` made; a stop kicks the harts that run a thread of it, a resume none)
         if let Some(p) = s.procs.get(&tpid) {
             if stop {
@@ -2017,7 +2023,7 @@ fn thread_spawn_steps(
                                                       // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
     let rec = spawn_record_in(s, me, a)?;
-    let mut held = match ksys::spawn_target(&s.objs, &s.procs, me, a[0]) {
+    let mut held = match ksys::spawn_target(&s.reg, &s.procs, me, a[0]) {
         Some(t) => AsLocks::one(s, t),
         // (the call refuses the handle with the same lookup, before it reaches a space)
         None => AsLocks::none(),
@@ -2639,7 +2645,7 @@ pub(super) fn thread_target(
     h: u64,
     need: Rights,
 ) -> Result<(Tid, u64), ReplyErr> {
-    ksys::thread_target(&s.objs, &s.procs, s.parts, me, thread::current(), h, need)
+    ksys::thread_target(&s.reg, &s.procs, s.parts, me, thread::current(), h, need)
         .map_err(|e| (e, None, None))
 }
 
@@ -2651,7 +2657,7 @@ pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let (tid, prio, flags) = ksys::thread_set_sched_target(
-            &s.objs,
+            &s.reg,
             &s.procs,
             &mut kmem::lazy_jobs(),
             me,
@@ -2691,7 +2697,7 @@ pub(super) fn job_set_sched(a: [u64; 6]) -> Reply {
 #[inline(never)]
 fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::JobId, Status> {
     // (the handle before the ledger: OBJ comes before the ledger's gate, so the call enters the ledger's gate for its change alone)
-    let job = ksys::job_set_sched(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, a)?;
+    let job = ksys::job_set_sched(&s.reg, &s.procs, &mut kmem::lazy_jobs(), me, a)?;
     let mut jobs_g = kmem::jobs();
     thread::job_sched().sync_budgets(jobs_g.parts().jobs);
     Ok(job)
@@ -2729,7 +2735,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
     let (mut walk, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let (walk, me_inside) =
-            ksys::job_kill_begin(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, Handle(a[0]))
+            ksys::job_kill_begin(&s.reg, &s.procs, &mut kmem::lazy_jobs(), me, Handle(a[0]))
                 .map_err(|e| (e, None, None))?;
         Ok((walk, me_inside, me))
     })?;
@@ -2739,7 +2745,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
     // end, which gives back the use of the job the walk stands on)
     while let Some(pid) = locked_state(|s| {
         ksys::job_kill_next(
-            &s.objs,
+            &s.reg,
             &s.procs,
             &mut kmem::lazy_jobs(),
             me,

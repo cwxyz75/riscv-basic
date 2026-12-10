@@ -11,11 +11,15 @@ mod plain {
     use super::common::{Rng, SEEDS, STEPS};
 
     use kcore::handle::HandleTable;
-    use kcore::ipc::{self, Kobjs};
+    use kcore::ipc::{self};
     use kcore::object::{ObjId, CLOSE_JOB_EXC, CLOSE_PAGER};
 
     /// The oracle: every watched end (by tag) whose peer has gone, as a scan of what the owner keeps.
-    fn scan(reg: &Kobjs, table: &HandleTable, owned: &[(u64, abi::Handle)]) -> Vec<u64> {
+    fn scan(
+        reg: &kcore::object::Registry<kcore::ipc::KObj>,
+        table: &HandleTable,
+        owned: &[(u64, abi::Handle)],
+    ) -> Vec<u64> {
         let mut v: Vec<u64> = owned
             .iter()
             .filter(|(_, h)| ipc::channel_peer_closed(reg, table, *h))
@@ -27,7 +31,8 @@ mod plain {
 
     fn run(seed: u64) {
         let mut rng = Rng::new(seed);
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let mut table = HandleTable::new(512);
         // the owner's watched ends (kernel ends, kept in `table`) with their tags, and the user ends it handed out
         let mut owned: Vec<(u64, abi::Handle)> = Vec::new();
@@ -101,7 +106,8 @@ mod plain {
     /// A watch is refused on an end that is not a live channel, or whose peer has gone already, or that is watched; nothing changes then.
     #[test]
     fn a_watch_is_refused_where_it_means_nothing() {
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let mut table = HandleTable::new(16);
         let (k, u) = ipc::channel_create(&mut reg, &mut table).unwrap();
         let ev = ipc::event_create(&mut reg, &mut table).unwrap();
@@ -142,7 +148,8 @@ mod plain {
     /// An end that is not watched, or whose watch ended with it, counts nothing; a watched end's peer destroyed by the sweep counts once.
     #[test]
     fn the_sweep_counts_a_death_once() {
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let mut table = HandleTable::new(64);
         // a watched kernel end whose user end is only reachable from a cycle
         let (k, u) = ipc::channel_create(&mut reg, &mut table).unwrap();
@@ -189,7 +196,8 @@ mod concurrent {
     use shuttle::thread;
 
     fn model() {
-        let reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let Nonereg = own_reg.cx();
         let shared = reg.shared().clone();
         // two watched survivors; the word of each is what the owner's scan reads
         let words = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);

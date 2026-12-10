@@ -228,7 +228,7 @@ fn thread_spawn_target_section<M: PhysMem>(
     a: [u64; 6],
     rec: &SpawnRecord,
 ) -> Result<Spawn, Status> {
-    let mut target = match crate::spawn_target(&us.objs, &us.procs, me, a[0]) {
+    let mut target = match crate::spawn_target(&us.reg, &us.procs, me, a[0]) {
         Some(t) => crate::Spaces::one(&us.procs, t),
         None => crate::Spaces::none(),
     };
@@ -336,7 +336,13 @@ fn spawn_room_or_undo(
     made: Option<(Handle, ObjId)>,
 ) -> Result<Option<kcore::fbox::FBox<crate::exception::ExcRoom>>, Status> {
     spawn_room(us, jobs, args.tpid, made.is_none()).inspect_err(|_| {
-        let UserState { objs, procs, .. } = us;
+        let UserState {
+            reg: objs_reg,
+            sec: objs_sec,
+            procs,
+            ..
+        } = us;
+        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         undo_spawn(made, procs, objs, jobs, (me, args.tjob));
     })
 }
@@ -363,7 +369,12 @@ fn room_back(
     room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
 ) {
     if let Some(r) = room {
-        crate::exception::room_release(&mut us.objs, &mut us.ktable, jobs, r);
+        crate::exception::room_release(
+            &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+            &mut us.ktable,
+            jobs,
+            r,
+        );
     }
 }
 
@@ -549,7 +560,7 @@ fn spawn_checks(
 fn spawn_target(us: &UserState, me: u64, h: u64) -> Result<u64, Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     let (_, tpid, _, _) =
-        ipc::process_of(&us.objs, &caller.handles, Handle(h), ProcessRights::THREADS)?;
+        ipc::process_of(&us.reg, &caller.handles, Handle(h), ProcessRights::THREADS)?;
     Ok(tpid)
 }
 
@@ -692,7 +703,13 @@ fn spawn_object(
     if args.flags & abi::spawn::DETACHED != 0 {
         return Ok(None);
     }
-    let UserState { objs, procs, .. } = us;
+    let UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        procs,
+        ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
     // (AC4: the thread's object is charged to the job the thread is, the target process's, not the caller's)
     match ipc::thread_object_create_in(
@@ -723,7 +740,13 @@ fn spawn_stack<M: PhysMem>(
     made: Option<(Handle, ObjId)>,
 ) -> Result<crate::SpawnStack, Status> {
     let (tpid, tjob, stack_len) = (args.tpid, args.tjob, args.stack_len);
-    let UserState { objs, procs, .. } = us;
+    let UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        procs,
+        ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let t = procs.get_mut(&tpid).expect("target exists");
     match stack_map((t, spaces.get_mut(tpid)), mem, (region, stack_len)) {
         Ok(vmo) => Ok(crate::SpawnStack {
@@ -898,7 +921,7 @@ fn spawn_start(
     let token = new_start(us, tpid, args.entry, top, args.arg, made.map(|(_, o)| o));
     fill_start(us, token, args, stack, lib_base);
     if let (true, Some((_, o))) = (args.flags & abi::spawn::SUSPENDED != 0, made) {
-        ipc::thread_set_suspended(&mut us.objs, o, true);
+        ipc::thread_set_suspended(&mut us.objs(), o, true);
     }
     fill_image(image, (args.entry, top, args.arg, args.tp, 0), lib_base);
     token
@@ -1105,7 +1128,7 @@ fn start_lib_and_commit<M: PhysMem>(
 fn start_process(us: &UserState, me: u64, h: u64) -> Result<u64, Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     let (_, tpid, _, _) =
-        ipc::process_of(&us.objs, &caller.handles, Handle(h), ProcessRights::START)?;
+        ipc::process_of(&us.reg, &caller.handles, Handle(h), ProcessRights::START)?;
     Ok(tpid)
 }
 
@@ -1152,7 +1175,7 @@ fn start_target(us: &UserState, me: u64, a: &[u64; 6], tpid: u64) -> Result<(), 
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     if !no_bootstrap {
         ipc::resolve(
-            &us.objs,
+            &us.reg,
             &caller.handles,
             Handle(a[3]),
             Some(abi::info::kind::CHANNEL),
@@ -1256,7 +1279,13 @@ fn start_commit<M: PhysMem>(
     a: &[u64; 6],
     (lib, span): (crate::LibRange, u64),
 ) -> Result<(), Status> {
-    let UserState { procs, objs, .. } = us;
+    let UserState {
+        procs,
+        reg: objs_reg,
+        sec: objs_sec,
+        ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     if a[5] & abi::start_features::NO_BOOTSTRAP != 0 {
         // (OD238: no channel moves and no handle is inserted; the table is the clone's, or empty)
         let target = procs.get_mut(&tpid).expect("target exists");
@@ -1373,18 +1402,11 @@ pub fn thread_suspend(
     h: u64,
     blocked: impl FnOnce(kcore::sched::Tid) -> bool,
 ) -> Result<(kcore::sched::Tid, bool), Status> {
-    let (tid, pid) = crate::thread_target(
-        &us.objs,
-        &us.procs,
-        us.parts,
-        me,
-        current,
-        h,
-        Rights::MANAGE,
-    )?;
+    let (tid, pid) =
+        crate::thread_target(&us.reg, &us.procs, us.parts, me, current, h, Rights::MANAGE)?;
     let blocked = blocked(tid);
     let parts = us.parts;
-    let objs = &mut us.objs;
+    let objs = &mut us.objs();
     let raise = part_suspend(parts, tid, pid, blocked, &mut |o, on| {
         ipc::thread_set_suspended(objs, o, on)
     })?;
@@ -1432,17 +1454,10 @@ pub fn thread_resume(
     current: kcore::sched::Tid,
     h: u64,
 ) -> Result<(kcore::sched::Tid, bool), Status> {
-    let (tid, pid) = crate::thread_target(
-        &us.objs,
-        &us.procs,
-        us.parts,
-        me,
-        current,
-        h,
-        Rights::MANAGE,
-    )?;
+    let (tid, pid) =
+        crate::thread_target(&us.reg, &us.procs, us.parts, me, current, h, Rights::MANAGE)?;
     let parts = us.parts;
-    let objs = &mut us.objs;
+    let objs = &mut us.objs();
     let r = part_resume(parts, tid, pid, &mut |o, on| {
         ipc::thread_set_suspended(objs, o, on)
     })?;
@@ -1484,7 +1499,7 @@ pub fn part_resume(
 /// The thread `tid` of `pid` reached the return to user mode: does it park (and has SUSPENDED risen)? Called by the thread itself.
 pub fn thread_at_return(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> AtReturn {
     let parts = us.parts;
-    let objs = &mut us.objs;
+    let objs = &mut us.objs();
     // (SUSPENDED rises inside the thread's own hold, as `part_suspend`'s does)
     crate::part::with_thread(parts, tid, |t| {
         let r = t.suspend_mut()?.return_to_user();
@@ -1502,7 +1517,7 @@ pub fn thread_at_return(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) ->
 /// The thread is about to block in a call with a suspend pending and SUSPENDED not yet up: it has stopped where it is.
 pub fn thread_blocks(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> bool {
     let parts = us.parts;
-    let objs = &mut us.objs;
+    let objs = &mut us.objs();
     crate::part::with_thread(parts, tid, |t| {
         let raise = t.suspend_mut()?.blocks();
         if raise {
@@ -1546,15 +1561,8 @@ pub fn thread_state_target(
         // (a thread cannot read its own registers: it is running)
         return Err(Status::BadState);
     }
-    let (tid, pid) = crate::thread_target(
-        &us.objs,
-        &us.procs,
-        us.parts,
-        me,
-        current,
-        h,
-        Rights::MANAGE,
-    )?;
+    let (tid, pid) =
+        crate::thread_target(&us.reg, &us.procs, us.parts, me, current, h, Rights::MANAGE)?;
     let ok = us
         .with_suspend(tid, |s| s.stopped() && !(write && !s.parked()))
         .ok_or(Status::BadState)?;
@@ -1584,12 +1592,12 @@ pub fn thread_registered_by_spawner(us: &mut UserState, tid: kcore::sched::Tid, 
         crate::exception::room_install(us, tid, room, sp.obj);
     }
     if let Some(o) = sp.obj {
-        ipc::thread_set_tid(&mut us.objs, o, tid);
+        ipc::thread_set_tid(&mut us.objs(), o, tid);
         if sp.suspended {
             // (inside the thread's own hold and only while it is still stopped: a sibling that already resumed it through the handle has lowered the word, and a
             // late raise would leave SUSPENDED up on a running thread)
             let parts = us.parts;
-            let objs = &mut us.objs;
+            let objs = &mut us.objs();
             crate::part::with_thread(parts, tid, |t| {
                 if t.suspend().is_some_and(|s| s.active()) {
                     ipc::thread_set_suspended(objs, o, true);

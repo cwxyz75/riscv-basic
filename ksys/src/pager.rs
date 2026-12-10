@@ -52,7 +52,7 @@ fn pager_room(
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     // (both kinds in one payer: the pager and its channel are charged to it, T329)
     let payer = crate::payer_admit(
-        &us.objs,
+        &us.reg,
         &caller.handles,
         caller.job,
         jobs,
@@ -82,12 +82,14 @@ fn pager_make(
 ) -> Result<(u64, u64), Status> {
     let id = us.next_pager;
     let UserState {
-        objs,
+        reg: objs_reg,
+        sec: objs_sec,
         ktable,
         procs,
         pagers,
         ..
     } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let mut q = Quota::new(jobs, payer);
     let (kernel_end, user_end) = request_channel(objs, ktable, &mut q, id)?;
     let handles = procs
@@ -167,8 +169,8 @@ fn range<M: PhysMem>(
     a: &[u64; 6],
 ) -> Result<(u64, u64, u64, u64), Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let pager = ipc::pager_of(&us.objs, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
-    let vmo = ipc::vmo_of(&us.objs, &caller.handles, Handle(a[1]), Rights::NONE)?;
+    let pager = ipc::pager_of(&us.reg, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
+    let vmo = ipc::vmo_of(&us.reg, &caller.handles, Handle(a[1]), Rights::NONE)?;
     let (offset, length) = (a[2], a[3]);
     if !offset.is_multiple_of(4096) || !length.is_multiple_of(4096) || length == 0 {
         return Err(Status::InvalidArgs);
@@ -326,7 +328,7 @@ fn supply_args<M: PhysMem>(
 ) -> Result<(u64, u64, u64, u64, u64, u64), Status> {
     // (the source's handle is looked at before `range`'s section, OSP4 part 2: `OBJ` before `VMO`; its error still comes after `range`'s)
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let src = ipc::vmo_of(&us.objs, &caller.handles, Handle(a[4]), Rights::WRITE);
+    let src = ipc::vmo_of(&us.reg, &caller.handles, Handle(a[4]), Rights::WRITE);
     let (pager, vmo, first, count) = range(us, mem, me, a)?;
     let src = src?;
     let soffset = a[5];
@@ -393,14 +395,20 @@ pub fn pager_destroyed<M: PhysMem>(
     p: ipc::PagerObj,
 ) {
     pager_gone(us, mem, p.id);
-    let UserState { objs, ktable, .. } = us;
+    let UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        ktable,
+        ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let _ = ktable.close(objs, p.end);
 }
 
 /// The kernel's end of live pager `pager`'s request channel: in the pager's object, read under its lock (OSP5 item 4), the object found by the pager's id.
 /// `None` for a pager that is gone (dead or destroyed: nothing is written to it any more).
 pub fn pager_end(us: &UserState, pager: u64) -> Option<Handle> {
-    ipc::pager_end(&us.objs, us.pagers.object(pager)?)
+    ipc::pager_end(&us.reg, us.pagers.object(pager)?)
 }
 
 /// A pager is dead: the waits for its pages fail, and if it was a swap area (T324) its I/O is undone and its window unpinned (`swap::swap_died`).
@@ -421,34 +429,50 @@ pub fn pager_flush<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, p
         swap_flush(us, mem, pager, end);
         return;
     }
-    loop {
-        let Some(r) = us.pagers.unsent(pager) else {
-            return;
-        };
-        let UserState {
-            objs,
-            ktable,
-            pagers,
-            ..
-        } = us;
-        let Some((_, key)) = mem.fam(r.vmo).vmos.pager_of(r.vmo) else {
-            pagers.sent(pager); // (its VMO is gone: nobody can need the page)
-            continue;
-        };
-        mem.end(); // (OBJ comes before the family: the channel is taken with no section open)
-        if ipc::channel_peer_closed(objs, ktable, end) {
-            pager_gone(us, mem, pager);
+    while let Some(r) = us.pagers.unsent(pager) {
+        if !flush_one(us, mem, (pager, end), r) {
             return;
         }
-        let mut msg = Vec::new();
-        for w in [key, r.page.saturating_mul(4096), 4096, abi::pager::READ, 0] {
-            msg.extend_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// One unsent request of `pager_flush`, written on the pager's channel: whether to go on with the next (`false`: the pager went, or the channel is full and
+/// the request stays pending). A frame of its own (KT13).
+#[inline(never)]
+fn flush_one<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    (pager, end): (u64, Handle),
+    r: kcore::pager::Request,
+) -> bool {
+    let UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        ktable,
+        pagers,
+        ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
+    let Some((_, key)) = mem.fam(r.vmo).vmos.pager_of(r.vmo) else {
+        pagers.sent(pager); // (its VMO is gone: nobody can need the page)
+        return true;
+    };
+    mem.end(); // (OBJ comes before the family: the channel is taken with no section open)
+    if ipc::channel_peer_closed(objs, ktable, end) {
+        pager_gone(us, mem, pager);
+        return false;
+    }
+    let mut msg = Vec::new();
+    for w in [key, r.page.saturating_mul(4096), 4096, abi::pager::READ, 0] {
+        msg.extend_from_slice(&w.to_le_bytes());
+    }
+    match ipc::channel_write_in(objs, ktable, end, &msg, &[], mem.ledger()) {
+        Ok(()) => {
+            pagers.sent(pager);
+            true
         }
-        match ipc::channel_write_in(objs, ktable, end, &msg, &[], mem.ledger()) {
-            Ok(()) => pagers.sent(pager),
-            // (full, or the pager's job has no room for the message: the request stays pending and the waiter's wait goes on)
-            Err(_) => return,
-        }
+        // (full, or the pager's job has no room for the message: the request stays pending and the waiter's wait goes on)
+        Err(_) => false,
     }
 }
 
@@ -465,7 +489,7 @@ fn swap_flush<M: PhysMem>(
     for _ in 0..abi::swap::WINDOW_MAX.saturating_mul(4).saturating_add(64) {
         // (the section a step left open (a read begun or found gone, an answer) ends before the channel is taken: OBJ comes first, OSP4 part 2)
         mem.end();
-        if ipc::channel_peer_closed(&us.objs, &us.ktable, end) {
+        if ipc::channel_peer_closed(&us.reg, &us.ktable, end) {
             pager_gone(us, mem, area);
             return;
         }
@@ -529,7 +553,13 @@ fn write_request<M: PhysMem>(
     end: abi::Handle,
     msg: &[u8; 40],
 ) -> bool {
-    let UserState { objs, ktable, .. } = us;
+    let UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        ktable,
+        ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     ipc::channel_write_in(objs, ktable, end, msg, &[], mem.ledger()).is_ok()
 }
 
@@ -606,7 +636,7 @@ pub fn pager_wait_begin<M: PhysMem>(
     mem.end();
     // a pager whose channel has no reader is dead, whether or not it has anything to write
     if let Some(end) = pager_end(us, need.pager) {
-        if ipc::channel_peer_closed(&us.objs, &us.ktable, end) {
+        if ipc::channel_peer_closed(&us.reg, &us.ktable, end) {
             pager_gone(us, mem, need.pager);
             return Err(Status::PeerClosed);
         }
@@ -632,14 +662,19 @@ pub fn closed_pagers_scan(us: &UserState) -> Vec<u64> {
 
 /// Has pager object `o`'s request channel lost its reader?
 fn end_closed(us: &UserState, o: kcore::object::ObjId) -> bool {
-    ipc::pager_end(&us.objs, o).is_some_and(|h| ipc::channel_peer_closed(&us.objs, &us.ktable, h))
+    ipc::pager_end(&us.reg, o).is_some_and(|h| ipc::channel_peer_closed(&us.reg, &us.ktable, h))
 }
 
 /// The request channel of a pager lost its reader (its user end's last handle went): the pager is dead and every wait for its pages fails.
 /// The kernel calls this after objects were destroyed. ORG1: the registry counts the deaths of watched peers (`Shared::dead_peers_take`), so a notify costs
 /// one swap when none died, and a look at every pager's channel (as `closed_pagers_scan`) when some did.
 pub fn reap_closed_channels<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>) {
-    if us.objs.shared().dead_peers_take(kcore::object::CLOSE_PAGER) == 0 {
+    if us
+        .objs()
+        .shared()
+        .dead_peers_take(kcore::object::CLOSE_PAGER)
+        == 0
+    {
         return;
     }
     // (one at a time, so that no list is made: this runs where nothing may be refused)
@@ -805,7 +840,13 @@ pub fn pager_send_notices<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAcces
         let Some(n) = n else { continue };
         mem.end(); // (the notice's section ends before its channel is taken: OBJ comes first)
         let end = pager_end(us, n.pager);
-        let UserState { objs, ktable, .. } = us;
+        let UserState {
+            reg: objs_reg,
+            sec: objs_sec,
+            ktable,
+            ..
+        } = us;
+        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         let sent = end.is_some_and(|end| {
             if ipc::channel_peer_closed(objs, ktable, end) {
                 return false;

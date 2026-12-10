@@ -9,7 +9,7 @@ pub(super) fn signals_now(h: Handle) -> Result<u32, Status> {
     with_state(|s| {
         let pid = s.pid_of(thread::current()).ok_or(Status::BadState)?;
         let p = s.procs.get(&pid).ok_or(Status::BadState)?;
-        ipc::signals_of(&s.objs, &p.handles, h)
+        ipc::signals_of(&s.reg, &p.handles, h)
     })
 }
 
@@ -33,7 +33,7 @@ fn port_obj_of(h: Handle) -> Option<kcore::object::ObjId> {
         let pid = caller_pid(s).ok()?;
         let p = s.procs.get(&pid)?;
         ipc::resolve(
-            &s.objs,
+            &s.reg,
             &p.handles,
             h,
             Some(abi::info::kind::PORT),
@@ -48,8 +48,8 @@ fn port_obj_of(h: Handle) -> Option<kcore::object::ObjId> {
 /// went, even this thread's own) must still pass it on (L21b). By the port's identity, not through a handle: the handle may be gone by now.
 pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
     locked_state(|s| {
-        if ipc::is_kind(&s.objs, obj, abi::info::kind::PORT) {
-            s.objs.settle_port(obj);
+        if ipc::is_kind(&s.objs(), obj, abi::info::kind::PORT) {
+            s.objs().settle_port(obj);
         }
     });
 }
@@ -59,12 +59,12 @@ pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
 pub(super) fn admit_caller() -> Result<(), ReplyErr> {
     locked_state(|s| {
         let me = thread::current();
-        if s.objs.obs_rec_of(me).is_some() {
+        if s.objs().obs_rec_of(me).is_some() {
             return Ok(());
         }
-        s.objs.obs_admit(me).map_err(|_| Status::NoMemory)?;
+        s.objs().obs_admit(me).map_err(|_| Status::NoMemory)?;
         // (OSP4 part 3: the record cached in the thread's own, for the hot calls' registrations, `user::hot`; the section that admits writes it)
-        thread::set_obs_rec(me, s.objs.obs_rec_of(me));
+        thread::set_obs_rec(me, s.objs().obs_rec_of(me));
         Ok(())
     })
     .map_err(|e| (e, None, None))
@@ -82,9 +82,11 @@ fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> thread::Register
             table: kcore::hview::Lookup::id(&*p.handles),
             handle: h.0,
         };
-        match ipc::resolve(&s.objs, &p.handles, h, None, abi::rights::Rights::NONE).map(|r| r.id) {
+        match ipc::resolve(&s.reg, &p.handles, h, None, abi::rights::Rights::NONE).map(|r| r.id) {
             // (a port's READABLE follows what it binds: its own stored word does, kept by every binding's settle)
-            Ok(obj) => match s.objs.obs_register(thread, obj, kind, via) {
+            Ok(obj) => match kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec)
+                .obs_register(thread, obj, kind, via)
+            {
                 Ok(true) => thread::Registered::Yes,
                 // (the predicate holds already, or the object went: the look is made again, no sleep)
                 Ok(false) => thread::Registered::Met,
@@ -185,7 +187,7 @@ pub(super) fn object_wait(a: [u64; 6]) -> Reply {
             || register_wait(me, h, mask),
             deadline,
         );
-        locked_state(|s| s.objs.obs_forget(me));
+        locked_state(|s| s.objs().obs_forget(me));
         if let Some(s) = met {
             return ksys::object_wait_report(Ok(s), &w, take_interrupt);
         }
@@ -854,7 +856,7 @@ fn port_block(h: Handle, deadline: u64) -> Result<(), ReplyErr> {
         || register_poll_wait(me, h),
         deadline,
     );
-    locked_state(|s| s.objs.obs_forget(me));
+    locked_state(|s| s.objs().obs_forget(me));
     if let Some(port) = port {
         touch_port_obj(port); // (the wake may have been the baton: it is passed on whatever the poll does, and whatever became of the handle)
     }
@@ -971,7 +973,7 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
                 || register_call_wait(me, call.ch, call.txid),
                 call.deadline,
             );
-            locked_state(|s| s.objs.obs_forget(me));
+            locked_state(|s| s.objs().obs_forget(me));
         }
         let mut deferred = None;
         // (OSP4 part 3, review m4: nothing to take before the deadline: the reply the wait saw was taken or is held by another read of the end (a hot read,

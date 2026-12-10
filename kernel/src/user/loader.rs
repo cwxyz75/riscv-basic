@@ -151,7 +151,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         let made = (built.is_ok() && s.procs.len() < s.backstops.processes)
             .then(|| {
                 ipc::process_object_create_own_in(
-                    &mut s.objs,
+                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
                     &mut s.ktable,
                     false,
                     &mut ipc::Quota::new(
@@ -168,8 +168,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             .alloc()
             .expect("a CPU clock record for the first process");
         if let Some((handle, obj, _)) = made {
-            ipc::process_set_kernel_hold(&mut s.objs, obj, handle);
-            ipc::process_set_clock(&mut s.objs, obj, clock);
+            ipc::process_set_kernel_hold(&mut s.objs(), obj, handle);
+            ipc::process_set_clock(&mut s.objs(), obj, clock);
         }
         (made, s.asids.alloc(), s.first_handle_gen, clock)
     });
@@ -226,7 +226,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     kcore::vmofam::MemAccess::end(&mut mem);
     let made = with_state(|s| -> bool {
         let Ok((kernel_end, process_end)) = ipc::channel_create_in(
-            &mut s.objs,
+            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
             &mut s.ktable,
             &mut ipc::Quota::new(
                 &mut crate::kmem::lazy_jobs(),
@@ -235,21 +235,29 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         ) else {
             // (the process will not start: the kernel's hold on its object goes, and the object with it)
             if let Some(obj) = process.obj {
-                if let Some(h) = ipc::process_take_kernel_hold(&mut s.objs, obj) {
-                    let _ = s.ktable.close(&mut s.objs, h);
+                if let Some(h) = ipc::process_take_kernel_hold(
+                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    obj,
+                ) {
+                    let _ = s
+                        .ktable
+                        .close(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), h);
                 }
             }
             return false;
         };
         let entry = s
             .ktable
-            .remove_for_transfer(&mut s.objs, process_end)
+            .remove_for_transfer(
+                &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                process_end,
+            )
             .expect("a fresh handle can be transferred");
         // (the table is the process's own, a local no one else can reach yet: no lock)
         process.kernel_end = Some(kernel_end);
         let table = process.handles.owned_table();
         let first = table
-            .insert(&mut s.objs, entry.obj, entry.rights)
+            .insert(&mut s.objs(), entry.obj, entry.rights)
             .expect("an empty table has room");
         assert_eq!(
             first,
@@ -308,11 +316,11 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             kmem::job_heads().obj(JobId::ROOT).is_some(),
             "the root job's object is made in `fresh_state`"
         );
-        kcore::ipc::job_direct_up(&mut s.objs, kmem::job_heads(), JobId::ROOT)
+        kcore::ipc::job_direct_up(&mut s.objs(), kmem::job_heads(), JobId::ROOT)
             .expect("the root job's object is the kernel's for good");
         ksys::put_process(&mut s.procs, pid, process);
         // (the root job has a process now: its object's NO_PROCESSES falls, T308)
-        kcore::ipc::sync_job_signals(&mut s.objs, &mut kmem::lazy_jobs(), JobId::ROOT);
+        kcore::ipc::sync_job_signals(&mut s.objs(), &mut kmem::lazy_jobs(), JobId::ROOT);
         let room = s
             .reserve_thread(pid)
             .expect("memory for the first thread's record");

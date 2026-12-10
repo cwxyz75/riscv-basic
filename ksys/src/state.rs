@@ -89,7 +89,10 @@ pub struct UserState {
     // ready list, `TIMERQ` for the timers; what has no owner stays under the residual lock of the epic that removes it (OSP2 to OSP6). OSP5 item 4 gave three
     // their owners: a pager's request-channel end is in its object (`ipc::PagerObj`), a job's exception channel in its job's record (`kcore::job::Jobs`), and
     // the owner of each interrupt source is a word read with no lock (`irq_owners`). Accessors: `objects`, `objects_mut`, `timers`, `timers_mut`.
-    pub objs: Kobjs,
+    pub reg: kcore::object::Registry<kcore::ipc::KObj>,
+    /// The answer the sections under `OBJ0` collect in (ORG1, LA3 K22): one for the one holder of the lock, never the registry's. Reached with the registry as
+    /// `objs()`, an `ObjsCx` whose methods keep the registry's names; a converted call (ORG4) brings its own answer.
+    pub sec: kcore::observe::Section,
     /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object and IPC ones live in the registry.
     pub backstops: kcore::limits::Backstops,
     /// Pagers (each with its object, which keeps its request channel's kernel end: `ipc::PagerObj`) and the threads waiting for their pages (MM9).
@@ -176,10 +179,10 @@ impl UserState {
     /// Start a sweep with its roots to be shaded a process table per slice (T206; `sweep_slice` does it): false if one runs.
     pub fn sweep_start(&mut self) -> bool {
         // (T335 F: no list of roots is made: the walk is a cursor by process id, so a sweep allocates nothing and the kill of a process cannot be refused for it)
-        if self.objs.sweep_active() {
+        if self.objs().sweep_active() {
             return false;
         }
-        if !self.objs.sweep_begin_pending() {
+        if !self.objs().sweep_begin_pending() {
             return false;
         }
         self.root_scan_next = 0;
@@ -195,79 +198,86 @@ impl UserState {
     /// `remove_for_transfer`).
     pub fn sweep_slice(&mut self, budget: usize) -> kcore::object::SweepStep {
         // (T206, ORG1: what an earlier slice left owed is on the list of the thread that runs this, paid first, a bounded number per slice)
-        if !self.objs.release_step(kcore::object::RELEASE_UNITS) {
+        if !self.objs().release_step(kcore::object::RELEASE_UNITS) {
             return kcore::object::SweepStep::More;
         }
-        if self.objs.sweep_active() && self.objs.roots_are_pending() {
+        if self.objs().sweep_active() && self.objs().roots_are_pending() {
             if let Some(tag) = self.sweep_grace {
                 if !klock::kdomain::grace_over(tag) {
                     return kcore::object::SweepStep::More;
                 }
                 self.sweep_grace = None;
             }
-            // (T206: at most `budget` slots of one table per slice, the cursor kept between slices; a table with thousands of slots is not one section)
-            match self
-                .procs
-                .range(self.root_scan_next..)
-                .next()
-                .map(|(&p, _)| p)
-            {
-                Some(pid) => {
-                    // (the slot offset belongs to the process it was made for: `root_scan_next` names that process while its table is part-way; if it went between
-                    // slices, the next process starts at its first slot)
-                    let from = if pid == self.root_scan_next {
-                        self.root_cursor
-                    } else {
-                        0
-                    };
-                    let len = self
-                        .procs
-                        .get(&pid)
-                        .map_or(0, |q| q.handles.with_table(|t| t.slot_count()));
-                    let to = len.min(from.saturating_add(budget));
-                    if let Some(q) = self.procs.get(&pid) {
-                        // (under the table's lock: a handle inserted meanwhile shades its object itself, SW1)
-                        q.handles.with_table(|t| {
-                            for o in t.objects_in(from, to) {
-                                self.objs.shade(o);
-                            }
-                        });
-                    }
-                    if to >= len {
-                        self.root_scan_next = pid.saturating_add(1);
-                        self.root_cursor = 0;
-                    } else {
-                        self.root_scan_next = pid;
-                        self.root_cursor = to;
-                    }
-                }
-                None => {
-                    // (the kernel's own table: `u64::MAX`, which no process id is, owns the offset)
-                    let from = if self.root_scan_next == u64::MAX {
-                        self.root_cursor
-                    } else {
-                        0
-                    };
-                    self.root_scan_next = u64::MAX;
-                    let len = self.ktable.slot_count();
-                    let to = len.min(from.saturating_add(budget));
-                    for o in self.ktable.objects_in(from, to) {
-                        self.objs.shade(o);
-                    }
-                    if to >= len {
-                        self.root_cursor = 0;
-                        // (JBO1: the kernel's own references, the last roots: the root job's object, and each job object its structure reference holds,
-                        // a job with a process or a live child job object; a bounded walk of the heads, `MAX_JOBS`, after every table)
-                        self.shade_kernel_held();
-                        self.objs.sweep_roots_done();
-                    } else {
-                        self.root_cursor = to;
-                    }
-                }
-            }
+            self.scan_roots(budget);
             return kcore::object::SweepStep::More;
         }
-        self.objs.sweep_step(budget)
+        self.objs().sweep_step(budget)
+    }
+
+    /// One slice of the root scan (`sweep_slice`): the next process's handles, or the kernel's own (its own function: the frame of `sweep_slice` stays under the
+    /// stack bound).
+    #[inline(never)]
+    fn scan_roots(&mut self, budget: usize) {
+        // (T206: at most `budget` slots of one table per slice, the cursor kept between slices; a table with thousands of slots is not one section)
+        match self
+            .procs
+            .range(self.root_scan_next..)
+            .next()
+            .map(|(&p, _)| p)
+        {
+            Some(pid) => {
+                // (the slot offset belongs to the process it was made for: `root_scan_next` names that process while its table is part-way; if it went between
+                // slices, the next process starts at its first slot)
+                let from = if pid == self.root_scan_next {
+                    self.root_cursor
+                } else {
+                    0
+                };
+                let len = self
+                    .procs
+                    .get(&pid)
+                    .map_or(0, |q| q.handles.with_table(|t| t.slot_count()));
+                let to = len.min(from.saturating_add(budget));
+                if let Some(q) = self.procs.get(&pid) {
+                    // (under the table's lock: a handle inserted meanwhile shades its object itself, SW1)
+                    q.handles.with_table(|t| {
+                        for o in t.objects_in(from, to) {
+                            kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec).shade(o);
+                        }
+                    });
+                }
+                if to >= len {
+                    self.root_scan_next = pid.saturating_add(1);
+                    self.root_cursor = 0;
+                } else {
+                    self.root_scan_next = pid;
+                    self.root_cursor = to;
+                }
+            }
+            None => {
+                // (the kernel's own table: `u64::MAX`, which no process id is, owns the offset)
+                let from = if self.root_scan_next == u64::MAX {
+                    self.root_cursor
+                } else {
+                    0
+                };
+                self.root_scan_next = u64::MAX;
+                let len = self.ktable.slot_count();
+                let to = len.min(from.saturating_add(budget));
+                for o in self.ktable.objects_in(from, to) {
+                    kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec).shade(o);
+                }
+                if to >= len {
+                    self.root_cursor = 0;
+                    // (JBO1: the kernel's own references, the last roots: the root job's object, and each job object its structure reference holds,
+                    // a job with a process or a live child job object; a bounded walk of the heads, `MAX_JOBS`, after every table)
+                    self.shade_kernel_held();
+                    self.objs().sweep_roots_done();
+                } else {
+                    self.root_cursor = to;
+                }
+            }
+        }
     }
 
     /// One bounded unit of the collector's work (KSC6, OD297 layer 4; OSP6: the in-flight collector's pass, `kcore::collect::Pass`, whose state is the
@@ -279,18 +289,18 @@ impl UserState {
 
     fn collect_unit_inner(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
         if pass.active() {
-            return Unit::Slice(pass.step(&mut self.objs, budget));
+            return Unit::Slice(pass.step(&mut self.objs(), budget));
         }
         // (OSP6: a whole-graph sweep (MM10) that runs: one begun for leaked references)
-        if self.objs.sweep_active() {
+        if self.objs().sweep_active() {
             return Unit::Slice(self.sweep_slice(budget));
         }
-        if self.objs.pass_wanted() && pass.begin(&mut self.objs) {
+        if self.objs().pass_wanted() && pass.begin(&mut self.objs()) {
             return Unit::Began;
         }
         // (ORG1: what a pass's freeing left owed is on the collector's own list, which `collector::main` pays after the unit)
-        if self.objs.dying().pending() {
-            self.objs.release_step(kcore::object::RELEASE_UNITS);
+        if self.objs().dying().pending() {
+            self.objs().release_step(kcore::object::RELEASE_UNITS);
             return Unit::Release;
         }
         Unit::Idle
@@ -315,12 +325,12 @@ impl UserState {
                 }
             }
             #[cfg(not(feature = "fault-collect-help-whole"))]
-            return Unit::Slice(pass.step(&mut self.objs, budget));
+            return Unit::Slice(pass.step(&mut self.objs(), budget));
         }
-        if self.objs.sweep_active() {
+        if self.objs().sweep_active() {
             return Unit::Slice(self.sweep_slice(budget));
         }
-        if pass.begin(&mut self.objs) {
+        if pass.begin(&mut self.objs()) {
             return Unit::Began;
         }
         Unit::Idle
@@ -331,15 +341,15 @@ impl UserState {
     pub fn sweep_whole(&mut self, pass: &mut kcore::collect::Pass, budget: usize) {
         while pass.active()
             && !matches!(
-                pass.step(&mut self.objs, budget),
+                pass.step(&mut self.objs(), budget),
                 kcore::object::SweepStep::Done(_)
             )
         {}
-        while self.objs.sweep_active()
+        while self.objs().sweep_active()
             && !matches!(self.sweep_slice(budget), kcore::object::SweepStep::Done(_))
         {}
         self.sweep_start();
-        while self.objs.sweep_active()
+        while self.objs().sweep_active()
             && !matches!(self.sweep_slice(budget), kcore::object::SweepStep::Done(_))
         {}
     }
@@ -363,10 +373,10 @@ impl UserState {
     /// table walk before this, or that handle's insert barrier, shaded.
     fn shade_kernel_held(&mut self) {
         if let Some(r) = self.root_job {
-            self.objs.shade(r);
+            kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec).shade(r);
         }
         for o in self.job_heads.held_objects() {
-            self.objs.shade(o);
+            kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec).shade(o);
         }
     }
 }
@@ -403,13 +413,16 @@ impl UserState {
         )
     }
 
-    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
+    #[allow(clippy::large_stack_frames)]
+    // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
+    #[allow(clippy::panic)] // INVARIANT: a failure to get the first room is a failure to start (boot, the tests)
     fn over(
         cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
         parts: &'static dyn crate::part::PartDir,
     ) -> UserState {
         let mut s = UserState {
-            objs: Kobjs::with_cells(cells),
+            reg: kcore::object::Registry::with_cells(cells),
+            sec: kcore::observe::Section::new(),
             procs: crate::ProcTable::new(),
             as_pool: kcore::chunkvec::ChunkVec::new(),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
@@ -445,6 +458,10 @@ impl UserState {
         };
         // (the host tests' worlds and the kernel until it knows its RAM: a few vacant cells; the kernel refills to its process backstop)
         s.fill_as_pool(16);
+        // (WOB2: every registry observes: the section's answer has its room first)
+        if s.objs().obs_enable().is_err() {
+            panic!("the object registry's first room");
+        }
         s
     }
 }
@@ -507,23 +524,28 @@ impl UserState {
 
     /// The object registry, to read (future lock: the object's own `OBJ`, taken through `kcore::ipc::resolve`; the registry's slot map under the lock of the
     /// epic that gives it one).
-    pub fn objects(&self) -> &Kobjs {
-        &self.objs
+    pub fn objects(&self) -> &kcore::object::Registry<kcore::ipc::KObj> {
+        &self.reg
+    }
+
+    /// The registry with the section's answer (ORG1, K22): what the calls take (`&mut s.objs()`). Its methods keep the registry's names.
+    pub fn objs(&mut self) -> Kobjs<'_> {
+        Kobjs::new(&mut self.reg, &mut self.sec)
     }
 
     /// The object registry, to change (future lock: the `OBJ` of each object touched, two in `ObjId` order).
-    pub fn objects_mut(&mut self) -> &mut Kobjs {
-        &mut self.objs
+    pub fn objects_mut(&mut self) -> Kobjs<'_> {
+        self.objs()
     }
 
     /// The registry's timers, to read (future lock: `TIMERQ`, one per hart's queue).
     pub fn timers(&self) -> &kcore::timer::TimerSet {
-        &self.objs.timers
+        &self.reg.timers
     }
 
     /// The registry's timers, to change (future lock: `TIMERQ` of the queue changed).
     pub fn timers_mut(&mut self) -> &mut kcore::timer::TimerSet {
-        &mut self.objs.timers
+        &mut self.reg.timers
     }
 
     // ---- the process table (future lock: `PROCS`, with `HT` below it for a process's handle table) ----
@@ -627,7 +649,7 @@ impl UserState {
         let part = room.fill_with(|| UserPart::new(pid, 0, false, UThread::new(obj, None)));
         self.register_thread(tid, pid, Some(part), None);
         if let Some(o) = obj {
-            kcore::ipc::thread_set_tid(&mut self.objs, o, tid);
+            kcore::ipc::thread_set_tid(&mut self.objs(), o, tid);
         }
         Ok(())
     }
@@ -649,7 +671,12 @@ impl UserState {
         let mut left = left;
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = left.exc_room.take() {
-            crate::exception::room_release(&mut self.objs, &mut self.ktable, jobs, room);
+            crate::exception::room_release(
+                &mut kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec),
+                &mut self.ktable,
+                jobs,
+                room,
+            );
         }
         self.parts.forget(tid);
         Some(left)
@@ -744,8 +771,8 @@ pub fn host_cells() -> alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc:
 
 /// A registry over [`host_cells`] (the host tests' worlds that build their own).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a test world's registry)
-pub fn host_kobjs() -> Kobjs {
-    Kobjs::with_cells(host_cells())
+pub fn host_kobjs() -> kcore::ipc::KOwned {
+    kcore::ipc::KOwned::with(kcore::object::Registry::with_cells(host_cells()))
 }
 
 #[cfg(feature = "host")]

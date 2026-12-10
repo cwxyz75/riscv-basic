@@ -28,15 +28,18 @@ use kcore::pressure::Level;
 use std::collections::{BTreeMap, BTreeSet};
 
 struct World {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     tables: [HandleTable; 2],
 }
 
 impl World {
     fn new(observing: bool) -> World {
-        let mut reg = Kobjs::new();
+        let mut reg = kcore::ipc::KOwned {
+            reg: kcore::object::Registry::new(),
+            sec: kcore::observe::Section::new(),
+        };
         if observing {
-            reg.obs_enable().unwrap();
+            reg.cx().obs_enable().unwrap();
         }
         World {
             reg,
@@ -90,30 +93,40 @@ fn level(n: u8) -> Level {
 fn apply(w: &mut World, op: &Op) -> String {
     let World { reg, tables } = w;
     match op {
-        Op::Chan(t) => format!("{:?}", channel_create(reg, &mut tables[*t])),
-        Op::Sock(t) => format!("{:?}", socket_create(reg, &mut tables[*t])),
-        Op::Event(t) => format!("{:?}", event_create(reg, &mut tables[*t])),
-        Op::Port(t) => format!("{:?}", port_create(reg, &mut tables[*t])),
-        Op::Write(t, h, d, hs) => format!("{:?}", channel_write(reg, &mut tables[*t], *h, d, hs)),
+        Op::Chan(t) => format!("{:?}", channel_create(&mut reg.cx(), &mut tables[*t])),
+        Op::Sock(t) => format!("{:?}", socket_create(&mut reg.cx(), &mut tables[*t])),
+        Op::Event(t) => format!("{:?}", event_create(&mut reg.cx(), &mut tables[*t])),
+        Op::Port(t) => format!("{:?}", port_create(&mut reg.cx(), &mut tables[*t])),
+        Op::Write(t, h, d, hs) => format!(
+            "{:?}",
+            channel_write(&mut reg.cx(), &mut tables[*t], *h, d, hs)
+        ),
         Op::Read(t, h) => format!(
             "{:?}",
-            channel_read(reg, &mut tables[*t], *h, 64, 4).map(|r| (r.data, r.handles.len()))
+            channel_read(&mut reg.cx(), &mut tables[*t], *h, 64, 4)
+                .map(|r| (r.data, r.handles.len()))
         ),
         Op::ReadTx(t, h, x) => format!(
             "{:?}",
-            channel_read_txid(reg, &mut tables[*t], *h, *x, 64, 4)
+            channel_read_txid(&mut reg.cx(), &mut tables[*t], *h, *x, 64, 4)
                 .map(|r| (r.data, r.handles.len()))
         ),
-        Op::SockWrite(t, h) => format!("{:?}", socket_write(reg, &tables[*t], *h, &[1u8; 200])),
-        Op::SockRead(t, h) => format!("{:?}", socket_read(reg, &tables[*t], *h, 100)),
+        Op::SockWrite(t, h) => format!(
+            "{:?}",
+            socket_write(&mut reg.cx(), &tables[*t], *h, &[1u8; 200])
+        ),
+        Op::SockRead(t, h) => format!("{:?}", socket_read(&mut reg.cx(), &tables[*t], *h, 100)),
         Op::Signal(t, h, clear, set) => {
-            format!("{:?}", event_signal(reg, &tables[*t], *h, *clear, *set))
+            format!(
+                "{:?}",
+                event_signal(&mut reg.cx(), &tables[*t], *h, *clear, *set)
+            )
         }
-        Op::Shutdown(t, h) => format!("{:?}", socket_shutdown(reg, &tables[*t], *h)),
+        Op::Shutdown(t, h) => format!("{:?}", socket_shutdown(&mut reg.cx(), &tables[*t], *h)),
         Op::Bind(t, p, o, mask, key, flags) => format!(
             "{:?}",
             port_bind_flags_in(
-                reg,
+                &mut reg.cx(),
                 &tables[*t],
                 *p,
                 *o,
@@ -123,32 +136,38 @@ fn apply(w: &mut World, op: &Op) -> String {
                 &mut Jobs::new()
             )
         ),
-        Op::Unbind(t, p, k) => format!("{:?}", port_unbind(reg, &tables[*t], *p, *k)),
+        Op::Unbind(t, p, k) => format!("{:?}", port_unbind(&mut reg.cx(), &tables[*t], *p, *k)),
         Op::Rearm(t, p, k) => format!(
             "{:?}",
-            port_rearm_in(reg, &tables[*t], *p, *k, &mut Jobs::new())
+            port_rearm_in(&mut reg.cx(), &tables[*t], *p, *k, &mut Jobs::new())
         ),
-        Op::Poll(t, p) => format!("{:?}", port_poll(reg, &tables[*t], *p)),
-        Op::Queue(t, p, k) => format!("{:?}", port_queue(reg, &tables[*t], *p, *k, [7; 32])),
-        Op::Close(t, h) => format!("{:?}", tables[*t].close(reg, *h)),
-        Op::Replace(t, h) => format!("{:?}", tables[*t].replace(reg, *h, Rights::SAME)),
-        Op::Dup(t, h) => format!("{:?}", tables[*t].duplicate(reg, *h, Rights::SAME)),
+        Op::Poll(t, p) => format!("{:?}", port_poll(&mut reg.cx(), &tables[*t], *p)),
+        Op::Queue(t, p, k) => format!(
+            "{:?}",
+            port_queue(&mut reg.cx(), &tables[*t], *p, *k, [7; 32])
+        ),
+        Op::Close(t, h) => format!("{:?}", tables[*t].close(&mut reg.cx(), *h)),
+        Op::Replace(t, h) => format!("{:?}", tables[*t].replace(&mut reg.cx(), *h, Rights::SAME)),
+        Op::Dup(t, h) => format!(
+            "{:?}",
+            tables[*t].duplicate(&mut reg.cx(), *h, Rights::SAME)
+        ),
         Op::Drain(t) => {
-            tables[*t].drain(reg);
+            tables[*t].drain(&mut reg.cx());
             String::new()
         }
         Op::Proc(t, pid) => format!(
             "{:?}",
-            process_object_create(reg, &mut tables[*t], *pid, false).map(|r| r.0)
+            process_object_create(&mut reg.cx(), &mut tables[*t], *pid, false).map(|r| r.0)
         ),
         Op::Thr(t, pid) => format!(
             "{:?}",
-            thread_object_create(reg, &mut tables[*t], *pid).map(|r| r.0)
+            thread_object_create(&mut reg.cx(), &mut tables[*t], *pid).map(|r| r.0)
         ),
         Op::Press(t) => format!(
             "{:?}",
             pressure_object_create_in(
-                reg,
+                &mut reg.cx(),
                 &mut tables[*t],
                 Level::Normal,
                 &mut Quota::uncharged(&mut Jobs::new())
@@ -156,35 +175,35 @@ fn apply(w: &mut World, op: &Op) -> String {
         ),
         Op::ProcTerm(t, h) => {
             if let Ok(e) = tables[*t].get(*h) {
-                process_mark_terminated(reg, e.obj, 3);
+                process_mark_terminated(&mut reg.cx(), e.obj, 3);
             }
             String::new()
         }
         Op::ProcStop(t, h, b) => {
             if let Ok(e) = tables[*t].get(*h) {
-                process_set_stopped(reg, e.obj, *b);
+                process_set_stopped(&mut reg.cx(), e.obj, *b);
             }
             String::new()
         }
         Op::ThrSusp(t, h, b) => {
             if let Ok(e) = tables[*t].get(*h) {
-                thread_set_suspended(reg, e.obj, *b);
+                thread_set_suspended(&mut reg.cx(), e.obj, *b);
             }
             String::new()
         }
         Op::ThrTerm(t, h) => {
             if let Ok(e) = tables[*t].get(*h) {
-                thread_mark_terminated(reg, e.obj, 1);
+                thread_mark_terminated(&mut reg.cx(), e.obj, 1);
             }
             String::new()
         }
         Op::Pressure(l) => {
-            sync_pressure_signals(reg, level(*l));
+            sync_pressure_signals(&mut reg.cx(), level(*l));
             String::new()
         }
         Op::Sweep => {
             let roots: Vec<ObjId> = tables.iter().flat_map(|t| t.objects()).collect();
-            reg.sweep(&roots);
+            reg.cx().sweep(&roots);
             String::new()
         }
     }
@@ -233,7 +252,7 @@ fn via_of(nw: &World, w: &Waiting) -> Via {
     }
 }
 
-fn predicate(reg: &Kobjs, w: &Waiting) -> bool {
+fn predicate(reg: &kcore::object::Registry<kcore::ipc::KObj>, w: &Waiting) -> bool {
     let Some(s) = signals_of_object(reg, w.obj) else {
         return true; // (a dead object: the waiter must learn it)
     };
@@ -340,7 +359,7 @@ fn run(seed: u64, cov: &mut Cov) {
                     // (the reply of an earlier call with this number, unread, would end the wait at once: the kernel does not block then)
                     let fresh = nw.tables[pt]
                         .get(mine)
-                        .is_ok_and(|e| !channel_has_txid(&nw.reg, e.obj, txid));
+                        .is_ok_and(|e| !channel_has_txid(&nw.reg.reg, e.obj, txid));
                     if !fresh {
                         None
                     } else if let Ok(e) = nw.tables[pt].get(mine) {
@@ -418,25 +437,27 @@ fn run(seed: u64, cov: &mut Cov) {
                 let Kind::Call(x) = w.kind else {
                     unreachable!()
                 };
-                nw.reg.obs_admit(t).unwrap();
-                if nw.reg.obs_call_waits(w.obj, x) {
+                nw.reg.cx().obs_admit(t).unwrap();
+                if nw.reg.cx().obs_call_waits(w.obj, x) {
                     cov.dup_calls += 1;
                 }
+                let via = via_of(&nw, &w);
                 assert!(nw
                     .reg
-                    .obs_register(t, w.obj, ObsKind::Call(x), via_of(&nw, &w))
+                    .cx()
+                    .obs_register(t, w.obj, ObsKind::Call(x), via)
                     .unwrap());
                 blocked.insert(t, w);
             }
         }
         // --- the commit of the section: a woken poller's poll settles its port again (the baton passes)
         for obj in polls.drain(..) {
-            nw.reg.settle_port(obj);
+            nw.reg.cx().settle_port(obj);
         }
         // --- the bindings made through the handles a section removed end (the kernel's commit does it), then the answer
-        let gone = nw.reg.take_gone();
-        end_bindings_made_through(&mut nw.reg, &mut njobs, &gone);
-        let note = nw.reg.take_notify();
+        let gone = nw.reg.cx().take_gone();
+        end_bindings_made_through(&mut nw.reg.cx(), &mut njobs, &gone);
+        let note = nw.reg.cx().take_notify();
         let woken_new: BTreeSet<u64> = note.threads.iter().copied().collect();
         assert_eq!(
             note.threads.len(),
@@ -445,8 +466,8 @@ fn run(seed: u64, cov: &mut Cov) {
             ctx("a thread named twice in one answer")
         );
         let ports_named: BTreeSet<ObjId> = note.ports.iter().copied().collect();
-        nw.reg.recycle_notify(note);
-        assert_eq!(nw.reg.obs_lost(), 0, "{}", ctx("a wake found no room"));
+        nw.reg.cx().recycle_notify(note);
+        assert_eq!(nw.reg.cx().obs_lost(), 0, "{}", ctx("a wake found no room"));
 
         // --- the comparison
         for t in &woken_new {
@@ -462,28 +483,28 @@ fn run(seed: u64, cov: &mut Cov) {
             }
             let removed = !w.none && nw.tables[w.table].get(w.handle).is_err();
             assert!(
-                predicate(&nw.reg, &w) || removed,
+                predicate(&nw.reg.reg, &w) || removed,
                 "{}",
                 ctx(&format!(
                     "{op:?}: thread {t} ({w:?}) was woken with a false predicate and its handle in place"
                 ))
             );
             // a woken poller polls: the port is noted again at the next commit (the baton, L21b)
-            if matches!(w.kind, Kind::Poller(_)) && nw.reg.is_alive(w.obj) {
+            if matches!(w.kind, Kind::Poller(_)) && nw.reg.cx().is_alive(w.obj) {
                 polls.push(w.obj);
             }
-            assert!(nw.reg.obs_registration(*t).is_none());
+            assert!(nw.reg.cx().obs_registration(*t).is_none());
         }
         // W4 of the new world
         for (t, w) in &blocked {
             assert!(
-                nw.reg.obs_registration(*t).is_some(),
+                nw.reg.cx().obs_registration(*t).is_some(),
                 "{}",
                 ctx(&format!(
                     "thread {t} is blocked in the model and in no list"
                 ))
             );
-            let p = predicate(&nw.reg, w);
+            let p = predicate(&nw.reg.reg, w);
             // (a poller may sleep with a true predicate only behind the baton: a poller of its port was woken in this step and has yet to poll)
             let behind_baton = matches!(w.kind, Kind::Poller(_)) && polls.contains(&w.obj);
             assert!(
@@ -495,12 +516,12 @@ fn run(seed: u64, cov: &mut Cov) {
             );
         }
         // --- the ports and the words
-        for id in nw.reg.live_ids().iter().copied() {
-            if nw.reg.with_obj(id, |o| matches!(o, KObj::Port(_))) == Some(true) {
-                if !port_ready_list(&nw.reg, id).is_empty() {
+        for id in nw.reg.cx().live_ids().iter().copied() {
+            if nw.reg.cx().with_obj(id, |o| matches!(o, KObj::Port(_))) == Some(true) {
+                if !port_ready_list(&nw.reg.reg, id).is_empty() {
                     cov.port_lists_nonempty += 1;
                 }
-                let now = port_ready_list(&nw.reg, id);
+                let now = port_ready_list(&nw.reg.reg, id);
                 if lists.get(&id).map_or(!now.is_empty(), |l| *l != now) {
                     assert!(
                         ports_named.contains(&id),
@@ -511,12 +532,12 @@ fn run(seed: u64, cov: &mut Cov) {
                     );
                 }
                 lists.insert(id, now);
-                let listed: BTreeSet<u64> = port_ready_list(&nw.reg, id)
+                let listed: BTreeSet<u64> = port_ready_list(&nw.reg.reg, id)
                     .into_iter()
                     .filter(|(p, _)| !p)
                     .map(|(_, k)| k)
                     .collect();
-                let scan: BTreeSet<u64> = port_scan_ready(&nw.reg, id).into_iter().collect();
+                let scan: BTreeSet<u64> = port_scan_ready(&nw.reg.reg, id).into_iter().collect();
                 assert_eq!(
                     listed,
                     scan,
@@ -526,14 +547,15 @@ fn run(seed: u64, cov: &mut Cov) {
             }
         }
         nw.reg
+            .cx()
             .obs_audit()
             .unwrap_or_else(|e| panic!("{}", ctx(&format!("{op:?}: audit: {e}"))));
         // a reply the map holds is still queued (its entry goes when it is read, or with its end)
         for (pt, mine, _, txid) in &calls {
             if let Ok(e) = nw.tables[*pt].get(*mine) {
-                if nw.reg.obs_call_replied(e.obj, *txid) {
+                if nw.reg.cx().obs_call_replied(e.obj, *txid) {
                     assert!(
-                        channel_has_txid(&nw.reg, e.obj, *txid),
+                        channel_has_txid(&nw.reg.reg, e.obj, *txid),
                         "{}",
                         ctx(&format!("a call entry of {txid} outlives its reply"))
                     );
@@ -547,7 +569,8 @@ fn run(seed: u64, cov: &mut Cov) {
                     continue;
                 };
                 let obj = nw.tables[ti].get(h).unwrap().obj;
-                let is_port = nw.reg.with_obj(obj, |o| matches!(o, KObj::Port(_))) == Some(true);
+                let is_port =
+                    nw.reg.cx().with_obj(obj, |o| matches!(o, KObj::Port(_))) == Some(true);
                 let kind = if is_port && rng.chance(60) {
                     Kind::Poller(signals::READABLE)
                 } else if is_port {
@@ -574,16 +597,17 @@ fn run(seed: u64, cov: &mut Cov) {
                     kind,
                     none: rng.chance(20),
                 };
-                if predicate(&nw.reg, &w) {
+                if predicate(&nw.reg.reg, &w) {
                     continue; // (the predicate holds: it does not block)
                 }
-                nw.reg.obs_admit(t).unwrap();
+                nw.reg.cx().obs_admit(t).unwrap();
                 let okind = match kind {
                     Kind::Mask(m) => ObsKind::Mask(m),
                     Kind::Poller(m) => ObsKind::Poller(m),
                     Kind::Call(_) => unreachable!(),
                 };
-                assert!(nw.reg.obs_register(t, obj, okind, via_of(&nw, &w)).unwrap());
+                let via = via_of(&nw, &w);
+                assert!(nw.reg.cx().obs_register(t, obj, okind, via).unwrap());
                 if !matches!(kind, Kind::Mask(m) if m == signals::READABLE || m == signals::WRITABLE || m == signals::PEER_CLOSED || m & (3 << 24) != 0)
                 {
                     cov.other_kinds += 1;
@@ -594,7 +618,7 @@ fn run(seed: u64, cov: &mut Cov) {
         // a thread may give up (a timeout or a kill)
         if rng.chance(10) {
             if let Some((&t, _)) = blocked.iter().next() {
-                assert!(nw.reg.obs_forget(t));
+                assert!(nw.reg.cx().obs_forget(t));
                 blocked.remove(&t);
             }
         }
@@ -665,7 +689,7 @@ impl RefPort {
     }
 }
 
-fn snapshot(reg: &Kobjs) -> BTreeMap<ObjId, u32> {
+fn snapshot(reg: &kcore::object::Registry<kcore::ipc::KObj>) -> BTreeMap<ObjId, u32> {
     reg.live_ids()
         .iter()
         .filter_map(|id| signals_of_object(reg, *id).map(|s| (*id, s)))
@@ -686,7 +710,7 @@ fn run_edge(seed: u64, cov: &mut Cov) {
     let mut w = World::new(true);
     let mut jobs = Jobs::new();
     let t = 0usize;
-    let port = port_create(&mut w.reg, &mut w.tables[t]).unwrap();
+    let port = port_create(&mut w.reg.cx(), &mut w.tables[t]).unwrap();
     let pobj = w.tables[t].get(port).unwrap().obj;
     let mut chans: Vec<(Handle, Handle)> = Vec::new();
     let mut socks: Vec<(Handle, Handle)> = Vec::new();
@@ -710,7 +734,7 @@ fn run_edge(seed: u64, cov: &mut Cov) {
     for step in 0..STEPS {
         let ctx = |what: &str| format!("seed {seed} step {step} {what}");
         r.step = step;
-        let before = snapshot(&w.reg);
+        let before = snapshot(&w.reg.reg);
         let mut explicit: Vec<(ObjId, u32)> = Vec::new();
         let mut polled = false;
         let mut closed: Option<Handle> = None;
@@ -724,17 +748,17 @@ fn run_edge(seed: u64, cov: &mut Cov) {
         };
         match rng.below(18) {
             0 => {
-                if let Ok(p) = channel_create(&mut w.reg, &mut w.tables[t]) {
+                if let Ok(p) = channel_create(&mut w.reg.cx(), &mut w.tables[t]) {
                     chans.push(p);
                 }
             }
             1 => {
-                if let Ok(p) = socket_create(&mut w.reg, &mut w.tables[t]) {
+                if let Ok(p) = socket_create(&mut w.reg.cx(), &mut w.tables[t]) {
                     socks.push(p);
                 }
             }
             2 => {
-                if let Ok(e) = event_create(&mut w.reg, &mut w.tables[t]) {
+                if let Ok(e) = event_create(&mut w.reg.cx(), &mut w.tables[t]) {
                     events.push(e);
                 }
             }
@@ -742,26 +766,28 @@ fn run_edge(seed: u64, cov: &mut Cov) {
                 let h = pick_pair(&mut rng, &chans);
                 let peer = w.tables[t].get(h).ok().and_then(|e| {
                     w.reg
+                        .cx()
                         .with_obj(e.obj, |o| kcore::object::Object::peer(o))
                         .flatten()
                 });
-                if channel_write(&mut w.reg, &mut w.tables[t], h, b"m", &[]).is_ok() {
+                if channel_write(&mut w.reg.cx(), &mut w.tables[t], h, b"m", &[]).is_ok() {
                     // (a message arrived at the peer's end: READABLE is asserted, whether or not it was already 1)
                     explicit.push((peer.unwrap(), signals::READABLE));
                 }
             }
             6 if !chans.is_empty() => {
                 let h = pick_pair(&mut rng, &chans);
-                let _ = channel_read(&mut w.reg, &mut w.tables[t], h, 64, 4);
+                let _ = channel_read(&mut w.reg.cx(), &mut w.tables[t], h, 64, 4);
             }
             7 | 8 if !socks.is_empty() => {
                 let h = pick_pair(&mut rng, &socks);
                 let peer = w.tables[t].get(h).ok().and_then(|e| {
                     w.reg
+                        .cx()
                         .with_obj(e.obj, |o| kcore::object::Object::peer(o))
                         .flatten()
                 });
-                if let Ok(n) = socket_write(&mut w.reg, &w.tables[t], h, &[1u8; 50]) {
+                if let Ok(n) = socket_write(&mut w.reg.cx(), &w.tables[t], h, &[1u8; 50]) {
                     if n > 0 {
                         explicit.push((peer.unwrap(), signals::READABLE));
                     }
@@ -770,16 +796,16 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             9 if !socks.is_empty() => {
                 let h = pick_pair(&mut rng, &socks);
                 if rng.chance(15) {
-                    let _ = socket_shutdown(&mut w.reg, &w.tables[t], h);
+                    let _ = socket_shutdown(&mut w.reg.cx(), &w.tables[t], h);
                 } else {
-                    let _ = socket_read(&mut w.reg, &w.tables[t], h, 100);
+                    let _ = socket_read(&mut w.reg.cx(), &w.tables[t], h, 100);
                 }
             }
             10 if !events.is_empty() => {
                 let h = events[rng.below(events.len() as u64) as usize];
                 let bit = 1u32 << (24 + rng.below(2));
                 let (clear, set) = if rng.chance(40) { (bit, 0) } else { (0, bit) };
-                if event_signal(&mut w.reg, &w.tables[t], h, clear, set).is_ok() && set != 0 {
+                if event_signal(&mut w.reg.cx(), &w.tables[t], h, clear, set).is_ok() && set != 0 {
                     // (the bit is written to 1 whether or not it was)
                     explicit.push((w.tables[t].get(h).unwrap().obj, set));
                 }
@@ -800,9 +826,9 @@ fn run_edge(seed: u64, cov: &mut Cov) {
                     let flags =
                         abi::port_flags::EDGE | if oneshot { abi::port_flags::ONESHOT } else { 0 };
                     let obj = w.tables[t].get(h).unwrap().obj;
-                    let now = signals_of_object(&w.reg, obj).unwrap();
+                    let now = signals_of_object(&w.reg.reg, obj).unwrap();
                     let ok = port_bind_flags_in(
-                        &mut w.reg,
+                        &mut w.reg.cx(),
                         &w.tables[t],
                         port,
                         h,
@@ -837,9 +863,9 @@ fn run_edge(seed: u64, cov: &mut Cov) {
                     let k = keys[rng.below(keys.len() as u64) as usize];
                     if rng.chance(60) {
                         // (rearm: armed again; the current level is not reported)
-                        port_rearm_in(&mut w.reg, &w.tables[t], port, k, &mut jobs).unwrap();
+                        port_rearm_in(&mut w.reg.cx(), &w.tables[t], port, k, &mut jobs).unwrap();
                         r.by_key.get_mut(&k).unwrap().armed = true;
-                    } else if port_unbind(&mut w.reg, &w.tables[t], port, k).is_ok() {
+                    } else if port_unbind(&mut w.reg.cx(), &w.tables[t], port, k).is_ok() {
                         r.by_key.remove(&k);
                         r.order.retain(|x| *x != k);
                     }
@@ -856,15 +882,15 @@ fn run_edge(seed: u64, cov: &mut Cov) {
                 let all = all_handles(&w, &c);
                 if !all.is_empty() {
                     let h = all[rng.below(all.len() as u64) as usize];
-                    if w.tables[t].close(&mut w.reg, h).is_ok() {
+                    if w.tables[t].close(&mut w.reg.cx(), h).is_ok() {
                         closed = Some(h);
                     }
                 }
             }
             _ => {}
         }
-        let gone = w.reg.take_gone();
-        end_bindings_made_through(&mut w.reg, &mut jobs, &gone);
+        let gone = w.reg.cx().take_gone();
+        end_bindings_made_through(&mut w.reg.cx(), &mut jobs, &gone);
         // the reference: the bindings made through a closed handle end
         if let Some(h) = closed {
             let dead: Vec<u64> = r
@@ -879,7 +905,7 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             }
         }
         // the reference: every rise, and every explicit assertion
-        let after = snapshot(&w.reg);
+        let after = snapshot(&w.reg.reg);
         for (id, now) in &after {
             let rose = now & !before.get(id).copied().unwrap_or(0);
             r.assert_bits(*id, rose);
@@ -890,13 +916,13 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             }
             r.assert_bits(*id, *bits);
         }
-        let note = w.reg.take_notify();
-        w.reg.recycle_notify(note);
+        let note = w.reg.cx().take_notify();
+        w.reg.cx().recycle_notify(note);
         // (a binding whose object is gone is pruned by the port's next call: it is not in the reference either)
         let dead_keys: Vec<u64> = r
             .by_key
             .iter()
-            .filter(|(_, b)| !w.reg.is_alive(b.obj))
+            .filter(|(_, b)| !w.reg.cx().is_alive(b.obj))
             .map(|(k, _)| *k)
             .collect();
         for k in dead_keys {
@@ -904,7 +930,7 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             r.order.retain(|x| *x != k);
         }
         if polled {
-            let got = port_poll_in(&mut w.reg, &w.tables[t], port, &mut jobs).unwrap();
+            let got = port_poll_in(&mut w.reg.cx(), &w.tables[t], port, &mut jobs).unwrap();
             let want = if r.order.is_empty() {
                 None
             } else {
@@ -928,11 +954,11 @@ fn run_edge(seed: u64, cov: &mut Cov) {
                 Some((k, rep))
             };
             assert_eq!(got, want, "{}", ctx("the poll"));
-            let note = w.reg.take_notify();
-            w.reg.recycle_notify(note);
+            let note = w.reg.cx().take_notify();
+            w.reg.cx().recycle_notify(note);
         }
         // the list: an EDGE binding is listed exactly while the reference has a bit pending for it, in the reference's order
-        let listed: Vec<u64> = port_ready_list(&w.reg, pobj)
+        let listed: Vec<u64> = port_ready_list(&w.reg.reg, pobj)
             .into_iter()
             .map(|(_, k)| k)
             .collect();
@@ -949,7 +975,7 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             "{}",
             ctx("the ready list is the reference's pending EDGE bindings")
         );
-        let scan: BTreeSet<u64> = port_scan_ready(&w.reg, pobj).into_iter().collect();
+        let scan: BTreeSet<u64> = port_scan_ready(&w.reg.reg, pobj).into_iter().collect();
         assert_eq!(
             scan,
             r.order.iter().copied().collect::<BTreeSet<_>>(),
@@ -957,6 +983,7 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             ctx("the scan of the bindings")
         );
         w.reg
+            .cx()
             .obs_audit()
             .unwrap_or_else(|e| panic!("{}", ctx(&format!("audit: {e}"))));
     }

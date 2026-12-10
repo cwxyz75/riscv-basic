@@ -471,7 +471,8 @@ fn closer(w: Arc<World>) {
 }
 
 fn race_model(v: Race) {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut wtable = HandleTable::new(8);
     let (hw, hr) = channel_create(&mut reg, &mut wtable).unwrap();
@@ -547,7 +548,8 @@ struct Bw {
 }
 
 fn bind_world() -> Bw {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut wtable = HandleTable::new(8);
     let (w, hr) = channel_create(&mut reg, &mut wtable).unwrap();

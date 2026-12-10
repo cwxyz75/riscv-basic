@@ -13,7 +13,7 @@
 
 use crate::chunkvec::ChunkVec;
 use crate::hview::{CellDir, Lookup};
-use crate::object::{Barrier, ObjId, Object, Registry};
+use crate::object::{Barrier, ObjId, Object};
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
@@ -408,7 +408,11 @@ impl HandleTable {
     }
 
     /// Close a handle and release its reference.
-    pub fn close<T: Object>(&mut self, reg: &mut Registry<T>, h: Handle) -> Result<(), Status> {
+    pub fn close<T: Object>(
+        &mut self,
+        reg: &mut crate::object::ObjsCx<'_, T>,
+        h: Handle,
+    ) -> Result<(), Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
         let entry = self.remove(slot);
         reg.handle_gone(entry.obj, self.id, h.0);
@@ -420,7 +424,7 @@ impl HandleTable {
     /// leaves the rest owed on the registry (`release_step` pays it).
     pub fn close_bounded<T: Object>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut crate::object::ObjsCx<'_, T>,
         h: Handle,
     ) -> Result<(), Status> {
         let entry = self.close_entry(reg, h)?;
@@ -457,7 +461,7 @@ impl HandleTable {
     /// A second handle to the same object. Needs DUPLICATE; rights can only shrink.
     pub fn duplicate<T: Object>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut crate::object::ObjsCx<'_, T>,
         h: Handle,
         rights: Rights,
     ) -> Result<Handle, Status> {
@@ -548,7 +552,7 @@ impl HandleTable {
     #[inline(never)]
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `taken` counts the plan's handles, at most the slots, far below usize::MAX
     fn take_references<T: Object>(
-        reg: &mut Registry<T>,
+        reg: &mut crate::object::ObjsCx<'_, T>,
         plan: &ClonePlan,
     ) -> Result<usize, Status> {
         // (nothing here can fail: a live handle owns a reference, so the object is there to be retained)
@@ -579,7 +583,7 @@ impl HandleTable {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts are at most MAX_SLOTS
     pub fn install_clone<T: Object>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut crate::object::ObjsCx<'_, T>,
         mut plan: ClonePlan,
         charge: impl FnOnce(u64) -> Result<(), Status>,
     ) -> Result<usize, Status> {
@@ -641,7 +645,7 @@ impl HandleTable {
     )] // INVARIANT: the slot was resolved by `decode` just above (in range and occupied); the generation test keeps gen + 1 below GENERATIONS
     pub fn replace<T: Object>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut crate::object::ObjsCx<'_, T>,
         h: Handle,
         rights: Rights,
     ) -> Result<Handle, Status> {
@@ -806,7 +810,7 @@ impl HandleTable {
     }
 
     /// Close everything (process death).
-    pub fn drain<T: Object>(&mut self, reg: &mut Registry<T>) {
+    pub fn drain<T: Object>(&mut self, reg: &mut crate::object::ObjsCx<'_, T>) {
         while !self.drain_some(reg, usize::MAX) {}
     }
 
@@ -815,7 +819,11 @@ impl HandleTable {
     /// True when the whole table has been looked at, and then the cursor starts again (a drained table that gains handles drains again). The table must not
     /// gain handles between the slices of one drain (its process is gone).
     #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // INVARIANT: slot < slots.len() (loop bound); looked <= budget
-    pub fn drain_some<T: Object>(&mut self, reg: &mut Registry<T>, budget: usize) -> bool {
+    pub fn drain_some<T: Object>(
+        &mut self,
+        reg: &mut crate::object::ObjsCx<'_, T>,
+        budget: usize,
+    ) -> bool {
         let mut looked = 0usize;
         // (what an earlier slice's release left owed is paid first)
         if !reg.release_step(budget.min(crate::object::RELEASE_UNITS)) {
@@ -855,14 +863,15 @@ impl Lookup for HandleTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{event_create, Kobjs};
+    use crate::ipc::event_create;
 
     /// A table whose slot vector is full of retired slots (the state `handle_replace` can drive a
     /// table to after 2^31 calls, review 2026-11-14): `room` must say so and nothing that checked it
     /// may panic; a replace that would retire the last usable slot fails with the handle untouched.
     #[test]
     fn a_table_out_of_slots_refuses_instead_of_panicking() {
-        let mut reg = Kobjs::new();
+        let mut own_reg = crate::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let mut t = HandleTable::new(64).with_slot_cap(8);
         // slot 0 is free but on its last generation; every other slot is retired
         t.slots.push(Slot {

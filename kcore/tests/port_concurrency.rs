@@ -28,7 +28,7 @@ const PRODUCERS: u64 = 2;
 const PER_PRODUCER: u64 = 2;
 
 struct Dom {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
     jobs: Jobs,
     port: Handle,
@@ -135,7 +135,8 @@ fn run_once() {
             },
         )
         .unwrap();
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut table = HandleTable::new(256);
     let (port, events) = {

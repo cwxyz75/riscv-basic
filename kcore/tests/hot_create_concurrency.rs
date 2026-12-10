@@ -165,7 +165,8 @@ fn looker(shared: Arc<Shared<KObj>>, table: HandleTable, ev: Handle) {
 }
 
 fn model() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let cp = jobs.admit(job, abi::deny::CHANNEL).unwrap();
@@ -308,7 +309,8 @@ fn close_job_and_make_another(
 }
 
 fn payer_model() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     reg.bind_ledger(&jobs);
@@ -373,7 +375,7 @@ const SETUP: usize = 12;
 
 /// The full path's checks, under the stand-in for `OBJ0`: the cap counts the live and the promised objects (CNT1, T257) and the lists keep room for
 /// each of them to be destroyed with nothing allocated (KT9: `list_room`, the least capacity of the lists a destruction pushes to).
-fn full_audit(r: &Kobjs) {
+fn full_audit(r: &kcore::object::Registry<kcore::ipc::KObj>) {
     let want = r.live() + r.promised();
     assert!(
         want <= r.cap(),
@@ -464,7 +466,8 @@ fn hot_maker(shared: Arc<Shared<KObj>>, jobs: Arc<Mutex<Jobs>>, ep: Payer) -> Ve
 }
 
 fn admission_model() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
@@ -565,7 +568,8 @@ fn collector(reg: Arc<Mutex<Kobjs>>, table: Arc<Mutex<HandleTable>>) {
 }
 
 fn sweep_model() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();

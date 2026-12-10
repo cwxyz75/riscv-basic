@@ -104,7 +104,7 @@ fn world() -> W {
     .unwrap();
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
-        &mut us.objs,
+        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,
@@ -141,7 +141,7 @@ impl W {
     fn channel(&mut self) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         let (a, _b) = ipc::channel_create_in(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
@@ -195,7 +195,11 @@ impl W {
     /// A handle in process 2 (the target), as `process_clone_handles` would leave one.
     fn target_handle(&mut self) -> abi::Handle {
         let t = self.us.procs.get_mut(&2).unwrap();
-        ipc::event_create(&mut self.us.objs, t.handles.held_mut()).unwrap()
+        ipc::event_create(
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            t.handles.held_mut(),
+        )
+        .unwrap()
     }
     fn threads(&self, job: JobId) -> u64 {
         self.jobs.usage(job).unwrap().get(Resource::Threads)
@@ -254,7 +258,11 @@ fn the_error_rows_in_order() {
             .unwrap()
             .handles
             .held_mut()
-            .duplicate(&mut w.us.objs, abi::Handle(w.ph), Rights::INSPECT)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                abi::Handle(w.ph),
+                Rights::INSPECT,
+            )
             .unwrap();
     assert_eq!(
         w.start(weak_p.0, CODE, SP, bh, 0),
@@ -266,7 +274,11 @@ fn the_error_rows_in_order() {
             .unwrap()
             .handles
             .held_mut()
-            .duplicate(&mut w.us.objs, abi::Handle(bh), Rights::READ)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                abi::Handle(bh),
+                Rights::READ,
+            )
             .unwrap();
     assert_eq!(
         w.start(w.ph, CODE, SP, weak_c.0, 0),
@@ -301,7 +313,11 @@ fn a_process_whose_table_holds_handles_is_not_started() {
     let bh = w.channel();
     let held = {
         let t = w.us.procs.get_mut(&2).unwrap();
-        ipc::event_create(&mut w.us.objs, t.handles.held_mut()).unwrap()
+        ipc::event_create(
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            t.handles.held_mut(),
+        )
+        .unwrap()
     };
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
     assert_eq!(w.us.procs[&2].state, ProcState::Created);
@@ -320,7 +336,10 @@ fn a_process_whose_table_holds_handles_is_not_started() {
         .unwrap()
         .handles
         .held_mut()
-        .close(&mut w.us.objs, held)
+        .close(
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            held,
+        )
         .unwrap();
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
 }
@@ -340,7 +359,10 @@ fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing()
         .unwrap()
         .handles
         .held_mut()
-        .close(&mut w.us.objs, used)
+        .close(
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            used,
+        )
         .unwrap();
     let bh = w.channel();
     let (before_len, caller_len) = (
@@ -397,16 +419,27 @@ fn no_bootstrap_does_not_reset_the_first_generation() {
         .unwrap()
         .handles
         .held_mut()
-        .close(&mut w.us.objs, want)
+        .close(
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            want,
+        )
         .unwrap();
     w.us.first_handle_gen = 12345;
     w.start_with(w.ph, CODE, SP, 0, 0, NB).unwrap();
     let t = w.us.procs.get_mut(&2).unwrap();
     assert!(t.handles.held_ref().get(held).is_ok());
-    let next = ipc::event_create(&mut w.us.objs, t.handles.held_mut()).unwrap();
+    let next = ipc::event_create(
+        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        t.handles.held_mut(),
+    )
+    .unwrap();
     assert_ne!(next, want, "a closed slot's old value is never reused (H2)");
     // (the closed slot is reused first; the next handle needs a slot never used, which is where the hook's generation would show)
-    let fresh = ipc::event_create(&mut w.us.objs, t.handles.held_mut()).unwrap();
+    let fresh = ipc::event_create(
+        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        t.handles.held_mut(),
+    )
+    .unwrap();
     assert!(
         (fresh.0 >> 24) < 12345,
         "the hook's generation was not applied: {:#x}",
@@ -468,7 +501,11 @@ fn no_bootstrap_refuses_a_bootstrap_argument_and_keeps_the_other_rows() {
             .unwrap()
             .handles
             .held_mut()
-            .duplicate(&mut w.us.objs, abi::Handle(w.ph), Rights::INSPECT)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                abi::Handle(w.ph),
+                Rights::INSPECT,
+            )
             .unwrap();
     assert_eq!(
         w.start_with(weak_p.0, CODE, SP, 0, 0, NB),
@@ -1089,7 +1126,12 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
     drop(own);
     assert_eq!(rec.target(), 2, "the handle resolved to the target first");
     assert_eq!(
-        ksys::start_target(&w.us.objs, &w.us.procs, 1, a[0]),
+        ksys::start_target(
+            &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &w.us.procs,
+            1,
+            a[0]
+        ),
         Some(2)
     );
     let mut target = ksys::Spaces::one(&w.us.procs, rec.target());

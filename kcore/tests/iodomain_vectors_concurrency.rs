@@ -60,7 +60,7 @@ impl Harts for HState {
 
 /// The state under the object lock (with the ledger reached inside it, as object quotas are).
 struct Obj {
-    objs: Kobjs,
+    objs: kcore::ipc::KOwned,
     table: HandleTable,
     ids: MsiIds,
     vecs: Vectors,
@@ -287,7 +287,9 @@ fn setup() -> Setup {
         mem,
         obj: Mutex::new(Obj {
             // (the registry is behind the model's own `obj` lock: cells of the standard library's, which add no scheduling point inside it)
-            objs: Kobjs::with_cells(std::sync::Arc::new(kcore::stdcells::SerialCells::new())),
+            objs: kcore::ipc::KOwned::with_cells(std::sync::Arc::new(
+                kcore::stdcells::SerialCells::new(),
+            )),
             table: HandleTable::new(1000),
             ids,
             vecs: Vectors::new(64).unwrap(),

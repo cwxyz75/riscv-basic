@@ -8,7 +8,7 @@ use abi::syscall as nr;
 use kcore::aspace::AddressSpace;
 use kcore::frame::FrameDb;
 use kcore::handle::HandleTable;
-use kcore::ipc::{KObj, Kobjs};
+use kcore::ipc::KObj;
 use kcore::job::{JobId, Jobs};
 use kcore::pagetable::{PageTable, Perms};
 use kcore::vmofam::{Families, MemAccess};
@@ -19,7 +19,7 @@ mod common;
 use common::{narrow_call, FakeMem, BASE, WINDOWS};
 
 struct FW {
-    objs: Kobjs,
+    objs: kcore::ipc::KOwned,
     handles: HandleTable,
     mm: Mm<FakeMem>,
     fams: Families,
@@ -64,7 +64,7 @@ fn fworld() -> FW {
 impl FW {
     fn call(&mut self, n: usize, a: [u64; 6]) -> Reply {
         if let Some(r) = narrow_call(
-            &mut self.objs,
+            self.objs.cx(),
             &mut self.handles,
             JobId::ROOT,
             Faults::default(),
@@ -76,7 +76,7 @@ impl FW {
             return r;
         }
         let mut c = Ctx {
-            objs: &mut self.objs,
+            objs: self.objs.cx(),
             handles: ksys::Handles::exclusive(&mut self.handles),
             job: JobId::ROOT,
             aspace: &mut self.aspace,
@@ -108,7 +108,7 @@ impl FW {
             abi::Handle(h),
             abi::info::VMO,
             &mut ksys::InfoCtx {
-                objs: &mut self.objs,
+                objs: self.objs.cx(),
                 handles: &self.handles,
                 procs: &procs,
                 mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
@@ -139,7 +139,7 @@ impl FW {
     }
     /// What the kernel does after a call: the VMOs whose last handle went are released, each in its family.
     fn cleanup(&mut self) {
-        for o in self.objs.take_cleanups() {
+        for o in self.objs.cx().take_cleanups() {
             if let KObj::Vmo(id) = o {
                 let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
                 let f = acc.fam(id);

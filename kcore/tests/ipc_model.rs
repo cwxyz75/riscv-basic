@@ -12,117 +12,132 @@ use kcore::handle::HandleTable;
 use kcore::ipc::*;
 use std::collections::{HashMap, VecDeque};
 
-fn world() -> (Kobjs, HandleTable) {
-    (Kobjs::new(), HandleTable::new(kcore::handle::MAX_SLOTS))
+fn world() -> (kcore::ipc::KOwned, HandleTable) {
+    (
+        kcore::ipc::KOwned::new(),
+        HandleTable::new(kcore::handle::MAX_SLOTS),
+    )
 }
 
 #[test]
 fn channel_basics() {
     let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    assert_eq!(reg.live(), 2);
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    assert_eq!(reg.cx().live(), 2);
     assert_eq!(t.get(a).unwrap().rights, Rights::CHANNEL);
     assert_eq!(
-        channel_read(&mut reg, &mut t, b, 100, 10),
+        channel_read(&mut reg.cx(), &mut t, b, 100, 10),
         Err(ReadError::Status(Status::ShouldWait)),
         "empty and open"
     );
-    channel_write(&mut reg, &mut t, a, b"one", &[]).unwrap();
-    channel_write(&mut reg, &mut t, a, b"two", &[]).unwrap();
+    channel_write(&mut reg.cx(), &mut t, a, b"one", &[]).unwrap();
+    channel_write(&mut reg.cx(), &mut t, a, b"two", &[]).unwrap();
     assert_eq!(
-        channel_read(&mut reg, &mut t, b, 100, 10).unwrap().data,
+        channel_read(&mut reg.cx(), &mut t, b, 100, 10)
+            .unwrap()
+            .data,
         b"one",
         "in order"
     );
     assert_eq!(
-        channel_read(&mut reg, &mut t, b, 100, 10).unwrap().data,
+        channel_read(&mut reg.cx(), &mut t, b, 100, 10)
+            .unwrap()
+            .data,
         b"two"
     );
     assert_eq!(
-        channel_read(&mut reg, &mut t, a, 100, 10),
+        channel_read(&mut reg.cx(), &mut t, a, 100, 10),
         Err(ReadError::Status(Status::ShouldWait)),
         "a message goes to the peer, not back"
     );
     // handles travel: send an event through, rights unchanged
-    let ev = event_create(&mut reg, &mut t).unwrap();
+    let ev = event_create(&mut reg.cx(), &mut t).unwrap();
     let ev_obj = t.get(ev).unwrap().obj;
-    channel_write(&mut reg, &mut t, a, b"with handle", &[ev]).unwrap();
+    channel_write(&mut reg.cx(), &mut t, a, b"with handle", &[ev]).unwrap();
     assert_eq!(
         t.get(ev),
         Err(Status::BadHandle),
         "the handle left the table"
     );
     assert_eq!(
-        reg.refs(ev_obj),
+        reg.cx().refs(ev_obj),
         Some(1),
         "its reference travels with the message"
     );
-    let got = channel_read(&mut reg, &mut t, b, 100, 10).unwrap();
+    let got = channel_read(&mut reg.cx(), &mut t, b, 100, 10).unwrap();
     assert_eq!(got.handles.len(), 1);
     let e = t.get(got.handles[0]).unwrap();
     assert_eq!((e.obj, e.rights), (ev_obj, Rights::EVENT));
     // peer closed: queued messages are still delivered, then PEER_CLOSED
-    channel_write(&mut reg, &mut t, a, b"last words", &[]).unwrap();
-    t.close(&mut reg, a).unwrap();
+    channel_write(&mut reg.cx(), &mut t, a, b"last words", &[]).unwrap();
+    t.close(&mut reg.cx(), a).unwrap();
     assert_eq!(
-        channel_read(&mut reg, &mut t, b, 100, 10).unwrap().data,
+        channel_read(&mut reg.cx(), &mut t, b, 100, 10)
+            .unwrap()
+            .data,
         b"last words"
     );
     assert_eq!(
-        channel_read(&mut reg, &mut t, b, 100, 10),
+        channel_read(&mut reg.cx(), &mut t, b, 100, 10),
         Err(ReadError::Status(Status::PeerClosed))
     );
     assert_eq!(
-        channel_write(&mut reg, &mut t, b, b"x", &[]),
+        channel_write(&mut reg.cx(), &mut t, b, b"x", &[]),
         Err(Status::PeerClosed)
     );
-    t.drain(&mut reg);
-    assert_eq!(reg.live(), 0);
+    t.drain(&mut reg.cx());
+    assert_eq!(reg.cx().live(), 0);
 }
 
 #[test]
 fn channel_errors() {
     let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    let ev = event_create(&mut reg, &mut t).unwrap();
-    let ev_no_transfer = t.replace(&mut reg, ev, Rights(Rights::SIGNAL.0)).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let ev = event_create(&mut reg.cx(), &mut t).unwrap();
+    let ev_no_transfer = t
+        .replace(&mut reg.cx(), ev, Rights(Rights::SIGNAL.0))
+        .unwrap();
     // BAD_HANDLE: the channel, then each listed handle
     assert_eq!(
-        channel_write(&mut reg, &mut t, Handle(0), b"", &[]),
+        channel_write(&mut reg.cx(), &mut t, Handle(0), b"", &[]),
         Err(Status::BadHandle)
     );
     assert_eq!(
-        channel_write(&mut reg, &mut t, Handle(0x7777_0001), b"", &[]),
+        channel_write(&mut reg.cx(), &mut t, Handle(0x7777_0001), b"", &[]),
         Err(Status::BadHandle)
     );
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"", &[Handle(99)]),
+        channel_write(&mut reg.cx(), &mut t, a, b"", &[Handle(99)]),
         Err(Status::BadHandle)
     );
     // WRONG_TYPE
     assert_eq!(
-        channel_write(&mut reg, &mut t, ev_no_transfer, b"", &[]),
+        channel_write(&mut reg.cx(), &mut t, ev_no_transfer, b"", &[]),
         Err(Status::WrongType)
     );
     assert_eq!(
-        channel_read(&mut reg, &mut t, ev_no_transfer, 1, 1),
+        channel_read(&mut reg.cx(), &mut t, ev_no_transfer, 1, 1),
         Err(ReadError::Status(Status::WrongType))
     );
     // ACCESS_DENIED: no WRITE / no READ / handle without TRANSFER
-    let dup_a = t.duplicate(&mut reg, a, Rights::SAME).unwrap();
-    let read_only = t.replace(&mut reg, dup_a, Rights(Rights::READ.0)).unwrap();
+    let dup_a = t.duplicate(&mut reg.cx(), a, Rights::SAME).unwrap();
+    let read_only = t
+        .replace(&mut reg.cx(), dup_a, Rights(Rights::READ.0))
+        .unwrap();
     assert_eq!(
-        channel_write(&mut reg, &mut t, read_only, b"", &[]),
+        channel_write(&mut reg.cx(), &mut t, read_only, b"", &[]),
         Err(Status::AccessDenied)
     );
-    let dup_b = t.duplicate(&mut reg, b, Rights::SAME).unwrap();
-    let write_only = t.replace(&mut reg, dup_b, Rights(Rights::WRITE.0)).unwrap();
+    let dup_b = t.duplicate(&mut reg.cx(), b, Rights::SAME).unwrap();
+    let write_only = t
+        .replace(&mut reg.cx(), dup_b, Rights(Rights::WRITE.0))
+        .unwrap();
     assert_eq!(
-        channel_read(&mut reg, &mut t, write_only, 1, 1),
+        channel_read(&mut reg.cx(), &mut t, write_only, 1, 1),
         Err(ReadError::Status(Status::AccessDenied))
     );
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"", &[ev_no_transfer]),
+        channel_write(&mut reg.cx(), &mut t, a, b"", &[ev_no_transfer]),
         Err(Status::AccessDenied)
     );
     assert!(
@@ -130,95 +145,96 @@ fn channel_errors() {
         "a refused write leaves its handles in the table"
     );
     // INVALID_ARGS: the same handle twice (and an error leaves everything in place)
-    let ev2 = event_create(&mut reg, &mut t).unwrap();
+    let ev2 = event_create(&mut reg.cx(), &mut t).unwrap();
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"", &[ev2, ev2]),
+        channel_write(&mut reg.cx(), &mut t, a, b"", &[ev2, ev2]),
         Err(Status::InvalidArgs)
     );
     assert!(t.get(ev2).is_ok());
     // order: an invalid handle later in the list beats the duplicate earlier in it
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"", &[ev2, ev2, Handle(99)]),
+        channel_write(&mut reg.cx(), &mut t, a, b"", &[ev2, ev2, Handle(99)]),
         Err(Status::BadHandle)
     );
     // NOT_SUPPORTED: the endpoint over itself
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"", &[a]),
+        channel_write(&mut reg.cx(), &mut t, a, b"", &[a]),
         Err(Status::NotSupported)
     );
     assert!(t.get(a).is_ok());
     // TOO_BIG
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, &vec![0; MAX_MSG_BYTES + 1], &[]),
+        channel_write(&mut reg.cx(), &mut t, a, &vec![0; MAX_MSG_BYTES + 1], &[]),
         Err(Status::TooBig)
     );
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, &vec![0; MAX_MSG_BYTES], &[]),
+        channel_write(&mut reg.cx(), &mut t, a, &vec![0; MAX_MSG_BYTES], &[]),
         Ok(()),
         "exactly the limit is fine"
     );
     let many: Vec<Handle> = (0..=MAX_MSG_HANDLES)
-        .map(|_| event_create(&mut reg, &mut t).unwrap())
+        .map(|_| event_create(&mut reg.cx(), &mut t).unwrap())
         .collect();
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"", &many),
+        channel_write(&mut reg.cx(), &mut t, a, b"", &many),
         Err(Status::TooBig)
     );
     assert!(many.iter().all(|&h| t.get(h).is_ok()));
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"", &many[..MAX_MSG_HANDLES]),
+        channel_write(&mut reg.cx(), &mut t, a, b"", &many[..MAX_MSG_HANDLES]),
         Ok(())
     );
     // SHOULD_WAIT: the peer's queue is full (two messages are already queued above)
     for i in 0..MAX_QUEUED_MSGS - 2 {
-        channel_write(&mut reg, &mut t, a, &[i as u8], &[]).unwrap();
+        channel_write(&mut reg.cx(), &mut t, a, &[i as u8], &[]).unwrap();
     }
     assert_eq!(
-        signals_of(&reg, &t, a).unwrap() & signals::WRITABLE,
+        signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE,
         0,
         "no room: not writable"
     );
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"x", &[]),
+        channel_write(&mut reg.cx(), &mut t, a, b"x", &[]),
         Err(Status::ShouldWait)
     );
-    channel_read(&mut reg, &mut t, b, MAX_MSG_BYTES, MAX_MSG_HANDLES).unwrap();
+    channel_read(&mut reg.cx(), &mut t, b, MAX_MSG_BYTES, MAX_MSG_HANDLES).unwrap();
     assert_eq!(
-        signals_of(&reg, &t, a).unwrap() & signals::WRITABLE,
+        signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE,
         signals::WRITABLE,
         "room again"
     );
     // BUFFER_TOO_SMALL keeps the message queued and reports sizes
-    let (c, d) = channel_create(&mut reg, &mut t).unwrap();
-    let ev3 = event_create(&mut reg, &mut t).unwrap();
-    channel_write(&mut reg, &mut t, c, b"hello", &[ev3]).unwrap();
+    let (c, d) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let ev3 = event_create(&mut reg.cx(), &mut t).unwrap();
+    channel_write(&mut reg.cx(), &mut t, c, b"hello", &[ev3]).unwrap();
     assert_eq!(
-        channel_read(&mut reg, &mut t, d, 4, 1),
+        channel_read(&mut reg.cx(), &mut t, d, 4, 1),
         Err(ReadError::TooSmall {
             bytes: 5,
             handles: 1
         })
     );
     assert_eq!(
-        channel_read(&mut reg, &mut t, d, 5, 0),
+        channel_read(&mut reg.cx(), &mut t, d, 5, 0),
         Err(ReadError::TooSmall {
             bytes: 5,
             handles: 1
         })
     );
-    let ok = channel_read(&mut reg, &mut t, d, 5, 1).unwrap();
+    let ok = channel_read(&mut reg.cx(), &mut t, d, 5, 1).unwrap();
     assert_eq!(
         (ok.data.as_slice(), ok.handles.len()),
         (&b"hello"[..], 1),
         "still there after two refusals"
     );
-    t.drain(&mut reg);
-    assert_eq!(reg.live(), 0);
+    t.drain(&mut reg.cx());
+    assert_eq!(reg.cx().live(), 0);
 }
 
 #[test]
 fn a_full_table_leaves_the_message_queued() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(4);
     let (a, b) = channel_create(&mut reg, &mut t).unwrap(); // 2 used
     let e1 = event_create(&mut reg, &mut t).unwrap();
@@ -242,83 +258,83 @@ fn a_full_table_leaves_the_message_queued() {
 #[test]
 fn channel_txid() {
     let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     let msg = |id: u32, tail: &[u8]| [id.to_le_bytes().as_slice(), tail].concat();
-    channel_write(&mut reg, &mut t, a, &msg(7, b"first"), &[]).unwrap();
-    channel_write(&mut reg, &mut t, a, &msg(9, b"reply"), &[]).unwrap();
-    channel_write(&mut reg, &mut t, a, b"ab", &[]).unwrap(); // shorter than a txid: never matches
+    channel_write(&mut reg.cx(), &mut t, a, &msg(7, b"first"), &[]).unwrap();
+    channel_write(&mut reg.cx(), &mut t, a, &msg(9, b"reply"), &[]).unwrap();
+    channel_write(&mut reg.cx(), &mut t, a, b"ab", &[]).unwrap(); // shorter than a txid: never matches
     assert_eq!(
-        channel_read_txid(&mut reg, &mut t, b, 5, 99, 9),
+        channel_read_txid(&mut reg.cx(), &mut t, b, 5, 99, 9),
         Err(ReadError::Status(Status::ShouldWait)),
         "no message 5, although others are queued"
     );
     assert_eq!(
-        channel_read_txid(&mut reg, &mut t, b, 9, 99, 9)
+        channel_read_txid(&mut reg.cx(), &mut t, b, 9, 99, 9)
             .unwrap()
             .data,
         msg(9, b"reply"),
         "skips the older message"
     );
     assert_eq!(
-        channel_read(&mut reg, &mut t, b, 99, 9).unwrap().data,
+        channel_read(&mut reg.cx(), &mut t, b, 99, 9).unwrap().data,
         msg(7, b"first"),
         "the skipped one is still first in line"
     );
-    t.drain(&mut reg);
+    t.drain(&mut reg.cx());
 }
 
 #[test]
 fn event_basics() {
     let (mut reg, mut t) = world();
-    let e = event_create(&mut reg, &mut t).unwrap();
-    assert_eq!(signals_of(&reg, &t, e), Ok(0));
-    event_signal(&mut reg, &t, e, 0, 1 << 24 | 1 << 31).unwrap();
-    assert_eq!(signals_of(&reg, &t, e), Ok(1 << 24 | 1 << 31));
-    event_signal(&mut reg, &t, e, 1 << 24, 1 << 25).unwrap();
+    let e = event_create(&mut reg.cx(), &mut t).unwrap();
+    assert_eq!(signals_of(&reg.reg, &t, e), Ok(0));
+    event_signal(&mut reg.cx(), &t, e, 0, 1 << 24 | 1 << 31).unwrap();
+    assert_eq!(signals_of(&reg.reg, &t, e), Ok(1 << 24 | 1 << 31));
+    event_signal(&mut reg.cx(), &t, e, 1 << 24, 1 << 25).unwrap();
     assert_eq!(
-        signals_of(&reg, &t, e),
+        signals_of(&reg.reg, &t, e),
         Ok(1 << 25 | 1 << 31),
         "clear first, then set"
     );
     assert_eq!(
-        event_signal(&mut reg, &t, e, 0, 1),
+        event_signal(&mut reg.cx(), &t, e, 0, 1),
         Err(Status::InvalidArgs),
         "kernel signals are not the user's to set"
     );
     assert_eq!(
-        event_signal(&mut reg, &t, e, 4, 0),
+        event_signal(&mut reg.cx(), &t, e, 4, 0),
         Err(Status::InvalidArgs)
     );
-    let (a, _b) = channel_create(&mut reg, &mut t).unwrap();
+    let (a, _b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     assert_eq!(
-        event_signal(&mut reg, &t, a, 0, 1 << 24),
+        event_signal(&mut reg.cx(), &t, a, 0, 1 << 24),
         Err(Status::WrongType)
     );
     assert_eq!(
-        event_signal(&mut reg, &t, Handle(0), 0, 0),
+        event_signal(&mut reg.cx(), &t, Handle(0), 0, 0),
         Err(Status::BadHandle)
     );
-    t.drain(&mut reg);
-    assert_eq!(reg.live(), 0);
+    t.drain(&mut reg.cx());
+    assert_eq!(reg.cx().live(), 0);
 }
 
 #[test]
 fn channel_signals() {
     let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    assert_eq!(signals_of(&reg, &t, a), Ok(signals::WRITABLE));
-    channel_write(&mut reg, &mut t, a, b"x", &[]).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    assert_eq!(signals_of(&reg.reg, &t, a), Ok(signals::WRITABLE));
+    channel_write(&mut reg.cx(), &mut t, a, b"x", &[]).unwrap();
     assert_eq!(
-        signals_of(&reg, &t, b),
+        signals_of(&reg.reg, &t, b),
         Ok(signals::WRITABLE | signals::READABLE)
     );
-    t.close(&mut reg, a).unwrap();
+    t.close(&mut reg.cx(), a).unwrap();
     assert_eq!(
-        signals_of(&reg, &t, b),
+        signals_of(&reg.reg, &t, b),
         Ok(signals::READABLE | signals::PEER_CLOSED),
         "not writable once the peer is gone"
     );
-    t.drain(&mut reg);
+    t.drain(&mut reg.cx());
 }
 
 #[test]
@@ -326,19 +342,19 @@ fn deeply_nested_channels_release_without_recursion() {
     // Each channel is queued inside the previous one; dropping the outermost handle
     // must release them all (iteratively: a recursive release would overflow the stack).
     let (mut reg, mut t) = world();
-    let (mut outer_a, outer_b) = channel_create(&mut reg, &mut t).unwrap();
+    let (mut outer_a, outer_b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     let first_b = outer_b;
     for _ in 0..8_000 {
-        let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+        let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
         // put end b of the new pair into the current outer channel's queue
-        channel_write(&mut reg, &mut t, outer_a, b"nest", &[b]).unwrap();
-        t.close(&mut reg, outer_a).unwrap();
+        channel_write(&mut reg.cx(), &mut t, outer_a, b"nest", &[b]).unwrap();
+        t.close(&mut reg.cx(), outer_a).unwrap();
         outer_a = a;
     }
-    assert!(reg.live() > 8_000);
-    t.close(&mut reg, outer_a).unwrap();
-    t.close(&mut reg, first_b).unwrap();
-    assert_eq!(reg.live(), 0, "the whole chain was freed");
+    assert!(reg.cx().live() > 8_000);
+    t.close(&mut reg.cx(), outer_a).unwrap();
+    t.close(&mut reg.cx(), first_b).unwrap();
+    assert_eq!(reg.cx().live(), 0, "the whole chain was freed");
 }
 
 #[test]
@@ -346,32 +362,36 @@ fn cycles_are_swept() {
     // X and Z are queued in each other's channels with no handle left to either, so
     // reference counting alone can never free them.
     let (mut reg, mut t) = world();
-    let (x, w) = channel_create(&mut reg, &mut t).unwrap(); // X and its peer W
-    let (z, y) = channel_create(&mut reg, &mut t).unwrap(); // Z and its peer Y
-    channel_write(&mut reg, &mut t, y, b"", &[x]).unwrap(); // X travels to Z's queue
-    channel_write(&mut reg, &mut t, w, b"", &[z]).unwrap(); // Z travels to X's queue
-    t.close(&mut reg, w).unwrap();
-    t.close(&mut reg, y).unwrap();
+    let (x, w) = channel_create(&mut reg.cx(), &mut t).unwrap(); // X and its peer W
+    let (z, y) = channel_create(&mut reg.cx(), &mut t).unwrap(); // Z and its peer Y
+    channel_write(&mut reg.cx(), &mut t, y, b"", &[x]).unwrap(); // X travels to Z's queue
+    channel_write(&mut reg.cx(), &mut t, w, b"", &[z]).unwrap(); // Z travels to X's queue
+    t.close(&mut reg.cx(), w).unwrap();
+    t.close(&mut reg.cx(), y).unwrap();
     assert_eq!(t.len(), 0);
     assert_eq!(
-        reg.live(),
+        reg.cx().live(),
         2,
         "the cycle keeps itself alive: that is the leak counting cannot see"
     );
     let roots: Vec<_> = t.objects().collect();
-    assert_eq!(reg.sweep(&roots), 2);
-    assert_eq!(reg.live(), 0);
+    assert_eq!(reg.cx().sweep(&roots), 2);
+    assert_eq!(reg.cx().live(), 0);
     // A sweep never touches what a table still reaches, including through a queue.
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    let (c, d) = channel_create(&mut reg, &mut t).unwrap();
-    channel_write(&mut reg, &mut t, a, b"", &[c]).unwrap(); // c sits in b's queue
-    t.close(&mut reg, d).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let (c, d) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    channel_write(&mut reg.cx(), &mut t, a, b"", &[c]).unwrap(); // c sits in b's queue
+    t.close(&mut reg.cx(), d).unwrap();
     let roots: Vec<_> = t.objects().collect();
-    assert_eq!(reg.sweep(&roots), 0, "everything is reachable from a or b");
-    assert_eq!(reg.live(), 3);
-    t.close(&mut reg, a).unwrap();
-    t.close(&mut reg, b).unwrap();
-    assert_eq!(reg.live(), 0);
+    assert_eq!(
+        reg.cx().sweep(&roots),
+        0,
+        "everything is reachable from a or b"
+    );
+    assert_eq!(reg.cx().live(), 3);
+    t.close(&mut reg.cx(), a).unwrap();
+    t.close(&mut reg.cx(), b).unwrap();
+    assert_eq!(reg.cx().live(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -503,7 +523,8 @@ fn random_channels_agree_with_the_model() {
     let mut hit = [false; 4];
     for seed in 0..SEEDS {
         let mut rng = Rng::new(seed);
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         // Sometimes a table big enough to reach MAX_MSG_HANDLES.
         let limit = if rng.chance(15) {
             150
@@ -896,44 +917,48 @@ fn a_sweep_gives_back_the_references_doomed_objects_held() {
     // channel of a doomed pair. After the sweep the survivors' counts must be right,
     // or closing the last handle would never free them.
     let (mut reg, mut t) = world();
-    let (x, _x_peer) = channel_create(&mut reg, &mut t).unwrap();
-    let (y, _y_peer) = channel_create(&mut reg, &mut t).unwrap();
-    let e = event_create(&mut reg, &mut t).unwrap();
-    let e2 = t.duplicate(&mut reg, e, Rights::SAME).unwrap();
-    let y2 = t.duplicate(&mut reg, y, Rights::SAME).unwrap();
-    channel_write(&mut reg, &mut t, x, b"", &[e2, y2]).unwrap(); // queued on x's peer
-                                                                 // Close x's peer and both handles of y... leaving a message in a channel nobody holds.
+    let (x, _x_peer) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let (y, _y_peer) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let e = event_create(&mut reg.cx(), &mut t).unwrap();
+    let e2 = t.duplicate(&mut reg.cx(), e, Rights::SAME).unwrap();
+    let y2 = t.duplicate(&mut reg.cx(), y, Rights::SAME).unwrap();
+    channel_write(&mut reg.cx(), &mut t, x, b"", &[e2, y2]).unwrap(); // queued on x's peer
+                                                                      // Close x's peer and both handles of y... leaving a message in a channel nobody holds.
     let e_obj = t.get(e).unwrap().obj;
-    assert_eq!(reg.refs(e_obj), Some(2), "the handle e and the queued copy");
-    t.close(&mut reg, _x_peer).unwrap(); // destroys the queue holder; its references are released by counting
-    assert_eq!(reg.refs(e_obj), Some(1));
-    // A genuinely unreachable pair (a cycle) that also references a survivor:
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    let (c, d) = channel_create(&mut reg, &mut t).unwrap();
-    let e3 = t.duplicate(&mut reg, e, Rights::SAME).unwrap();
-    channel_write(&mut reg, &mut t, b, b"", &[c, e3]).unwrap(); // a's queue: c, event
-    channel_write(&mut reg, &mut t, d, b"", &[a]).unwrap(); // c's queue: a  (cycle a <-> c)
-    t.close(&mut reg, b).unwrap();
-    t.close(&mut reg, d).unwrap();
     assert_eq!(
-        reg.refs(e_obj),
+        reg.cx().refs(e_obj),
+        Some(2),
+        "the handle e and the queued copy"
+    );
+    t.close(&mut reg.cx(), _x_peer).unwrap(); // destroys the queue holder; its references are released by counting
+    assert_eq!(reg.cx().refs(e_obj), Some(1));
+    // A genuinely unreachable pair (a cycle) that also references a survivor:
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let (c, d) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let e3 = t.duplicate(&mut reg.cx(), e, Rights::SAME).unwrap();
+    channel_write(&mut reg.cx(), &mut t, b, b"", &[c, e3]).unwrap(); // a's queue: c, event
+    channel_write(&mut reg.cx(), &mut t, d, b"", &[a]).unwrap(); // c's queue: a  (cycle a <-> c)
+    t.close(&mut reg.cx(), b).unwrap();
+    t.close(&mut reg.cx(), d).unwrap();
+    assert_eq!(
+        reg.cx().refs(e_obj),
         Some(2),
         "e and the copy queued in the cycle"
     );
     let roots: Vec<_> = t.objects().collect();
-    assert_eq!(reg.sweep(&roots), 2, "the cycle a, c is garbage");
+    assert_eq!(reg.cx().sweep(&roots), 2, "the cycle a, c is garbage");
     assert_eq!(
-        reg.refs(e_obj),
+        reg.cx().refs(e_obj),
         Some(1),
         "the sweep returned the reference the dead queue held"
     );
-    t.close(&mut reg, e).unwrap();
+    t.close(&mut reg.cx(), e).unwrap();
     assert!(
-        !reg.is_alive(e_obj),
+        !reg.cx().is_alive(e_obj),
         "so closing the last handle frees the event"
     );
-    t.drain(&mut reg);
-    assert_eq!(reg.live(), 0);
+    t.drain(&mut reg.cx());
+    assert_eq!(reg.cx().live(), 0);
 }
 
 #[test]
@@ -941,36 +966,36 @@ fn a_process_cannot_grow_kernel_memory_by_making_cycles() {
     // The reviewer's loop: send a duplicate of one end through its own pair, drop every
     // handle. Sending either end of the channel through it is refused...
     let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    let b2 = t.duplicate(&mut reg, b, Rights::SAME).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let b2 = t.duplicate(&mut reg.cx(), b, Rights::SAME).unwrap();
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"", &[b2]),
+        channel_write(&mut reg.cx(), &mut t, a, b"", &[b2]),
         Err(Status::NotSupported),
         "the peer end over this channel"
     );
-    let a2 = t.duplicate(&mut reg, a, Rights::SAME).unwrap();
+    let a2 = t.duplicate(&mut reg.cx(), a, Rights::SAME).unwrap();
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"", &[a2]),
+        channel_write(&mut reg.cx(), &mut t, a, b"", &[a2]),
         Err(Status::NotSupported),
         "a duplicate of this end"
     );
-    t.drain(&mut reg);
+    t.drain(&mut reg.cx());
     // ...but two channels can still be made to hold each other, so the kernel sweeps under
     // pressure: the syscall layer asks `needs_sweep` before creating objects.
     let mut t = HandleTable::new(64);
     let mut peak = 0;
     for _ in 0..5000 {
-        if reg.needs_sweep() {
+        if reg.cx().needs_sweep() {
             let roots: Vec<_> = t.objects().collect();
-            reg.sweep(&roots);
+            reg.cx().sweep(&roots);
         }
-        let (x, w) = channel_create(&mut reg, &mut t).unwrap();
-        let (z, y) = channel_create(&mut reg, &mut t).unwrap();
-        channel_write(&mut reg, &mut t, y, b"", &[x]).unwrap();
-        channel_write(&mut reg, &mut t, w, b"", &[z]).unwrap();
-        t.close(&mut reg, w).unwrap();
-        t.close(&mut reg, y).unwrap();
-        peak = peak.max(reg.live());
+        let (x, w) = channel_create(&mut reg.cx(), &mut t).unwrap();
+        let (z, y) = channel_create(&mut reg.cx(), &mut t).unwrap();
+        channel_write(&mut reg.cx(), &mut t, y, b"", &[x]).unwrap();
+        channel_write(&mut reg.cx(), &mut t, w, b"", &[z]).unwrap();
+        t.close(&mut reg.cx(), w).unwrap();
+        t.close(&mut reg.cx(), y).unwrap();
+        peak = peak.max(reg.cx().live());
     }
     assert!(
         peak < 1000,
@@ -981,7 +1006,8 @@ fn a_process_cannot_grow_kernel_memory_by_making_cycles() {
 
 #[test]
 fn the_object_count_is_capped() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(65535);
     let mut made = 0;
     loop {
@@ -1003,38 +1029,40 @@ fn the_object_count_is_capped() {
 #[test]
 fn channel_write_checks_in_the_documented_order() {
     let (mut reg, mut t) = world();
-    let (a, _b) = channel_create(&mut reg, &mut t).unwrap();
-    let dup = t.duplicate(&mut reg, a, Rights::SAME).unwrap();
-    let read_only = t.replace(&mut reg, dup, Rights(Rights::READ.0)).unwrap();
-    let ev = event_create(&mut reg, &mut t).unwrap();
+    let (a, _b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let dup = t.duplicate(&mut reg.cx(), a, Rights::SAME).unwrap();
+    let read_only = t
+        .replace(&mut reg.cx(), dup, Rights(Rights::READ.0))
+        .unwrap();
+    let ev = event_create(&mut reg.cx(), &mut t).unwrap();
     let forged = Handle(0x1234_0001);
     // BAD_HANDLE (a listed handle) comes before WRONG_TYPE and ACCESS_DENIED on the channel
     assert_eq!(
-        channel_write(&mut reg, &mut t, read_only, b"", &[forged]),
+        channel_write(&mut reg.cx(), &mut t, read_only, b"", &[forged]),
         Err(Status::BadHandle)
     );
     assert_eq!(
-        channel_write(&mut reg, &mut t, ev, b"", &[forged]),
+        channel_write(&mut reg.cx(), &mut t, ev, b"", &[forged]),
         Err(Status::BadHandle)
     );
     // then WRONG_TYPE, then ACCESS_DENIED
     assert_eq!(
-        channel_write(&mut reg, &mut t, ev, b"", &[]),
+        channel_write(&mut reg.cx(), &mut t, ev, b"", &[]),
         Err(Status::WrongType)
     );
     assert_eq!(
-        channel_write(&mut reg, &mut t, read_only, b"", &[]),
+        channel_write(&mut reg.cx(), &mut t, read_only, b"", &[]),
         Err(Status::AccessDenied)
     );
     // TOO_BIG comes first of all (it bounds the work of the rest)
     let many = vec![forged; MAX_MSG_HANDLES + 1];
     assert_eq!(
-        channel_write(&mut reg, &mut t, Handle(0), b"", &many),
+        channel_write(&mut reg.cx(), &mut t, Handle(0), b"", &many),
         Err(Status::TooBig)
     );
     assert_eq!(
         channel_write(
-            &mut reg,
+            &mut reg.cx(),
             &mut t,
             Handle(0),
             &vec![0; MAX_MSG_BYTES + 1],
@@ -1042,52 +1070,53 @@ fn channel_write_checks_in_the_documented_order() {
         ),
         Err(Status::TooBig)
     );
-    t.drain(&mut reg);
+    t.drain(&mut reg.cx());
 }
 
 #[test]
 fn a_txid_read_on_a_closed_channel_does_not_wait_forever() {
     let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    channel_write(&mut reg, &mut t, a, &[1, 0, 0, 0, 9], &[]).unwrap(); // txid 1
-    t.close(&mut reg, a).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    channel_write(&mut reg.cx(), &mut t, a, &[1, 0, 0, 0, 9], &[]).unwrap(); // txid 1
+    t.close(&mut reg.cx(), a).unwrap();
     assert_eq!(
-        channel_read_txid(&mut reg, &mut t, b, 2, 16, 0),
+        channel_read_txid(&mut reg.cx(), &mut t, b, 2, 16, 0),
         Err(ReadError::Status(Status::PeerClosed)),
         "no txid 2 will ever come"
     );
     assert_eq!(
-        channel_read_txid(&mut reg, &mut t, b, 1, 16, 0)
+        channel_read_txid(&mut reg.cx(), &mut t, b, 1, 16, 0)
             .unwrap()
             .data,
         vec![1, 0, 0, 0, 9],
         "but the queued txid 1 can still be read"
     );
-    t.drain(&mut reg);
+    t.drain(&mut reg.cx());
 }
 
 #[test]
 fn queued_bytes_are_capped_per_endpoint() {
     let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     let chunk = vec![0u8; MAX_MSG_BYTES];
     for _ in 0..abi::limits::MAX_QUEUED_BYTES / MAX_MSG_BYTES {
-        channel_write(&mut reg, &mut t, a, &chunk, &[]).unwrap();
+        channel_write(&mut reg.cx(), &mut t, a, &chunk, &[]).unwrap();
     }
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"x", &[]),
+        channel_write(&mut reg.cx(), &mut t, a, b"x", &[]),
         Err(Status::ShouldWait),
         "the byte budget is used up, not just the message count"
     );
-    assert_eq!(signals_of(&reg, &t, a).unwrap() & signals::WRITABLE, 0);
-    channel_read(&mut reg, &mut t, b, MAX_MSG_BYTES, 0).unwrap();
-    assert_eq!(channel_write(&mut reg, &mut t, a, b"x", &[]), Ok(()));
-    t.drain(&mut reg);
+    assert_eq!(signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE, 0);
+    channel_read(&mut reg.cx(), &mut t, b, MAX_MSG_BYTES, 0).unwrap();
+    assert_eq!(channel_write(&mut reg.cx(), &mut t, a, b"x", &[]), Ok(()));
+    t.drain(&mut reg.cx());
 }
 
 #[test]
 fn the_object_cap_applies_to_channel_pairs_too() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(65535);
     let mut made = 0;
     loop {
@@ -1114,87 +1143,88 @@ fn the_object_cap_applies_to_channel_pairs_too() {
 #[test]
 fn peek_predicts_exactly_what_a_read_would_do() {
     let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     assert_eq!(
-        channel_peek(&reg, &t, b, None, 9, 9),
+        channel_peek(&reg.reg, &t, b, None, 9, 9),
         Err(ReadError::Status(Status::ShouldWait))
     );
-    let e = event_create(&mut reg, &mut t).unwrap();
-    channel_write(&mut reg, &mut t, a, &[5, 0, 0, 0, 1, 2], &[e]).unwrap();
-    assert_eq!(channel_peek(&reg, &t, b, None, 6, 1), Ok((6, 1)));
+    let e = event_create(&mut reg.cx(), &mut t).unwrap();
+    channel_write(&mut reg.cx(), &mut t, a, &[5, 0, 0, 0, 1, 2], &[e]).unwrap();
+    assert_eq!(channel_peek(&reg.reg, &t, b, None, 6, 1), Ok((6, 1)));
     assert_eq!(
-        channel_peek(&reg, &t, b, None, 5, 1),
+        channel_peek(&reg.reg, &t, b, None, 5, 1),
         Err(ReadError::TooSmall {
             bytes: 6,
             handles: 1
         })
     );
     assert_eq!(
-        channel_peek(&reg, &t, b, None, 6, 0),
+        channel_peek(&reg.reg, &t, b, None, 6, 0),
         Err(ReadError::TooSmall {
             bytes: 6,
             handles: 1
         })
     );
-    assert_eq!(channel_peek(&reg, &t, b, Some(5), 6, 1), Ok((6, 1)));
+    assert_eq!(channel_peek(&reg.reg, &t, b, Some(5), 6, 1), Ok((6, 1)));
     assert_eq!(
-        channel_peek(&reg, &t, b, Some(6), 6, 1),
+        channel_peek(&reg.reg, &t, b, Some(6), 6, 1),
         Err(ReadError::Status(Status::ShouldWait)),
         "no such txid"
     );
     assert_eq!(
-        channel_peek(&reg, &t, Handle(0), None, 6, 1),
+        channel_peek(&reg.reg, &t, Handle(0), None, 6, 1),
         Err(ReadError::Status(Status::BadHandle))
     );
-    let ev = event_create(&mut reg, &mut t).unwrap();
+    let ev = event_create(&mut reg.cx(), &mut t).unwrap();
     assert_eq!(
-        channel_peek(&reg, &t, ev, None, 6, 1),
+        channel_peek(&reg.reg, &t, ev, None, 6, 1),
         Err(ReadError::Status(Status::WrongType))
     );
     // peeking changes nothing: the real read then agrees
-    let got = channel_read(&mut reg, &mut t, b, 6, 1).unwrap();
+    let got = channel_read(&mut reg.cx(), &mut t, b, 6, 1).unwrap();
     assert_eq!((got.data.len(), got.handles.len()), (6, 1));
-    t.close(&mut reg, a).unwrap();
+    t.close(&mut reg.cx(), a).unwrap();
     assert_eq!(
-        channel_peek(&reg, &t, b, None, 6, 1),
+        channel_peek(&reg.reg, &t, b, None, 6, 1),
         Err(ReadError::Status(Status::PeerClosed))
     );
-    t.drain(&mut reg);
+    t.drain(&mut reg.cx());
     // a full table
     let mut small = HandleTable::new(4);
-    let (a, b) = channel_create(&mut reg, &mut small).unwrap();
-    let e1 = event_create(&mut reg, &mut small).unwrap();
-    let e2 = event_create(&mut reg, &mut small).unwrap();
-    channel_write(&mut reg, &mut small, a, b"", &[e1, e2]).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut small).unwrap();
+    let e1 = event_create(&mut reg.cx(), &mut small).unwrap();
+    let e2 = event_create(&mut reg.cx(), &mut small).unwrap();
+    channel_write(&mut reg.cx(), &mut small, a, b"", &[e1, e2]).unwrap();
     let _fill = (
-        event_create(&mut reg, &mut small).unwrap(),
-        event_create(&mut reg, &mut small).unwrap(),
+        event_create(&mut reg.cx(), &mut small).unwrap(),
+        event_create(&mut reg.cx(), &mut small).unwrap(),
     );
     assert_eq!(
-        channel_peek(&reg, &small, b, None, 0, 2),
+        channel_peek(&reg.reg, &small, b, None, 0, 2),
         Err(ReadError::Status(Status::Quota))
     );
-    small.drain(&mut reg);
-    assert_eq!(reg.live(), 0);
+    small.drain(&mut reg.cx());
+    assert_eq!(reg.cx().live(), 0);
 }
 
 #[test]
 fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
     let (mut reg, mut t) = world();
-    let v1 = vmo_object_create(&mut reg, &mut t, 101).unwrap();
-    let v2 = vmo_object_create(&mut reg, &mut t, 102).unwrap();
-    let (p1, p1_obj) = process_object_create(&mut reg, &mut t, 7, true).unwrap();
-    let (_c1, _c2) = channel_create(&mut reg, &mut t).unwrap();
-    let e = event_create(&mut reg, &mut t).unwrap();
-    assert!(reg.take_cleanups().is_empty(), "nothing has died yet");
+    let v1 = vmo_object_create(&mut reg.cx(), &mut t, 101).unwrap();
+    let v2 = vmo_object_create(&mut reg.cx(), &mut t, 102).unwrap();
+    let (p1, p1_obj) = process_object_create(&mut reg.cx(), &mut t, 7, true).unwrap();
+    let (_c1, _c2) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let e = event_create(&mut reg.cx(), &mut t).unwrap();
+    assert!(reg.cx().take_cleanups().is_empty(), "nothing has died yet");
     // a duplicate keeps the VMO alive: closing one handle is not a destruction
-    let v2b = t.duplicate(&mut reg, v2, Rights::SAME).unwrap();
-    t.close(&mut reg, v2).unwrap();
-    assert!(reg.take_cleanups().is_empty());
-    t.close(&mut reg, v2b).unwrap();
-    t.close(&mut reg, e).unwrap(); // events need no cleanup
-    t.close(&mut reg, v1).unwrap();
+    let v2b = t.duplicate(&mut reg.cx(), v2, Rights::SAME).unwrap();
+    t.close(&mut reg.cx(), v2).unwrap();
+    assert!(reg.cx().take_cleanups().is_empty());
+    t.close(&mut reg.cx(), v2b).unwrap();
+    t.close(&mut reg.cx(), e).unwrap(); // events need no cleanup
+    t.close(&mut reg.cx(), v1).unwrap();
     let dead: Vec<u64> = reg
+        .cx()
         .take_cleanups()
         .into_iter()
         .filter_map(|o| {
@@ -1208,31 +1238,32 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
     let mut dead = dead;
     dead.sort_unstable();
     assert_eq!(dead, vec![101, 102], "both VMOs, once each");
-    assert!(reg.take_cleanups().is_empty(), "drained means gone");
+    assert!(reg.cx().take_cleanups().is_empty(), "drained means gone");
     // a process object destroyed while it is still running is handed back as not terminated
-    t.close(&mut reg, p1).unwrap();
-    match reg.take_cleanups().pop() {
+    t.close(&mut reg.cx(), p1).unwrap();
+    match reg.cx().take_cleanups().pop() {
         Some(KObj::Process(p)) => assert_eq!((p.pid, p.terminated), (7, false)),
         _ => panic!("the process object was not handed back"),
     }
-    assert!(!reg.is_alive(p1_obj));
-    t.drain(&mut reg);
+    assert!(!reg.cx().is_alive(p1_obj));
+    t.drain(&mut reg.cx());
     // and objects destroyed by a sweep (a cycle holding a VMO in a queue) are handed back too
     let mut t = HandleTable::new(64);
-    let (x, w) = channel_create(&mut reg, &mut t).unwrap();
-    let (z, y) = channel_create(&mut reg, &mut t).unwrap();
-    let v = vmo_object_create(&mut reg, &mut t, 555).unwrap();
-    channel_write(&mut reg, &mut t, y, b"", &[x]).unwrap();
-    channel_write(&mut reg, &mut t, w, b"", &[z, v]).unwrap(); // z and the VMO ride in x's queue
-    t.close(&mut reg, w).unwrap();
-    t.close(&mut reg, y).unwrap();
+    let (x, w) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let (z, y) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let v = vmo_object_create(&mut reg.cx(), &mut t, 555).unwrap();
+    channel_write(&mut reg.cx(), &mut t, y, b"", &[x]).unwrap();
+    channel_write(&mut reg.cx(), &mut t, w, b"", &[z, v]).unwrap(); // z and the VMO ride in x's queue
+    t.close(&mut reg.cx(), w).unwrap();
+    t.close(&mut reg.cx(), y).unwrap();
     assert!(
-        reg.take_cleanups().is_empty(),
+        reg.cx().take_cleanups().is_empty(),
         "counting alone frees nothing here"
     );
     let roots: Vec<_> = t.objects().collect();
-    reg.sweep(&roots);
+    reg.cx().sweep(&roots);
     let dead: Vec<u64> = reg
+        .cx()
         .take_cleanups()
         .into_iter()
         .filter_map(|o| {
@@ -1244,57 +1275,61 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
         })
         .collect();
     assert_eq!(dead, vec![555], "the sweep reports the VMO it destroyed");
-    assert_eq!(reg.live(), 0);
+    assert_eq!(reg.cx().live(), 0);
 }
 
 #[test]
 fn process_and_vmo_handles_check_type_and_rights() {
     let (mut reg, mut t) = world();
-    let v = vmo_object_create(&mut reg, &mut t, 9).unwrap();
-    let (p, pobj) = process_object_create(&mut reg, &mut t, 3, true).unwrap();
-    let e = event_create(&mut reg, &mut t).unwrap();
-    assert_eq!(vmo_of(&reg, &t, v, VmoRights::MAP), Ok(9));
-    assert_eq!(vmo_of(&reg, &t, p, Rights::NONE), Err(Status::WrongType));
+    let v = vmo_object_create(&mut reg.cx(), &mut t, 9).unwrap();
+    let (p, pobj) = process_object_create(&mut reg.cx(), &mut t, 3, true).unwrap();
+    let e = event_create(&mut reg.cx(), &mut t).unwrap();
+    assert_eq!(vmo_of(&reg.reg, &t, v, VmoRights::MAP), Ok(9));
     assert_eq!(
-        vmo_of(&reg, &t, Handle(77), Rights::NONE),
+        vmo_of(&reg.reg, &t, p, Rights::NONE),
+        Err(Status::WrongType)
+    );
+    assert_eq!(
+        vmo_of(&reg.reg, &t, Handle(77), Rights::NONE),
         Err(Status::BadHandle)
     );
-    let dup_v = t.duplicate(&mut reg, v, Rights::SAME).unwrap();
-    let ro = t.replace(&mut reg, dup_v, Rights::READ).unwrap();
-    assert_eq!(vmo_of(&reg, &t, ro, Rights::READ), Ok(9));
+    let dup_v = t.duplicate(&mut reg.cx(), v, Rights::SAME).unwrap();
+    let ro = t.replace(&mut reg.cx(), dup_v, Rights::READ).unwrap();
+    assert_eq!(vmo_of(&reg.reg, &t, ro, Rights::READ), Ok(9));
     assert_eq!(
-        vmo_of(&reg, &t, ro, Rights::WRITE),
+        vmo_of(&reg.reg, &t, ro, Rights::WRITE),
         Err(Status::AccessDenied)
     );
     assert_eq!(
-        process_of(&reg, &t, p, ProcessRights::START).map(|(_, pid, term, code)| (pid, term, code)),
+        process_of(&reg.reg, &t, p, ProcessRights::START)
+            .map(|(_, pid, term, code)| (pid, term, code)),
         Ok((3, false, 0))
     );
     assert_eq!(
-        process_of(&reg, &t, e, Rights::NONE).err(),
+        process_of(&reg.reg, &t, e, Rights::NONE).err(),
         Some(Status::WrongType)
     );
     assert_eq!(
-        process_of(&reg, &t, v, Rights::NONE).err(),
+        process_of(&reg.reg, &t, v, Rights::NONE).err(),
         Some(Status::WrongType)
     );
-    let dup_p = t.duplicate(&mut reg, p, Rights::SAME).unwrap();
-    let inspect_less = t.replace(&mut reg, dup_p, Rights::WAIT).unwrap();
+    let dup_p = t.duplicate(&mut reg.cx(), p, Rights::SAME).unwrap();
+    let inspect_less = t.replace(&mut reg.cx(), dup_p, Rights::WAIT).unwrap();
     assert_eq!(
-        process_of(&reg, &t, inspect_less, Rights::INSPECT).err(),
+        process_of(&reg.reg, &t, inspect_less, Rights::INSPECT).err(),
         Some(Status::AccessDenied)
     );
-    assert_eq!(signals_of(&reg, &t, p), Ok(0));
-    process_mark_terminated(&mut reg, pobj, -1015);
-    assert_eq!(signals_of(&reg, &t, p), Ok(signals::TERMINATED));
+    assert_eq!(signals_of(&reg.reg, &t, p), Ok(0));
+    process_mark_terminated(&mut reg.cx(), pobj, -1015);
+    assert_eq!(signals_of(&reg.reg, &t, p), Ok(signals::TERMINATED));
     assert_eq!(
-        process_of(&reg, &t, p, Rights::INSPECT).map(|(_, _, term, code)| (term, code)),
+        process_of(&reg.reg, &t, p, Rights::INSPECT).map(|(_, _, term, code)| (term, code)),
         Ok((true, -1015))
     );
-    assert_eq!(signals_of(&reg, &t, v), Ok(0));
-    t.drain(&mut reg);
-    let _ = reg.take_cleanups();
-    assert_eq!(reg.live(), 0);
+    assert_eq!(signals_of(&reg.reg, &t, v), Ok(0));
+    t.drain(&mut reg.cx());
+    let _ = reg.cx().take_cleanups();
+    assert_eq!(reg.cx().live(), 0);
 }
 
 #[test]
@@ -1302,34 +1337,38 @@ fn queued_handles_and_headers_count_against_the_budget() {
     // Messages cost memory beyond their bytes (header and handle entries); the meter must
     // see it, and give it back exactly when the message is read or its channel destroyed.
     let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    assert_eq!(reg.meter(), 0);
-    let e = event_create(&mut reg, &mut t).unwrap();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    assert_eq!(reg.cx().meter(), 0);
+    let e = event_create(&mut reg.cx(), &mut t).unwrap();
     let dups: Vec<Handle> = (0..8)
         .map(|_| {
             let en = t.get(e).unwrap();
             t.insert(&mut reg, en.obj, en.rights).unwrap()
         })
         .collect();
-    channel_write(&mut reg, &mut t, a, b"", &dups).unwrap();
-    let one = reg.meter();
+    channel_write(&mut reg.cx(), &mut t, a, b"", &dups).unwrap();
+    let one = reg.cx().meter();
     assert!(one > 8 * 8, "handles are not free: {one}");
-    channel_write(&mut reg, &mut t, a, b"", &[]).unwrap();
-    assert!(reg.meter() > one, "even an empty message costs its header");
-    channel_read(&mut reg, &mut t, b, 0, 8).unwrap();
-    channel_read(&mut reg, &mut t, b, 0, 8).unwrap();
-    assert_eq!(reg.meter(), 0, "reading gives everything back");
-    channel_write(&mut reg, &mut t, a, b"xyz", &[]).unwrap();
-    t.close(&mut reg, a).unwrap();
-    t.close(&mut reg, b).unwrap();
-    assert_eq!(reg.meter(), 0, "so does destroying the channel");
+    channel_write(&mut reg.cx(), &mut t, a, b"", &[]).unwrap();
+    assert!(
+        reg.cx().meter() > one,
+        "even an empty message costs its header"
+    );
+    channel_read(&mut reg.cx(), &mut t, b, 0, 8).unwrap();
+    channel_read(&mut reg.cx(), &mut t, b, 0, 8).unwrap();
+    assert_eq!(reg.cx().meter(), 0, "reading gives everything back");
+    channel_write(&mut reg.cx(), &mut t, a, b"xyz", &[]).unwrap();
+    t.close(&mut reg.cx(), a).unwrap();
+    t.close(&mut reg.cx(), b).unwrap();
+    assert_eq!(reg.cx().meter(), 0, "so does destroying the channel");
 }
 
 #[test]
 fn a_calls_request_names_its_caller_to_whoever_reads_it() {
     // (L22) a request sent as a `channel_call` carries the calling thread's id; reading it (by either read) reports the caller and the transaction id
     // for the kernel to lend the caller's priority to the reader; an ordinary message reports nobody
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut jobs = kcore::job::Jobs::new();
     let mut t = HandleTable::new(16);
     let (a, b) = channel_create(&mut reg, &mut t).unwrap();

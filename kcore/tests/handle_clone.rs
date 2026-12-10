@@ -4,11 +4,11 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{event_create, Kobjs};
+use kcore::ipc::event_create;
 
 /// A table with an event in each of slots 0 to 4, after some churn so that generations differ: slot 1 is closed and remade (generation 1), slot 2 is
 /// narrowed to a handle without DUPLICATE, slot 3 is closed for good (a free slot at generation 1).
-fn source(reg: &mut Kobjs) -> (HandleTable, Vec<Handle>) {
+fn source(reg: &mut kcore::ipc::Kobjs<'_>) -> (HandleTable, Vec<Handle>) {
     let mut t = HandleTable::new(64);
     let mut hs: Vec<Handle> = (0..5).map(|_| event_create(reg, &mut t).unwrap()).collect();
     t.close(reg, hs[1]).unwrap();
@@ -25,7 +25,8 @@ fn pay_all(_: u64) -> Result<(), Status> {
 
 #[test]
 fn a_clone_has_the_same_values_and_rights_and_only_the_handles_with_duplicate() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let (src, hs) = source(&mut reg);
     let mut dst = HandleTable::new(64);
     let plan = src.clone_plan(None).unwrap();
@@ -74,7 +75,8 @@ fn a_clone_has_the_same_values_and_rights_and_only_the_handles_with_duplicate() 
 
 #[test]
 fn a_clone_is_refused_when_the_target_holds_a_handle_and_changes_nothing() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let (src, _) = source(&mut reg);
     let mut dst = HandleTable::new(64);
     let mine = event_create(&mut reg, &mut dst).unwrap();
@@ -91,7 +93,8 @@ fn a_clone_is_refused_when_the_target_holds_a_handle_and_changes_nothing() {
 
 #[test]
 fn a_target_with_a_history_goes_on_from_its_generations_and_never_revives_a_value() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let (src, hs) = source(&mut reg);
     // a table that had a handle in slot 0, closed it twice over: slot 0 is at generation 2, above the source's 0
     let mut dst = HandleTable::new(64);
@@ -135,7 +138,8 @@ fn a_target_with_a_history_goes_on_from_its_generations_and_never_revives_a_valu
 
 #[test]
 fn a_refused_charge_a_full_table_and_no_handles_to_copy_leave_the_target_untouched() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let (src, _) = source(&mut reg);
     let live = reg.live();
     let refs: Vec<_> = reg
@@ -184,7 +188,8 @@ fn a_refused_charge_a_full_table_and_no_handles_to_copy_leave_the_target_untouch
 
 #[test]
 fn what_a_clone_holds_is_charged_and_credited_like_any_growth() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let (src, _) = source(&mut reg);
     let mut dst = HandleTable::new(64);
     let mut paid = 0u64;

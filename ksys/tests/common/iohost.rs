@@ -139,7 +139,7 @@ impl<'m> IoEnv for Host<'m> {
     fn obj<T>(&mut self, f: impl FnOnce(IoObj<'_, FakeMem>) -> T) -> Option<T> {
         let w = &mut self.w;
         Some(f(IoObj {
-            objs: &mut w.objs,
+            objs: w.objs.cx(),
             handles: &mut w.handles,
             job: w.job,
             mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -155,7 +155,7 @@ impl<'m> IoEnv for Host<'m> {
             db: &mut self.w.mm.db,
             mark: None,
         };
-        Some(f(&mut self.w.objs, &self.w.handles, self.io, &mut io))
+        Some(f(&mut self.w.objs.cx(), &self.w.handles, self.io, &mut io))
     }
     fn mem<T>(
         &mut self,
@@ -208,7 +208,7 @@ impl<'m> IoEnv for Host<'m> {
         let w = &mut self.w;
         Some(f(
             IrqCtx {
-                objs: Some(&mut w.objs),
+                objs: Some(w.objs.cx()),
                 caller: Some((&mut w.handles, w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
@@ -231,7 +231,7 @@ impl<'m> IoEnv for Host<'m> {
         };
         Some(f(
             IrqCtx {
-                objs: Some(&mut w.objs),
+                objs: Some(w.objs.cx()),
                 caller: Some((&mut w.handles, w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
@@ -285,7 +285,8 @@ impl<'m> IoEnv for Host<'m> {
     }
     fn terminated(&mut self, tag: [u64; 2]) {
         if let Some(obj) = ObjId::from_words(tag) {
-            self.terminated_raised += u64::from(ipc::iodomain_terminated(&mut self.w.objs, obj));
+            self.terminated_raised +=
+                u64::from(ipc::iodomain_terminated(&mut self.w.objs.cx(), obj));
         }
     }
 }
@@ -424,7 +425,7 @@ impl<'m> Host<'m> {
     pub fn settle(&mut self) {
         loop {
             let mut any = false;
-            while let Some(o) = self.w.objs.take_cleanup() {
+            while let Some(o) = self.w.objs.cx().take_cleanup() {
                 any = true;
                 match o {
                     KObj::Vmo(id) => {
@@ -432,7 +433,7 @@ impl<'m> Host<'m> {
                     }
                     KObj::Job(j) => {
                         assert!(
-                    kcore::ipc::job_object_gone(&mut self.w.objs, &mut self.w.jobs, &j).is_none(),
+                    kcore::ipc::job_object_gone(&mut self.w.objs.cx(), &mut self.w.jobs, &j).is_none(),
                     "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
                 );
                     }
@@ -530,7 +531,11 @@ impl<'m> Host<'m> {
                 },
             ) => {
                 self.notices += 1;
-                if self.vecs.notice(&mut self.w.objs, &self.ids, self.io, p) == Some(true) {
+                if self
+                    .vecs
+                    .notice(&mut self.w.objs.cx(), &self.ids, self.io, p)
+                    == Some(true)
+                {
                     self.fired += 1;
                 }
             }
@@ -607,7 +612,7 @@ impl<'m> Host<'m> {
     pub fn resource(&mut self) -> u64 {
         let w = &mut self.w;
         ipc::resource_object_create_in(
-            &mut w.objs,
+            &mut w.objs.cx(),
             &mut w.handles,
             &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
@@ -618,7 +623,7 @@ impl<'m> Host<'m> {
     pub fn root_job(&mut self, rights: Rights) -> u64 {
         let w = &mut self.w;
         super::job_handle_in(
-            &mut w.objs,
+            &mut w.objs.cx(),
             &mut w.handles,
             &mut w.jobs,
             JobId::ROOT,
@@ -720,7 +725,7 @@ impl<'m> Host<'m> {
                 self.store.fault(rec, self.clock, 1000)
             });
             if let Some(obj) = out.tag.and_then(ObjId::from_words) {
-                ipc::iodomain_fault_added(&mut self.w.objs, obj);
+                ipc::iodomain_fault_added(&mut self.w.objs.cx(), obj);
             }
         }
         let head = self.fq.head();
