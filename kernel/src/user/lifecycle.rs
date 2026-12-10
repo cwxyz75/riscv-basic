@@ -388,7 +388,7 @@ fn drain_slice(process: &mut Process) -> Option<u64> {
             if let Some(end) = process.kernel_end.take() {
                 let _ = s
                     .ktable
-                    .owned_table()
+                    .lock()
                     .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
             }
             // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
@@ -398,13 +398,13 @@ fn drain_slice(process: &mut Process) -> Option<u64> {
             }) {
                 let _ = s
                     .ktable
-                    .owned_table()
+                    .lock()
                     .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
             }
             if let Some(end) = process.exc_channel.take() {
                 let _ = s
                     .ktable
-                    .owned_table()
+                    .lock()
                     .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
             }
             return Some(kcore::ipc::Kobjs::new(&s.reg, &mut s.sec).sweep_epoch());

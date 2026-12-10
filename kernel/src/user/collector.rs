@@ -453,20 +453,22 @@ fn run_unit(role: Role) -> ksys::Unit {
     unit
 }
 
-/// The step of the sweep's roots that reads the kernel's own handle table (`OBJ0` until ORG4, then `COLLECTOR`: the order): taken in that order, and done only
+/// The step of the sweep's roots that reads the kernel's own handle table (ORG4, U1: `COLLECTOR`, then the table's own `HT`, in the order; no `OBJ0`): done only
 /// if the sweep is still at that step (another hart's round may have taken it).
 fn kernel_step() {
     let Some(shared) = obj_shared() else { return };
-    locked_state(|s| {
-        let mut g = COLLECTOR.lock();
-        let sw = &mut g.col.sweep;
-        if shared.sweep_active() && sw.roots_are_pending() && sw.root_next == u64::MAX {
-            let k = s.kernel_roots();
-            if ksys::collect::scan_kernel(sw, shared, &k, SLICE_BUDGET) {
-                sw.roots_done();
-            }
+    let mut g = COLLECTOR.lock();
+    let sw = &mut g.col.sweep;
+    if shared.sweep_active() && sw.roots_are_pending() && sw.root_next == u64::MAX {
+        let k = ksys::collect::KernelRoots {
+            ktable: super::ktable(),
+            root_job: super::root_job(),
+            job_heads: crate::kmem::job_heads(),
+        };
+        if ksys::collect::scan_kernel(sw, shared, &k, SLICE_BUDGET) {
+            sw.roots_done();
         }
-    });
+    }
 }
 
 /// `run_unit`, and the kernel's roots step when the unit needs it.

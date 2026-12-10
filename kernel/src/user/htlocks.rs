@@ -106,3 +106,22 @@ pub(super) enum CallTables {
     Held(#[allow(dead_code)] TableLocks),
     Mine,
 }
+
+/// The kernel's own handle table, held beside the tables of a [`TableLocks`] (taken after them: its instance is the last) by a call that makes an exception room
+/// inside an address-space section, where `HT` cannot be taken: its inserts and its capacity are made under this hold (`HtCell::with_table_mut` finds it held).
+/// Declared after the `TableLocks`, so it is released first.
+pub(super) struct KernelHold {
+    _hold: Option<klock::htcell::HtHold>,
+}
+
+impl KernelHold {
+    /// The kernel's table, when a thread of process `pid` is covered by an exception channel (`ksys::exception::covered`): only then does the call make an exception
+    /// room, so a spawn in an uncovered process holds no lock of the kernel's. The object lock is held, so the answer cannot change before the call's use of it.
+    #[track_caller]
+    pub(super) fn if_covered(s: &UserState, pid: u64) -> KernelHold {
+        KernelHold {
+            // SAFETY: the kernel's table is kept for good (`user::ktable`: a leaked share), so the cell outlives the hold.
+            _hold: ksys::exception::covered(s, pid).then(|| unsafe { ktable().hold() }),
+        }
+    }
+}

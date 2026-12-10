@@ -15,7 +15,7 @@ impl Drop for KernelEnd {
         locked_state(|s| {
             let _ = s
                 .ktable
-                .owned_table()
+                .lock()
                 .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), self.handle);
         });
         notify();
@@ -38,7 +38,7 @@ impl KernelEnd {
         let r = locked_state(|s| {
             ipc::channel_write_in(
                 &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                s.ktable.owned_table(),
+                &mut s.ktable.lock(),
                 self.handle,
                 data,
                 &[],
@@ -54,7 +54,7 @@ impl KernelEnd {
         let r = locked_state(|s| {
             let got = ipc::channel_read_in(
                 &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                s.ktable.owned_table(),
+                &mut s.ktable.lock(),
                 self.handle,
                 MAX_MSG_BYTES,
                 MAX_MSG_HANDLES,
@@ -65,7 +65,7 @@ impl KernelEnd {
                     for h in msg.handles {
                         let _ = s
                             .ktable
-                            .owned_table()
+                            .lock()
                             .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
                     }
                     Ok(msg.data)
@@ -88,7 +88,7 @@ impl KernelEnd {
             let mut jobs_l = kmem::lazy_jobs();
             let h = match ipc::vmo_object_create_in(
                 &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                s.ktable.owned_table(),
+                &mut s.ktable.lock(),
                 id,
                 &mut ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT)),
             ) {
@@ -100,7 +100,7 @@ impl KernelEnd {
             };
             let r = ipc::channel_write_in(
                 &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                s.ktable.owned_table(),
+                &mut s.ktable.lock(),
                 self.handle,
                 data,
                 &[h],
@@ -109,7 +109,7 @@ impl KernelEnd {
             if r.is_err() {
                 let _ = s
                     .ktable
-                    .owned_table()
+                    .lock()
                     .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
             }
             r
@@ -124,7 +124,7 @@ impl KernelEnd {
         let r = locked_state(|s| {
             ipc::channel_write_in(
                 &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                s.ktable.owned_table(),
+                &mut s.ktable.lock(),
                 self.handle,
                 data,
                 handles,
@@ -186,7 +186,7 @@ impl KernelEnd {
                 deadline,
             )
         };
-        cx.objs().obs_awake();
+        super::waits::awake(&mut cx.objs());
         cx.objs().obs_retire_rec(rec); // (forgets its registration first)
         call_end(cx);
         r
@@ -209,7 +209,7 @@ impl Drop for KernelSocket {
         any_state(|s| {
             let _ = s
                 .ktable
-                .owned_table()
+                .lock()
                 .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), self.handle);
         });
         notify();
@@ -224,7 +224,7 @@ pub fn kernel_socket_pair() -> Result<(KernelSocket, Handle), Status> {
         let (kernel, user) = with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
             ipc::socket_create_in(
                 &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                s.ktable.owned_table(),
+                &mut s.ktable.lock(),
                 q,
             )
         })?;
@@ -239,7 +239,7 @@ pub fn ktable_close(h: Handle) {
     any_state(|s| {
         let _ = s
             .ktable
-            .owned_table()
+            .lock()
             .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
     });
     notify();
@@ -250,7 +250,7 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
         let id = crate::vmofam::vmo_with_bytes(bytes, JobId::ROOT)?;
         let made = ipc::vmo_object_create_in(
             &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-            s.ktable.owned_table(),
+            &mut s.ktable.lock(),
             id,
             &mut ipc::Quota::new(
                 &mut kmem::lazy_jobs(),
@@ -264,25 +264,24 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
                 return Err(e);
             }
         };
-        s.ktable
-            .owned_table()
-            .replace(
-                &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                h,
-                Rights(
-                    Rights::READ.0
-                        | abi::rights::VmoRights::MAP.bits()
-                        | Rights::DUPLICATE.0
-                        | Rights::TRANSFER.0
-                        | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
-                ),
-            )
-            .inspect_err(|_| {
-                let _ = s
-                    .ktable
-                    .owned_table()
-                    .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
-            })
+        let replaced = s.ktable.lock().replace(
+            &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
+            h,
+            Rights(
+                Rights::READ.0
+                    | abi::rights::VmoRights::MAP.bits()
+                    | Rights::DUPLICATE.0
+                    | Rights::TRANSFER.0
+                    | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
+            ),
+        );
+        if replaced.is_err() {
+            let _ = s
+                .ktable
+                .lock()
+                .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
+        }
+        replaced
     })
 }
 
@@ -351,7 +350,8 @@ impl Roots {
             reg, sec, ktable, ..
         } = s;
         let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
-        let kt = ktable.owned_table();
+        let mut kt_g = ktable.lock();
+        let kt = &mut *kt_g;
         // (a new handle to the root job's one object; nothing is made or charged for it)
         let job = ksys::roots::give_root_job(objs, kt, kmem::job_heads(), root, Rights::JOB)?;
         match Roots::make_resources(objs, kt) {

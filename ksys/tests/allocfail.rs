@@ -1130,7 +1130,7 @@ fn exc_teardown(w: &mut UW, tid: kcore::sched::Tid) {
     if let Some(h) = w.us.procs.get_mut(&2).unwrap().exc_channel.take() {
         let _ =
             w.us.ktable
-                .owned_table()
+                .lock()
                 .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), h);
     }
 }
@@ -1721,7 +1721,7 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     {
         let _ =
             w.us.ktable
-                .owned_table()
+                .lock()
                 .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), end);
     }
     ksys::exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);

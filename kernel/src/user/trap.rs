@@ -2200,6 +2200,14 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     // (the calls that make no handle have none of their own to settle: a `thread_yield` (or a thread call the quiet path declined) that settled took `OBJ0` for another
     // thread's unsettled insert, which that thread's own call settles when it ends; the obj0-registry epic's hand-started smoke, run 48481987450: `OBJ0` and `HT` taken on
     // `THREAD_YIELD`, from here)
+    // (a number the kernel does not know is refused BAD_SYSCALL, exactly as SYSCALLS.md says, whatever the caller's state: nothing of the registry is read, so no
+    // context is made for it and no lock is taken; ORG4)
+    if !nr::TABLE.iter().any(|&(_, m)| m == n) {
+        UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
+        reply(frame, fail(Status::BadSyscall));
+        crate::latency::syscall_end(n, began);
+        return;
+    }
     let settles = call_settles(n);
     let growth = if settles && !after_quiet_sleep {
         running_growth()
@@ -2216,11 +2224,6 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
         return;
     }
     dispatch_and_retry(frame, n, a, cx.as_mut());
-    if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
-        && nr::TABLE.iter().all(|&(_, m)| m != n)
-    {
-        UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
-    }
     // (ORG1: a call returns with its dying list empty, whatever the call: what a call outside the list that runs `notify` released (a handle closed on an error path,
     // a process started) is paid here, with no lock held, in slices with a window between them. One look at the thread's own words when there is nothing)
     if cx.is_some() {
@@ -2678,14 +2681,15 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         }
         // (a LARGE VMO is `syscall_special`'s, OMM3)
         nr::VMO_CREATE => a[2] & abi::vmo_flags::LARGE == 0,
-        // (a number the kernel does not know is refused BAD_SYSCALL: nothing of the registry is read)
-        _ => !nr::TABLE.iter().any(|&(_, m)| m == n),
+        _ => false,
     }
 }
 
 /// Does `h` name a process in the caller's table (or can the caller's table not be read)? Asked with no lock: the table's header in an epoch read section. A
 /// process's name is kept in the process's own object, which the process table says (`ProcTable`), so `object_set_name` and the NAME topic of a process keep their
-/// section until OLF1; handle 0 names the calling thread.
+/// section until OLF1; handle 0 names the calling thread. The answer is the call's choice of path and is not held: a handle another thread of the process
+/// replaces between this look and the call's own resolution is a race the program made, and the call then names what the handle names at its own look (a process
+/// named through a handle that was no process when the path was chosen has its name kept on that object, not on the process's own).
 #[inline(never)]
 fn names_a_process(h: u64) -> bool {
     if h == 0 {

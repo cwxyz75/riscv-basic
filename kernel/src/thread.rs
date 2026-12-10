@@ -313,6 +313,8 @@ const _: () = assert!(
         + kcore::job::charged_bytes(
             (core::mem::size_of::<Home>() + 2 * core::mem::size_of::<usize>()) as u64
         )
+        // (ORG4: the section of the call the thread sleeps in, its room for wakes given back while it sleeps: one per thread, as a thread is in one call)
+        + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
         <= kcore::job::KERNEL_THREAD_BYTES
 );
 

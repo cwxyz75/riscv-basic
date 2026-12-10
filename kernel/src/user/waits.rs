@@ -24,10 +24,29 @@ pub(super) fn admit_caller(cx: &mut super::call::CallCx) -> Result<(), ReplyErr>
     Ok(())
 }
 
+/// The call is awake: the room its section gave back for the sleep is made again, and the call waits for the memory when the heap has none (garbage may hold it: the
+/// collector is asked, then a preemption point, then 1 ms sleeps), because a removed-handle note the rest of the call makes must find its room (K22). A killed
+/// process stops waiting: its teardown ends the bindings of the handles it still holds. No lock is held here.
+pub(super) fn awake(objs: &mut ipc::Kobjs) {
+    let mut tries = 0u32;
+    while objs.obs_awake().is_err() {
+        if super::lifecycle::killed_now().is_some() {
+            return;
+        }
+        super::collector::kick();
+        if tries < 256 {
+            tries = tries.saturating_add(1);
+            irq::window();
+        } else {
+            thread::sleep_ns(1_000_000);
+        }
+    }
+}
+
 /// The registration of thread `me`'s wait goes (it was woken another way, or its wait ended): its record from its own thread record (no map, ORG2).
 fn forget_wait(objs: &mut ipc::Kobjs, me: Tid) {
     // (awake: the room for the wakes the rest of the call may make, which the sleep gave back)
-    objs.obs_awake();
+    awake(objs);
     if let Some(rec) = thread::obs_rec(me) {
         objs.obs_forget_rec(rec);
     }
@@ -96,6 +115,9 @@ fn sleep_on_object(
     (h, mask, deadline): (Handle, u32, u64),
 ) -> Result<Option<u32>, ReplyErr> {
     admit_caller(cx)?;
+    // (the negative control of the suite's `registry_calls_take_no_global_lock`: the sleep routed back through the object lock's section)
+    #[cfg(feature = "fault-registry-wait-section")]
+    let _ = super::backstops(); // (any look at the state takes the object lock)
     let me = thread::current();
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
@@ -847,6 +869,9 @@ fn port_of(
 #[inline(never)]
 fn port_block(cx: &mut super::call::CallCx, h: Handle, deadline: u64) -> Result<(), ReplyErr> {
     admit_caller(cx)?;
+    // (the negative control, as `sleep_on_object`'s)
+    #[cfg(feature = "fault-registry-wait-section")]
+    let _ = super::backstops(); // (any look at the state takes the object lock)
     let reg = super::registry().ok_or((Status::BadState, None, None))?;
     let me = thread::current();
     let port = port_of(cx, reg, h);

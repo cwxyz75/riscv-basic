@@ -199,12 +199,13 @@ impl Model {
                 let slices = self.col.slice_count();
                 let _ = event_create(
                     &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                    self.us.ktable.owned_table(),
+                    &mut self.us.ktable.lock(),
                 );
-                if let Ok((x, y)) = channel_create(
+                let made = channel_create(
                     &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                    self.us.ktable.owned_table(),
-                ) {
+                    &mut self.us.ktable.lock(),
+                );
+                if let Ok((x, y)) = made {
                     let other = self
                         .us
                         .ktable
@@ -214,7 +215,7 @@ impl Model {
                     if let Some(h) = other {
                         let _ = channel_write(
                             &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                            self.us.ktable.owned_table(),
+                            &mut self.us.ktable.lock(),
                             x,
                             b"",
                             &[h],
@@ -222,7 +223,7 @@ impl Model {
                     }
                     let _ = channel_read(
                         &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                        self.us.ktable.owned_table(),
+                        &mut self.us.ktable.lock(),
                         y,
                         8,
                         4,
@@ -243,7 +244,7 @@ impl Model {
                     .collect();
                 if vals.len() > 12 {
                     for &h in vals.iter().take(8) {
-                        let _ = self.us.ktable.owned_table().close(
+                        let _ = self.us.ktable.lock().close(
                             &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                             h,
                         );
@@ -261,7 +262,7 @@ impl Model {
                     .collect();
                 if cycle(
                     &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                    self.us.ktable.owned_table(),
+                    &mut self.us.ktable.lock(),
                 )
                 .is_some()
                 {
@@ -281,13 +282,13 @@ impl Model {
                 if self.us.ktable.with_table(|t| t.len()) < self.hoard_to {
                     let _ = event_create(
                         &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                        self.us.ktable.owned_table(),
+                        &mut self.us.ktable.lock(),
                     );
                 }
                 if !self.held.is_empty() {
                     let i = rng.below(self.held.len() as u64) as usize;
                     for h in self.held.swap_remove(i) {
-                        let _ = self.us.ktable.owned_table().close(
+                        let _ = self.us.ktable.lock().close(
                             &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                             h,
                         );
@@ -466,7 +467,7 @@ impl Model {
         }
         while event_create(
             &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-            self.us.ktable.owned_table(),
+            &mut self.us.ktable.lock(),
         )
         .is_ok()
         {}
@@ -730,7 +731,7 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
                     .collect();
             if cycle(
                 &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-                m.us.ktable.owned_table(),
+                &mut m.us.ktable.lock(),
             )
             .is_some()
             {
@@ -744,7 +745,7 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
                 for h in mine {
                     let _ =
                         m.us.ktable
-                            .owned_table()
+                            .lock()
                             .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
                 }
             }
@@ -771,7 +772,7 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
                 .collect();
         if cycle(
             &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-            m.us.ktable.owned_table(),
+            &mut m.us.ktable.lock(),
         )
         .is_some()
         {
@@ -785,7 +786,7 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
             for h in mine {
                 let _ =
                     m.us.ktable
-                        .owned_table()
+                        .lock()
                         .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
             }
         }
@@ -831,7 +832,7 @@ fn many_live_objects_do_not_hold_back_the_collection_of_cycles() {
                 .collect();
         if cycle(
             &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-            m.us.ktable.owned_table(),
+            &mut m.us.ktable.lock(),
         )
         .is_some()
         {
@@ -845,7 +846,7 @@ fn many_live_objects_do_not_hold_back_the_collection_of_cycles() {
             for h in mine {
                 let _ =
                     m.us.ktable
-                        .owned_table()
+                        .lock()
                         .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
             }
         }
@@ -895,7 +896,7 @@ fn with_garbage() -> Model {
             .collect();
     cycle(
         &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-        m.us.ktable.owned_table(),
+        &mut m.us.ktable.lock(),
     )
     .unwrap();
     let mine: Vec<abi::Handle> =
@@ -907,7 +908,7 @@ fn with_garbage() -> Model {
     for h in mine {
         let _ =
             m.us.ktable
-                .owned_table()
+                .lock()
                 .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
     }
     assert!(kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec).garbage_possible());
@@ -939,12 +940,12 @@ fn a_close_under_memory_pressure_is_the_full_paths_and_asks_for_a_pass() {
     settle(&mut m);
     let e = event_create(
         &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-        m.us.ktable.owned_table(),
+        &mut m.us.ktable.lock(),
     )
     .unwrap();
     let d =
         m.us.ktable
-            .owned_table()
+            .lock()
             .duplicate(
                 &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
                 e,
@@ -964,7 +965,7 @@ fn a_close_under_memory_pressure_is_the_full_paths_and_asks_for_a_pass() {
     }
     // the full path's close of one handle of two: the object lives on, its reference went
     m.us.ktable
-        .owned_table()
+        .lock()
         .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), d)
         .unwrap();
     assert!(
@@ -982,7 +983,7 @@ fn a_close_under_memory_pressure_is_the_full_paths_and_asks_for_a_pass() {
     assert!(kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec).pass_wanted());
     settle(&mut m);
     m.us.ktable
-        .owned_table()
+        .lock()
         .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), e)
         .unwrap();
     settle(&mut m);
@@ -1067,12 +1068,12 @@ fn memory_pressure_asks_for_a_pass_and_critical_lifts_the_collector() {
 fn idle_event(m: &mut Model) {
     let h = event_create(
         &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-        m.us.ktable.owned_table(),
+        &mut m.us.ktable.lock(),
     )
     .unwrap();
     let d =
         m.us.ktable
-            .owned_table()
+            .lock()
             .duplicate(
                 &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
                 h,
@@ -1081,7 +1082,7 @@ fn idle_event(m: &mut Model) {
             .unwrap();
     let _ =
         m.us.ktable
-            .owned_table()
+            .lock()
             .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), d);
     // (a reference dropped while the object lives on)
 }
@@ -1152,7 +1153,7 @@ fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
             .collect();
     cycle(
         &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-        m.us.ktable.owned_table(),
+        &mut m.us.ktable.lock(),
     )
     .unwrap();
     let mine: Vec<abi::Handle> =
@@ -1164,7 +1165,7 @@ fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
     for h in mine {
         let _ =
             m.us.ktable
-                .owned_table()
+                .lock()
                 .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
     }
     settle(&mut m);

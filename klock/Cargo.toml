@@ -9,6 +9,10 @@ abi = { path = "../abi" }
 kcore = { path = "../kcore" }
 rngcore = { path = "../rngcore" }
 
+[dev-dependencies]
+# (`tests/htcell.rs` builds objects on the host: `kcore`'s cells that stand in for the kernel's)
+kcore = { path = "../kcore", features = ["std-cells"] }
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 

@@ -314,6 +314,11 @@ impl Answer {
         &self.release
     }
 
+    /// Take one reference for the full path to release off the list (`Registry::release_owed_later`).
+    pub(crate) fn pop_release(&mut self) -> Option<ObjId> {
+        self.release.pop()
+    }
+
     /// A reference for the full path to release (room prepaid; a note that finds none is counted with the removed handles' notes, a defect).
     pub(crate) fn push_release(&mut self, obj: ObjId) {
         if self.release.len() < self.release.capacity()
@@ -376,6 +381,11 @@ impl Answer {
         self.owed = false;
     }
 
+    /// The threads named so far are forgotten (they were woken: what the answer collects next is the next wakes').
+    pub fn clear_threads(&mut self) {
+        self.notify.threads.clear();
+    }
+
     /// Notes of removed handles that found no room (zero in a correct kernel).
     pub fn gone_short(&self) -> u32 {
         self.gone_short
@@ -387,6 +397,13 @@ impl Answer {
         if self.notify.is_empty() && self.baton.is_empty() {
             self.notify = Notify::default();
             self.baton = ChunkVec::default();
+        }
+        // (the room for removed-handle notes and references owed, which a section's call refits when it wakes (`Section::fit_call`): a sleeper holds only the section itself)
+        if self.gone.is_empty() {
+            self.gone = ChunkVec::default();
+        }
+        if self.release.is_empty() {
+            self.release = ChunkVec::default();
         }
     }
 
@@ -2238,10 +2255,13 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         self.sec.idle();
     }
 
-    /// The call is awake: the room for the wakes it may make is made again, best effort. A wake with no room is flagged owed and taken after the locks (`Answer::owed`),
-    /// so a short heap costs the call a slower wake and never a lost one.
-    pub fn obs_awake(&mut self) {
-        let _ = self.sec.fit_call(&self.reg.shared);
+    /// The call is awake: the room for the wakes it may make is made again. `Err`: the heap has none now; the kernel's caller waits for the memory and tries again (no lock is
+    /// held across the sleep), so a removed-handle note the rest of the call makes always has its room (K22).
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room for the section's buffers.
+    pub fn obs_awake(&mut self) -> Result<(), NoMem> {
+        self.sec.fit_call(&self.reg.shared)
     }
 
     /// The thread of record `rec` was woken another way (a timeout, a kill, or it finished): its registration goes. Whether it had one.

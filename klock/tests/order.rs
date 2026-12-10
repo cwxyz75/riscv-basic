@@ -455,8 +455,8 @@ fn a_third_address_space_is_refused() {
     assert!(h.check(Class::As, 3).is_err(), "AS 7 then AS 3: descending");
     assert_eq!(
         MAX_HELD,
-        Class::ALL.iter().map(|c| c.most_at_once()).sum::<usize>(),
-        "the held stack is the sum of the classes' limits"
+        Class::ALL.iter().map(|c| c.most_at_once()).sum::<usize>() + 1,
+        "the held stack is the sum of the classes' limits, and the kernel's table"
     );
 }
 
@@ -499,6 +499,24 @@ fn two_handle_tables_are_held_ascending_by_process_id() {
     assert!(h.check(Class::Ht, 2).is_err(), "descending");
     let h = held_with(&[(Class::Ht, 3), (Class::Ht, 9)]);
     assert!(h.check(Class::Ht, 10).is_err(), "a third table");
+    // ORG4: the kernel's own table, the last instance, is held beside the two (`process_start` makes an exception room under an address space)
+    assert!(
+        h.check(Class::Ht, klock::KERNEL_HT_INSTANCE).is_ok(),
+        "the kernel's table beside two"
+    );
+    let h = held_with(&[
+        (Class::Ht, 3),
+        (Class::Ht, 9),
+        (Class::Ht, klock::KERNEL_HT_INSTANCE),
+    ]);
+    assert!(
+        h.check(Class::Ht, klock::KERNEL_HT_INSTANCE).is_err(),
+        "the kernel's table twice"
+    );
+    assert!(
+        h.check(Class::Ht, 11).is_err(),
+        "a table after the kernel's"
+    );
 }
 
 #[test]

@@ -370,7 +370,7 @@ fn reply_of(r: Result<(Option<u64>, Option<u64>), HotError>) -> Out {
 /// The wakes a call collected, made after its locks (W-SPEC amendment of 2026-12-04 item 2): the answer's threads (`sync`: a `channel_call` that
 /// blocks next places them on this hart, L24), the records flagged owed (a wake that found no room), then what the full path must finish (the
 /// bindings of moved handles whose objects have bindings, `Answer::gone`; references a failed copy could not give back, `Answer::release`), which it
-/// does under `OBJ0` here, before the call returns (rare).
+/// does here, with no `OBJ0`, before the call returns (rare).
 fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
     crate::heap::nofail(|| {
         for s in ans.threads().slices() {
@@ -388,6 +388,32 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
         finish_full(ans);
     }
     ans.clear();
+}
+
+/// `finish_full` for a call that has no context (its process is being killed while the heap has no room for a section: `CallCx::new_patient` gave up): the
+/// references it could not give back go on the thread's own list of destructions, which its end (or its next call's end) pays, and no reference is left
+/// unpaid; the bindings of the handles it moved are not ended (a binding that outlives its handle, T61's old behaviour: `Registry::handle_gone` never promised
+/// more, and the process's teardown ends the bindings of the handles it still holds).
+#[cold]
+#[inline(never)]
+fn finish_without_cx(ans: &mut Answer) {
+    drop(ans.take_gone());
+    ans.clear_threads(); // (`deliver` woke these: only the wakes the destructions collect next are made here)
+    let Some(reg) = super::registry() else { return };
+    let mut dying = thread::dying_get();
+    reg.release_owed_later(ans, &mut dying);
+    thread::dying_put(dying);
+    // (the wakes the destructions collected, as a context's end makes them)
+    crate::heap::nofail(|| {
+        for s in ans.threads().slices() {
+            thread::wake_many(s);
+        }
+        // (a wake that found no room flagged its record owed: `deliver`'s clear would drop the flag)
+        if ans.owed() {
+            reg.shared().take_owed(&mut |t| thread::wake_many(&[t]));
+            ans.clear_owed();
+        }
+    });
 }
 
 /// What a hot call left for the full path (`Answer::gone`, `Answer::release`), finished with **no `OBJ0`** (ORG4, B1; cold: a moved handle whose object has
@@ -413,11 +439,7 @@ fn finish_full(ans: &mut Answer) {
             }
             super::call::call_end(cx);
         }
-        Err(e) => {
-            // (the caller's process is gone, or the heap has no room for the section: the notes stay in `ans`, which `clear` drops. Neither happens to a thread
-            // that is inside a call of a live process with the heap's reserve)
-            debug_assert!(false, "no context for the end of a hot call: {e:?}");
-        }
+        Err(_) => finish_without_cx(ans),
     }
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
     // completed by the device worker (IOMMU6, IOMMU7, ODV1), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`
@@ -1533,7 +1555,7 @@ fn call_cold(call: &ksys::Call) -> Reply {
             super::call::call_end(cx);
             r
         }
-        // (the caller's process is gone, or no memory for the call's section: the request is queued and stays so; the call ends with the status)
+        // (the caller's process is being killed while the heap has no room for the call's section: the request is queued and stays so; the call ends with the status)
         Err(e) => {
             notify();
             fail(e)

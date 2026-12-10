@@ -66,17 +66,26 @@ impl CallCx {
     }
 
     /// `new` for the end of a call that has been answered (a hot call the full path finishes, a queued request's reply half): what it owes cannot be dropped for want
-    /// of memory (a note dropped is a reference leaked, a registration left), so a refusal for memory is tried again after a preemption point, at most 256 times
-    /// (other threads free memory meanwhile: a pass of the collector, a teardown).
+    /// of memory (a note dropped is a reference leaked, a registration left), so a refusal for memory is tried again until it succeeds: first after a preemption
+    /// point (256 times; other threads free memory meanwhile: a pass of the collector, a teardown), then after a sleep of a millisecond. A call whose process is being
+    /// killed stops waiting (a teardown waits for its threads, so a thread that waited on would hold up the memory that would free it): the caller then gives up its
+    /// notes by the means that need no section (`finish_without_cx`). `Err` is only that, or `BadState` (a kernel thread).
     pub(super) fn new_patient() -> Result<CallCx, Status> {
         let mut tries = 0u32;
         loop {
             match CallCx::new() {
-                Err(Status::NoMemory) if tries < 256 => {
-                    tries = tries.saturating_add(1);
+                Err(Status::NoMemory) => {
+                    if super::lifecycle::killed_now().is_some() {
+                        return Err(Status::NoMemory);
+                    }
                     // (garbage may hold the memory: the collector is asked, and a preemption point lets it run)
                     super::collector::kick();
-                    irq::window();
+                    if tries < 256 {
+                        tries = tries.saturating_add(1);
+                        irq::window();
+                    } else {
+                        thread::sleep_ns(1_000_000);
+                    }
                 }
                 r => return r,
             }
@@ -96,7 +105,7 @@ impl CallCx {
         self.aspace.as_ref().expect("a user call has a space")
     }
 
-    /// The context of a kernel thread's operation on the kernel's own handle table (E1 to E15, U1): the table is the kernel's `HT` of instance 0, there is
+    /// The context of a kernel thread's operation on the kernel's own handle table (E1 to E15, U1): the table is the kernel's `HT` (the last instance), there is
     /// no process and no space, and the objects it makes are the root job's. `NoMemory`: no memory for the section.
     pub(super) fn kernel() -> Result<CallCx, Status> {
         let reg = registry().ok_or(Status::BadState)?;
