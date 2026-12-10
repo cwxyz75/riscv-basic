@@ -659,12 +659,15 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         let (vec_waits, vec_moved) = e
             .irq(|c, _| (c.vecs.settling() > 0, c.vecs.epoch() != vepoch))
             .unwrap_or((false, false));
-        if vec_waits && vec_tries < GRANT_RETRIES {
-            vec_tries = vec_tries.saturating_add(1);
+        if vec_waits && vec_tries < GRANT_RETRIES && moved_tries < MOVED_RETRIES {
             e.queue_device_work();
             e.wait_device_completion(seen, GRANT_WAIT_NS);
             if e.device_completions() == seen {
-                vec_tries = GRANT_RETRIES;
+                // (no progress in the wait: the retire waits for a hart that does not answer, and the refusal stands after the budget is spent)
+                vec_tries = vec_tries.saturating_add(1);
+            } else {
+                // (progress, perhaps another vector's: the budget is for waits that gave nothing, and the looks are bounded as every look is)
+                moved_tries = moved_tries.saturating_add(1);
             }
             continue;
         }

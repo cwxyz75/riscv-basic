@@ -1671,6 +1671,75 @@ fn a_create_for_a_device_with_a_live_domain_is_refused_at_once_whatever_ends_els
     );
 }
 
+/// The create's own failure, its object refused after its domain was made (the job's object limit), is answered at once and leaves nothing: it neither
+/// waits for nor retries on what its own destruction moved, whatever else ends meanwhile.
+#[test]
+fn a_create_whose_object_is_refused_after_the_domain_was_made_is_refused_at_once_and_leaves_nothing(
+) {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE, NONE, NONE, NONE, 0, NONE]);
+    let frames = h.w.mm.db.free_count();
+    h.look_hook = Some(unrelated_destruction);
+    let before = h.looks;
+    let r = h
+        .dispatch(nr::IODOMAIN_CREATE, [res, 45, job, 0, 0, 0])
+        .unwrap();
+    h.look_hook = None;
+    h.settle_domains();
+    assert!(
+        matches!(r, Err((Status::Quota | Status::NoMemory, _, _))),
+        "the object is refused: {:?}",
+        r.err().map(|e| e.0)
+    );
+    assert!(h.looks - before < 12, "{} looks", h.looks - before);
+    assert!(!h.store.unfinished());
+    assert_eq!(
+        h.w.mm.db.free_count(),
+        frames,
+        "the domain's frames are back"
+    );
+    assert!(h.store.domain_of(45).is_none(), "and the device is free");
+}
+
+/// A QUOTA that stands (the job is over its limit and nothing of it is being given back) is answered after a bounded number of looks however much unrelated
+/// work ends meanwhile: 200 destructions of other devices' domains, one at each look, do not keep it going.
+#[test]
+fn a_quota_that_stands_is_answered_in_bounded_looks_under_unrelated_churn() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE, NONE, 1, NONE, NONE, NONE]);
+    h.look_hook = Some(unrelated_destruction);
+    let before = h.looks;
+    let r = h
+        .dispatch(nr::IODOMAIN_CREATE, [res, 46, job, 0, 0, 0])
+        .unwrap();
+    h.look_hook = None;
+    assert_eq!(r.err().map(|e| e.0), Some(Status::Quota));
+    assert!(
+        h.looks - before < 100,
+        "{} looks for one refusal",
+        h.looks - before
+    );
+    assert!(
+        h.hook_runs < 100,
+        "the refusal stood after {} runs",
+        h.hook_runs
+    );
+}
+
+/// Another thread's step at every look: a domain of a device of its own made and closed, 200 times over 16 devices.
+fn unrelated_destruction(h: &mut Host<'_>) {
+    if h.hook_runs < 200 {
+        let res = h.resource();
+        let d = h.domain(res, 48 + h.hook_runs % 16);
+        h.hook_runs += 1;
+        h.close(d);
+    }
+}
+
 /// A fence that never completes abandons the destruction: its object is TERMINATED all the same (nothing more will be done for it, and a waiter must not
 /// sleep for ever).
 #[test]
