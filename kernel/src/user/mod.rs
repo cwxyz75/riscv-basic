@@ -819,8 +819,10 @@ pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
     }
     let name = if crate::bkl::try_lock() {
         // (the object lock is ours, taken just above, and this hart did not hold it before, so no closure up this stack has the state open)
-        let n = Some(locked_state(|s| process_name(s, pid)));
-        crate::bkl::unlock();
+        // (`with_state`, not `locked_state`: that takes the lock again, and the take of a hart that holds it is a panic of its own (L20) inside the report of the first,
+        // red run 48607347662; and `unlock_quiet`: the wakes a section ends with are no work for a panic)
+        let n = Some(with_state(|s| process_name(s, pid)));
+        crate::bkl::unlock_quiet();
         n
     } else {
         None
@@ -870,7 +872,9 @@ pub fn futex_sleepers() -> usize {
 /// Threads waiting for a pager and pager objects still holding the kernel's end of their request channel (for leak checks, PG1): what the check
 /// counted before OSP5 item 4 moved the ends from the state's map into the objects (an end is held until its object's destruction, so a leaked pager
 /// object, or one whose destruction never closed its end, is seen whether or not its pager has died). A walk of the live objects: a leak check's.
-pub fn pager_leftovers() -> usize {
+/// Returned by part: `(threads waiting for a pager, live pager objects holding the kernel's end, pagers in the pager table)`. A failing leak check
+/// prints the three, so a leftover names what it is (a wait not cancelled, an object not destroyed, or a table entry not removed).
+pub fn pager_leftover_parts() -> (usize, usize, usize) {
     locked_state(|s| {
         let ends = s
             .objs()
@@ -878,10 +882,7 @@ pub fn pager_leftovers() -> usize {
             .iter()
             .filter(|&&o| ipc::pager_end(&s.objs(), o).is_some())
             .count();
-        s.pagers
-            .waits()
-            .saturating_add(ends)
-            .saturating_add(s.pagers.count())
+        (s.pagers.waits(), ends, s.pagers.count())
     })
 }
 

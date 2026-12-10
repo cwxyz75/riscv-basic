@@ -604,10 +604,24 @@ pub fn dying_put(d: kcore::dying::Dying) {
     irq::restore(was);
 }
 
+/// The threads that are paying a dying list now, between `paying_enter` and `paying_leave`. A destruction's body is counted as ended (`Shared::note_shell_ended`)
+/// when the payer takes it out for its owner's cleanup, and the cleanup then runs with no lock held: for that stretch nothing else shows the destruction as
+/// unfinished (the pager's table entry and its kernel end go in it, a VMO's family release, a job's record), so the leak checks and the settle waits
+/// (`collector::busy`) read this too (the red `no_process_or_vmo_survives_init`, runs 48601921010 and after: a pager still in its table when the check looked).
+static PAYING: AtomicU64 = AtomicU64::new(0);
+
+/// Is any thread paying a dying list (and so running the cleanups of the bodies it took out)? No lock.
+pub fn payers_active() -> bool {
+    PAYING.load(Ordering::SeqCst) != 0
+}
+
 /// Enter the payment of the running thread's dying list: false if the thread is paying already (further up its stack).
 pub fn paying_enter() -> bool {
     let was = irq::save_and_disable();
     let ok = running_rec_opt().is_some_and(|r| !r.paying.swap(true, Ordering::Relaxed));
+    if ok {
+        PAYING.fetch_add(1, Ordering::SeqCst);
+    }
     irq::restore(was);
     ok
 }
@@ -616,7 +630,9 @@ pub fn paying_enter() -> bool {
 pub fn paying_leave() {
     let was = irq::save_and_disable();
     if let Some(r) = running_rec_opt() {
-        r.paying.store(false, Ordering::Relaxed);
+        if r.paying.swap(false, Ordering::Relaxed) {
+            PAYING.fetch_sub(1, Ordering::SeqCst);
+        }
     }
     irq::restore(was);
 }
@@ -1777,7 +1793,9 @@ pub fn need_resched_pending() -> bool {
 /// lets the lock go completely for the switch itself.
 #[inline]
 pub fn preempt_point() {
-    if crate::percpu::this().need_resched.load(Ordering::Relaxed) {
+    let me = crate::percpu::this();
+    // (a hart that holds the others stopped keeps its thread: the switch is made at the first point after the hold, `need_resched` stays set)
+    if me.need_resched.load(Ordering::Relaxed) && !me.stopping.load(Ordering::Relaxed) {
         // (the hart makes its own designation right, then switches: the settle a wake deferred)
         reschedule_this_hart();
     }
@@ -1837,6 +1855,10 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
 #[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the thread table holds (every scheduler thread has a record: the same insert)
 fn reschedule() {
     crate::bkl::switch_point("schedule");
+    debug_assert!(
+        !crate::percpu::this().stopping.load(Ordering::Relaxed),
+        "a switch while this hart holds the others stopped"
+    );
     // (the work of no thread, `bkl::in_trap_uncharged`, never switches: its depth would follow the hart to the next thread)
     debug_assert_eq!(
         crate::percpu::this().uncharged.load(Ordering::Relaxed),

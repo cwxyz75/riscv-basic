@@ -297,11 +297,13 @@ pub(super) fn refused_in_section(n: usize, status: Option<abi::status::Status>) 
 /// Is a pass running or asked for? (The end-of-suite checks and the suite's waits.) **No lock**: the phase and the asked-for flag are atomics.
 ///
 /// Also true while a destruction's references are owed on a dying list (the collector's own, one a creating call's round is paying, or any call's in its
-/// section): nothing is idle while a shell is outstanding, and one that no list will ever pay keeps it true (the leak oracle: the checks after it time out and
+/// section), or while a thread is paying a list at all (the cleanup of a body it took out is running, which no count shows): nothing is idle while a shell is outstanding, and one that no list will ever pay keeps it true (the leak oracle: the checks after it time out and
 /// name it). ORG1, review finding 3.
 pub fn busy() -> bool {
     obj_shared()
         .is_some_and(|sh| sh.sweep_active() || sh.pass_wanted() || sh.dying_owed() != (0, 0))
+        // (a payer that has taken a body out runs its owner's cleanup with no lock held, and the body is counted ended from the taking out)
+        || crate::thread::payers_active()
 }
 
 /// The slices of dying lists the collector and creating calls' rounds paid (`debug_stat` 334), on this hart.

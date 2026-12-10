@@ -1761,7 +1761,20 @@ fn handle_lookups_take_no_lock() -> Outcome {
             });
         }
         let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::HT));
-        if net(0) == Some(0) && net(1) == Some(0) && net(2) == Some(1) && net(3) == Some(1) {
+        // (the `AS` takes the test asserts are counted by the hart, so the hart's other work in an attempt, a worker or the collector run over the thread by a tick, adds
+        // to them as it does to the others: an attempt that already shows what is asserted for `AS` too is the one to stop at, or the first noisy one ends the loop,
+        // red run 48618665139 on the two-hart boot)
+        let no_as = |k: usize| {
+            least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::AS)) == Some(0)
+        };
+        if net(0) == Some(0)
+            && net(1) == Some(0)
+            && net(2) == Some(1)
+            && net(3) == Some(1)
+            && no_as(1)
+            && no_as(2)
+            && no_as(3)
+        {
             break;
         }
     }
