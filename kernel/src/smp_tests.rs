@@ -629,6 +629,33 @@ fn census_reclaim_pass_has_its_own_path() -> Result<(), String> {
 /// whatever queued it. This thread takes the tag 200 (a call's stand-in), queues the unit (`deferred::queue_device_unit`: no lock, one push and a wake) and waits for the worker
 /// to have run it: the takes of the `IOMMU` lock the unit makes (it ends every look at the store with one) are on `device_worker` and none is on 200; the tag is back after.
 fn census_device_worker_has_its_own_path() -> Result<(), String> {
+    deferred_kicks_are_made()?;
+    device_worker_census()
+}
+
+/// ODV1 (the kick points): a queue whose wake is only owed (made where a lock is held) is made at the next point where no lock is held. A wake owed on this hart with
+/// nothing of ours ending a section is made by the points a sleeping or idle hart reaches (a switch, the idle loop, a trap's return, the timer tick), within 50 ms. (The
+/// end of an outermost object-lock section is the suite's: every `close` of a domain or a vector queues under one.)
+fn deferred_kicks_are_made() -> Result<(), String> {
+    crate::deferred::start();
+    let ran = || crate::deferred::stat(361).unwrap_or(0);
+    // (an owed wake with no section to end)
+    let r1 = ran();
+    crate::deferred::queue_device_unit_owed();
+    // (a plain sleep, which does not wake the worker itself: only the kick points can)
+    let t = crate::thread::now_ns();
+    while ran() == r1 && crate::thread::now_ns().saturating_sub(t) < 50_000_000 {
+        crate::thread::sleep_ns(500_000);
+    }
+    if ran() == r1 {
+        return Err(String::from(
+            "a wake owed to this hart was not made within 50 ms (no switch, idle entry, trap return or tick delivered it)",
+        ));
+    }
+    Ok(())
+}
+
+fn device_worker_census() -> Result<(), String> {
     if !crate::census::on() {
         return Ok(());
     }

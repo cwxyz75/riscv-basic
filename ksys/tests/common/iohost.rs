@@ -121,6 +121,11 @@ pub struct Host<'m> {
     pub fired: u64,
     pub no_route: u64,
     /// The device worker's unit is running (a queue made inside it runs it again after), the completions it counted, and TERMINATED raised.
+    /// The device worker is held off: a queue only notes it, and the first wait for a completion is what runs it (a worker that has not got its hart yet).
+    pub worker_held: bool,
+    pub pending_unit: bool,
+    /// Waits made for a completion.
+    pub completion_waits: u64,
     pub in_unit: bool,
     pub unit_again: bool,
     pub completions: u64,
@@ -239,6 +244,10 @@ impl<'m> IoEnv for Host<'m> {
     }
     // (the device worker's side, run in place: the unit has no thread here. A queue made inside the unit is run again after it)
     fn queue_device_work(&mut self) {
+        if self.worker_held {
+            self.pending_unit = true;
+            return;
+        }
         if self.in_unit {
             self.unit_again = true;
             return;
@@ -256,7 +265,14 @@ impl<'m> IoEnv for Host<'m> {
     fn device_completions(&self) -> u64 {
         self.completions
     }
-    fn wait_device_completion(&mut self, seen: u64) {
+    fn wait_device_completion(&mut self, seen: u64, _within_ns: u64) {
+        self.completion_waits += 1;
+        if self.worker_held {
+            // (the worker gets its hart now: it runs what was queued)
+            self.worker_held = false;
+            self.pending_unit = false;
+            self.queue_device_work();
+        }
         let mut spins = 0;
         while self.completions == seen && spins < 4 * FENCE_BOUND {
             self.relax();
@@ -348,6 +364,9 @@ impl<'m> Host<'m> {
             notices: 0,
             fired: 0,
             no_route: 0,
+            worker_held: false,
+            pending_unit: false,
+            completion_waits: 0,
             in_unit: false,
             unit_again: false,
             completions: 0,

@@ -14,13 +14,14 @@
 //!
 //! The model checks are `tests/workq.rs` (loom, shuttle and Miri; negative controls `fault-workq-idle-after-run` and `fault-workq-no-guard`).
 use core::marker::PhantomData;
+use core::ptr::null_mut;
 pub use kcore::deferred::Unit;
 use kcore::deferred::{begin_run, try_queue, IDLE};
-use kcore::sync::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use kcore::sync::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 /// An item of deferred work: its place on a queue, its state and the function that does it.
 pub struct Item {
-    next: AtomicUsize,
+    next: AtomicPtr<Item>,
     state: AtomicU8,
     run: fn(*const Item) -> Unit,
     /// A word of the owner's: the address of what the item is about (a teardown's body), which `run` reads back with [`Item::arg`]. A `run` is given
@@ -34,7 +35,7 @@ impl Item {
     #[cfg(not(any(loom, shuttle)))]
     pub const fn new(run: fn(*const Item) -> Unit) -> Item {
         Item {
-            next: AtomicUsize::new(0),
+            next: AtomicPtr::new(null_mut()),
             state: AtomicU8::new(IDLE),
             run,
             arg: AtomicUsize::new(0),
@@ -45,7 +46,7 @@ impl Item {
     #[cfg(any(loom, shuttle))]
     pub fn new(run: fn(*const Item) -> Unit) -> Item {
         Item {
-            next: AtomicUsize::new(0),
+            next: AtomicPtr::new(null_mut()),
             state: AtomicU8::new(IDLE),
             run,
             arg: AtomicUsize::new(0),
@@ -70,7 +71,7 @@ impl Item {
 
 /// A queue of items: the producers' side is a Treiber stack.
 pub struct Queue {
-    head: AtomicUsize,
+    head: AtomicPtr<Item>,
 }
 
 impl Default for Queue {
@@ -84,7 +85,7 @@ impl Queue {
     #[cfg(not(any(loom, shuttle)))]
     pub const fn new() -> Queue {
         Queue {
-            head: AtomicUsize::new(0),
+            head: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -92,14 +93,14 @@ impl Queue {
     #[cfg(any(loom, shuttle))]
     pub fn new() -> Queue {
         Queue {
-            head: AtomicUsize::new(0),
+            head: AtomicPtr::new(null_mut()),
         }
     }
 
     /// Is nothing pushed and not yet taken? `SeqCst`: a worker that prepares to sleep and then looks must not miss a push whose kick it is about to get
     /// (the prepare is a `SeqCst` store on the park word).
     pub fn is_empty(&self) -> bool {
-        self.head.load(Ordering::SeqCst) == 0
+        self.head.load(Ordering::SeqCst).is_null()
     }
 
     /// Queue a static item. True when it was newly queued (the caller kicks the consumer); false when it was queued already.
@@ -117,7 +118,7 @@ impl Queue {
         if !try_queue_item(item) {
             return false;
         }
-        let a = item as *const Item as usize;
+        let a = item as *const Item as *mut Item;
         let mut h = self.head.load(Ordering::Relaxed);
         loop {
             item.next.store(h, Ordering::Relaxed);
@@ -133,12 +134,12 @@ impl Queue {
 
     /// The consumer's take: every item queued so far, to be run in queue order. Only the kind's worker and helpers take.
     pub fn take_all(&self) -> Batch<'_> {
-        let mut h = self.head.swap(0, Ordering::SeqCst);
+        let mut h = self.head.swap(null_mut(), Ordering::SeqCst);
         // (reversed: the stack's top is the latest push)
-        let mut rev = 0usize;
-        while h != 0 {
+        let mut rev: *mut Item = null_mut();
+        while !h.is_null() {
             // SAFETY: an address on the list is of an item that is QUEUED, so alive (`queue`'s contract), and its link is the consumer's until it runs.
-            let it = unsafe { &*(h as *const Item) };
+            let it = unsafe { &*h };
             let n = it.next.load(Ordering::Relaxed);
             it.next.store(rev, Ordering::Relaxed);
             rev = h;
@@ -168,20 +169,20 @@ fn try_queue_item(item: &Item) -> bool {
 /// The items a [`Queue::take_all`] took, in queue order.
 pub struct Batch<'q> {
     queue: &'q Queue,
-    cur: usize,
+    cur: *mut Item,
     _p: PhantomData<&'q Queue>,
 }
 
 impl Batch<'_> {
     /// Is the batch used up?
     pub fn is_empty(&self) -> bool {
-        self.cur == 0
+        self.cur.is_null()
     }
 
     /// Run the next item of the batch: its link is read first, then it is made `IDLE`, then its `run` is called, and an item that returns `More` is queued
     /// again (the next take finds it, after the items queued meanwhile). `None` when the batch is used up.
     pub fn run_next(&mut self) -> Option<Unit> {
-        if self.cur == 0 {
+        if self.cur.is_null() {
             return None;
         }
         let a = self.cur;
@@ -189,7 +190,7 @@ impl Batch<'_> {
         // reference live across the call would forbid.)
         let (next, run) = {
             // SAFETY: the item is QUEUED (in this batch), so alive; nothing else touches its link while it is.
-            let it = unsafe { &*(a as *const Item) };
+            let it = unsafe { &*a };
             (it.next.load(Ordering::Relaxed), it.run)
         };
         self.cur = next;
@@ -201,7 +202,7 @@ impl Batch<'_> {
             unsafe { &*ptr }.state.store(IDLE, Ordering::Release);
             if u == Unit::More {
                 // SAFETY: `More` promises the item is alive.
-                let _ = unsafe { self.queue.queue(&*(a as *const Item)) };
+                let _ = unsafe { self.queue.queue(&*a) };
             }
             return Some(u);
         }
@@ -210,9 +211,36 @@ impl Batch<'_> {
         let u = run(ptr);
         if u == Unit::More {
             // SAFETY: a `run` that returned `More` keeps the item alive.
-            let _ = unsafe { self.queue.queue(&*(a as *const Item)) };
+            let _ = unsafe { self.queue.queue(&*a) };
         }
         Some(u)
+    }
+}
+
+impl Drop for Batch<'_> {
+    /// A batch dropped with items left (a consumer that stopped part-way) puts them back on its queue, still queued, in their order: none is left `QUEUED`
+    /// on no list, which no later queue could ever move. (It makes no wake: the consumer that dropped the batch looks at its queue again, or the next queue wakes it.)
+    fn drop(&mut self) {
+        while !self.cur.is_null() {
+            let a = self.cur;
+            // SAFETY: the item is QUEUED (in this batch), so alive; its link is ours until it is pushed.
+            let next = unsafe { &*a }.next.load(Ordering::Relaxed);
+            self.cur = next;
+            let mut h = self.queue.head.load(Ordering::Relaxed);
+            loop {
+                // SAFETY: as above; the push below publishes the link.
+                unsafe { &*a }.next.store(h, Ordering::Relaxed);
+                match self.queue.head.compare_exchange_weak(
+                    h,
+                    a,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(now) => h = now,
+                }
+            }
+        }
     }
 }
 
@@ -220,7 +248,7 @@ impl Batch<'_> {
 pub struct CompletionNode {
     tid: u64,
     woken: AtomicBool,
-    next: AtomicUsize,
+    next: AtomicPtr<CompletionNode>,
 }
 
 impl CompletionNode {
@@ -229,7 +257,7 @@ impl CompletionNode {
         CompletionNode {
             tid,
             woken: AtomicBool::new(false),
-            next: AtomicUsize::new(0),
+            next: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -241,7 +269,7 @@ impl CompletionNode {
 
 /// The completion list of a kind of worker.
 pub struct Waiters {
-    head: AtomicUsize,
+    head: AtomicPtr<CompletionNode>,
 }
 
 impl Default for Waiters {
@@ -255,7 +283,7 @@ impl Waiters {
     #[cfg(not(any(loom, shuttle)))]
     pub const fn new() -> Waiters {
         Waiters {
-            head: AtomicUsize::new(0),
+            head: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -263,13 +291,13 @@ impl Waiters {
     #[cfg(any(loom, shuttle))]
     pub fn new() -> Waiters {
         Waiters {
-            head: AtomicUsize::new(0),
+            head: AtomicPtr::new(null_mut()),
         }
     }
 
     /// Is the list empty (one load)?
     pub fn is_empty(&self) -> bool {
-        self.head.load(Ordering::SeqCst) == 0
+        self.head.load(Ordering::SeqCst).is_null()
     }
 
     /// Put `node` on the list. A node is pushed at most once.
@@ -277,7 +305,7 @@ impl Waiters {
     /// # Safety
     /// The node must stay where it is until [`CompletionNode::woken`] reads true.
     pub unsafe fn push(&self, node: &CompletionNode) {
-        let a = node as *const CompletionNode as usize;
+        let a = node as *const CompletionNode as *mut CompletionNode;
         let mut h = self.head.load(Ordering::Relaxed);
         loop {
             node.next.store(h, Ordering::Relaxed);
@@ -294,13 +322,15 @@ impl Waiters {
     /// A finisher's step: take the whole list and, for each node, copy its thread id and link, store `woken` (`Release`) and then call `wake` with the id.
     /// The node is not touched after its `woken` store (its owner may leave at once). Returns the number of nodes.
     pub fn finish(&self, mut wake: impl FnMut(u64)) -> usize {
-        let mut h = self.head.swap(0, Ordering::SeqCst);
+        let mut h = self.head.swap(null_mut(), Ordering::SeqCst);
         let mut n = 0usize;
-        while h != 0 {
-            // SAFETY: a node on the list is alive until its `woken` is stored, which is after the reads below.
-            let node = unsafe { &*(h as *const CompletionNode) };
-            let (tid, next) = (node.tid, node.next.load(Ordering::Relaxed));
-            node.woken.store(true, Ordering::Release);
+        while !h.is_null() {
+            // SAFETY: a node on the list is alive until its `woken` is stored, which is after the reads below. They go through the raw address, and the store is a
+            // reference to the one field that ends at the store: no reference to the node is live when its owner may free it.
+            let (tid, next) = unsafe { ((*h).tid, (*h).next.load(Ordering::Relaxed)) };
+            // SAFETY: as above; this is the last access to the node. (The one reference, to the one field, is the argument of the store: the shape of the known `Arc`
+            // case, rust-lang/rust#55005, which the compilers accept; a reference to the whole node is never held across it.)
+            unsafe { &*core::ptr::addr_of!((*h).woken) }.store(true, Ordering::Release);
             wake(tid);
             h = next;
             n = n.saturating_add(1);

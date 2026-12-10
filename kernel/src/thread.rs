@@ -907,6 +907,8 @@ fn idle_main(_: usize) {
             core::hint::spin_loop();
             continue;
         }
+        // (ODV1: a wake this hart owes a deferred-work worker, made where no lock is held: idle entry is one of the points, and before the looks below, so the worker it wakes is seen)
+        crate::deferred::kick_owed();
         // (a switch that a tick or a reschedule IPI over this thread found owed and left to this loop, `idle_interrupted`: made here, with no lock;
         // the interrupt's handler made it itself before, under the big lock, OD322)
         if sched().current_on(hart()) != running_here() {
@@ -1590,6 +1592,8 @@ fn switch_done() {
     crate::census::set_path(was);
     send_pokes(h);
     program_timer();
+    // (ODV1: the switch is a point where this hart holds no lock: a wake it owes a deferred-work worker is made here)
+    crate::deferred::kick_owed();
     // a mark that is still set (a wake that came after this hart's last settle) must not be left without its flag
     if sched().resched_pending(h) {
         crate::percpu::this()
@@ -2173,6 +2177,10 @@ pub fn timer_interrupt() -> bool {
     if crate::user::timers::due(h, now) {
         crate::user::timers::tick(h, now);
     }
+    // (ODV1: the deferred-work workers' starvation bound, and a wake this hart still owes one, at every tick on every hart: before the designation below, so a worker
+    // lifted over the running thread is the one it picks)
+    crate::deferred::kick_owed();
+    let _ = crate::deferred::tick();
     // (OF2) a CPU clock at its alarm: `cpu_poll` charges the running thread up to now, and if that, or a switch since the last interrupt, found a thread's or a process's
     // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one take of its
     // own hart's queue lock and a flag test.
@@ -2514,7 +2522,7 @@ pub fn set_priority(tid: Tid, prio: Prio) {
     });
 }
 
-/// A thread's base priority changes (interrupts off, big lock held): the scheduler's record first (it writes the base as the effective priority too), then the
+/// A thread's base priority changes (interrupts off, no big lock needed): the scheduler's record first (it writes the base as the effective priority too), then the
 /// graph (the effective priority is the larger of the new base and what is donated to it), then the effective priority the graph has, in every case: the
 /// graph's change list is empty when the donated priority was already the larger one, and a boosted owner must not fall back to its base.
 fn set_priority_held(tid: Tid, prio: Prio) {

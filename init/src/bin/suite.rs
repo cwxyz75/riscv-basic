@@ -35990,6 +35990,88 @@ fn device_nap() {
     sys::futex_wait(WORD.as_ptr(), 0, sys::clock_get() + 1);
 }
 
+static HOG_STOP: AtomicU32 = AtomicU32::new(0);
+
+/// `device_worker_is_not_starved`'s hog: a thread at the default priority that never sleeps and never yields until told to stop.
+extern "C" fn hog_main(_: usize) -> ! {
+    while HOG_STOP.load(Ordering::Relaxed) == 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// ODV1 (the starvation bound): a domain with two vectors is destroyed while a CPU-bound thread of the default priority runs on every hart. The worker runs below
+/// them; the retires and credits that TERMINATED waits for are its, so without the timer tick's lift the wait would never end. TERMINATED must rise within three
+/// seconds of the destroy. (Negative control: the kernel feature `fault-deferred-no-boost`, in `make os-boot-test-smp-neg`.)
+fn device_worker_is_not_starved() -> Outcome {
+    if !pci_disks_present()? {
+        println!(
+            "device_worker_is_not_starved: skipped, no device-domain test function on this machine"
+        );
+        return Ok(());
+    }
+    with_test_function(|res, _, _| {
+        let _ = device_worker_idle(2000);
+        let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+        let harts = hart_count(res).max(1) as usize;
+        let d = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create",
+        )?
+        .a1 as u64;
+        let a = ok(sys::iodomain_grant_vector(d, 0), "grant vector 0")?.a1 as u64;
+        let b = ok(sys::iodomain_grant_vector(d, 1), "grant vector 1")?.a1 as u64;
+        // (more vectors than one unit's cap of revokes (16), so the work takes more than one batch, each of which has to be served under the load)
+        let mut more = [0u64; 20];
+        for (k, slot) in more.iter_mut().enumerate() {
+            *slot = ok(
+                sys::iodomain_grant_vector(d, 2 + k as u64),
+                "grant a further vector",
+            )?
+            .a1 as u64;
+        }
+        HOG_STOP.store(0, Ordering::SeqCst);
+        let mut hogs = [0u64; 8];
+        let mut made = 0usize;
+        let r = (|| -> Outcome {
+            for slot in hogs.iter_mut().take(harts.min(8)) {
+                *slot = new_thread(hog_main, 0)?;
+                made += 1;
+            }
+            ok(sys::iodomain_destroy(d), "iodomain_destroy")?;
+            let t0 = sys::clock_get();
+            let w = sys::object_wait(d, sig::TERMINATED, sys::clock_get() + 3000);
+            println!(
+                "device_worker_is_not_starved: TERMINATED after {} ms beside {made} hogs",
+                sys::clock_get() - t0
+            );
+            ensure_eq!(
+                st(w),
+                Some(S::Ok),
+                "TERMINATED rises though every hart runs a thread above the worker (worker queued {} ran {} state {} lifts {} bits {:#x}; live vectors {} want {})",
+                sys::debug_stat(360),
+                sys::debug_stat(361),
+                sys::debug_stat(363),
+                sys::debug_stat(364),
+                sys::debug_stat(365),
+                sys::debug_stat(146),
+                live
+            );
+            Ok(())
+        })();
+        HOG_STOP.store(1, Ordering::SeqCst);
+        for &h in hogs.iter().take(made) {
+            let _ = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 10_000);
+            sys::handle_close(h);
+        }
+        for h in [a, b, d].into_iter().chain(more) {
+            sys::handle_close(h);
+        }
+        r?;
+        vectors_at_baseline(live, ids)
+    })
+}
+
 static CHURN_RES: AtomicU64 = AtomicU64::new(0);
 static CHURN_DONE: AtomicU32 = AtomicU32::new(0);
 static CHURN_FAILED: AtomicU32 = AtomicU32::new(0);
@@ -36081,6 +36163,7 @@ fn device_teardown_is_off_other_calls() -> Outcome {
         let r = (|| -> Outcome {
             let mut least = [u64::MAX; 6];
             let mut worker_rose = false;
+            let waits0 = sys::debug_stat(362);
             for window in 1..=WINDOWS {
                 let (before, w0) = (read(), worker());
                 CHURN_RES.store(res, Ordering::SeqCst);
@@ -36132,6 +36215,12 @@ fn device_teardown_is_off_other_calls() -> Outcome {
             ensure!(
                 worker_rose,
                 "the device worker ran nothing and took no IOMMU lock under the path device_worker"
+            );
+            // (each round's create meets the destruction the last round's close began, which is the worker's: the create waits for it and says so in 362)
+            ensure!(
+                sys::debug_stat(362) > waits0,
+                "no create waited for the device worker's completion in {} rounds",
+                WINDOWS as usize * ROUNDS
             );
             let names = ["channel_write", "channel_read", "vmo_read"];
             for (i, &t) in least.iter().enumerate() {
@@ -46590,6 +46679,7 @@ pub fn app_main() -> i32 {
             device_teardown_is_off_other_calls,
         ),
         ("iodomain_destroy_terminates", iodomain_destroy_terminates),
+        ("device_worker_is_not_starved", device_worker_is_not_starved),
         (
             "pci_virtio_blk_reads_through_the_iommu",
             pci_virtio_blk_reads_through_the_iommu,

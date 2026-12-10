@@ -809,7 +809,7 @@ fn hart_of(h: &Host<'_>, x: u64) -> u16 {
 }
 
 /// Hart `f` goes offline as `hart_set_online` takes it: its routes evacuated, then the moves settled with no lock held.
-fn offline(h: &mut Host<'_>, f: u16) -> bool {
+fn evacuate(h: &mut Host<'_>, f: u16) -> bool {
     let usable: Vec<bool> = (0..HARTS)
         .map(|g| g != f && !h.harts.offline[usize::from(g)])
         .collect();
@@ -835,6 +835,14 @@ fn offline(h: &mut Host<'_>, f: u16) -> bool {
     }
     h.harts.offline[usize::from(f)] = true;
     h.relax_harts();
+    true
+}
+
+/// Hart `f` goes offline as `offline` does, but its moves are left for the device worker's unit.
+fn offline(h: &mut Host<'_>, f: u16) -> bool {
+    if !evacuate(h, f) {
+        return false;
+    }
     kio::settle_moves(h);
     h.settle();
     true
@@ -1449,4 +1457,128 @@ fn the_device_domain_calls_charge_the_named_job_and_honour_its_policy() {
         "the interrupt object is charged to the domain's job"
     );
     assert_eq!(objects(&h, me), mine, "and not to the caller's");
+}
+
+// ---- ODV1 review: the device worker's cases the kernel's tests reach only by luck -----------------------------------------------------
+
+/// A create refused for a destruction that has begun and not ended waits for the worker (the lift's wait) and then succeeds: the refusal is not final, and the
+/// create is not answered BAD_STATE for the worker's lateness.
+#[test]
+fn a_create_that_meets_a_begun_destruction_waits_for_the_worker() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 31);
+    h.worker_held = true;
+    h.close(d);
+    assert!(
+        h.store.unfinished(),
+        "the destruction is begun, the worker has not run"
+    );
+    assert_eq!(h.completion_waits, 0);
+    let again = h.domain(res, 31);
+    assert!(
+        h.completion_waits >= 1,
+        "the create waited for a completion"
+    );
+    assert!(!h.worker_held);
+    h.close(again);
+    h.settle_domains();
+    assert!(!h.store.unfinished());
+}
+
+/// A fence that never completes abandons the destruction: its object is TERMINATED all the same (nothing more will be done for it, and a waiter must not
+/// sleep for ever).
+#[test]
+fn an_abandoned_fence_raises_terminated() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 32);
+    h.stall = true;
+    let _ = h.call(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        h.terminated_raised, 1,
+        "TERMINATED rose though the fence did not complete"
+    );
+    assert_eq!(h.timeouts, vec![Some(32)]);
+    h.stall = false;
+}
+
+/// More vectors to move than one unit's cap (64 in the kernel, 8 here: the test machine's identity pool is smaller): the unit says it stopped at its cap (`More`), and the units that follow finish the rest, none left naming the
+/// identity of an offline hart.
+#[test]
+fn more_moves_than_one_unit_does_are_all_done() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let mut xs = Vec::new();
+    'grants: for dev in 40..46u64 {
+        let d = h.domain(res, dev);
+        for k in 0..100u64 {
+            match h.call(nr::IODOMAIN_GRANT_VECTOR, [d, k, 0, 0, 0, 0]) {
+                Ok((Some(x), _)) => xs.push(x),
+                _ => break 'grants,
+            }
+        }
+    }
+    assert!(xs.len() > 24, "enough vectors to move: {}", xs.len());
+    // two harts go offline with nothing settled between: their vectors all wait for a retarget
+    assert!(evacuate(&mut h, 0));
+    assert!(evacuate(&mut h, 1));
+    let mut capped_once = false;
+    let mut rounds = 0;
+    loop {
+        let (progress, capped) = kio::device_unit_capped(&mut h, (4, 8, 16));
+        capped_once |= capped;
+        rounds += 1;
+        assert!(rounds < 20, "the units end");
+        if !progress {
+            break;
+        }
+    }
+    h.settle();
+    assert!(
+        capped_once,
+        "more moves than the cap stopped a unit at its cap"
+    );
+    for x in xs {
+        assert!(
+            hart_of(&h, x) >= 2,
+            "a vector still names an offline hart's identity"
+        );
+    }
+}
+
+/// A grant refused for the job's vector limit, right after the close of the vector that holds the limit, is not refused: the vector's give-back is the worker's, and
+/// the grant waits for it (a bounded wait on its completion) and looks again.
+#[test]
+fn a_grant_right_after_a_close_at_the_limit_is_not_refused() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    assert_eq!(h.set_io_limits(job, kcore::job::UNLIMITED, 1), Status::Ok);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 33, job, 0, 0, 0])
+        .0
+        .unwrap();
+    let (x, _) = h.grant(d, 0);
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d, 1, 0, 0, 0, 0]),
+        Status::Quota,
+        "at the limit, with nothing being given back, the refusal is final"
+    );
+    h.worker_held = true;
+    h.close(x);
+    let waits = h.completion_waits;
+    let (y, _) = h.grant(d, 1);
+    assert!(
+        h.completion_waits > waits,
+        "the grant waited for the give-back"
+    );
+    h.close(y);
+    h.close(d);
+    h.close(job);
+    h.settle_domains();
 }
