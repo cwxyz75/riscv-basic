@@ -560,20 +560,20 @@ fn lock_free_admission_beside_the_full_path_keeps_the_cap_exact_and_no_slot_twic
 /// `OBJ0`.
 fn collector(reg: Arc<Mutex<kcore::ipc::KOwned>>, table: Arc<Mutex<HandleTable>>) {
     let mut r = reg.lock().unwrap();
-    assert!(r.reg.sweep_begin_pending());
+    assert!(r.sweep_begin_pending());
     drop(r);
     thread::yield_now();
     {
         let roots: Vec<ObjId> = table.lock().unwrap().objects().collect();
         let mut r = reg.lock().unwrap();
         for id in roots {
-            r.reg.shade(id);
+            r.sweep_root(id);
         }
-        r.reg.sweep_roots_done();
+        r.sweep_roots_done();
     }
     for _ in 0..64 {
         let mut r = reg.lock().unwrap();
-        if let kcore::object::SweepStep::Done(_) = r.cx().sweep_step(4) {
+        if let kcore::object::SweepStep::Done(_) = r.sweep_step(4) {
             let _ = r.cx().take_cleanups();
             return;
         }

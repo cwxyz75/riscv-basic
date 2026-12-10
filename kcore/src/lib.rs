@@ -102,6 +102,7 @@ pub mod stdcells;
 pub mod suspend;
 pub mod swap;
 pub mod swapmap;
+pub mod sweep;
 pub mod sync;
 pub mod testlog;
 pub mod ticket;

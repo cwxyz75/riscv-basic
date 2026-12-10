@@ -12568,6 +12568,14 @@ fn pressure_start(p: u64) -> Result<u64, Detail> {
 
 fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
     let level_of = |h: u64| -> u32 { sys::object_signals(h).a1 as u32 & PRESSURE_ALL };
+    // (ORG3: the objects are brought to the level by the collector thread, after the change that made it, so the level is waited for)
+    let settled = |h: u64, want: u32| -> u32 {
+        let until = sys::clock_get() + 2000;
+        while level_of(h) != want && sys::clock_get() < until {
+            rt::io::nap(1);
+        }
+        level_of(h)
+    };
     let marks = (
         sys::debug_stat(281),
         sys::debug_stat(282),
@@ -12628,7 +12636,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
         );
         climb(&mut vmos, 1, low_at, 0)?;
         ensure_eq!(
-            (sys::debug_stat(280), level_of(p)),
+            (sys::debug_stat(280), settled(p, sig::PRESSURE_LOW)),
             (1, sig::PRESSURE_LOW),
             "committing towards the limit: LOW"
         );
@@ -12648,7 +12656,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
         sys::handle_close(p2);
         climb(&mut vmos, 2, marks.2, 1)?;
         ensure_eq!(
-            (sys::debug_stat(280), level_of(p)),
+            (sys::debug_stat(280), settled(p, sig::PRESSURE_CRITICAL)),
             (2, sig::PRESSURE_CRITICAL),
             "committing on: CRITICAL, and only that signal"
         );
@@ -12662,7 +12670,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
             rt::io::nap(1);
         }
         ensure_eq!(
-            (sys::debug_stat(280), level_of(p)),
+            (sys::debug_stat(280), settled(p, sig::PRESSURE_LOW)),
             (1, sig::PRESSURE_LOW),
             "memory given back: LOW"
         );
@@ -12675,7 +12683,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
             rt::io::nap(1);
         }
         ensure_eq!(
-            (sys::debug_stat(280), level_of(p)),
+            (sys::debug_stat(280), settled(p, sig::PRESSURE_NORMAL)),
             (0, sig::PRESSURE_NORMAL),
             "all given back: NORMAL"
         );

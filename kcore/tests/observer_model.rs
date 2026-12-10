@@ -39,6 +39,7 @@ impl World {
         let mut reg = kcore::ipc::KOwned {
             reg: kcore::object::Registry::new(),
             sec: kcore::observe::Section::new(),
+            col: kcore::collect::Collector::new(),
         };
         if observing {
             reg.cx().obs_enable().unwrap();
@@ -206,7 +207,7 @@ fn apply(w: &mut World, op: &Op) -> String {
         }
         Op::Sweep => {
             let roots: Vec<ObjId> = tables.iter().flat_map(|t| t.objects()).collect();
-            reg.cx().sweep(&roots);
+            reg.sweep(&roots);
             String::new()
         }
     }

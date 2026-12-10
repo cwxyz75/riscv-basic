@@ -66,7 +66,7 @@ fn a_fire_for_another_source_or_a_dead_object_does_nothing() {
     assert!(!interrupt_fire(&mut reg.cx(), obj, 5), "wrong source");
     assert_eq!(signals_of(&reg.reg, &t, h).unwrap() & signals::INTERRUPT, 0);
     t.close(&mut reg.cx(), h).unwrap();
-    reg.cx().sweep(&[]);
+    reg.sweep(&[]);
     assert!(
         !interrupt_fire(&mut reg.cx(), obj, 2),
         "a destroyed object is gone"

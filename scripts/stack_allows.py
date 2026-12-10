@@ -28,6 +28,8 @@ TEST_FILE = re.compile(r"(_tests|selftest)\.rs$")
 # Boot-only and test-only functions outside the test files: (file, function). A new entry is a claim a reviewer checks: the function runs once
 # at boot on the boot stack (or only in a test build, or only on a test's failure), never on a path a user thread or an interrupt takes.
 BOOT = {
+    # ORG3: the observer table's growth, while the registry is its only owner (boot and the tests)
+    ("kcore/src/object.rs", "with_recs"),
     ("kernel/src/main.rs", "kmain"),
     ("kernel/src/interactive.rs", "run"),
     ("kernel/src/kmem.rs", "init"),

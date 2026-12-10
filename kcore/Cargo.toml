@@ -90,6 +90,10 @@ fault-skip-overloaded = []
 fault-hartset-low-word = []
 # KSC6's negative control (`ksys`'s `collector_model` must fail with it): a pass that starts over whenever the graph changed, which churn keeps from ever ending.
 fault-collect-restart = []
+fault-lift-help-sets = []
+fault-collector-look-first = []
+fault-lift-caller-sets = []
+fault-room-read-last-first = []
 # OSP6's negative controls (OD324): the collector's trigger counts the live objects against twice their count, KSC6's, instead of the objects in flight
 # (`ksys`'s `collector_model` liveness test must fail with it: in-flight garbage beside many live objects is never asked for); a read's take-out (and a
 # handle table's insert) does not shade what it moves during an in-flight pass (`inflight_oracle` and `inflight_concurrency` must fail with it: the pass
@@ -100,6 +104,7 @@ fault-copy-no-barrier = []
 # OSP6's control of the take-out's shade alone (the table's insert still shades, after the take-out: too late, the pass may decide between them);
 # `tests/inflight_concurrency.rs` must fail with it under shuttle
 fault-takeout-no-shade = []
+fault-shade-no-grey = []
 fault-uncounted-holder = []
 # PM1's negative control: a hart going offline leaves its blocked threads (and their timers) homed there, and the HT1 and HT2 tests must fail.
 fault-offline-skip-blocked = []
