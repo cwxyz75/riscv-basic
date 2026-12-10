@@ -343,7 +343,14 @@ impl Timer {
     /// A CPU expiry's second step (under the timer's `OBJ`): as [`Timer::raise`], for an entry of the CPU list that `TimerSet::expire_cpu` found due
     /// (`gone`: its subject has no clock any more, so it is disarmed). Returns whether it fired.
     pub fn raise_cpu(&mut self, gen: u64, gone: bool) -> bool {
-        if gen != self.gen || !self.armed || self.pending {
+        if gen != self.gen || !self.armed {
+            return false;
+        }
+        if self.pending {
+            // (a periodic timer that fired and was not taken waits for its take: but one whose subject has ended is disarmed, so its record leaves the list)
+            if gone {
+                self.armed = false;
+            }
             return false;
         }
         self.fire();
@@ -1232,11 +1239,11 @@ impl CpuTimers {
         let mut used = false;
         let mut ok = true;
         if let Some(w) = new {
-            // (a subject the scheduler no longer has takes no record: nothing would ever pop it)
-            let ended = plan.is_some() && src.is_some_and(|s| cpu_of(s, w.subject).is_none());
-            let mut added = false;
             ok = false;
             self.with(cpu_bucket_of(w.subject), &mut |b| {
+                // (a subject the scheduler no longer has takes no record: nothing would ever pop it. Looked at under the bucket, as the expiry's scan does, so
+                // the end of a subject that empties the bucket cannot fall between the look and the push)
+                let ended = plan.is_some() && src.is_some_and(|s| cpu_of(s, w.subject).is_none());
                 if let Some(e) = b.ents.iter_mut().find(|e| e.obj == obj) {
                     e.w = w;
                     ok = true;
@@ -1246,10 +1253,12 @@ impl CpuTimers {
                         b.owed = b.owed.saturating_sub(1);
                         used = true;
                         ok = true;
-                    } else if b.ents.try_reserve(1).is_ok() {
-                        // (a listed timer the cap refused a second place: it keeps the one it had, counted again after its record was taken out by a tick)
+                    } else if b.ents.len().saturating_add(b.owed) < b.ents.capacity()
+                        && self.admit()
+                    {
+                        // (a listed timer the cap refused a place: it keeps the one it had, admitted again now that a tick took its record out; room in the bucket that
+                        // no other plan has promised, so the push never grows it)
                         b.ents.push(CpuEnt { obj, w });
-                        added = true;
                         ok = true;
                     }
                 }
@@ -1257,9 +1266,6 @@ impl CpuTimers {
                     Self::rearm(src, b, w.subject);
                 }
             });
-            if added {
-                self.count.fetch_add(1, Ordering::SeqCst);
-            }
         }
         if let Some(p) = plan.filter(|p| p.owes) {
             if !used {
@@ -1557,7 +1563,7 @@ impl TimerSet {
     /// The timer `obj` (whose body is `t`, taken out of the registry) is destroyed: it leaves the CPU list and its queue, and its room is given back. Nothing
     /// allocates. A pop that named it finds no object to raise.
     pub fn destroy(&self, obj: ObjId, t: &Timer) {
-        self.cpu_sync(obj, t.cpu_wait().map(|w| w.subject), None, None);
+        self.cpu_sync_snapshot(obj, t.cpu_wait().map(|w| w.subject), None, None);
         if let Some(q) = &self.queues {
             t.destroy(q, obj);
         }
@@ -1568,7 +1574,23 @@ impl TimerSet {
     /// After a change to timer `obj`, **under its `OBJ`, still held** (see `CpuTimers::sync`): `old` the subject its CPU record was under before the change (its [`Timer::cpu_wait`] then),
     /// `new` what it is after. The record follows (in while it is armed on a CPU clock, out otherwise), and the subjects whose timers changed are given their
     /// alarms again. `plan`: the `cpu_plan` of a `timer_set` that promised a place. One bucket's lock at a time.
+    ///
+    /// The new state is read from the body `t` itself: a caller can only hold `&Timer` while it holds the timer's `OBJ`, so the sync cannot be made from a
+    /// snapshot after the lock is let go.
     pub fn cpu_sync(
+        &self,
+        obj: ObjId,
+        old: Option<Subject>,
+        t: &Timer,
+        plan: Option<&CpuPlan>,
+    ) -> bool {
+        self.cpu_sync_snapshot(obj, old, t.cpu_wait(), plan)
+    }
+
+    /// `cpu_sync` from a value read earlier. **Only for a destruction (no body is left) and for the models that show what a sync after the lock costs**
+    /// (`kcore/tests/cpu_list_model.rs`): a path of the kernel uses [`TimerSet::cpu_sync`].
+    #[doc(hidden)]
+    pub fn cpu_sync_snapshot(
         &self,
         obj: ObjId,
         old: Option<Subject>,
@@ -1578,6 +1600,13 @@ impl TimerSet {
         self.cpu
             .as_ref()
             .is_none_or(|c| c.sync(self.src, obj, old, new, plan))
+    }
+
+    /// A place a plan promised is given back (the call that planned it found no timer to change).
+    pub fn cpu_release(&self, plan: &CpuPlan) {
+        if let (true, Some(c)) = (plan.owes, &self.cpu) {
+            c.release(plan.sub);
+        }
     }
 
     /// The timer `obj` is gone (its object was destroyed while an expiry had popped it): its record, if the list still has it, is taken out, looking in every bucket

@@ -70,7 +70,7 @@ impl Tab {
         let t = self.body(s);
         let was = t.cpu_wait().map(|w| w.subject);
         let c = t.set(&qs, id(s), hart, now, spec);
-        self.ts.cpu_sync(id(s), was, None, None);
+        self.ts.cpu_sync_snapshot(id(s), was, None, None);
         c
     }
     /// `timer_set` on a CPU clock.
@@ -87,7 +87,7 @@ impl Tab {
         let was = t.cpu_wait().map(|w| w.subject);
         let c = t.set_cpu(&qs, id(s), spec, plan);
         let w = t.cpu_wait();
-        self.ts.cpu_sync(id(s), was, w, Some(&plan));
+        self.ts.cpu_sync_snapshot(id(s), was, w, Some(&plan));
         Ok(c)
     }
     pub fn cancel(&mut self, s: u32) -> bool {
@@ -96,7 +96,7 @@ impl Tab {
         let was = t.cpu_wait().map(|w| w.subject);
         let c = t.cancel(&qs, id(s));
         let w = t.cpu_wait();
-        self.ts.cpu_sync(id(s), was, w, None);
+        self.ts.cpu_sync_snapshot(id(s), was, w, None);
         c
     }
     pub fn take(&mut self, s: u32, now: u64) -> (u64, bool) {
@@ -109,7 +109,7 @@ impl Tab {
         let was = t.cpu_wait().map(|w| w.subject);
         let r = t.take_on(&qs, id(s), hart, now);
         let w = t.cpu_wait();
-        self.ts.cpu_sync(id(s), was, w, None);
+        self.ts.cpu_sync_snapshot(id(s), was, w, None);
         r
     }
     /// What the registry does when a timer's object is destroyed (`TimerSet::destroy`).
@@ -160,7 +160,7 @@ impl Tab {
             let was = t.cpu_wait().map(|w| w.subject);
             let up = t.raise_cpu(p.gen, p.gone);
             let w = t.cpu_wait();
-            self.ts.cpu_sync(p.obj, was, w, None);
+            self.ts.cpu_sync_snapshot(p.obj, was, w, None);
             if up {
                 out[n] = Some(p.obj);
                 n += 1;

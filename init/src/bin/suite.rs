@@ -1791,7 +1791,7 @@ fn ledger_charges_take_no_global_lock() -> Outcome {
 
 /// MLK3 (OD315 (4), OD347): the VMO store is off the hot paths. 1,000 each of `vmo_read` and `vmo_write` (of a present page), `vmo_create` then close, and
 /// `process_map` then `process_unmap`, on this hart while a second thread does the same on another (on one hart: this thread alone), and the lock census's takes of
-/// `VMOSTORE` (class 11, outside refills: the tags come from the hart's cache and a refill takes `SLOTLIST`) on the paths of those calls (`vmo_read`, `vmo_write`,
+/// `VMOSTORE` (class 13, outside refills: the tags come from the hart's cache and a refill takes `SLOTLIST`) on the paths of those calls (`vmo_read`, `vmo_write`,
 /// `vmo_create`, `handle_close`, `process_map`, `process_unmap`) show none: the least over three attempts (another process's call only adds). The pages a closed
 /// VMO gives back are drained on the call tail (`call_tail_drain`, where `VMOSTORE` stays until the memory worker, OMM4), which is why the count is by path and not
 /// the class's total. The positive control: a debug audit (`debug_stat` 230) takes `VMOSTORE` and is seen on the class's total. Skipped, with a line, on a kernel
@@ -2271,7 +2271,7 @@ fn switches_and_wakes_take_no_global_lock() -> Outcome {
     Ok(())
 }
 
-/// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 22, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
+/// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 23, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
 /// take of it (`kcore::fcache::BATCH`).
 const PALLOC_LOCK: usize = 22;
 const CACHE_BATCH: u64 = 16;
@@ -2362,7 +2362,7 @@ fn faults_take_palloc_only_per_batch() -> Outcome {
     Ok(())
 }
 
-/// The heap's lock (`klock::Class::Heap`, 21, less one), the slot lock (`Kstack`, 17) and the entropy pool's (`Entropy`, 23), as `LockTakes::read` indexes them
+/// The heap's lock (`klock::Class::Heap`, 22, less one), the slot lock (`Kstack`, 18) and the entropy pool's (`Entropy`, 24), as `LockTakes::read` indexes them
 /// (the leaf's is `PALLOC_LOCK`).
 const HEAP_LOCK: usize = 21;
 const KSTACK_LOCK: usize = 17;
@@ -3259,7 +3259,7 @@ fn ledger_paths_take_no_job_lock() -> Outcome {
 const CREATE_KINDS: usize = 5;
 /// Creates and closes of one kind per bracketed round.
 const CREATE_ROUND: u32 = 25;
-/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 19: `AIA` is 5 since TTB3 put `THREAD` before it, and LA1 deleted `PROCS`).
+/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 20: `AIA` is 5 since TTB3 put `THREAD` before it, and LA1 deleted `PROCS`).
 const SLOT_GROW: usize = 19;
 /// The most fallbacks and full tails (`debug_stat` 339 and 341, machine-wide) one kind's counted rounds may see (see the test's comment).
 const FALLBACK_NOISE: u64 = 8;

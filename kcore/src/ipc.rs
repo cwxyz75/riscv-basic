@@ -5322,7 +5322,7 @@ fn timer_set_mono(
             let c = t.set(qs, id, env.hart, env.now, spec);
             // (a monotonic timer is in no CPU list: it leaves the bucket it was in, under the timer's `OBJ` still: body and list are one step)
             if was.is_some() {
-                timers.cpu_sync(id, was, None, None);
+                timers.cpu_sync(id, was, t, None);
             }
             (c, c.then_some(signals::SIGNALED))
         },
@@ -5347,7 +5347,7 @@ fn timer_set_cpu_body(
         let mut c = t.timer.set_cpu(qs, obj, spec, plan);
         let w = t.timer.cpu_wait();
         // (the list follows the body under the same `OBJ`; a subject that ended since the plan takes no record: the timer fires as the end of a subject fires it)
-        if !cx.timers.cpu_sync(obj, was, w, Some(&plan)) {
+        if !cx.timers.cpu_sync(obj, was, &t.timer, Some(&plan)) {
             if let Some(w) = w {
                 c |= t.timer.raise_gone(w.gen);
             }
@@ -5376,7 +5376,7 @@ fn timer_set_cpu(
     let plan = reg.timers.cpu_plan(obj, spec, sub, listed)?;
     let changed = timer_set_cpu_body(reg, obj, spec, plan).inspect_err(|_| {
         // (no timer to change: the place the plan took goes back)
-        reg.timers.cpu_sync(obj, None, None, Some(&plan));
+        reg.timers.cpu_release(&plan);
     })?;
     Ok(changed)
 }
@@ -5407,7 +5407,7 @@ pub fn timer_cancel_in(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result
         |t, qs, id, timers| {
             let was = t.cpu_wait().map(|w| w.subject);
             let changed = t.cancel(qs, id);
-            timers.cpu_sync(id, was, t.cpu_wait(), None); // (the list follows the body under the same `OBJ`)
+            timers.cpu_sync(id, was, t, None); // (the list follows the body under the same `OBJ`)
             ((), changed.then_some(0))
         },
     )?;
@@ -5431,7 +5431,7 @@ pub fn timer_take_in(
             let now = timers.clock_time(t, env.now);
             let was = t.cpu_wait().map(|w| w.subject);
             let (n, changed) = t.take_on(qs, id, env.hart, now);
-            timers.cpu_sync(id, was, t.cpu_wait(), None); // (the list follows the body under the same `OBJ`)
+            timers.cpu_sync(id, was, t, None); // (the list follows the body under the same `OBJ`)
             (n, changed.then_some(0))
         },
     )?;
@@ -5569,7 +5569,7 @@ pub fn timers_raise_in(
 }
 
 /// A hart's charge found a CPU clock at its alarm (OF2): the timers on CPU clocks whose deadline has been reached fire (their signal goes up), at most one batch;
-/// every one is touched, as `timers_expire`'s are. Two steps: the CPU list (under `OBJ0`, with the registry) names what is due, then each timer's `OBJ` raises
+/// every one is touched, as `timers_expire`'s are. Two steps: the CPU list's buckets (one at a time, no registry lock) name what is due, then each timer's `OBJ` raises
 /// it and the list follows it. Returns how many were due: a full batch means more may be (the caller raises the hart's hit again).
 pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
     cpu_timers_expire_in(&mut reg.view(), crate::cpuclock::CpuHits::all())
@@ -5590,7 +5590,7 @@ pub fn cpu_timers_expire_in(v: &mut View<'_, KObj>, hits: crate::cpuclock::CpuHi
 /// the same hold (the bucket's lock is taken under the timer's: body and list are one step, so the syncs of one timer are in the order of its changes).
 #[inline(never)]
 fn cpu_timer_raise_in(v: &mut View<'_, KObj>, p: crate::timer::Popped) {
-    // (the raise and its settle in one take of the timer's lock, OSP4 review finding 4; the CPU list follows it after)
+    // (the raise and its settle in one take of the timer's lock, OSP4 review finding 4; the CPU list follows it in the same hold)
     let r = v
         .with_pair_settled(p.obj, None, |cx, s, _| {
             let Some(KObj::Timer(t)) = s.obj.as_mut() else {
@@ -5598,7 +5598,7 @@ fn cpu_timer_raise_in(v: &mut View<'_, KObj>, p: crate::timer::Popped) {
             };
             let was = t.timer.cpu_wait().map(|w| w.subject);
             let up = t.timer.raise_cpu(p.gen, p.gone);
-            cx.timers.cpu_sync(p.obj, was, t.timer.cpu_wait(), None);
+            cx.timers.cpu_sync(p.obj, was, &t.timer, None);
             Settled {
                 out: Some(()),
                 changed: up,

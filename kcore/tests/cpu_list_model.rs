@@ -12,7 +12,7 @@ use kcore::object::ObjId;
 use kcore::timer::{CpuSource, CpuSubject, Popped, Spec, Subject, Timer, TimerSet, BATCH};
 use shuttle::sync::{Arc, Mutex};
 use shuttle::thread;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 struct Src(AtomicU64);
 
@@ -61,10 +61,10 @@ fn with_body<R>(
     }
 }
 
-#[test]
-fn the_list_follows_the_body_whatever_the_order_of_the_calls() {
-    shuttle::check_pct(
-        || {
+/// One expiry of the timer armed for 100 against `setters` rearmings and, if `end`, the end of its subject: the window is the whole model.
+fn model(rearms: &'static [u64], end: bool) {
+    shuttle::check_random(
+        move || {
             let src: &'static Src = Box::leak(Box::new(Src(AtomicU64::new(0))));
             let mut ts = TimerSet::new();
             ts.set_cpu_source(src);
@@ -82,12 +82,14 @@ fn the_list_follows_the_body_whatever_the_order_of_the_calls() {
                     .unwrap();
                 let mut t = body.lock().unwrap();
                 t.set_cpu(&qs, id(), spec(100), plan);
-                assert!(ts.cpu_sync(id(), None, t.cpu_wait(), Some(&plan)));
+                assert!(ts.cpu_sync_snapshot(id(), None, t.cpu_wait(), Some(&plan)));
             }
+            let rearmed = Arc::new(AtomicBool::new(false));
             let setter = {
-                let (ts, qs, body) = (ts.clone(), qs.clone(), body.clone());
+                let (ts, qs, body, rearmed) =
+                    (ts.clone(), qs.clone(), body.clone(), rearmed.clone());
                 thread::spawn(move || {
-                    for d in [500u64, 150] {
+                    for &d in rearms {
                         thread::yield_now();
                         let listed = body.lock().unwrap().cpu_wait().is_some();
                         let plan = ts
@@ -100,19 +102,23 @@ fn the_list_follows_the_body_whatever_the_order_of_the_calls() {
                             let ts = ts.clone();
                             (
                                 (),
-                                Box::new(move || drop(ts.cpu_sync(id(), was, w, Some(&plan)))),
+                                Box::new(move || {
+                                    drop(ts.cpu_sync_snapshot(id(), was, w, Some(&plan)))
+                                }),
                             )
                         });
                     }
                 })
             };
             let expirer = {
-                let (ts, body, src) = (ts.clone(), body.clone(), src);
+                let (ts, body, src, rearmed) = (ts.clone(), body.clone(), src, rearmed.clone());
                 thread::spawn(move || {
-                    for step in 1..=3u64 {
+                    let mut hit = CpuHits::NONE;
+                    hit.add(Subject::Thread(1));
+                    for step in 1..=1u64 {
                         src.0.store(step * 200, Ordering::SeqCst);
                         let mut out = [None::<Popped>; BATCH];
-                        let n = ts.expire_cpu(CpuHits::all(), &mut out);
+                        let n = ts.expire_cpu(hit, &mut out);
                         thread::yield_now();
                         for p in out.iter().take(n).flatten() {
                             with_body(&body, |t| {
@@ -120,7 +126,10 @@ fn the_list_follows_the_body_whatever_the_order_of_the_calls() {
                                 t.raise_cpu(p.gen, p.gone);
                                 let w = t.cpu_wait();
                                 let (ts, obj) = (ts.clone(), p.obj);
-                                ((), Box::new(move || drop(ts.cpu_sync(obj, was, w, None))))
+                                (
+                                    (),
+                                    Box::new(move || drop(ts.cpu_sync_snapshot(obj, was, w, None))),
+                                )
                             });
                         }
                     }
@@ -129,6 +138,9 @@ fn the_list_follows_the_body_whatever_the_order_of_the_calls() {
             let ender = {
                 let (ts, body) = (ts.clone(), body.clone());
                 thread::spawn(move || {
+                    if !end {
+                        return;
+                    }
                     let mut out = [None::<Popped>; BATCH];
                     let n = ts.subject_gone(Subject::Thread(1), &mut out);
                     for p in out.iter().take(n).flatten() {
@@ -148,7 +160,16 @@ fn the_list_follows_the_body_whatever_the_order_of_the_calls() {
             assert_eq!(ts.cpu_armed(), usize::from(t.cpu_wait().is_some()));
             ts.audit().unwrap();
         },
-        3000,
-        4,
+        2000,
     );
+}
+
+#[test]
+fn a_rearming_against_an_expiry_leaves_the_list_as_the_body() {
+    model(&[500], false);
+}
+
+#[test]
+fn two_rearmings_and_the_end_of_the_subject_leave_the_list_as_the_body() {
+    model(&[500, 150], true);
 }

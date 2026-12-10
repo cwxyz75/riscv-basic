@@ -91,7 +91,7 @@ fn arm(
     let was = t.cpu_wait().map(|w| w.subject);
     let mut c = t.set_cpu(qs, id(s), sp, plan);
     let w = t.cpu_wait();
-    if !ts.cpu_sync(id(s), was, w, Some(&plan)) {
+    if !ts.cpu_sync(id(s), was, &t, Some(&plan)) {
         if let Some(w) = w {
             c |= t.raise_gone(w.gen);
         }
@@ -103,7 +103,7 @@ fn cancel(ts: &TimerSet, qs: &Queues, s: u32, b: &Mutex<Timer>) {
     let mut t = b.lock().unwrap();
     let was = t.cpu_wait().map(|w| w.subject);
     t.cancel(qs, id(s));
-    ts.cpu_sync(id(s), was, t.cpu_wait(), None);
+    ts.cpu_sync(id(s), was, &t, None);
 }
 
 /// The expiry's two steps for the buckets `hits` names: the pop, then each raise and the sync after it under the body's lock. Returns the slots raised.
@@ -116,7 +116,7 @@ fn expire(ts: &TimerSet, bodies: &[Mutex<Timer>], hits: CpuHits) -> Vec<u32> {
         let mut t = bodies[s as usize].lock().unwrap();
         let was = t.cpu_wait().map(|w| w.subject);
         let up = t.raise_cpu(p.gen, p.gone);
-        ts.cpu_sync(p.obj, was, t.cpu_wait(), None);
+        ts.cpu_sync(p.obj, was, &t, None);
         if up {
             fired.push(s);
         }
