@@ -377,30 +377,22 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
 /// What a hot call left for the full path (`Answer::gone`, `Answer::release`), finished under `OBJ0` (cold: a moved handle whose object has
 /// bindings, a failed copy whose end was destroyed, a close the hot path does not destroy: `ipc::hot::close`). As `handle_close` pays a close (T206,
 /// KW1): each reference released with a bounded slice, what that leaves owed paid a slice per section with a window between; then the reap of the job
-/// exception channels a close may have ended (EX2, KSC4: a close watch fired), paid the same way; then `notify` (the graveyard's cleanup, the wakes).
+/// exception channels a close may have ended (EX2, KSC4: a close watch fired), paid the same way; then `notify` (the dying list's payment, the reaps, the wakes).
 #[cold]
 #[inline(never)]
 fn finish_full(ans: &mut Answer) {
-    let units = kcore::object::RELEASE_UNITS;
-    let mut owed = locked_state(|s| {
-        s.objs.absorb_gone(ans);
+    // (ORG1: the bindings of the handles the hot call moved end over the call's own answer's notes; each reference it could not give back is released
+    // onto this thread's dying list, which `notify` pays: slices, a window between, the cleanups with no lock held)
+    locked_state(|s| {
+        let gone = ans.take_gone();
+        if !gone.is_empty() {
+            let mut jobs = kmem::lazy_jobs();
+            ipc::end_bindings_made_through(&mut s.objs, &mut jobs, &gone);
+        }
         for &o in ans.release().iter() {
-            s.objs.release_bounded(o, units);
+            s.objs.release_later(o);
         }
-        s.objs.owed() > 0
     });
-    while owed {
-        crate::irq::window();
-        owed = locked_state(|s| !s.objs.release_step(units));
-    }
-    if locked_state(|s| {
-        ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
-        s.objs.owed() > 0
-    }) {
-        while locked_state(|s| !s.objs.release_step(units)) {
-            crate::irq::window();
-        }
-    }
     notify();
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
     // completed by the device worker (IOMMU6, IOMMU7, ODV1), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`

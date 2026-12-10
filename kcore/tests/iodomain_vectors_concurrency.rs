@@ -406,7 +406,7 @@ fn revoke(k: &Kernel, s: &Setup) {
     let here = 1;
     k.with_obj_iommu(here, |o, i, _| {
         o.table.close(&mut o.objs, s.h).unwrap();
-        for dead in o.objs.drain_dead() {
+        for dead in o.objs.take_cleanups() {
             let KObj::Interrupt(x) = dead else { panic!() };
             let Iommu { sim, store } = i;
             assert!(o

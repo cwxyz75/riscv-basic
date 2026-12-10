@@ -139,3 +139,8 @@ a call path.
 
 **Review.** **Fable**, in this PR. **Smoke checkpoint by hand after it merges** (ORG0 names this slice the riskiest).
 **PR.** One PR into `epic/obj0-registry`.
+
+**Left open by the first PR (#963, OD353 (6)).** Ticket section 3 is not built: the removed-handle notes (`Answer::gone`), `Observers::ans`/`spares` and the one `UserState` section answer
+(`ObjsCx`, `wake.rs::call_end`) are still in the registry. Moving them touches about 1,400 call sites and changes no behaviour before ORG2 to ORG4; it is the first step of ORG2.
+Also open: a count of outstanding shells in `Shared` for the leak oracle, a "collector is paying" term in `collector::busy()`, and a reserved slot for `request_kill_deferred`
+(the Fable review's findings 2, 3 and 6).

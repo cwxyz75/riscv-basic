@@ -398,6 +398,10 @@ pub struct PerHart {
     pub wake_sync: AtomicBool,
     /// The collector is to be woken after the lock is let go (the section saw the pressure level move to one that asks for a pass, SFU7).
     pub wake_kick: AtomicBool,
+    /// The slices of dying lists this hart's payers paid (`user::wake::pay_dying`, ORG1: a slice is at most `RELEASE_UNITS` references), and the part of them paid
+    /// by the collector and the creating calls' rounds: plain words written by their own hart, summed at the read (`debug_stat` 333, 334).
+    pub slices_paid: AtomicU64,
+    pub slices_off_path: AtomicU64,
     /// The value of the running process's attention word (`AsCell::attention`, KSC2) this hart last saw at a return to user mode (0: none, a new
     /// thread's first entry): a trap from user mode that finds the word unchanged has no kill, stop or suspend to look for and needs no big lock
     /// (L12b). Published beside `cur_pid`, which says whose word it is (`kcore::attention`).
@@ -616,6 +620,8 @@ impl PerHart {
             wakes: WakeCell::new(),
             wake_sync: AtomicBool::new(false),
             wake_kick: AtomicBool::new(false),
+            slices_paid: AtomicU64::new(0),
+            slices_off_path: AtomicU64::new(0),
             attention_seen: AtomicU64::new(0),
             attention_kicks: AtomicU64::new(0),
             attention_full: AtomicU64::new(0),

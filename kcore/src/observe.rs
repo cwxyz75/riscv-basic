@@ -315,9 +315,20 @@ impl Answer {
         &self.notify.ports
     }
 
-    /// The handles removed whose bindings must end on the full path (`Registry::absorb_gone`, then `ipc::end_bindings_made_through`).
+    /// The handles removed whose bindings must end at the call's end (ORG1, K7: `user::call_end` runs `ipc::end_bindings_made_through` over them).
     pub fn gone(&self) -> &ChunkVec<(ObjId, u64, u64)> {
         &self.gone
+    }
+
+    /// The notes of the removed handles, taken out (the answer keeps no room: the registry's own answer, which grows on demand, and the sections that pay
+    /// for the bindings' end, which allocate).
+    pub fn take_gone(&mut self) -> ChunkVec<(ObjId, u64, u64)> {
+        core::mem::take(&mut self.gone)
+    }
+
+    /// Forget the notes (the call's end has ended the bindings), keeping the room for the next call.
+    pub fn clear_gone(&mut self) {
+        self.gone.clear();
     }
 
     /// A wake found no room: the caller takes the owed records after its locks (`Shared::take_owed`).
@@ -1606,17 +1617,6 @@ impl<T: Object> Registry<T> {
         self.shared.obs_counters().lost.load(Relaxed)
     }
 
-    /// The removed handles a caller's answer noted (`View::handle_gone`), moved to the registry's own list for the section's end to end their
-    /// bindings (`take_gone`; the full path, under `OBJ0`). Allocates (cold).
-    pub fn absorb_gone(&mut self, ans: &mut Answer) {
-        for &g in ans.gone.iter() {
-            if self.gone.try_reserve(1).is_ok() {
-                self.gone.push(g);
-            }
-        }
-        ans.gone.clear();
-    }
-
     // --- the mutation side (wrappers over the view) ---
 
     /// `View::settle`.
@@ -1682,21 +1682,6 @@ impl<T: Object> Registry<T> {
     pub fn obs_call_serial(&self, end: ObjId, txid: u32) -> Option<u64> {
         self.with_obj(end, |o| call_serial_in(o.call_map_ref(), txid))
             .flatten()
-    }
-
-    /// `View::obs_through`.
-    pub(crate) fn obs_through(&mut self, obj: ObjId, table: u64, handle: u64) -> u32 {
-        self.view().obs_through(obj, table, handle)
-    }
-
-    /// `View::destroyed`.
-    pub(crate) fn obs_destroyed(&mut self, id: ObjId, q: Option<&mut T::Q>) {
-        self.view().destroyed(id, q);
-    }
-
-    /// A port was destroyed (the room of the answer follows the live ports).
-    pub(crate) fn obs_port_gone(&mut self) {
-        self.shared.obs_counters().port_gone();
     }
 
     /// Every thread that waits now: (thread, object, what for, through which handle), for the stall report and the audits.

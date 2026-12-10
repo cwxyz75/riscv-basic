@@ -56,8 +56,9 @@ pub mod path {
     /// A thread's end and a process's teardown, wherever they run (`lifecycle::leave`, `wake::run_deferred_teardowns`): the work of ending the process, not of the call
     /// the thread was in (ORG5, (j)).
     pub const THREAD_END: u16 = SYSCALLS + 15;
-    /// The cleaning and reaps of other calls' destructions (`wake::notify_with`'s `notify_held` and `cleanup_dead`, with the burials and the pager and channel reaps), the
-    /// object lock's acquisition for them included (ORG5, (j); OD337's quarantine rows `AIA` and `IOMMU` are on it).
+    /// The payment of a call's own destructions (`wake::pay_dying`: the references of the objects it destroyed, in slices, and the owners' cleanups, run with no lock held) and the reaps
+    /// of the deaths of watched peers (`wake::reap_dead_peers`: the pagers and job exception channels), the object lock's acquisition for them included (ORG5, (j); ORG1: a call does
+    /// no cleanup another call left, so this is the call's own work, kept off the path of the call proper; OD337's quarantine rows `AIA` and `IOMMU` are on it).
     pub const OBJECT_CLEANUP: u16 = SYSCALLS + 16;
     /// The device worker (ODV1, `deferred::DEVICE`): the destructions of device domains, the revokes and moves of vectors and the charges of freed vectors, other calls' work
     /// completed on a kernel thread of its own.

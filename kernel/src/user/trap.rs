@@ -2054,6 +2054,13 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     {
         UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
     }
+    // (ORG1: a call returns with its dying list empty, whatever the call: what a call outside the list that runs `notify` released (a handle closed on an error path,
+    // a process started) is paid here, with no lock held, in slices with a window between them. One look at the thread's own words when there is nothing)
+    super::wake::pay_dying();
+    debug_assert!(
+        crate::thread::dying_get().is_empty(),
+        "a call returned to user mode with its dying list unpaid (ORG1)"
+    );
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
     if settles {
         settle_handle_table(growth);
@@ -2346,39 +2353,9 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             | nr::TIMER_CANCEL
             | nr::TIMER_TAKE
     ) {
-        // (OD322: a close that left nothing owed, the usual one, settles the job channels and notifies in one section of the object lock, not three)
-        let settled = n == nr::HANDLE_CLOSE
-            && crate::bkl::section(|| {
-                let paid = any_state(|s| {
-                    s.objs.owed() == 0 && {
-                        ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
-                        s.objs.owed() == 0
-                    }
-                });
-                if paid {
-                    notify();
-                }
-                paid
-            });
-        if !settled && n == nr::HANDLE_CLOSE {
-            // (T206) what the close left owed (a chain it freed) is paid before the call returns, a slice per critical section
-            while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
-                crate::irq::window();
-            }
-            // (EX2) a job exception channel whose user end was just closed: the kernel's end goes (one test of an empty table otherwise); its release is
-            // bounded too (KW1), and what it leaves owed is paid the same way
-            if locked_state(|s| {
-                ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
-                s.objs.owed() > 0
-            }) {
-                while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
-                    crate::irq::window();
-                }
-            }
-        }
-        if !settled {
-            notify();
-        }
+        // (ORG1: what the call released is on this thread's dying list, paid by `notify` in slices with a window between, the cleanups with no lock held, and
+        // a job exception channel whose user end was just closed has its kernel end reaped there (EX2, KSC4: the counter of the close watch))
+        notify();
     }
     // (the threads whose wait this syscall ended were woken at the end of the section that ended it)
     reply(frame, result);

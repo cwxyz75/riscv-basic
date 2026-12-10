@@ -11,14 +11,10 @@
 
 use crate::chunkvec::ChunkVec;
 use crate::job::JobId;
-use alloc::vec::Vec;
 use core::sync::atomic::{
     AtomicBool, AtomicU64, AtomicU8, AtomicUsize,
-    Ordering::{Relaxed, SeqCst},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
-
-/// Slots reserved when a registry is created (`abi::limits::MAX_OBJECTS`).
-const PREALLOC_SLOTS: usize = 16384;
 
 /// Make sure `v` can hold `want` elements without growing again (amortised: the head doubles, then a block at a time: OD227 point 7).
 fn reserve_to<V>(v: &mut ChunkVec<V>, want: usize) -> Result<(), abi::status::Status> {
@@ -165,6 +161,12 @@ pub trait Object: Send + 'static {
     fn held_count(&self) -> usize {
         0
     }
+    /// Take up to `out.len()` of the references this object holds out of its body (ORG1: a destroyed object's, paid a few at a time by its destroyer's dying list,
+    /// [`crate::dying::Dying`]): each is written to `out`, and no longer held by the body (`held`, `held_count` do not show it). Returns how many; 0 when the body
+    /// holds none. Never changes what `meter`, `charged_bytes` and `record_bytes` say: the destruction counted those when it began.
+    fn take_held(&mut self, _out: &mut [ObjId]) -> usize {
+        0
+    }
     /// The object this one is paired with, if any (a channel's other end). A peer
     /// reference is *weak*: it does not keep the peer alive.
     fn peer(&self) -> Option<ObjId> {
@@ -172,8 +174,9 @@ pub trait Object: Send + 'static {
     }
     /// Called when the peer has been destroyed.
     fn peer_destroyed(&mut self) {}
-    /// The owner's watch of this object's peer (KSC4), while it is armed: `(kind, tag)`. When the peer is destroyed the registry logs `(this id, tag)` under
-    /// `kind` (`closed_take`), so the owner finds the objects whose peer has gone without a look at every object it keeps. `peer_destroyed` disarms it.
+    /// The owner's watch of this object's peer (KSC4), while it is armed: `(kind, tag)`. When the peer is destroyed the registry counts it under `kind`
+    /// (`Shared::dead_peers`, ORG1: a counter, no log), so the owner's reaper looks at the objects it keeps once for the deaths since its last look.
+    /// `peer_destroyed` disarms it.
     fn close_watch(&self) -> Option<(usize, u64)> {
         None
     }
@@ -237,9 +240,8 @@ pub trait Object: Send + 'static {
     fn is_port(&self) -> bool {
         false
     }
-    /// Does destroying this object require work the registry cannot do (freeing a VMO's
-    /// pages, killing a process)? If so it is kept in the registry's graveyard for the owner
-    /// to collect with [`Registry::drain_dead`].
+    /// Does destroying this object require work the registry cannot do (freeing a VMO's pages, killing a process)? If so the body is handed to the destroyer
+    /// ([`crate::dying::Dying::take_cleanup`]) once the destruction is done, to run the owner's cleanup in its own context with no lock held (ORG1: no graveyard).
     fn needs_cleanup(&self) -> bool {
         false
     }
@@ -284,7 +286,9 @@ pub struct Slot<T> {
     pub(crate) gen: u64,
     /// The object's kernel id (`Registry::koid`): a counter from 1 assigned at creation, never reused (CNT1).
     koid: u64,
-    refs: u32,
+    /// The counted references. **0 with a body in the slot: the slot is *dying*** (ORG1): its generation moved on and it is published not live; its body stays
+    /// to be paid off by its destroyer's list (`crate::dying`), and no id names it.
+    pub(crate) refs: u32,
     pub(crate) obj: Option<T>,
     /// The job this object is charged to (S4.5c), if it is charged at all. When the object is
     /// destroyed, one object and the bytes it still held are credited to that job at once (LGS3: `Registry::credit_now`).
@@ -314,6 +318,11 @@ impl<T> Slot<T> {
     /// The job the object is charged to, if any (a mutation under the slot's lock charges or credits it in the same take).
     pub(crate) fn job(&self) -> Option<JobId> {
         self.job
+    }
+
+    /// Does the slot hold an object that is alive (a body and a counted reference)? A body with none is a dying object's (`refs`).
+    pub(crate) fn is_live(&self) -> bool {
+        self.obj.is_some() && self.refs > 0
     }
 
     /// A slot that holds nothing (generation 0): what a store of cells fills a new block with before the registry places objects in it.
@@ -435,6 +444,9 @@ pub struct Aux {
     pub(crate) ilink: crate::sync::AtomicU32,
     pub(crate) glink: crate::sync::AtomicU32,
     pub(crate) gc: crate::sync::AtomicU32,
+    /// `dlink`: the next slot on a call's dying list ([`crate::dying::Dying`], ORG1): written and read only by the call that owns the list, while the slot's
+    /// object is dying (the slot is on no free list then).
+    pub(crate) dlink: crate::sync::AtomicU32,
 }
 
 impl Aux {
@@ -445,6 +457,7 @@ impl Aux {
             ilink: crate::sync::AtomicU32::new(NIL),
             glink: crate::sync::AtomicU32::new(NIL),
             gc: crate::sync::AtomicU32::new(0),
+            dlink: crate::sync::AtomicU32::new(NIL),
         }
     }
 }
@@ -462,6 +475,8 @@ pub(crate) enum Link {
     Infl,
     /// `glink`: the stack of candidates made live.
     Grey,
+    /// `dlink`: a call's dying list (ORG1).
+    Dying,
 }
 
 impl Link {
@@ -469,6 +484,7 @@ impl Link {
         match self {
             Link::Infl => &a.ilink,
             Link::Grey => &a.glink,
+            Link::Dying => &a.dlink,
         }
     }
 }
@@ -581,27 +597,16 @@ pub struct Registry<T: Object> {
     stash: ChunkVec<u32>,
     /// `needs_sweep` once `live` passes this.
     threshold: usize,
-    /// Destroyed objects that `needs_cleanup`, waiting for the owner.
-    graveyard: ChunkVec<T>,
     /// The job ledger a destroyed charged object's credit goes to at once (LGS3, OD342: no credit is owed): bound by the kernel when it makes its state,
     /// and by a host world's first charged creation (`Registry::bind_ledger`). A handle of the ledger, which takes no lock for a credit.
     ledger: Option<crate::job::Jobs>,
     /// Where a destruction's credit is made (`bind_ledger_bracket`): the kernel's runs it inside the job ledger's gate, so the frame ledger's audit
     /// never reads a credit half made (a dead job's stock drained, its chain not yet credited); `None`, as the host worlds have it: in place.
     bracket: Option<fn(&mut dyn FnMut())>,
-    /// Adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first).
-    short_binds: u32,
-    /// Handles removed since the last `take_gone` (L21c): the object, the identity of the table and the handle's value. Bindings of a port made through
-    /// one of them end.
-    pub(crate) gone: ChunkVec<(ObjId, u64, u64)>, // (a teardown can close thousands in one section: blocks of at most the stated order, OD227 point 7)
-    /// The work list of `release` (objects whose last reference just went), kept between calls so a release never allocates.
-    work: ChunkVec<ObjId>,
-    /// The slices `release_step` has paid (one for each call that took a reference off `work`), by anyone: a close's own loop, the collector, a creating call's round.
-    slices_paid: u64,
-    /// References the last `release_step` looked at (T206: the unit counter the host tests hold to the budget; a unit is one reference released).
-    last_units: usize,
-    /// The graveyard's twin: `drain_dead` hands out one and keeps the other, so its capacity survives (`recycle` returns it).
-    spare: ChunkVec<T>,
+    /// The list of destructions the section that runs now has begun and not finished (ORG1: **the call's own**, not the registry's: the owner of the
+    /// section installs its call's list when the section opens and takes it out when it ends, [`Registry::install_dying`]; between sections the registry
+    /// holds none, so no call pays what another began. A host world, one thread of control, leaves its list here). Guarded by `OBJ0` like the section.
+    dying: crate::dying::Dying,
     /// Marked objects whose references have not been followed yet (the worklist of the marking phase).
     mark_work: ChunkVec<ObjId>,
     /// Where the freeing phase is up to in the slot table.
@@ -621,21 +626,11 @@ pub struct Registry<T: Object> {
     /// The timers' queues (OF1; OSP4: one per hart, each under its `TIMERQ`, shared with the kernel's tick) and the CPU list (OF2, under `OBJ0` with the
     /// registry). A timer's own state is in its object.
     pub timers: crate::timer::TimerSet,
-    /// The logs of peer-close watches (KSC4).
-    closed: [CloseLog; CLOSE_KINDS],
     /// KSC6: a pass is asked for (by a threshold, a teardown or a creation short of room) and none has begun since; cleared when a pass begins, in the section that
     /// began it, so a request made before a pass begins is covered by it and one made after is not.
     wanted: bool,
     /// `events` when the running or last pass began.
     began_at: u64,
-    /// OSP6 (KT9): references leaked for want of room on the release list (a destruction or a doom that could not queue what it held), which only a
-    /// whole-graph sweep reclaims (a leaked reference keeps its object's count above its in-flight count, so no in-flight pass takes it), and the count
-    /// the last whole sweep began at: the collector runs one when they differ (`leaks_unswept`).
-    leaks: u64,
-    leaks_swept: u64,
-    /// The leak count a running whole sweep began at: covered when it ends finished (`pass_ended`), not when it ends unfinished for want of memory (T177),
-    /// which is when leaks happen.
-    leaks_sweeping: Option<u64>,
     /// SFU7: a refusal or CRITICAL memory asked for the collector to be lifted, and no pass that began after the request has ended (cleared by `pass_ended` and the
     /// unfinished ends when no new request stands): the lift lasts until the pass the request asked for is done, not for one unit of it.
     lift_for: bool,
@@ -659,21 +654,10 @@ pub struct Registry<T: Object> {
 }
 
 /// The kinds of peer-close watch (KSC4, `Object::close_watch`): a pager's request channel (the kernel's end, tagged with the pager), and a job's exception channel
-/// (tagged with the job). One log each, so that a reaper takes only its own.
+/// (tagged with the job). One counter each (`Shared::dead_peers_take`, ORG1), so that a reaper takes only its own.
 pub const CLOSE_KINDS: usize = 2;
 pub const CLOSE_PAGER: usize = 0;
 pub const CLOSE_JOB_EXC: usize = 1;
-
-/// One kind's log of destroyed peers (KSC4): the watched objects whose peer has gone and that the owner has not taken yet.
-#[derive(Default)]
-struct CloseLog {
-    /// `(the watched object, its tag)`, in the order the peers went.
-    log: Vec<(ObjId, u64)>,
-    /// Watches armed (their peer is alive): each will log once, so the log's room is its length and this.
-    armed: usize,
-    /// An entry could not be logged (the room made at each watch was not enough, which is a defect): the owner looks at everything it keeps once.
-    overflow: bool,
-}
 
 /// The phases of an incremental sweep (MM10, KERNEL-V1-SPEC 4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -746,11 +730,18 @@ pub struct Shared<T: Object> {
     cap: AtomicUsize,
     /// The koid the next object gets (a counter from 1, CNT1; test builds start it high, `Registry::fast_forward_koid`).
     next_koid: AtomicU64,
-    /// KT9 for the lock-free creations (OSP5): the objects every list a destruction or a pass pushes to has room for (the least capacity of the
-    /// registry's `work`, `mark_work`, `graveyard` and `spare`), stored by the full path where it grows them (`Registry::reserve_tables`,
-    /// `prealloc`). [`Shared::create`] admits only below it less the promised objects and [`CREATE_SLACK`], as below the cap, so the full path's
-    /// destruction of an object made with no `OBJ0` still allocates nothing.
+    /// KT9 for the lock-free creations (OSP5): the objects every list a pass pushes to has room for (ORG1: the registry's `mark_work` alone: a destruction
+    /// pushes nowhere that needs room, its call's dying list is linked through the slots), stored by the full path where it grows it (`Registry::reserve_tables`,
+    /// `prealloc`). [`Shared::create`] admits only below it less the promised objects and [`CREATE_SLACK`], as below the cap. ORG3 removes it with `mark_work`.
     list_room: AtomicUsize,
+    /// ORG1 (KSC4): the watched objects whose peer was destroyed, per kind of watch, since the owner's reaper last took the count: a destruction that tells a
+    /// watched survivor adds one (after the survivor's word is stored); the reaper swaps it to 0 and, if it was not, looks at the objects it keeps
+    /// (`Object::close_watch`; a death that comes during the look adds one again, so the next look finds it).
+    dead_peers: [crate::sync::AtomicU64; CLOSE_KINDS],
+    /// ORG1 (K6): adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first). A statistic.
+    short_binds: core::sync::atomic::AtomicU32,
+    /// ORG1 (K9): the slices of owed references paid since boot (`Dying::pay` over a non-empty list), a statistic (`debug_stat` 333).
+    slices_paid: AtomicU64,
     /// The collector's threshold trigger as the full path last left it (`Registry::threshold`, mirrored, OSP5): a lock-free creation that would carry
     /// the live count past it, or past the overdue mark, goes to the full path, which asks for the pass ([`Shared::trigger_due`]).
     hint_threshold: AtomicUsize,
@@ -830,6 +821,12 @@ impl<T: Object> Shared<T> {
             cap: AtomicUsize::new(abi::limits::MAX_OBJECTS),
             next_koid: AtomicU64::new(1),
             list_room: AtomicUsize::new(0),
+            dead_peers: [
+                crate::sync::AtomicU64::new(0),
+                crate::sync::AtomicU64::new(0),
+            ],
+            short_binds: core::sync::atomic::AtomicU32::new(0),
+            slices_paid: AtomicU64::new(0),
             hint_threshold: AtomicUsize::new(SWEEP_MIN),
             hint_wanted: AtomicBool::new(false),
             first_gen: AtomicU64::new(0),
@@ -861,6 +858,12 @@ impl<T: Object> Shared<T> {
             cap: AtomicUsize::new(self.cap.load(SeqCst)),
             next_koid: AtomicU64::new(self.next_koid.load(SeqCst)),
             list_room: AtomicUsize::new(self.list_room.load(SeqCst)),
+            dead_peers: [
+                crate::sync::AtomicU64::new(self.dead_peers[0].load(SeqCst)),
+                crate::sync::AtomicU64::new(self.dead_peers[1].load(SeqCst)),
+            ],
+            short_binds: core::sync::atomic::AtomicU32::new(self.short_binds.load(Relaxed)),
+            slices_paid: AtomicU64::new(self.slices_paid.load(Relaxed)),
             hint_threshold: AtomicUsize::new(self.hint_threshold.load(SeqCst)),
             hint_wanted: AtomicBool::new(self.hint_wanted.load(SeqCst)),
             first_gen: AtomicU64::new(self.first_gen.load(SeqCst)),
@@ -1230,10 +1233,71 @@ impl<T: Object> Shared<T> {
     /// only `&Shared` (OSP5): one object fewer live, and the slot retired through the store's epoch ([`SlotCells::retire_free`]), unless `retire` says
     /// its generation is exhausted (CNT1: a slot at `GEN_LAST` is never used again).
     pub fn release_slot(&self, index: u32, retire: bool) {
+        self.live_dec();
+        self.retire_slot(index, retire);
+    }
+
+    /// One object fewer live (ORG1: a destruction that keeps its body in the slot for its references or its cleanup is over for the count when it is begun,
+    /// as a destroyed object's always was; the slot itself is given back when the body is, `retire_slot`).
+    pub(crate) fn live_dec(&self) {
         let _ = update_usize(&self.live, |l| Some(l.saturating_sub(1)));
+    }
+
+    /// The slot of a finished destruction goes to the store's epoch retire, unless its generation is exhausted (CNT1).
+    pub(crate) fn retire_slot(&self, index: u32, retire: bool) {
         if !retire {
             self.cells.retire_free(index);
         }
+    }
+
+    /// A watched survivor was told its peer is gone (ORG1, KSC4): one more death of `kind` for the owner's reaper. False for a kind there is none of.
+    pub(crate) fn dead_peer_bump(&self, kind: usize) -> bool {
+        match self.dead_peers.get(kind) {
+            Some(c) => {
+                c.fetch_add(1, Release);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `dead_peer_bump`, for the tests that play a destruction's part (the host's checkers).
+    pub fn dead_peer_bump_for_test(&self, kind: usize) -> bool {
+        self.dead_peer_bump(kind)
+    }
+
+    /// The deaths of watched peers of `kind` since the last take, the count cleared (the owner's reaper: it looks at what it keeps only if this is not 0). A
+    /// death that comes after the swap counts for the next take.
+    pub fn dead_peers_take(&self, kind: usize) -> u64 {
+        // (negative control `fault-dead-peers-store`: the count read and then cleared by a store, so a death between the two is lost)
+        #[cfg(feature = "fault-dead-peers-store")]
+        return self.dead_peers.get(kind).map_or(0, |c| {
+            let v = c.load(Acquire);
+            c.store(0, Release);
+            v
+        });
+        #[cfg(not(feature = "fault-dead-peers-store"))]
+        self.dead_peers.get(kind).map_or(0, |c| c.swap(0, Acquire))
+    }
+
+    /// The deaths of watched peers of `kind` not taken yet (a look, the tests').
+    pub fn dead_peers_pending(&self, kind: usize) -> u64 {
+        self.dead_peers.get(kind).map_or(0, |c| c.load(Acquire))
+    }
+
+    /// A slice of owed references is paid (K9, a statistic).
+    pub(crate) fn note_slice(&self) {
+        self.slices_paid.fetch_add(1, Relaxed);
+    }
+
+    /// The slices of owed references paid since boot, by whoever paid them (a statistic).
+    pub fn slices_paid(&self) -> u64 {
+        self.slices_paid.load(Relaxed)
+    }
+
+    /// Adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first; a statistic).
+    pub fn short_binds(&self) -> u32 {
+        self.short_binds.load(Relaxed)
     }
 
     /// KSC6 with no `&mut Registry`: a handle went into a queue (`Barrier::note_transfer` of a view).
@@ -1555,15 +1619,9 @@ impl<T: Object> Registry<T> {
             obs: Default::default(), // (boxed: the registry is made at boot, and its frame stays small, KT13)
             stash: ChunkVec::new(),
             threshold: SWEEP_MIN,
-            graveyard: ChunkVec::new(),
+            dying: crate::dying::Dying::new(),
             ledger: None,
             bracket: None,
-            short_binds: 0,
-            gone: ChunkVec::new(),
-            work: ChunkVec::new(),
-            slices_paid: 0,
-            last_units: 0,
-            spare: ChunkVec::new(),
             mark_work: ChunkVec::new(),
             cursor: 0,
             grey_cursor: 0,
@@ -1573,12 +1631,8 @@ impl<T: Object> Registry<T> {
             roots_pending: false,
             mark_incomplete: false,
             timers: crate::timer::TimerSet::new(),
-            closed: Default::default(),
             wanted: false,
             began_at: 0,
-            leaks: 0,
-            leaks_swept: 0,
-            leaks_sweeping: None,
             ended_at: 0,
             last_freed: 0,
             unfinished: 0,
@@ -1594,19 +1648,14 @@ impl<T: Object> Registry<T> {
     }
 
     /// The tables' first room (a frame of its own: KT13): the two work lists sized for `PREALLOC_SLOTS` objects, as before the
-    /// tables were chunked (the slots themselves are made a chunk at a time as creations need them, OSP5); the graveyard and its twin start with `LIST_SLACK` places (each element is an object,
-    /// so room for `PREALLOC_SLOTS` at boot would be megabytes nothing uses; the slack is what lets the first lock-free creations in, OSP5) and `reserve_for` grows every table, those two included, to the live count before
-    /// an object is made, a block of the stated order at a time (OD227 point 7), so destroying an object never allocates (KT9). A failure
-    /// here is a failure to start (boot, the tests).
+    /// tables were chunked (the slots themselves are made a chunk at a time as creations need them, OSP5); `reserve_for` grows the table to the live count before
+    /// an object is made, a block of the stated order at a time (OD227 point 7). A failure here is a failure to start (boot, the tests).
     #[inline(never)]
     #[allow(clippy::panic)] // INVARIANT: boot and the tests make the registry; out of memory there nothing can run
     fn prealloc(&mut self) {
-        let ok = reserve_to(&mut self.work, PREALLOC_SLOTS).is_ok()
-            && reserve_to(&mut self.mark_work, PREALLOC_SLOTS).is_ok()
-            // (OSP5: the graveyard and its twin start with the room a full path's `reserve_tables` adds over the live count, so the first lock-free
-            // creations have list room before any full-path creation grew the lists)
-            && reserve_to(&mut self.graveyard, LIST_SLACK).is_ok()
-            && reserve_to(&mut self.spare, LIST_SLACK).is_ok()
+        // (OSP5: the list starts with the room a full path's `reserve_tables` adds over the live count, so the first lock-free creations have list room before
+        // any full-path creation grew it)
+        let ok = reserve_to(&mut self.mark_work, LIST_SLACK).is_ok()
             // (WOB2: every registry observes; the answers' room is the registry's first, too)
             && self.obs_enable().is_ok();
         if !ok {
@@ -1615,15 +1664,11 @@ impl<T: Object> Registry<T> {
         self.note_list_room();
     }
 
-    /// Store the lists' room for objects (`Shared::list_room`, KT9, OSP5): the least capacity of the four lists a destruction or a pass pushes to.
+    /// Store the list's room for objects (`Shared::list_room`, KT9, OSP5): the capacity of the one list a pass pushes to (ORG1: a destruction pushes none).
     fn note_list_room(&mut self) {
-        let room = self
-            .work
-            .capacity()
-            .min(self.mark_work.capacity())
-            .min(self.graveyard.capacity())
-            .min(self.spare.capacity());
-        self.shared.list_room.store(room, SeqCst);
+        self.shared
+            .list_room
+            .store(self.mark_work.capacity(), SeqCst);
     }
 
     /// The threshold trigger's mark, kept with its mirror (`Shared::hint_threshold`, OSP5).
@@ -1638,30 +1683,22 @@ impl<T: Object> Registry<T> {
         self.shared.hint_wanted.store(w, SeqCst);
     }
 
-    /// A handle to `obj` was removed (`table` is the table's identity, `handle` the value it had): remembered if some port binds the object, so that
-    /// the bindings made through that handle can end (L21c). Never fails: a note that cannot be made leaves a binding that outlives its handle
-    /// (T61's old behaviour), not a failure of the close.
+    /// A handle to `obj` was removed (`table` is the table's identity, `handle` the value it had): the observers registered through it are woken, and if some
+    /// port binds the object the removal is noted **in the section's answer** (ORG1, K7: no list of the registry's), for the call's end to end the bindings made
+    /// through it (`ipc::end_bindings_made_through`, L21c). Never fails: a note that cannot be made leaves a binding that outlives its handle (T61's old
+    /// behaviour), not a failure of the close.
     pub fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
-        // (WOB1) the observers registered through this handle are woken, and only those
-        if self.obs_through(obj, table, handle) > 0 && self.gone.try_reserve(1).is_ok() {
-            self.gone.push((obj, table, handle));
-        }
+        self.view().handle_gone(obj, table, handle);
     }
 
-    /// Has a handle been removed whose bindings have not ended yet (`take_gone`)? The section's end (`user::wake`) ends them before the lock is let go.
+    /// Has a handle been removed whose bindings have not ended yet? The section's end (`user::call_end`) ends them before the lock is let go.
     pub fn gone_pending(&self) -> bool {
-        !self.gone.is_empty() || !self.obs.ans.gone().is_empty()
+        !self.obs.ans.gone().is_empty()
     }
 
-    /// The handles removed since the last call (oldest first), for ending the bindings made through them: the registry's own, and those its view
-    /// noted in its answer (`View::handle_gone` on the `&mut Kobjs` paths that run over a view).
+    /// The handles removed since the last call (oldest first), for ending the bindings made through them: those noted in the section's answer.
     pub fn take_gone(&mut self) -> ChunkVec<(ObjId, u64, u64)> {
-        if !self.obs.ans.gone().is_empty() {
-            let mut a = core::mem::take(&mut self.obs.ans);
-            self.absorb_gone(&mut a);
-            self.obs.ans = a;
-        }
-        core::mem::take(&mut self.gone)
+        self.obs.ans.take_gone()
     }
 
     /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list (made at its first bind). A cascade walks the list under the
@@ -1690,7 +1727,7 @@ impl<T: Object> Registry<T> {
             .short;
         if short {
             debug_assert!(false, "a binding was added with no room made");
-            self.short_binds = self.short_binds.saturating_add(1);
+            self.shared.short_binds.fetch_add(1, Relaxed);
         }
     }
 
@@ -1741,7 +1778,7 @@ impl<T: Object> Registry<T> {
 
     /// Did an add find no reserved room (it must never: `bound_reserve` comes first)?
     pub fn bound_short_inserts(&self) -> u32 {
-        self.short_binds
+        self.shared.short_binds()
     }
 
     /// How many bindings the objects' lists record, over every live object (audits; O(slots)).
@@ -2070,239 +2107,125 @@ impl<T: Object> Registry<T> {
         self.with_slot(id, |slot| slot.refs += 1).is_some()
     }
 
-    /// Drop a reference; destroy the object, and whatever that frees in turn, when
-    /// it was the last.
+    /// Drop a reference; destroy the object, and whatever that frees in turn, when it was the last (ORG1: on the **installed dying list**, the call's own,
+    /// [`Registry::install_dying`]; a body that needs the owner's cleanup waits on it for its payer, `dying_step`).
     pub fn release(&mut self, id: ObjId) {
-        self.release_bounded(id, usize::MAX);
+        self.dy(|d, e| {
+            d.release(e, id);
+            d.pay(e, usize::MAX);
+        });
     }
 
-    /// `release`, but looks at no more than `budget` references (the one given and the ones destroying objects frees in turn); what is left stays
-    /// on the registry's persistent list of owed references for `release_step` (T206: a close that frees a chain of thousands is many sections, not one).
-    /// Returns true when nothing is owed. An owed reference is a counted reference of an object already destroyed, so what it names only lives longer;
-    /// if a sweep dooms that first, the owed release finds a stale id and is skipped.
+    /// Drop a reference and pay nothing: the object's destruction begins if it was the last, and everything it frees waits on the installed dying list for its
+    /// payer (ORG1: `HandleTable::close`, a hot call's references the full path gives back).
+    pub fn release_later(&mut self, id: ObjId) {
+        self.dy(|d, e| d.release(e, id));
+    }
+
+    /// `release`, but pays no more than `budget` units (the reference given up, the references destroying objects frees in turn, and the bodies finished); what
+    /// is left stays on the installed dying list for `release_step` (T206: a close that frees a chain of thousands is many sections, not one). Returns
+    /// true when nothing is left to pay (a body waiting for its owner's cleanup is not: `dying_step`).
     pub fn release_bounded(&mut self, id: ObjId, budget: usize) -> bool {
-        // (`reserve_for` made room for every live object: the push cannot allocate unless the caller skipped it, and then the reference is leaked for
-        // `sweep` to reclaim, as a failed push of a held reference is)
-        if self.work.try_reserve(1).is_ok() {
-            self.work.push(id);
-        } else {
-            self.leaks = self.leaks.wrapping_add(1);
+        self.dy(|d, e| {
+            d.release(e, id);
+            d.pay(e, budget);
+        });
+        !self.dying.pending()
+    }
+
+    /// Pay up to `budget` units of the installed dying list (see `release_bounded`). True when nothing is left to pay.
+    pub fn release_step(&mut self, budget: usize) -> bool {
+        self.dy(|d, e| {
+            d.pay(e, budget);
+        });
+        !self.dying.pending()
+    }
+
+    /// One slice of the call's payment (ORG1): up to `budget` units of the installed list, then, once nothing else is left to pay, **one body that needs the owner's
+    /// cleanup** in `out`, its slot released. The payer runs the cleanup with **no lock held** and steps again until [`StepOut::more`] is false.
+    pub fn dying_step(&mut self, budget: usize, out: &mut Option<T>) -> crate::dying::StepOut {
+        self.dy(|d, e| d.step(e, budget, out))
+    }
+
+    /// The host's stand-in for the payer, one body at a time and allocating nothing (the allocation-failure sweeps run the cleanup armed): pay the installed
+    /// dying list until a body that waits for its owner's cleanup comes out, or the list is empty.
+    pub fn take_cleanup(&mut self) -> Option<T> {
+        loop {
+            let mut one = None;
+            let step = self.dying_step(RELEASE_UNITS, &mut one);
+            if one.is_some() {
+                return one;
+            }
+            if !step.more {
+                return None;
+            }
         }
-        self.release_step(budget)
+    }
+
+    /// The host's stand-in for the payer: pay the installed dying list to the end and hand back every body that waits for its owner's cleanup (the kernel's
+    /// `pay_dying` does each of them with no lock held). Allocates for the answer: tests and host worlds only.
+    pub fn take_cleanups(&mut self) -> ChunkVec<T> {
+        let mut out = ChunkVec::new();
+        loop {
+            let mut one = None;
+            let step = self.dying_step(RELEASE_UNITS, &mut one);
+            if let Some(o) = one {
+                out.push(o);
+            }
+            if !step.more {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The list of destructions the section that runs now has begun (see the field).
+    pub fn dying(&self) -> &crate::dying::Dying {
+        &self.dying
+    }
+
+    /// Install the list of the call whose section opens (`d`), and get the list the registry held (the empty one, between sections: nothing is paid by a call
+    /// other than the one that began it). The section's end installs the empty list again and keeps what comes back for the call.
+    pub fn install_dying(&mut self, d: crate::dying::Dying) -> crate::dying::Dying {
+        // (negative control `fault-dying-shared`: one list for every call; an empty list is not put back, a section's own copy is, over what is there)
+        #[cfg(feature = "fault-dying-shared")]
+        if d.is_empty() {
+            return self.dying;
+        }
+        core::mem::replace(&mut self.dying, d)
     }
 
     /// The slices of owed references paid since boot (a slice is at most `RELEASE_UNITS` references), by whoever paid them.
     pub fn slices_paid(&self) -> u64 {
-        self.slices_paid
+        self.shared.slices_paid()
     }
 
-    /// A destroyed charged object's credit, given to its job at once (LGS3, OD342: the ledger takes no lock for it, so a destruction under a slot's
-    /// lock or none credits in place). A charged object is made only with a ledger bound (`bind_ledger`). A frame of its own (KT13).
-    #[inline(never)]
-    fn credit_now(&mut self, job: JobId, bytes: usize, record: u64) {
-        // (the host's order oracle: the kernel's bracket enters the ledger's gate here, which no later class may be held at)
-        crate::order::check_gate();
-        match (&self.ledger, self.bracket) {
-            (Some(l), Some(b)) => b(&mut || crate::ipc::credit_one(l, (job, bytes, record))),
-            (Some(l), None) => crate::ipc::credit_one(l, (job, bytes, record)),
-            (None, _) => debug_assert!(false, "a charged object destroyed with no ledger bound"),
-        }
-    }
-
-    /// References owed by earlier bounded releases.
-    pub fn owed(&self) -> usize {
-        self.work.len()
-    }
-
-    /// Drop up to `budget` owed references (see `release_bounded`). True when none remain.
-    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: refs >= 1 for a reference being released; units is at most budget
-    pub fn release_step(&mut self, budget: usize) -> bool {
-        let mut work = core::mem::take(&mut self.work);
-        let mut units = 0usize;
-        if !work.is_empty() {
-            self.slices_paid = self.slices_paid.wrapping_add(1);
-        }
-        while units < budget {
-            let Some(id) = work.pop() else { break };
-            units += 1;
-            // (the reference goes, and the object with it when it was the last: one take of the slot's lock)
-            let taken = self.with_slot(id, |slot| {
-                slot.refs -= 1;
-                if slot.refs > 0 {
-                    return None;
-                }
-                let obj = slot.obj.take();
-                let charged = slot.job.take();
-                // (CNT1: a slot whose generation is exhausted is retired, not wrapped)
-                let retire = slot.gen >= GEN_LAST;
-                slot.gen = slot.gen.saturating_add(1);
-                Some((obj, charged, retire, slot.gen))
-            });
-            let Some(taken) = taken else {
-                continue;
-            };
-            let Some((Some(obj), charged, retire, gen)) = taken else {
-                // (KSC6: a reference went and the object lives on: what a cycle's last outside holder does; the other event that can make garbage is a handle going into a queue, `note_transfer`)
-                self.note_event();
-                continue;
-            };
-            self.cells.publish(id.index, gen, false);
-            // (what the object kept under its second lock goes with it: a port's ready list, its bindings and its waiters)
-            let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
-            if obj.is_port() {
-                self.obs_port_gone();
-            }
-            if let Some(job) = charged {
-                self.credit_now(
-                    job,
-                    obj.charged_bytes().saturating_add(q_charged),
-                    obj.record_bytes(),
-                );
-            }
-            self.shared.release_slot(id.index, retire);
-            self.shared.meter_sub(obj.meter().saturating_add(q_meter));
-            obj.for_each_watched(&mut |o, slot| {
-                self.bound_remove(o, id, slot);
-            });
-            // (room for the references the object held, before they are queued: if there is none they are leaked, which `sweep` reclaims later,
-            // rather than failing a destruction: KT9. OSP6: each leaves the queues here, so its in-flight count goes down in this step, and the
-            // reference is the release list's until it is paid)
-            if !leave_queues(&self.shared, &obj, &mut work) {
-                self.leaks = self.leaks.wrapping_add(1);
-            }
-            self.watch_ended(&obj);
-            if let Some(peer) = obj.peer() {
-                self.peer_gone(peer);
-            }
-            self.untrack(&obj, id);
-            if obj.needs_cleanup() {
-                self.bury(obj);
-            }
-        }
-        let done = work.is_empty();
-        self.work = work;
-        self.last_units = units;
-        done
-    }
-
-    /// Make room for one more peer-close watch of `kind` (KSC4): the log can then hold the entry of every armed watch, so logging one allocates nothing (KT9).
-    /// The caller arms the watch on its object in the same section (`Object::close_watch`); the count follows the object's life.
-    pub fn close_watch_reserve(&mut self, kind: usize) -> Result<(), abi::status::Status> {
-        let w = self
-            .closed
-            .get_mut(kind)
-            .ok_or(abi::status::Status::InvalidArgs)?;
-        w.log
-            .try_reserve(w.armed.saturating_add(1))
-            .map_err(|_| abi::status::Status::NoMemory)?;
-        w.armed = w.armed.saturating_add(1);
-        Ok(())
-    }
-
-    /// Give back a watch `close_watch_reserve` counted that was not armed after all (its room in the log stays: only room).
-    pub fn close_watch_unreserve(&mut self, kind: usize) {
-        if let Some(w) = self.closed.get_mut(kind) {
-            w.armed = w.armed.saturating_sub(1);
-        }
-    }
-
-    /// The next watched object of `kind` whose peer has been destroyed, with its tag (it may itself have been destroyed since: the owner checks).
-    pub fn closed_take(&mut self, kind: usize) -> Option<(ObjId, u64)> {
-        self.closed.get_mut(kind)?.log.pop()
-    }
-
-    /// The entries `closed_take` would return for `kind` (the tests compare them with a scan).
-    pub fn closed_pending(&self, kind: usize) -> &[(ObjId, u64)] {
-        self.closed.get(kind).map_or(&[], |w| w.log.as_slice())
-    }
-
-    /// Did logging for `kind` fail since the last `closed_overflow_take` (a look that clears nothing)?
-    pub fn closed_overflow(&self, kind: usize) -> bool {
-        self.closed.get(kind).is_some_and(|w| w.overflow)
-    }
-
-    /// Did logging for `kind` fail since the last call (a defect: the room made at each watch is meant to be enough)? The owner then looks at every object it keeps.
-    pub fn closed_overflow_take(&mut self, kind: usize) -> bool {
-        self.closed
-            .get_mut(kind)
-            .is_some_and(|w| core::mem::take(&mut w.overflow))
-    }
-
-    #[doc(hidden)]
-    /// The tests: the log of `kind` as if it had lost an entry (its owner's fallback scan runs at its next look). The entries it holds stay.
-    pub fn closed_overflow_mark(&mut self, kind: usize) {
-        if let Some(w) = self.closed.get_mut(kind) {
-            w.overflow = true;
-        }
-    }
-
-    /// Watches of `kind` armed now (the tests).
-    pub fn close_armed(&self, kind: usize) -> usize {
-        self.closed.get(kind).map_or(0, |w| w.armed)
-    }
-
-    /// The peer of `peer` was destroyed: tell it, and log it for its owner if it was watched. Allocates nothing (the log has room for every armed watch).
-    fn peer_gone(&mut self, peer: ObjId) {
-        // (WOB1) the survivor's word changes (PEER_CLOSED, no WRITABLE): stored and its observers told in the take that changes it (OSP4 review
-        // finding 4; it has no peer now)
-        let Some(watch) = self
-            .with_pair_settled(peer, None, |_, s, _| match s.obj.as_mut() {
-                Some(p) => {
-                    let watch = p.close_watch();
-                    p.peer_destroyed();
-                    crate::observe::Settled {
-                        out: Some(watch),
-                        changed: true,
-                        asserted: 0,
-                        arrived: None,
-                    }
-                }
-                None => crate::observe::Settled {
-                    out: None,
-                    changed: false,
-                    asserted: 0,
-                    arrived: None,
-                },
-            })
-            .flatten()
-        else {
-            return;
+    /// What a destruction reaches, built from this registry's own parts (split borrows), and the installed list: `f` runs over them.
+    fn dy<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::dying::Dying, &mut crate::dying::DyEnv<'_, T>) -> R,
+    ) -> R {
+        let Registry {
+            dying,
+            shared,
+            timers,
+            obs,
+            tracked,
+            ledger,
+            bracket,
+            ..
+        } = self;
+        let bracket = *bracket;
+        let credit =
+            |job: JobId, bytes: usize, record: u64| credit_now(ledger, bracket, job, bytes, record);
+        let mut env = crate::dying::DyEnv {
+            shared: &**shared,
+            timers,
+            ans: &mut obs.ans,
+            credit: &credit,
+            tracked,
         };
-        if let Some((kind, tag)) = watch {
-            if let Some(w) = self.closed.get_mut(kind) {
-                w.armed = w.armed.saturating_sub(1);
-                if w.log.len() < w.log.capacity() {
-                    w.log.push((peer, tag));
-                } else {
-                    w.overflow = true;
-                }
-            }
-        }
-    }
-
-    /// A watched object is destroyed with its peer alive: its watch is no more.
-    fn watch_ended(&mut self, obj: &T) {
-        if let Some((kind, _)) = obj.close_watch() {
-            if let Some(w) = self.closed.get_mut(kind) {
-                w.armed = w.armed.saturating_sub(1);
-            }
-        }
-    }
-
-    /// How many references the last `release_step` (or `release_bounded`) looked at: never more than its budget.
-    pub fn last_units(&self) -> usize {
-        self.last_units
-    }
-
-    /// A destroyed object leaves the list of tracked ones (a removal never allocates).
-    fn untrack(&mut self, obj: &T, id: ObjId) {
-        if let Some(key) = obj.track_key() {
-            self.tracked.remove(&(key, id));
-        }
-        // (OF1: a timer leaves its hart's queue in the section that destroys it, so no expiry can name a destroyed object; nothing allocates)
-        if let Some(t) = obj.timer() {
-            self.timers.destroy(id, t);
-        }
+        f(dying, &mut env)
     }
 
     /// Make room to list one object with a `track_key`; the caller creates it next (`job_object_create`).
@@ -2331,25 +2254,14 @@ impl<T: Object> Registry<T> {
         self.tracked.keys().map(|&(_, id)| id)
     }
 
-    /// Hand a destroyed object that needs cleanup to the graveyard. The room was made by `reserve_one` (the graveyard holds at least one slot
-    /// per live object); if it is somehow not there the object's cleanup is lost, a leak, never a failure of the destruction.
-    fn bury(&mut self, obj: T) {
-        if self.graveyard.try_reserve(1).is_ok() {
-            self.graveyard.push(obj);
-        }
-    }
-
-    /// Make room for one more object and for everything its destruction will need to record (the graveyard slot of an object that needs
-    /// cleanup): the caller creates the object only after this returned `Ok`, so creating and then destroying it cannot fail for lack of
-    /// memory (KT9).
+    /// Make room for one more object: the caller creates the object only after this returned `Ok`. (ORG1: destroying it needs no room, KT9.)
     pub fn reserve_one(&mut self) -> Result<(), abi::status::Status> {
         self.reserve_for(1)
     }
 
     /// `reserve_one` for `n` objects made together (a channel or a socket makes two).
     pub fn reserve_for(&mut self, n: usize) -> Result<(), abi::status::Status> {
-        // (a slot in the graveyard and in its twin for every live object, so that however many cleanup-needing objects die at once, and
-        // whichever of the two vectors is in place, burying them does not allocate; and for every promised object, T257)
+        // (the table a pass pushes to: a place for every live object and every promised one, T257)
         let want = self
             .live()
             .saturating_add(self.promised())
@@ -2382,12 +2294,9 @@ impl<T: Object> Registry<T> {
     /// Room in every table for `want` objects.
     fn reserve_tables(&mut self, want: usize) -> Result<(), abi::status::Status> {
         // (OSP5: twice the slack over what this creation needs, so the lock-free creations that `Shared::create` admits below `list_room` less the
-        // slack have room too, and a creation of the full path buys at least `CREATE_SLACK` lock-free ones before the next one must grow the lists)
+        // slack have room too, and a creation of the full path buys at least `CREATE_SLACK` lock-free ones before the next one must grow the list)
         let want = want.saturating_add(LIST_SLACK);
-        reserve_to(&mut self.work, want)?;
         reserve_to(&mut self.mark_work, want)?;
-        reserve_to(&mut self.graveyard, want)?;
-        reserve_to(&mut self.spare, want)?;
         self.note_list_room();
         Ok(())
     }
@@ -2425,42 +2334,13 @@ impl<T: Object> Registry<T> {
         self.create_charged(obj, job)
     }
 
-    /// The destroyed objects whose destruction needs work from the owner (since the last
-    /// call), oldest first. Call after any operation that can destroy objects: `release`,
-    /// `sweep`, closing handles, draining a table.
-    pub fn drain_dead(&mut self) -> ChunkVec<T> {
-        // (the graveyard keeps its capacity: the empty twin takes its place, and `recycle` brings the emptied one back)
-        // (the twin was sized like the graveyard by `reserve_one`)
-        core::mem::swap(&mut self.graveyard, &mut self.spare);
-        core::mem::take(&mut self.spare)
-    }
-
-    /// Give a vector from `drain_dead` back once it is empty, so the next destruction does not allocate.
-    pub fn recycle(&mut self, mut v: ChunkVec<T>) {
-        v.clear();
-        if v.capacity() > self.graveyard.capacity() {
-            core::mem::swap(&mut self.graveyard, &mut v);
-            self.graveyard.append(&mut v);
-        }
-        // (the twin: `drain_dead` leaves it empty, and a later drain would swap that empty vector in as the graveyard, so burying would allocate: KT9)
-        if v.capacity() > self.spare.capacity() {
-            self.spare = v;
-        }
-    }
-
-    /// Is any destroyed object waiting in the graveyard?
-    pub fn has_dead(&self) -> bool {
-        !self.graveyard.is_empty()
-    }
-
     /// Has the number of live objects grown enough that the owner should call `sweep`
     /// (with every handle table's objects as roots) before creating more? Cycles of
     /// objects that hold each other are garbage reference counting cannot see, so a
     /// process that makes them in a loop must not be allowed to grow memory without
     /// bound until it dies (decision OD37).
     pub fn needs_sweep(&self) -> bool {
-        // (OSP6: or a reference leaked (KT9) that no whole sweep has covered: the next full-path call asks, and the collector sweeps the whole graph)
-        self.trigger_count() > self.threshold || self.leaks_unswept()
+        self.trigger_count() > self.threshold
     }
 
     /// What the collector's trigger counts (OSP6, OD324): the objects with a reference in a queued message (garbage that counting cannot free is
@@ -2756,29 +2636,6 @@ impl<T: Object> Registry<T> {
         self.mark_work.push(id);
     }
 
-    /// What slot `index` keeps under its second lock, taken out (left empty) when `take` (a destroyed port's), else an empty one. By index: the slot's
-    /// generation has already moved on.
-    /// What a destroyed object `id` kept under its second lock goes with it (a port's ready list, bindings and waiters): its waiters are woken, the
-    /// objects it watched forget it, and `(charged, meter)` of what it held is returned (a frame of its own, KT13: a port's state is large).
-    #[inline(never)]
-    fn q_gone(&mut self, id: ObjId, port: bool) -> (usize, usize) {
-        let mut q = self.take_q(id.index, port);
-        self.obs_destroyed(id, Some(&mut q));
-        T::q_for_each_watched(&q, &mut |o, slot| {
-            self.bound_remove(o, id, slot);
-        });
-        (T::q_charged(&q), T::q_meter(&q))
-    }
-
-    fn take_q(&self, index: u32, take: bool) -> T::Q {
-        let mut out = T::Q::default();
-        if take {
-            // (the stamp is cleared in the take that empties it: no later user of the second lock reaches a destroyed object's state)
-            self.cells.with_qcell(index, &mut |c| out = c.close());
-        }
-        out
-    }
-
     /// What calls reach with no `&mut Registry` (OSP4 phase 2): the kernel keeps a clone.
     pub fn shared(&self) -> &alloc::sync::Arc<Shared<T>> {
         &self.shared
@@ -2853,14 +2710,8 @@ impl<T: Object> Registry<T> {
         }
         self.shared.set_phase(Phase::Freeing);
         // freeing
-        let abandoned = self.free_some(left);
+        self.free_some(left);
         self.release_step(RELEASE_UNITS);
-        if abandoned {
-            self.shared.set_phase(Phase::Idle);
-            self.unfinished = self.unfinished.wrapping_add(1);
-            self.pass_unfinished();
-            return SweepStep::Done(self.swept);
-        }
         if self.cursor < self.cells.len() {
             return SweepStep::More;
         }
@@ -2902,37 +2753,25 @@ impl<T: Object> Registry<T> {
         self.pass_ended(freed);
     }
 
-    /// Are there leaked references (KT9) no whole-graph sweep has begun after? The collector then runs one (`UserState::collect_unit`).
-    pub fn leaks_unswept(&self) -> bool {
-        self.leaks != self.leaks_swept
-    }
-
-    /// A whole-graph sweep begins for the leaks: it covers those so far if it ends finished.
-    pub fn note_leaks_swept(&mut self) {
-        self.leaks_sweeping = Some(self.leaks);
-    }
-
-    /// Count a leaked reference (the tests' way to make one: KT9's leaks need an allocation failure).
-    pub fn note_leak(&mut self) {
-        self.leaks = self.leaks.wrapping_add(1);
-    }
-
     /// Count a slice of a pass (`slice_count`).
     pub(crate) fn note_slice(&mut self) {
         self.slices = self.slices.wrapping_add(1);
     }
 
     /// Doom the in-flight collector's candidate in slot `index` (OSP6, the pass of `epoch`): under its lock, the mark taken from `epoch | CAND` (one
-    /// compare-and-swap: a barrier that made it live first keeps it), the object taken out and the slot's generation moved on; then as `doom_slot`:
-    /// credit, slot, meter, bindings, the observers and a port's queue. The references its queue held to objects that are not candidates of this pass
-    /// leave the queues and are owed to the release list (T206); those to candidates go with them. Its peer is told. `None` when the slot held no
-    /// candidate.
+    /// compare-and-swap: a barrier that made it live first keeps it), the object taken out and the slot's generation moved on; then its destruction begins
+    /// as a last reference's does (`Dying::begin`: credit, meter, bindings, the observers and a port's queue), its peer is told, and the references its queue
+    /// held are paid by the installed dying list (ORG1): each leaves the queues and is released, those to fellow candidates too (one that is doomed
+    /// after finds the release stale, or is destroyed by it first and then skipped here). `None` when the slot held no candidate (or a dying object's body:
+    /// no count).
     pub(crate) fn doom_candidate(&mut self, index: u32, epoch: u64) -> Option<()> {
         let cand = epoch | CAND;
         let cells = &self.cells;
-        let (id, obj, job, retire) = self
+        let (id, taken) = self
             .at(index, |slot| {
-                slot.obj.as_ref()?;
+                if !slot.is_live() {
+                    return None;
+                }
                 // (the mark decides, under this lock: a reference made outside the queues since the gather made it live through the barrier, and an
                 // object placed in the slot since its candidate went was given its born mark under this lock before it was there, `place`)
                 if !cells.cas_mark(index, cand, 0) {
@@ -2942,68 +2781,30 @@ impl<T: Object> Registry<T> {
                     index,
                     gen: slot.gen,
                 };
-                let obj = slot.obj.take()?;
-                let job = slot.job.take();
-                slot.refs = 0;
-                let retire = slot.gen >= GEN_LAST;
-                slot.gen = slot.gen.saturating_add(1);
-                Some((id, obj, job, retire))
+                Some((id, take_out(slot)))
             })
             .flatten()?;
-        self.cells.publish(index, id.gen.saturating_add(1), false);
         self.shared.infl_reset(index);
-        let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
-        if obj.is_port() {
-            self.obs_port_gone();
-        }
-        self.untrack(&obj, id);
-        self.watch_ended(&obj);
-        if let Some(job) = job {
-            self.credit_now(
-                job,
-                obj.charged_bytes().saturating_add(q_charged),
-                obj.record_bytes(),
-            );
-        }
-        self.shared.release_slot(index, retire);
-        self.shared.meter_sub(obj.meter().saturating_add(q_meter));
-        obj.for_each_watched(&mut |o, slot| {
-            self.bound_remove(o, id, slot);
-        });
-        // (every reference it held leaves the queues and is owed, a fellow candidate's too: a candidate that is not doomed after all (a weak link made
-        // strong between two slices of the freeing, which the barrier made live) keeps exact counts, and one that is doomed later finds the owed
-        // release stale. A survivor is held by this reference until it is paid, so it cannot die and its slot be used again meanwhile; a candidate
-        // destroyed already is told by its generation)
-        let mut leaked = false;
-        obj.held(&mut |r| {
-            if self.cells.published(r.index) == Some(r.gen) {
-                self.shared.infl_out(r);
-                // (no room (never: `reserve_for` made it) leaks the reference, as a failed push of a held reference does)
-                if self.work.try_reserve(1).is_ok() {
-                    self.work.push(r);
-                } else {
-                    leaked = true;
-                }
+        self.destroy_doomed(id, taken);
+        Some(())
+    }
+
+    /// The destruction of an object a pass doomed (its count is not 0: the sweep took it out of its slot, `take_out`): begun on the installed dying list, its
+    /// peer told. A frame of its own (KT13).
+    #[inline(never)]
+    fn destroy_doomed(&mut self, id: ObjId, taken: Taken<T>) {
+        let peer = taken.0.peer();
+        self.dy(|d, e| {
+            d.begin(e, id, taken);
+            if let Some(peer) = peer {
+                d.tell_peer(e, peer);
             }
         });
-        if leaked {
-            self.leaks = self.leaks.wrapping_add(1);
-        }
-        if let Some(peer) = obj.peer() {
-            self.peer_gone(peer);
-        }
-        if obj.needs_cleanup() {
-            self.bury(obj);
-        }
-        Some(())
     }
 
     /// A pass finished, having freed `freed` objects: the events it covered are covered, and a creation that waited for it may answer if the retry fails again. (A pass
     /// that ended unfinished for want of memory, T177, covers nothing: it only counts, in `unfinished`.)
     fn pass_ended(&mut self, freed: usize) {
-        if let Some(l) = self.leaks_sweeping.take() {
-            self.leaks_swept = l;
-        }
         self.ended_at = self.began_at;
         self.last_freed = freed;
         self.unproductive = freed == 0;
@@ -3012,7 +2813,6 @@ impl<T: Object> Registry<T> {
 
     /// A pass ended unfinished (T177): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays true), and it earns no lift.
     fn pass_unfinished(&mut self) {
-        self.leaks_sweeping = None;
         self.began_at = self.ended_at;
         self.unproductive = true;
         self.lift_for &= self.wanted;
@@ -3095,15 +2895,12 @@ impl<T: Object> Registry<T> {
         })
     }
 
-    /// The freeing half of `sweep_step`: doom the unmarked objects from the cursor on, up to `left` slots, then tell their peers and drop what they
-    /// held. True when it ran out of memory for its lists and abandoned the sweep.
+    /// The freeing half of `sweep_step`: doom the unmarked objects from the cursor on, up to `left` slots. Each doomed object's destruction begins on the
+    /// installed dying list (ORG1: its peer told at once, the references it held paid by the list, so nothing here needs room and the sweep is never
+    /// abandoned for want of memory).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `sweep_step`
-    fn free_some(&mut self, left: usize) -> bool {
+    fn free_some(&mut self, left: usize) {
         let end = self.cells.len().min(self.cursor.saturating_add(left));
-        // (a doomed channel can hold thousands: blocks of the stated order, not one, OD227 point 7)
-        let mut dropped_refs: ChunkVec<ObjId> = ChunkVec::new();
-        let mut peers: Vec<ObjId> = Vec::new();
-        let mut abandoned = false;
         let epoch = self.shared.epoch();
         let mut index = self.cursor;
         while index < end {
@@ -3114,104 +2911,55 @@ impl<T: Object> Registry<T> {
                 break;
             };
             index = next;
-            // (T177: the room for what dooming this object collects, before it is doomed; without it the sweep stops between objects: what was
-            // doomed is fully processed below, the rest waits for the next sweep)
-            let need = self
-                .at(index as u32, |s| {
-                    s.obj.as_ref().map_or(0, |o| o.held_count())
-                })
-                .unwrap_or(0);
-            if dropped_refs.try_reserve(need).is_err() || peers.try_reserve(1).is_err() {
-                abandoned = true;
-                self.cursor = index;
-                break;
-            }
             self.swept += 1;
-            self.doom_slot(index as u32, &mut dropped_refs, &mut peers);
+            self.doom_slot(index as u32);
             index += 1;
         }
-        if !abandoned {
-            self.cursor = end;
-        }
-        for peer in peers {
-            self.peer_gone(peer);
-        }
-        // (T206: the references the doomed objects held are owed, and a bounded number are paid now; `owed` says what is left. OSP6: a survivor's
-        // reference leaves the queues here; a doomed one's count went with it)
-        self.pay_dropped(dropped_refs);
-        abandoned
+        self.cursor = end;
     }
 
-    /// The references the objects a sweep doomed held: a survivor's leaves the queues here (OSP6), and a bounded number are paid now. A frame of its own
-    /// (KT13: `free_some`'s is near the limit).
-    #[inline(never)]
-    fn pay_dropped(&mut self, dropped_refs: ChunkVec<ObjId>) {
-        for id in dropped_refs {
-            if self.is_alive(id) {
-                self.shared.infl_out(id);
-                self.release_bounded(id, 0);
-            }
-        }
-    }
-
-    /// Destroy the object in slot `index` as the sweep does: give its job the credit, free the slot, and collect the references it held
-    /// (to give back) and its peer (to tell).
-    #[allow(
-        clippy::arithmetic_side_effects,
-        clippy::expect_used,
-        clippy::indexing_slicing
-    )] // INVARIANT: the slot holds a live object (checked by the caller), so `live` is at least 1
-    fn doom_slot(
-        &mut self,
-        index: u32,
-        dropped_refs: &mut ChunkVec<ObjId>,
-        peers: &mut Vec<ObjId>,
-    ) {
-        // (the slot is emptied in one take of its lock: its object, its charge, its references and its generation)
-        let Some((id, Some(obj), job, retire)) = self.at(index, |slot| {
-            let id = ObjId {
-                index,
-                gen: slot.gen,
-            };
-            let obj = slot.obj.take();
-            let job = slot.job.take();
-            slot.refs = 0;
-            let retire = slot.gen >= GEN_LAST;
-            slot.gen = slot.gen.saturating_add(1);
-            (id, obj, job, retire)
-        }) else {
+    /// Destroy the object in slot `index` as the sweep does: the slot emptied in one take of its lock (its object, its charge and its generation), then its
+    /// destruction begun on the installed dying list, which pays the references it held (to survivors: given back; to doomed objects: moot, their
+    /// generation moved), and its peer told.
+    fn doom_slot(&mut self, index: u32) {
+        let Some((id, taken)) = self
+            .at(index, |slot| {
+                // (a body whose count went to 0 meanwhile is a dying object's: its destroyer's)
+                if !slot.is_live() {
+                    return None;
+                }
+                let id = ObjId {
+                    index,
+                    gen: slot.gen,
+                };
+                Some((id, take_out(slot)))
+            })
+            .flatten()
+        else {
             return;
         };
-        self.cells.publish(index, id.gen.saturating_add(1), false);
         self.shared.infl_reset(index);
-        let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
-        if obj.is_port() {
-            self.obs_port_gone();
-        }
-        self.untrack(&obj, id);
-        self.watch_ended(&obj);
-        if let Some(job) = job {
-            self.credit_now(
-                job,
-                obj.charged_bytes().saturating_add(q_charged),
-                obj.record_bytes(),
-            );
-        }
-        self.shared.release_slot(index, retire);
-        self.shared.meter_sub(obj.meter().saturating_add(q_meter));
-        obj.for_each_watched(&mut |o, slot| {
-            self.bound_remove(o, id, slot);
-        });
-        // The references a doomed object holds go away with it. Those to other doomed
-        // objects are moot; those to survivors must be given back, or the survivor
-        // could never be freed.
-        obj.held(&mut |r| dropped_refs.push(r));
-        if let Some(peer) = obj.peer() {
-            peers.push(peer);
-        }
-        if obj.needs_cleanup() {
-            self.bury(obj);
-        }
+        self.destroy_doomed(id, taken);
+    }
+}
+
+/// A destroyed charged object's credit, given to its job at once (LGS3, OD342: the ledger takes no lock for it, so a destruction under a slot's lock or none
+/// credits in place). A charged object is made only with a ledger bound (`bind_ledger`). `bracket`: where the credit is made (`bind_ledger_bracket`). A
+/// frame of its own (KT13).
+#[inline(never)]
+fn credit_now(
+    ledger: &Option<crate::job::Jobs>,
+    bracket: Option<fn(&mut dyn FnMut())>,
+    job: JobId,
+    bytes: usize,
+    record: u64,
+) {
+    // (the host's order oracle: the kernel's bracket enters the ledger's gate here, which no later class may be held at)
+    crate::order::check_gate();
+    match (ledger, bracket) {
+        (Some(l), Some(b)) => b(&mut || crate::ipc::credit_one(l, (job, bytes, record))),
+        (Some(l), None) => crate::ipc::credit_one(l, (job, bytes, record)),
+        (None, _) => debug_assert!(false, "a charged object destroyed with no ledger bound"),
     }
 }
 
@@ -3253,7 +3001,8 @@ fn with_binds_in<T: Object, R>(
     f: impl FnOnce(&mut Slot<T>) -> R,
 ) -> Option<R> {
     at_in(cells, obj.index, |s| {
-        let mine = if s.obj.is_some() {
+        // (a dying object's body is in its slot, its generation already moved on)
+        let mine = if s.is_live() {
             s.gen == obj.gen
         } else {
             s.gen == obj.gen.saturating_add(1)
@@ -3398,11 +3147,11 @@ enum FirstTake<T> {
 }
 
 /// An object taken out of its slot by a destruction: the body, its job, whether the slot is retired (CNT1) and the slot's new generation.
-type Taken<T> = (T, Option<JobId>, bool, u64);
+pub(crate) type Taken<T> = (T, Option<JobId>, bool, u64);
 
 /// The object of slot `s` taken out (its last reference gone): the generation moves on; a slot at `GEN_LAST` is retired (CNT1). Under the slot's lock.
 #[allow(clippy::expect_used)] // INVARIANT: the callers checked the slot holds an object
-fn take_out<T: Object>(s: &mut Slot<T>) -> Taken<T> {
+pub(crate) fn take_out<T: Object>(s: &mut Slot<T>) -> Taken<T> {
     s.refs = 0;
     let obj = s.obj.take().expect("a live slot");
     let job = s.job.take();
@@ -3565,19 +3314,4 @@ fn destroy_taken<T: Object>(
         q,
         credit,
     });
-}
-
-/// The references a destroyed object's queue held leave the queues (OSP6, IF1: the in-flight count goes down in this step) and are queued on `work`, the
-/// release list (KT9: with no room for them they are leaked, which a whole sweep reclaims, rather than failing the destruction). False when it leaked.
-/// A frame of its own (KT13: `release_step`'s is near the limit).
-#[inline(never)]
-fn leave_queues<T: Object>(shared: &Shared<T>, obj: &T, work: &mut ChunkVec<ObjId>) -> bool {
-    let room = work.try_reserve(obj.held_count()).is_ok();
-    obj.held(&mut |r| {
-        shared.infl_out(r);
-        if room {
-            work.push(r);
-        }
-    });
-    room || obj.held_count() == 0
 }

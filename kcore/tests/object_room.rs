@@ -113,6 +113,8 @@ fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
     assert_eq!(kb(&jobs), OBJECT_BYTES + VMO_RECORD_BYTES);
     t.close(&mut reg, h).unwrap();
     assert_eq!(kb(&jobs), 0, "the credit is the same as the charge");
+    // (the VMO's body waits for its owner's cleanup, which the kernel's payer does with no lock held)
+    assert_eq!(reg.take_cleanups().len(), 1);
     // room for the body and not the record: one page of limit is 512 bytes of kernel memory
     let small = jobs
         .create(

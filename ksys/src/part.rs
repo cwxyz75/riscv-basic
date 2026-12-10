@@ -45,8 +45,6 @@ pub struct UThread {
     pub exc_pending: Option<u64>,
     /// Asleep in the park at the return to user mode, so that a suspend that finds it there knows it is not blocked in a call.
     pub parked: bool,
-    /// Inside `cleanup_dead` (a per-thread recursion guard, T63), until OLF3 deletes it.
-    pub cleaning: bool,
     /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257).
     pub exc_room: Option<FBox<crate::exception::ExcRoom>>,
 }

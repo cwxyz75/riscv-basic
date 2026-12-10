@@ -151,7 +151,7 @@ fn no_processes_is_kept_on_the_one_object_through_the_heads() {
     for h in [h1, h2] {
         table.close(&mut reg, h).unwrap();
     }
-    for dead in reg.drain_dead() {
+    for dead in reg.take_cleanups() {
         if let ipc::KObj::Job(dj) = dead {
             assert!(
                     ipc::job_object_gone(&mut reg, &mut jobs, &dj).is_none(),

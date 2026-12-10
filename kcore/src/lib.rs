@@ -39,6 +39,7 @@ pub mod cpuclock;
 pub mod deferred;
 pub mod devwin;
 pub mod donate;
+pub mod dying;
 pub mod elf;
 pub mod fbox;
 pub mod fcache;

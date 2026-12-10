@@ -423,13 +423,9 @@ impl<'m> Host<'m> {
     /// The kernel's `cleanup_dead` and its tail: a dead domain object begins its destruction (6.3 step 1) and drops its use of its job.
     pub fn settle(&mut self) {
         loop {
-            let mut dead = self.w.objs.drain_dead();
-            if dead.is_empty() {
-                // (the empty vector goes back too, as the kernel's `cleanup_dead` does: otherwise the next burial would allocate, KT9)
-                self.w.objs.recycle(dead);
-                break;
-            }
-            for o in dead.drain_all() {
+            let mut any = false;
+            while let Some(o) = self.w.objs.take_cleanup() {
+                any = true;
                 match o {
                     KObj::Vmo(id) => {
                         let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);
@@ -458,7 +454,9 @@ impl<'m> Host<'m> {
                     _ => {}
                 }
             }
-            self.w.objs.recycle(dead);
+            if !any {
+                break;
+            }
         }
         self.settle_domains();
     }

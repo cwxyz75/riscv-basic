@@ -288,7 +288,7 @@ fn close_job_and_make_another(
         for &o in ans.release().iter() {
             r.release(o);
         }
-        for dead in r.drain_dead() {
+        for dead in r.take_cleanups() {
             if let KObj::Job(j) = dead {
                 assert!(
                     kcore::ipc::job_object_gone(
@@ -427,7 +427,7 @@ fn full_creator(reg: Arc<Mutex<Kobjs>>) -> Vec<u64> {
     for o in [made, kept].into_iter().flatten() {
         r.release(o);
     }
-    let _ = r.drain_dead();
+    let _ = r.take_cleanups();
     full_audit(&r);
     koids
 }
@@ -557,7 +557,7 @@ fn collector(reg: Arc<Mutex<Kobjs>>, table: Arc<Mutex<HandleTable>>) {
     for _ in 0..64 {
         let mut r = reg.lock().unwrap();
         if let kcore::object::SweepStep::Done(_) = r.sweep_step(4) {
-            let _ = r.drain_dead();
+            let _ = r.take_cleanups();
             return;
         }
     }

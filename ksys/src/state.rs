@@ -119,9 +119,6 @@ pub struct UserState {
     /// ledger with this state sets from it; a fresh, empty table otherwise. Read by the whole-graph sweep for its roots: a job object held only by its
     /// structure reference (`JobHeads::held_objects`) is reachable.
     pub job_heads: alloc::sync::Arc<kcore::jobhead::JobHeads>,
-    /// The slices of owed references the collector's units and creating calls' rounds paid (not the loops of `handle_close`, exits and teardowns, which pay their
-    /// own): with the registry's `slices_paid`, what tells a test whose slice was whose (`debug_stat` 333, 334).
-    pub off_path_slices: u64,
     // ======== domain PROCS ========
     // The process table and the per-thread records: processes (their handle tables, address-space cells, jobs), the user threads' records, thread starts and
     // teardown queues. Their future lock: the process table's own (`PROCS`, planned order row 3) with `HT` below it for a process's table; thread records
@@ -138,8 +135,6 @@ pub struct UserState {
     pub fence_links: FenceLinks,
     /// Thread starts waiting for their thread to run, by token.
     pub starts: kcore::fmap::FMap<usize, ThreadStart>,
-    /// The kernel threads (no record in `threads`) that are inside `cleanup_dead`.
-    pub kernel_cleaning: kcore::fmap::FSet<Tid>,
     /// Processes that a kill made from inside `cleanup_dead` is to tear down (T308): the cleaner does it when its own loop is over, so the
     /// teardown's own cleanup is not skipped as a recursion and the process's objects are released before its job is credited and it is
     /// TERMINATED.
@@ -199,7 +194,7 @@ impl UserState {
     /// kernel's own; after that, `Registry::sweep_step`. A handle made or moved while this runs shades its object (`HandleTable::insert`,
     /// `remove_for_transfer`).
     pub fn sweep_slice(&mut self, budget: usize) -> kcore::object::SweepStep {
-        // (T206: references an earlier slice left owed are paid first, a bounded number per slice)
+        // (T206, ORG1: what an earlier slice left owed is on the list of the thread that runs this, paid first, a bounded number per slice)
         if !self.objs.release_step(kcore::object::RELEASE_UNITS) {
             return kcore::object::SweepStep::More;
         }
@@ -279,12 +274,7 @@ impl UserState {
     /// caller's, under the kernel's `Collector` lock): begin a pass if none runs and one is asked for, or else one slice of the running pass.
     /// A unit is one critical section: the caller passes a preemption point (KW1) before the next.
     pub fn collect_unit(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        let before = self.objs.slices_paid();
-        let unit = self.collect_unit_inner(pass, budget);
-        self.off_path_slices = self
-            .off_path_slices
-            .wrapping_add(self.objs.slices_paid().wrapping_sub(before));
-        unit
+        self.collect_unit_inner(pass, budget)
     }
 
     fn collect_unit_inner(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
@@ -295,17 +285,11 @@ impl UserState {
         if self.objs.sweep_active() {
             return Unit::Slice(self.sweep_slice(budget));
         }
-        // (a reference leaked for want of room on the release list (KT9) keeps its object's count above its in-flight count for ever: no in-flight
-        // pass takes it, and only a sweep from the roots reclaims it. Rare: the list's room is reserved for every live object)
-        if self.objs.leaks_unswept() && self.sweep_start() {
-            self.objs.note_leaks_swept();
-            return Unit::Began;
-        }
         if self.objs.pass_wanted() && pass.begin(&mut self.objs) {
             return Unit::Began;
         }
-        // (what a pass's freeing left owed and its slices did not pay: a bounded part, so that no handle_close or exit has to pay for a pass)
-        if self.objs.owed() > 0 {
+        // (ORG1: what a pass's freeing left owed is on the collector's own list, which `collector::main` pays after the unit)
+        if self.objs.dying().pending() {
             self.objs.release_step(kcore::object::RELEASE_UNITS);
             return Unit::Release;
         }
@@ -316,12 +300,7 @@ impl UserState {
     /// collector, which has the priority it has, may not have begun it): **at most one slice** of a running pass, never the rest of it (the call is made
     /// again after a preemption point, and the pass is the collector's: it asks nothing of this call but that bounded help).
     pub fn help_unit(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        let before = self.objs.slices_paid();
-        let unit = self.help_unit_inner(pass, budget);
-        self.off_path_slices = self
-            .off_path_slices
-            .wrapping_add(self.objs.slices_paid().wrapping_sub(before));
-        unit
+        self.help_unit_inner(pass, budget)
     }
 
     fn help_unit_inner(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
@@ -440,7 +419,6 @@ impl UserState {
             root_scan_next: 0,
             root_cursor: 0,
             sweep_grace: None,
-            off_path_slices: 0,
             room_waits: kcore::fmap::FMap::new(),
             pagers: kcore::pager::Pagers::new(),
             next_pager: 1,
@@ -450,7 +428,6 @@ impl UserState {
             parts,
             fence_links: kcore::fmap::FMap::new(),
             walkers: kcore::fmap::FMap::new(),
-            kernel_cleaning: kcore::fmap::FSet::new(),
             deferred_teardowns: Vec::new(),
             deferred_runners: kcore::fmap::FSet::new(),
             next_token: 1,
@@ -600,29 +577,6 @@ impl UserState {
         f: impl FnOnce(&mut kcore::suspend::Suspend) -> R,
     ) -> Option<R> {
         self.with_thread(tid, |t| t.suspend_mut().map(f)).flatten()
-    }
-
-    /// The thread begins `cleanup_dead`: false if it is already inside one (the guard against recursing into itself, T63). A kernel thread has no
-    /// record, so its flag is a set entry; if that cannot be made the cleanup runs unguarded (it only guards a recursion).
-    pub fn begin_cleaning(&mut self, tid: Tid) -> bool {
-        if let Some(r) = self.with_thread(tid, |t| !core::mem::replace(&mut t.cleaning, true)) {
-            return r;
-        }
-        self.kernel_cleaning.try_insert(tid).unwrap_or(true)
-    }
-
-    /// Is the thread inside `cleanup_dead` (between `begin_cleaning` and `end_cleaning`)?
-    pub fn is_cleaning(&self, tid: Tid) -> bool {
-        match self.with_thread(tid, |t| t.cleaning) {
-            Some(c) => c,
-            None => self.kernel_cleaning.contains(&tid),
-        }
-    }
-
-    pub fn end_cleaning(&mut self, tid: Tid) {
-        if self.with_thread(tid, |t| t.cleaning = false).is_none() {
-            self.kernel_cleaning.remove(&tid);
-        }
     }
 
     /// Set or clear the thread's pending-interrupt flag (its own atomic: no lock); true if it was set. The interrupter wakes the thread by id **after**

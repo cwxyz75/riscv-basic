@@ -828,6 +828,104 @@ fn incidental_work_has_its_own_paths() -> Outcome {
     Ok(())
 }
 
+/// ORG1: a destruction is cleaned up by the call that made it, with no lock, on its own path: no call does the cleanup another call left. A thread closes the last
+/// handle of a VMO, and of a pager and its channel, over and over (the VMO's pages are freed, the pager's waiters answered and its kernel end closed, each by the closer, at the
+/// end of its call), while this thread loops `object_signals` on an event. Before ORG1 the destruction went to a registry-wide graveyard and the next call to end, whichever,
+/// took the cleanup: `object_signals` took `VMOSTORE` (the VMO's family), `IOMMU` and `AIA` on its own path. Now the takes of those classes on `object_signals` do not rise (the
+/// least of up to three windows: a window may meet a take that is the call's own fall-back), and the closer's rounds are on `object_cleanup` (its entries rise). Skipped, with a
+/// line, on a kernel whose census is off.
+fn destruction_cleans_up_in_the_closer() -> Outcome {
+    const ROUNDS: usize = 300;
+    const WINDOWS: u32 = 3;
+    const CLASS_VMOSTORE: usize = 12;
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    static ERR: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn closer(_arg: usize) -> ! {
+        while STOP.load(Ordering::SeqCst) == 0 {
+            let Ok(v) = vmo(1) else {
+                ERR.store(1, Ordering::SeqCst);
+                break;
+            };
+            // (the VMO has a mapping-free page of its own: its last handle goes with the call)
+            let mut b = [1u8; 8];
+            let _ = sys::vmo_write(v, 0, b.as_mut_ptr(), b.len());
+            sys::handle_close(v);
+            let Ok(p) = ok(sys::pager_create(), "pager_create") else {
+                ERR.store(1, Ordering::SeqCst);
+                break;
+            };
+            sys::handle_close(p.a2 as u64);
+            sys::handle_close(p.a1 as u64);
+            DONE.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::thread_exit(0)
+    }
+    let sc = rt::abi::syscall::OBJECT_SIGNALS;
+    if census_cell(353, sc, 0) == u64::MAX {
+        println!("destruction_cleans_up_in_the_closer: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let watched: [(&str, usize); 3] = [
+        ("OBJECT_SIGNALS VMOSTORE", CLASS_VMOSTORE),
+        ("OBJECT_SIGNALS IOMMU", CLASS_IOMMU),
+        ("OBJECT_SIGNALS AIA", CLASS_AIA),
+    ];
+    let read = || watched.map(|(_, class)| census_cell(351, sc, class));
+    let ev = event()?;
+    let mut least = [u64::MAX; 3];
+    for window in 1..=WINDOWS {
+        STOP.store(0, Ordering::SeqCst);
+        DONE.store(0, Ordering::SeqCst);
+        ERR.store(0, Ordering::SeqCst);
+        let (takes0, cleanup0) = (read(), census_cell(353, CENSUS_OBJECT_CLEANUP, 0));
+        let t = new_thread(closer, 0)?;
+        let mut n = 0usize;
+        // (at least ROUNDS calls, and more until the closer has made a round, so that the calls overlap it)
+        while n < ROUNDS || (DONE.load(Ordering::SeqCst) == 0 && n < 50 * ROUNDS) {
+            n += 1;
+            ensure_eq!(st(sys::object_signals(ev)), Some(S::Ok), "object_signals");
+        }
+        STOP.store(1, Ordering::SeqCst);
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+        let (takes1, cleanup1) = (read(), census_cell(353, CENSUS_OBJECT_CLEANUP, 0));
+        ensure_eq!(ERR.load(Ordering::SeqCst), 0, "the closer's calls");
+        ensure!(
+            !takes1.contains(&u64::MAX) && cleanup1 != u64::MAX,
+            "the census went off during the test"
+        );
+        let rounds = DONE.load(Ordering::SeqCst);
+        ensure!(rounds > 0, "the closer made no round");
+        let cleaned = cleanup1.wrapping_sub(cleanup0);
+        println!("destruction_cleans_up_in_the_closer: window {window}: {rounds} closer rounds, {cleaned} entries of object_cleanup");
+        ensure!(
+            cleaned > 0,
+            "no entry of object_cleanup in a window of {rounds} closer rounds: the closer's destructions are not cleaned on their own path"
+        );
+        for (i, (&a, &b)) in takes1.iter().zip(takes0.iter()).enumerate() {
+            let r = a.wrapping_sub(b);
+            println!(
+                "destruction_cleans_up_in_the_closer: window {window}: {} rose by {r}",
+                watched[i].0
+            );
+            least[i] = least[i].min(r);
+        }
+        if least.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+    sys::handle_close(ev);
+    for (i, (name, _)) in watched.iter().enumerate() {
+        ensure_eq!(
+            least[i],
+            0,
+            "takes of {name} (the least of {WINDOWS} windows): another call's cleanup landed on this call's path"
+        );
+    }
+    Ok(())
+}
+
 /// KSC1: the lock-take counters count per class, exactly. On one hart, a `handle_duplicate` and a `handle_close` of an event take `OBJ` exactly as
 /// many times as the code makes sections, and never `AS`.
 ///
@@ -47513,6 +47611,10 @@ pub fn app_main() -> i32 {
         (
             "incidental_work_has_its_own_paths",
             incidental_work_has_its_own_paths,
+        ),
+        (
+            "destruction_cleans_up_in_the_closer",
+            destruction_cleans_up_in_the_closer,
         ),
         (
             "thread_priority_is_bounded_by_the_job",

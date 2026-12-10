@@ -431,11 +431,9 @@ pub fn drain_answer(objs: &mut kcore::ipc::Kobjs) -> Vec<u64> {
 /// `cleanup`'s work, without taking the answer.
 pub fn cleanup_keep(w: &mut World) {
     for round in 0..3 {
-        let mut dead = w.objs.drain_dead();
-        if dead.is_empty() && round > 0 {
-            break;
-        }
-        for o in dead.drain_all() {
+        let mut any = false;
+        while let Some(o) = w.objs.take_cleanup() {
+            any = true;
             match o {
                 KObj::Vmo(id) => {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
@@ -455,7 +453,9 @@ pub fn cleanup_keep(w: &mut World) {
                 _ => {}
             }
         }
-        w.objs.recycle(dead);
+        if !any && round > 0 {
+            break;
+        }
         if round == 0 && w.objs.needs_sweep() {
             // (JBO1: a job object held by its structure reference is a root, as the kernel's sweep counts it)
             let roots: Vec<ObjId> = w
