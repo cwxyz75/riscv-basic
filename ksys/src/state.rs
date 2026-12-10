@@ -424,7 +424,7 @@ impl UserState {
 
     /// The registry with the section's answer (ORG1, K22): what the calls take (`&mut s.objs()`). Its methods keep the registry's names.
     pub fn objs(&mut self) -> Kobjs<'_> {
-        Kobjs::new(&mut self.reg, &mut self.sec)
+        Kobjs::new(&self.reg, &mut self.sec)
     }
 
     /// The object registry, to change (future lock: the `OBJ` of each object touched, two in `ObjId` order).
@@ -566,7 +566,7 @@ impl UserState {
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = left.exc_room.take() {
             crate::exception::room_release(
-                &mut kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec),
+                &mut kcore::ipc::Kobjs::new(&self.reg, &mut self.sec),
                 &mut self.ktable,
                 jobs,
                 room,

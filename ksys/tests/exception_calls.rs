@@ -81,7 +81,7 @@ fn world() -> W {
     }
     let p1 = us.procs.get_mut(&1).unwrap();
     let (ph, _) = ipc::process_object_create_in(
-        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
         p1.handles.held_mut(),
         2,
         false,
@@ -89,7 +89,7 @@ fn world() -> W {
     )
     .unwrap();
     let root = ipc::job_object_create(
-        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
         p1.handles.held_mut(),
         JobId::ROOT,
         Rights::JOB,
@@ -99,13 +99,13 @@ fn world() -> W {
     .0;
     // (JBO1: the child job's object counts in its parent's `direct`, as `job_create`'s admission counts it)
     ipc::job_direct_up(
-        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
         jobs.heads(),
         JobId::ROOT,
     )
     .unwrap();
     let jh = ipc::job_object_create(
-        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
         p1.handles.held_mut(),
         child,
         Rights::JOB,
@@ -139,7 +139,7 @@ impl W {
     fn read(&mut self, ch: u64) -> (Vec<u8>, Vec<Handle>) {
         let p1 = self.us.procs.get_mut(&1).unwrap();
         let r = ipc::channel_read_in(
-            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             p1.handles.held_mut(),
             Handle(ch),
             64,
@@ -302,7 +302,7 @@ fn a_level_that_cannot_take_it_is_skipped_and_with_no_channel_anywhere_nothing_i
         p1.handles
             .held_mut()
             .close(
-                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                 Handle(pch),
             )
             .unwrap();
@@ -345,7 +345,7 @@ fn a_second_channel_is_refused_while_the_first_is_open_and_replaces_it_once_it_i
         .handles
         .held_mut()
         .close(
-            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             Handle(ch),
         )
         .unwrap();
@@ -356,7 +356,7 @@ fn a_second_channel_is_refused_while_the_first_is_open_and_replaces_it_once_it_i
         p1.handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                 Handle(w.ph),
                 Rights::WAIT,
             )
@@ -385,7 +385,7 @@ fn closing_the_last_exception_handle_is_next_and_a_dead_process_discards_its_exc
     let (_, h) = w.read(pch);
     // (the kernel hands a dead exception object back to `exception_dropped`: here the object is taken out the way cleanup does it)
     let (_, e) = ipc::exception_of(
-        &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         &w.us.procs[&1].handles,
         h[1],
         Rights::MANAGE,
@@ -443,7 +443,7 @@ fn a_job_s_exception_channel_end_is_in_its_object() {
     // (a second handle to the job's one object (JBO1): the channel is the job's, so it is there, and a second channel is refused while the first is read)
     let p1 = w.us.procs.get_mut(&1).unwrap();
     let jh2 = ipc::job_handle_to(
-        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         p1.handles.held_mut(),
         w.jobs.heads(),
         w.child,
@@ -579,7 +579,7 @@ fn a_job_channel_whose_user_end_closed_is_reaped_so_nothing_is_left() {
         .handles
         .held_mut()
         .close(
-            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             Handle(jch),
         )
         .unwrap();
@@ -609,7 +609,7 @@ fn the_thread_handle_in_a_message_takes_its_own_reference_and_closing_it_leaves_
         let p2 = w.us.procs.get_mut(&2).unwrap();
         let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
         ipc::thread_object_create_in(
-            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             p2.handles.held_mut(),
             2,
             &mut q,
@@ -632,14 +632,11 @@ fn the_thread_handle_in_a_message_takes_its_own_reference_and_closing_it_leaves_
         .unwrap()
         .handles
         .held_mut()
-        .close(
-            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
-            h[0],
-        )
+        .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), h[0])
         .unwrap();
     assert!(
         ipc::thread_of(
-            &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             &w.us.procs[&2].handles,
             own,
             Rights::NONE
@@ -663,7 +660,7 @@ fn the_thread_handle_in_a_message_takes_its_own_reference_and_closing_it_leaves_
     ));
     let (_, h2) = w.read(ch);
     assert!(ipc::thread_of(
-        &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         &w.us.procs[&1].handles,
         h2[0],
         Rights::MANAGE
@@ -755,7 +752,7 @@ fn thread_resume_does_not_release_a_thread_stopped_for_an_exception() {
     ));
     exception::stop_thread(&mut w.us, 5);
     let (_, e) = ipc::exception_of(
-        &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         &w.us.procs[&1].handles,
         h[1],
         Rights::MANAGE,
@@ -775,7 +772,7 @@ impl W {
         loop {
             let p1 = self.us.procs.get_mut(&1).unwrap();
             match ipc::channel_read_in(
-                &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                 p1.handles.held_mut(),
                 Handle(ch),
                 64,
@@ -787,7 +784,7 @@ impl W {
                     for h in r.handles {
                         let p1 = self.us.procs.get_mut(&1).unwrap();
                         let _ = p1.handles.held_mut().close(
-                            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                             h,
                         );
                     }
@@ -874,7 +871,7 @@ fn a_part_scanned_process_that_goes_does_not_move_the_next_ones_start() {
     for _ in 0..3 {
         let p2 = us.procs.get_mut(&2).unwrap();
         ipc::process_object_create_in(
-            &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+            &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
             p2.handles.held_mut(),
             2,
             false,
@@ -924,14 +921,14 @@ fn the_count_of_dead_job_channels_misses_none_after_random_operations() {
             0 if jobs_h.len() < 12 => {
                 let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
                 ipc::job_direct_up(
-                    &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                    &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                     w.jobs.heads(),
                     JobId::ROOT,
                 )
                 .unwrap();
                 let p1 = w.us.procs.get_mut(&1).unwrap();
                 let h = ipc::job_object_create(
-                    &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                    &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                     p1.handles.held_mut(),
                     j,
                     Rights::JOB,
@@ -960,7 +957,7 @@ fn the_count_of_dead_job_channels_misses_none_after_random_operations() {
                         .handles
                         .held_mut()
                         .close(
-                            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                             Handle(c),
                         )
                         .unwrap();
@@ -999,7 +996,7 @@ impl W {
             .handles
             .held_mut()
             .close(
-                &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                 Handle(h),
             )
             .unwrap();
@@ -1062,13 +1059,13 @@ fn a_job_channel_outlives_the_job_handles() {
     }
     w.process_2_ends();
     assert!(
-        !kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec).is_alive(obj),
+        !kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec).is_alive(obj),
         "J's object goes with its process"
     );
     let p1 = w.us.procs.get_mut(&1).unwrap();
     assert_eq!(
         ipc::channel_read_in(
-            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             p1.handles.held_mut(),
             Handle(jch),
             64,

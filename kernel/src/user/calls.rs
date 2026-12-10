@@ -345,7 +345,7 @@ fn map_info_call(a: [u64; 6]) -> Reply {
         let mut machine = KernelMachine::default();
         let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
-            objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
             procs: &mut s.procs,
             spaces: held,
             me,
@@ -437,7 +437,7 @@ fn range_section<R>(
         let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
-            objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
             procs: &mut s.procs,
             spaces: &mut held,
             me,
@@ -611,7 +611,7 @@ fn reclaim_in<R>(
     };
     let mut mem = crate::vmofam::Session::local();
     let mut ctx = ksys::PCtx {
-        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+        objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: &mut held,
         me: 0,
@@ -925,7 +925,7 @@ fn large_section_asking<R>(
         let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
-            objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
             procs: &mut s.procs,
             spaces: &mut held,
             me,
@@ -1043,7 +1043,7 @@ fn in_spaces<R>(
     let mut machine = KernelMachine::default();
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
-        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+        objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: held,
         me,
@@ -1216,7 +1216,7 @@ fn map_slice_in(
 ) -> Result<bool, Status> {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
-        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+        objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: held,
         me,
@@ -1271,7 +1271,7 @@ fn map_final_in(
     }
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
-        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+        objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: held,
         me,
@@ -1312,7 +1312,7 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
             let mut held = AsLocks::one(s, call.tpid);
             let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
-                objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
                 procs: &mut s.procs,
                 spaces: &mut held,
                 me,
@@ -1377,7 +1377,7 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
             let mut held = AsLocks::one(s, call.tpid);
             let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
-                objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
                 procs: &mut s.procs,
                 spaces: &mut held,
                 me,
@@ -1527,7 +1527,7 @@ fn proc_call_in(
 ) -> Reply {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
-        objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+        objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
         procs: &mut s.procs,
         spaces: held,
         me,
@@ -1707,7 +1707,7 @@ fn copy_section<R>(f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMac
         let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::local();
         let mut ctx = ksys::PCtx {
-            objs: kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
             procs: &mut s.procs,
             spaces: &mut held,
             me,
@@ -1921,7 +1921,7 @@ pub(super) fn process_stop(a: [u64; 6], stop: bool) -> Reply {
     let tpid = locked_state(|s| -> Result<u64, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let tpid = ksys::stop_target(
-            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
             &mut s.procs,
             me,
             ph,

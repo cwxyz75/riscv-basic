@@ -225,7 +225,7 @@ fn room_back_in(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid, room: FBox<
     });
     if let Some(room) = room {
         room_release(
-            &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+            &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
             &mut us.ktable,
             jobs,
             room,
@@ -402,13 +402,13 @@ fn room_new(
         }
     }
     if let Err(e) = room_grow(
-        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
         jobs,
         &mut room,
         depth,
     ) {
         room_release(
-            &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+            &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
             &mut us.ktable,
             jobs,
             room,
@@ -812,7 +812,7 @@ fn uncover<'a>(
         if before == 0 {
             if let Some(room) = room_out(us, tid) {
                 room_release(
-                    &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+                    &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
                     &mut us.ktable,
                     jobs,
                     room,

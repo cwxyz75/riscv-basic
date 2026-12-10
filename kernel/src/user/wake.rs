@@ -586,6 +586,7 @@ fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
         let r = match s.procs.get_mut(&pid) {
             Some(p) if p.state == ProcState::Created => {
                 p.exit_code = Some(code);
+                p.aspace.set_exit_code(code);
                 super::dying::note(pid, super::dying::Stage::Ending);
                 true
             }
@@ -601,6 +602,8 @@ fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
                     !cfg!(feature = "fault-skip-kill-ipi"),
                     || {
                         p.killed.get_or_insert(code);
+                        // (ORG4: the cell's word, in the same section and before the bump `raise_attention` makes after this closure)
+                        cell.set_killed(code);
                         super::dying::note(pid, super::dying::Stage::Ending);
                     },
                 );

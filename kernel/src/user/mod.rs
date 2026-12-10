@@ -453,7 +453,7 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     s.objs().set_caps(b.objects, b.ipc_bytes);
     // (OSP4 phase 2) an observer record for every thread the kernel-stack window can hold (user and kernel): sized now, while the registry owns its shared part
     // alone, then one share is kept for good (`obj_shared`)
-    if s.objs()
+    if s.reg
         .set_obs_capacity(crate::kstack::max_slots() as usize)
         .is_err()
     {
@@ -515,9 +515,9 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // (`Roots::make`)
     s.job_heads = kmem::job_heads_shared();
     // (LGS3, OD342: a destroyed object's charges go back to the kernel's ledger at once, from wherever its last reference went)
-    s.objs().bind_ledger(kmem::ledger());
+    s.reg.bind_ledger(kmem::ledger());
     // (a destruction's credit inside the ledger's gate, as every charge and credit: the frame ledger's audit reads between none of its steps)
-    s.objs().bind_ledger_bracket(|f| {
+    s.reg.bind_ledger_bracket(|f| {
         let _gate = kmem::ledger_gate(false);
         f();
     });
@@ -527,7 +527,7 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         Ok(root) => s.root_job = Some(root),
         Err(_) => panic!("no memory for the root job's object at boot"),
     }
-    timers::init(&mut s.objs());
+    timers::init(&mut s.reg);
     USER_READY.store(true, Ordering::Release);
     slot.insert(s)
 }

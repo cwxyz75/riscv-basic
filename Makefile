@@ -371,6 +371,8 @@ os-models-shuttle-controls:
 # The negative controls that run on the host (no model checker) with the scheduler, sweep, hart set and port models: OSP3's sweep, the scheduler, SC2, KSC5's hart set and OF3's port and channel models (about 3.5 minutes of make on CI).
 # Split from `os-models-shuttle-controls` on 2026-12-09 (its job ran into its 10 minutes after TTB2 added six controls): the CI job `models (host, controls)`.
 os-models-host-controls:
+	# ORG4's negative control: the end words of a process's cell are stored before the attention bump (`kcore::attention::raise`'s order); with the bump first the test sees the word moved inside the mark
+	@scripts/neg_control.sh 'fault-attention-bump-first was not caught by klock aslock' cargo test -p klock --features fault-attention-bump-first --test aslock --target-dir target/neg-aslock
 	# OSP3's negative control: a handle table's insert that does not shade its object (the sweep's write barrier) must fail the sweep's slice tests, the one with an insert under another hart's slice included
 	# ORG1's negative control (OD353): a finished body left in its slot on no list is out of `live`, the meter and the ledger; the shells outstanding (`Shared::dying_owed`) must show it
 	@scripts/neg_control.sh 'fault-dying-leak-shell was not caught by dying_refs_oracle' cargo test -p kcore --features fault-dying-leak-shell --test dying_refs_oracle --target-dir target/neg-leakshell

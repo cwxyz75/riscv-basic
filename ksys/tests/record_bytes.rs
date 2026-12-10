@@ -161,7 +161,7 @@ fn a_threads_record_pays_for_what_it_holds() {
         .unwrap();
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
-        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,

@@ -98,7 +98,7 @@ fn world() -> W {
         .unwrap();
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
-        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,
@@ -259,7 +259,7 @@ fn the_error_rows_in_order() {
             .handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                 abi::Handle(w.ph),
                 Rights::INSPECT,
             )
@@ -1075,7 +1075,7 @@ fn a_spawn_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
     );
     drop(own);
     let t = ksys::spawn_target(
-        &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         &w.us.procs,
         1,
         a[0],

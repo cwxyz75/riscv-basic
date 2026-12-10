@@ -97,7 +97,7 @@ fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> thread::Register
         };
         match ipc::resolve(&s.reg, &p.handles, h, None, abi::rights::Rights::NONE).map(|r| r.id) {
             // (a port's READABLE follows what it binds: its own stored word does, kept by every binding's settle)
-            Ok(obj) => match kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec)
+            Ok(obj) => match kcore::ipc::Kobjs::new(&s.reg, &mut s.sec)
                 .obs_register_rec(rec, obj, kind, via)
             {
                 Ok(true) => thread::Registered::Yes,

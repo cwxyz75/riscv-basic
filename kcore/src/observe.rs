@@ -402,6 +402,11 @@ pub const SECTION_GONE: usize = 256;
 pub struct Section {
     /// The section's own answer (its `&mut` paths collect here).
     pub(crate) ans: Answer,
+    /// The destructions this section's call has begun and not finished (ORG1: the call's own list; ORG4: it lives in the call's section, so no registry holds
+    /// one and two calls at once pay two lists). Paid by the call before it returns (`pay_dying`).
+    pub(crate) dying: crate::dying::Dying,
+    /// KSC6, K25: a creation of this call was refused for want of room that garbage may hold (set where the refusal is made, read by the call's `room_decide`).
+    pub(crate) short: bool,
     spares: ChunkVec<Notify>,
 }
 
@@ -410,6 +415,8 @@ impl Section {
     pub fn new() -> Section {
         Section {
             ans: Answer::registry_own(),
+            dying: crate::dying::Dying::new(),
+            short: false,
             spares: ChunkVec::new(),
         }
     }
@@ -455,6 +462,26 @@ impl Section {
     /// The answer collected so far (the wakes, the removed-handle notes, the references owed).
     pub fn answer(&mut self) -> &mut Answer {
         &mut self.ans
+    }
+
+    /// Read and clear the call's shortage note (K25).
+    pub fn take_short(&mut self) -> bool {
+        core::mem::take(&mut self.short)
+    }
+
+    /// The call's dying list (the destructions it began and has not paid).
+    pub fn dying(&self) -> &crate::dying::Dying {
+        &self.dying
+    }
+
+    /// Take the call's dying list out (what a payer carries across the unlock; an empty one is left).
+    pub fn take_dying(&mut self) -> crate::dying::Dying {
+        core::mem::take(&mut self.dying)
+    }
+
+    /// Put a dying list back (a section's own, over the empty one).
+    pub fn put_dying(&mut self, d: crate::dying::Dying) {
+        self.dying = d;
     }
 }
 
@@ -1428,7 +1455,7 @@ impl<T: Object> Registry<T> {
     }
 
     /// Store `word` as `id`'s stored word (in its slot, or with a port's ready list).
-    fn store_word(&mut self, id: ObjId, word: u32) {
+    fn store_word(&self, id: ObjId, word: u32) {
         if self.with_obj(id, |o| o.is_port()) == Some(true) {
             self.with_q(id, |q| {
                 if let Some((_, sig)) = T::q_list(q) {

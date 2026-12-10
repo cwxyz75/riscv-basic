@@ -42,13 +42,13 @@ fn section<R>(
     f: impl FnOnce(&mut Kobjs, &mut HandleTable) -> R,
 ) -> R {
     let mut g = reg.lock().unwrap();
-    let prev = g.reg.install_dying(c.list);
+    let prev = g.cx().install_dying(c.list);
     assert!(
         prev.is_empty(),
         "a section opened with another call's list in the registry"
     );
     let r = f(&mut g.cx(), &mut c.table);
-    c.list = g.reg.install_dying(Dying::new());
+    c.list = g.cx().install_dying(Dying::new());
     r
 }
 

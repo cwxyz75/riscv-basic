@@ -423,7 +423,7 @@ fn vmo_resolve_rights(h: u64) -> Result<(u64, Rights), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
         ksys::vmo_and_rights(
-            &kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            &kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
             &p.handles,
             Handle(h),
         )

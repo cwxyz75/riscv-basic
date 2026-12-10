@@ -53,7 +53,7 @@ fn queues() -> Option<&'static kcore::timer::Queues> {
 
 /// Give the registry the queues of every hart that was started, and the CPU clocks (boot, with the user state, after the secondaries are up).
 #[allow(clippy::expect_used)] // INVARIANT: boot only, before any timer is made
-pub(super) fn init(objs: &mut ipc::Kobjs) {
+pub(super) fn init(reg: &mut kcore::object::Registry<ipc::KObj>) {
     let harts = crate::smp::started().max(1);
     let locks: alloc::boxed::Box<[KQueue]> = (0..harts)
         .map(|h| {
@@ -82,16 +82,16 @@ pub(super) fn init(objs: &mut ipc::Kobjs) {
     // (OSP5: the hot calls' set shares the queues: a hot `timer_create` enters its timer, a hot close takes it out; K19: and the CPU list, which the timer
     // interrupt's CPU expiry reaches through it)
     super::hot::set_timer_queues(alloc::sync::Arc::clone(&qs), alloc::sync::Arc::clone(&cpu));
-    objs.timers.set_cpu_timers(cpu);
+    reg.timers.set_cpu_timers(cpu);
     let kept = alloc::sync::Arc::clone(&qs);
     TIMER_QUEUES.store(
         alloc::sync::Arc::into_raw(kept).cast_mut(),
         Ordering::Release,
     );
-    objs.timers
+    reg.timers
         .set_queues(qs)
         .expect("the timer queues, before any timer");
-    objs.timers.set_cpu_source(crate::thread::cpu_source()); // (OF2)
+    reg.timers.set_cpu_source(crate::thread::cpu_source()); // (OF2)
 }
 
 /// Is a timer on `hart` due at `now`? Two loads, no lock; false before the user state exists.
@@ -182,7 +182,7 @@ pub mod probe {
         locked_state(|s| {
             with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
                 ipc::timer_create_in(
-                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
                     &mut s.ktable,
                     &env,
                     q,
@@ -208,7 +208,7 @@ pub mod probe {
             };
             locked_state(|s| {
                 ipc::timer_set_in(
-                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
                     &s.ktable,
                     t,
                     &env,
@@ -240,7 +240,7 @@ pub mod probe {
             };
             locked_state(|s| {
                 ipc::timer_set_cpu_in(
-                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
                     &s.ktable,
                     t,
                     spec,
@@ -258,7 +258,7 @@ pub mod probe {
             let env = crate::thread::timer_env(abi::syscall::TIMER_TAKE);
             let n = locked_state(|s| {
                 ipc::timer_take_in(
-                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
                     &s.ktable,
                     t,
                     &env,

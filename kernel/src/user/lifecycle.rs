@@ -381,33 +381,30 @@ fn drain_slice(process: &mut Process) -> Option<u64> {
     locked_state(|s| {
         // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
         let done = process.handles.lock().drain_some(
-            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
             TEARDOWN_HANDLES,
         );
         if done {
             if let Some(end) = process.kernel_end.take() {
                 let _ = s
                     .ktable
-                    .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
+                    .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
             }
             // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
             // for a process whose creator has closed its handle: OD158 (5))
             if let Some(h) = process.obj.and_then(|o| {
-                ipc::process_take_kernel_hold(
-                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                    o,
-                )
+                ipc::process_take_kernel_hold(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), o)
             }) {
                 let _ = s
                     .ktable
-                    .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), h);
+                    .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
             }
             if let Some(end) = process.exc_channel.take() {
                 let _ = s
                     .ktable
-                    .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
+                    .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
             }
-            return Some(kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec).sweep_epoch());
+            return Some(kcore::ipc::Kobjs::new(&s.reg, &mut s.sec).sweep_epoch());
         }
         None
     })
@@ -856,15 +853,22 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
         free_spawn_stack(p, tid);
     }
     if whole {
-        p.exit_code.get_or_insert(code);
+        set_exit_code(p, code);
         if first {
             // (a kill or an earlier whole exit already marked, bumped the word and kicked: a second scan would only repeat it)
             mark_whole_exit(p, pid, code);
         }
     } else if p.threads_alive() == 0 {
-        p.exit_code.get_or_insert(code);
+        set_exit_code(p, code);
     }
     Some((pid, p.detached, p.threads_alive(), first))
+}
+
+/// The process's exit code, the first one (`exit_code`, and the cell's word for readers with no lock: ORG4). A frame of its own (KT13).
+#[inline(never)]
+fn set_exit_code(p: &mut ksys::Process, code: i32) {
+    p.exit_code.get_or_insert(code);
+    p.aspace.set_exit_code(code);
 }
 
 /// A whole-process exit's mark (`killed`) and the attention it raises: siblings spinning in user mode on other harts must be told (with no periodic tick,
@@ -880,6 +884,8 @@ fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
         !cfg!(feature = "fault-skip-kill-ipi"),
         || {
             p.killed.get_or_insert(code);
+            // (ORG4: the cell's word, before the bump)
+            cell.set_killed(code);
             dying::note(pid, dying::Stage::Ending);
         },
     );
