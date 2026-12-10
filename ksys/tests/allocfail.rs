@@ -10,6 +10,7 @@
 //!
 //! `KALLOC_SCENARIO` limits the run to one scenario by name; `KALLOC_MAX` caps N (default 4000).
 use abi::syscall as nr;
+use kcore::hview::Lookup;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1129,6 +1130,7 @@ fn exc_teardown(w: &mut UW, tid: kcore::sched::Tid) {
     if let Some(h) = w.us.procs.get_mut(&2).unwrap().exc_channel.take() {
         let _ =
             w.us.ktable
+                .owned_table()
                 .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), h);
     }
 }
@@ -1719,6 +1721,7 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     {
         let _ =
             w.us.ktable
+                .owned_table()
                 .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), end);
     }
     ksys::exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);

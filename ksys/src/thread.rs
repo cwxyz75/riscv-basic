@@ -371,7 +371,7 @@ fn room_back(
     if let Some(r) = room {
         crate::exception::room_release(
             &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
-            &mut us.ktable,
+            us.ktable.owned_table(),
             jobs,
             r,
         );
@@ -1292,16 +1292,29 @@ fn start_commit<M: PhysMem>(
         started(target, a, lib);
         return Ok(());
     }
-    let bh = Handle(a[3]);
     let first_gen = us.first_handle_gen;
+    if let Err(e) = move_bootstrap(procs, objs, (me, tpid), (a, lib), first_gen) {
+        undo_lib(spaces.get_mut(tpid), mem, map, tjob, (lib, span));
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// `start_commit`'s bootstrap channel end moved from the caller's table to the target's, and the target started. A frame of its own (KT13).
+#[allow(clippy::expect_used)] // INVARIANT: as `start_commit`
+#[inline(never)]
+fn move_bootstrap(
+    procs: &mut crate::ProcTable,
+    objs: &mut kcore::ipc::Kobjs,
+    (me, tpid): (u64, u64),
+    (a, lib): (&[u64; 6], crate::LibRange),
+    first_gen: u64,
+) -> Result<(), Status> {
     let caller = procs.get_mut(&me).expect("caller exists");
-    let moved = match caller.handles.held_mut().remove_for_transfer(objs, bh) {
-        Ok(m) => m,
-        Err(e) => {
-            undo_lib(spaces.get_mut(tpid), mem, map, tjob, (lib, span));
-            return Err(e);
-        }
-    };
+    let moved = caller
+        .handles
+        .held_mut()
+        .remove_for_transfer(objs, Handle(a[3]))?;
     let target = procs.get_mut(&tpid).expect("target exists");
     insert_bootstrap(target, objs, moved, first_gen);
     started(target, a, lib);

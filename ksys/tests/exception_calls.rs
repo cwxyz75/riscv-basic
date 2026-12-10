@@ -5,6 +5,7 @@ use abi::status::Status;
 use abi::Handle;
 use kcore::aspace::AddressSpace;
 use kcore::frame::FrameDb;
+use kcore::hview::Lookup;
 use kcore::ipc::{self, ExcLevel, Quota};
 use kcore::job::{JobId, Limits};
 use kcore::pagetable::PageTable;
@@ -318,7 +319,7 @@ fn a_level_that_cannot_take_it_is_skipped_and_with_no_channel_anywhere_nothing_i
     let (_, h) = w.read(jch);
     assert_eq!(h.len(), 2, "the job's channel got it");
     // nothing is left behind by the level that refused: the kernel's table has the channel ends and nothing else of the refused offer
-    let before = w.us.ktable.objects().count();
+    let before = w.us.ktable.with_table(|t| t.objects().count());
     assert!(!exception::deliver(
         &mut w.us,
         &mut w.jobs,
@@ -327,7 +328,7 @@ fn a_level_that_cannot_take_it_is_skipped_and_with_no_channel_anywhere_nothing_i
         &FAULT,
         Some(ExcLevel::Job(JobId::ROOT))
     ));
-    assert_eq!(w.us.ktable.objects().count(), before);
+    assert_eq!(w.us.ktable.with_table(|t| t.objects().count()), before);
 }
 
 #[test]
@@ -566,7 +567,7 @@ fn the_levels_of_a_spawn_take_no_job_object_and_no_ledger_lock() {
 #[test]
 fn a_job_channel_whose_user_end_closed_is_reaped_so_nothing_is_left() {
     let mut w = world();
-    let before = w.us.ktable.objects().count();
+    let before = w.us.ktable.with_table(|t| t.objects().count());
     let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
     // (JBO2: the kernel's end is the job's object's)
     assert_eq!(exception::job_channels(&w.us, &mut w.jobs).len(), 1);
@@ -587,13 +588,13 @@ fn a_job_channel_whose_user_end_closed_is_reaped_so_nothing_is_left() {
     assert!(!w.jobs.heads().any_channel(), "the job's end goes");
     // (thread 5 of the job's process holds the room for its exceptions, with the kernel's handle to its object, until it ends: T257)
     assert_eq!(
-        w.us.ktable.objects().count(),
+        w.us.ktable.with_table(|t| t.objects().count()),
         before + 1,
         "and the kernel's end with it"
     );
     w.us.unregister_thread(5, &mut w.jobs);
     assert_eq!(
-        w.us.ktable.objects().count(),
+        w.us.ktable.with_table(|t| t.objects().count()),
         before,
         "the thread's room goes with the thread"
     );

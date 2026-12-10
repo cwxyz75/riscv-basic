@@ -390,26 +390,35 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
     ans.clear();
 }
 
-/// What a hot call left for the full path (`Answer::gone`, `Answer::release`), finished under `OBJ0` (cold: a moved handle whose object has
-/// bindings, a failed copy whose end was destroyed, a close the hot path does not destroy: `ipc::hot::close`). As `handle_close` pays a close (T206,
-/// KW1): each reference released with a bounded slice, what that leaves owed paid a slice per section with a window between; then the reap of the job
-/// exception channels a close may have ended (EX2, KSC4: a close watch fired), paid the same way; then `notify` (the dying list's payment, the reaps, the wakes).
+/// What a hot call left for the full path (`Answer::gone`, `Answer::release`), finished with **no `OBJ0`** (ORG4, B1; cold: a moved handle whose object has
+/// bindings, a failed copy whose end was destroyed, a close the hot path does not destroy: `ipc::hot::close`). The call's answer becomes the answer of a call
+/// context, and `call_end` is the end of that call: the bindings of the handles it moved end, each reference it could not give back goes on the thread's list of
+/// destructions and is paid a slice at a time with a window between, then the reap of what a close may have ended (EX2, KSC4: a close watch fired), then `notify`.
 #[cold]
 #[inline(never)]
 fn finish_full(ans: &mut Answer) {
-    // (ORG1: the bindings of the handles the hot call moved end over the call's own answer's notes; each reference it could not give back is released
-    // onto this thread's dying list, which `notify` pays: slices, a window between, the cleanups with no lock held)
-    locked_state(|s| {
-        let gone = ans.take_gone();
-        if !gone.is_empty() {
-            let mut jobs = kmem::lazy_jobs();
-            ipc::end_bindings_made_through(&mut s.objs(), &mut jobs, &gone);
+    match super::call::CallCx::new() {
+        Ok(mut cx) => {
+            // (the notes move to the call's own answer, which stays the registry's own kind: the hart's section is kept for the next call)
+            let gone = ans.take_gone();
+            {
+                let mut objs = cx.objs();
+                let mut v = objs.view();
+                for &(o, t, h) in gone.iter() {
+                    v.handle_gone(o, t, h);
+                }
+            }
+            for &o in ans.release().iter() {
+                cx.objs().release_later(o);
+            }
+            super::call::call_end(cx);
         }
-        for &o in ans.release().iter() {
-            s.objs().release_later(o);
+        Err(e) => {
+            // (the caller's process is gone, or the heap has no room for the section: the notes stay in `ans`, which `clear` drops. Neither happens to a thread
+            // that is inside a call of a live process with the heap's reserve)
+            debug_assert!(false, "no context for the end of a hot call: {e:?}");
         }
-    });
-    notify();
+    }
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
     // completed by the device worker (IOMMU6, IOMMU7, ODV1), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`
     // found the vector still live after a hot close. A switch it makes is seen by `tail`)
@@ -1518,9 +1527,19 @@ fn call_wait_reply(
 #[cold]
 #[inline(never)]
 fn call_cold(call: &ksys::Call) -> Reply {
-    let r = super::waits::call_reply(call);
+    let r = match super::call::CallCx::new() {
+        Ok(mut cx) => {
+            let r = super::waits::call_reply(&mut cx, call);
+            super::call::call_end(cx);
+            r
+        }
+        // (the caller's process is gone, or no memory for the call's section: the request is queued and stays so; the call ends with the status)
+        Err(e) => {
+            notify();
+            fail(e)
+        }
+    };
     call_end(thread::current());
-    notify();
     r
 }
 

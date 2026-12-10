@@ -1883,8 +1883,8 @@ impl HotError {
         match self {
             HotError::Status(s) => s,
             HotError::TooSmall { .. } => Status::BufferTooSmall,
-            HotError::Full(_) => {
-                debug_assert!(false, "the registry's own path needed the full path");
+            HotError::Full(f) => {
+                debug_assert!(false, "the registry's own path needed the full path: {f:?}");
                 Status::NoMemory
             }
         }

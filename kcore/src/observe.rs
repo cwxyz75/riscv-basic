@@ -376,6 +376,15 @@ impl Answer {
         self.gone_short
     }
 
+    /// Give the room that scales with the threads and ports back (a call about to sleep holds none: with a thousand threads asleep in calls each holding room
+    /// for a thousand, the room would be a million entries). Only an answer with nothing collected gives it up.
+    pub fn shrink_room(&mut self) {
+        if self.notify.is_empty() && self.baton.is_empty() {
+            self.notify = Notify::default();
+            self.baton = ChunkVec::default();
+        }
+    }
+
     /// Empty it for the next call (its room stays).
     pub fn clear(&mut self) {
         self.notify.threads.clear();
@@ -464,9 +473,33 @@ impl Section {
         &mut self.ans
     }
 
+    /// Clear the call's shortage note.
+    pub fn clear_short(&mut self) {
+        self.short = false;
+    }
+
     /// Read and clear the call's shortage note (K25).
     pub fn take_short(&mut self) -> bool {
         core::mem::take(&mut self.short)
+    }
+
+    /// Room for what one converted call (ORG4) can collect, **before any lock**: every wake an admitted thread or live port can make, and the removed-handle
+    /// notes of the biggest section. Allocates only to grow; `Err`: no memory (the call takes the legacy path).
+    pub fn fit_call<T: Object>(&mut self, shared: &Shared<T>) -> Result<(), NoMem> {
+        self.ans.fit(shared)?;
+        self.fit_gone()
+    }
+
+    /// The call is about to sleep: its room for wakes goes back to the heap until it wakes (`Answer::shrink_room`).
+    pub fn idle(&mut self) {
+        self.ans.shrink_room();
+    }
+
+    /// Empty the section for the next call (its room stays): what a finished call leaves is none of the next call's.
+    pub fn clear_call(&mut self) {
+        self.ans.clear();
+        self.dying = crate::dying::Dying::new();
+        self.short = false;
     }
 
     /// The call's dying list (the destructions it began and has not paid).
@@ -2044,8 +2077,12 @@ impl Obs<'_> {
         if t.len() < t.capacity() {
             t.push(thread);
         } else if self.ans.own {
-            debug_assert!(false, "the answer has room for every admitted thread");
-            self.oc.lost.fetch_add(1, Relaxed);
+            // (ORG4: an admission made in a call's own section made its room there, not here: the registry's own answer grows by one, or the wake is counted lost)
+            if t.try_reserve(1).is_ok() {
+                t.push(thread);
+            } else {
+                self.oc.lost.fetch_add(1, Relaxed);
+            }
         } else {
             if !self.recs.set_owed(rec) {
                 self.oc.owed.fetch_add(1, Relaxed);
@@ -2064,8 +2101,11 @@ impl Obs<'_> {
         if p.len() < p.capacity() {
             p.push(port);
         } else if self.ans.own {
-            debug_assert!(false, "the answer has room for every live port");
-            self.oc.lost.fetch_add(1, Relaxed);
+            if p.try_reserve(1).is_ok() {
+                p.push(port);
+            } else {
+                self.oc.lost.fetch_add(1, Relaxed);
+            }
         }
     }
 
@@ -2188,6 +2228,17 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
             return Err(NoMem);
         };
         self.obs_register_rec(rec, obj, kind, via)
+    }
+
+    /// The call is about to sleep (a registered waiter): the room its section holds for wakes goes back (`Section::idle`), so that the threads asleep in calls hold none.
+    pub fn obs_idle(&mut self) {
+        self.sec.idle();
+    }
+
+    /// The call is awake: the room for the wakes it may make is made again, best effort. A wake with no room is flagged owed and taken after the locks (`Answer::owed`),
+    /// so a short heap costs the call a slower wake and never a lost one.
+    pub fn obs_awake(&mut self) {
+        let _ = self.sec.fit_call(&self.reg.shared);
     }
 
     /// The thread of record `rec` was woken another way (a timeout, a kill, or it finished): its registration goes. Whether it had one.

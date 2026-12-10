@@ -687,6 +687,8 @@ calling hart's running time is charged before any CPU figure is read (THREAD, PR
 bounded: the ledger's counters, walks of the job's ancestors (the depth of the tree), and one pass over the live jobs for the subtree's CPU time (AC6
 names it).
 
+A process's CPU time is the sum of its threads' at slightly different moments; each thread's own value is exact (a call that reads it takes no global lock, ORG4).
+
 Errors, in order: BAD_HANDLE (the handle; 0 for any topic but THREAD); INVALID_ARGS (a topic the kernel does not know: `topic` at or above
 `abi::info::TOPICS`); WRONG_TYPE (a topic of another kind: VMO, PROCESS, THREAD, JOB or TIMER on a handle of another kind; NAME on an object that has no name; HANDLE_BASIC fits every kind);
 ACCESS_DENIED (no INSPECT, for every topic but HANDLE_BASIC); NO_MEMORY (the PROCESS topic, or THREAD on a handle: no memory for the kernel's list of the live

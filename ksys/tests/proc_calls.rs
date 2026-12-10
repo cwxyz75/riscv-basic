@@ -4848,6 +4848,12 @@ fn a_large_mapping_whose_handle_closes_before_its_final_section_starts_again() {
 // ---- T335 slice C (ASC3): a SNAPSHOT's write-protect of its source's mappings is a walk, one space at a time, never two nested ----
 
 impl W {
+    /// A section over the memory alone (`ksys::MemCtx`: no objects, no process table, no address space), as the copy sync's and a walk's next and end run.
+    fn mem_only<R>(&mut self, f: impl FnOnce(&mut ksys::MemCtx<'_, FakeMem>) -> R) -> R {
+        let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+        f(&mut ksys::MemCtx { mem: &mut mem })
+    }
+
     /// The walk of the SNAPSHOT a section left (`ksys::walks::snapshot_walk`), run as the kernel runs it: begun with no space held, each next with no
     /// space held, each visit holding its owner's space alone, then the end with none. The owners visited, in order. Every section's held set is
     /// checked as it runs.
@@ -4859,10 +4865,8 @@ impl W {
         assert!(held.is_empty(), "a walk's begin holds no space");
         let mut owners = Vec::new();
         loop {
-            let (held, v) = self.holding(ksys::SpaceNeed::None, |c| {
-                ksys::walks::walk_next_in(c, &mut walk)
-            });
-            assert!(held.is_empty(), "a walk's next holds no space: {held:?}");
+            // (ORG4: a walk's next touches only the memory: a context with no objects and no process table)
+            let v = self.mem_only(|c| ksys::walks::walk_next_in(c, &mut walk));
             let v = match v {
                 kcore::mapwalk::WalkStep::Visit(v) => v,
                 kcore::mapwalk::WalkStep::NotYet => continue,
@@ -4874,10 +4878,7 @@ impl W {
             assert_eq!(held, vec![v.owner], "a visit holds its owner's space alone");
             owners.push(v.owner);
         }
-        let (held, _) = self.holding(ksys::SpaceNeed::None, |c| {
-            ksys::walks::walk_end_in(c, &walk)
-        });
-        assert!(held.is_empty(), "a walk's end holds no space");
+        self.mem_only(|c| ksys::walks::walk_end_in(c, &walk));
         owners
     }
 

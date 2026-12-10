@@ -263,7 +263,7 @@ fn teardown_settled() {
 #[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests`)
 pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
     let me = thread::current();
-    let held = thread::wait_deadline_registered(
+    let held = thread::wait_deadline_registered_held(
         done,
         || {
             TEARDOWN_WAITER.store(me, Ordering::Release);
@@ -388,6 +388,7 @@ fn drain_slice(process: &mut Process) -> Option<u64> {
             if let Some(end) = process.kernel_end.take() {
                 let _ = s
                     .ktable
+                    .owned_table()
                     .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
             }
             // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
@@ -397,11 +398,13 @@ fn drain_slice(process: &mut Process) -> Option<u64> {
             }) {
                 let _ = s
                     .ktable
+                    .owned_table()
                     .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
             }
             if let Some(end) = process.exc_channel.take() {
                 let _ = s
                     .ktable
+                    .owned_table()
                     .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
             }
             return Some(kcore::ipc::Kobjs::new(&s.reg, &mut s.sec).sweep_epoch());
@@ -923,6 +926,28 @@ pub(crate) fn job_of_thread(tid: Tid) -> Option<JobId> {
     })
 }
 
+/// `settle_handle_table` for a call that runs with no `OBJ0` (ORG4, A8): the caller's table cell and job from the call's context, the growth settled under its `HT`.
+#[inline(never)]
+pub(super) fn settle_handle_cell(
+    growth: Option<&kcore::handle::Growth>,
+    ht: &klock::htcell::HtCell,
+    job: JobId,
+) {
+    if growth.is_some_and(|g| !g.unsettled()) {
+        return;
+    }
+    // (the table's lock before the ledger's gate: the call that ran may hold it still, which `with_table_mut` goes by)
+    ht.with_table_mut(|t| {
+        let mut j_g = kmem::jobs();
+        let j = j_g.parts();
+        t.settle_growth(|n| {
+            j.jobs
+                .charge(job, kcore::job::Resource::KernelBytes, n)
+                .is_ok()
+        });
+    });
+}
+
 /// Charge the growth of the calling thread's handle table to its process's job (MM5; `HandleTable::settle_growth`): a job that cannot pay
 /// leaves the table unable to grow, so the calls that insert handles say QUOTA (OD188).
 pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
@@ -954,8 +979,26 @@ pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
 }
 
 /// The exit code the calling thread's process was told to die with (`process_kill`), if any.
+///
+/// Read with **no lock** (ORG4): the end word of the process's address-space cell, which the kill sets before it raises the attention word. A caller with
+/// the object lock open sees the same figure as `killed_in`.
 pub(super) fn killed_now() -> Option<i32> {
-    with_state(|s| killed_in(s))
+    let Some(pid) = own_pid() else {
+        // (a thread that has not been back to user mode has no binding to read: one that holds the object lock asks the thread table, as before)
+        return if !irq::enabled() && crate::bkl::held() {
+            with_state(|s| killed_in(s))
+        } else {
+            None
+        };
+    };
+    let was = irq::save_and_disable();
+    let code = {
+        let pin = klock::kdomain::pin();
+        // SAFETY: the caller is a thread of the process (`own_pid`), so the process is not torn down while this runs (`ProcHead::aspace`'s contract).
+        proc_head(pid, &pin).and_then(|h| unsafe { h.aspace() }.killed())
+    };
+    irq::restore(was);
+    code
 }
 
 /// `killed_now` for a caller that has the state open already.

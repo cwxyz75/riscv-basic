@@ -597,20 +597,20 @@ fn sum_harts(f: impl Fn(&crate::percpu::PerHart) -> u64) -> u64 {
 /// that ended (324), the live objects (325), the references the dying lists owe (326: pushed minus paid, the leak oracle with 366) and the shells outstanding (366), and
 /// whether a pass runs or is asked for (367). `None` for any other selector.
 #[inline(never)]
-pub fn stat(s: &UserState, which: u64) -> Option<u64> {
+pub fn stat(reg: &kcore::object::Registry<kcore::ipc::KObj>, which: u64) -> Option<u64> {
     Some(match which {
         320 => PASSES_BY_COLLECTOR.load(Ordering::Relaxed),
         321 => PASSES_BY_CALLERS.load(Ordering::Relaxed),
         322 => SLICES_BY_COLLECTOR.load(Ordering::Relaxed),
         323 => SLICES_BY_CALLERS.load(Ordering::Relaxed),
         324 => PASSES_ENDED.load(Ordering::Relaxed),
-        325 => s.reg.live() as u64,
+        325 => reg.live() as u64,
         // 326: the references the destructions begun have put on dying lists and no one has paid yet (ORG1: pushed minus paid; read with no lock, so it may be
         // torn by one step while calls run, and is 0 at rest); 366: the shells outstanding (a destroyed body kept in its slot until its references are paid and its
         // cleanup handed out: out of 325, the meter and the ledger, so only this shows one that no list holds any more); 367: 1 while a pass runs or is asked for
-        326 => s.reg.dying_owed().0,
-        366 => s.reg.dying_owed().1,
-        367 => u64::from(s.reg.sweep_active() || s.reg.pass_wanted()),
+        326 => reg.dying_owed().0,
+        366 => reg.dying_owed().1,
+        367 => u64::from(reg.sweep_active() || reg.pass_wanted()),
         328 => INSTRET_BY_COLLECTOR.load(Ordering::Relaxed),
         329 => REFUSAL_ASKS.load(Ordering::Relaxed),
         330 => LIFTS.load(Ordering::Relaxed),

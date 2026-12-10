@@ -164,35 +164,36 @@ impl WakeCell {
     }
 }
 
-/// A hart's spare answer for the hot calls (OSP4 part 3): touched only by its own hart with interrupts off, and only to take it out or put it back.
-pub struct AnswerCell(core::cell::UnsafeCell<Option<kcore::fbox::FBox<kcore::observe::Answer>>>);
+/// A hart's spare box of `T` (OSP4 part 3: the hot calls' answer; ORG4: a converted call's section): touched only by its own hart with interrupts off, and only
+/// to take it out or put it back.
+pub struct BoxCell<T>(core::cell::UnsafeCell<Option<kcore::fbox::FBox<T>>>);
+
+/// A hart's spare answer for the hot calls.
+pub type AnswerCell = BoxCell<kcore::observe::Answer>;
 
 // SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access.
-unsafe impl Sync for AnswerCell {}
+unsafe impl<T> Sync for BoxCell<T> {}
 
-impl AnswerCell {
-    const fn new() -> AnswerCell {
-        AnswerCell(core::cell::UnsafeCell::new(None))
+impl<T> BoxCell<T> {
+    const fn new() -> BoxCell<T> {
+        BoxCell(core::cell::UnsafeCell::new(None))
     }
 
-    /// Take this hart's answer out (`None`: a call that sleeps holds it). Interrupts must be off (checked).
-    pub fn take(&self) -> Option<kcore::fbox::FBox<kcore::observe::Answer>> {
+    /// Take this hart's box out (`None`: a call that sleeps holds it). Interrupts must be off (checked).
+    pub fn take(&self) -> Option<kcore::fbox::FBox<T>> {
         debug_assert!(
             !crate::arch::irq::enabled(),
-            "a hart's hot answer is used with interrupts on"
+            "a hart's spare box is used with interrupts on"
         );
         // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
         unsafe { (*self.0.get()).take() }
     }
 
-    /// Put an answer back if the hart has none; otherwise it is given back to the caller (to drop with no lock held).
-    pub fn put(
-        &self,
-        a: kcore::fbox::FBox<kcore::observe::Answer>,
-    ) -> Option<kcore::fbox::FBox<kcore::observe::Answer>> {
+    /// Put a box back if the hart has none; otherwise it is given back to the caller (to drop with no lock held).
+    pub fn put(&self, a: kcore::fbox::FBox<T>) -> Option<kcore::fbox::FBox<T>> {
         debug_assert!(
             !crate::arch::irq::enabled(),
-            "a hart's hot answer is used with interrupts on"
+            "a hart's spare box is used with interrupts on"
         );
         // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
         let slot = unsafe { &mut *self.0.get() };
@@ -304,6 +305,9 @@ pub struct PerHart {
     /// and never fitted again, so an interrupt allocates nothing (X8). Taken out for a fire and put back with what it collected; its wakes are made after the
     /// interrupt's locks (`user::deliver_wakes` at the end of the object lock's section, or at once when none is held), which empty it.
     pub irq_ans: AnswerCell,
+    /// The section a converted call collects its wakes, its removed-handle notes and its dying list in (ORG4: the calls that run with no `OBJ0`, `user::call`).
+    /// The call takes it out at its start and puts it back at its end, on whatever hart it ends.
+    pub cold_sec: BoxCell<kcore::observe::Section>,
     /// The longest hold of an object lock (`OBJ`, any instance; the outermost of a nested pair) on this hart since `debug_stat` 318 last read it, in
     /// the clock's units, and when the current hold began and how deep it is (OSP4 part 3: the suite's `a_big_message_is_copied_outside_the_lock`).
     pub obj_hold_max: AtomicU64,
@@ -586,6 +590,7 @@ impl PerHart {
             quiet_moved: AtomicBool::new(false),
             hot_ans: AnswerCell::new(),
             irq_ans: AnswerCell::new(),
+            cold_sec: BoxCell::new(),
             obj_hold_max: AtomicU64::new(0),
             obj_hold_at: AtomicU64::new(0),
             obj_hold_depth: AtomicU32::new(0),

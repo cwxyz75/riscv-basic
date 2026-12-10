@@ -107,6 +107,7 @@ OS_NOKILL_ELF  := target/os-fault-killipi/$(KERNEL_TARGET)/debug/kernel
 OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
 OS_NOCBZE_ELF := target/os-fault-cbze/$(KERNEL_TARGET)/debug/kernel
 OS_NOTHREADEND_ELF := target/os-fault-thread-end/$(KERNEL_TARGET)/debug/kernel
+OS_NOREGSECTION_ELF := target/os-fault-registry-section/$(KERNEL_TARGET)/debug/kernel
 OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
 OS_NOBOOST_ELF := target/os-fault-no-boost/$(KERNEL_TARGET)/debug/kernel
 OS_NOTICKARM_ELF := target/os-fault-no-tick-arm/$(KERNEL_TARGET)/debug/kernel
@@ -736,6 +737,9 @@ os-boot-test-smp-neg: kernel os-interactive
 	# ORG5: `leave` without its census path: the ends of the noise's processes are not on `thread_end`, whose takes of `OBJ0` fall below one per ended process
 	cd kernel && cargo build --features fault-census-no-thread-end --target-dir ../target/os-fault-thread-end
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOTHREADEND_ELF) incidental_work_has_its_own_paths
+	# ORG4: one converted call (`object_signals`) routed back through the object lock's section: the takes of `OBJ0` on it rise above zero
+	cd kernel && cargo build --features fault-registry-section --target-dir ../target/os-fault-registry-section
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGSECTION_ELF) registry_calls_take_no_global_lock
 	# ODV1: the device unit run at the tail of a call again (`cow_sync`): the takes of `AIA` and `IOMMU` rise on `channel_write`, `channel_read` and `vmo_read` beside the churn of domains and vectors
 	cd kernel && cargo build --features fault-deferred-on-tail --target-dir ../target/os-fault-deferred
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODEFERRED_ELF) device_teardown_is_off_other_calls

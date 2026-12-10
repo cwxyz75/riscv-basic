@@ -32,7 +32,7 @@ pub struct HtCell {
 }
 
 impl HtCell {
-    /// The table of process `pid` (0: the kernel's own), holding at most `limit` handles, whose slots the directory `dir` publishes. Allocates nothing.
+    /// The table of process `pid` (`u32::MAX`: the kernel's own, after every process's), holding at most `limit` handles, whose slots the directory `dir` publishes. Allocates nothing.
     pub fn new(pid: u64, limit: usize, growth: Arc<Growth>, dir: Arc<crate::htdir::Dir>) -> HtCell {
         let dir: Arc<dyn CellDir> = dir;
         let table = HandleTable::with_dir(limit, growth, dir.clone());

@@ -4,7 +4,7 @@
 //! Every function takes `me`, the calling process, and the state it acts on; `interrupted` and `killed` are the kernel's facts about the calling
 //! thread (a pending `thread_interrupt`, a kill), which the caller reads under the same lock.
 
-use crate::{Reply, UserState};
+use crate::{Handles, Reply, UserState};
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
 use abi::rights::Rights;
 use abi::status::Status;
@@ -34,10 +34,12 @@ pub struct ObjectWait {
 }
 
 /// `object_wait(handle, mask, deadline)`: the handle carries WAIT, and the mask is a non-empty set of waitable signals.
-pub fn object_wait_check(us: &UserState, me: u64, a: [u64; 6]) -> Result<ObjectWait, Status> {
+pub fn object_wait_check(
+    handles: &dyn kcore::hview::Lookup,
+    a: [u64; 6],
+) -> Result<ObjectWait, Status> {
     let (handle, deadline) = (Handle(a[0]), a[2]);
-    let p = us.procs.get(&me).ok_or(Status::BadState)?;
-    ipc::resolve_entry(&p.handles, handle, Rights::WAIT)?;
+    ipc::resolve_entry(handles, handle, Rights::WAIT)?;
     if a[1] > u64::from(u32::MAX) || a[1] == 0 || (a[1] as u32) & !abi::signals::WAITABLE != 0 {
         return Err(Status::InvalidArgs);
     }
@@ -46,12 +48,6 @@ pub fn object_wait_check(us: &UserState, me: u64, a: [u64; 6]) -> Result<ObjectW
         mask: a[1] as u32,
         deadline,
     })
-}
-
-/// The signal word of the process's handle (the error is BAD_HANDLE, WRONG_TYPE... as `signals_of` says; a handle that names nothing).
-pub fn signals_of(us: &UserState, me: u64, h: Handle) -> Result<u32, Status> {
-    let p = us.procs.get(&me).ok_or(Status::BadState)?;
-    ipc::signals_of(&us.reg, &p.handles, h)
 }
 
 /// How `object_wait` reports once the sleep is over: the signals seen (an error if the handle went away), whether the thread was interrupted
@@ -96,10 +92,10 @@ pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64, usi
 /// caller's handle table is only looked at (no `HT`). The number of records written (0: nothing ready).
 #[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX and rec at most PORT_PACKET_MAX_RECORD (checked by `port_wait_many_check`)
 pub fn port_poll_many<M: PhysMem>(
-    us: &mut UserState,
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &dyn kcore::hview::Lookup,
     space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     h: Handle,
     buf: u64,
     cap: usize,
@@ -111,18 +107,10 @@ pub fn port_poll_many<M: PhysMem>(
         Status::Retry => Status::Retry,
         _ => Status::InvalidArgs,
     })?;
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        procs,
-        ..
-    } = us;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     let mut out: Vec<ipc::PortItem> = Vec::new();
     ipc::port_poll_with(
         objs,
-        &p.handles,
+        handles,
         h,
         (cap, rec >= abi::limits::PORT_PACKET_BYTES),
         &mut out,
@@ -925,41 +913,46 @@ fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-/// `channel_call(channel, record)`, the request half (`caller` is the calling thread's id): read the record, check it, and send the request. `Err` is the call's result (nothing was
-/// sent unless the error came after the send, which none does). `interrupted` is whether a `thread_interrupt` is pending (it ends the call before
-/// anything is sent, so a retry sends one request, not two) and is taken here.
+/// `channel_call(channel, record)`, the request half (`caller` is the calling thread's id, `call` the call's id): read the record, check it, and send the request. `Err`
+/// is the call's result (nothing was sent unless the error came after the send, which none does). `interrupted` is whether a `thread_interrupt` is pending (it ends the
+/// call before anything is sent, so a retry sends one request, not two) and is taken here. The caller's table is the one the call holds (`HT`).
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked first, so nhandles * 4 is small; the record read is of fixed size
 pub fn channel_call_send<M: PhysMem>(
-    us: &mut UserState,
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    me: u64,
-    caller: u64,
+    (caller, call): (u64, u64),
     a: [u64; 6],
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
-    channel_call_send_staged(us, (space, mem), me, caller, a, None, take_interrupt)
+    channel_call_send_staged(
+        objs,
+        handles,
+        (space, mem),
+        (caller, call),
+        a,
+        None,
+        take_interrupt,
+    )
 }
 
 /// `channel_call_send` with the request's bytes and handle words already copied in by the caller before it took the object lock (T215): `staged` is used in place
 /// of the two copies (the record is read here as always, so every check and its order are unchanged).
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: as `channel_call_send`
 pub fn channel_call_send_staged<M: PhysMem>(
-    us: &mut UserState,
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    me: u64,
-    caller: u64,
+    (caller, call): (u64, u64),
     a: [u64; 6],
     staged: Option<crate::Staged>,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
-    if !us.procs.contains_key(&me) {
-        return Err(Status::BadState);
-    }
     let r = call_record(space, mem, a[1])?;
     call_send_record(
-        us,
+        (objs, handles),
         (space, mem),
-        (me, caller),
+        (caller, call),
         (a, &r),
         staged,
         take_interrupt,
@@ -969,62 +962,58 @@ pub fn channel_call_send_staged<M: PhysMem>(
 /// `channel_call_send_staged` once the record is read: the interrupt check, then the send. A frame of its own (KT13).
 #[inline(never)]
 fn call_send_record<M: PhysMem>(
-    us: &mut UserState,
+    (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    (me, caller): (u64, u64),
+    (caller, call): (u64, u64),
     (a, r): ([u64; 6], &CallRecord),
     staged: Option<crate::Staged>,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
     let ch = Handle(a[0]);
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        procs,
-        next_call,
-        ..
-    } = us;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     // An interrupt already pending ends the call before anything is sent (a retry then sends one request, not two).
     if r.deadline != 0 && take_interrupt() {
         return Err(Status::Interrupted);
     }
-    call_send((objs, next_call), (p, space), mem, (ch, caller), r, staged)
+    call_send((objs, handles), space, mem, (ch, caller, call), r, staged)
 }
 
 /// Send `channel_call`'s request (after the record and the interrupt check): the rights, the bytes and handle words, the call's id, and the
 /// write; then the caller is marked in a call. A frame of its own (KT13).
 #[inline(never)]
 fn call_send<M: PhysMem>(
-    (objs, next_call): (&mut ipc::Kobjs, &mut u64),
-    (p, space): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
+    (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    (ch, caller): (Handle, u64),
+    (ch, caller, call): (Handle, u64, u64),
     r: &CallRecord,
     staged: Option<crate::Staged>,
 ) -> Result<Call, Status> {
-    call_rights(objs, &p.handles, ch)?;
-    let (_call, txid) = call_write(objs, (p, space), mem, (ch, caller), r, staged, next_call)?;
+    call_rights(objs, &*handles, ch)?;
+    let txid = call_write((objs, handles), space, mem, (ch, caller, call), r, staged)?;
     // (from here until the call ends, a server that reads the request lends it the caller's priority: L22, by the donation graph's own call record)
     Ok(call_of(ch, txid, r))
 }
 
-/// The request of `call_send`, made (`call_message`) and written on `ch` (`send_call`): the call's id and its transaction id (the request's
-/// first four bytes). A frame of its own (KT13).
+/// The request of `call_send`, made (`call_message`) and written on `ch` (`send_call`): its transaction id (the request's first four bytes). A frame of its own (KT13).
 #[inline(never)]
 fn call_write<M: PhysMem>(
-    objs: &mut ipc::Kobjs,
-    (p, space): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
+    (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    (ch, caller): (Handle, u64),
+    (ch, caller, call): (Handle, u64, u64),
     r: &CallRecord,
     staged: Option<crate::Staged>,
-    next_call: &mut u64,
-) -> Result<(u64, u32), Status> {
-    let (data, raw, call) = call_message(space, mem, r, staged, next_call)?;
-    send_call(objs, p, mem.ledger(), ch, (&data, &raw), (caller, call))?;
-    Ok((call, le32(&data, 0)))
+) -> Result<u32, Status> {
+    let (data, raw) = call_message(space, mem, r, staged)?;
+    send_call(
+        objs,
+        handles,
+        mem.ledger(),
+        ch,
+        (&data, &raw),
+        (caller, call),
+    )?;
+    Ok(le32(&data, 0))
 }
 
 /// The call a sent request waits on: its channel, its transaction id and where its reply goes.
@@ -1099,20 +1088,17 @@ fn call_rights(
     Ok(())
 }
 
-/// The request's bytes and handle words (`call_bytes`, `call_handle_words`), and the call's id, taken between them. A frame of its own (KT13).
+/// The request's bytes and handle words (`call_bytes`, `call_handle_words`). A frame of its own (KT13).
 #[inline(never)]
 fn call_message<M: PhysMem>(
     space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     staged: Option<crate::Staged>,
-    next_call: &mut u64,
-) -> Result<(Vec<u8>, Vec<u8>, u64), Status> {
+) -> Result<(Vec<u8>, Vec<u8>), Status> {
     let (data, raw) = call_bytes(space, mem, r, staged)?;
-    let call = *next_call;
-    *next_call = next_call.wrapping_add(1);
     let raw = call_handle_words(space, mem, r, raw)?;
-    Ok((data, raw, call))
+    Ok((data, raw))
 }
 
 /// The request's bytes, and its handle words when the caller staged them (T215: used when they are what the record says), else copied in now
@@ -1156,7 +1142,7 @@ fn call_handle_words<M: PhysMem>(
 #[inline(never)]
 fn send_call(
     objs: &mut ipc::Kobjs,
-    p: &mut crate::Process,
+    handles: &mut Handles,
     jobs: &mut dyn JobsAt,
     ch: Handle,
     (data, raw): (&[u8], &[u8]),
@@ -1164,7 +1150,7 @@ fn send_call(
 ) -> Result<(), Status> {
     ipc::channel_write_from(
         objs,
-        p.handles.held_mut(),
+        handles.table(),
         ch,
         data,
         &crate::handle_list(raw)?,
@@ -1174,19 +1160,21 @@ fn send_call(
     Ok(())
 }
 
-/// The test that ends a call's sleep: the thread was killed or interrupted, or a reply with its transaction id (or the peer closing) is there.
-/// A thread that is not a user thread, or a process that is gone, ends it too.
-pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) -> bool {
-    let Some(p) = us.procs.get(&me) else {
-        return true;
-    };
-    if p.killed.is_some() || interrupted {
+/// The test that ends a call's sleep: the thread was killed or interrupted, or a reply with its transaction id (or the peer closing) is there. `table` is the
+/// caller's table with its lock held by the look (the peek reads the table's room, which only its writer knows).
+pub fn channel_call_ready(
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
+    table: &kcore::handle::HandleTable,
+    c: &Call,
+    ended: bool,
+) -> bool {
+    if ended {
         return true;
     }
     !matches!(
         ipc::channel_peek(
-            &us.reg,
-            p.handles.held_ref(),
+            reg,
+            table,
             c.ch,
             Some(c.txid),
             c.rd_max_bytes,
@@ -1197,26 +1185,32 @@ pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) 
 }
 
 /// Whether `channel_call`'s reply half waits again after reply `r` (OSP4 part 3, review m4 and re-review A1): only for nothing to take (TIMED_OUT from
-/// the take, which a held reply or a reply taken between the wait's look and the take also gives) before the deadline, and only while the caller's
-/// process lives and is not killed. A killed or ending process (`killed`, which also ends the wait at once: `channel_call_ready`) gets the TIMED_OUT
-/// and leaves the call, as before the review: waiting again would loop for ever with no reply coming.
-pub fn channel_call_waits_again(us: &UserState, me: u64, c: &Call, r: &Reply, now_ns: u64) -> bool {
-    matches!(r, Err((Status::TimedOut, ..)))
-        && now_ns < c.deadline
-        && us.procs.get(&me).is_some_and(|p| p.killed.is_none())
+/// the take, which a held reply or a reply taken between the wait's look and the take also gives) before the deadline, and only while the caller is not killed.
+/// A killed or ending process (`killed`, which also ends the wait at once: `channel_call_ready`) gets the TIMED_OUT and leaves the call, as before the review:
+/// waiting again would loop for ever with no reply coming.
+pub fn channel_call_waits_again(killed: bool, c: &Call, r: &Reply, now_ns: u64) -> bool {
+    matches!(r, Err((Status::TimedOut, ..))) && now_ns < c.deadline && !killed
 }
 
 /// `channel_call`, the reply half: copy out the reply with the call's transaction id and then take it (peek, copy, commit, OD161: the destinations
 /// are checked first and a failed copy takes nothing, so the reply stays queued), or report TIMED_OUT, BUFFER_TOO_SMALL... An interrupt that ended
 /// the wait reports INTERRUPTED (the request stays queued).
 pub fn channel_call_reply<M: PhysMem>(
-    us: &mut UserState,
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    me: u64,
     c: &Call,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Reply {
-    channel_call_reply_deferred(us, (space, mem), me, c, &mut None, false, take_interrupt)
+    channel_call_reply_deferred(
+        objs,
+        handles,
+        (space, mem),
+        c,
+        &mut None,
+        false,
+        take_interrupt,
+    )
 }
 
 /// `channel_call_reply` that, when `defer_out` is set and the reply is `OUTSIDE_COPY_MIN` bytes or more, leaves the reply claimed in `deferred`
@@ -1224,25 +1218,15 @@ pub fn channel_call_reply<M: PhysMem>(
 /// copied, nothing is taken yet.
 #[allow(clippy::too_many_arguments)]
 pub fn channel_call_reply_deferred<M: PhysMem>(
-    us: &mut UserState,
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    me: u64,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
     defer_out: bool,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Reply {
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        procs,
-        ..
-    } = us;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let Some(p) = procs.get_mut(&me) else {
-        return fail(Status::BadState);
-    };
-    let out = call_reply_read(objs, (p, space), mem, c, deferred, defer_out);
+    let out = call_reply_read(objs, handles, space, mem, c, deferred, defer_out);
     match out {
         Err((Status::TimedOut, ..)) if c.deadline != 0 && take_interrupt() => {
             fail(Status::Interrupted)
@@ -1258,16 +1242,16 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
 #[inline(never)]
 fn call_reply_read<M: PhysMem>(
     objs: &mut ipc::Kobjs,
-    (p, pa): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
+    handles: &mut Handles,
+    pa: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
     defer_out: bool,
 ) -> Reply {
-    let ph = p.handles.held_mut();
     match crate::read_message(
         objs,
-        ph,
+        handles.table(),
         pa,
         mem,
         c.ch,

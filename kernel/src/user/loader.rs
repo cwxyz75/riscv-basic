@@ -152,7 +152,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             .then(|| {
                 ipc::process_object_create_own_in(
                     &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                    &mut s.ktable,
+                    s.ktable.owned_table(),
                     false,
                     &mut ipc::Quota::new(
                         &mut crate::kmem::lazy_jobs(),
@@ -229,7 +229,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     let made = with_state(|s| -> bool {
         let Ok((kernel_end, process_end)) = ipc::channel_create_in(
             &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-            &mut s.ktable,
+            s.ktable.owned_table(),
             &mut ipc::Quota::new(
                 &mut crate::kmem::lazy_jobs(),
                 kcore::job::Payer::unpoliced(JobId::ROOT),
@@ -243,6 +243,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 ) {
                     let _ = s
                         .ktable
+                        .owned_table()
                         .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
                 }
             }
@@ -250,6 +251,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         };
         let entry = s
             .ktable
+            .owned_table()
             .remove_for_transfer(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), process_end)
             .expect("a fresh handle can be transferred");
         // (the table is the process's own, a local no one else can reach yet: no lock)

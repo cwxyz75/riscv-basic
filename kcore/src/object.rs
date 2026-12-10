@@ -2185,6 +2185,25 @@ impl<T: Object> Registry<T> {
         self.shared.ipc_cap()
     }
 
+    /// Set the object cap to `new` unless that is below the objects live and promised, read in the compare-and-swap loop (P26: a cap lowered under objects that
+    /// exist would admit nothing and strand the promises); the cap it replaced, or the one that stands when `new` was refused. The test kernels' row that takes a
+    /// creating call to the cap with few objects (`debug_stat` 327).
+    pub fn set_cap_checked(&self, new: usize) -> usize {
+        let mut old = self.shared.cap.load(SeqCst);
+        loop {
+            if new < self.shared.admitted() {
+                return old;
+            }
+            match self.shared.cap.compare_exchange(old, new, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.shared.clamp_threshold();
+                    return old;
+                }
+                Err(now) => old = now,
+            }
+        }
+    }
+
     /// Set the backstops (PL8, at boot, before objects exist in numbers): the tables grow as objects are made (`reserve_one`), so a large cap
     /// reserves nothing.
     pub fn set_caps(&self, objects: usize, ipc_bytes: usize) {

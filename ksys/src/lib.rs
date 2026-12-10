@@ -25,7 +25,9 @@ mod create;
 mod handles;
 pub use handles::{call_tables, reads_handles_only, Handles, TableNeed};
 mod info;
-pub use info::{info_record, object_get_info_in, InfoCtx, SchedReading};
+pub use info::{
+    info_record, object_get_info_in, object_set_name_in, InfoCtx, NameCtx, SchedReading,
+};
 pub mod iodomain;
 mod job;
 mod lifecycle;
@@ -50,7 +52,7 @@ pub use create::{
     process_create, process_create_build, process_create_charge, process_create_publish,
     process_create_unbuilt, CreateBuilt,
 };
-pub use walks::{copy_sync_all, VmoWalk, WalkEnd};
+pub use walks::{copy_sync_all, MemCtx, VmoWalk, WalkEnd, WithMem};
 pub mod exception;
 pub use job::{job_call, job_ledger_call, job_object_destroyed, job_status, process_left_job};
 pub use lifecycle::{
@@ -96,8 +98,8 @@ pub use wait::{
     futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
     futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
     futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report,
-    pi_lock_rechecking, port_poll_many, port_wait_many_check, port_wait_many_report, signals_of,
-    Call, FutexCheck, FutexFlags, FutexWord, ObjectWait, PiTry, PiWord, RequeueWord, WakeArgs,
+    pi_lock_rechecking, port_poll_many, port_wait_many_check, port_wait_many_report, Call,
+    FutexCheck, FutexFlags, FutexWord, ObjectWait, PiTry, PiWord, RequeueWord, WakeArgs,
     PI_RECHECKS,
 };
 
@@ -323,6 +325,8 @@ pub enum LedgerCall {
     StagedWrite { channel: bool, st: Staged },
     /// `job_set_nonpaged` (the syscall number): the ledger set, no user memory.
     Job(usize),
+    /// `memory_pressure_create` (ORG4): a pressure object charged to the caller's job (or the one the call names), for a holder of the root resource.
+    Pressure,
 }
 
 /// The ledger call `n` is, with the bytes the caller staged for a write; `None` when `n` is not one (the call needs memory, or is not this
@@ -344,6 +348,7 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
         (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
         (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
         (nr::JOB_SET_NONPAGED, _) => Some(LedgerCall::Job(n)),
+        (nr::MEMORY_PRESSURE_CREATE, _) => Some(LedgerCall::Pressure),
         _ => None,
     }
 }
@@ -361,6 +366,7 @@ pub fn ledger_call(call: LedgerCall, a: [u64; 6], c: &mut JobCtx<'_>) -> Reply {
             status_reply(socket_write_staged(a, c, st).map(|n| (Some(n as u64), None)))
         }
         LedgerCall::Job(n) => job::job_ledger_call(n, a, c),
+        LedgerCall::Pressure => ipc_pressure(a, c),
     }
 }
 
@@ -451,6 +457,31 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
             _ => ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None)),
         };
     status_reply(r)
+}
+
+/// `memory_pressure_create(resource, job)` (AC4, OD253; ORG4: over the caller's context with no `OBJ0`, as the other creations): the root resource's MANAGE right
+/// (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the job that pays and its policy, then the object. Nothing changes on an error.
+#[inline(never)]
+fn ipc_pressure(a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
+    if let Err(e) = ipc::resource_of(&c.o.objs, &c.o.handles, h(a, 0)) {
+        return fail(e);
+    }
+    let payer = match payer_admit(
+        &c.o.objs,
+        &c.o.handles,
+        c.o.job,
+        c.jobs,
+        (a[1], abi::deny::PRESSURE),
+    ) {
+        Ok(j) => j,
+        Err(e) => return fail(e),
+    };
+    let level = c.jobs.at(|j| j.pressure_shown());
+    let mut quota = ipc::Quota::new(c.jobs, payer);
+    status_reply(
+        ipc::pressure_object_create_in(&mut c.o.objs, c.o.handles.table(), level, &mut quota)
+            .map(|x| (Some(x.0), None)),
+    )
 }
 
 /// `timer_set(timer, ptr, size)` (OF1, OF2): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without SET), then the versioned record (`abi::timer`:

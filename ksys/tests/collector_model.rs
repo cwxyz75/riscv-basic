@@ -74,7 +74,7 @@ struct Model {
 /// of a pass, as in the kernel (the teardown took the process out of the process table), but whose objects are held until the drain lets them go: not garbage yet).
 fn reachable(m: &Model, with_dying: bool) -> BTreeSet<ObjId> {
     let mut seen = BTreeSet::new();
-    let mut work: Vec<ObjId> = m.us.ktable.objects().collect();
+    let mut work: Vec<ObjId> = m.us.ktable.with_table(|t| t.objects().collect());
     if with_dying {
         for d in &m.dying {
             if d.mark.is_none() {
@@ -130,7 +130,8 @@ impl Model {
     /// The bound on one pass's slices: its graph at the end (the slots it passed and the tables it scanned) over the budget, for marking, for freeing, and for the
     /// references the freeing left owed, with a few for the roots' own slices. Churn changes none of it.
     fn bound(&self) -> u64 {
-        let slots = self.us.reg.slot_count() as u64 + self.us.ktable.slot_count() as u64;
+        let slots =
+            self.us.reg.slot_count() as u64 + self.us.ktable.with_table(|t| t.slot_count()) as u64;
         6 * slots / self.budget as u64 + 24
     }
 
@@ -198,17 +199,22 @@ impl Model {
                 let slices = self.col.slice_count();
                 let _ = event_create(
                     &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                    &mut self.us.ktable,
+                    self.us.ktable.owned_table(),
                 );
                 if let Ok((x, y)) = channel_create(
                     &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                    &mut self.us.ktable,
+                    self.us.ktable.owned_table(),
                 ) {
-                    let other = self.us.ktable.handle_values().find(|&h| h != x && h != y);
+                    let other = self
+                        .us
+                        .ktable
+                        .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                        .into_iter()
+                        .find(|&h| h != x && h != y);
                     if let Some(h) = other {
                         let _ = channel_write(
                             &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                            &mut self.us.ktable,
+                            self.us.ktable.owned_table(),
                             x,
                             b"",
                             &[h],
@@ -216,7 +222,7 @@ impl Model {
                     }
                     let _ = channel_read(
                         &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                        &mut self.us.ktable,
+                        self.us.ktable.owned_table(),
                         y,
                         8,
                         4,
@@ -229,10 +235,15 @@ impl Model {
                     "a creation with room did sweep work"
                 );
                 // some handles go
-                let vals: Vec<_> = self.us.ktable.handle_values().collect();
+                let vals: Vec<_> = self
+                    .us
+                    .ktable
+                    .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                    .into_iter()
+                    .collect();
                 if vals.len() > 12 {
                     for &h in vals.iter().take(8) {
-                        let _ = self.us.ktable.close(
+                        let _ = self.us.ktable.owned_table().close(
                             &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                             h,
                         );
@@ -241,10 +252,16 @@ impl Model {
             }
             // a garbage maker
             2 | 3 => {
-                let before: BTreeSet<u64> = self.us.ktable.handle_values().map(|h| h.0).collect();
+                let before: BTreeSet<u64> = self
+                    .us
+                    .ktable
+                    .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                    .into_iter()
+                    .map(|h| h.0)
+                    .collect();
                 if cycle(
                     &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                    &mut self.us.ktable,
+                    self.us.ktable.owned_table(),
                 )
                 .is_some()
                 {
@@ -252,7 +269,8 @@ impl Model {
                     let mine: Vec<abi::Handle> = self
                         .us
                         .ktable
-                        .handle_values()
+                        .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                        .into_iter()
                         .filter(|h| !before.contains(&h.0))
                         .collect();
                     self.held.push(mine);
@@ -260,16 +278,16 @@ impl Model {
             }
             // a garbage maker lets go of its handles
             4 => {
-                if self.us.ktable.len() < self.hoard_to {
+                if self.us.ktable.with_table(|t| t.len()) < self.hoard_to {
                     let _ = event_create(
                         &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-                        &mut self.us.ktable,
+                        self.us.ktable.owned_table(),
                     );
                 }
                 if !self.held.is_empty() {
                     let i = rng.below(self.held.len() as u64) as usize;
                     for h in self.held.swap_remove(i) {
-                        let _ = self.us.ktable.close(
+                        let _ = self.us.ktable.owned_table().close(
                             &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                             h,
                         );
@@ -448,7 +466,7 @@ impl Model {
         }
         while event_create(
             &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-            &mut self.us.ktable,
+            self.us.ktable.owned_table(),
         )
         .is_ok()
         {}
@@ -704,22 +722,29 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
     {
         let mut n = 0;
         while !kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec).overdue() && n < 400 {
-            let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
+            let before: BTreeSet<u64> =
+                m.us.ktable
+                    .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                    .into_iter()
+                    .map(|h| h.0)
+                    .collect();
             if cycle(
                 &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-                &mut m.us.ktable,
+                m.us.ktable.owned_table(),
             )
             .is_some()
             {
                 m.after_create();
                 let mine: Vec<abi::Handle> =
                     m.us.ktable
-                        .handle_values()
+                        .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                        .into_iter()
                         .filter(|h| !before.contains(&h.0))
                         .collect();
                 for h in mine {
                     let _ =
                         m.us.ktable
+                            .owned_table()
                             .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
                 }
             }
@@ -738,22 +763,29 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
         );
     }
     for _ in 0..(if cfg!(miri) { 400u32 } else { 4000 }) {
-        let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
+        let before: BTreeSet<u64> =
+            m.us.ktable
+                .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                .into_iter()
+                .map(|h| h.0)
+                .collect();
         if cycle(
             &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-            &mut m.us.ktable,
+            m.us.ktable.owned_table(),
         )
         .is_some()
         {
             m.after_create();
             let mine: Vec<abi::Handle> =
                 m.us.ktable
-                    .handle_values()
+                    .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                    .into_iter()
                     .filter(|h| !before.contains(&h.0))
                     .collect();
             for h in mine {
                 let _ =
                     m.us.ktable
+                        .owned_table()
                         .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
             }
         }
@@ -791,22 +823,29 @@ fn many_live_objects_do_not_hold_back_the_collection_of_cycles() {
     let base = m.us.reg.live();
     let mut most = 0;
     for _ in 0..(if cfg!(miri) { 400u32 } else { 4000 }) {
-        let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
+        let before: BTreeSet<u64> =
+            m.us.ktable
+                .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                .into_iter()
+                .map(|h| h.0)
+                .collect();
         if cycle(
             &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-            &mut m.us.ktable,
+            m.us.ktable.owned_table(),
         )
         .is_some()
         {
             m.after_create();
             let mine: Vec<abi::Handle> =
                 m.us.ktable
-                    .handle_values()
+                    .with_table(|t| t.handle_values().collect::<Vec<_>>())
+                    .into_iter()
                     .filter(|h| !before.contains(&h.0))
                     .collect();
             for h in mine {
                 let _ =
                     m.us.ktable
+                        .owned_table()
                         .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
             }
         }
@@ -848,20 +887,27 @@ use kcore::pressure::Level;
 /// A model in which garbage may exist: a cycle was made and its handles closed (the events a pass has not seen), with no pass begun.
 fn with_garbage() -> Model {
     let mut m = Model::new(100_000, 16);
-    let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
+    let before: BTreeSet<u64> =
+        m.us.ktable
+            .with_table(|t| t.handle_values().collect::<Vec<_>>())
+            .into_iter()
+            .map(|h| h.0)
+            .collect();
     cycle(
         &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-        &mut m.us.ktable,
+        m.us.ktable.owned_table(),
     )
     .unwrap();
     let mine: Vec<abi::Handle> =
         m.us.ktable
-            .handle_values()
+            .with_table(|t| t.handle_values().collect::<Vec<_>>())
+            .into_iter()
             .filter(|h| !before.contains(&h.0))
             .collect();
     for h in mine {
         let _ =
             m.us.ktable
+                .owned_table()
                 .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
     }
     assert!(kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec).garbage_possible());
@@ -893,11 +939,12 @@ fn a_close_under_memory_pressure_is_the_full_paths_and_asks_for_a_pass() {
     settle(&mut m);
     let e = event_create(
         &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-        &mut m.us.ktable,
+        m.us.ktable.owned_table(),
     )
     .unwrap();
     let d =
         m.us.ktable
+            .owned_table()
             .duplicate(
                 &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
                 e,
@@ -917,6 +964,7 @@ fn a_close_under_memory_pressure_is_the_full_paths_and_asks_for_a_pass() {
     }
     // the full path's close of one handle of two: the object lives on, its reference went
     m.us.ktable
+        .owned_table()
         .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), d)
         .unwrap();
     assert!(
@@ -934,6 +982,7 @@ fn a_close_under_memory_pressure_is_the_full_paths_and_asks_for_a_pass() {
     assert!(kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec).pass_wanted());
     settle(&mut m);
     m.us.ktable
+        .owned_table()
         .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), e)
         .unwrap();
     settle(&mut m);
@@ -1018,11 +1067,12 @@ fn memory_pressure_asks_for_a_pass_and_critical_lifts_the_collector() {
 fn idle_event(m: &mut Model) {
     let h = event_create(
         &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-        &mut m.us.ktable,
+        m.us.ktable.owned_table(),
     )
     .unwrap();
     let d =
         m.us.ktable
+            .owned_table()
             .duplicate(
                 &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
                 h,
@@ -1031,6 +1081,7 @@ fn idle_event(m: &mut Model) {
             .unwrap();
     let _ =
         m.us.ktable
+            .owned_table()
             .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), d);
     // (a reference dropped while the object lives on)
 }
@@ -1093,20 +1144,27 @@ fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
     );
     assert!(!kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec).lift_wanted(Level::Normal));
     // a pass that frees something earns it back
-    let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
+    let before: BTreeSet<u64> =
+        m.us.ktable
+            .with_table(|t| t.handle_values().collect::<Vec<_>>())
+            .into_iter()
+            .map(|h| h.0)
+            .collect();
     cycle(
         &mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec),
-        &mut m.us.ktable,
+        m.us.ktable.owned_table(),
     )
     .unwrap();
     let mine: Vec<abi::Handle> =
         m.us.ktable
-            .handle_values()
+            .with_table(|t| t.handle_values().collect::<Vec<_>>())
+            .into_iter()
             .filter(|h| !before.contains(&h.0))
             .collect();
     for h in mine {
         let _ =
             m.us.ktable
+                .owned_table()
                 .close(&mut kcore::ipc::Kobjs::new(&m.us.reg, &mut m.us.sec), h);
     }
     settle(&mut m);

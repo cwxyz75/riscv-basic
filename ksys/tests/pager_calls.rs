@@ -5,6 +5,7 @@ use abi::status::Status;
 use abi::Handle;
 use kcore::aspace::{AddressSpace, PagerNeed, Vmos};
 use kcore::frame::FrameDb;
+use kcore::hview::Lookup;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Jobs};
 use kcore::pagetable::PageTable;
