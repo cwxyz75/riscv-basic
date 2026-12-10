@@ -1592,7 +1592,7 @@ fn a_create_refused_for_quota_while_a_vector_charge_is_not_yet_credited_waits_fo
         h.vecs.settling() > 0,
         "the vector's identity waits for its hart"
     );
-    // (the job's limit leaves room for a domain only once the vector's charge, not yet credited, is given back: another thread holds the rest)
+    // (the job's limit leaves room for a domain only once the vector's charge, not yet credited, is given back: another thread took the rest: the limit is lowered here)
     assert!(
         h.kernel_bytes(h.job_of(job)) > 0,
         "the vector's charge is still held"

@@ -635,7 +635,14 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
             }
         });
         if store_waits {
-            // (a destruction in progress is finite: no bound)
+            // (a destruction of the device's own slot is finite: no bound. A quota or a memory refusal waits for any destruction in progress, which another job's churn can
+            // keep going, and the create's own failure after its domain was made can itself end one: the waits count with the looks again, and the refusal stands at the bound)
+            if s != Status::BadState {
+                if moved_tries >= MOVED_RETRIES {
+                    break r;
+                }
+                moved_tries = moved_tries.saturating_add(1);
+            }
             e.queue_device_work();
             e.wait_device_completion(seen, u64::MAX);
             continue;
