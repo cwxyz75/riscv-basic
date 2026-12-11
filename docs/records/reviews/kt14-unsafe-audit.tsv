@@ -466,3 +466,4 @@ kernel/src/arch/riscv64/aia.rs	8278e7431938	ok	run_source_moves (ODV2): as reque
 kernel/src/arch/riscv64/aia.rs	8941b1298c43	ok	move_here (ODV2): SRC_WANT is written once by discover at boot and only read after; the words in it are atomics
 kernel/src/arch/riscv64/aia.rs	aecff3bc2057	ok	src_wants: SRC_WANTS is written once by discover at boot and only read after; `Wants` is atomics (ODV2 review)
 kernel/src/arch/riscv64/aia.rs	90c2b062f9b4	ok	discover: as the blocks before it (one hart, before any reader); now also the source requests `Wants` (ODV2 review)
+kernel/src/vmofam.rs	aecfa9288c8c	ok	ODV3: the pointer is from Arc::into_raw of the machine DMA budget, stored once by init and never freed (the strong count is never lowered to zero by this code: every Arc made here is dropped to its own count), so it is valid and aligned; the count is raised before the new Arc is made from the pointer

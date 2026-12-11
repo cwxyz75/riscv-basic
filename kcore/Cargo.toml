@@ -22,6 +22,10 @@ fault-obs-stack-no-tag = []
 # ... and the port bind's check of the key in a take of its own before the one that makes the binding (`port_concurrency`, shuttle).
 fault-bind-check-apart = []
 fault-deferred-look-first = []
+# ODV3's negative controls: a source's creator that makes no claim and a burial that clears the word before it ends the route (`irqown_claim`, loom, must fail),
+# and a family's DMA share taken from a snapshot of the machine's total instead of one reservation (`dma_budget`, loom, must fail)
+fault-irqown-no-claim = []
+fault-dma-share-snapshot = []
 # ODV2's negative controls: a vector's notice in three takes of the object's lock (`iovec_notice_loom`, loom and shuttle, must fail), and a fault read's clear that
 # ignores a raise that came after its look at the ring (`iodomain_fault_seq` must fail)
 fault-notice-split-takes = []

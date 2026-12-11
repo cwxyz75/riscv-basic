@@ -96,10 +96,6 @@ pub struct UserState {
     /// empty without a controller) and never grown, so no syscall allocates here. A word per source read by the external-interrupt path with no lock
     /// (OSP5 item 4, `kcore::irqown`); the kernel keeps a share for that path.
     pub irq_owners: alloc::sync::Arc<kcore::irqown::IrqOwners>,
-    /// The kernel's one retained copy of the device tree (T342, OD305): the VMO store id of a read-only VMO made once at boot (the firmware's seeds zeroed, its
-    /// pages charged to the root job, the kernel's own reference held for good), and the tree's length in bytes. `resource_dtb` makes an object over this
-    /// VMO with a reference of its own and copies nothing. `None`: the machine gave the kernel no tree, or there was no memory for the copy at boot.
-    pub dtb_vmo: Option<(u64, u64)>,
     /// The root job's one object (JBO1, OD336 (1)): made once at boot (`crate::roots::make_root_job`), its creating reference the kernel's for good, and
     /// given to each program it starts as a new handle (`crate::roots::give_root_job`). A root of every whole-graph sweep. `None` until made (and in the
     /// host worlds that make none).
@@ -339,7 +335,6 @@ impl UserState {
             )),
             backstops: kcore::limits::Backstops::DEFAULT,
             irq_owners: alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(0)),
-            dtb_vmo: None,
             root_job: None,
             job_heads: alloc::sync::Arc::new(kcore::jobhead::JobHeads::new()),
             line: String::new(),

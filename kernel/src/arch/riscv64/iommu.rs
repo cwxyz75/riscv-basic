@@ -508,10 +508,21 @@ pub fn stat(which: u64) -> u64 {
 
 // ---- device domains (IOMMU6) -----------------------------------------------------------------------------------------------
 
-/// This machine under the device-domain calls (`ksys::iodomain::IoEnv`): each lock a closure, the clock, the console.
-struct Kenv;
+/// This machine under the device-domain calls (`ksys::iodomain::IoEnv`): each lock a closure, the clock, the console. `cx` is the running call's context (ODV3: the
+/// calls run with no `OBJ0`, over the registry with the call's section and the caller's table cell); with none (the worker, a hart's evacuation) the sections that
+/// need a caller answer `None`, and the interrupt side runs with no objects.
+struct Kenv<'a> {
+    cx: Option<crate::user::DevCx<'a>>,
+}
 
-impl Kenv {
+impl Kenv<'static> {
+    /// No call: the machine's own work.
+    fn none() -> Kenv<'static> {
+        Kenv { cx: None }
+    }
+}
+
+impl Kenv<'_> {
     /// `IOMMU` and the register page. Present after `init` (no call reaches here before user mode, which starts after it).
     #[allow(clippy::expect_used)] // INVARIANT: `init` filled the state and the tree names the register page before any process runs
     fn locked<T>(f: impl FnOnce(&mut IoDomains, &mut Mmio) -> T) -> T {
@@ -522,20 +533,23 @@ impl Kenv {
     }
 }
 
-impl ksys::iodomain::IoEnv for Kenv {
+impl ksys::iodomain::IoEnv for Kenv<'_> {
     type M = crate::kmem::DirectMap;
     type P = Direct;
     type R = Mmio;
     fn obj<T>(&mut self, f: impl FnOnce(ksys::iodomain::IoObj<'_, Self::M>) -> T) -> Option<T> {
-        crate::user::with_caller(|objs, handles, job| {
+        let cx = self.cx.as_mut()?;
+        let (objs, ht, job) = cx.parts();
+        // (`HT` first, then the objects' own locks and the memory locks inside it: no `OBJ0`, ODV3)
+        Some(ht.with_table_mut(|handles| {
             let mut mem = crate::vmofam::Session::call();
             f(ksys::iodomain::IoObj {
-                objs: objs.reborrow(),
+                objs,
                 handles,
                 job,
                 mem: &mut mem,
             })
-        })
+        }))
     }
     fn obj_iommu<T>(
         &mut self,
@@ -546,11 +560,13 @@ impl ksys::iodomain::IoEnv for Kenv {
             &mut dyn ksys::iodomain::IommuAt<Mmio>,
         ) -> T,
     ) -> Option<T> {
-        crate::user::with_caller(|objs, handles, _| {
+        let cx = self.cx.as_mut()?;
+        let (mut objs, ht, _) = cx.parts();
+        Some(ht.with_table(|handles| {
             // (`IOMMU` at the section's first reach of it, after its object takes: OSP4 part 2)
             let mut io = LazyIommu { held: None };
-            f(objs, handles, &Direct, &mut io)
-        })
+            f(&mut objs, handles, &Direct, &mut io)
+        }))
     }
     fn mem<T>(
         &mut self,
@@ -600,14 +616,14 @@ impl ksys::iodomain::IoEnv for Kenv {
         timed_out(device);
     }
     fn irq<T>(&mut self, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct) -> T) -> Option<T> {
-        irq_section(false, |c| f(c, &Direct))
+        irq_section(self.cx.as_mut(), |c| f(c, &Direct))
     }
     fn irq_iommu<T>(
         &mut self,
         f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct, &mut dyn ksys::iodomain::IommuAt<Mmio>) -> T,
     ) -> Option<T> {
-        // (`OBJ`, the ledger's gate, then `IOMMU` and the frame guard inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
-        irq_section(false, |c| {
+        // (`HT`, `OBJ`, the ledger's gate, then `IOMMU` and the frame guard inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
+        irq_section(self.cx.as_mut(), |c| {
             let mut io = LazyIommu { held: None };
             f(c, &Direct, &mut io)
         })
@@ -633,19 +649,22 @@ impl ksys::iodomain::IoEnv for Kenv {
     }
 }
 
-/// The interrupt side of a section (`ksys::iodomain::IrqCtx`): the object lock for a call (`worker` false: its objects and its caller's handles), the ledger's gate inside
-/// it (held around each charge or credit only, so an object is never taken under it: OSP4 part 2) and the interrupt table's lock; for the device worker (`worker` true: no
-/// caller, no object lock: ODV1) the same without the first.
-fn irq_section<T>(worker: bool, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>) -> T) -> Option<T> {
+/// The interrupt side of a section (`ksys::iodomain::IrqCtx`): for a call (`cx`: ODV3, no `OBJ0`) the caller's table (its `HT`, first), its objects (each under its own lock),
+/// the ledger's gate (held around each charge or credit only, so an object is never taken under it: OSP4 part 2) and the interrupt table's lock; for the device worker
+/// (`cx` none: no caller, no objects: ODV1) the same without the first two.
+fn irq_section<T>(
+    cx: Option<&mut crate::user::DevCx<'_>>,
+    f: impl FnOnce(ksys::iodomain::IrqCtx<'_>) -> T,
+) -> Option<T> {
     fn run<T>(
-        objs: Option<&mut kcore::ipc::Kobjs>,
+        objs: Option<kcore::ipc::Kobjs<'_>>,
         caller: Option<(&mut kcore::handle::HandleTable, kcore::job::JobId)>,
         f: impl FnOnce(ksys::iodomain::IrqCtx<'_>) -> T,
     ) -> Option<T> {
         let mut jobs = crate::kmem::lazy_jobs();
         crate::aia::with_irq(|ids, vecs, harts| {
             f(ksys::iodomain::IrqCtx {
-                objs: objs.map(|o| o.reborrow()),
+                objs,
                 caller,
                 jobs: &mut jobs,
                 ids,
@@ -654,10 +673,12 @@ fn irq_section<T>(worker: bool, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>) -> T)
             })
         })
     }
-    if worker {
-        run(None, None, f)
-    } else {
-        crate::user::with_caller_opt(|objs, caller| run(Some(objs), caller, f))
+    match cx {
+        None => run(None, None, f),
+        Some(cx) => {
+            let (objs, ht, job) = cx.parts();
+            ht.with_table_mut(|t| run(Some(objs), Some((t, job)), f))
+        }
     }
 }
 
@@ -706,37 +727,37 @@ impl ksys::iodomain::IoEnv for WorkEnv {
         &mut self,
         f: impl FnOnce(&mut kcore::frame::FrameDb, &mut Self::M, &Direct) -> T,
     ) -> T {
-        ksys::iodomain::IoEnv::frame(&mut Kenv, f)
+        ksys::iodomain::IoEnv::frame(&mut Kenv::none(), f)
     }
     fn iommu<T>(
         &mut self,
         f: impl FnOnce(&mut IoDomains, &Direct, &mut Mmio, &mut kcore::frame::FrameDb) -> T,
     ) -> T {
-        ksys::iodomain::IoEnv::iommu(&mut Kenv, f)
+        ksys::iodomain::IoEnv::iommu(&mut Kenv::none(), f)
     }
     fn device_ok(&self, device_id: u64) -> bool {
-        ksys::iodomain::IoEnv::device_ok(&Kenv, device_id)
+        ksys::iodomain::IoEnv::device_ok(&Kenv::none(), device_id)
     }
     fn now(&self) -> u64 {
-        ksys::iodomain::IoEnv::now(&Kenv)
+        ksys::iodomain::IoEnv::now(&Kenv::none())
     }
     fn fence_bound(&self) -> u64 {
-        ksys::iodomain::IoEnv::fence_bound(&Kenv)
+        ksys::iodomain::IoEnv::fence_bound(&Kenv::none())
     }
     fn relax(&mut self) {
-        ksys::iodomain::IoEnv::relax(&mut Kenv);
+        ksys::iodomain::IoEnv::relax(&mut Kenv::none());
     }
     fn fence_timeout(&mut self, device: Option<u32>) {
         timed_out(device);
     }
     fn irq<T>(&mut self, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct) -> T) -> Option<T> {
-        irq_section(true, |c| f(c, &Direct))
+        irq_section(None, |c| f(c, &Direct))
     }
     fn irq_iommu<T>(
         &mut self,
         f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct, &mut dyn ksys::iodomain::IommuAt<Mmio>) -> T,
     ) -> Option<T> {
-        irq_section(true, |c| {
+        irq_section(None, |c| {
             let mut io = LazyIommu { held: None };
             f(c, &Direct, &mut io)
         })
@@ -800,10 +821,10 @@ impl Drop for LazyIommu {
 
 /// The device-domain calls (IOMMU-SPEC 4, 7.4): `iodomain_create`, `iodomain_map`, `iodomain_unmap`, `iodomain_destroy`,
 /// `iodomain_fault_read` and `vmo_create_dma_in`, from the syscall path with no lock held. `None` for any other call.
-pub fn call(n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
+pub(crate) fn call(cx: crate::user::DevCx<'_>, n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
     use abi::syscall as nr;
     use ksys::iodomain as io;
-    let e = &mut Kenv;
+    let e = &mut Kenv { cx: Some(cx) };
     let r = match n {
         nr::IODOMAIN_CREATE => io::iodomain_create(e, a),
         nr::IODOMAIN_MAP => io::iodomain_map(e, a),
@@ -902,7 +923,7 @@ pub fn settle_moves() {
     if crate::bkl::holds() {
         return;
     }
-    ksys::iodomain::settle_moves(&mut Kenv);
+    ksys::iodomain::settle_moves(&mut Kenv::none());
 }
 
 /// Where the vector of interrupt handle `h` (the caller's) sends its notices: (interrupt file << 16) | identity of the fenced entry's
@@ -966,7 +987,7 @@ pub fn device_outstanding() -> bool {
 #[cfg(feature = "fault-deferred-on-tail")]
 pub fn device_unit_inline() {
     if !crate::bkl::holds() {
-        let _ = ksys::iodomain::device_unit(&mut Kenv);
+        let _ = ksys::iodomain::device_unit(&mut Kenv::none());
     }
 }
 

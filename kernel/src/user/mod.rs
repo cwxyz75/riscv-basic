@@ -27,7 +27,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::aspace::{Access, AddressSpace};
 use kcore::elf;
 use kcore::futex::Key;
-use kcore::handle::HandleTable;
 use kcore::handle::MAX_SLOTS as MAX_HANDLES;
 use kcore::ipc::{self, ReadError};
 use kcore::job::{JobId, Resource};
@@ -358,54 +357,6 @@ pub(crate) fn any_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
     } else {
         locked_state(f)
     }
-}
-
-/// The calling thread's handle table and job, with the object registry, in a section of the object lock of their own (the device-domain
-/// calls, IOMMU6, which leave the lock between their phases). `None` (and `f` not run) if the calling thread has no process.
-pub(crate) fn with_caller<R>(
-    f: impl FnOnce(&mut ipc::Kobjs, &mut HandleTable, JobId) -> R,
-) -> Option<R> {
-    // (the caller's process with no lock, `own_pid`: the thread's own record, not the thread table)
-    let pid = own_pid()?;
-    locked_state(|s| {
-        let UserState {
-            reg: objs_reg,
-            sec: objs_sec,
-            procs,
-            ..
-        } = s;
-        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-        let p = procs.get_mut(&pid)?;
-        let job = p.job;
-        // (the caller's table, locked for the section unless the call that is running holds it: `HT` after the object lock)
-        Some(p.handles.with_table_mut(|t| f(objs, t, job)))
-    })
-}
-
-/// `with_caller` for a step that also runs with no caller (the kernel's drain after a teardown): the objects, and the caller's handles
-/// and job when the calling thread's process is still there. Takes the object lock.
-pub(crate) fn with_caller_opt<R>(
-    f: impl FnOnce(&mut ipc::Kobjs, Option<(&mut HandleTable, JobId)>) -> R,
-) -> R {
-    // (the caller's process with no lock, `own_pid`. After a teardown the thread's record still names a process the table no longer holds (process ids are
-    // never reused), and the lookup below finds none: the step runs with no caller, as it did when the thread table no longer had the thread)
-    let pid = own_pid();
-    locked_state(|s| {
-        let UserState {
-            reg: objs_reg,
-            sec: objs_sec,
-            procs,
-            ..
-        } = s;
-        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-        match pid.and_then(|pid| procs.get_mut(&pid)) {
-            Some(p) => {
-                let job = p.job;
-                p.handles.with_table_mut(|t| f(objs, Some((t, job))))
-            }
-            None => f(objs, None),
-        }
-    })
 }
 
 /// `with_state` for the code that does not hold the object lock yet (a kernel thread, a boot-time check): it takes the lock for the closure.
@@ -921,6 +872,7 @@ pub enum LoadError {
 
 mod aslocks;
 mod call;
+pub(crate) use call::DevCx;
 mod calls;
 pub(crate) mod collector;
 pub(crate) mod dying;

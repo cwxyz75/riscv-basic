@@ -2099,22 +2099,6 @@ pub(super) fn status_ret(frame: &mut crate::trap::TrapFrame, s: Status) {
     frame.set_return(s.code() as i64 as u64, None, None);
 }
 
-/// The device-domain calls (IOMMU6), answered by the device-domain layer. A frame of its own, never inlined into `syscall`: folded in, it made the syscall path deeper
-/// under every call, not only these (KT13). (A vector's `interrupt_ack` and `interrupt_deliver_here` run on the call's own context with no `OBJ0`, ODV2:
-/// `interrupt_ack_view`.)
-#[inline(never)]
-fn device_domain_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
-    let r = match ksys::wide_argument_error(n, &a) {
-        Some(s) => fail(s),
-        None => match crate::iommu::call(n, a) {
-            Some(r) => r,
-            None => fail(Status::BadSyscall),
-        },
-    };
-    notify();
-    reply(frame, r);
-}
-
 /// The call, then the retries a refusal for room or a walk's fence asks for (a frame of its own: KT13, the copies of the arguments the retries take).
 #[inline(never)]
 fn dispatch_and_retry(
@@ -2364,16 +2348,6 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         }
         nr::PROCESS_EXIT => exit_process(a[0] as i32),
         nr::THREAD_EXIT => leave(a[0] as i32, false),
-        // (IOMMU6) the device-domain calls: phases under the object lock, `IOMMU` and the memory locks, and the fence waits with none
-        nr::IODOMAIN_CREATE
-        | nr::IODOMAIN_MAP
-        | nr::IODOMAIN_UNMAP
-        | nr::IODOMAIN_DESTROY
-        | nr::IODOMAIN_FAULT_READ
-        | nr::VMO_CREATE_DMA_IN
-        | nr::IODOMAIN_GRANT_VECTOR => {
-            device_domain_call(frame, n, a);
-        }
         nr::PROCESS_CREATE
         | nr::JOB_SET_SCHED
         | nr::THREAD_SET_SCHED
@@ -2655,6 +2629,17 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         // (ODV2: a wired source's and a vector's acknowledgement and `interrupt_deliver_here`, over the call's view)
         | nr::INTERRUPT_ACK
         | nr::INTERRUPT_DELIVER_HERE
+        // (ODV3: the device calls, `interrupt_create`, `resource_dtb` and the physical VMO: over the call's context, each object under its own lock)
+        | nr::IODOMAIN_CREATE
+        | nr::IODOMAIN_MAP
+        | nr::IODOMAIN_UNMAP
+        | nr::IODOMAIN_DESTROY
+        | nr::IODOMAIN_FAULT_READ
+        | nr::IODOMAIN_GRANT_VECTOR
+        | nr::VMO_CREATE_DMA_IN
+        | nr::VMO_CREATE_PHYSICAL
+        | nr::INTERRUPT_CREATE
+        | nr::RESOURCE_DTB
         | nr::DEBUG_WRITE => true,
         // (the topics that read a process record, `live_tids` and the CPU sums, and the name of a process, keep their section until OLF1)
         nr::OBJECT_GET_INFO => match a[1] {
@@ -2866,7 +2851,7 @@ pub(super) fn dispatch_view(
     }
     let r = match ksys::wide_argument_error(n, &a) {
         Some(status) => fail(status),
-        None => dispatch_view_in(cx, n, a, staged, out),
+        None => dispatch_view_routed(cx, n, a, staged, out),
     };
     if creating {
         room_decide_cx(cx, &r);
@@ -2900,6 +2885,49 @@ fn obj_or_ledger(
     }
     let call = ksys::ledger_call_of(n, staged)?;
     Some(ledger_section(objs, caller, call, n, a))
+}
+
+/// `dispatch_view_in`, after the device-domain calls (ODV3: they take the caller's table inside, around the sections that change it, not for the whole call: a fence
+/// wait and a charge are made with none held) (a frame of its own: KT13).
+#[inline(never)]
+fn dispatch_view_routed(
+    cx: &mut super::call::CallCx,
+    n: usize,
+    a: [u64; 6],
+    staged: Option<ksys::Staged>,
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+) -> Reply {
+    if let Some(r) = device_call(cx, n, a) {
+        return r;
+    }
+    dispatch_view_in(cx, n, a, staged, out)
+}
+
+/// The device-domain calls (IOMMU-SPEC 4, 7.4, 8.3), over the call's context with no `OBJ0` (ODV3); `None` for any other call (a frame of its own: KT13).
+#[inline(never)]
+fn device_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
+    if matches!(n, nr::INTERRUPT_CREATE | nr::RESOURCE_DTB) {
+        // (the caller's table is taken inside, for the insert alone)
+        let (mut objs, caller) = cx.split();
+        return Some(if n == nr::INTERRUPT_CREATE {
+            interrupt_create_view(&mut objs, &caller, a)
+        } else {
+            resource_dtb_view(&mut objs, &caller, a)
+        });
+    }
+    if !matches!(
+        n,
+        nr::IODOMAIN_CREATE
+            | nr::IODOMAIN_MAP
+            | nr::IODOMAIN_UNMAP
+            | nr::IODOMAIN_DESTROY
+            | nr::IODOMAIN_FAULT_READ
+            | nr::IODOMAIN_GRANT_VECTOR
+            | nr::VMO_CREATE_DMA_IN
+    ) {
+        return None;
+    }
+    crate::iommu::call(super::call::DevCx::new(cx), n, a)
 }
 
 /// `dispatch_view`'s calls, over the caller's table (a frame of its own: KT13).
@@ -3050,12 +3078,9 @@ fn dispatch_in(
         reg: objs_reg,
         sec: objs_sec,
         procs,
-        irq_owners,
-        dtb_vmo,
         ..
     } = s;
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let dtb = *dtb_vmo;
     let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
     if let super::htlocks::CallTables::Mine = _ht {
         _ht = super::htlocks::CallTables::Held(super::htlocks::TableLocks::of_cell(&p.handles));
@@ -3064,7 +3089,7 @@ fn dispatch_in(
     if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;
     }
-    wide_sections(objs, irq_owners, dtb, p, n, a, out)
+    wide_sections(objs, p, n, a, out)
 }
 
 /// The calls `narrow_sections` left: the kernel's own (before the section over memory, which they do not need), then the `ksys` calls over the
@@ -3072,8 +3097,6 @@ fn dispatch_in(
 #[inline(never)]
 fn wide_sections(
     objs: &mut ipc::Kobjs,
-    irq_owners: &kcore::irqown::IrqOwners,
-    dtb: Option<(u64, u64)>,
     p: &mut ksys::Process,
     n: usize,
     a: [u64; 6],
@@ -3082,9 +3105,7 @@ fn wide_sections(
     match n {
         // (`DEBUG_WRITE` is answered in `syscall`, before this table: it holds the big lock only for the handle and the tally)
         nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, p, a),
-        nr::RESOURCE_DTB => resource_dtb_call(objs, dtb, p, a),
         nr::TIMER_SET => timer_set_call(objs, &Caller::of(p), a),
-        nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_owners, p, a),
         _ => ksys_section(objs, &Caller::of(p), n, a, out)
             .unwrap_or_else(|| fail(Status::BadSyscall)),
     }
@@ -3345,19 +3366,26 @@ fn set_placement_call(objs: &mut ipc::Kobjs, p: &ksys::Process, a: [u64; 6]) -> 
     }
 }
 
+/// The retained device tree's VMO and length, written once at boot (`retain_dtb`) and read with no lock (ODV3): the length is the flag (the tree is never empty), stored last.
+static DTB_VMO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static DTB_LEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The retained tree's VMO id and length, once `retain_dtb` has made it.
+fn dtb_words() -> Option<(u64, u64)> {
+    let len = DTB_LEN.load(Ordering::Acquire);
+    (len != 0).then(|| (DTB_VMO.load(Ordering::Relaxed), len))
+}
+
 /// `resource_dtb(resource, job)`: a read-only VMO object over the kernel's one retained copy of the device tree (T342, OD305), charged as an object to the job
 /// `a[1]` names (a handle with MANAGE, or 0 for the caller's own, AC4), whose creation policy may forbid VMOs (ACCESS_DENIED, nothing made). It copies nothing
-/// and charges no pages: the tree's pages were charged to the root job once, at boot, and the object holds a reference of its own on them.
+/// and charges no pages: the tree's pages were charged to the root job once, at boot, and the object holds a reference of its own on them. No `OBJ0` (ODV3): the
+/// tree is two words read with no lock, the handles are looked up with none, and the caller's table is taken for the insert alone.
 #[inline(never)]
-fn resource_dtb_call(
-    objs: &mut ipc::Kobjs,
-    dtb: Option<(u64, u64)>,
-    p: &mut ksys::Process,
-    a: [u64; 6],
-) -> Reply {
-    ipc::resource_of(objs, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
-    let job = ipc::payer_of(objs, &p.handles, p.job, a[1]).map_err(|e| (e, None, None))?;
-    let Some((id, len)) = dtb else {
+fn resource_dtb_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
+    let handles = ksys::Handles::new(p.handles);
+    ipc::resource_of(objs, &handles, Handle(a[0])).map_err(|e| (e, None, None))?;
+    let job = ipc::payer_of(objs, &handles, p.job, a[1]).map_err(|e| (e, None, None))?;
+    let Some((id, len)) = dtb_words() else {
         return fail(Status::NotSupported);
     };
     // (AC4: the job's creation policy, before anything is charged; the VMO's object takes the payer it gives, T329)
@@ -3375,12 +3403,14 @@ fn resource_dtb_call(
 #[inline(never)]
 fn dtb_object(
     objs: &mut ipc::Kobjs,
-    p: &mut ksys::Process,
+    p: &Caller<'_>,
     id: u64,
     payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
-    let mut mem = crate::vmofam::Session::call();
-    ksys::vmo_view_object(objs, p.handles.held_mut(), &mut mem, id, payer)
+    p.handles.with_table_mut(|t| {
+        let mut mem = crate::vmofam::Session::call();
+        ksys::vmo_view_object(objs, t, &mut mem, id, payer)
+    })
 }
 
 /// Make the kernel's one retained copy of the device tree (T342, OD305), at boot after the user state: the tree's bytes with the firmware's seeds zeroed
@@ -3394,7 +3424,8 @@ pub(crate) fn retain_dtb() -> Result<(), Status> {
     };
     let copy = scrubbed_dtb(blob).ok_or(Status::NoMemory)?;
     let id = crate::vmofam::vmo_with_bytes(&copy, JobId::ROOT)?;
-    locked_state(|s| s.dtb_vmo = Some((id, blob.len() as u64)));
+    DTB_VMO.store(id, Ordering::Relaxed);
+    DTB_LEN.store(blob.len() as u64, Ordering::Release);
     Ok(())
 }
 
@@ -3414,34 +3445,45 @@ fn scrubbed_dtb(blob: &[u8]) -> Option<Vec<u8>> {
     Some(copy)
 }
 
-/// `interrupt_create(resource, irq, job)`: a wired source's object, its identity on the calling hart's interrupt file.
+/// `interrupt_create(resource, irq, job)`: a wired source's object, its identity on the calling hart's interrupt file. No `OBJ0` (ODV3): the source's word is **claimed**
+/// first (`IrqOwners::claim`, one compare-and-swap: of two creators of a source at most one goes on, and the burial of an older, dead owner leaves a claimed source
+/// alone), then the identity is taken, the object made (under the caller's table, then its own lock), the word names it, and the source is unmasked. A failure after the
+/// claim gives the identity back, if it was taken, and the claim.
 #[inline(never)]
-fn interrupt_create_call(
-    objs: &mut ipc::Kobjs,
-    irq_owners: &kcore::irqown::IrqOwners,
-    p: &mut ksys::Process,
-    a: [u64; 6],
-) -> Reply {
-    let (irq, payer) = match interrupt_create_check(objs, irq_owners, p, a) {
+fn interrupt_create_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
+    let Some(owners) = irq_owners() else {
+        return fail(Status::InvalidArgs);
+    };
+    let (irq, payer) = match interrupt_create_check(objs, owners, p, a) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    // an identity on the calling hart's interrupt file first (IOMMU4: the kernel's choice, never source + 1), then the object
-    if let Err(e) = crate::aia::take(irq as u32) {
+    let irq = irq as u32;
+    // (the claim: BAD_STATE for a live owner, or a creator that got there first)
+    if let Err(e) = owners.claim(objs.shared().cells(), irq, |o| {
+        ipc::interrupt_owns(objs, o, irq)
+    }) {
         return fail(e);
     }
-    match with_quota(payer, |q| {
-        ipc::interrupt_object_create_in(objs, p.handles.held_mut(), irq as u32, q)
-    }) {
+    // an identity on the calling hart's interrupt file first (IOMMU4: the kernel's choice, never source + 1), then the object
+    if let Err(e) = crate::aia::take(irq) {
+        owners.unclaim(irq);
+        return fail(e);
+    }
+    match p
+        .handles
+        .with_table_mut(|t| with_quota(payer, |q| ipc::interrupt_object_create_in(objs, t, irq, q)))
+    {
         Ok((hd, obj)) => {
             // (OSP5 item 4: the source's word names the object before the source is unmasked; the external-interrupt path reads it with no lock)
-            irq_owners.set(irq as u32, obj);
-            crate::aia::enable(irq as u32);
+            owners.set(irq, obj);
+            crate::aia::enable(irq);
             Ok((Some(hd.0), None))
         }
         Err(e) => {
-            // (the identity goes back; the source stays masked, as it was)
-            crate::aia::release(irq as u32);
+            // (the identity goes back; the source stays masked, as it was; the claim is let go)
+            crate::aia::release(irq);
+            owners.unclaim(irq);
             fail(e)
         }
     }
@@ -3449,28 +3491,23 @@ fn interrupt_create_call(
 
 /// `interrupt_create`'s checks, and the job that pays (AC4: `a[2]`, a job handle with MANAGE or 0 for the caller's own): the resource, the job handle, the source (only the sources the tree's admitted devices name on the APLIC: 0, a number past 32 bits
 /// and any other source are refused) and its slot (T183: the table is sized by the highest allowed source, so an allowed source has a slot; a missing one
-/// is refused, not ignored), free.
+/// is refused, not ignored), free (a first look; the claim decides).
 #[inline(never)]
 fn interrupt_create_check(
     objs: &ipc::Kobjs,
     irq_owners: &kcore::irqown::IrqOwners,
-    p: &ksys::Process,
+    p: &Caller<'_>,
     a: [u64; 6],
 ) -> Result<(u64, kcore::job::Payer), Status> {
-    ipc::resource_of(objs, &p.handles, Handle(a[0]))?;
-    let job = ipc::payer_of(objs, &p.handles, p.job, a[2])?;
+    let handles = ksys::Handles::new(p.handles);
+    ipc::resource_of(objs, &handles, Handle(a[0]))?;
+    let job = ipc::payer_of(objs, &handles, p.job, a[2])?;
     let irq = a[1];
     if irq == 0 || irq > u64::from(u32::MAX) || !crate::aia::irq_allowed(irq as u32) {
         return Err(Status::InvalidArgs);
     }
     if !irq_owners.has(irq as u32) {
         return Err(Status::InvalidArgs);
-    }
-    let owned = irq_owners
-        .owner(objs.shared().cells(), irq as u32)
-        .is_some_and(|o| ipc::interrupt_owns(objs, o, irq as u32));
-    if owned {
-        return Err(Status::BadState);
     }
     // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before the identity is taken or anything is made; the object takes the payer, T329)
     let payer = kmem::jobs()

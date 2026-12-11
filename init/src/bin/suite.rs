@@ -35997,6 +35997,166 @@ fn with_vector(body: impl FnOnce(&PciFn, &Domain, u64, u64) -> Outcome) -> Outco
     r.and(vectors_at_baseline(live, ids))
 }
 
+/// ODV3: the device calls take no `OBJ0`. Twenty rounds of `iodomain_create`, `vmo_create_dma_in`, `iodomain_map` of four pages, `iodomain_unmap`,
+/// `iodomain_grant_vector` (its handle closed), `iodomain_fault_read`, `iodomain_destroy` and the wait for TERMINATED, then `vmo_create_physical`
+/// (the RTC's page), `resource_dtb` and `interrupt_create` of the RTC with its close, each round beside `census_noise()`: the `OBJ0` cell
+/// (`debug_stat` 351) of each of the ten calls' paths rises by nothing in some window (a take that is another thread's work, charged to the call it ran on, is
+/// the noise's: `census_noise` marks those paths of their own, ORG5).
+fn device_calls_take_no_global_lock() -> Outcome {
+    use rt::abi::syscall as nr;
+    const WINDOWS: u32 = 3;
+    const ROUNDS: u32 = 20;
+    if census_cell(351, nr::IODOMAIN_CREATE, CLASS_OBJ0) == u64::MAX {
+        println!("device_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    if !pci_disks_present()? {
+        println!("device_calls_take_no_global_lock: skipped, no device-domain test function on this machine");
+        return Ok(());
+    }
+    let paths = [
+        nr::IODOMAIN_CREATE,
+        nr::IODOMAIN_MAP,
+        nr::IODOMAIN_UNMAP,
+        nr::IODOMAIN_DESTROY,
+        nr::IODOMAIN_FAULT_READ,
+        nr::IODOMAIN_GRANT_VECTOR,
+        nr::VMO_CREATE_DMA_IN,
+        nr::VMO_CREATE_PHYSICAL,
+        nr::INTERRUPT_CREATE,
+        nr::RESOURCE_DTB,
+    ];
+    let read = || -> [u64; 10] { core::array::from_fn(|i| census_cell(351, paths[i], CLASS_OBJ0)) };
+    let mut least = [u64::MAX; 10];
+    with_test_function(|res, _f, _pa| {
+        for window in 1..=WINDOWS {
+            let before = read();
+            let noise = census_noise()?;
+            for i in 0..ROUNDS {
+                let sup = ok(
+                    sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+                    "iodomain_create",
+                )?
+                .a1 as u64;
+                let r = (|| {
+                    let dma = ok(sys::vmo_create_dma_in(res, 4, 0), "vmo_create_dma_in")?.a1 as u64;
+                    let r = (|| {
+                        let io =
+                            ok(sys::iodomain_map(sup, dma, 0, 4, 3), "iodomain_map")?.a1 as u64;
+                        ok(sys::iodomain_unmap(sup, io, 4), "iodomain_unmap")?;
+                        let g = ok(sys::iodomain_grant_vector(sup, 0), "iodomain_grant_vector")?;
+                        let _ = sys::interrupt_ack(g.a1 as u64);
+                        sys::handle_close(g.a1 as u64);
+                        // (a fault read of a domain with none: NOT_FOUND or the like; only that it is answered)
+                        let _ = sys::iodomain_fault_read(sup);
+                        Ok(())
+                    })();
+                    sys::handle_close(dma);
+                    r
+                })();
+                let destroyed = sys::iodomain_destroy(sup);
+                let ended = sys::object_wait(sup, sig::TERMINATED, sys::clock_get() + 2000);
+                sys::handle_close(sup);
+                r?;
+                ok(destroyed, "iodomain_destroy")?;
+                ensure_eq!(
+                    st(ended),
+                    Some(S::Ok),
+                    "round {i}: the destroyed domain ends"
+                );
+            }
+            let v = ok(
+                sys::vmo_create_physical(res, RTC_PA, 4096),
+                "vmo_create_physical",
+            )?
+            .a1 as u64;
+            sys::handle_close(v);
+            let t = ok(sys::resource_dtb(res), "resource_dtb")?.a1 as u64;
+            sys::handle_close(t);
+            if let Some(irq) = rtc_object(res)? {
+                sys::handle_close(irq);
+            }
+            noise.finished()?;
+            let after = read();
+            ensure!(
+                !after.contains(&u64::MAX),
+                "the census went off during the test"
+            );
+            let delta: [u64; 10] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+            println!("device_calls_take_no_global_lock: window {window}: takes of OBJ0 on the ten calls' paths {delta:?}");
+            for i in 0..10 {
+                least[i] = least[i].min(delta[i]);
+            }
+            if least.iter().all(|&t| t == 0) {
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    for (i, &p) in paths.iter().enumerate() {
+        ensure_eq!(
+            least[i],
+            0,
+            "call {p} took OBJ0 in every window (debug_stat 351)"
+        );
+    }
+    Ok(())
+}
+
+/// ODV3: the destroyers' arms take no `OBJ0` of their own. Fifty rounds that close the last handle of a granted vector and of a wired RTC interrupt: the `OBJ0`
+/// cell of `object_cleanup` (the path the destruction runs on, ORG5) rises by nothing in some window. The control is a round with an exception channel closed, whose
+/// arm still takes it (`to go: OLF4`).
+fn device_destroyers_take_no_global_lock() -> Outcome {
+    const WINDOWS: u32 = 3;
+    const ROUNDS: u32 = 50;
+    if census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0) == u64::MAX {
+        println!("device_destroyers_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    if !pci_disks_present()? {
+        println!("device_destroyers_take_no_global_lock: skipped, no device-domain test function on this machine");
+        return Ok(());
+    }
+    let mut least = u64::MAX;
+    with_domain(|res, _f, d, _pa| {
+        for window in 1..=WINDOWS {
+            let before = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0);
+            for _ in 0..ROUNDS {
+                let g = ok(sys::iodomain_grant_vector(d.sup, 0), "grant a vector")?.a1 as u64;
+                sys::handle_close(g);
+                let _ = device_worker_idle(2000);
+                if let Some(irq) = rtc_object(res)? {
+                    sys::handle_close(irq);
+                }
+            }
+            let after = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0);
+            ensure!(after != u64::MAX, "the census went off during the test");
+            let delta = after.wrapping_sub(before);
+            println!("device_destroyers_take_no_global_lock: window {window}: OBJ0 on object_cleanup rose by {delta}");
+            least = least.min(delta);
+            if least == 0 {
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    ensure_eq!(least, 0, "the destroyers' arms took OBJ0 in every window");
+    // the control: a job's exception channel closed is reaped under `OBJ0` still (OLF4), on the same path, so the cell is the one that counts
+    let root = root_job()?;
+    let before = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0);
+    for _ in 0..ROUNDS {
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let c = ok(sys::job_exception_channel(j), "a job's exception channel")?.a1 as u64;
+        sys::handle_close(c);
+        sys::handle_close(j);
+    }
+    ensure!(
+        census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0).wrapping_sub(before) > 0,
+        "the control (a closed exception channel) took no OBJ0 on object_cleanup: the cell does not count what this test looks for"
+    );
+    Ok(())
+}
+
 /// IOMMU-SPEC 8.3 and 8.5 (D5, IO11): the granted vector's message fires its object; while fired, the device's next message only sets
 /// the file's pending bit (no notice) and the acknowledgement finds it and fires again at once; armed again, nothing more. The vector
 /// can be placed on the calling hart (`interrupt_deliver_here`), moves off a hart that goes offline, and is still delivered. No IOMMU
@@ -47676,6 +47836,14 @@ pub fn app_main() -> i32 {
         (
             "interrupt_path_takes_no_global_lock",
             interrupt_path_takes_no_global_lock,
+        ),
+        (
+            "device_calls_take_no_global_lock",
+            device_calls_take_no_global_lock,
+        ),
+        (
+            "device_destroyers_take_no_global_lock",
+            device_destroyers_take_no_global_lock,
         ),
         ("vector_placement_retries", vector_placement_retries),
         ("msi_ungranted_vector_faults", msi_ungranted_vector_faults),

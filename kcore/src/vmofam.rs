@@ -398,8 +398,8 @@ pub struct Families {
     /// The shared zero frame every family shows (`ensure_zero`).
     zero: Option<Pfn>,
     transit: i64,
-    /// The DMA backstop over every family (`Vmos::set_dma_share` of each section: the backstop, and what is left of it).
-    dma_cap: u64,
+    /// The DMA backstop over every family (ODV3: one budget every family's store holds).
+    dma_budget: alloc::sync::Arc<crate::aspace::DmaBudget>,
     /// The family the reclaim sweep goes to next (`reclaimable`, T321).
     rc_next: usize,
     sw_next: usize,
@@ -419,7 +419,7 @@ impl Families {
             void: Vmos::new(),
             zero: None,
             transit: 0,
-            dma_cap: abi::limits::MAX_DMA_TOTAL_PAGES,
+            dma_budget: alloc::sync::Arc::new(crate::aspace::DmaBudget::default()),
             rc_next: 0,
             sw_next: 0,
         }
@@ -535,20 +535,6 @@ impl<M: PhysMem> FamAccess<'_, M> {
             "nothing is made in the store of no family"
         );
     }
-
-    /// What is left of the DMA backstop for a section of family `i` (the cap less what every other family holds).
-    fn dma_room(&self, i: Option<usize>) -> u64 {
-        let others: u64 = self
-            .fams
-            .fams
-            .iter()
-            .enumerate()
-            .filter(|&(j, _)| Some(j) != i)
-            .filter_map(|(_, f)| f.as_ref())
-            .map(|f| f.dma_frames())
-            .sum();
-        self.fams.dma_cap.saturating_sub(others)
-    }
 }
 
 impl<M: PhysMem> Drop for FamAccess<'_, M> {
@@ -560,24 +546,27 @@ impl<M: PhysMem> Drop for FamAccess<'_, M> {
 /// A new family's store in `slot` (its key is its tag: the host has no cells). A frame of its own, so the store is not carried through the
 /// caller's (KT13).
 #[inline(never)]
-fn new_family_in(slot: &mut Option<Vmos>, tag: u32, zero: Option<Pfn>) {
-    *slot = Some(Vmos::new_family(tag, u64::from(tag), zero));
+fn new_family_in(
+    slot: &mut Option<Vmos>,
+    tag: u32,
+    zero: Option<Pfn>,
+    dma: &alloc::sync::Arc<crate::aspace::DmaBudget>,
+) {
+    let mut v = Vmos::new_family(tag, u64::from(tag), zero);
+    v.share_dma_budget(alloc::sync::Arc::clone(dma));
+    *slot = Some(v);
 }
 
 impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
     fn fam_keyed(&mut self, id: u64, _key: u64) -> Sec<'_, M> {
         self.close();
         let i = self.fams.tags.index_of(Vmos::tag_of(id));
-        let room = self.dma_room(i);
         self.open = i;
         let vmos = match i
             .and_then(|i| self.fams.fams.get_mut(i))
             .and_then(|f| f.as_mut())
         {
-            Some(f) => {
-                f.set_dma_share(self.fams.dma_cap, room);
-                f
-            }
+            Some(f) => f,
             None => {
                 self.open = None;
                 &mut self.fams.void
@@ -604,11 +593,12 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         while self.fams.fams.len() <= i {
             self.fams.fams.push(None);
         }
-        let room = self.dma_room(Some(i));
-        new_family_in(&mut self.fams.fams[i], tag, self.fams.zero);
-        if let Some(f) = self.fams.fams[i].as_mut() {
-            f.set_dma_share(self.fams.dma_cap, room);
-        }
+        new_family_in(
+            &mut self.fams.fams[i],
+            tag,
+            self.fams.zero,
+            &self.fams.dma_budget,
+        );
         self.open = Some(i);
         let vmos = self.fams.fams[i].as_mut().unwrap_or(&mut self.fams.void);
         crate::order::section_hold(crate::order::After::Vmo);
@@ -652,10 +642,8 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
             .fams
             .iter()
             .position(|f| f.as_ref().is_some_and(|f| f.has_notices()))?;
-        let room = self.dma_room(Some(i));
         self.open = Some(i);
         let f = self.fams.fams.get_mut(i)?.as_mut()?;
-        f.set_dma_share(self.fams.dma_cap, room);
         crate::order::section_hold(crate::order::After::Vmo);
         Some(Sec {
             mm: &mut *self.mm,
@@ -679,10 +667,8 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
                     .is_some_and(|f| f.has_reclaim())
             })?;
         self.fams.rc_next = i.saturating_add(1);
-        let room = self.dma_room(Some(i));
         self.open = Some(i);
         let f = self.fams.fams.get_mut(i)?.as_mut()?;
-        f.set_dma_share(self.fams.dma_cap, room);
         crate::order::section_hold(crate::order::After::Vmo);
         Some(Sec {
             mm: &mut *self.mm,
@@ -706,10 +692,8 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
                     .is_some_and(|f| f.has_swap())
             })?;
         self.fams.sw_next = i.saturating_add(1);
-        let room = self.dma_room(Some(i));
         self.open = Some(i);
         let f = self.fams.fams.get_mut(i)?.as_mut()?;
-        f.set_dma_share(self.fams.dma_cap, room);
         crate::order::section_hold(crate::order::After::Vmo);
         Some(Sec {
             mm: &mut *self.mm,

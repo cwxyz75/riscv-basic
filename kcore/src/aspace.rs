@@ -1034,7 +1034,7 @@ impl VmoSlot {
             }
             c.2 = v.promised_bytes();
         }
-        // (a dying DMA VMO's frames are in `Vmos::dma_pages` until `drain_dying` frees them, which the ledger counts apart: not here too)
+        // (a dying DMA VMO's frames are in `Vmos::dma`'s pages until `drain_dying` frees them, which the ledger counts apart: not here too)
         if let Some(d) = self.dying.as_ref().filter(|d| !d.dma) {
             c = (
                 c.0.saturating_add(d.committed.len() as u64),
@@ -1054,7 +1054,7 @@ struct DyingVmo {
     /// The pages still charged for it (the frames' credits as they go, the rest when the last goes) and the index leaves paid ahead.
     charge: u64,
     leaf_floor: u64,
-    /// A DMA VMO's: its frames leave the DMA backstop (`Vmos::dma_pages`) as they are freed, not before.
+    /// A DMA VMO's: its frames leave the DMA backstop (`Vmos::dma`'s pages) as they are freed, not before.
     dma: bool,
     /// The slot's generation was exhausted: it is retired, not reused (CNT1).
     retire: bool,
@@ -1266,17 +1266,12 @@ pub struct Vmos {
     /// doubled as the table once did). A slot retired at the end of its generation (CNT1) is never put on it.
     free_head: u32,
     live: u32,
-    /// Pages held by live DMA VMOs.
-    dma_pages: u64,
+    /// The DMA pages this store's VMOs hold, and the machine's budget they are reserved in.
+    dma: DmaHold,
     /// The first slot with a dying VMO (index + 1, 0 for none).
     dying_head: u32,
     /// Frames a chunked decommit took out of a page index and has not freed yet (T207 PR 3d): still charged to their job, held by no index. J1 counts them.
     detached: u64,
-    /// The most pages DMA VMOs may hold together (the backstop, PL8).
-    dma_total_cap: u64,
-    /// The whole machine's DMA backstop (PL8): a VMO larger than it is INVALID_ARGS, whatever is free. In a store of every VMO it is
-    /// `dma_total_cap`; in a family's, `dma_total_cap` is this family's share of what is left (T305 B, `set_dma_share`).
-    dma_backstop: u64,
     /// The generation a slot made from now on starts at (0, except in a test that reaches the end of the 32 bits: `set_first_generation`).
     first_gen: u32,
     /// Pages that became visible, or were replaced, in a VMO that other mappings may reach through a family (`page_for`): (node, first page,
@@ -1602,23 +1597,131 @@ impl ReclaimPick {
     }
 }
 
+/// The DMA pages one store holds, and the budget they are reserved in: the machine's, shared by every family (`share_dma_budget`; `Vmos::new`, the host's one
+/// store, makes one of its own). A store with none (a family's before the holder shares one) reserves nothing: a DMA build in it is refused.
+#[derive(Default)]
+struct DmaHold {
+    pages: u64,
+    shared: Option<alloc::sync::Arc<DmaBudget>>,
+}
+
+impl DmaHold {
+    fn cap(&self) -> u64 {
+        self.shared.as_deref().map_or(0, DmaBudget::cap)
+    }
+
+    fn set_cap(&self, pages: u64) {
+        if let Some(b) = self.shared.as_deref() {
+            b.set_cap(pages);
+        }
+    }
+
+    fn reserve(&self, pages: u64) -> bool {
+        self.shared.as_deref().is_some_and(|b| b.reserve(pages))
+    }
+
+    fn release(&self, pages: u64) {
+        if let Some(b) = self.shared.as_deref() {
+            b.release(pages);
+        }
+    }
+
+    /// `pages` of this store's DMA VMOs are gone: its count falls and the budget has them back.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the count was raised by exactly these pages when the VMO was built
+    fn give_back(&mut self, pages: u64) {
+        self.pages -= pages;
+        self.release(pages);
+    }
+}
+
+/// The pages DMA VMOs may hold together over the whole machine (PL8, the backstop), reserved and given back with atomics (ODV3): every family's store holds
+/// the same budget, so a build's room is taken in one step and no lock of another family is needed to read what the others hold.
+pub struct DmaBudget {
+    total: crate::sync::AtomicU64,
+    cap: crate::sync::AtomicU64,
+}
+
+impl Default for DmaBudget {
+    fn default() -> DmaBudget {
+        DmaBudget::new(abi::limits::MAX_DMA_TOTAL_PAGES)
+    }
+}
+
+impl DmaBudget {
+    /// A budget of `cap` pages with none reserved.
+    pub fn new(cap: u64) -> DmaBudget {
+        DmaBudget {
+            total: crate::sync::AtomicU64::new(0),
+            cap: crate::sync::AtomicU64::new(cap),
+        }
+    }
+
+    /// The most pages DMA VMOs may hold together.
+    pub fn cap(&self) -> u64 {
+        self.cap.load(crate::sync::Ordering::Acquire)
+    }
+
+    /// Set the cap (boot, or a test).
+    pub fn set_cap(&self, pages: u64) {
+        self.cap.store(pages, crate::sync::Ordering::Release);
+    }
+
+    /// The pages reserved now.
+    pub fn reserved(&self) -> u64 {
+        self.total.load(crate::sync::Ordering::Acquire)
+    }
+
+    /// Reserve `pages` if they fit under the cap, in one atomic step: whether they were.
+    #[cfg(not(feature = "fault-dma-share-snapshot"))]
+    pub fn reserve(&self, pages: u64) -> bool {
+        let cap = self.cap();
+        let mut seen = self.total.load(crate::sync::Ordering::Acquire);
+        loop {
+            let Some(next) = seen.checked_add(pages).filter(|&n| n <= cap) else {
+                return false;
+            };
+            match self.total.compare_exchange(
+                seen,
+                next,
+                crate::sync::Ordering::AcqRel,
+                crate::sync::Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(now) => seen = now,
+            }
+        }
+    }
+
+    /// Negative control: the room is read, compared and added in separate steps (a snapshot of the total, as the old per-family share was).
+    #[cfg(feature = "fault-dma-share-snapshot")]
+    pub fn reserve(&self, pages: u64) -> bool {
+        let seen = self.total.load(crate::sync::Ordering::Acquire);
+        if pages > self.cap().saturating_sub(seen) {
+            return false;
+        }
+        self.total.fetch_add(pages, crate::sync::Ordering::AcqRel);
+        true
+    }
+
+    /// Give `pages` back.
+    pub fn release(&self, pages: u64) {
+        self.total.fetch_sub(pages, crate::sync::Ordering::AcqRel);
+    }
+}
+
 impl Vmos {
     pub fn new() -> Vmos {
-        Vmos {
-            dma_total_cap: abi::limits::MAX_DMA_TOTAL_PAGES,
-            dma_backstop: abi::limits::MAX_DMA_TOTAL_PAGES,
-            ..Vmos::default()
-        }
+        let mut v = Vmos::default();
+        v.dma.shared = Some(alloc::sync::Arc::new(DmaBudget::default()));
+        v
     }
 
     /// The store of one family (T305 B): its ids carry `tag` (never 0) in their high 32 bits, its regions keep `key`, and a read of a page nobody
     /// committed shows `zero` (the holder's shared zero frame, pinned: a family never frees it) when there is one. Allocates nothing: its first
-    /// chunk is made by the first `reserve_one`. The DMA backstop is the holder's (`set_dma_share` before each section).
+    /// chunk is made by the first `reserve_one`. The DMA backstop is the holder's (`share_dma_budget`).
     pub fn new_family(tag: u32, key: u64, zero: Option<Pfn>) -> Vmos {
         debug_assert!(tag != 0, "a family's tag is never 0");
         Vmos {
-            dma_total_cap: abi::limits::MAX_DMA_TOTAL_PAGES,
-            dma_backstop: abi::limits::MAX_DMA_TOTAL_PAGES,
             slots: SlotTable {
                 chunk: FAMILY_CHUNK,
                 tag,
@@ -2924,18 +3027,14 @@ impl Vmos {
         })
     }
 
-    /// Set the backstop on the pages DMA VMOs may hold together (PL8, at boot).
+    /// Set the backstop on the pages DMA VMOs may hold together (PL8, at boot): the budget's cap, over every store that shares it.
     pub fn set_dma_total_cap(&mut self, pages: u64) {
-        self.dma_total_cap = pages;
-        self.dma_backstop = pages;
+        self.dma.set_cap(pages);
     }
 
-    /// A family's share of the DMA backstop (T305 B, before each section): the machine's whole `backstop`, and `cap`, the pages this family's
-    /// DMA VMOs may hold together now (what it holds and what no other family holds). A build larger than the backstop is out of range; one
-    /// larger than what is left of the share is NO_MEMORY.
-    pub fn set_dma_share(&mut self, backstop: u64, cap: u64) {
-        self.dma_backstop = backstop;
-        self.dma_total_cap = cap;
+    /// Share `budget` (the machine's DMA backstop, ODV3) with every other store that holds it: the pages of every family's DMA VMOs are reserved in it.
+    pub fn share_dma_budget(&mut self, budget: alloc::sync::Arc<DmaBudget>) {
+        self.dma.shared = Some(budget);
     }
 
     pub fn kind(&self, id: u64) -> Option<VmoKind> {
@@ -2973,22 +3072,24 @@ impl Vmos {
     /// `create_dma_in`'s first step (under `VMO` and the ledger's gate): the checks, the backstop's room taken and the charge made, all or nothing.
     /// No frame is taken yet and no VMO exists: the frames are allocated and zeroed by [`DmaBuild::step`], under `FRAME` only, while no
     /// handle can name the VMO.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: pages <= dma_total_cap - dma_pages, checked first, so the sum does not overflow
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the budget's reservation holds these pages, which its cap bounds
     pub fn dma_begin(
         &mut self,
         jobs: &mut dyn JobsAt,
         pages: u64,
         job: JobId,
     ) -> Result<DmaBuild, VmoError> {
-        if pages == 0 || pages > self.dma_backstop {
+        if pages == 0 || pages > self.dma.cap() {
             return Err(VmoError::OutOfRange);
         }
-        if pages > self.dma_total_cap.saturating_sub(self.dma_pages) {
+        // (one step: the pages are the machine's, and another family's build is racing for them)
+        if !self.dma.reserve(pages) {
             return Err(VmoError::NoMemory);
         }
-        jobs.ledger()
-            .charge(job, Resource::Pages, pages)
-            .map_err(Self::refusal)?;
+        if let Err(e) = jobs.ledger().charge(job, Resource::Pages, pages) {
+            self.dma.release(pages);
+            return Err(Self::refusal(e));
+        }
         // (the index: one leaf for every 64 pages, all of them full)
         let leaf_bytes = pages
             .div_ceil(64)
@@ -2999,9 +3100,10 @@ impl Vmos {
             .is_err()
         {
             jobs.ledger().credit(job, Resource::Pages, pages);
+            self.dma.release(pages);
             return Err(VmoError::Quota);
         }
-        self.dma_pages += pages;
+        self.dma.pages += pages;
         Ok(DmaBuild {
             fam: self.slots.tag,
             job,
@@ -3051,7 +3153,7 @@ impl Vmos {
         jobs.ledger()
             .credit(b.job, Resource::KernelBytes, b.leaf_bytes);
         jobs.ledger().credit(b.job, Resource::Pages, b.pages);
-        self.dma_pages -= b.pages;
+        self.dma.give_back(b.pages);
     }
 
     /// Take a device mapping's hold on a DMA VMO (as `retain_for_io`, without the frame list: the caller reads the frames a step at a
@@ -3132,7 +3234,7 @@ impl Vmos {
 
     /// The pages of the DMA VMOs that exist (charged to their jobs as pages, and RAM frames each; `frames_held` does not count them).
     pub fn dma_frames(&self) -> u64 {
-        self.dma_pages
+        self.dma.pages
     }
 
     /// How many VMOs exist (a leak counter for tests).
@@ -4969,7 +5071,7 @@ impl Vmos {
             live: self.live as u64,
             frames: self.slots.frames.saturating_add(self.detached),
             charged: self.slots.charged,
-            dma: self.dma_pages,
+            dma: self.dma.pages,
             promised: self.slots.promised,
         };
         debug_assert!(
@@ -4992,7 +5094,7 @@ impl Vmos {
                 }
                 promised = promised.saturating_add(v.promised_bytes());
             }
-            // (not a dying DMA VMO's frames: they are in `dma_pages` until `drain_dying` frees them, J6 L1 counts them there)
+            // (not a dying DMA VMO's frames: they are in `dma.pages` until `drain_dying` frees them, J6 L1 counts them there)
             if let Some(d) = s.dying.as_ref().filter(|d| !d.dma) {
                 frames = frames.saturating_add(d.committed.len() as u64);
                 charged = charged.saturating_add(d.charge);
@@ -5002,7 +5104,7 @@ impl Vmos {
             live: self.live as u64,
             frames: frames.saturating_add(self.detached),
             charged,
-            dma: self.dma_pages,
+            dma: self.dma.pages,
             promised,
         }
     }
@@ -5013,7 +5115,7 @@ impl Vmos {
             live: self.live as u64,
             frames: self.frames_held(),
             charged: self.charged_pages(),
-            dma: self.dma_pages,
+            dma: self.dma.pages,
             promised: self.promised_bytes(),
         }
     }
@@ -5198,7 +5300,7 @@ impl Vmos {
             && !self.copies_pending()
             && self.need.is_none()
             && self.detached == 0
-            && self.dma_pages == 0
+            && self.dma.pages == 0
     }
 
     /// The shared zero frame, made now (the kernel does it at boot so that a leak check that counts frames sees it in its baseline).
@@ -5329,7 +5431,7 @@ impl Vmos {
     /// their credits, and its parent loses it as a child. The parent, which loses the reference the VMO held on it (`Ok(None)`: none, or a
     /// device VMO; `Err`: the VMO is not there). A frame of its own, the one that holds the `Vmo` (KT13).
     #[allow(clippy::arithmetic_side_effects)]
-    // INVARIANT: dma_pages was increased by exactly vmo.pages when the VMO was created, so it is at least vmo.pages
+    // INVARIANT: dma.pages was increased by exactly vmo.pages when the VMO was created, so it is at least vmo.pages
     #[inline(never)]
     fn release_last<M: PhysMem>(
         &mut self,
@@ -5372,7 +5474,7 @@ impl Vmos {
         // batches like any other VMO, and its pages leave the DMA backstop as `drain_dying` frees them; a small one, at once.
         let dma = kind == VmoKind::Dma;
         if dma && !batched {
-            self.dma_pages -= pages;
+            self.dma.give_back(pages);
         }
         if batched {
             // a big one: its pages go back in batches (`drain_dying`), with the credits; nothing of it is reachable by id any more
@@ -5527,7 +5629,7 @@ impl Vmos {
         ledger.credit(d.job, Resource::Pages, now);
         if d.dma {
             // (its frames leave the DMA backstop as they go back: D4)
-            self.dma_pages -= freed;
+            self.dma.give_back(freed);
         }
         if d.charged {
             ledger.credit(
@@ -6238,7 +6340,7 @@ impl Vmos {
             .map(|v| v.committed.len() as u64)
             .sum::<u64>()
             .saturating_add(
-                // (not a dying DMA VMO's: its frames are in `dma_pages` until `drain_dying` frees them, J6 L1 counts them there)
+                // (not a dying DMA VMO's: its frames are in `dma.pages` until `drain_dying` frees them, J6 L1 counts them there)
                 self.slots
                     .iter()
                     .filter_map(|s| s.dying.as_ref())
