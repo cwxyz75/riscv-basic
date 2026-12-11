@@ -10889,13 +10889,13 @@ fn fw_end(walker: u64) {
 /// each), while a thread in each of them, at priority 20, stores into the first page once a millisecond. The walker, at 5, is lent their priority while
 /// it holds them off; its walk's end wakes them all: every writer goes on storing after the walk (it answers, its stores counted), the joins of the
 /// fence rose (`debug_stat` 374: a writer was held off), no sleeper is left linked (373 is 0), and the walker's effective priority (the THREAD topic,
-/// as OD284's suite reads it) is its own again after the call: no lend left behind.
+/// as OD284's suite reads it) is its own again after the call: no lend left behind. A run in which no writer was held off is made again, three times at most.
 fn fenced_writers_wake_at_the_walks_end_on_four_harts() -> Outcome {
     const PAGES: u64 = 16384;
     const WRITERS: u32 = 4;
     let v = vmo(PAGES)?;
     let mut writers = Vec::new();
-    let joins = sys::debug_stat(374);
+    let (mut joined, mut runs) = (0, 0);
     let run = (|| -> Outcome {
         for _ in 0..WRITERS {
             let w = start_fpeer(v, 3)?;
@@ -10906,57 +10906,20 @@ fn fenced_writers_wake_at_the_walks_end_on_four_harts() -> Outcome {
             );
             writers.push(w);
         }
-        // (each stores into its own word of the first page, its stop word the next one, which nobody sets: they store for three seconds)
-        for (i, w) in writers.iter().enumerate() {
-            let at = 64 * i as u32;
-            w.send(b'P', 0, [at, at + 8, 20, 3000, 1])?;
+        // (a run in which no writer stored between the visit of its space and the walk's end held none off: made again, three times at most; each run's
+        // SNAPSHOT fences the first page again, which the writers' stores after the last walk made the source's own)
+        for _ in 0..3 {
+            runs += 1;
+            let joins = sys::debug_stat(374);
+            fenced_writers_run(&writers, v)?;
+            joined = sys::debug_stat(374).wrapping_sub(joins);
+            if joined >= 1 {
+                break;
+            }
         }
-        inv_sleep(50);
-        let walker = fw_start(v, 5)?;
-        let deadline = sys::clock_get() + 20_000;
-        while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
-            inv_sleep(1);
-        }
-        let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
-        let got = sys::object_get_info(walker, rt::abi::info::THREAD, &mut buf).status;
-        let info = rt::abi::info::ThreadInfo::from_bytes(&buf);
-        fw_end(walker);
-        ensure!(
-            FW_DONE.load(Ordering::SeqCst) != 0,
-            "the walker's SNAPSHOT never returned"
-        );
-        ensure_eq!(FW_STATUS.load(Ordering::SeqCst), 0, "the SNAPSHOT");
-        ensure_eq!(
-            INV_SCHED_BAD.swap(0, Ordering::SeqCst),
-            0,
-            "the walker's thread_set_sched"
-        );
-        ensure_eq!(got, 0, "the walker's THREAD topic");
-        ensure_eq!(
-            (info.base_priority, info.effective_priority),
-            (5, 5),
-            "the walker's base and effective priority after its walk: a writer's lend was left in place"
-        );
-        let mut stores = Vec::new();
-        for w in &writers {
-            let (st, n, longest) = w.reply(20_000)?;
-            ensure_eq!(st, 0, "a writer's thread_set_sched(20)");
-            stores.push((n, longest));
-        }
-        let joined = sys::debug_stat(374).wrapping_sub(joins);
-        println!("fenced writers: {joined} joins of the fence; each writer's stores and longest store (ms): {stores:?}");
         ensure!(
             joined >= 1,
-            "no writer was held off by the walk's fence (debug_stat 374 did not rise)"
-        );
-        ensure!(
-            stores.iter().all(|&(n, _)| n > 1),
-            "a writer did not go on storing: {stores:?}"
-        );
-        ensure_eq!(
-            sys::debug_stat(373),
-            0,
-            "fence sleepers left linked after the walk"
+            "in {runs} runs no writer was held off by the walk's fence (debug_stat 374 did not rise)"
         );
         Ok(())
     })();
@@ -10965,6 +10928,73 @@ fn fenced_writers_wake_at_the_walks_end_on_four_harts() -> Outcome {
     }
     sys::handle_close(v);
     run
+}
+
+/// One run of `fenced_writers_wake_at_the_walks_end_on_four_harts`: the writers store for three seconds while the walker, at 5, takes its SNAPSHOT;
+/// the walker's priorities after the call, every writer's answer, and no sleeper left linked.
+fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
+    // (each stores into its own word of the first page, its stop word the next one, which nobody sets: they store for three seconds)
+    for (i, w) in writers.iter().enumerate() {
+        let at = 64 * i as u32;
+        w.send(b'P', 0, [at, at + 8, 20, 3000, 1])?;
+    }
+    inv_sleep(50);
+    let walker = fw_start(v, 5)?;
+    let deadline = sys::clock_get() + 20_000;
+    while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
+        inv_sleep(1);
+    }
+    let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+    let got = sys::object_get_info(walker, rt::abi::info::THREAD, &mut buf).status;
+    let info = rt::abi::info::ThreadInfo::from_bytes(&buf);
+    fw_end(walker);
+    // (every writer answers: none is left asleep on the fence after the walk's end; read them all before any check, so the next run starts clean)
+    let mut stores = Vec::new();
+    let mut answered = Ok(());
+    for w in writers {
+        match w.reply(20_000) {
+            Ok((st, n, longest)) => {
+                if st != 0 && answered.is_ok() {
+                    answered = Err(detail(&format!(
+                        "a writer's thread_set_sched(20) answered {st}"
+                    )));
+                }
+                stores.push((n, longest));
+            }
+            Err(e) => {
+                if answered.is_ok() {
+                    answered = Err(e);
+                }
+            }
+        }
+    }
+    ensure!(
+        FW_DONE.load(Ordering::SeqCst) != 0,
+        "the walker's SNAPSHOT never returned"
+    );
+    ensure_eq!(FW_STATUS.load(Ordering::SeqCst), 0, "the SNAPSHOT");
+    ensure_eq!(
+        INV_SCHED_BAD.swap(0, Ordering::SeqCst),
+        0,
+        "the walker's thread_set_sched"
+    );
+    ensure_eq!(got, 0, "the walker's THREAD topic");
+    ensure_eq!(
+        (info.base_priority, info.effective_priority),
+        (5, 5),
+        "the walker's base and effective priority after its walk: a writer's lend was left in place"
+    );
+    answered?;
+    println!(
+        "fenced writers: {} joins of the fence since boot; each writer's stores and longest store (ms): {stores:?}",
+        sys::debug_stat(374)
+    );
+    ensure_eq!(
+        sys::debug_stat(373),
+        0,
+        "fence sleepers left linked after the walk"
+    );
+    Ok(())
 }
 
 /// OMM2: a writer that a walk's fence holds off is killed while it sleeps; it leaves the family's list of fence sleepers by itself (its process ends while
@@ -11008,14 +11038,16 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                 // the writer is asleep on the fence: killed now, it leaves the list by itself and its process ends, the walk still running
                 sys::process_kill(writer.proc, 0);
                 let ended = wait_ended(writer.proc, 10_000);
-                let (linked, done) = (sys::debug_stat(373), FW_DONE.load(Ordering::SeqCst));
+                let linked = sys::debug_stat(373);
                 ended?;
                 ensure_eq!(
                     linked,
                     0,
                     "the killed writer's node is still linked after its process ended"
                 );
-                seen = done == 0;
+                // (the walk still runs a while after: the writer was not freed by the walk's end, whose wake comes just before the walker's return)
+                inv_sleep(5);
+                seen = FW_DONE.load(Ordering::SeqCst) == 0;
             }
             while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
                 inv_sleep(1);

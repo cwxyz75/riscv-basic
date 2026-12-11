@@ -517,7 +517,7 @@ change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths wi
 
 `which` 373 and 374 (OMM2, every build, since boot, over every hart): 373 the threads asleep on a walk's fence and linked in a VMO family's list of
 fence sleepers now (a SNAPSHOT's, a `pager_supply`'s or a `pager_writeback_begin`'s walk; 0 at rest: a sleeper leaves the list when the walk's end
-collects it or, killed, by itself), and 374 the joins of a walk's fence since boot (a fault or a kernel copy held off, its thread linked and asleep),
+collects it or, killed, by itself), and 374 the joins of a walk's fence since boot (a fault, a kernel copy or a call a walk held off, its thread linked and asleep),
 so a test can see that the threads it meant to hold off were held off (the suite's `fenced_writers_wake_at_the_walks_end_on_four_harts` and
 `killed_fence_sleeper_leaves_the_family_list`).
 

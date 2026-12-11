@@ -9,8 +9,9 @@
 //! * **A sleeper**: its access is refused while a mark is up (`seen` = `WALKS_ENDED` read in that hold); then, in one hold, it looks at the counter and the
 //!   walker and links, lending to the walker. A killed sleeper leaves at once: unlinked if no end took it, its lend taken back.
 //!
-//! Checked after every run (every walk ended): no sleeper is left linked (a lost wake); each was woken at most once, by an end after its join; every
-//! lend made was revoked exactly once (by the end or by the sleeper's own leave). Negative controls (each must FAIL):
+//! Checked after every run (every walk ended): no sleeper is left linked (a lost wake); each was woken at most once, by an end after its join; a
+//! sleeper woken by the end of the walker it lent to has had that lend taken back by the end (before any leave); every lend made was revoked exactly
+//! once (by the end or by the sleeper's own leave). Negative controls (each must FAIL):
 //!   --features fault-fence-join-split        the join looks at the counter in one hold and links in another
 //!   --features fault-fence-collect-before-bump  the walker's end collects before its last section bumps the counter
 //!
@@ -48,7 +49,10 @@ struct Fam {
     /// A step counter, and for each record the step of its join and of each wake.
     step: u64,
     joined: Vec<u64>,
-    wakes: Vec<Vec<u64>>,
+    /// Each wake of a record: the step and the walker whose end it was.
+    wakes: Vec<Vec<(u64, u64)>>,
+    /// The walker each record lent to at its join (none: refused).
+    lent_to: Vec<Option<u64>>,
 }
 
 /// The donation graph: each sleeper's one edge (to a walker), and the lends made and revoked per record.
@@ -80,6 +84,7 @@ fn world(sleepers: usize) -> Arc<World> {
             step: 0,
             joined: vec![0; sleepers],
             wakes: vec![Vec::new(); sleepers],
+            lent_to: vec![None; sleepers],
         }),
         ended: AtomicU64::new(0),
         graph: Mutex::new(Graph {
@@ -178,6 +183,7 @@ fn linked(w: &World, f: &mut Fam, i: usize, walker: u64) {
     f.s.reset(i);
     let lent = lend(w, i, walker);
     f.s.set_lent(i, lent);
+    f.lent_to[i] = lent.then_some(walker);
 }
 
 /// A killed sleeper's leave: off the list if no end took it, its lend taken back.
@@ -227,7 +233,7 @@ fn collect_all(w: &World, me: u64) {
             let step = f.step;
             for (i, b) in before.iter().enumerate() {
                 if !*b && f.s.woken(i) {
-                    f.wakes[i].push(step);
+                    f.wakes[i].push((step, me));
                 }
             }
             n
@@ -266,8 +272,21 @@ fn check(w: &World) {
                 "record {i} is left linked after the last walk's end: a lost wake"
             );
             assert!(f.wakes[i].len() <= 1, "record {i} woken {:?}", f.wakes[i]);
-            if let Some(&at) = f.wakes[i].first() {
+            if let Some(&(at, _)) = f.wakes[i].first() {
                 assert!(at > f.joined[i], "record {i} woken before its join");
+            }
+        }
+        // (before any leave: a record the end of the walker it lent to woke has had that lend taken back by the end itself)
+        let g = w.graph.lock().unwrap();
+        for i in 0..n {
+            if let (Some(to), Some(&(_, by))) = (f.lent_to[i], f.wakes[i].first()) {
+                if to == by {
+                    assert_ne!(
+                        g.edge.get(&(i as u64 + 1)),
+                        Some(&to),
+                        "record {i}: the end of walker {to} woke it and left its lend in place"
+                    );
+                }
             }
         }
         n
