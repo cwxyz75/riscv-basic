@@ -707,25 +707,10 @@ fn requeue_step(
     )
 }
 
-/// Wake the threads a pager step ended the wait of, in batches: each batch is taken under the state lock and woken after it (the wake takes the
-/// scheduler's locks, which come after it). A wake cannot be refused: class N.
-pub(super) fn wake_pager_waiters() {
-    loop {
-        let mut batch = [0; 16];
-        let n = any_state(|s| s.pagers.take_woken(&mut batch));
-        let Some(w) = batch.get(..n).filter(|w| !w.is_empty()) else {
-            return;
-        };
-        // (T324: `wake_ids` makes them with interrupts off for the whole of the section, so that a woken thread that preempts this one does so after it, not inside it, and
-        // with no object lock held: a fault holds it, and lets it go for the wakes)
-        super::wake::wake_ids(w);
-    }
-}
-
-/// Wait for a page of a pager's VMO (MM9, KERNEL-V1-SPEC 4.5, PG1): register as a waiter (the request goes to the pager once per page), let go of every
-/// lock, and sleep until the pager supplies the page, fails it, dies, or this thread is killed or interrupted. `Ok` when the page was supplied
-/// (the caller tries again) or the wait was cut short by a kill or an interrupt (the return to user mode ends the process, or the access is
-/// tried again); `Err` with the pager's status when the page cannot be had.
+/// Wait for a page of a pager's VMO (MM9, KERNEL-V1-SPEC 4.5, PG1), or for what a need that is not a pager's page asks: a bounded look that ran out of
+/// budget (a preemption point, then the call again), a walk's fence (sleep until a walk has ended). A pager's page is `pagers::pager_wait_page`'s, with no
+/// `OBJ0` (OMM1). `Ok` when the page was supplied or the wait was cut short by a kill or an interrupt; `Err` with the pager's status when the page cannot
+/// be had.
 pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
     // (ASF1, OD291: not a pager's page but a bounded look that ran out of budget: a preemption point, then try again)
     if need.pager == kcore::aspace::LOOK_PAGER {
@@ -744,94 +729,7 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
             Err(Status::BadState)
         };
     }
-    let me = thread::current();
-    // (the room for this thread's wait was made when it was: T248; a pager found dead while registering ends the others' waits too)
-    let begun = any_state(|s| {
-        let mut mem = crate::vmofam::Session::call();
-        ksys::pager::pager_wait_begin(s, &mut mem, me, need)
-    });
-    wake_pager_waiters();
-    begun?;
-    // (the page came in since the call found it missing: nothing was registered)
-    // (`waiting` is a wait registered with no result yet: false is also a wait that got its result in the gap between the two sections (the pager died, or supplied or failed
-    // the page, on another hart, or this thread's own flush found the channel closed), whose record is still in the table and is ended here, as the loop below ends one:
-    // a leftover record is a wait no thread will ever take out, red `no_process_or_vmo_survives_init`, `(1, 0, 0)` with the wait `=err`)
-    // (one section for the look and the ending)
-    let over = any_state(|s| {
-        if s.pagers.waiting(me) {
-            None
-        } else {
-            Some(ksys::pager::pager_wait_end(s, me))
-        }
-    });
-    if let Some(ended) = over {
-        return match ended {
-            Some(Err(e)) => Err(e),
-            _ => Ok(()),
-        };
-    }
-    // (the request is in the pager's channel: its reader must see it, so what this fault's handling made is woken before the thread sleeps: a fault holds the lock)
-    crate::bkl::flush_wakes();
-    loop {
-        // a request that did not fit in a full channel is tried again every 10 ms, by the waiters of that pager
-        // (T324: a swap area's requests that were built and not written count too)
-        let unsent =
-            any_state(|s| s.pagers.has_unsent(need.pager) || s.swap.has_unsent(need.pager));
-        let deadline = if unsent {
-            thread::now_ns().saturating_add(10_000_000)
-        } else {
-            u64::MAX
-        };
-        thread::wait_deadline_private(
-            || {
-                killed_now().is_some()
-                    || (in_call && interrupted_now())
-                    || any_state(|s| ksys::pager::pager_wait_done(s, me))
-            },
-            deadline,
-        );
-        let ended = any_state(|s| {
-            ksys::pager::pager_wait_done(s, me)
-                || killed_in(s).is_some()
-                || (in_call && interrupted_now())
-        });
-        if ended {
-            break;
-        }
-        // (T324: a read of a page out on swap that waits for a frame or a window page: pages are written out, so that one comes free)
-        if kcore::swap::on()
-            && need.vmo != kcore::swap::ROOM_VMO
-            && any_state(|s| s.swap.is_area(need.pager))
-        {
-            // (a page fault waits here with the big lock held at depth 1, a call with none: the pass takes its own sections, so it is entered with nothing held)
-            crate::bkl::released(|| {
-                super::calls::swap_pass(
-                    kcore::reclaim::IDLE_BATCH,
-                    kcore::reclaim::IDLE_STEPS,
-                    if in_call {
-                        super::calls::Between::Window
-                    } else {
-                        super::calls::Between::Switch
-                    },
-                )
-            });
-        }
-        any_state(|s| {
-            let mut mem = crate::vmofam::Session::call();
-            ksys::pager::pager_flush(s, &mut mem, need.pager);
-        });
-        wake_pager_waiters();
-        crate::bkl::flush_wakes();
-    }
-    // a fault ignores `thread_interrupt` (the flag stays for the next blocking call); a call that was interrupted or killed while it waited
-    // reports INTERRUPTED and takes the flag
-    let stopped = in_call && (killed_now().is_some() || take_interrupt());
-    match any_state(|s| ksys::pager::pager_wait_end(s, me)) {
-        Some(Err(e)) => Err(e),
-        Some(Ok(())) => Ok(()),
-        None if stopped => Err(Status::Interrupted),
-        None => Ok(()),
-    }
+    super::pagers::pager_wait_page(need, in_call)
 }
 
 /// After a call that failed with RETRY because a page of a pager's VMO was not there (MM9): wait for the page, and make the call's answer

@@ -375,6 +375,10 @@ pub struct JobBody {
     /// object's destruction, so the walk that brings them to the level ([`Jobs::pressure_next`], the collector's) finds them with no list of the registry's.
     /// An object that is charged to no one is listed under the root job.
     pressure_objs: crate::fmap::FSet<crate::object::ObjId>,
+    /// The pagers this job pays for (OMM1, LA5 review M4: what replaced the pager table for the dead-pager scan and the leak checks): listed by
+    /// `pager_create` after the object exists (room made first, so the insert allocates nothing under this lock, KT9) and unlisted by the pager's
+    /// destruction (`ksys::pager::pager_destroyed`). A walk copies a few under this lock, lets it go, and takes each pager's `OBJ` with its generation.
+    pagers: crate::fmap::FSet<crate::object::ObjId>,
 }
 
 impl JobBody {
@@ -384,6 +388,7 @@ impl JobBody {
             limits: Limits::UNLIMITED,
             members: crate::fmap::FSet::new(),
             pressure_objs: crate::fmap::FSet::new(),
+            pagers: crate::fmap::FSet::new(),
         }
     }
 }
@@ -1433,6 +1438,62 @@ impl Jobs {
             n = n.saturating_add(got);
             if got < want {
                 // (this job has no more: the next)
+                cursor.job = cursor.job.saturating_add(1);
+                cursor.after = None;
+            }
+        }
+        n
+    }
+
+    /// Room for one more pager in `job`'s list (OMM1: `pager_create`, before anything changes): `NoCommit` (NO_MEMORY) when the kernel has none. The job's
+    /// lock alone. Room reserved and not used stays reserved.
+    pub fn pager_reserve(&self, job: JobId) -> Result<(), JobError> {
+        self.locked(job, |b| b.pagers.reserve(1).map_err(|_| JobError::NoCommit))
+            .unwrap_or(Err(JobError::NoSuchJob))
+    }
+
+    /// List pager object `obj` under `job` (`pager_reserve` made the room: nothing is allocated). The job's lock alone.
+    pub fn pager_add(&self, job: JobId, obj: crate::object::ObjId) {
+        let _ = self.locked(job, |b| b.pagers.insert_reserved(obj));
+    }
+
+    /// Unlist pager object `obj` from `job` (its destruction; a removal never allocates). The job's lock alone.
+    pub fn pager_remove(&self, job: JobId, obj: crate::object::ObjId) {
+        let _ = self.locked(job, |b| b.pagers.remove(&obj));
+    }
+
+    /// The next of the listed pagers after `cursor`, up to `out.len()` of them (with their generations: the caller checks each under its own `OBJ`),
+    /// copied under one job's lock at a time and **the lock let go before this returns**. The cursor moves past what was copied; how many were copied
+    /// (0: the walk is done). Jobs are walked by index, one job's lock at a time, never with a pager's `OBJ` held.
+    pub fn pager_next(
+        &self,
+        cursor: &mut PressureCursor,
+        out: &mut [crate::object::ObjId],
+    ) -> usize {
+        use core::ops::Bound::{Excluded, Unbounded};
+        let mut n = 0usize;
+        while n < out.len() && (cursor.job as usize) < self.slots() {
+            let want = out.len().saturating_sub(n);
+            let after = cursor.after;
+            let got = self
+                .locked(JobId(cursor.job), |b| {
+                    let from = match after {
+                        Some(a) => Excluded(a),
+                        None => Unbounded,
+                    };
+                    let mut c = 0usize;
+                    for &id in b.pagers.range((from, Unbounded)).take(want) {
+                        if let Some(slot) = out.get_mut(n.saturating_add(c)) {
+                            *slot = id;
+                            c = c.saturating_add(1);
+                            cursor.after = Some(id);
+                        }
+                    }
+                    c
+                })
+                .unwrap_or(0);
+            n = n.saturating_add(got);
+            if got < want {
                 cursor.job = cursor.job.saturating_add(1);
                 cursor.after = None;
             }

@@ -12,10 +12,14 @@
 //!    (`swap_out_stage`: if nothing touched the page meanwhile, a slot and a window page are taken, the page is copied into the window page and the request
 //!    is queued). The frame is freed only by `swap_done`, when the pager says the write is done.
 //!
-//! A read-back is a pager's request (PG1): the thread registers with `pager_wait_begin`, the request is flushed on the area's channel, and the pager's
-//! `swap_done` brings the frame in and ends the wait (`Pagers::supply`).
+//! A read-back is a pager's request (PG1): the thread links with `pager_wait_begin`, the read is begun and its request flushed on the area's channel,
+//! and the pager's `swap_done` brings the frame in and ends the wait.
+//!
+//! **Locks** (OMM1, F5): an area is in its pager object's body (`ipc::PagerObj::area`), under that object's `OBJ`, and the areas' table is
+//! `kcore::swap`'s, read with no lock. A family's `VMO` is taken under an area's `OBJ` (the stage, a read's begin and answer: SCHED-SMP-SPEC amendment
+//! 2026-12-08 (l)); nothing here is under `OBJ0`.
 
-use crate::pager::pager_flush;
+use crate::pager::{pager_flush, Env, PagerRef};
 use crate::proc::{visit_owner, Machine, PCtx, Shoot};
 use crate::reclaim::{Picked, Step};
 use crate::UserState;
@@ -27,70 +31,205 @@ use kcore::frame::Pfn;
 use kcore::ipc;
 use kcore::job::SwapAttach;
 use kcore::mapwalk::{MapperWalk, Visit, WalkStep};
+use kcore::object::ObjId;
 use kcore::pagetable::PhysMem;
 use kcore::swap::{self as ks, Kind, Read, Stage};
 use kcore::vmofam::MemAccess;
+
+/// `swap_attach`'s checked arguments, with the window pinned (`swap_attach_check`, in the call's section of handles): what `swap_attach_finish` makes an area of.
+pub struct Attach {
+    pager: PagerRef,
+    vmo: u64,
+    slots: u64,
+    scope: Option<kcore::job::JobId>,
+    window: Vec<Pfn>,
+}
 
 /// `swap_attach(swap, pager, window, window_pages, slots, scope)`: register `pager` as a swap area. `swap` is the swap resource (MANAGE), `pager` a pager handle
 /// (MANAGE) of the caller's, `window` a VMO handle (READ, WRITE) whose first `window_pages` pages (1 to `abi::swap::WINDOW_MAX`), all committed, are the
 /// area's window (the kernel pins them for as long as the area lives), `slots` the area's size in pages (1 to `abi::swap::SLOTS_MAX`; they add to the commit
 /// limit), `scope` a job handle (SET_LIMITS) whose pages, and those of the jobs below it, are the only ones the area takes, or 0 for every job's. Nothing
-/// changes on an error. The checks come in the order of the arguments.
-pub fn swap_attach<M: PhysMem>(
+/// changes on an error. The checks come in the order of the arguments. The one-go form (the host tests): the check, then the area made.
+pub fn swap_attach<M: PhysMem, E: Env + ?Sized>(
     us: &mut UserState,
+    env: &mut E,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<(), Status> {
-    let (pager, vmo, pages, slots, scope) = attach_args(us, me, &a)?;
-    if !us.pagers.exists(pager) {
-        return Err(Status::PeerClosed);
-    }
-    if us.swap.is_area(pager) {
-        return Err(Status::BadState);
-    }
-    if us.swap.area_ids().count() >= abi::swap::AREAS_MAX as usize {
-        return Err(Status::BadState);
-    }
-    let window = pin_window(mem, vmo, pages)?;
-    attach_area(us, mem, (pager, vmo), window, (slots, scope))
+    let at = swap_attach_check(us, mem, me, a)?;
+    mem.end();
+    swap_attach_finish(env, mem, at)
 }
 
-/// `swap_attach`'s last part, with the window pinned: the VMO held, the area in the table and in the ledger; every step undone if a later one is refused. A
-/// frame of its own (KT13).
-#[inline(never)]
-fn attach_area<M: PhysMem>(
+/// `swap_attach`'s handles and arguments, and the window pinned (the call's section of handles; the area itself is made with no section open,
+/// `swap_attach_finish`).
+pub fn swap_attach_check<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
-    (pager, vmo): (u64, u64),
+    me: u64,
+    a: [u64; 6],
+) -> Result<Attach, Status> {
+    let (pager, vmo, pages, slots, scope) = attach_args(us, me, &a)?;
+    let window = pin_window(mem, vmo, pages)?;
+    Ok(Attach {
+        pager,
+        vmo,
+        slots,
+        scope,
+        window,
+    })
+}
+
+/// `swap_attach`'s last part, with the window pinned and no section open: the pager alive and no area yet (under its `OBJ`), a slot of the areas' table
+/// claimed, the window VMO held, the area in the ledger and in the pager's body, and the slot published; every step undone if a later one is refused. A
+/// frame of its own (KT13).
+#[inline(never)]
+pub fn swap_attach_finish<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    at: Attach,
+) -> Result<(), Status> {
+    let Attach {
+        pager,
+        vmo,
+        slots,
+        scope,
+        window,
+    } = at;
+    let r = attach_area(env, mem, (pager, vmo), window, (slots, scope));
+    mem.end();
+    r
+}
+
+/// `swap_attach_finish`'s steps (see there).
+#[inline(never)]
+fn attach_area<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (PagerRef, u64),
     window: Vec<Pfn>,
     (slots, scope): (u64, Option<kcore::job::JobId>),
 ) -> Result<(), Status> {
+    if let Err(e) = attach_state(env, pager.obj) {
+        unpin_all(mem, &window);
+        return Err(e);
+    }
+    let Some(slot) = ks::area_claim(pager.obj) else {
+        unpin_all(mem, &window);
+        return Err(Status::BadState);
+    };
+    let area = match attach_make(mem, (pager.id, vmo), window, slot) {
+        Ok(a) => a,
+        Err(e) => {
+            ks::area_clear(slot);
+            return Err(e);
+        }
+    };
+    if let Err(e) = attach_ledger(mem, pager.id, (slots, scope)) {
+        ks::area_clear(slot);
+        attach_undo(mem, *area);
+        return Err(e);
+    }
+    mem.end();
+    attach_put(env, mem, pager, area)
+}
+
+/// The pager alive and not an area yet, under its `OBJ`. A frame of its own (KT13).
+#[inline(never)]
+fn attach_state<E: Env + ?Sized>(env: &E, obj: ObjId) -> Result<(), Status> {
+    ipc::with_pager(env.reg(), obj, |p| {
+        if !p.alive {
+            Err(Status::PeerClosed)
+        } else if p.area.is_some() {
+            Err(Status::BadState)
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_or(Err(Status::PeerClosed))
+}
+
+/// The area made: the window VMO held, the table made (its room), its slot of the areas' table set. On a refusal the window is unpinned and the VMO let
+/// go. A frame of its own (KT13).
+#[inline(never)]
+fn attach_make<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (no, vmo): (u64, u64),
+    window: Vec<Pfn>,
+    slot: usize,
+) -> Result<alloc::boxed::Box<ks::Area>, Status> {
     if !hold_window(mem, vmo) {
         unpin_all(mem, &window);
         return Err(Status::BadState);
     }
-    if let Err(e) = us.swap.attach(pager, vmo, window.clone()) {
-        unpin_all(mem, &window);
-        unhold_window(mem, vmo);
-        return Err(match e {
-            ks::AttachError::NoMemory => Status::NoMemory,
-            ks::AttachError::Exists => Status::BadState,
-        });
-    }
-    match mem.ledger().at(|j| j.swap_attach(pager, slots, scope)) {
-        SwapAttach::Ok => Ok(()),
-        other => {
-            let frames = us.swap.detach(pager);
+    let mut area = match ks::Area::new(no, vmo, window) {
+        Ok(a) => alloc::boxed::Box::new(a),
+        Err((_, frames)) => {
             unpin_all(mem, &frames);
             unhold_window(mem, vmo);
-            Err(match other {
-                SwapAttach::NoMemory => Status::NoMemory,
-                SwapAttach::Invalid => Status::InvalidArgs,
-                _ => Status::BadState,
-            })
+            return Err(Status::NoMemory);
         }
+    };
+    area.slot = slot;
+    Ok(area)
+}
+
+/// The area in the ledger (its slots, its scope). A frame of its own (KT13).
+#[inline(never)]
+fn attach_ledger<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    no: u64,
+    (slots, scope): (u64, Option<kcore::job::JobId>),
+) -> Result<(), Status> {
+    match mem.ledger().at(|j| j.swap_attach(no, slots, scope)) {
+        SwapAttach::Ok => Ok(()),
+        SwapAttach::NoMemory => Err(Status::NoMemory),
+        SwapAttach::Invalid => Err(Status::InvalidArgs),
+        _ => Err(Status::BadState),
     }
+}
+
+/// An area that never had I/O, given up: its window unpinned and its VMO let go. A frame of its own (KT13).
+#[inline(never)]
+fn attach_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, area: ks::Area) {
+    let vmo = area.window_vmo();
+    let frames = area.into_window();
+    unpin_all(mem, &frames);
+    unhold_window(mem, vmo);
+}
+
+/// The area into the pager's body, under its `OBJ`, its life looked at again (a death since the first look finds no area to undo, so this one is undone
+/// here); then its slot published. A frame of its own (KT13).
+#[inline(never)]
+fn attach_put<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    pager: PagerRef,
+    area: alloc::boxed::Box<ks::Area>,
+) -> Result<(), Status> {
+    let slot = area.slot;
+    let mut area = Some(area);
+    let put = ipc::with_pager(env.reg(), pager.obj, |p| {
+        if p.alive && p.area.is_none() {
+            p.area = area.take();
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if let Some(a) = area.take() {
+        ks::area_clear(slot);
+        let _ = ks::die(mem, *a);
+        mem.end();
+    }
+    if !put {
+        return Err(Status::PeerClosed);
+    }
+    ks::area_publish(slot, pager.id);
+    ks::set_on();
+    Ok(())
 }
 
 /// `swap_attach`'s scope job (0: none), by its handle. A frame of its own (KT13).
@@ -111,6 +250,14 @@ fn attach_scope(
     )?))
 }
 
+/// `swap_attach`'s swap resource and pager. A frame of its own (KT13).
+#[inline(never)]
+fn attach_pager(us: &UserState, caller: &crate::Process, a: &[u64; 6]) -> Result<PagerRef, Status> {
+    ipc::swap_of(&us.reg, &caller.handles, Handle(a[0]))?;
+    let (id, obj) = ipc::pager_ref_of(&us.reg, &caller.handles, Handle(a[1]), Rights::MANAGE)?;
+    Ok(PagerRef { id, obj })
+}
+
 /// `swap_attach`'s arguments, checked: the pager, the window VMO, the counts and the scope job. A frame of its own (KT13).
 #[allow(clippy::type_complexity)]
 #[inline(never)]
@@ -118,10 +265,9 @@ fn attach_args(
     us: &UserState,
     me: u64,
     a: &[u64; 6],
-) -> Result<(u64, u64, u64, u64, Option<kcore::job::JobId>), Status> {
+) -> Result<(PagerRef, u64, u64, u64, Option<kcore::job::JobId>), Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    ipc::swap_of(&us.reg, &caller.handles, Handle(a[0]))?;
-    let pager = ipc::pager_of(&us.reg, &caller.handles, Handle(a[1]), Rights::MANAGE)?;
+    let pager = attach_pager(us, caller, a)?;
     let vmo = ipc::vmo_of(
         &us.reg,
         &caller.handles,
@@ -134,7 +280,7 @@ fn attach_args(
         return Err(Status::InvalidArgs);
     }
     // (a pager's id is the area's number in a slot: it must fit)
-    if pager == 0 || pager >= 1 << 20 {
+    if pager.id == 0 || pager.id >= 1 << 20 {
         return Err(Status::InvalidArgs);
     }
     Ok((pager, vmo, pages, slots, scope))
@@ -201,94 +347,153 @@ fn unpin_all<M: PhysMem>(mem: &mut dyn MemAccess<M>, frames: &[Pfn]) {
     }
 }
 
-/// `swap_done(pager, index, status)`: the swap pager says the request on window page `index` is done (`status` 0: it was). A write that was acknowledged frees
-/// its frame; a read brings its page back and ends the waits for it; the waits for room end with either. `BAD_STATE` for a pager that is no swap area,
-/// `INVALID_ARGS` for an index with no request (or one not yet sent) or a status that is no status.
-pub fn swap_done<M: PhysMem>(
-    us: &mut UserState,
-    mem: &mut dyn MemAccess<M>,
+/// `swap_done(pager, index, status)`'s handle and status, in the call's section of handles: the pager, the window page and the status.
+#[allow(clippy::type_complexity)]
+pub fn swap_done_check(
+    us: &UserState,
     me: u64,
     a: [u64; 6],
-) -> Result<(), Status> {
+) -> Result<(PagerRef, usize, Result<Status, Status>), Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let pager = ipc::pager_of(&us.reg, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
-    if !us.swap.is_area(pager) {
-        return Err(Status::BadState);
-    }
-    let idx = usize::try_from(a[1]).map_err(|_| Status::InvalidArgs)?;
+    let (id, obj) = ipc::pager_ref_of(&us.reg, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
+    let idx = usize::try_from(a[1]).map_err(|_| Status::InvalidArgs);
     // (a status the waiter can act on: as `pager_fail`'s, not one of the codes that mean "try again" or "stopped by the caller")
     let status = i32::try_from(a[2] as i64)
         .ok()
         .and_then(Status::from_code)
         .filter(|s| !matches!(s, Status::ShouldWait | Status::Retry | Status::Interrupted))
-        .ok_or(Status::InvalidArgs)?;
-    let io = us
-        .swap
-        .io(pager, idx)
-        .filter(|io| io.sent)
-        .ok_or(Status::InvalidArgs)?;
-    answer(us, mem, pager, idx, io.kind, status);
-    // (the answer's section ends before the flush takes the area's channel: OBJ comes first, OSP4 part 2)
+        .ok_or(Status::InvalidArgs);
+    // (the status's refusal comes after the area's, which `swap_answer` looks at under the area's lock: the order of SYSCALLS.md)
+    Ok((PagerRef { id, obj }, idx.unwrap_or(usize::MAX), status))
+}
+
+/// `swap_done(pager, index, status)`: the swap pager says the request on window page `index` is done (`status` 0: it was). A write that was acknowledged frees
+/// its frame; a read brings its page back and ends the waits for it; the waits for room end with either. `BAD_STATE` for a pager that is no swap area,
+/// `INVALID_ARGS` for an index with no request (or one not yet sent) or a status that is no status. The one-go form (the host tests).
+pub fn swap_done<M: PhysMem, E: Env + ?Sized>(
+    us: &mut UserState,
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<(), Status> {
+    let (pager, idx, status) = swap_done_check(us, me, a)?;
     mem.end();
+    swap_answer(env, mem, pager, idx, status)
+}
+
+/// `swap_done`'s answer, with no section open: under the area's `OBJ` the I/O on window page `idx` is taken and answered (its page's family `VMO` under it,
+/// amendment (l)); the waits it ends are ended after the hold; a window page came free, so the area is flushed.
+pub fn swap_answer<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    pager: PagerRef,
+    idx: usize,
+    status: Result<Status, Status>,
+) -> Result<(), Status> {
+    let r = ipc::with_pager(env.reg(), pager.obj, |p| {
+        let Some(area) = p.area.as_deref_mut().filter(|_| p.alive) else {
+            return Err(Status::BadState);
+        };
+        let status = status?;
+        let io = area
+            .io(idx)
+            .filter(|io| io.sent == ks::IO_SENT)
+            .ok_or(Status::InvalidArgs)?;
+        let r = answer(mem, area, idx, io.kind, status);
+        mem.end();
+        Ok(r)
+    })
+    .unwrap_or(Err(Status::BadState))?;
+    match r {
+        Answered::Write => wake_room(env),
+        Answered::Page { vmo, page, result } => crate::pager::end_waits(
+            env,
+            &crate::pager::Ending {
+                obj: pager.obj,
+                vmo,
+                first: page,
+                end: page.saturating_add(1),
+                result,
+            },
+        ),
+        Answered::Nothing => {}
+    }
     // (a window page was freed: the reads that waited for one go now, and the requests that did not fit the channel are written)
-    pager_flush(us, mem, pager);
+    pager_flush(env, mem, pager.obj);
     Ok(())
 }
 
-/// The answer to the request on window page `idx`: a write that was acknowledged frees its frame (acknowledged or not, the window page is free and a waiter for room
-/// looks again), a read brings its page back and ends the waits for it, or fails them. A frame of its own (KT13).
+/// What an answer ended.
+enum Answered {
+    /// A write: the room waits look again.
+    Write,
+    /// A read: the waits for this page end with `result`.
+    Page {
+        vmo: u64,
+        page: u64,
+        result: u32,
+    },
+    Nothing,
+}
+
+/// The answer to the request on window page `idx`, under the area's lock: a write that was acknowledged frees its frame (acknowledged or not, the window page
+/// is free and a waiter for room looks again), a read brings its page back or fails. A frame of its own (KT13).
 #[inline(never)]
 fn answer<M: PhysMem>(
-    us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
-    pager: u64,
+    area: &mut ks::Area,
     idx: usize,
     kind: Kind,
     status: Status,
-) {
+) -> Answered {
     let ok = status == Status::Ok;
     match kind {
         Kind::Write => {
-            let _ = ks::out_done(mem, &mut us.swap, pager, idx, ok);
-            wake_room(us);
+            let _ = ks::out_done(mem, area, idx, ok);
+            Answered::Write
         }
-        Kind::Read => match ks::in_done(mem, &mut us.swap, pager, idx, ok) {
-            Read::Brought { vmo, page } | Read::Gone { vmo, page } => {
-                us.pagers.supply(pager, vmo, page, 1)
-            }
+        Kind::Read => match ks::in_done(mem, area, idx, ok) {
+            Read::Brought { vmo, page } | Read::Gone { vmo, page } => Answered::Page {
+                vmo,
+                page,
+                result: kcore::pager::encode(Ok(())),
+            },
             Read::Failed { vmo, page } => {
                 let why = if ok { Status::BadState } else { status };
-                us.pagers.fail(pager, vmo, page, 1, why);
+                Answered::Page {
+                    vmo,
+                    page,
+                    result: kcore::pager::encode(Err(why)),
+                }
             }
-            Read::Stray => {}
+            Read::Stray => Answered::Nothing,
         },
     }
 }
 
-/// A write ended: the threads that wait for room (for a frame to come free) look again.
-fn wake_room(us: &mut UserState) {
-    let UserState { swap, pagers, .. } = us;
-    for area in swap.area_ids() {
-        pagers.supply(area, ks::ROOM_VMO, 0, 1);
+/// A write ended (or an area died with writes in flight): the threads that wait for room (for a frame to come free) look again: the room waits of every
+/// area end, one area's lock at a time (P17).
+pub fn wake_room<E: Env + ?Sized>(env: &mut E) {
+    for i in 0..ks::AREAS {
+        if let Some((_, obj)) = ks::area_at(i) {
+            crate::pager::end_waits(
+                env,
+                &crate::pager::Ending {
+                    obj,
+                    vmo: ks::ROOM_VMO,
+                    first: 0,
+                    end: u64::MAX,
+                    result: kcore::pager::encode(Ok(())),
+                },
+            );
+        }
     }
 }
 
-/// The swap pager died (or its channel did): its I/O is undone, its window is unpinned, and the commit limit falls by its slots (`kcore::swap::die`). A
-/// page that is out on swap at it fails to fault in from now on.
-pub fn swap_died<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pager: u64) {
-    if us.swap.is_area(pager) {
-        let _ = ks::die(mem, &mut us.swap, pager);
-        // (the section `die` opened ends here: every caller goes on to take objects (the pager's channel, the next pager's), and OBJ comes before
-        // the family, the ledger's gate and `FRAME`, OSP4 part 2)
-        mem.end();
-        // (the writes it had in flight will never be answered: the threads that waited for one look again, and fail if there is none left)
-        wake_room(us);
-    }
-}
-
-/// Is a swap-out sweep worth running (an area is alive)?
-pub fn swap_alive(us: &UserState) -> bool {
-    us.swap.any_alive()
+/// Is a swap-out sweep worth running (an area is attached)? No lock.
+pub fn swap_alive() -> bool {
+    ks::any_area()
 }
 
 /// Pick: the next step of the swap-out sweep (under the family's lock).
@@ -374,63 +579,107 @@ pub fn swap_unmap_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
 }
 
 /// Stage the write of page `page` of VMO `vmo` (frame `pfn`, begun, its mappings gone) on an area that takes the VMO's job and has a window page free
-/// (`kcore::swap::out_stage`). `Full` when there is none (the page is as it was).
-pub fn swap_out_stage<M: PhysMem>(
-    us: &mut UserState,
+/// (`kcore::swap::out_stage`). `Full` when there is none (the page is as it was). The areas are walked in the areas' table: the ledger's cover and room
+/// first (atomics, LGS2), then each candidate's `OBJ` in turn, once to ask whether the page has an I/O in flight on it and once to stage; the page's family
+/// `VMO` under it (amendment (l)).
+pub fn swap_out_stage<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
     mem: &mut dyn MemAccess<M>,
     vmo: u64,
     page: u64,
     pfn: Pfn,
 ) -> Stage {
-    let job = mem.fam(vmo).vmos.job_of(vmo);
-    let area = {
-        mem.ledger().at(|jobs| {
-            job.and_then(|j| {
-                us.swap.area_ids().find(|a| {
-                    jobs.swap_covers(*a, j)
-                        && us.swap.free_index(*a).is_some()
-                        && jobs.swap_has_room(*a)
-                })
-            })
-        })
-    };
-    match area {
-        Some(area) => ks::out_stage(mem, &mut us.swap, area, vmo, page, pfn),
-        None => {
-            ks::out_abandon(mem, vmo, page, pfn);
-            Stage::Full
+    let nos = stage_candidates(mem, vmo);
+    // (an I/O of the page on any area: the page is never put out again while one is)
+    if stage_busy(env, vmo, page) {
+        ks::out_abandon(mem, vmo, page, pfn);
+        mem.end();
+        return Stage::GivenUp;
+    }
+    for (i, &no) in nos.iter().enumerate() {
+        if no == 0 {
+            continue;
+        }
+        if let Some(st) = stage_on(env, mem, (i, no), (vmo, page, pfn)) {
+            return st;
         }
     }
+    ks::out_abandon(mem, vmo, page, pfn);
+    mem.end();
+    Stage::Full
+}
+
+/// The areas that take the VMO's job and have room in the ledger, by slot of the areas' table (0: none). A frame of its own (KT13).
+#[inline(never)]
+fn stage_candidates<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: u64) -> [u64; ks::AREAS] {
+    let job = mem.fam(vmo).vmos.job_of(vmo);
+    mem.end();
+    let mut nos = [0u64; ks::AREAS];
+    let Some(j) = job else { return nos };
+    for (i, n) in nos.iter_mut().enumerate() {
+        if let Some((no, _)) = ks::area_at(i) {
+            if mem
+                .ledger()
+                .at(|jobs| jobs.swap_covers(no, j) && jobs.swap_has_room(no))
+            {
+                *n = no;
+            }
+        }
+    }
+    nos
+}
+
+/// Has the page an I/O in flight on any area (each area's `OBJ` in turn)? A frame of its own (KT13).
+#[inline(never)]
+fn stage_busy<E: Env + ?Sized>(env: &E, vmo: u64, page: u64) -> bool {
+    (0..ks::AREAS).any(|i| {
+        ks::area_at(i).is_some_and(|(_, obj)| {
+            ipc::with_pager(env.reg(), obj, |p| {
+                p.area.as_deref().is_some_and(|a| a.busy(vmo, page))
+            })
+            .unwrap_or(false)
+        })
+    })
+}
+
+/// The stage on area number `no` (in slot `i` of the table), under its `OBJ`, if it is still that area, alive, with a window page free. A frame of its own
+/// (KT13).
+#[inline(never)]
+fn stage_on<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
+    mem: &mut dyn MemAccess<M>,
+    (i, no): (usize, u64),
+    (vmo, page, pfn): (u64, u64, Pfn),
+) -> Option<Stage> {
+    let (n, obj) = ks::area_at(i)?;
+    if n != no {
+        return None;
+    }
+    ipc::with_pager(env.reg(), obj, |p| {
+        if !p.alive {
+            return None;
+        }
+        let area = p
+            .area
+            .as_deref_mut()
+            .filter(|a| a.pager == no && a.free_index().is_some())?;
+        let st = ks::out_stage(mem, area, vmo, page, pfn);
+        mem.end();
+        Some(st)
+    })
+    .flatten()
 }
 
 /// Write the requests that are queued on every area's channel (`pager_flush`).
-pub fn swap_flush_all<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>) {
-    let mut ids: [u64; abi::swap::AREAS_MAX as usize] = [0; abi::swap::AREAS_MAX as usize];
-    let mut n = 0usize;
-    for a in us.swap.area_ids() {
-        if let Some(slot) = ids.get_mut(n) {
-            *slot = a;
-            n = n.saturating_add(1);
+pub fn swap_flush_all<M: PhysMem, E: Env + ?Sized>(env: &mut E, mem: &mut dyn MemAccess<M>) {
+    for i in 0..ks::AREAS {
+        if let Some((_, obj)) = ks::area_at(i) {
+            pager_flush(env, mem, obj);
         }
     }
-    for a in ids.iter().take(n) {
-        pager_flush(us, mem, *a);
-    }
 }
 
-/// The room wait of a thread that found the machine out of frames: it can only be ended by a write that completes, so there must be one in flight (or
-/// queued). `Err(NO_MEMORY)` when there is not (nothing to wait for: the caller's access fails), `Err(PEER_CLOSED)` for a dead area.
-pub fn room_check(us: &UserState, area: u64) -> Result<(), Status> {
-    if !us.swap.alive(area) {
-        return Err(Status::PeerClosed);
-    }
-    if us.swap.writes_all() == 0 {
-        return Err(Status::NoMemory);
-    }
-    Ok(())
-}
-
-/// An area that is alive (the pager a room wait is registered with), if there is one.
-pub fn room_area(us: &UserState) -> Option<u64> {
-    us.swap.area_ids().find(|a| us.swap.alive(*a))
+/// The area a room wait is made on: the first in the areas' table (a room wait names it by number; its check is made under its lock, P17).
+pub fn room_area() -> Option<u64> {
+    (0..ks::AREAS).find_map(|i| ks::area_at(i).map(|(no, _)| no))
 }

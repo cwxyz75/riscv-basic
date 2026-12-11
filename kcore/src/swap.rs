@@ -12,14 +12,16 @@
 //! (`abi::swap`); the pager answers with `swap_done(area, index, status)`.
 //!
 //! **A read-back is a pager's request.** A touch of a page that is out on swap is a [`crate::aspace::PagerNeed`] whose pager is the area the slot names, so
-//! the wait, the wake, the death of the pager and the PAGER exception are `kcore::pager::Pagers`'s, unchanged (PG1).
+//! the wait, the wake, the death of the pager and the PAGER exception are a pager's (`kcore::pager`), unchanged (PG1).
 //!
-//! **Locks.** `Swap` is held under the object lock with the family's section of the page it acts on; the slot map is the machine's (`kcore::swapmap`,
+//! **Locks** (OMM1). An [`Area`] is in its pager object's body, under that object's `OBJ`; a family's section (`VMO`) is taken under it (SCHED-SMP-SPEC
+//! amendment 2026-12-08 (l)). The areas' table (`AREA_OBJ`, `AREA_NO`) is read and written with no lock; the slot map is the machine's (`kcore::swapmap`,
 //! LGS2: a slot is claimed and freed by a compare-and-swap, with no lock). Nothing here waits.
 
 use crate::aspace::PagerNeed;
 use crate::frame::Pfn;
 use crate::job::SWAP_AREA_SHIFT;
+use crate::object::ObjId;
 use crate::pagetable::PhysMem;
 use crate::vmofam::MemAccess;
 use alloc::vec::Vec;
@@ -85,6 +87,13 @@ pub enum Kind {
     Read,
 }
 
+/// An I/O's request is not written to the area's channel yet.
+pub const IO_UNSENT: u8 = 0;
+/// An I/O's request is claimed by a flusher that writes it with no lock held (OMM1, P6: the pager's claim, for an area's slots).
+pub const IO_SENDING: u8 = 1;
+/// An I/O's request is on the channel: the pager may answer it.
+pub const IO_SENT: u8 = 2;
+
 /// One request to the swap pager: the window page it uses is the table's index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Io {
@@ -94,224 +103,286 @@ pub struct Io {
     /// The slot, a global number (`Jobs::swap_alloc`).
     pub slot: u64,
     pub pfn: Pfn,
-    /// The request was written to the area's channel.
-    pub sent: bool,
+    /// Whether the request was written to the area's channel: [`IO_UNSENT`], [`IO_SENDING`] or [`IO_SENT`].
+    pub sent: u8,
 }
 
-struct Area {
-    pager: u64,
+/// Writes in flight on every area (each holds a slot for a page that still has its frame): kept with the areas' tables, under each area's lock, read with
+/// none (the ledger's audit, a room wait's check, `debug_stat` 298).
+static WRITES: AtomicU64 = AtomicU64::new(0);
+/// Reads in flight on every area (each has a frame allocated for a page that is in no index yet).
+static READS: AtomicU64 = AtomicU64::new(0);
+
+/// Writes in flight on every area.
+pub fn writes_all() -> u64 {
+    WRITES.load(Ordering::SeqCst)
+}
+
+/// Reads in flight on every area.
+pub fn reads_all() -> u64 {
+    READS.load(Ordering::SeqCst)
+}
+
+fn count_io(kind: Kind, up: bool) {
+    let c = match kind {
+        Kind::Write => &WRITES,
+        Kind::Read => &READS,
+    };
+    if up {
+        c.fetch_add(1, Ordering::SeqCst);
+    } else {
+        c.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One swap area (T324; OMM1: in the box of its pager object's body, `kcore::ipc::PagerObj::area`, under that object's `OBJ`): its window and the I/O in
+/// flight on it. Its table is made at attach (its room reserved then), so no I/O allocates.
+#[derive(Debug)]
+pub struct Area {
+    /// The area's number (its pager's id): the high bits of its slots.
+    pub pager: u64,
+    /// Its slot in the areas' table (`area_claim`), freed with it.
+    pub slot: usize,
     /// The VMO the window is (held by the area: `Vmos::hold_swap_window`).
     window_vmo: u64,
     /// The pinned frames of the window.
     window: Vec<Pfn>,
     /// One entry per window page: the I/O that has it, if one.
     io: Vec<Option<Io>>,
-    alive: bool,
 }
 
-/// Every swap area and the I/O in flight on it. The tables are made at attach (their room reserved then), so no I/O allocates.
-#[derive(Default)]
-pub struct Swap {
-    areas: Vec<Area>,
-}
-
-/// What `Swap::attach` refuses.
+/// What `Area::new` refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachError {
     NoMemory,
     Exists,
 }
 
-impl Swap {
-    pub fn new() -> Swap {
-        Swap::default()
-    }
-
-    /// Register area `pager` with the frames of its window (the caller pinned them). Nothing changes on an error.
-    pub fn attach(
-        &mut self,
+impl Area {
+    /// Area `pager` with the frames of its window (the caller pinned them). On a refusal the frames are handed back (to unpin).
+    #[allow(clippy::result_large_err)]
+    pub fn new(
         pager: u64,
         window_vmo: u64,
         window: Vec<Pfn>,
-    ) -> Result<(), AttachError> {
-        if self.areas.iter().any(|a| a.pager == pager) {
-            return Err(AttachError::Exists);
-        }
+    ) -> Result<Area, (AttachError, Vec<Pfn>)> {
         let mut io: Vec<Option<Io>> = Vec::new();
-        io.try_reserve_exact(window.len())
-            .map_err(|_| AttachError::NoMemory)?;
+        if io.try_reserve_exact(window.len()).is_err() {
+            return Err((AttachError::NoMemory, window));
+        }
         io.resize(window.len(), None);
-        self.areas
-            .try_reserve(1)
-            .map_err(|_| AttachError::NoMemory)?;
-        self.areas.push(Area {
+        Ok(Area {
             pager,
+            slot: AREAS,
             window_vmo,
             window,
             io,
-            alive: true,
-        });
-        Ok(())
+        })
     }
 
-    /// Remove an area that was just attached and has no I/O (the attach's caller could not finish: nothing else was done): its window frames, for the caller to unpin.
-    pub fn detach(&mut self, pager: u64) -> Vec<Pfn> {
-        match self.areas.iter().position(|a| a.pager == pager) {
-            Some(i) => self.areas.remove(i).window,
-            None => Vec::new(),
-        }
+    /// The window frames of an area that never had I/O (an attach that could not finish), for the caller to unpin.
+    pub fn into_window(mut self) -> Vec<Pfn> {
+        core::mem::take(&mut self.window)
     }
 
-    fn area(&self, pager: u64) -> Option<&Area> {
-        self.areas.iter().find(|a| a.pager == pager)
+    /// The window's VMO.
+    pub fn window_vmo(&self) -> u64 {
+        self.window_vmo
     }
 
-    fn area_mut(&mut self, pager: u64) -> Option<&mut Area> {
-        self.areas.iter_mut().find(|a| a.pager == pager)
-    }
-
-    /// Is `pager` a swap area (alive or dead)?
-    pub fn is_area(&self, pager: u64) -> bool {
-        self.area(pager).is_some()
-    }
-
-    /// Is the area alive?
-    pub fn alive(&self, pager: u64) -> bool {
-        self.area(pager).is_some_and(|a| a.alive)
-    }
-
-    /// Is any area alive?
-    pub fn any_alive(&self) -> bool {
-        self.areas.iter().any(|a| a.alive)
-    }
-
-    /// The ids of the areas, for a caller to walk (a small table).
-    pub fn area_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.areas.iter().map(|a| a.pager)
-    }
-
-    /// A window page with no I/O on it (the lowest), of an area that is alive.
-    pub fn free_index(&self, pager: u64) -> Option<usize> {
-        let a = self.area(pager).filter(|a| a.alive)?;
-        a.io.iter().position(Option::is_none)
+    /// A window page with no I/O on it (the lowest).
+    pub fn free_index(&self) -> Option<usize> {
+        self.io.iter().position(Option::is_none)
     }
 
     /// The window's frame for index `idx`.
-    pub fn window_pfn(&self, pager: u64, idx: usize) -> Option<Pfn> {
-        self.area(pager)?.window.get(idx).copied()
+    pub fn window_pfn(&self, idx: usize) -> Option<Pfn> {
+        self.window.get(idx).copied()
     }
 
     /// How many pages the window holds.
-    pub fn window_len(&self, pager: u64) -> usize {
-        self.area(pager).map_or(0, |a| a.window.len())
+    pub fn window_len(&self) -> usize {
+        self.window.len()
     }
 
     /// The I/O on window page `idx`.
-    pub fn io(&self, pager: u64, idx: usize) -> Option<Io> {
-        self.area(pager)?.io.get(idx).copied().flatten()
+    pub fn io(&self, idx: usize) -> Option<Io> {
+        self.io.get(idx).copied().flatten()
     }
 
-    fn put(&mut self, pager: u64, idx: usize, io: Io) -> bool {
-        match self
-            .area_mut(pager)
-            .and_then(|a| a.io.get_mut(idx))
-            .filter(|s| s.is_none())
-        {
+    fn put(&mut self, idx: usize, io: Io) -> bool {
+        match self.io.get_mut(idx).filter(|s| s.is_none()) {
             Some(s) => {
                 *s = Some(io);
+                count_io(io.kind, true);
                 true
             }
             None => false,
         }
     }
 
-    fn take(&mut self, pager: u64, idx: usize) -> Option<Io> {
-        self.area_mut(pager)?.io.get_mut(idx)?.take()
+    fn take(&mut self, idx: usize) -> Option<Io> {
+        let io = self.io.get_mut(idx)?.take()?;
+        count_io(io.kind, false);
+        Some(io)
     }
 
     /// The index of the read in flight for page `page` of `vmo`, if one (a second reader of the page joins it).
-    pub fn find_read(&self, pager: u64, vmo: u64, page: u64) -> Option<usize> {
-        self.area(pager)?
-            .io
+    pub fn find_read(&self, vmo: u64, page: u64) -> Option<usize> {
+        self.io
             .iter()
             .position(|s| s.is_some_and(|i| i.kind == Kind::Read && i.vmo == vmo && i.page == page))
     }
 
     /// The oldest request not yet written to the area's channel, with its window index (the lowest index first: the kernel writes them in that order).
-    pub fn unsent(&self, pager: u64) -> Option<(usize, Io)> {
-        let a = self.area(pager)?;
-        a.io.iter()
+    pub fn unsent(&self) -> Option<(usize, Io)> {
+        self.io
+            .iter()
             .enumerate()
-            .find_map(|(i, s)| s.filter(|io| !io.sent).map(|io| (i, io)))
+            .find_map(|(i, s)| s.filter(|io| io.sent == IO_UNSENT).map(|io| (i, io)))
     }
 
-    /// Is an I/O in flight for page `page` of VMO `vmo` on any area (a read or a write)? A page is never put out again while one is: the answer of the first
-    /// could be taken for the second's, when the page was dropped and made again meanwhile.
+    /// The flusher's claim (OMM1, P6): the oldest unsent request becomes sending, to be written with no lock held. `None` when one is being written already
+    /// (the requests go out in their order) or none is unsent.
+    pub fn claim(&mut self) -> Option<(usize, Io)> {
+        if self
+            .io
+            .iter()
+            .any(|s| s.is_some_and(|i| i.sent == IO_SENDING))
+        {
+            return None;
+        }
+        let (idx, io) = self.unsent()?;
+        if let Some(Some(s)) = self.io.get_mut(idx) {
+            s.sent = IO_SENDING;
+        }
+        Some((idx, io))
+    }
+
+    /// The claimed request on window page `idx` was written (`written`) or not (it is unsent again). An I/O the area no longer has there (undone meanwhile)
+    /// is left alone.
+    pub fn claim_done(&mut self, idx: usize, written: bool) {
+        if let Some(Some(io)) = self.io.get_mut(idx) {
+            if io.sent == IO_SENDING {
+                io.sent = if written { IO_SENT } else { IO_UNSENT };
+            }
+        }
+    }
+
+    /// Is an I/O in flight on this area for page `page` of VMO `vmo` (a read or a write)? A page is never put out again while one is (on any area: the
+    /// stage asks each area in turn): the answer of the first could be taken for the second's, when the page was dropped and made again meanwhile.
     pub fn busy(&self, vmo: u64, page: u64) -> bool {
-        self.areas.iter().any(|a| {
-            a.io.iter()
-                .any(|s| s.is_some_and(|i| i.vmo == vmo && i.page == page))
-        })
+        self.io
+            .iter()
+            .any(|s| s.is_some_and(|i| i.vmo == vmo && i.page == page))
     }
 
-    /// The request on window page `idx` was written.
-    pub fn mark_sent(&mut self, pager: u64, idx: usize) {
-        if let Some(Some(io)) = self.area_mut(pager).and_then(|a| a.io.get_mut(idx)) {
-            io.sent = true;
+    /// The request on window page `idx` was written (a step the host models take in one go).
+    pub fn mark_sent(&mut self, idx: usize) {
+        if let Some(Some(io)) = self.io.get_mut(idx) {
+            io.sent = IO_SENT;
         }
     }
 
     /// Writes in flight on the area.
-    pub fn writes(&self, pager: u64) -> usize {
-        self.area(pager).map_or(0, |a| {
-            a.io.iter()
-                .filter(|s| s.is_some_and(|i| i.kind == Kind::Write))
-                .count()
-        })
-    }
-
-    /// Writes in flight on every area (the audit: each holds a slot for a page that still has its frame).
-    pub fn writes_all(&self) -> u64 {
-        self.areas.iter().map(|a| self.writes(a.pager) as u64).sum()
-    }
-
-    /// Reads in flight on every area (each has a frame allocated for a page that is in no index yet).
-    pub fn reads_all(&self) -> u64 {
-        self.areas
+    pub fn writes(&self) -> usize {
+        self.io
             .iter()
-            .map(|a| {
-                a.io.iter()
-                    .filter(|s| s.is_some_and(|i| i.kind == Kind::Read))
-                    .count() as u64
-            })
-            .sum()
+            .filter(|s| s.is_some_and(|i| i.kind == Kind::Write))
+            .count()
     }
 
-    /// I/O in flight on every area.
+    /// Reads in flight on the area.
+    pub fn reads(&self) -> usize {
+        self.io
+            .iter()
+            .filter(|s| s.is_some_and(|i| i.kind == Kind::Read))
+            .count()
+    }
+
+    /// I/O in flight on the area.
     pub fn in_flight(&self) -> usize {
-        self.areas
-            .iter()
-            .map(|a| a.io.iter().filter(|s| s.is_some()).count())
-            .sum()
+        self.io.iter().filter(|s| s.is_some()).count()
     }
 
-    /// Is there a request waiting for room in the channel of `pager`?
-    pub fn has_unsent(&self, pager: u64) -> bool {
-        self.unsent(pager).is_some()
+    /// Is there a request waiting for room in the area's channel?
+    pub fn has_unsent(&self) -> bool {
+        self.unsent().is_some()
     }
 
-    /// Take one I/O of an area off the table (the caller undoes it): `None` when none is left.
-    fn take_any(&mut self, pager: u64) -> Option<Io> {
-        let a = self.area_mut(pager)?;
-        a.io.iter_mut().find_map(Option::take)
+    /// Take one I/O off the table (the caller undoes it): `None` when none is left.
+    fn take_any(&mut self) -> Option<Io> {
+        let idx = self.io.iter().position(Option::is_some)?;
+        self.take(idx)
     }
+}
 
-    /// The window frames of an area, taken off it (the caller unpins them).
-    fn take_window(&mut self, pager: u64) -> Vec<Pfn> {
-        self.area_mut(pager)
-            .map(|a| core::mem::take(&mut a.window))
-            .unwrap_or_default()
+/// The areas' table (OMM1, F5's id table): slot `i` names the pager object of an area (`AREA_IDX`, its index plus one, 0 free, and `AREA_GEN`, its
+/// generation: an `ObjId` is two words) and its number (`AREA_NO`). No lock: an attach claims a slot by a compare-and-swap of `AREA_IDX[i]` from 0 and
+/// then stores the generation and publishes the number (`Release`); a death clears the number and then the index. A reader loads the index, the number
+/// (`Acquire`: the generation stored before it is seen), the generation and the index again, and skips a slot that changed or has no number yet; what it
+/// finds is checked under the object's `OBJ` (the body's number and its area, `alive`), so a look that straddled a death and a new claim names no area.
+static AREA_IDX: [AtomicU64; AREAS] = [const { AtomicU64::new(0) }; AREAS];
+static AREA_GEN: [AtomicU64; AREAS] = [const { AtomicU64::new(0) }; AREAS];
+static AREA_NO: [AtomicU64; AREAS] = [const { AtomicU64::new(0) }; AREAS];
+
+/// Slots of the areas' table (`abi::swap::AREAS_MAX`).
+pub const AREAS: usize = 8;
+
+const _: () = assert!(AREAS as u64 == abi::swap::AREAS_MAX);
+
+/// Claim a slot of the areas' table for pager object `obj`: the slot, or `None` when all are taken.
+pub fn area_claim(obj: ObjId) -> Option<usize> {
+    let [index, gen] = obj.to_words();
+    let word = index.saturating_add(1);
+    let slot = AREA_IDX.iter().position(|c| {
+        c.compare_exchange(0, word, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    })?;
+    if let Some(g) = AREA_GEN.get(slot) {
+        g.store(gen, Ordering::Release);
     }
+    Some(slot)
+}
+
+/// Publish area number `no` in the slot `area_claim` gave (its box complete: a reader that sees the number sees the area).
+pub fn area_publish(slot: usize, no: u64) {
+    if let Some(c) = AREA_NO.get(slot) {
+        c.store(no, Ordering::Release);
+    }
+}
+
+/// Free slot `slot` (an attach that could not finish, or the area's death): the number, then the claim.
+pub fn area_clear(slot: usize) {
+    if let (Some(n), Some(c)) = (AREA_NO.get(slot), AREA_IDX.get(slot)) {
+        n.store(0, Ordering::Release);
+        c.store(0, Ordering::Release);
+    }
+}
+
+/// The area in slot `i`: `(number, object)` when the slot is published and did not change under the look.
+pub fn area_at(i: usize) -> Option<(u64, ObjId)> {
+    let (x, g, n) = (AREA_IDX.get(i)?, AREA_GEN.get(i)?, AREA_NO.get(i)?);
+    let word = x.load(Ordering::Acquire);
+    if word == 0 {
+        return None;
+    }
+    let no = n.load(Ordering::Acquire);
+    let gen = g.load(Ordering::Acquire);
+    if no == 0 || x.load(Ordering::Acquire) != word {
+        return None;
+    }
+    Some((no, ObjId::from_words([word.saturating_sub(1), gen])?))
+}
+
+/// The pager object of area number `no` (a swap slot's area, a room wait's), by a scan of the table.
+pub fn area_obj(no: u64) -> Option<ObjId> {
+    (0..AREAS).find_map(|i| area_at(i).filter(|&(n, _)| n == no).map(|(_, o)| o))
+}
+
+/// Is any area attached (a cheap look: the sweep runs only then)?
+pub fn any_area() -> bool {
+    (0..AREAS).any(|i| area_at(i).is_some())
 }
 
 /// What `out_stage` says about a page's write-out.
@@ -386,24 +457,26 @@ fn stage_claim<M: PhysMem>(
 
 /// Stage the write of page `page` of VMO `id` (frame `pfn`, begun with `out_begin`, its mappings gone) on `area`: if the page is still in transit with that
 /// frame and held by nothing but its index and the pin (no mapping, no device: a mapping made since would have ended the transit), a slot and a window
-/// page are taken, the frame is copied into the window page and the request is queued (`Swap::unsent`). Otherwise the write-out is given up.
+/// page are taken, the frame is copied into the window page and the request is queued (`Area::unsent`). Otherwise the write-out is given up. The caller
+/// asked every other area whether the page is `busy` there first (an area at a time, each under its own lock: an I/O of the page cannot begin on any while
+/// it is in transit for this stage, and one that ends meanwhile only makes the answer stale in the safe direction).
 pub fn out_stage<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    swap: &mut Swap,
-    area: u64,
+    swap: &mut Area,
     id: u64,
     page: u64,
     pfn: Pfn,
 ) -> Stage {
+    let area = swap.pager;
     if swap.busy(id, page) {
         out_abandon(mem, id, page, pfn);
         return Stage::GivenUp;
     }
-    let Some(idx) = swap.free_index(area) else {
+    let Some(idx) = swap.free_index() else {
         out_abandon(mem, id, page, pfn);
         return Stage::Full;
     };
-    let Some(wpfn) = swap.window_pfn(area, idx) else {
+    let Some(wpfn) = swap.window_pfn(idx) else {
         out_abandon(mem, id, page, pfn);
         return Stage::Full;
     };
@@ -420,10 +493,10 @@ pub fn out_stage<M: PhysMem>(
         page,
         slot,
         pfn,
-        sent: false,
+        sent: IO_UNSENT,
     };
     // (the index was free: `free_index` said so)
-    let _ = swap.put(area, idx, io);
+    let _ = swap.put(idx, io);
     Stage::Staged {
         idx,
         local: slot & ((1 << SWAP_AREA_SHIFT) - 1),
@@ -446,16 +519,15 @@ pub enum Outcome {
 /// and the pin is given up.
 pub fn out_done<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    swap: &mut Swap,
-    area: u64,
+    swap: &mut Area,
     idx: usize,
     ok: bool,
 ) -> Outcome {
-    match swap.io(area, idx) {
+    match swap.io(idx) {
         Some(io) if io.kind == Kind::Write => {}
         _ => return Outcome::Stray,
     }
-    let Some(io) = swap.take(area, idx) else {
+    let Some(io) = swap.take(idx) else {
         return Outcome::Stray;
     };
     let s = mem.fam(io.vmo);
@@ -492,20 +564,20 @@ pub enum Fetch {
 }
 
 /// A thread needs page `need.page` of `need.vmo`, which is out on swap at the slot of area `need.pager` (T324): queue a read of it, once per page however
-/// many wait. The frame it is read into is allocated now (the page is committed: it is paid for) and is in no index until `in_done`.
-pub fn in_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Swap, need: PagerNeed) -> Fetch {
-    let area = need.pager;
-    if !swap.alive(area) {
+/// many wait. The frame it is read into is allocated now (the page is committed: it is paid for) and is in no index until `in_done`. The caller holds the
+/// area's lock and found it alive (a dead area's waits end as its pager's death ends them).
+pub fn in_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Area, need: PagerNeed) -> Fetch {
+    if swap.pager != need.pager {
         return Fetch::Dead;
     }
     let s = mem.fam(need.vmo);
     let Some(slot) = s.vmos.swap_still_needed(need) else {
         return Fetch::Gone;
     };
-    if swap.find_read(area, need.vmo, need.page).is_some() {
+    if swap.find_read(need.vmo, need.page).is_some() {
         return Fetch::Joined;
     }
-    let Some(idx) = swap.free_index(area) else {
+    let Some(idx) = swap.free_index() else {
         return Fetch::NoWindow;
     };
     let Some(pfn) = s.mm.db.alloc() else {
@@ -517,9 +589,9 @@ pub fn in_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Swap, need: P
         page: need.page,
         slot,
         pfn,
-        sent: false,
+        sent: IO_UNSENT,
     };
-    if !swap.put(area, idx, io) {
+    if !swap.put(idx, io) {
         let _ = s.mm.db.dec(pfn);
         return Fetch::NoWindow;
     }
@@ -550,17 +622,16 @@ pub enum Read {
 /// The swap pager says the read on window page `idx` of `area` is done.
 pub fn in_done<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    swap: &mut Swap,
-    area: u64,
+    swap: &mut Area,
     idx: usize,
     ok: bool,
 ) -> Read {
-    match swap.io(area, idx) {
+    match swap.io(idx) {
         Some(io) if io.kind == Kind::Read => {}
         _ => return Read::Stray,
     }
-    let wpfn = swap.window_pfn(area, idx);
-    let Some(io) = swap.take(area, idx) else {
+    let wpfn = swap.window_pfn(idx);
+    let Some(io) = swap.take(idx) else {
         return Read::Stray;
     };
     let (vmo, page) = (io.vmo, io.page);
@@ -592,15 +663,10 @@ pub fn in_done<M: PhysMem>(
 
 /// Area `area`'s swap pager died (T324; KERNEL-V1-SPEC 4.4 and 4.7 as amended 2026-12-01): every I/O in flight is undone (a write: the page keeps its frame,
 /// its slot goes back, its pin is given up; a read: its frame is freed and the page stays out on swap, where a touch is a PAGER exception from now on), the
-/// window is unpinned, and the commit limit falls by the area's slots. Nothing committed is taken away. Idempotent. Returns the slots the area had.
-pub fn die<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Swap, area: u64) -> u64 {
-    let was_alive = swap
-        .area_mut(area)
-        .is_some_and(|a| core::mem::replace(&mut a.alive, false));
-    if !was_alive {
-        return 0;
-    }
-    while let Some(io) = swap.take_any(area) {
+/// window is unpinned, and the commit limit falls by the area's slots. Nothing committed is taken away. The area is the caller's (taken out of its pager's
+/// body under its lock, with `alive` cleared in the same hold), so this runs once per area. Returns the slots the area had.
+pub fn die<M: PhysMem>(mem: &mut dyn MemAccess<M>, mut swap: Area) -> u64 {
+    while let Some(io) = swap.take_any() {
         let s = mem.fam(io.vmo);
         match io.kind {
             Kind::Write => {
@@ -615,20 +681,17 @@ pub fn die<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Swap, area: u64) -
         }
     }
     // (the window frames were pinned at attach: the pins go now, and the area's hold on the window VMO)
-    let window_vmo = swap.area(area).map(|a| a.window_vmo);
-    let frames = swap.take_window(area);
+    let (area, wv) = (swap.pager, swap.window_vmo);
+    let frames = swap.into_window();
     {
         let db = &mut mem.mm().db;
         for pfn in frames {
             let _ = db.unpin(pfn);
         }
     }
-    if let Some(wv) = window_vmo {
-        let f = mem.fam(wv);
-        f.vmos.release_swap_window(f.mm, f.jobs, wv);
-    }
-    // (a dead area has no I/O and no window: it is gone from the table, and what was on it fails as a page of a dead pager does)
-    swap.areas.retain(|a| a.pager != area);
+    let f = mem.fam(wv);
+    f.vmos.release_swap_window(f.mm, f.jobs, wv);
+    // (a dead area has no I/O and no window: what was on it fails as a page of a dead pager does)
     mem.jobs().swap_kill(area)
 }
 

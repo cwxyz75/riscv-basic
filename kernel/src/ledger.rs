@@ -300,7 +300,7 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
     t.vmo = v
         .frames
         .saturating_add_signed(transit)
-        .saturating_add(s.swap.reads_all());
+        .saturating_add(kcore::swap::reads_all());
     t.dma = v.dma;
     t.charged = v.charged;
     let u = jobs.usage(JobId::ROOT).unwrap_or_default();
@@ -309,7 +309,7 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
     t.kernel_bytes = u.get(Resource::KernelBytes);
     t.kernel_frames = jobs.kernel_frames();
     t.committed = jobs.committed();
-    t.swapped = jobs.swap_used().saturating_sub(s.swap.writes_all());
+    t.swapped = jobs.swap_used().saturating_sub(kcore::swap::writes_all());
     t.swap_free = jobs.swap_free_slots();
     t.swap_lost = jobs.swap_lost();
     t.heap_charge = jobs.own(kcore::job::Own::Heap);
@@ -685,8 +685,8 @@ pub fn swap_pages() -> u64 {
 
 /// J6's swap identity (T324, INVARIANTS J6): the slots the ledger has in use are the pages out on swap (counted from the page indexes) and the writes in flight.
 /// 0 when they agree. Exact when no page is moving; the suite reads it at rest.
-pub fn swap_balance(s: &ksys::UserState) -> u64 {
-    let writes = s.swap.writes_all();
+pub fn swap_balance() -> u64 {
+    let writes = kcore::swap::writes_all();
     let swapped = swap_pages();
     let used = kmem::jobs().jobs().swap_used();
     used.abs_diff(swapped.saturating_add(writes))

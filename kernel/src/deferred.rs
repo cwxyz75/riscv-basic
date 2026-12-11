@@ -52,7 +52,7 @@ pub struct Worker {
 
 /// The device worker: `iommu::device_unit`.
 pub static DEVICE: Worker = Worker::new("device_worker", KIND_DEVICE);
-/// The memory worker (OMM4): no unit is queued to it yet.
+/// The memory worker: the pagers' deaths (OMM1, `PAGER_DEATHS`); the drain and the notices are OMM4's.
 pub static MEMORY: Worker = Worker::new("memory_worker", KIND_MEMORY);
 /// The teardown worker (OLF3): no unit is queued to it yet.
 pub static TEARDOWN: Worker = Worker::new("teardown_worker", KIND_TEARDOWN);
@@ -61,6 +61,20 @@ static WORKERS: [&Worker; 3] = [&DEVICE, &MEMORY, &TEARDOWN];
 
 /// The device worker's one item (a static: it is queued by anything that leaves device work, and runs [`crate::iommu::device_unit`]).
 static DEVICE_UNIT: Item = Item::new(run_device_unit);
+
+/// The memory worker's walk for the pagers whose request channel lost its reader (OMM1: `user::pagers::pager_deaths_unit`, queued by the payer of the dying list
+/// that destroyed the reader; a death during the run queues it again).
+static PAGER_DEATHS: Item = Item::new(run_pager_deaths);
+
+fn run_pager_deaths(_: *const Item) -> Unit {
+    let _ = crate::user::pagers::pager_deaths_unit();
+    Unit::Done
+}
+
+/// A watched pager's reader was destroyed (`StepOut::dead_peers`): queue the memory worker's walk. Legal in any context: no lock, no allocation.
+pub fn queue_pager_deaths() {
+    MEMORY.queue(&PAGER_DEATHS);
+}
 
 /// The unit made progress since the worker last ended a batch (a batch that did nothing is no completion: a waiter woken by it would only queue the unit again).
 static PROGRESS: AtomicBool = AtomicBool::new(false);

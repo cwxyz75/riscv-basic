@@ -281,6 +281,7 @@ fn wake_answer(reg: &kcore::object::Registry<ipc::KObj>, ans: &mut kcore::observ
 fn pay_slice(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) -> (usize, bool) {
     let mut obj: Option<ipc::KObj> = None;
     let out = ipc::Kobjs::new(reg, sec).dying_step(kcore::object::RELEASE_UNITS, &mut obj);
+    wake::note_dead_peers(out.dead_peers);
     if let Some(o) = obj {
         // (the cleanup's sections install the thread's list: it is the call's for as long as the cleanup runs)
         thread::dying_put(sec.take_dying());

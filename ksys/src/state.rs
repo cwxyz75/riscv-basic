@@ -60,8 +60,6 @@ pub struct UserState {
     /// The address-space identifier allocator (L18): every process holds a tag from it.
     pub asids: kcore::asid::Asids,
     pub next_token: usize,
-    /// The next pager id.
-    pub next_pager: u64,
     /// The next exception serial.
     pub next_exc: u64,
     /// The generation new handle tables start their slots at (0; `ff=handlegen:` in test builds).
@@ -73,8 +71,8 @@ pub struct UserState {
     /// A share of the kernel's table: the cell is kept for good by `user::ktable()` (so no `&mut UserState` ever covers the cell a reader reaches through it).
     pub ktable: alloc::sync::Arc<klock::htcell::HtCell>,
     // ======== domain OBJ ========
-    // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers' waits, swap areas,
-    // the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
+    // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the walks' fences, the
+    // creating calls' room waits; OMM1 moved the pagers' waits and the swap areas into the pager objects' bodies). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
     // ready list, `TIMERQ` for the timers; what has no owner stays under the residual lock of the epic that removes it (OSP2 to OSP6). OSP5 item 4 gave three
     // their owners: a pager's request-channel end is in its object (`ipc::PagerObj`), a job's exception channel in its job's record (`kcore::job::Jobs`), and
     // the owner of each interrupt source is a word read with no lock (`irq_owners`). Accessors: `objects`, `objects_mut`, `timers`, `timers_mut`.
@@ -84,10 +82,6 @@ pub struct UserState {
     pub sec: kcore::observe::Section,
     /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object and IPC ones live in the registry.
     pub backstops: kcore::limits::Backstops,
-    /// Pagers (each with its object, which keeps its request channel's kernel end: `ipc::PagerObj`) and the threads waiting for their pages (MM9).
-    pub pagers: kcore::pager::Pagers,
-    /// The swap areas and the I/O in flight on them (T324): an area is a pager that was registered with `swap_attach`.
-    pub swap: kcore::swap::Swap,
     /// The VMOs a walk over their mappings fences (T335 C, OD284), by id: the walker and its sleepers (`crate::fence`). Room is made before the call
     /// that puts the fence up (NO_MEMORY, nothing changed), the record made in the section that puts it up, and taken away once the walk's sleepers are
     /// woken.
@@ -315,9 +309,6 @@ impl UserState {
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
-            pagers: kcore::pager::Pagers::new(),
-            next_pager: 1,
-            swap: kcore::swap::Swap::new(),
             next_exc: 1,
             starts: kcore::fmap::FMap::new(),
             parts,
@@ -605,10 +596,6 @@ impl UserState {
         }
         self.fence_links.reserve(1).map_err(|_| NoMemory)?;
         self.starts.reserve(1).map_err(|_| NoMemory)?;
-        // (room for the new thread to wait for a page: T248)
-        self.pagers
-            .reserve_room(self.parts.count().saturating_add(1))
-            .map_err(|_| NoMemory)?;
         if let Some(p) = self.procs.get_mut(&pid) {
             p.live_tids.reserve(1).map_err(|_| NoMemory)?;
             p.stacks.reserve(1).map_err(|_| NoMemory)?;

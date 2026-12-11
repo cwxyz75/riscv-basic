@@ -715,8 +715,9 @@ pub fn report_processes() {
 pub fn report_stall() {
     use core::fmt::Write as _;
     let mut lines: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    // (OMM1: the pagers' waits are read under each pager's `OBJ`, not under the state's)
+    lines.push(pagers::pager_describe());
     locked_state(|s| {
-        lines.push(s.pagers.describe());
         stall_waits(s, &mut lines);
         stall_threads(s, &mut lines);
     });
@@ -817,28 +818,27 @@ pub fn futex_sleepers() -> usize {
     futex_table().len()
 }
 
-/// Threads waiting for a pager and pager objects still holding the kernel's end of their request channel (for leak checks, PG1): what the check
-/// counted before OSP5 item 4 moved the ends from the state's map into the objects (an end is held until its object's destruction, so a leaked pager
-/// object, or one whose destruction never closed its end, is seen whether or not its pager has died). A walk of the live objects: a leak check's.
-/// Returned by part: `(threads waiting for a pager, live pager objects holding the kernel's end, pagers in the pager table)`. A failing leak check
-/// prints the three and the table's text, so a leftover names what it is (a wait not cancelled, an object not destroyed, or a table entry not removed).
+/// Threads waiting for a pager and pager objects still holding the kernel's end of their request channel (for leak checks, PG1): an end is held until its
+/// object's destruction, so a leaked pager object, or one whose destruction never closed its end, is seen whether or not its pager has died. A walk of the
+/// live objects: a leak check's. Returned by part: `(threads waiting for a pager, live pager objects holding the kernel's end, pagers listed under their
+/// jobs)` (OMM1: the jobs' lists replaced the pager table). A failing leak check prints the three and the pagers' waits as text, so a leftover names what it
+/// is (a wait not cancelled, an object not destroyed, or a pager not unlisted).
 pub fn pager_leftover_parts() -> ((usize, usize, usize), alloc::string::String) {
-    locked_state(|s| {
-        let ends = s
-            .objs()
+    let ends = locked_state(|s| {
+        s.objs()
             .live_ids()
             .iter()
             .filter(|&&o| ipc::pager_end(&s.objs(), o).is_some())
-            .count();
-        let parts = (s.pagers.waits(), ends, s.pagers.count());
-        // (the pager table as text, `thread:pager/vmo/page` with `err` or `ok` once a wait has its result: read in the same section, and only when something is left)
-        let text = if parts == (0, 0, 0) {
-            alloc::string::String::new()
-        } else {
-            s.pagers.describe()
-        };
-        (parts, text)
-    })
+            .count()
+    });
+    let (waits, listed) = pagers::pager_leftovers();
+    let parts = (waits, ends, listed);
+    let text = if parts == (0, 0, 0) {
+        alloc::string::String::new()
+    } else {
+        pagers::pager_describe()
+    };
+    (parts, text)
 }
 
 /// The leak oracle of the dying lists (ORG1, `debug_stat` 326 and 366): `(references owed, shells outstanding)` over every call's list. Both are 0 at rest.
@@ -882,6 +882,7 @@ mod htlocks;
 mod kobjects;
 mod lifecycle;
 mod loader;
+pub(crate) mod pagers;
 mod syslib;
 pub mod timers;
 mod trap;

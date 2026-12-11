@@ -1,17 +1,25 @@
-//! The state of pager-backed memory (MM9, KERNEL-V1-SPEC 4.4): which page ranges of a pager's VMOs have been asked for, which threads wait for
-//! them, and what ends a wait. Pure: the kernel blocks and wakes the threads and writes the request messages; this decides what is requested
-//! (once per page, not once per waiter), who is woken by a supply, a failure or the pager's death, and that every waiter is woken exactly once.
+//! The rules of pager-backed memory (MM9, KERNEL-V1-SPEC 4.4; OMM1): which page of a pager's VMOs is asked for, which threads wait for it, and what
+//! ends a wait. Pure: the kernel blocks and wakes the threads, keeps the list (`klock::waitlist`, an intrusive list of nodes on the waiters' own stacks,
+//! under the pager object's `OBJ`) and writes the request messages; this decides what is requested (once per page, not once per waiter), who a supply,
+//! a failure or the pager's death ends, and that every waiter is ended exactly once.
 //!
-//! * A fault (or a kernel copy) that needs an absent page `wait`s: the thread is registered as a waiter of (VMO, page), and a request is returned
-//!   unless one for that page is pending already.
-//! * `supply` and `fail` end the waits of the pages in a range (each waiter gets the result once) and forget the requests.
-//! * A pager that dies fails every wait of its VMOs; a thread whose process is killed `cancel`s its wait.
+//! The rules are functions over [`Waiters`], an abstract sequence of waiter records in the order they linked (oldest first), so the host tests run them
+//! over a `Vec` model ([`VecWaiters`]) and over the real list alike.
+//!
+//! * **Once per page.** The first waiter of `(vmo, page)` links with its request **unsent** ([`REQ_UNSENT`]); a later one finds a linked waiter of the
+//!   same key and links with **none**. "Requested" is derived: a linked waiter names the page.
+//! * **Oldest first.** The list is the order of the requests: a flusher [`claim`]s the oldest unsent request (it becomes **sending**, [`REQ_SENDING`]),
+//!   writes it with no lock held, and says how it went ([`claim_done`]): written (none) or not (unsent again: the channel is full). One claim at a time per
+//!   pager ([`Waiters::claimed`]): a second flusher stops, so the requests go out in their order.
+//! * **Cancel** (killed, interrupted): the node leaves; a request it carried (unsent or sending) passes to the next waiter of the page, if one.
+//! * **End** (a supply, a failure, the pager's death, a shrink, a swap answer, a write that frees room): matching nodes leave, each with its result stored
+//!   **last** (`Release`); their threads are copied out in batches of [`BATCH`] for the ender to wake once it let go of the lock. The ender never touches
+//!   a node after its result: the waiter may free it as soon as it sees one.
 
-use crate::chunkvec::ChunkVec;
-use crate::fmap::{FMap, NoMem};
 use crate::sched::Tid;
+use crate::sync::{AtomicU32, Ordering};
 use abi::status::Status;
-use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 
 /// A request for the pager: the pages of `vmo` from `page`, one page (the pager may supply more).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,297 +32,418 @@ pub struct Request {
 /// How a wait ended.
 pub type Outcome = Result<(), Status>;
 
-struct Wait {
-    pager: u64,
+/// A node's request: none (a later waiter of a page already asked for, or a request written).
+pub const REQ_NONE: u8 = 0;
+/// A node's request: not written yet (the oldest waiter of its page, or one a cancel passed it to).
+pub const REQ_UNSENT: u8 = 1;
+/// A node's request: claimed by a flusher that writes it with no lock held.
+pub const REQ_SENDING: u8 = 2;
+
+/// The threads an ender copies out per hold of the pager's lock (it wakes them with the lock let go, then takes it again for the next).
+pub const BATCH: usize = 16;
+
+/// A wait's result word: 0 waiting, 1 supplied, `2 + |status code|` failed.
+pub fn encode(o: Outcome) -> u32 {
+    match o {
+        Ok(()) => 1,
+        Err(s) => (i64::from(s.code()).unsigned_abs() as u32).saturating_add(2),
+    }
+}
+
+/// The outcome a result word says (`None`: still waiting).
+pub fn decode(r: u32) -> Option<Outcome> {
+    match r {
+        0 => None,
+        1 => Some(Ok(())),
+        n => {
+            let code = i32::try_from(n.saturating_sub(2))
+                .map(|c| c.saturating_neg())
+                .unwrap_or(i32::MIN);
+            Some(Err(Status::from_code(code).unwrap_or(Status::BadState)))
+        }
+    }
+}
+
+/// One waiting thread's record: on its own stack for the length of its wait (`pager_wait`), linked into its pager's list and unlinked only under the
+/// pager's `OBJ`, and never freed while linked (the waiter's exit always unlinks it, or finds it unlinked by an ender: its result is set). The links and
+/// the request are written only under that lock (atomics read `Relaxed`, so the record is `Sync`); the result is the one word the waiter reads without
+/// it (`Acquire`, after the ender's `Release`).
+#[derive(Debug)]
+pub struct WaitNode {
+    tid: Tid,
     vmo: u64,
     page: u64,
-    result: Option<Outcome>,
+    req: AtomicU8,
+    result: AtomicU32,
+    prev: AtomicUsize,
+    next: AtomicUsize,
+    linked: AtomicBool,
 }
 
-/// Every pager and every thread waiting for one.
-///
-/// Allocation (T248): a thread that can wait gets its room when it is made (`reserve_room`, the spawner's reportable step), for its
-/// wait, its request and its wake; after that `wait`, `supply`, `fail`, `destroy` and `cancel` allocate nothing. A page is "requested" exactly
-/// while a wait without a result names it (it is derived, not kept). The threads a call ends are collected in one vector with room for them all and handed to the caller's waker
-/// (`take_woken`) once it let go of its locks.
-#[derive(Default)]
-pub struct Pagers {
-    /// The live pagers, each with its object (OSP5 item 4: the pager's own state, its request channel's kernel end, is in the object, under its `OBJ`;
-    /// this names the object for a path that knows the pager only by id: a fault's need, a VMO's pager, a notice).
-    pagers: FMap<u64, crate::object::ObjId>,
-    /// One entry per waiting thread, in no order: a vector with room for every thread (a tree would need nodes at a wait).
-    waits: ChunkVec<(Tid, Wait)>,
-    /// Requests not yet written to their pager's channel (it was full), oldest first, all pagers: at most one per page waited for.
-    unsent: ChunkVec<Request>,
-    /// The threads whose wait just ended, until the caller wakes them (`drain_woken`): room for every thread, each ending once.
-    woken: ChunkVec<Tid>,
+impl WaitNode {
+    /// The record of thread `tid`'s wait for `page` of `vmo` (linked by nobody yet).
+    pub fn new(tid: Tid, vmo: u64, page: u64) -> WaitNode {
+        WaitNode {
+            tid,
+            vmo,
+            page,
+            req: AtomicU8::new(REQ_NONE),
+            result: AtomicU32::new(0),
+            prev: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+            linked: AtomicBool::new(false),
+        }
+    }
+
+    /// The waiting thread.
+    pub fn tid(&self) -> Tid {
+        self.tid
+    }
+
+    /// The page waited for: `(vmo, page)`.
+    pub fn key(&self) -> (u64, u64) {
+        (self.vmo, self.page)
+    }
+
+    /// How the wait ended, if it has (`Acquire`: what the ender wrote before its store is seen; the node is unlinked and the waiter's own once this is
+    /// `Some`).
+    pub fn result(&self) -> Option<Outcome> {
+        decode(self.result.load(Ordering::Acquire))
+    }
+
+    /// The raw result word (`Acquire`).
+    pub fn result_word(&self) -> u32 {
+        self.result.load(Ordering::Acquire)
+    }
+
+    /// The ender's store: the last touch of the node by anyone but its owner (`Release`).
+    pub fn set_result(&self, r: u32) {
+        self.result.store(r, Ordering::Release);
+    }
+
+    /// The node's request (under the pager's lock).
+    pub fn req(&self) -> u8 {
+        self.req.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the node's request (under the pager's lock).
+    pub fn set_req(&self, r: u8) {
+        self.req.store(r, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The address of the previous node (0: none). For the list's code, under the pager's lock.
+    pub fn prev(&self) -> usize {
+        self.prev.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The address of the next node (0: none). For the list's code, under the pager's lock.
+    pub fn next(&self) -> usize {
+        self.next.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the previous link.
+    pub fn set_prev(&self, prev: usize) {
+        self.prev.store(prev, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Set the next link.
+    pub fn set_next(&self, next: usize) {
+        self.next.store(next, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Is the node on a list (under the pager's lock; and by its owner's drop, as a check)?
+    pub fn is_linked(&self) -> bool {
+        self.linked.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Mark the node on a list or off it. For the list's code, under the pager's lock.
+    pub fn set_linked(&self, on: bool) {
+        self.linked.store(on, core::sync::atomic::Ordering::Release);
+    }
 }
 
-impl Pagers {
-    pub fn new() -> Pagers {
-        Pagers::default()
+impl Drop for WaitNode {
+    /// A node is never freed while it is linked (the list would reach freed memory): a waiter that left without unlinking is a kernel bug, stopped here.
+    fn drop(&mut self) {
+        assert!(
+            !self.linked.load(core::sync::atomic::Ordering::Acquire),
+            "a pager waiter's node was freed while linked"
+        );
+    }
+}
+
+/// The head of a pager's list of waiters (in its object's body, under its `OBJ`): the oldest and the newest node's addresses (0: empty), and whether a
+/// flusher holds the claim of a request it is writing. Plain words: the list's code (`klock::waitlist`) turns them back into nodes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WaitHead {
+    pub first: usize,
+    pub last: usize,
+    pub claimed: bool,
+}
+
+impl WaitHead {
+    /// An empty list.
+    pub const fn new() -> WaitHead {
+        WaitHead {
+            first: 0,
+            last: 0,
+            claimed: false,
+        }
     }
 
-    /// Room for `n` threads to wait at once (the call that makes the `n`th thread asks for it, before it changes anything). Reportable.
-    pub fn reserve_room(&mut self, n: usize) -> Result<(), NoMem> {
-        self.waits
-            .try_reserve(n.saturating_sub(self.waits.len()))
-            .map_err(|_| NoMem)?;
-        self.unsent
-            .try_reserve(n.saturating_sub(self.unsent.len()))
-            .map_err(|_| NoMem)?;
-        self.woken
-            .try_reserve(n.saturating_sub(self.woken.len()))
-            .map_err(|_| NoMem)
+    /// No node linked.
+    pub fn is_empty(&self) -> bool {
+        self.first == 0
     }
+}
 
-    /// Are threads waiting to be woken (`take_woken` would hand some out)?
-    pub fn has_woken(&self) -> bool {
-        !self.woken.is_empty()
+/// An abstract sequence of waiter records, oldest first: the rules below run over it (the kernel's is `klock::waitlist::WaitList`, a host test's a `Vec`).
+/// Every `Id` given to a method is one the sequence handed out and is still linked, but for [`Waiters::end`], whose `id` was just unlinked, and
+/// [`Waiters::push_back`], whose `id` is on no list.
+pub trait Waiters {
+    /// A record's name.
+    type Id: Copy + Eq;
+    /// The oldest record.
+    fn first(&self) -> Option<Self::Id>;
+    /// The record after `id`.
+    fn next(&self, id: Self::Id) -> Option<Self::Id>;
+    /// The record's thread and page: `(tid, vmo, page)`.
+    fn node(&self, id: Self::Id) -> (Tid, u64, u64);
+    /// The record's request.
+    fn req(&self, id: Self::Id) -> u8;
+    /// Set the record's request.
+    fn set_req(&mut self, id: Self::Id, r: u8);
+    /// Link `id` (not on any list) as the newest.
+    fn push_back(&mut self, id: Self::Id);
+    /// Unlink `id`.
+    fn unlink(&mut self, id: Self::Id);
+    /// Store the result of `id`, which was unlinked: the last touch of the record.
+    fn end(&mut self, id: Self::Id, result: u32);
+    /// Does a flusher hold the pager's claim?
+    fn claimed(&self) -> bool;
+    /// Take or give back the claim.
+    fn set_claimed(&mut self, on: bool);
+}
+
+/// The first linked record of `(vmo, page)`.
+fn find_key<W: Waiters + ?Sized>(w: &W, key: (u64, u64)) -> Option<W::Id> {
+    let mut cur = w.first();
+    while let Some(id) = cur {
+        let (_, v, p) = w.node(id);
+        if (v, p) == key {
+            return Some(id);
+        }
+        cur = w.next(id);
     }
+    None
+}
 
-    /// Move up to `out.len()` of the threads whose wait ended into `out` (the caller wakes them after it let go of its locks); returns how many.
-    pub fn take_woken(&mut self, out: &mut [Tid]) -> usize {
-        let mut n = 0;
-        while let Some(slot) = out.get_mut(n) {
-            let Some(t) = self.woken.pop() else { break };
-            *slot = t;
+/// Link `id` as the newest waiter: with its request **unsent** when no linked waiter names its page (the first: its request is to be written), with
+/// **none** otherwise. Whether it carries the request.
+pub fn link<W: Waiters + ?Sized>(w: &mut W, id: W::Id) -> bool {
+    let (_, v, p) = w.node(id);
+    let first = find_key(w, (v, p)).is_none();
+    w.set_req(id, if first { REQ_UNSENT } else { REQ_NONE });
+    w.push_back(id);
+    first
+}
+
+/// The waiter `id` gives up (killed or interrupted): it leaves, and a request it carried (unsent, or sending: a flusher is writing it) passes to the next
+/// waiter of its page, if one; with none, an unsent request is forgotten (nobody needs the page), and a sending one is the flusher's to finish.
+pub fn cancel<W: Waiters + ?Sized>(w: &mut W, id: W::Id) {
+    let (_, v, p) = w.node(id);
+    let r = w.req(id);
+    w.unlink(id);
+    if r != REQ_NONE {
+        if let Some(heir) = find_key(w, (v, p)) {
+            w.set_req(heir, r);
+        }
+    }
+}
+
+/// The flusher's claim: the oldest request not written ([`REQ_UNSENT`]) becomes [`REQ_SENDING`], and the pager's claim is taken; the request's `(vmo,
+/// page)` to write with no lock held. `None` when a claim is held already (the order of the requests is kept: the holder writes the oldest first) or no
+/// request is unsent.
+pub fn claim<W: Waiters + ?Sized>(w: &mut W) -> Option<(u64, u64)> {
+    if w.claimed() {
+        return None;
+    }
+    let mut cur = w.first();
+    while let Some(id) = cur {
+        if w.req(id) == REQ_UNSENT {
+            let (_, v, p) = w.node(id);
+            // (the negative control `fault-pager-no-claim`: the request is copied and left unsent, so a second flusher writes it again)
+            if !cfg!(feature = "fault-pager-no-claim") {
+                w.set_req(id, REQ_SENDING);
+                w.set_claimed(true);
+            }
+            return Some((v, p));
+        }
+        cur = w.next(id);
+    }
+    None
+}
+
+/// The flusher's write of its claimed request is over: `written` it went on the channel (the waiter that holds the request now has none), or it did not
+/// (full, or no room in the pager's job: it is unsent again and waits for the next flush). A waiter that left meanwhile passed it on (`cancel`); with none
+/// left, nothing is to do. The claim is given back.
+pub fn claim_done<W: Waiters + ?Sized>(w: &mut W, key: (u64, u64), written: bool) {
+    if cfg!(feature = "fault-pager-no-claim") {
+        // (the control's claim took nothing: the request is the oldest unsent of its page, marked written here)
+        if written {
+            let mut cur = w.first();
+            while let Some(id) = cur {
+                let (_, v, p) = w.node(id);
+                if (v, p) == key && w.req(id) == REQ_UNSENT {
+                    w.set_req(id, REQ_NONE);
+                    return;
+                }
+                cur = w.next(id);
+            }
+        }
+        return;
+    }
+    w.set_claimed(false);
+    let mut cur = w.first();
+    while let Some(id) = cur {
+        if w.req(id) == REQ_SENDING {
+            w.set_req(id, if written { REQ_NONE } else { REQ_UNSENT });
+            return;
+        }
+        cur = w.next(id);
+    }
+}
+
+/// End up to [`BATCH`] waits whose page `keep` selects, with `result` (see [`encode`]): each leaves the list, then its result is stored (the last touch),
+/// and its thread is copied into `out`. How many were ended: the caller lets go of the lock, wakes them, and calls again while this returned a full batch.
+pub fn end_where<W: Waiters + ?Sized>(
+    w: &mut W,
+    keep: &dyn Fn(u64, u64) -> bool,
+    result: u32,
+    out: &mut [Tid; BATCH],
+) -> usize {
+    let mut n = 0usize;
+    let mut cur = w.first();
+    while let Some(id) = cur {
+        if n >= BATCH {
+            break;
+        }
+        // (the next is read before the node leaves: after `end` the node is not touched)
+        cur = w.next(id);
+        let (tid, v, p) = w.node(id);
+        if keep(v, p) {
+            w.unlink(id);
+            w.end(id, result);
+            if let Some(slot) = out.get_mut(n) {
+                *slot = tid;
+            }
             n = n.saturating_add(1);
         }
-        n
+    }
+    n
+}
+
+/// How many waiters are linked (a leak check, a report).
+pub fn count<W: Waiters + ?Sized>(w: &W) -> usize {
+    let mut n = 0usize;
+    let mut cur = w.first();
+    while let Some(id) = cur {
+        n = n.saturating_add(1);
+        cur = w.next(id);
+    }
+    n
+}
+
+/// Is a request waiting to be written (a waiter's 10 ms tick flushes then)?
+pub fn has_unsent<W: Waiters + ?Sized>(w: &W) -> bool {
+    let mut cur = w.first();
+    while let Some(id) = cur {
+        if w.req(id) == REQ_UNSENT {
+            return true;
+        }
+        cur = w.next(id);
+    }
+    false
+}
+
+/// How many distinct pages the linked waiters ask for (a leak check: the requests pending), counted with no allocation.
+pub fn pending_pages<W: Waiters + ?Sized>(w: &W) -> usize {
+    let mut n = 0usize;
+    let mut cur = w.first();
+    while let Some(id) = cur {
+        let (_, v, p) = w.node(id);
+        // (counted at the first waiter of each page)
+        if find_key(w, (v, p)) == Some(id) {
+            n = n.saturating_add(1);
+        }
+        cur = w.next(id);
+    }
+    n
+}
+
+/// A model of [`Waiters`] over a `Vec` (the host tests' oracle, and the model checks'): records in an arena by index, the list a vector of indices.
+#[derive(Debug, Default, Clone)]
+pub struct VecWaiters {
+    /// Every record ever made: `(tid, vmo, page, req, result)`.
+    pub recs: alloc::vec::Vec<(Tid, u64, u64, u8, u32)>,
+    /// The linked records, oldest first.
+    pub list: alloc::vec::Vec<usize>,
+    pub claimed: bool,
+}
+
+impl VecWaiters {
+    /// A record for `tid`'s wait for `(vmo, page)`, not linked: its index.
+    pub fn make(&mut self, tid: Tid, vmo: u64, page: u64) -> usize {
+        self.recs.push((tid, vmo, page, REQ_NONE, 0));
+        self.recs.len().saturating_sub(1)
     }
 
-    /// Hand the threads whose wait ended to `sink`, and forget them (the tests' way to see them).
-    pub fn drain_woken(&mut self, sink: &mut dyn FnMut(&[Tid])) {
-        if !self.woken.is_empty() {
-            // (a block at a time: the list is in blocks of the stated order, OD227 point 7)
-            for part in self.woken.slices() {
-                sink(part);
-            }
-            self.woken.clear();
+    /// The result word of record `i`.
+    pub fn result(&self, i: usize) -> u32 {
+        self.recs.get(i).map_or(0, |r| r.4)
+    }
+
+    /// Is record `i` linked?
+    pub fn linked(&self, i: usize) -> bool {
+        self.list.contains(&i)
+    }
+}
+
+impl Waiters for VecWaiters {
+    type Id = usize;
+    fn first(&self) -> Option<usize> {
+        self.list.first().copied()
+    }
+    fn next(&self, id: usize) -> Option<usize> {
+        let at = self.list.iter().position(|&x| x == id)?;
+        self.list.get(at.saturating_add(1)).copied()
+    }
+    fn node(&self, id: usize) -> (Tid, u64, u64) {
+        self.recs.get(id).map_or((0, 0, 0), |r| (r.0, r.1, r.2))
+    }
+    fn req(&self, id: usize) -> u8 {
+        self.recs.get(id).map_or(REQ_NONE, |r| r.3)
+    }
+    fn set_req(&mut self, id: usize, r: u8) {
+        if let Some(rec) = self.recs.get_mut(id) {
+            rec.3 = r;
         }
     }
-
-    /// Make room for one more pager (`create` then cannot fail). Reportable.
-    pub fn reserve_pager(&mut self) -> Result<(), NoMem> {
-        self.pagers.reserve(1)
+    fn push_back(&mut self, id: usize) {
+        self.list.push(id);
     }
-
-    /// A new pager (its id is the caller's), whose object is `obj`; `reserve_pager` came first.
-    pub fn create(&mut self, pager: u64, obj: crate::object::ObjId) {
-        self.pagers.insert_reserved(pager, obj);
+    fn unlink(&mut self, id: usize) {
+        self.list.retain(|&x| x != id);
     }
-
-    /// Does the pager exist (it has not been destroyed)?
-    pub fn exists(&self, pager: u64) -> bool {
-        self.pagers.contains_key(&pager)
-    }
-
-    /// The object of a live pager.
-    pub fn object(&self, pager: u64) -> Option<crate::object::ObjId> {
-        self.pagers.get(&pager).copied()
-    }
-
-    /// The live pagers and their objects, in id order (the scan the KSC4 log replaced: the tests' oracle, the log's fallback).
-    pub fn live(&self) -> impl Iterator<Item = (u64, crate::object::ObjId)> + '_ {
-        self.pagers.iter().map(|(p, o)| (*p, *o))
-    }
-
-    /// How many pagers are alive (a leak check).
-    pub fn count(&self) -> usize {
-        self.pagers.len()
-    }
-
-    /// Thread `tid` needs `page` of `vmo`, a VMO of `pager`. Returns the request to send (none if one for the page is pending already), or `Err`
-    /// when the pager is gone: the thread is not registered and the caller fails the access (`NoMemory` for a thread that had no room made). A thread waits for one page at a time.
-    pub fn wait(
-        &mut self,
-        tid: Tid,
-        pager: u64,
-        vmo: u64,
-        page: u64,
-    ) -> Result<Option<Request>, Status> {
-        if !self.pagers.contains_key(&pager) {
-            return Err(Status::PeerClosed);
-        }
-        let pending = self
-            .waits
-            .iter()
-            .any(|(_, w)| w.result.is_none() && (w.pager, w.vmo, w.page) == (pager, vmo, page));
-        // (the room first: nothing changes on a refusal)
-        if self.waits.len() >= self.waits.capacity() {
-            return Err(Status::NoMemory);
-        }
-        // (a record left by an earlier wait of the thread is replaced)
-        if let Some(i) = self.waits.iter().position(|(t, _)| *t == tid) {
-            self.waits.swap_remove(i);
-        }
-        if !pending {
-            self.unsent.try_reserve(1).map_err(|_| Status::NoMemory)?;
-        }
-        self.waits.push((
-            tid,
-            Wait {
-                pager,
-                vmo,
-                page,
-                result: None,
-            },
-        ));
-        if !pending {
-            let r = Request { pager, vmo, page };
-            self.unsent.push(r);
-            return Ok(Some(r));
-        }
-        Ok(None)
-    }
-
-    /// The requests not yet written to a pager's channel, oldest first (the caller removes each with `sent` once it is written).
-    pub fn unsent(&self, pager: u64) -> Option<Request> {
-        self.unsent.iter().find(|r| r.pager == pager).copied()
-    }
-
-    /// The oldest unsent request of the pager was written.
-    pub fn sent(&mut self, pager: u64) {
-        if let Some(i) = self.unsent.iter().position(|r| r.pager == pager) {
-            self.unsent.remove(i);
+    fn end(&mut self, id: usize, result: u32) {
+        if let Some(rec) = self.recs.get_mut(id) {
+            rec.4 = result;
         }
     }
-
-    /// Are there requests waiting for room in some pager's channel?
-    pub fn any_unsent(&self) -> bool {
-        !self.unsent.is_empty()
+    fn claimed(&self) -> bool {
+        self.claimed
     }
-
-    /// The pagers with unsent requests.
-    pub fn with_unsent(&self) -> Vec<u64> {
-        let mut out: Vec<u64> = Vec::new();
-        for r in &self.unsent {
-            if !out.contains(&r.pager) {
-                out.push(r.pager);
-            }
-        }
-        out
-    }
-
-    fn finish(&mut self, pager: u64, vmo: u64, first: u64, end: u64, outcome: Outcome) {
-        for (tid, w) in self.waits.iter_mut() {
-            if w.pager == pager
-                && w.vmo == vmo
-                && w.result.is_none()
-                && w.page >= first
-                && w.page < end
-            {
-                w.result = Some(outcome);
-                self.woken.push(*tid);
-            }
-        }
-        self.unsent
-            .retain(|r| !(r.pager == pager && r.vmo == vmo && r.page >= first && r.page < end));
-    }
-
-    /// Pages `first .. first + count` of `vmo` were supplied: the waiters for them end with success (`take_woken` has them).
-    pub fn supply(&mut self, pager: u64, vmo: u64, first: u64, count: u64) {
-        self.finish(pager, vmo, first, first.saturating_add(count), Ok(()))
-    }
-
-    /// The pager fails pages `first .. first + count` of `vmo` with `status`.
-    pub fn fail(&mut self, pager: u64, vmo: u64, first: u64, count: u64, status: Status) {
-        self.finish(pager, vmo, first, first.saturating_add(count), Err(status))
-    }
-
-    /// The pager was destroyed: every wait of its VMOs fails (`PeerClosed`) and it is gone.
-    pub fn destroy(&mut self, pager: u64) {
-        self.pagers.remove(&pager);
-        self.unsent.retain(|r| r.pager != pager);
-        for (tid, w) in self.waits.iter_mut() {
-            if w.pager == pager && w.result.is_none() {
-                w.result = Some(Err(Status::PeerClosed));
-                self.woken.push(*tid);
-            }
-        }
-    }
-
-    /// How the thread's wait ended, if it has.
-    pub fn result(&self, tid: Tid) -> Option<Outcome> {
-        self.waits
-            .iter()
-            .find(|(t, _)| *t == tid)
-            .and_then(|(_, w)| w.result)
-    }
-
-    /// The thread's wait is over (it took the result, or it was killed or interrupted): forget it. A request nobody waits for any more stays
-    /// pending until the pager answers it.
-    pub fn cancel(&mut self, tid: Tid) -> Option<Outcome> {
-        let i = self.waits.iter().position(|(t, _)| *t == tid)?;
-        let (_, w) = self.waits.swap_remove(i)?;
-        if w.result.is_none() {
-            // abandoned (killed or interrupted): when nobody else waits for the page, its request goes too, so that nothing a dead waiter
-            // asked for stays in the kernel's heap until the pager answers (a pager that never does would hold it for ever)
-            let others = self.waits.iter().map(|(_, o)| o).any(|o| {
-                o.result.is_none() && (o.pager, o.vmo, o.page) == (w.pager, w.vmo, w.page)
-            });
-            if !others {
-                self.unsent
-                    .retain(|r| !(r.pager == w.pager && r.vmo == w.vmo && r.page == w.page));
-            }
-        }
-        w.result
-    }
-
-    /// How many requests are pending in all (a leak check).
-    pub fn pending_requests(&self) -> usize {
-        let mut seen: Vec<(u64, u64, u64)> = Vec::new();
-        for (_, w) in &self.waits {
-            let k = (w.pager, w.vmo, w.page);
-            if w.result.is_none() && !seen.contains(&k) {
-                seen.push(k);
-            }
-        }
-        seen.len()
-    }
-
-    /// Is the pager's channel backed up (it has requests not written yet)?
-    pub fn has_unsent(&self, pager: u64) -> bool {
-        self.unsent.iter().any(|r| r.pager == pager)
-    }
-
-    /// Is the thread waiting (registered, with no result yet)?
-    pub fn waiting(&self, tid: Tid) -> bool {
-        self.waits
-            .iter()
-            .any(|(t, w)| *t == tid && w.result.is_none())
-    }
-
-    /// How many threads have a wait registered (a leak check).
-    pub fn waits(&self) -> usize {
-        self.waits.len()
-    }
-
-    /// Every wait, the requests not written and the threads whose wait ended and were not woken yet, as text (a stall report: `thread:pager/vmo/page`, `?` for
-    /// a wait with no result, `ok` or `err` for one with).
-    pub fn describe(&self) -> alloc::string::String {
-        let waits: Vec<_> = self
-            .waits
-            .iter()
-            .map(|(t, w)| {
-                let r = match w.result {
-                    None => "?",
-                    Some(Ok(())) => "ok",
-                    Some(Err(_)) => "err",
-                };
-                alloc::format!("{t}:{}/{}/{}={r}", w.pager, w.vmo, w.page)
-            })
-            .collect();
-        let unsent: Vec<_> = self
-            .unsent
-            .iter()
-            .map(|r| (r.pager, r.vmo, r.page))
-            .collect();
-        let woken: Vec<Tid> = self.woken.iter().copied().collect();
-        alloc::format!(
-            "pagers {} waits {waits:?} unsent {unsent:?} woken-not-yet {woken:?}",
-            self.pagers.len()
-        )
+    fn set_claimed(&mut self, on: bool) {
+        self.claimed = on;
     }
 }

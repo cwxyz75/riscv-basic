@@ -48,9 +48,14 @@ fn one_of_each(k: &mut Kit) -> Vec<(&'static str, Handle)> {
     jobs.retain(JobId::ROOT);
     let h = ipc::job_object_create(&mut reg.cx(), t, JobId::ROOT, Rights::JOB, q!()).unwrap();
     out.push(("job", h));
-    let (h, _) =
-        ipc::pager_object_create_in(&mut reg.cx(), t, (1, abi::Handle(0)), Rights::PAGER, q!())
-            .unwrap();
+    let (h, _) = ipc::pager_object_create_in(
+        &mut reg.cx(),
+        t,
+        (1, abi::Handle(0), kcore::object::ObjId::NONE, JobId::ROOT),
+        Rights::PAGER,
+        q!(),
+    )
+    .unwrap();
     out.push(("pager", h));
     let (h, _) = ipc::iodomain_object_create_in(&mut reg.cx(), t, 5, JobId::ROOT, q!()).unwrap();
     out.push(("iodomain", h));

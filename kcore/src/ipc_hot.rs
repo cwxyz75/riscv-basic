@@ -120,6 +120,42 @@ pub fn channel_write_with(
     }
 }
 
+/// The kernel's own write on a channel end it keeps (OMM1, F11: a pager's request, a swap request, a dirty notice): `data` (staged by the caller, before
+/// any lock) queued on the peer of end `end`, by the end's object and with no table and no handles. The checks are `channel_write_checks`'s that apply
+/// (the size, the end a channel, its peer there), then the enqueue in one take of the pair's locks (`PORTQ` if a port is bound, the message's charge to
+/// the reader's job). The errors: `TooBig`, `BadHandle` (no live object), `WrongType`, `PeerClosed`, `ShouldWait` (the queue is full), `NoMemory` or
+/// `Quota` (the system's or the job's room for the bytes), and `Full` only for a queue whose room was not kept (`channel_reserve_queue` keeps a pager's).
+pub fn kernel_write(
+    v: &mut View<'_, KObj>,
+    end: ObjId,
+    data: Vec<u8>,
+    jobs: &mut dyn JobsAt,
+) -> Result<(), HotError> {
+    if data.len() > MAX_MSG_BYTES {
+        return Err(Status::TooBig.into());
+    }
+    let peer = match crate::object::with_obj_in(v.cells(), end, |o| match o {
+        KObj::Channel(c) => Some(c.peer),
+        _ => None,
+    }) {
+        Some(Some(Some(peer))) => peer,
+        Some(Some(None)) => return Err(Status::PeerClosed.into()),
+        Some(None) => return Err(Status::WrongType.into()),
+        None => return Err(Status::BadHandle.into()),
+    };
+    let route = PairTo::new(end, peer);
+    let mut msg = Some(Message {
+        data,
+        handles: Vec::new(),
+        caller: None,
+        serial: 0,
+        out: 0,
+        taken: 0,
+        held: false,
+    });
+    enqueue_message(v, jobs, &route, &mut msg)
+}
+
 /// `channel_call`'s request (L22: it carries `caller`, the thread and its call number) and the caller's wait for the reply with `txid`, by its wait
 /// record `rec` (`Registry::obs_rec_of`): the request is queued and the `Call` registered on the caller's own end **in one take** of the pair's locks,
 /// so the reply, which can only follow the request, finds it (PK1). An earlier registration of the record's goes first. Whether the wait was registered

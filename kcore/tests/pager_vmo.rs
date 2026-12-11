@@ -36,8 +36,8 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace) {
 fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
     let mine = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let pv = vmos.create_pager_in(&mut jobs, 4, mine, 7, 0xabc);
-    assert_eq!(vmos.pager_of(pv), Some((7, 0xabc)));
+    let pv = vmos.create_pager_in(&mut jobs, 4, mine, (7, None), 0xabc);
+    assert_eq!(vmos.pager_of(pv), Some((7, 0xabc, None)));
     a.map_region(&mut vmos, BASE, 4, pv, 0, Perms::RW).unwrap();
     // a fault, a kernel read and a kernel write all name the page
     let need = PagerNeed {
@@ -116,7 +116,7 @@ fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
 #[test]
 fn a_supply_refuses_what_is_not_the_sources_to_give() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, 1, 1);
+    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, (1, None), 1);
     let src = vmos.create(&mut jobs, 2);
     // nothing committed in the source
     assert_eq!(
@@ -171,7 +171,7 @@ fn a_supply_refuses_what_is_not_the_sources_to_give() {
 #[test]
 fn a_private_child_asks_the_parents_pager_and_a_snapshot_is_refused() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, 9, 5);
+    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, (9, None), 5);
     assert!(matches!(
         child(&mut vmos, &mut jobs, pv, 0, 4, ChildMode::Snapshot),
         Err(VmoError::NotCopyable)
@@ -233,7 +233,7 @@ use kcore::pagemap::PageState;
 /// A pager's VMO of `pages` pages, mapped read-write at `BASE`, with nothing supplied.
 fn dirty_world(pages: u64) -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace, u64) {
     let (mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(&mut jobs, pages, JobId::ROOT, 7, 0x77);
+    let pv = vmos.create_pager_in(&mut jobs, pages, JobId::ROOT, (7, None), 0x77);
     a.map_region(&mut vmos, BASE, pages, pv, 0, Perms::RW)
         .unwrap();
     (mm, vmos, jobs, a, pv)
