@@ -634,8 +634,11 @@ pub fn make_object<R>(
     payer: Payer,
 ) -> (Result<R, Status>, bool) {
     if let Ok(mut room) = hot::CreateRoom::one(objs.registry_for_call().shared()) {
-        let _pin = klock::kdomain::pin();
-        match handles.with_table_mut(|t| hot(&mut objs.view(), t, &mut room, &mut *jobs)) {
+        // (`HT`, then the pin inside it, as the hot creations take them: `hot.rs`'s `create_locked`)
+        match handles.with_table_mut(|t| {
+            let _pin = klock::kdomain::pin();
+            hot(&mut objs.view(), t, &mut room, &mut *jobs)
+        }) {
             Ok(x) => return (Ok(x), false),
             Err(HotError::Status(s)) => return (Err(s), false),
             Err(HotError::Full(_) | HotError::TooSmall { .. }) => {}
@@ -670,22 +673,25 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let device_ok = e.device_ok(a[1]);
     let payer = e.obj(|o| -> Result<Payer, Status> {
         let r = kcore::ipc_dev::resource_of(&o.v, &o.ht, Handle(a[0])).err();
-        let j = kcore::ipc_dev::payer_of(&o.v, &o.ht, o.job, a[2]);
-        if let Some(s) = first_error(&[r, j.err()]) {
-            return Err(s);
+        // (the job is pinned in the take that resolves it: a use held from here, given back at the call's end, `job_held`)
+        let j = kcore::ipc_dev::job_held(&o.v, &o.ht, o.job, a[2], o.mem.ledger());
+        let checked = match first_error(&[r, j.err()]) {
+            Some(s) => Err(s),
+            None if !device_ok => Err(Status::InvalidArgs),
+            // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before anything is charged or made; the domain's object takes the payer, T329)
+            None => j.and_then(|job| {
+                o.mem
+                    .ledger()
+                    .at(|l| l.admit(job, abi::deny::DEVICE_DOMAIN))
+                    .map_err(|e| e.status())
+            }),
+        };
+        if checked.is_err() {
+            if let Ok(job) = j {
+                o.mem.ledger().at(|l| l.release(job));
+            }
         }
-        let job = j.map_err(|_| Status::BadHandle)?;
-        if !device_ok {
-            return Err(Status::InvalidArgs);
-        }
-        // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before anything is charged or made; the domain's object takes the payer, T329)
-        let payer = o
-            .mem
-            .ledger()
-            .at(|j| j.admit(job, abi::deny::DEVICE_DOMAIN))
-            .map_err(|e| e.status())?;
-        o.mem.ledger().at(|j| j.retain(job));
-        Ok(payer)
+        checked
     });
     let payer = match payer.unwrap_or(Err(Status::BadState)) {
         Ok(j) => j,
@@ -1309,13 +1315,16 @@ fn dma_resolve<M: PhysMem>(
     slot: &mut Option<kcore::aspace::DmaBuild>,
 ) -> Result<Payer, Status> {
     let pages = a[1];
-    let job = dma_job(&o.v, &o.ht, o.job, a)?;
+    // (the job pinned in the take that resolves it, `job_held`: the call's use, given back at its end; on a refusal here, now)
+    let job = dma_job(&o.v, &o.ht, o.job, a, o.mem.ledger())?;
     // (AC4: the job's creation policy, at the charge, before the build is begun; the VMO's object takes the payer, T329)
-    let payer = dma_admit(o.mem.ledger(), job)?;
     // (a DMA VMO is a family of its own, T305 B: the build is begun in it, and finished there, `DmaBuild::family_id`)
-    dma_start(o.mem, pages, job, slot)?;
-    o.mem.ledger().at(|j| j.retain(job));
-    Ok(payer)
+    let r = dma_admit(o.mem.ledger(), job)
+        .and_then(|payer| dma_start(&mut *o.mem, pages, job, slot).map(|()| payer));
+    if r.is_err() {
+        o.mem.ledger().at(|j| j.release(job));
+    }
+    r
 }
 
 /// The build of `dma_resolve` begun into `slot`. A frame of its own (KT13).
@@ -1349,13 +1358,17 @@ fn dma_job(
     handles: &dyn Lookup,
     caller: JobId,
     a: &[u64; 6],
+    jobs: &mut dyn JobsAt,
 ) -> Result<JobId, Status> {
     let r = kcore::ipc_dev::resource_of(objs, handles, Handle(a[0])).err();
-    let j = kcore::ipc_dev::payer_of(objs, handles, caller, a[2]);
+    let j = kcore::ipc_dev::job_held(objs, handles, caller, a[2], jobs);
     if let Some(s) = first_error(&[r, j.err()]) {
+        if let Ok(job) = j {
+            jobs.at(|l| l.release(job));
+        }
         return Err(s);
     }
-    j.map_err(|_| Status::BadHandle)
+    j
 }
 
 /// What becomes of `vmo_create_dma_in`'s build: published, given back for want of memory, or given back because the caller's process was told to end (P13).
@@ -1437,7 +1450,12 @@ pub fn vmo_create_physical<E: IoEnv>(e: &mut E, windows: &[(u64, u64)], a: [u64;
     let stored = e.obj(|o| crate::vmo::physical_store(&a, (&o.v, &o.ht, o.job), o.mem, windows));
     match stored.unwrap_or(Err(Status::BadState)) {
         // (the VMO's section ended with `obj`'s: the object is made after it, OSP4 part 2)
-        Ok((id, rights, payer)) => vmo_handle(e, id, rights, payer),
+        Ok((id, rights, payer)) => {
+            let r = vmo_handle(e, id, rights, payer);
+            // (the use of the job `physical_store` held across the creation)
+            release_job(e, payer.job());
+            r
+        }
         Err(s) => err(s),
     }
 }
@@ -1677,6 +1695,9 @@ fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Repl
     // 2. one hold of the interrupt table: the route and the object checked, the route named, the file armed
     let attached = e.irq_iommu(|c, mem, io| {
         let Some(mut view) = c.v else {
+            // (not reached: a call's section has its view. The route is not left live with no object all the same)
+            let (s, regs, _) = io.get();
+            let _ = c.vecs.revoke_orphan(s, mem, regs, v);
             return Attached::Refused;
         };
         let r = c.vecs.attach(&mut view, mem, v, obj);

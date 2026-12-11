@@ -411,14 +411,21 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         &mut *c.mem,
         c.windows,
     ) {
-        Ok((id, rights, payer)) => vmo_publish(c, id, rights, payer),
+        Ok((id, rights, payer)) => {
+            let r = vmo_publish(c, id, rights, payer);
+            // (the use of the job `physical_store` held, given back once the object is made or refused)
+            c.mem.ledger().at(|j| j.release(payer.job()));
+            r
+        }
         Err(e) => fail(e),
     }
 }
 
 /// `vmo_create_physical`'s checks and its store half (the call's everything but the object and the handle, which the caller makes: the full path's `vmo_publish`, or the
 /// device calls' own, `iodomain::vmo_create_physical`, with no `OBJ0`): the resource and the job, the range, the policy, then the VMO in a family of its own over
-/// the pages. The id, the rights its handle carries, and the payer. **No address space** is reached: a physical VMO maps nothing at creation (ODV3). A frame of its own (KT13).
+/// the pages. The id, the rights its handle carries, and the payer, **with a use of its job held** (`ipc_dev::job_held`: pinned in the take that resolved it), which the
+/// caller gives back once the object is made or refused (on `Err` it is given back here). **No address space** is reached: a physical VMO maps nothing at creation (ODV3).
+/// A frame of its own (KT13).
 #[inline(never)]
 pub(crate) fn physical_store<M: PhysMem>(
     a: &[u64; 6],
@@ -431,7 +438,22 @@ pub(crate) fn physical_store<M: PhysMem>(
     windows: &[(u64, u64)],
 ) -> Result<(u64, Rights, Payer), Status> {
     kcore::ipc_dev::resource_of(objs, handles, Handle(a[0]))?;
-    let job = kcore::ipc_dev::payer_of(objs, handles, caller, a[3])?;
+    let job = kcore::ipc_dev::job_held(objs, handles, caller, a[3], mem.ledger())?;
+    let r = physical_held(a, job, mem, windows);
+    if r.is_err() {
+        mem.ledger().at(|j| j.release(job));
+    }
+    r
+}
+
+/// [`physical_store`] once the job is held: the range, the policy, the VMO. A frame of its own (KT13).
+#[inline(never)]
+fn physical_held<M: PhysMem>(
+    a: &[u64; 6],
+    job: kcore::job::JobId,
+    mem: &mut dyn MemAccess<M>,
+    windows: &[(u64, u64)],
+) -> Result<(u64, Rights, Payer), Status> {
     let (pa, bytes) = (a[1], a[2]);
     if !kcore::devwin::in_window(windows, pa, bytes) {
         return Err(Status::InvalidArgs);

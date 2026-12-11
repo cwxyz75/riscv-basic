@@ -1280,7 +1280,7 @@ impl Jobs {
 
     /// One more holder of `id` if it has one still (a walk that found it in its parent's child set, under the parent's lock): false for a job whose
     /// last use went (it is being freed and has no process).
-    fn try_retain(&self, id: JobId) -> bool {
+    pub fn try_retain(&self, id: JobId) -> bool {
         if id == JobId::ROOT {
             return true;
         }

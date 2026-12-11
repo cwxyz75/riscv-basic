@@ -1,21 +1,38 @@
 //! The interrupt object that owns each wired source (S6a-2; OSP5 item 4, OD316): a word per source, sized once at boot to the controller's source count
 //! and never grown, read by the external-interrupt path with **no lock** and written by `interrupt_create` and by the cleanup of the object that owned it.
 //!
-//! A word holds the owner's slot index plus one (0: no owner). It is a hint to the slot, not the authority: the authority is the interrupt object's own
-//! state (`ipc::IrqObj`, its source number, under its `OBJ`), which the fire checks in the same take that counts the claim. A word naming a slot whose
-//! object has gone, or that now holds another object, is harmless: the fire finds no interrupt object of that source there and does nothing, and a
-//! slot that holds a newer interrupt object of the same source holds that source's only live owner (a create is refused while a live object owns its
-//! source). So one atomic word suffices where the full `ObjId` (96 bits) would not fit one.
+//! A word holds the owner's slot index plus one in its low half and the low 32 bits of the owner's generation in its high half (0: no owner). It is a hint to the
+//! slot, not the authority: the authority is the interrupt object's own state (`ipc::IrqObj`, its source number, under its `OBJ`), which the fire checks in the
+//! same take that counts the claim. A word naming an object that has gone is harmless: the slot's generation no longer matches it, so no owner is read from it,
+//! and the fire does nothing. **The generation is in the word for the burial** (ODV3 review of the follow-up, finding 2): a burial reads the word of its dead
+//! owner and compare-and-swaps it to `BURY`; with the slot index alone, a creator that claimed, made its object **in the same slot** and named it between the
+//! burial's read and its swap would leave the same word, and the burial would end the new owner's route (an ABA). The generation makes the new owner's word a
+//! different word (a slot's generation goes up at each reuse: equal low halves need 2^32 reuses of one slot inside the burial's few steps).
 
 use crate::object::{ObjId, Object, SlotCells};
-use crate::sync::{AtomicU32, Ordering};
+use crate::sync::{AtomicU64, Ordering};
 use abi::status::Status;
 use alloc::boxed::Box;
 
 /// The word of a source whose creator has claimed it and not yet named its object (ODV3): no owner to fire, and no second creator or burial may take it.
-pub const CLAIM: u32 = u32::MAX;
+pub const CLAIM: u64 = u64::MAX;
 /// The word of a source whose dead owner's cleanup is ending its route (ODV3): a creator waits for it to end, so the burial never ends a new owner's route.
-pub const BURY: u32 = u32::MAX - 1;
+pub const BURY: u64 = u64::MAX - 1;
+
+/// The word that names `obj` (see the module comment).
+fn word_of(obj: ObjId) -> u64 {
+    ((obj.gen() & 0xffff_ffff) << 32) | u64::from(obj.index()).saturating_add(1)
+}
+
+/// The live object a word names, if `published` says its slot holds the generation the word recorded (`None`: no owner, a sentinel, or an object gone).
+fn named(published: &dyn Fn(u32) -> Option<u64>, w: u64) -> Option<ObjId> {
+    if w >= BURY {
+        return None;
+    }
+    let index = u32::try_from(w & 0xffff_ffff).ok()?.checked_sub(1)?;
+    let gen = published(index)?;
+    (gen & 0xffff_ffff == w >> 32).then(|| ObjId::from_parts(index, gen))
+}
 
 /// What one look at a source's word made of a creator's claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,14 +47,14 @@ pub enum Claim {
 
 /// The owner of each source, by source number.
 pub struct IrqOwners {
-    words: Box<[AtomicU32]>,
+    words: Box<[AtomicU64]>,
 }
 
 impl IrqOwners {
     /// Room for sources `0 .. n` (the controller's source count plus one; 0 without a controller), none owned. Boot only (it allocates).
     pub fn new(n: usize) -> IrqOwners {
         IrqOwners {
-            words: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            words: (0..n).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -65,11 +82,7 @@ impl IrqOwners {
     /// [`IrqOwners::owner`] over `published`, the generation of the object a slot holds now (the host models' shape).
     pub fn owner_with(&self, published: &dyn Fn(u32) -> Option<u64>, irq: u32) -> Option<ObjId> {
         let w = self.words.get(irq as usize)?.load(Ordering::Acquire);
-        if w >= BURY {
-            return None;
-        }
-        let index = w.checked_sub(1)?;
-        Some(ObjId::from_parts(index, published(index)?))
+        named(published, w)
     }
 
     /// ODV3: a creator claims source `irq` before it takes the source from the controller or makes its object: BAD_STATE if a live object (`owns`
@@ -120,10 +133,7 @@ impl IrqOwners {
             if seen == BURY {
                 return Claim::Burying;
             }
-            let live = seen
-                .checked_sub(1)
-                .and_then(|index| Some(ObjId::from_parts(index, published(index)?)));
-            if live.is_some_and(&mut owns) {
+            if named(published, seen).is_some_and(&mut owns) {
                 return Claim::Refused;
             }
             #[cfg(feature = "fault-irqown-no-claim")]
@@ -144,15 +154,17 @@ impl IrqOwners {
     pub fn set(&self, irq: u32, obj: ObjId) {
         if let Some(w) = self.words.get(irq as usize) {
             #[cfg(feature = "fault-irqown-no-claim")]
-            w.store(obj.index().saturating_add(1), Ordering::Release);
+            w.store(word_of(obj), Ordering::Release);
             #[cfg(not(feature = "fault-irqown-no-claim"))]
-            let _ = w.compare_exchange(
-                CLAIM,
-                obj.index().saturating_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            let _ = w.compare_exchange(CLAIM, word_of(obj), Ordering::AcqRel, Ordering::Acquire);
         }
+    }
+
+    /// Does the word of `irq` name `obj` now (the creator's look before its unmask, under the source's lock: a burial or a newer claim changed it)?
+    pub fn names(&self, irq: u32, obj: ObjId) -> bool {
+        self.words
+            .get(irq as usize)
+            .is_some_and(|w| w.load(Ordering::Acquire) == word_of(obj))
     }
 
     /// The creator that claimed `irq` gives it up (its create failed): the claim is cleared.
@@ -189,10 +201,7 @@ impl IrqOwners {
         if seen >= BURY {
             return false; // (a creator holds the source, or another burial is at it: not this one's to end)
         }
-        let live = seen
-            .checked_sub(1)
-            .and_then(|index| Some(ObjId::from_parts(index, published(index)?)));
-        if live.is_some_and(owns) {
+        if named(published, seen).is_some_and(owns) {
             return false;
         }
         #[cfg(feature = "fault-irqown-no-claim")]

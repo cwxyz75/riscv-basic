@@ -292,3 +292,45 @@ pub fn vmo_of(
     )?;
     Ok((r, id.ok_or(Status::WrongType)?))
 }
+
+/// [`payer_of`], with **a use of the job taken** (`Jobs::retain`) while it is known live: for a job handle, inside the one take of the job object's lock that resolves
+/// it (a live job object holds a use of its record, so the record cannot be freed and its ledger slot reused under the retain); for 0, the caller's own job, which the
+/// caller's process holds a use of for as long as one of its threads is in a call. The caller gives the use back (`Jobs::release`) on every path once the creation
+/// is made or refused. Why: with no `HT` held across a call's steps, a sibling's close of the job handle could otherwise free the record between the lookup and a
+/// later admit, retain or charge, which would reach a freed record or a job made later in the same slot (the follow-up's review, finding 1; `hot::payer_take`'s
+/// reason, OSP5 review finding 1).
+pub fn job_held(
+    v: &View<'_, KObj>,
+    table: &dyn Lookup,
+    own: JobId,
+    value: u64,
+    jobs: &mut dyn crate::job::JobsAt,
+) -> Result<JobId, Status> {
+    if value == 0 {
+        // (a caller's own job has its process's use; one whose last use went (a host world's caller with no process) is refused as `admit` would refuse it)
+        return if jobs.at(|j| j.try_retain(own)) {
+            Ok(own)
+        } else {
+            Err(Status::BadState)
+        };
+    }
+    let (_, j) = crate::ipc::resolve_in(
+        v.cells(),
+        table,
+        Handle(value),
+        Some(abi::info::kind::JOB),
+        Rights::MANAGE,
+        |o, _| match o {
+            KObj::Job(j) => {
+                // (a live job object holds a use of its record: this never fails, and the record cannot go under it)
+                if jobs.at(|l| l.try_retain(j.id)) {
+                    Ok(j.id)
+                } else {
+                    Err(Status::BadState)
+                }
+            }
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    j
+}

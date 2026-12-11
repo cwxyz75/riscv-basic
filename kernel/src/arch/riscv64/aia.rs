@@ -743,9 +743,11 @@ pub fn take(irq: u32) -> Result<(), abi::status::Status> {
     install_here(irq, Route::Wired(irq))
 }
 
-/// `interrupt_create`, second half: aim source `irq` at its identity on the calling hart and unmask it.
-pub fn enable(irq: u32) {
-    aim_and_unmask(irq);
+/// `interrupt_create`, second half: aim source `irq` at its identity on the calling hart and unmask it, only if `still` holds when looked at under the source's lock (ODV3 follow-up review, finding 3: `interrupt_create` asks whether the source's owner word
+/// still names its object; a burial that ended the route and a newer creator's claim, which change the word, are then wholly before the look, or the burial's mask is
+/// wholly after the unmask, as the burial's `release` takes the same lock).
+pub fn enable_if(irq: u32, still: impl Fn() -> bool) {
+    aim_and_unmask_if(irq, &still);
 }
 
 /// `interrupt_ack`: move the source's route to the acknowledging hart (if it is elsewhere, and this hart has a free identity: else it
@@ -870,6 +872,11 @@ fn move_locked(t: &mut Table, irq: u32, at: Place, hart: u16) {
 
 /// Aim source `irq` at its identity and unmask it.
 fn aim_and_unmask(irq: u32) {
+    aim_and_unmask_if(irq, &|| true);
+}
+
+/// [`aim_and_unmask`], with `still` looked at first under the source's lock (nothing done if it is false).
+fn aim_and_unmask_if(irq: u32, still: &dyn Fn() -> bool) {
     // (no route, or one whose identity its hart has not opened yet, which aims and unmasks it when it does: the source stays masked)
     // (the look, the aim and the unmask in one section of the table's lock: a delivery calls this with no other lock since OSP7, and an `opened`, a
     // move or a `release` (whose mask and end are one section too) on another hart in between would otherwise be overwritten with the identity it
@@ -881,6 +888,9 @@ fn aim_and_unmask(irq: u32) {
     let Some(lock) = src_lock(irq) else { return };
     {
         let _src = lock.lock();
+        if !still() {
+            return;
+        }
         let Some(p) = at_get(irq).filter(|&p| matches!(ids.slot(p), Some(Slot::Live { .. })))
         else {
             return;

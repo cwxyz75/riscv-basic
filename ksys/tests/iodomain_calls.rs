@@ -2329,3 +2329,68 @@ fn device_calls_over_the_view_take_ht_only_to_make_a_handle_and_never_under_aia(
     h.settle_domains();
     assert!(h.timeouts.is_empty());
 }
+
+/// ODV3 follow-up review, finding 1: with no `HT` across a call's steps, a sibling's close of the payer's job handle can come between the call's resolve of the job
+/// and the creation that charges it. The call holds a use of the job from the take that resolved it (`ipc_dev::job_held`), so the job's record lives until the
+/// object is made and charged to it, and goes only when that object does. (Without the use, the creation charged a job whose record was freed.)
+#[test]
+fn a_close_of_the_payers_job_handle_during_a_creation_leaves_its_record_until_the_object_goes() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let j = h.job_of(job);
+    h.before_create_hook = Some(Box::new(move |h| h.close(job)));
+    let v = h
+        .ok(
+            nr::VMO_CREATE_PHYSICAL,
+            [res, 0x1000_0000, 0x2000, job, 0, 0],
+        )
+        .0
+        .unwrap();
+    assert!(
+        h.before_create_hook.is_none(),
+        "the close ran before the creation"
+    );
+    assert!(
+        h.w.jobs.usage(j).is_some_and(|u| u.objects > 0),
+        "the job's record lives and pays for the VMO's object"
+    );
+    h.close(v);
+    assert!(h.w.jobs.usage(j).is_none(), "and goes with it");
+    assert!(h.timeouts.is_empty());
+}
+
+/// ODV3 follow-up review, test gap 7a: every device creation whose hot way answers `Full` goes to the room path (the full creation over the call's registry, no
+/// `OBJ0`), which makes the same object and handle: a domain, a DMA VMO, a granted vector (which fires), a physical VMO. Closed, they leave the objects, the charges,
+/// the identities and the frames at baseline.
+#[test]
+fn every_device_creation_falls_back_to_the_room_path_on_full() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    h.force_full = true;
+    let d = h.domain(res, 9);
+    let v = h.dma(res, 4);
+    let iova = h.map(d, v, 0, 4, RW);
+    let (x, _) = h.grant(d, 0);
+    assert!(h.signal(9, 0).is_ok());
+    assert!(
+        h.interrupt_pending(x),
+        "the room path's vector object fires"
+    );
+    let p = h
+        .ok(nr::VMO_CREATE_PHYSICAL, [res, 0x1000_0000, 0x2000, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(h.full_paths, 4, "the four creations took the room path");
+    h.force_full = false;
+    h.ok(nr::IODOMAIN_UNMAP, [d, iova, 4, 0, 0, 0]);
+    for x in [x, p, v, d] {
+        h.close(x);
+    }
+    h.settle_domains();
+    assert_eq!(grant_baseline(&h), before);
+    assert!(h.timeouts.is_empty());
+}

@@ -4580,8 +4580,9 @@ pub fn interrupt_vector_arm_in(
                     arrived: None,
                 }
             } else {
+                // (armed, not fired: false, as before the view version)
                 Settled {
-                    out: true,
+                    out: false,
                     changed: true,
                     asserted: 0,
                     arrived: None,

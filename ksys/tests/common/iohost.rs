@@ -147,6 +147,11 @@ pub struct Host<'m> {
     pub look_hook: Option<fn(&mut Host<'m>)>,
     /// Another thread's step, run once at the first `irq_iommu` section after the next `obj` or `create` section (ODV3: between a grant's object and its attach).
     pub after_obj_hook: Option<Hook<'m>>,
+    /// Another thread's step, run once at the start of the next `create` section (ODV3 follow-up review, finding 1: a close of the payer's job handle between the call's
+    /// resolve of it and the creation that charges it).
+    pub before_create_hook: Option<Hook<'m>>,
+    /// Every creation's hot way answers `Full` (the room path is taken).
+    pub force_full: bool,
     /// The caller's process is told to end (`IoEnv::caller_killed`); `kill_at_relax` sets it at the next `relax` (a build between two of its steps).
     pub caller_killed: bool,
     pub kill_at_relax: bool,
@@ -192,13 +197,24 @@ impl<'m> IoEnv for Host<'m> {
             &mut Quota,
         ) -> Result<R, Status>,
     ) -> Option<Result<R, Status>> {
+        if let Some(hook) = self.before_create_hook.take() {
+            hook(self);
+        }
         self.obj_ran = self.after_obj_hook.is_some();
         let w = &mut self.w;
+        // (`force_full`: the hot way answers `Full`, so the room path's creation runs: the review's test gap 7a)
+        let force = self.force_full;
         let (r, fell) = kio::make_object(
             &mut w.objs.cx(),
             &mut ksys::Handles::exclusive(&mut w.handles),
             &mut w.jobs,
-            hot,
+            |v, t, room, jobs| {
+                if force {
+                    Err(kcore::ipc::HotError::Full(kcore::ipc::Full::Refused))
+                } else {
+                    hot(v, t, room, jobs)
+                }
+            },
             full,
             payer,
         );
@@ -518,6 +534,8 @@ impl<'m> Host<'m> {
             looks: 0,
             hook_runs: 0,
             creates: 0,
+            before_create_hook: None,
+            force_full: false,
             full_paths: 0,
             closes_new: 0,
         }
