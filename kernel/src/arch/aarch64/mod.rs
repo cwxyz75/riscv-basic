@@ -132,7 +132,17 @@ pub mod iommu {
     pub fn vector_closed(v: kcore::ipc::VectorRef) {
         unimplemented!()
     }
-    pub fn first_wait(h: u64) {
+    pub fn request_placement(v: kcore::ipc::VectorRef) {
+        unimplemented!()
+    }
+    pub fn interrupt_ack_vector(
+        objs: &mut kcore::ipc::Kobjs,
+        obj: kcore::object::ObjId,
+        v: kcore::ipc::VectorRef,
+    ) -> Result<u64, abi::status::Status> {
+        unimplemented!()
+    }
+    pub fn deliver_here_vector(v: kcore::ipc::VectorRef) -> Result<(), abi::status::Status> {
         unimplemented!()
     }
     pub fn settle_moves() {
