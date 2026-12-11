@@ -10835,6 +10835,255 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
     Ok(())
 }
 
+/// OMM2: the walker of `fenced_writers_wake_at_the_walks_end_on_four_harts` (and of the kill test): at priority `FW_PRIO` (0: as it is) a SNAPSHOT of the
+/// first page of `FW_VMO` (whose walk goes over the source's every mapping), then the time it returned in `FW_DONE`; it waits for `FW_RELEASE` before it
+/// ends, so main can read its priorities after the call.
+static FW_VMO: AtomicU64 = AtomicU64::new(0);
+static FW_PRIO: AtomicU64 = AtomicU64::new(0);
+static FW_DONE: AtomicU64 = AtomicU64::new(0);
+static FW_STATUS: AtomicU64 = AtomicU64::new(0);
+static FW_RELEASE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn fw_walker(_: usize) -> ! {
+    let prio = FW_PRIO.load(Ordering::SeqCst);
+    if prio != 0 {
+        inv_set_sched(prio as u8);
+    }
+    let v = FW_VMO.load(Ordering::SeqCst);
+    let mut r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+    // (a SNAPSHOT whose source changed between its prepare and its attach answers RETRY and changes nothing: asked again, bounded)
+    let mut retries = 0;
+    while r.status == rt::abi::status::Status::Retry.code() && retries < 1000 {
+        retries += 1;
+        r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+    }
+    FW_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    FW_DONE.store(sys::clock_get().max(1), Ordering::SeqCst);
+    if r.status == 0 {
+        sys::handle_close(r.a1 as u64);
+    }
+    while FW_RELEASE.load(Ordering::SeqCst) == 0 {
+        inv_sleep(1);
+    }
+    sys::thread_exit(0)
+}
+
+/// Start `fw_walker` over `v` at `prio`.
+fn fw_start(v: u64, prio: u64) -> Result<u64, Detail> {
+    FW_VMO.store(v, Ordering::SeqCst);
+    FW_PRIO.store(prio, Ordering::SeqCst);
+    FW_DONE.store(0, Ordering::SeqCst);
+    FW_STATUS.store(0, Ordering::SeqCst);
+    FW_RELEASE.store(0, Ordering::SeqCst);
+    new_thread(fw_walker, 0)
+}
+
+/// Let `fw_walker` end, and wait for it.
+fn fw_end(walker: u64) {
+    FW_RELEASE.store(1, Ordering::SeqCst);
+    sys::object_wait(walker, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(walker);
+}
+
+/// OMM2 (the fence in the fenced VMO's family): a SNAPSHOT of a 64 MiB VMO that four processes map writable, every page touched (a long walk, a visit
+/// each), while a thread in each of them, at priority 20, stores into the first page once a millisecond. The walker, at 5, is lent their priority while
+/// it holds them off; its walk's end wakes them all: every writer goes on storing after the walk (it answers, its stores counted), the joins of the
+/// fence rose (`debug_stat` 374: a writer was held off), no sleeper is left linked (373 is 0), and the walker's effective priority (the THREAD topic,
+/// as OD284's suite reads it) is its own again after the call: no lend left behind. A run in which no writer was held off is made again, three times at most.
+fn fenced_writers_wake_at_the_walks_end_on_four_harts() -> Outcome {
+    const PAGES: u64 = 16384;
+    const WRITERS: u32 = 4;
+    let v = vmo(PAGES)?;
+    let mut writers = Vec::new();
+    let (mut joined, mut runs) = (0, 0);
+    let run = (|| -> Outcome {
+        for _ in 0..WRITERS {
+            let w = start_fpeer(v, 3)?;
+            ensure_eq!(
+                w.call(b'A', 0, [0, 0, 0, 0, 0])?.1 as u64,
+                PAGES,
+                "a writer's process touches every page"
+            );
+            writers.push(w);
+        }
+        // (a run in which no writer stored between the visit of its space and the walk's end held none off: made again, three times at most; each run's
+        // SNAPSHOT fences the first page again, which the writers' stores after the last walk made the source's own)
+        for _ in 0..3 {
+            runs += 1;
+            let joins = sys::debug_stat(374);
+            fenced_writers_run(&writers, v)?;
+            joined = sys::debug_stat(374).wrapping_sub(joins);
+            if joined >= 1 {
+                break;
+            }
+        }
+        ensure!(
+            joined >= 1,
+            "in {runs} runs no writer was held off by the walk's fence (debug_stat 374 did not rise)"
+        );
+        Ok(())
+    })();
+    for w in writers {
+        w.end();
+    }
+    sys::handle_close(v);
+    run
+}
+
+/// One run of `fenced_writers_wake_at_the_walks_end_on_four_harts`: the writers store for three seconds while the walker, at 5, takes its SNAPSHOT;
+/// the walker's priorities after the call, every writer's answer, and no sleeper left linked.
+fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
+    // (each stores into its own word of the first page, its stop word the next one, which nobody sets: they store for three seconds)
+    for (i, w) in writers.iter().enumerate() {
+        let at = 64 * i as u32;
+        w.send(b'P', 0, [at, at + 8, 20, 3000, 1])?;
+    }
+    inv_sleep(50);
+    let walker = fw_start(v, 5)?;
+    let deadline = sys::clock_get() + 20_000;
+    while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
+        inv_sleep(1);
+    }
+    let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+    let got = sys::object_get_info(walker, rt::abi::info::THREAD, &mut buf).status;
+    let info = rt::abi::info::ThreadInfo::from_bytes(&buf);
+    fw_end(walker);
+    // (every writer answers: none is left asleep on the fence after the walk's end; read them all before any check, so the next run starts clean)
+    let mut stores = Vec::new();
+    let mut answered = Ok(());
+    for w in writers {
+        match w.reply(20_000) {
+            Ok((st, n, longest)) => {
+                if st != 0 && answered.is_ok() {
+                    answered = Err(detail(&format!(
+                        "a writer's thread_set_sched(20) answered {st}"
+                    )));
+                }
+                stores.push((n, longest));
+            }
+            Err(e) => {
+                if answered.is_ok() {
+                    answered = Err(e);
+                }
+            }
+        }
+    }
+    ensure!(
+        FW_DONE.load(Ordering::SeqCst) != 0,
+        "the walker's SNAPSHOT never returned"
+    );
+    ensure_eq!(FW_STATUS.load(Ordering::SeqCst), 0, "the SNAPSHOT");
+    ensure_eq!(
+        INV_SCHED_BAD.swap(0, Ordering::SeqCst),
+        0,
+        "the walker's thread_set_sched"
+    );
+    ensure_eq!(got, 0, "the walker's THREAD topic");
+    ensure_eq!(
+        (info.base_priority, info.effective_priority),
+        (5, 5),
+        "the walker's base and effective priority after its walk: a writer's lend was left in place"
+    );
+    answered?;
+    println!(
+        "fenced writers: {} joins of the fence since boot; each writer's stores and longest store (ms): {stores:?}",
+        sys::debug_stat(374)
+    );
+    ensure_eq!(
+        sys::debug_stat(373),
+        0,
+        "fence sleepers left linked after the walk"
+    );
+    Ok(())
+}
+
+/// OMM2: a writer that a walk's fence holds off is killed while it sleeps; it leaves the family's list of fence sleepers by itself (its process ends while
+/// the walk still runs, and no sleeper is left linked), and after the walk's end the families' count of linked fence sleepers (`debug_stat` 373) is 0.
+/// The writer's process is made before twelve mappers of the 32 MiB VMO, each touching every page, so the walk visits it first and the rest of the walk
+/// is long. A run in which the walk ended before main saw the writer asleep is made again, three times at most.
+fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
+    const PAGES: u64 = 8192;
+    let v = vmo(PAGES)?;
+    let mut mappers = Vec::new();
+    let (mut seen, mut runs) = (false, 0);
+    let run = (|| -> Outcome {
+        for _ in 0..3 {
+            runs += 1;
+            let writer = start_fpeer(v, 3)?;
+            if mappers.is_empty() {
+                for _ in 0..12 {
+                    let m = start_fpeer(v, 3)?;
+                    ensure_eq!(
+                        m.call(b'A', 0, [0, 0, 0, 0, 0])?.1 as u64,
+                        PAGES,
+                        "a mapper touches every page"
+                    );
+                    mappers.push(m);
+                }
+            }
+            // (the writer stores as fast as it can into the first page until it is killed)
+            writer.send(b'P', 0, [0, 8, 0, 30_000, 0])?;
+            inv_sleep(20);
+            let walker = fw_start(v, 0)?;
+            let deadline = sys::clock_get() + 20_000;
+            let mut asleep = false;
+            while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
+                if sys::debug_stat(373) != 0 {
+                    asleep = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if asleep {
+                // the writer is asleep on the fence: killed now, it leaves the list by itself and its process ends, the walk still running
+                sys::process_kill(writer.proc, 0);
+                let ended = wait_ended(writer.proc, 10_000);
+                let linked = sys::debug_stat(373);
+                ended?;
+                ensure_eq!(
+                    linked,
+                    0,
+                    "the killed writer's node is still linked after its process ended"
+                );
+                // (the walk still runs a while after: the writer was not freed by the walk's end, whose wake comes just before the walker's return)
+                inv_sleep(5);
+                seen = FW_DONE.load(Ordering::SeqCst) == 0;
+            }
+            while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
+                inv_sleep(1);
+            }
+            fw_end(walker);
+            writer.end();
+            ensure!(
+                FW_DONE.load(Ordering::SeqCst) != 0,
+                "the walker's SNAPSHOT never returned"
+            );
+            ensure_eq!(FW_STATUS.load(Ordering::SeqCst), 0, "the SNAPSHOT");
+            ensure_eq!(
+                sys::debug_stat(373),
+                0,
+                "fence sleepers left linked after the walk's end"
+            );
+            if seen {
+                break;
+            }
+        }
+        ensure!(
+            seen,
+            "in {runs} runs the writer was never seen killed while asleep on the fence with the walk still running"
+        );
+        println!(
+            "killed fence sleeper: left the family's list in run {runs}, the walk still running"
+        );
+        Ok(())
+    })();
+    for m in mappers {
+        m.end();
+    }
+    sys::handle_close(v);
+    run
+}
+
 /// A 1 GiB RESERVE VMO (charged as it is committed, so it costs nothing until touched) mapped where the kernel chooses: the mapping the next four tests
 /// change, and its address. A RESERVE VMO's mapping costs its page tables only.
 const KW1_MAP_BYTES: u64 = 1 << 30;
@@ -48824,6 +49073,14 @@ pub fn app_main() -> i32 {
         (
             "a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker",
             a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker,
+        ),
+        (
+            "fenced_writers_wake_at_the_walks_end_on_four_harts",
+            fenced_writers_wake_at_the_walks_end_on_four_harts,
+        ),
+        (
+            "killed_fence_sleeper_leaves_the_family_list",
+            killed_fence_sleeper_leaves_the_family_list,
         ),
         (
             "process_map_takes_windows_in_slices",

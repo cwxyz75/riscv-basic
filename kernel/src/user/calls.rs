@@ -1286,10 +1286,6 @@ fn map_final_in(
     (n, a, plan): (usize, [u64; 6], &ksys::TablePlan),
     walk: &mut Option<(u64, u64)>,
 ) -> Option<Reply> {
-    // (room for a SNAPSHOT clone's walkers first, OD284)
-    if let Err(e) = super::fence::reserve(&mut s.walkers, 2) {
-        return Some(bad(e));
-    }
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
         objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
@@ -1303,10 +1299,8 @@ fn map_final_in(
         return None;
     }
     let r = ksys::proc_call_prebuilt(n, a, &mut ctx).unwrap_or_else(|| bad(Status::BadSyscall));
+    // (the walker, this thread, was set in the hold that put the fence up: `Vmos::snapshot_fence`, OMM2)
     *walk = ctx.machine.take_snapshot();
-    if let Some((source, child)) = *walk {
-        super::fence::register(&mut s.walkers, &[source, child]);
-    }
     Some(r)
 }
 
@@ -1506,9 +1500,8 @@ fn table_call_in_spaces(
     snapshot_call_in(s, (me, &mut held), machine, (n, a))
 }
 
-/// `proc_call_in` for a call that may make a SNAPSHOT (`vmo_create_child`, `process_clone_region`): room for its walkers first (NO_MEMORY, nothing
-/// changed), and the walker registered in the section that put the fence up (OD284: a thread the fence holds off lends to this one). A frame of its
-/// own (KT13).
+/// `proc_call_in` for a call that may make a SNAPSHOT (`vmo_create_child`, `process_clone_region`): the walker is set in the section that puts the fence
+/// up, with nothing to reserve (OD284: a thread the fence holds off lends to this one; OMM2). A frame of its own (KT13).
 #[inline(never)]
 fn snapshot_call_in(
     s: &mut UserState,
@@ -1516,14 +1509,8 @@ fn snapshot_call_in(
     machine: &mut KernelMachine,
     (n, a): (usize, [u64; 6]),
 ) -> Reply {
-    if n == nr::VMO_CREATE_CHILD || n == nr::PROCESS_CLONE_REGION {
-        super::fence::reserve(&mut s.walkers, 2).map_err(|e| (e, None, None))?;
-    }
-    let r = proc_call_in(s, (me, held), machine, n, a);
-    if let After::Snapshot(source, child) = machine.after {
-        super::fence::register(&mut s.walkers, &[source, child]);
-    }
-    r
+    // (the walker, this thread, is set in the hold that puts the fence up: `Vmos::snapshot_fence`, OMM2)
+    proc_call_in(s, (me, held), machine, n, a)
 }
 
 /// `object_set_name` of a thread, after the call (OF6): the name goes into the scheduler's record now that the memory locks are dropped. BAD_STATE if the scheduler has
@@ -2174,11 +2161,8 @@ fn pager_supply_first(
     call: &mut ksys::pager::SupplyCall,
 ) -> Result<(), Status> {
     let me = caller_pid(s)?;
-    // (room for the source's walker first: a thread its fence holds off lends to this one, OD284)
-    super::fence::reserve(&mut s.walkers, 1)?;
-    ksys::pager::pager_supply_begin(s, &mut crate::vmofam::Session::call(), me, a, call)?;
-    super::fence::register(&mut s.walkers, &[call.source()]);
-    Ok(())
+    // (the walker, this thread, is set in the hold that marks the source: `Vmos::supply_hold`, OMM2; a thread its fence holds off lends to this one, OD284)
+    ksys::pager::pager_supply_begin(s, &mut crate::vmofam::Session::call(), me, a, call)
 }
 
 /// `pager_query_dirty(pager, vmo, offset, length, buffer, entries) -> (actual, avail)` (T317).
@@ -2214,19 +2198,9 @@ pub(super) fn pager_writeback_begin_call(a: [u64; 6]) -> Reply {
     let mut w = ksys::VmoWalk::EMPTY;
     let started = locked_state(|s| {
         let me = caller_pid(s)?;
-        // (room for the VMO's walker first: a call the walk refuses meanwhile lends to this thread and waits, OD284)
-        super::fence::reserve(&mut s.walkers, 1)?;
-        let n = ksys::pager::pager_writeback_start(
-            s,
-            &mut crate::vmofam::Session::call(),
-            me,
-            a,
-            &mut w,
-        )?;
-        if n > 0 {
-            super::fence::register(&mut s.walkers, &[w.vmo()]);
-        }
-        Ok(n)
+        // (the walker, this thread, is set in the hold that marks the VMO: `Vmos::protect_begin`, OMM2; a call the walk refuses meanwhile lends to this
+        // thread and waits, OD284)
+        ksys::pager::pager_writeback_start(s, &mut crate::vmofam::Session::call(), me, a, &mut w)
     });
     match started {
         Ok(n) => {

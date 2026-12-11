@@ -74,9 +74,7 @@ pub use proc::{
     Shoot, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART,
     REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
-pub use state::{
-    host_cells, host_kobjs, FenceLink, FenceLinks, Left, ThreadStart, Unit, UserState,
-};
+pub use state::{host_cells, host_kobjs, Left, ThreadStart, Unit, UserState};
 pub use thread::{
     charge_thread, clamp_prio, credit_thread, initial_general, new_start, part_resume,
     part_suspend, process_start, process_start_record, process_start_sections, thread_at_return,

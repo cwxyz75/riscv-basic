@@ -1315,6 +1315,12 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     if let Some(v) = commit_stat(a[1], a[2]) {
         return v;
     }
+    // 373 and 374 (OMM2): the fence sleepers linked in every family now (0 at rest), and the joins of a walk's fence since boot
+    match a[1] {
+        373 => return super::fence::FENCE_LINKED.load(Ordering::Relaxed),
+        374 => return super::fence::FENCE_JOINS.load(Ordering::Relaxed),
+        _ => {}
+    }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
     // finished, for a test that failed; the user state is the one this closure holds (`dump_state` opening it again would be two live `&mut`, T239)
     if a[1] == 132 {

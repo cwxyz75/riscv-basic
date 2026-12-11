@@ -540,6 +540,29 @@ pub struct RangeStep {
     pub err: Option<VmoError>,
 }
 
+/// `Vmo::restore`: a shrink under way's size and `inherit` to go back to, packed in two words (`pages` `u64::MAX` for none: no VMO has that many pages),
+/// not an `Option` of a pair (three words), so that a VMO's slot keeps its size with the walker beside it (KT13, OMM2: the slot is built in a frame of its
+/// own, `SlotTable::push_vacant`, which must stay under the stack-frame bound).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Restore(u64, u64);
+
+impl Restore {
+    const NONE: Restore = Restore(u64::MAX, 0);
+
+    fn of(pages: u64, inherit: u64) -> Restore {
+        debug_assert!(pages != u64::MAX, "a VMO of u64::MAX pages");
+        Restore(pages, inherit)
+    }
+
+    fn get(self) -> Option<(u64, u64)> {
+        (self.0 != u64::MAX).then_some((self.0, self.1))
+    }
+
+    fn take(&mut self) -> Option<(u64, u64)> {
+        core::mem::replace(self, Restore::NONE).get()
+    }
+}
+
 struct Vmo {
     kind: VmoKind,
     /// The job charged for this VMO's committed pages (it holds one use of it).
@@ -590,8 +613,13 @@ struct Vmo {
     /// The walks over the VMO's mappings under way that hold other changes to it off (T335 slice C), as bits (one byte: a VMO's slot is held at its
     /// size, KT13): `WALK_SUPPLYING`, `WALK_SNAPSHOT`, `WALK_PROTECT` (each one's comment says what it holds off).
     walk: u8,
+    /// The thread that runs the walk the mark in `walk` stands for (OMM2, OD284: a thread the fence holds off lends it its priority): set in the section that
+    /// puts the fence up (`snapshot_fence`, `supply_hold`, `protect_begin`: the section's logger, the running thread), cleared by that thread after its walk's
+    /// end has woken the sleepers (`clear_walker`). A second walk of the VMO overwrites it. Read and written under the family's lock only. 0: none (thread
+    /// ids start at 1); a plain word, not an `Option`, so that a VMO's slot stays within its size class (KT13, `record_bytes`).
+    walker: crate::sched::Tid,
     /// A shrink under way: the size and `inherit` to go back to when it stops short (`range_end(id, false)`), so that no tail stays reachable but unmapped-from.
-    restore: Option<(u64, u64)>,
+    restore: Restore,
     /// A child made from a handle without WRITE (OD213 (9), T307): it is never written, committed, decommitted or resized, so it was charged
     /// nothing for its size (only its record, as kernel bytes, with its handle's object). Its `charge` is the frames it holds (none, until a
     /// hidden node it hangs under is merged into it: those frames bring their pages with them), as a hidden node's is.
@@ -3010,7 +3038,8 @@ impl Vmos {
             maps: crate::fmap::FMap::new(),
             busy: None,
             walk: 0,
-            restore: None,
+            walker: 0,
+            restore: Restore::NONE,
             pager: None,
             inherit: 0,
             read_only: false,
@@ -3047,7 +3076,8 @@ impl Vmos {
             maps: crate::fmap::FMap::new(),
             busy: None,
             walk: 0,
-            restore: None,
+            walker: 0,
+            restore: Restore::NONE,
             pager: None,
             inherit: 0,
             read_only: false,
@@ -4059,9 +4089,11 @@ impl Vmos {
     /// until `snapshot_unfence`. Meanwhile a write to a page either does not own is `FaultError::Fenced` (no frame is taken) and every call that
     /// would change their pages or their family is refused `Busy`.
     pub fn snapshot_fence(&mut self, source: u64, child: u64) {
+        let walker = self.section_thread();
         for id in [source, child] {
             if let Some(v) = Self::vmo_in(&mut self.slots, id) {
                 v.walk |= WALK_SNAPSHOT;
+                v.walker = walker.unwrap_or(0);
             }
         }
     }
@@ -4077,6 +4109,33 @@ impl Vmos {
         walk_ended();
     }
 
+    /// The thread this section runs for (`set_logger`), as a walker: `None` when nobody set it (a host test's store of every VMO).
+    fn section_thread(&self) -> Option<crate::sched::Tid> {
+        (self.logger != 0).then_some(self.logger)
+    }
+
+    /// Thread `tid` walks VMO `id`'s mappings (OMM2): the thread a fenced access lends to. The fence-up calls set it themselves (`snapshot_fence`,
+    /// `supply_hold`, `protect_begin`); this is for a holder that puts a fence up some other way, and for the host tests.
+    pub fn set_walker(&mut self, id: u64, tid: crate::sched::Tid) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.walker = tid;
+        }
+    }
+
+    /// The thread that walks VMO `id`'s mappings (`None`: no walk fences it, or the VMO went).
+    pub fn walker(&self, id: u64) -> Option<crate::sched::Tid> {
+        self.vmo(id).map(|v| v.walker).filter(|&t| t != 0)
+    }
+
+    /// The walk thread `tid` ran over VMO `id` has ended and its sleepers were woken: the walker goes, unless a later walk took the VMO over.
+    pub fn clear_walker(&mut self, id: u64, tid: crate::sched::Tid) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            if v.walker == tid {
+                v.walker = 0;
+            }
+        }
+    }
+
     /// Is VMO `id` fenced by a SNAPSHOT walk under way?
     pub fn is_snapshotting(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.walk & WALK_SNAPSHOT != 0)
@@ -4085,11 +4144,13 @@ impl Vmos {
     /// A `pager_writeback_begin` of VMO `id` walks its mappings from here until `protect_end` (T335 slice C): another walk, range call, supply,
     /// writeback or reclaim of the VMO is refused `Busy` meanwhile. `Busy` when a walk is under way already, and nothing is changed.
     pub fn protect_begin(&mut self, id: u64) -> Result<(), VmoError> {
+        let walker = self.section_thread();
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         if Self::walking(v) {
             return Err(VmoError::Busy);
         }
         v.walk |= WALK_PROTECT;
+        v.walker = walker.unwrap_or(0);
         Ok(())
     }
 
@@ -4120,8 +4181,10 @@ impl Vmos {
         if (spage..send).any(|p| s.committed.get(p).is_none()) {
             return Err(VmoError::NotSuppliable);
         }
+        let walker = self.section_thread();
         if let Some(v) = Self::vmo_in(&mut self.slots, src) {
             v.walk |= WALK_SUPPLYING;
+            v.walker = walker.unwrap_or(0);
         }
         Ok(())
     }
@@ -4680,7 +4743,8 @@ impl Vmos {
             maps: crate::fmap::FMap::new(),
             busy: None,
             walk: 0,
-            restore: None,
+            walker: 0,
+            restore: Restore::NONE,
             pager: None,
             inherit: 0,
             read_only: false,
@@ -6562,7 +6626,7 @@ impl Vmos {
             }
             // (the new size is in force at once: a touch past it is refused; the pages past it go in the steps)
             if first < end {
-                v.restore = Some((v.pages, v.inherit));
+                v.restore = Restore::of(v.pages, v.inherit);
             }
             v.pages = new;
             v.inherit = v.inherit.min(new);
@@ -6667,12 +6731,12 @@ impl Vmos {
         let ((lo, end, inherit), (windowed, out, pinned)) = (at, how);
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         // (a decommit, not a shrink, keeps the pages whose frames are pinned, T323; a shrink takes them: the pin holds the frame, not the page)
-        let pinned = v.restore.is_none().then_some(pinned);
+        let pinned = v.restore.get().is_none().then_some(pinned);
         let (at, n, err, kept) = if windowed {
             v.hole_step(jobs, lo, end.min(inherit), out, pinned)
         } else {
             // (a pager's VMO that is decommitted, not shrunk, keeps the pages that are not written back, T317)
-            let keep = v.pager.is_some() && v.restore.is_none();
+            let keep = v.pager.is_some() && v.restore.get().is_none();
             let (at, n, swaps) = v.clear_step(jobs, lo, end, out, keep, pinned);
             (at, n, None, swaps)
         };
@@ -6690,7 +6754,7 @@ impl Vmos {
         mask: (bool, u64, bool),
     ) -> (u64, Option<u64>) {
         let (lo, end, inherit) = at;
-        let was = self.vmo(id).and_then(|v| v.restore).map(|(_, i)| i);
+        let was = self.vmo(id).and_then(|v| v.restore.get()).map(|(_, i)| i);
         let shown = if mask.0 {
             self.shown_mask(id, lo, end.min(inherit).min(lo.saturating_add(mask.1)))
         } else if let (true, Some(w)) = (mask.2, was) {
