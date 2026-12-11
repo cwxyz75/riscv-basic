@@ -539,34 +539,67 @@ impl ksys::iodomain::IoEnv for Kenv<'_> {
     type R = Mmio;
     fn obj<T>(&mut self, f: impl FnOnce(ksys::iodomain::IoObj<'_, Self::M>) -> T) -> Option<T> {
         let cx = self.cx.as_mut()?;
-        let (objs, ht, job) = cx.parts();
-        // (`HT` first, then the objects' own locks and the memory locks inside it: no `OBJ0`, ODV3)
-        Some(ht.with_table_mut(|handles| {
-            let mut mem = crate::vmofam::Session::call();
-            f(ksys::iodomain::IoObj {
-                objs,
-                handles,
-                job,
-                mem: &mut mem,
-            })
+        let (mut objs, ht, job) = cx.parts();
+        // (ODV3, section 1: no `OBJ0` and no `HT`: a view of the registry with the call's answer, a lookup that takes no lock, each object under its own; a handle is
+        // made only in `create`'s stretch of `HT`)
+        let mut mem = crate::vmofam::Session::call();
+        Some(f(ksys::iodomain::IoObj {
+            v: objs.view(),
+            ht: ksys::Handles::new(ht),
+            job,
+            mem: &mut mem,
         }))
+    }
+    fn create<R>(
+        &mut self,
+        payer: kcore::job::Payer,
+        hot: impl FnOnce(
+            &mut kcore::observe::View<'_, kcore::ipc::KObj>,
+            &mut kcore::handle::HandleTable,
+            &mut kcore::ipc::hot::CreateRoom<'_>,
+            &mut dyn kcore::job::JobsAt,
+        ) -> Result<R, kcore::ipc::HotError>,
+        full: impl FnOnce(
+            &mut kcore::ipc::Kobjs,
+            &mut kcore::handle::HandleTable,
+            &mut kcore::ipc::Quota,
+        ) -> Result<R, abi::status::Status>,
+    ) -> Option<Result<R, abi::status::Status>> {
+        let cx = self.cx.as_mut()?;
+        let (mut objs, ht, _) = cx.parts();
+        // (the ledger entered lazily, at each charge: no lock held for the section)
+        let mut jobs = crate::kmem::lazy_jobs();
+        let (r, _) = ksys::iodomain::make_object(
+            &mut objs,
+            &mut ksys::Handles::new(ht),
+            &mut jobs,
+            hot,
+            full,
+            payer,
+        );
+        Some(r)
+    }
+    fn close_new(&mut self, h: abi::Handle, obj: kcore::object::ObjId) {
+        if let Some(cx) = self.cx.as_mut() {
+            let (mut objs, ht, _) = cx.parts();
+            ksys::iodomain::close_new(&mut objs, &mut ksys::Handles::new(ht), h, obj);
+        }
     }
     fn obj_iommu<T>(
         &mut self,
         f: impl FnOnce(
-            &mut kcore::ipc::Kobjs,
-            &kcore::handle::HandleTable,
+            &mut kcore::observe::View<'_, kcore::ipc::KObj>,
+            &dyn kcore::hview::Lookup,
             &Direct,
             &mut dyn ksys::iodomain::IommuAt<Mmio>,
         ) -> T,
     ) -> Option<T> {
         let cx = self.cx.as_mut()?;
         let (mut objs, ht, _) = cx.parts();
-        Some(ht.with_table(|handles| {
-            // (`IOMMU` at the section's first reach of it, after its object takes: OSP4 part 2)
-            let mut io = LazyIommu { held: None };
-            f(&mut objs, handles, &Direct, &mut io)
-        }))
+        // (`IOMMU` at the section's first reach of it, after its object takes: OSP4 part 2; no `HT`: a lookup takes none)
+        let handles = ksys::Handles::new(ht);
+        let mut io = LazyIommu { held: None };
+        Some(f(&mut objs.view(), &handles, &Direct, &mut io))
     }
     fn mem<T>(
         &mut self,
@@ -604,6 +637,9 @@ impl ksys::iodomain::IoEnv for Kenv<'_> {
     fn fence_bound(&self) -> u64 {
         crate::timer::cycles_from_ns(FENCE_BOUND_NS)
     }
+    fn caller_killed(&self) -> bool {
+        self.cx.as_ref().is_some_and(crate::user::DevCx::killed)
+    }
     fn relax(&mut self) {
         // (no lock is held: interrupts are taken and a switch may happen, as between the slices of any long call)
         if crate::bkl::holds() {
@@ -622,7 +658,7 @@ impl ksys::iodomain::IoEnv for Kenv<'_> {
         &mut self,
         f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct, &mut dyn ksys::iodomain::IommuAt<Mmio>) -> T,
     ) -> Option<T> {
-        // (`HT`, `OBJ`, the ledger's gate, then `IOMMU` and the frame guard inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
+        // (`AIA`, then the objects' own locks, the ledger's gate, `IOMMU` and the frame guard inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2; no `HT`)
         irq_section(self.cx.as_mut(), |c| {
             let mut io = LazyIommu { held: None };
             f(c, &Direct, &mut io)
@@ -649,7 +685,7 @@ impl ksys::iodomain::IoEnv for Kenv<'_> {
     }
 }
 
-/// The interrupt side of a section (`ksys::iodomain::IrqCtx`): for a call (`cx`: ODV3, no `OBJ0`) the caller's table (its `HT`, first), its objects (each under its own lock),
+/// The interrupt side of a section (`ksys::iodomain::IrqCtx`): for a call (`cx`: ODV3, no `OBJ0`) the caller's table (looked up with no lock), its objects (each under its own lock),
 /// the ledger's gate (held around each charge or credit only, so an object is never taken under it: OSP4 part 2) and the interrupt table's lock; for the device worker
 /// (`cx` none: no caller, no objects: ODV1) the same without the first two.
 fn irq_section<T>(
@@ -657,14 +693,14 @@ fn irq_section<T>(
     f: impl FnOnce(ksys::iodomain::IrqCtx<'_>) -> T,
 ) -> Option<T> {
     fn run<T>(
-        objs: Option<kcore::ipc::Kobjs<'_>>,
-        caller: Option<(&mut kcore::handle::HandleTable, kcore::job::JobId)>,
+        v: Option<kcore::observe::View<'_, kcore::ipc::KObj>>,
+        caller: Option<(ksys::Handles<'_>, kcore::job::JobId)>,
         f: impl FnOnce(ksys::iodomain::IrqCtx<'_>) -> T,
     ) -> Option<T> {
         let mut jobs = crate::kmem::lazy_jobs();
         crate::aia::with_irq(|ids, vecs, harts| {
             f(ksys::iodomain::IrqCtx {
-                objs,
+                v,
                 caller,
                 jobs: &mut jobs,
                 ids,
@@ -676,8 +712,9 @@ fn irq_section<T>(
     match cx {
         None => run(None, None, f),
         Some(cx) => {
-            let (objs, ht, job) = cx.parts();
-            ht.with_table_mut(|t| run(Some(objs), Some((t, job)), f))
+            let (mut objs, ht, job) = cx.parts();
+            // (no `HT` for the section, ODV3: a lookup takes none, and a handle is made outside it, never under `AIA`, H4)
+            run(Some(objs.view()), Some((ksys::Handles::new(ht), job)), f)
         }
     }
 }
@@ -705,11 +742,29 @@ impl ksys::iodomain::IoEnv for WorkEnv {
     fn obj<T>(&mut self, _f: impl FnOnce(ksys::iodomain::IoObj<'_, Self::M>) -> T) -> Option<T> {
         None
     }
+    fn create<R>(
+        &mut self,
+        _payer: kcore::job::Payer,
+        _hot: impl FnOnce(
+            &mut kcore::observe::View<'_, kcore::ipc::KObj>,
+            &mut kcore::handle::HandleTable,
+            &mut kcore::ipc::hot::CreateRoom<'_>,
+            &mut dyn kcore::job::JobsAt,
+        ) -> Result<R, kcore::ipc::HotError>,
+        _full: impl FnOnce(
+            &mut kcore::ipc::Kobjs,
+            &mut kcore::handle::HandleTable,
+            &mut kcore::ipc::Quota,
+        ) -> Result<R, abi::status::Status>,
+    ) -> Option<Result<R, abi::status::Status>> {
+        None
+    }
+    fn close_new(&mut self, _h: abi::Handle, _obj: kcore::object::ObjId) {}
     fn obj_iommu<T>(
         &mut self,
         _f: impl FnOnce(
-            &mut kcore::ipc::Kobjs,
-            &kcore::handle::HandleTable,
+            &mut kcore::observe::View<'_, kcore::ipc::KObj>,
+            &dyn kcore::hview::Lookup,
             &Direct,
             &mut dyn ksys::iodomain::IommuAt<Mmio>,
         ) -> T,
@@ -743,6 +798,9 @@ impl ksys::iodomain::IoEnv for WorkEnv {
     }
     fn fence_bound(&self) -> u64 {
         ksys::iodomain::IoEnv::fence_bound(&Kenv::none())
+    }
+    fn caller_killed(&self) -> bool {
+        false
     }
     fn relax(&mut self) {
         ksys::iodomain::IoEnv::relax(&mut Kenv::none());
@@ -832,6 +890,7 @@ pub(crate) fn call(cx: crate::user::DevCx<'_>, n: usize, a: [u64; 6]) -> Option<
         nr::IODOMAIN_DESTROY => io::iodomain_destroy(e, a),
         nr::IODOMAIN_FAULT_READ => io::iodomain_fault_read(e, a),
         nr::VMO_CREATE_DMA_IN => io::vmo_create_dma_in(e, a),
+        nr::VMO_CREATE_PHYSICAL => io::vmo_create_physical(e, crate::kmem::device_windows(), a),
         nr::IODOMAIN_GRANT_VECTOR => io::iodomain_grant_vector(e, a),
         _ => return None,
     };

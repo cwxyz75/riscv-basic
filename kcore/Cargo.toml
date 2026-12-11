@@ -38,6 +38,8 @@ fault-fault-clear-plain = []
 fault-readers-uncounted = []
 fault-leak-no-recheck = []
 fault-attach-split-takes = []
+# ODV3 (P14 (ii)): `Vectors::attach` does not look at the object, and a dead one is attached (the close-between host test must fail with it)
+fault-attach-no-live-check = []
 fault-place-check-outside = []
 fault-wants-check-outside = []
 fault-claim-no-count = []

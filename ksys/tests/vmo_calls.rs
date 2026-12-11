@@ -400,7 +400,13 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
     let view = |w: &mut World| {
         let payer = w.jobs.admit(JobId::ROOT, abi::deny::VMO).unwrap();
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        ksys::vmo_view_object(&mut w.objs.cx(), &mut w.handles, &mut mem, id, payer)
+        ksys::vmo_view_object(
+            &mut w.objs.cx(),
+            &mut ksys::Handles::exclusive(&mut w.handles),
+            &mut mem,
+            id,
+            payer,
+        )
     };
     let (a, b) = (view(&mut w).unwrap().0, view(&mut w).unwrap().0);
     assert_eq!(w.vmos.refs(id), Some(3), "a reference for each view");
@@ -474,7 +480,13 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
         .unwrap();
     let payer = w.jobs.admit(job, abi::deny::VMO).unwrap();
     let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-    let refused = ksys::vmo_view_object(&mut w.objs.cx(), &mut w.handles, &mut mem, id, payer);
+    let refused = ksys::vmo_view_object(
+        &mut w.objs.cx(),
+        &mut ksys::Handles::exclusive(&mut w.handles),
+        &mut mem,
+        id,
+        payer,
+    );
     assert_eq!(refused.unwrap_err(), Status::Quota);
     drop(mem);
     assert_eq!(

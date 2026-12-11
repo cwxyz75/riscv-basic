@@ -7,6 +7,7 @@
 //! memory locks for the release (the hold dropped, the record's frames and charge settled). `IOMMU` is never held when `VMO`, the ledger's gate or
 //! `OBJ` is taken. The kernel and the host tests (`ksys/tests/iodomain_calls.rs`, with the simulated IOMMU) run the same code.
 
+use crate::Handles;
 use crate::Reply;
 use abi::iodomain as io;
 use abi::rights::{DomainRights, Rights, VmoRights};
@@ -22,33 +23,36 @@ use kcore::iodomain::{
     self as iod, Destroying, DomainId, Fence, IoDomains, IoError, IoFrames, MapFailed, MapStep,
     Mapped, Pending, Record, Released, Ticket, UnmapStep, RANGE_STEP,
 };
-use kcore::iovec::{Harts, MoveError, Moved, RState, Vectors};
-use kcore::ipc::{self, KObj, Kobjs, Quota, VectorRef};
+use kcore::iovec::{Attached, Harts, MoveError, Moved, RState, Vectors};
+use kcore::ipc::hot;
+use kcore::ipc::{self, HotError, KObj, Kobjs, Quota, VectorRef};
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
 use kcore::job::{JobId, Jobs, Own, Payer};
 use kcore::msiid::MsiIds;
+use kcore::observe::View;
 use kcore::pagetable::PhysMem;
 use kcore::vmofam::MemAccess;
 
-/// What the `OBJ` phase of a call sees: the caller's handles and the memory locks inside the object lock.
+/// What a section of a call sees (ODV3, section 1: no `OBJ0`, no `HT`): a [`View`] of the registry with the call's answer (each `kcore::ipc_dev` function takes it, and
+/// each object is taken under its own lock, `OBJ`), the caller's handle table (`ht`: a lookup takes no lock, `Lookup::get`, OD276; a handle is made only in
+/// [`IoEnv::create`]'s stretch of the caller's `HT`, never in this section), the caller's job, and the memory (a family at a time, T305 B, the job ledger and the frames).
 pub struct IoObj<'a, M: PhysMem> {
-    pub objs: Kobjs<'a>,
-    pub handles: &'a mut HandleTable,
+    pub v: View<'a, KObj>,
+    pub ht: Handles<'a>,
     /// The caller's job (pays for the caller's handles and objects).
     pub job: JobId,
     /// The VMOs (a family at a time, T305 B), the job ledger and the frames.
     pub mem: &'a mut dyn MemAccess<M>,
 }
 
-/// What the interrupt side of a call sees under `OBJ` (IOMMU7, IOMMU-SPEC 11.1 and 11.2): the objects, the caller's handles and job
-/// (`None` when the caller's process is gone, or for the device worker), the job ledger (reached inside `OBJ`, as object quotas
-/// are), the interrupt identities and the vector routes, and the harts' interrupt files.
+/// What the interrupt side of a call sees (IOMMU7, IOMMU-SPEC 11.1 and 11.2): the interrupt identities and the vector routes (`AIA`, held by the machine for the section),
+/// the harts' interrupt files, the job ledger (a gate at each charge or credit), and, for a call, a [`View`] of the registry and the caller's table (ODV3: **no `HT`** is
+/// held for the section, a lookup takes none, and a handle is never made under `AIA`, H4).
 pub struct IrqCtx<'a> {
-    /// The objects, for a call's closure (`None` in the device worker's environment, which has no caller and takes no `OBJ0`: ODV1. Nothing the worker
-    /// runs reads it).
-    pub objs: Option<Kobjs<'a>>,
-    pub caller: Option<(&'a mut HandleTable, JobId)>,
+    /// The registry's view, for a call's closure (`None` in the device worker's environment, which has no caller: ODV1. Nothing the worker runs reads it).
+    pub v: Option<View<'a, KObj>>,
+    pub caller: Option<(Handles<'a>, JobId)>,
     pub jobs: &'a mut dyn JobsAt,
     pub ids: &'a mut MsiIds,
     pub vecs: &'a mut Vectors,
@@ -63,13 +67,35 @@ pub trait IoEnv {
     type P: PhysMem64;
     /// The IOMMU's registers.
     type R: Regs;
-    /// `OBJ`, then `VMO`, the ledger's gate and `FRAME` inside it. `None` (and `f` not run) if the caller's process is gone (BAD_STATE).
+    /// A section over the call's objects (each under its own lock, taken as `f` reaches it) and the memory locks, `VMO`, the ledger's gate and `FRAME`, as `f` reaches
+    /// them: **no `OBJ0`, no `HT` held** (a handle is made in [`IoEnv::create`]'s stretch of `HT`). `None` (and `f` not run) when there is no caller (the device
+    /// worker's environment: BAD_STATE).
     fn obj<T>(&mut self, f: impl FnOnce(IoObj<'_, Self::M>) -> T) -> Option<T>;
-    /// `OBJ`, with `IOMMU` taken at the first reach of `f`'s [`IommuAt`] (no memory lock: the fault signal is changed in the same section as the ring,
+    /// One object of the caller's and its handle, **made the hot way** (ODV3, section 1; `kcore::ipc_hot`): a section of its own, with nothing else of the call held.
+    /// The room (a vacant slot) is made before any lock; then the caller's `HT` (and one epoch pin: SW1) for `hot`, which makes the object, charged to `payer`,
+    /// and inserts its handle; `OBJ` and the ledger's gate are taken inside, as the order allows. When `hot` answers [`HotError::Full`] (a full table, the cap,
+    /// the lists' room, a collector trigger, a room that could not be made), `full` makes it over the call's registry and charge (ORG4's room path: it settles what
+    /// is owed and answers in the full path's order, QUOTA or NO_MEMORY for want of room, which the kernel's `room_decide` waits a pass for and the call is made
+    /// again), never in a section under `OBJ0`. No `AIA`, `IOMMU` or memory-family lock is held while it runs. `None` when there is no caller.
+    fn create<R>(
+        &mut self,
+        payer: Payer,
+        hot: impl FnOnce(
+            &mut View<'_, KObj>,
+            &mut HandleTable,
+            &mut hot::CreateRoom<'_>,
+            &mut dyn JobsAt,
+        ) -> Result<R, HotError>,
+        full: impl FnOnce(&mut Kobjs, &mut HandleTable, &mut Quota) -> Result<R, Status>,
+    ) -> Option<Result<R, Status>>;
+    /// Close the caller's handle `h` if it still names `obj` (a grant's object the attach refused, P14 (ii) step 3): a stretch of the caller's `HT` of its own,
+    /// the close's path (`handle_close`'s, no `OBJ0`). A handle that is gone, or that a sibling thread's close and a new object reused, is left alone.
+    fn close_new(&mut self, h: Handle, obj: kcore::object::ObjId);
+    /// `obj`, with `IOMMU` taken at the first reach of `f`'s [`IommuAt`] (no memory lock: the fault signal is changed in the same section as the ring,
     /// 7.4). An object is taken before `IOMMU` or after it is let go (OSP4 part 2: the object locks come before it). `None` as `obj`.
     fn obj_iommu<T>(
         &mut self,
-        f: impl FnOnce(&mut Kobjs, &HandleTable, &Self::P, &mut dyn IommuAt<Self::R>) -> T,
+        f: impl FnOnce(&mut View<'_, KObj>, &dyn Lookup, &Self::P, &mut dyn IommuAt<Self::R>) -> T,
     ) -> Option<T>;
     /// The memory locks (a VMO family's, the ledger's gate and `FRAME`, as `f` reaches them: T305 B).
     fn mem<T>(&mut self, f: impl FnOnce(&mut dyn MemAccess<Self::M>, &Self::P) -> T) -> T;
@@ -82,6 +108,13 @@ pub trait IoEnv {
     ) -> T;
     /// Is `device_id` one the tree's `iommu-map` covers (4.2)?
     fn device_ok(&self, device_id: u64) -> bool;
+    /// Has the caller's process been told to end (`process_kill`, a fault in a sibling thread; the kernel's `killed` word, read with no lock)? A call that has made something
+    /// only for it that nothing published yet gives it back instead of publishing (`vmo_create_dma_in`'s build, ODV3 P13). The process's table outlives the call either way
+    /// (traced through the kernel's `user::lifecycle`: a kill only marks the process and wakes its threads; `teardown`, the one place the process's record and its
+    /// table leave the process table (`teardown_take`), runs from the `leave` of its last live thread or from `finish` once `threads_alive` is 0, and the calling
+    /// thread is live until its own `leave`, after this call returns), so a call that goes on is not unsafe, only wasted: a handle made after this look, in a table
+    /// that is then drained by the teardown, is closed with it.
+    fn caller_killed(&self) -> bool;
     /// The `time` counter, and `IOMMU_FENCE_BOUND` in its ticks (6.4).
     fn now(&self) -> u64;
     fn fence_bound(&self) -> u64;
@@ -583,6 +616,55 @@ pub fn iodomain_closed<P: PhysMem64, R: Regs>(
     let _ = s.destroy(mem, regs, DomainId::from_raw(domain));
 }
 
+/// [`IoEnv::create`]'s one implementation (the kernel's environment, its `interrupt_create` and `resource_dtb`, and the host's run it): the room made **before any
+/// lock**, then one stretch of the caller's `HT` with an epoch pin (SW1: the object is made and its handle inserted in the same pin) for `hot`; on [`HotError::Full`]
+/// (or no room), `full` over `objs` in a stretch of `HT` of its own (the full path of a call with no `OBJ0`, ORG4). Whether the full path ran, with the answer.
+#[inline(never)]
+pub fn make_object<R>(
+    objs: &mut Kobjs<'_>,
+    handles: &mut Handles<'_>,
+    jobs: &mut dyn JobsAt,
+    hot: impl FnOnce(
+        &mut View<'_, KObj>,
+        &mut HandleTable,
+        &mut hot::CreateRoom<'_>,
+        &mut dyn JobsAt,
+    ) -> Result<R, HotError>,
+    full: impl FnOnce(&mut Kobjs, &mut HandleTable, &mut Quota) -> Result<R, Status>,
+    payer: Payer,
+) -> (Result<R, Status>, bool) {
+    if let Ok(mut room) = hot::CreateRoom::one(objs.registry_for_call().shared()) {
+        // (`HT`, then the pin inside it, as the hot creations take them: `hot.rs`'s `create_locked`)
+        match handles.with_table_mut(|t| {
+            let _pin = klock::kdomain::pin();
+            hot(&mut objs.view(), t, &mut room, &mut *jobs)
+        }) {
+            Ok(x) => return (Ok(x), false),
+            Err(HotError::Status(s)) => return (Err(s), false),
+            Err(HotError::Full(_) | HotError::TooSmall { .. }) => {}
+        }
+    }
+    (
+        handles.with_table_mut(|t| full(objs, t, &mut Quota::new(jobs, payer))),
+        true,
+    )
+}
+
+/// [`IoEnv::close_new`]'s one implementation: under the caller's `HT`, `h` is closed if it names `obj` (looked up in the same stretch, so no close and reuse can come
+/// between), its reference given back on the close's bounded path (the rest on the call's list of destructions, paid at its end).
+pub fn close_new(
+    objs: &mut Kobjs<'_>,
+    handles: &mut Handles<'_>,
+    h: Handle,
+    obj: kcore::object::ObjId,
+) {
+    handles.with_table_mut(|t| {
+        if Lookup::get(&*t, h).is_ok_and(|e| e.obj == obj) {
+            let _ = t.close_bounded(objs, h);
+        }
+    });
+}
+
 // ---- iodomain_create -------------------------------------------------------------------------------------------------------------
 
 /// `iodomain_create(resource, device_id, job) -> domain` (4.2).
@@ -590,27 +672,26 @@ pub fn iodomain_closed<P: PhysMem64, R: Regs>(
 pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let device_ok = e.device_ok(a[1]);
     let payer = e.obj(|o| -> Result<Payer, Status> {
-        let r = ipc::resource_of(&o.objs, o.handles, Handle(a[0])).err();
-        let j = if a[2] == 0 {
-            Ok(o.job)
-        } else {
-            ipc::job_of(&o.objs, o.handles, Handle(a[2]), Rights::MANAGE)
+        let r = kcore::ipc_dev::resource_of(&o.v, &o.ht, Handle(a[0])).err();
+        // (the job is pinned in the take that resolves it: a use held from here, given back at the call's end, `job_held`)
+        let j = kcore::ipc_dev::job_held(&o.v, &o.ht, o.job, a[2], o.mem.ledger());
+        let checked = match first_error(&[r, j.err()]) {
+            Some(s) => Err(s),
+            None if !device_ok => Err(Status::InvalidArgs),
+            // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before anything is charged or made; the domain's object takes the payer, T329)
+            None => j.and_then(|job| {
+                o.mem
+                    .ledger()
+                    .at(|l| l.admit(job, abi::deny::DEVICE_DOMAIN))
+                    .map_err(|e| e.status())
+            }),
         };
-        if let Some(s) = first_error(&[r, j.err()]) {
-            return Err(s);
+        if checked.is_err() {
+            if let Ok(job) = j {
+                o.mem.ledger().at(|l| l.release(job));
+            }
         }
-        let job = j.map_err(|_| Status::BadHandle)?;
-        if !device_ok {
-            return Err(Status::InvalidArgs);
-        }
-        // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before anything is charged or made; the domain's object takes the payer, T329)
-        let payer = o
-            .mem
-            .ledger()
-            .at(|j| j.admit(job, abi::deny::DEVICE_DOMAIN))
-            .map_err(|e| e.status())?;
-        o.mem.ledger().at(|j| j.retain(job));
-        Ok(payer)
+        checked
     });
     let payer = match payer.unwrap_or(Err(Status::BadState)) {
         Ok(j) => j,
@@ -737,26 +818,22 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, made_one: &mut bool
         destroy_now(e, d);
         return err(Status::NoMemory);
     }
-    let made = e.obj(|mut o| {
-        ipc::iodomain_object_create_in(
-            &mut o.objs,
-            o.handles,
-            d.raw(),
-            job,
-            &mut Quota::new(o.mem.ledger(), payer),
-        )
-    });
+    let made = e.create(
+        payer,
+        |v, t, room, jobs| hot::iodomain_create(v, t, room, (d.raw(), job), payer, jobs),
+        |objs, t, q| ipc::iodomain_object_create_in(objs, t, d.raw(), job, q),
+    );
     match made.unwrap_or(Err(Status::BadState)) {
         Ok((h, obj)) => {
             // (the tag and the signal in one section, OBJ then IOMMU: a fault the device took between the attach and here is in the
             // ring with no object named, and raises DEVICE_FAULT now, 7.4)
-            let _ = e.obj_iommu(|objs, _, _, io| {
+            let _ = e.obj_iommu(|v, _, _, io| {
                 let (s, _, _) = io.get();
                 s.set_tag(d, obj.to_words());
                 let seq = s.fault_seq(d);
                 io.let_go();
                 if seq > 0 {
-                    ipc::iodomain_fault_added(objs, obj, seq);
+                    kcore::ipc_dev::iodomain_fault_added(v, obj, seq);
                 }
             });
             Ok((Some(h.0), None))
@@ -794,14 +871,25 @@ fn map_resolve<M: PhysMem>(
     a: &[u64; 6],
     writes: bool,
 ) -> Result<(DomainId, JobId, u64, iod::MapCharge), Status> {
-    let (d, vmo) = map_targets(o.objs.registry(), o.handles, &mut *o.mem, a, writes)?;
-    let f = o.mem.fam(vmo);
+    let (d, vmo) = map_targets(&o.v, &o.ht, &mut *o.mem, a, writes)?;
+    let charge = map_checked(&mut *o.mem, &d, vmo, a)?;
+    Ok((DomainId::from_raw(d.domain), d.job, vmo, charge))
+}
+
+/// `map_resolve`'s checks against the VMO and the hold, in a frame of their own (KT13).
+#[inline(never)]
+fn map_checked<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    d: &ipc::IoDomainRef,
+    vmo: u64,
+    a: &[u64; 6],
+) -> Result<iod::MapCharge, Status> {
+    let f = mem.fam(vmo);
     let (first, pages) = map_window(f.vmos, vmo, a)?;
     if d.destroyed {
         return Err(Status::BadState);
     }
-    let charge = map_hold(f.jobs.ledger(), f.vmos, d.job, (vmo, first, pages))?;
-    Ok((DomainId::from_raw(d.domain), d.job, vmo, charge))
+    map_hold(f.jobs.ledger(), f.vmos, d.job, (vmo, first, pages))
 }
 
 /// `iodomain_map`'s offset, page count and access, checked against the VMO: its first page and its count. A frame of its own (KT13).
@@ -851,13 +939,13 @@ fn map_hold(
 /// The domain and the VMO `iodomain_map` names (their errors in the order of 4.3).
 #[inline(never)]
 fn map_targets<M: PhysMem>(
-    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    objs: &View<'_, KObj>,
     handles: &dyn Lookup,
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
     writes: bool,
 ) -> Result<(ipc::IoDomainRef, u64), Status> {
-    let d = ipc::iodomain_of(objs, handles, Handle(a[0]), DomainRights::IO_MAP);
+    let d = kcore::ipc_dev::iodomain_of(objs, handles, Handle(a[0]), DomainRights::IO_MAP);
     let v = dma_vmo(objs, handles, mem, a[1], writes);
     if let Some(s) = first_error(&[d.err(), v.err()]) {
         return Err(s);
@@ -871,26 +959,13 @@ fn map_targets<M: PhysMem>(
 /// The VMO `iodomain_map` names: a DMA VMO (WRONG_TYPE otherwise) whose handle carries DMA, READ, and WRITE for a writable mapping (IO4).
 #[inline(never)]
 fn dma_vmo<M: PhysMem>(
-    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    objs: &View<'_, KObj>,
     handles: &dyn Lookup,
     mem: &mut dyn MemAccess<M>,
     h: u64,
     writes: bool,
 ) -> Result<u64, Status> {
-    let (r, id) = ipc::resolve_with(
-        objs,
-        handles,
-        Handle(h),
-        Some(abi::info::kind::VMO),
-        Rights::NONE,
-        |o| match o {
-            KObj::Vmo(id) => Some(*id),
-            _ => None,
-        },
-    )?;
-    let Some(id) = id else {
-        return Err(Status::WrongType);
-    };
+    let (r, id) = kcore::ipc_dev::vmo_of(objs, handles, Handle(h))?;
     if mem.fam(id).vmos.kind(id) != Some(VmoKind::Dma) {
         return Err(Status::WrongType);
     }
@@ -1064,7 +1139,8 @@ fn settle_pending<E: IoEnv>(e: &mut E, p: Pending) {
 /// `iodomain_unmap(domain, io_address, pages)` (4.4, amendment parts 1 and 3).
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_unmap<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
-    let d = e.obj(|o| ipc::iodomain_of(&o.objs, o.handles, Handle(a[0]), DomainRights::IO_UNMAP));
+    let d =
+        e.obj(|o| kcore::ipc_dev::iodomain_of(&o.v, &o.ht, Handle(a[0]), DomainRights::IO_UNMAP));
     let d = match d.unwrap_or(Err(Status::BadState)) {
         Ok(d) => d,
         Err(s) => return err(s),
@@ -1109,37 +1185,40 @@ fn unmap_in<E: IoEnv>(e: &mut E, d: DomainId, io_address: u64, pages: u64) -> Re
 /// lock held. A destroyed domain's destroy is OK and does nothing.
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
-    let started = e.obj_iommu(
-        |objs, handles, mem, io| -> Result<Option<Destroying>, Status> {
-            let d = ipc::iodomain_of(objs, handles, Handle(a[0]), DomainRights::IO_DESTROY)?;
-            if !ipc::iodomain_mark_destroyed(objs, d.obj) {
-                return Ok(None);
-            }
-            // (`IOMMU` after the object's mark, in the same object section)
-            let (s, regs, _) = io.get();
+    // (ODV3, F9: the object's mark is **one take** of its lock, with nothing else held; the store's step follows with `OBJ` let go. A destroy that comes between a map's or an
+    // unmap's look at the flag and its store step is OD170's case: the destruction took the record)
+    let marked = e
+        .obj(|mut o| -> Result<Option<ipc::IoDomainRef>, Status> {
+            let d =
+                kcore::ipc_dev::iodomain_of(&o.v, &o.ht, Handle(a[0]), DomainRights::IO_DESTROY)?;
+            Ok(kcore::ipc_dev::iodomain_mark_destroyed(&mut o.v, d.obj).then_some(d))
+        })
+        .unwrap_or(Err(Status::BadState));
+    let d = match marked {
+        Ok(d) => d,
+        Err(s) => return err(s),
+    };
+    if let Some(d) = d {
+        let dom = DomainId::from_raw(d.domain);
+        let started = e.iommu(|s, mem, regs, _| {
             // (the object's name, set here as `iodomain_create` sets it: a sibling thread that destroys the new handle before the create's own `set_tag` ran must still raise
             // TERMINATED on this object when the destruction is over)
-            s.set_tag(DomainId::from_raw(d.domain), d.obj.to_words());
-            let x = s.destroy(mem, regs, DomainId::from_raw(d.domain));
+            s.set_tag(dom, d.obj.to_words());
+            let x = s.destroy(mem, regs, dom);
             // (this call finishes the destruction itself: the device worker's drain leaves it alone, so the mappings are released when the call returns)
             if x.is_some() {
-                s.claim(DomainId::from_raw(d.domain));
+                s.claim(dom);
             }
-            Ok(x)
-        },
-    );
-    match started.unwrap_or(Err(Status::BadState)) {
-        Ok(x) => {
-            if let Some(x) = x {
-                finish_destroy(e, x);
-            }
-            // (ODV1: the domain's vectors' identities are retired by their harts and their charges credited by the device worker, which is asked to look;
-            // TERMINATED rises on the object when all of it is done)
-            e.queue_device_work();
-            Ok((None, None))
+            x
+        });
+        if let Some(x) = started {
+            finish_destroy(e, x);
         }
-        Err(s) => err(s),
     }
+    // (ODV1: the domain's vectors' identities are retired by their harts and their charges credited by the device worker, which is asked to look;
+    // TERMINATED rises on the object when all of it is done)
+    e.queue_device_work();
+    Ok((None, None))
 }
 
 // ---- iodomain_fault_read ---------------------------------------------------------------------------------------------------------
@@ -1148,8 +1227,8 @@ pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
 /// change in one section (OBJ, then IOMMU), so a fault stored meanwhile is never hidden.
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_fault_read<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
-    e.obj_iommu(|objs, handles, _, io| -> Reply {
-        let d = ipc::iodomain_of(objs, handles, Handle(a[0]), Rights::INSPECT)
+    e.obj_iommu(|v, handles, _, io| -> Reply {
+        let d = kcore::ipc_dev::iodomain_of(v, handles, Handle(a[0]), Rights::INSPECT)
             .map_err(|x| (x, None, None))?;
         let dom = DomainId::from_raw(d.domain);
         let (store, _, _) = io.get();
@@ -1158,7 +1237,7 @@ pub fn iodomain_fault_read<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         let seen = read.map_or_else(|| store.fault_seq(dom), |r| r.seen);
         let more = read.is_some_and(|r| r.more);
         io.let_go();
-        ipc::iodomain_fault_read_done(objs, d.obj, more, seen);
+        kcore::ipc_dev::iodomain_fault_read_done(v, d.obj, more, seen);
         let Some(r) = read else {
             return err(Status::ShouldWait);
         };
@@ -1199,17 +1278,15 @@ pub fn vmo_create_dma_in<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     };
     let job = payer.job();
     let built = dma_build(e, &mut slot);
-    let r = e.obj(|o| dma_publish(o, &mut slot, built, payer));
-    // (the caller's process went while the frames were taken: what was built is given back)
-    let r = r.unwrap_or_else(|| {
-        if let Some(b) = slot.take() {
-            e.mem(|m, _| {
-                let f = m.fam(b.family_id());
-                f.vmos.dma_abort(f.mm, f.jobs, b)
-            });
-        }
-        err(Status::BadState)
-    });
+    // (P13: the caller's process may be told to end while the frames are taken: what was built is given back and nothing is published)
+    let fate = if !built {
+        Fate::NoMemory
+    } else if e.caller_killed() {
+        Fate::CallerGone
+    } else {
+        Fate::Publish
+    };
+    let r = dma_publish(e, &mut slot, fate, payer);
     release_job(e, job);
     r
 }
@@ -1238,13 +1315,16 @@ fn dma_resolve<M: PhysMem>(
     slot: &mut Option<kcore::aspace::DmaBuild>,
 ) -> Result<Payer, Status> {
     let pages = a[1];
-    let job = dma_job(&o.objs, o.handles, o.job, a)?;
+    // (the job pinned in the take that resolves it, `job_held`: the call's use, given back at its end; on a refusal here, now)
+    let job = dma_job(&o.v, &o.ht, o.job, a, o.mem.ledger())?;
     // (AC4: the job's creation policy, at the charge, before the build is begun; the VMO's object takes the payer, T329)
-    let payer = dma_admit(o.mem.ledger(), job)?;
     // (a DMA VMO is a family of its own, T305 B: the build is begun in it, and finished there, `DmaBuild::family_id`)
-    dma_start(o.mem, pages, job, slot)?;
-    o.mem.ledger().at(|j| j.retain(job));
-    Ok(payer)
+    let r = dma_admit(o.mem.ledger(), job)
+        .and_then(|payer| dma_start(&mut *o.mem, pages, job, slot).map(|()| payer));
+    if r.is_err() {
+        o.mem.ledger().at(|j| j.release(job));
+    }
+    r
 }
 
 /// The build of `dma_resolve` begun into `slot`. A frame of its own (KT13).
@@ -1274,68 +1354,109 @@ fn dma_admit(jobs: &mut dyn JobsAt, job: JobId) -> Result<Payer, Status> {
 /// `vmo_create_dma_in`'s resource and job (errors in the order of 4.7): the job the VMO is charged to. A frame of its own (KT13).
 #[inline(never)]
 fn dma_job(
-    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    objs: &View<'_, KObj>,
     handles: &dyn Lookup,
     caller: JobId,
     a: &[u64; 6],
+    jobs: &mut dyn JobsAt,
 ) -> Result<JobId, Status> {
-    let r = ipc::resource_of(objs, handles, Handle(a[0])).err();
-    let j = if a[2] == 0 {
-        Ok(caller)
-    } else {
-        ipc::job_of(objs, handles, Handle(a[2]), Rights::MANAGE)
-    };
+    let r = kcore::ipc_dev::resource_of(objs, handles, Handle(a[0])).err();
+    let j = kcore::ipc_dev::job_held(objs, handles, caller, a[2], jobs);
     if let Some(s) = first_error(&[r, j.err()]) {
+        if let Ok(job) = j {
+            jobs.at(|l| l.release(job));
+        }
         return Err(s);
     }
-    j.map_err(|_| Status::BadHandle)
+    j
 }
 
-/// `vmo_create_dma_in`'s last section: the build finished (or, `built` false, given back: NO_MEMORY), the VMO's object and the caller's handle to
-/// it made. The build is taken from `slot` (left there if this does not run: the caller gives it back). A frame of its own (KT13).
+/// What becomes of `vmo_create_dma_in`'s build: published, given back for want of memory, or given back because the caller's process was told to end (P13).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Publish,
+    NoMemory,
+    CallerGone,
+}
+
+/// `vmo_create_dma_in`'s last steps: the build finished in its family's section (or, `fate` not `Publish`, given back: NO_MEMORY, or BAD_STATE for a caller told to
+/// end, P13), then the VMO's object and the caller's handle made the hot way ([`IoEnv::create`]) after that section ends (OSP4 part 2). A frame of its own (KT13).
 #[inline(never)]
-fn dma_publish<M: PhysMem>(
-    o: IoObj<'_, M>,
+fn dma_publish<E: IoEnv>(
+    e: &mut E,
     slot: &mut Option<kcore::aspace::DmaBuild>,
-    built: bool,
+    fate: Fate,
     payer: Payer,
 ) -> Reply {
     let Some(b) = slot.take() else {
         return err(Status::BadState);
     };
-    let f = o.mem.fam(b.family_id());
-    if !built {
-        f.vmos.dma_abort(f.mm, f.jobs, b);
-        return err(Status::NoMemory);
+    let id = e.mem(|m, _| {
+        let f = m.fam(b.family_id());
+        if fate != Fate::Publish {
+            f.vmos.dma_abort(f.mm, f.jobs, b);
+            return Err(if fate == Fate::NoMemory {
+                Status::NoMemory
+            } else {
+                Status::BadState
+            });
+        }
+        f.vmos
+            .dma_finish(f.mm, f.jobs, b)
+            .map_err(|_| Status::NoMemory)
+    });
+    match id {
+        Ok(id) => dma_handle(e, id, payer),
+        Err(s) => err(s),
     }
-    let Ok(id) = f.vmos.dma_finish(f.mm, f.jobs, b) else {
-        return err(Status::NoMemory);
-    };
-    dma_handle(o, id, payer)
 }
 
 /// The DMA VMO's object and the caller's handle to it (`dma_publish`); without them the VMO goes again. A frame of its own (KT13).
 #[inline(never)]
-fn dma_handle<M: PhysMem>(mut o: IoObj<'_, M>, id: u64, payer: Payer) -> Reply {
+fn dma_handle<E: IoEnv>(e: &mut E, id: u64, payer: Payer) -> Reply {
     let rights = Rights(
         (Rights::VMO.0 & !(VmoRights::EXECUTE.bits() | VmoRights::RESIZE.bits()))
             | VmoRights::DMA.bits(),
     );
-    // (the VMO's section ends before its object is made: OSP4 part 2)
-    o.mem.end();
-    match ipc::vmo_object_create_with(
-        &mut o.objs,
-        o.handles,
-        id,
-        rights,
-        &mut Quota::new(o.mem.ledger(), payer),
-    ) {
+    vmo_handle(e, id, rights, payer)
+}
+
+/// A new VMO's object and the caller's handle with `rights` (the DMA VMO's and the physical VMO's), made the hot way with no section of the VMO's held; on a
+/// refusal the VMO is released (its family's section of its own). A frame of its own (KT13).
+#[inline(never)]
+fn vmo_handle<E: IoEnv>(e: &mut E, id: u64, rights: Rights, payer: Payer) -> Reply {
+    let made = e.create(
+        payer,
+        |v, t, room, jobs| hot::vmo_object_create(v, t, room, (id, rights), payer, jobs),
+        |objs, t, q| ipc::vmo_object_create_with(objs, t, id, rights, q),
+    );
+    match made.unwrap_or(Err(Status::BadState)) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(s) => {
-            let f = o.mem.fam(id);
-            let _ = f.vmos.release(f.mm, f.jobs, id);
+            e.mem(|m, _| {
+                let f = m.fam(id);
+                let _ = f.vmos.release(f.mm, f.jobs, id);
+            });
             err(s)
         }
+    }
+}
+
+/// `vmo_create_physical(resource, pa, bytes, job) -> vmo` (PL5) with no `OBJ0` and **no address space** (ODV3: a physical VMO maps nothing at creation): the checks and the
+/// store half are `vmo::physical_store`'s (the resource, the job and the device windows are read with no lock; the VMO's own family's lock is taken for `reserve_one` and
+/// `create_physical`), then the object and the handle the hot way, after the VMO's section ends.
+#[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
+pub fn vmo_create_physical<E: IoEnv>(e: &mut E, windows: &[(u64, u64)], a: [u64; 6]) -> Reply {
+    let stored = e.obj(|o| crate::vmo::physical_store(&a, (&o.v, &o.ht, o.job), o.mem, windows));
+    match stored.unwrap_or(Err(Status::BadState)) {
+        // (the VMO's section ended with `obj`'s: the object is made after it, OSP4 part 2)
+        Ok((id, rights, payer)) => {
+            let r = vmo_handle(e, id, rights, payer);
+            // (the use of the job `physical_store` held across the creation)
+            release_job(e, payer.job());
+            r
+        }
+        Err(s) => err(s),
     }
 }
 
@@ -1369,8 +1490,8 @@ fn wait_until<E: IoEnv>(e: &mut E, mut ready: impl FnMut(&mut E) -> bool) -> boo
 #[inline(never)]
 fn grant_domain(c: &mut IrqCtx<'_>, h: u64) -> Result<ipc::IoDomainRef, Status> {
     let (handles, _) = c.caller.as_ref().ok_or(Status::BadState)?;
-    let objs = c.objs.as_deref().ok_or(Status::BadState)?;
-    ipc::iodomain_of(objs, &**handles, Handle(h), DomainRights::IO_GRANT)
+    let v = c.v.as_ref().ok_or(Status::BadState)?;
+    kcore::ipc_dev::iodomain_of(v, handles, Handle(h), DomainRights::IO_GRANT)
 }
 
 /// The grant's first section, under `OBJ` and `IOMMU` (a frame of its own: KT13): the domain, its vector index, the charge and the route's beginning.
@@ -1547,39 +1668,53 @@ fn grant_written<E: IoEnv>(
     })
 }
 
-/// 8.3, the end: the object, and the file armed.
+/// 8.3, the end (ODV3, P14 (ii)): the object and the caller's handle are made first **with no `AIA`** (`hot::vector_create`: the caller's `HT` for the insert alone, then the
+/// object's own lock; H4); then, in one hold of the interrupt table, `Vectors::attach` checks the route still live and the object still live, names the object and arms the
+/// file. A route no longer live (a revoke, or its domain's destruction, came between): the new handle is closed and the call answers BAD_STATE (the object's burial calls
+/// `revoke_begin`, which does nothing for a route that never had the object). An object closed already (a thread of the caller guessed the handle): the route is revoked as an
+/// orphan in the same hold. No object (a full table, the quota): the route is revoked as an orphan (`AIA` + `IOMMU`), and the device worker completes the revoke (ODV1).
 /// (AC4: the interrupt object is charged to `payer`, the domain's job, as the vector is)
 fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Reply {
-    // the object, and the file armed: in one section with the route's state, so a destruction cannot come between
-    let made = e.irq_iommu(|mut c, mem, io| -> Result<u64, Status> {
-        if c.vecs.state(v) != Some(RState::Live) {
-            return Err(Status::BadState);
-        }
-        let made = match (c.caller, c.objs.as_mut()) {
-            (Some((handles, _)), Some(objs)) => {
-                ipc::vector_object_create_in(objs, handles, v, &mut Quota::new(c.jobs, payer))
-            }
-            _ => Err(Status::BadState),
-        };
-        match made {
-            Ok((h, obj)) => {
-                if let Some(objs) = c.objs.as_mut() {
-                    c.vecs.attach(objs, mem, v, obj);
-                }
-                Ok(h.0)
-            }
-            Err(x) => {
-                // (no object: the vector is revoked like a closed one, and the call's drain completes it)
+    // 1. the object and the handle: no `AIA`, no `IOMMU` held
+    let made = e.create(
+        payer,
+        |view, t, room, jobs| hot::vector_create(view, t, room, v, payer, jobs),
+        |objs, t, q| ipc::vector_object_create_in(objs, t, v, q),
+    );
+    let (h, obj) = match made.unwrap_or(Err(Status::BadState)) {
+        Ok(x) => x,
+        Err(x) => {
+            // (no object: the vector is revoked like a closed one, and the call's drain completes it)
+            let _ = e.irq_iommu(|c, mem, io| {
                 let (s, regs, _) = io.get();
                 let _ = c.vecs.revoke_orphan(s, mem, regs, v);
-                Err(x)
-            }
+            });
+            return err(x);
         }
+    };
+    // 2. one hold of the interrupt table: the route and the object checked, the route named, the file armed
+    let attached = e.irq_iommu(|c, mem, io| {
+        let Some(mut view) = c.v else {
+            // (not reached: a call's section has its view. The route is not left live with no object all the same)
+            let (s, regs, _) = io.get();
+            let _ = c.vecs.revoke_orphan(s, mem, regs, v);
+            return Attached::Refused;
+        };
+        let r = c.vecs.attach(&mut view, mem, v, obj);
+        if r == Attached::ObjectGone {
+            let (s, regs, _) = io.get();
+            let _ = c.vecs.revoke_orphan(s, mem, regs, v);
+        }
+        r
     });
-    match made.unwrap_or(Err(Status::BadState)) {
-        Ok(h) => Ok((Some(h), Some(IoDomains::vector_address(k)))),
-        Err(x) => err(x),
+    if attached == Some(Attached::Done) {
+        return Ok((Some(h.0), Some(IoDomains::vector_address(k))));
     }
+    // (`attached` None: a machine with no interrupt table, which has no routes either: the grant's earlier sections did not run, so there is no route to revoke)
+    // 3. refused: the new handle goes (it may be gone already), and the call answers as a revoked route does
+    #[cfg(not(feature = "fault-grant-keeps-handle"))]
+    e.close_new(h, obj);
+    err(Status::BadState)
 }
 
 /// The last handle of a vector object went (its cleanup, under `OBJ`, may run inside another call's critical section): 8.5 revoke,
@@ -1821,12 +1956,16 @@ fn settle_moves_n<E: IoEnv>(e: &mut E, max: usize) -> usize {
 /// view (`iommu::interrupt_ack_vector`, no `OBJ0`); this is the same steps over an environment's `irq` section, for the host tests.
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn interrupt_ack_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
-    let r = e.irq(|mut c, mem| -> Option<Result<(u64, bool), Status>> {
-        let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_mut()) else {
+    let r = e.irq(|c, mem| -> Option<Result<(u64, bool), Status>> {
+        let (Some((handles, _)), Some(mut objs)) = (c.caller, c.v) else {
             return Some(Err(Status::BadState));
         };
-        let (obj, kind) = match ipc::interrupt_kind_of(objs, handles, Handle(a[0]), Rights::MANAGE)
-        {
+        let (obj, kind) = match kcore::ipc_dev::interrupt_kind_of(
+            &objs,
+            &handles,
+            Handle(a[0]),
+            Rights::MANAGE,
+        ) {
             Ok(x) => x,
             Err(s) => return Some(Err(s)),
         };
@@ -1834,7 +1973,7 @@ pub fn interrupt_ack_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
         let rw = c.vecs.words();
         Some(kcore::iovec::ack_call(
             &rw,
-            &mut objs.view(),
+            &mut objs,
             mem,
             obj,
             v,
@@ -1856,11 +1995,11 @@ pub fn interrupt_ack_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
 /// when the calling hart has no free identity. `None` for a wired source (the kernel re-aims it as an acknowledgement does).
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn interrupt_deliver_here_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
-    let r = e.irq(|mut c, _| -> Option<Result<(VectorRef, bool), Status>> {
-        let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_mut()) else {
+    let r = e.irq(|c, _| -> Option<Result<(VectorRef, bool), Status>> {
+        let (Some((handles, _)), Some(objs)) = (c.caller, c.v) else {
             return Some(Err(Status::BadState));
         };
-        match ipc::interrupt_kind_of(objs, handles, Handle(a[0]), Rights::MANAGE) {
+        match kcore::ipc_dev::interrupt_kind_of(&objs, &handles, Handle(a[0]), Rights::MANAGE) {
             Ok((_, Some(v))) => {
                 if c.vecs.state(v) != Some(RState::Live) {
                     return Some(Err(Status::BadState)); // (a dead vector: its route ended or is ending)
@@ -1906,14 +2045,15 @@ pub fn deliver_here_move<E: IoEnv>(e: &mut E, v: VectorRef) -> Reply {
 /// placement). One look when no vector is unplaced. The kernel runs this over the call's view with no `OBJ0` (`iommu::request_placement`); this is the same over an
 /// environment's `irq` section, for the host tests.
 pub fn first_wait_vector<E: IoEnv>(e: &mut E, h: Handle) {
-    let asked = e.irq(|mut c, _| {
+    let asked = e.irq(|c, _| {
         if c.vecs.unplaced() == 0 {
             return false;
         }
-        let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_mut()) else {
+        let (Some((handles, _)), Some(objs)) = (c.caller, c.v) else {
             return false;
         };
-        let Ok((_, Some(v))) = ipc::interrupt_kind_of(objs, handles, h, Rights::WAIT) else {
+        let Ok((_, Some(v))) = kcore::ipc_dev::interrupt_kind_of(&objs, &handles, h, Rights::WAIT)
+        else {
             return false;
         };
         c.vecs.words().claim_place(v, c.harts.here().unwrap_or(0))

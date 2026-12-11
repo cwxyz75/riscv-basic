@@ -46,6 +46,20 @@ impl<'a> Handles<'a> {
         Handles(Backing::Exclusive(table))
     }
 
+    /// Change the table in a stretch of its own: its `HT` lock is taken for `f` alone (or is the one this hart holds already, for a call the kernel locked before it ran), so a
+    /// call that looks handles up and takes no table until it makes a handle (the device calls, ODV3) holds `HT` over no more than `f`. `f` must take no lock that comes before
+    /// `HT` in the order (`OBJ0`), and none of the interrupt table's or the IOMMU's (they come after it, and a call keeps them out of the table's stretch).
+    #[inline]
+    #[track_caller]
+    pub fn with_table_mut<R>(&mut self, f: impl FnOnce(&mut HandleTable) -> R) -> R {
+        // (the host's lock oracle: counted, and never inside a hold of the interrupt table; nothing in a kernel build)
+        kcore::order::ht_take();
+        match &mut self.0 {
+            Backing::Cell(cell) | Backing::Locked(cell) => cell.with_table_mut(f),
+            Backing::Exclusive(t) => f(t),
+        }
+    }
+
     /// The table, to change (and to read what only its writer knows: the room, the slot count). `HT` must be held (see the module comment).
     #[inline]
     #[track_caller]

@@ -65,7 +65,7 @@ pub mod aia {
     pub fn init_hart() {
         unimplemented!()
     }
-    pub fn enable(irq: u32) {
+    pub fn enable_if(irq: u32, still: impl Fn() -> bool) {
         unimplemented!()
     }
     pub fn reenable(irq: u32) {

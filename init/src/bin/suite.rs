@@ -403,6 +403,7 @@ const CENSUS_OBJECT_CLEANUP: usize = rt::abi::syscall::LIMIT + 16;
 /// The lock classes' census numbers (`klock::Class`): `OBJ0`, `AIA` and `IOMMU`.
 const CLASS_OBJ0: usize = 1;
 const CLASS_AIA: usize = 5;
+const CLASS_AS: usize = 11;
 const CLASS_IOMMU: usize = 20;
 
 static NOISE_STOP: AtomicU32 = AtomicU32::new(0);
@@ -36026,8 +36027,14 @@ fn device_calls_take_no_global_lock() -> Outcome {
         nr::INTERRUPT_CREATE,
         nr::RESOURCE_DTB,
     ];
-    let read = || -> [u64; 10] { core::array::from_fn(|i| census_cell(351, paths[i], CLASS_OBJ0)) };
-    let mut least = [u64::MAX; 10];
+    // (the ten paths' OBJ0 cells, then the eleventh: AS on VMO_CREATE_PHYSICAL, which reaches no address space since ODV3, section 6)
+    let read = || -> [u64; 11] {
+        core::array::from_fn(|i| match paths.get(i) {
+            Some(&p) => census_cell(351, p, CLASS_OBJ0),
+            None => census_cell(351, nr::VMO_CREATE_PHYSICAL, CLASS_AS),
+        })
+    };
+    let mut least = [u64::MAX; 11];
     with_test_function(|res, _f, _pa| {
         for window in 1..=WINDOWS {
             let before = read();
@@ -36073,18 +36080,21 @@ fn device_calls_take_no_global_lock() -> Outcome {
             sys::handle_close(v);
             let t = ok(sys::resource_dtb(res), "resource_dtb")?.a1 as u64;
             sys::handle_close(t);
-            if let Some(irq) = rtc_object(res)? {
-                sys::handle_close(irq);
-            }
+            // (this kernel requires the interrupt controller: an RTC source that is not admitted would leave INTERRUPT_CREATE unmeasured, which fails the test)
+            let Some(irq) = rtc_object(res)? else {
+                ensure!(false, "interrupt_create on the RTC was not available: the call's path was not measured");
+                break;
+            };
+            sys::handle_close(irq);
             noise.finished()?;
             let after = read();
             ensure!(
                 !after.contains(&u64::MAX),
                 "the census went off during the test"
             );
-            let delta: [u64; 10] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
-            println!("device_calls_take_no_global_lock: window {window}: takes of OBJ0 on the ten calls' paths {delta:?}");
-            for i in 0..10 {
+            let delta: [u64; 11] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+            println!("device_calls_take_no_global_lock: window {window}: takes of OBJ0 on the ten calls' paths, then AS on vmo_create_physical {delta:?}");
+            for i in 0..11 {
                 least[i] = least[i].min(delta[i]);
             }
             if least.iter().all(|&t| t == 0) {
@@ -36100,6 +36110,11 @@ fn device_calls_take_no_global_lock() -> Outcome {
             "call {p} took OBJ0 in every window (debug_stat 351)"
         );
     }
+    ensure_eq!(
+        least[10],
+        0,
+        "vmo_create_physical took an address space's lock (AS) in every window (ODV3, section 6: no memory session of the caller's space)"
+    );
     Ok(())
 }
 
@@ -36125,9 +36140,11 @@ fn device_destroyers_take_no_global_lock() -> Outcome {
                 let g = ok(sys::iodomain_grant_vector(d.sup, 0), "grant a vector")?.a1 as u64;
                 sys::handle_close(g);
                 let _ = device_worker_idle(2000);
-                if let Some(irq) = rtc_object(res)? {
-                    sys::handle_close(irq);
-                }
+                let Some(irq) = rtc_object(res)? else {
+                    ensure!(false, "interrupt_create on the RTC was not available: the wired arm was not exercised");
+                    break;
+                };
+                sys::handle_close(irq);
             }
             let after = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0);
             ensure!(after != u64::MAX, "the census went off during the test");

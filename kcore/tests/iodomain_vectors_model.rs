@@ -317,7 +317,11 @@ impl<'m> M<'m> {
             &mut Quota::new(&mut self.w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
-        assert!(self.vecs.attach(&mut self.objs.cx(), self.w.mem, v, obj));
+        assert_eq!(
+            self.vecs
+                .attach(&mut self.objs.cx().view(), self.w.mem, v, obj),
+            kcore::iovec::Attached::Done
+        );
         self.refs.insert(
             v.n,
             RV {

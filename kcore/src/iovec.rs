@@ -23,7 +23,7 @@
 
 use crate::deferred::PendingSet;
 use crate::iodomain::{DomainId, IoDomains, IoError, Ticket, VECTOR_DATA};
-use crate::ipc::{self, Kobjs, VectorRef};
+use crate::ipc::{self, VectorRef};
 use crate::job::JobId;
 use crate::msiid::{MsiIds, Place, Route, Slot};
 use crate::object::ObjId;
@@ -617,6 +617,17 @@ pub fn ack_call<M: PhysMem64>(
     Ok((claims, here.is_some_and(|f| rw.claim_place(vr, f))))
 }
 
+/// How [`Vectors::attach`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attached {
+    /// The route names the object and the file is armed.
+    Done,
+    /// The route is not live (state or generation): nothing changed.
+    Refused,
+    /// The route is live and the object is gone: nothing changed (the caller revokes the route as an orphan).
+    ObjectGone,
+}
+
 /// The vector routes (`Route::Vector(n)` is slot `n`), sized at boot.
 pub struct Vectors {
     routes: Vec<VecRoute>,
@@ -1014,33 +1025,42 @@ impl Vectors {
         }
     }
 
-    /// 8.3, the end: the interrupt object `obj` (of the kind vector, naming `v`) is made; the file is armed, and a message that came
-    /// before fires the object at once. False if the route is not live (the caller revokes it like any closed vector).
+    /// 8.3, the end (ODV3, P14 (ii)): the interrupt object `obj` (of the kind vector, naming `vr`) was made **before this call, with no `AIA`** (its handle is in the caller's
+    /// table); under this one hold of the table, the route is checked still live (its state and generation) **and the object still live** (one take of its lock, which the order
+    /// allows under `AIA`), then it names the object, the file is armed and a message that came before fires the object at once. [`Attached::Refused`]: the route is no longer
+    /// live (a revoke or its domain's destruction came between the object's creation and here): the caller closes the new handle (the object's burial calls `revoke_begin`, which
+    /// does nothing for a route that never had the object) and answers BAD_STATE. [`Attached::ObjectGone`]: the route is live, but the object was closed already (a thread of the
+    /// caller guessed the handle): its burial ran before the route named it and did nothing, so the caller revokes the route as an orphan, in this same hold.
     pub fn attach<M: PhysMem64>(
         &mut self,
-        objs: &mut Kobjs,
+        view: &mut crate::observe::View<'_, crate::ipc::KObj>,
         mem: &M,
-        v: VectorRef,
+        vr: VectorRef,
         obj: ObjId,
-    ) -> bool {
-        let Some(r) = self.at_mut(v).filter(|r| r.state == RState::Live) else {
-            return false;
+    ) -> Attached {
+        let Some(r) = self.at_mut(vr).filter(|r| r.state == RState::Live) else {
+            return Attached::Refused;
         };
+        // (`fault-attach-no-live-check`, a negative control: the object is not looked at, and a dead one is attached)
+        #[cfg(not(feature = "fault-attach-no-live-check"))]
+        if !crate::ipc_dev::interrupt_is_vector(view, obj, vr) {
+            return Attached::ObjectGone;
+        }
         r.obj = Some(obj);
         let file = r.file;
-        self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
-        self.words.set_unplaced(v);
+        self.publish(usize::try_from(vr.n).unwrap_or(usize::MAX));
+        self.words.set_unplaced(vr);
         // (`fault-attach-split-takes`, a negative control: the arm, then the fire in a take of its own, as before ODV2 review: a notice between them leaves the file
         // enabled and the object fired)
         if cfg!(feature = "fault-attach-split-takes") {
             if file_arm(mem, file) {
-                ipc::interrupt_vector_fire(objs, obj);
+                crate::ipc::interrupt_vector_fire_in(view, obj);
             }
-            return true;
+            return Attached::Done;
         }
         // (one take of the object's lock for the arm, the claim and the fire: D5)
-        ipc::interrupt_vector_arm(objs, obj, v, || file_arm(mem, file));
-        true
+        crate::ipc::interrupt_vector_arm_in(view, obj, vr, || file_arm(mem, file));
+        Attached::Done
     }
 
     // ---- delivery ---------------------------------------------------------------------------------------------------------

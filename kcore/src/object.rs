@@ -3361,6 +3361,11 @@ impl<'a, T: Object> ObjsCx<'a, T> {
         self.reg
     }
 
+    /// The registry, for as long as this context's own borrow of it (not tied to a borrow of the context: what a creation's room is made from before the call's locks).
+    pub fn registry_for_call(&self) -> &'a Registry<T> {
+        self.reg
+    }
+
     /// A registry over a section's answer.
     pub fn new(reg: &'a Registry<T>, sec: &'a mut crate::observe::Section) -> Self {
         ObjsCx { reg, sec }
