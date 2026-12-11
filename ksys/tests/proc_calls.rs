@@ -464,8 +464,11 @@ fn process_map_of_a_stranger_vmo_must_be_committed_and_a_dead_target_is_refused(
     );
     w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 2).unwrap();
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R]);
-    // a target that has ended, or been killed
-    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    // a target that has been killed, or has ended (OMM3: the memory calls read the end from the process's cell, with no lock, and a cell's end is one-way:
+    // the kill first, then the exit as well)
+    let w2 = w.procs.get_mut(&2).unwrap();
+    w2.killed = Some(9);
+    w2.aspace.set_killed(9);
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA + 0x10_0000, 0, 4096, R]),
         Status::BadState
@@ -475,8 +478,8 @@ fn process_map_of_a_stranger_vmo_must_be_committed_and_a_dead_target_is_refused(
         Status::BadState
     );
     let w2 = w.procs.get_mut(&2).unwrap();
-    w2.exit_code = None;
-    w2.killed = Some(9);
+    w2.exit_code = Some(0);
+    w2.aspace.set_exit_code(0);
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA + 0x10_0000, 0, 4096, R]),
         Status::BadState
@@ -1972,8 +1975,10 @@ fn process_sync_icache_fences_the_harts_that_ran_the_space_and_checks_its_argume
         w.err(nr::PROCESS_SYNC_ICACHE, [weak, VA, 4096, 0, 0, 0]),
         Status::AccessDenied
     );
-    // an ended process: BAD_STATE (checked before the range)
-    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    // an ended process: BAD_STATE (checked before the range; OMM3: read from the process's cell)
+    let p2 = w.procs.get_mut(&2).unwrap();
+    p2.exit_code = Some(0);
+    p2.aspace.set_exit_code(0);
     assert_eq!(
         w.err(nr::PROCESS_SYNC_ICACHE, [ph, VA, 4096, 0, 0, 0]),
         Status::BadState
@@ -2461,21 +2466,6 @@ fn process_clone_region_shares_or_snapshots_a_region_into_another_process() {
         w.err(nr::PROCESS_CLONE_REGION, [ph1, ph, VA, 0, 0, 0]),
         Status::InvalidArgs
     );
-    // a process that has ended is BAD_STATE, before any argument check of the region (no region at the address, or one in the target's way)
-    for (dead, name) in [(2u64, "target"), (1, "source")] {
-        w.procs.get_mut(&dead).unwrap().exit_code = Some(0);
-        for va in [VA + 0x10_0000, VA] {
-            assert_eq!(
-                w.err(
-                    nr::PROCESS_CLONE_REGION,
-                    [ph1, ph, va, abi::clone_mode::SHARE, 0, 0]
-                ),
-                Status::BadState,
-                "an ended {name}, at {va:#x}"
-            );
-        }
-        w.procs.get_mut(&dead).unwrap().exit_code = None;
-    }
     // a SNAPSHOT of a VMO that is not charged to the target's job is ACCESS_DENIED (a fork child runs in its parent's job)
     let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let (fv, _) = w.vmo_and_id(1, other);
@@ -2492,7 +2482,26 @@ fn process_clone_region_shares_or_snapshots_a_region_into_another_process() {
     w.ok(nr::PROCESS_UNMAP, [ph1, far, 0, 0, 0, 0]);
     // everything goes back: the processes' regions, then the VMOs
     w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
-    w.ok(nr::PROCESS_UNMAP, [ph1, VA, 0, 0, 0, 0]);
+    // a process that has ended is BAD_STATE, before any argument check of the region (OMM3: the end is read from the process's cell, which is one-way, so
+    // this comes last: the target with the source's region still at `VA`, then the source)
+    for (dead, name) in [(2u64, "target"), (1, "source")] {
+        if dead == 1 {
+            w.ok(nr::PROCESS_UNMAP, [ph1, VA, 0, 0, 0, 0]);
+        }
+        let d = w.procs.get_mut(&dead).unwrap();
+        d.exit_code = Some(0);
+        d.aspace.set_exit_code(0);
+        for va in [VA + 0x10_0000, VA] {
+            assert_eq!(
+                w.err(
+                    nr::PROCESS_CLONE_REGION,
+                    [ph1, ph, va, abi::clone_mode::SHARE, 0, 0]
+                ),
+                Status::BadState,
+                "an ended {name}, at {va:#x}"
+            );
+        }
+    }
 }
 
 // ---- the memory calls under random sequences (KT8's job for the calls on the process table) ----

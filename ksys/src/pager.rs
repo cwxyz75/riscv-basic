@@ -66,6 +66,28 @@ pub trait Env {
     fn jobs(&mut self) -> &mut dyn JobsAt;
 }
 
+/// The caller of a pager or swap call as its sections see it (OMM3): the registry (its slot cells: a lookup takes no lock, OD276), the caller's handle table
+/// (looked up with no lock; changed only under its `HT`, which the kernel takes for a call that inserts), and the other processes (their headers: the stranger
+/// look's jobs). No process record and no `OBJ0`.
+#[derive(Clone, Copy)]
+pub struct Caller<'a> {
+    pub reg: &'a Registry<KObj>,
+    pub handles: &'a dyn kcore::hview::Lookup,
+    pub procs: &'a dyn crate::Procs,
+}
+
+impl<'a> Caller<'a> {
+    /// The caller `me` of a host world's state (the one-go forms): BAD_STATE when it is not in the process table.
+    pub fn of(us: &'a UserState, me: u64) -> Result<Caller<'a>, Status> {
+        let p = us.procs.get(&me).ok_or(Status::BadState)?;
+        Ok(Caller {
+            reg: &us.reg,
+            handles: &*p.handles,
+            procs: &us.procs,
+        })
+    }
+}
+
 /// A pager as a call resolved it: its number and its object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagerRef {
@@ -94,8 +116,47 @@ pub fn pager_create(
     me: u64,
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
-    let job = pager_room(us, jobs, me, a[0])?;
-    pager_make(us, jobs, me, job)
+    let UserState {
+        reg,
+        sec,
+        ktable,
+        procs,
+        ..
+    } = us;
+    let caller = procs.get(&me).ok_or(Status::BadState)?;
+    pager_create_in(
+        &mut Kobjs::new(reg, sec),
+        (&caller.handles, caller.job),
+        ktable,
+        jobs,
+        a,
+    )
+}
+
+/// `pager_create` over the call's objects with **no `OBJ0`** (OMM3): `handles` is the caller's table, whose `HT` the caller holds for the whole call (the
+/// inserts, and the pager's listing under its job before any other thread of the process can close the new handles); the request channel's kernel end goes into
+/// the kernel's own table `ktable` (`HT` of the last instance, after the caller's); the pager's object is made the hot way (`ipc::hot::pager_object_create`)
+/// under the caller's `HT` and a pin, or on the full path when the hot one cannot.
+pub fn pager_create_in(
+    objs: &mut Kobjs,
+    (handles, job): (&klock::htcell::HtCell, kcore::job::JobId),
+    ktable: &klock::htcell::HtCell,
+    jobs: &mut dyn JobsAt,
+    a: [u64; 6],
+) -> Result<(u64, u64), Status> {
+    let payer = pager_room(objs, (handles, job), jobs, a[0])?;
+    let id = next_pager()?;
+    let (ph, ch, obj) =
+        ktable.with_table_mut(|kt| pager_make_in(objs, (handles, kt), jobs, (payer, id)))?;
+    if pager_list(jobs, payer.job(), obj).is_err() {
+        // (no room in the job's list after all: the pager goes again through its handles, under the same `HT`; its destruction gives back the use of the job
+        // `pager_list` took and closes the kernel's end)
+        let t = handles.held_mut();
+        let _ = t.close(objs, Handle(ph));
+        let _ = t.close(objs, Handle(ch));
+        return Err(Status::NoMemory);
+    }
+    Ok((ph, ch))
 }
 
 /// `pager_create`'s room, before anything changes: the job `value` names (0: the caller's own; a job handle with MANAGE; AC4) and its creation policy (a pager and its
@@ -103,27 +164,23 @@ pub fn pager_create(
 /// and room in the job's list of pagers. A frame of its own (KT13).
 #[inline(never)]
 fn pager_room(
-    us: &mut UserState,
+    objs: &Kobjs,
+    (handles, job): (&klock::htcell::HtCell, kcore::job::JobId),
     jobs: &mut dyn JobsAt,
-    me: u64,
     value: u64,
 ) -> Result<kcore::job::Payer, Status> {
-    let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     // (both kinds in one payer: the pager and its channel are charged to it, T329)
     let payer = crate::payer_admit(
-        &us.reg,
-        &caller.handles,
-        caller.job,
+        objs,
+        handles,
+        job,
         jobs,
         (value, abi::deny::PAGER | abi::deny::CHANNEL),
     )?;
-    if caller.handles.held_ref().room() < 2 {
+    if handles.held_ref().room() < 2 {
         return Err(Status::Quota);
     }
-    us.procs
-        .get_mut(&me)
-        .ok_or(Status::BadState)?
-        .handles
+    handles
         .held_mut()
         .reserve(2)
         .map_err(|_| Status::NoMemory)?;
@@ -132,84 +189,40 @@ fn pager_room(
     Ok(payer)
 }
 
-/// `pager_create`'s objects: the channel (the caller gets the user end), and the pager's object and handle; the pager listed under its job, which it
-/// holds a use of until its destruction unlists it. A frame of its own (KT13).
-#[inline(never)]
-fn pager_make(
-    us: &mut UserState,
-    jobs: &mut dyn JobsAt,
-    me: u64,
-    payer: kcore::job::Payer,
-) -> Result<(u64, u64), Status> {
-    let id = next_pager()?;
-    let (ph, ch, obj) = pager_make_in(us, jobs, me, (payer, id))?;
-    pager_list(jobs, payer.job(), obj);
-    Ok((ph, ch))
-}
-
-/// `pager_make`'s channel, handles and object, under the kernel's table. A frame of its own (KT13).
+/// `pager_create`'s channel, handles and object, under the kernel's table `kt` (held) and the caller's (`HT` held by the caller). A frame of its own (KT13).
 #[inline(never)]
 fn pager_make_in(
-    us: &mut UserState,
+    objs: &mut Kobjs,
+    (handles, kt): (&klock::htcell::HtCell, &mut HandleTable),
     jobs: &mut dyn JobsAt,
-    me: u64,
     (payer, id): (kcore::job::Payer, u64),
 ) -> Result<(u64, u64, ObjId), Status> {
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        ktable,
-        procs,
-        ..
-    } = us;
-    let mut ktable_g = ktable.lock();
-    let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let mut q = Quota::new(jobs, payer);
-    let (kernel_end, user_end, end_obj) = request_channel(objs, ktable, &mut q, id)?;
-    let handles = procs
-        .get_mut(&me)
-        .ok_or(Status::BadState)?
-        .handles
-        .held_mut();
-    pager_make_tail(
-        objs,
-        (handles, ktable),
-        &mut q,
-        (id, end_obj, payer.job()),
-        (kernel_end, user_end),
-    )
-}
-
-/// The new pager listed under its job, which it holds a use of until its destruction unlists it (the room was made by `pager_room`). A frame of its own
-/// (KT13).
-#[inline(never)]
-fn pager_list(jobs: &mut dyn JobsAt, job: kcore::job::JobId, obj: ObjId) {
-    jobs.at(|j| {
-        j.retain(job);
-        j.pager_add(job, obj);
-    });
-}
-
-/// `pager_make`'s two steps after the channel: the user end into the caller's table, then the pager's object and handle. A frame of its own (KT13).
-#[inline(never)]
-fn pager_make_tail(
-    objs: &mut Kobjs,
-    tables: (&mut HandleTable, &mut HandleTable),
-    q: &mut Quota<'_>,
-    (id, end_obj, job): (u64, ObjId, kcore::job::JobId),
-    (kernel_end, user_end): (Handle, Handle),
-) -> Result<(u64, u64, ObjId), Status> {
-    let (handles, ktable) = tables;
-    let ch = pager_user_end(objs, (handles, ktable), (kernel_end, user_end))?;
+    let (kernel_end, user_end, end_obj) = {
+        let mut q = Quota::new(jobs, payer);
+        request_channel(objs, kt, &mut q, id)?
+    };
+    let ch = pager_user_end(objs, (handles.held_mut(), kt), (kernel_end, user_end))?;
     let (ph, obj) = pager_object(
         objs,
-        (handles, ktable),
-        q,
-        (id, end_obj, job),
+        (handles, kt),
+        jobs,
+        (id, end_obj, payer),
         (ch, kernel_end),
     )?;
     Ok((ph, ch.0, obj))
+}
+
+/// The new pager listed under its job, which it holds a use of until its destruction unlists it: the use taken, and the room made and the entry inserted **in one
+/// hold of the job's lock** (OMM3: two creations in one job are not serialised by anything else since `OBJ0` left them; `pager_room` made room early, so this
+/// is not refused in practice). `Err`: no memory for the entry (the use is taken all the same, and the pager's destruction gives it back). A frame of its own
+/// (KT13).
+#[inline(never)]
+fn pager_list(jobs: &mut dyn JobsAt, job: kcore::job::JobId, obj: ObjId) -> Result<(), Status> {
+    jobs.at(|j| {
+        j.retain(job);
+        j.pager_reserve_add(job, obj)
+    })
+    .map_err(|_| Status::NoMemory)
 }
 
 /// `pager_make`'s user end of the channel moved into the caller's table: its handle. The kernel's end goes on a refusal. A frame of its own (KT13).
@@ -236,21 +249,37 @@ fn pager_user_end(
 #[inline(never)]
 fn pager_object(
     objs: &mut Kobjs,
-    (handles, ktable): (&mut HandleTable, &mut HandleTable),
-    q: &mut Quota<'_>,
-    (id, end_obj, job): (u64, ObjId, kcore::job::JobId),
+    (handles, ktable): (&klock::htcell::HtCell, &mut HandleTable),
+    jobs: &mut dyn JobsAt,
+    (id, end_obj, payer): (u64, ObjId, kcore::job::Payer),
     (ch, kernel_end): (Handle, Handle),
 ) -> Result<(u64, ObjId), Status> {
-    match ipc::pager_object_create_in(
+    let job = payer.job();
+    // (OMM3: the hot way under the caller's `HT` and a pin, the full path when it cannot)
+    let made = crate::iodomain::make_object(
         objs,
-        handles,
-        (id, kernel_end, end_obj, job),
-        Rights::PAGER,
-        q,
-    ) {
+        &mut crate::Handles::new(handles),
+        jobs,
+        |v, t, room, jobs| {
+            ipc::hot::pager_object_create(
+                v,
+                t,
+                room,
+                ((id, kernel_end, end_obj, job), Rights::PAGER),
+                payer,
+                jobs,
+            )
+        },
+        |objs, t, q| {
+            ipc::pager_object_create_in(objs, t, (id, kernel_end, end_obj, job), Rights::PAGER, q)
+        },
+        payer,
+    )
+    .0;
+    match made {
         Ok((ph, obj)) => Ok((ph.0, obj)),
         Err(e) => {
-            let _ = handles.close(objs, ch);
+            let _ = handles.held_mut().close(objs, ch);
             let _ = ktable.close(objs, kernel_end);
             Err(e)
         }
@@ -284,12 +313,11 @@ fn request_channel(
 
 /// What a supply or a failure needs of its arguments: the pager, the VMO (one of that pager's), and the page range.
 fn range<M: PhysMem>(
-    us: &UserState,
+    caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     a: &[u64; 6],
 ) -> Result<(PagerRef, u64, u64, u64), Status> {
-    let (pager, vmo) = range_handles(us, me, a)?;
+    let (pager, vmo) = range_handles(caller, a)?;
     let (offset, length) = (a[2], a[3]);
     if !offset.is_multiple_of(4096) || !length.is_multiple_of(4096) || length == 0 {
         return Err(Status::InvalidArgs);
@@ -311,10 +339,9 @@ fn range<M: PhysMem>(
 
 /// `range`'s two handles: the pager (MANAGE) and the VMO. A frame of its own (KT13).
 #[inline(never)]
-fn range_handles(us: &UserState, me: u64, a: &[u64; 6]) -> Result<(PagerRef, u64), Status> {
-    let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let (id, obj) = ipc::pager_ref_of(&us.reg, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
-    let vmo = ipc::vmo_of(&us.reg, &caller.handles, Handle(a[1]), Rights::NONE)?;
+fn range_handles(caller: Caller<'_>, a: &[u64; 6]) -> Result<(PagerRef, u64), Status> {
+    let (id, obj) = ipc::pager_ref_of(caller.reg, caller.handles, Handle(a[0]), Rights::MANAGE)?;
+    let vmo = ipc::vmo_of(caller.reg, caller.handles, Handle(a[1]), Rights::NONE)?;
     Ok((PagerRef { id, obj }, vmo))
 }
 
@@ -401,7 +428,8 @@ pub fn pager_supply<M: PhysMem>(
     a: [u64; 6],
 ) -> (Option<Ending>, Result<(), Status>) {
     let mut call = SupplyCall::EMPTY;
-    if let Err(e) = pager_supply_begin(us, mem, me, a, &mut call) {
+    let begun = Caller::of(us, me).and_then(|caller| pager_supply_begin(caller, mem, a, &mut call));
+    if let Err(e) = begun {
         return (None, Err(e));
     }
     crate::walks::walk_all((&us.procs, spaces), mem, machine, &mut call.walk);
@@ -447,13 +475,12 @@ impl SupplyCall {
 /// waits for the supply, lending, and is made again: OD284) and the walk over its mappings begins, in that same hold of its family's lock. The kernel then runs the walk and, **always**,
 /// `pager_supply_finish`, which takes the mark down.
 pub fn pager_supply_begin<M: PhysMem>(
-    us: &UserState,
+    caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     a: [u64; 6],
     call: &mut SupplyCall,
 ) -> Result<(), Status> {
-    supply_args(us, mem, me, &a, call)?;
+    supply_args(caller, mem, &a, call)?;
     let (src, sfirst, count) = (call.src, call.sfirst, call.count);
     let f = mem.fam(src);
     f.vmos
@@ -510,16 +537,14 @@ const NO_OBJ: ObjId = ObjId::NONE;
 /// and the source and its first page, into `call`. A frame of its own (KT13).
 #[inline(never)]
 fn supply_args<M: PhysMem>(
-    us: &UserState,
+    caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     a: &[u64; 6],
     call: &mut SupplyCall,
 ) -> Result<(), Status> {
     // (the source's handle is looked at before `range`'s section, OSP4 part 2: `OBJ` before `VMO`; its error still comes after `range`'s)
-    let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let src = ipc::vmo_of(&us.reg, &caller.handles, Handle(a[4]), Rights::WRITE);
-    let (pager, vmo, first, count) = range(us, mem, me, a)?;
+    let src = ipc::vmo_of(caller.reg, caller.handles, Handle(a[4]), Rights::WRITE);
+    let (pager, vmo, first, count) = range(caller, mem, a)?;
     let src = src?;
     let soffset = a[5];
     if !soffset.is_multiple_of(4096) {
@@ -529,7 +554,7 @@ fn supply_args<M: PhysMem>(
     if src == vmo {
         return Err(Status::InvalidArgs);
     }
-    supply_sides(us, mem, (vmo, first), count, (src, sfirst))?;
+    supply_sides(caller.procs, mem, (vmo, first), count, (src, sfirst))?;
     call.pager = pager.obj;
     call.vmo = vmo;
     call.first = first;
@@ -544,7 +569,7 @@ fn supply_args<M: PhysMem>(
 /// from under it would break that (as `vmo_decommit` refuses). A frame of its own (KT13).
 #[inline(never)]
 fn supply_sides<M: PhysMem>(
-    us: &UserState,
+    procs: &dyn crate::Procs,
     mem: &mut dyn MemAccess<M>,
     (vmo, first): (u64, u64),
     count: u64,
@@ -555,19 +580,18 @@ fn supply_sides<M: PhysMem>(
     let s = f.vmos.supply_side(src, sfirst, count);
     let src_job = f.vmos.job_of(src).ok_or(Status::BadHandle)?;
     // (the stranger check, a bounded look: RETRY when its budget ends, nothing changed, KW1)
-    crate::proc::stranger_verdict(&us.procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
+    crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
     kcore::aspace::supply_judge(d, first, s, sfirst, count).map_err(map_vmo_error)
 }
 
 /// `pager_fail(pager, vmo, offset, length, status)`'s checks (in the caller's section of handles): the waits it ends. The caller ends them with no section
 /// open (`end_waits`): the threads waiting for those pages fail with `status` (a faulting thread takes a PAGER exception, a kernel copy returns it).
 pub fn pager_fail_check<M: PhysMem>(
-    us: &UserState,
+    caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     a: [u64; 6],
 ) -> Result<Ending, Status> {
-    let (pager, vmo, first, count) = range(us, mem, me, &a)?;
+    let (pager, vmo, first, count) = range(caller, mem, &a)?;
     // (a failure the reader can act on: not OK, and not one of the codes that mean "try again" or "stopped by the caller")
     let status = i32::try_from(a[4] as i64)
         .ok()
@@ -596,7 +620,7 @@ pub fn pager_fail<M: PhysMem, E: Env + ?Sized>(
     me: u64,
     a: [u64; 6],
 ) -> Result<(), Status> {
-    let e = pager_fail_check(us, mem, me, a)?;
+    let e = pager_fail_check(Caller::of(us, me)?, mem, a)?;
     mem.end();
     end_waits(env, &e);
     Ok(())
@@ -1253,8 +1277,21 @@ pub fn pager_query_dirty<M: PhysMem>(
     me: u64,
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
-    let (vmo, first, count, entries) = query_args(us, space, mem, me, &a)?;
+    pager_query_dirty_in(Caller::of(us, me)?, space, mem, a)
+}
+
+/// `pager_query_dirty` over a call's caller (OMM3: no `OBJ0`; the caller's own space is `space`): the runs are written into a kernel buffer reserved before the
+/// family's section (at most `MAX_DIRTY_RANGES` of 16 bytes), and copied to the caller after that section has ended, under the caller's `AS` alone.
+pub fn pager_query_dirty_in<M: PhysMem>(
+    caller: Caller<'_>,
+    space: &mut dyn kcore::usercopy::SpaceAt,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<(u64, u64), Status> {
+    let (vmo, first, count, entries) = query_args(caller, space, mem, &a)?;
     let (bytes, actual, avail) = dirty_runs_bytes(mem, (vmo, first, count), entries)?;
+    // (the family's section ends before the copy: M17)
+    mem.end();
     if actual > 0 {
         kcore::usercopy::copy_to_user_verified_in(space, mem, a[4], &bytes)?;
     }
@@ -1265,13 +1302,12 @@ pub fn pager_query_dirty<M: PhysMem>(
 /// for (first: a refusal changes nothing, and the copy after the query cannot fault). A frame of its own (KT13).
 #[inline(never)]
 fn query_args<M: PhysMem>(
-    us: &UserState,
+    caller: Caller<'_>,
     space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     a: &[u64; 6],
 ) -> Result<(u64, u64, u64, usize), Status> {
-    let (_, vmo, first, count) = range(us, mem, me, a)?;
+    let (_, vmo, first, count) = range(caller, mem, a)?;
     let entries = a[5].min(MAX_DIRTY_RANGES) as usize;
     if entries > 0 {
         kcore::usercopy::verify_writable_in(space, mem, a[4], entries.saturating_mul(16))?;
@@ -1321,7 +1357,7 @@ pub fn pager_writeback_begin<M: PhysMem>(
     a: [u64; 6],
 ) -> Result<u64, Status> {
     let mut w = crate::VmoWalk::EMPTY;
-    let moved = pager_writeback_start(us, mem, me, a, &mut w)?;
+    let moved = pager_writeback_start(Caller::of(us, me)?, mem, a, &mut w)?;
     if moved > 0 {
         crate::walks::walk_all((&us.procs, spaces), mem, machine, &mut w);
         crate::walks::walk_end(mem, &w);
@@ -1335,13 +1371,12 @@ pub fn pager_writeback_begin<M: PhysMem>(
 /// then its end (`crate::walks::walk_end`) before the call returns: when any page went in transit (the answer is not 0), `walk` is that walk. A VMO a
 /// walk is under way for already is RETRY, and nothing changed.
 pub fn pager_writeback_start<M: PhysMem>(
-    us: &UserState,
+    caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     a: [u64; 6],
     walk: &mut crate::VmoWalk,
 ) -> Result<u64, Status> {
-    let (_, vmo, first, count) = range(us, mem, me, &a)?;
+    let (_, vmo, first, count) = range(caller, mem, &a)?;
     let f = mem.fam(vmo);
     let moved = f
         .vmos
@@ -1364,7 +1399,16 @@ pub fn pager_writeback_done<M: PhysMem>(
     me: u64,
     a: [u64; 6],
 ) -> Result<u64, Status> {
-    let (_, vmo, first, count) = range(us, mem, me, &a)?;
+    pager_writeback_done_in(Caller::of(us, me)?, mem, a)
+}
+
+/// `pager_writeback_done` over a call's caller (OMM3: no `OBJ0`).
+pub fn pager_writeback_done_in<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<u64, Status> {
+    let (_, vmo, first, count) = range(caller, mem, &a)?;
     mem.fam(vmo)
         .vmos
         .writeback_done(vmo, first, count)

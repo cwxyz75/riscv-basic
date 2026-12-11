@@ -697,11 +697,26 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         {
             crate::user::return_tail(frame);
         }
-    } else {
-        if from_user && matches!(cause, 12 | 13 | 15) {
-            // (LA1: the quiet way was tried and refused: the full way's page fault; MLK4: a fault from supervisor mode keeps its code's path)
-            let _ = crate::census::enter(crate::census::path::FAULT_FULL);
+    } else if from_user && ready && matches!(cause, 12 | 13 | 15) {
+        // OMM3 (M30): a page fault from user mode that the quiet path refused runs as the system call does, with **no big kernel lock**: the FP save at
+        // entry and the tail take none in the steady state, and the fault's own path (`user_page_fault`: the resolve, a reclaim pass, a pager's or a fence's
+        // wait, the copy sync) holds none across it and takes no window (X7: its points are switch points). Only an unresolved fault's exception delivery
+        // (`raise_fault`, LA6's state) takes the object lock, in a section of its own.
+        // (LA1: the quiet way was tried and refused: the full way's page fault)
+        let _ = crate::census::enter(crate::census::path::FAULT_FULL);
+        crate::fp::entry_save(frame);
+        // (X7: the thread's waits on this path, a pager's or a fence's, take switch points and no window: `user::cow_sync`)
+        crate::user::fault_path(true);
+        trap_body(frame);
+        crate::user::fault_path(false);
+        // (the tail with no lock: a switch a wake asked for, the heap below its mark, or the return's look at the thread's marks)
+        if crate::thread::need_resched_pending()
+            || crate::heap::needs_service()
+            || !crate::user::return_to_user_is_quiet(None)
+        {
+            crate::user::return_tail(frame);
         }
+    } else {
         crate::bkl::lock();
         crate::fp::trap_entry(frame);
         trap_body(frame);

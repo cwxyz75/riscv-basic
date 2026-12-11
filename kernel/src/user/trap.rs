@@ -400,35 +400,32 @@ fn asid_generation() -> u64 {
     unsafe { (*p).load(Ordering::Acquire) }
 }
 
-/// Resolve the VMO handle `h` of the calling thread with `need`, and the address space of its process: the part of the data-moving VMO calls that is
-/// the object domain (one short section).
+/// Resolve the VMO handle `h` of the calling thread with `need` (P1, Q-b12, OMM3): the caller's table looked up with **no lock** in one epoch read section (the
+/// registry's slot cells, OD276), interrupts off for its length. The call is linearised here: a close that completed before the lookup answers BAD_HANDLE, one
+/// that completes after does not stop the call (a VMO's id is never valid again once it is gone: the copy answers BAD_HANDLE then).
 #[inline(never)]
-fn vmo_resolve(
-    h: u64,
-    need: Rights,
-) -> Result<(u64, alloc::sync::Arc<klock::aslock::AsCell>), ReplyErr> {
-    locked_state(|s| {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        let id = ipc::vmo_of(&s.reg, &p.handles, Handle(h), need).map_err(|e| (e, None, None))?;
-        Ok((id, p.aspace.clone()))
-    })
+fn vmo_resolve(cx: &mut super::call::CallCx, h: u64, need: Rights) -> Result<u64, ReplyErr> {
+    let (objs, caller) = cx.split();
+    let was = crate::irq::save_and_disable();
+    let r = {
+        let _pin = klock::kdomain::pin();
+        ipc::vmo_of(objs.registry_for_call(), caller.handles, Handle(h), need)
+    };
+    crate::irq::restore(was);
+    r.map_err(|e| (e, None, None))
 }
 
-/// Resolve the VMO handle `h` of the calling thread with no right required, and the handle's rights, in one section (for `vmo_commit`, whose right depends on
-/// the VMO's kind: `ksys::commit_right`).
+/// `vmo_resolve` with no right required, and the handle's rights (for `vmo_commit`, whose right depends on the VMO's kind: `ksys::commit_right`).
 #[inline(never)]
-fn vmo_resolve_rights(h: u64) -> Result<(u64, Rights), ReplyErr> {
-    locked_state(|s| {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        ksys::vmo_and_rights(
-            &kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-            &p.handles,
-            Handle(h),
-        )
-        .map_err(|e| (e, None, None))
-    })
+fn vmo_resolve_rights(cx: &mut super::call::CallCx, h: u64) -> Result<(u64, Rights), ReplyErr> {
+    let (objs, caller) = cx.split();
+    let was = crate::irq::save_and_disable();
+    let r = {
+        let _pin = klock::kdomain::pin();
+        ksys::vmo_and_rights(&objs, caller.handles, Handle(h))
+    };
+    crate::irq::restore(was);
+    r.map_err(|e| (e, None, None))
 }
 
 /// The address space of the process this hart is running, for the copies that need only it (the same cell `page_fault_quiet` uses).
@@ -627,13 +624,13 @@ fn commit_deferred_in(
     ksys::deferred_commit(objs, p.handles.held_mut(), &mut space, &mut mem, d, lent)
 }
 
-/// `vmo_read` and `vmo_write` (T215): the handle under the object lock, the copy under the caller's address-space lock and the memory locks only, so the
-/// copy of up to 64 KiB (and a pager's wait for a page) no longer holds the object domain up. The pager-need slot is saved and put back as the quiet fault does.
+/// `vmo_read` and `vmo_write` (T215, OMM3): the handle looked up with no lock (`vmo_resolve`), the copy under the caller's address-space lock and the memory
+/// locks only, and no `OBJ0` anywhere. The pager-need slot is saved and put back as the quiet fault does.
 #[inline(never)]
-fn vmo_rw_call(writing: bool, a: [u64; 6]) -> Reply {
+fn vmo_rw_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]) -> Reply {
     let need = if writing { Rights::WRITE } else { Rights::READ };
-    let (id, aspace) = vmo_resolve(a[0], need)?;
-    let (r, pager) = vmo_rw_locked(writing, id, &aspace, a);
+    let id = vmo_resolve(cx, a[0], need)?;
+    let (r, pager) = vmo_rw_locked(writing, id, cx.aspace(), a);
     put_need_back(pager);
     r
 }
@@ -661,11 +658,27 @@ fn put_need_back(pager: Option<kcore::aspace::PagerNeed>) {
     }
 }
 
-/// `vmo_commit` (T215): the handle under the object lock, the zeroing of up to `MAX_COMMIT_PAGES` pages under the memory locks only.
+/// The thread (its id plus one, 0: none) whose next `vmo_commit` answers NO_MEMORY before it does anything (`debug_stat` 375, test kernels: the suite's
+/// `memory_calls_take_no_obj0` sees the call's reclaim pass and retry land on the census path `reclaim_pass`).
+static COMMIT_NO_MEMORY: AtomicU64 = AtomicU64::new(0);
+
+/// `vmo_commit` (T215, OMM3): the handle looked up with no lock, the zeroing of up to `MAX_COMMIT_PAGES` pages under the memory locks only.
 #[inline(never)]
-fn vmo_commit_call(a: [u64; 6]) -> Reply {
+fn vmo_commit_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    if COMMIT_NO_MEMORY.load(Ordering::Relaxed) != 0
+        && COMMIT_NO_MEMORY
+            .compare_exchange(
+                (thread::current() as u64).wrapping_add(1),
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        return fail(Status::NoMemory);
+    }
     // (the right it needs depends on the VMO's kind, which the store knows: checked under the memory locks, `ksys::commit_right`)
-    let (id, rights) = vmo_resolve_rights(a[0])?;
+    let (id, rights) = vmo_resolve_rights(cx, a[0])?;
     let (r, pager) = vmo_commit_locked(id, rights, a[1], a[2]);
     put_need_back(pager);
     r
@@ -1078,6 +1091,15 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
             .load(Ordering::Relaxed),
         347 => u64::from(crate::bkl::watch(a[2] == 1, thread::current() as u64)),
         332 => crate::ledger::PRESSURE.commit_available(),
+        // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
+        #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+        375 => {
+            COMMIT_NO_MEMORY.store(
+                (thread::current() as u64).wrapping_add(1),
+                Ordering::Relaxed,
+            );
+            0
+        }
         // (the physical address of a mapped page: the caller's own space, under its own lock)
         164 => phys_in(p.aspace, a),
         // (the host-pause detector's readings and its heartbeat: atomics, no state)
@@ -1487,12 +1509,11 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         crate::smp::icache_sync(m.exec);
     }
     kmem::flush_pages(m.first, m.last, crate::arch::aspace_current_asid());
-    // The log's sync takes the big lock and can switch threads, so it is the full return to user mode (`activate_current` after a switch).
+    // The log's sync can switch threads, so it is the full return to user mode (`activate_current` after a switch).
     if log_pending {
-        // (the sync under the object lock, as the full fault path runs it: X7 keeps `irq::window` off a page fault's path, and a drain under the lock
-        // leaves its rest to the next call, so the sync's points are the lock's release and a switch point, `copy_sync_point`; the return after it
-        // takes no lock, OSP7)
-        crate::bkl::in_trap(super::calls::cow_sync);
+        // (M31, OMM3: the sync with no lock, as the full fault path runs it: X7 keeps `irq::window` off a page fault's path, so the sync's points are switch
+        // points, `copy_sync_point`; the return after it takes no lock, OSP7)
+        super::calls::cow_sync_fault();
         return_tail(frame);
     }
     true
@@ -1824,7 +1845,7 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     if fenced {
         // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
         // was mapped; the thread sleeps until the walk ends, lending the walker its priority, and the instruction is tried again)
-        super::calls::cow_sync();
+        super::calls::cow_sync_fault();
         if let Some(need) = pager_need {
             super::fence::wait(need);
         }
@@ -1839,8 +1860,8 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
             Err(status) => pager_status = Some(status),
         }
     }
-    // (MM8) a copy or a first touch of a page other mappings may show an older version of: drop those, on every hart
-    super::calls::cow_sync();
+    // (MM8) a copy or a first touch of a page other mappings may show an older version of: drop those, on every hart (no lock held: OMM3)
+    super::calls::cow_sync_fault();
     if resolved {
         return; // (the pages the fault mapped were flushed one by one above)
     }
@@ -1878,7 +1899,8 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 }
 
 /// The fault at `va` in the calling thread's address space, under its lock and the memory locks: whether it was resolved, and the pager need it
-/// met (the slot a kernel copy reads is emptied: the fault carries the need itself).
+/// met (the slot a kernel copy reads is emptied: the fault carries the need itself). With no lock held between the tries (OMM3, P10: nothing in a try reads
+/// `UserState`).
 #[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
 fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, bool) {
@@ -1887,20 +1909,19 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
         return (false, need, true);
     }
     let mut no_memory = miss == Miss::NoMemory;
-    // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held)
+    // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held: the fault's path holds
+    // no lock, OMM3)
     if no_memory
-        && crate::bkl::released(|| {
-            super::calls::reclaim_pass(
-                kcore::reclaim::IDLE_BATCH,
-                kcore::reclaim::PASS_MAX_STEPS,
-                super::calls::Between::Switch,
-            )
-        }) > 0
+        && super::calls::reclaim_pass(
+            kcore::reclaim::IDLE_BATCH,
+            kcore::reclaim::PASS_MAX_STEPS,
+            super::calls::Between::Switch,
+        ) > 0
     {
         let miss;
         (ok, need, miss) = resolve_user_fault_once(va, access);
         if let Miss::Fenced = miss {
-            // (a walk began while the big lock was let go for the reclaim pass: held off, not refused)
+            // (a walk began during the reclaim pass: held off, not refused)
             return (false, need, true);
         }
         no_memory = miss == Miss::NoMemory;
@@ -1908,9 +1929,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
     // (T324, OD254: committed memory is always there to be had. With swap attached, a thread that finds no frame has pages written out and waits for one to
     // be freed; the page it needs is the next to be found, or the area died and the access fails as it did)
     let mut tries = 0u32;
-    while no_memory
-        && tries < super::calls::SWAP_RETRIES
-        && crate::bkl::released(|| super::calls::swap_make_room(1, false))
+    while no_memory && tries < super::calls::SWAP_RETRIES && super::calls::swap_make_room(1, false)
     {
         tries = tries.saturating_add(1);
         let miss;
@@ -2097,6 +2116,8 @@ fn raise_fault(f: ksys::exception::Fault) {
         crate::bkl::flush_wakes(); // the channel is readable now
         park_while_stopped();
     } else {
+        // (the thread leaves its fault's path: its end and its process's teardown are a thread end's, with their own points)
+        super::calls::fault_path(false);
         exit_process(abi::arch::fault::exit_code(f.kind));
     }
 }
@@ -2148,7 +2169,7 @@ fn dispatch_and_retry(
 /// status. A frame of its own (KT13).
 #[inline(never)]
 fn begin_cx(n: usize, a: &[u64; 6], cx: &mut Option<super::call::CallCx>) -> Result<(), Status> {
-    if free_of_obj0(n, a) {
+    if free_of_obj0(n, a) || mem_route(n, a) {
         *cx = Some(super::call::CallCx::new()?);
     }
     Ok(())
@@ -2261,15 +2282,57 @@ fn dispatch_call(
     a: [u64; 6],
     cx: Option<&mut super::call::CallCx>,
 ) {
-    if let Some(cx) = cx {
-        free_object_call(cx, frame, n, a);
-        return;
-    }
-    if !syscall_special(frame, n, a) {
-        match direct_call(n, a) {
-            Some(r) => reply(frame, r),
-            None => object_call(frame, n, a),
+    match cx {
+        // (OMM3: the memory calls keep their routes, `syscall_special` and `direct_call`, over the call's context)
+        Some(cx) if mem_route(n, &a) => {
+            if !syscall_special(frame, n, a, Some(&mut *cx)) {
+                match direct_call(n, a, Some(cx)) {
+                    Some(r) => reply(frame, r),
+                    None => reply(frame, fail(Status::BadSyscall)),
+                }
+            }
         }
+        Some(cx) => free_object_call(cx, frame, n, a),
+        None => {
+            if !syscall_special(frame, n, a, None) {
+                match direct_call(n, a, None) {
+                    Some(r) => reply(frame, r),
+                    None => object_call(frame, n, a),
+                }
+            }
+        }
+    }
+}
+
+/// The memory calls (OMM3, OMM0's list): they run with **no `OBJ0`** over the call's context (`call::CallCx`), on their own routes (`syscall_special`'s
+/// `process_call` and LARGE `vmo_create`, `direct_call`'s `vmo_read`, `vmo_write` and `vmo_commit`). `pager_create_vmo` and `job_set_nonpaged`, which take
+/// `object_call`'s route, are in [`free_of_obj0`].
+#[inline(never)]
+pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
+    match n {
+        nr::VMO_READ
+        | nr::VMO_WRITE
+        | nr::VMO_COMMIT
+        | nr::VMO_DECOMMIT
+        | nr::VMO_SET_SIZE
+        | nr::VMO_CREATE_CHILD
+        | nr::PROCESS_MAP
+        | nr::PROCESS_UNMAP
+        | nr::PROCESS_PROTECT
+        | nr::PROCESS_MAP_INFO
+        | nr::PROCESS_CLONE_REGION
+        | nr::PROCESS_SYNC_ICACHE
+        | nr::RESOURCE_SWAP
+        | nr::PAGER_CREATE
+        | nr::PAGER_SUPPLY
+        | nr::PAGER_FAIL
+        | nr::PAGER_QUERY_DIRTY
+        | nr::PAGER_WRITEBACK_BEGIN
+        | nr::PAGER_WRITEBACK_DONE
+        | nr::SWAP_ATTACH
+        | nr::SWAP_DONE => true,
+        nr::VMO_CREATE => a[2] & abi::vmo_flags::LARGE != 0,
+        _ => false,
     }
 }
 
@@ -2340,16 +2403,24 @@ fn syscall_args(frame: &crate::trap::TrapFrame) -> [u64; 6] {
 /// The calls that end the thread, answer in the frame themselves or take a path of their own (the device-domain calls, the process table);
 /// false for any other call.
 #[inline(never)]
-fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> bool {
+fn syscall_special(
+    frame: &mut crate::trap::TrapFrame,
+    n: usize,
+    a: [u64; 6],
+    cx: Option<&mut super::call::CallCx>,
+) -> bool {
     match n {
         nr::THREAD_YIELD => {
             status_ret(frame, Status::Ok);
             thread::yield_now();
         }
-        // (T318) a LARGE VMO is made a 2 MiB block at a time, each under its own locks with a switch point between
+        // (T318) a LARGE VMO is made a 2 MiB block at a time, each under its own locks with a switch point between (OMM3: over the call's context; its end
+        // runs `notify`)
         nr::VMO_CREATE if a[2] & abi::vmo_flags::LARGE != 0 => {
-            let r = vmo_create_large_call(a);
-            notify();
+            let r = match cx {
+                Some(cx) => vmo_create_large_call(cx, a),
+                None => fail(Status::BadState),
+            };
             reply(frame, r);
         }
         nr::PROCESS_EXIT => exit_process(a[0] as i32),
@@ -2396,8 +2467,12 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
             // (T257: none of these runs in class N. `exception_resume`, `thread_resume` and `pager_fail` allocate nothing (`ksys/tests/allocfail.rs`
             // counts them), and what `exception_resume` refills afterwards is best effort; `pager_supply` is reportable, NO_MEMORY for a page index
             // leaf it cannot have, as SYSCALLS.md says; the creating and mapping calls are reportable)
-            let r = process_call(n, a);
-            notify();
+            // (OMM3: a memory call has its context, and its end runs `notify`)
+            let memory = cx.is_some();
+            let r = process_call(n, a, cx);
+            if !memory {
+                notify();
+            }
             reply(frame, r);
         }
         _ => return false,
@@ -2407,12 +2482,23 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
 
 /// The calls that are one function each and reply with what it returns; `None` for any other call.
 #[inline(never)]
-fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
+fn direct_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::CallCx>) -> Option<Reply> {
+    let r: Reply = match (n, cx) {
+        // (OMM3: over the call's context, with no `OBJ0`)
+        (nr::VMO_READ | nr::VMO_WRITE, Some(cx)) => vmo_rw_call(cx, n == nr::VMO_WRITE, a),
+        (nr::VMO_COMMIT, Some(cx)) => vmo_commit_call(cx, a),
+        (_, Some(_)) => return None,
+        (n, None) => return direct_call_legacy(n, a),
+    };
+    Some(r)
+}
+
+/// `direct_call`'s calls that keep their sections (a frame of its own: KT13).
+#[inline(never)]
+fn direct_call_legacy(n: usize, a: [u64; 6]) -> Option<Reply> {
     let r: Reply = match n {
         nr::DEBUG_STAT => debug_stat_call(a),
         nr::HART_SET_ONLINE | nr::HART_INFO | nr::SYSTEM_SUSPEND => hart_call(n, a),
-        nr::VMO_READ | nr::VMO_WRITE => vmo_rw_call(n == nr::VMO_WRITE, a),
-        nr::VMO_COMMIT => vmo_commit_call(a),
         nr::FUTEX_WAIT => futex_wait(a),
         nr::FUTEX_LOCK_PI => futex_lock_pi(a),
         nr::FUTEX_UNLOCK_PI => futex_unlock_pi(a),
@@ -2657,10 +2743,12 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         // (`debug_stat`: the handle check and the selectors that are atomics, the registry's, the collector's, the lock census's; the others keep their owners'
         // sections)
         nr::DEBUG_STAT => {
-            matches!(a[1], 164 | 216..=218 | 300 | 310..=318 | 320..=334 | 347..=353 | 366 | 367)
+            matches!(a[1], 164 | 216..=218 | 300 | 310..=318 | 320..=334 | 347..=353 | 366 | 367 | 375)
         }
-        // (a LARGE VMO is `syscall_special`'s, OMM3)
+        // (a LARGE VMO is `syscall_special`'s, over the call's context: `mem_route`, OMM3)
         nr::VMO_CREATE => a[2] & abi::vmo_flags::LARGE == 0,
+        // (OMM3, X2: the two memory calls that take `object_call`'s route)
+        nr::PAGER_CREATE_VMO | nr::JOB_SET_NONPAGED => true,
         _ => false,
     }
 }

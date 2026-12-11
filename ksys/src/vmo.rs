@@ -260,15 +260,16 @@ pub struct LargeMake {
 /// The first section of a chunked LARGE `vmo_create`: the arguments and the job checked, the VMO made and its charge taken (QUOTA, NO_MEMORY).
 #[inline(never)]
 pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
-    c: &mut crate::PCtx<'_, M, X>,
+    c: &mut impl crate::AsCall<M, X>,
     a: &[u64; 6],
 ) -> Result<LargeMake, Status> {
+    let c = &mut c.call();
     let pages = large_pages_of(a)?;
-    let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
+    let caller = c.caller()?;
     let payer = crate::payer_admit(
         &c.objs,
-        &caller.handles,
-        caller.job,
+        caller,
+        c.job,
         c.mem.ledger(),
         (a[1], abi::deny::VMO),
     )?;
@@ -302,23 +303,29 @@ pub fn vmo_create_large_step<M: PhysMem>(
 /// The last section of a chunked LARGE `vmo_create`: the VMO's object and the caller's handle to it (without them the VMO goes again).
 #[inline(never)]
 pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
-    c: &mut crate::PCtx<'_, M, X>,
+    c: &mut impl crate::AsCall<M, X>,
     make: LargeMake,
 ) -> Reply {
-    let Some(caller) = c.procs.get_mut(&c.me) else {
+    let c = &mut c.call();
+    let Some(caller) = c.handles else {
         vmo_create_large_abort(c.mem, make);
         return fail(Status::BadState);
     };
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
-    let mut quota = ipc::Quota::new(c.mem.ledger(), make.payer);
-    match ipc::vmo_object_create_with(
+    let payer = make.payer;
+    let rights = large_rights();
+    // (OMM3: the object made the hot way under the caller's `HT` and a pin, `ipc::hot::vmo_object_create`, or on the full path when the hot one cannot)
+    let made = crate::iodomain::make_object(
         &mut c.objs,
-        caller.handles.held_mut(),
-        make.id,
-        large_rights(),
-        &mut quota,
-    ) {
+        &mut crate::Handles::new(caller),
+        c.mem.ledger(),
+        |v, t, room, jobs| ipc::hot::vmo_object_create(v, t, room, (make.id, rights), payer, jobs),
+        |objs, t, q| ipc::vmo_object_create_with(objs, t, make.id, rights, q),
+        payer,
+    )
+    .0;
+    match made {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             vmo_create_large_abort(c.mem, make);

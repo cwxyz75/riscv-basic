@@ -82,6 +82,45 @@ impl AsLocks {
     }
 }
 
+impl AsLocks {
+    /// The spaces the section of memory call `n` that resolves its handles holds, with **no `OBJ0`** (OMM3): the handles resolved over the registry's slot
+    /// cells in the caller's table `handles` (each lookup an epoch read, OD276), then the spaces they name found in the process table's index with no lock (a
+    /// walker's share each, PT2). Allocates nothing (but for the negative control below).
+    pub(super) fn of_cx(
+        reg: &kcore::object::Registry<kcore::ipc::KObj>,
+        handles: &klock::htcell::HtCell,
+        me: u64,
+        n: usize,
+        a: &[u64; 6],
+    ) -> AsLocks {
+        // (the negative control of T335 check 6: `process_map` takes every space it finds, as before the lift; the checker allows two)
+        #[cfg(feature = "fault-as-take-all")]
+        if n == nr::PROCESS_MAP {
+            let mut all = alloc::vec::Vec::new();
+            for pid in 1..64u64 {
+                if let Some(c) = super::proc_space(pid) {
+                    all.push((pid, c));
+                }
+            }
+            return AsLocks(ksys::Spaces::of_many(all));
+        }
+        AsLocks::need_free(ksys::call_spaces_with(reg, handles, me, n, a))
+    }
+
+    /// The spaces `need` names, found with no lock (as `need`, with no state).
+    pub(super) fn need_free(need: ksys::SpaceNeed) -> AsLocks {
+        match need {
+            ksys::SpaceNeed::None => AsLocks::none(),
+            ksys::SpaceNeed::One(p) => AsLocks::of(p),
+            ksys::SpaceNeed::Pair(a, b) if a == b => AsLocks::of(a),
+            ksys::SpaceNeed::Pair(a, b) => AsLocks(ksys::Spaces::of_cells([
+                super::proc_space(a).map(|c| (a, c)),
+                super::proc_space(b).map(|c| (b, c)),
+            ])),
+        }
+    }
+}
+
 /// The hooks the `AS` lock runs on: this machine's interrupt state, hart number, spin watchdog and order checker.
 pub fn install_hooks() {
     use klock::Machine as _;

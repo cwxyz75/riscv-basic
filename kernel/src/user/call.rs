@@ -27,6 +27,8 @@ pub(super) fn own_cell(pid: u64) -> Option<(*const klock::htcell::HtCell, JobId)
 
 /// What one converted call knows of itself.
 pub(super) struct CallCx {
+    /// The calling process (0: a kernel thread's context).
+    pub pid: u64,
     /// The caller's handle-table cell, from the process's header.
     ht: *const klock::htcell::HtCell,
     /// The caller's address space (a share, taken when the call begins).
@@ -57,6 +59,7 @@ impl CallCx {
         sec.put_dying(thread::dying_get());
         thread::dying_put(kcore::dying::Dying::new());
         Ok(CallCx {
+            pid,
             ht,
             aspace: Some(aspace),
             job,
@@ -117,6 +120,7 @@ impl CallCx {
         sec.put_dying(thread::dying_get());
         thread::dying_put(kcore::dying::Dying::new());
         Ok(CallCx {
+            pid: 0,
             ht: ktable() as *const klock::htcell::HtCell,
             aspace: None,
             job: JobId::ROOT,
@@ -247,8 +251,12 @@ pub(super) fn call_end(mut cx: CallCx) {
     }
     pay(&mut sec);
     give_section(sec);
-    // (the reaps of the deaths of watched peers and the teardowns kills left: no call does the work another call left, WOB2; and the heap's safe point)
-    notify();
+    // (the reaps of the deaths of watched peers and the teardowns kills left: no call does the work another call left, WOB2; and the heap's safe point. Not on a
+    // page fault's path (OMM3, X7: a pager wait's tick that closed a dead pager's end): that work takes windows and the object lock, and is left to the next call's
+    // tail)
+    if !super::calls::on_fault_path() {
+        notify();
+    }
     epoch_safe_point();
 }
 
@@ -324,8 +332,8 @@ fn pay(sec: &mut FBox<Section>) {
         if !more && sec.dying().is_empty() {
             break;
         }
-        // (KW1: a preemption point between two slices)
-        irq::window();
+        // (KW1: a preemption point between two slices; a switch point on a page fault's path, X7: a pager wait's tick that closed a dead pager's end)
+        super::calls::slice_point();
     }
     thread::paying_leave();
     crate::census::set_path_off(was);

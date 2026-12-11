@@ -979,9 +979,8 @@ fn a_supply_holds_no_space_and_clears_the_sources_mappers_one_at_a_time() {
     mappers(&mut w, src, 2, false);
     let mut call = SupplyCall::EMPTY;
     pager_supply_begin(
-        &w.us,
+        ksys::pager::Caller::of(&w.us, 1).unwrap(),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        1,
         [w.pager, vh, 0, 2 * 4096, sh, 0],
         &mut call,
     )
@@ -1037,9 +1036,8 @@ fn a_writeback_begin_holds_no_space_and_protects_the_mappers_one_at_a_time() {
     mappers(&mut w, pv, 2, true);
     let mut walk = ksys::VmoWalk::EMPTY;
     let moved = pager_writeback_start(
-        &w.us,
+        ksys::pager::Caller::of(&w.us, 1).unwrap(),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        1,
         [w.pager, vh, 0, 2 * 4096, 0, 0],
         &mut walk,
     )

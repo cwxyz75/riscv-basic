@@ -1453,10 +1453,21 @@ impl Jobs {
     }
 
     /// List pager object `obj` under `job` (`pager_reserve` made the room: nothing is allocated). The job's lock alone. (The room reserved is one entry,
-    /// used by the next insert: two creations in one job are serialised by their caller, today `pager_create`'s section of `OBJ0`; OMM3, which removes
-    /// it, must reserve and insert under one hold of the job's lock.)
+    /// used by the next insert: a caller that may race another creation in the same job uses [`Jobs::pager_reserve_add`], OMM3.)
     pub fn pager_add(&self, job: JobId, obj: crate::object::ObjId) {
         let _ = self.locked(job, |b| b.pagers.insert_reserved(obj));
+    }
+
+    /// List pager object `obj` under `job`, the room made and the entry inserted in **one hold** of the job's lock (OMM3: `pager_create` runs with no `OBJ0`, so
+    /// two creations in one job may list at once; `pager_reserve`, made earlier, leaves nothing to allocate here in the common case). `NoCommit` (NO_MEMORY) when
+    /// the kernel has no room for the entry.
+    pub fn pager_reserve_add(&self, job: JobId, obj: crate::object::ObjId) -> Result<(), JobError> {
+        self.locked(job, |b| {
+            b.pagers.reserve(1).map_err(|_| JobError::NoCommit)?;
+            let _ = b.pagers.insert_reserved(obj);
+            Ok(())
+        })
+        .unwrap_or(Err(JobError::NoSuchJob))
     }
 
     /// Unlist pager object `obj` from `job` (its destruction; a removal never allocates). The job's lock alone.
