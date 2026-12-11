@@ -45,47 +45,66 @@ fn worker(rw: &RouteWords, aia: &Mutex<u16>) {
     }
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run, not on
+/// most (`fault-place-check-outside` was missed on 2 of 15 runs). Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the
+/// fault, replayed with `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. When a change moves the schedules
+/// and the control is no longer caught (`scripts/neg_control.sh` says so), run the control's command with the fault, take the "failing seed" lines from its output
+/// and put them here.
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[test]
 fn the_explicit_call_is_the_later_word() {
-    shuttle::check_random(
-        || {
-            let rw = Arc::new(RouteWords::new(4).unwrap());
-            let v = live(&rw, 1);
-            // (the route sits on hart 1; the first wait comes from hart 2, the explicit call from hart 3)
-            let aia = Arc::new(Mutex::new(1u16));
-            let waiter = {
-                let rw = rw.clone();
-                thread::spawn(move || {
-                    rw.claim_place(v, 2);
-                })
-            };
-            let w = {
-                let (rw, aia) = (rw.clone(), aia.clone());
-                thread::spawn(move || worker(&rw, &aia))
-            };
-            let d = {
-                let (rw, aia) = (rw.clone(), aia.clone());
-                thread::spawn(move || {
-                    rw.mark_placed(v);
-                    *aia.lock().unwrap() = 3;
-                })
-            };
-            waiter.join().unwrap();
-            w.join().unwrap();
-            d.join().unwrap();
-            // (the worker's last pass: a request the first pass did not see)
-            worker(&rw, &aia);
-            assert_eq!(
-                *aia.lock().unwrap(),
-                3,
-                "the route ends where the explicit call put it"
-            );
-            assert!(rw.next_request().is_none(), "no request is left");
-            assert_eq!(rw.unplaced(), 0);
-            assert!(!rw.is_unplaced(v));
-        },
-        5000,
-    );
+    let model = || {
+        let rw = Arc::new(RouteWords::new(4).unwrap());
+        let v = live(&rw, 1);
+        // (the route sits on hart 1; the first wait comes from hart 2, the explicit call from hart 3)
+        let aia = Arc::new(Mutex::new(1u16));
+        let waiter = {
+            let rw = rw.clone();
+            thread::spawn(move || {
+                rw.claim_place(v, 2);
+            })
+        };
+        let w = {
+            let (rw, aia) = (rw.clone(), aia.clone());
+            thread::spawn(move || worker(&rw, &aia))
+        };
+        let d = {
+            let (rw, aia) = (rw.clone(), aia.clone());
+            thread::spawn(move || {
+                rw.mark_placed(v);
+                *aia.lock().unwrap() = 3;
+            })
+        };
+        waiter.join().unwrap();
+        w.join().unwrap();
+        d.join().unwrap();
+        // (the worker's last pass: a request the first pass did not see)
+        worker(&rw, &aia);
+        assert_eq!(
+            *aia.lock().unwrap(),
+            3,
+            "the route ends where the explicit call put it"
+        );
+        assert!(rw.next_request().is_none(), "no request is left");
+        assert_eq!(rw.unplaced(), 0);
+        assert!(!rw.is_unplaced(v));
+    };
+    known_schedules(
+        model,
+        &[
+            9347874648331244968,
+            8532827627532560140,
+            6983831446510653390,
+        ],
+    ); // (`fault-place-check-outside`)
+    shuttle::check_random(model, 5000);
 }
 
 #[test]
