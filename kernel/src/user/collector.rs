@@ -605,7 +605,7 @@ fn sum_harts(f: impl Fn(&crate::percpu::PerHart) -> u64) -> u64 {
 
 /// `debug_stat` 320 to 326, 328 to 331 and 333, 334, 366 and 367: the passes begun by the collector (320) and by creating calls (321), the slices run by each (322, 323), the passes
 /// that ended (324), the live objects (325), the references the dying lists owe (326: pushed minus paid, the leak oracle with 366) and the shells outstanding (366), and
-/// whether a pass runs or is asked for (367). `None` for any other selector.
+/// whether a pass runs or is asked for or the collector's unit has not finished counting (367). `None` for any other selector.
 #[inline(never)]
 pub fn stat(reg: &kcore::object::Registry<kcore::ipc::KObj>, which: u64) -> Option<u64> {
     Some(match which {
@@ -617,10 +617,13 @@ pub fn stat(reg: &kcore::object::Registry<kcore::ipc::KObj>, which: u64) -> Opti
         325 => reg.live() as u64,
         // 326: the references the destructions begun have put on dying lists and no one has paid yet (ORG1: pushed minus paid; read with no lock, so it may be
         // torn by one step while calls run, and is 0 at rest); 366: the shells outstanding (a destroyed body kept in its slot until its references are paid and its
-        // cleanup handed out: out of 325, the meter and the ledger, so only this shows one that no list holds any more); 367: 1 while a pass runs or is asked for
+        // cleanup handed out: out of 325, the meter and the ledger, so only this shows one that no list holds any more); 367: 1 while a pass runs or is asked for, or
+        // the collector thread is inside a unit (`BUSY`, cleared after the unit's counts): the slice that ends a pass sets the phase back to idle inside the unit and
+        // 324 is counted after it, so without `BUSY` a reader could see no pass running and the pass not yet ended (the obj0-devices smoke, run 48833193399:
+        // `a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass` read 479 begun and 478 ended)
         326 => reg.dying_owed().0,
         366 => reg.dying_owed().1,
-        367 => u64::from(reg.sweep_active() || reg.pass_wanted()),
+        367 => u64::from(reg.sweep_active() || reg.pass_wanted() || BUSY.load(Ordering::SeqCst)),
         328 => INSTRET_BY_COLLECTOR.load(Ordering::Relaxed),
         329 => REFUSAL_ASKS.load(Ordering::Relaxed),
         330 => LIFTS.load(Ordering::Relaxed),

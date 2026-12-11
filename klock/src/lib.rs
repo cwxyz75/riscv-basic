@@ -188,6 +188,67 @@ impl Class {
         Class::SlotList,
     ];
 
+    /// The number `debug_stat` names this class by (`abi::lock_class`): its discriminant, which [`NUMBERED`] pins to the ABI's constant.
+    pub const fn number(self) -> usize {
+        self as usize
+    }
+}
+
+/// Every class with its number in `abi::lock_class`, in order. The assertion below fails the build when a class is put into the order (or moved) and the
+/// ABI's numbers, which the suite's counters and census readings use, were not moved with it (the obj0-devices smoke, run 48833193399: `IODOM` went in
+/// before `PALLOC`, and a test read the heap's takes as the leaf allocator's).
+const NUMBERED: [(Class, usize); abi::lock_class::COUNT] = {
+    use abi::lock_class as n;
+    [
+        (Class::Obj0, n::OBJ0),
+        (Class::Collector, n::COLLECTOR),
+        (Class::Ht, n::HT),
+        (Class::Thread, n::THREAD),
+        (Class::Aia, n::AIA),
+        (Class::IrqSrc, n::IRQSRC),
+        (Class::Obj, n::OBJ),
+        (Class::Portq, n::PORTQ),
+        (Class::Timerq, n::TIMERQ),
+        (Class::Cputimers, n::CPUTIMERS),
+        (Class::As, n::AS),
+        (Class::Futex, n::FUTEX),
+        (Class::Vmo, n::VMO),
+        (Class::VmoStore, n::VMOSTORE),
+        (Class::Job, n::JOB),
+        (Class::Pi, n::PI),
+        (Class::Tt, n::TT),
+        (Class::Rq, n::RQ),
+        (Class::Kstack, n::KSTACK),
+        (Class::Iodom, n::IODOM),
+        (Class::Iommu, n::IOMMU),
+        (Class::SlotGrow, n::SLOTGROW),
+        (Class::Frame, n::FRAME),
+        (Class::Heap, n::HEAP),
+        (Class::Palloc, n::PALLOC),
+        (Class::Entropy, n::ENTROPY),
+        (Class::Uart, n::UART),
+        (Class::SlotList, n::SLOTLIST),
+    ]
+};
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // INVARIANT: i < NUMBERED.len() == Class::ALL.len() (the first assertion), evaluated at compile time
+const _: () = {
+    assert!(Class::ALL.len() == abi::lock_class::COUNT);
+    let mut i = 0;
+    while i < NUMBERED.len() {
+        let (class, number) = NUMBERED[i];
+        assert!(
+            class.number() == number,
+            "a lock class's number is not abi::lock_class's"
+        );
+        assert!(
+            Class::ALL[i] as usize == class as usize,
+            "abi::lock_class is not in the order of Class::ALL"
+        );
+        i += 1;
+    }
+};
+
+impl Class {
     /// May a hart hold two locks of this class at once (in ascending instance order)? The run queues (migration,
     /// pull), the address spaces (a call that names a target process takes the caller's and the target's, ascending by process id), the handle
     /// tables (a call that moves handles between two processes, ascending by process id), the objects (the two ends of a pair, ascending `ObjId`)
