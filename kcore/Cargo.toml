@@ -36,6 +36,9 @@ fault-fault-clear-plain = []
 # request was not cancelled made outside the section of the move); the source requests (`wants_concurrency`) with `fault-wants-set-first`; the work loop
 # (`work_loop_concurrency`) with `fault-work-take-before-flag`; the identity words (`msiid_words_concurrency`) with `fault-idword-transient-free`
 fault-readers-uncounted = []
+# ODV4's negative control (`iodomain_cells`, loom, must fail with it): a fault's second hold (the domain's `IODOM`) stores the record without looking again at the
+# domain's state, so a record lands in the ring of a domain whose destruction began between the fault's two holds (P19)
+fault-fault-store-any-state = []
 fault-leak-no-recheck = []
 fault-attach-split-takes = []
 # ODV3 (P14 (ii)): `Vectors::attach` does not look at the object, and a dead one is attached (the close-between host test must fail with it)

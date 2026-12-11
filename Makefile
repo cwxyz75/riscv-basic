@@ -246,10 +246,21 @@ os-models-loom-waits:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test usync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test thread_flags_concurrency --target-dir target/loom
+	# ODV4: the lock-free fence look (`cmdq_seen`: the waiter never counts more than the IOMMU retired; head-first must fail) and the store's split on one domain
+	# (`iodomain_cells`: a map's steps, a destroy and a fault's two holds; a fault stored without its state check must fail). Placed here: this job ran about
+	# 155 s of its 10 minutes (run 48813917357); the two runs are seconds, the controls' rebuilds about a minute
+	RUSTFLAGS="--cfg loom" cargo test -p iommucore --release --test cmdq_seen --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test iodomain_cells --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-cmdq-head-first was not caught by cmdq_seen (loom)' cargo test -p iommucore --release --features fault-cmdq-head-first --test cmdq_seen --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fault-store-any-state was not caught by iodomain_cells (loom)' cargo test -p kcore --release --features fault-fault-store-any-state --test iodomain_cells --target-dir target/neg-loom
 
 # `models (loom, observers)`: the observer lists (2.6 to 3.5 minutes on CI alone), the hot creation and copy-on-write sync (about 4.5 minutes)
 os-models-loom-observers:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --test cow_sync_concurrency --target-dir target/loom
+	# ODV4's host controls (this job ran about 168 s of its 10 minutes, run 48813917357): the fence's look reading the head first must fail `cmdq_seen`'s property
+	# test, and a fence's every look under the unit's lock again must fail the lock counts of `iodomain_calls`
+	@scripts/neg_control.sh 'fault-cmdq-head-first was not caught by cmdq_seen' cargo test -p iommucore --features fault-cmdq-head-first --test cmdq_seen --target-dir target/neg-iommu
+	@scripts/neg_control.sh 'fault-fence-look-locked was not caught by iodomain_calls' cargo test -p ksys --features fault-fence-look-locked --test iodomain_calls --target-dir target/neg-collect -- a_map_and_an_unmap_take_the_unit_once
 
 # The object split's model checks, CI jobs of their own (`models (objects, ...)`): the loom, shuttle and futex jobs were at their 10 minutes. OSP5's slot
 # pool and process table (loom), and OSP6's in-flight collector (OD324): the pass beside a reader and a writer on the hot paths (loom and shuttle); a
@@ -527,7 +538,7 @@ MIRI_KSYS_3 := collector_model thread_set_model shootdown_model io_frames record
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model
 MIRI_IOMMU_5 := iova_props sim_conformance
-MIRI_IOMMU_6 := walkers
+MIRI_IOMMU_6 := walkers cmdq_seen
 MIRI_SHARDS := os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6
 os-miri:
 	$(MAKE) $(MIRI_SHARDS)

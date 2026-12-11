@@ -1,18 +1,27 @@
-//! Device domains (IOMMU3; IOMMU-SPEC sections 3 to 7, OD148 step b): the store the `IOMMU` lock protects, as pure code over the
-//! formats of `iommucore`. A domain is one device's I/O address space: its second-stage page table, its I/O address allocator, its
-//! mapping records, its fault ring, its MSI page table (empty here: IOMMU7 grants vectors) and its job. The device directory and the
-//! command queue are singletons in the store.
+//! Device domains (IOMMU3; IOMMU-SPEC sections 3 to 7, OD148 step b): the store as pure code over the formats of `iommucore`. A domain is
+//! one device's I/O address space: its second-stage page table, its I/O address allocator, its mapping records, its fault ring, its MSI page
+//! table (empty here: IOMMU7 grants vectors) and its job.
+//!
+//! **The split (ODV4).** The store is three parts. The **unit** ([`IoUnit`], under the IOMMU's lock `IOMMU`, one per IOMMU): the device
+//! directory, the command queue, the soft-context ids, the slots' free list, the index from device id to domain, the leaked records and the
+//! fault console's window. A **cell per domain** ([`DomainCell`]: a generation read with no lock, and the domain under its own lock, `IODOM`),
+//! found through a directory of chunks ([`DomDir`]; the kernel's is `klock::iodir`). The **shared words** ([`IoShared`], no lock): the
+//! commands pushed as the unit last published them (`PUSHED`, which a fence's look reads before the IOMMU's head: [`IoShared::fence_look`],
+//! `iommucore::cmdq::seen`), the counters `debug_stat` reads, the counts that say a destruction is unfinished, and the set of dying slots.
+//! [`Io`] is the store as a step sees it: each of its methods is one hold of a domain's `IODOM`, with `IOMMU` taken inside it ([`UnitAt`])
+//! only to submit commands or for the unit's own state, or one hold of `IOMMU` alone; nothing is held when it returns, and no step reaches two
+//! domains. [`IoDomains`] owns the three with no lock (the host tests' single critical section).
 //!
 //! **The phases.** Every operation is split where the kernel changes locks (IOMMU-SPEC 11.2), and the boundaries are what the
-//! concurrency tests explore. Nothing here takes a lock or knows about one: each method is one critical section under `IOMMU`, and the
+//! concurrency tests explore. Nothing here takes a kernel lock: each step takes its domain's and the unit's through [`DomLock`] and [`UnitAt`], and the
 //! steps under `VMO` and the ledger's gate are the caller's (`Vmos::retain_for_io`, `Vmos::release`, and the charge helpers at the end of this
-//! file). A fence is never waited for here: an operation that needs one queues it and returns a [`Ticket`]; the caller polls
-//! ([`IoDomains::poll`]) with no lock held and then completes ([`IoDomains::complete`], [`IoDomains::destroy_complete`]) or, when the
+//! file). A fence is never waited for here: an operation that needs one queues it and returns a [`Ticket`]; the caller looks at it with no lock
+//! held ([`IoShared::fence_look`]; the host tests also poll under the unit, [`IoDomains::poll`]) and then completes ([`IoDomains::complete`], [`IoDomains::destroy_complete`]) or, when the
 //! bound passes or the queue fails, abandons ([`IoDomains::abandon`], [`IoDomains::destroy_abandon`]), which leaks what the fence
 //! guarded, counted (IO8).
 //!
-//! * `create`: the caller charges the job first (`charge_create`); the store writes a `translate` context with an empty MSI page table,
-//!   queues the directory invalidation and a fence.
+//! * `create`: the unit reserves the device (P10, [`Io::create_reserve`]), the caller charges the job (`charge_create`), and the store writes a
+//!   `translate` context with an empty MSI page table, queues the directory invalidation and a fence ([`Io::create_finish`]).
 //! * `map`: the caller takes the VMO's hold and frame list (`retain_for_io`, under `VMO`), charges the job (`charge_map`, inside the ledger's gate)
 //!   and allocates the mapping's [`Record`] with no lock held; [`IoDomains::map`] reserves a range, links the record and writes the
 //!   leaves (the table frames were prepaid), and queues the invalidation and a fence. A failure after a leaf was written is rolled back
@@ -37,6 +46,8 @@
 use crate::fbox::FBox;
 use crate::frame::Pfn;
 use crate::job::{charged_bytes, IoResource, JobError, JobId, Jobs, Resource};
+use crate::sync::{AtomicU32, AtomicU64, Ordering};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use iommucore::cmdq::{CmdQueue, Command};
 use iommucore::ddt::{device_id_bits, Ddt, DeviceContext, TableRoot};
@@ -536,6 +547,11 @@ struct Domain {
     /// The frames of the vectors' interrupt files: file `k` is at `files[k / 8] + (k % 8) * 512` (0: no frame yet).
     /// (`FILE_FRAMES` entries, a boxed slice allocated with the domain, like the fault ring: KT13)
     files: alloc::boxed::Box<[u64]>,
+    /// The state of the generator of the treap's priorities (ODV4: the domain's own, seeded from the unit's at creation; secret, so no caller can choose
+    /// addresses that unbalance it).
+    prio_state: u64,
+    /// Records stored in the ring while the domain was not attached (ODV4, P19: always 0; the concurrency model's oracle, `Io::fault_audit`).
+    stored_detached: u64,
     /// The store's list of leaked domains.
     next: Option<FBox<Domain>>,
 }
@@ -645,6 +661,9 @@ impl Domain {
 
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: ring_head < FAULT_RING and ring_len <= FAULT_RING, so the index is reduced modulo FAULT_RING
     fn store_fault(&mut self, rec: FaultRecord) {
+        if self.state != State::Attached {
+            self.stored_detached = self.stored_detached.saturating_add(1);
+        }
         self.added = self.added.saturating_add(1);
         if self.ring_len == FAULT_RING {
             self.dropped = self.dropped.saturating_add(1);
@@ -670,11 +689,6 @@ impl Domain {
             seen: self.added,
         })
     }
-}
-
-struct Slot {
-    gen: u32,
-    dom: Option<FBox<Domain>>,
 }
 
 /// What the store has counted (IOMMU-SPEC 7.3).
@@ -753,35 +767,6 @@ fn debug_iostats_2(s: &IoStats, d: &mut core::fmt::DebugStruct<'_, '_>) {
     d.field("vectors", &s.vectors);
     d.field("vectors_leaked", &s.vectors_leaked);
     d.field("strays", &s.strays);
-}
-
-/// The domain store (the state the `IOMMU` lock protects).
-pub struct IoDomains {
-    ddt: Ddt,
-    cmdq: CmdQueue,
-    quarantine: TableRoot,
-    slots: Vec<Slot>,
-    free: Vec<u32>,
-    gscids: Vec<u64>,
-    /// Records leaked by abandoned fences of domains that are gone: a list of lists, the heads linked through `left`.
-    leaked: Link,
-    leaked_domains: Option<FBox<Domain>>,
-    /// Destructions abandoned (a map in steps whose domain went meanwhile leaks its record if this moved: `MapFailed::Leaked`).
-    abandons: u64,
-    /// Destructions past `destroy_complete` whose release (records, tables, charges) runs with no lock held and has not ended
-    /// (`destroy_released`): with the domains still detaching, what `unfinished` waits for (IOMMU-SPEC 6.3: done before the call
-    /// that began it returns).
-    releasing: u64,
-    /// Vector revokes begun whose fence nobody has completed or abandoned yet (`next_revoking`; part of `unfinished`).
-    revoking: u64,
-    stats: IoStats,
-    window_start: u64,
-    window_lines: u32,
-    /// The state of the generator of the treap's priorities (secret, so no caller can choose addresses that unbalance it).
-    prio_state: u64,
-    /// Directory pages a failed `create` unlinked, freed once `dir_dead_ticket`'s fence (after a whole-directory invalidation) is done.
-    dir_dead: Chain,
-    dir_dead_ticket: Ticket,
 }
 
 /// A fault handed to the store: which domain stored it, and whether the console line is due.
@@ -1021,6 +1006,12 @@ impl Detached {
 
     pub fn job(&self) -> JobId {
         self.dom.job
+    }
+
+    /// The records stored in the domain's ring while it was not attached (always 0: P19's oracle in the concurrency model, `iodomain_cells`).
+    #[doc(hidden)]
+    pub fn fault_audit(&self) -> u64 {
+        self.dom.stored_detached
     }
 
     /// The name the domain's object was given (`IoDomains::set_tag`): `[0; 2]` for none.
@@ -1410,14 +1401,425 @@ fn inval_range(gscid: u16, page: u64, pages: u64) -> ([Command; INVAL_PAGES], us
     (cmds, pages as usize)
 }
 
-impl IoDomains {
-    /// The store over the directory `ddt` (already written to `ddtp`) and the command queue `cmdq` (already enabled), with `quarantine`
-    /// the kernel's empty second-stage table that quarantined devices translate through (soft-context id 0). `None` without memory.
+// ---------------------------------------------------------------------------------------------------------------------------
+// the split of the store (ODV4): the unit under `IOMMU`, a cell per domain under `IODOM`, and what both share with no lock
+
+/// The most domain slots a store has (the kernel's: 1,024 chunks of 64; a device id of the PCI host is below 2^16, and a domain is one device's).
+pub const MAX_SLOTS: u32 = 65_536;
+/// The cells of a chunk of the slot directory (`klock::iodir`): a chunk is published whole, under `IOMMU`, and never freed.
+pub const CHUNK: u32 = 64;
+
+/// A device reserved by `iodomain_create`'s first hold (P10): finished with [`Io::create_finish`] or given back with [`Io::create_undo`].
+#[derive(Debug)]
+#[must_use = "a reservation holds the device, a slot and a soft-context id: finish it or give it back"]
+pub struct Reserved {
+    device: u32,
+    slot: u32,
+    id: DomainId,
+    gscid: u16,
+    seed: u64,
+}
+
+/// What one `IODOM` lock protects (ODV4): the domain of a slot, or none. Opaque outside this module: only [`Io`]'s steps reach the domain.
+pub struct DomSlot(Option<FBox<Domain>>);
+
+impl DomSlot {
+    /// An empty slot.
+    pub const fn empty() -> DomSlot {
+        DomSlot(None)
+    }
+}
+
+impl Default for DomSlot {
+    fn default() -> Self {
+        DomSlot::empty()
+    }
+}
+
+/// A slot's lock (`IODOM`, one instance per slot: the kernel's is `klock::Spin` of class `Iodom`, instance the slot's index; the host's a
+/// `RefCell` or a model checker's mutex). The store takes it through this, and never two at once.
+pub trait DomLock {
+    type Guard<'a>: core::ops::DerefMut<Target = DomSlot>
+    where
+        Self: 'a;
+    fn lock(&self) -> Self::Guard<'_>;
+}
+
+/// One slot of the directory: its generation, read with no lock (a `DomainId` names its cell and is checked against it before the lock and
+/// again under it), and the domain under the slot's own lock. The generation changes only under that lock, when a domain leaves the slot.
+pub struct DomainCell<L> {
+    gen: AtomicU32,
+    dom: L,
+}
+
+impl<L> DomainCell<L> {
+    pub fn new(dom: L) -> DomainCell<L> {
+        DomainCell {
+            gen: AtomicU32::new(0),
+            dom,
+        }
+    }
+}
+
+/// The slots' directory (the kernel's is `klock::iodir`: chunks of [`CHUNK`] cells found through a top array of pointers, each stored with
+/// `Release` once and never freed): a slot's cell is found with no lock.
+pub trait DomDir {
+    type L: DomLock;
+    /// Slot `s`'s cell, if its chunk is published.
+    fn cell(&self, s: u32) -> Option<&DomainCell<Self::L>>;
+    /// Make sure slot `s`'s chunk is published (under `IOMMU`, by `iodomain_create`'s first hold): false without memory.
+    fn publish(&self, s: u32) -> bool;
+}
+
+/// The host's directory (the façade [`IoDomains`], the host tests): chunks made on first use, each cell's lock a `RefCell` (one thread of control:
+/// a second take of a slot panics, so a step that reached two domains is caught).
+pub struct HostDir {
+    chunks: Vec<core::cell::OnceCell<HostChunk>>,
+}
+
+/// A chunk of the host's directory.
+type HostChunk = Box<[DomainCell<HostLock>]>;
+
+/// The host's `IODOM`: a `RefCell` (one thread of control), with the host's order oracle told of each take (`kcore::order`: a domain's lock taken while
+/// `IOMMU` or `FRAME` is marked held panics, as the kernel's checker would).
+pub struct HostLock(core::cell::RefCell<DomSlot>);
+
+/// A hold of a host cell.
+pub struct HostGuard<'a> {
+    g: core::cell::RefMut<'a, DomSlot>,
+    _h: crate::order::Hold,
+}
+
+impl core::ops::Deref for HostGuard<'_> {
+    type Target = DomSlot;
+    fn deref(&self) -> &DomSlot {
+        &self.g
+    }
+}
+
+impl core::ops::DerefMut for HostGuard<'_> {
+    fn deref_mut(&mut self) -> &mut DomSlot {
+        &mut self.g
+    }
+}
+
+impl HostDir {
+    /// A directory of `slots` slots (rounded up to a chunk), none made.
+    pub fn new(slots: u32) -> Option<HostDir> {
+        let n = usize::try_from(slots.div_ceil(CHUNK)).ok()?;
+        let mut chunks = Vec::new();
+        chunks.try_reserve_exact(n).ok()?;
+        chunks.resize_with(n, core::cell::OnceCell::new);
+        Some(HostDir { chunks })
+    }
+}
+
+impl DomLock for HostLock {
+    type Guard<'a> = HostGuard<'a>;
+    fn lock(&self) -> Self::Guard<'_> {
+        crate::order::check_take(crate::order::After::Iodom);
+        HostGuard {
+            g: self.0.borrow_mut(),
+            _h: crate::order::hold(crate::order::After::Iodom),
+        }
+    }
+}
+
+impl DomDir for HostDir {
+    type L = HostLock;
+    fn cell(&self, s: u32) -> Option<&DomainCell<Self::L>> {
+        let c = self.chunks.get(usize::try_from(s / CHUNK).ok()?)?.get()?;
+        c.get(usize::try_from(s % CHUNK).ok()?)
+    }
+    fn publish(&self, s: u32) -> bool {
+        let Some(c) = usize::try_from(s / CHUNK)
+            .ok()
+            .and_then(|i| self.chunks.get(i))
+        else {
+            return false;
+        };
+        if c.get().is_some() {
+            return true;
+        }
+        // (fallible, as the kernel's chunk is: a failed allocation is the create's NO_MEMORY)
+        let mut v = Vec::new();
+        if v.try_reserve_exact(CHUNK as usize).is_err() {
+            return false;
+        }
+        v.extend(
+            (0..CHUNK)
+                .map(|_| DomainCell::new(HostLock(core::cell::RefCell::new(DomSlot::empty())))),
+        );
+        let _ = c.set(v.into_boxed_slice());
+        true
+    }
+}
+
+/// A word on a cache line of its own.
+#[repr(align(64))]
+struct Line(AtomicU64);
+
+/// What the unit and the domains share with no lock (ODV4): the count of commands pushed as the unit last published it (`PUSHED`), the most retired any
+/// waiter has seen, the counters `debug_stat` reads (each step adds to them, so a read takes no lock), the counts that say a destruction is unfinished, and
+/// the set of slots whose destruction the device worker is to finish.
+pub struct IoShared {
+    entries: u32,
+    /// `PUSHED`: the commands pushed, stored with `Release` (only when it changed) by the unit's holder before it lets `IOMMU` go after a submit, so after the
+    /// `cqt` write. A waiter loads it first (`Acquire`), then reads `cqh` ([`IoShared::fence_look`]). On a cache line of its own: every look loads it, and
+    /// the counters beside it are written by every map and unmap.
+    pushed: Line,
+    /// The most commands retired a waiter's look has seen (only grows): a step that checks a fence after the waiter saw it done needs no `IOMMU`
+    /// ([`Io::done`]); it is never above what the IOMMU retired.
+    seen: AtomicU64,
+    abandons: AtomicU64,
+    releasing: AtomicU64,
+    revoking: AtomicU64,
+    detaching: AtomicU64,
+    commands: AtomicU64,
+    fence_timeouts: AtomicU64,
+    holds_leaked: AtomicU64,
+    pages_leaked: AtomicU64,
+    tables_leaked: AtomicU64,
+    domains: AtomicU64,
+    slots: AtomicU64,
+    io_pages: AtomicU64,
+    vectors: AtomicU64,
+    vectors_leaked: AtomicU64,
+    strays: AtomicU64,
+    /// The slots whose destruction began under another lock (a handle close, a teardown) and that the device worker finishes (`next_detaching`).
+    dying: crate::deferred::PendingSet,
+}
+
+fn add(a: &AtomicU64, n: u64) {
+    if n != 0 {
+        a.fetch_add(n, Ordering::SeqCst);
+    }
+}
+
+fn sub(a: &AtomicU64, n: u64) {
+    if n != 0 {
+        // (a count never goes below nothing: a saturating subtraction by compare-and-swap)
+        let mut v = a.load(Ordering::SeqCst);
+        while let Err(now) =
+            a.compare_exchange_weak(v, v.saturating_sub(n), Ordering::SeqCst, Ordering::SeqCst)
+        {
+            v = now;
+        }
+    }
+}
+
+fn get(a: &AtomicU64) -> u64 {
+    a.load(Ordering::SeqCst)
+}
+
+impl IoShared {
+    /// The shared words of a unit whose command queue has `entries` slots, with room for `slots` domain slots.
+    pub fn new(entries: u32, slots: u32) -> IoShared {
+        // (sized for the unit's slots: `IoUnit::new` is given the same number, at most `MAX_SLOTS`)
+        let slots = slots.min(MAX_SLOTS);
+        IoShared {
+            entries,
+            pushed: Line(AtomicU64::new(0)),
+            seen: AtomicU64::new(0),
+            abandons: AtomicU64::new(0),
+            releasing: AtomicU64::new(0),
+            revoking: AtomicU64::new(0),
+            detaching: AtomicU64::new(0),
+            commands: AtomicU64::new(0),
+            fence_timeouts: AtomicU64::new(0),
+            holds_leaked: AtomicU64::new(0),
+            pages_leaked: AtomicU64::new(0),
+            tables_leaked: AtomicU64::new(0),
+            domains: AtomicU64::new(0),
+            slots: AtomicU64::new(0),
+            io_pages: AtomicU64::new(0),
+            vectors: AtomicU64::new(0),
+            vectors_leaked: AtomicU64::new(0),
+            strays: AtomicU64::new(0),
+            dying: crate::deferred::PendingSet::new(slots as usize),
+        }
+    }
+
+    /// A look at fence `t` with **no lock** (ODV4, IOMMU-SPEC 6.4): `PUSHED` loaded, then `head` (the caller reads `cqh` after a `fence r, i`), turned into the
+    /// commands retired (`iommucore::cmdq::seen`: never more than the IOMMU retired); done when that reaches the ticket. Not done: `cqcsr` is read and a queue
+    /// error is `Failed`; a head outside the ring is `Failed`. An unqueued ticket is `Unqueued` (queue it again under `IOMMU`).
+    pub fn fence_look(
+        &self,
+        t: Ticket,
+        head: impl FnOnce() -> u32,
+        cqcsr: impl FnOnce() -> u32,
+    ) -> Fence {
+        if t.0 == NO_TICKET {
+            return Fence::Unqueued;
+        }
+        #[cfg(feature = "fault-iommu-skip-inval")]
+        if t.0 == SKIPPED {
+            return Fence::Done;
+        }
+        let Some(s) =
+            iommucore::cmdq::seen(|| self.pushed.0.load(Ordering::Acquire), head, self.entries)
+        else {
+            return Fence::Failed;
+        };
+        if s >= t.0 {
+            self.seen.fetch_max(s, Ordering::SeqCst);
+            return Fence::Done;
+        }
+        if Cqcsr(cqcsr()).failed() {
+            Fence::Failed
+        } else {
+            Fence::Waiting
+        }
+    }
+
+    /// `PUSHED` as published now (a stamp of the queue's progress, with `cqh`: a full queue is tried again only once it moved).
+    pub fn pushed(&self) -> u64 {
+        self.pushed.0.load(Ordering::Acquire)
+    }
+
+    /// The counters (`debug_stat` 147, 156, 158 to 161), read with no lock; the unit's own (faults, the queue's stalls, the directory pages waiting) are 0
+    /// here ([`IoUnit::stats_into`] adds them).
+    pub fn stats(&self) -> IoStats {
+        IoStats {
+            commands: get(&self.commands),
+            fence_timeouts: get(&self.fence_timeouts),
+            holds_leaked: get(&self.holds_leaked),
+            pages_leaked: get(&self.pages_leaked),
+            tables_leaked: get(&self.tables_leaked),
+            domains: get(&self.domains),
+            slots: get(&self.slots),
+            io_pages: get(&self.io_pages),
+            vectors: get(&self.vectors),
+            vectors_leaked: get(&self.vectors_leaked),
+            strays: get(&self.strays),
+            ..IoStats::default()
+        }
+    }
+
+    /// Is a destruction begun and not ended: a domain still detaching (its fence not yet waited for, or waited for by another thread), a release under way with
+    /// no lock held, or a vector revoke whose fence nobody has completed? A caller that began one waits until this is false before it returns (IOMMU-SPEC 6.3,
+    /// 4.5). No lock: three counters.
+    pub fn unfinished(&self) -> bool {
+        get(&self.releasing) > 0 || get(&self.revoking) > 0 || get(&self.detaching) > 0
+    }
+
+    /// The release of a `Detached` from `destroy_complete` has ended (its `finish` ran).
+    pub fn destroy_released(&self) {
+        sub(&self.releasing, 1);
+    }
+
+    /// Stray bits a release found in interrupt files (`Detached::finish`), added to the count (`IoStats::strays`).
+    pub fn count_strays(&self, n: u64) {
+        add(&self.strays, n);
+    }
+}
+
+/// Where a device id stands in the unit's index (P10: a create reserves the device in its first hold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevSt {
+    /// A create's first hold reserved it; the domain is not attached yet (no fault reaches it).
+    Reserved,
+    Attached,
+    /// Its destruction began (`destroying_on`).
+    Detaching,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DevEntry {
+    device: u32,
+    id: DomainId,
+    st: DevSt,
+}
+
+/// The unit (ODV4: the state `IOMMU` protects, one instance per IOMMU): the device directory, the command queue, the quarantine's context, the soft-context ids,
+/// the slots' free list, the index from device id to domain, the leaked records and domains, the fault console's window and the generator that seeds each new
+/// domain's own. `IOMMU` is taken to submit commands, to write the directory, to allocate a soft-context id or a slot, for a fault record, and by an administrative
+/// read; never per poll of a fence and never per page.
+pub struct IoUnit {
+    ddt: Ddt,
+    cmdq: CmdQueue,
+    quarantine: TableRoot,
+    gscids: Vec<u64>,
+    /// Free slots (a slot whose generations are spent is never freed), and how many slots were made.
+    free: Vec<u32>,
+    made: u32,
+    max_slots: u32,
+    /// Device id to domain, sorted by device id (room reserved at create, an administrative call).
+    by_device: Vec<DevEntry>,
+    /// Records leaked by abandoned fences of domains that are gone: a list of lists, the heads linked through `left`.
+    leaked: Link,
+    leaked_domains: Option<FBox<Domain>>,
+    window_start: u64,
+    window_lines: u32,
+    /// The state of the generator each new domain's own treap generator is seeded from (secret, so no caller can choose addresses that unbalance a treap).
+    prio_state: u64,
+    /// Directory pages a failed `create` unlinked, freed once `dir_dead_ticket`'s fence (after a whole-directory invalidation) is done.
+    dir_dead: Chain,
+    dir_dead_ticket: Ticket,
+    /// `PUSHED` as this unit last stored it.
+    published: u64,
+    faults: u64,
+    faults_unprinted: u64,
+    last_fault: Option<(u32, u64, u16)>,
+    queue_stuck: u64,
+}
+
+/// The unit's lock and its registers as a step of [`Io`] reaches them: `IOMMU` (and the register page) taken at the first [`UnitAt::get`], let go by
+/// [`UnitAt::let_go`], which first publishes `PUSHED` ([`IoUnit::publish`]) if a submit moved it. The kernel's takes the lock; the host's are owned.
+pub trait UnitAt<R: Regs> {
+    fn get(&mut self) -> (&mut IoUnit, &mut R);
+    fn let_go(&mut self);
+}
+
+/// A unit with no lock (the façade's and the tests'): owned for the call, `PUSHED` published at each let-go as the kernel's is.
+pub struct Owned<'u, R: Regs> {
+    pub unit: &'u mut IoUnit,
+    pub regs: &'u mut R,
+    pub sh: &'u IoShared,
+}
+
+impl<R: Regs> UnitAt<R> for Owned<'_, R> {
+    fn get(&mut self) -> (&mut IoUnit, &mut R) {
+        (&mut *self.unit, &mut *self.regs)
+    }
+    fn let_go(&mut self) {
+        self.unit.publish(self.sh);
+    }
+}
+
+/// Registers for a step that submits nothing (the façade's steps that have no registers: a submit through them is a bug, and writes nowhere).
+pub struct NoRegs;
+
+impl Regs for NoRegs {
+    fn read32(&mut self, _offset: usize) -> u32 {
+        debug_assert!(false, "a store step with no registers read one");
+        0
+    }
+    fn write32(&mut self, _offset: usize, _value: u32) {
+        debug_assert!(false, "a store step with no registers wrote one");
+    }
+    fn read64(&mut self, _offset: usize) -> u64 {
+        debug_assert!(false, "a store step with no registers read one");
+        0
+    }
+    fn write64(&mut self, _offset: usize, _value: u64) {
+        debug_assert!(false, "a store step with no registers wrote one");
+    }
+}
+
+impl IoUnit {
+    /// The unit over the directory `ddt` (already written to `ddtp`) and the command queue `cmdq` (already enabled), with `quarantine` the kernel's empty
+    /// second-stage table that quarantined devices translate through (soft-context id 0), and room for `max_slots` domains. `None` without memory.
     ///
-    /// `seed` seeds the priorities of the mapping index (a treap): the kernel passes entropy, so the index's depth stays logarithmic in
-    /// expectation whatever addresses a driver keeps.
-    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the IOMMU's tables, built once at boot)
-    pub fn new(ddt: Ddt, cmdq: CmdQueue, quarantine: &Iopt, seed: u64) -> Option<IoDomains> {
+    /// `seed` seeds the generator each new domain's treap generator is seeded from: the kernel passes entropy.
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+    pub fn new(
+        ddt: Ddt,
+        cmdq: CmdQueue,
+        quarantine: &Iopt,
+        seed: u64,
+        max_slots: u32,
+    ) -> Option<IoUnit> {
         let quarantine = quarantine.context_root(u32::from(QUARANTINE_GSCID))?;
         let mut gscids = Vec::new();
         gscids.try_reserve_exact(1024).ok()?;
@@ -1425,104 +1827,52 @@ impl IoDomains {
         if let Some(w) = gscids.first_mut() {
             *w = 1 << QUARANTINE_GSCID;
         }
-        Some(IoDomains {
+        Some(IoUnit {
             ddt,
             cmdq,
             quarantine,
-            slots: Vec::new(),
-            free: Vec::new(),
             gscids,
+            free: Vec::new(),
+            made: 0,
+            max_slots: max_slots.min(MAX_SLOTS),
+            by_device: Vec::new(),
             leaked: None,
             leaked_domains: None,
-            abandons: 0,
-            releasing: 0,
-            revoking: 0,
-            stats: IoStats::default(),
             window_start: 0,
             window_lines: 0,
             prio_state: seed,
             dir_dead: Chain::default(),
             dir_dead_ticket: Ticket(NO_TICKET),
+            published: 0,
+            faults: 0,
+            faults_unprinted: 0,
+            last_fault: None,
+            queue_stuck: 0,
         })
     }
 
-    pub fn stats(&self) -> IoStats {
-        self.stats
+    /// The command queue's size (for [`IoShared::new`]).
+    pub fn entries(&self) -> u32 {
+        self.cmdq.entries()
     }
 
-    // ---- slots ----------------------------------------------------------------------------------------------------------
-
-    fn index_of(&self, d: DomainId) -> Option<usize> {
-        let i = usize::try_from((d.0 & 0xffff_ffff).checked_sub(1)?).ok()?;
-        let s = self.slots.get(i)?;
-        (s.dom.is_some() && u64::from(s.gen) == d.0 >> 32).then_some(i)
-    }
-
-    /// The physical address of domain `d`'s MSI page table (a test reads the entries the IOMMU walks, IOMMU7).
-    pub fn msi_root(&self, d: DomainId) -> Option<u64> {
-        Some(self.dom(d)?.msi.root())
-    }
-
-    fn dom(&self, d: DomainId) -> Option<&Domain> {
-        self.slots.get(self.index_of(d)?)?.dom.as_deref()
-    }
-
-    fn dom_mut(&mut self, d: DomainId) -> Option<&mut Domain> {
-        let i = self.index_of(d)?;
-        self.slots.get_mut(i)?.dom.as_deref_mut()
-    }
-
-    /// Room for one more domain: after `Ok`, `place` and `take` allocate nothing.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free.len() <= slots.len() (every free index is a slot)
-    fn reserve_slot(&mut self) -> Result<(), IoError> {
-        self.slots.try_reserve(1).map_err(|_| IoError::NoMemory)?;
-        let want = self.slots.len() + 1 - self.free.len();
-        self.free.try_reserve(want).map_err(|_| IoError::NoMemory)
-    }
-
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot indices are below 2^32 (the free list holds u32; domains are bounded by device ids)
-    fn place(&mut self, dom: FBox<Domain>) -> DomainId {
-        if let Some(i) = self.free.pop() {
-            if let Some(slot) = self.slots.get_mut(i as usize) {
-                slot.dom = Some(dom);
-                return DomainId((u64::from(slot.gen) << 32) | (u64::from(i) + 1));
-            }
+    /// Store `PUSHED` if a submit moved it since the last store (the holder's, before it lets `IOMMU` go: the stores are ordered by the lock, so the word only
+    /// grows).
+    pub fn publish(&mut self, sh: &IoShared) {
+        let t = self.cmdq.ticket();
+        if t != self.published {
+            self.published = t;
+            sh.pushed.0.store(t, Ordering::Release);
         }
-        self.slots.push(Slot {
-            gen: 0,
-            dom: Some(dom),
-        });
-        self.stats.slots = self.slots.len() as u64;
-        DomainId(self.slots.len() as u64)
     }
 
-    /// Take a domain out of its slot; the slot's next generation never matches the old id (a slot whose generations are spent is retired).
-    fn take(&mut self, i: usize) -> Option<FBox<Domain>> {
-        let slot = self.slots.get_mut(i)?;
-        let dom = slot.dom.take()?;
-        if slot.gen < u32::MAX {
-            slot.gen = slot.gen.wrapping_add(1);
-            if let Ok(i) = u32::try_from(i) {
-                // (the capacity was reserved when the slot was made: no allocation)
-                self.free.push(i);
-            }
-        }
-        self.stats.domains = self.stats.domains.saturating_sub(1);
-        Some(dom)
-    }
-
-    fn by_device(&self, device_id: u32) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|s| s.dom.as_ref().is_some_and(|d| d.device == device_id))
-    }
-
-    /// The live domain of a device (attached or detaching).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i is a slot index, below 2^32
-    pub fn domain_of(&self, device_id: u32) -> Option<DomainId> {
-        let i = self.by_device(device_id)?;
-        let s = self.slots.get(i)?;
-        Some(DomainId((u64::from(s.gen) << 32) | (i as u64 + 1)))
+    /// The unit's own counters added to `s` (faults, the queue's stalls, the directory pages waiting).
+    pub fn stats_into(&self, s: &mut IoStats) {
+        s.faults = self.faults;
+        s.faults_unprinted = self.faults_unprinted;
+        s.last_fault = self.last_fault;
+        s.queue_stuck = self.queue_stuck;
+        s.dir_pages_waiting = self.dir_dead.n;
     }
 
     #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // INVARIANT: w < 1024 and b < 64, so w * 64 + b < 65536
@@ -1543,6 +1893,50 @@ impl IoDomains {
         }
     }
 
+    fn entry(&self, device_id: u32) -> Result<usize, usize> {
+        self.by_device
+            .binary_search_by_key(&device_id, |e| e.device)
+    }
+
+    fn set_st(&mut self, device_id: u32, id: DomainId, st: DevSt) {
+        if let Ok(i) = self.entry(device_id) {
+            if let Some(e) = self.by_device.get_mut(i).filter(|e| e.id == id) {
+                e.st = st;
+            }
+        }
+    }
+
+    fn forget(&mut self, device_id: u32, id: DomainId) {
+        if let Ok(i) = self.entry(device_id) {
+            if self.by_device.get(i).is_some_and(|e| e.id == id) {
+                self.by_device.remove(i);
+            }
+        }
+    }
+
+    /// The live domain of a device (reserved by a create, attached or detaching).
+    pub fn domain_of(&self, device_id: u32) -> Option<DomainId> {
+        self.by_device
+            .get(self.entry(device_id).ok()?)
+            .map(|e| e.id)
+    }
+
+    /// Is the live domain of `device_id` one whose destruction has begun (so a new domain of the device waits for it, ODV1)?
+    pub fn destroying_on(&self, device_id: u32) -> bool {
+        self.entry(device_id)
+            .ok()
+            .and_then(|i| self.by_device.get(i))
+            .is_some_and(|e| e.st == DevSt::Detaching)
+    }
+
+    /// Give slot `s` back (its domain went: the generation moved on), unless its generations are spent (`gen` the slot's new one).
+    fn free_slot(&mut self, s: u32, gen: u32) {
+        if gen < u32::MAX {
+            // (the room was reserved when the slot was made: no allocation)
+            self.free.push(s);
+        }
+    }
+
     // ---- the command queue ----------------------------------------------------------------------------------------------
 
     /// Read the IOMMU's head; false if it is out of range (an IOMMU that misbehaves).
@@ -1551,6 +1945,7 @@ impl IoDomains {
         self.cmdq.completed(head).is_ok()
     }
 
+    /// Has the IOMMU passed `t`, as last read under the lock?
     fn done(&self, t: Ticket) -> bool {
         #[cfg(feature = "fault-iommu-skip-inval")]
         if t.0 == SKIPPED {
@@ -1559,17 +1954,23 @@ impl IoDomains {
         t.0 != NO_TICKET && self.cmdq.is_done(t.0)
     }
 
-    /// Queue `cmds` and a fence (with PR and PW) and tell the IOMMU; the fence's ticket. A queue without room for all of them (after
-    /// reading the head again) takes none, and the ticket says so (`poll` gives `Unqueued`): the waiter queues them again.
+    /// Queue `cmds` and a fence (with PR and PW) and tell the IOMMU; the fence's ticket. A queue without room for all of them (after reading the head
+    /// again) takes none, and the ticket says so (`Fence::Unqueued`): the waiter queues them again.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: outstanding < entries (one slot is always free), so the room is not negative; cmds has at most INVAL_PAGES + 2 commands
-    fn submit<M: PhysMem64, R: Regs>(&mut self, mem: &M, regs: &mut R, cmds: &[Command]) -> Ticket {
+    fn submit<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        cmds: &[Command],
+        sh: &IoShared,
+    ) -> Ticket {
         let Some(fence) = Command::iofence_c(None) else {
             return Ticket(NO_TICKET);
         };
         self.refresh(regs);
         let room = u64::from(self.cmdq.entries()) - 1 - self.cmdq.outstanding();
         if room < cmds.len() as u64 + 1 {
-            self.stats.queue_stuck = self.stats.queue_stuck.saturating_add(1);
+            self.queue_stuck = self.queue_stuck.saturating_add(1);
             return Ticket(NO_TICKET);
         }
         let mut tail = self.cmdq.tail();
@@ -1579,27 +1980,28 @@ impl IoDomains {
             }
         }
         regs.write32(regs::CQT, tail);
-        self.stats.commands = self.stats.commands.saturating_add(cmds.len() as u64 + 1);
+        add(&sh.commands, cmds.len() as u64 + 1);
         Ticket(self.cmdq.ticket())
     }
 
-    /// Queue the kernel's own commands (the boot invalidation, the self-test's) and a fence through the store's queue, the only
-    /// writer of the command queue: the fence's ticket, for `poll` (`Fence::Unqueued` when the queue had no room).
+    /// Queue the kernel's own commands (the boot invalidation, the self-test's) and a fence through the unit's queue, the only writer of the command queue: the
+    /// fence's ticket, for a look ([`IoShared::fence_look`], `Fence::Unqueued` when the queue had no room). Publish `PUSHED` before the lock goes.
     pub fn queue<M: PhysMem64, R: Regs>(
         &mut self,
         mem: &M,
         regs: &mut R,
         cmds: &[Command],
+        sh: &IoShared,
     ) -> Ticket {
-        self.submit(mem, regs, cmds)
+        self.submit(mem, regs, cmds, sh)
     }
 
-    /// The device directory, for the kernel's self-test (a context for a device id beyond every id a device has: no domain names it).
+    /// The device directory, for the kernel's self-test (a context for a device id beyond every id a device has: no domain names it) and its frame count.
     pub fn directory(&mut self) -> &mut Ddt {
         &mut self.ddt
     }
 
-    /// Poll a fence (no lock is held between polls; the kernel stops at `IOMMU_FENCE_BOUND`).
+    /// Poll a fence under the lock (exact: the head read now). The kernel's waits look with no lock ([`IoShared::fence_look`]); the host tests poll here.
     pub fn poll<R: Regs>(&mut self, regs: &mut R, t: Ticket) -> Fence {
         if t.0 == NO_TICKET {
             return Fence::Unqueued;
@@ -1621,37 +2023,6 @@ impl IoDomains {
         }
     }
 
-    // ---- create ---------------------------------------------------------------------------------------------------------
-
-    /// Queue the invalidation of the whole directory and a fence for the dead directory pages (a later fence covers earlier pages
-    /// too: fences complete in order). Allocates nothing; a full queue leaves the ticket unqueued for the next create to retry.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the counter is the chain's length, a count of frames
-    fn queue_dir_dead<M: PhysMem64, R: Regs>(&mut self, mem: &M, regs: &mut R) {
-        self.dir_dead_ticket = self.submit(mem, regs, &[Command::iodir_inval_ddt(None)]);
-        self.stats.dir_pages_waiting = self.dir_dead.n;
-    }
-
-    /// Free the dead directory pages once their fence is done (or queue it, if it found the queue full).
-    fn free_dir_dead<M: PhysMem64, R: Regs, F: TableFrames>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        frames: &mut F,
-    ) {
-        if self.dir_dead.n == 0 {
-            return;
-        }
-        if self.dir_dead_ticket.0 == NO_TICKET {
-            self.queue_dir_dead(mem, regs);
-            return;
-        }
-        self.refresh(regs);
-        if self.done(self.dir_dead_ticket) {
-            self.dir_dead.free_all(mem, frames);
-            self.stats.dir_pages_waiting = 0;
-        }
-    }
-
     /// The state of `device_id` in the directory.
     pub fn device_state<M: PhysMem64>(&self, mem: &M, device_id: u32) -> DeviceState {
         match self.ddt.get(mem, device_id) {
@@ -1661,759 +2032,67 @@ impl IoDomains {
         }
     }
 
-    /// A domain for `device_id`, paid for by `job` (the caller has charged `DOMAIN_BYTES` and holds a use for it: `charge_create`):
-    /// an empty page table, an empty MSI page table, the interrupt window reserved in the allocator, a soft-context id; the device's
-    /// context is written `translate` (from Unclaimed or Quarantined: one side of every change is a deny state) and the directory
-    /// invalidation and a fence are queued. On any error nothing is left behind and the device's state is unchanged.
-    pub fn create<M: PhysMem64, R: Regs, F: IoFrames>(
+    /// Queue the invalidation of the whole directory and a fence for the dead directory pages (a later fence covers earlier pages too: fences complete in
+    /// order). Allocates nothing; a full queue leaves the ticket unqueued for the next create to retry.
+    fn queue_dir_dead<M: PhysMem64, R: Regs>(&mut self, mem: &M, regs: &mut R, sh: &IoShared) {
+        self.dir_dead_ticket = self.submit(mem, regs, &[Command::iodir_inval_ddt(None)], sh);
+    }
+
+    /// Free the dead directory pages once their fence is done (or queue it, if it found the queue full).
+    fn free_dir_dead<M: PhysMem64, R: Regs, F: TableFrames>(
         &mut self,
         mem: &M,
         regs: &mut R,
         frames: &mut F,
-        device_id: u32,
-        job: JobId,
-    ) -> Result<(DomainId, Ticket), IoError> {
-        if device_id
-            .checked_shr(device_id_bits(self.ddt.levels(), self.ddt.format()))
-            .unwrap_or(0)
-            != 0
-        {
-            return Err(IoError::InvalidArgs);
+        sh: &IoShared,
+    ) {
+        if self.dir_dead.n == 0 {
+            return;
         }
-        if self.by_device(device_id).is_some() {
-            return Err(IoError::BadState);
+        if self.dir_dead_ticket.0 == NO_TICKET {
+            self.queue_dir_dead(mem, regs, sh);
+            return;
         }
-        self.free_dir_dead(mem, regs, frames);
-        self.reserve_slot()?;
-        let (dom, ctx_root, root, msi_pa) = self.build_domain(mem, frames, device_id, job)?;
-        self.attach_domain(mem, regs, frames, device_id, dom, (ctx_root, root, msi_pa))
+        self.refresh(regs);
+        if self.done(self.dir_dead_ticket) {
+            self.dir_dead.free_all(mem, frames);
+        }
     }
 
-    /// `create`'s new domain: its I/O address allocator, its tables (a root and an MSI page table), its lists and its GSCID, boxed. With the
-    /// context's root and the two frames to give back if the attach fails (each step of `create` a frame of its own: KT13).
-    #[allow(clippy::type_complexity)]
-    fn build_domain<M: PhysMem64, F: IoFrames>(
+    /// Keep a list of leaked records for good (a list of lists, linked through the heads' `left`: constant work).
+    fn leak_list(&mut self, mut head: FBox<Mapping>) {
+        head.left = self.leaked.take();
+        self.leaked = Some(head);
+    }
+
+    /// A record from the fault queue (7.1), the unit's half (one hold of `IOMMU`): counted; the domain of its device if one is attached (a quarantined, reserved
+    /// or detaching device's faults reach no ring); and whether the console line is due, at most `FAULT_LINES_PER_SECOND` per second of the `time` counter
+    /// (`now`, `freq` ticks a second). The record is stored by [`Io::fault_store`] under the domain's own lock after this hold ends (P19).
+    pub fn fault_lookup(
         &mut self,
-        mem: &M,
-        frames: &mut F,
-        device_id: u32,
-        job: JobId,
-    ) -> Result<(FBox<Domain>, TableRoot, u64, u64), IoError> {
-        let parts = domain_parts(mem, frames)?;
-        self.box_domain(frames, parts, device_id, job)
-    }
-
-    /// The second half of `build_domain`: the GSCID, the context's root, and the domain in its box (built in the box's own frame, not copied
-    /// through this one: KT13). On a failure the two frames of `parts` go back, then the rest of `parts` is dropped.
-    #[inline(never)]
-    fn box_domain<F: IoFrames>(
-        &mut self,
-        frames: &mut F,
-        parts: DomainParts,
-        device_id: u32,
-        job: JobId,
-    ) -> Result<(FBox<Domain>, TableRoot, u64, u64), IoError> {
-        let (root, msi_pa) = (parts.4, parts.5);
-        let undo_frames = |frames: &mut F| {
-            frames.free(msi_pa);
-            frames.free_root(root);
-        };
-        let Some(gscid) = self.alloc_gscid() else {
-            undo_frames(frames);
-            return Err(IoError::NoMemory);
-        };
-        let Some(ctx_root) = parts.1.context_root(u32::from(gscid)) else {
-            self.free_gscid(gscid);
-            undo_frames(frames);
-            return Err(IoError::NoMemory);
-        };
-        // (on a failure the closure, and the parts it holds, come back and are dropped last, as the unboxed domain was)
-        let dom = match FBox::try_new_with(move || {
-            let (iova, iopt, msi, (vectors, ring, files), _, _) = parts;
-            Domain {
-                device: device_id,
-                job,
-                state: State::Attached,
-                gscid,
-                iopt: Some(iopt),
-                msi,
-                iova,
-                live: None,
-                mappings: 0,
-                pending: None,
-                pending_n: 0,
-                pending_tables: 0,
-                leaked: None,
-                leaked_pages: 0,
-                tag: [0; 2],
-                claimed: false,
-                tables: 0,
-                io_pages: 0,
-                leaks: false,
-                ring,
-                ring_head: 0,
-                ring_len: 0,
-                dropped: 0,
-                added: 0,
-                destroy_ticket: NO_TICKET,
-                vectors,
-                files,
-                next: None,
-            }
-        }) {
-            Ok(d) => d,
-            Err(_) => {
-                self.free_gscid(gscid);
-                undo_frames(frames);
-                return Err(IoError::NoMemory);
-            }
-        };
-        Ok((dom, ctx_root, root, msi_pa))
-    }
-
-    /// `create`'s attach of `dom` to `device_id` in the directory, and the invalidations; on a failure everything `build_domain` made goes back.
-    fn attach_domain<M: PhysMem64, R: Regs, F: IoFrames>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        frames: &mut F,
-        device_id: u32,
-        dom: FBox<Domain>,
-        (ctx_root, root, msi_pa): (TableRoot, u64, u64),
-    ) -> Result<(DomainId, Ticket), IoError> {
-        let gscid = dom.gscid;
-        let undo_frames = |frames: &mut F| {
-            frames.free(msi_pa);
-            frames.free_root(root);
-        };
-        let was_quarantined = self.device_state(mem, device_id) == DeviceState::Quarantined;
-        // (a directory page the write links and then unlinks again on a failure may already be in the IOMMU's directory cache: it is
-        // freed only after a whole-directory invalidation and its fence, by a later create)
-        let before = self.dir_dead.n;
-        let mut df = Deferring {
-            mem,
-            frames,
-            chain: &mut self.dir_dead,
-            allocs: 0,
-        };
-        let set = self.ddt.set(
-            mem,
-            &mut df,
-            device_id,
-            &DeviceContext::translate(ctx_root, Some(&dom.msi)),
-        );
-        if set.is_err() {
-            drop(dom);
-            self.free_gscid(gscid);
-            undo_frames(frames);
-            if self.dir_dead.n > before {
-                self.queue_dir_dead(mem, regs);
-            }
-            return Err(IoError::NoMemory);
+        rec: &FaultRecord,
+        now: u64,
+        freq: u64,
+    ) -> (Option<DomainId>, bool) {
+        self.faults = self.faults.saturating_add(1);
+        self.last_fault = Some((rec.device_id, rec.iotval, rec.cause));
+        let domain = self
+            .entry(rec.device_id)
+            .ok()
+            .and_then(|i| self.by_device.get(i))
+            .filter(|e| e.st == DevSt::Attached)
+            .map(|e| e.id);
+        if now.saturating_sub(self.window_start) >= freq || now < self.window_start {
+            self.window_start = now;
+            self.window_lines = 0;
         }
-        // the context left behind: the directory entry, and (from quarantine) the shared empty table's soft context
-        let cmds = [
-            Command::iodir_inval_ddt(Some(device_id)),
-            Command::iotinval_gvma(QUARANTINE_GSCID, None),
-        ];
-        let n = if was_quarantined { 2 } else { 1 };
-        let ticket = self.submit(mem, regs, cmds.get(..n).unwrap_or(&cmds));
-        self.stats.domains = self.stats.domains.saturating_add(1);
-        Ok((self.place(dom), ticket))
-    }
-
-    /// The domain's job, while it is in the store. A `JobId` is an index that is reused once its job is freed, so the kernel does not
-    /// carry this across a lock release to charge later: it charges the job its domain *object* names, whose own use keeps the job
-    /// alive until the last handle and vector object are gone (IOMMU-SPEC 4.5; the use the store holds, `charge_create`'s, ends at
-    /// `Detached::finish`).
-    pub fn job_of(&self, d: DomainId) -> Option<JobId> {
-        Some(self.dom(d)?.job)
-    }
-
-    pub fn device_of(&self, d: DomainId) -> Option<u32> {
-        Some(self.dom(d)?.device)
-    }
-
-    /// The domain's soft-context id (for tests).
-    pub fn gscid_of(&self, d: DomainId) -> Option<u16> {
-        Some(self.dom(d)?.gscid)
-    }
-
-    /// Live mappings, pending ones and leaked ones of a domain.
-    pub fn counts(&self, d: DomainId) -> Option<(u64, u64, u64)> {
-        let dom = self.dom(d)?;
-        let len = |mut l: &Link| {
-            let mut n = 0u64;
-            while let Some(r) = l {
-                n = n.saturating_add(1);
-                l = &r.next;
-            }
-            n
-        };
-        Some((dom.mappings, len(&dom.pending), len(&dom.leaked)))
-    }
-
-    /// The domain's table frames (the root not counted, nor the frames detached onto records), and the pages of its live, pending and
-    /// leaked mappings (a leaked range stays taken and charged).
-    pub fn usage(&self, d: DomainId) -> Option<(u64, u64)> {
-        let dom = self.dom(d)?;
-        Some((dom.tables, dom.io_pages))
-    }
-
-    /// The live mapping at `io_address`: (pages, VMO, VMO page, access).
-    pub fn mapping_at(&self, d: DomainId, io_address: u64) -> Option<(u64, u64, u64, Access)> {
-        let m = find(&self.dom(d)?.live, io_address >> PAGE_SHIFT)?;
-        Some((m.pages, m.vmo, m.vmo_page, m.access))
-    }
-
-    // ---- map ------------------------------------------------------------------------------------------------------------
-
-    /// Map the record's VMO pages, whose frames are `pfns` (from `retain_for_io`, whose hold the record now owns), at the lowest free
-    /// range of the domain's window, with the record's access: every step of [`IoDomains::map_begin`] and [`IoDomains::map_step`] in
-    /// one call (the host tests' single critical section; the kernel takes `IOMMU` once per step). Table frames come from `frames`
-    /// (prepaid by `charge_map`). Queues the invalidation of the range and a fence: the caller waits, and on a failed fence unmaps
-    /// again (4.3).
-    pub fn map<M: PhysMem64, R: Regs, F: TableFrames>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        frames: &mut F,
-        d: DomainId,
-        rec: Record,
-        pfns: &[Pfn],
-    ) -> Result<Mapped, MapFailed> {
-        if rec.0.pages == 0 || pfns.len() as u64 != rec.0.pages {
-            return Err(MapFailed::Refused(IoError::InvalidArgs, rec));
-        }
-        let mut cur = self.map_begin(d, rec)?;
-        loop {
-            let chunk = cur.chunk_of(pfns);
-            match self.map_step(mem, regs, frames, cur, chunk) {
-                MapStep::More(c) => cur = c,
-                MapStep::Done(m) => return Ok(m),
-                MapStep::Failed(f) => return Err(f),
-            }
-        }
-    }
-
-    /// The first hold of a map (OD168 point a): reserve the lowest free range of the record's length in the domain's window. The range
-    /// stays reserved (never handed out) through the steps; the record is not published until the last one. Allocates nothing.
-    pub fn map_begin(&mut self, d: DomainId, rec: Record) -> Result<MapCursor, MapFailed> {
-        let mut rec = rec.0;
-        let n = rec.pages;
-        if n == 0 {
-            return Err(MapFailed::Refused(IoError::InvalidArgs, Record(rec)));
-        }
-        let prio = next_prio(&mut self.prio_state);
-        let Some(dom) = self
-            .dom_mut(d)
-            .filter(|x| x.state == State::Attached && x.iopt.is_some())
-        else {
-            return Err(MapFailed::Refused(IoError::BadState, Record(rec)));
-        };
-        let job = dom.job;
-        let Some(page) = dom.iova.alloc(n) else {
-            return Err(MapFailed::Refused(IoError::NoMemory, Record(rec)));
-        };
-        rec.page = page;
-        rec.cleared = 0;
-        rec.prio = prio;
-        Ok(MapCursor {
-            domain: d,
-            job,
-            rec,
-            written: 0,
-            allocs: 0,
-            back: None,
-            abandons: self.abandons,
-        })
-    }
-
-    /// One more step of a map, one hold of `IOMMU` (OD168 points a and c): write the leaves of the next `RANGE_STEP` pages, whose
-    /// frames are `pfns` (`MapCursor::next_frames` says which: the caller reads them under `VMO` between steps), or, once the map is
-    /// failing, clear `RANGE_STEP` of the leaves it wrote. The last write publishes the record and queues the invalidation and the
-    /// fence (`Done`). A domain marked destroyed since the last step makes the map roll back its own leaves and fail with BAD_STATE;
-    /// a table frame that cannot be allocated, with NO_MEMORY. A finished roll-back is an unmap (`MapFailed::RolledBack`: its
-    /// fence is waited for and completed like one); a domain whose destruction has completed meanwhile took the leaves with its
-    /// tables after its own fence, and the record comes back at once (`MapFailed::Dropped`). A destruction never waits for a map.
-    pub fn map_step<M: PhysMem64, R: Regs, F: TableFrames>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        frames: &mut F,
-        mut cur: MapCursor,
-        pfns: &[Pfn],
-    ) -> MapStep {
-        // (each part a frame of its own: KT13)
-        let Some(dom) = self.dom_mut(cur.domain) else {
-            return self.map_gone(cur);
-        };
-        if dom.state != State::Attached && cur.back.is_none() {
-            cur.back = Some(IoError::BadState);
-            cur.rec.cleared = 0;
-        }
-        if dom.iopt.is_none() {
-            // (not reached: a domain in the store keeps its table until its destruction completes)
-            cur.back.get_or_insert(IoError::BadState);
-            return MapStep::More(cur);
-        }
-        if cur.back.is_none() {
-            self.map_write(mem, regs, frames, cur, pfns)
+        let print = self.window_lines < FAULT_LINES_PER_SECOND;
+        if print {
+            self.window_lines = self.window_lines.saturating_add(1);
         } else {
-            self.map_back(mem, regs, cur)
+            self.faults_unprinted = self.faults_unprinted.saturating_add(1);
         }
-    }
-
-    /// A map step's writes (`map_leaves`), and the publication after the last.
-    #[inline(never)]
-    fn map_write<M: PhysMem64, R: Regs, F: TableFrames>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        frames: &mut F,
-        cur: MapCursor,
-        pfns: &[Pfn],
-    ) -> MapStep {
-        let Some(dom) = self.dom_mut(cur.domain) else {
-            return self.map_gone(cur); // (not reached: `map_step` found it)
-        };
-        match map_leaves(dom, mem, frames, cur, pfns) {
-            Ok(c) => MapStep::More(c),
-            Err((page, n, gscid, tables)) => self.map_published(mem, regs, page, n, gscid, tables),
-        }
-    }
-
-    /// A map step's roll-back (`unmap_leaves`), and the pending unmap after its last.
-    #[inline(never)]
-    fn map_back<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        cur: MapCursor,
-    ) -> MapStep {
-        let Some(dom) = self.dom_mut(cur.domain) else {
-            return self.map_gone(cur); // (not reached: `map_step` found it)
-        };
-        match unmap_leaves(dom, mem, cur) {
-            Ok(c) => MapStep::More(c),
-            Err((cur, gscid)) => self.map_rolled_back(mem, regs, cur, gscid),
-        }
-    }
-
-    /// A map step that found its domain gone (`map_step`).
-    #[inline(never)]
-    fn map_gone(&mut self, cur: MapCursor) -> MapStep {
-        let tables = cur.allocs;
-        if self.abandons != cur.abandons {
-            // a destruction was abandoned since the map began, perhaps this domain's: its tables may still be walked, so the
-            // record keeps its hold for good (counted as leaked, IO8). Only an IOMMU that has stopped completing fences gets here.
-            let rec = cur.rec;
-            let s = &mut self.stats;
-            s.holds_leaked = s.holds_leaked.saturating_add(1);
-            s.pages_leaked = s.pages_leaked.saturating_add(rec.pages);
-            s.tables_leaked = s.tables_leaked.saturating_add(rec.chain.n);
-            self.leak_list(rec);
-            return MapStep::Failed(MapFailed::Leaked { tables });
-        }
-        // the destruction completed: its fence covered every leaf this map wrote, and its tables went with it
-        MapStep::Failed(MapFailed::Dropped {
-            released: Released {
-                rec: cur.rec,
-                job: cur.job,
-            },
-            tables,
-        })
-    }
-
-    /// The last write of a map (`map_leaves` published its record): the store's count, and the invalidation of the range and its fence queued.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: io_pages counts the pages of the domains' mappings
-    #[inline(never)]
-    fn map_published<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        page: u64,
-        n: u64,
-        gscid: u16,
-        tables: u64,
-    ) -> MapStep {
-        self.stats.io_pages += n;
-        let (cmds, k) = inval_range(gscid, page, n);
-        let ticket = self.submit(mem, regs, cmds.get(..k).unwrap_or(&cmds));
-        MapStep::Done(Mapped {
-            iova: page << PAGE_SHIFT,
-            ticket,
-            tables,
-        })
-    }
-
-    /// The end of a map's roll-back (`unmap_leaves` cleared every leaf it wrote, and its range is pending): the roll-back is an unmap (4.3, 6.1):
-    /// the record waits in the pending list for the fence queued here.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: io_pages counts the pages of the domains' mappings
-    #[inline(never)]
-    fn map_rolled_back<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        cur: MapCursor,
-        gscid: u16,
-    ) -> MapStep {
-        let (page, n) = (cur.rec.page, cur.rec.pages);
-        let error = cur.back.unwrap_or(IoError::NoMemory);
-        let tables = cur.allocs;
-        let mut rec = cur.rec;
-        rec.cleared = rec.pages;
-        let (cmds, k) = inval_for(gscid, &rec);
-        let ticket = self.submit(mem, regs, cmds.get(..k).unwrap_or(&cmds));
-        rec.ticket = ticket.0;
-        self.stats.io_pages += n;
-        if let Some(dom) = self.dom_mut(cur.domain) {
-            dom.push_pending(rec);
-        }
-        MapStep::Failed(MapFailed::RolledBack {
-            pending: Pending {
-                domain: cur.domain,
-                page,
-                ticket,
-            },
-            tables,
-            error,
-        })
-    }
-
-    // ---- queueing again (a fence that found the queue full: `Fence::Unqueued`) ----------------------------------------------
-
-    /// Queue `cmds` again for a waiter whose ticket is unqueued: the new ticket, or `None` if the queue is still full.
-    fn requeue(
-        &mut self,
-        mem: &impl PhysMem64,
-        regs: &mut impl Regs,
-        cmds: &[Command],
-    ) -> Option<Ticket> {
-        let t = self.submit(mem, regs, cmds);
-        (t.0 != NO_TICKET).then_some(t)
-    }
-
-    /// Queue a create's commands again (`t` is its ticket, updated). `Done` if the domain is gone (nothing is left to wait for).
-    pub fn requeue_create<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        d: DomainId,
-        t: &mut Ticket,
-    ) -> Fence {
-        if t.0 != NO_TICKET {
-            return Fence::Waiting;
-        }
-        let Some(device) = self.dom(d).map(|x| x.device) else {
-            return Fence::Done;
-        };
-        let cmds = [
-            Command::iodir_inval_ddt(Some(device)),
-            Command::iotinval_gvma(QUARANTINE_GSCID, None),
-        ];
-        match self.requeue(mem, regs, &cmds) {
-            Some(n) => {
-                *t = n;
-                Fence::Waiting
-            }
-            None => Fence::Unqueued,
-        }
-    }
-
-    /// Queue a map's commands again (`m.ticket` updated). `Done` if the mapping is no longer live (an unmap or the domain's destruction
-    /// has its own fence).
-    pub fn requeue_map<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        d: DomainId,
-        m: &mut Mapped,
-    ) -> Fence {
-        if m.ticket.0 != NO_TICKET {
-            return Fence::Waiting;
-        }
-        let Some((gscid, page, pages)) = self
-            .dom(d)
-            .filter(|x| x.state == State::Attached)
-            .and_then(|x| Some((x.gscid, find(&x.live, m.iova >> PAGE_SHIFT)?)))
-            .map(|(g, r)| (g, r.page, r.pages))
-        else {
-            return Fence::Done;
-        };
-        let (cmds, k) = inval_range(gscid, page, pages);
-        match self.requeue(mem, regs, cmds.get(..k).unwrap_or(&cmds)) {
-            Some(n) => {
-                m.ticket = n;
-                Fence::Waiting
-            }
-            None => Fence::Unqueued,
-        }
-    }
-
-    /// Queue an unmap's (or a roll-back's) commands again (`p`'s ticket and its record's updated). `Done` if the record is no longer
-    /// pending (the domain's destruction took it: `complete` then gives `Ok(None)`).
-    pub fn requeue_unmap<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        p: &mut Pending,
-    ) -> Fence {
-        if p.ticket.0 != NO_TICKET {
-            return Fence::Waiting;
-        }
-        let Some(dom) = self.dom_mut(p.domain) else {
-            return Fence::Done;
-        };
-        let gscid = dom.gscid;
-        let (page, ticket) = (p.page, p.ticket.0);
-        let Some(rec) = find_list_mut(&mut dom.pending, |m| {
-            m.page == page && m.ticket == ticket && m.cleared == m.pages
-        }) else {
-            return Fence::Done;
-        };
-        let (cmds, k) = inval_for(gscid, rec);
-        let Some(n) = self.requeue(mem, regs, cmds.get(..k).unwrap_or(&cmds)) else {
-            return Fence::Unqueued;
-        };
-        if let Some(rec) = self.dom_mut(p.domain).and_then(|dom| {
-            find_list_mut(&mut dom.pending, |m| {
-                m.page == page && m.ticket == ticket && m.cleared == m.pages
-            })
-        }) {
-            rec.ticket = n.0;
-        }
-        p.ticket = n;
-        Fence::Waiting
-    }
-
-    /// Queue a destruction's commands again (`x`'s ticket and the domain's updated). `Done` if there is no such destruction any more.
-    pub fn requeue_destroy<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        x: &mut Destroying,
-    ) -> Fence {
-        if x.ticket.0 != NO_TICKET {
-            return Fence::Waiting;
-        }
-        let Some((device, gscid)) = self
-            .dom(x.domain)
-            .filter(|dom| dom.state == State::Detaching && dom.destroy_ticket == NO_TICKET)
-            .map(|dom| (dom.device, dom.gscid))
-        else {
-            return Fence::Done;
-        };
-        let cmds = [
-            Command::iodir_inval_ddt(Some(device)),
-            Command::iotinval_gvma(gscid, None),
-        ];
-        let Some(n) = self.requeue(mem, regs, &cmds) else {
-            return Fence::Unqueued;
-        };
-        if let Some(dom) = self.dom_mut(x.domain) {
-            dom.destroy_ticket = n.0;
-        }
-        x.ticket = n;
-        Fence::Waiting
-    }
-
-    // ---- unmap ----------------------------------------------------------------------------------------------------------
-
-    /// 6.1 step 1 in one call: every step of [`IoDomains::unmap_begin`] and [`IoDomains::unmap_step`] (the host tests' single critical
-    /// section; the kernel takes `IOMMU` once per step). Allocates nothing; the table frames the unmap emptied go onto the record's
-    /// chain.
-    pub fn unmap<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        d: DomainId,
-        io_address: u64,
-        pages: u64,
-    ) -> Result<Pending, IoError> {
-        let mut u = self.unmap_begin(d, io_address, pages)?;
-        loop {
-            match self.unmap_step(mem, regs, u) {
-                UnmapStep::More(n) => u = n,
-                UnmapStep::Queued(p) => return Ok(p),
-                // (not reached: nothing can destroy the domain inside one call)
-                UnmapStep::Taken => return Err(IoError::BadState),
-            }
-        }
-    }
-
-    /// The first hold of an unmap (6.1 step 1, OD168): exactly one live mapping leaves the index (no later call can name it), its range
-    /// becomes pending (never handed out until `complete`) and its record joins the pending list, its leaves still to clear. Allocates
-    /// nothing.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: mappings counts the index's records, and one is removed
-    pub fn unmap_begin(
-        &mut self,
-        d: DomainId,
-        io_address: u64,
-        pages: u64,
-    ) -> Result<Unmapping, IoError> {
-        let dom = self
-            .dom_mut(d)
-            .filter(|x| x.state == State::Attached)
-            .ok_or(IoError::BadState)?;
-        if io_address & (PAGE_SIZE - 1) != 0 {
-            return Err(IoError::InvalidArgs);
-        }
-        let page = io_address >> PAGE_SHIFT;
-        if find(&dom.live, page).is_none_or(|m| m.pages != pages) {
-            return Err(IoError::InvalidArgs);
-        }
-        let Some(mut rec) = remove(&mut dom.live, page) else {
-            return Err(IoError::InvalidArgs);
-        };
-        dom.mappings -= 1;
-        if dom.iova.release(page, pages).is_err() {
-            debug_assert!(false, "a live mapping's range is live in the allocator");
-        }
-        rec.cleared = 0;
-        rec.ticket = NO_TICKET;
-        dom.push_pending(rec);
-        Ok(Unmapping { domain: d, page })
-    }
-
-    /// One more hold of an unmap: clear the next `RANGE_STEP` leaves; after the last, queue the invalidation (page-wise, or of the whole
-    /// soft context if a table frame was freed: OD169) and a fence (`Queued`). A domain whose destruction has begun takes the record
-    /// as it is (`Taken`, OD170: the unmap is OK, the destruction's fence covers its leaves and its completion releases the record).
-    /// Allocates nothing.
-    pub fn unmap_step<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        u: Unmapping,
-    ) -> UnmapStep {
-        let Some(dom) = self
-            .dom_mut(u.domain)
-            .filter(|x| x.state == State::Attached)
-        else {
-            return UnmapStep::Taken;
-        };
-        match unmap_rec_step(dom, mem, u.page) {
-            // (not reached: only the destruction takes a pending record before its fence)
-            None => UnmapStep::Taken,
-            Some(None) => UnmapStep::More(u),
-            Some(Some((cmds, n))) => self.unmap_queue(mem, regs, u, &cmds, n),
-        }
-    }
-
-    /// The end of an unmap (`unmap_step`, every leaf clear): queue the invalidation `cmds[..n]` and a fence, whose ticket the record takes. A
-    /// frame of its own (KT13).
-    #[inline(never)]
-    fn unmap_queue<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        u: Unmapping,
-        cmds: &[Command; INVAL_PAGES],
-        n: usize,
-    ) -> UnmapStep {
-        #[cfg(not(feature = "fault-iommu-skip-inval"))]
-        let ticket = self.submit(mem, regs, cmds.get(..n).unwrap_or(cmds));
-        // (the negative control: the leaves are clear but nothing is invalidated and no fence is waited for)
-        #[cfg(feature = "fault-iommu-skip-inval")]
-        let ticket = {
-            let _ = (regs, cmds, n);
-            Ticket(SKIPPED)
-        };
-        if let Some(rec) = self.dom_mut(u.domain).and_then(|dom| {
-            find_list_mut(&mut dom.pending, |m| {
-                m.page == u.page && m.ticket == NO_TICKET
-            })
-        }) {
-            rec.ticket = ticket.0;
-        }
-        UnmapStep::Queued(Pending {
-            domain: u.domain,
-            page: u.page,
-            ticket,
-        })
-    }
-
-    /// The pending record of `p`, once its leaves are all clear.
-    fn is_pending(p: &Pending) -> impl Fn(&Mapping) -> bool + '_ {
-        move |m: &Mapping| m.page == p.page && m.ticket == p.ticket.0 && m.cleared == m.pages
-    }
-
-    /// 6.1 step 3, once the fence has completed: the range becomes free and the record leaves the domain, to be settled by the caller
-    /// with no lock held (step 4). `Ok(None)` when the domain's destruction already took the record (its own fence covered it).
-    /// `NotDone` before the fence.
-    pub fn complete(&mut self, p: &Pending) -> Result<Option<Released>, IoError> {
-        let done = self.done(p.ticket);
-        let Some(dom) = self.dom_mut(p.domain) else {
-            return Ok(None);
-        };
-        if !find_list(&dom.pending, Self::is_pending(p)) {
-            return Ok(None);
-        }
-        if !done {
-            return Err(IoError::NotDone);
-        }
-        let Some(rec) = dom.unlink_pending(Self::is_pending(p)) else {
-            return Ok(None);
-        };
-        if dom.iova.complete(rec.page, rec.pages).is_err() {
-            debug_assert!(false, "a pending record's range is pending");
-        }
-        dom.io_pages = dom.io_pages.saturating_sub(rec.pages);
-        let job = dom.job;
-        self.stats.io_pages = self.stats.io_pages.saturating_sub(rec.pages);
-        Ok(Some(Released { rec, job }))
-    }
-
-    /// The fence of `p` will not complete (6.4): the record, with its hold and its detached tables, goes to the leaked list and is never
-    /// released; its range stays pending for the life of the domain; its charges stay. Counted. False if there was nothing to abandon.
-    pub fn abandon(&mut self, p: &Pending) -> bool {
-        let Some(dom) = self.dom_mut(p.domain) else {
-            return false;
-        };
-        let Some(rec) = dom.unlink_pending(Self::is_pending(p)) else {
-            return false;
-        };
-        dom.leaks = true;
-        let (pages, tables) = (rec.pages, rec.chain.n);
-        dom.leaked_pages = dom.leaked_pages.saturating_add(pages);
-        push(&mut dom.leaked, rec);
-        let s = &mut self.stats;
-        s.io_pages = s.io_pages.saturating_sub(pages);
-        s.fence_timeouts = s.fence_timeouts.saturating_add(1);
-        s.holds_leaked = s.holds_leaked.saturating_add(1);
-        s.pages_leaked = s.pages_leaked.saturating_add(pages);
-        s.tables_leaked = s.tables_leaked.saturating_add(tables);
-        true
-    }
-
-    // ---- destroy --------------------------------------------------------------------------------------------------------
-
-    /// 6.3 step 1: refuse new maps, write the device's context to the quarantine state, queue the directory invalidation, the
-    /// invalidation of the domain's whole soft context (its translations and MSI entries) and a fence. `None` if the domain is already
-    /// being destroyed or gone (destroying a destroyed domain does nothing). Allocates nothing.
-    pub fn destroy<M: PhysMem64, R: Regs>(
-        &mut self,
-        mem: &M,
-        regs: &mut R,
-        d: DomainId,
-    ) -> Option<Destroying> {
-        let dom = self.dom_mut(d).filter(|x| x.state == State::Attached)?;
-        dom.state = State::Detaching;
-        let (device, gscid) = (dom.device, dom.gscid);
-        self.quarantine_device(mem, device);
-        // 10.6 step 2: every vector's enable bit is cleared (nothing more is noticed); the whole-context invalidation drops its entries
-        if let Some(dom) = self.dom(d) {
-            disable_vectors(dom, mem);
-        }
-        let cmds = [
-            Command::iodir_inval_ddt(Some(device)),
-            Command::iotinval_gvma(gscid, None),
-        ];
-        let ticket = self.submit(mem, regs, &cmds);
-        if let Some(dom) = self.dom_mut(d) {
-            dom.destroy_ticket = ticket.0;
-        }
-        Some(Destroying { domain: d, ticket })
+        (domain, print)
     }
 
     /// `destroy`'s write of the device's context to the quarantine state (a frame of its own: KT13).
@@ -2436,184 +2115,1933 @@ impl IoDomains {
         debug_assert_eq!(chain.n, 0, "a quarantine write freed no directory page");
     }
 
-    /// 6.3 steps 2 to 4, once the fence has completed (IOMMU7 retires the domain's interrupt identities before this): the domain leaves
-    /// the store with every table frame and its mappings (live, pending ones whose waiters have not completed them, and ones being
-    /// unmapped in steps: this fence covers them all), and its soft-context id is free again. Mappings whose own fence was abandoned
-    /// stay leaked. Constant work: the tables and the records are released by the caller from the [`Detached`] with no lock held, a
-    /// step at a time (OD168). `NotDone` before the fence; `Ok(None)` if there is nothing (another caller completed or abandoned it).
-    /// Allocates nothing.
+    /// `create`'s first hold (P10): the device's id checked and **reserved** in the index (a second create for it is refused here), a slot (its chunk published
+    /// if need be), a soft-context id and the new domain's treap seed. On a failure nothing is kept.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: made < max_slots <= 2^16 when a slot is made
+    fn reserve<D: DomDir, M: PhysMem64, R: Regs, F: TableFrames>(
+        &mut self,
+        dir: &D,
+        sh: &IoShared,
+        (mem, regs, frames): (&M, &mut R, &mut F),
+        device_id: u32,
+    ) -> Result<(u32, DomainId, u16, u64), IoError> {
+        if device_id
+            .checked_shr(device_id_bits(self.ddt.levels(), self.ddt.format()))
+            .unwrap_or(0)
+            != 0
+        {
+            return Err(IoError::InvalidArgs);
+        }
+        let Err(at) = self.entry(device_id) else {
+            return Err(IoError::BadState);
+        };
+        self.free_dir_dead(mem, regs, frames, sh);
+        self.by_device
+            .try_reserve(1)
+            .map_err(|_| IoError::NoMemory)?;
+        let s = match self.free.pop() {
+            Some(s) => s,
+            None => {
+                if self.made >= self.max_slots {
+                    return Err(IoError::NoMemory);
+                }
+                let s = self.made;
+                // (room for every slot's free entry, the new one included, so a later free allocates nothing: IOMMU-SPEC 6.5)
+                let want = (self.made as usize)
+                    .saturating_add(1)
+                    .saturating_sub(self.free.len());
+                if self.free.try_reserve(want).is_err() || !dir.publish(s) {
+                    return Err(IoError::NoMemory);
+                }
+                self.made += 1;
+                sh.slots.store(u64::from(self.made), Ordering::SeqCst);
+                s
+            }
+        };
+        let Some(gscid) = self.alloc_gscid() else {
+            self.free.push(s);
+            return Err(IoError::NoMemory);
+        };
+        let gen = dir.cell(s).map_or(0, |c| c.gen.load(Ordering::Acquire));
+        let id = DomainId((u64::from(gen) << 32) | (u64::from(s) + 1));
+        self.by_device.insert(
+            at,
+            DevEntry {
+                device: device_id,
+                id,
+                st: DevSt::Reserved,
+            },
+        );
+        Ok((s, id, gscid, next_prio(&mut self.prio_state)))
+    }
+
+    /// Undo `reserve` (a create that failed before its domain was attached): the reservation, the slot and the soft-context id, in one hold.
+    fn unreserve(&mut self, device_id: u32, id: DomainId, s: u32, gscid: u16) {
+        self.forget(device_id, id);
+        self.free.push(s);
+        self.free_gscid(gscid);
+    }
+}
+
+impl Drop for IoUnit {
+    fn drop(&mut self) {
+        // (only the host tests drop a unit; long lists are dropped one record at a time, never by recursion)
+        while let Some(mut head) = self.leaked.take() {
+            self.leaked = head.left.take();
+            let mut l = Some(head);
+            drop_list(&mut l);
+        }
+        while let Some(mut d) = self.leaked_domains.take() {
+            self.leaked_domains = d.next.take();
+        }
+    }
+}
+
+impl Drop for Domain {
+    fn drop(&mut self) {
+        // (a long list is dropped one record at a time, never by recursion: a domain dropped with its records, the host tests' or a leaked one)
+        drop_list(&mut self.pending);
+        drop_list(&mut self.leaked);
+        let mut l = None;
+        flatten(self.live.take(), &mut l);
+        drop_list(&mut l);
+    }
+}
+
+/// The store as a step sees it (ODV4): the slots' directory and the shared words (no lock), and the unit's lock as `unit` reaches it. Each method is **one hold
+/// of its domain's `IODOM`** (with `IOMMU` taken inside it only to submit or for the unit's own state), or one hold of `IOMMU` alone for a unit step; nothing
+/// is held when a method returns, and a method never takes two domains' locks.
+pub struct Io<'a, D: DomDir, R: Regs> {
+    pub dir: &'a D,
+    pub sh: &'a IoShared,
+    pub unit: &'a mut dyn UnitAt<R>,
+}
+
+/// What a step under a domain's lock reaches besides the domain: the unit (taken at the first reach) and the shared words.
+struct Ctx<'c, R: Regs> {
+    unit: &'c mut dyn UnitAt<R>,
+    sh: &'c IoShared,
+}
+
+impl<R: Regs> Ctx<'_, R> {
+    fn submit<M: PhysMem64>(&mut self, mem: &M, cmds: &[Command]) -> Ticket {
+        let (u, r) = self.unit.get();
+        u.submit(mem, r, cmds, self.sh)
+    }
+
+    /// Has the IOMMU passed `t`? A waiter that saw it done with no lock has left the count behind it, so this takes no `IOMMU` then; otherwise the unit's
+    /// own reading (exact as of its last read under the lock).
+    fn done(&mut self, t: Ticket) -> bool {
+        #[cfg(feature = "fault-iommu-skip-inval")]
+        if t.0 == SKIPPED {
+            return true;
+        }
+        if t.0 == NO_TICKET {
+            return false;
+        }
+        get(&self.sh.seen) >= t.0 || self.unit.get().0.done(t)
+    }
+}
+
+impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
+    /// Domain `d`'s cell, if its slot's generation is still `d`'s (no lock).
+    fn cell(&self, d: DomainId) -> Option<(u32, &'a DomainCell<D::L>)> {
+        let s = u32::try_from((d.0 & 0xffff_ffff).checked_sub(1)?).ok()?;
+        let c = self.dir.cell(s)?;
+        (u64::from(c.gen.load(Ordering::Acquire)) == d.0 >> 32).then_some((s, c))
+    }
+
+    /// One hold of `IODOM(d)`: `f` on the domain if it is still `d`'s, with the unit reachable inside; the unit is let go before the domain's lock. `Err(a)`
+    /// when the domain is gone.
+    fn with<A, T>(
+        &mut self,
+        d: DomainId,
+        a: A,
+        f: impl FnOnce(&mut Domain, &mut Ctx<'_, R>, A) -> T,
+    ) -> Result<T, A> {
+        let Some((_, cell)) = self.cell(d) else {
+            return Err(a);
+        };
+        let mut g = cell.dom.lock();
+        if u64::from(cell.gen.load(Ordering::Relaxed)) != d.0 >> 32 {
+            return Err(a);
+        }
+        let Some(dom) = g.0.as_deref_mut() else {
+            return Err(a);
+        };
+        let mut cx = Ctx {
+            unit: &mut *self.unit,
+            sh: self.sh,
+        };
+        let r = f(dom, &mut cx, a);
+        self.unit.let_go();
+        drop(g);
+        Ok(r)
+    }
+
+    /// [`Io::with`] for a step that reads.
+    fn read<T>(&mut self, d: DomainId, f: impl FnOnce(&Domain) -> T) -> Option<T> {
+        self.with(d, (), |dom, _, ()| f(dom)).ok()
+    }
+
+    /// One hold of `IOMMU` alone (a step of the unit's).
+    fn unit_step<T>(&mut self, f: impl FnOnce(&mut IoUnit, &mut R, &IoShared) -> T) -> T {
+        let (u, r) = self.unit.get();
+        let t = f(u, r, self.sh);
+        self.unit.let_go();
+        t
+    }
+
+    /// Take the domain out of slot `s` (under its lock, `g`): the slot's next generation never matches the old id. The new generation.
+    fn take_out(cell: &DomainCell<D::L>, g: &mut DomSlot) -> Option<(FBox<Domain>, u32)> {
+        let dom = g.0.take()?;
+        let gen = cell.gen.load(Ordering::Relaxed);
+        let next = gen.saturating_add(1);
+        cell.gen.store(next, Ordering::Release);
+        Some((dom, next))
+    }
+
+    pub fn stats(&mut self) -> IoStats {
+        let mut s = self.sh.stats();
+        self.unit_step(|u, _, _| u.stats_into(&mut s));
+        s
+    }
+
+    /// A look at fence `t` **under the unit's lock** (exact: the head read now). The waits look with no lock (`IoShared::fence_look`); this is the old look,
+    /// kept for the negative control of `ksys`'s lock counts (`fault-fence-look-locked`) and the kernel's self-check.
+    pub fn poll(&mut self, t: Ticket) -> Fence {
+        self.unit_step(|u, r, _| u.poll(r, t))
+    }
+
+    // ---- the unit's index (IOMMU) -------------------------------------------------------------------------------------------
+
+    pub fn domain_of(&mut self, device_id: u32) -> Option<DomainId> {
+        self.unit_step(|u, _, _| u.domain_of(device_id))
+    }
+
+    pub fn destroying_on(&mut self, device_id: u32) -> bool {
+        self.unit_step(|u, _, _| u.destroying_on(device_id))
+    }
+
+    pub fn device_state<M: PhysMem64>(&mut self, mem: &M, device_id: u32) -> DeviceState {
+        self.unit_step(|u, _, _| u.device_state(mem, device_id))
+    }
+
+    // ---- reads (IODOM) ------------------------------------------------------------------------------------------------------
+
+    /// The physical address of domain `d`'s MSI page table (a test reads the entries the IOMMU walks, IOMMU7).
+    pub fn msi_root(&mut self, d: DomainId) -> Option<u64> {
+        self.read(d, |dom| dom.msi.root())
+    }
+
+    /// The domain's job, while it is in the store (see `IoDomains::job_of`).
+    pub fn job_of(&mut self, d: DomainId) -> Option<JobId> {
+        self.read(d, |dom| dom.job)
+    }
+
+    pub fn device_of(&mut self, d: DomainId) -> Option<u32> {
+        self.read(d, |dom| dom.device)
+    }
+
+    pub fn gscid_of(&mut self, d: DomainId) -> Option<u16> {
+        self.read(d, |dom| dom.gscid)
+    }
+
+    /// Live mappings, pending ones and leaked ones of a domain.
+    pub fn counts(&mut self, d: DomainId) -> Option<(u64, u64, u64)> {
+        self.read(d, counts_of)
+    }
+
+    /// The domain's table frames (the root not counted, nor the frames detached onto records), and the pages of its live, pending and leaked mappings.
+    pub fn usage(&mut self, d: DomainId) -> Option<(u64, u64)> {
+        self.read(d, |dom| (dom.tables, dom.io_pages))
+    }
+
+    /// The live mapping at `io_address`: (pages, VMO, VMO page, access).
+    pub fn mapping_at(&mut self, d: DomainId, io_address: u64) -> Option<(u64, u64, u64, Access)> {
+        self.read(d, |dom| mapping_of(dom, io_address)).flatten()
+    }
+
+    /// The name the domain's object was given (`set_tag`), while the domain is in the store.
+    pub fn tag_of(&mut self, d: DomainId) -> Option<[u64; 2]> {
+        self.read(d, |dom| dom.tag)
+    }
+
+    /// Name the domain for its faults (`FaultOutcome::tag`): the kernel stores its object's id. False if the domain is gone.
+    pub fn set_tag(&mut self, d: DomainId, tag: [u64; 2]) -> bool {
+        self.with(d, (), |dom, _, ()| dom.tag = tag).is_ok()
+    }
+
+    /// The records ever added to the domain's ring (0: none, or the domain is gone): the sequence number of the DEVICE_FAULT signal (ODV2, P11).
+    pub fn fault_seq(&mut self, d: DomainId) -> u64 {
+        self.read(d, |dom| dom.added).unwrap_or(0)
+    }
+
+    /// `iodomain_fault_read` (7.4), one hold of `IODOM` (no `IOMMU`): the oldest unread record of the domain's ring, with the faults dropped since the previous
+    /// successful read (reset by this one). `Ok(None)` when the ring is empty (SHOULD_WAIT; the count is kept). `BadState` once the domain is gone.
+    pub fn fault_read(&mut self, d: DomainId) -> Result<Option<FaultRead>, IoError> {
+        self.with(d, (), |dom, _, ()| dom.read_fault())
+            .map_err(|()| IoError::BadState)
+    }
+
+    /// Name the domain for its faults and read its ring's count (`iodomain_create`: the tag and the signal's number in one hold of `IODOM`, no `IOMMU`). 0 if the
+    /// domain is gone.
+    pub fn tag_fault_seq(&mut self, d: DomainId, tag: [u64; 2]) -> u64 {
+        self.with(d, (), |dom, _, ()| {
+            dom.tag = tag;
+            dom.added
+        })
+        .unwrap_or(0)
+    }
+
+    /// [`Io::fault_read`] and the records ever added as of it, in the same hold of `IODOM` (P11): `(None, added)` when the ring is empty, `(None, 0)` when the
+    /// domain is gone.
+    pub fn fault_read_seen(&mut self, d: DomainId) -> (Option<FaultRead>, u64) {
+        self.with(d, (), |dom, _, ()| {
+            let r = dom.read_fault();
+            (r, r.map_or(dom.added, |r| r.seen))
+        })
+        .unwrap_or((None, 0))
+    }
+
+    /// The fault's second hold (P19), `IODOM(d)` after the unit's `fault_lookup`: the record into the domain's ring if the slot is still `d`'s and the domain is
+    /// attached; its number (`added`) and the domain's tag. `None`: the domain went or began its destruction between the two holds, and the record is dropped
+    /// (the caller counts it, as a record for a device with no live domain is not stored: IOMMU-SPEC 7.4).
+    pub fn fault_store(&mut self, d: DomainId, rec: FaultRecord) -> Option<(u64, [u64; 2])> {
+        self.with(d, (), |dom, _, ()| {
+            // (`fault-fault-store-any-state`, the negative control of `iodomain_cells`: the state is not looked at again under the domain's lock)
+            let attached =
+                cfg!(feature = "fault-fault-store-any-state") || dom.state == State::Attached;
+            attached.then(|| {
+                dom.store_fault(rec);
+                (dom.added, dom.tag)
+            })
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// The records stored in domain `d`'s ring while it was not attached (always 0: P19's oracle in the concurrency model), and whether it is attached now.
+    #[doc(hidden)]
+    pub fn fault_audit(&mut self, d: DomainId) -> Option<(u64, bool)> {
+        self.read(d, |dom| (dom.stored_detached, dom.state == State::Attached))
+    }
+
+    /// Both holds of a fault (the façade's and the host tests': the kernel's handler drains the record from the queue in the first).
+    pub fn fault(&mut self, rec: FaultRecord, now: u64, freq: u64) -> FaultOutcome {
+        let (d, print) = self.unit_step(|u, _, _| u.fault_lookup(&rec, now, freq));
+        let stored = d.and_then(|d| Some((d, self.fault_store(d, rec)?)));
+        FaultOutcome {
+            domain: stored.map(|(d, _)| d),
+            print,
+            tag: stored.map(|(_, (_, t))| t),
+            seq: stored.map_or(0, |(_, (s, _))| s),
+        }
+    }
+
+    // ---- create (IOMMU, then IODOM with IOMMU inside) ------------------------------------------------------------------------
+
+    /// A domain for `device_id`, paid for by `job` (the caller has charged `DOMAIN_BYTES` and holds a use for it: `charge_create`): an empty page table, an empty
+    /// MSI page table, the interrupt window reserved in the allocator, a soft-context id; the device's context is written `translate` (from Unclaimed or
+    /// Quarantined: one side of every change is a deny state) and the directory invalidation and a fence are queued. On any error nothing is left behind and
+    /// the device's state is unchanged.
+    ///
+    /// Two holds of `IOMMU` (an administrative call, owner answer 8): the first reserves the device, a slot, a soft-context id and the domain's seed (P10); the
+    /// domain's frames and records are made with no lock; then `IODOM` of the slot, the domain placed in it, and `IOMMU` inside for the directory's context and
+    /// its fence. A failure after the reservation removes it (and frees the slot and the soft-context id) in one hold of the unit.
+    pub fn create<M: PhysMem64, F: IoFrames>(
+        &mut self,
+        mem: &M,
+        frames: &mut F,
+        device_id: u32,
+        job: JobId,
+    ) -> Result<(DomainId, Ticket), IoError> {
+        let r = self.create_reserve(mem, frames, device_id)?;
+        self.create_finish(mem, frames, r, job)
+    }
+
+    /// `create`'s first hold of `IOMMU` (P10): the device's id checked and **reserved** in the unit's index (a second create for it is refused here), a slot (its
+    /// chunk published if need be), a soft-context id and the domain's seed. The caller charges the job after it (the errors' order: the device's state before
+    /// the charge) and then finishes ([`Io::create_finish`]) or gives the reservation back ([`Io::create_undo`]).
+    pub fn create_reserve<M: PhysMem64, F: TableFrames>(
+        &mut self,
+        mem: &M,
+        frames: &mut F,
+        device_id: u32,
+    ) -> Result<Reserved, IoError> {
+        let (dir, sh) = (self.dir, self.sh);
+        let (u, r) = self.unit.get();
+        let x = u.reserve(dir, sh, (mem, r, frames), device_id);
+        self.unit.let_go();
+        let (slot, id, gscid, seed) = x?;
+        Ok(Reserved {
+            device: device_id,
+            slot,
+            id,
+            gscid,
+            seed,
+        })
+    }
+
+    /// A reservation given back (the charge failed): one hold of `IOMMU`.
+    pub fn create_undo(&mut self, r: Reserved) {
+        self.unit_step(|u, _, _| u.unreserve(r.device, r.id, r.slot, r.gscid));
+    }
+
+    /// `create` after the reservation: the domain's frames and records made with no lock, then `IODOM` of the slot with `IOMMU` inside it for the directory's
+    /// context and its fence (`create_attach`). On a failure the reservation is given back (in one hold of the unit) and nothing is kept.
+    pub fn create_finish<M: PhysMem64, F: IoFrames>(
+        &mut self,
+        mem: &M,
+        frames: &mut F,
+        r: Reserved,
+        job: JobId,
+    ) -> Result<(DomainId, Ticket), IoError> {
+        let built = match build_domain(mem, frames, (r.device, job, r.gscid, r.seed)) {
+            Ok(x) => x,
+            Err(e) => {
+                self.create_undo(r);
+                return Err(e);
+            }
+        };
+        self.create_attach(mem, frames, (r.device, r.slot, r.id, r.gscid), built)
+    }
+
+    /// `create`'s second hold: `IODOM` of the reserved slot, the domain placed in it, and `IOMMU` inside for the directory's context and its fence (or, on a
+    /// failure, the reservation undone in that one hold of the unit). A frame of its own (KT13).
+    #[inline(never)]
+    fn create_attach<M: PhysMem64, F: IoFrames>(
+        &mut self,
+        mem: &M,
+        frames: &mut F,
+        (device_id, s, id, gscid): (u32, u32, DomainId, u16),
+        (dom, ctx_root, root, msi_pa): (FBox<Domain>, TableRoot, u64, u64),
+    ) -> Result<(DomainId, Ticket), IoError> {
+        let (dir, sh) = (self.dir, self.sh);
+        let Some(cell) = dir.cell(s) else {
+            // (not reached: the reservation published the slot's chunk)
+            drop(dom);
+            frames.free(msi_pa);
+            frames.free_root(root);
+            self.unit_step(|u, _, _| u.unreserve(device_id, id, s, gscid));
+            return Err(IoError::NoMemory);
+        };
+        let (attached, failed) = self.place(
+            mem,
+            frames,
+            cell,
+            (device_id, s, id, gscid),
+            (dom, ctx_root),
+        );
+        match attached {
+            Ok(ticket) => {
+                add(&sh.domains, 1);
+                Ok((id, ticket))
+            }
+            Err(e) => {
+                drop(failed);
+                frames.free(msi_pa);
+                frames.free_root(root);
+                Err(e)
+            }
+        }
+    }
+
+    /// `create_attach`'s hold: `IODOM` of slot `s`, the domain placed, `IOMMU` inside it (the directory's context, or the reservation undone). What the attach
+    /// gave, and the domain back on a failure. A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn place<M: PhysMem64, F: IoFrames>(
+        &mut self,
+        mem: &M,
+        frames: &mut F,
+        cell: &'a DomainCell<D::L>,
+        (device_id, s, id, gscid): (u32, u32, DomainId, u16),
+        (dom, ctx_root): (FBox<Domain>, TableRoot),
+    ) -> (Result<Ticket, IoError>, Option<FBox<Domain>>) {
+        let sh = self.sh;
+        let mut g = cell.dom.lock();
+        debug_assert!(g.0.is_none(), "a reserved slot is empty");
+        g.0 = Some(dom);
+        let r = {
+            let (u, r) = self.unit.get();
+            let a = attach_domain(u, sh, mem, r, frames, device_id, (ctx_root, g.0.as_deref()));
+            match a {
+                Ok(_) => {
+                    u.set_st(device_id, id, DevSt::Attached);
+                    (a, None)
+                }
+                Err(_) => {
+                    // (the reservation, the slot and the soft-context id in this one hold of the unit; the slot's generation moves on)
+                    let out = Self::take_out(cell, &mut g);
+                    u.forget(device_id, id);
+                    u.free_slot(s, out.as_ref().map_or(u32::MAX, |x| x.1));
+                    u.free_gscid(gscid);
+                    (a, out.map(|x| x.0))
+                }
+            }
+        };
+        self.unit.let_go();
+        drop(g);
+        r
+    }
+
+    // ---- map ------------------------------------------------------------------------------------------------------------
+
+    /// The first hold of a map (OD168 point a): reserve the lowest free range of the record's length in the domain's window. The range stays reserved (never
+    /// handed out) through the steps; the record is not published until the last one. One hold of `IODOM`; allocates nothing.
+    pub fn map_begin(&mut self, d: DomainId, rec: Record) -> Result<MapCursor, MapFailed> {
+        let rec = rec.0;
+        if rec.pages == 0 {
+            return Err(MapFailed::Refused(IoError::InvalidArgs, Record(rec)));
+        }
+        let abandons = get(&self.sh.abandons);
+        match self.with(d, rec, |dom, _, mut rec| {
+            if dom.state != State::Attached || dom.iopt.is_none() {
+                return Err(MapFailed::Refused(IoError::BadState, Record(rec)));
+            }
+            let Some(page) = dom.iova.alloc(rec.pages) else {
+                return Err(MapFailed::Refused(IoError::NoMemory, Record(rec)));
+            };
+            rec.page = page;
+            rec.cleared = 0;
+            rec.prio = next_prio(&mut dom.prio_state);
+            Ok(MapCursor {
+                domain: d,
+                job: dom.job,
+                rec,
+                written: 0,
+                allocs: 0,
+                back: None,
+                abandons,
+            })
+        }) {
+            Ok(r) => r,
+            Err(rec) => Err(MapFailed::Refused(IoError::BadState, Record(rec))),
+        }
+    }
+
+    /// One more step of a map, one hold of `IODOM` (OD168 points a and c; `IOMMU` inside only at the last write or the end of a roll-back, to queue the
+    /// invalidation and the fence): see `IoDomains::map_step`.
+    pub fn map_step<M: PhysMem64, F: TableFrames>(
+        &mut self,
+        mem: &M,
+        frames: &mut F,
+        cur: MapCursor,
+        pfns: &[Pfn],
+    ) -> MapStep {
+        let d = cur.domain;
+        match self.with(d, cur, |dom, cx, mut cur| {
+            if dom.state != State::Attached && cur.back.is_none() {
+                cur.back = Some(IoError::BadState);
+                cur.rec.cleared = 0;
+            }
+            if dom.iopt.is_none() {
+                // (not reached: a domain in the store keeps its table until its destruction completes)
+                cur.back.get_or_insert(IoError::BadState);
+                return MapStep::More(cur);
+            }
+            if cur.back.is_none() {
+                map_write(dom, cx, mem, frames, cur, pfns)
+            } else {
+                map_back(dom, cx, mem, cur)
+            }
+        }) {
+            Ok(s) => s,
+            Err(cur) => self.map_gone(cur),
+        }
+    }
+
+    /// A map step that found its domain gone (`map_step`).
+    #[inline(never)]
+    fn map_gone(&mut self, cur: MapCursor) -> MapStep {
+        let tables = cur.allocs;
+        if get(&self.sh.abandons) != cur.abandons {
+            // a destruction was abandoned since the map began, perhaps this domain's: its tables may still be walked, so the record keeps its hold for good
+            // (counted as leaked, IO8). Only an IOMMU that has stopped completing fences gets here. (The abandon's count moved before the slot's generation:
+            // a step that saw the generation change sees it.)
+            let rec = cur.rec;
+            let sh = self.sh;
+            add(&sh.holds_leaked, 1);
+            add(&sh.pages_leaked, rec.pages);
+            add(&sh.tables_leaked, rec.chain.n);
+            self.unit_step(|u, _, _| u.leak_list(rec));
+            return MapStep::Failed(MapFailed::Leaked { tables });
+        }
+        // the destruction completed: its fence covered every leaf this map wrote, and its tables went with it
+        MapStep::Failed(MapFailed::Dropped {
+            released: Released {
+                rec: cur.rec,
+                job: cur.job,
+            },
+            tables,
+        })
+    }
+
+    // ---- queueing again (a fence that found the queue full: `Fence::Unqueued`) ----------------------------------------------
+
+    /// Queue a create's commands again (`t` is its ticket, updated). `Done` if the domain is gone (nothing is left to wait for).
+    pub fn requeue_create<M: PhysMem64>(&mut self, mem: &M, d: DomainId, t: &mut Ticket) -> Fence {
+        if t.0 != NO_TICKET {
+            return Fence::Waiting;
+        }
+        self.with(d, t, |dom, cx, t| {
+            let cmds = [
+                Command::iodir_inval_ddt(Some(dom.device)),
+                Command::iotinval_gvma(QUARANTINE_GSCID, None),
+            ];
+            requeued(cx.submit(mem, &cmds), t)
+        })
+        .unwrap_or(Fence::Done)
+    }
+
+    /// Queue a map's commands again (`m.ticket` updated). `Done` if the mapping is no longer live (an unmap or the domain's destruction has its own fence).
+    pub fn requeue_map<M: PhysMem64>(&mut self, mem: &M, d: DomainId, m: &mut Mapped) -> Fence {
+        if m.ticket.0 != NO_TICKET {
+            return Fence::Waiting;
+        }
+        self.with(d, m, |dom, cx, m| {
+            if dom.state != State::Attached {
+                return Fence::Done;
+            }
+            let Some((page, pages)) =
+                find(&dom.live, m.iova >> PAGE_SHIFT).map(|r| (r.page, r.pages))
+            else {
+                return Fence::Done;
+            };
+            let (cmds, k) = inval_range(dom.gscid, page, pages);
+            requeued(
+                cx.submit(mem, cmds.get(..k).unwrap_or(&cmds)),
+                &mut m.ticket,
+            )
+        })
+        .unwrap_or(Fence::Done)
+    }
+
+    /// Queue an unmap's (or a roll-back's) commands again (`p`'s ticket and its record's updated). `Done` if the record is no longer pending (the domain's
+    /// destruction took it: `complete` then gives `Ok(None)`).
+    pub fn requeue_unmap<M: PhysMem64>(&mut self, mem: &M, p: &mut Pending) -> Fence {
+        if p.ticket.0 != NO_TICKET {
+            return Fence::Waiting;
+        }
+        self.with(p.domain, p, |dom, cx, p| {
+            let gscid = dom.gscid;
+            let (page, ticket) = (p.page, p.ticket.0);
+            let Some(rec) = find_list_mut(&mut dom.pending, |m| {
+                m.page == page && m.ticket == ticket && m.cleared == m.pages
+            }) else {
+                return Fence::Done;
+            };
+            let (cmds, k) = inval_for(gscid, rec);
+            let n = cx.submit(mem, cmds.get(..k).unwrap_or(&cmds));
+            if n.0 == NO_TICKET {
+                return Fence::Unqueued;
+            }
+            rec.ticket = n.0;
+            p.ticket = n;
+            Fence::Waiting
+        })
+        .unwrap_or(Fence::Done)
+    }
+
+    /// Queue a destruction's commands again (`x`'s ticket and the domain's updated). `Done` if there is no such destruction any more.
+    pub fn requeue_destroy<M: PhysMem64>(&mut self, mem: &M, x: &mut Destroying) -> Fence {
+        if x.ticket.0 != NO_TICKET {
+            return Fence::Waiting;
+        }
+        self.with(x.domain, x, |dom, cx, x| {
+            if dom.state != State::Detaching || dom.destroy_ticket != NO_TICKET {
+                return Fence::Done;
+            }
+            let cmds = [
+                Command::iodir_inval_ddt(Some(dom.device)),
+                Command::iotinval_gvma(dom.gscid, None),
+            ];
+            let n = cx.submit(mem, &cmds);
+            if n.0 == NO_TICKET {
+                return Fence::Unqueued;
+            }
+            dom.destroy_ticket = n.0;
+            x.ticket = n;
+            Fence::Waiting
+        })
+        .unwrap_or(Fence::Done)
+    }
+
+    // ---- unmap ----------------------------------------------------------------------------------------------------------
+
+    /// The first hold of an unmap (6.1 step 1, OD168), one hold of `IODOM`: exactly one live mapping leaves the index (no later call can name it), its range
+    /// becomes pending (never handed out until `complete`) and its record joins the pending list, its leaves still to clear. Allocates nothing.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: mappings counts the index's records, and one is removed
+    pub fn unmap_begin(
+        &mut self,
+        d: DomainId,
+        io_address: u64,
+        pages: u64,
+    ) -> Result<Unmapping, IoError> {
+        self.with(d, (), |dom, _, ()| {
+            if dom.state != State::Attached {
+                return Err(IoError::BadState);
+            }
+            if io_address & (PAGE_SIZE - 1) != 0 {
+                return Err(IoError::InvalidArgs);
+            }
+            let page = io_address >> PAGE_SHIFT;
+            if find(&dom.live, page).is_none_or(|m| m.pages != pages) {
+                return Err(IoError::InvalidArgs);
+            }
+            let Some(mut rec) = remove(&mut dom.live, page) else {
+                return Err(IoError::InvalidArgs);
+            };
+            dom.mappings -= 1;
+            if dom.iova.release(page, pages).is_err() {
+                debug_assert!(false, "a live mapping's range is live in the allocator");
+            }
+            rec.cleared = 0;
+            rec.ticket = NO_TICKET;
+            dom.push_pending(rec);
+            Ok(Unmapping { domain: d, page })
+        })
+        .unwrap_or(Err(IoError::BadState))
+    }
+
+    /// One more hold of an unmap (`IODOM`, and `IOMMU` inside after the last clear): clear the next `RANGE_STEP` leaves; after the last, queue the invalidation
+    /// (page-wise, or of the whole soft context if a table frame was freed: OD169) and a fence (`Queued`). A domain whose destruction has begun takes the record
+    /// as it is (`Taken`, OD170). Allocates nothing.
+    pub fn unmap_step<M: PhysMem64>(&mut self, mem: &M, u: Unmapping) -> UnmapStep {
+        self.with(u.domain, u, |dom, cx, u| {
+            if dom.state != State::Attached {
+                return UnmapStep::Taken;
+            }
+            match unmap_rec_step(dom, mem, u.page) {
+                // (not reached: only the destruction takes a pending record before its fence)
+                None => UnmapStep::Taken,
+                Some(None) => UnmapStep::More(u),
+                Some(Some((cmds, n))) => unmap_queue(dom, cx, mem, u, &cmds, n),
+            }
+        })
+        .unwrap_or(UnmapStep::Taken)
+    }
+
+    /// 6.1 step 3, once the fence has completed, one hold of `IODOM` (no `IOMMU` when the caller's look saw the fence done): the range becomes free and the
+    /// record leaves the domain, to be settled by the caller with no lock held (step 4). `Ok(None)` when the domain's destruction already took the record (its
+    /// own fence covered it). `NotDone` before the fence.
+    pub fn complete(&mut self, p: &Pending) -> Result<Option<Released>, IoError> {
+        self.with(p.domain, (), |dom, cx, ()| {
+            if !find_list(&dom.pending, is_pending(p)) {
+                return Ok(None);
+            }
+            if !cx.done(p.ticket) {
+                return Err(IoError::NotDone);
+            }
+            let Some(rec) = dom.unlink_pending(is_pending(p)) else {
+                return Ok(None);
+            };
+            if dom.iova.complete(rec.page, rec.pages).is_err() {
+                debug_assert!(false, "a pending record's range is pending");
+            }
+            dom.io_pages = dom.io_pages.saturating_sub(rec.pages);
+            sub(&cx.sh.io_pages, rec.pages);
+            Ok(Some(Released { rec, job: dom.job }))
+        })
+        .unwrap_or(Ok(None))
+    }
+
+    /// The fence of `p` will not complete (6.4), one hold of `IODOM`: the record, with its hold and its detached tables, goes to the leaked list and is never
+    /// released; its range stays pending for the life of the domain; its charges stay. Counted. False if there was nothing to abandon.
+    pub fn abandon(&mut self, p: &Pending) -> bool {
+        self.with(p.domain, (), |dom, cx, ()| {
+            let Some(rec) = dom.unlink_pending(is_pending(p)) else {
+                return false;
+            };
+            dom.leaks = true;
+            let (pages, tables) = (rec.pages, rec.chain.n);
+            dom.leaked_pages = dom.leaked_pages.saturating_add(pages);
+            push(&mut dom.leaked, rec);
+            let s = cx.sh;
+            sub(&s.io_pages, pages);
+            add(&s.fence_timeouts, 1);
+            add(&s.holds_leaked, 1);
+            add(&s.pages_leaked, pages);
+            add(&s.tables_leaked, tables);
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    // ---- destroy --------------------------------------------------------------------------------------------------------
+
+    /// 6.3 step 1, one hold of `IODOM(d)` with `IOMMU` inside it once: refuse new maps (the state `Detaching`), clear every vector's file enable, write the device's
+    /// context to the quarantine state, queue the directory invalidation, the invalidation of the domain's whole soft context (its translations and MSI entries)
+    /// and a fence; the slot joins the device worker's set (unless `claim`: the call that began it finishes it, `iodomain_destroy`). `None` if the domain is
+    /// already being destroyed or gone. Allocates nothing.
+    pub fn destroy<M: PhysMem64>(
+        &mut self,
+        mem: &M,
+        d: DomainId,
+        claim: bool,
+    ) -> Option<Destroying> {
+        let s = u32::try_from((d.0 & 0xffff_ffff).checked_sub(1)?).ok()?;
+        self.with(d, (), |dom, cx, ()| {
+            if dom.state != State::Attached {
+                return None;
+            }
+            dom.state = State::Detaching;
+            dom.claimed |= claim;
+            // 10.6 step 2: every vector's enable bit is cleared (nothing more is noticed); the whole-context invalidation drops its entries
+            disable_vectors(dom, mem);
+            let (device, gscid) = (dom.device, dom.gscid);
+            let (u, r) = cx.unit.get();
+            u.quarantine_device(mem, device);
+            u.set_st(device, d, DevSt::Detaching);
+            let cmds = [
+                Command::iodir_inval_ddt(Some(device)),
+                Command::iotinval_gvma(gscid, None),
+            ];
+            let ticket = u.submit(mem, r, &cmds, cx.sh);
+            dom.destroy_ticket = ticket.0;
+            add(&cx.sh.detaching, 1);
+            if !dom.claimed {
+                // (a bit already set is a stale one of an earlier domain of the slot: harmless, `next_detaching` looks under the lock)
+                let _ = cx.sh.dying.set(s as usize);
+            }
+            Some(Destroying { domain: d, ticket })
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// The destruction of `d` is the caller's to finish (`iodomain_destroy`, which waits for the fence and releases the records itself): the device worker's
+    /// [`Io::next_detaching`] does not offer it. False if the domain is gone.
+    pub fn claim(&mut self, d: DomainId) -> bool {
+        self.with(d, (), |dom, _, ()| dom.claimed = true).is_ok()
+    }
+
+    /// Would `destroy_complete(x)` take the domain now (its fence done, and the destruction still the domain's)? The kernel ends the domain's vector routes
+    /// first (IOMMU7, 10.6 step 4), in the same section.
+    pub fn destroy_done(&mut self, x: &Destroying) -> bool {
+        self.with(x.domain, (), |dom, cx, ()| {
+            dom.state == State::Detaching && dom.destroy_ticket == x.ticket.0 && cx.done(x.ticket)
+        })
+        .unwrap_or(false)
+    }
+
+    /// 6.3 steps 2 to 4, once the fence has completed: the domain leaves its slot (one hold of `IODOM`, the slot's generation moved on) with every table frame
+    /// and its mappings (live, pending ones whose waiters have not completed them, and ones being unmapped in steps: this fence covers them all), and `IOMMU`
+    /// once inside it to free the soft-context id and the slot and to remove the device from the index. Mappings whose own fence was abandoned stay leaked.
+    /// Constant work: the tables and the records are released by the caller from the [`Detached`] with no lock held, a step at a time (OD168). `NotDone` before
+    /// the fence; `Ok(None)` if there is nothing (another caller completed or abandoned it). Allocates nothing. With the domain's tag.
+    pub fn destroy_complete(&mut self, x: &Destroying) -> Result<Option<Detached>, IoError> {
+        self.destroy_take(x).map(|t| t.map(|(det, _)| det))
+    }
+
+    /// [`Io::destroy_complete`], with the domain's tag (the kernel raises TERMINATED on the object it names).
+    pub fn destroy_take(
+        &mut self,
+        x: &Destroying,
+    ) -> Result<Option<(Detached, [u64; 2])>, IoError> {
+        let Some((s, cell)) = self.cell(x.domain) else {
+            return Ok(None);
+        };
+        let mut g = cell.dom.lock();
+        let ok = u64::from(cell.gen.load(Ordering::Relaxed)) == x.domain.0 >> 32
+            && g.0.as_deref().is_some_and(|dom| {
+                dom.state == State::Detaching && dom.destroy_ticket == x.ticket.0
+            });
+        if !ok {
+            return Ok(None);
+        }
+        let done = {
+            let mut cx = Ctx {
+                unit: &mut *self.unit,
+                sh: self.sh,
+            };
+            cx.done(x.ticket)
+        };
+        if !done {
+            self.unit.let_go();
+            return Err(IoError::NotDone);
+        }
+        let Some((mut dom, gen)) = Self::take_out(cell, &mut g) else {
+            self.unit.let_go();
+            return Ok(None);
+        };
+        let leaked = dom.leaked.take();
+        {
+            let (u, _) = self.unit.get();
+            if let Some(head) = leaked {
+                u.leak_list(head);
+            }
+            u.free_gscid(dom.gscid);
+            u.free_slot(s, gen);
+            u.forget(dom.device, x.domain);
+        }
+        self.unit.let_go();
+        drop(g);
+        Ok(Some(detach(dom, self.sh)))
+    }
+
+    /// The destruction's fence will not complete (6.4): everything it would have released is leaked and counted: the domain's tables, root and MSI page table,
+    /// its mappings with their holds, its soft-context id (never reused) and its charges. The device id is free for a new domain (whose own context write and
+    /// fence follow). A map in steps on the domain leaks its record too (`MapFailed::Leaked`). False if there was nothing to abandon. Constant work: one hold of
+    /// `IODOM`, `IOMMU` inside it.
+    pub fn destroy_abandon(&mut self, x: &Destroying) -> bool {
+        let Some((s, cell)) = self.cell(x.domain) else {
+            return false;
+        };
+        let mut g = cell.dom.lock();
+        let ok = u64::from(cell.gen.load(Ordering::Relaxed)) == x.domain.0 >> 32
+            && g.0.as_deref().is_some_and(|dom| {
+                dom.state == State::Detaching && dom.destroy_ticket == x.ticket.0
+            });
+        if !ok {
+            return false;
+        }
+        let sh = self.sh;
+        // (the count of abandons moves before the slot's generation: a map step that finds the generation changed and reads the count sees it, `map_gone`)
+        sh.abandons.fetch_add(1, Ordering::SeqCst);
+        let Some((mut dom, gen)) = Self::take_out(cell, &mut g) else {
+            return false;
+        };
+        abandon_counts(&mut dom, sh);
+        {
+            let (u, _) = self.unit.get();
+            u.free_slot(s, gen);
+            u.forget(dom.device, x.domain);
+            dom.next = u.leaked_domains.take();
+            u.leaked_domains = Some(dom);
+        }
+        self.unit.let_go();
+        drop(g);
+        true
+    }
+
+    /// A domain whose destruction a handle close or a teardown began and not completed (the device worker finishes these with no lock held: ODV1), taken from the
+    /// set of such slots (no scan); a destruction a call claimed is that call's and is skipped.
+    pub fn next_detaching(&mut self) -> Option<Destroying> {
+        let sh = self.sh;
+        // (nothing detaching: no look at the set's words)
+        if get(&sh.detaching) == 0 {
+            return None;
+        }
+        while let Some(s) = sh.dying.take_from(0) {
+            let Ok(s) = u32::try_from(s) else { continue };
+            let Some(cell) = self.dir.cell(s) else {
+                continue;
+            };
+            let g = cell.dom.lock();
+            let gen = cell.gen.load(Ordering::Relaxed);
+            let found = g.0.as_deref().and_then(|dom| {
+                (dom.state == State::Detaching && !dom.claimed).then(|| Destroying {
+                    domain: DomainId((u64::from(gen) << 32) | (u64::from(s) + 1)),
+                    ticket: Ticket(dom.destroy_ticket),
+                })
+            });
+            drop(g);
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// A destruction the device worker took from the dying set and could not finish now (its completion answered NotDone): back in the set, if the domain is
+    /// still detaching and not a call's to finish. True if it was put back (one hold of `IODOM`).
+    pub fn keep_dying(&mut self, d: DomainId) -> bool {
+        let Some(s) = (d.0 & 0xffff_ffff)
+            .checked_sub(1)
+            .and_then(|s| usize::try_from(s).ok())
+        else {
+            return false;
+        };
+        let sh = self.sh;
+        self.with(d, (), |dom, _, ()| {
+            let keep = dom.state == State::Detaching && !dom.claimed;
+            if keep {
+                sh.dying.set(s);
+            }
+            keep
+        })
+        .unwrap_or(false)
+    }
+
+    // ---- vectors (IOMMU7): `AIA` -> `IODOM` -> `IOMMU` ---------------------------------------------------------------------
+
+    /// The state of vector `index` of domain `d` (`None`: no such domain or index).
+    pub fn vector_state(&mut self, d: DomainId, index: u16) -> Option<VectorState> {
+        self.read(d, |dom| vstate_of(dom, index)).flatten()
+    }
+
+    /// The interrupt file of vector `index` (its physical address), while the index is granted (not free) in a live domain.
+    pub fn vector_file(&mut self, d: DomainId, index: u16) -> Option<u64> {
+        self.read(d, |dom| vfile_of(dom, index)).flatten()
+    }
+
+    /// 8.3, one hold of `IODOM` with `IOMMU` inside to submit (the caller holds `AIA` and took the vector's identity and charge): see `IoDomains::vector_grant`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vector_grant<M: PhysMem64, F: TableFrames>(
+        &mut self,
+        mem: &M,
+        frames: &mut F,
+        d: DomainId,
+        index: u16,
+        notice_page: u64,
+        notice_id: u16,
+    ) -> Result<(Ticket, u64), IoError> {
+        if u64::from(index) >= IO_VECTOR_PAGES {
+            return Err(IoError::InvalidArgs);
+        }
+        self.with(d, (), |dom, cx, ()| {
+            if dom.state != State::Attached {
+                return Err(IoError::BadState);
+            }
+            let file = grant_entry(dom, mem, frames, index, (notice_page, notice_id))?;
+            let ticket = cx.submit(mem, &vector_cmds(dom.gscid, index));
+            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
+                v.state = VState::Granting(ticket.0);
+            }
+            add(&cx.sh.vectors, 1);
+            Ok((ticket, file))
+        })
+        .unwrap_or(Err(IoError::BadState))
+    }
+
+    /// 8.5, a move, one hold of `IODOM` with `IOMMU` inside to submit: see `IoDomains::vector_retarget`.
+    pub fn vector_retarget<M: PhysMem64>(
+        &mut self,
+        mem: &M,
+        d: DomainId,
+        index: u16,
+        notice_page: u64,
+        notice_id: u16,
+    ) -> Result<Ticket, IoError> {
+        self.with(d, (), |dom, cx, ()| {
+            if dom.state != State::Attached
+                || dom.vectors.get(usize::from(index)).map(|v| v.state) != Some(VState::Live)
+            {
+                return Err(IoError::BadState);
+            }
+            let file = file_of(dom, index).ok_or(IoError::BadState)?;
+            let pte = vector_pte(file, notice_page, notice_id).ok_or(IoError::InvalidArgs)?;
+            // (`MsiTable::set` writes only the notice doubleword when the mode and the file stay: one store, A16)
+            if dom.msi.set(mem, u64::from(index), pte).is_err() {
+                return Err(IoError::InvalidArgs);
+            }
+            let ticket = cx.submit(mem, &vector_cmds(dom.gscid, index));
+            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
+                v.state = VState::Moving(ticket.0);
+            }
+            Ok(ticket)
+        })
+        .unwrap_or(Err(IoError::BadState))
+    }
+
+    /// The fence a vector waits for (a grant's, a move's or a revoke's: its own ticket), `None` when it waits for none (live, free, leaked, or its domain is
+    /// being destroyed or gone: the destruction's fence covers it). One hold of `IODOM`.
+    pub fn vector_ticket(&mut self, d: DomainId, index: u16) -> Option<Ticket> {
+        self.read(d, |dom| vector_ticket_of(dom, index)).flatten()
+    }
+
+    /// The fence of a grant or a move has completed: the vector is `Live` (one hold of `IODOM`; no `IOMMU` when the caller's look saw the fence done). See
+    /// `IoDomains::vector_fenced`.
+    pub fn vector_fenced(&mut self, d: DomainId, index: u16) -> Result<bool, IoError> {
+        self.with(d, (), |dom, cx, ()| {
+            let done = vector_ticket_of(dom, index).map(|t| cx.done(t));
+            if dom.state != State::Attached {
+                return Ok(false);
+            }
+            let Some(v) = dom.vectors.get_mut(usize::from(index)) else {
+                return Ok(false);
+            };
+            match (v.state, done) {
+                (VState::Granting(_) | VState::Moving(_), Some(true)) => {
+                    v.state = VState::Live;
+                    Ok(true)
+                }
+                (VState::Granting(_) | VState::Moving(_), _) => Err(IoError::NotDone),
+                _ => Ok(false),
+            }
+        })
+        .unwrap_or(Ok(false))
+    }
+
+    /// 8.5, revoke, steps 1 to 3, one hold of `IODOM` with `IOMMU` inside to submit: see `IoDomains::vector_revoke`.
+    pub fn vector_revoke<M: PhysMem64>(
+        &mut self,
+        mem: &M,
+        d: DomainId,
+        index: u16,
+    ) -> Option<Ticket> {
+        self.with(d, (), |dom, cx, ()| {
+            if dom.state != State::Attached {
+                return None;
+            }
+            let v = dom.vectors.get(usize::from(index))?;
+            if matches!(v.state, VState::Free | VState::Leaked | VState::Revoking(_)) {
+                return None;
+            }
+            if let Some(f) = file_of(dom, index).and_then(|f| Mrif::new(f).ok()) {
+                let _ = f.disable(mem, VECTOR_DATA);
+            }
+            let _ = dom.msi.clear(mem, u64::from(index));
+            let ticket = cx.submit(mem, &vector_cmds(dom.gscid, index));
+            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
+                v.state = VState::Revoking(ticket.0);
+            }
+            add(&cx.sh.revoking, 1);
+            Some(ticket)
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Queue a vector's commands again (a grant's, a move's or a revoke's whose queue had no room). `t` is the waiter's ticket: when another waiter queued them
+    /// meanwhile, `t` takes the vector's current ticket. `Done` if the vector waits for no fence any more. One hold of `IODOM`, `IOMMU` inside to submit.
+    pub fn requeue_vector<M: PhysMem64>(
+        &mut self,
+        mem: &M,
+        d: DomainId,
+        index: u16,
+        t: &mut Ticket,
+    ) -> Fence {
+        self.with(d, t, |dom, cx, t| {
+            let Some(cur) = vector_ticket_of(dom, index) else {
+                return Fence::Done;
+            };
+            if cur.0 != NO_TICKET {
+                *t = cur;
+                return Fence::Waiting;
+            }
+            let n = cx.submit(mem, &vector_cmds(dom.gscid, index));
+            if n.0 == NO_TICKET {
+                return Fence::Unqueued;
+            }
+            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
+                v.state = match v.state {
+                    VState::Granting(_) => VState::Granting(n.0),
+                    VState::Moving(_) => VState::Moving(n.0),
+                    VState::Revoking(_) => VState::Revoking(n.0),
+                    other => other,
+                };
+            }
+            *t = n;
+            Fence::Waiting
+        })
+        .unwrap_or(Fence::Done)
+    }
+
+    /// 8.5, revoke, the end, once the vector's fence has completed (one hold of `IODOM`): see `IoDomains::vector_revoked`.
+    pub fn vector_revoked<M: PhysMem64, F: TableFrames>(
+        &mut self,
+        mem: &M,
+        frames: &mut F,
+        d: DomainId,
+        index: u16,
+    ) -> Result<Option<u64>, IoError> {
+        self.with(d, (), |dom, cx, ()| {
+            if dom.state != State::Attached {
+                return Err(IoError::NotDone);
+            }
+            let Some(VState::Revoking(x)) = dom.vectors.get(usize::from(index)).map(|v| v.state)
+            else {
+                return Ok(None);
+            };
+            if !cx.done(Ticket(x)) {
+                return Err(IoError::NotDone);
+            }
+            let strays = file_of(dom, index)
+                .and_then(|f| Mrif::new(f).ok())
+                .and_then(|f| f.stray(mem, VECTOR_DATA).ok())
+                .map_or(0, |w| w.iter().map(|x| u64::from(x.count_ones())).sum());
+            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
+                v.state = VState::Free;
+            }
+            free_file_frame(dom, index, frames);
+            let s = cx.sh;
+            sub(&s.revoking, 1);
+            sub(&s.vectors, 1);
+            add(&s.strays, strays);
+            Ok(Some(strays))
+        })
+        .unwrap_or(Ok(None))
+    }
+
+    /// A grant's, a move's or a revoke's fence will not complete (6.4): the vector is leaked (IO8). One hold of `IODOM`. See `IoDomains::vector_abandon`.
+    pub fn vector_abandon(&mut self, d: DomainId, index: u16) -> bool {
+        self.with(d, (), |dom, cx, ()| {
+            if dom.state != State::Attached {
+                return false;
+            }
+            // (the frame that holds this vector's file is never freed from now on: counted in `tables_leaked` with its first leaked file)
+            let frame_leaks = !file_group(dom, index).any(|v| v.state == VState::Leaked);
+            let Some(v) = dom.vectors.get_mut(usize::from(index)) else {
+                return false;
+            };
+            let revoking = match v.state {
+                VState::Granting(_) | VState::Moving(_) => false,
+                VState::Revoking(_) => true,
+                _ => return false,
+            };
+            v.state = VState::Leaked;
+            dom.leaks = true;
+            let s = cx.sh;
+            if revoking {
+                sub(&s.revoking, 1);
+            }
+            sub(&s.vectors, 1);
+            add(&s.vectors_leaked, 1);
+            add(&s.fence_timeouts, 1);
+            if frame_leaks {
+                add(&s.tables_leaked, 1);
+            }
+            true
+        })
+        .unwrap_or(false)
+    }
+}
+
+/// A domain's live, pending and leaked mappings.
+fn counts_of(dom: &Domain) -> (u64, u64, u64) {
+    let len = |mut l: &Link| {
+        let mut n = 0u64;
+        while let Some(r) = l {
+            n = n.saturating_add(1);
+            l = &r.next;
+        }
+        n
+    };
+    (dom.mappings, len(&dom.pending), len(&dom.leaked))
+}
+
+/// The live mapping of `dom` at `io_address`: (pages, VMO, VMO page, access).
+fn mapping_of(dom: &Domain, io_address: u64) -> Option<(u64, u64, u64, Access)> {
+    find(&dom.live, io_address >> PAGE_SHIFT).map(|m| (m.pages, m.vmo, m.vmo_page, m.access))
+}
+
+/// The state of vector `index` of `dom`.
+fn vstate_of(dom: &Domain, index: u16) -> Option<VectorState> {
+    Some(match dom.vectors.get(usize::from(index))?.state {
+        VState::Free => VectorState::Free,
+        VState::Granting(_) => VectorState::Granting,
+        VState::Live => VectorState::Live,
+        VState::Moving(_) => VectorState::Moving,
+        VState::Revoking(_) => VectorState::Revoking,
+        VState::Leaked => VectorState::Leaked,
+    })
+}
+
+/// The interrupt file of vector `index` of `dom`, while the index is granted.
+fn vfile_of(dom: &Domain, index: u16) -> Option<u64> {
+    if matches!(dom.vectors.get(usize::from(index))?.state, VState::Free) {
+        return None;
+    }
+    file_of(dom, index)
+}
+
+/// The counts of a domain that left its slot after its fence (`Io::destroy_take`), and its [`Detached`] with its tag. A frame of its own (KT13).
+#[inline(never)]
+fn detach(mut dom: FBox<Domain>, sh: &IoShared) -> (Detached, [u64; 2]) {
+    let held = dom.io_pages.saturating_sub(dom.leaked_pages);
+    sub(&sh.io_pages, held);
+    dom.io_pages = held;
+    let (granted, revoking) = vector_counts(&dom);
+    sub(&sh.vectors, granted);
+    sub(&sh.revoking, revoking);
+    dom.mappings = 0;
+    add(&sh.releasing, 1);
+    sub(&sh.detaching, 1);
+    sub(&sh.domains, 1);
+    let tag = dom.tag;
+    (
+        Detached {
+            dom,
+            cursor: 0,
+            freed: 0,
+            tables_done: false,
+        },
+        tag,
+    )
+}
+
+/// The counts of a domain whose destruction's fence was abandoned (`Io::destroy_abandon`): everything it holds is leaked. A frame of its own (KT13).
+#[inline(never)]
+fn abandon_counts(dom: &mut Domain, sh: &IoShared) {
+    dom.leaks = true;
+    let holds = dom.mappings.saturating_add(dom.pending_n);
+    let pages = dom.io_pages.saturating_sub(dom.leaked_pages);
+    // (a frame that holds a leaked vector's file was counted when that vector leaked)
+    let files = dom
+        .files
+        .iter()
+        .enumerate()
+        .filter(|&(gi, &f)| {
+            f != 0
+                && !dom
+                    .vectors
+                    .iter()
+                    .skip(gi.saturating_mul(FILES_PER_FRAME as usize))
+                    .take(FILES_PER_FRAME as usize)
+                    .any(|v| v.state == VState::Leaked)
+        })
+        .count() as u64;
+    let tables = dom
+        .tables
+        .saturating_add(ROOT_FRAMES + 1)
+        .saturating_add(dom.pending_tables)
+        .saturating_add(files);
+    let (granted, revoking) = vector_counts(dom);
+    sub(&sh.revoking, revoking);
+    sub(&sh.vectors, granted);
+    add(&sh.vectors_leaked, granted);
+    sub(&sh.io_pages, pages);
+    add(&sh.fence_timeouts, 1);
+    add(&sh.holds_leaked, holds);
+    add(&sh.pages_leaked, pages);
+    add(&sh.tables_leaked, tables);
+    sub(&sh.detaching, 1);
+    sub(&sh.domains, 1);
+}
+
+/// A requeue's new ticket into `t` (`Unqueued` if the queue is still full).
+fn requeued(n: Ticket, t: &mut Ticket) -> Fence {
+    if n.0 == NO_TICKET {
+        return Fence::Unqueued;
+    }
+    *t = n;
+    Fence::Waiting
+}
+
+/// The pending record of `p`, once its leaves are all clear.
+fn is_pending(p: &Pending) -> impl Fn(&Mapping) -> bool + '_ {
+    move |m: &Mapping| m.page == p.page && m.ticket == p.ticket.0 && m.cleared == m.pages
+}
+
+/// The fence a vector of `dom` waits for (`Io::vector_ticket`).
+fn vector_ticket_of(dom: &Domain, index: u16) -> Option<Ticket> {
+    if dom.state != State::Attached {
+        return None;
+    }
+    match dom.vectors.get(usize::from(index))?.state {
+        VState::Granting(x) | VState::Moving(x) | VState::Revoking(x) => Some(Ticket(x)),
+        _ => None,
+    }
+}
+
+/// The commands that invalidate vector `index`'s cached MSI entry (A6: the address form of `IOTINVAL.GVMA` on the vector's page).
+fn vector_cmds(gscid: u16, index: u16) -> [Command; 1] {
+    [Command::iotinval_gvma(
+        gscid,
+        Some(IoDomains::vector_address(index)),
+    )]
+}
+
+/// The entry of a granted vector: MRIF mode, naming its file and the notice target (IO11). The negative control `fault-iommu-msi-basic` writes basic-translate
+/// mode to the target's file instead (the device's data word then reaches the hart unchanged: `msi_forgery_faults` must see it).
+fn vector_pte(file: u64, notice_page: u64, notice_id: u16) -> Option<MsiPte> {
+    #[cfg(feature = "fault-iommu-msi-basic")]
+    {
+        let _ = (file, notice_id);
+        Some(MsiPte::basic(notice_page))
+    }
+    #[cfg(not(feature = "fault-iommu-msi-basic"))]
+    MsiPte::mrif(file, notice_page, notice_id).ok()
+}
+
+/// `vector_grant`'s change to the domain: the file (and its frame, the first time), reset, and the MSI entry. The file's address. A frame of its own (KT13).
+#[inline(never)]
+fn grant_entry<M: PhysMem64, F: TableFrames>(
+    dom: &mut Domain,
+    mem: &M,
+    frames: &mut F,
+    index: u16,
+    (notice_page, notice_id): (u64, u16),
+) -> Result<u64, IoError> {
+    if dom.vectors.get(usize::from(index)).map(|v| v.state) != Some(VState::Free) {
+        return Err(IoError::BadState);
+    }
+    let group = usize::from(index)
+        .checked_div(FILES_PER_FRAME as usize)
+        .unwrap_or(usize::MAX);
+    let frame = dom.files.get(group).copied().ok_or(IoError::InvalidArgs)?;
+    if frame == 0 {
+        let pa = frames.alloc().ok_or(IoError::NoMemory)?;
+        if let Some(f) = dom.files.get_mut(group) {
+            *f = pa;
+        }
+    }
+    let file = file_of(dom, index).ok_or(IoError::NoMemory)?;
+    let mrif = Mrif::new(file).map_err(|_| IoError::NoMemory)?;
+    mrif.reset(mem);
+    let pte = vector_pte(file, notice_page, notice_id).ok_or(IoError::InvalidArgs)?;
+    if dom.msi.set(mem, u64::from(index), pte).is_err() {
+        return Err(IoError::InvalidArgs);
+    }
+    Ok(file)
+}
+
+/// A map step's writes (`map_leaves`), and the publication after the last: the store's count, and the invalidation of the range and its fence queued (`IOMMU`
+/// inside the domain's lock).
+#[inline(never)]
+fn map_write<M: PhysMem64, R: Regs, F: TableFrames>(
+    dom: &mut Domain,
+    cx: &mut Ctx<'_, R>,
+    mem: &M,
+    frames: &mut F,
+    cur: MapCursor,
+    pfns: &[Pfn],
+) -> MapStep {
+    match map_leaves(dom, mem, frames, cur, pfns) {
+        Ok(c) => MapStep::More(c),
+        Err((page, n, gscid, tables)) => {
+            add(&cx.sh.io_pages, n);
+            let (cmds, k) = inval_range(gscid, page, n);
+            let ticket = cx.submit(mem, cmds.get(..k).unwrap_or(&cmds));
+            MapStep::Done(Mapped {
+                iova: page << PAGE_SHIFT,
+                ticket,
+                tables,
+            })
+        }
+    }
+}
+
+/// A map step's roll-back (`unmap_leaves`), and the pending unmap after its last: the roll-back is an unmap (4.3, 6.1): the record waits in the pending list for
+/// the fence queued here.
+#[inline(never)]
+fn map_back<M: PhysMem64, R: Regs>(
+    dom: &mut Domain,
+    cx: &mut Ctx<'_, R>,
+    mem: &M,
+    cur: MapCursor,
+) -> MapStep {
+    match unmap_leaves(dom, mem, cur) {
+        Ok(c) => MapStep::More(c),
+        Err((cur, gscid)) => map_rolled_back(dom, cx, mem, cur, gscid),
+    }
+}
+
+/// The end of a map's roll-back (`unmap_leaves` cleared every leaf it wrote, and its range is pending): the record waits in the pending list for the fence
+/// queued here (`IOMMU` inside the domain's lock). A frame of its own (KT13).
+#[inline(never)]
+fn map_rolled_back<M: PhysMem64, R: Regs>(
+    dom: &mut Domain,
+    cx: &mut Ctx<'_, R>,
+    mem: &M,
+    cur: MapCursor,
+    gscid: u16,
+) -> MapStep {
+    let (page, n) = (cur.rec.page, cur.rec.pages);
+    let error = cur.back.unwrap_or(IoError::NoMemory);
+    let tables = cur.allocs;
+    let mut rec = cur.rec;
+    rec.cleared = rec.pages;
+    let (cmds, k) = inval_for(gscid, &rec);
+    let ticket = cx.submit(mem, cmds.get(..k).unwrap_or(&cmds));
+    rec.ticket = ticket.0;
+    add(&cx.sh.io_pages, n);
+    dom.push_pending(rec);
+    MapStep::Failed(MapFailed::RolledBack {
+        pending: Pending {
+            domain: cur.domain,
+            page,
+            ticket,
+        },
+        tables,
+        error,
+    })
+}
+
+/// The end of an unmap (`unmap_step`, every leaf clear): queue the invalidation `cmds[..n]` and a fence (`IOMMU` inside the domain's lock), whose ticket the
+/// record takes. A frame of its own (KT13).
+#[inline(never)]
+fn unmap_queue<M: PhysMem64, R: Regs>(
+    dom: &mut Domain,
+    cx: &mut Ctx<'_, R>,
+    mem: &M,
+    u: Unmapping,
+    cmds: &[Command; INVAL_PAGES],
+    n: usize,
+) -> UnmapStep {
+    #[cfg(not(feature = "fault-iommu-skip-inval"))]
+    let ticket = cx.submit(mem, cmds.get(..n).unwrap_or(cmds));
+    // (the negative control: the leaves are clear but nothing is invalidated and no fence is waited for)
+    #[cfg(feature = "fault-iommu-skip-inval")]
+    let ticket = {
+        let _ = (&cx, mem, cmds, n);
+        Ticket(SKIPPED)
+    };
+    if let Some(rec) = find_list_mut(&mut dom.pending, |m| {
+        m.page == u.page && m.ticket == NO_TICKET
+    }) {
+        rec.ticket = ticket.0;
+    }
+    UnmapStep::Queued(Pending {
+        domain: u.domain,
+        page: u.page,
+        ticket,
+    })
+}
+
+/// `create`'s new domain, made with no lock held: its parts (`domain_parts`), then its box (`box_domain`). A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn build_domain<M: PhysMem64, F: IoFrames>(
+    mem: &M,
+    frames: &mut F,
+    who: (u32, JobId, u16, u64),
+) -> Result<(FBox<Domain>, TableRoot, u64, u64), IoError> {
+    let parts = domain_parts(mem, frames)?;
+    box_domain(frames, parts, who)
+}
+
+/// `create`'s new domain in its box (built in the box's own frame, not copied through this one: KT13), with the context's root and the two frames to give
+/// back if the attach fails. On a failure the two frames of `parts` go back, then the rest of `parts` is dropped. No lock is held.
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn box_domain<F: IoFrames>(
+    frames: &mut F,
+    parts: DomainParts,
+    (device_id, job, gscid, seed): (u32, JobId, u16, u64),
+) -> Result<(FBox<Domain>, TableRoot, u64, u64), IoError> {
+    let (root, msi_pa) = (parts.4, parts.5);
+    let undo_frames = |frames: &mut F| {
+        frames.free(msi_pa);
+        frames.free_root(root);
+    };
+    let Some(ctx_root) = parts.1.context_root(u32::from(gscid)) else {
+        undo_frames(frames);
+        return Err(IoError::NoMemory);
+    };
+    // (on a failure the closure, and the parts it holds, come back and are dropped last, as the unboxed domain was)
+    let dom = match FBox::try_new_with(move || {
+        let (iova, iopt, msi, (vectors, ring, files), _, _) = parts;
+        Domain {
+            device: device_id,
+            job,
+            state: State::Attached,
+            gscid,
+            iopt: Some(iopt),
+            msi,
+            iova,
+            live: None,
+            mappings: 0,
+            pending: None,
+            pending_n: 0,
+            pending_tables: 0,
+            leaked: None,
+            leaked_pages: 0,
+            tag: [0; 2],
+            claimed: false,
+            tables: 0,
+            io_pages: 0,
+            leaks: false,
+            ring,
+            ring_head: 0,
+            ring_len: 0,
+            dropped: 0,
+            added: 0,
+            destroy_ticket: NO_TICKET,
+            vectors,
+            files,
+            prio_state: seed,
+            stored_detached: 0,
+            next: None,
+        }
+    }) {
+        Ok(d) => d,
+        Err(_) => {
+            undo_frames(frames);
+            return Err(IoError::NoMemory);
+        }
+    };
+    Ok((dom, ctx_root, root, msi_pa))
+}
+
+/// `create`'s attach of the domain to `device_id` in the directory, and the invalidations (under `IOMMU`, inside the slot's `IODOM`): the fence's ticket. On a
+/// failure the directory pages a write linked and unlinked again wait for a whole-directory invalidation (a later create frees them). A frame of its own (KT13).
+#[inline(never)]
+fn attach_domain<M: PhysMem64, R: Regs, F: TableFrames>(
+    u: &mut IoUnit,
+    sh: &IoShared,
+    mem: &M,
+    regs: &mut R,
+    frames: &mut F,
+    device_id: u32,
+    (ctx_root, dom): (TableRoot, Option<&Domain>),
+) -> Result<Ticket, IoError> {
+    let Some(dom) = dom else {
+        return Err(IoError::NoMemory); // (not reached: the caller placed it)
+    };
+    let was_quarantined = u.device_state(mem, device_id) == DeviceState::Quarantined;
+    // (a directory page the write links and then unlinks again on a failure may already be in the IOMMU's directory cache: it is freed only after a
+    // whole-directory invalidation and its fence, by a later create)
+    let before = u.dir_dead.n;
+    let mut df = Deferring {
+        mem,
+        frames,
+        chain: &mut u.dir_dead,
+        allocs: 0,
+    };
+    let set = u.ddt.set(
+        mem,
+        &mut df,
+        device_id,
+        &DeviceContext::translate(ctx_root, Some(&dom.msi)),
+    );
+    if set.is_err() {
+        if u.dir_dead.n > before {
+            u.queue_dir_dead(mem, regs, sh);
+        }
+        return Err(IoError::NoMemory);
+    }
+    // the context left behind: the directory entry, and (from quarantine) the shared empty table's soft context
+    let cmds = [
+        Command::iodir_inval_ddt(Some(device_id)),
+        Command::iotinval_gvma(QUARANTINE_GSCID, None),
+    ];
+    let n = if was_quarantined { 2 } else { 1 };
+    Ok(u.submit(mem, regs, cmds.get(..n).unwrap_or(&cmds), sh))
+}
+
+/// The domain store, whole (the host tests' and the model tests' single critical section: the unit, the shared words and a directory of `RefCell` cells,
+/// owned together, every step of [`Io`] run over them with the unit owned). The kernel runs the same steps over its own locks: `IOMMU` for the unit and
+/// `IODOM` for each cell (`ksys::iodomain`, `kernel/src/arch/riscv64/iommu.rs`).
+pub struct IoDomains {
+    unit: IoUnit,
+    sh: IoShared,
+    dir: HostDir,
+}
+
+/// The slots of a façade store.
+const HOST_SLOTS: u32 = 1024;
+
+impl IoDomains {
+    /// The store over the directory `ddt` (already written to `ddtp`) and the command queue `cmdq` (already enabled), with `quarantine` the kernel's empty
+    /// second-stage table that quarantined devices translate through (soft-context id 0). `None` without memory.
+    ///
+    /// `seed` seeds the priorities of the mapping index (a treap): the kernel passes entropy, so the index's depth stays logarithmic in expectation whatever
+    /// addresses a driver keeps.
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the IOMMU's tables, built once at boot)
+    pub fn new(ddt: Ddt, cmdq: CmdQueue, quarantine: &Iopt, seed: u64) -> Option<IoDomains> {
+        let entries = cmdq.entries();
+        Some(IoDomains {
+            unit: IoUnit::new(ddt, cmdq, quarantine, seed, HOST_SLOTS)?,
+            sh: IoShared::new(entries, HOST_SLOTS),
+            dir: HostDir::new(HOST_SLOTS)?,
+        })
+    }
+
+    /// Run `f` over the store as a step sees it, with `regs` the IOMMU's registers.
+    pub fn with_io<R: Regs, T>(
+        &mut self,
+        regs: &mut R,
+        f: impl FnOnce(&mut Io<'_, HostDir, R>) -> T,
+    ) -> T {
+        let mut o = Owned {
+            unit: &mut self.unit,
+            regs,
+            sh: &self.sh,
+        };
+        let mut io = Io {
+            dir: &self.dir,
+            sh: &self.sh,
+            unit: &mut o,
+        };
+        f(&mut io)
+    }
+
+    /// [`IoDomains::with_io`] for a step that submits nothing.
+    fn io0<T>(&mut self, f: impl FnOnce(&mut Io<'_, HostDir, NoRegs>) -> T) -> T {
+        self.with_io(&mut NoRegs, f)
+    }
+
+    /// The unit, the shared words and the cells, apart (a host environment that takes them as the kernel does: `ksys`'s).
+    pub fn parts(&mut self) -> (&mut IoUnit, &IoShared, &HostDir) {
+        (&mut self.unit, &self.sh, &self.dir)
+    }
+
+    pub fn shared(&self) -> &IoShared {
+        &self.sh
+    }
+
+    pub fn stats(&self) -> IoStats {
+        let mut s = self.sh.stats();
+        self.unit.stats_into(&mut s);
+        s
+    }
+
+    /// One look at domain `d` (its slot's lock, as a step of [`Io`] takes it; no unit).
+    fn peek<T>(&self, d: DomainId, f: impl FnOnce(&Domain) -> T) -> Option<T> {
+        let s = u32::try_from((d.0 & 0xffff_ffff).checked_sub(1)?).ok()?;
+        let c = self.dir.cell(s)?;
+        if u64::from(c.gen.load(Ordering::Acquire)) != d.0 >> 32 {
+            return None;
+        }
+        let g = c.dom.lock();
+        g.0.as_deref().map(f)
+    }
+
+    pub fn msi_root(&self, d: DomainId) -> Option<u64> {
+        self.peek(d, |dom| dom.msi.root())
+    }
+
+    /// The live domain of a device (attached or detaching).
+    pub fn domain_of(&self, device_id: u32) -> Option<DomainId> {
+        self.unit.domain_of(device_id)
+    }
+
+    /// Queue the kernel's own commands (the boot invalidation, the self-test's) and a fence: see [`IoUnit::queue`].
+    pub fn queue<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        cmds: &[Command],
+    ) -> Ticket {
+        let t = self.unit.queue(mem, regs, cmds, &self.sh);
+        self.unit.publish(&self.sh);
+        t
+    }
+
+    /// The device directory, for the kernel's self-test.
+    pub fn directory(&mut self) -> &mut Ddt {
+        self.unit.directory()
+    }
+
+    /// Poll a fence (exact, under the unit's lock).
+    pub fn poll<R: Regs>(&mut self, regs: &mut R, t: Ticket) -> Fence {
+        self.unit.poll(regs, t)
+    }
+
+    /// The state of `device_id` in the directory.
+    pub fn device_state<M: PhysMem64>(&self, mem: &M, device_id: u32) -> DeviceState {
+        self.unit.device_state(mem, device_id)
+    }
+
+    /// See [`Io::create`].
+    pub fn create<M: PhysMem64, R: Regs, F: IoFrames>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        frames: &mut F,
+        device_id: u32,
+        job: JobId,
+    ) -> Result<(DomainId, Ticket), IoError> {
+        self.with_io(regs, |io| io.create(mem, frames, device_id, job))
+    }
+
+    /// The domain's job, while it is in the store. A `JobId` is an index that is reused once its job is freed, so the kernel does not carry this across a lock
+    /// release to charge later: it charges the job its domain *object* names, whose own use keeps the job alive until the last handle and vector object are gone
+    /// (IOMMU-SPEC 4.5; the use the store holds, `charge_create`'s, ends at `Detached::finish`).
+    pub fn job_of(&self, d: DomainId) -> Option<JobId> {
+        self.peek(d, |dom| dom.job)
+    }
+
+    pub fn device_of(&self, d: DomainId) -> Option<u32> {
+        self.peek(d, |dom| dom.device)
+    }
+
+    /// The domain's soft-context id (for tests).
+    pub fn gscid_of(&self, d: DomainId) -> Option<u16> {
+        self.peek(d, |dom| dom.gscid)
+    }
+
+    /// Live mappings, pending ones and leaked ones of a domain.
+    pub fn counts(&self, d: DomainId) -> Option<(u64, u64, u64)> {
+        self.peek(d, counts_of)
+    }
+
+    /// The domain's table frames (the root not counted, nor the frames detached onto records), and the pages of its live, pending and leaked mappings (a
+    /// leaked range stays taken and charged).
+    pub fn usage(&self, d: DomainId) -> Option<(u64, u64)> {
+        self.peek(d, |dom| (dom.tables, dom.io_pages))
+    }
+
+    /// The live mapping at `io_address`: (pages, VMO, VMO page, access).
+    pub fn mapping_at(&self, d: DomainId, io_address: u64) -> Option<(u64, u64, u64, Access)> {
+        self.peek(d, |dom| mapping_of(dom, io_address)).flatten()
+    }
+
+    /// Map the record's VMO pages, whose frames are `pfns` (from `retain_for_io`, whose hold the record now owns), at the lowest free range of the domain's
+    /// window, with the record's access: every step of [`IoDomains::map_begin`] and [`IoDomains::map_step`] in one call (the host tests' single critical
+    /// section; the kernel takes `IODOM` once per step). Table frames come from `frames` (prepaid by `charge_map`). Queues the invalidation of the range and a
+    /// fence: the caller waits, and on a failed fence unmaps again (4.3).
+    pub fn map<M: PhysMem64, R: Regs, F: TableFrames>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        frames: &mut F,
+        d: DomainId,
+        rec: Record,
+        pfns: &[Pfn],
+    ) -> Result<Mapped, MapFailed> {
+        if rec.0.pages == 0 || pfns.len() as u64 != rec.0.pages {
+            return Err(MapFailed::Refused(IoError::InvalidArgs, rec));
+        }
+        self.with_io(regs, |io| {
+            let mut cur = io.map_begin(d, rec)?;
+            loop {
+                let chunk = cur.chunk_of(pfns);
+                match io.map_step(mem, frames, cur, chunk) {
+                    MapStep::More(c) => cur = c,
+                    MapStep::Done(m) => return Ok(m),
+                    MapStep::Failed(f) => return Err(f),
+                }
+            }
+        })
+    }
+
+    /// See [`Io::map_begin`].
+    pub fn map_begin(&mut self, d: DomainId, rec: Record) -> Result<MapCursor, MapFailed> {
+        self.io0(|io| io.map_begin(d, rec))
+    }
+
+    /// One more step of a map (OD168 points a and c): write the leaves of the next `RANGE_STEP` pages, whose frames are `pfns` (`MapCursor::next_frames` says
+    /// which: the caller reads them under `VMO` between steps), or, once the map is failing, clear `RANGE_STEP` of the leaves it wrote. The last write publishes
+    /// the record and queues the invalidation and the fence (`Done`). A domain marked destroyed since the last step makes the map roll back its own leaves and
+    /// fail with BAD_STATE; a table frame that cannot be allocated, with NO_MEMORY. A finished roll-back is an unmap (`MapFailed::RolledBack`: its fence is
+    /// waited for and completed like one); a domain whose destruction has completed meanwhile took the leaves with its tables after its own fence, and the record
+    /// comes back at once (`MapFailed::Dropped`). A destruction never waits for a map.
+    pub fn map_step<M: PhysMem64, R: Regs, F: TableFrames>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        frames: &mut F,
+        cur: MapCursor,
+        pfns: &[Pfn],
+    ) -> MapStep {
+        self.with_io(regs, |io| io.map_step(mem, frames, cur, pfns))
+    }
+
+    pub fn requeue_create<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        d: DomainId,
+        t: &mut Ticket,
+    ) -> Fence {
+        self.with_io(regs, |io| io.requeue_create(mem, d, t))
+    }
+
+    pub fn requeue_map<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        d: DomainId,
+        m: &mut Mapped,
+    ) -> Fence {
+        self.with_io(regs, |io| io.requeue_map(mem, d, m))
+    }
+
+    pub fn requeue_unmap<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        p: &mut Pending,
+    ) -> Fence {
+        self.with_io(regs, |io| io.requeue_unmap(mem, p))
+    }
+
+    pub fn requeue_destroy<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        x: &mut Destroying,
+    ) -> Fence {
+        self.with_io(regs, |io| io.requeue_destroy(mem, x))
+    }
+
+    /// 6.1 step 1 in one call: every step of [`IoDomains::unmap_begin`] and [`IoDomains::unmap_step`] (the host tests' single critical section; the kernel takes
+    /// `IODOM` once per step). Allocates nothing; the table frames the unmap emptied go onto the record's chain.
+    pub fn unmap<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        d: DomainId,
+        io_address: u64,
+        pages: u64,
+    ) -> Result<Pending, IoError> {
+        self.with_io(regs, |io| {
+            let mut u = io.unmap_begin(d, io_address, pages)?;
+            loop {
+                match io.unmap_step(mem, u) {
+                    UnmapStep::More(n) => u = n,
+                    UnmapStep::Queued(p) => return Ok(p),
+                    // (not reached: nothing can destroy the domain inside one call)
+                    UnmapStep::Taken => return Err(IoError::BadState),
+                }
+            }
+        })
+    }
+
+    pub fn unmap_begin(
+        &mut self,
+        d: DomainId,
+        io_address: u64,
+        pages: u64,
+    ) -> Result<Unmapping, IoError> {
+        self.io0(|io| io.unmap_begin(d, io_address, pages))
+    }
+
+    pub fn unmap_step<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        u: Unmapping,
+    ) -> UnmapStep {
+        self.with_io(regs, |io| io.unmap_step(mem, u))
+    }
+
+    pub fn complete(&mut self, p: &Pending) -> Result<Option<Released>, IoError> {
+        self.io0(|io| io.complete(p))
+    }
+
+    pub fn abandon(&mut self, p: &Pending) -> bool {
+        self.io0(|io| io.abandon(p))
+    }
+
+    /// 6.3 step 1 (see [`Io::destroy`]).
+    pub fn destroy<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        d: DomainId,
+    ) -> Option<Destroying> {
+        self.with_io(regs, |io| io.destroy(mem, d, false))
+    }
+
     pub fn destroy_complete<M: PhysMem64>(
         &mut self,
         _mem: &M,
         x: &Destroying,
     ) -> Result<Option<Detached>, IoError> {
-        if !self.done(x.ticket) {
-            return Err(IoError::NotDone);
-        }
-        let Some(i) = self.index_of(x.domain) else {
-            return Ok(None);
-        };
-        if self
-            .slots
-            .get(i)
-            .and_then(|s| s.dom.as_ref())
-            .is_none_or(|dom| dom.state != State::Detaching || dom.destroy_ticket != x.ticket.0)
-        {
-            return Ok(None);
-        }
-        let Some(mut dom) = self.take(i) else {
-            return Ok(None);
-        };
-        if let Some(head) = dom.leaked.take() {
-            self.leak_list(head);
-        }
-        let held = dom.io_pages.saturating_sub(dom.leaked_pages);
-        self.stats.io_pages = self.stats.io_pages.saturating_sub(held);
-        dom.io_pages = held;
-        let (granted, revoking) = vector_counts(&dom);
-        self.stats.vectors = self.stats.vectors.saturating_sub(granted);
-        self.revoking = self.revoking.saturating_sub(revoking);
-        dom.mappings = 0;
-        let gscid = dom.gscid;
-        self.free_gscid(gscid);
-        self.releasing = self.releasing.saturating_add(1);
-        Ok(Some(Detached {
-            dom,
-            cursor: 0,
-            freed: 0,
-            tables_done: false,
-        }))
+        self.io0(|io| io.destroy_complete(x))
     }
 
-    /// Would `destroy_complete(x)` take the domain now (its fence done, and the destruction still the domain's)? The kernel ends the
-    /// domain's vector routes first (IOMMU7, 10.6 step 4), in the same section.
-    pub fn destroy_done(&self, x: &Destroying) -> bool {
-        self.done(x.ticket)
-            && self.dom(x.domain).is_some_and(|dom| {
-                dom.state == State::Detaching && dom.destroy_ticket == x.ticket.0
-            })
+    pub fn destroy_done(&mut self, x: &Destroying) -> bool {
+        self.io0(|io| io.destroy_done(x))
     }
 
-    /// Keep a list of leaked records for good (a list of lists, linked through the heads' `left`: constant work).
-    fn leak_list(&mut self, mut head: FBox<Mapping>) {
-        head.left = self.leaked.take();
-        self.leaked = Some(head);
-    }
-
-    /// The destruction's fence will not complete (6.4): everything it would have released is leaked and counted: the domain's tables,
-    /// root and MSI page table, its mappings with their holds, its soft-context id (never reused) and its charges. The device id is free
-    /// for a new domain (whose own context write and fence follow). A map in steps on the domain leaks its record too
-    /// (`MapFailed::Leaked`). False if there was nothing to abandon. Constant work.
     pub fn destroy_abandon(&mut self, x: &Destroying) -> bool {
-        let Some(i) = self.index_of(x.domain) else {
-            return false;
-        };
-        if self
-            .slots
-            .get(i)
-            .and_then(|s| s.dom.as_ref())
-            .is_none_or(|dom| dom.state != State::Detaching || dom.destroy_ticket != x.ticket.0)
-        {
-            return false;
-        }
-        let Some(mut dom) = self.take(i) else {
-            return false;
-        };
-        self.abandons = self.abandons.wrapping_add(1);
-        dom.leaks = true;
-        let holds = dom.mappings.saturating_add(dom.pending_n);
-        let pages = dom.io_pages.saturating_sub(dom.leaked_pages);
-        // (a frame that holds a leaked vector's file was counted when that vector leaked)
-        let files = dom
-            .files
-            .iter()
-            .enumerate()
-            .filter(|&(g, &f)| {
-                f != 0
-                    && !dom
-                        .vectors
-                        .iter()
-                        .skip(g.saturating_mul(FILES_PER_FRAME as usize))
-                        .take(FILES_PER_FRAME as usize)
-                        .any(|v| v.state == VState::Leaked)
-            })
-            .count() as u64;
-        let tables = dom
-            .tables
-            .saturating_add(ROOT_FRAMES + 1)
-            .saturating_add(dom.pending_tables)
-            .saturating_add(files);
-        let (granted, revoking) = vector_counts(&dom);
-        self.revoking = self.revoking.saturating_sub(revoking);
-        let s = &mut self.stats;
-        s.vectors = s.vectors.saturating_sub(granted);
-        s.vectors_leaked = s.vectors_leaked.saturating_add(granted);
-        s.io_pages = s.io_pages.saturating_sub(pages);
-        s.fence_timeouts = s.fence_timeouts.saturating_add(1);
-        s.holds_leaked = s.holds_leaked.saturating_add(holds);
-        s.pages_leaked = s.pages_leaked.saturating_add(pages);
-        s.tables_leaked = s.tables_leaked.saturating_add(tables);
-        dom.next = self.leaked_domains.take();
-        self.leaked_domains = Some(dom);
-        true
+        self.io0(|io| io.destroy_abandon(x))
     }
-
-    // ---- vectors (IOMMU7) -----------------------------------------------------------------------------------------------
 
     /// The device's address of vector `index`: page `index` of the interrupt window (8.2), what MSI-X entry `index` is given.
     pub const fn vector_address(index: u16) -> u64 {
         IO_BASE.wrapping_add((index as u64).wrapping_mul(PAGE_SIZE))
     }
 
-    /// The state of vector `index` of domain `d` (`None`: no such domain or index).
     pub fn vector_state(&self, d: DomainId, index: u16) -> Option<VectorState> {
-        let v = self.dom(d)?.vectors.get(usize::from(index))?;
-        Some(match v.state {
-            VState::Free => VectorState::Free,
-            VState::Granting(_) => VectorState::Granting,
-            VState::Live => VectorState::Live,
-            VState::Moving(_) => VectorState::Moving,
-            VState::Revoking(_) => VectorState::Revoking,
-            VState::Leaked => VectorState::Leaked,
-        })
+        self.peek(d, |dom| vstate_of(dom, index)).flatten()
     }
 
-    /// The interrupt file of vector `index` (its physical address), while the index is granted (not free) in a live domain.
     pub fn vector_file(&self, d: DomainId, index: u16) -> Option<u64> {
-        let dom = self.dom(d)?;
-        if matches!(dom.vectors.get(usize::from(index))?.state, VState::Free) {
-            return None;
-        }
-        file_of(dom, index)
+        self.peek(d, |dom| vfile_of(dom, index)).flatten()
     }
 
-    /// The commands that invalidate vector `index`'s cached MSI entry (A6: the address form of `IOTINVAL.GVMA` on the vector's page).
-    fn vector_cmds(gscid: u16, index: u16) -> [Command; 1] {
-        [Command::iotinval_gvma(
-            gscid,
-            Some(Self::vector_address(index)),
-        )]
-    }
-
-    /// The entry of a granted vector: MRIF mode, naming its file and the notice target (IO11). The negative control
-    /// `fault-iommu-msi-basic` writes basic-translate mode to the target's file instead (the device's data word then reaches the hart
-    /// unchanged: `msi_forgery_faults` must see it).
-    fn vector_pte(file: u64, notice_page: u64, notice_id: u16) -> Option<MsiPte> {
-        #[cfg(feature = "fault-iommu-msi-basic")]
-        {
-            let _ = (file, notice_id);
-            Some(MsiPte::basic(notice_page))
-        }
-        #[cfg(not(feature = "fault-iommu-msi-basic"))]
-        MsiPte::mrif(file, notice_page, notice_id).ok()
-    }
-
-    /// 8.3, under `IOMMU` (the caller holds `OBJ` and took the vector's identity and charge): grant vector `index` of attached domain
-    /// `d`: its interrupt file (a frame of eight files is taken with `frames` if this is its first), reset with every enable bit clear,
-    /// the MRIF entry naming the file and the notice target (`notice_page`, the target hart's interrupt-file page, and `notice_id`),
-    /// the entry's invalidation and a fence queued. Returns the fence's ticket and the file's address; the vector is `Granting` until
-    /// `vector_fenced`. `InvalidArgs`: `index` is 256 or more. `BadState`: the domain is gone or being destroyed, or the index is not
-    /// free. `NoMemory`: no frame for the file.
+    /// 8.3: grant vector `index` of attached domain `d`: its interrupt file (a frame of eight files is taken with `frames` if this is its first), reset with
+    /// every enable bit clear, the MRIF entry naming the file and the notice target (`notice_page`, the target hart's interrupt-file page, and `notice_id`), the
+    /// entry's invalidation and a fence queued. Returns the fence's ticket and the file's address; the vector is `Granting` until `vector_fenced`.
+    /// `InvalidArgs`: `index` is 256 or more. `BadState`: the domain is gone or being destroyed, or the index is not free. `NoMemory`: no frame for the file.
     #[allow(clippy::too_many_arguments)]
     pub fn vector_grant<M: PhysMem64, R: Regs, F: TableFrames>(
         &mut self,
@@ -2625,62 +4053,13 @@ impl IoDomains {
         notice_page: u64,
         notice_id: u16,
     ) -> Result<(Ticket, u64), IoError> {
-        if u64::from(index) >= IO_VECTOR_PAGES {
-            return Err(IoError::InvalidArgs);
-        }
-        let dom = self
-            .dom_mut(d)
-            .filter(|x| x.state == State::Attached)
-            .ok_or(IoError::BadState)?;
-        let file = Self::grant_entry(dom, mem, frames, index, (notice_page, notice_id))?;
-        let gscid = dom.gscid;
-        let ticket = self.submit(mem, regs, &Self::vector_cmds(gscid, index));
-        if let Some(v) = self
-            .dom_mut(d)
-            .and_then(|dom| dom.vectors.get_mut(usize::from(index)))
-        {
-            v.state = VState::Granting(ticket.0);
-        }
-        self.stats.vectors = self.stats.vectors.saturating_add(1);
-        Ok((ticket, file))
+        self.with_io(regs, |io| {
+            io.vector_grant(mem, frames, d, index, notice_page, notice_id)
+        })
     }
 
-    /// `vector_grant`'s change to the domain: the file (and its frame, the first time), reset, and the MSI entry. The file's address. A frame of
-    /// its own (KT13).
-    #[inline(never)]
-    fn grant_entry<M: PhysMem64, F: TableFrames>(
-        dom: &mut Domain,
-        mem: &M,
-        frames: &mut F,
-        index: u16,
-        (notice_page, notice_id): (u64, u16),
-    ) -> Result<u64, IoError> {
-        if dom.vectors.get(usize::from(index)).map(|v| v.state) != Some(VState::Free) {
-            return Err(IoError::BadState);
-        }
-        let group = usize::from(index)
-            .checked_div(FILES_PER_FRAME as usize)
-            .unwrap_or(usize::MAX);
-        let frame = dom.files.get(group).copied().ok_or(IoError::InvalidArgs)?;
-        if frame == 0 {
-            let pa = frames.alloc().ok_or(IoError::NoMemory)?;
-            if let Some(f) = dom.files.get_mut(group) {
-                *f = pa;
-            }
-        }
-        let file = file_of(dom, index).ok_or(IoError::NoMemory)?;
-        let mrif = Mrif::new(file).map_err(|_| IoError::NoMemory)?;
-        mrif.reset(mem);
-        let pte = Self::vector_pte(file, notice_page, notice_id).ok_or(IoError::InvalidArgs)?;
-        if dom.msi.set(mem, u64::from(index), pte).is_err() {
-            return Err(IoError::InvalidArgs);
-        }
-        Ok(file)
-    }
-
-    /// 8.5, a move, under `IOMMU`: rewrite live vector `index`'s notice target (page and identity) with one store (A16), queue the
-    /// entry's invalidation and a fence. The vector is `Moving` until `vector_fenced`. `BadState`: the domain is gone or being
-    /// destroyed, or the vector is not live (a grant or another move not yet fenced, a revoke).
+    /// 8.5, a move: rewrite live vector `index`'s notice target (page and identity) with one store (A16), queue the entry's invalidation and a fence. The vector
+    /// is `Moving` until `vector_fenced`. `BadState`: the domain is gone or being destroyed, or the vector is not live.
     pub fn vector_retarget<M: PhysMem64, R: Regs>(
         &mut self,
         mem: &M,
@@ -2690,66 +4069,24 @@ impl IoDomains {
         notice_page: u64,
         notice_id: u16,
     ) -> Result<Ticket, IoError> {
-        let dom = self
-            .dom_mut(d)
-            .filter(|x| x.state == State::Attached)
-            .ok_or(IoError::BadState)?;
-        if dom.vectors.get(usize::from(index)).map(|v| v.state) != Some(VState::Live) {
-            return Err(IoError::BadState);
-        }
-        let file = file_of(dom, index).ok_or(IoError::BadState)?;
-        let pte = Self::vector_pte(file, notice_page, notice_id).ok_or(IoError::InvalidArgs)?;
-        // (`MsiTable::set` writes only the notice doubleword when the mode and the file stay: one store, A16)
-        if dom.msi.set(mem, u64::from(index), pte).is_err() {
-            return Err(IoError::InvalidArgs);
-        }
-        let gscid = dom.gscid;
-        let ticket = self.submit(mem, regs, &Self::vector_cmds(gscid, index));
-        if let Some(v) = self
-            .dom_mut(d)
-            .and_then(|dom| dom.vectors.get_mut(usize::from(index)))
-        {
-            v.state = VState::Moving(ticket.0);
-        }
-        Ok(ticket)
+        self.with_io(regs, |io| {
+            io.vector_retarget(mem, d, index, notice_page, notice_id)
+        })
     }
 
-    /// The fence a vector waits for (a grant's, a move's or a revoke's: its own ticket, which a waiter polls), `None` when it waits
-    /// for none (live, free, leaked, or its domain is being destroyed or gone: the destruction's fence covers it).
     pub fn vector_ticket(&self, d: DomainId, index: u16) -> Option<Ticket> {
-        let dom = self.dom(d).filter(|x| x.state == State::Attached)?;
-        match dom.vectors.get(usize::from(index))?.state {
-            VState::Granting(x) | VState::Moving(x) | VState::Revoking(x) => Some(Ticket(x)),
-            _ => None,
-        }
+        self.peek(d, |dom| vector_ticket_of(dom, index)).flatten()
     }
 
-    /// The fence of a grant or a move (the vector's own ticket) has completed: the vector is `Live`. `Ok(false)`: the write did not
-    /// take effect as a grant or a move (a revoke followed it, or the domain's destruction has begun: theirs end the vector). `NotDone`
-    /// before the fence.
+    /// The fence of a grant or a move (the vector's own ticket) has completed: the vector is `Live`. `Ok(false)`: the write did not take effect as a grant or a
+    /// move (a revoke followed it, or the domain's destruction has begun: theirs end the vector). `NotDone` before the fence.
     pub fn vector_fenced(&mut self, d: DomainId, index: u16) -> Result<bool, IoError> {
-        let done = self.vector_ticket(d, index).map(|t| self.done(t));
-        let Some(v) = self
-            .dom_mut(d)
-            .filter(|x| x.state == State::Attached)
-            .and_then(|dom| dom.vectors.get_mut(usize::from(index)))
-        else {
-            return Ok(false);
-        };
-        match (v.state, done) {
-            (VState::Granting(_) | VState::Moving(_), Some(true)) => {
-                v.state = VState::Live;
-                Ok(true)
-            }
-            (VState::Granting(_) | VState::Moving(_), _) => Err(IoError::NotDone),
-            _ => Ok(false),
-        }
+        self.io0(|io| io.vector_fenced(d, index))
     }
 
-    /// 8.5, revoke, steps 1 to 3 under `IOMMU`: clear the enable bit of the vector's file (nothing more is noticed), make its entry
-    /// invalid, queue the invalidation and a fence. `None` (nothing done): the domain is gone or being destroyed (its destruction
-    /// revokes every vector: 6.3, 10.6), or the index is free or leaked. A vector being granted or moved is revoked all the same: this
-    /// fence comes after theirs. Allocates nothing.
+    /// 8.5, revoke, steps 1 to 3: clear the enable bit of the vector's file (nothing more is noticed), make its entry invalid, queue the invalidation and a
+    /// fence. `None` (nothing done): the domain is gone or being destroyed (its destruction revokes every vector: 6.3, 10.6), or the index is free or leaked. A
+    /// vector being granted or moved is revoked all the same: this fence comes after theirs. Allocates nothing.
     pub fn vector_revoke<M: PhysMem64, R: Regs>(
         &mut self,
         mem: &M,
@@ -2757,29 +4094,9 @@ impl IoDomains {
         d: DomainId,
         index: u16,
     ) -> Option<Ticket> {
-        let dom = self.dom_mut(d).filter(|x| x.state == State::Attached)?;
-        let v = dom.vectors.get(usize::from(index))?;
-        if matches!(v.state, VState::Free | VState::Leaked | VState::Revoking(_)) {
-            return None;
-        }
-        if let Some(f) = file_of(dom, index).and_then(|f| Mrif::new(f).ok()) {
-            let _ = f.disable(mem, VECTOR_DATA);
-        }
-        let _ = dom.msi.clear(mem, u64::from(index));
-        let gscid = dom.gscid;
-        let ticket = self.submit(mem, regs, &Self::vector_cmds(gscid, index));
-        if let Some(v) = self
-            .dom_mut(d)
-            .and_then(|dom| dom.vectors.get_mut(usize::from(index)))
-        {
-            v.state = VState::Revoking(ticket.0);
-        }
-        self.revoking = self.revoking.saturating_add(1);
-        Some(ticket)
+        self.with_io(regs, |io| io.vector_revoke(mem, d, index))
     }
 
-    /// Queue a vector's commands again (a grant's, a move's or a revoke's whose queue had no room). `t` is the waiter's ticket: when
-    /// another waiter queued them meanwhile, `t` takes the vector's current ticket. `Done` if the vector waits for no fence any more.
     pub fn requeue_vector<M: PhysMem64, R: Regs>(
         &mut self,
         mem: &M,
@@ -2788,39 +4105,12 @@ impl IoDomains {
         index: u16,
         t: &mut Ticket,
     ) -> Fence {
-        let Some(cur) = self.vector_ticket(d, index) else {
-            return Fence::Done;
-        };
-        if cur.0 != NO_TICKET {
-            *t = cur;
-            return Fence::Waiting;
-        }
-        let Some(gscid) = self.dom(d).map(|dom| dom.gscid) else {
-            return Fence::Done;
-        };
-        let Some(n) = self.requeue(mem, regs, &Self::vector_cmds(gscid, index)) else {
-            return Fence::Unqueued;
-        };
-        if let Some(v) = self
-            .dom_mut(d)
-            .and_then(|dom| dom.vectors.get_mut(usize::from(index)))
-        {
-            v.state = match v.state {
-                VState::Granting(_) => VState::Granting(n.0),
-                VState::Moving(_) => VState::Moving(n.0),
-                VState::Revoking(_) => VState::Revoking(n.0),
-                other => other,
-            };
-        }
-        *t = n;
-        Fence::Waiting
+        self.with_io(regs, |io| io.requeue_vector(mem, d, index, t))
     }
 
-    /// 8.5, revoke, the end, once the vector's fence has completed: the stray bits left in the file are taken and counted (8.4), and
-    /// the file is freed (its frame too, when it was the last of its eight). The index is free for a new grant. Returns the strays
-    /// taken. `Ok(None)`: the domain is gone (its destruction's fence covered the entry and its release freed the file), or the vector
-    /// is not being revoked. `NotDone`: the fence has not completed, or the domain's destruction has begun and its fence has not (the
-    /// destruction ends the vector). Allocates nothing.
+    /// 8.5, revoke, the end, once the vector's fence has completed: the stray bits left in the file are taken and counted (8.4), and the file is freed (its frame
+    /// too, when it was the last of its eight). The index is free for a new grant. Returns the strays taken. `Ok(None)`: the domain is gone, or the vector is not
+    /// being revoked. `NotDone`: the fence has not completed, or the domain's destruction has begun and its fence has not. Allocates nothing.
     pub fn vector_revoked<M: PhysMem64, F: TableFrames>(
         &mut self,
         mem: &M,
@@ -2828,213 +4118,59 @@ impl IoDomains {
         d: DomainId,
         index: u16,
     ) -> Result<Option<u64>, IoError> {
-        let Some(dom) = self.dom(d) else {
-            return Ok(None);
-        };
-        if dom.state != State::Attached {
-            return Err(IoError::NotDone);
-        }
-        let Some(VState::Revoking(x)) = dom.vectors.get(usize::from(index)).map(|v| v.state) else {
-            return Ok(None);
-        };
-        if !self.done(Ticket(x)) {
-            return Err(IoError::NotDone);
-        }
-        let Some(dom) = self.dom_mut(d) else {
-            return Ok(None);
-        };
-        let strays = file_of(dom, index)
-            .and_then(|f| Mrif::new(f).ok())
-            .and_then(|f| f.stray(mem, VECTOR_DATA).ok())
-            .map_or(0, |w| w.iter().map(|x| u64::from(x.count_ones())).sum());
-        if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
-            v.state = VState::Free;
-        }
-        free_file_frame(dom, index, frames);
-        self.revoking = self.revoking.saturating_sub(1);
-        self.stats.vectors = self.stats.vectors.saturating_sub(1);
-        self.stats.strays = self.stats.strays.saturating_add(strays);
-        Ok(Some(strays))
+        self.io0(|io| io.vector_revoked(mem, frames, d, index))
     }
 
-    /// A grant's, a move's or a revoke's fence will not complete (6.4): the vector is leaked (IO8): its index, its file and its
-    /// identities are never reused, and its charge stays. False if there was nothing to abandon (no fence outstanding, or the
-    /// domain's destruction has begun: its own fence decides).
+    /// A grant's, a move's or a revoke's fence will not complete (6.4): the vector is leaked (IO8): its index, its file and its identities are never reused, and
+    /// its charge stays. False if there was nothing to abandon (no fence outstanding, or the domain's destruction has begun: its own fence decides).
     pub fn vector_abandon(&mut self, d: DomainId, index: u16) -> bool {
-        let Some(dom) = self.dom_mut(d).filter(|x| x.state == State::Attached) else {
-            return false;
-        };
-        // (the frame that holds this vector's file is never freed from now on: counted in `tables_leaked` with its first leaked file)
-        let frame_leaks = !file_group(dom, index).any(|v| v.state == VState::Leaked);
-        let Some(v) = dom.vectors.get_mut(usize::from(index)) else {
-            return false;
-        };
-        let revoking = match v.state {
-            VState::Granting(_) | VState::Moving(_) => false,
-            VState::Revoking(_) => true,
-            _ => return false,
-        };
-        v.state = VState::Leaked;
-        dom.leaks = true;
-        if revoking {
-            self.revoking = self.revoking.saturating_sub(1);
-        }
-        let s = &mut self.stats;
-        s.vectors = s.vectors.saturating_sub(1);
-        s.vectors_leaked = s.vectors_leaked.saturating_add(1);
-        s.fence_timeouts = s.fence_timeouts.saturating_add(1);
-        if frame_leaks {
-            s.tables_leaked = s.tables_leaked.saturating_add(1);
-        }
-        true
+        self.io0(|io| io.vector_abandon(d, index))
     }
 
-    /// Stray bits a release found in interrupt files (`Detached::finish`), added to the count (`IoStats::strays`).
     pub fn count_strays(&mut self, n: u64) {
-        self.stats.strays = self.stats.strays.saturating_add(n);
+        self.sh.count_strays(n);
     }
 
-    // ---- faults ---------------------------------------------------------------------------------------------------------
-
-    /// A record from the fault queue (7.1): counted; stored in the ring of the device's domain if it has an attached one (a quarantined
-    /// or detaching device's faults reach no ring); and whether the console line is due, at most `FAULT_LINES_PER_SECOND` per second of
-    /// the `time` counter (`now`, `freq` ticks a second). Allocates nothing.
+    /// A record from the fault queue (7.1): counted; stored in the ring of the device's domain if it has an attached one (a quarantined or detaching device's
+    /// faults reach no ring); and whether the console line is due. Allocates nothing.
     pub fn fault(&mut self, rec: FaultRecord, now: u64, freq: u64) -> FaultOutcome {
-        let s = &mut self.stats;
-        s.faults = s.faults.saturating_add(1);
-        s.last_fault = Some((rec.device_id, rec.iotval, rec.cause));
-        let mut domain = None;
-        let mut tag = None;
-        let mut seq = 0;
-        if let Some(i) = self.by_device(rec.device_id) {
-            if let Some(slot) = self.slots.get_mut(i) {
-                let gen = slot.gen;
-                if let Some(dom) = slot
-                    .dom
-                    .as_deref_mut()
-                    .filter(|x| x.state == State::Attached)
-                {
-                    dom.store_fault(rec);
-                    seq = dom.added;
-                    tag = Some(dom.tag);
-                    domain = u64::try_from(i)
-                        .ok()
-                        .map(|i| DomainId((u64::from(gen) << 32) | i.saturating_add(1)));
-                }
-            }
-        }
-        if now.saturating_sub(self.window_start) >= freq || now < self.window_start {
-            self.window_start = now;
-            self.window_lines = 0;
-        }
-        let print = self.window_lines < FAULT_LINES_PER_SECOND;
-        if print {
-            self.window_lines = self.window_lines.saturating_add(1);
-        } else {
-            self.stats.faults_unprinted = self.stats.faults_unprinted.saturating_add(1);
-        }
-        FaultOutcome {
-            domain,
-            print,
-            tag,
-            seq,
-        }
+        self.io0(|io| io.fault(rec, now, freq))
     }
 
-    /// A domain whose destruction has begun and not completed (the kernel drains these with no lock held: a destruction begun under
-    /// another lock, a handle close or a teardown, completes before the call returns to user mode: 6.3). Linear in the slots.
-    pub fn next_detaching(&self) -> Option<Destroying> {
-        self.detaching(false)
+    pub fn next_detaching(&mut self) -> Option<Destroying> {
+        self.io0(|io| io.next_detaching())
     }
 
-    /// The first detaching domain, with `claimed` ones counted or not.
-    fn detaching(&self, claimed: bool) -> Option<Destroying> {
-        self.slots.iter().enumerate().find_map(|(i, s)| {
-            let dom = s
-                .dom
-                .as_deref()
-                .filter(|d| d.state == State::Detaching && (claimed || !d.claimed))?;
-            let i = u64::try_from(i).ok()?.checked_add(1)?;
-            Some(Destroying {
-                domain: DomainId((u64::from(s.gen) << 32) | i),
-                ticket: Ticket(dom.destroy_ticket),
-            })
-        })
-    }
-
-    /// The destruction of `d` is the caller's to finish (`iodomain_destroy`, which waits for the fence and releases the records itself): the device worker's
-    /// [`IoDomains::next_detaching`] does not offer it. False if the domain is gone.
     pub fn claim(&mut self, d: DomainId) -> bool {
-        self.dom_mut(d).map(|dom| dom.claimed = true).is_some()
+        self.io0(|io| io.claim(d))
     }
 
-    /// The name the domain's object was given (`set_tag`), while the domain is in the store.
     pub fn tag_of(&self, d: DomainId) -> Option<[u64; 2]> {
-        self.dom(d).map(|dom| dom.tag)
+        self.peek(d, |dom| dom.tag)
     }
 
-    /// Is the live domain of `device_id` one whose destruction has begun (so a new domain of the device waits for it, ODV1)?
     pub fn destroying_on(&self, device_id: u32) -> bool {
-        self.by_device(device_id)
-            .and_then(|i| self.slots.get(i))
-            .and_then(|s| s.dom.as_deref())
-            .is_some_and(|d| d.state == State::Detaching)
+        self.unit.destroying_on(device_id)
     }
 
-    /// The release of a `Detached` from `destroy_complete` has ended (its `finish` ran).
     pub fn destroy_released(&mut self) {
-        self.releasing = self.releasing.saturating_sub(1);
+        self.sh.destroy_released();
     }
 
-    /// Is a destruction begun and not ended: a domain still detaching (its fence not yet waited for, or waited for by another
-    /// thread), or a release under way with no lock held? A caller that began one waits until this is false before it returns
-    /// (IOMMU-SPEC 6.3, 4.5). Work in the number of slots.
     pub fn unfinished(&self) -> bool {
-        self.releasing > 0 || self.revoking > 0 || self.detaching(true).is_some()
+        self.sh.unfinished()
     }
 
-    /// Name the domain for its faults (`FaultOutcome::tag`): the kernel stores its object's id. False if the domain is gone.
     pub fn set_tag(&mut self, d: DomainId, tag: [u64; 2]) -> bool {
-        self.dom_mut(d).map(|dom| dom.tag = tag).is_some()
+        self.io0(|io| io.set_tag(d, tag))
     }
 
-    /// The records ever added to the domain's ring (0: none, or the domain is gone): the sequence number of the DEVICE_FAULT signal (ODV2, P11).
     pub fn fault_seq(&self, d: DomainId) -> u64 {
-        self.dom(d).map_or(0, |dom| dom.added)
+        self.peek(d, |dom| dom.added).unwrap_or(0)
     }
 
-    /// `iodomain_fault_read` (7.4): the oldest unread record of the domain's ring, with the faults dropped since the previous successful
-    /// read (reset by this one). `Ok(None)` when the ring is empty (SHOULD_WAIT; the count is kept). `BadState` once the domain is gone.
     pub fn fault_read(&mut self, d: DomainId) -> Result<Option<FaultRead>, IoError> {
-        Ok(self.dom_mut(d).ok_or(IoError::BadState)?.read_fault())
-    }
-}
-
-impl Drop for IoDomains {
-    fn drop(&mut self) {
-        // (only the host tests drop a store; long lists are dropped one record at a time, never by recursion)
-        while let Some(mut head) = self.leaked.take() {
-            self.leaked = head.left.take();
-            let mut l = Some(head);
-            drop_list(&mut l);
-        }
-        while let Some(mut d) = self.leaked_domains.take() {
-            self.leaked_domains = d.next.take();
-            drop_list(&mut d.pending);
-            drop_list(&mut d.leaked);
-            let mut l = None;
-            flatten(d.live.take(), &mut l);
-            drop_list(&mut l);
-        }
-        for s in &mut self.slots {
-            if let Some(d) = s.dom.as_mut() {
-                drop_list(&mut d.pending);
-                drop_list(&mut d.leaked);
-                let mut l = None;
-                flatten(d.live.take(), &mut l);
-                drop_list(&mut l);
-            }
-        }
+        self.io0(|io| io.fault_read(d))
     }
 }
 

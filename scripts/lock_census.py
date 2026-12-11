@@ -161,7 +161,7 @@ def read_allow(root):
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 # The classes the census has that the list does not cover (one instance per object, process, hart, bucket, family).
-PER_INSTANCE = ("HT", "THREAD", "PI", "OBJ", "PORTQ", "TIMERQ", "CPUTIMERS", "AS", "FUTEX", "VMO", "RQ", "JOB", "IRQSRC")
+PER_INSTANCE = ("HT", "THREAD", "PI", "OBJ", "PORTQ", "TIMERQ", "CPUTIMERS", "AS", "FUTEX", "VMO", "RQ", "JOB", "IRQSRC", "IODOM")
 
 
 def unlisted(boots, allowed):

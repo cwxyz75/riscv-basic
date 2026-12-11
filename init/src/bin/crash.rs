@@ -1091,7 +1091,7 @@ pub fn app_main() -> i32 {
 /// their numbers here (8 bytes each). Then each request is eight words: an operation (0 a system call by number, 1 and 2 are gone with the
 /// two old DMA calls (AC1), 3 map one of its handles into itself anywhere (handle, offset,
 /// bytes, permissions; `a1` the address), 4 a store to its own memory or device mapping (address, width 1, 2, 4 or 8, value), 5 a load
-/// (address, width; `a1` the value), anything else exit), the number and six arguments; the reply is three words, the status
+/// (address, width; `a1` the value), 6 rounds of a map and an unmap (domain, DMA VMO, pages, rounds; `a1` the rounds that succeeded), anything else exit), the number and six arguments; the reply is three words, the status
 /// (sign-extended), `a1` and `a2`. A closed channel ends it too. With 3 to 5 it drives its device itself: it writes the descriptors
 /// in its rings and rings the doorbell in its own mapping of the register BAR it was given.
 fn hostile_driver() -> i32 {
@@ -1185,6 +1185,31 @@ fn hostile_driver() -> i32 {
                 rt::Ret {
                     status: 0,
                     a1: v as usize,
+                    a2: 0,
+                }
+            }
+            6 => {
+                // (ODV4: rounds of `iodomain_map` of `pages` pages of a DMA VMO and its `iodomain_unmap`, on its own domain, while the suite does the same on
+                // another hart: the count that succeeded, and the status of the first that did not)
+                let (dom, vmo, pages, rounds) = (w(2), w(3), w(4), w(5));
+                let mut ok = 0usize;
+                let mut status = 0;
+                for _ in 0..rounds {
+                    let m = rt::sys::iodomain_map(dom, vmo, 0, pages, 3);
+                    if m.status != 0 {
+                        status = m.status;
+                        break;
+                    }
+                    let u = rt::sys::iodomain_unmap(dom, m.a1 as u64, pages);
+                    if u.status != 0 {
+                        status = u.status;
+                        break;
+                    }
+                    ok += 1;
+                }
+                rt::Ret {
+                    status,
+                    a1: ok,
                     a2: 0,
                 }
             }

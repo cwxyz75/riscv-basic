@@ -38,7 +38,7 @@ const TWO: [Class; 7] = [
 const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 27] = [
+const ORDER: [Class; 28] = [
     Class::Obj0,
     Class::Collector,
     Class::Ht,
@@ -58,6 +58,7 @@ const ORDER: [Class; 27] = [
     Class::Tt,
     Class::Rq,
     Class::Kstack,
+    Class::Iodom,
     Class::Iommu,
     Class::SlotGrow,
     Class::Frame,
@@ -120,7 +121,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 27 * 27 * 9);
+    assert_eq!(pairs, 28 * 28 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -628,7 +629,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
 #[test]
 fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
     // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
-    assert_eq!(Class::SlotList as usize, 27);
+    assert_eq!(Class::SlotList as usize, 28);
     assert_eq!(
         *Class::ALL.last().unwrap(),
         Class::SlotList,
@@ -827,4 +828,53 @@ fn the_thread_lock_sits_between_the_handle_tables_and_the_interrupt_routes() {
             );
         }
     }
+}
+
+/// ODV4 (OD335, SCHED-SMP-SPEC amendment of 2026-12-08 (i)): `IODOM`, a lock per device domain, after `KSTACK` and before `IOMMU`: a domain's step submits
+/// under it (`IODOM` then `IOMMU`) and takes table frames; a vector's grant, move and revoke take it under `AIA`; the fault interrupt takes it after `IOMMU` is let
+/// go. Nothing takes `OBJ`, `AIA`, an `AS` lock or `VMO` under it; never two.
+#[test]
+fn the_domain_lock_sits_between_the_kernel_stacks_and_the_unit() {
+    assert!(Class::Kstack < Class::Iodom && Class::Iodom < Class::Iommu);
+    assert!(!Class::Iodom.allows_two() && !Class::Iodom.reentrant());
+    let a = held_with(&[(Class::Aia, 0)]);
+    assert!(
+        a.check(Class::Iodom, 5).is_ok(),
+        "a vector's step under the route table"
+    );
+    let d = held_with(&[(Class::Aia, 0), (Class::Iodom, 5)]);
+    for c in [
+        Class::Iommu,
+        Class::Frame,
+        Class::Heap,
+        Class::Palloc,
+        Class::SlotList,
+    ] {
+        assert!(d.check(c, 0).is_ok(), "{c:?} under a domain's lock");
+    }
+    for c in [
+        Class::Obj,
+        Class::Aia,
+        Class::As,
+        Class::Vmo,
+        Class::Job,
+        Class::Kstack,
+    ] {
+        assert!(d.check(c, 1).is_err(), "{c:?} under a domain's lock");
+    }
+    assert!(d.check(Class::Iodom, 6).is_err(), "never two");
+    assert!(
+        d.check(Class::Iodom, 4).is_err(),
+        "never two, whatever the instance"
+    );
+    assert!(
+        held_with(&[(Class::Iommu, 0)])
+            .check(Class::Iodom, 5)
+            .is_err(),
+        "the unit, then a domain: the order inverted"
+    );
+    assert!(
+        held_with(&[(Class::Obj, 3)]).check(Class::Iodom, 5).is_ok(),
+        "a burial's step under the object's lock"
+    );
 }

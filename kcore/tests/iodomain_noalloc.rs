@@ -516,3 +516,23 @@ fn queueing_again_allocates_nothing() {
     w.close_vmo(v);
     assert_eq!(kernel_bytes(&w, job), 0);
 }
+
+/// ODV4 (review finding 1): a destruction's completion gives its slot back to the unit's free list without allocating, however many domains were live at once
+/// (the room of every slot's free entry is reserved when the slot is made: IOMMU-SPEC 6.5).
+#[test]
+fn many_domains_destroyed_give_their_slots_back_with_no_allocation() {
+    let mem = IoMem::new();
+    let mut w = World::new(&mem, false);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let doms: Vec<DomainId> = (1..=12).map(|did| ready(&mut w, did, job)).collect();
+    for d in doms {
+        let x = w.destroy(d).unwrap();
+        w.sim.process_commands();
+        assert_eq!(w.store.poll(&mut w.sim, x.ticket()), Fence::Done);
+        let det = none("destroy_complete", || w.store.destroy_complete(w.mem, &x))
+            .unwrap()
+            .unwrap();
+        finish_counted(&mut w, det);
+        w.store.destroy_released();
+    }
+}

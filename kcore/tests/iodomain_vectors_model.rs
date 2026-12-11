@@ -284,7 +284,12 @@ impl<'m> M<'m> {
                 counts: &mut w.counts,
                 fail: None,
             };
-            vecs.grant_write(ids, harts, &mut w.store, w.mem, &mut w.sim, &mut f, v)
+            {
+                let mem = w.mem;
+                w.store.with_io(&mut w.sim, |s| {
+                    vecs.grant_write(ids, harts, s, mem, &mut f, v)
+                })
+            }
         };
         let mut t = write(self);
         if here.is_some_and(|(_, ready)| !ready) {
@@ -306,8 +311,12 @@ impl<'m> M<'m> {
         assert!(t.is_ok(), "{t:?}");
         self.fence(d, k);
         assert_eq!(
-            self.vecs
-                .fenced(&mut self.ids, &mut self.harts, &mut self.w.store, v),
+            {
+                let (ids, harts, vecs) = (&mut self.ids, &mut self.harts, &mut self.vecs);
+                self.w
+                    .store
+                    .with_io(&mut self.w.sim, |s| vecs.fenced(ids, harts, s, v))
+            },
             Ok(true)
         );
         let (h, obj) = ipc::vector_object_create_in(
@@ -364,7 +373,11 @@ impl<'m> M<'m> {
                 harts,
                 ..
             } = self;
-            vecs.retarget_begin(ids, harts, &mut w.store, w.mem, &mut w.sim, r.v)
+            {
+                let mem = w.mem;
+                w.store
+                    .with_io(&mut w.sim, |s| vecs.retarget_begin(ids, harts, s, mem, r.v))
+            }
         };
         let Ok(Some(_)) = q else {
             assert!(matches!(q, Ok(None)), "{q:?}");
@@ -378,8 +391,12 @@ impl<'m> M<'m> {
         }
         self.fence(d, r.k);
         assert_eq!(
-            self.vecs
-                .fenced(&mut self.ids, &mut self.harts, &mut self.w.store, r.v),
+            {
+                let (ids, harts, vecs) = (&mut self.ids, &mut self.harts, &mut self.vecs);
+                self.w
+                    .store
+                    .with_io(&mut self.w.sim, |s| vecs.fenced(ids, harts, s, r.v))
+            },
             Ok(true)
         );
         self.hart_work();
@@ -417,9 +434,11 @@ impl<'m> M<'m> {
                 panic!("only vector objects die here")
             };
             assert_eq!(i.vector, Some(r.v));
+            let (vecs, mem) = (&mut self.vecs, self.w.mem);
             let t = self
-                .vecs
-                .revoke_begin(&mut self.w.store, self.w.mem, &mut self.w.sim, r.v);
+                .w
+                .store
+                .with_io(&mut self.w.sim, |s| vecs.revoke_begin(s, mem, r.v));
             assert_eq!(t.is_some(), !r.dead, "a dead vector has nothing to revoke");
         }
         if r.dead {
@@ -448,7 +467,12 @@ impl<'m> M<'m> {
                 counts: &mut w.counts,
                 fail: None,
             };
-            vecs.revoke_end(ids, harts, &mut w.store, w.mem, &mut f, r.v)
+            {
+                let mem = w.mem;
+                w.store.with_io(&mut kcore::iodomain::NoRegs, |s| {
+                    vecs.revoke_end(ids, harts, s, mem, &mut f, r.v)
+                })
+            }
         };
         assert_eq!(e, Ok(()));
         self.hart_work();

@@ -524,7 +524,7 @@ grant first waits (bounded, napping between looks: the worker runs below a user 
 
 `which` 351 to 353 (LA1, OD326): one cell of the lock census, which is on only when the kernel line has `census=on` (the harness gives it to every boot that runs user
 code, TEST-TOOLS.md). `a2` is a path id (`0..=255`: a system call's number below `abi::syscall::LIMIT`, then the traps, the return to user mode's tail, boot, the idle loop and
-the kernel threads, `kernel/src/census.rs`), `a3` a class number (`klock::Class` as a number, 1 to 25). 351 reads the takes of that class on that path outside a refill of a
+the kernel threads, `kernel/src/census.rs`), `a3` a class number (`klock::Class` as a number, 1 to 28 since ODV4 added `IODOM` as 20: `IOMMU` is 21). 351 reads the takes of that class on that path outside a refill of a
 per-hart cache, summed over the harts; 352 the same in a refill (the column of takes a cache's refill or drain made); 353 the entries of the path (the traps or calls that set
 its tag; `a3` is ignored). A path above 255, a class out of range, or a kernel without the census answers `u64::MAX`. The suite's `lock_census_counts_by_path` reads them.
 
@@ -589,12 +589,14 @@ delayed after an interrupt taken on time, and a hart held with interrupts off, s
 selector; the detector itself is lock-free (one word per sample).
 
 `which` 150 to 157 (IOMMU5, IOMMU-SPEC 7.3): 150 the fault records taken from the IOMMU's fault queue, 151 the fault lines not printed
-(over the console limit of 16 a second), 152 the fault-queue overflows, 153 the device id of the last fault record, 154 its I/O address,
+(over the console limit of 16 a second) and, since ODV4, the records dropped because their domain went or began its destruction between the
+fault handler's two holds (`IOMMU` for the record, then the domain's `IODOM` for its ring: P19), 152 the fault-queue overflows, 153 the device id of the last fault record, 154 its I/O address,
 155 its cause | (transaction type << 32), 156 the commands submitted to the command queue, 157 the fences that did not complete within
 their bound or could not be submitted (always 0 on a healthy machine: the boot script fails a run that prints one). `which` 158 to 161
 (IOMMU6): 158 the frames leaked by fence timeouts (mapped pages and table frames, IO8), 159 the live device domains (attached or being
 destroyed), 160 the I/O-mapped pages of live and pending mappings, 161 the mapping records leaked with their holds. The end-of-run
-check `no_process_or_vmo_survives_init` wants 159, 160 and 161 at zero.
+check `no_process_or_vmo_survives_init` wants 159, 160 and 161 at zero. Since ODV4, 147 and 156 to 161 are counters shared by the IOMMU
+unit and the domains (`kcore::iodomain::IoShared`) and are read with no lock; only the directory's frame count takes `IOMMU`.
 
 `which` 146 to 149 and 162, 163 (IOMMU7, IOMMU-SPEC 7.3 and 8): 146 the live vectors (granted and not yet given back: their identities
 not all free), 147 the stray bits found in vector files (a data word other than 1: at acknowledgement, at revoke and when a domain's
@@ -965,9 +967,11 @@ save and restore sequence (`kcore::powerseq`, host-tested over a fake machine) t
 A device domain is the I/O address space of one device id behind the platform IOMMU. The supervisor creates it and keeps the control
 handle; it gives the driver a duplicate with IO_MAP and IO_UNMAP only, through which the driver maps DMA VMOs it holds and learns their
 I/O addresses. The kernel chooses every I/O address (lowest fit, never reused before its fence). A mapping holds its VMO until its
-removal's fence has completed. Each call takes the object lock, `IOMMU` and the memory locks in separate sections in the order of
-IOMMU-SPEC 11.2 and waits for its fences with no lock held, bounded by `IOMMU_FENCE_BOUND` (100 ms); large maps, unmaps and destructions
-go `RANGE_STEP` (64) pages per hold of `IOMMU`. The handle errors rank across the handles of a call: every BAD_HANDLE first, then
+removal's fence has completed. Each call takes the object lock, the domain's own lock (`IODOM`, ODV4), the IOMMU unit's (`IOMMU`) and the
+memory locks in separate sections in the order of IOMMU-SPEC 11.2 and waits for its fences with no lock held (a look at the commands the unit
+published and the IOMMU's head, ODV4), bounded by `IOMMU_FENCE_BOUND` (100 ms); large maps, unmaps and destructions go `RANGE_STEP` (64) pages
+per hold of `IODOM`, and `IOMMU` is taken only to submit commands (once a map or an unmap), to write the directory and to allocate (twice a
+create and twice a destruction). The handle errors rank across the handles of a call: every BAD_HANDLE first, then
 WRONG_TYPE, then ACCESS_DENIED.
 
 ### iodomain_create(resource, device_id, job) -> status, handle

@@ -22,7 +22,7 @@
 //! atomic operations: the store frees the file after the fence that follows the route's end.
 
 use crate::deferred::PendingSet;
-use crate::iodomain::{DomainId, IoDomains, IoError, Ticket, VECTOR_DATA};
+use crate::iodomain::{DomDir, DomainId, Io, IoError, Ticket, VECTOR_DATA};
 use crate::ipc::{self, VectorRef};
 use crate::job::JobId;
 use crate::msiid::{MsiIds, Place, Route, Slot};
@@ -182,7 +182,13 @@ struct RWord {
     file: AtomicU64,
     /// Placement (8.5): `gen << 32 | code`, a word of its own so that a first wait or acknowledgement takes it with one compare-and-swap, no lock.
     place: AtomicU64,
+    /// ODV4: where a grant's or a move's step waits (`gen << 32 | AIM_BUSY | AIM_VALID | hart << 11 | id`): the identity the route is waiting to see
+    /// open and whether a move is in flight, for the waits that look with no lock before they take the route table's lock ([`RouteWords::aim_ready`]).
+    aim: AtomicU64,
 }
+
+const AIM_BUSY: u64 = 1 << 31;
+const AIM_VALID: u64 = 1 << 30;
 
 /// The vector routes as words, for readers with no lock (ODV2): the interrupt path finds a route's object and file here, and a first wait or
 /// acknowledgement claims the route's placement. Written only by [`Vectors`] (under the route table's lock), by a seqlock for the object and file.
@@ -214,6 +220,7 @@ impl RouteWords {
             obj_gen: AtomicU64::new(0),
             file: AtomicU64::new(0),
             place: AtomicU64::new(0),
+            aim: AtomicU64::new(0),
         });
         Some(RouteWords {
             w: w.into_boxed_slice(),
@@ -298,6 +305,68 @@ impl RouteWords {
             None => w.head.store(0, Ordering::Relaxed),
         }
         w.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// The aim of route `v` (ODV4): `place` the identity its grant's or move's step waits to see open (`None`: keep the one there; `Some(None)`: none), and
+    /// whether a move is in flight. A writer's call, under `AIA`.
+    fn set_aim(&self, v: VectorRef, place: Option<Option<Place>>, busy: bool) {
+        let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) else {
+            return;
+        };
+        let old = w.aim.load(Ordering::Relaxed);
+        let keep = if old >> 32 == u64::from(v.gen) {
+            old & (AIM_VALID | 0x3fff_ffff)
+        } else {
+            0
+        };
+        let bits = match place {
+            None => keep,
+            Some(None) => 0,
+            Some(Some(p)) if p.id < 1 << 11 => {
+                AIM_VALID | u64::from(p.hart) << 11 | u64::from(p.id)
+            }
+            Some(Some(_)) => 0,
+        };
+        w.aim.store(
+            u64::from(v.gen) << 32 | bits | if busy { AIM_BUSY } else { 0 },
+            Ordering::Release,
+        );
+    }
+
+    /// Route `v`'s aim cleared (it ended or leaked): a wait that looks finds nothing to wait for and takes the lock, which answers.
+    fn clear_aim(&self, v: VectorRef) {
+        if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
+            w.aim.store(0, Ordering::Release);
+        }
+    }
+
+    /// May a grant's or a move's step of route `v` go on (ODV4: the waits of `ksys::iodomain::wait_until` look here, with **no lock**, before they take the
+    /// route table's)? False only when the look shows the step cannot: the identity the route waits for is still Opening (its word, `ids`), or, with `idle`,
+    /// another move of the route is in flight. A word of another generation, or no aim, says nothing: the locked step answers (and publishes what it waits
+    /// for, so the next look is lock-free).
+    pub fn aim_ready(&self, ids: &crate::msiid::IdWords, v: VectorRef, idle: bool) -> bool {
+        let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) else {
+            return true;
+        };
+        let a = w.aim.load(Ordering::Acquire);
+        if a >> 32 != u64::from(v.gen) {
+            return true;
+        }
+        if idle && a & AIM_BUSY != 0 {
+            return false;
+        }
+        if a & AIM_VALID != 0 {
+            let p = Place {
+                hart: ((a >> 11) & 0xffff) as u16,
+                id: (a & 0x7ff) as u16,
+            };
+            // (only this route's own identity holds the step off: a place another route took since is no answer)
+            if matches!(ids.slot(p), Some(Slot::Opening { route: Route::Vector(n), .. }) if n == v.n)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// [`RouteWords::write`] with an object of no name (the models' routes have none): live with generation `gen` and file `file`, or ended.
@@ -867,8 +936,10 @@ impl Vectors {
             placed: true,
             ..FREE
         };
+        let v = VectorRef { n: nn, gen: r.gen };
         self.used = self.used.saturating_add(1);
-        Ok(VectorRef { n: nn, gen: r.gen })
+        self.words.set_aim(v, Some(Some(p)), true);
+        Ok(v)
     }
 
     /// 8.3: the hart a grant chose did not open its identity within the bound. The route takes an identity on the calling hart instead,
@@ -900,6 +971,8 @@ impl Vectors {
         }
         h.open_here(id);
         let _ = ids.opened(new);
+        let busy = self.at(v).is_some_and(|r| r.busy);
+        self.words.set_aim(v, Some(Some(new)), busy);
         Ok(())
     }
 
@@ -916,21 +989,25 @@ impl Vectors {
     /// 8.3, under `OBJ` then `IOMMU`: the entry, naming the grant's open identity (`IoDomains::vector_grant`). The fence's ticket.
     /// `NotDone`: the identity is not open yet (it moved: a hart went offline). The store's errors otherwise.
     #[allow(clippy::too_many_arguments)]
-    pub fn grant_write<M: PhysMem64, R: Regs, F: TableFrames>(
+    pub fn grant_write<D: DomDir, M: PhysMem64, R: Regs, F: TableFrames>(
         &mut self,
         ids: &MsiIds,
         h: &dyn Harts,
-        store: &mut IoDomains,
+        store: &mut Io<'_, D, R>,
         mem: &M,
-        regs: &mut R,
         frames: &mut F,
         v: VectorRef,
     ) -> Result<Ticket, IoError> {
-        let p = self.grant_ready(ids, v)?.ok_or(IoError::NotDone)?;
+        let Some(p) = self.grant_ready(ids, v)? else {
+            // (the identity it waits for, for the lock-free look of the next wait: ODV4)
+            let busy = self.at(v).is_some_and(|r| r.busy);
+            self.words
+                .set_aim(v, Some(current(ids, v.n).map(|(p, _)| p)), busy);
+            return Err(IoError::NotDone);
+        };
         let r = self.at(v).ok_or(IoError::BadState)?;
         let (d, index) = (DomainId::from_raw(r.domain), r.index);
-        let (t, file) =
-            store.vector_grant(mem, regs, frames, d, index, h.file_page(p.hart), p.id)?;
+        let (t, file) = store.vector_grant(mem, frames, d, index, h.file_page(p.hart), p.id)?;
         if let Some(r) = self.at_mut(v) {
             r.file = file;
             r.target = Some(p);
@@ -941,11 +1018,11 @@ impl Vectors {
     /// The fence of a grant's or a move's entry write has completed: the entry names the identity written (`Live` for a grant),
     /// and every identity the route moved away from is retired now (IO10). `Ok(false)`: the write did not take effect as a grant or a
     /// move (a revoke or the domain's destruction took the vector). `NotDone` before the fence.
-    pub fn fenced(
+    pub fn fenced<D: DomDir, R: Regs>(
         &mut self,
         ids: &mut MsiIds,
         h: &mut dyn Harts,
-        store: &mut IoDomains,
+        store: &mut Io<'_, D, R>,
         v: VectorRef,
     ) -> Result<bool, IoError> {
         let Some(r) = self.at(v) else {
@@ -953,6 +1030,7 @@ impl Vectors {
         };
         let (d, index) = (DomainId::from_raw(r.domain), r.index);
         let done = store.vector_fenced(d, index)?;
+        self.words.set_aim(v, None, false);
         let Some(r) = self.at_mut(v) else {
             return Ok(false);
         };
@@ -981,7 +1059,12 @@ impl Vectors {
 
     /// A grant's or a move's fence will not complete (6.4): the vector is leaked (IO8): its identities are never retired (an entry
     /// that names one may stay cached), and its charge stays.
-    pub fn abandon<M: PhysMem64>(&mut self, store: &mut IoDomains, mem: &M, v: VectorRef) {
+    pub fn abandon<D: DomDir, R: Regs, M: PhysMem64>(
+        &mut self,
+        store: &mut Io<'_, D, R>,
+        mem: &M,
+        v: VectorRef,
+    ) {
         let Some(r) = self.at(v) else {
             return;
         };
@@ -1004,6 +1087,7 @@ impl Vectors {
         let file = r.file;
         r.state = RState::Leaked;
         r.busy = false;
+        self.words.clear_aim(v);
         if was_revoking {
             // (a leaked route is not given back: nothing is owed for it any more)
             self.owed.fetch_sub(1, Ordering::SeqCst);
@@ -1100,6 +1184,8 @@ impl Vectors {
         }
         let (cur, ready) = current(ids, v.n).ok_or(MoveError::Dead)?;
         if !ready {
+            // (the identity being opened, for the next wait's lock-free look: ODV4)
+            self.words.set_aim(v, Some(Some(cur)), r.busy);
             return Err(MoveError::Busy); // (a hart's evacuation is moving it: let that settle first)
         }
         if cur.hart == to || h.leaving(to) {
@@ -1123,12 +1209,14 @@ impl Vectors {
             h.ask(to);
         }
         self.mark_busy(v);
+        self.words.set_aim(v, Some(Some(p)), true);
         Ok(Moved::Retarget)
     }
 
     fn mark_busy(&mut self, v: VectorRef) {
         if let Some(r) = self.at_mut(v) {
             r.busy = true;
+            self.words.set_aim(v, None, true);
         }
     }
 
@@ -1157,13 +1245,12 @@ impl Vectors {
     /// no longer busy). `NotDone`: the identity is not open yet (try again). `BadState`: the vector is being revoked or its domain
     /// destroyed (the route is no longer busy; the revoke or the destruction ends it).
     #[allow(clippy::too_many_arguments)]
-    pub fn retarget_begin<M: PhysMem64, R: Regs>(
+    pub fn retarget_begin<D: DomDir, M: PhysMem64, R: Regs>(
         &mut self,
         ids: &MsiIds,
         h: &dyn Harts,
-        store: &mut IoDomains,
+        store: &mut Io<'_, D, R>,
         mem: &M,
-        regs: &mut R,
         v: VectorRef,
     ) -> Result<Option<Ticket>, IoError> {
         let r = *self.at(v).ok_or(IoError::BadState)?;
@@ -1173,6 +1260,7 @@ impl Vectors {
         }
         let (p, ready) = current(ids, v.n).ok_or(IoError::BadState)?;
         if !ready {
+            self.words.set_aim(v, Some(Some(p)), r.busy);
             return Err(IoError::NotDone);
         }
         if r.named == Some(p) {
@@ -1180,7 +1268,7 @@ impl Vectors {
             return Ok(None);
         }
         let (d, index) = (DomainId::from_raw(r.domain), r.index);
-        match store.vector_retarget(mem, regs, d, index, h.file_page(p.hart), p.id) {
+        match store.vector_retarget(mem, d, index, h.file_page(p.hart), p.id) {
             Ok(t) => {
                 if let Some(r) = self.at_mut(v) {
                     r.target = Some(p);
@@ -1203,6 +1291,7 @@ impl Vectors {
     pub fn unbusy(&mut self, v: VectorRef) {
         if let Some(r) = self.at_mut(v) {
             r.busy = false;
+            self.words.set_aim(v, None, false);
         }
     }
 
@@ -1212,32 +1301,29 @@ impl Vectors {
     /// cleared, the entry invalid, the invalidation and a fence queued: `IoDomains::vector_revoke`). The fence's ticket, for
     /// `revoke_end` (the kernel's drain waits for it with no lock held). `None`: nothing to wait for (a dead or leaked vector, or
     /// its domain's destruction has begun: that ends the route).
-    pub fn revoke_begin<M: PhysMem64, R: Regs>(
+    pub fn revoke_begin<D: DomDir, M: PhysMem64, R: Regs>(
         &mut self,
-        store: &mut IoDomains,
+        store: &mut Io<'_, D, R>,
         mem: &M,
-        regs: &mut R,
         v: VectorRef,
     ) -> Option<Ticket> {
-        self.revoke(store, mem, regs, v, true)
+        self.revoke(store, mem, v, true)
     }
 
     /// A live vector the grant could not give an object (the handle table was full): revoked as a closed one is.
-    pub fn revoke_orphan<M: PhysMem64, R: Regs>(
+    pub fn revoke_orphan<D: DomDir, M: PhysMem64, R: Regs>(
         &mut self,
-        store: &mut IoDomains,
+        store: &mut Io<'_, D, R>,
         mem: &M,
-        regs: &mut R,
         v: VectorRef,
     ) -> Option<Ticket> {
-        self.revoke(store, mem, regs, v, false)
+        self.revoke(store, mem, v, false)
     }
 
-    fn revoke<M: PhysMem64, R: Regs>(
+    fn revoke<D: DomDir, M: PhysMem64, R: Regs>(
         &mut self,
-        store: &mut IoDomains,
+        store: &mut Io<'_, D, R>,
         mem: &M,
-        regs: &mut R,
         v: VectorRef,
         closing: bool,
     ) -> Option<Ticket> {
@@ -1251,7 +1337,7 @@ impl Vectors {
         if !matches!(state, RState::Live | RState::Granting) {
             return None;
         }
-        let t = store.vector_revoke(mem, regs, d, index)?;
+        let t = store.vector_revoke(mem, d, index)?;
         if let Some(r) = self.at_mut(v) {
             r.state = RState::Revoking;
             self.owed.fetch_add(1, Ordering::SeqCst);
@@ -1279,11 +1365,11 @@ impl Vectors {
     /// 8.5 revoke, the end, once the fence has completed (under `OBJ` then `IOMMU`): the file freed by the store (its stray bits
     /// counted), then the route's identities end and are retired by their harts (IO10: after the fence). `NotDone` before the fence.
     #[allow(clippy::too_many_arguments)]
-    pub fn revoke_end<M: PhysMem64, F: TableFrames>(
+    pub fn revoke_end<D: DomDir, R: Regs, M: PhysMem64, F: TableFrames>(
         &mut self,
         ids: &mut MsiIds,
         h: &mut dyn Harts,
-        store: &mut IoDomains,
+        store: &mut Io<'_, D, R>,
         mem: &M,
         frames: &mut F,
         v: VectorRef,
@@ -1298,7 +1384,12 @@ impl Vectors {
     }
 
     /// A revoke's fence will not complete: the vector is leaked (IO8).
-    pub fn revoke_abandon<M: PhysMem64>(&mut self, store: &mut IoDomains, mem: &M, v: VectorRef) {
+    pub fn revoke_abandon<D: DomDir, R: Regs, M: PhysMem64>(
+        &mut self,
+        store: &mut Io<'_, D, R>,
+        mem: &M,
+        v: VectorRef,
+    ) {
         if self.at(v).is_some_and(|r| r.state == RState::Revoking) {
             self.abandon(store, mem, v);
         }
@@ -1334,6 +1425,7 @@ impl Vectors {
             }
         }
         self.words.clear_place(v);
+        self.words.clear_aim(v);
         self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
         self.check_spent(ids, v);
     }

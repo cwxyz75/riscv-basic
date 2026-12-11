@@ -33,6 +33,7 @@ pub mod famtab;
 pub mod hostcell;
 pub mod htcell;
 pub mod htdir;
+pub mod iodir;
 pub mod kdomain;
 pub mod objcells;
 pub mod owner;
@@ -122,33 +123,41 @@ pub enum Class {
     Tt = 17,
     Rq = 18,
     Kstack = 19,
-    /// The IOMMU (IOMMU-SPEC 11.1): the device directory, the command and fault queues, and (from IOMMU6) the domain store. After
-    /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOB`, before `FRAME` (a map takes table frames under it).
-    Iommu = 20,
+    /// One instance per device domain (ODV4, OD335, SCHED-SMP-SPEC amendment of 2026-12-08 (i); the instance is the domain's slot in the store,
+    /// `kcore::iodomain::DomainCell`): that domain's records (its state, page table, I/O address allocator, mappings, fault ring, vectors and files). After
+    /// `KSTACK` and before `IOMMU`: a domain's step takes table frames and submits its commands while it holds it (`IODOM` then `IOMMU`); a vector's grant,
+    /// move and revoke take it under `AIA`. Nothing takes `OBJ`, `AIA`, an `AS` lock or `VMO` under it. Taken in interrupt context (the fault interrupt
+    /// stores a record in the domain's ring). **Never two held** (`allows_two` is false): no step touches two domains.
+    Iodom = 20,
+    /// The IOMMU unit (IOMMU-SPEC 11.1; ODV4: one instance per unit, `kcore::iodomain::IoUnit`): the device directory, the command and fault queues, the
+    /// soft-context ids, the slots' free list and the index from device to domain. Taken to submit commands, write the directory, allocate a soft-context id
+    /// or a slot, for a fault record and by an administrative read: never per poll of a fence or per page. After `OBJ` (the fault interrupt raises after it),
+    /// `VMO`/`JOB` and `IODOM`, before `FRAME`.
+    Iommu = 21,
     /// The object slot table's growth (OD316): taken once per chunk by a refill of a hart's cache of slots that finds the shared list empty, from
     /// wherever a creating call stands (under an object's or a table's lock too). Under it only the memory leaves (`FRAME`, `HEAP`, `PALLOC`) and
     /// the shared list ([`Class::SlotList`], to put the new chunk on it: `slotpool`, OSP5); the chunk's charge is made by the caller before it takes
     /// the lock (OSP5: the chunk's cells are the kernel's own heap, which charges no job under it). Never two.
-    SlotGrow = 21,
+    SlotGrow = 22,
     /// The frame database's records (reference counts, the IOMMU marks); the free lists are `Palloc`'s (T271, OD224).
-    Frame = 22,
-    Heap = 23,
+    Frame = 23,
+    Heap = 24,
     /// The leaf frame allocator (T271, OD224; SCHED-SMP-SPEC 3.3 as amended 2026-11-30): the free frame lists and the refill and drain of
     /// the per-hart frame caches. Taken with interrupts off (the heap refills a slab under it from an interrupt handler too); under it
     /// nothing takes another lock and nothing allocates.
-    Palloc = 24,
-    Entropy = 25,
-    Uart = 26,
+    Palloc = 25,
+    Entropy = 26,
+    Uart = 27,
     /// The shared free list of object slots (OSP5): the per-hart caches of free slots refill from it and drain to it a batch at a time
     /// (`klock::slotpool`), and a growth of the slot table puts its new chunk on it. A **leaf**: nothing is taken and nothing is allocated under it
     /// (the list is linked through the slots' own cells, so it never needs room), so it may be taken under any lock, `SlotGrow` and `Uart` included.
     /// Never two.
-    SlotList = 27,
+    SlotList = 28,
 }
 
 impl Class {
     /// Every class, in order.
-    pub const ALL: [Class; 27] = [
+    pub const ALL: [Class; 28] = [
         Class::Obj0,
         Class::Collector,
         Class::Ht,
@@ -168,6 +177,7 @@ impl Class {
         Class::Tt,
         Class::Rq,
         Class::Kstack,
+        Class::Iodom,
         Class::Iommu,
         Class::SlotGrow,
         Class::Frame,
