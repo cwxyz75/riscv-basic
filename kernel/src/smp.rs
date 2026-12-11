@@ -345,6 +345,14 @@ pub fn bkl_count_done(done: u64, max: u64, until: u64) -> bool {
 }
 
 fn do_work(me: &percpu::PerHart) {
+    // (the self-tests' own work, run from the inter-hart interrupt: its takes of the big lock are the tests', not the interrupt's, ODV2: counted on the path of the
+    // kernel's own threads, not `device_interrupt`)
+    let was = crate::census::enter_off(crate::census::path::OTHER_THREAD);
+    do_work_in(me);
+    crate::census::set_path_off(was);
+}
+
+fn do_work_in(me: &percpu::PerHart) {
     let arg = me.work_arg.load(Ordering::SeqCst);
     match me.work_kind.load(Ordering::SeqCst) {
         WORK_BKL_COUNT => {

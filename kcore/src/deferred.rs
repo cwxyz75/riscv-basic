@@ -202,6 +202,7 @@ impl Default for Lift {
 
 /// A set of indices below a limit, set from any context and taken by the consumer (`fetch_or` and `fetch_and` on the words): every index set is taken
 /// exactly once after its set, or is still set.
+#[derive(Debug)]
 pub struct PendingSet {
     words: Box<[AtomicU64]>,
     len: usize,

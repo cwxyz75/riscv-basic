@@ -379,7 +379,7 @@ fn timed_out(device: Option<u32>) {
 
 /// One record of the fault queue under `IOMMU`: the object of its domain to signal, if any, and whether records are left. `None` before the IOMMU
 /// is up.
-fn fault_one() -> Option<(Option<kcore::object::ObjId>, bool)> {
+fn fault_one() -> Option<(Option<(kcore::object::ObjId, u64)>, bool)> {
     let mut g = STATE.lock();
     let (Some(s), Some(mut r)) = (g.as_mut(), Mmio::new()) else {
         return None;
@@ -396,7 +396,10 @@ fn fault_one() -> Option<(Option<kcore::object::ObjId>, bool)> {
     let d = driver::drain_faults(&mut r, &Direct, fq, 1, |rec| {
         FAULTS.fetch_add(1, Ordering::Relaxed);
         let out = store.fault(rec, now, second);
-        tag = out.tag.and_then(kcore::object::ObjId::from_words);
+        tag = out
+            .tag
+            .and_then(kcore::object::ObjId::from_words)
+            .map(|o| (o, out.seq));
         LAST_DID.store(u64::from(rec.device_id), Ordering::Relaxed);
         LAST_IOVA.store(rec.iotval, Ordering::Relaxed);
         LAST_CAUSE.store(
@@ -426,11 +429,13 @@ fn fault_interrupt(_source: u32) -> bool {
         let Some((tag, left)) = fault_one() else {
             return false;
         };
-        // 7.4: the record went to the ring of the device's domain, if it has a live one, which raises DEVICE_FAULT on its object (the object
-        // section is this handler's, as `iodomain_fault_read`'s is: no read of the ring comes between the record and the signal)
-        if let Some(obj) = tag {
+        // 7.4: the record went to the ring of the device's domain, if it has a live one, which raises DEVICE_FAULT on its object (a read of the ring may come between the record and the signal:
+        // P11, the sequence numbers, make that safe: a read that finds the ring empty clears DEVICE_FAULT only when no record was added since it began)
+        if let Some((obj, out_seq)) = tag {
             // (the waiters for DEVICE_FAULT are in the answer of this section: the settle is in the call, and the wake is made as the lock is let go)
-            crate::user::with_objs(|objs| kcore::ipc::iodomain_fault_added(objs, obj));
+            let seq = out_seq;
+            let _ =
+                crate::user::with_irq_view(|v| kcore::ipc::iodomain_fault_added_in(v, obj, seq));
         }
         more = left;
         if !left {
@@ -807,22 +812,21 @@ pub fn call(n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
         nr::IODOMAIN_FAULT_READ => io::iodomain_fault_read(e, a),
         nr::VMO_CREATE_DMA_IN => io::vmo_create_dma_in(e, a),
         nr::IODOMAIN_GRANT_VECTOR => io::iodomain_grant_vector(e, a),
-        // (IOMMU7: a vector's acknowledgement and placement; a wired source's are the kernel's own path, `None` here)
-        nr::INTERRUPT_ACK => io::interrupt_ack_vector(e, a)?,
-        nr::INTERRUPT_DELIVER_HERE => io::interrupt_deliver_here_vector(e, a)?,
         _ => return None,
     };
     Some(r)
 }
 
-/// A message on vector identity `p` of this hart's file (the interrupt path, under the object lock): the notice of IOMMU-SPEC 8.5 on
+/// A message on vector identity `p` of this hart's file (the interrupt path: one take of the object's lock, no `AIA`): the notice of IOMMU-SPEC 8.5 on
 /// the vector's file, with atomic operations and no other lock. Whether its object fired.
 pub fn vector_notice(p: kcore::msiid::Place) -> bool {
-    crate::user::with_objs(|objs| {
-        crate::aia::with_irq(|ids, vecs, _| vecs.notice(objs, ids, &Direct, p))
-            .flatten()
-            .unwrap_or(false)
-    })
+    let Some((ids, rw)) = crate::aia::words() else {
+        return false;
+    };
+    // (no `OBJ0`, no table lock: the words, then one take of the object's own lock through a view over the registry's shared part, ODV2)
+    crate::user::with_irq_view(|v| kcore::iovec::notice_in(rw, ids, v, &Direct, p))
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// The last handle of a vector object went (its cleanup, under the object lock): revoke steps 1 to 3 under `IOMMU` (IOMMU-SPEC 8.5);
@@ -838,14 +842,54 @@ pub fn vector_closed(v: kcore::ipc::VectorRef) {
     crate::deferred::queue_device_unit();
 }
 
-/// The first `object_wait` on an interrupt object (IOMMU-SPEC 8.5, placement): a vector is moved to the calling hart once. No lock
-/// held; one look when no vector waits for its placement.
-pub fn first_wait(h: u64) {
-    // (the quick look, with no lock: nearly every wait is on something else while no vector waits, and then takes no section at all)
-    if crate::bkl::holds() || !crate::aia::vectors_unplaced() {
+/// The first `object_wait` or `interrupt_ack` of a vector (IOMMU-SPEC 8.5, placement; ODV2): the request that it be placed on the calling hart's file, once, with one
+/// compare-and-swap on its route's word, and the device worker's unit queued. No lock, no `OBJ0`; the worker makes the placement and asks again when it could not
+/// (owner answer 4).
+pub fn request_placement(v: kcore::ipc::VectorRef) {
+    let (Some((_, rw)), Some(f)) = (crate::aia::words(), crate::aia::here_file()) else {
         return;
+    };
+    if rw.claim_place(v, f) {
+        crate::deferred::queue_device_unit();
     }
-    ksys::iodomain::first_wait_vector(&mut Kenv, abi::Handle(h));
+}
+
+/// `interrupt_ack` on vector `v` of interrupt object `obj`, over the call's view (ODV2: no `OBJ0`, no `AIA`, no `IOMMU`): one take of the object's own lock for the whole
+/// of it ([`kcore::iovec::ack_call`]), then the placement request of a first acknowledgement.
+pub fn interrupt_ack_vector(
+    objs: &mut kcore::ipc::Kobjs,
+    obj: kcore::object::ObjId,
+    v: kcore::ipc::VectorRef,
+) -> Result<u64, abi::status::Status> {
+    let (_, rw) = crate::aia::words().ok_or(abi::status::Status::BadState)?;
+    let (claims, requested) = kcore::iovec::ack_call(
+        rw,
+        &mut objs.view(),
+        &Direct,
+        obj,
+        v,
+        crate::aia::here_file(),
+    )?;
+    if requested {
+        crate::deferred::queue_device_unit();
+    }
+    Ok(claims)
+}
+
+/// `interrupt_deliver_here` on vector `v` (IOMMU-SPEC 8.5), which stays synchronous (exception 4): the route is marked placed, then moved to this hart, the fence waited
+/// for, with `AIA` and `IOMMU` taken for the move and no `OBJ0`. BAD_STATE for a vector that is not live, NO_MEMORY when this hart has no free identity.
+pub fn deliver_here_vector(v: kcore::ipc::VectorRef) -> Result<(), abi::status::Status> {
+    use abi::status::Status;
+    let Some((_, rw)) = crate::aia::words() else {
+        return Err(Status::BadState);
+    };
+    if !rw.read(v.n).is_some_and(|r| r.v == v) {
+        return Err(Status::BadState); // (a dead vector: its route ended or is ending)
+    }
+    rw.mark_placed(v);
+    ksys::iodomain::deliver_here_move(&mut WorkEnv, v)
+        .map(|_| ())
+        .map_err(|e| e.0)
 }
 
 /// Finish the vector moves a hart's evacuation began (`hart_set_online`, with no lock held): the entries rewritten and fenced, the old
@@ -887,8 +931,15 @@ pub fn closed(domain: u64) {
 /// for another hart. True when it made progress and a destruction is still unfinished, so its item is queued again (`More`).
 pub fn device_unit() -> (bool, bool) {
     let (progress, capped) = ksys::iodomain::device_unit(&mut WorkEnv);
+    // (ODV2: the wired sources an acknowledgement asked to follow its hart, at most 64 a unit)
+    let moved = super::aia::run_source_moves(SOURCE_MOVES_PER_UNIT);
+    let capped = capped || moved >= SOURCE_MOVES_PER_UNIT;
+    let progress = progress || moved > 0;
     (progress, capped || progress && store_unfinished())
 }
+
+/// How many source moves one unit of the device worker makes.
+const SOURCE_MOVES_PER_UNIT: usize = 64;
 
 /// A destruction is begun and not ended (`IoDomains::unfinished`).
 fn store_unfinished() -> bool {
@@ -899,7 +950,11 @@ fn store_unfinished() -> bool {
 /// Is device work outstanding that no queued item stands for: a destruction unfinished, or a vector route waiting for a hart's retire or for its charge (`debug_stat` 363)?
 pub fn device_outstanding() -> bool {
     store_unfinished()
-        || ksys::iodomain::IoEnv::irq(&mut WorkEnv, |c, _| c.vecs.settling() > 0).unwrap_or(false)
+        || super::aia::source_moves_pending()
+        || ksys::iodomain::IoEnv::irq(&mut WorkEnv, |c, _| {
+            c.vecs.settling() > 0 || c.vecs.words().requested()
+        })
+        .unwrap_or(false)
 }
 
 /// The device unit run in place on the calling thread's own path (the negative control `fault-deferred-on-tail`: the work that moved to the worker done at the tail of

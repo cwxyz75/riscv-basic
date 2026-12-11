@@ -81,7 +81,7 @@ pub mod aia {
     pub fn release(irq: u32) {
         unimplemented!()
     }
-    pub fn evacuate_locked(v: usize) -> Result<(), abi::status::Status> {
+    pub fn evacuate(v: usize) -> Result<(), abi::status::Status> {
         unimplemented!()
     }
     pub fn handle(fired: impl FnMut(u32) -> bool) -> bool {
@@ -132,7 +132,17 @@ pub mod iommu {
     pub fn vector_closed(v: kcore::ipc::VectorRef) {
         unimplemented!()
     }
-    pub fn first_wait(h: u64) {
+    pub fn request_placement(v: kcore::ipc::VectorRef) {
+        unimplemented!()
+    }
+    pub fn interrupt_ack_vector(
+        objs: &mut kcore::ipc::Kobjs,
+        obj: kcore::object::ObjId,
+        v: kcore::ipc::VectorRef,
+    ) -> Result<u64, abi::status::Status> {
+        unimplemented!()
+    }
+    pub fn deliver_here_vector(v: kcore::ipc::VectorRef) -> Result<(), abi::status::Status> {
         unimplemented!()
     }
     pub fn settle_moves() {

@@ -2099,29 +2099,20 @@ pub(super) fn status_ret(frame: &mut crate::trap::TrapFrame, s: Status) {
     frame.set_return(s.code() as i64 as u64, None, None);
 }
 
-/// The device-domain calls (IOMMU6) and a vector's `interrupt_ack` and `interrupt_deliver_here` (IOMMU7), answered by the device-domain
-/// layer: whether this call was one of its (`vector`: only if the handle names a vector; a wired source's are `dispatch`'s). A frame of
-/// its own, never inlined into `syscall`: folded in, it made the syscall path deeper under every call, not only these (KT13).
+/// The device-domain calls (IOMMU6), answered by the device-domain layer. A frame of its own, never inlined into `syscall`: folded in, it made the syscall path deeper
+/// under every call, not only these (KT13). (A vector's `interrupt_ack` and `interrupt_deliver_here` run on the call's own context with no `OBJ0`, ODV2:
+/// `interrupt_ack_view`.)
 #[inline(never)]
-fn device_domain_call(
-    frame: &mut crate::trap::TrapFrame,
-    n: usize,
-    a: [u64; 6],
-    vector: bool,
-) -> bool {
+fn device_domain_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
     let r = match ksys::wide_argument_error(n, &a) {
-        Some(_) if vector => return false,
         Some(s) => fail(s),
-        None if vector && !crate::iommu::is_on() => return false,
         None => match crate::iommu::call(n, a) {
             Some(r) => r,
-            None if vector => return false,
             None => fail(Status::BadSyscall),
         },
     };
     notify();
     reply(frame, r);
-    true
 }
 
 /// The call, then the retries a refusal for room or a walk's fence asks for (a frame of its own: KT13, the copies of the arguments the retries take).
@@ -2381,12 +2372,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::IODOMAIN_FAULT_READ
         | nr::VMO_CREATE_DMA_IN
         | nr::IODOMAIN_GRANT_VECTOR => {
-            let _ = device_domain_call(frame, n, a, false);
-        }
-        // (IOMMU7) a vector's acknowledgement and `interrupt_deliver_here` are the device-domain layer's; a wired source's are `dispatch`'s
-        // (the guard is the call: `device_domain_call` answers a vector's and replies; false sends a wired source on to `dispatch`)
-        nr::INTERRUPT_ACK | nr::INTERRUPT_DELIVER_HERE => {
-            return device_domain_call(frame, n, a, true)
+            device_domain_call(frame, n, a);
         }
         nr::PROCESS_CREATE
         | nr::JOB_SET_SCHED
@@ -2666,6 +2652,9 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::THREAD_SUSPEND
         | nr::THREAD_RESUME
         | nr::THREAD_INTERRUPT
+        // (ODV2: a wired source's and a vector's acknowledgement and `interrupt_deliver_here`, over the call's view)
+        | nr::INTERRUPT_ACK
+        | nr::INTERRUPT_DELIVER_HERE
         | nr::DEBUG_WRITE => true,
         // (the topics that read a process record, `live_tids` and the CPU sums, and the name of a process, keep their section until OLF1)
         nr::OBJECT_GET_INFO => match a[1] {
@@ -2905,6 +2894,10 @@ fn obj_or_ledger(
     if let Some(r) = obj_section(objs, caller, n, a) {
         return Some(r);
     }
+    // (ODV2: the interrupt calls, over the view)
+    if matches!(n, nr::INTERRUPT_ACK | nr::INTERRUPT_DELIVER_HERE) {
+        return Some(interrupt_call_view(objs, caller, n, a));
+    }
     let call = ksys::ledger_call_of(n, staged)?;
     Some(ledger_section(objs, caller, call, n, a))
 }
@@ -2923,7 +2916,12 @@ fn dispatch_view_in(
     let _ht = if ksys::reads_handles_only(n)
         || matches!(
             n,
-            nr::OBJECT_GET_INFO | nr::OBJECT_SET_NAME | nr::DEBUG_STAT | nr::DEBUG_WRITE
+            nr::OBJECT_GET_INFO
+                | nr::OBJECT_SET_NAME
+                | nr::DEBUG_STAT
+                | nr::DEBUG_WRITE
+                | nr::INTERRUPT_ACK
+                | nr::INTERRUPT_DELIVER_HERE
         ) {
         super::htlocks::TableLocks::none()
     } else {
@@ -3087,8 +3085,6 @@ fn wide_sections(
         nr::RESOURCE_DTB => resource_dtb_call(objs, dtb, p, a),
         nr::TIMER_SET => timer_set_call(objs, &Caller::of(p), a),
         nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_owners, p, a),
-        nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
-        nr::INTERRUPT_ACK => interrupt_ack_call(objs, p, a),
         _ => ksys_section(objs, &Caller::of(p), n, a, out)
             .unwrap_or_else(|| fail(Status::BadSyscall)),
     }
@@ -3484,24 +3480,48 @@ fn interrupt_create_check(
     Ok((irq, payer))
 }
 
-/// `interrupt_deliver_here(interrupt)` for a wired source: its identity moves to this hart's file (IOMMU-SPEC 8.5; a vector's is the
-/// device-domain layer's).
+/// `interrupt_ack` and `interrupt_deliver_here` over the call's view (ODV2: no `OBJ0`), each in a frame of its own (KT13): what they answer is a status or the claims,
+/// made into the call's reply here.
 #[inline(never)]
-fn interrupt_deliver_here_call(objs: &mut ipc::Kobjs, p: &ksys::Process, a: [u64; 6]) -> Reply {
-    let (_, irq) = ipc::interrupt_of(objs, &p.handles, Handle(a[0]), Rights::MANAGE)
-        .map_err(|e| (e, None, None))?;
-    crate::aia::move_here(irq).map_err(|e| (e, None, None))?;
-    Ok((None, None))
+fn interrupt_call_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, n: usize, a: [u64; 6]) -> Reply {
+    let h = Handle(a[0]);
+    if n == nr::INTERRUPT_ACK {
+        interrupt_ack_view(objs, p, h).map(|c| (Some(c), None))
+    } else {
+        interrupt_deliver_here_view(objs, p, h).map(|()| (None, None))
+    }
+    .map_err(|e| (e, None, None))
 }
 
-/// `interrupt_ack(interrupt)` for a wired source.
+/// `interrupt_deliver_here(interrupt)`: a wired source's identity moves to this hart's file (`AIA` and the source's lock, synchronous: IOMMU-SPEC 8.5, exception 4), a
+/// vector's is `iommu::deliver_here_vector` (the same, `AIA`, `IOMMU` and the fence).
 #[inline(never)]
-fn interrupt_ack_call(objs: &mut ipc::Kobjs, p: &ksys::Process, a: [u64; 6]) -> Reply {
-    let (obj, _) = ipc::interrupt_of(objs, &p.handles, Handle(a[0]), Rights::MANAGE)
-        .map_err(|e| (e, None, None))?;
-    let (irq, claims) = ipc::interrupt_ack(objs, obj).map_err(|e| (e, None, None))?;
+fn interrupt_deliver_here_view(
+    objs: &mut ipc::Kobjs,
+    p: &Caller<'_>,
+    h: Handle,
+) -> Result<(), Status> {
+    let handles = ksys::Handles::new(p.handles);
+    let (_, vector) = ipc::interrupt_kind_of(objs, &handles, h, Rights::MANAGE)?;
+    if let Some(v) = vector {
+        return crate::iommu::deliver_here_vector(v);
+    }
+    let (_, irq) = ipc::interrupt_of(objs, &handles, h, Rights::MANAGE)?;
+    crate::aia::move_here(irq)
+}
+
+/// `interrupt_ack(interrupt)`: a vector's is one take of the object's lock and a placement request (`iommu::interrupt_ack_vector`); a wired source's is the object's take,
+/// then the source's own lock for the aim and the unmask (`aia::reenable`), and a request that the source follow this hart. Its claims.
+#[inline(never)]
+fn interrupt_ack_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, h: Handle) -> Result<u64, Status> {
+    let handles = ksys::Handles::new(p.handles);
+    let (obj, vector) = ipc::interrupt_kind_of(objs, &handles, h, Rights::MANAGE)?;
+    if let Some(v) = vector {
+        return crate::iommu::interrupt_ack_vector(objs, obj, v);
+    }
+    let (irq, claims) = ipc::interrupt_ack(objs, obj)?;
     crate::aia::reenable(irq);
-    Ok((Some(claims), None))
+    Ok(claims)
 }
 
 /// `##BENCH <name> <decimal value> <unit>`: names and units are single words of letters, digits, `_` and `/`.

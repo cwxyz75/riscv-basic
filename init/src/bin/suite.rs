@@ -196,11 +196,11 @@ struct LockTakes {
 }
 
 impl LockTakes {
-    const CLASSES: usize = 26;
+    const CLASSES: usize = 27;
     /// The class numbers the tests name (less one).
     const OBJ: usize = 0;
     const HT: usize = 2;
-    const AS: usize = 9;
+    const AS: usize = 10;
 
     fn read(which: u64, class: usize) -> u64 {
         let r = rt::syscall(
@@ -403,7 +403,7 @@ const CENSUS_OBJECT_CLEANUP: usize = rt::abi::syscall::LIMIT + 16;
 /// The lock classes' census numbers (`klock::Class`): `OBJ0`, `AIA` and `IOMMU`.
 const CLASS_OBJ0: usize = 1;
 const CLASS_AIA: usize = 5;
-const CLASS_IOMMU: usize = 19;
+const CLASS_IOMMU: usize = 20;
 
 static NOISE_STOP: AtomicU32 = AtomicU32::new(0);
 /// The rounds the noise thread has finished (each does every kind below once).
@@ -1126,7 +1126,7 @@ fn registry_calls_take_no_global_lock() -> Outcome {
 fn destruction_cleans_up_in_the_closer() -> Outcome {
     const ROUNDS: usize = 300;
     const WINDOWS: u32 = 3;
-    const CLASS_VMOSTORE: usize = 13;
+    const CLASS_VMOSTORE: usize = 14;
     static STOP: AtomicU32 = AtomicU32::new(0);
     static DONE: AtomicU32 = AtomicU32::new(0);
     static ERR: AtomicU32 = AtomicU32::new(0);
@@ -1968,7 +1968,7 @@ fn section_ends_take_no_heap() -> Outcome {
 }
 
 /// `klock::Class::Job` as `LockTakes` numbers the classes (the number less one): the per-job locks (LGS3, OD342), where `JOBS` stood in the order.
-const JOB_LOCK: usize = 13;
+const JOB_LOCK: usize = 14;
 
 /// The takes of every job's lock (class `JOB`) since boot, summed over the harts (KSC1, `debug_stat` 313).
 fn job_lock_takes_all() -> u64 {
@@ -2102,7 +2102,7 @@ fn vmo_calls_take_no_global_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
     static ROUNDS: AtomicU32 = AtomicU32::new(0);
     static ERR: AtomicU32 = AtomicU32::new(0);
-    const VMOSTORE: usize = 13;
+    const VMOSTORE: usize = 14;
     fn cell(which: u64, path: usize, class: usize) -> u64 {
         let r = rt::syscall(
             rt::abi::syscall::DEBUG_STAT,
@@ -2388,7 +2388,7 @@ fn user_copies_take_no_global_lock() -> Outcome {
 }
 
 /// TTB1 (OD315 (8)): the class number of `TT`, the thread table's locks (`klock::Class::Tt`), as the census counts it.
-const TT_CLASS: usize = 16;
+const TT_CLASS: usize = 17;
 
 /// The census's cell (`debug_stat` 351 outside refills, 352 in refills): the takes of class `class` on `path`, summed over the harts. `u64::MAX`: the census is off.
 fn census_takes(path: usize, class: usize) -> u64 {
@@ -2576,7 +2576,7 @@ fn switches_and_wakes_take_no_global_lock() -> Outcome {
 
 /// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 23, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
 /// take of it (`kcore::fcache::BATCH`).
-const PALLOC_LOCK: usize = 22;
+const PALLOC_LOCK: usize = 23;
 const CACHE_BATCH: u64 = 16;
 
 /// The takes of `PALLOC` since boot, over every hart (KSC1, `debug_stat` 313).
@@ -2667,9 +2667,9 @@ fn faults_take_palloc_only_per_batch() -> Outcome {
 
 /// The heap's lock (`klock::Class::Heap`, 22, less one), the slot lock (`Kstack`, 18) and the entropy pool's (`Entropy`, 24), as `LockTakes::read` indexes them
 /// (the leaf's is `PALLOC_LOCK`).
-const HEAP_LOCK: usize = 21;
-const KSTACK_LOCK: usize = 17;
-const ENTROPY_LOCK: usize = 23;
+const HEAP_LOCK: usize = 22;
+const KSTACK_LOCK: usize = 18;
+const ENTROPY_LOCK: usize = 24;
 
 /// The work a test of MLK4 runs on two harts at once (the helper thread runs it beside the test's own thread), its helper's end and its first error.
 static WORK_FN: AtomicU64 = AtomicU64::new(0);
@@ -3563,7 +3563,7 @@ const CREATE_KINDS: usize = 5;
 /// Creates and closes of one kind per bracketed round.
 const CREATE_ROUND: u32 = 25;
 /// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 20: `AIA` is 5 since TTB3 put `THREAD` before it, and LA1 deleted `PROCS`).
-const SLOT_GROW: usize = 19;
+const SLOT_GROW: usize = 20;
 /// The most fallbacks and full tails (`debug_stat` 339 and 341, machine-wide) one kind's counted rounds may see (see the test's comment).
 const FALLBACK_NOISE: u64 = 8;
 /// The chunks the growth phase makes the slot table grow by (the kernel's chunk is 64 slots, a hart's cache 32).
@@ -36057,6 +36057,225 @@ fn msi_granted_vector_is_delivered() -> Outcome {
     })
 }
 
+// ---- ODV2: the interrupt path takes no global lock ---------------------------------------------------------------------------
+
+/// The census path of a device interrupt (`kernel/src/census.rs`: `abi::syscall::LIMIT` plus 1).
+const CENSUS_DEVICE: usize = rt::abi::syscall::LIMIT + 1;
+
+/// ODV2 (LA4 5a and 5b): the interrupt path of a vector and of a wired source takes none of `OBJ0`, `AIA` and `IOMMU` on `device_interrupt`, `interrupt_ack` and
+/// `object_wait`. 1,000 messages of the test function's vector (each one fires, is waited for and acknowledged), then 200 alarms of the RTC's wired source, with
+/// `census_noise()` beside them: the takes of the three classes on the three paths do not rise (the least of up to three windows), and the notices the kernel counted
+/// (`debug_stat` 162 and 163) rose by the 1,000 the vector had. Skipped, with a line, on a kernel whose census is off or a machine without the test function.
+/// Negative control: the kernel feature `fault-aia-read-locked` takes the route table's lock around the identity's classification again, and `AIA` rises on
+/// `device_interrupt`.
+fn interrupt_path_takes_no_global_lock() -> Outcome {
+    use rt::abi::syscall as nr;
+    const WINDOWS: u32 = 3;
+    const VECTOR_ROUNDS: u32 = 1000;
+    const WIRED_ROUNDS: u32 = 200;
+    if census_cell(353, nr::INTERRUPT_ACK, 0) == u64::MAX {
+        println!("interrupt_path_takes_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    if !pci_disks_present()? {
+        println!("interrupt_path_takes_no_global_lock: skipped, no device-domain test function on this machine");
+        return Ok(());
+    }
+    let paths = [CENSUS_DEVICE, nr::INTERRUPT_ACK, nr::OBJECT_WAIT];
+    let classes = [CLASS_OBJ0, CLASS_AIA, CLASS_IOMMU];
+    let read = || -> [u64; 9] {
+        let mut v = [0u64; 9];
+        for (i, &p) in paths.iter().enumerate() {
+            for (j, &c) in classes.iter().enumerate() {
+                v[i * 3 + j] = census_cell(351, p, c);
+            }
+        }
+        v
+    };
+    let mut least = [u64::MAX; 9];
+    let mut fired = 0u64;
+    with_vector(|f, d, irq, address| {
+        for window in 1..=WINDOWS {
+            let before = read();
+            let (n0, f0) = (sys::debug_stat(162), sys::debug_stat(163));
+            let noise = census_noise()?;
+            for i in 0..VECTOR_ROUNDS {
+                msi_send(f, d, address, 1)?;
+                ensure_eq!(
+                    st(sys::object_wait(
+                        irq,
+                        sig::INTERRUPT,
+                        sys::clock_get() + 2000
+                    )),
+                    Some(S::Ok),
+                    "round {i}: the vector fires"
+                );
+                ok(sys::interrupt_ack(irq), "acknowledge")?;
+            }
+            noise.finished()?;
+            let after = read();
+            ensure!(
+                !after.contains(&u64::MAX),
+                "the census went off during the test"
+            );
+            let delta: [u64; 9] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+            println!("interrupt_path_takes_no_global_lock: window {window}: vector, takes (OBJ0, AIA, IOMMU) on device_interrupt, interrupt_ack, object_wait {delta:?}");
+            for i in 0..9 {
+                least[i] = least[i].min(delta[i]);
+            }
+            fired = fired.max(sys::debug_stat(163).wrapping_sub(f0));
+            ensure!(
+                sys::debug_stat(162).wrapping_sub(n0) >= u64::from(VECTOR_ROUNDS),
+                "notices (debug_stat 162) rose by fewer than the {VECTOR_ROUNDS} messages sent"
+            );
+            if least.iter().all(|&t| t == 0) {
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    ensure!(
+        fired >= u64::from(VECTOR_ROUNDS),
+        "notices that fired (debug_stat 163) rose by {fired}, fewer than {VECTOR_ROUNDS}"
+    );
+    // the wired twin: the RTC's alarm, raised, waited for and acknowledged with the line quiet (the source is unmasked by the acknowledgement)
+    let wired = with_rtc(|res| {
+        let Some(irq) = rtc_object(res)? else {
+            return Ok(()); // (no interrupt controller or no admitted RTC source)
+        };
+        let r = (|| {
+            rtc_quiet();
+            nap_ticks(3);
+            if sys::object_signals(irq).a1 as u32 & sig::INTERRUPT != 0 {
+                ok(sys::interrupt_ack(irq), "the spurious interrupt")?;
+            }
+            let mut least_w = [u64::MAX; 9];
+            for window in 1..=WINDOWS {
+                let before = read();
+                let noise = census_noise()?;
+                for i in 0..WIRED_ROUNDS {
+                    rtc_raise();
+                    ensure_eq!(
+                        st(sys::object_wait(
+                            irq,
+                            sig::INTERRUPT,
+                            sys::clock_get() + 2000
+                        )),
+                        Some(S::Ok),
+                        "round {i}: the RTC fires"
+                    );
+                    rtc_quiet();
+                    ok(sys::interrupt_ack(irq), "acknowledge the RTC")?;
+                }
+                noise.finished()?;
+                let after = read();
+                ensure!(
+                    !after.contains(&u64::MAX),
+                    "the census went off during the test"
+                );
+                let delta: [u64; 9] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+                println!(
+                    "interrupt_path_takes_no_global_lock: window {window}: wired, takes {delta:?}"
+                );
+                for i in 0..9 {
+                    least_w[i] = least_w[i].min(delta[i]);
+                }
+                if least_w.iter().all(|&t| t == 0) {
+                    break;
+                }
+            }
+            for i in 0..9 {
+                least[i] = least[i].max(least_w[i]);
+            }
+            Ok(())
+        })();
+        sys::handle_close(irq);
+        r
+    });
+    wired?;
+    let (pn, cn) = (
+        ["device_interrupt", "interrupt_ack", "object_wait"],
+        ["OBJ0", "AIA", "IOMMU"],
+    );
+    for i in 0..9 {
+        ensure_eq!(
+            least[i],
+            0,
+            "takes of {} on {} (the least of {WINDOWS} windows, vector and wired): the interrupt path took a global lock",
+            cn[i % 3],
+            pn[i / 3]
+        );
+    }
+    Ok(())
+}
+
+/// ODV2 (owner answer 4, IOMMU-SPEC 8.5): the placement a first wait or an acknowledgement asks for is made by the device worker, not by the call. A vector granted
+/// on some hart is waited for from this thread, fired and acknowledged, in up to 24 fresh grants: in at least one the worker made a placement (`debug_stat` 371 rose),
+/// the call came back before it (a placement is a request: the route is on its own place when the call returns or already moved), and within 1 s the route names a
+/// file and fires again. The failed placement (a file with no identity left) is the host test `placement_retries_after_a_full_file` in `ksys/tests`: the grants spread
+/// over the harts, so no test can fill one file, and no call pins a thread to a hart.
+fn vector_placement_retries() -> Outcome {
+    if !pci_disks_present()? {
+        println!(
+            "vector_placement_retries: skipped, no device-domain test function on this machine"
+        );
+        return Ok(());
+    }
+    let mut placed = false;
+    for attempt in 0..24 {
+        let p0 = sys::debug_stat(371);
+        with_vector(|f, d, irq, address| {
+            let before = vector_route(irq);
+            ensure!(before != u64::MAX, "the grant has a route (debug_stat 148)");
+            msi_send(f, d, address, 1)?;
+            ensure_eq!(
+                st(sys::object_wait(
+                    irq,
+                    sig::INTERRUPT,
+                    sys::clock_get() + 2000
+                )),
+                Some(S::Ok),
+                "attempt {attempt}: the vector fires"
+            );
+            ok(sys::interrupt_ack(irq), "acknowledge")?;
+            let t0 = sys::clock_get();
+            while sys::debug_stat(371) == p0 && sys::clock_get() < t0 + 1000 {
+                nap_ticks(1);
+            }
+            let after = vector_route(irq);
+            ensure!(
+                after != u64::MAX,
+                "the route names a place after the placement (debug_stat 148)"
+            );
+            msi_send(f, d, address, 1)?;
+            ensure_eq!(
+                st(sys::object_wait(
+                    irq,
+                    sig::INTERRUPT,
+                    sys::clock_get() + 2000
+                )),
+                Some(S::Ok),
+                "attempt {attempt}: the vector fires again where it was placed"
+            );
+            ok(sys::interrupt_ack(irq), "acknowledge again")?;
+            Ok(())
+        })?;
+        if sys::debug_stat(371) > p0 {
+            placed = true;
+            break;
+        }
+    }
+    ensure!(
+        placed || hart_count(ok(rt::roots::resource(), "root resource")?.a1 as u64) < 2,
+        "no placement by the device worker in 24 grants (debug_stat 371)"
+    );
+    ensure!(
+        device_worker_idle(2000),
+        "the device worker is idle after the placements"
+    );
+    Ok(())
+}
+
 /// The argument and rights errors of `iodomain_grant_vector` and `interrupt_deliver_here` (SYSCALLS.md), on a live domain and vector;
 /// a refused call changes nothing.
 fn vector_calls_check_handles_rights_and_arguments() -> Outcome {
@@ -36541,7 +36760,7 @@ fn device_worker_is_not_starved() -> Outcome {
                 sys::debug_stat(360),
                 sys::debug_stat(361),
                 sys::debug_stat(363),
-                sys::debug_stat(364),
+                sys::debug_stat(371),
                 sys::debug_stat(365),
                 sys::debug_stat(146),
                 live
@@ -38689,8 +38908,8 @@ fn act_call(a: u64) -> Result<(), i64> {
 /// paths do take (`OBJ`, the channel's own lock, on `channel_call`). Before TTB2 the census showed 2.09 `PI` takes per call, and `PI` was in this list. The least of up to eight
 /// attempts (another thread's work only adds). Skipped, with a line saying so, on a kernel whose census is off.
 fn a_call_takes_no_global_lock() -> Outcome {
-    const OBJ: usize = 6; // (a channel's own lock: one per object, taken by every call)
-    const GLOBAL: [usize; 3] = [2, 13, 18]; // COLLECTOR, VMOSTORE, KSTACK
+    const OBJ: usize = 7; // (a channel's own lock: one per object, taken by every call)
+    const GLOBAL: [usize; 3] = [2, 14, 19]; // COLLECTOR, VMOSTORE, KSTACK
     const CALLS: usize = 1000;
     let paths = [
         rt::abi::syscall::CHANNEL_CALL,
@@ -47435,6 +47654,11 @@ pub fn app_main() -> i32 {
             "msi_granted_vector_is_delivered",
             msi_granted_vector_is_delivered,
         ),
+        (
+            "interrupt_path_takes_no_global_lock",
+            interrupt_path_takes_no_global_lock,
+        ),
+        ("vector_placement_retries", vector_placement_retries),
         ("msi_ungranted_vector_faults", msi_ungranted_vector_faults),
         ("msi_forgery_faults", msi_forgery_faults),
         ("msi_revoke_stops_the_vector", msi_revoke_stops_the_vector),

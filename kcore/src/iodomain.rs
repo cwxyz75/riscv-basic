@@ -527,6 +527,9 @@ struct Domain {
     ring_head: usize,
     ring_len: usize,
     dropped: u32,
+    /// The records ever added to the ring, dropped ones included (ODV2, P11): each add's number, handed to the object's signal with the raise, and a read's
+    /// `seen`, which a clear of the signal must not pass.
+    added: u64,
     destroy_ticket: u64,
     /// The vector table (IOMMU7, IOMMU-SPEC 8.3): one slot per MSI page-table entry, sized at creation.
     vectors: Vec<VSlot>,
@@ -642,6 +645,7 @@ impl Domain {
 
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: ring_head < FAULT_RING and ring_len <= FAULT_RING, so the index is reduced modulo FAULT_RING
     fn store_fault(&mut self, rec: FaultRecord) {
+        self.added = self.added.saturating_add(1);
         if self.ring_len == FAULT_RING {
             self.dropped = self.dropped.saturating_add(1);
             return;
@@ -663,6 +667,7 @@ impl Domain {
             record,
             dropped,
             more: self.ring_len > 0,
+            seen: self.added,
         })
     }
 }
@@ -788,6 +793,8 @@ pub struct FaultOutcome {
     pub print: bool,
     /// The domain's tag (`IoDomains::set_tag`: the kernel's object), if a ring took the record.
     pub tag: Option<[u64; 2]>,
+    /// The number of this record in the domain's ring (`added` after it: the records ever added), handed to the object's signal with the raise (P11).
+    pub seq: u64,
 }
 
 /// The oldest unread fault of a domain, the faults dropped since the previous read, and whether more are waiting (DEVICE_FAULT stays).
@@ -796,6 +803,9 @@ pub struct FaultRead {
     pub record: FaultRecord,
     pub dropped: u32,
     pub more: bool,
+    /// The records ever added to the ring as of this read (the ring's look and this number are one take of `IOMMU`): a clear of DEVICE_FAULT after the read
+    /// is refused when a raise with a larger number came meanwhile (P11).
+    pub seen: u64,
 }
 
 /// A successful map: the I/O address, the fence to wait for, and the table frames it took (to settle the prepayment).
@@ -1744,6 +1754,7 @@ impl IoDomains {
                 ring_head: 0,
                 ring_len: 0,
                 dropped: 0,
+                added: 0,
                 destroy_ticket: NO_TICKET,
                 vectors,
                 files,
@@ -2894,6 +2905,7 @@ impl IoDomains {
         s.last_fault = Some((rec.device_id, rec.iotval, rec.cause));
         let mut domain = None;
         let mut tag = None;
+        let mut seq = 0;
         if let Some(i) = self.by_device(rec.device_id) {
             if let Some(slot) = self.slots.get_mut(i) {
                 let gen = slot.gen;
@@ -2903,6 +2915,7 @@ impl IoDomains {
                     .filter(|x| x.state == State::Attached)
                 {
                     dom.store_fault(rec);
+                    seq = dom.added;
                     tag = Some(dom.tag);
                     domain = u64::try_from(i)
                         .ok()
@@ -2920,7 +2933,12 @@ impl IoDomains {
         } else {
             self.stats.faults_unprinted = self.stats.faults_unprinted.saturating_add(1);
         }
-        FaultOutcome { domain, print, tag }
+        FaultOutcome {
+            domain,
+            print,
+            tag,
+            seq,
+        }
     }
 
     /// A domain whose destruction has begun and not completed (the kernel drains these with no lock held: a destruction begun under
@@ -2980,9 +2998,9 @@ impl IoDomains {
         self.dom_mut(d).map(|dom| dom.tag = tag).is_some()
     }
 
-    /// Are there unread faults in the domain's ring (its DEVICE_FAULT signal)?
-    pub fn has_faults(&self, d: DomainId) -> bool {
-        self.dom(d).is_some_and(|dom| dom.ring_len > 0)
+    /// The records ever added to the domain's ring (0: none, or the domain is gone): the sequence number of the DEVICE_FAULT signal (ODV2, P11).
+    pub fn fault_seq(&self, d: DomainId) -> u64 {
+        self.dom(d).map_or(0, |dom| dom.added)
     }
 
     /// `iodomain_fault_read` (7.4): the oldest unread record of the domain's ring, with the faults dropped since the previous successful
