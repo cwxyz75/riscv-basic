@@ -126,8 +126,14 @@ fn three_requesters_and_the_collector_leave_its_priority_at_the_base_and_a_helpe
     shuttle::check_random(model, 3000);
 }
 
-/// T346 (OD160): schedules known to show the controls, each a "failing seed" a run with the fault printed.
-const KNOWN: &[u64] = &[];
+/// T346 (OD160): schedules known to show the controls, each a "failing seed" a run with the fault printed: two for `fault-lift-caller-sets`, then two for
+/// `fault-lift-help-sets`.
+const KNOWN: &[u64] = &[
+    2642504880940527079,
+    10470616175303268878,
+    13165117651755596455,
+    1843669056233649847,
+];
 
 /// A lift asked while a pass runs with no event since it began has no pass to hurry: the pass's end serves it, and it does not lift the next pass.
 #[test]

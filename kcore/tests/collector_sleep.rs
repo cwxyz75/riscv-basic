@@ -148,24 +148,25 @@ fn request_during_a_pass() {
     assert!(w.begun.load(Ordering::SeqCst) >= 1);
 }
 
-fn explore(f: fn()) {
+fn explore(f: fn(), known: &[u64]) {
     // (the schedules that show `fault-collector-look-first` come first: the replayed seeds of its failing runs)
-    for &seed in KNOWN {
+    for &seed in known {
         shuttle::check_random_with_seed(f, seed, 1);
     }
     shuttle::check_pct(f, 5000, 3);
     shuttle::check_random(f, 5000);
 }
 
-/// T346 (OD160): schedules known to show `fault-collector-look-first`, each the "failing seed" a run with the fault printed.
-const KNOWN: &[u64] = &[];
+/// T346 (OD160): schedules known to show `fault-collector-look-first`, each the "failing seed" a run with the fault printed (one list for each model).
+const KNOWN_KICK: &[u64] = &[10786130900485013966, 11188049377369467836];
+const KNOWN_DURING_A_PASS: &[u64] = &[16662746179064025177, 15804920073337486324];
 
 #[test]
 fn a_request_and_its_kick_are_never_lost_between_the_collectors_look_and_its_sleep() {
-    explore(model);
+    explore(model, KNOWN_KICK);
 }
 
 #[test]
 fn a_request_made_while_a_pass_runs_is_served_by_a_pass_that_begins_after_it() {
-    explore(request_during_a_pass);
+    explore(request_during_a_pass, KNOWN_DURING_A_PASS);
 }

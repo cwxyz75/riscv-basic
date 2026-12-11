@@ -139,9 +139,33 @@ fn loom_walk_crosses_an_ending_edge() {
 fn loom_a_thread_leaves_while_edges_are_made() {
     model(a_thread_leaves_while_edges_are_made);
 }
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most. Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[cfg(shuttle)]
 #[test]
 fn shuttle_ring_makers() {
+    // (`fault-donate-no-revalidate`, then `fault-donate-pair-unordered`)
+    known_schedules(
+        ring_makers,
+        &[
+            16086515028499590857,
+            13052628321422180320,
+            1430222860755089827,
+            1631362768237964170,
+        ],
+    );
     shuttle::check_random(ring_makers, 5000);
 }
 #[cfg(shuttle)]
@@ -152,6 +176,8 @@ fn shuttle_chain_makers_over_eight() {
 #[cfg(shuttle)]
 #[test]
 fn shuttle_opposite_makers() {
+    // (`fault-donate-check-first`)
+    known_schedules(opposite_makers, &[4627756765324265497, 1794281040683827726]);
     shuttle::check_random(opposite_makers, 5000);
 }
 #[cfg(shuttle)]

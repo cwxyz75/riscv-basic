@@ -204,6 +204,20 @@ fn loom_one_process_kept() {
     bounded().check(one_process_kept);
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most. Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[cfg(shuttle)]
 #[test]
 fn shuttle_create_end_close() {
@@ -213,5 +227,10 @@ fn shuttle_create_end_close() {
 #[cfg(shuttle)]
 #[test]
 fn shuttle_one_process_kept() {
+    // (`fault-jobhead-unretained`)
+    known_schedules(
+        one_process_kept,
+        &[17652687504201157694, 15340042075234317191],
+    );
     shuttle::check_random(one_process_kept, 5000);
 }

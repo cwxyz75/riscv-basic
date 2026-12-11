@@ -269,7 +269,7 @@ fn shuttle_expiry_races_cancel() {
     // (`fault-timer-raise-under-timerq`)
     known_schedules(
         expiry_races_cancel,
-        &[11683417390778176867, 12742031441246786179],
+        &[7958457992539047503, 36380888726772626],
     );
     shuttle::check_random(expiry_races_cancel, 3000);
 }

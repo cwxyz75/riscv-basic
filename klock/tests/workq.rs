@@ -234,16 +234,32 @@ fn completion_model() {
     assert!(list.is_empty());
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most. Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[cfg(any(loom, shuttle))]
-fn explore(f: fn()) {
+fn explore(f: fn(), seeds: &[u64]) {
     #[cfg(loom)]
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(3);
         b.check(f);
+        let _ = seeds;
     }
     #[cfg(shuttle)]
     {
+        known_schedules(f, seeds);
         shuttle::check_pct(f, 5000, 3);
         shuttle::check_random(f, 5000);
     }
@@ -252,19 +268,31 @@ fn explore(f: fn()) {
 #[cfg(any(loom, shuttle))]
 #[test]
 fn producers_racing_a_consumer_lose_no_work() {
-    explore(no_work_is_lost);
+    // (`fault-workq-idle-after-run`, then `fault-workq-no-guard`)
+    explore(
+        no_work_is_lost,
+        &[
+            5767316777632865154,
+            10992061456803631536,
+            8143084795238164499,
+            14981994027282392445,
+        ],
+    );
 }
 
 #[cfg(any(loom, shuttle))]
 #[test]
 fn a_queue_from_inside_the_run_is_not_lost() {
-    explore(requeue_in_own_run);
+    explore(
+        requeue_in_own_run,
+        &[9457174225955301875, 16751002206760233779],
+    ); // (`fault-workq-idle-after-run`)
 }
 
 #[cfg(any(loom, shuttle))]
 #[test]
 fn a_node_is_not_touched_after_its_owner_may_leave() {
-    explore(completion_model);
+    explore(completion_model, &[]);
 }
 
 // ---- the host runs (std threads; Miri) ---------------------------------------------------------------------------------------------

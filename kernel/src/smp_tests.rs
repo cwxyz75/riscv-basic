@@ -1021,7 +1021,11 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
                 ));
             }
             let at = seen_here.load(Ordering::SeqCst);
-            let bad = at < deadline || at - deadline > CPU_TIMER_LATE_MAX;
+            // (T345: the spinner is charged the time the host did not run its hart, so what its own hart was paused inside the window comes off the lateness; a
+            // hart taken late by the host once, 4.4 ms of 5.65 ms late, is not two harts, which is all the retake below excuses)
+            let own_pause_ns = crate::pause::paused_on(h, n0, n1) * 1000;
+            let bad = at < deadline
+                || at - deadline - own_pause_ns.min(at - deadline) > CPU_TIMER_LATE_MAX;
             let pause = match crate::pause::covering(n0, n1, CPU_TIMER_LATE_MAX / 1000) {
                 kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
                 _ => None,
@@ -1053,11 +1057,12 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
                 // (what tells a host pause from the kernel taking the alarm late: the harts' interrupts that were late inside the window, and what each has armed now)
                 return Err(format!(
                     "the thread on hart {h} had run {at} ns when its timer was seen to fire, the deadline was {deadline} ({} ns {}); windows taken again for a host pause: {}; \
-                     host paused in the window (us, summed): {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us",
+                     host paused in the window (us, summed): {}; on hart {h} (taken off the lateness): {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us",
                     at.abs_diff(deadline),
                     if at < deadline { "early" } else { "late" },
                     rs.retaken,
                     crate::pause::paused_in(n0, n1),
+                    own_pause_ns / 1000,
                     crate::pause::armed_report(),
                     crate::pause::overdue_now(),
                     n1.saturating_sub(n0) / 1000
@@ -1089,10 +1094,12 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
         CPU_WATCH.store(true, Ordering::SeqCst);
         thread::charge_running();
         let deadline = thread::cpu_source().process_cpu(tag).unwrap_or(0) + 4 * step;
+        let n0 = thread::now_ns();
         let armed = probe::arm_cpu(t, CpuSubject::Process(tag), deadline);
         let all = wait_for(200, || {
             (0..n).all(|h| CPU_SEEN[h].load(Ordering::SeqCst) != 0)
         });
+        let n1 = thread::now_ns();
         CPU_STOP.store(true, Ordering::SeqCst);
         probe::close(t);
         armed.map_err(|e| format!("timer_set on a process CPU clock: {e:?}"))?;
@@ -1104,12 +1111,17 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
         }
         let total: u64 = (0..n).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).sum();
         // (the threads read their figures one after another, each after the expiry: the sum is never below the deadline)
-        if total < deadline || total - deadline > n as u64 * CPU_TIMER_LATE_MAX {
+        // (T345: each thread is charged what the host did not run its hart for, so the pauses of the harts come off the lateness)
+        let paused_ns = crate::pause::paused_in(n0, n1) * 1000;
+        if total < deadline
+            || total - deadline - paused_ns.min(total - deadline) > n as u64 * CPU_TIMER_LATE_MAX
+        {
             return Err(format!(
-                "the process had run {total} ns across {n} threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {} ns late)",
+                "the process had run {total} ns across {n} threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {} ns late, after {} us of host pause)",
                 total.abs_diff(deadline),
                 if total < deadline { "early" } else { "late" },
-                n as u64 * CPU_TIMER_LATE_MAX
+                n as u64 * CPU_TIMER_LATE_MAX,
+                paused_ns / 1000
             ));
         }
         Ok(())
@@ -1163,6 +1175,7 @@ fn a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late() -> Re
         CPU_WATCH.store(true, Ordering::SeqCst);
         thread::charge_running();
         let deadline = thread::cpu_source().process_cpu(tag).unwrap_or(0) + 40 * MS;
+        let n0 = thread::now_ns();
         let armed = probe::arm_cpu(t, CpuSubject::Process(tag), deadline);
         thread::sleep_ns(10 * MS);
         table.thread_started(tag);
@@ -1176,6 +1189,7 @@ fn a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late() -> Re
         let both = wait_for(200, || {
             (0..2).all(|h| CPU_SEEN[h].load(Ordering::SeqCst) != 0)
         });
+        let n1 = thread::now_ns();
         CPU_STOP.store(true, Ordering::SeqCst);
         probe::close(t);
         armed.map_err(|e| format!("timer_set on a process CPU clock: {e:?}"))?;
@@ -1185,12 +1199,16 @@ fn a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late() -> Re
             ));
         }
         let total: u64 = (0..2).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).sum();
-        if total < deadline || total - deadline > 2 * CPU_TIMER_LATE_MAX {
+        let paused_ns = crate::pause::paused_in(n0, n1) * 1000; // (T345, as above)
+        if total < deadline
+            || total - deadline - paused_ns.min(total - deadline) > 2 * CPU_TIMER_LATE_MAX
+        {
             return Err(format!(
-                "the process had run {total} ns across its two threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {} ns late)",
+                "the process had run {total} ns across its two threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {} ns late, after {} us of host pause)",
                 total.abs_diff(deadline),
                 if total < deadline { "early" } else { "late" },
-                2 * CPU_TIMER_LATE_MAX
+                2 * CPU_TIMER_LATE_MAX,
+                paused_ns / 1000
             ));
         }
         Ok(())
@@ -1600,8 +1618,9 @@ fn low_spinner(_: usize) {
 }
 
 fn high_runner(_: usize) {
+    // (a bit for the trial, `HI_DONE` of the ones before it, if this one ran on a secondary hart)
     if percpu::this().index.load(Ordering::Relaxed) != 0 {
-        HI_ON_SECONDARY.fetch_add(1, Ordering::SeqCst);
+        HI_ON_SECONDARY.fetch_or(1 << HI_DONE.load(Ordering::SeqCst), Ordering::SeqCst);
     }
     HI_DONE.fetch_add(1, Ordering::SeqCst);
 }
@@ -1646,6 +1665,24 @@ fn a_wake_preempts_a_lower_priority_hart() -> Result<(), String> {
     }
     let mut highs = alloc::vec::Vec::new();
     for _ in 0..TRIALS {
+        // (the precondition of a trial: every secondary hart is back on its spinner. `HI_DONE` is raised by the woken thread before it exits, so the next trial's wake
+        // would otherwise find the hart still running the last one, at its own priority: nothing to displace, so the thread waits in the queue of this hart, where the
+        // real-time throttle (NM1: this thread has run the hart's real-time band for `RT_HART_MAX` of a window, and a normal-band thread is queued here) gives
+        // it the hart for a slice before the secondary pulls it)
+        let mut settled = 0u64;
+        while !(1..n).all(|i| {
+            let r = percpu::hart(i).running.load(Ordering::SeqCst);
+            spinners.contains(&r)
+        }) {
+            settled += 1;
+            if settled > 200_000_000 {
+                STOP.store(true, Ordering::SeqCst);
+                return Err(String::from(
+                    "a secondary hart did not go back to its spinner after a woken thread ended",
+                ));
+            }
+            core::hint::spin_loop();
+        }
         let before = HI_DONE.load(Ordering::SeqCst);
         highs.push(thread::spawn_free("high", 20, high_runner, 0));
         let mut waited = 0u64;
@@ -1664,10 +1701,11 @@ fn a_wake_preempts_a_lower_priority_hart() -> Result<(), String> {
     for t in spinners.into_iter().chain(highs) {
         thread::join(t);
     }
-    let on_secondary = HI_ON_SECONDARY.load(Ordering::SeqCst);
+    let ran_on_secondary = HI_ON_SECONDARY.load(Ordering::SeqCst);
+    let on_secondary = ran_on_secondary.count_ones() as usize;
     if on_secondary != TRIALS {
         return Err(format!(
-            "only {on_secondary} of {TRIALS} woken threads ran on a secondary hart"
+            "only {on_secondary} of {TRIALS} woken threads ran on a secondary hart (the trials that did, as bits: {ran_on_secondary:#b})"
         ));
     }
     let ipis: u64 = (1..n)

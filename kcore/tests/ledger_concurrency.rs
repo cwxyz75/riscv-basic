@@ -292,9 +292,23 @@ fn loom_charge_against_lowering() {
     bounded().check(charge_against_lowering);
 }
 
+/// T346 (OD160): a search of shuttle's PCT scheduler from a fixed seed (`PctScheduler::new_from_seed`), run before the random-seeded search so that a fault's
+/// negative control is caught on every run: the same seed and count give the same schedules every time. Each count is a few times the iterations the seed
+/// needed to show the fault when it was chosen. Without the fault the search is a few more schedules. When a change moves the schedules and a control is no
+/// longer caught (`scripts/neg_control.sh` says so), run the control's command with the fault and a larger count, and put the smallest that catches it, times a few, here.
+#[cfg(shuttle)]
+fn known_pct(f: impl Fn() + Send + Sync + 'static, seed: u64, depth: usize, iterations: usize) {
+    shuttle::Runner::new(
+        shuttle::scheduler::PctScheduler::new_from_seed(seed, depth, iterations),
+        Default::default(),
+    )
+    .run(f);
+}
+
 #[cfg(shuttle)]
 #[test]
 fn shuttle_charge_against_lowering() {
+    known_pct(charge_against_lowering, 0, 3, 100); // (`fault-ledger-charge-no-remark`)
     shuttle::check_pct(charge_against_lowering, 20000, 3);
 }
 
@@ -307,6 +321,7 @@ fn loom_credit_against_lowering() {
 #[cfg(shuttle)]
 #[test]
 fn shuttle_credit_against_lowering() {
+    known_pct(credit_against_lowering, 0, 3, 100); // (`fault-ledger-no-recheck`)
     shuttle::check_pct(credit_against_lowering, 20000, 3);
 }
 
@@ -319,6 +334,7 @@ fn loom_clear_against_lowering() {
 #[cfg(shuttle)]
 #[test]
 fn shuttle_clear_against_lowering() {
+    known_pct(clear_against_lowering, 0, 3, 200); // (`fault-ledger-clear-unversioned`)
     shuttle::check_pct(clear_against_lowering, 20000, 3);
 }
 
@@ -355,5 +371,6 @@ fn shuttle_chargers_and_a_drainer() {
 #[cfg(shuttle)]
 #[test]
 fn shuttle_death_against_a_refusal() {
+    known_pct(death_against_a_refusal, 0, 3, 20); // (`fault-ledger-take-no-busy`)
     shuttle::check_pct(death_against_a_refusal, 20000, 3);
 }

@@ -501,6 +501,10 @@ fn bind_unbind_rearm_prune() {
 #[test]
 fn two_binds_of_one_key_make_one_binding() {
     // (`fault-bind-check-apart`)
+    known_schedules(
+        two_binders_one_key,
+        &[5571153162272116910, 189340937228365894],
+    );
     shuttle::check_random(two_binders_one_key, 3000);
 }
 

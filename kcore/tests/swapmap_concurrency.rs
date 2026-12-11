@@ -61,6 +61,20 @@ fn last_free_against_a_reader() {
     after(&m);
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most. Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[test]
 fn shuttle_death_against_a_reader() {
     shuttle::check_random(death_against_a_reader, 50000);
@@ -68,5 +82,10 @@ fn shuttle_death_against_a_reader() {
 
 #[test]
 fn shuttle_last_free_against_a_reader() {
+    // (`fault-swapmap-sub-then-empty`)
+    known_schedules(
+        last_free_against_a_reader,
+        &[16696192133678853140, 8311120420455473904],
+    );
     shuttle::check_random(last_free_against_a_reader, 50000);
 }

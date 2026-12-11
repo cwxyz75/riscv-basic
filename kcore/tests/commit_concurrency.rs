@@ -129,6 +129,33 @@ fn loom_input_against_moves() {
     bounded().check(input_against_moves);
 }
 
+/// T346 (OD160): a search of shuttle's PCT scheduler from a fixed seed (`PctScheduler::new_from_seed`), run before the random-seeded search so that a fault's
+/// negative control is caught on every run: the same seed and count give the same schedules every time. Each count is a few times the iterations the seed
+/// needed to show the fault when it was chosen. Without the fault the search is a few more schedules. When a change moves the schedules and a control is no
+/// longer caught (`scripts/neg_control.sh` says so), run the control's command with the fault and a larger count, and put the smallest that catches it, times a few, here.
+#[cfg(shuttle)]
+fn known_pct(f: impl Fn() + Send + Sync + 'static, seed: u64, depth: usize, iterations: usize) {
+    shuttle::Runner::new(
+        shuttle::scheduler::PctScheduler::new_from_seed(seed, depth, iterations),
+        Default::default(),
+    )
+    .run(f);
+}
+
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most. Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[cfg(shuttle)]
 #[test]
 fn shuttle_two_charges_near_the_limit() {
@@ -144,6 +171,7 @@ fn shuttle_stocked_charge_against_a_drain() {
 #[cfg(shuttle)]
 #[test]
 fn shuttle_fill_against_a_lowering() {
+    known_pct(fill_against_a_lowering, 0, 3, 100); // (`fault-commit-no-recheck`)
     shuttle::check_pct(fill_against_a_lowering, 20000, 3);
 }
 
@@ -247,6 +275,14 @@ fn note_against_a_quiet_move() {
 #[cfg(shuttle)]
 #[test]
 fn shuttle_refusal_against_a_merge() {
+    // (`fault-commit-settle-after-add`: the random scheduler's seeds; `fault-commit-merge-unmarked`: the PCT scheduler's, depth 6, from seeds that showed it in
+    // fewer than 300 iterations each)
+    known_schedules(
+        refusal_against_a_merge,
+        &[14497799645841732320, 4895248997514603726],
+    );
+    known_pct(refusal_against_a_merge, 7, 6, 1000);
+    known_pct(refusal_against_a_merge, 9, 6, 1000);
     shuttle::check_random(refusal_against_a_merge, 50000);
     shuttle::check_pct(refusal_against_a_merge, 300000, 6);
 }
@@ -254,12 +290,14 @@ fn shuttle_refusal_against_a_merge() {
 #[cfg(shuttle)]
 #[test]
 fn shuttle_flush_against_a_drain() {
+    known_pct(flush_against_a_drain, 0, 4, 100); // (`fault-commit-flush-outside-move`)
     shuttle::check_pct(flush_against_a_drain, 300000, 4);
 }
 
 #[cfg(shuttle)]
 #[test]
 fn shuttle_note_against_a_quiet_move() {
+    known_pct(note_against_a_quiet_move, 0, 3, 20); // (`fault-machine-note-gives-up`)
     shuttle::check_pct(note_against_a_quiet_move, 20000, 3);
 }
 
@@ -286,5 +324,6 @@ fn two_refusals_against_a_drain() {
 #[cfg(shuttle)]
 #[test]
 fn shuttle_two_refusals_against_a_drain() {
+    known_pct(two_refusals_against_a_drain, 0, 3, 200); // (`fault-commit-drain-unmarked`)
     shuttle::check_pct(two_refusals_against_a_drain, 20000, 3);
 }
