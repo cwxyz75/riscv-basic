@@ -234,6 +234,10 @@ os-models-loom-core:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test iovec_notice_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-notice-split-takes was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-notice-split-takes --test iovec_notice_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-vector-no-repend was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-vector-no-repend --test iovec_notice_loom --target-dir target/neg-loom
+	# ODV3: the source's word between two creators and the burial of an older owner, and the DMA backstop's one reservation (sub-second runs; the controls' rebuilds are the time, about 30 s)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test irqown_claim --test dma_budget --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-irqown-no-claim was not caught by irqown_claim (loom)' cargo test -p kcore --release --features fault-irqown-no-claim --test irqown_claim --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-dma-share-snapshot was not caught by dma_budget (loom)' cargo test -p kcore --release --features fault-dma-share-snapshot --test dma_budget --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-quiesce-no-wait was not caught by quiesce_concurrency (loom)' cargo test -p kcore --release --features fault-quiesce-no-wait --test quiesce_concurrency --target-dir target/neg-loom
 
 # `models (loom, waits)`: the ticket lock, the futex table, the user-space sync words, park, the FP claim, ran-on and the CPU clocks (about 5 minutes

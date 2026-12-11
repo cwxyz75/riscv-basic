@@ -399,11 +399,36 @@ pub(super) fn destroyed(obj: ipc::KObj) {
             });
             super::waits::wake_pager_waiters();
         }
-        o @ (ipc::KObj::Job(_) | ipc::KObj::Exception(_) | ipc::KObj::Interrupt(_)) => {
+        // (ODV3: an interrupt's destruction takes no `OBJ0`: a vector's revoke begins under `AIA` and `IOMMU`, and a wired source's word and route are atomics and `AIA`)
+        ipc::KObj::Interrupt(ref i) => interrupt_destroyed(i),
+        o @ (ipc::KObj::Job(_) | ipc::KObj::Exception(_)) => {
             act_on_resolution(destroyed_in_state(o))
         }
         _ => {}
     }
+}
+
+/// The last handle of an interrupt object went: a vector's revoke begins (IOMMU7: under `AIA` and `IOMMU`; the device worker completes it), a wired source's route
+/// ends unless a newer object or a creator holds the source (OSP5 item 4, ODV3: the source's word, taken for the burial by a compare-and-swap, so a creator that
+/// claims it meanwhile waits and never has its route ended by this burial). With no lock held.
+#[inline(never)]
+fn interrupt_destroyed(i: &kcore::ipc::IrqObj) {
+    if let Some(v) = i.vector {
+        crate::iommu::vector_closed(v);
+        return;
+    }
+    let (Some(owners), Some(reg)) = (irq_owners(), registry()) else {
+        return;
+    };
+    // (interrupts off from the word's `BURY` to `buried`: a creator waits for it, so this thread is not switched out in between, ODV3 review M3)
+    crate::irq::off(|| {
+        if owners.release_unless_owned(reg.shared().cells(), i.irq, |o| {
+            ipc::interrupt_owns(reg, o, i.irq)
+        }) {
+            crate::aia::release(i.irq);
+            owners.buried(i.irq);
+        }
+    });
 }
 
 /// The destructions that need the state, each in its one section of the object lock (a frame of its own: KT13). An exception's resolution is acted on by the
@@ -421,26 +446,6 @@ fn destroyed_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
         // thread's room, OD155 (4)); its room is made whole again best effort (T257)
         ipc::KObj::Exception(ref e) => {
             ksys::exception::exception_gone(s, &mut kmem::lazy_jobs(), e)
-        }
-        // (IOMMU7: a vector's revoke begins under the object lock, and the device worker completes it with none; it owns no wired source)
-        ipc::KObj::Interrupt(ref i) if i.vector.is_some() => {
-            if let Some(v) = i.vector {
-                crate::iommu::vector_closed(v);
-            }
-            None
-        }
-        ipc::KObj::Interrupt(ref i) => {
-            // mask the source and end its route (its identity is retired by its hart) unless a newer object already owns it (OSP5 item 4: the source's
-            // word, cleared by a compare-and-swap; the newer owner is a live interrupt object of the source, checked under its own lock)
-            let objs = &s.reg;
-            if s.irq_owners
-                .release_unless_owned(objs.shared().cells(), i.irq, |o| {
-                    ipc::interrupt_owns(objs, o, i.irq)
-                })
-            {
-                crate::aia::release(i.irq);
-            }
-            None
         }
         _ => None,
     })

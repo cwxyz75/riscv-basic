@@ -67,6 +67,10 @@ fn rig() -> Rig {
 impl Rig {
     /// A new interrupt object of `IRQ`, its handle in the table, and the source's word naming it (as `interrupt_create` does).
     fn create(&mut self) -> (Handle, ObjId) {
+        let reg = &self.reg.reg;
+        self.owners
+            .claim(reg.shared().cells(), IRQ, |o| interrupt_owns(reg, o, IRQ))
+            .unwrap();
         let (h, obj) = interrupt_object_create_in(
             &mut self.reg.cx(),
             &mut self.t,
