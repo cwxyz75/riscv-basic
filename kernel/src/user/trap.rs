@@ -658,7 +658,7 @@ fn put_need_back(pager: Option<kcore::aspace::PagerNeed>) {
     }
 }
 
-/// The thread (its id plus one, 0: none) whose next `vmo_commit` answers NO_MEMORY before it does anything (`debug_stat` 368, test kernels: the suite's
+/// The thread (its id plus one, 0: none) whose next `vmo_commit` answers NO_MEMORY before it does anything (`debug_stat` 375, test kernels: the suite's
 /// `memory_calls_take_no_obj0` sees the call's reclaim pass and retry land on the census path `reclaim_pass`).
 static COMMIT_NO_MEMORY: AtomicU64 = AtomicU64::new(0);
 
@@ -1093,7 +1093,7 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         332 => crate::ledger::PRESSURE.commit_available(),
         // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
         #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
-        368 => {
+        375 => {
             COMMIT_NO_MEMORY.store(
                 (thread::current() as u64).wrapping_add(1),
                 Ordering::Relaxed,
@@ -2741,7 +2741,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         // (`debug_stat`: the handle check and the selectors that are atomics, the registry's, the collector's, the lock census's; the others keep their owners'
         // sections)
         nr::DEBUG_STAT => {
-            matches!(a[1], 164 | 216..=218 | 300 | 310..=318 | 320..=334 | 347..=353 | 366..=368)
+            matches!(a[1], 164 | 216..=218 | 300 | 310..=318 | 320..=334 | 347..=353 | 366 | 367 | 375)
         }
         // (a LARGE VMO is `syscall_special`'s, over the call's context: `mem_route`, OMM3)
         nr::VMO_CREATE => a[2] & abi::vmo_flags::LARGE == 0,

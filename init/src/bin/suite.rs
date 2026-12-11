@@ -1442,7 +1442,7 @@ extern "C" fn memcalls_second(_arg: usize) -> ! {
 /// OMM3 (OD326, LA5 M01 to M22): the memory calls take no `OBJ0`. 500 rounds of `process_map`, `process_protect`, `process_map_info`, `process_sync_icache`,
 /// `process_clone_region` (SHARE, into an unstarted process), `process_unmap`, `vmo_write`, `vmo_read`, `vmo_commit`, `vmo_decommit`, `vmo_set_size`,
 /// `vmo_create_child`, `pager_supply` and `pager_fail` from a user pager, and `swap_done` (of a pager that is no swap area: its resolve and its look), with a LARGE
-/// `vmo_create` of 4 MiB every hundred rounds and a `vmo_commit` forced to NO_MEMORY once (`debug_stat` 368: its reclaim pass and retry run on `reclaim_pass`,
+/// `vmo_create` of 4 MiB every hundred rounds and a `vmo_commit` forced to NO_MEMORY once (`debug_stat` 375: its reclaim pass and retry run on `reclaim_pass`,
 /// whose entries rise), while a second thread makes the same rounds on another hart and ORG5's `census_noise()` runs beside them: the `OBJ0` cell of each path
 /// (`debug_stat` 351) does not rise (the least of up to three windows: a window may meet a take that is not the call's). Skipped, with a line, on a kernel whose
 /// census is off. Negative control: `fault-omm3-resolve-locked` (the pinned resolve of `process_map`'s plan under `OBJ0`) must fail it on `PROCESS_MAP`.
@@ -1556,10 +1556,10 @@ fn memory_calls_take_no_obj0() -> Outcome {
     Ok(())
 }
 
-/// `memory_calls_take_no_obj0`'s forced refusal (`debug_stat` 368): the next `vmo_commit` of page 1 of `v` is refused for want of memory before it does anything, so the
+/// `memory_calls_take_no_obj0`'s forced refusal (`debug_stat` 375): the next `vmo_commit` of page 1 of `v` is refused for want of memory before it does anything, so the
 /// call's reclaim pass and its retry run, on their own path; the call answers OK (the retry committed the page) or the refusal (the pass freed nothing).
 fn forced_commit(v: u64) -> Result<(), String> {
-    sys::debug_stat(368);
+    sys::debug_stat(375);
     let c = sys::vmo_commit(v, 4096, 4096);
     if matches!(st(c), Some(S::Ok | S::NoMemory)) {
         Ok(())
