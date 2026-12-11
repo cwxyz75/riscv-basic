@@ -30800,8 +30800,27 @@ impl DiskRig {
         let guard = KillOnDrop(mj);
         let blk = open_disk(mgr_ch, 1, 1)?;
         {
+            let stats = || [162, 163, 371, 372].map(sys::debug_stat);
+            let (before, t0) = (stats(), sys::clock_get());
             let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
-            fsfmt::mkfs(&mut dev, FSD_UUID, label).map_err(|_| msg_at(line!()))?;
+            // (a failure here names itself: the elapsed time, which tells a request's 2 s timeout from an error (the volume error is `Dev(Io)` for both), and how far the
+            // interrupt path's counters rose over the mkfs: vector notices, those that fired, placements made and refused. The one smoke that failed here, T351, left only the line)
+            fsfmt::mkfs(&mut dev, FSD_UUID, label).map_err(|e| {
+                let (now, ms) = (stats(), sys::clock_get().saturating_sub(t0));
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut d,
+                    format_args!(
+                        "mkfs for {label}: {e:?} after {ms} ms; rose by: notices {} fired {} placed {} refused {}; live vectors {}",
+                        now[0].wrapping_sub(before[0]),
+                        now[1].wrapping_sub(before[1]),
+                        now[2].wrapping_sub(before[2]),
+                        now[3].wrapping_sub(before[3]),
+                        sys::debug_stat(146),
+                    ),
+                );
+                d
+            })?;
         }
         Ok(Some(DiskRig {
             res,
