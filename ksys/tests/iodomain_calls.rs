@@ -1162,6 +1162,72 @@ fn the_vector_limit_is_hierarchical_and_a_refusal_charges_nothing() {
     assert_eq!(h.ids.free_total(), free_ids);
 }
 
+/// ODV2 (owner answer 4): the placement a first wait asks for is the device worker's; one that finds the waiter's file full fails, leaves the vector where it was and
+/// counts (`placements().1`), and the next first wait or acknowledgement from that hart asks again and succeeds once an identity is free.
+#[test]
+fn placement_retries_after_a_full_file() {
+    use kcore::msiid::Route;
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 17);
+    h.harts.here = 2;
+    let (x, _) = h.grant(d, 0);
+    let first = hart_of(&h, x);
+    let target: u16 = if first == 3 { 1 } else { 3 };
+    // the target's file is filled to its last identity (routes of sources no object owns)
+    let mut held = Vec::new();
+    let mut s = 1000u32;
+    while let Some(id) = h.ids.alloc(target, Route::Wired(s)) {
+        held.push(kcore::msiid::Place { hart: target, id });
+        s += 1;
+    }
+    assert_eq!(h.ids.free_on(target), 0);
+    let (_, rw) = (0, h.vecs.words());
+    let (placed0, failed0) = rw.placements();
+    h.harts.here = target;
+    kio::first_wait_vector(&mut h, Handle(x));
+    h.settle();
+    assert_eq!(
+        hart_of(&h, x),
+        first,
+        "no room on the waiter's file: it stays where it was"
+    );
+    let (placed1, failed1) = rw.placements();
+    assert_eq!(
+        (placed1, failed1),
+        (placed0, failed0 + 1),
+        "the failed placement is counted"
+    );
+    assert_eq!(
+        rw.unplaced(),
+        1,
+        "the route is unplaced again, so that the next ask is made"
+    );
+    // one identity comes free on the waiter's file; the vector fires and is acknowledged from there
+    let p = held.pop().expect("an identity held");
+    h.ids.end(p).expect("end");
+    h.harts.asked.insert(target);
+    h.relax_harts();
+    assert!(h.ids.free_on(target) > 0, "an identity is free");
+    assert!(h.signal(17, 0).is_ok());
+    assert!(h.interrupt_pending(x));
+    h.ok(nr::INTERRUPT_ACK, [x, 0, 0, 0, 0, 0]);
+    h.settle();
+    assert_eq!(
+        hart_of(&h, x),
+        target,
+        "the acknowledgement asked again and the worker placed it"
+    );
+    assert_eq!(rw.placements().0, placed0 + 1);
+    assert_eq!(rw.unplaced(), 0);
+    for p in held {
+        let _ = h.ids.end(p);
+    }
+    h.relax_harts();
+    h.close(x);
+}
+
 #[test]
 fn placement_moves_and_hart_offline_keep_every_message() {
     let mem = IoMem::default();
@@ -1782,7 +1848,7 @@ fn more_moves_than_one_unit_does_are_all_done() {
     let mut capped_once = false;
     let mut rounds = 0;
     loop {
-        let (progress, capped) = kio::device_unit_capped(&mut h, (4, 8, 16));
+        let (progress, capped) = kio::device_unit_capped(&mut h, (4, 8, 16, 64));
         capped_once |= capped;
         rounds += 1;
         assert!(rounds < 20, "the units end");

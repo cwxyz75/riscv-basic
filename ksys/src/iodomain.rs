@@ -1595,18 +1595,22 @@ pub fn device_unit<E: IoEnv>(e: &mut E) -> (bool, bool) {
 }
 
 /// How much one unit does of each part: destructions, moves, vector revokes.
-pub const UNIT_CAPS: (usize, usize, usize) = (4, 64, 16);
+pub const UNIT_CAPS: (usize, usize, usize, usize) = (4, 64, 16, 64);
 
 /// [`device_unit`] with its caps given (the host test of the cap rule runs it with small ones: the identity pool of the test machine has fewer than 64 vectors).
-pub fn device_unit_capped<E: IoEnv>(e: &mut E, caps: (usize, usize, usize)) -> (bool, bool) {
-    let (d, m, v) = (
+pub fn device_unit_capped<E: IoEnv>(e: &mut E, caps: (usize, usize, usize, usize)) -> (bool, bool) {
+    let (d, m, v, p) = (
         drain_destructions(e, caps.0),
         settle_moves_n(e, caps.1),
         settle_vectors_unit(e, caps.2),
+        place_vectors(e, caps.3),
     );
     // (progress, and whether more is to do: a part stopped at its cap, the kernel adds that a destruction is unfinished: the item is queued again)
-    let progress = d.saturating_add(m).saturating_add(v) > 0;
-    (progress, d >= caps.0 || m >= caps.1 || v >= caps.2)
+    let progress = d.saturating_add(m).saturating_add(v).saturating_add(p) > 0;
+    (
+        progress,
+        d >= caps.0 || m >= caps.1 || v >= caps.2 || p >= caps.3,
+    )
 }
 
 /// The vectors' share of the unit: every revoke whose fence is outstanding (waited for, then its file freed and its identities ended: `revoke_end`), up to
@@ -1668,13 +1672,46 @@ fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
     did
 }
 
-/// Move vector `v` to the calling hart (`interrupt_deliver_here`, a first wait or acknowledgement: 8.5): an identity here, the entry's
-/// notice rewritten with one store, the fence, then the old identity retired. A move already in flight is waited for first (bounded).
+/// The placements the first waits and acknowledgements requested (ODV2, owner answer 4), at most `max`: each `next_request` names a route and the file the caller's hart
+/// had, and `move_vector_to` moves the route there (an identity on that file, the entry rewritten with one store, the fence, the old identity retired). A placement the
+/// file had no room for, or that stayed busy past its bound, or whose fence timed out, is asked again: the route is unplaced, and the next first wait or acknowledgement
+/// requests it once more. A route that ended meanwhile is nobody's. Returns how many it looked at.
+fn place_vectors<E: IoEnv>(e: &mut E, max: usize) -> usize {
+    let mut did = 0usize;
+    while did < max {
+        let Some(Some((v, f))) = e.irq(|c, _| c.vecs.words().next_request()) else {
+            break;
+        };
+        did = did.saturating_add(1);
+        let r = move_vector_to(e, v, Some(f));
+        // (the worker's own account: `debug_stat` 371 and 372)
+        let _ = e.irq(|c, _| {
+            let w = c.vecs.words();
+            match r {
+                Ok(()) => w.count_placed(),
+                Err(MoveError::Dead) => {}
+                Err(MoveError::NoMemory | MoveError::Busy) => w.unplace(v),
+            }
+        });
+    }
+    did
+}
+
+/// Move vector `v` to the calling hart (`interrupt_deliver_here`: 8.5): an identity here, the entry's notice rewritten with one store, the fence, then the old
+/// identity retired. A move already in flight is waited for first (bounded).
 pub fn move_vector_here<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
+    move_vector_to(e, v, None)
+}
+
+/// [`move_vector_here`], or the move to file `to` (the device worker's placement).
+fn move_vector_to<E: IoEnv>(e: &mut E, v: VectorRef, to: Option<u16>) -> Result<(), MoveError> {
     let mut started = Err(MoveError::Busy);
     wait_until(e, |e| {
         started = e
-            .irq(|c, _| c.vecs.move_here(c.ids, c.harts, v))
+            .irq(|c, _| match to {
+                Some(f) => c.vecs.move_to(c.ids, c.harts, v, f),
+                None => c.vecs.move_here(c.ids, c.harts, v),
+            })
             .unwrap_or(Err(MoveError::Dead));
         !matches!(started, Err(MoveError::Busy))
     });
@@ -1758,34 +1795,35 @@ fn settle_moves_n<E: IoEnv>(e: &mut E, max: usize) -> usize {
     n
 }
 
-/// `interrupt_ack` on an interrupt object (8.5): for a vector, the file protocol under `OBJ` and, the first time, the move to the
-/// calling hart with no lock held; `None` for a wired source (the kernel's own path).
+/// `interrupt_ack` on an interrupt object (8.5): for a vector, the file protocol in one take of the object's lock and, the first time, the request that the vector be
+/// placed on the calling hart's file (the device worker makes it, ODV2); `None` for a wired source (the kernel's own path). The kernel runs this over the call's own
+/// view (`iommu::interrupt_ack_vector`, no `OBJ0`); this is the same steps over an environment's `irq` section, for the host tests.
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn interrupt_ack_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
-    let r = e.irq(
-        |mut c, mem| -> Option<Result<(u64, Option<VectorRef>), Status>> {
-            let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_mut()) else {
-                return Some(Err(Status::BadState));
-            };
-            let (obj, kind) =
-                match ipc::interrupt_kind_of(objs, handles, Handle(a[0]), Rights::MANAGE) {
-                    Ok(x) => x,
-                    Err(s) => return Some(Err(s)),
-                };
-            let v = kind?;
-            // (the route's words and the one take of the object's lock: `kcore::iovec::ack_in`; the first acknowledgement claims the placement with one compare-and-swap, ODV2)
-            let rw = c.vecs.words();
-            let here = c.harts.here().unwrap_or(0);
-            Some(
-                kcore::iovec::ack_in(&rw, &mut objs.view(), mem, obj, v)
-                    .map(|claims| (claims, rw.claim_place(v, here).then_some(v))),
-            )
-        },
-    )??;
+    let r = e.irq(|mut c, mem| -> Option<Result<(u64, bool), Status>> {
+        let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_mut()) else {
+            return Some(Err(Status::BadState));
+        };
+        let (obj, kind) = match ipc::interrupt_kind_of(objs, handles, Handle(a[0]), Rights::MANAGE)
+        {
+            Ok(x) => x,
+            Err(s) => return Some(Err(s)),
+        };
+        let v = kind?;
+        let rw = c.vecs.words();
+        Some(kcore::iovec::ack_call(
+            &rw,
+            &mut objs.view(),
+            mem,
+            obj,
+            v,
+            c.harts.here(),
+        ))
+    })??;
     Some(match r {
-        Ok((claims, place)) => {
-            if let Some(v) = place {
-                let _ = move_vector_here(e, v);
+        Ok((claims, requested)) => {
+            if requested {
+                e.queue_device_work();
             }
             Ok((Some(claims), None))
         }
@@ -1802,14 +1840,12 @@ pub fn interrupt_deliver_here_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option
             return Some(Err(Status::BadState));
         };
         match ipc::interrupt_kind_of(objs, handles, Handle(a[0]), Rights::MANAGE) {
-            Ok((obj, Some(v))) => {
+            Ok((_, Some(v))) => {
                 if c.vecs.state(v) != Some(RState::Live) {
                     return Some(Err(Status::BadState)); // (a dead vector: its route ended or is ending)
                 }
                 // (an explicit placement is the vector's placement: no first wait moves it again)
-                let _ = obj;
-                let here = c.harts.here().unwrap_or(0);
-                c.vecs.words().claim_place(v, here);
+                c.vecs.words().mark_placed(v);
                 Some(Ok(v))
             }
             Ok((_, None)) => None,
@@ -1817,41 +1853,45 @@ pub fn interrupt_deliver_here_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option
         }
     })??;
     Some(match r {
-        // (another move holding the vector past the bound ends within its own fence bound, completed or leaked: tried again, a few
-        // times; the call returns OK only when the entry names an identity on this hart)
-        Ok(v) => {
-            let mut r = Err(MoveError::Busy);
-            for _ in 0..4 {
-                r = move_vector_here(e, v);
-                if !matches!(r, Err(MoveError::Busy)) {
-                    break;
-                }
-            }
-            match r {
-                Ok(()) => Ok((None, None)),
-                Err(MoveError::NoMemory) => err(Status::NoMemory),
-                Err(MoveError::Dead | MoveError::Busy) => err(Status::BadState),
-            }
-        }
+        Ok(v) => deliver_here_move(e, v),
         Err(s) => err(s),
     })
 }
 
-/// The first `object_wait` on a vector object (8.5, placement): it is moved to the calling hart once. One look when no vector is
-/// unplaced.
-pub fn first_wait_vector<E: IoEnv>(e: &mut E, h: Handle) {
-    let v = e.irq(|mut c, _| {
-        if c.vecs.unplaced() == 0 {
-            return None;
+/// The move of `interrupt_deliver_here` for vector `v`, which returns OK only when the entry names an identity on this hart: another move holding the vector past the
+/// bound ends within its own fence bound, completed or leaked, so it is tried again, a few times.
+pub fn deliver_here_move<E: IoEnv>(e: &mut E, v: VectorRef) -> Reply {
+    let mut r = Err(MoveError::Busy);
+    for _ in 0..4 {
+        r = move_vector_here(e, v);
+        if !matches!(r, Err(MoveError::Busy)) {
+            break;
         }
-        let (handles, _) = c.caller?;
-        let objs = c.objs.as_mut()?;
-        let (_, v) = ipc::interrupt_kind_of(objs, handles, h, Rights::WAIT).ok()?;
-        let v = v?;
-        let here = c.harts.here().unwrap_or(0);
-        c.vecs.words().claim_place(v, here).then_some(v)
+    }
+    match r {
+        Ok(()) => Ok((None, None)),
+        Err(MoveError::NoMemory) => err(Status::NoMemory),
+        Err(MoveError::Dead | MoveError::Busy) => err(Status::BadState),
+    }
+}
+
+/// The first `object_wait` on a vector object (8.5, placement): the request that it be placed on the calling hart's file, once (ODV2: the device worker makes the
+/// placement). One look when no vector is unplaced. The kernel runs this over the call's view with no `OBJ0` (`iommu::request_placement`); this is the same over an
+/// environment's `irq` section, for the host tests.
+pub fn first_wait_vector<E: IoEnv>(e: &mut E, h: Handle) {
+    let asked = e.irq(|mut c, _| {
+        if c.vecs.unplaced() == 0 {
+            return false;
+        }
+        let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_mut()) else {
+            return false;
+        };
+        let Ok((_, Some(v))) = ipc::interrupt_kind_of(objs, handles, h, Rights::WAIT) else {
+            return false;
+        };
+        c.vecs.words().claim_place(v, c.harts.here().unwrap_or(0))
     });
-    if let Some(Some(v)) = v {
-        let _ = move_vector_here(e, v);
+    if asked == Some(true) {
+        e.queue_device_work();
     }
 }

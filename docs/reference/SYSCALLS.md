@@ -515,6 +515,8 @@ thread's own, reset as each call enters and kept as it ends, and carried across 
 change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths with no big lock) leave it as it was; they make none. The suite's
 `<call>_takes_windows_in_slices` tests read it straight after the call they measure ("Execution model of a syscall").
 
+`which` 371 and 372 (ODV2, admin): 371 the vector placements the device worker made, 372 the ones it could not make (no free identity on the waiter's file, a move that stayed busy past its bound or a fence that timed out: the route is asked again at its next first wait or acknowledgement). 148 is the route's place, `debug_stat` 145 the wired source's.
+
 `which` 360 to 365 (ODV1, admin, device worker; 364 the lifts of the starvation bound, 365 a diagnostic word, its bits not an interface): 360 the items newly queued to the device worker (a queue of an item already queued counts nothing), 361 the items it has run, 362 the
 completion waits made for it (an `iodomain_create` refused for a destruction in progress, and an `iodomain_grant_vector` refused while vectors are being given back, sleep until the worker's next completion, lending it the caller's priority), and 363 one
 while its queue is not empty or an item is running, or a destruction is unfinished, or a vector route waits for a hart's retire or for its charge, else 0. A test that reads a charge, the leak oracle or `debug_stat` 141, 146, 159 or 160 right after a close, a destroy or a refused
@@ -1049,7 +1051,9 @@ data word above 2047 or a misaligned address is cause 263 (IOMMU-SPEC 8.4).
 The oldest unread record of the domain's ring of 16 (IOMMU-SPEC 7.4), removed: `a1` = cause | direction << 16 | dropped << 32
 (direction 0 none, 1 read, 2 write, 3 execute; dropped: the faults not stored since the previous successful read, reset by this one),
 `a2` the I/O address. DEVICE_FAULT stays raised while a record waits. Needs INSPECT. Errors, in order: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; SHOULD_WAIT (the ring is empty).
+ACCESS_DENIED; SHOULD_WAIT (the ring is empty). **DEVICE_FAULT may be up with the ring empty** for the moment between a fault's record being added and its
+signal being raised (ODV2: the fault interrupt adds the record and raises the signal in two steps, each one take of its own lock, and a read in between clears
+the signal only when no later record raised it): the read then answers SHOULD_WAIT and clears the signal, and the record that raised it again sets it again.
 
 ### futex_wait(address, expected, deadline, flags, bitset) -> status
 
@@ -1086,7 +1090,7 @@ other source, the console's included, is refused (the kernel never keeps for its
 identity it chooses in the calling hart's IMSIC file (IOMMU-SPEC 8.1: identities are per hart, 0 is invalid and 1 the inter-hart interrupt; any
 other identity up to `riscv,num-ids` may be used). `resource` needs MANAGE. `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5). The object is charged to that job. Rights: DUPLICATE, TRANSFER, WAIT,
 INSPECT, MANAGE (acknowledge). The source is delivered (as an MSI to the IMSIC) to **the hart that called `interrupt_create`** (or, when that hart is going offline,
-to the online hart with the fewest routes), and is masked when the object is destroyed. When it fires the kernel takes the message, **masks the source** and raises INTERRUPT; waiters wake. `interrupt_ack` moves the source to the hart that acknowledges, so delivery follows the driver thread. A source may also be pending from before the object
+to the online hart with the fewest routes), and is masked when the object is destroyed. When it fires the kernel takes the message, **masks the source** and raises INTERRUPT; waiters wake. `interrupt_ack` asks for the source to move to the hart that acknowledges, so delivery follows the driver thread (the move is made a little later, by the kernel's device worker: the next message may still arrive on the old hart). A source may also be pending from before the object
 existed (a device that raised its line while nobody listened): **drivers must tolerate a spurious
 interrupt** right after `interrupt_create` and check their device's own status. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (the resource without MANAGE, then the job: without MANAGE, or a creation policy that denies interrupts);
 INVALID_ARGS (source 0, not a source of an admitted device, or past 32 bits); BAD_STATE (a live object already owns the source); NO_MEMORY (also when
@@ -1098,15 +1102,17 @@ source is unmasked and fires it with no global lock and no allocation (INVARIANT
 
 Clear INTERRUPT and unmask the source (a level still asserted fires again at once); the device condition must be cleared first or a level-triggered
 device fires again. `claims` is how many times the kernel has claimed this source for the object
-(a storm shows here). When the acknowledging hart is not the one the source is delivered to, the route moves to a new identity in this hart's
-file (when it has none free, the route stays where it is); the old identity is closed, checked for a message still on its way (delivered, not
-lost) and freed by its own hart (IOMMU-SPEC 8.1). An acknowledgement on a hart that is going offline, or with no free identity there,
-leaves the route where it is. Rights: MANAGE. BAD_STATE if the source has not fired since the last ack.
+(a storm shows here). When the acknowledging hart is not the one the source is delivered to, the call asks the device worker to move the route to
+a new identity in this hart's file, and returns; the move is made a little later (the source stays aimed where it was until then, and a message may arrive
+there; when the file has no free identity, or the hart is going offline, the route stays where it is and the next acknowledgement from another hart asks
+again); the old identity is closed, checked for a message still on its way (delivered, not lost) and freed by its own hart (IOMMU-SPEC 8.1). Rights: MANAGE. BAD_STATE if the source has not fired since the last ack.
 
 On a **vector** (IOMMU7, IOMMU-SPEC 8.5) the mask is the enable bit of the vector's own interrupt file: the acknowledgement clears
 INTERRUPT, sets the enable bit, then reads and clears the file's pending bit, and if it was set (a message came while the object was
 fired) fires the object again at once; it also takes the file's stray bits (data words other than 1, counted in `debug_stat` 147). It
-issues no IOMMU command. The vector's first `object_wait` or acknowledgement moves it, once, to the calling hart (placement); after
+issues no IOMMU command. The vector's first `object_wait` or acknowledgement asks, once, for it to be moved to the calling hart (placement); the kernel's device worker
+makes the placement after the call has returned (`debug_stat` 148 shows where the route is); a placement that finds no free identity on that hart's file, or
+does not complete, is asked again by the next first wait or acknowledgement (owner answer 4: `debug_stat` 372 counts them, 371 the placements made). After
 that only `interrupt_deliver_here` or a hart going offline moves it. BAD_STATE also for a vector whose domain was destroyed.
 
 ### interrupt_deliver_here(interrupt) -> status

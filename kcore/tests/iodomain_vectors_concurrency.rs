@@ -640,15 +640,7 @@ fn shuttle_negative_control_retiring_before_the_fence_is_caught() {
         move_to(&s.k, &s, 1, true);
         finish(s, m, 1, false);
     };
-    // (T346, OD160: schedules known to show the fault, run before the random search, which alone missed it about one run in three hundred. Each is the "failing seed" a
-    // run that caught it printed; when a change moves the schedules and the control is not caught, take new ones from `--nocapture`.)
-    for seed in [
-        17555747017476255811u64,
-        2682454749928894771,
-        47961959527749382,
-        6922095420970838865,
-    ] {
-        shuttle::check_random_with_seed(model, seed, 1);
-    }
+    // (ODV2: the bug is made certain inside `move_to`, in one section, so any schedule catches it: the seeds T346 kept for it, found by chance when the window was
+    // wide, are not needed. Mutation-checked: without the early `retired` the control does not panic)
     shuttle::check_random(model, SCHEDULES);
 }

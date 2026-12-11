@@ -81,7 +81,7 @@ pub mod aia {
     pub fn release(irq: u32) {
         unimplemented!()
     }
-    pub fn evacuate_locked(v: usize) -> Result<(), abi::status::Status> {
+    pub fn evacuate(v: usize) -> Result<(), abi::status::Status> {
         unimplemented!()
     }
     pub fn handle(fired: impl FnMut(u32) -> bool) -> bool {

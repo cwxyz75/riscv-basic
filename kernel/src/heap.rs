@@ -75,10 +75,12 @@ use kcore::palloc::Class;
 use kcore::runcache::{RunShared, ORDERS as CACHED_ORDERS};
 use kcore::slab::{self, FrameSource, Slab, SlabMem};
 
-/// The early-boot arena's size: what boot allocates before frames exist, measured (`debug_stat` 257: 370,024 bytes on the kernel-only boot at
+/// The early-boot arena's size: what boot allocates before frames exist, measured (`debug_stat` 257: 538,216 bytes on the kernel-only boot at
 /// four harts, most of it vectors the device tree's parse and the frame database's range lists grew and let go, which a bump allocator does
-/// not reuse), with a margin of nearly three times that for a larger tree or more harts.
-pub const ARENA_BYTES: usize = 1024 * 1024;
+/// not reuse, and, since ODV2, the interrupt controller's words: the identities' and the vector routes' (`kcore::msiid::IdWords`, `kcore::iovec::RouteWords`: one
+/// word per identity and a handful per route, allocated once at boot and never grown, read with no lock), 370,024 bytes before), with a margin of nearly
+/// three times that for a larger tree or more harts.
+pub const ARENA_BYTES: usize = 1536 * 1024;
 
 /// Frames of charged headroom a safe point tops the heap up to, below which it asks for a safe point (and the next entry of the ledger's gate settles it,
 /// OD227), and above which the safe point credits the surplus back (OD225). The target is the free room the heap kept charged before T271 PR B

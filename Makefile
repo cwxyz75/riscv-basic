@@ -110,6 +110,7 @@ OS_NOTHREADEND_ELF := target/os-fault-thread-end/$(KERNEL_TARGET)/debug/kernel
 OS_NOREGSECTION_ELF := target/os-fault-registry-section/$(KERNEL_TARGET)/debug/kernel
 OS_NOREGWAIT_ELF := target/os-fault-registry-wait-section/$(KERNEL_TARGET)/debug/kernel
 OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
+OS_AIAREADLOCKED_ELF := target/os-fault-aia-read-locked/$(KERNEL_TARGET)/debug/kernel
 OS_NOBOOST_ELF := target/os-fault-no-boost/$(KERNEL_TARGET)/debug/kernel
 OS_NOTICKARM_ELF := target/os-fault-no-tick-arm/$(KERNEL_TARGET)/debug/kernel
 OS_NOCOLLBOOST_ELF := target/os-fault-coll-no-boost/$(KERNEL_TARGET)/debug/kernel
@@ -754,6 +755,9 @@ os-boot-test-smp-neg: kernel os-interactive
 	# ODV1: the device unit run at the tail of a call again (`cow_sync`): the takes of `AIA` and `IOMMU` rise on `channel_write`, `channel_read` and `vmo_read` beside the churn of domains and vectors
 	cd kernel && cargo build --features fault-deferred-on-tail --target-dir ../target/os-fault-deferred
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODEFERRED_ELF) device_teardown_is_off_other_calls
+	# ODV2: the route table's lock around the classification of every message again (`act`): `AIA` rises on `device_interrupt`
+	cd kernel && cargo build --features fault-aia-read-locked --target-dir ../target/os-fault-aia-read-locked
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_AIAREADLOCKED_ELF) interrupt_path_takes_no_global_lock
 	# ODV1: no starvation lift of the device worker: with a CPU-bound thread on every hart, TERMINATED of a domain with vectors never rises
 	cd kernel && cargo build --features fault-deferred-no-boost --target-dir ../target/os-fault-no-boost
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOBOOST_ELF) device_worker_is_not_starved

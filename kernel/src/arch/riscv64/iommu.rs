@@ -812,9 +812,6 @@ pub fn call(n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
         nr::IODOMAIN_FAULT_READ => io::iodomain_fault_read(e, a),
         nr::VMO_CREATE_DMA_IN => io::vmo_create_dma_in(e, a),
         nr::IODOMAIN_GRANT_VECTOR => io::iodomain_grant_vector(e, a),
-        // (IOMMU7: a vector's acknowledgement and placement; a wired source's are the kernel's own path, `None` here)
-        nr::INTERRUPT_ACK => io::interrupt_ack_vector(e, a)?,
-        nr::INTERRUPT_DELIVER_HERE => io::interrupt_deliver_here_vector(e, a)?,
         _ => return None,
     };
     Some(r)
@@ -845,14 +842,54 @@ pub fn vector_closed(v: kcore::ipc::VectorRef) {
     crate::deferred::queue_device_unit();
 }
 
-/// The first `object_wait` on an interrupt object (IOMMU-SPEC 8.5, placement): a vector is moved to the calling hart once. No lock
-/// held; one look when no vector waits for its placement.
-pub fn first_wait(h: u64) {
-    // (the quick look, with no lock: nearly every wait is on something else while no vector waits, and then takes no section at all)
-    if crate::bkl::holds() || !crate::aia::vectors_unplaced() {
+/// The first `object_wait` or `interrupt_ack` of a vector (IOMMU-SPEC 8.5, placement; ODV2): the request that it be placed on the calling hart's file, once, with one
+/// compare-and-swap on its route's word, and the device worker's unit queued. No lock, no `OBJ0`; the worker makes the placement and asks again when it could not
+/// (owner answer 4).
+pub fn request_placement(v: kcore::ipc::VectorRef) {
+    let (Some((_, rw)), Some(f)) = (crate::aia::words(), crate::aia::here_file()) else {
         return;
+    };
+    if rw.claim_place(v, f) {
+        crate::deferred::queue_device_unit();
     }
-    ksys::iodomain::first_wait_vector(&mut Kenv, abi::Handle(h));
+}
+
+/// `interrupt_ack` on vector `v` of interrupt object `obj`, over the call's view (ODV2: no `OBJ0`, no `AIA`, no `IOMMU`): one take of the object's own lock for the whole
+/// of it ([`kcore::iovec::ack_call`]), then the placement request of a first acknowledgement.
+pub fn interrupt_ack_vector(
+    objs: &mut kcore::ipc::Kobjs,
+    obj: kcore::object::ObjId,
+    v: kcore::ipc::VectorRef,
+) -> Result<u64, abi::status::Status> {
+    let (_, rw) = crate::aia::words().ok_or(abi::status::Status::BadState)?;
+    let (claims, requested) = kcore::iovec::ack_call(
+        rw,
+        &mut objs.view(),
+        &Direct,
+        obj,
+        v,
+        crate::aia::here_file(),
+    )?;
+    if requested {
+        crate::deferred::queue_device_unit();
+    }
+    Ok(claims)
+}
+
+/// `interrupt_deliver_here` on vector `v` (IOMMU-SPEC 8.5), which stays synchronous (exception 4): the route is marked placed, then moved to this hart, the fence waited
+/// for, with `AIA` and `IOMMU` taken for the move and no `OBJ0`. BAD_STATE for a vector that is not live, NO_MEMORY when this hart has no free identity.
+pub fn deliver_here_vector(v: kcore::ipc::VectorRef) -> Result<(), abi::status::Status> {
+    use abi::status::Status;
+    let Some((_, rw)) = crate::aia::words() else {
+        return Err(Status::BadState);
+    };
+    if !rw.read(v.n).is_some_and(|r| r.v == v) {
+        return Err(Status::BadState); // (a dead vector: its route ended or is ending)
+    }
+    rw.mark_placed(v);
+    ksys::iodomain::deliver_here_move(&mut WorkEnv, v)
+        .map(|_| ())
+        .map_err(|e| e.0)
 }
 
 /// Finish the vector moves a hart's evacuation began (`hart_set_online`, with no lock held): the entries rewritten and fenced, the old
@@ -894,8 +931,15 @@ pub fn closed(domain: u64) {
 /// for another hart. True when it made progress and a destruction is still unfinished, so its item is queued again (`More`).
 pub fn device_unit() -> (bool, bool) {
     let (progress, capped) = ksys::iodomain::device_unit(&mut WorkEnv);
+    // (ODV2: the wired sources an acknowledgement asked to follow its hart, at most 64 a unit)
+    let moved = super::aia::run_source_moves(SOURCE_MOVES_PER_UNIT);
+    let capped = capped || moved >= SOURCE_MOVES_PER_UNIT;
+    let progress = progress || moved > 0;
     (progress, capped || progress && store_unfinished())
 }
+
+/// How many source moves one unit of the device worker makes.
+const SOURCE_MOVES_PER_UNIT: usize = 64;
 
 /// A destruction is begun and not ended (`IoDomains::unfinished`).
 fn store_unfinished() -> bool {
@@ -906,7 +950,11 @@ fn store_unfinished() -> bool {
 /// Is device work outstanding that no queued item stands for: a destruction unfinished, or a vector route waiting for a hart's retire or for its charge (`debug_stat` 363)?
 pub fn device_outstanding() -> bool {
     store_unfinished()
-        || ksys::iodomain::IoEnv::irq(&mut WorkEnv, |c, _| c.vecs.settling() > 0).unwrap_or(false)
+        || super::aia::source_moves_pending()
+        || ksys::iodomain::IoEnv::irq(&mut WorkEnv, |c, _| {
+            c.vecs.settling() > 0 || c.vecs.words().requested()
+        })
+        .unwrap_or(false)
 }
 
 /// The device unit run in place on the calling thread's own path (the negative control `fault-deferred-on-tail`: the work that moved to the worker done at the tail of

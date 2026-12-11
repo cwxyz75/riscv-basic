@@ -21,6 +21,7 @@
 //! The kernel touches a vector's file only while its route is Live (granted, not revoked, its domain not destroyed), and only with
 //! atomic operations: the store frees the file after the fence that follows the route's end.
 
+use crate::deferred::PendingSet;
 use crate::iodomain::{DomainId, IoDomains, IoError, Ticket, VECTOR_DATA};
 use crate::ipc::{self, Kobjs, VectorRef};
 use crate::job::JobId;
@@ -189,6 +190,11 @@ pub struct RouteWords {
     unplaced: AtomicU64,
     /// Stray bits taken from files at acknowledgement (8.4).
     strays: AtomicU64,
+    /// The routes whose placement is requested (`claim_place` sets, `next_request` takes): the device worker's queue of them (`aia::PLACE_PENDING`, ODV2).
+    pending: PendingSet,
+    /// Placements the device worker made, and ones it could not (the route asked again at its next first wait or acknowledgement): `debug_stat` 371 and 372.
+    placed: AtomicU64,
+    failed: AtomicU64,
 }
 
 impl RouteWords {
@@ -207,6 +213,9 @@ impl RouteWords {
             w: w.into_boxed_slice(),
             unplaced: AtomicU64::new(0),
             strays: AtomicU64::new(0),
+            pending: PendingSet::new(n),
+            placed: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
         })
     }
 
@@ -277,10 +286,55 @@ impl RouteWords {
             .is_ok()
         {
             self.unplaced.fetch_sub(1, Ordering::AcqRel);
+            self.pending.set(usize::try_from(v.n).unwrap_or(usize::MAX));
             true
         } else {
             false
         }
+    }
+
+    /// `interrupt_deliver_here` places the vector itself: the route is marked placed (no first wait or acknowledgement asks for a placement), with no request for the
+    /// worker. Nothing if it was placed or requested already.
+    pub fn mark_placed(&self, v: VectorRef) {
+        let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) else {
+            return;
+        };
+        let from = u64::from(v.gen) << 32 | PLACE_UNPLACED;
+        let none = u64::from(v.gen) << 32 | PLACE_NONE;
+        if w.place
+            .compare_exchange(from, none, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.unplaced.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The next route whose placement was requested, and the file it was asked for (the worker's step): the request is taken.
+    pub fn next_request(&self) -> Option<(VectorRef, u16)> {
+        loop {
+            let n = self.pending.take_from(0)?;
+            if let Some(r) = self.take_request(u32::try_from(n).ok()?) {
+                return Some(r);
+            }
+        }
+    }
+
+    /// Count a placement the worker made.
+    pub fn count_placed(&self) {
+        self.placed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Placements made by the worker, and failed ones.
+    pub fn placements(&self) -> (u64, u64) {
+        (
+            self.placed.load(Ordering::Relaxed),
+            self.failed.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Is any placement requested?
+    pub fn requested(&self) -> bool {
+        self.pending.any()
     }
 
     /// The placement requested for route `n` (the worker's step): the route and the file, the request taken (the word is none). `None`: nothing requested.
@@ -308,14 +362,21 @@ impl RouteWords {
         }
     }
 
-    /// A request the worker could not carry out yet (another move in flight, an identity not open): put back, unless a newer one came.
-    pub fn retry_request(&self, v: VectorRef, to: u16) {
+    /// A placement the worker could not make (no free identity on the file, a move that stayed busy past its bound, a fence that timed out): the route is unplaced
+    /// again, so that the next first wait or acknowledgement asks once more (owner answer 4). Nothing if the route ended or was placed meanwhile.
+    pub fn unplace(&self, v: VectorRef) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
         if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
             let none = u64::from(v.gen) << 32 | PLACE_NONE;
-            let req = u64::from(v.gen) << 32 | (PLACE_REQ.wrapping_add(u64::from(to)));
-            let _ = w
-                .place
-                .compare_exchange(none, req, Ordering::AcqRel, Ordering::Acquire);
+            let again = u64::from(v.gen) << 32 | PLACE_UNPLACED;
+            let live = w.head.load(Ordering::Acquire) >> 32 != 0;
+            if live
+                && w.place
+                    .compare_exchange(none, again, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.unplaced.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
 
@@ -406,6 +467,20 @@ pub fn ack_in<M: PhysMem64>(
             .fetch_add(file_strays(mem, r.file), Ordering::AcqRel);
         ack_arm(mem, r.file)
     })
+}
+
+/// A vector's whole `interrupt_ack` (ODV2): [`ack_in`], then, the first time, the request that the vector be placed on file `here` (one compare-and-swap, no lock; the device
+/// worker makes the placement: [`RouteWords::next_request`]). The claims so far, and whether a placement was requested (the caller then queues the worker's unit).
+pub fn ack_call<M: PhysMem64>(
+    rw: &RouteWords,
+    v: &mut crate::observe::View<'_, crate::ipc::KObj>,
+    mem: &M,
+    obj: ObjId,
+    vr: VectorRef,
+    here: Option<u16>,
+) -> Result<(u64, bool), abi::status::Status> {
+    let claims = ack_in(rw, v, mem, obj, vr)?;
+    Ok((claims, here.is_some_and(|f| rw.claim_place(vr, f))))
 }
 
 /// The vector routes (`Route::Vector(n)` is slot `n`), sized at boot.
@@ -834,14 +909,28 @@ impl Vectors {
 
     // ---- moves --------------------------------------------------------------------------------------------------------------
 
-    /// A move to the calling hart (`interrupt_deliver_here`, a first wait or acknowledgement), the first step under `OBJ`: an identity
-    /// here, opened at once (the old one is Moved: still routed to the vector until the entry's rewrite is fenced). Then
-    /// `retarget_begin`, the fence and `fenced`, with the route busy meanwhile.
+    /// A move to the calling hart (`interrupt_deliver_here`, a first wait or acknowledgement), the first step: [`Vectors::move_to`] with the calling hart's file.
     pub fn move_here(
         &mut self,
         ids: &mut MsiIds,
         h: &mut dyn Harts,
         v: VectorRef,
+    ) -> Result<Moved, MoveError> {
+        let Some(here) = h.here() else {
+            return Ok(Moved::Stays);
+        };
+        self.move_to(ids, h, v, here)
+    }
+
+    /// A move to file `to` (the calling hart's, or a hart the device worker places a vector on, ODV2): an identity there, opened at once when `to` is the calling hart's
+    /// file and asked of its hart otherwise (the old one is Moved: still routed to the vector until the entry's rewrite is fenced). Then `retarget_begin` (which waits
+    /// for the identity to be open), the fence and `fenced`, with the route busy meanwhile. `NoMemory`: `to` has no free identity or is not usable.
+    pub fn move_to(
+        &mut self,
+        ids: &mut MsiIds,
+        h: &mut dyn Harts,
+        v: VectorRef,
+        to: u16,
     ) -> Result<Moved, MoveError> {
         let r = self.at(v).ok_or(MoveError::Dead)?;
         if r.state != RState::Live {
@@ -854,10 +943,7 @@ impl Vectors {
         if !ready {
             return Err(MoveError::Busy); // (a hart's evacuation is moving it: let that settle first)
         }
-        let Some(here) = h.here() else {
-            return Ok(Moved::Stays);
-        };
-        if cur.hart == here || h.leaving(here) {
+        if cur.hart == to || h.leaving(to) {
             // (where it is asked to be; the entry may still name an identity it moved away from: the retarget follows that)
             return Ok(if r.named == Some(cur) {
                 Moved::Stays
@@ -866,10 +952,17 @@ impl Vectors {
                 Moved::Retarget
             });
         }
-        let id = ids.move_to(cur, here).ok_or(MoveError::NoMemory)?;
-        let p = Place { hart: here, id };
-        h.open_here(id);
-        let _ = ids.opened(p);
+        if !h.usable(to) {
+            return Err(MoveError::NoMemory);
+        }
+        let id = ids.move_to(cur, to).ok_or(MoveError::NoMemory)?;
+        let p = Place { hart: to, id };
+        if h.here() == Some(to) {
+            h.open_here(id);
+            let _ = ids.opened(p);
+        } else {
+            h.ask(to);
+        }
         self.mark_busy(v);
         Ok(Moved::Retarget)
     }
