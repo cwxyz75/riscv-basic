@@ -30801,7 +30801,23 @@ impl DiskRig {
         let blk = open_disk(mgr_ch, 1, 1)?;
         {
             let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
-            fsfmt::mkfs(&mut dev, FSD_UUID, label).map_err(|_| msg_at(line!()))?;
+            // (a failure here names itself: the volume error, and the interrupt path's counters, which say whether the disk's vector fired and was placed: the one smoke
+            // that failed here, T351, left only the line)
+            fsfmt::mkfs(&mut dev, FSD_UUID, label).map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut d,
+                    format_args!(
+                        "mkfs of the disk for {label}: {e:?} (vector notices {} fired {}, placements made {} refused {}, live vectors {})",
+                        sys::debug_stat(162),
+                        sys::debug_stat(163),
+                        sys::debug_stat(371),
+                        sys::debug_stat(372),
+                        sys::debug_stat(146),
+                    ),
+                );
+                d
+            })?;
         }
         Ok(Some(DiskRig {
             res,
