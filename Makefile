@@ -163,7 +163,8 @@ os-aarch64-check:
 # rebuilds of kcore ran 7.5 to 10 minutes in one job and met its 10 on a slow runner (PR #894). The union is the same set, in the same order.
 os-models-futex: os-models-futex-model os-models-futex-requeue
 
-# KSC2's attention word (loom) and its controls, T335 F's and KSC6's controls, and the futex model's host controls (about 4 minutes on CI)
+# KSC2's attention word (loom) and its controls, T335 F's and KSC6's controls, the futex model's host controls, and since 2026-12-11 OMM1's and OMM2's shuttle
+# controls (about 6.5 minutes on CI)
 os-models-futex-model:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test attention_concurrency --target-dir target/loom
 	# KSC2's negative controls: the process's attention word bumped before the mark, and a quiet return that compares before it publishes (loom)
@@ -395,7 +396,8 @@ os-models-machine:
 # `os-models-shuttle` is two CI jobs since 2026-12-07 (`models (shuttle, controls)`: os-models-shuttle-controls; `models (shuttle, runs)`:
 # os-models-shuttle-runs): one job ran 7.5 to 8.5 minutes and met its 10 on slow runners (epic gate 47882776391). The controls job grew with TTB2 and met its 10
 # on the thread-tables epic gate (48388744066), so its host-only controls are a third job since 2026-12-09 (`models (host, controls)`: os-models-host-controls).
-# The union is the same set.
+# The union is the same set but for the controls moved to os-models-futex (ODV2's ten host controls to os-models-futex-requeue, OMM1's and OMM2's six shuttle
+# controls to os-models-futex-model, 2026-12-11): the feature gate and `make os-test` run both.
 os-models-shuttle: os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot
 
 # The negative controls under loom and shuttle of the frame records, the stop protocol, TTB2's donation graph, OSP4's timer, OF2's CPU clocks and OF3's port (about 5 minutes of make on CI)

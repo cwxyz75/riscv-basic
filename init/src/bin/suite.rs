@@ -11670,13 +11670,11 @@ fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
 /// 48891454581: the timed form, a sleep of 5 ms and a look at the walker's return, failed at one and two harts). A run in which the walk ended before
 /// both slept, or before `W1`'s process ended, is made again, three times at most, each with writers of its own (made first: a writer made after the
 /// mappers would be visited last). Main runs at 31 for the runs, above the walker's lend (20), so its look each millisecond is not kept off the hart.
-/// At one hart the killed writer and the walker, lent the same 20 until the writer leaves, share the hart and the walker, preempted by main, goes first
-/// (`kcore::sched2`: a preempted thread keeps the front of its level), so whether the walk ends first is the scheduler's business: there every check but
-/// the walk-still-running one is made, and a line says so; from two harts on the writer runs on a hart of its own and that one is required too.
+/// At one hart the killed writer and the walker, lent the same 20 until the writer leaves, share the hart round-robin (a 10 ms slice), and nearly all
+/// of the walk is still ahead at the kill, so the writer leaves first at every hart count.
 fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
     const PAGES: u64 = 8192;
     const RUNS: usize = 3;
-    let harts = job_use(root_job()?, R::Processors)?.0;
     let v = vmo(PAGES)?;
     let mut writers: Vec<Option<FPeer>> = Vec::new();
     let mut mappers = Vec::new();
@@ -11769,12 +11767,6 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
             if seen {
                 break;
             }
-        }
-        if !seen && harts < 2 {
-            println!(
-                "killed fence sleeper: one hart, the walk ended before the killed writer left in each of {runs} runs (the scheduler's order; required from two harts on)"
-            );
-            return Ok(());
         }
         ensure!(
             seen,
