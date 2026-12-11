@@ -195,9 +195,6 @@ impl IrqOwners {
         if live.is_some_and(owns) {
             return false;
         }
-        if seen == 0 {
-            return true;
-        }
         #[cfg(feature = "fault-irqown-no-claim")]
         let to = 0; // negative control: the word is cleared at once, and a creator that claims it next takes a route the burial then ends
         #[cfg(not(feature = "fault-irqown-no-claim"))]

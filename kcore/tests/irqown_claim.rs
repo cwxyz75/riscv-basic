@@ -74,6 +74,16 @@ fn burial(w: &World) {
 
 #[test]
 fn two_creators_and_an_older_burial_leave_one_live_route() {
+    run(true);
+}
+
+/// The late burial finds the word already 0 (an earlier create over the dead owner failed and cleared it): it must still not end a new owner's route.
+#[test]
+fn a_burial_that_finds_the_word_clear_does_not_end_a_new_route() {
+    run(false);
+}
+
+fn run(old_named: bool) {
     let mut b = loom::model::Builder::new();
     b.preemption_bound = Some(3);
     b.check(|| {

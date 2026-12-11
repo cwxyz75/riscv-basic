@@ -420,12 +420,15 @@ fn interrupt_destroyed(i: &kcore::ipc::IrqObj) {
     let (Some(owners), Some(reg)) = (irq_owners(), registry()) else {
         return;
     };
-    if owners.release_unless_owned(reg.shared().cells(), i.irq, |o| {
-        ipc::interrupt_owns(reg, o, i.irq)
-    }) {
-        crate::aia::release(i.irq);
-        owners.buried(i.irq);
-    }
+    // (interrupts off from the word's `BURY` to `buried`: a creator waits for it, so this thread is not switched out in between, ODV3 review M3)
+    crate::irq::off(|| {
+        if owners.release_unless_owned(reg.shared().cells(), i.irq, |o| {
+            ipc::interrupt_owns(reg, o, i.irq)
+        }) {
+            crate::aia::release(i.irq);
+            owners.buried(i.irq);
+        }
+    });
 }
 
 /// The destructions that need the state, each in its one section of the object lock (a frame of its own: KT13). An exception's resolution is acted on by the

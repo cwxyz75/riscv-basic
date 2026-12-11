@@ -113,7 +113,7 @@ pub mod iommu {
     pub fn stat(which: u64) -> u64 {
         unimplemented!()
     }
-    pub fn call(n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
+    pub fn call(cx: crate::user::DevCx<'_>, n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
         unimplemented!()
     }
     pub fn closed(domain: u64) {

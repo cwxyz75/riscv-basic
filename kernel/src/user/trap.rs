@@ -2553,7 +2553,7 @@ fn room_restart(
     }
     // (the decision was made in the section that refused the call: the shortage the admission noted and the pass counts it was judged against are that
     // section's, whatever other harts did meanwhile. ORG4: it is kept in the call's own context, which lives as long as the retry loop; a call that has no
-    // context, the one creating call that keeps its section (`interrupt_create`, ODV2), answers at once)
+    // context answers at once)
     let Some(cx) = cx else {
         return false;
     };
@@ -3470,16 +3470,18 @@ fn interrupt_create_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> 
         owners.unclaim(irq);
         return fail(e);
     }
-    match p
-        .handles
-        .with_table_mut(|t| with_quota(payer, |q| ipc::interrupt_object_create_in(objs, t, irq, q)))
-    {
-        Ok((hd, obj)) => {
+    // (the word names the object and the source is unmasked with the caller's table still held: a close of the new handle needs it, so no burial of this object
+    // can come between the insert and `set`, ODV3 review M2)
+    match p.handles.with_table_mut(|t| {
+        let made = with_quota(payer, |q| ipc::interrupt_object_create_in(objs, t, irq, q));
+        if let Ok((_, obj)) = &made {
             // (OSP5 item 4: the source's word names the object before the source is unmasked; the external-interrupt path reads it with no lock)
-            owners.set(irq, obj);
+            owners.set(irq, *obj);
             crate::aia::enable(irq);
-            Ok((Some(hd.0), None))
         }
+        made
+    }) {
+        Ok((hd, _)) => Ok((Some(hd.0), None)),
         Err(e) => {
             // (the identity goes back; the source stays masked, as it was; the claim is let go)
             crate::aia::release(irq);
