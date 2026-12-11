@@ -796,6 +796,11 @@ pub fn run_source_moves(max: usize) -> usize {
         with_table(|t| {
             let _src = src_lock(irq).map(|l| l.lock());
             let Some(at) = at_get(irq) else { return };
+            // (the want is read again inside the section: `move_here` withdraws it under these same two locks, so an explicit move that came after
+            // the take is the later word and this one does nothing)
+            if !wants.still(s, usize::from(f)) {
+                return;
+            }
             if at.hart == f
                 || !usable_file(f)
                 || leaving(f)

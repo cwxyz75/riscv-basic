@@ -9,7 +9,7 @@
 #![cfg(shuttle)]
 use kcore::deferred::Wants;
 use shuttle::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use shuttle::sync::Arc;
+use shuttle::sync::{Arc, Mutex};
 use shuttle::thread;
 
 const SRC: usize = 3;
@@ -80,5 +80,46 @@ fn a_withdrawn_request_is_taken_with_no_file() {
             assert_eq!(w.take(), Some((SRC, None)));
         },
         200,
+    );
+}
+
+/// The kernel's `run_source_moves` against `move_here`: the worker takes the request (no lock), then enters the source's section and acts only if the request is
+/// still its file (`Wants::still`); `move_here` moves under the same section and withdraws. Whatever the order, **an explicit move that completed after the
+/// worker's take is the last word**: the source is never moved on to the asked file afterwards.
+/// Negative control `fault-wants-check-outside` (the check made before the section is entered: the explicit move lands between check and act).
+#[test]
+fn an_explicit_move_after_the_take_is_the_later_word() {
+    shuttle::check_random(
+        || {
+            let w = Arc::new(Wants::new(8));
+            let place = Arc::new(Mutex::new(0usize)); // (where the source is; the section is the lock)
+            w.ask(SRC, 1);
+            let worker = {
+                let (w, place) = (w.clone(), place.clone());
+                thread::spawn(move || {
+                    let Some((s, Some(f))) = w.take() else { return };
+                    let outside = cfg!(feature = "fault-wants-check-outside");
+                    let ok_before = w.still(s, f);
+                    thread::yield_now();
+                    let mut p = place.lock().unwrap();
+                    if if outside { ok_before } else { w.still(s, f) } {
+                        *p = f;
+                    }
+                })
+            };
+            let explicit = {
+                let (w, place) = (w.clone(), place.clone());
+                thread::spawn(move || {
+                    let mut p = place.lock().unwrap();
+                    *p = 2;
+                    w.withdraw(SRC);
+                })
+            };
+            worker.join().unwrap();
+            explicit.join().unwrap();
+            // (the explicit move is the later word whenever the worker took before it withdrew: a section order worker-then-explicit ends on 2 too)
+            assert_eq!(*place.lock().unwrap(), 2, "the explicit move's file stands");
+        },
+        5000,
     );
 }

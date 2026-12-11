@@ -349,15 +349,17 @@ impl RouteWords {
 
     /// `interrupt_deliver_here` places the vector itself: the route is marked placed (no first wait or acknowledgement asks for a placement), and a request an earlier
     /// first wait or acknowledgement made, or that the worker took and has not begun, is cancelled (the explicit call is the later word).
-    pub fn mark_placed(&self, v: VectorRef) {
+    /// True when it cancelled something (the route was unplaced, or a placement was asked or taken): then a call that fails to place the route
+    /// gives that back with [`RouteWords::restore_unplaced`].
+    pub fn mark_placed(&self, v: VectorRef) -> bool {
         let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) else {
-            return;
+            return false;
         };
         let gen = u64::from(v.gen) << 32;
         loop {
             let cur = w.place.load(Ordering::Acquire);
             if cur >> 32 != u64::from(v.gen) || cur & 0xffff_ffff == PLACE_NONE {
-                return;
+                return false;
             }
             if w.place
                 .compare_exchange(cur, gen | PLACE_NONE, Ordering::AcqRel, Ordering::Acquire)
@@ -366,8 +368,26 @@ impl RouteWords {
                 if cur & 0xffff_ffff == PLACE_UNPLACED {
                     self.unplaced.fetch_sub(1, Ordering::AcqRel);
                 }
-                return;
+                return true;
             }
+        }
+    }
+
+    /// The explicit placement that [`RouteWords::mark_placed`] cancelled the route's pending one for did not happen (no free identity here, a move busy past its
+    /// bound): the route is unplaced again, so the next first wait or acknowledgement asks (nothing changed, as SYSCALLS says). Nothing if the word moved on.
+    pub fn restore_unplaced(&self, v: VectorRef) {
+        let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) else {
+            return;
+        };
+        let none = u64::from(v.gen) << 32 | PLACE_NONE;
+        let again = u64::from(v.gen) << 32 | PLACE_UNPLACED;
+        let live = w.head.load(Ordering::Acquire) >> 32 != 0;
+        if live
+            && w.place
+                .compare_exchange(none, again, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.unplaced.fetch_add(1, Ordering::AcqRel);
         }
     }
 

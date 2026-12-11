@@ -344,6 +344,13 @@ impl Wants {
         self.set.any()
     }
 
+    /// Is `i`'s request still for `file` (not withdrawn or asked again since a `take` returned it)? Checked inside the section that acts on it.
+    pub fn still(&self, i: usize, file: usize) -> bool {
+        self.file
+            .get(i)
+            .is_some_and(|w| w.load(Ordering::Acquire) == file)
+    }
+
     /// Withdraw `i`'s request (a move made some other way since): the worker finds no file.
     pub fn withdraw(&self, i: usize) {
         if let Some(w) = self.file.get(i) {

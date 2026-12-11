@@ -1251,6 +1251,61 @@ fn deliver_here_cancels_an_earlier_placement_request() {
     h.close(x);
 }
 
+/// ODV2 review: the cancel that lands after the worker's pre-check and before its move (the check inside the move's own section is what honours it).
+#[test]
+fn a_cancel_between_the_workers_check_and_its_move_is_honoured() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 17);
+    h.harts.here = 2;
+    let (x, _) = h.grant(d, 0);
+    let first = hart_of(&h, x);
+    let waiter: u16 = (0..4u16).find(|&f| f != first && f != 2).expect("a hart");
+    h.harts.here = waiter;
+    let v = vref(&h, x);
+    h.cancel_taken = Some((v, 1));
+    kio::first_wait_vector(&mut h, Handle(x));
+    h.settle();
+    assert!(
+        h.cancel_taken.is_none(),
+        "the cancel was made in the window"
+    );
+    assert_eq!(
+        hart_of(&h, x),
+        first,
+        "the worker's move did not follow the cancel"
+    );
+    assert_eq!(h.vecs.words().placements().0, 0, "no placement was counted");
+    h.close(x);
+}
+
+/// ODV2 review: an `interrupt_deliver_here` that fails (NO_MEMORY) changes nothing: the placement it cancelled is asked again.
+#[test]
+fn a_failed_deliver_here_leaves_the_vector_unplaced() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 17);
+    h.harts.here = 2;
+    let (x, _) = h.grant(d, 0);
+    assert_eq!(h.vecs.words().unplaced(), 1);
+    // hart 3 has no free identity left
+    let mut s = 1000;
+    while h.ids.alloc(3, kcore::msiid::Route::Wired(s)).is_some() {
+        s += 1;
+    }
+    h.harts.here = 3;
+    let st = h.err(nr::INTERRUPT_DELIVER_HERE, [x, 0, 0, 0, 0, 0]);
+    assert_eq!(st, abi::status::Status::NoMemory);
+    assert_eq!(
+        h.vecs.words().unplaced(),
+        1,
+        "still waiting for its placement"
+    );
+    h.close(x);
+}
+
 #[test]
 fn placement_moves_and_hart_offline_keep_every_message() {
     let mem = IoMem::default();
