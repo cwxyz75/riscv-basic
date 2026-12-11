@@ -1408,7 +1408,7 @@ every other kernel copy that finds the machine out of frames answers NO_MEMORY a
 is killed) the pages on it fail as above, writes in flight are given up, its slots are dropped and the commit limit falls; pages still in memory are kept.
 Tests: `committed_memory_beyond_ram_survives_on_swap`, `swapd_death_fails_only_the_pages_on_swap`, `a_fork_child_on_swap_sees_its_snapshot` (`init`),
 `kcore/tests/swap_model.rs` (a model against a reference, its mutation: the frame freed before the acknowledgement), `kcore/tests/swap_concurrency.rs`
-(shuttle: a write-out against a store and a snapshot).
+(shuttle: a write-out against a store and a snapshot). Two `swap_attach` calls of one pager that race may both answer BAD_STATE (OMM1: each finds the other's reservation of the area's number), and nothing is attached.
 
 ### swap_done(pager, index, status) -> status
 

@@ -219,6 +219,7 @@ fn attach_put<M: PhysMem, E: Env + ?Sized>(
         if !p.alive {
             Err(Status::PeerClosed)
         } else if p.area.is_some() {
+            // (not reached: this attach's ledger entry would have been refused while another area of the number lives, `SwapMap::attach`)
             Err(Status::BadState)
         } else {
             p.area = area.take();
