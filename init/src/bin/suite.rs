@@ -36882,6 +36882,98 @@ fn device_teardown_is_off_other_calls() -> Outcome {
     })
 }
 
+/// `iodomain_create`'s own failure (ksys/src/iodomain.rs, `create_in`: the domain was made, its object is refused, and `destroy_now` ends the domain on the call's own path),
+/// driven from user mode by a job whose object limit is 0: the call is refused (QUOTA or NO_MEMORY), makes no handle and leaves no domain, and the census cells of
+/// `IODOMAIN_CREATE` show the failure path's takes. They are `IOMMU` (the store: `exception 3`) and `AIA` (the interrupt table: `finish_destroy`'s `irq_iommu` and `ended`'s
+/// `irq`), the pair `LOCK-ALLOW.md` names for `IODOMAIN_CREATE` (`AIA` is `to go: ODV3`: the failure path ends a domain's vector table on the call's own path). The
+/// normal path takes no `AIA` (PR #971), so a rise of the `AIA` cell here is this path's alone. Skipped, with a line, on a kernel whose census is off or a machine with no
+/// test function.
+fn iodomain_create_failure_after_the_domain_was_made() -> Outcome {
+    const ROUNDS: u64 = 5;
+    let sc = rt::abi::syscall::IODOMAIN_CREATE;
+    if census_cell(353, sc, 0) == u64::MAX {
+        println!("iodomain_create_failure_after_the_domain_was_made: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    if !pci_disks_present()? {
+        println!("iodomain_create_failure_after_the_domain_was_made: skipped, no device-domain test function on this machine");
+        return Ok(());
+    }
+    with_test_function(|res, _, _| {
+        let _ = device_worker_idle(2000);
+        let doms = (sys::debug_stat(159), sys::debug_stat(160));
+        let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+        let root = root_job()?;
+        let cj = ok(
+            sys::job_create(
+                root,
+                &[
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    0, // (objects: the domain is made, its object is not)
+                    u64::MAX,
+                    rt::sys::KERNEL_BYTES_DERIVED,
+                    u64::MAX,
+                ],
+            ),
+            "a job with no object quota",
+        );
+        sys::handle_close(root);
+        let cj = cj?.a1 as u64;
+        let r = (|| -> Outcome {
+            let read = || {
+                (
+                    census_cell(351, sc, CLASS_IOMMU),
+                    census_cell(351, sc, CLASS_AIA),
+                    census_cell(353, sc, 0),
+                )
+            };
+            let (iommu0, aia0, entries0) = read();
+            for _ in 0..ROUNDS {
+                let got = st(sys::iodomain_create(res, IOMMU_TEST_DID, cj));
+                ensure!(
+                    matches!(got, Some(S::Quota | S::NoMemory)),
+                    "iodomain_create past the job's object limit: {got:?}"
+                );
+            }
+            let (iommu1, aia1, entries1) = read();
+            ensure!(
+                ![iommu1, aia1, entries1].contains(&u64::MAX),
+                "the census went off during the test"
+            );
+            let (iommu, aia, entries) = (
+                iommu1.wrapping_sub(iommu0),
+                aia1.wrapping_sub(aia0),
+                entries1.wrapping_sub(entries0),
+            );
+            println!("iodomain_create_failure_after_the_domain_was_made: {ROUNDS} refused creates, {entries} entries of IODOMAIN_CREATE, IOMMU takes {iommu}, AIA takes {aia}");
+            ensure!(
+                entries >= ROUNDS,
+                "the census saw {entries} entries of IODOMAIN_CREATE"
+            );
+            ensure!(
+                iommu > 0,
+                "no take of IOMMU on IODOMAIN_CREATE in {ROUNDS} refused creates"
+            );
+            ensure!(
+                aia > 0,
+                "no take of AIA on IODOMAIN_CREATE in {ROUNDS} refused creates: the failure path no longer ends the domain's vector table on the call's path (remove the LOCK-ALLOW.md row, and this check)"
+            );
+            Ok(())
+        })();
+        sys::handle_close(cj);
+        r?;
+        ensure!(
+            device_worker_idle(2000),
+            "the device worker's queue did not empty within 2 s (debug_stat 363)"
+        );
+        domains_at_baseline(doms)?;
+        vectors_at_baseline(live, ids)
+    })
+}
+
 /// ODV1 (IOMMU-SPEC 4.1, 6.3): `iodomain_destroy` returns when the device is quarantined and the mappings are released; the vectors' identities are retired and their charges
 /// credited in the background, and `TERMINATED` rises on the domain object when all of it is done. A domain with no vector has it up when the destroy returns; one with two
 /// granted vectors has it within a second, with the live-vector count and the identities back, and a second wait returns at once.
@@ -47350,6 +47442,10 @@ pub fn app_main() -> i32 {
         (
             "device_teardown_is_off_other_calls",
             device_teardown_is_off_other_calls,
+        ),
+        (
+            "iodomain_create_failure_after_the_domain_was_made",
+            iodomain_create_failure_after_the_domain_was_made,
         ),
         ("iodomain_destroy_terminates", iodomain_destroy_terminates),
         ("device_worker_is_not_starved", device_worker_is_not_starved),
