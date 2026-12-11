@@ -1228,6 +1228,29 @@ fn placement_retries_after_a_full_file() {
     h.close(x);
 }
 
+/// ODV2 review: `interrupt_deliver_here` is the later word. A first wait's request that the worker has not made yet is cancelled by it, and the vector stays where
+/// the explicit call put it (the worker would otherwise move it on to the first waiter's hart for good, placement being once).
+#[test]
+fn deliver_here_cancels_an_earlier_placement_request() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 17);
+    h.harts.here = 2;
+    let (x, _) = h.grant(d, 0);
+    let first = hart_of(&h, x);
+    let waiter: u16 = (0..4u16).find(|&f| f != first && f != 2).expect("a hart");
+    h.harts.here = waiter;
+    kio::first_wait_vector(&mut h, Handle(x));
+    // (the request is made, the worker has not run) the explicit call from hart 2
+    h.harts.here = 2;
+    h.ok(nr::INTERRUPT_DELIVER_HERE, [x, 0, 0, 0, 0, 0]);
+    h.settle();
+    assert_eq!(hart_of(&h, x), 2, "the explicit call's placement stands");
+    assert_eq!(h.vecs.words().unplaced(), 0);
+    h.close(x);
+}
+
 #[test]
 fn placement_moves_and_hart_offline_keep_every_message() {
     let mem = IoMem::default();

@@ -463,3 +463,4 @@ kernel/src/arch/riscv64/aia.rs	145383ef38e5	ok	work_ids (ODV2): WORK_IDS is writ
 kernel/src/arch/riscv64/aia.rs	59cb33e5d54f	ok	discover: as the block before it (one hart, before any reader), now also the source words, the source locks, the want words, the source-move set and the per-file work sets (ODV2); written once, never again
 kernel/src/arch/riscv64/aia.rs	986f6b995ff4	ok	request_source_move (ODV2): SRC_WANT is written once by discover at boot and only read after; the words in it are atomics
 kernel/src/arch/riscv64/aia.rs	8278e7431938	ok	run_source_moves (ODV2): as request_source_move
+kernel/src/arch/riscv64/aia.rs	8941b1298c43	ok	move_here (ODV2): SRC_WANT is written once by discover at boot and only read after; the words in it are atomics

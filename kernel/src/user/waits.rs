@@ -97,7 +97,7 @@ fn interrupt_vector_of(
     h: u64,
 ) -> Option<ipc::VectorRef> {
     let handles = ksys::Handles::new(cx.ht());
-    ipc::interrupt_kind_of(reg, &handles, Handle(h), abi::rights::Rights::NONE)
+    ipc::interrupt_kind_of(reg, &handles, Handle(h), abi::rights::Rights::WAIT)
         .ok()
         .and_then(|(_, v)| v)
 }

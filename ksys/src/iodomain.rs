@@ -437,6 +437,14 @@ fn release_job<E: IoEnv>(e: &mut E, job: JobId) {
     e.mem(|m, _| m.jobs().release(job));
 }
 
+/// Wait until no notice or acknowledgement is inside a vector file's operation (a frame of its own: KT13).
+#[inline(never)]
+fn wait_readers_gone<E: IoEnv>(e: &mut E) {
+    while e.irq(|c, _| c.vecs.words().quiet()) == Some(false) {
+        e.relax();
+    }
+}
+
 /// 6.3 steps 2 to 4 for a destruction whose step 1 is done: the fence waited for with no lock held, then the domain out of the store
 /// (constant work under `IOMMU`), then its records released and its tables freed a step at a time with no `IOMMU` (nothing can walk them
 /// after the fence), then its charge. A fence that does not complete leaks the domain (6.4).
@@ -486,6 +494,8 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
             return;
         }
     };
+    // (a notice or an acknowledgement that read a route's word before the routes ended is still inside its file operation: the files are freed after it, ODV2)
+    wait_readers_gone(e);
     // (the release in steps, with an interrupt window between them: OD168)
     while let Some(rel) = det.next_record() {
         release(e, rel);
@@ -1683,12 +1693,19 @@ fn place_vectors<E: IoEnv>(e: &mut E, max: usize) -> usize {
             break;
         };
         did = did.saturating_add(1);
+        // (cancelled by an `interrupt_deliver_here` since the request was taken: nothing to do)
+        if e.irq(|c, _| c.vecs.words().still_taken(v)) != Some(true) {
+            continue;
+        }
         let r = move_vector_to(e, v, Some(f));
         // (the worker's own account: `debug_stat` 371 and 372)
         let _ = e.irq(|c, _| {
             let w = c.vecs.words();
             match r {
-                Ok(()) => w.count_placed(),
+                Ok(()) => {
+                    w.count_placed();
+                    w.finish_place(v);
+                }
                 Err(MoveError::Dead) => {}
                 Err(MoveError::NoMemory | MoveError::Busy) => w.unplace(v),
             }

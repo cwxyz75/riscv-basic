@@ -22,8 +22,8 @@
 //! unmasking, a source whose line is still high is re-pended with `setipnum`, so a level that outlived the handler fires again.
 //!
 //! The route table is under its own lock since OSP7 (`TABLE_LOCK`, class `AIA`: a lock per hardware unit, OD325; IOMMU-SPEC 11.1 had it under the object
-//! lock): the claim path takes it after reading `stopei`, to look an identity up, and lets it go before the interrupt object's lock is taken (`irq_fired`,
-//! the object's `OBJ` alone); `interrupt_create`, `interrupt_ack`, an object's destruction and a hart going offline write it. Nothing here allocates
+//! lock): since ODV2 the claim path takes **no** lock to look an identity up (`act`: the identity words and the source words `AT` are atomics), and the interrupt
+//! object's lock is taken alone (`irq_fired`, the object's `OBJ`); each wired or kernel source has its own lock (`IRQSRC`) for its look, aim and unmask; `interrupt_create`, `interrupt_ack`, an object's destruction and a hart going offline write it. Nothing here allocates
 //! after boot.
 
 use core::arch::asm;
@@ -52,7 +52,7 @@ pub const PAGE_COUNT: usize = 4;
 static mut KERNEL_SOURCES: alloc::vec::Vec<KernelSource> = alloc::vec::Vec::new();
 
 /// A source the kernel owns: its number, whether the device signals it with an edge (the tree's trigger type; the IOMMU's lines are
-/// pulsed: QEMU `qemu_irq_pulse`), and its handler, called with the source masked under the object lock. The handler returns
+/// pulsed: QEMU `qemu_irq_pulse`), and its handler, called with the source masked, with no lock of the route table held (ODV2). The handler returns
 /// whether it left work behind (records it did not take): then the source is set pending again as it is unmasked. An edge source
 /// is otherwise never set pending by the kernel (an edge latched while it was masked is kept by the APLIC; a `setipnum` would
 /// always latch, and the handler would run once more for every time it ran).
@@ -846,6 +846,11 @@ pub fn move_here(irq: u32) -> Result<(), abi::status::Status> {
             return Err(abi::status::Status::NoMemory);
         }
         move_locked(t, irq, at, hart);
+        // (this call is the later word: an earlier acknowledgement's request for another file is withdrawn, the worker finds no file)
+        // SAFETY: as `request_source_move`.
+        if let Some(w) = unsafe { (&*core::ptr::addr_of!(SRC_WANT)).get(irq as usize) } {
+            w.store(usize::MAX, Ordering::Release);
+        }
         Ok(())
     })
     .unwrap_or(Ok(()))
@@ -1015,7 +1020,19 @@ fn act(p: Place) -> Act {
         Some(Slot::Live {
             route: Route::Wired(s),
             ..
-        }) => Act::Wired(s, at_get(s) != Some(p)),
+        }) => {
+            // (a move that completes between the two loads is no misroute: the identity is looked at again before it is counted)
+            let wrong = at_get(s) != Some(p)
+                && matches!(
+                    ids.slot(p),
+                    Some(Slot::Live {
+                        route: Route::Wired(t),
+                        ..
+                    }) if t == s
+                )
+                && at_get(s) != Some(p);
+            Act::Wired(s, wrong)
+        }
         Some(Slot::Retiring {
             route: Route::Wired(s),
             moved: true,
@@ -1153,9 +1170,15 @@ fn route_work(file: usize, hart: u16, fired: &mut impl FnMut(u32) -> bool) -> bo
         let Ok(id) = u16::try_from(i) else { continue };
         let p = Place { hart, id };
         match ids.slot(p) {
-            Some(Slot::Opening { .. }) => {
+            Some(Slot::Opening { route, .. }) => {
                 open_here(u32::from(id));
                 let fresh = with_table(|t| {
+                    // (the source's lock from before the identity goes Live to after the aim: the old identity's retirement, the word and the aim are one section
+                    // of it, so `aim_and_unmask` never sees the route between its old identity and its new one and leaves the source masked, ODV2 review)
+                    let _src = match route {
+                        Route::Wired(s) | Route::Kernel(s) => src_lock(s).map(|l| l.lock()),
+                        _ => None,
+                    };
                     let o = t.ids.opened(p)?;
                     if let Some(r) = o.retiring {
                         ask(usize::from(r.hart));
@@ -1168,12 +1191,8 @@ fn route_work(file: usize, hart: u16, fired: &mut impl FnMut(u32) -> bool) -> bo
                     let (Route::Wired(s) | Route::Kernel(s)) = o.route else {
                         return None;
                     };
-                    {
-                        // (the source's lock inside `AIA`: the word and the aim in one section against `release` and the others, ODV2)
-                        let _src = src_lock(s).map(|l| l.lock());
-                        at_set(s, Some(p));
-                        aim(s, p);
-                    }
+                    at_set(s, Some(p));
+                    aim(s, p);
                     // (a route that moved keeps its source's mask as it was; a new one, placed here by a leaving hart, is unmasked now)
                     o.retiring.is_none().then_some(s)
                 })
@@ -1184,7 +1203,10 @@ fn route_work(file: usize, hart: u16, fired: &mut impl FnMut(u32) -> bool) -> bo
             }
             Some(Slot::Retiring { moved, .. }) => {
                 if close_here(u32::from(id)) {
+                    // (a message found pending is the interrupt's work, counted as the interrupt's: a kernel source's handler takes what it takes on `device_interrupt`)
+                    let back = crate::census::enter_off(crate::census::path::DEVICE);
                     any |= deliver_one(p, fired);
+                    crate::census::set_path_off(back);
                 }
                 with_table(|t| {
                     // (a vector route's last identity: its charge is given back by the device worker, ODV1)

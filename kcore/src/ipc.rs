@@ -4571,6 +4571,34 @@ pub fn interrupt_vector_fire(reg: &mut Kobjs, obj: ObjId) -> bool {
     .unwrap_or(false)
 }
 
+/// The end of a vector's grant (ODV2, D5): the file is armed and a message that came before fires the object, in **one take** of the object's lock, so that a notice
+/// cannot come between the arm and the fire and leave the enable bit set while the object is fired. False if the object is not the interrupt object of `v`.
+pub fn interrupt_vector_arm(
+    reg: &mut Kobjs,
+    obj: ObjId,
+    v: VectorRef,
+    file_op: impl FnOnce() -> bool,
+) -> bool {
+    obj_settled(reg, obj, |o| match o {
+        KObj::Interrupt(i) if i.vector == Some(v) => {
+            if i.fired {
+                // (not reached at a grant: the object is new. The file is armed all the same)
+                let _ = file_op();
+                return None;
+            }
+            if file_op() {
+                i.claims = i.claims.saturating_add(1);
+                i.fired = true;
+                Some((true, signals::INTERRUPT))
+            } else {
+                Some((false, 0))
+            }
+        }
+        _ => None,
+    })
+    .unwrap_or(false)
+}
+
 /// Has the interrupt object `obj` fired and not been acknowledged yet (false for anything else)?
 pub fn interrupt_fired(reg: &Registry<KObj>, obj: ObjId) -> bool {
     with_interrupt(reg, obj, |i| i.fired).unwrap_or(false)

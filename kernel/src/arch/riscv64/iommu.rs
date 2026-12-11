@@ -429,8 +429,8 @@ fn fault_interrupt(_source: u32) -> bool {
         let Some((tag, left)) = fault_one() else {
             return false;
         };
-        // 7.4: the record went to the ring of the device's domain, if it has a live one, which raises DEVICE_FAULT on its object (the object
-        // section is this handler's, as `iodomain_fault_read`'s is: no read of the ring comes between the record and the signal)
+        // 7.4: the record went to the ring of the device's domain, if it has a live one, which raises DEVICE_FAULT on its object (a read of the ring may come between the record and the signal:
+        // P11, the sequence numbers, make that safe: a read that finds the ring empty clears DEVICE_FAULT only when no record was added since it began)
         if let Some((obj, out_seq)) = tag {
             // (the waiters for DEVICE_FAULT are in the answer of this section: the settle is in the call, and the wake is made as the lock is let go)
             let seq = out_seq;
@@ -817,7 +817,7 @@ pub fn call(n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
     Some(r)
 }
 
-/// A message on vector identity `p` of this hart's file (the interrupt path, under the object lock): the notice of IOMMU-SPEC 8.5 on
+/// A message on vector identity `p` of this hart's file (the interrupt path: one take of the object's lock, no `AIA`): the notice of IOMMU-SPEC 8.5 on
 /// the vector's file, with atomic operations and no other lock. Whether its object fired.
 pub fn vector_notice(p: kcore::msiid::Place) -> bool {
     let Some((ids, rw)) = crate::aia::words() else {

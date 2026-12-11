@@ -169,6 +169,8 @@ const PLACE_NONE: u64 = 0;
 const PLACE_UNPLACED: u64 = 1;
 /// Codes from this up are a request to move the route to file `code - PLACE_REQ`.
 const PLACE_REQ: u64 = 2;
+/// A request the worker took and is making (`take_request`): `interrupt_deliver_here` cancels it ([`RouteWords::mark_placed`]); the worker's end of it ([`RouteWords::finish_place`]) and its failure ([`RouteWords::unplace`]) find it cancelled and do nothing.
+const PLACE_TAKEN: u64 = 1 << 30;
 
 struct RWord {
     /// Even: stable; odd: the writer is storing (the head of the consistency read).
@@ -195,6 +197,9 @@ pub struct RouteWords {
     /// Placements the device worker made, and ones it could not (the route asked again at its next first wait or acknowledgement): `debug_stat` 371 and 372.
     placed: AtomicU64,
     failed: AtomicU64,
+    /// Readers of a route's file (a notice or an acknowledgement, between the read of the route's word and the end of its file operation): the destruction of a
+    /// domain frees its files only when none is inside ([`RouteWords::quiet`]), so a reader that read the word before the route ended never writes a freed frame.
+    readers: AtomicU64,
 }
 
 impl RouteWords {
@@ -216,11 +221,29 @@ impl RouteWords {
             pending: PendingSet::new(n),
             placed: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            readers: AtomicU64::new(0),
         })
     }
 
     /// The route `n` as it is now, if it is live with an object. No lock: the head is read, then the object and the file, then the head again; a write in
     /// between (an odd or a changed head) makes the reader read again (the writer's stores are four).
+    /// A reader enters: until [`RouteWords::leave`], no domain's files are freed. Before the read of the route's word.
+    pub fn enter(&self) {
+        self.readers.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+    }
+
+    /// The reader's file operation is over.
+    pub fn leave(&self) {
+        self.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// No reader is inside (the writer has cleared the route's word first: a reader that enters after sees no route). The destruction waits for it before it frees files.
+    pub fn quiet(&self) -> bool {
+        fence(Ordering::SeqCst);
+        self.readers.load(Ordering::SeqCst) == 0
+    }
+
     pub fn read(&self, n: u32) -> Option<RouteView> {
         let w = self.w.get(usize::try_from(n).ok()?)?;
         loop {
@@ -293,19 +316,50 @@ impl RouteWords {
         }
     }
 
-    /// `interrupt_deliver_here` places the vector itself: the route is marked placed (no first wait or acknowledgement asks for a placement), with no request for the
-    /// worker. Nothing if it was placed or requested already.
+    /// `interrupt_deliver_here` places the vector itself: the route is marked placed (no first wait or acknowledgement asks for a placement), and a request an earlier
+    /// first wait or acknowledgement made, or that the worker took and has not begun, is cancelled (the explicit call is the later word).
     pub fn mark_placed(&self, v: VectorRef) {
         let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) else {
             return;
         };
-        let from = u64::from(v.gen) << 32 | PLACE_UNPLACED;
-        let none = u64::from(v.gen) << 32 | PLACE_NONE;
-        if w.place
-            .compare_exchange(from, none, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.unplaced.fetch_sub(1, Ordering::AcqRel);
+        let gen = u64::from(v.gen) << 32;
+        loop {
+            let cur = w.place.load(Ordering::Acquire);
+            if cur >> 32 != u64::from(v.gen) || cur & 0xffff_ffff == PLACE_NONE {
+                return;
+            }
+            if w.place
+                .compare_exchange(cur, gen | PLACE_NONE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if cur & 0xffff_ffff == PLACE_UNPLACED {
+                    self.unplaced.fetch_sub(1, Ordering::AcqRel);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Is the placement the worker took for `v` still its to make (not cancelled by `interrupt_deliver_here`)?
+    pub fn still_taken(&self, v: VectorRef) -> bool {
+        usize::try_from(v.n)
+            .ok()
+            .and_then(|n| self.w.get(n))
+            .is_some_and(|w| {
+                w.place.load(Ordering::Acquire) == u64::from(v.gen) << 32 | PLACE_TAKEN
+            })
+    }
+
+    /// The worker made the placement it took: the route is placed (nothing if it was cancelled).
+    pub fn finish_place(&self, v: VectorRef) {
+        if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
+            let g = u64::from(v.gen) << 32;
+            let _ = w.place.compare_exchange(
+                g | PLACE_TAKEN,
+                g | PLACE_NONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 
@@ -343,12 +397,12 @@ impl RouteWords {
         loop {
             let cur = w.place.load(Ordering::Acquire);
             let code = cur & 0xffff_ffff;
-            if code < PLACE_REQ {
+            if !(PLACE_REQ..PLACE_TAKEN).contains(&code) {
                 return None;
             }
-            let none = cur & !0xffff_ffff | PLACE_NONE;
+            let taken = cur & !0xffff_ffff | PLACE_TAKEN;
             if w.place
-                .compare_exchange(cur, none, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(cur, taken, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 return Some((
@@ -367,7 +421,7 @@ impl RouteWords {
     pub fn unplace(&self, v: VectorRef) {
         self.failed.fetch_add(1, Ordering::Relaxed);
         if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
-            let none = u64::from(v.gen) << 32 | PLACE_NONE;
+            let none = u64::from(v.gen) << 32 | PLACE_TAKEN;
             let again = u64::from(v.gen) << 32 | PLACE_UNPLACED;
             let live = w.head.load(Ordering::Acquire) >> 32 != 0;
             if live
@@ -420,12 +474,29 @@ pub fn notice_in<M: PhysMem64>(
     p: Place,
 ) -> Option<bool> {
     let n = vector_n(ids.slot(p)?)?;
-    let Some(r) = rw.read(n) else {
-        return Some(false); // (granting: the arm takes the bit; revoking or dead: nobody's)
+    rw.enter();
+    let out = match rw.read(n) {
+        // (granting: the arm takes the bit; revoking or dead: nobody's)
+        None => false,
+        Some(r) => ipc::interrupt_vector_notice(v, r.obj, r.v, || {
+            let took = file_notice(mem, r.file);
+            off_if_gone(rw, mem, &r);
+            took
+        }),
     };
-    Some(ipc::interrupt_vector_notice(v, r.obj, r.v, || {
-        file_notice(mem, r.file)
-    }))
+    rw.leave();
+    Some(out)
+}
+
+/// A route that ended while a reader was inside its file operation (a leak: IO8): the file is switched off again by the reader, after its own operation, so the
+/// operation cannot leave it armed. The leak publishes the route's end before it disables the file, so one of the two comes last. In the object's section: the
+/// object outlives the file's frame on a revoke, and `RouteWords::quiet` holds a destruction's frees back.
+fn off_if_gone<M: PhysMem64>(rw: &RouteWords, mem: &M, r: &RouteView) {
+    if rw.read(r.v.n).is_none_or(|x| x.v != r.v) {
+        if let Ok(f) = Mrif::new(r.file) {
+            let _ = f.disable(mem, VECTOR_DATA);
+        }
+    }
 }
 
 /// The route a slot of a vector's identity names (live, moved away from, or retiring after a move).
@@ -458,15 +529,19 @@ pub fn ack_in<M: PhysMem64>(
     vr: VectorRef,
 ) -> Result<u64, abi::status::Status> {
     use abi::status::Status;
-    let r = rw
-        .read(vr.n)
-        .filter(|r| r.v == vr && r.obj == obj)
-        .ok_or(Status::BadState)?;
-    ipc::interrupt_vector_ack(v, obj, vr, || {
-        rw.strays
-            .fetch_add(file_strays(mem, r.file), Ordering::AcqRel);
-        ack_arm(mem, r.file)
-    })
+    rw.enter();
+    let out = match rw.read(vr.n).filter(|r| r.v == vr && r.obj == obj) {
+        None => Err(Status::BadState),
+        Some(r) => ipc::interrupt_vector_ack(v, obj, vr, || {
+            rw.strays
+                .fetch_add(file_strays(mem, r.file), Ordering::AcqRel);
+            let again = ack_arm(mem, r.file);
+            off_if_gone(rw, mem, &r);
+            again
+        }),
+    };
+    rw.leave();
+    out
 }
 
 /// A vector's whole `interrupt_ack` (ODV2): [`ack_in`], then, the first time, the request that the vector be placed on file `here` (one compare-and-swap, no lock; the device
@@ -557,10 +632,6 @@ pub fn file_strays<M: PhysMem64>(mem: &M, file: u64) -> u64 {
         .ok()
         .and_then(|f| f.stray(mem, VECTOR_DATA).ok())
         .map_or(0, |w| w.iter().map(|x| u64::from(x.count_ones())).sum())
-}
-
-fn fire(objs: &mut Kobjs, obj: ObjId) -> bool {
-    ipc::interrupt_vector_fire(objs, obj)
 }
 
 impl Vectors {
@@ -860,9 +931,7 @@ impl Vectors {
             return;
         }
         let was_revoking = r.state == RState::Revoking;
-        if let Ok(f) = Mrif::new(r.file) {
-            let _ = f.disable(mem, VECTOR_DATA);
-        }
+        let file = r.file;
         r.state = RState::Leaked;
         r.busy = false;
         if was_revoking {
@@ -871,7 +940,11 @@ impl Vectors {
         }
         self.leaked = self.leaked.saturating_add(1);
         self.words.clear_place(v);
+        // (the end is published first, then the file is switched off: a reader inside the file's operation switches it off itself if it ends after the disable, `off_if_gone`)
         self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
+        if let Ok(f) = Mrif::new(file) {
+            let _ = f.disable(mem, VECTOR_DATA);
+        }
     }
 
     /// The grant failed before its entry was written (no object, an error to return): the route ends, its identity is retired, and
@@ -898,9 +971,8 @@ impl Vectors {
         let file = r.file;
         self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
         self.words.set_unplaced(v);
-        if file_arm(mem, file) {
-            fire(objs, obj);
-        }
+        // (one take of the object's lock for the arm, the claim and the fire: D5)
+        ipc::interrupt_vector_arm(objs, obj, v, || file_arm(mem, file));
         true
     }
 
