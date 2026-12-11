@@ -233,6 +233,7 @@ os-models-loom-core:
 	# ODV2: a vector's notice and acknowledgement as one take of the object's lock each (D5), and its negative control (the three steps of a notice in three takes)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test iovec_notice_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-notice-split-takes was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-notice-split-takes --test iovec_notice_loom --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-vector-no-repend was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-vector-no-repend --test iovec_notice_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-quiesce-no-wait was not caught by quiesce_concurrency (loom)' cargo test -p kcore --release --features fault-quiesce-no-wait --test quiesce_concurrency --target-dir target/neg-loom
 
 # `models (loom, waits)`: the ticket lock, the futex table, the user-space sync words, park, the FP claim, ran-on and the CPU clocks (about 5 minutes
@@ -350,6 +351,7 @@ os-models-shuttle-controls:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dying-shared was not caught by dying_list_concurrency (shuttle)' cargo test -p kcore --release --features fault-dying-shared --test dying_list_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dead-peers-store was not caught by closed_log (shuttle)' cargo test -p kcore --release --features fault-dead-peers-store --test closed_log --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-notice-split-takes was not caught by iovec_notice_loom (shuttle)' cargo test -p kcore --release --features fault-notice-split-takes --test iovec_notice_loom --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-vector-no-repend was not caught by iovec_notice_loom (shuttle)' cargo test -p kcore --release --features fault-vector-no-repend --test iovec_notice_loom --target-dir target/neg-shuttle
 	# MLK1 (OD315 (1), OD344): the frame records' and the stop protocol's negative controls (their runs are in `os-models-shuttle-runs`)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-frame-plain-store was not caught by frame_concurrency (shuttle)' cargo test -p kcore --release --features fault-frame-plain-store --test frame_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-quiesce-no-wait was not caught by quiesce_concurrency (shuttle)' cargo test -p kcore --release --features fault-quiesce-no-wait --test quiesce_concurrency --target-dir target/neg-shuttle
@@ -376,7 +378,8 @@ os-models-shuttle-controls:
 	@scripts/neg_control.sh 'fault-cpu-tick-thread-only was not caught by cpu_list_concurrency' cargo test -p kcore --release --features fault-cpu-tick-thread-only --test cpu_list_concurrency
 
 # The negative controls that run on the host (no model checker) with the scheduler, sweep, hart set and port models: OSP3's sweep, the scheduler, SC2, KSC5's hart set and OF3's port and channel models (about 3.5 minutes of make on CI).
-# Split from `os-models-shuttle-controls` on 2026-12-09 (its job ran into its 10 minutes after TTB2 added six controls): the CI job `models (host, controls)`.
+# Split from `os-models-shuttle-controls` on 2026-12-09 (its job ran into its 10 minutes after TTB2 added six controls): the CI job `models (host, controls)`. The shuttle controls of ODV2's
+# models are here too since 2026-12-11 (the controls job met its 10 minutes again with them; this job ran 3.5).
 os-models-host-controls:
 	# ORG4's negative control: the end words of a process's cell are stored before the attention bump (`kcore::attention::raise`'s order); with the bump first the test sees the word moved inside the mark
 	@scripts/neg_control.sh 'fault-attention-bump-first was not caught by klock aslock' cargo test -p klock --features fault-attention-bump-first --test aslock --target-dir target/neg-aslock
@@ -385,8 +388,19 @@ os-models-host-controls:
 	@scripts/neg_control.sh 'fault-dying-leak-shell was not caught by dying_refs_oracle' cargo test -p kcore --features fault-dying-leak-shell --test dying_refs_oracle --target-dir target/neg-leakshell
 	@scripts/neg_control.sh 'fault-offline-skip-blocked was not caught by sched_offline' cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline
 	# SC2's negative control: with no hart ever marked overloaded the masks' acceptance test must fail
+	# ODV2 (review): the lock-free reads of the vectors' words against the writers (the vectors' concurrency model with its memory that panics on a write to a freed frame), the identity words, the placement word, the
+	# work loop and the source requests; each control is a feature of kcore that the model must catch
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-readers-uncounted was not caught by iodomain_vectors_concurrency' cargo test -p kcore --release --features fault-readers-uncounted --test iodomain_vectors_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-leak-no-recheck was not caught by iodomain_vectors_concurrency' cargo test -p kcore --release --features fault-leak-no-recheck --test iodomain_vectors_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-attach-split-takes was not caught by iodomain_vectors_concurrency' cargo test -p kcore --release --features fault-attach-split-takes --test iodomain_vectors_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-idword-transient-free was not caught by msiid_words_concurrency' cargo test -p kcore --release --features fault-idword-transient-free --test msiid_words_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-place-check-outside was not caught by route_place_concurrency' cargo test -p kcore --release --features fault-place-check-outside --test route_place_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-claim-no-count was not caught by route_place_concurrency' cargo test -p kcore --release --features fault-claim-no-count --test route_place_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-work-take-before-flag was not caught by work_loop_concurrency' cargo test -p kcore --release --features fault-work-take-before-flag --test work_loop_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-set-first was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-set-first --test wants_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-check-outside was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-check-outside --test wants_concurrency --target-dir target/neg-shuttle
 	# ODV2's negative control: a fault read's clear of DEVICE_FAULT that ignores a raise numbered after its look at the ring leaves a record in the ring with the flag clear
-	@scripts/neg_control.sh 'fault-fault-clear-plain was not caught by iodomain_fault_seq' cargo test -p kcore --features fault-fault-clear-plain --test iodomain_fault_seq --target-dir target/neg-faultseq
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fault-clear-plain was not caught by iodomain_fault_seq' cargo test -p kcore --release --features fault-fault-clear-plain --test iodomain_fault_seq --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-skip-overloaded was not caught by sched_masks' cargo test -p kcore --features fault-skip-overloaded --test sched_masks --target-dir target/neg-overloaded
 	# KSC5's negative control (OD279): a hart set that drops the harts from 64 up (the u64 mask of before) must fail the 65 and 128 hart walks of the scheduler and the set's own property tests
 	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by sched2_kernel_walk' cargo test -p kcore --features fault-hartset-low-word --test sched2_kernel_walk --target-dir target/neg-hartset
@@ -468,6 +482,7 @@ os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iovec_notice_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test msiid_words_concurrency --test route_place_concurrency --test work_loop_concurrency --test wants_concurrency --test iodomain_fault_seq --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --target-dir target/shuttle
 	# (red epic gate 47913109180 and its review: a bind or a rearm that looks at the object's word in a take of its own, apart from the take that joins or tells

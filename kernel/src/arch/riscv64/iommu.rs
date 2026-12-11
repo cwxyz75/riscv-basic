@@ -886,10 +886,14 @@ pub fn deliver_here_vector(v: kcore::ipc::VectorRef) -> Result<(), abi::status::
     if !rw.read(v.n).is_some_and(|r| r.v == v) {
         return Err(Status::BadState); // (a dead vector: its route ended or is ending)
     }
-    rw.mark_placed(v);
-    ksys::iodomain::deliver_here_move(&mut WorkEnv, v)
+    let cancelled = rw.mark_placed(v);
+    let r = ksys::iodomain::deliver_here_move(&mut WorkEnv, v)
         .map(|_| ())
-        .map_err(|e| e.0)
+        .map_err(|e| e.0);
+    if r.is_err() && cancelled {
+        rw.restore_unplaced(v); // (nothing changed: the placement it cancelled is asked again by the next wait)
+    }
+    r
 }
 
 /// Finish the vector moves a hart's evacuation began (`hart_set_online`, with no lock held): the entries rewritten and fenced, the old

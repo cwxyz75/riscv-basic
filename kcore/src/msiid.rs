@@ -241,6 +241,11 @@ impl IdWords {
         // (`take` refuses a route whose number does not fit, so every slot a transition writes encodes)
         if let (Some(i), Some(w)) = (self.index(p), IdWord::encode(s)) {
             if let Some(c) = self.words.get(i) {
+                // (`fault-idword-transient-free`, the negative control of `msiid_words_concurrency`: the word is freed before it is written, so a reader can see a free
+                // identity in the middle of a transition)
+                if cfg!(feature = "fault-idword-transient-free") {
+                    c.store(IdWord::FREE.0, Ordering::Release);
+                }
                 c.store(w.0, Ordering::Release);
             }
         }

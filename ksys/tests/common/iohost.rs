@@ -133,6 +133,8 @@ pub struct Host<'m> {
     /// A second thread's interleaving: before the `n`th (1-based) look at the store from now, the device worker's unit runs in full (the destructions it
     /// finds are ended on the store's side), with its completions noted late: they are counted at the creator's next wait, or by `release_notes`.
     pub run_worker_before_iommu: Option<u32>,
+    /// An `interrupt_deliver_here` on this vector cancels its taken placement at the (n+1)th `irq` section that finds it taken (the worker's pre-check is the first: the cancel lands between it and the move).
+    pub cancel_taken: Option<(kcore::ipc::VectorRef, u32)>,
     pub late_notes: u64,
     pub hold_notes: bool,
     /// Another thread's step, run before every look at the store (not while it runs itself), and the looks made outside it.
@@ -233,6 +235,16 @@ impl<'m> IoEnv for Host<'m> {
         self.timeouts.push(device);
     }
     fn irq<T>(&mut self, f: impl FnOnce(IrqCtx<'_>, &IoMem) -> T) -> Option<T> {
+        if let Some((v, n)) = self.cancel_taken {
+            if self.vecs.words().still_taken(v) {
+                if n == 0 {
+                    self.vecs.words().mark_placed(v);
+                    self.cancel_taken = None;
+                } else {
+                    self.cancel_taken = Some((v, n - 1));
+                }
+            }
+        }
         let w = &mut self.w;
         Some(f(
             IrqCtx {
@@ -411,6 +423,7 @@ impl<'m> Host<'m> {
             completions: 0,
             terminated_raised: 0,
             run_worker_before_iommu: None,
+            cancel_taken: None,
             late_notes: 0,
             hold_notes: false,
             look_hook: None,

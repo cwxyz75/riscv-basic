@@ -12,7 +12,7 @@
 //!   taken by the one consumer.
 //!
 //! The model checks are `tests/deferred_model.rs` (loom and shuttle, with negative controls) and the unit tests below.
-use crate::sync::{AtomicU64, AtomicU8, Ordering};
+use crate::sync::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -287,6 +287,75 @@ impl PendingSet {
     /// Is any index in the set?
     pub fn any(&self) -> bool {
         self.words.iter().any(|w| w.load(Ordering::Acquire) != 0)
+    }
+}
+
+/// Requests that an index (a source) be moved to a file, made from any context with no lock and taken by a worker (ODV2): [`Wants::ask`] stores the file asked
+/// for, then sets the index in the set; [`Wants::take`] takes an index out of the set, then loads the file. So a request is never lost: an `ask` that comes
+/// after the worker's take sets the index again, and the worker's load sees the file of the latest `ask` that stored before the take. [`Wants::withdraw`] cancels
+/// an index's request (an explicit move that came later).
+#[derive(Debug)]
+pub struct Wants {
+    file: Box<[AtomicUsize]>,
+    set: PendingSet,
+}
+
+/// The file of an index nobody wants a move for.
+pub const NO_WANT: usize = usize::MAX;
+
+impl Wants {
+    /// Requests for `len` indices, none asked (sized once, at boot).
+    pub fn new(len: usize) -> Wants {
+        let mut v = Vec::with_capacity(len);
+        for _ in 0..len {
+            v.push(AtomicUsize::new(NO_WANT));
+        }
+        Wants {
+            file: v.into_boxed_slice(),
+            set: PendingSet::new(len),
+        }
+    }
+
+    /// Ask that `i` be moved to `file`. True when the worker has to be woken (the index was not in the set).
+    pub fn ask(&self, i: usize, file: usize) -> bool {
+        let Some(w) = self.file.get(i) else {
+            return false;
+        };
+        // (`fault-wants-set-first`, the negative control of `wants_concurrency`: the index set, then the file stored: a take between the two acts on the old file and
+        // the new one is never acted on)
+        if cfg!(feature = "fault-wants-set-first") {
+            let newly = self.set.set(i);
+            w.store(file, Ordering::Release);
+            return newly;
+        }
+        w.store(file, Ordering::Release);
+        self.set.set(i)
+    }
+
+    /// Take one request: the index and the file asked for (`None` for the file when it was withdrawn). `None`: nothing asked.
+    pub fn take(&self) -> Option<(usize, Option<usize>)> {
+        let i = self.set.take_from(0)?;
+        let f = self.file.get(i)?.load(Ordering::Acquire);
+        Some((i, (f != NO_WANT).then_some(f)))
+    }
+
+    /// Is any request waiting?
+    pub fn any(&self) -> bool {
+        self.set.any()
+    }
+
+    /// Is `i`'s request still for `file` (not withdrawn or asked again since a `take` returned it)? Checked inside the section that acts on it.
+    pub fn still(&self, i: usize, file: usize) -> bool {
+        self.file
+            .get(i)
+            .is_some_and(|w| w.load(Ordering::Acquire) == file)
+    }
+
+    /// Withdraw `i`'s request (a move made some other way since): the worker finds no file.
+    pub fn withdraw(&self, i: usize) {
+        if let Some(w) = self.file.get(i) {
+            w.store(NO_WANT, Ordering::Release);
+        }
     }
 }
 

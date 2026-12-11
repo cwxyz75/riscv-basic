@@ -1703,8 +1703,9 @@ fn place_vectors<E: IoEnv>(e: &mut E, max: usize) -> usize {
             let w = c.vecs.words();
             match r {
                 Ok(()) => {
-                    w.count_placed();
-                    w.finish_place(v);
+                    if w.finish_place(v) {
+                        w.count_placed();
+                    }
                 }
                 Err(MoveError::Dead) => {}
                 Err(MoveError::NoMemory | MoveError::Busy) => w.unplace(v),
@@ -1726,6 +1727,9 @@ fn move_vector_to<E: IoEnv>(e: &mut E, v: VectorRef, to: Option<u16>) -> Result<
     wait_until(e, |e| {
         started = e
             .irq(|c, _| match to {
+                // (a placement the worker took is made in the same section of `AIA` that checks it was not cancelled: an `interrupt_deliver_here` that cancels it then
+                // moves under `AIA` itself, so its move is the later one)
+                Some(_) if !c.vecs.words().still_taken(v) => Ok(Moved::Stays),
                 Some(f) => c.vecs.move_to(c.ids, c.harts, v, f),
                 None => c.vecs.move_here(c.ids, c.harts, v),
             })
@@ -1852,7 +1856,7 @@ pub fn interrupt_ack_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
 /// when the calling hart has no free identity. `None` for a wired source (the kernel re-aims it as an acknowledgement does).
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn interrupt_deliver_here_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
-    let r = e.irq(|mut c, _| -> Option<Result<VectorRef, Status>> {
+    let r = e.irq(|mut c, _| -> Option<Result<(VectorRef, bool), Status>> {
         let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_mut()) else {
             return Some(Err(Status::BadState));
         };
@@ -1862,15 +1866,21 @@ pub fn interrupt_deliver_here_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option
                     return Some(Err(Status::BadState)); // (a dead vector: its route ended or is ending)
                 }
                 // (an explicit placement is the vector's placement: no first wait moves it again)
-                c.vecs.words().mark_placed(v);
-                Some(Ok(v))
+                Some(Ok((v, c.vecs.words().mark_placed(v))))
             }
             Ok((_, None)) => None,
             Err(s) => Some(Err(s)),
         }
     })??;
     Some(match r {
-        Ok(v) => deliver_here_move(e, v),
+        Ok((v, cancelled)) => {
+            let r = deliver_here_move(e, v);
+            if r.is_err() && cancelled {
+                // (nothing changed: the placement it cancelled is asked again by the next wait)
+                let _ = e.irq(|c, _| c.vecs.words().restore_unplaced(v));
+            }
+            r
+        }
         Err(s) => err(s),
     })
 }

@@ -27,6 +27,11 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub struct IoMem {
     frames: Mutex<HashMap<u64, Box<[u64; 512]>>>,
+    /// Frames given back to the frame database ([`IoMem::freed`]): a write to one is a bug of whoever wrote (a notice or an acknowledgement that read a route's word
+    /// before the route ended, and wrote its file after the file was freed), and panics.
+    freed: Mutex<std::collections::HashSet<u64>>,
+    /// Whether a write to a freed frame panics (the concurrency harness of the vectors turns it on; other tests reuse frames their own way).
+    strict: std::sync::atomic::AtomicBool,
 }
 
 impl IoMem {
@@ -43,6 +48,40 @@ impl IoMem {
     /// Forget every frame (a fresh machine in the same memory: the concurrency tests reuse one for every schedule).
     pub fn clear(&self) {
         self.frames.lock().unwrap().clear();
+        self.freed.lock().unwrap().clear();
+        self.strict
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Frame `pa >> 12` is given back: from now on a write to it panics, until [`IoMem::taken`].
+    pub fn freed(&self, pa: u64) {
+        if !self.strict.load(std::sync::atomic::Ordering::SeqCst) {
+            return; // (no allocation in the tests that count them)
+        }
+        self.freed.lock().unwrap().insert(pa >> 12);
+    }
+    /// Has the frame of `pa` been given back (and not handed out since)?
+    pub fn is_freed(&self, pa: u64) -> bool {
+        self.freed.lock().unwrap().contains(&(pa >> 12))
+    }
+    /// Make a write to a freed frame panic (until the next [`IoMem::clear`]).
+    pub fn strict(&self) {
+        self.strict.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Frame `pa >> 12` is handed out again.
+    pub fn taken(&self, pa: u64) {
+        if !self.strict.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.freed.lock().unwrap().remove(&(pa >> 12));
+    }
+    fn check_writable(&self, pa: u64) {
+        if !self.strict.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        assert!(
+            !self.freed.lock().unwrap().contains(&(pa >> 12)),
+            "a write to {pa:#x}, a freed frame (an interrupt file written after it was freed)"
+        );
     }
 }
 
@@ -57,20 +96,32 @@ impl PhysMem64 for IoMem {
     }
     fn write(&self, pa: u64, value: u64) {
         assert!(pa & 7 == 0);
+        self.check_writable(pa);
         self.frames
             .lock()
             .unwrap()
             .entry(pa >> 12)
             .or_insert_with(|| Box::new([0; 512]))[((pa & 0xfff) / 8) as usize] = value;
     }
+    // (one take of the frames' lock each: an atomic read-modify-write, as the interrupt files' are)
     fn fetch_or(&self, pa: u64, bits: u64) -> u64 {
-        let old = self.read(pa);
-        self.write(pa, old | bits);
+        assert!(pa & 7 == 0);
+        self.check_writable(pa);
+        let mut f = self.frames.lock().unwrap();
+        let w = &mut f.entry(pa >> 12).or_insert_with(|| Box::new([0; 512]))
+            [((pa & 0xfff) / 8) as usize];
+        let old = *w;
+        *w = old | bits;
         old
     }
     fn fetch_and(&self, pa: u64, bits: u64) -> u64 {
-        let old = self.read(pa);
-        self.write(pa, old & bits);
+        assert!(pa & 7 == 0);
+        self.check_writable(pa);
+        let mut f = self.frames.lock().unwrap();
+        let w = &mut f.entry(pa >> 12).or_insert_with(|| Box::new([0; 512]))
+            [((pa & 0xfff) / 8) as usize];
+        let old = *w;
+        *w = old & bits;
         old
     }
 }
@@ -100,6 +151,7 @@ impl TableFrames for DbFrames<'_> {
         }
         let pfn = self.db.alloc()?;
         let pa = pfn << 12;
+        self.mem.taken(pa);
         for i in 0..512 {
             self.mem.write(pa + i * 8, 0);
         }
@@ -110,6 +162,7 @@ impl TableFrames for DbFrames<'_> {
         for i in 0..512 {
             self.mem.write(pa + i * 8, POISON);
         }
+        self.mem.freed(pa);
         assert_eq!(
             self.db.dec(pa >> 12),
             Ok(true),
@@ -128,6 +181,9 @@ impl IoFrames for DbFrames<'_> {
         }
         let pfn = self.db.alloc_contiguous(4)?;
         assert_eq!(pfn % 4, 0, "an order-2 block is aligned to 16 KiB");
+        for f in 0..4 {
+            self.mem.taken((pfn + f) << 12);
+        }
         for i in 0..4 * 512 {
             self.mem.write((pfn << 12) + i * 8, 0);
         }
@@ -139,6 +195,7 @@ impl IoFrames for DbFrames<'_> {
             for i in 0..512 {
                 self.mem.write(pa + f * 4096 + i * 8, POISON);
             }
+            self.mem.freed(pa + f * 4096);
             assert_eq!(self.db.dec((pa >> 12) + f), Ok(true));
         }
         self.counts.roots -= 1;
