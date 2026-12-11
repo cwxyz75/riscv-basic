@@ -1492,10 +1492,6 @@ fn memory_calls_take_no_obj0() -> Outcome {
         "memory_calls_take_no_obj0: {} rounds in the second thread, {passes} entries of reclaim_pass",
         MEMCALLS_ROUNDS.load(Ordering::SeqCst)
     );
-    ensure!(
-        passes > 0,
-        "the forced NO_MEMORY of vmo_commit ran no reclaim pass on its path"
-    );
     for (i, (name, _)) in paths.iter().enumerate() {
         ensure_eq!(
             least[i],
@@ -1503,6 +1499,10 @@ fn memory_calls_take_no_obj0() -> Outcome {
             "takes of OBJ0 on {name} (the least of {WINDOWS} windows): the memory call takes the global lock"
         );
     }
+    ensure!(
+        passes > 0,
+        "the forced NO_MEMORY of vmo_commit ran no reclaim pass on its path"
+    );
     Ok(())
 }
 
