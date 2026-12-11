@@ -628,11 +628,13 @@ pub fn stat(reg: &kcore::object::Registry<kcore::ipc::KObj>, which: u64) -> Opti
         // a unit of the collector or of a creating call has not made its counts (`UNITS_UNCOUNTED`): the slice that ends a pass sets the phase back to idle inside the
         // unit, and a pass's begin clears the request before it sets the phase, and 320, 321 and 324 are counted after the unit, so without it a reader could see no
         // pass running and the pass not yet counted (the obj0-devices smoke, run 48833193399: `a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass`
-        // read 479 begun and 478 ended). (The counter is last: a reader that loads it 0 after the unit is ordered after the unit's counts)
+        // read 479 begun and 478 ended). (The order of the loads matters, all `SeqCst`: the request before the phase, as a begin clears the request and then sets the phase, so a
+        // reader that sees the request gone sees the phase set; the counter last, as an end sets the phase idle inside the counted unit, so a reader that sees the phase idle
+        // and then the counter 0 is ordered after the unit's counts)
         326 => reg.dying_owed().0,
         366 => reg.dying_owed().1,
         367 => u64::from(
-            reg.sweep_active() || reg.pass_wanted() || UNITS_UNCOUNTED.load(Ordering::SeqCst) != 0,
+            reg.pass_wanted() || reg.sweep_active() || UNITS_UNCOUNTED.load(Ordering::SeqCst) != 0,
         ),
         328 => INSTRET_BY_COLLECTOR.load(Ordering::Relaxed),
         329 => REFUSAL_ASKS.load(Ordering::Relaxed),
