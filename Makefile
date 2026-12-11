@@ -180,6 +180,16 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-futex-requeue-loses was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-moved-to-drops was not caught by futex_model' cargo test -p kcore --features fault-futex-moved-to-drops --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-bitset-ignored was not caught by futex_model' cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex
+	# (OMM1's and OMM2's shuttle controls, moved here from `os-models-shuttle-controls` on 2026-12-11: that job was cancelled at its 10 minutes on the obj0-memory smoke 48891454581; TESTING.md, Budgets)
+	# OMM1's negative controls: the dead-pager scan with the counter stored, not swapped (a death lost); the supplier that ends the waits before it moves the
+	# frames, the waiter that links without the look in the same hold, and the flusher that writes without the sending claim
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dead-peers-store was not caught by dead_pager_scan (shuttle)' cargo test -p kcore --release --features fault-dead-peers-store --test dead_pager_scan --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-pager-end-before-move was not caught by pager_waitlist (shuttle)' cargo test -p kcore --release --features fault-pager-end-before-move --test pager_waitlist --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-pager-link-unchecked was not caught by pager_waitlist (shuttle)' cargo test -p kcore --release --features fault-pager-link-unchecked --test pager_waitlist --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-pager-no-claim was not caught by pager_waitlist (shuttle)' cargo test -p kcore --release --features fault-pager-no-claim --test pager_waitlist --target-dir target/neg-shuttle
+	# OMM2's negative controls: the fence sleeper's join that looks in one hold and links in another, and the walk's end that collects before its bump
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (shuttle)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fence-collect-before-bump was not caught by fence_model (shuttle)' cargo test -p kcore --release --features fault-fence-collect-before-bump --test fence_model --target-dir target/neg-shuttle
 
 # OF4's requeue controls under loom and shuttle, and since 2026-12-11 the scheduler's (SC2), the hart set's (KSC5) and OF3's port and channel models' host controls
 # (about 4 minutes on CI before them, and about 3 more for them)
@@ -393,15 +403,6 @@ os-models-shuttle-controls:
 	# ORG1's negative controls (OD353): one list of destructions that every call shares (a reference another call pushed is lost under a take-out and a put-back), and a reaper that clears the peer-death counter with a store, not a swap
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dying-shared was not caught by dying_list_concurrency (shuttle)' cargo test -p kcore --release --features fault-dying-shared --test dying_list_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dead-peers-store was not caught by closed_log (shuttle)' cargo test -p kcore --release --features fault-dead-peers-store --test closed_log --target-dir target/neg-shuttle
-	# OMM1's negative controls: the dead-pager scan with the counter stored, not swapped (a death lost); the supplier that ends the waits before it moves the
-	# frames, the waiter that links without the look in the same hold, and the flusher that writes without the sending claim
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dead-peers-store was not caught by dead_pager_scan (shuttle)' cargo test -p kcore --release --features fault-dead-peers-store --test dead_pager_scan --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-pager-end-before-move was not caught by pager_waitlist (shuttle)' cargo test -p kcore --release --features fault-pager-end-before-move --test pager_waitlist --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-pager-link-unchecked was not caught by pager_waitlist (shuttle)' cargo test -p kcore --release --features fault-pager-link-unchecked --test pager_waitlist --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-pager-no-claim was not caught by pager_waitlist (shuttle)' cargo test -p kcore --release --features fault-pager-no-claim --test pager_waitlist --target-dir target/neg-shuttle
-	# OMM2's negative controls: the fence sleeper's join that looks in one hold and links in another, and the walk's end that collects before its bump
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (shuttle)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fence-collect-before-bump was not caught by fence_model (shuttle)' cargo test -p kcore --release --features fault-fence-collect-before-bump --test fence_model --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-notice-split-takes was not caught by iovec_notice_loom (shuttle)' cargo test -p kcore --release --features fault-notice-split-takes --test iovec_notice_loom --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-vector-no-repend was not caught by iovec_notice_loom (shuttle)' cargo test -p kcore --release --features fault-vector-no-repend --test iovec_notice_loom --target-dir target/neg-shuttle
 	# MLK1 (OD315 (1), OD344): the frame records' and the stop protocol's negative controls (their runs are in `os-models-shuttle-runs`)

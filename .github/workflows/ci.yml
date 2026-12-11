@@ -305,7 +305,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: The attention word under loom, and the attention, clock, collector and futex-model negative controls
+      - name: The attention word under loom, and the attention, clock, collector, futex-model, pager and fence negative controls
         run: make os-models-futex-model
 
   models-futex-requeue:

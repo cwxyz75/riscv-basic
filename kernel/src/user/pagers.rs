@@ -257,14 +257,18 @@ pub(crate) fn pager_describe() -> alloc::string::String {
     })
 }
 
-/// `swap_flush_all` with no `OBJ0` (the swap pass's step that queued writes). A frame of its own (KT13).
+/// `swap_flush_all` with no `OBJ0` (the swap pass's step that queued writes), with interrupts off: the pass is run by an idle hart with them on
+/// (`thread::idle_main`), and the areas' `OBJ` takes and the channel write's epoch read section need them off (the big lock's section had them off
+/// before OMM1: the panic of smoke 48891454581). A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn swap_flush_all() {
+    let was = irq::save_and_disable();
     if let Some(mut env) = KernelEnv::new() {
         let mut mem = crate::vmofam::Session::local();
         ksys::swap::swap_flush_all(&mut env, &mut mem);
         mem.end();
     }
+    irq::restore(was);
 }
 
 /// `swap_done`'s answer with no `OBJ0` (`ksys::swap::swap_answer`). A frame of its own (KT13).

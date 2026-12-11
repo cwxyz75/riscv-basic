@@ -877,14 +877,22 @@ fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
             WalkStep::Done => break,
         }
     }
-    // (OMM1: the area's state under its pager's `OBJ`, the family's `VMO` under it; no `OBJ0`)
-    let Some(env) = super::pagers::KernelEnv::new() else {
-        let mut mem = crate::vmofam::Session::local();
-        kcore::swap::out_abandon(&mut mem, vmo, page, pfn);
-        return kcore::swap::Stage::Full;
+    // (OMM1: the area's state under its pager's `OBJ`, the family's `VMO` under it; no `OBJ0`. Interrupts off for the section, as the big lock's had
+    // them: an idle hart runs the pass with them on, `thread::idle_main`)
+    let was = irq::save_and_disable();
+    let staged = match super::pagers::KernelEnv::new() {
+        Some(env) => {
+            let mut mem = crate::vmofam::Session::local();
+            ksys::swap::swap_out_stage(&env, &mut mem, vmo, page, pfn)
+        }
+        None => {
+            let mut mem = crate::vmofam::Session::local();
+            kcore::swap::out_abandon(&mut mem, vmo, page, pfn);
+            kcore::swap::Stage::Full
+        }
     };
-    let mut mem = crate::vmofam::Session::local();
-    ksys::swap::swap_out_stage(&env, &mut mem, vmo, page, pfn)
+    irq::restore(was);
+    staged
 }
 
 /// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due.
