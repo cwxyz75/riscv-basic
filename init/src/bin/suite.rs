@@ -186,7 +186,7 @@ fn mem_takes_of(
 }
 
 /// KSC1 (OD275: acceptance is structural): the lock-take counters of the calling hart, per lock class, as `debug_stat` 310 to 312 give them (the class
-/// numbers are `klock::Class`'s, 1 to 24: `OBJ0`, the old global object lock, is 1; `AIA` 4 (OSP7); `AS` 8; `SLOTGROW` 18; `SLOTLIST` 24, OSP5; `PROCS` was deleted by LA1 and the later classes moved down one). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
+/// numbers are `klock::Class`'s, `abi::lock_class`: `OBJ0`, the old global object lock, is 1, and a test names a class only by its constant there). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
 /// closure between two and says what it cost, with the cost of the readings' own sections measured beside it (`least` and `net` take them out).
 #[derive(Clone, Copy)]
 struct LockTakes {
@@ -3721,8 +3721,18 @@ fn slot_table_growth() -> Outcome {
 }
 
 /// The lock classes a `channel_call` pair may still contend on with no `OBJ0` (OSP4 part 3): its own objects' `OBJ` locks, and the classes later epics
-/// take off the path (OD312): `VMOSTORE`, `JOBS`, `PI`, `TT`, `FRAME`, `HEAP` and `PALLOC` (`klock::Class` numbers less one).
-const PAIR_MAY_CONTEND: [usize; 8] = [4, 10, 11, 12, 13, 18, 19, 20];
+/// take off the path (OD312): `VMOSTORE`, `JOB` (it was the one `JOBS`), `PI`, `TT`, `FRAME`, `HEAP` and `PALLOC` (their `abi::lock_class` numbers less one, as `LockTakes`
+/// indexes them; hand-written numbers here had gone stale, reading `AIA`, `AS`, `FUTEX`, `VMO`, `VMOSTORE`, `KSTACK`, `IODOM` and `IOMMU`).
+const PAIR_MAY_CONTEND: [usize; 8] = [
+    lock_class::OBJ - 1,
+    lock_class::VMOSTORE - 1,
+    lock_class::JOB - 1,
+    lock_class::PI - 1,
+    lock_class::TT - 1,
+    lock_class::FRAME - 1,
+    lock_class::HEAP - 1,
+    lock_class::PALLOC - 1,
+];
 
 /// The machine's contended takes per class (`debug_stat` 314, the sum over the harts).
 fn contended_everywhere() -> [u64; LockTakes::CLASSES] {
