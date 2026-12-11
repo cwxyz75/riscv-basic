@@ -2394,3 +2394,39 @@ fn every_device_creation_falls_back_to_the_room_path_on_full() {
     assert_eq!(grant_baseline(&h), before);
     assert!(h.timeouts.is_empty());
 }
+
+/// The same as `a_close_of_the_payers_job_handle_during_a_creation_leaves_its_record_until_the_object_goes`, for `iodomain_create` and `vmo_create_dma_in` (the
+/// re-review's coverage gap): the job handle closed just before the object is made; the domain and the DMA VMO are made and charged to the job, whose record
+/// goes only with the last of them.
+#[test]
+fn a_close_of_the_payers_job_handle_during_a_domain_or_dma_creation_leaves_its_record() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    for n in [nr::IODOMAIN_CREATE, nr::VMO_CREATE_DMA_IN] {
+        let job = h.child_job([NONE; 6]);
+        let j = h.job_of(job);
+        h.before_create_hook = Some(Box::new(move |h| h.close(job)));
+        let a = if n == nr::IODOMAIN_CREATE {
+            [res, 9, job, 0, 0, 0]
+        } else {
+            [res, 4, job, 0, 0, 0]
+        };
+        let x = h.ok(n, a).0.unwrap();
+        assert!(
+            h.before_create_hook.is_none(),
+            "the close ran before the creation"
+        );
+        assert!(
+            h.w.jobs.usage(j).is_some_and(|u| u.objects > 0),
+            "call {n}: the job's record lives and pays for the object"
+        );
+        h.close(x);
+        h.settle_domains();
+        assert!(
+            h.w.jobs.usage(j).is_none(),
+            "call {n}: the record goes with it"
+        );
+    }
+    assert!(h.timeouts.is_empty());
+}

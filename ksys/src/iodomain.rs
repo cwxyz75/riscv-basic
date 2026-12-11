@@ -1710,6 +1710,7 @@ fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Repl
     if attached == Some(Attached::Done) {
         return Ok((Some(h.0), Some(IoDomains::vector_address(k))));
     }
+    // (`attached` None: a machine with no interrupt table, which has no routes either: the grant's earlier sections did not run, so there is no route to revoke)
     // 3. refused: the new handle goes (it may be gone already), and the call answers as a revoked route does
     #[cfg(not(feature = "fault-grant-keeps-handle"))]
     e.close_new(h, obj);
