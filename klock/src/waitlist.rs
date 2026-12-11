@@ -41,7 +41,8 @@ impl<'h> WaitList<'h> {
     }
 
     fn from_addr(a: usize) -> Option<NodeRef> {
-        NonNull::new(a as *mut WaitNode)
+        // (the address was exposed by `push_back`, which turned the node's pointer into the head's or a neighbour's word)
+        NonNull::new(core::ptr::with_exposed_provenance_mut::<WaitNode>(a))
     }
 
     /// Is `node` on this list (a walk: the owner's check before it unlinks itself)?
@@ -93,7 +94,7 @@ impl Waiters for WaitList<'_> {
     }
 
     fn push_back(&mut self, id: NodeRef) {
-        let a = id.as_ptr() as usize;
+        let a = id.as_ptr().expose_provenance();
         let last = self.head.last;
         {
             let n = self.at(id);

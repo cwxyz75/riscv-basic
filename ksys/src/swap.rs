@@ -228,7 +228,6 @@ fn attach_put<M: PhysMem, E: Env + ?Sized>(
         return Err(Status::PeerClosed);
     }
     ks::area_publish(slot, pager.id);
-    ks::set_on();
     Ok(())
 }
 
