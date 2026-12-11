@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-memory
-blocked_by: [ODV0]
+blocked_by: []
 refs: [OMM0, ODV1, ORG1, ORG4, ORG5, TTB3, OD326, OD312, OD316, OD276, OD284, OD254, OD337, T248, T317, T324, KSC2, KSC4, MM9, PG1, SCHED-SMP-SPEC, KERNEL-V1-SPEC, docs/records/notes/2026-12-08-obj0-inventory-memory.md, docs/prompts/lock-audit.md]
 ---
 
