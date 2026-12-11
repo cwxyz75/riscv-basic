@@ -230,6 +230,16 @@ pub fn paused_in(start_ns: u64, end_ns: u64) -> u64 {
     )
 }
 
+/// How long (microseconds) hart `h` was not taking its timer interrupts inside `[start_ns, end_ns]`, counting only samples at least 2 ms late
+/// (T345): a thread running on `h` was charged that time on the CPU clock, which is the guest's clock, though the host did not run it. A kernel
+/// that holds interrupts off on `h` for that long is counted too (no ring can tell it from the host); what is not counted is a CPU alarm
+/// that the kernel armed late, which is no interrupt taken late.
+pub fn paused_on(h: usize, start_ns: u64, end_ns: u64) -> u64 {
+    RINGS.try_get(h).map_or(0, |r| {
+        r.paused_in(start_ns / 1000, end_ns.div_ceil(1000), PAUSED_MIN_US)
+    })
+}
+
 /// Print `##PAUSE <test> hart <h> late <us> us` (`kcore::testlog::pause`): a window of `test` that a pause covered.
 pub fn report(test: &str, hart: usize, late_us: u64) {
     let _ = kcore::testlog::pause(&mut crate::console::Console, test, hart, late_us);
