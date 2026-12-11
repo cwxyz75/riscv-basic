@@ -1202,6 +1202,42 @@ pub mod time {
     pub const DEADLINE_NEVER: u64 = u64::MAX;
 }
 
+/// The lock classes' numbers as `debug_stat` takes them (SYSCALLS.md, `debug_stat` 310 to 315 and 351 to 353: the lock-take counters and the lock census), one
+/// constant per `klock::Class`, which is numbered from these (`klock` asserts at compile time that every class's number is the one here, so a class put
+/// into the order moves these and every program that names a class by its constant). Debugging only: no call but `debug_stat` takes them.
+pub mod lock_class {
+    pub const OBJ0: usize = 1;
+    pub const COLLECTOR: usize = 2;
+    pub const HT: usize = 3;
+    pub const THREAD: usize = 4;
+    pub const AIA: usize = 5;
+    pub const IRQSRC: usize = 6;
+    pub const OBJ: usize = 7;
+    pub const PORTQ: usize = 8;
+    pub const TIMERQ: usize = 9;
+    pub const CPUTIMERS: usize = 10;
+    pub const AS: usize = 11;
+    pub const FUTEX: usize = 12;
+    pub const VMO: usize = 13;
+    pub const VMOSTORE: usize = 14;
+    pub const JOB: usize = 15;
+    pub const PI: usize = 16;
+    pub const TT: usize = 17;
+    pub const RQ: usize = 18;
+    pub const KSTACK: usize = 19;
+    pub const IODOM: usize = 20;
+    pub const IOMMU: usize = 21;
+    pub const SLOTGROW: usize = 22;
+    pub const FRAME: usize = 23;
+    pub const HEAP: usize = 24;
+    pub const PALLOC: usize = 25;
+    pub const ENTROPY: usize = 26;
+    pub const UART: usize = 27;
+    pub const SLOTLIST: usize = 28;
+    /// How many classes there are (the last one's number).
+    pub const COUNT: usize = 28;
+}
+
 /// Syscall numbers (SYSCALLS.md, "Syscall numbers and registers"). One table (AB7): it makes the constants and `TABLE`, which `libsys` turns into one
 /// `sys_<name>` wrapper per call (the name is the constant's, in lower case).
 pub mod syscall {

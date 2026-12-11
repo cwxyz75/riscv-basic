@@ -68,6 +68,9 @@ static STARVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 static LIFTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// A unit is running (set before the unit, cleared at its end): the work a unit has begun waits for the thread to finish it whether or not more is `ready`.
 static BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Units (the collector's and creating calls' rounds) between their start and their counts (`count`): `debug_stat` 367 reads it, so a reader that sees no pass running
+/// and none asked for also sees every pass that began or ended counted in 320, 321 and 324 (the phase changes inside a unit and the counts are made after it).
+static UNITS_UNCOUNTED: AtomicU64 = AtomicU64::new(0);
 /// The starvation lifts made by the tick (`debug_stat` 368).
 static STARVE_LIFTS: AtomicU64 = AtomicU64::new(0);
 /// How long the work had waited when the tick last lifted the thread, in ns (`debug_stat` 370): about [`STARVE_NS`] when the timer was armed for the deadline, as
@@ -536,12 +539,14 @@ fn main(_: usize) {
         SINCE.store(thread::now_ns().max(1), Ordering::SeqCst);
         let synced = sync_pressure();
         let before = crate::arch::instret();
+        UNITS_UNCOUNTED.fetch_add(1, Ordering::SeqCst);
         let u = unit(Role::Collector);
         INSTRET_BY_COLLECTOR.fetch_add(
             crate::arch::instret().wrapping_sub(before),
             Ordering::Relaxed,
         );
         count(u, false);
+        UNITS_UNCOUNTED.fetch_sub(1, Ordering::SeqCst);
         if !synced || u == ksys::Unit::Idle && ready() {
             // (no memory for an answer: sleep a while, not a busy loop, and try again; the wait ends early at once for nothing: `ready` is not asked)
             let _ = thread::wait_prepared(
@@ -582,8 +587,10 @@ fn end_wait() {
 /// One round of a creating call that is short of room (`trap::room_restart`): begin the pass if none runs, or run one slice of it, on this thread with no
 /// object lock (the registry's `room_step`, asked in the section that refused the call, decides when the call answers). Sets no priority.
 pub fn help() {
+    UNITS_UNCOUNTED.fetch_add(1, Ordering::SeqCst);
     let u = unit(Role::Helper);
     count(u, true);
+    UNITS_UNCOUNTED.fetch_sub(1, Ordering::SeqCst);
     // (ORG1: what the round destroyed is on this thread's list: paid here, by the caller whose round it was)
     off_path(super::wake::pay_dying());
     // (the collector is asked as well: on another hart it runs the pass beside the call)
@@ -605,7 +612,7 @@ fn sum_harts(f: impl Fn(&crate::percpu::PerHart) -> u64) -> u64 {
 
 /// `debug_stat` 320 to 326, 328 to 331 and 333, 334, 366 and 367: the passes begun by the collector (320) and by creating calls (321), the slices run by each (322, 323), the passes
 /// that ended (324), the live objects (325), the references the dying lists owe (326: pushed minus paid, the leak oracle with 366) and the shells outstanding (366), and
-/// whether a pass runs or is asked for (367). `None` for any other selector.
+/// whether a pass runs or is asked for or the collector's unit has not finished counting (367). `None` for any other selector.
 #[inline(never)]
 pub fn stat(reg: &kcore::object::Registry<kcore::ipc::KObj>, which: u64) -> Option<u64> {
     Some(match which {
@@ -617,10 +624,18 @@ pub fn stat(reg: &kcore::object::Registry<kcore::ipc::KObj>, which: u64) -> Opti
         325 => reg.live() as u64,
         // 326: the references the destructions begun have put on dying lists and no one has paid yet (ORG1: pushed minus paid; read with no lock, so it may be
         // torn by one step while calls run, and is 0 at rest); 366: the shells outstanding (a destroyed body kept in its slot until its references are paid and its
-        // cleanup handed out: out of 325, the meter and the ledger, so only this shows one that no list holds any more); 367: 1 while a pass runs or is asked for
+        // cleanup handed out: out of 325, the meter and the ledger, so only this shows one that no list holds any more); 367: 1 while a pass runs or is asked for, or
+        // a unit of the collector or of a creating call has not made its counts (`UNITS_UNCOUNTED`): the slice that ends a pass sets the phase back to idle inside the
+        // unit, and a pass's begin clears the request before it sets the phase, and 320, 321 and 324 are counted after the unit, so without it a reader could see no
+        // pass running and the pass not yet counted (the obj0-devices smoke, run 48833193399: `a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass`
+        // read 479 begun and 478 ended). (The order of the loads matters, all `SeqCst`: the request before the phase, as a begin clears the request and then sets the phase, so a
+        // reader that sees the request gone sees the phase set; the counter last, as an end sets the phase idle inside the counted unit, so a reader that sees the phase idle
+        // and then the counter 0 is ordered after the unit's counts)
         326 => reg.dying_owed().0,
         366 => reg.dying_owed().1,
-        367 => u64::from(reg.sweep_active() || reg.pass_wanted()),
+        367 => u64::from(
+            reg.pass_wanted() || reg.sweep_active() || UNITS_UNCOUNTED.load(Ordering::SeqCst) != 0,
+        ),
         328 => INSTRET_BY_COLLECTOR.load(Ordering::Relaxed),
         329 => REFUSAL_ASKS.load(Ordering::Relaxed),
         330 => LIFTS.load(Ordering::Relaxed),

@@ -14,6 +14,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use rt::abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
+use rt::abi::lock_class;
 use rt::abi::rights::{DomainRights, JobRights, ProcessRights, Rights, VmoRights};
 use rt::abi::signals;
 use rt::abi::status::Status as S;
@@ -185,7 +186,7 @@ fn mem_takes_of(
 }
 
 /// KSC1 (OD275: acceptance is structural): the lock-take counters of the calling hart, per lock class, as `debug_stat` 310 to 312 give them (the class
-/// numbers are `klock::Class`'s, 1 to 24: `OBJ0`, the old global object lock, is 1; `AIA` 4 (OSP7); `AS` 8; `SLOTGROW` 18; `SLOTLIST` 24, OSP5; `PROCS` was deleted by LA1 and the later classes moved down one). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
+/// numbers are `klock::Class`'s, `abi::lock_class`: `OBJ0`, the old global object lock, is 1, and a test names a class only by its constant there). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
 /// closure between two and says what it cost, with the cost of the readings' own sections measured beside it (`least` and `net` take them out).
 #[derive(Clone, Copy)]
 struct LockTakes {
@@ -196,11 +197,11 @@ struct LockTakes {
 }
 
 impl LockTakes {
-    const CLASSES: usize = 28;
+    const CLASSES: usize = lock_class::COUNT;
     /// The class numbers the tests name (less one).
-    const OBJ: usize = 0;
-    const HT: usize = 2;
-    const AS: usize = 10;
+    const OBJ: usize = lock_class::OBJ0 - 1;
+    const HT: usize = lock_class::HT - 1;
+    const AS: usize = lock_class::AS - 1;
 
     fn read(which: u64, class: usize) -> u64 {
         let r = rt::syscall(
@@ -315,7 +316,7 @@ impl LockTakes {
 /// `OBJ0` outside refills for each (ORG4: `handle_duplicate` runs with none; `handle_close` is a hot call since OSP5 item 5). A tag set at the wrong place (every take counted as a timer interrupt, or as the previous call) fails it: the negative control sets the tag after
 /// the call's first lock take. Skipped, with a line saying so, on a kernel whose census is off.
 fn lock_census_counts_by_path() -> Outcome {
-    const OBJ0: usize = 1;
+    const OBJ0: usize = lock_class::OBJ0;
     const CALLS: usize = 50;
     /// `which` 351: the takes of `class` on `path` outside refills; 352: in refills; 353: the entries of `path` (`class` unused). `u64::MAX`: no census.
     fn cell(which: u64, path: usize, class: usize) -> u64 {
@@ -401,10 +402,10 @@ const CENSUS_FP_SLOW: usize = rt::abi::syscall::LIMIT + 14;
 const CENSUS_THREAD_END: usize = rt::abi::syscall::LIMIT + 15;
 const CENSUS_OBJECT_CLEANUP: usize = rt::abi::syscall::LIMIT + 16;
 /// The lock classes' census numbers (`klock::Class`): `OBJ0`, `AIA` and `IOMMU`.
-const CLASS_OBJ0: usize = 1;
-const CLASS_AIA: usize = 5;
-const CLASS_AS: usize = 11;
-const CLASS_IOMMU: usize = 21;
+const CLASS_OBJ0: usize = lock_class::OBJ0;
+const CLASS_AIA: usize = lock_class::AIA;
+const CLASS_AS: usize = lock_class::AS;
+const CLASS_IOMMU: usize = lock_class::IOMMU;
 
 static NOISE_STOP: AtomicU32 = AtomicU32::new(0);
 /// The rounds the noise thread has finished (each does every kind below once).
@@ -1127,7 +1128,7 @@ fn registry_calls_take_no_global_lock() -> Outcome {
 fn destruction_cleans_up_in_the_closer() -> Outcome {
     const ROUNDS: usize = 300;
     const WINDOWS: u32 = 3;
-    const CLASS_VMOSTORE: usize = 14;
+    const CLASS_VMOSTORE: usize = lock_class::VMOSTORE;
     static STOP: AtomicU32 = AtomicU32::new(0);
     static DONE: AtomicU32 = AtomicU32::new(0);
     static ERR: AtomicU32 = AtomicU32::new(0);
@@ -1969,7 +1970,7 @@ fn section_ends_take_no_heap() -> Outcome {
 }
 
 /// `klock::Class::Job` as `LockTakes` numbers the classes (the number less one): the per-job locks (LGS3, OD342), where `JOBS` stood in the order.
-const JOB_LOCK: usize = 14;
+const JOB_LOCK: usize = lock_class::JOB - 1;
 
 /// The takes of every job's lock (class `JOB`) since boot, summed over the harts (KSC1, `debug_stat` 313).
 fn job_lock_takes_all() -> u64 {
@@ -2093,7 +2094,7 @@ fn ledger_charges_take_no_global_lock() -> Outcome {
 
 /// MLK3 (OD315 (4), OD347): the VMO store is off the hot paths. 1,000 each of `vmo_read` and `vmo_write` (of a present page), `vmo_create` then close, and
 /// `process_map` then `process_unmap`, on this hart while a second thread does the same on another (on one hart: this thread alone), and the lock census's takes of
-/// `VMOSTORE` (class 13, outside refills: the tags come from the hart's cache and a refill takes `SLOTLIST`) on the paths of those calls (`vmo_read`, `vmo_write`,
+/// `VMOSTORE` (`abi::lock_class::VMOSTORE`, outside refills: the tags come from the hart's cache and a refill takes `SLOTLIST`) on the paths of those calls (`vmo_read`, `vmo_write`,
 /// `vmo_create`, `handle_close`, `process_map`, `process_unmap`) show none: the least over three attempts (another process's call only adds). The pages a closed
 /// VMO gives back are drained on the call tail (`call_tail_drain`, where `VMOSTORE` stays until the memory worker, OMM4), which is why the count is by path and not
 /// the class's total. The positive control: a debug audit (`debug_stat` 230) takes `VMOSTORE` and is seen on the class's total. Skipped, with a line, on a kernel
@@ -2103,7 +2104,7 @@ fn vmo_calls_take_no_global_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
     static ROUNDS: AtomicU32 = AtomicU32::new(0);
     static ERR: AtomicU32 = AtomicU32::new(0);
-    const VMOSTORE: usize = 14;
+    const VMOSTORE: usize = lock_class::VMOSTORE;
     fn cell(which: u64, path: usize, class: usize) -> u64 {
         let r = rt::syscall(
             rt::abi::syscall::DEBUG_STAT,
@@ -2389,7 +2390,7 @@ fn user_copies_take_no_global_lock() -> Outcome {
 }
 
 /// TTB1 (OD315 (8)): the class number of `TT`, the thread table's locks (`klock::Class::Tt`), as the census counts it.
-const TT_CLASS: usize = 17;
+const TT_CLASS: usize = lock_class::TT;
 
 /// The census's cell (`debug_stat` 351 outside refills, 352 in refills): the takes of class `class` on `path`, summed over the harts. `u64::MAX`: the census is off.
 fn census_takes(path: usize, class: usize) -> u64 {
@@ -2418,7 +2419,7 @@ fn census_takes(path: usize, class: usize) -> u64 {
 /// least of up to eight attempts: another thread's reap only adds). The positive control: the census moves for a class this path does take (`OBJ0` on
 /// `handle_duplicate`), so the zero is not a counter that never moves. Skipped, with a line saying so, on a kernel whose census is off.
 fn full_path_calls_take_no_thread_table_lock() -> Outcome {
-    const OBJ0: usize = 1;
+    const OBJ0: usize = lock_class::OBJ0;
     const CALLS: usize = 1000;
     let dup = rt::abi::syscall::PROCESS_SELF;
     let sig = rt::abi::syscall::OBJECT_SIGNALS;
@@ -2575,9 +2576,9 @@ fn switches_and_wakes_take_no_global_lock() -> Outcome {
     Ok(())
 }
 
-/// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 23, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
+/// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, `abi::lock_class::PALLOC` less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
 /// take of it (`kcore::fcache::BATCH`).
-const PALLOC_LOCK: usize = 23;
+const PALLOC_LOCK: usize = lock_class::PALLOC - 1;
 const CACHE_BATCH: u64 = 16;
 
 /// The takes of `PALLOC` since boot, over every hart (KSC1, `debug_stat` 313).
@@ -2666,11 +2667,11 @@ fn faults_take_palloc_only_per_batch() -> Outcome {
     Ok(())
 }
 
-/// The heap's lock (`klock::Class::Heap`, 22, less one), the slot lock (`Kstack`, 18) and the entropy pool's (`Entropy`, 24), as `LockTakes::read` indexes them
+/// The heap's lock (`klock::Class::Heap`), the slot lock (`Kstack`) and the entropy pool's (`Entropy`), their `abi::lock_class` numbers less one, as `LockTakes::read` indexes them
 /// (the leaf's is `PALLOC_LOCK`).
-const HEAP_LOCK: usize = 22;
-const KSTACK_LOCK: usize = 18;
-const ENTROPY_LOCK: usize = 24;
+const HEAP_LOCK: usize = lock_class::HEAP - 1;
+const KSTACK_LOCK: usize = lock_class::KSTACK - 1;
+const ENTROPY_LOCK: usize = lock_class::ENTROPY - 1;
 
 /// The work a test of MLK4 runs on two harts at once (the helper thread runs it beside the test's own thread), its helper's end and its first error.
 static WORK_FN: AtomicU64 = AtomicU64::new(0);
@@ -3563,8 +3564,8 @@ fn ledger_paths_take_no_job_lock() -> Outcome {
 const CREATE_KINDS: usize = 5;
 /// Creates and closes of one kind per bracketed round.
 const CREATE_ROUND: u32 = 25;
-/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 20: `AIA` is 5 since TTB3 put `THREAD` before it, and LA1 deleted `PROCS`).
-const SLOT_GROW: usize = 20;
+/// The `klock::Class` of the slot table's growth lock, less one (`abi::lock_class::SLOTGROW`).
+const SLOT_GROW: usize = lock_class::SLOTGROW - 1;
 /// The most fallbacks and full tails (`debug_stat` 339 and 341, machine-wide) one kind's counted rounds may see (see the test's comment).
 const FALLBACK_NOISE: u64 = 8;
 /// The chunks the growth phase makes the slot table grow by (the kernel's chunk is 64 slots, a hart's cache 32).
@@ -3720,8 +3721,18 @@ fn slot_table_growth() -> Outcome {
 }
 
 /// The lock classes a `channel_call` pair may still contend on with no `OBJ0` (OSP4 part 3): its own objects' `OBJ` locks, and the classes later epics
-/// take off the path (OD312): `VMOSTORE`, `JOBS`, `PI`, `TT`, `FRAME`, `HEAP` and `PALLOC` (`klock::Class` numbers less one).
-const PAIR_MAY_CONTEND: [usize; 8] = [4, 10, 11, 12, 13, 18, 19, 20];
+/// take off the path (OD312): `VMOSTORE`, `JOB` (it was the one `JOBS`), `PI`, `TT`, `FRAME`, `HEAP` and `PALLOC` (their `abi::lock_class` numbers less one, as `LockTakes`
+/// indexes them; hand-written numbers here had gone stale, reading `AIA`, `AS`, `FUTEX`, `VMO`, `VMOSTORE`, `KSTACK`, `IODOM` and `IOMMU`).
+const PAIR_MAY_CONTEND: [usize; 8] = [
+    lock_class::OBJ - 1,
+    lock_class::VMOSTORE - 1,
+    lock_class::JOB - 1,
+    lock_class::PI - 1,
+    lock_class::TT - 1,
+    lock_class::FRAME - 1,
+    lock_class::HEAP - 1,
+    lock_class::PALLOC - 1,
+];
 
 /// The machine's contended takes per class (`debug_stat` 314, the sum over the harts).
 fn contended_everywhere() -> [u64; LockTakes::CLASSES] {
@@ -39324,8 +39335,12 @@ fn act_call(a: u64) -> Result<(), i64> {
 /// paths do take (`OBJ`, the channel's own lock, on `channel_call`). Before TTB2 the census showed 2.09 `PI` takes per call, and `PI` was in this list. The least of up to eight
 /// attempts (another thread's work only adds). Skipped, with a line saying so, on a kernel whose census is off.
 fn a_call_takes_no_global_lock() -> Outcome {
-    const OBJ: usize = 7; // (a channel's own lock: one per object, taken by every call)
-    const GLOBAL: [usize; 3] = [2, 14, 19]; // COLLECTOR, VMOSTORE, KSTACK
+    const OBJ: usize = lock_class::OBJ; // (a channel's own lock: one per object, taken by every call)
+    const GLOBAL: [usize; 3] = [
+        lock_class::COLLECTOR,
+        lock_class::VMOSTORE,
+        lock_class::KSTACK,
+    ];
     const CALLS: usize = 1000;
     let paths = [
         rt::abi::syscall::CHANNEL_CALL,
