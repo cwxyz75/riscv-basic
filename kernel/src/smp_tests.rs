@@ -1600,8 +1600,9 @@ fn low_spinner(_: usize) {
 }
 
 fn high_runner(_: usize) {
+    // (a bit for the trial, `HI_DONE` of the ones before it, if this one ran on a secondary hart)
     if percpu::this().index.load(Ordering::Relaxed) != 0 {
-        HI_ON_SECONDARY.fetch_add(1, Ordering::SeqCst);
+        HI_ON_SECONDARY.fetch_or(1 << HI_DONE.load(Ordering::SeqCst), Ordering::SeqCst);
     }
     HI_DONE.fetch_add(1, Ordering::SeqCst);
 }
@@ -1646,6 +1647,24 @@ fn a_wake_preempts_a_lower_priority_hart() -> Result<(), String> {
     }
     let mut highs = alloc::vec::Vec::new();
     for _ in 0..TRIALS {
+        // (the precondition of a trial: every secondary hart is back on its spinner. `HI_DONE` is raised by the woken thread before it exits, so the next trial's wake
+        // would otherwise find the hart still running the last one, at its own priority: nothing to displace, so the thread waits in the queue of this hart, where the
+        // real-time throttle (NM1: this thread has run the hart's real-time band for `RT_HART_MAX` of a window, and a normal-band thread is queued here) gives
+        // it the hart for a slice before the secondary pulls it)
+        let mut settled = 0u64;
+        while !(1..n).all(|i| {
+            let r = percpu::hart(i).running.load(Ordering::SeqCst);
+            spinners.contains(&r)
+        }) {
+            settled += 1;
+            if settled > 200_000_000 {
+                STOP.store(true, Ordering::SeqCst);
+                return Err(String::from(
+                    "a secondary hart did not go back to its spinner after a woken thread ended",
+                ));
+            }
+            core::hint::spin_loop();
+        }
         let before = HI_DONE.load(Ordering::SeqCst);
         highs.push(thread::spawn_free("high", 20, high_runner, 0));
         let mut waited = 0u64;
@@ -1664,10 +1683,11 @@ fn a_wake_preempts_a_lower_priority_hart() -> Result<(), String> {
     for t in spinners.into_iter().chain(highs) {
         thread::join(t);
     }
-    let on_secondary = HI_ON_SECONDARY.load(Ordering::SeqCst);
+    let ran_on_secondary = HI_ON_SECONDARY.load(Ordering::SeqCst);
+    let on_secondary = ran_on_secondary.count_ones() as usize;
     if on_secondary != TRIALS {
         return Err(format!(
-            "only {on_secondary} of {TRIALS} woken threads ran on a secondary hart"
+            "only {on_secondary} of {TRIALS} woken threads ran on a secondary hart (the trials that did, as bits: {ran_on_secondary:#b})"
         ));
     }
     let ipis: u64 = (1..n)
