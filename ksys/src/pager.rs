@@ -812,7 +812,7 @@ enum FlushStep {
         end: ObjId,
         msg: [u8; abi::pager::REQUEST_BYTES],
         key: (u64, u64),
-        area_idx: Option<usize>,
+        area_idx: Option<(usize, u64)>,
     },
     /// Go round (a request dropped, a read begun).
     Again,
@@ -834,53 +834,73 @@ pub fn pager_flush<M: PhysMem, E: Env + ?Sized>(
     obj: ObjId,
 ) {
     for _ in 0..FLUSH_STEPS {
-        let step = {
-            let env_r: &E = env;
-            ipc::with_pager(env_r.reg(), obj, |p| flush_step(env_r, mem, p))
-        };
-        mem.end();
-        let Some(step) = step else { return };
-        let (end, msg, key, area_idx) = match step {
-            FlushStep::Done => return,
-            FlushStep::Again => continue,
-            FlushStep::EndPage { vmo, page, result } => {
-                end_matching(env, obj, &|v, pg| v == vmo && pg == page, result);
-                continue;
-            }
-            FlushStep::Write {
-                end,
-                msg,
-                key,
-                area_idx,
-            } => (end, msg, key, area_idx),
-        };
-        let w = env.write(end, &msg);
-        let written = w.is_ok();
-        {
-            let env_r: &E = env;
-            let _ = ipc::with_pager(env_r.reg(), obj, |p| match area_idx {
-                Some(idx) => {
-                    if let Some(a) = p.area.as_deref_mut() {
-                        a.claim_done(idx, written);
-                    }
-                }
-                None => {
-                    env_r.list(&mut p.waiters, &mut |l| {
-                        kcore::pager::claim_done(l, key, written)
-                    });
-                }
-            });
-        }
-        match w {
-            Ok(()) => {}
-            Err(Status::PeerClosed) | Err(Status::BadHandle) => {
-                pager_died(env, mem, obj);
-                return;
-            }
-            // (full, or the pager's job has no room for the message: the request stays unsent and the waiters' ticks try again)
-            Err(_) => return,
+        if !flush_once(env, mem, obj) {
+            return;
         }
     }
+}
+
+/// One step of `pager_flush`: the claim, the write and the claim given back. Whether to go on. A frame of its own (KT13).
+#[inline(never)]
+fn flush_once<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    obj: ObjId,
+) -> bool {
+    let step = {
+        let env_r: &E = env;
+        ipc::with_pager(env_r.reg(), obj, |p| flush_step(env_r, mem, p))
+    };
+    mem.end();
+    let Some(step) = step else { return false };
+    let (end, msg, key, area_idx) = match step {
+        FlushStep::Done => return false,
+        FlushStep::Again => return true,
+        FlushStep::EndPage { vmo, page, result } => {
+            end_matching(env, obj, &|v, pg| v == vmo && pg == page, result);
+            return true;
+        }
+        FlushStep::Write {
+            end,
+            msg,
+            key,
+            area_idx,
+        } => (end, msg, key, area_idx),
+    };
+    let w = env.write(end, &msg);
+    flush_claim_done(env, obj, (key, area_idx), w.is_ok());
+    match w {
+        Ok(()) => true,
+        Err(Status::PeerClosed) | Err(Status::BadHandle) => {
+            pager_died(env, mem, obj);
+            false
+        }
+        // (full, or the pager's job has no room for the message: the request stays unsent and the waiters' ticks try again)
+        Err(_) => false,
+    }
+}
+
+/// `pager_flush`'s claim given back under the pager's `OBJ`: written or unsent again (a pager's request by its page, an area's by its I/O's number). A
+/// frame of its own (KT13).
+#[inline(never)]
+fn flush_claim_done<E: Env + ?Sized>(
+    env: &E,
+    obj: ObjId,
+    (key, area_idx): ((u64, u64), Option<(usize, u64)>),
+    written: bool,
+) {
+    let _ = ipc::with_pager(env.reg(), obj, |p| match area_idx {
+        Some((idx, seq)) => {
+            if let Some(a) = p.area.as_deref_mut() {
+                a.claim_done(idx, seq, written);
+            }
+        }
+        None => {
+            env.list(&mut p.waiters, &mut |l| {
+                kcore::pager::claim_done(l, key, written)
+            });
+        }
+    });
 }
 
 /// One step of `pager_flush` under the pager's `OBJ` (the family's sections it opens end before the lock does: the caller ends them).
@@ -950,7 +970,7 @@ fn area_write_step(area: &mut kcore::swap::Area, end: ObjId) -> Option<FlushStep
         end,
         msg: request_bytes([kind, idx as u64, local, 4096, 0]),
         key: (io.vmo, io.page),
-        area_idx: Some(idx),
+        area_idx: Some((idx, io.seq)),
     })
 }
 

@@ -105,6 +105,9 @@ pub struct Io {
     pub pfn: Pfn,
     /// Whether the request was written to the area's channel: [`IO_UNSENT`], [`IO_SENDING`] or [`IO_SENT`].
     pub sent: u8,
+    /// The I/O's number in its area (set when it is put): a flusher's claim names the I/O by it, so the claim's end never lands on a later I/O of the
+    /// same window page (the pager may answer the request before the flusher gives its claim back).
+    pub seq: u64,
 }
 
 /// Writes in flight on every area (each holds a slot for a page that still has its frame): kept with the areas' tables, under each area's lock, read with
@@ -149,6 +152,8 @@ pub struct Area {
     window: Vec<Pfn>,
     /// One entry per window page: the I/O that has it, if one.
     io: Vec<Option<Io>>,
+    /// The next I/O's number.
+    next_seq: u64,
 }
 
 /// What `Area::new` refuses.
@@ -174,6 +179,7 @@ impl Area {
         Ok(Area {
             pager,
             slot: AREAS,
+            next_seq: 1,
             window_vmo,
             window,
             io,
@@ -210,9 +216,11 @@ impl Area {
         self.io.get(idx).copied().flatten()
     }
 
-    fn put(&mut self, idx: usize, io: Io) -> bool {
+    fn put(&mut self, idx: usize, mut io: Io) -> bool {
+        io.seq = self.next_seq;
         match self.io.get_mut(idx).filter(|s| s.is_none()) {
             Some(s) => {
+                self.next_seq = self.next_seq.wrapping_add(1);
                 *s = Some(io);
                 count_io(io.kind, true);
                 true
@@ -259,11 +267,11 @@ impl Area {
         Some((idx, io))
     }
 
-    /// The claimed request on window page `idx` was written (`written`) or not (it is unsent again). An I/O the area no longer has there (undone meanwhile)
-    /// is left alone.
-    pub fn claim_done(&mut self, idx: usize, written: bool) {
+    /// The claimed request `seq` on window page `idx` was written (`written`) or not (it is unsent again). An I/O the area no longer has there (answered or
+    /// undone meanwhile, and perhaps a later one put on the page) is left alone.
+    pub fn claim_done(&mut self, idx: usize, seq: u64, written: bool) {
         if let Some(Some(io)) = self.io.get_mut(idx) {
-            if io.sent == IO_SENDING {
+            if io.sent == IO_SENDING && io.seq == seq {
                 io.sent = if written { IO_SENT } else { IO_UNSENT };
             }
         }
@@ -494,6 +502,7 @@ pub fn out_stage<M: PhysMem>(
         slot,
         pfn,
         sent: IO_UNSENT,
+        seq: 0,
     };
     // (the index was free: `free_index` said so)
     let _ = swap.put(idx, io);
@@ -590,6 +599,7 @@ pub fn in_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Area, need: P
         slot,
         pfn,
         sent: IO_UNSENT,
+        seq: 0,
     };
     if !swap.put(idx, io) {
         let _ = s.mm.db.dec(pfn);
@@ -698,4 +708,43 @@ pub fn die<M: PhysMem>(mem: &mut dyn MemAccess<M>, mut swap: Area) -> u64 {
 /// The area a slot names (`slot >> SWAP_AREA_SHIFT`).
 pub fn area_of(slot: u64) -> u64 {
     slot >> SWAP_AREA_SHIFT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn io(kind: Kind, page: u64) -> Io {
+        Io {
+            kind,
+            vmo: 1,
+            page,
+            slot: 5,
+            pfn: 7,
+            sent: IO_UNSENT,
+            seq: 0,
+        }
+    }
+
+    /// OMM1 (the re-review's finding 1): a flusher's claim is named by the I/O's number, so its end never lands on a later I/O of the same window page (the
+    /// pager answered the first before the flusher gave its claim back, and a second was put on the page and claimed by another flusher).
+    #[test]
+    fn a_stale_claim_end_leaves_a_later_io_alone() {
+        let mut a = Area::new(1, 0, alloc::vec![1, 2]).unwrap();
+        assert!(a.put(0, io(Kind::Write, 3)));
+        let (idx, first) = a.claim().unwrap();
+        assert_eq!(idx, 0);
+        // (the pager answers the request being written: it leaves the table)
+        assert!(a.take(0).is_some());
+        assert!(a.put(0, io(Kind::Write, 4)));
+        let (_, second) = a.claim().unwrap();
+        assert_ne!(first.seq, second.seq);
+        // the first flusher's end, late: nothing changes
+        a.claim_done(0, first.seq, true);
+        assert_eq!(a.io(0).unwrap().sent, IO_SENDING);
+        // the second's: its write failed, so the request is unsent again
+        a.claim_done(0, second.seq, false);
+        assert_eq!(a.io(0).unwrap().sent, IO_UNSENT);
+        assert!(a.take(0).is_some());
+    }
 }

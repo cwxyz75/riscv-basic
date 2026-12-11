@@ -189,6 +189,9 @@ fn pager_wait_free(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), 
                     super::calls::Between::Switch
                 },
             );
+            // (the room the pass made: the read that waited for it begins now, not at the next tick)
+            ksys::pager::pager_flush(&mut env, &mut mem, obj);
+            mem.end();
         }
     }
     pager_wait_leave(&env, obj, &node, in_call)

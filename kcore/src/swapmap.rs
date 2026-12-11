@@ -18,8 +18,9 @@
 //!   place emptied at once.
 //! * **attach** (OMM1: no caller serialises attaches and deaths any more): a place that is empty is **reserved** by a compare-and-swap of its
 //!   word to the area's id with neither `present` nor `alive` (no claim reaches it, no other attach takes it), then a second area of the same
-//!   number reserved or present elsewhere makes the attach give the place back (`Exists`; of two attaches of one number that see each other,
-//!   the one at the higher place gives up), then the bitmap is made and the word published `present | alive`.
+//!   number reserved or present elsewhere makes the attach give the place back (`Exists`: two attaches of one number that meet may both give up;
+//!   the reservation and the look are `SeqCst`, so of two that race at least one sees the other), then the bitmap is made and the word published
+//!   `present | alive`.
 //!
 //! Counts read with no lock (`used`, `free_slots`, ...) are each exact for one area at one instant and summed over the areas without a common
 //! instant: exact at rest, which is when the audit reads them (it waits out the swap's staging and holds the memory locks).
@@ -275,16 +276,16 @@ impl SwapMap {
             let reserved = gen_of(w) << GEN_SHIFT | (area & ID_MASK) << ID_SHIFT;
             (Self::vacant(w)
                 && p.state
-                    .compare_exchange(w, reserved, Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange(w, reserved, Ordering::SeqCst, Ordering::Acquire)
                     .is_ok())
             .then_some((i, p, w))
         }) else {
             return Attached::Exists;
         };
-        // (another place of the same number, reserved or present: one of the two gives up, the higher place when both see each other)
+        // (another place of the same number, reserved or present: this attach gives up; of two that race, at least one sees the other)
         let twin = self.places.iter().enumerate().any(|(j, q)| {
-            let x = q.state.load(Ordering::Acquire);
-            j != i && !Self::vacant(x) && id_of(x) == area && (present(x) || j < i)
+            let x = q.state.load(Ordering::SeqCst);
+            j != i && !Self::vacant(x) && id_of(x) == area
         });
         if twin {
             p.state.store(w, Ordering::Release);

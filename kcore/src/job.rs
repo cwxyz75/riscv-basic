@@ -890,8 +890,8 @@ impl Jobs {
     }
 
     /// Attach swap area `area` with `slots` slots (T324): its slot map is made (all free) and the commit limit rises by `slots`. The map's memory is
-    /// made first, so nothing changes on a refusal. Attaches and deaths are serialised by their caller (the swap table, `ksys::UserState::swap`,
-    /// held exclusively by both); claims and frees of slots take no lock (`crate::swapmap`).
+    /// made first, so nothing changes on a refusal. Attaches and deaths may run at once (OMM1: an attach reserves its place by a compare-and-swap,
+    /// `crate::swapmap`); claims and frees of slots take no lock.
     pub fn swap_attach(&self, area: u64, slots: u64, scope: Option<JobId>) -> SwapAttach {
         if area == 0 || area >= 1 << 20 || slots == 0 || slots > SWAP_SLOTS_MAX {
             return SwapAttach::Invalid;

@@ -70,7 +70,7 @@ pub fn swap_attach_check<M: PhysMem>(
     me: u64,
     a: [u64; 6],
 ) -> Result<Attach, Status> {
-    let _ = mem;
+    let _ = mem; // (the call's memory section: unused since the window is pinned with none open, after the pager's checks)
     let (pager, vmo, pages, slots, scope) = attach_args(us, me, &a)?;
     Ok(Attach {
         pager,
@@ -216,24 +216,23 @@ fn attach_put<M: PhysMem, E: Env + ?Sized>(
     let mut area = Some(area);
     // (the number published in the same hold that puts the area: a death, which takes the area under this lock before it clears the slot, comes after)
     let put = ipc::with_pager(env.reg(), pager.obj, |p| {
-        if p.alive && p.area.is_none() {
+        if !p.alive {
+            Err(Status::PeerClosed)
+        } else if p.area.is_some() {
+            Err(Status::BadState)
+        } else {
             p.area = area.take();
             ks::area_publish(slot, pager.id);
-            true
-        } else {
-            false
+            Ok(())
         }
     })
-    .unwrap_or(false);
+    .unwrap_or(Err(Status::PeerClosed));
     if let Some(a) = area.take() {
         ks::area_clear(slot);
         let _ = ks::die(mem, *a);
         mem.end();
     }
-    if !put {
-        return Err(Status::PeerClosed);
-    }
-    Ok(())
+    put
 }
 
 /// `swap_attach`'s scope job (0: none), by its handle. A frame of its own (KT13).
