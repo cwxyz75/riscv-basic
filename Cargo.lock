@@ -305,6 +305,7 @@ name = "iommucore"
 version = "0.1.0"
 dependencies = [
  "iommucore",
+ "loom",
 ]
 
 [[package]]

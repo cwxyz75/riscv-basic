@@ -425,14 +425,17 @@ fn setup_with(attach_now: bool) -> Setup {
             counts: &mut f.counts,
             fail: None,
         };
-        vecs.grant_write(ids, harts, store, mem, sim, &mut fr, v)
+        store.with_io(sim, |s| vecs.grant_write(ids, harts, s, mem, &mut fr, v))
     });
     assert!(t.is_ok(), "placed on the calling hart: open at once");
     k.iommu.lock().unwrap().sim.process_commands();
     k.wait_vector(d, K);
     let (obj, h) = k.with_obj_iommu(0, |o, i, _| {
         assert_eq!(
-            o.vecs.fenced(&mut o.ids, &mut o.harts, &mut i.store, v),
+            {
+                let Iommu { sim, store } = &mut *i;
+                store.with_io(sim, |s| o.vecs.fenced(&mut o.ids, &mut o.harts, s, v))
+            },
             Ok(true)
         );
         let (h, obj) = ipc::vector_object_create_in(
@@ -545,9 +548,9 @@ fn revoke(k: &Kernel, s: &Setup) {
         for dead in o.objs.cx().take_cleanups() {
             let KObj::Interrupt(x) = dead else { panic!() };
             let Iommu { sim, store } = i;
-            assert!(o
-                .vecs
-                .revoke_begin(store, k.mem, sim, x.vector.unwrap())
+            let vecs = &mut o.vecs;
+            assert!(store
+                .with_io(sim, |st| vecs.revoke_begin(st, k.mem, x.vector.unwrap()))
                 .is_some());
         }
     });
@@ -563,7 +566,9 @@ fn revoke(k: &Kernel, s: &Setup) {
             counts: &mut f.counts,
             fail: None,
         };
-        vecs.revoke_end(ids, harts, &mut i.store, k.mem, &mut fr, s.v)
+        i.store.with_io(&mut i.sim, |st| {
+            vecs.revoke_end(ids, harts, st, k.mem, &mut fr, s.v)
+        })
     });
     assert_eq!(r, Ok(()));
     while k.with_obj(here, |o| o.vecs.state(s.v).is_some()) {
@@ -588,7 +593,7 @@ fn move_to(k: &Kernel, s: &Setup, to: u16, early: bool) {
                 ids, vecs, harts, ..
             } = o;
             let Iommu { sim, store } = i;
-            vecs.retarget_begin(ids, harts, store, k.mem, sim, s.v)
+            store.with_io(sim, |st| vecs.retarget_begin(ids, harts, st, k.mem, s.v))
         });
         if r != Err(IoError::NotDone) {
             break r;
@@ -614,7 +619,8 @@ fn move_to(k: &Kernel, s: &Setup, to: u16, early: bool) {
     thread::yield_now();
     k.wait_vector(s.d, K);
     let f = k.with_obj_iommu(to, |o, i, _| {
-        o.vecs.fenced(&mut o.ids, &mut o.harts, &mut i.store, s.v)
+        let Iommu { sim, store } = &mut *i;
+        store.with_io(sim, |st| o.vecs.fenced(&mut o.ids, &mut o.harts, st, s.v))
     });
     assert_eq!(f, Ok(true));
 }

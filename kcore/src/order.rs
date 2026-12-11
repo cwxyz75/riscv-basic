@@ -17,13 +17,15 @@ pub enum After {
     Vmo = 1,
     /// A job's own lock (`JOB`, LGS3: one instance per job, never two held).
     Job = 2,
-    /// The IOMMU's store and registers (`ksys::iodomain::IommuAt`).
-    Iommu = 3,
-    Frame = 4,
+    /// A device domain's own lock (`IODOM`, ODV4: one per domain, never two held; the host's directory of cells, `kcore::iodomain::HostDir`).
+    Iodom = 3,
+    /// The IOMMU unit and its registers (`kcore::iodomain::UnitAt`).
+    Iommu = 4,
+    Frame = 5,
 }
 
 #[allow(dead_code)] // (the host build's tables only)
-const KINDS: usize = 5;
+const KINDS: usize = 6;
 
 #[cfg(all(feature = "std-cells", not(any(loom, shuttle))))]
 mod imp {
@@ -102,6 +104,7 @@ mod imp {
             After::As,
             After::Vmo,
             After::Job,
+            After::Iodom,
             After::Iommu,
             After::Frame,
         ];
@@ -123,6 +126,7 @@ mod imp {
             After::As,
             After::Vmo,
             After::Job,
+            After::Iodom,
             After::Iommu,
             After::Frame,
         ];
@@ -258,7 +262,7 @@ pub fn held() -> Option<After> {
 #[allow(clippy::panic)] // INVARIANT: host tests only: a lock taken under a later class is the order violation the panic reports
 pub fn check_take(c: After) {
     if let Some(h) = imp::held_after(c) {
-        panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2: AS, VMO, JOB, IOMMU, FRAME)");
+        panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2, ODV4: AS, VMO, JOB, IODOM, IOMMU, FRAME)");
     }
 }
 

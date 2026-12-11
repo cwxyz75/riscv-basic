@@ -196,7 +196,7 @@ struct LockTakes {
 }
 
 impl LockTakes {
-    const CLASSES: usize = 27;
+    const CLASSES: usize = 28;
     /// The class numbers the tests name (less one).
     const OBJ: usize = 0;
     const HT: usize = 2;
@@ -404,7 +404,7 @@ const CENSUS_OBJECT_CLEANUP: usize = rt::abi::syscall::LIMIT + 16;
 const CLASS_OBJ0: usize = 1;
 const CLASS_AIA: usize = 5;
 const CLASS_AS: usize = 11;
-const CLASS_IOMMU: usize = 20;
+const CLASS_IOMMU: usize = 21;
 
 static NOISE_STOP: AtomicU32 = AtomicU32::new(0);
 /// The rounds the noise thread has finished (each does every kind below once).
@@ -27551,6 +27551,12 @@ impl Hostile {
 
     /// One operation (0 a system call by number; 1 and 2 are gone with the two old DMA calls, AC1): the status, `a1` and `a2`.
     fn op(&self, op: u64, nr: u64, a: [u64; 6]) -> Result<(Option<S>, u64, u64), Detail> {
+        self.send(op, nr, a)?;
+        self.reply(5000)
+    }
+
+    /// Ask for one operation and do not wait for it (its answer is `reply`'s): the driver runs it while the suite goes on.
+    fn send(&self, op: u64, nr: u64, a: [u64; 6]) -> Outcome {
         let mut m = [0u8; 64];
         for (i, w) in [op, nr, a[0], a[1], a[2], a[3], a[4], a[5]]
             .iter()
@@ -27569,11 +27575,16 @@ impl Hostile {
             Some(S::Ok),
             "ask the driver"
         );
+        Ok(())
+    }
+
+    /// The answer to the operation last asked (`send`), within `wait_ms`: the status, `a1` and `a2`.
+    fn reply(&self, wait_ms: u64) -> Result<(Option<S>, u64, u64), Detail> {
         ensure_eq!(
             st(sys::object_wait(
                 self.ch,
                 sig::READABLE,
-                sys::clock_get() + 5000
+                sys::clock_get() + wait_ms
             )),
             Some(S::Ok),
             "the driver answers"
@@ -36003,6 +36014,215 @@ fn with_vector(body: impl FnOnce(&PciFn, &Domain, u64, u64) -> Outcome) -> Outco
 /// (the RTC's page), `resource_dtb` and `interrupt_create` of the RTC with its close, each round beside `census_noise()`: the `OBJ0` cell
 /// (`debug_stat` 351) of each of the ten calls' paths rises by nothing in some window (a take that is another thread's work, charged to the call it ran on, is
 /// the noise's: `census_noise` marks those paths of their own, ORG5).
+/// ODV4 (H7, H8; owner answer 3): the IOMMU unit's lock only to submit. 200 maps of 64 pages and 200 unmaps by the suite on the entropy function's domain, while a
+/// driver process (the hostile driver, `crash` mode 121, op 6) does the same on the disk's domain on another hart: the census's `IOMMU` cells of `IODOMAIN_MAP`
+/// and `IODOMAIN_UNMAP` (`debug_stat` 351) rise by no more than their entries (`debug_stat` 353): one take per call, to submit its invalidation and fence; the
+/// fence is waited for with no lock, a domain's steps under its own `IODOM`. Then a DMA through each domain: the entropy function writes random bytes into its
+/// buffer, the disk reads its sector 0 into its own.
+fn iommu_unit_lock_per_submission() -> Outcome {
+    use rt::abi::syscall as nr;
+    const ROUNDS: u64 = 200;
+    const PAGES: u64 = 64;
+    if census_cell(351, nr::IODOMAIN_MAP, CLASS_IOMMU) == u64::MAX {
+        println!("iommu_unit_lock_per_submission: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    if !pci_disks_present()? {
+        println!("iommu_unit_lock_per_submission: skipped, no device-domain test function on this machine");
+        return Ok(());
+    }
+    let _ = device_worker_idle(2000);
+    let second = Some((PCI_BLK_SLOT, PCI_BLK_ID, MBLK_AT));
+    with_functions(IOMMU_TEST_SLOT, PCI_RNG_ID, second, |res, f, g, _pa| {
+        let g = g.ok_or_else(|| msg_at(line!()))?;
+        let root = root_job()?;
+        let dj = job(root, u64::MAX, u64::MAX, u64::MAX);
+        sys::handle_close(root);
+        let dj = dj?;
+        let mut held: Vec<u64> = vec![dj];
+        let r = (|| -> Outcome {
+            ok(
+                set_io_limits(dj, 4 * PAGES, 4),
+                "the driver's job's I/O limits",
+            )?;
+            let mut make = |r: Ret, what: &str| -> Result<u64, Detail> {
+                let h = ok(r, what)?.a1 as u64;
+                held.push(h);
+                Ok(h)
+            };
+            let sup_a = make(
+                sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+                "the entropy function's domain",
+            )?;
+            let sup_b = make(
+                sys::iodomain_create(res, PCI_BLK_DID, dj),
+                "the disk's domain",
+            )?;
+            let buf_a = make(sys::vmo_create_dma_in(res, PAGES, 0), "the suite's buffer")?;
+            let buf_b = make(
+                sys::vmo_create_dma_in(res, PAGES, dj),
+                "the driver's buffer",
+            )?;
+            let rings_a = make(
+                sys::vmo_create_dma_in(res, 1, 0),
+                "the entropy function's rings",
+            )?;
+            let rings_b = make(sys::vmo_create_dma_in(res, 1, dj), "the disk's rings")?;
+            let drv_b = ok(
+                sys::handle_duplicate(
+                    sup_b,
+                    DomainRights::IO_MAP.bits()
+                        | DomainRights::IO_UNMAP.bits()
+                        | Rights::TRANSFER.0,
+                ),
+                "the driver's domain handle",
+            )?
+            .a1 as u64;
+            let vmo_b = match ok(
+                sys::handle_duplicate(
+                    buf_b,
+                    VmoRights::DMA.bits() | Rights::READ.0 | Rights::WRITE.0 | Rights::TRANSFER.0,
+                ),
+                "the driver's buffer handle",
+            ) {
+                Ok(r) => r.a1 as u64,
+                Err(e) => {
+                    sys::handle_close(drv_b);
+                    return Err(e);
+                }
+            };
+            // (the driver takes both handles, whatever happens)
+            let drv = Hostile::start(dj, &[drv_b, vmo_b])?;
+            let r = (|| -> Outcome {
+                let read = || {
+                    [
+                        census_cell(351, nr::IODOMAIN_MAP, CLASS_IOMMU),
+                        census_cell(351, nr::IODOMAIN_UNMAP, CLASS_IOMMU),
+                        census_cell(353, nr::IODOMAIN_MAP, 0),
+                        census_cell(353, nr::IODOMAIN_UNMAP, 0),
+                    ]
+                };
+                let before = read();
+                // the driver's rounds on its domain, asked now and answered after the suite's own on the other domain
+                drv.send(6, 0, [drv.hs[0], drv.hs[1], PAGES, ROUNDS, 0, 0])?;
+                for i in 0..ROUNDS {
+                    let io =
+                        ok(sys::iodomain_map(sup_a, buf_a, 0, PAGES, 3), "iodomain_map")?.a1 as u64;
+                    ensure_eq!(
+                        st(sys::iodomain_unmap(sup_a, io, PAGES)),
+                        Some(S::Ok),
+                        "round {i}: iodomain_unmap"
+                    );
+                }
+                let (s, done, _) = drv.reply(60_000)?;
+                ensure_eq!(
+                    (s, done),
+                    (Some(S::Ok), ROUNDS),
+                    "the driver's rounds (its status, the rounds done)"
+                );
+                let after = read();
+                ensure!(
+                    !after.contains(&u64::MAX),
+                    "the census went off during the test"
+                );
+                let d: [u64; 4] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+                println!(
+                    "iommu_unit_lock_per_submission: IOMMU takes on IODOMAIN_MAP {} in {} entries, on IODOMAIN_UNMAP {} in {} entries",
+                    d[0], d[2], d[1], d[3]
+                );
+                ensure!(
+                    d[2] >= 2 * ROUNDS && d[3] >= 2 * ROUNDS,
+                    "both processes' calls were counted: {d:?}"
+                );
+                ensure!(
+                    d[0] <= d[2],
+                    "IOMMU taken {} times on {} maps: more than once a map (a fence's polls or a step's take under the unit's lock)",
+                    d[0],
+                    d[2]
+                );
+                ensure!(
+                    d[1] <= d[3],
+                    "IOMMU taken {} times on {} unmaps: more than once an unmap",
+                    d[1],
+                    d[3]
+                );
+                // a DMA through each domain: the entropy function writes into the suite's buffer, the disk reads its sector 0 into the driver's
+                map_here(rings_a, RINGS_VA, 1, PF_R | PF_W)?;
+                map_here(buf_a, BUF_VA, 1, PF_R | PF_W)?;
+                map_here(rings_b, MBLK_RINGS_VA, 1, PF_R | PF_W)?;
+                map_here(buf_b, MBLK_BUF_VA, 1, PF_R | PF_W)?;
+                let r = (|| -> Outcome {
+                    for i in 0..512 {
+                        wr64(BUF_VA + 8 * i, 0);
+                        wr64(MBLK_BUF_VA + 8 * i, 0);
+                    }
+                    let ra = ok(
+                        sys::iodomain_map(sup_a, rings_a, 0, 1, 3),
+                        "map the entropy function's rings",
+                    )?
+                    .a1 as u64;
+                    let ba = ok(
+                        sys::iodomain_map(sup_a, buf_a, 0, PAGES, 3),
+                        "map the suite's buffer",
+                    )?
+                    .a1 as u64;
+                    ensure!(
+                        rng_request(f, ra, ba, 64, 2000)?,
+                        "the entropy function did not return its descriptor"
+                    );
+                    ensure!(
+                        (0..8).any(|i| rd64(BUF_VA + 8 * i) != 0),
+                        "the entropy function's write did not reach the suite's buffer through its domain"
+                    );
+                    let rb = ok(
+                        sys::iodomain_map(sup_b, rings_b, 0, 1, 3),
+                        "map the disk's rings",
+                    )?
+                    .a1 as u64;
+                    let bb = ok(
+                        sys::iodomain_map(sup_b, buf_b, 0, PAGES, 3),
+                        "map the driver's buffer",
+                    )?
+                    .a1 as u64;
+                    for (off, width, v) in mblk_request_stores(rb, bb) {
+                        match width {
+                            8 => wr64(MBLK_RINGS_VA + off, v),
+                            _ => wr16(MBLK_RINGS_VA + off, v as u16),
+                        }
+                    }
+                    let notify = mblk_up(g, rb)?;
+                    mmio_wr16(notify, 0);
+                    let t0 = sys::clock_get();
+                    while rd16(MBLK_RINGS_VA + 0x202) != 1 && sys::clock_get() < t0 + 2000 {
+                        sys::thread_yield();
+                    }
+                    ensure_eq!(
+                        rd16(MBLK_RINGS_VA + 0x202),
+                        1,
+                        "the disk returned the request"
+                    );
+                    ensure_eq!(mblk_status(), 0, "the disk's request succeeded");
+                    ensure!(
+                        mblk_sector0_at(MBLK_BUF_VA),
+                        "the disk's sector 0 did not reach the driver's buffer through its domain"
+                    );
+                    Ok(())
+                })();
+                for va in [RINGS_VA, BUF_VA, MBLK_RINGS_VA, MBLK_BUF_VA] {
+                    unmap_here(va);
+                }
+                r
+            })();
+            drv.end();
+            r
+        })();
+        for h in held.into_iter().rev() {
+            sys::handle_close(h);
+        }
+        r
+    })
+}
+
 fn device_calls_take_no_global_lock() -> Outcome {
     use rt::abi::syscall as nr;
     const WINDOWS: u32 = 3;
@@ -47857,6 +48077,10 @@ pub fn app_main() -> i32 {
         (
             "device_calls_take_no_global_lock",
             device_calls_take_no_global_lock,
+        ),
+        (
+            "iommu_unit_lock_per_submission",
+            iommu_unit_lock_per_submission,
         ),
         (
             "device_destroyers_take_no_global_lock",

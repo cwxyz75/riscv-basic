@@ -14,8 +14,17 @@ sim = []
 # fixture kernel can show that its named test fails; no real build enables them.
 fault-iommu-bare = []
 fault-msi-basic = []
+# ODV4's negative control (`tests/cmdq_seen.rs`, property and loom, must FAIL with it): the lock-free waiter reads the IOMMU's head before the
+# published count of commands pushed, and so can count commands pushed after its read of the head as retired.
+fault-cmdq-head-first = []
 
 # The integration tests need the simulator and the negative-control constructors (the simulator must be able to walk what a
 # broken kernel would write).
 [dev-dependencies]
 iommucore = { path = ".", features = ["sim", "fault-iommu-bare", "fault-msi-basic"] }
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

@@ -2,9 +2,10 @@
 //! `iodomain_unmap`, `iodomain_destroy`, `iodomain_fault_read` and `vmo_create_dma_in`, over the machine's locks (`IoEnv`).
 //!
 //! Each call is a sequence of critical sections in the order 11.2 fixes, never one held across a wait: `OBJ` (the handles, with the
-//! memory locks `VMO`, the ledger's gate and `FRAME` inside it for the hold and the charge), then `IOMMU` (with `FRAME` inside it for table frames),
-//! once per `RANGE_STEP` pages of work (OD168), then the fence waited for with **no lock held**, then `IOMMU` again (complete), then the
-//! memory locks for the release (the hold dropped, the record's frames and charge settled). `IOMMU` is never held when `VMO`, the ledger's gate or
+//! memory locks `VMO`, the ledger's gate and the frame guard inside it for the hold and the charge), then the domain's `IODOM` (ODV4: the frame guard
+//! for table frames, and the unit's `IOMMU` inside it only to submit commands), once per `RANGE_STEP` pages of work (OD168), then the fence waited for
+//! with **no lock held** (a look at `PUSHED` and the IOMMU's head: `IoEnv::fence_seen`), then `IODOM` again (complete), then the memory locks for
+//! the release (the hold dropped, the record's frames and charge settled). Neither `IODOM` nor `IOMMU` is held when `VMO`, the ledger's gate or
 //! `OBJ` is taken. The kernel and the host tests (`ksys/tests/iodomain_calls.rs`, with the simulated IOMMU) run the same code.
 
 use crate::Handles;
@@ -20,8 +21,8 @@ use kcore::frame::{FrameDb, Pfn};
 use kcore::handle::HandleTable;
 use kcore::hview::Lookup;
 use kcore::iodomain::{
-    self as iod, Destroying, DomainId, Fence, IoDomains, IoError, IoFrames, MapFailed, MapStep,
-    Mapped, Pending, Record, Released, Ticket, UnmapStep, RANGE_STEP,
+    self as iod, Destroying, DomDir, DomainId, Fence, Io, IoDomains, IoError, IoFrames, MapFailed,
+    MapStep, Mapped, Pending, Record, Released, Ticket, UnmapStep, RANGE_STEP,
 };
 use kcore::iovec::{Attached, Harts, MoveError, Moved, RState, Vectors};
 use kcore::ipc::hot;
@@ -67,6 +68,8 @@ pub trait IoEnv {
     type P: PhysMem64;
     /// The IOMMU's registers.
     type R: Regs;
+    /// The directory of the domains' cells (ODV4: each cell's `IODOM` lock).
+    type D: DomDir;
     /// A section over the call's objects (each under its own lock, taken as `f` reaches it) and the memory locks, `VMO`, the ledger's gate and `FRAME`, as `f` reaches
     /// them: **no `OBJ0`, no `HT` held** (a handle is made in [`IoEnv::create`]'s stretch of `HT`). `None` (and `f` not run) when there is no caller (the device
     /// worker's environment: BAD_STATE).
@@ -91,21 +94,30 @@ pub trait IoEnv {
     /// Close the caller's handle `h` if it still names `obj` (a grant's object the attach refused, P14 (ii) step 3): a stretch of the caller's `HT` of its own,
     /// the close's path (`handle_close`'s, no `OBJ0`). A handle that is gone, or that a sibling thread's close and a new object reused, is left alone.
     fn close_new(&mut self, h: Handle, obj: kcore::object::ObjId);
-    /// `obj`, with `IOMMU` taken at the first reach of `f`'s [`IommuAt`] (no memory lock: the fault signal is changed in the same section as the ring,
-    /// 7.4). An object is taken before `IOMMU` or after it is let go (OSP4 part 2: the object locks come before it). `None` as `obj`.
+    /// `obj`, with the store's steps ([`Io`]: each takes its domain's `IODOM`, and `IOMMU` inside it only to submit, and lets them go) for `f` (no memory lock:
+    /// the fault signal is changed in the same section as the ring, 7.4). An object is taken before a step or after it (OSP4 part 2: the object locks come
+    /// before `IODOM` and `IOMMU`). `None` as `obj`.
     fn obj_iommu<T>(
         &mut self,
-        f: impl FnOnce(&mut View<'_, KObj>, &dyn Lookup, &Self::P, &mut dyn IommuAt<Self::R>) -> T,
+        f: impl FnOnce(&mut View<'_, KObj>, &dyn Lookup, &Self::P, &mut Io<'_, Self::D, Self::R>) -> T,
     ) -> Option<T>;
     /// The memory locks (a VMO family's, the ledger's gate and `FRAME`, as `f` reaches them: T305 B).
     fn mem<T>(&mut self, f: impl FnOnce(&mut dyn MemAccess<Self::M>, &Self::P) -> T) -> T;
     /// `FRAME` only.
     fn frame<T>(&mut self, f: impl FnOnce(&mut FrameDb, &mut Self::M, &Self::P) -> T) -> T;
-    /// `IOMMU`, then `FRAME` inside it (table frames).
+    /// The store's steps (ODV4): each method of [`Io`] is one hold of its domain's `IODOM`, with `IOMMU` taken inside it only to submit (or for the unit's own
+    /// state), or one hold of `IOMMU` alone for a unit step; nothing is held between two. The frame guard (table frames) for the section.
     fn iommu<T>(
         &mut self,
-        f: impl FnOnce(&mut IoDomains, &Self::P, &mut Self::R, &mut FrameDb) -> T,
+        f: impl FnOnce(&mut Io<'_, Self::D, Self::R>, &Self::P, &mut FrameDb) -> T,
     ) -> T;
+    /// A look at fence `t` with **no lock** (ODV4, IOMMU-SPEC 6.4: `IoShared::fence_look` over `PUSHED`, then `cqh` and `cqcsr`).
+    fn fence_seen(&mut self, t: Ticket) -> Fence;
+    /// The command queue's progress, read with no lock: (`PUSHED`, `cqh`). A full queue is tried again only after it moved.
+    fn cq_stamp(&mut self) -> (u64, u32);
+    /// May a grant's or a move's step of route `v` go on, as the route's and the identities' words say with **no lock** (ODV4:
+    /// `kcore::iovec::RouteWords::aim_ready`; `idle`: and no other move of it is in flight)? True on a machine without interrupt identities.
+    fn aim_ready(&self, v: VectorRef, idle: bool) -> bool;
     /// Is `device_id` one the tree's `iommu-map` covers (4.2)?
     fn device_ok(&self, device_id: u64) -> bool;
     /// Has the caller's process been told to end (`process_kill`, a fault in a sibling thread; the kernel's `killed` word, read with no lock)? A call that has made something
@@ -125,11 +137,11 @@ pub trait IoEnv {
     /// `OBJ` with the interrupt side, and the ledger's gate around each charge or credit (`IrqCtx::jobs`, IOMMU7). `None` (and `f` not run) on a machine
     /// without interrupt identities.
     fn irq<T>(&mut self, f: impl FnOnce(IrqCtx<'_>, &Self::P) -> T) -> Option<T>;
-    /// `irq`, with `IOMMU` and `FRAME` inside it (an interrupt file's frame) taken at the first reach of `f`'s [`IommuAt`]. An object or a charge is taken
-    /// before `IOMMU` or after it is let go (OSP4 part 2: `OBJ` and the ledger's gate come before `IOMMU`).
+    /// `irq`, with the store's steps ([`Io`]: `AIA`, then a domain's `IODOM`, then `IOMMU` inside it to submit) and the frame guard (an interrupt file's
+    /// frame) taken at the first reach of `f`'s [`FramesAt`]. A charge is taken with the frame guard let go (OSP4 part 2: the ledger's gate before it).
     fn irq_iommu<T>(
         &mut self,
-        f: impl FnOnce(IrqCtx<'_>, &Self::P, &mut dyn IommuAt<Self::R>) -> T,
+        f: impl FnOnce(IrqCtx<'_>, &Self::P, &mut Io<'_, Self::D, Self::R>, &mut dyn FramesAt) -> T,
     ) -> Option<T>;
     /// Deferred work is pending for the device worker (a destruction begun, a vector revoked or placed again, a retire that ended a route): queue its item and
     /// kick it. Legal in any context, takes no lock and allocates nothing (ODV1, `deferred::DEVICE`).
@@ -151,12 +163,12 @@ pub trait IoEnv {
     fn terminated(&mut self, tag: [u64; 2]);
 }
 
-/// The IOMMU's state for a section of [`IoEnv::obj_iommu`] or [`IoEnv::irq_iommu`]: `IOMMU`, then `FRAME` inside it, taken at the first [`IommuAt::get`] and
-/// let go by [`IommuAt::let_go`] (a later reach takes them again) or at the section's end. An object lock or the ledger's gate is never taken while they are held.
-pub trait IommuAt<R: Regs> {
-    /// The domain store, the registers and the frame database, taken if they are not held.
-    fn get(&mut self) -> (&mut IoDomains, &mut R, &mut FrameDb);
-    /// Let `FRAME` and `IOMMU` go, if they are held.
+/// The frame guard for a section of [`IoEnv::irq_iommu`]: taken at the first [`FramesAt::db`] and let go by [`FramesAt::let_go`] (a later reach takes it
+/// again) or at the section's end. The ledger's gate is never taken while it is held.
+pub trait FramesAt {
+    /// The frame database, its guard taken if it is not held.
+    fn db(&mut self) -> &mut FrameDb;
+    /// Let the guard go, if it is held.
     fn let_go(&mut self);
 }
 
@@ -339,30 +351,30 @@ enum Waiter {
 }
 
 impl Waiter {
-    fn look<P: PhysMem64, R: Regs>(&mut self, s: &mut IoDomains, mem: &P, regs: &mut R) -> Fence {
-        if let Waiter::Vector(d, k, t) = self {
-            // (the store's ticket for the vector: none when it waits for no fence any more, a destruction's fence covering it)
-            match s.vector_ticket(*d, *k) {
-                None => return Fence::Done,
-                Some(cur) => *t = cur,
-            }
-        }
-        let t = match self {
+    /// The ticket it waits for.
+    fn ticket(&self) -> Ticket {
+        match self {
             Waiter::Create(_, t) => *t,
             Waiter::Map(_, m) => m.ticket,
             Waiter::Unmap(p) => p.ticket(),
             Waiter::Destroy(x) => x.ticket(),
             Waiter::Vector(_, _, t) => *t,
-        };
-        match s.poll(regs, t) {
-            Fence::Unqueued => match self {
-                Waiter::Create(d, t) => s.requeue_create(mem, regs, *d, t),
-                Waiter::Map(d, m) => s.requeue_map(mem, regs, *d, m),
-                Waiter::Unmap(p) => s.requeue_unmap(mem, regs, p),
-                Waiter::Destroy(x) => s.requeue_destroy(mem, regs, x),
-                Waiter::Vector(d, k, t) => s.requeue_vector(mem, regs, *d, *k, t),
-            },
-            f => f,
+        }
+    }
+
+    /// Its commands queued again (an `Unqueued` ticket: the queue was full), one hold of its domain's `IODOM` with `IOMMU` inside: `Waiting` with the new
+    /// ticket, `Unqueued` if the queue is still full, `Done` if nothing is left to wait for.
+    fn requeue<D: DomDir, R: Regs, P: PhysMem64>(
+        &mut self,
+        s: &mut Io<'_, D, R>,
+        mem: &P,
+    ) -> Fence {
+        match self {
+            Waiter::Create(d, t) => s.requeue_create(mem, *d, t),
+            Waiter::Map(d, m) => s.requeue_map(mem, *d, m),
+            Waiter::Unmap(p) => s.requeue_unmap(mem, p),
+            Waiter::Destroy(x) => s.requeue_destroy(mem, x),
+            Waiter::Vector(d, k, t) => s.requeue_vector(mem, *d, *k, t),
         }
     }
 
@@ -376,21 +388,38 @@ impl Waiter {
     }
 }
 
-/// Wait for a fence with no lock held, bounded by `IOMMU_FENCE_BOUND` (6.4); false if it did not complete (counted and reported: the
-/// caller leaks what it guarded). A full queue is not a failure: the commands are queued again within the same bound.
+/// Wait for a fence with **no lock** (ODV4: `IoEnv::fence_seen`, a look at `PUSHED` and `cqh`), bounded by `IOMMU_FENCE_BOUND` (6.4); false if it did not
+/// complete (counted and reported: the caller leaks what it guarded). A full queue is not a failure: the commands are queued again within the same bound,
+/// under the domain's lock and `IOMMU`, but only after `PUSHED` or `cqh` moved since the last try (room appears only when the IOMMU consumed something), so a
+/// full queue costs one take per command the IOMMU retires, not one per look.
 fn wait<E: IoEnv>(e: &mut E, w: &mut Waiter) -> bool {
     let t0 = e.now();
     let bound = e.fence_bound();
+    let mut tried: Option<(u64, u32)> = None;
     loop {
         // (the clock is read before the look: a thread held off between the look and the clock does not time out a fence that completed)
         let expired = e.now().wrapping_sub(t0) > bound;
-        let f = e.iommu(|s, mem, regs, _| w.look(s, mem, regs));
+        // (the negative control of the lock counts, `iodomain_calls`: each look under the unit's lock again, as before ODV4)
+        #[cfg(feature = "fault-fence-look-locked")]
+        let _ = e.iommu(|s, _, _| s.poll(w.ticket()));
+        let f = match e.fence_seen(w.ticket()) {
+            Fence::Unqueued => {
+                let stamp = e.cq_stamp();
+                if tried == Some(stamp) {
+                    Fence::Unqueued
+                } else {
+                    tried = Some(stamp);
+                    e.iommu(|s, mem, _| w.requeue(s, mem))
+                }
+            }
+            f => f,
+        };
         match f {
             Fence::Done => return true,
             Fence::Waiting | Fence::Unqueued if !expired => e.relax(),
             _ => {
                 let d = w.domain();
-                let device = e.iommu(|s, _, _, _| s.device_of(d));
+                let device = e.iommu(|s, _, _| s.device_of(d));
                 e.fence_timeout(device);
                 return false;
             }
@@ -485,47 +514,12 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
     let mut w = Waiter::Destroy(x);
     if !wait(e, &mut w) {
         let Waiter::Destroy(x) = w else { return };
-        // (IO8: the domain's vectors are leaked with it: their identities are never retired, an entry may stay cached)
-        let abandoned = e.irq_iommu(|c, mem, io| {
-            let (s, _, _) = io.get();
-            let tag = s.tag_of(x.domain());
-            if s.destroy_abandon(&x) {
-                c.vecs.domain_leaked(mem, x.domain());
-                return tag;
-            }
-            None
-        });
-        // (an abandoned destruction is ended all the same: nothing more will be done for it, and no route of it is left to wait for)
-        if let Some(Some(tag)) = abandoned {
-            ended(e, x.domain(), tag);
-        }
+        destroy_leak(e, &x);
         return;
     }
     let Waiter::Destroy(x) = w else { return };
-    // 10.6 step 4: the fence is done, so no entry of the domain names an identity any more, cached or not: the vectors' routes end and
-    // their identities are retired (OBJ), before the store hands the files over to be freed (IOMMU)
-    let det = match e.irq_iommu(|c, mem, io| {
-        let (s, _, _) = io.get();
-        let tag = s.tag_of(x.domain());
-        if s.destroy_done(&x) {
-            c.vecs.domain_gone(c.ids, c.harts, x.domain());
-        }
-        (tag, s.destroy_complete(mem, &x))
-    }) {
-        Some(d) => d,
-        None => e.iommu(|s, mem, _, _| (s.tag_of(x.domain()), s.destroy_complete(mem, &x))),
-    };
-    let (tag, det) = det;
-    let mut det = match det {
-        Ok(Some(d)) => d,
-        Ok(None) => return, // (another thread completed or abandoned it)
-        Err(_) => {
-            // (the store could not complete it: nothing more will be done for it; ended all the same, so no waiter sleeps for ever on a claimed domain)
-            if let Some(tag) = tag {
-                ended(e, x.domain(), tag);
-            }
-            return;
-        }
+    let Some(mut det) = destroy_detach(e, &x) else {
+        return;
     };
     // (a notice or an acknowledgement that read a route's word before the routes ended is still inside its file operation: the files are freed after it, ODV2)
     wait_readers_gone(e);
@@ -553,11 +547,57 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
         jobs.credit_own(Own::Io, files);
         strays
     });
-    e.iommu(|s, _, _, _| {
-        s.count_strays(strays);
-        s.destroy_released()
+    // (atomics: no lock)
+    e.iommu(|s, _, _| {
+        s.sh.count_strays(strays);
+        s.sh.destroy_released()
     });
     ended(e, x.domain(), tag);
+}
+
+/// A destruction whose fence did not complete (6.4): the domain is leaked with its vectors (IO8: their identities are never retired, an entry may stay
+/// cached), and it is ended all the same: nothing more will be done for it, and no route of it is left to wait for. A frame of its own (KT13).
+#[inline(never)]
+fn destroy_leak<E: IoEnv>(e: &mut E, x: &Destroying) {
+    let abandoned = e.irq_iommu(|c, mem, s, _| {
+        let tag = s.tag_of(x.domain());
+        if s.destroy_abandon(x) {
+            c.vecs.domain_leaked(mem, x.domain());
+            return tag;
+        }
+        None
+    });
+    if let Some(Some(tag)) = abandoned {
+        ended(e, x.domain(), tag);
+    }
+}
+
+/// 10.6 step 4, once the destruction's fence is done (no entry of the domain names an identity any more, cached or not): the domain leaves its slot (one hold of
+/// its `IODOM`, with `IOMMU` once inside it for the soft-context id, the slot and the index) and the vectors' routes end and their identities are retired, in the
+/// same section of `AIA`, before the files are freed. `None`: another thread completed or abandoned it, or the store could not (then it is ended all the same,
+/// so no waiter sleeps for ever on a claimed domain). A frame of its own (KT13).
+#[inline(never)]
+fn destroy_detach<E: IoEnv>(e: &mut E, x: &Destroying) -> Option<iod::Detached> {
+    let t = match e.irq_iommu(|c, _, s, _| {
+        let t = s.destroy_take(x);
+        if matches!(t, Ok(Some(_))) {
+            c.vecs.domain_gone(c.ids, c.harts, x.domain());
+        }
+        t
+    }) {
+        Some(t) => t,
+        None => e.iommu(|s, _, _| s.destroy_take(x)),
+    };
+    match t {
+        Ok(Some((d, _))) => Some(d),
+        Ok(None) => None,
+        Err(_) => {
+            if let Some(tag) = e.iommu(|s, _, _| s.tag_of(x.domain())) {
+                ended(e, x.domain(), tag);
+            }
+            None
+        }
+    }
 }
 
 /// The domain's destruction is over on the store's side (ODV1, IOMMU-SPEC 4.1 `TERMINATED`): when no vector of it is left to retire and credit, its object is
@@ -581,11 +621,7 @@ fn raise_terminated<E: IoEnv>(e: &mut E, tag: [u64; 2]) {
 
 /// Destroy a domain now and wait for it (a create that cannot finish).
 fn destroy_now<E: IoEnv>(e: &mut E, d: DomainId) {
-    if let Some(x) = e.iommu(|s, mem, regs, _| {
-        let x = s.destroy(mem, regs, d)?;
-        s.claim(d);
-        Some(x)
-    }) {
+    if let Some(x) = e.iommu(|s, mem, _| s.destroy(mem, d, true)) {
         finish_destroy(e, x);
     }
 }
@@ -595,7 +631,7 @@ fn destroy_now<E: IoEnv>(e: &mut E, d: DomainId) {
 fn drain_destructions<E: IoEnv>(e: &mut E, max: usize) -> usize {
     let mut n = 0;
     while n < max {
-        let Some(x) = e.iommu(|s, _, _, _| s.next_detaching()) else {
+        let Some(x) = e.iommu(|s, _, _| s.next_detaching()) else {
             break;
         };
         finish_destroy(e, x);
@@ -604,16 +640,15 @@ fn drain_destructions<E: IoEnv>(e: &mut E, max: usize) -> usize {
     n
 }
 
-/// The last handle of a device domain went (`needs_cleanup`, under `OBJ`; may run inside another call's critical section): 6.3 step 1,
-/// which allocates nothing and does not wait. The caller drops the object's use of its job and queues the device worker's item, which
-/// completes it (ODV1: nothing waits for it on any call's tail).
-pub fn iodomain_closed<P: PhysMem64, R: Regs>(
-    s: &mut IoDomains,
+/// The last handle of a device domain went (`needs_cleanup`, under `OBJ`; may run inside another call's critical section): 6.3 step 1 (one hold of the domain's
+/// `IODOM`, `IOMMU` inside it once), which allocates nothing and does not wait. The caller drops the object's use of its job and queues the device worker's item,
+/// which completes it (ODV1: nothing waits for it on any call's tail).
+pub fn iodomain_closed<D: DomDir, P: PhysMem64, R: Regs>(
+    s: &mut Io<'_, D, R>,
     mem: &P,
-    regs: &mut R,
     domain: u64,
 ) {
-    let _ = s.destroy(mem, regs, DomainId::from_raw(domain));
+    let _ = s.destroy(mem, DomainId::from_raw(domain), false);
 }
 
 /// [`IoEnv::create`]'s one implementation (the kernel's environment, its `interrupt_create` and `resource_dtb`, and the host's run it): the room made **before any
@@ -723,12 +758,12 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
             break r;
         }
         // (a BAD_STATE is of the device's own slot: gone since is a retry, detaching a wait, attached final, whatever else ends elsewhere)
-        let (store_waits, slot_gone) = e.iommu(|st, _, _, _| match s {
+        let (store_waits, slot_gone) = e.iommu(|st, _, _| match s {
             Status::BadState => (
                 device.is_some_and(|d| st.destroying_on(d)),
                 device.is_some_and(|d| st.domain_of(d).is_none()),
             ),
-            _ => (st.unfinished(), false),
+            _ => (st.sh.unfinished(), false),
         });
         if store_waits {
             // (a destruction of the device's own slot is finite: no bound. A quota or a memory refusal waits for any destruction in progress, which another job's churn can
@@ -775,15 +810,29 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     r
 }
 
-/// `made` is set once the store made the domain: a refusal after is the create's own failure.
-fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, made_one: &mut bool) -> Reply {
-    let job = payer.job();
-    let Ok(device) = u32::try_from(a[1]) else {
-        return err(Status::InvalidArgs);
+/// `create_in`'s first hold and its charge (P10): the device reserved in the unit's first hold (a second create for it is refused there and the later holds
+/// cannot lose it; the device's state is answered before the charge), then the domain's charge to `job`; on a refusal of the charge the reservation is given
+/// back. The directory pages the reservation's look freed, as the net of single frames. A frame of its own (KT13).
+#[inline(never)]
+fn create_reserve<E: IoEnv>(
+    e: &mut E,
+    device: u32,
+    job: JobId,
+) -> Result<(iod::Reserved, i64), Reply> {
+    let (reserved, net0) = e.iommu(|s, mem, db| {
+        let mut f = DbFrames { db, mem };
+        let mut c = Counted::new(&mut f, u64::MAX);
+        let r = s.create_reserve(mem, &mut c, device);
+        (r, c.net)
+    });
+    let reserved = match reserved {
+        Ok(r) => r,
+        Err(x) => {
+            // (a directory page freed by the reservation's look at the dead ones)
+            e.mem(|m, _| settle_own_io(m.jobs(), 0, net0));
+            return Err(err(io_status(x)));
+        }
     };
-    if e.iommu(|s, _, _, _| s.domain_of(device).is_some()) {
-        return err(Status::BadState);
-    }
     if let Err(x) = e.mem(|m, _| {
         let jobs = m.jobs();
         iod::charge_create(jobs, job)?;
@@ -794,24 +843,52 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, made_one: &mut bool
         }
         Ok(())
     }) {
-        return err(x.status());
+        e.iommu(|s, _, _| s.create_undo(reserved));
+        e.mem(|m, _| settle_own_io(m.jobs(), 0, net0));
+        return Err(err(x.status()));
     }
-    let (made, net) = e.iommu(|s, mem, regs, db| {
+    Ok((reserved, net0))
+}
+
+/// `create_in`'s store steps: the reservation and the charge (`create_reserve`), then the domain made and attached (`Io::create_finish`), and the kernel's own
+/// IOMMU charge settled. `made` is set once the store made the domain. A frame of its own (KT13).
+#[inline(never)]
+fn create_store<E: IoEnv>(
+    e: &mut E,
+    device: u32,
+    job: JobId,
+    made_one: &mut bool,
+) -> Result<(DomainId, Ticket), Reply> {
+    let (reserved, net0) = create_reserve(e, device, job)?;
+    let (made, net) = e.iommu(|s, mem, db| {
         let mut f = DbFrames { db, mem };
         let mut c = Counted::new(&mut f, u64::MAX);
-        let made = s.create(mem, regs, &mut c, device, job);
+        let made = s.create_finish(mem, &mut c, reserved, job);
         (made, c.net)
     });
+    let net = net.saturating_add(net0);
     *made_one = made.is_ok();
     // (a made domain holds its MSI table, which its job pays for: the rest of what the store kept is directory pages)
     let msi = i64::from(made.is_ok());
     e.mem(|m, _| settle_own_io(m.jobs(), DIR_PREPAY, net.saturating_sub(msi)));
-    let (d, t) = match made {
-        Ok(x) => x,
+    match made {
+        Ok(x) => Ok(x),
         Err(x) => {
             e.mem(|m, _| iod::uncharge_create(m.jobs(), job));
-            return err(io_status(x));
+            Err(err(io_status(x)))
         }
+    }
+}
+
+/// `made` is set once the store made the domain: a refusal after is the create's own failure.
+fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, made_one: &mut bool) -> Reply {
+    let job = payer.job();
+    let Ok(device) = u32::try_from(a[1]) else {
+        return err(Status::InvalidArgs);
+    };
+    let (d, t) = match create_store(e, device, job, made_one) {
+        Ok(x) => x,
+        Err(r) => return r,
     };
     // (from here the domain's record holds the charge and its use of the job: its destruction gives them back)
     if !wait(e, &mut Waiter::Create(d, t)) {
@@ -827,11 +904,8 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, made_one: &mut bool
         Ok((h, obj)) => {
             // (the tag and the signal in one section, OBJ then IOMMU: a fault the device took between the attach and here is in the
             // ring with no object named, and raises DEVICE_FAULT now, 7.4)
-            let _ = e.obj_iommu(|v, _, _, io| {
-                let (s, _, _) = io.get();
-                s.set_tag(d, obj.to_words());
-                let seq = s.fault_seq(d);
-                io.let_go();
+            let _ = e.obj_iommu(|v, _, _, s| {
+                let seq = s.tag_fault_seq(d, obj.to_words());
                 if seq > 0 {
                     kcore::ipc_dev::iodomain_fault_added(v, obj, seq);
                 }
@@ -1001,7 +1075,7 @@ fn map_in<E: IoEnv>(
         undo_hold(e, (vmo, first, pages), charge);
         return err(Status::NoMemory);
     };
-    let cur = match e.iommu(|s, _, _, _| s.map_begin(d, rec)) {
+    let cur = match e.iommu(|s, _, _| s.map_begin(d, rec)) {
         Ok(c) => c,
         Err(f) => {
             let s = match f {
@@ -1049,7 +1123,7 @@ fn map_one<E: IoEnv>(e: &mut E, vmo: u64, cur: iod::MapCursor) -> MapStep {
     let mut buf = [0 as Pfn; RANGE_STEP as usize];
     let n = next_frames(e, vmo, &cur, &mut buf);
     let frames = buf.get(..n).unwrap_or(&[]);
-    e.iommu(|s, mem, regs, db| s.map_step(mem, regs, &mut DbFrames { db, mem }, cur, frames))
+    e.iommu(|s, mem, db| s.map_step(mem, &mut DbFrames { db, mem }, cur, frames))
 }
 
 /// The frames `map_one`'s step writes, read under `VMO` into `buf`: how many.
@@ -1126,10 +1200,10 @@ fn settle_pending<E: IoEnv>(e: &mut E, p: Pending) {
     let done = wait(e, &mut w);
     let Waiter::Unmap(p) = w else { return };
     if !done {
-        e.iommu(|s, _, _, _| s.abandon(&p));
+        e.iommu(|s, _, _| s.abandon(&p));
         return;
     }
-    if let Ok(Some(rel)) = e.iommu(|s, _, _, _| s.complete(&p)) {
+    if let Ok(Some(rel)) = e.iommu(|s, _, _| s.complete(&p)) {
         release(e, rel);
     }
 }
@@ -1162,9 +1236,9 @@ pub fn iodomain_unmap<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
 }
 
 fn unmap_in<E: IoEnv>(e: &mut E, d: DomainId, io_address: u64, pages: u64) -> Result<(), IoError> {
-    let mut u = e.iommu(|s, _, _, _| s.unmap_begin(d, io_address, pages))?;
+    let mut u = e.iommu(|s, _, _| s.unmap_begin(d, io_address, pages))?;
     loop {
-        match e.iommu(|s, mem, regs, _| s.unmap_step(mem, regs, u)) {
+        match e.iommu(|s, mem, _| s.unmap_step(mem, u)) {
             UnmapStep::More(n) => {
                 u = n;
                 e.relax(); // (between steps, with no lock held: OD168)
@@ -1200,16 +1274,13 @@ pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     };
     if let Some(d) = d {
         let dom = DomainId::from_raw(d.domain);
-        let started = e.iommu(|s, mem, regs, _| {
+        let started = e.iommu(|s, mem, _| {
             // (the object's name, set here as `iodomain_create` sets it: a sibling thread that destroys the new handle before the create's own `set_tag` ran must still raise
             // TERMINATED on this object when the destruction is over)
             s.set_tag(dom, d.obj.to_words());
-            let x = s.destroy(mem, regs, dom);
-            // (this call finishes the destruction itself: the device worker's drain leaves it alone, so the mappings are released when the call returns)
-            if x.is_some() {
-                s.claim(dom);
-            }
-            x
+            // (this call finishes the destruction itself, claimed in the same hold: the device worker's drain leaves it alone, so the mappings are released when the
+            // call returns)
+            s.destroy(mem, dom, true)
         });
         if let Some(x) = started {
             finish_destroy(e, x);
@@ -1227,16 +1298,14 @@ pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
 /// change in one section (OBJ, then IOMMU), so a fault stored meanwhile is never hidden.
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_fault_read<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
-    e.obj_iommu(|v, handles, _, io| -> Reply {
+    e.obj_iommu(|v, handles, _, store| -> Reply {
         let d = kcore::ipc_dev::iodomain_of(v, handles, Handle(a[0]), Rights::INSPECT)
             .map_err(|x| (x, None, None))?;
         let dom = DomainId::from_raw(d.domain);
-        let (store, _, _) = io.get();
-        let read = store.fault_read(dom).ok().flatten();
-        // (the records ever added, in the same take of `IOMMU` as the look at the ring: the clear below does not pass a raise that came after it, P11)
-        let seen = read.map_or_else(|| store.fault_seq(dom), |r| r.seen);
+        // (the records ever added, in the same take of the domain's `IODOM` as the look at the ring: the clear below does not pass a raise that came after it,
+        // P11; no `IOMMU`)
+        let (read, seen) = store.fault_read_seen(dom);
         let more = read.is_some_and(|r| r.more);
-        io.let_go();
         kcore::ipc_dev::iodomain_fault_read_done(v, d.obj, more, seen);
         let Some(r) = read else {
             return err(Status::ShouldWait);
@@ -1464,19 +1533,24 @@ pub fn vmo_create_physical<E: IoEnv>(e: &mut E, windows: &[(u64, u64)], a: [u64;
 
 /// Wait for a vector's fence with no lock held; false if it did not complete (counted and reported).
 fn wait_vector<E: IoEnv>(e: &mut E, d: DomainId, index: u16) -> bool {
-    let Some(t) = e.iommu(|s, _, _, _| s.vector_ticket(d, index)) else {
+    let Some(t) = e.iommu(|s, _, _| s.vector_ticket(d, index)) else {
         return true; // (it waits for no fence: a destruction's covers it)
     };
     wait(e, &mut Waiter::Vector(d, index, t))
 }
 
-/// Wait (no lock held, `relax` between looks, at most a fence bound) until `ready` says the step can go on; false on the bound.
-fn wait_until<E: IoEnv>(e: &mut E, mut ready: impl FnMut(&mut E) -> bool) -> bool {
+/// Wait (no lock held, `relax` between looks, at most a fence bound) until `ready` says the step can go on; false on the bound. ODV4: `look` first, with no
+/// lock (the route's and the identities' words: `IoEnv::aim_ready`), and `ready`, which takes its locks, only when the look says the step can go on.
+fn wait_until<E: IoEnv>(
+    e: &mut E,
+    look: impl Fn(&E) -> bool,
+    mut ready: impl FnMut(&mut E) -> bool,
+) -> bool {
     let t0 = e.now();
     let bound = e.fence_bound();
     loop {
         let expired = e.now().wrapping_sub(t0) > bound;
-        if ready(e) {
+        if look(e) && ready(e) {
             return true;
         }
         if expired {
@@ -1496,9 +1570,9 @@ fn grant_domain(c: &mut IrqCtx<'_>, h: u64) -> Result<ipc::IoDomainRef, Status> 
 
 /// The grant's first section, under `OBJ` and `IOMMU` (a frame of its own: KT13): the domain, its vector index, the charge and the route's beginning.
 #[inline(never)]
-fn grant_begin_in(
+fn grant_begin_in<D: DomDir, R: Regs>(
     mut c: IrqCtx<'_>,
-    io: &mut dyn IommuAt<impl Regs>,
+    s: &mut Io<'_, D, R>,
     a: [u64; 6],
     index: u64,
 ) -> Result<(VectorRef, DomainId, u16, Payer), Status> {
@@ -1508,8 +1582,8 @@ fn grant_begin_in(
         .filter(|&k| u64::from(k) < iod::IO_VECTOR_PAGES)
         .ok_or(Status::InvalidArgs)?;
     let dom = DomainId::from_raw(d.domain);
-    let free = io.get().0.vector_state(dom, k) == Some(iod::VectorState::Free);
-    io.let_go(); // (the charge's gate comes before `IOMMU`)
+    // (one hold of the domain's `IODOM`, let go before the charge's gate: no `IOMMU`)
+    let free = s.vector_state(dom, k) == Some(iod::VectorState::Free);
     if d.destroyed || !free {
         return Err(Status::BadState);
     }
@@ -1550,7 +1624,7 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let begun = loop {
         let seen = e.device_completions();
         let r = e
-            .irq_iommu(|c, _, io| grant_begin_in(c, io, a, index))
+            .irq_iommu(|c, _, s, _| grant_begin_in(c, s, a, index))
             .unwrap_or(Err(Status::NotSupported));
         let refused = matches!(r, Err(Status::Quota | Status::NoMemory)) && tries < GRANT_RETRIES;
         // (the work a refusal waits for may end between the refusal and the look: a completion since `seen` says the refusal was of a state that is gone)
@@ -1619,10 +1693,10 @@ fn grant_in<E: IoEnv>(e: &mut E, v: VectorRef, d: DomainId, k: u16, payer: Payer
     }
     if !wait_vector(e, d, k) {
         // 6.4: the vector is leaked (IO8) and the call is NO_MEMORY
-        let _ = e.irq_iommu(|c, mem, io| c.vecs.abandon(io.get().0, mem, v));
+        let _ = e.irq_iommu(|c, mem, s, _| c.vecs.abandon(s, mem, v));
         return err(Status::NoMemory);
     }
-    let live = e.irq_iommu(|c, _, io| c.vecs.fenced(c.ids, c.harts, io.get().0, v));
+    let live = e.irq_iommu(|c, _, s, _| c.vecs.fenced(c.ids, c.harts, s, v));
     if live != Some(Ok(true)) {
         // (the domain's destruction began meanwhile: it ends the route after its own fence, 10.6)
         return err(Status::BadState);
@@ -1637,35 +1711,36 @@ fn grant_written<E: IoEnv>(
     v: VectorRef,
     written: &mut Option<Result<Ticket, IoError>>,
 ) -> bool {
-    wait_until(e, |e| {
-        let w = e.irq_iommu(|c, mem, io| {
-            // (a file frame, the first grant of its group of eight, only if the commit has room for it: T255. It is **prepaid** here, the ledger's gate before
-            // `IOMMU`, and settled after: the ledger is let go between the two, and another hart's fault could take the last commit meanwhile,
-            // OSP4 part 2 review M2)
-            let room = u64::from(c.jobs.at(|j| j.charge_own(Own::Io, 1).is_ok()));
-            let (s, regs, db) = io.get();
-            let mut f = DbFrames { db, mem };
-            let mut k = Counted::new(&mut f, room);
-            let r = c
-                .vecs
-                .grant_write(c.ids, &*c.harts, s, mem, regs, &mut k, v);
-            let net = k.net;
-            io.let_go();
-            c.jobs.at(|j| settle_own_io(j, room, net));
-            r
-        });
-        match w {
-            Some(Err(IoError::NotDone)) => false,
-            Some(x) => {
-                *written = Some(x);
-                true
+    wait_until(
+        e,
+        |e| e.aim_ready(v, false),
+        |e| {
+            let w = e.irq_iommu(|c, mem, s, fr| {
+                // (a file frame, the first grant of its group of eight, only if the commit has room for it: T255. It is **prepaid** here, the ledger's gate before
+                // the frame guard and the domain's lock, and settled after: the ledger is let go between the two, and another hart's fault could take the last
+                // commit meanwhile, OSP4 part 2 review M2)
+                let room = u64::from(c.jobs.at(|j| j.charge_own(Own::Io, 1).is_ok()));
+                let mut f = DbFrames { db: fr.db(), mem };
+                let mut k = Counted::new(&mut f, room);
+                let r = c.vecs.grant_write(c.ids, &*c.harts, s, mem, &mut k, v);
+                let net = k.net;
+                fr.let_go();
+                c.jobs.at(|j| settle_own_io(j, room, net));
+                r
+            });
+            match w {
+                Some(Err(IoError::NotDone)) => false,
+                Some(x) => {
+                    *written = Some(x);
+                    true
+                }
+                None => {
+                    *written = Some(Err(IoError::BadState));
+                    true
+                }
             }
-            None => {
-                *written = Some(Err(IoError::BadState));
-                true
-            }
-        }
-    })
+        },
+    )
 }
 
 /// 8.3, the end (ODV3, P14 (ii)): the object and the caller's handle are made first **with no `AIA`** (`hot::vector_create`: the caller's `HT` for the insert alone, then the
@@ -1685,25 +1760,22 @@ fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Repl
         Ok(x) => x,
         Err(x) => {
             // (no object: the vector is revoked like a closed one, and the call's drain completes it)
-            let _ = e.irq_iommu(|c, mem, io| {
-                let (s, regs, _) = io.get();
-                let _ = c.vecs.revoke_orphan(s, mem, regs, v);
+            let _ = e.irq_iommu(|c, mem, s, _| {
+                let _ = c.vecs.revoke_orphan(s, mem, v);
             });
             return err(x);
         }
     };
     // 2. one hold of the interrupt table: the route and the object checked, the route named, the file armed
-    let attached = e.irq_iommu(|c, mem, io| {
+    let attached = e.irq_iommu(|c, mem, s, _| {
         let Some(mut view) = c.v else {
             // (not reached: a call's section has its view. The route is not left live with no object all the same)
-            let (s, regs, _) = io.get();
-            let _ = c.vecs.revoke_orphan(s, mem, regs, v);
+            let _ = c.vecs.revoke_orphan(s, mem, v);
             return Attached::Refused;
         };
         let r = c.vecs.attach(&mut view, mem, v, obj);
         if r == Attached::ObjectGone {
-            let (s, regs, _) = io.get();
-            let _ = c.vecs.revoke_orphan(s, mem, regs, v);
+            let _ = c.vecs.revoke_orphan(s, mem, v);
         }
         r
     });
@@ -1720,14 +1792,13 @@ fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Repl
 /// The last handle of a vector object went (its cleanup, under `OBJ`, may run inside another call's critical section): 8.5 revoke,
 /// steps 1 to 3 under `IOMMU` (nothing waits). The kernel's drain (`settle_vectors`) completes it with no lock held before the call
 /// that closed the handle returns.
-pub fn vector_closed<P: PhysMem64, R: Regs>(
+pub fn vector_closed<D: DomDir, P: PhysMem64, R: Regs>(
     vecs: &mut Vectors,
-    s: &mut IoDomains,
+    s: &mut Io<'_, D, R>,
     mem: &P,
-    regs: &mut R,
     v: VectorRef,
 ) {
-    let _ = vecs.revoke_begin(s, mem, regs, v);
+    let _ = vecs.revoke_begin(s, mem, v);
 }
 
 /// The device worker's unit of work (ODV1; the `run` of `deferred::DEVICE_UNIT`), each part bounded: the destructions begun under other locks (at most 4
@@ -1774,16 +1845,15 @@ fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
         };
         did = did.saturating_add(1);
         if !wait_vector(e, d, k) {
-            let _ = e.irq_iommu(|c, mem, io| c.vecs.revoke_abandon(io.get().0, mem, v));
+            let _ = e.irq_iommu(|c, mem, s, _| c.vecs.revoke_abandon(s, mem, v));
             continue;
         }
-        let ended = e.irq_iommu(|c, mem, io| {
-            let (s, _, db) = io.get();
-            let mut f = DbFrames { db, mem };
+        let ended = e.irq_iommu(|c, mem, s, fr| {
+            let mut f = DbFrames { db: fr.db(), mem };
             let mut k = Counted::new(&mut f, 0);
             let r = c.vecs.revoke_end(c.ids, c.harts, s, mem, &mut k, v);
             let net = k.net;
-            io.let_go(); // (the credit's gate comes before `IOMMU`)
+            fr.let_go(); // (the credit's gate comes before the frame guard)
             c.jobs.at(|j| settle_own_io(j, 0, net));
             r
         });
@@ -1859,18 +1929,22 @@ pub fn move_vector_here<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveErr
 /// [`move_vector_here`], or the move to file `to` (the device worker's placement).
 fn move_vector_to<E: IoEnv>(e: &mut E, v: VectorRef, to: Option<u16>) -> Result<(), MoveError> {
     let mut started = Err(MoveError::Busy);
-    wait_until(e, |e| {
-        started = e
-            .irq(|c, _| match to {
-                // (a placement the worker took is made in the same section of `AIA` that checks it was not cancelled: an `interrupt_deliver_here` that cancels it then
-                // moves under `AIA` itself, so its move is the later one)
-                Some(_) if !c.vecs.words().still_taken(v) => Ok(Moved::Stays),
-                Some(f) => c.vecs.move_to(c.ids, c.harts, v, f),
-                None => c.vecs.move_here(c.ids, c.harts, v),
-            })
-            .unwrap_or(Err(MoveError::Dead));
-        !matches!(started, Err(MoveError::Busy))
-    });
+    wait_until(
+        e,
+        |e| e.aim_ready(v, true),
+        |e| {
+            started = e
+                .irq(|c, _| match to {
+                    // (a placement the worker took is made in the same section of `AIA` that checks it was not cancelled: an `interrupt_deliver_here` that cancels it then
+                    // moves under `AIA` itself, so its move is the later one)
+                    Some(_) if !c.vecs.words().still_taken(v) => Ok(Moved::Stays),
+                    Some(f) => c.vecs.move_to(c.ids, c.harts, v, f),
+                    None => c.vecs.move_here(c.ids, c.harts, v),
+                })
+                .unwrap_or(Err(MoveError::Dead));
+            !matches!(started, Err(MoveError::Busy))
+        },
+    );
     let r = match started? {
         Moved::Stays => Ok(()),
         Moved::Retarget => retarget(e, v),
@@ -1893,20 +1967,21 @@ fn resettle<E: IoEnv>(e: &mut E) {
 /// opening asks for); `Dead` when the vector is being revoked or its domain destroyed, or the fence did not complete (leaked).
 fn retarget<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
     let mut queued = None;
-    let ok = wait_until(e, |e| {
-        let r = e.irq_iommu(|c, mem, io| {
-            let (s, regs, _) = io.get();
-            c.vecs.retarget_begin(c.ids, &*c.harts, s, mem, regs, v)
-        });
-        match r {
-            Some(Err(IoError::NotDone)) => false,
-            Some(x) => {
-                queued = Some(x);
-                true
+    let ok = wait_until(
+        e,
+        |e| e.aim_ready(v, false),
+        |e| {
+            let r = e.irq_iommu(|c, mem, s, _| c.vecs.retarget_begin(c.ids, &*c.harts, s, mem, v));
+            match r {
+                Some(Err(IoError::NotDone)) => false,
+                Some(x) => {
+                    queued = Some(x);
+                    true
+                }
+                None => true,
             }
-            None => true,
-        }
-    });
+        },
+    );
     if !ok {
         let _ = e.irq(|c, _| c.vecs.unbusy(v));
         return Err(MoveError::Busy);
@@ -1920,10 +1995,10 @@ fn retarget<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
         return Err(MoveError::Dead);
     };
     if !wait_vector(e, d, k) {
-        let _ = e.irq_iommu(|c, mem, io| c.vecs.abandon(io.get().0, mem, v));
+        let _ = e.irq_iommu(|c, mem, s, _| c.vecs.abandon(s, mem, v));
         return Err(MoveError::Dead);
     }
-    match e.irq_iommu(|c, _, io| c.vecs.fenced(c.ids, c.harts, io.get().0, v)) {
+    match e.irq_iommu(|c, _, s, _| c.vecs.fenced(c.ids, c.harts, s, v)) {
         Some(Ok(true)) => Ok(()),
         _ => Err(MoveError::Dead),
     }

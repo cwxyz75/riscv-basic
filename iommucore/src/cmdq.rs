@@ -215,6 +215,12 @@ impl CmdQueue {
         mem.write(at + 8, cmd.dword1);
         self.tail = self.next(self.tail);
         self.pushed = self.pushed.wrapping_add(1);
+        // (ODV4: a waiter with no lock turns the IOMMU's head into a count with `pushed` as the snapshot of the tail: the two move together)
+        debug_assert_eq!(
+            u64::from(self.tail),
+            self.pushed & u64::from(self.entries.wrapping_sub(1)),
+            "the tail is the commands pushed, modulo the ring"
+        );
         Ok(self.tail)
     }
 
@@ -244,4 +250,32 @@ impl CmdQueue {
     pub const fn is_done(&self, ticket: u64) -> bool {
         self.retired >= ticket
     }
+}
+
+/// The commands retired as a waiter with no lock sees them (ODV4, IOMMU-SPEC 6.4): `pushed` is the count of commands the kernel had pushed (its
+/// published snapshot, read **first**), `head` the IOMMU's `cqh` read after it, `entries` the ring's size. The kernel's tail is `pushed` modulo
+/// `entries` and at most `entries - 1` commands are outstanding, so a head that has not passed the snapshot's tail gives exactly the commands
+/// retired, and one that has run past it (commands pushed after the snapshot, and consumed) gives that less a multiple of the ring: never more than
+/// the IOMMU has retired. Read the other way round (the head first) it can count commands that were pushed after the head was read: wrong.
+pub const fn retired_seen(pushed: u64, head: u32, entries: u32) -> u64 {
+    let behind = (pushed as u32).wrapping_sub(head) & entries.wrapping_sub(1);
+    // (a snapshot below one ring's worth of commands and a head that ran past it: the under-count stops at nothing retired)
+    pushed.saturating_sub(behind as u64)
+}
+
+/// The waiter's look (ODV4): `pushed` (the published count) is read, then `head` (the caller orders the device read after the load: `fence r, i`
+/// on RISC-V), and the commands retired are [`retired_seen`]. `None` when the head is outside the ring (an IOMMU that misbehaves: the fence is
+/// failed, as [`CmdQueue::completed`] refuses it). The negative control `fault-cmdq-head-first` reads the head first (`cmdq_seen` must fail).
+pub fn seen(pushed: impl FnOnce() -> u64, head: impl FnOnce() -> u32, entries: u32) -> Option<u64> {
+    #[cfg(not(feature = "fault-cmdq-head-first"))]
+    let (p, h) = {
+        let p = pushed();
+        (p, head())
+    };
+    #[cfg(feature = "fault-cmdq-head-first")]
+    let (p, h) = {
+        let h = head();
+        (pushed(), h)
+    };
+    (h < entries).then(|| retired_seen(p, h, entries))
 }

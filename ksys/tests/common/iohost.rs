@@ -10,12 +10,12 @@ use iommucore::regs::{self, Ddtp};
 use iommucore::sim::{Sim, SimConfig};
 use iommucore::{PhysMem64, Regs};
 use kcore::frame::FrameDb;
-use kcore::iodomain::IoDomains;
+use kcore::iodomain::{Fence, HostDir, Io, IoDomains, IoShared, IoUnit, Ticket, UnitAt};
 use kcore::iovec::{Harts, Vectors};
 use kcore::ipc::Quota;
 use kcore::job::IoResource;
 use kcore::msiid::{MsiIds, Place, Route, Slot};
-use ksys::iodomain::{self as kio, IoEnv, IoObj, IrqCtx};
+use ksys::iodomain::{self as kio, FramesAt, IoEnv, IoObj, IrqCtx};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -164,12 +164,19 @@ pub struct Host<'m> {
     pub creates: u64,
     pub full_paths: u64,
     pub closes_new: u64,
+    /// ODV4's lock counts: the takes of the unit's lock (`IOMMU`: a store step's first reach of the unit) and the fences looked at with no lock
+    /// (`IoEnv::fence_seen`).
+    pub unit_takes: u64,
+    pub fence_looks: u64,
+    /// The model IOMMU of `iodomain_calls`'s lock counts: when set, the commands are processed only at every this many looks at a fence (`relax` leaves them).
+    pub fence_every: Option<u64>,
 }
 
 impl<'m> IoEnv for Host<'m> {
     type M = FakeMem;
     type P = IoMem;
     type R = Sim<'m, IoMem>;
+    type D = HostDir;
     fn obj<T>(&mut self, f: impl FnOnce(IoObj<'_, FakeMem>) -> T) -> Option<T> {
         self.obj_ran = self.after_obj_hook.is_some();
         let w = &mut self.w;
@@ -238,14 +245,21 @@ impl<'m> IoEnv for Host<'m> {
             &mut kcore::observe::View<'_, KObj>,
             &dyn kcore::hview::Lookup,
             &IoMem,
-            &mut dyn kio::IommuAt<Self::R>,
+            &mut Io<'_, HostDir, Self::R>,
         ) -> T,
     ) -> Option<T> {
-        let mut io = HostIommu {
-            store: &mut self.store,
+        let (unit, sh, dir) = self.store.parts();
+        let mut u = HostUnit {
+            unit,
             sim: &mut self.sim,
-            db: &mut self.w.mm.db,
+            sh,
+            takes: &mut self.unit_takes,
             mark: None,
+        };
+        let mut io = Io {
+            dir,
+            sh,
+            unit: &mut u,
         };
         Some(f(
             &mut self.w.objs.cx().view(),
@@ -268,7 +282,7 @@ impl<'m> IoEnv for Host<'m> {
     }
     fn iommu<T>(
         &mut self,
-        f: impl FnOnce(&mut IoDomains, &IoMem, &mut Self::R, &mut FrameDb) -> T,
+        f: impl FnOnce(&mut Io<'_, HostDir, Self::R>, &IoMem, &mut FrameDb) -> T,
     ) -> T {
         self.looks += u64::from(!self.in_look_hook);
         if let (Some(hook), false) = (self.look_hook, self.in_look_hook) {
@@ -288,9 +302,30 @@ impl<'m> IoEnv for Host<'m> {
                 self.run_worker_before_iommu = Some(n - 1);
             }
         }
-        kcore::order::check_take(kcore::order::After::Iommu);
-        let _h = kcore::order::hold(kcore::order::After::Iommu);
-        f(&mut self.store, self.io, &mut self.sim, &mut self.w.mm.db)
+        self.store_io(f)
+    }
+    fn fence_seen(&mut self, t: Ticket) -> Fence {
+        self.fence_looks += 1;
+        if let Some(n) = self.fence_every {
+            // (the model IOMMU: it runs the queue only once in `n` looks)
+            if self.fence_looks.is_multiple_of(n) {
+                self.sim.process_commands();
+            }
+        }
+        let (_, sh, _) = self.store.parts();
+        let sim = std::cell::RefCell::new(&mut self.sim);
+        sh.fence_look(
+            t,
+            || sim.borrow_mut().read32(regs::CQH),
+            || sim.borrow_mut().read32(regs::CQCSR),
+        )
+    }
+    fn cq_stamp(&mut self) -> (u64, u32) {
+        let p = self.store.parts().1.pushed();
+        (p, self.sim.read32(regs::CQH))
+    }
+    fn aim_ready(&self, v: kcore::ipc::VectorRef, idle: bool) -> bool {
+        self.vecs.words().aim_ready(&self.ids.words(), v, idle)
     }
     fn device_ok(&self, device_id: u64) -> bool {
         device_id < 64
@@ -352,7 +387,7 @@ impl<'m> IoEnv for Host<'m> {
     }
     fn irq_iommu<T>(
         &mut self,
-        f: impl FnOnce(IrqCtx<'_>, &IoMem, &mut dyn kio::IommuAt<Self::R>) -> T,
+        f: impl FnOnce(IrqCtx<'_>, &IoMem, &mut Io<'_, HostDir, Self::R>, &mut dyn FramesAt) -> T,
     ) -> Option<T> {
         if std::mem::take(&mut self.obj_ran) {
             if let Some(hook) = self.after_obj_hook.take() {
@@ -362,12 +397,20 @@ impl<'m> IoEnv for Host<'m> {
         let w = &mut self.w;
         let _aia = kcore::order::aia_hold();
         let mut cx = w.objs.cx();
-        let mut io = HostIommu {
-            store: &mut self.store,
+        let (unit, sh, dir) = self.store.parts();
+        let mut u = HostUnit {
+            unit,
             sim: &mut self.sim,
-            db: &mut w.mm.db,
+            sh,
+            takes: &mut self.unit_takes,
             mark: None,
         };
+        let mut io = Io {
+            dir,
+            sh,
+            unit: &mut u,
+        };
+        let mut fr = HostFrames { db: &mut w.mm.db };
         Some(f(
             IrqCtx {
                 v: Some(cx.view()),
@@ -379,6 +422,7 @@ impl<'m> IoEnv for Host<'m> {
             },
             self.io,
             &mut io,
+            &mut fr,
         ))
     }
     // (the device worker's side, run in place: the unit has no thread here. A queue made inside the unit is run again after it)
@@ -440,26 +484,42 @@ impl<'m> IoEnv for Host<'m> {
     }
 }
 
-/// The host's IOMMU state for a section: no lock, but the order oracle's mark of `IOMMU` (and the check that nothing after it is held) from the first
-/// reach to the let-go, as the kernel's lock would be.
-struct HostIommu<'a, 'm> {
-    store: &'a mut IoDomains,
+/// The host's unit (ODV4, `kcore::iodomain::UnitAt`): no lock, but the order oracle's mark of `IOMMU` (and the check that nothing after it is held) from a step's
+/// first reach to its let-go, as the kernel's lock would be, and each take counted (`Host::unit_takes`).
+struct HostUnit<'a, 'm> {
+    unit: &'a mut IoUnit,
     sim: &'a mut Sim<'m, IoMem>,
-    db: &'a mut FrameDb,
+    sh: &'a IoShared,
+    takes: &'a mut u64,
     mark: Option<kcore::order::Hold>,
 }
 
-impl<'m> kio::IommuAt<Sim<'m, IoMem>> for HostIommu<'_, 'm> {
-    fn get(&mut self) -> (&mut IoDomains, &mut Sim<'m, IoMem>, &mut FrameDb) {
+impl<'m> UnitAt<Sim<'m, IoMem>> for HostUnit<'_, 'm> {
+    fn get(&mut self) -> (&mut IoUnit, &mut Sim<'m, IoMem>) {
         if self.mark.is_none() {
             kcore::order::check_take(kcore::order::After::Iommu);
             self.mark = Some(kcore::order::hold(kcore::order::After::Iommu));
+            *self.takes += 1;
         }
-        (&mut *self.store, &mut *self.sim, &mut *self.db)
+        (&mut *self.unit, &mut *self.sim)
     }
     fn let_go(&mut self) {
-        self.mark = None;
+        if self.mark.take().is_some() {
+            self.unit.publish(self.sh);
+        }
     }
+}
+
+/// The host's frame guard: the frame database (no lock and no mark, as the kernel's guard is none).
+struct HostFrames<'a> {
+    db: &'a mut FrameDb,
+}
+
+impl FramesAt for HostFrames<'_> {
+    fn db(&mut self) -> &mut FrameDb {
+        &mut *self.db
+    }
+    fn let_go(&mut self) {}
 }
 
 impl<'m> Host<'m> {
@@ -538,7 +598,31 @@ impl<'m> Host<'m> {
             force_full: false,
             full_paths: 0,
             closes_new: 0,
+            unit_takes: 0,
+            fence_looks: 0,
+            fence_every: None,
         }
+    }
+
+    /// The store's steps over the host's unit, cells and frames (`IoEnv::iommu` without the hooks of another thread's interleaving).
+    pub fn store_io<T>(
+        &mut self,
+        f: impl FnOnce(&mut Io<'_, HostDir, Sim<'m, IoMem>>, &IoMem, &mut FrameDb) -> T,
+    ) -> T {
+        let (unit, sh, dir) = self.store.parts();
+        let mut u = HostUnit {
+            unit,
+            sim: &mut self.sim,
+            sh,
+            takes: &mut self.unit_takes,
+            mark: None,
+        };
+        let mut io = Io {
+            dir,
+            sh,
+            unit: &mut u,
+        };
+        f(&mut io, self.io, &mut self.w.mm.db)
     }
 
     /// The call alone, as the kernel's dispatch runs it (`None`: not a call the host layer handles).
@@ -605,16 +689,28 @@ impl<'m> Host<'m> {
                 );
                     }
                     KObj::IoDomain(d) => {
-                        kio::iodomain_closed(&mut self.store, self.io, &mut self.sim, d.domain);
+                        self.store_io(|s, mem, _| kio::iodomain_closed(s, mem, d.domain));
                         self.w.jobs.release(d.job);
                     }
                     KObj::Interrupt(i) => {
                         if let Some(v) = i.vector {
+                            let vecs = &mut self.vecs;
+                            let (unit, sh, dir) = self.store.parts();
+                            let mut u = HostUnit {
+                                unit,
+                                sim: &mut self.sim,
+                                sh,
+                                takes: &mut self.unit_takes,
+                                mark: None,
+                            };
                             kio::vector_closed(
-                                &mut self.vecs,
-                                &mut self.store,
+                                vecs,
+                                &mut Io {
+                                    dir,
+                                    sh,
+                                    unit: &mut u,
+                                },
                                 self.io,
-                                &mut self.sim,
                                 v,
                             );
                         }
@@ -633,11 +729,29 @@ impl<'m> Host<'m> {
     /// whose last holder went are freed.
     pub fn settle_domains(&mut self) {
         for d in std::mem::take(&mut self.w.io_dead) {
-            kio::iodomain_closed(&mut self.store, self.io, &mut self.sim, d.domain);
+            self.store_io(|s, mem, _| kio::iodomain_closed(s, mem, d.domain));
             self.w.jobs.release(d.job);
         }
         for v in std::mem::take(&mut self.w.vec_dead) {
-            kio::vector_closed(&mut self.vecs, &mut self.store, self.io, &mut self.sim, v);
+            let vecs = &mut self.vecs;
+            let (unit, sh, dir) = self.store.parts();
+            let mut u = HostUnit {
+                unit,
+                sim: &mut self.sim,
+                sh,
+                takes: &mut self.unit_takes,
+                mark: None,
+            };
+            kio::vector_closed(
+                vecs,
+                &mut Io {
+                    dir,
+                    sh,
+                    unit: &mut u,
+                },
+                self.io,
+                v,
+            );
         }
         // (ODV1, the device worker's unit: the destructions begun, the harts' work, the moves an evacuation began, the revokes a close began, the charges
         // given back; run until nothing is left, a few bounds of the clock at most)
@@ -908,10 +1022,9 @@ impl<'m> Host<'m> {
             let Some(rec) = self.fq.pop(self.io, tail) else {
                 break;
             };
-            // (as the kernel's handler: the record under `IOMMU`, the signal once it is let go)
-            let out = kcore::order::holding(kcore::order::After::Iommu, || {
-                self.store.fault(rec, self.clock, 1000)
-            });
+            // (as the kernel's handler: the record under `IOMMU`, then under its domain's `IODOM` (P19), the signal once they are let go)
+            let clock = self.clock;
+            let out = self.store_io(|s, _, _| s.fault(rec, clock, 1000));
             if let Some(obj) = out.tag.and_then(ObjId::from_words) {
                 ipc::iodomain_fault_added(&mut self.w.objs.cx(), obj, out.seq);
             }

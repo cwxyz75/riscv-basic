@@ -53,6 +53,62 @@ fn a_driver_maps_what_it_holds_and_the_device_reaches_exactly_that() {
     assert!(h.timeouts.is_empty());
 }
 
+/// ODV4 (H8, owner answer 3): a map of 64 pages takes the unit's lock (`IOMMU`) exactly once, to submit its invalidation and fence, and so does an unmap; the
+/// fence is waited for with **no lock** (`IoEnv::fence_seen`), here against a model IOMMU that completes a fence only at every 50th look. Negative control:
+/// `--features fault-fence-look-locked` (each look under the unit's lock again, as the wait was before): about 50 takes, and this fails.
+#[test]
+fn a_map_and_an_unmap_take_the_unit_once_and_wait_with_no_lock() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let sup = h.domain(res, 5);
+    let drv = h.narrow(sup, Rights::IODOMAIN_DRIVER);
+    let v = h.dma(res, 64);
+    // (the device runs the queue only at a look: the model IOMMU)
+    h.stall = true;
+    h.fence_looks = 0;
+    h.fence_every = Some(50);
+    let takes = h.unit_takes;
+    let iova = h.map(drv, v, 0, 64, RW);
+    let (map_takes, map_looks) = (h.unit_takes - takes, h.fence_looks);
+    h.fence_looks = 0;
+    h.ok(nr::IODOMAIN_UNMAP, [drv, iova, 64, 0, 0, 0]);
+    let (unmap_takes, unmap_looks) = (h.unit_takes - takes - map_takes, h.fence_looks);
+    h.fence_every = None;
+    h.stall = false;
+    assert_eq!(
+        map_takes, 1,
+        "a map of 64 pages takes IOMMU once (to submit), {map_looks} looks at its fence"
+    );
+    assert_eq!(
+        unmap_takes, 1,
+        "an unmap takes IOMMU once (to submit), {unmap_looks} looks at its fence"
+    );
+    assert_eq!(
+        (map_looks, unmap_looks),
+        (50, 50),
+        "the fence's looks, each with no lock"
+    );
+    // and the mapping was what it should have been, and is gone
+    assert!(h.blocked(5, iova, 64), "unmap stops the device");
+    assert!(h.timeouts.is_empty());
+    let f = h.frames(v, 0, 64);
+    let again = h.map(drv, v, 0, 64, RW);
+    assert!(h.reaches(5, again, &f), "a map reaches its frames");
+    // the administrative calls (owner answer 8): a create takes the unit twice (the reservation, then the context and its fence), a destroy twice (its
+    // step 1, then its completion's soft-context id, slot and index)
+    let takes = h.unit_takes;
+    let d2 = h.domain(res, 7);
+    assert_eq!(h.unit_takes - takes, 2, "iodomain_create takes IOMMU twice");
+    let takes = h.unit_takes;
+    h.ok(nr::IODOMAIN_DESTROY, [d2, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        h.unit_takes - takes,
+        2,
+        "iodomain_destroy takes IOMMU twice"
+    );
+}
+
 #[test]
 fn iodomain_create_rows() {
     let mem = IoMem::default();
@@ -1405,9 +1461,10 @@ fn a_hart_going_offline_during_a_move_is_settled_when_the_move_fences() {
         h.vecs.move_here(&mut h.ids, &mut h.harts, v),
         Ok(kcore::iovec::Moved::Retarget)
     );
+    let (ids, harts, vecs, mem) = (&h.ids, &h.harts, &mut h.vecs, h.io);
     let t = h
-        .vecs
-        .retarget_begin(&h.ids, &h.harts, &mut h.store, h.io, &mut h.sim, v);
+        .store
+        .with_io(&mut h.sim, |s| vecs.retarget_begin(ids, harts, s, mem, v));
     let Ok(Some(ticket)) = t else {
         panic!("the move's fence queued: {t:?}")
     };
@@ -1417,8 +1474,10 @@ fn a_hart_going_offline_during_a_move_is_settled_when_the_move_fences() {
     // the fence completes, naming the identity on `to` that the route has left
     h.sim.process_commands();
     let _ = h.store.poll(&mut h.sim, ticket);
+    let (ids, harts, vecs) = (&mut h.ids, &mut h.harts, &mut h.vecs);
     assert_eq!(
-        h.vecs.fenced(&mut h.ids, &mut h.harts, &mut h.store, v),
+        h.store
+            .with_io(&mut h.sim, |s| vecs.fenced(ids, harts, s, v)),
         Ok(true)
     );
     let (now, _) = h.vecs.current(&h.ids, v).unwrap();
@@ -2194,9 +2253,10 @@ fn a_revoke_between_a_grants_object_and_its_attach_answers_bad_state_and_leaks_n
         let v = route_of(h, x);
         // (another hart's revoke of the route, which has no object yet: `revoke_orphan`'s, under the two tables)
         let _aia = kcore::order::aia_hold();
+        let (vecs, mem) = (&mut h.vecs, h.io);
         assert!(h
-            .vecs
-            .revoke_orphan(&mut h.store, h.io, &mut h.sim, v)
+            .store
+            .with_io(&mut h.sim, |s| vecs.revoke_orphan(s, mem, v))
             .is_some());
     }));
     let closes = h.closes_new;
