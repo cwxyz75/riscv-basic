@@ -360,7 +360,9 @@ impl RouteWords {
                 hart: ((a >> 11) & 0xffff) as u16,
                 id: (a & 0x7ff) as u16,
             };
-            if matches!(ids.slot(p), Some(Slot::Opening { .. })) {
+            // (only this route's own identity holds the step off: a place another route took since is no answer)
+            if matches!(ids.slot(p), Some(Slot::Opening { route: Route::Vector(n), .. }) if n == v.n)
+            {
                 return false;
             }
         }

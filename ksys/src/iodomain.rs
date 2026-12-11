@@ -567,7 +567,18 @@ fn destroy_leak<E: IoEnv>(e: &mut E, x: &Destroying) {
         }
         None
     });
-    if let Some(Some(tag)) = abandoned {
+    // (a machine without interrupt identities has no routes to leak: the store's abandon alone)
+    let abandoned = match abandoned {
+        Some(t) => t,
+        None => e.iommu(|s, _, _| {
+            let tag = s.tag_of(x.domain());
+            if s.destroy_abandon(x) {
+                return tag;
+            }
+            None
+        }),
+    };
+    if let Some(tag) = abandoned {
         ended(e, x.domain(), tag);
     }
 }
@@ -592,7 +603,15 @@ fn destroy_detach<E: IoEnv>(e: &mut E, x: &Destroying) -> Option<iod::Detached> 
         Ok(Some((d, _))) => Some(d),
         Ok(None) => None,
         Err(_) => {
-            if let Some(tag) = e.iommu(|s, _, _| s.tag_of(x.domain())) {
+            // (not done after all: the device worker's destruction goes back in its set for a later unit; a call's own is ended all the same, so no waiter
+            // sleeps for ever on it)
+            let (kept, tag) = e.iommu(|s, _, _| {
+                let kept = s.keep_dying(x.domain());
+                (kept, if kept { None } else { s.tag_of(x.domain()) })
+            });
+            if kept {
+                e.queue_device_work();
+            } else if let Some(tag) = tag {
                 ended(e, x.domain(), tag);
             }
             None

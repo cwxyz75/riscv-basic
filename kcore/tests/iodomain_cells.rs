@@ -253,9 +253,9 @@ enum Map {
     Other(String),
 }
 
-fn map(k: &K, d: DomainId) -> Map {
-    let rec = Record::new(1, 0, 2, Access::ReadWrite).unwrap();
-    let pfns = [0x9_0000u64, 0x9_0001];
+fn map(k: &K, d: DomainId, pages: u64) -> Map {
+    let rec = Record::new(1, 0, pages, Access::ReadWrite).unwrap();
+    let pfns: Vec<u64> = (0..pages).map(|i| 0x9_0000 + i).collect();
     let mut cur = match k.io(|io| io.map_begin(d, rec)) {
         Ok(c) => c,
         Err(MapFailed::Refused(IoError::BadState, _)) => return Map::BadState,
@@ -285,15 +285,26 @@ fn map(k: &K, d: DomainId) -> Map {
     }
 }
 
+/// A map of two pages: its begin and one step.
 #[test]
 fn a_map_a_destroy_and_a_fault_on_one_domain() {
+    run(2);
+}
+
+/// A map of `RANGE_STEP + 1` pages: two steps, so a destruction between them makes the map roll back the leaves it wrote (or, completed, drop them).
+#[test]
+fn a_map_in_steps_a_destroy_and_a_fault_on_one_domain() {
+    run(RANGE_STEP + 1);
+}
+
+fn run(pages: u64) {
     let mut b = loom::model::Builder::new();
     b.preemption_bound = Some(2);
-    b.check(|| {
+    b.check(move || {
         let (k, d) = machine();
         let mapper = {
             let k = k.clone();
-            thread::spawn(move || map(&k, d))
+            thread::spawn(move || map(&k, d, pages))
         };
         let faulter = {
             let k = k.clone();

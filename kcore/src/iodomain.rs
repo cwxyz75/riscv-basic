@@ -1555,14 +1555,19 @@ impl DomDir for HostDir {
     }
 }
 
+/// A word on a cache line of its own.
+#[repr(align(64))]
+struct Line(AtomicU64);
+
 /// What the unit and the domains share with no lock (ODV4): the count of commands pushed as the unit last published it (`PUSHED`), the most retired any
 /// waiter has seen, the counters `debug_stat` reads (each step adds to them, so a read takes no lock), the counts that say a destruction is unfinished, and
 /// the set of slots whose destruction the device worker is to finish.
 pub struct IoShared {
     entries: u32,
     /// `PUSHED`: the commands pushed, stored with `Release` (only when it changed) by the unit's holder before it lets `IOMMU` go after a submit, so after the
-    /// `cqt` write. A waiter loads it first (`Acquire`), then reads `cqh` ([`IoShared::fence_look`]).
-    pushed: AtomicU64,
+    /// `cqt` write. A waiter loads it first (`Acquire`), then reads `cqh` ([`IoShared::fence_look`]). On a cache line of its own: every look loads it, and
+    /// the counters beside it are written by every map and unmap.
+    pushed: Line,
     /// The most commands retired a waiter's look has seen (only grows): a step that checks a fence after the waiter saw it done needs no `IOMMU`
     /// ([`Io::done`]); it is never above what the IOMMU retired.
     seen: AtomicU64,
@@ -1610,9 +1615,11 @@ fn get(a: &AtomicU64) -> u64 {
 impl IoShared {
     /// The shared words of a unit whose command queue has `entries` slots, with room for `slots` domain slots.
     pub fn new(entries: u32, slots: u32) -> IoShared {
+        // (sized for the unit's slots: `IoUnit::new` is given the same number, at most `MAX_SLOTS`)
+        let slots = slots.min(MAX_SLOTS);
         IoShared {
             entries,
-            pushed: AtomicU64::new(0),
+            pushed: Line(AtomicU64::new(0)),
             seen: AtomicU64::new(0),
             abandons: AtomicU64::new(0),
             releasing: AtomicU64::new(0),
@@ -1650,7 +1657,7 @@ impl IoShared {
             return Fence::Done;
         }
         let Some(s) =
-            iommucore::cmdq::seen(|| self.pushed.load(Ordering::Acquire), head, self.entries)
+            iommucore::cmdq::seen(|| self.pushed.0.load(Ordering::Acquire), head, self.entries)
         else {
             return Fence::Failed;
         };
@@ -1667,7 +1674,7 @@ impl IoShared {
 
     /// `PUSHED` as published now (a stamp of the queue's progress, with `cqh`: a full queue is tried again only once it moved).
     pub fn pushed(&self) -> u64 {
-        self.pushed.load(Ordering::Acquire)
+        self.pushed.0.load(Ordering::Acquire)
     }
 
     /// The counters (`debug_stat` 147, 156, 158 to 161), read with no lock; the unit's own (faults, the queue's stalls, the directory pages waiting) are 0
@@ -1855,7 +1862,7 @@ impl IoUnit {
         let t = self.cmdq.ticket();
         if t != self.published {
             self.published = t;
-            sh.pushed.store(t, Ordering::Release);
+            sh.pushed.0.store(t, Ordering::Release);
         }
     }
 
@@ -2139,8 +2146,11 @@ impl IoUnit {
                     return Err(IoError::NoMemory);
                 }
                 let s = self.made;
-                // (room for every slot's free entry, so a later free allocates nothing)
-                if self.free.try_reserve(1).is_err() || !dir.publish(s) {
+                // (room for every slot's free entry, the new one included, so a later free allocates nothing: IOMMU-SPEC 6.5)
+                let want = (self.made as usize)
+                    .saturating_add(1)
+                    .saturating_sub(self.free.len());
+                if self.free.try_reserve(want).is_err() || !dir.publish(s) {
                     return Err(IoError::NoMemory);
                 }
                 self.made += 1;
@@ -2891,7 +2901,13 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             let ticket = u.submit(mem, r, &cmds, cx.sh);
             dom.destroy_ticket = ticket.0;
             add(&cx.sh.detaching, 1);
-            cx.sh.dying.set(s as usize);
+            if !dom.claimed {
+                let set = cx.sh.dying.set(s as usize);
+                debug_assert!(
+                    set || cx.sh.dying.contains(s as usize),
+                    "the dying set covers every slot"
+                );
+            }
             Some(Destroying { domain: d, ticket })
         })
         .ok()
@@ -3007,6 +3023,10 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
     /// set of such slots (no scan); a destruction a call claimed is that call's and is skipped.
     pub fn next_detaching(&mut self) -> Option<Destroying> {
         let sh = self.sh;
+        // (nothing detaching: no look at the set's words)
+        if get(&sh.detaching) == 0 {
+            return None;
+        }
         while let Some(s) = sh.dying.take_from(0) {
             let Ok(s) = u32::try_from(s) else { continue };
             let Some(cell) = self.dir.cell(s) else {
@@ -3026,6 +3046,26 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             }
         }
         None
+    }
+
+    /// A destruction the device worker took from the dying set and could not finish now (its completion answered NotDone): back in the set, if the domain is
+    /// still detaching and not a call's to finish. True if it was put back (one hold of `IODOM`).
+    pub fn keep_dying(&mut self, d: DomainId) -> bool {
+        let Some(s) = (d.0 & 0xffff_ffff)
+            .checked_sub(1)
+            .and_then(|s| usize::try_from(s).ok())
+        else {
+            return false;
+        };
+        let sh = self.sh;
+        self.with(d, (), |dom, _, ()| {
+            let keep = dom.state == State::Detaching && !dom.claimed;
+            if keep {
+                sh.dying.set(s);
+            }
+            keep
+        })
+        .unwrap_or(false)
     }
 
     // ---- vectors (IOMMU7): `AIA` -> `IODOM` -> `IOMMU` ---------------------------------------------------------------------
