@@ -1452,7 +1452,9 @@ impl Jobs {
             .unwrap_or(Err(JobError::NoSuchJob))
     }
 
-    /// List pager object `obj` under `job` (`pager_reserve` made the room: nothing is allocated). The job's lock alone.
+    /// List pager object `obj` under `job` (`pager_reserve` made the room: nothing is allocated). The job's lock alone. (The room reserved is one entry,
+    /// used by the next insert: two creations in one job are serialised by their caller, today `pager_create`'s section of `OBJ0`; OMM3, which removes
+    /// it, must reserve and insert under one hold of the job's lock.)
     pub fn pager_add(&self, job: JobId, obj: crate::object::ObjId) {
         let _ = self.locked(job, |b| b.pagers.insert_reserved(obj));
     }

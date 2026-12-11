@@ -40,9 +40,9 @@ use kcore::vmofam::MemAccess;
 pub struct Attach {
     pager: PagerRef,
     vmo: u64,
+    pages: u64,
     slots: u64,
     scope: Option<kcore::job::JobId>,
-    window: Vec<Pfn>,
 }
 
 /// `swap_attach(swap, pager, window, window_pages, slots, scope)`: register `pager` as a swap area. `swap` is the swap resource (MANAGE), `pager` a pager handle
@@ -62,27 +62,27 @@ pub fn swap_attach<M: PhysMem, E: Env + ?Sized>(
     swap_attach_finish(env, mem, at)
 }
 
-/// `swap_attach`'s handles and arguments, and the window pinned (the call's section of handles; the area itself is made with no section open,
-/// `swap_attach_finish`).
+/// `swap_attach`'s handles and arguments (the call's section of handles; the pager's state, the areas' table and the window are looked at with no section
+/// open, `swap_attach_finish`, in that order: SYSCALLS.md's).
 pub fn swap_attach_check<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<Attach, Status> {
+    let _ = mem;
     let (pager, vmo, pages, slots, scope) = attach_args(us, me, &a)?;
-    let window = pin_window(mem, vmo, pages)?;
     Ok(Attach {
         pager,
         vmo,
+        pages,
         slots,
         scope,
-        window,
     })
 }
 
-/// `swap_attach`'s last part, with the window pinned and no section open: the pager alive and no area yet (under its `OBJ`), a slot of the areas' table
-/// claimed, the window VMO held, the area in the ledger and in the pager's body, and the slot published; every step undone if a later one is refused. A
+/// `swap_attach`'s last part, with no section open: the pager alive and no area yet (under its `OBJ`), a slot of the areas' table claimed, the window
+/// pinned and its VMO held, the area in the ledger and in the pager's body, and the slot published; every step undone if a later one is refused. A
 /// frame of its own (KT13).
 #[inline(never)]
 pub fn swap_attach_finish<M: PhysMem, E: Env + ?Sized>(
@@ -93,11 +93,11 @@ pub fn swap_attach_finish<M: PhysMem, E: Env + ?Sized>(
     let Attach {
         pager,
         vmo,
+        pages,
         slots,
         scope,
-        window,
     } = at;
-    let r = attach_area(env, mem, (pager, vmo), window, (slots, scope));
+    let r = attach_area(env, mem, (pager, vmo), pages, (slots, scope));
     mem.end();
     r
 }
@@ -108,16 +108,20 @@ fn attach_area<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
     mem: &mut dyn MemAccess<M>,
     (pager, vmo): (PagerRef, u64),
-    window: Vec<Pfn>,
+    pages: u64,
     (slots, scope): (u64, Option<kcore::job::JobId>),
 ) -> Result<(), Status> {
-    if let Err(e) = attach_state(env, pager.obj) {
-        unpin_all(mem, &window);
-        return Err(e);
-    }
+    attach_state(env, pager.obj)?;
     let Some(slot) = ks::area_claim(pager.obj) else {
-        unpin_all(mem, &window);
         return Err(Status::BadState);
+    };
+    let window = match pin_window(mem, vmo, pages) {
+        Ok(w) => w,
+        Err(e) => {
+            mem.end();
+            ks::area_clear(slot);
+            return Err(e);
+        }
     };
     let area = match attach_make(mem, (pager.id, vmo), window, slot) {
         Ok(a) => a,
@@ -210,9 +214,11 @@ fn attach_put<M: PhysMem, E: Env + ?Sized>(
 ) -> Result<(), Status> {
     let slot = area.slot;
     let mut area = Some(area);
+    // (the number published in the same hold that puts the area: a death, which takes the area under this lock before it clears the slot, comes after)
     let put = ipc::with_pager(env.reg(), pager.obj, |p| {
         if p.alive && p.area.is_none() {
             p.area = area.take();
+            ks::area_publish(slot, pager.id);
             true
         } else {
             false
@@ -227,7 +233,6 @@ fn attach_put<M: PhysMem, E: Env + ?Sized>(
     if !put {
         return Err(Status::PeerClosed);
     }
-    ks::area_publish(slot, pager.id);
     Ok(())
 }
 
@@ -395,9 +400,11 @@ pub fn swap_answer<M: PhysMem, E: Env + ?Sized>(
             return Err(Status::BadState);
         };
         let status = status?;
+        // (a request being written counts as sent: the flusher's write may have reached the pager, which may answer, before the flusher gives its claim
+        // back; `Area::claim_done` then finds the I/O gone and leaves it)
         let io = area
             .io(idx)
-            .filter(|io| io.sent == ks::IO_SENT)
+            .filter(|io| io.sent != ks::IO_UNSENT)
             .ok_or(Status::InvalidArgs)?;
         let r = answer(mem, area, idx, io.kind, status);
         mem.end();

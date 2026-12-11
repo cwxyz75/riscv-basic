@@ -328,6 +328,13 @@ fn pay_dying_in(force: bool) -> u64 {
         !crate::bkl::holds(),
         "a dying list is paid with no object lock held (ORG1)"
     );
+    // (OMM1: the deaths of watched peers the list's destructions told, reported even when nothing is left to pay: see `call::pay`)
+    let mut d = thread::dying_get();
+    let dead = d.take_dead_peers();
+    if dead != 0 {
+        thread::dying_put(d);
+        note_dead_peers(dead);
+    }
     if !force && thread::dying_get().is_empty() {
         return 0;
     }

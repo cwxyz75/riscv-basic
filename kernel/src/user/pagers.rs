@@ -82,13 +82,12 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
         ipc::hot::kernel_write(&mut v, end, data, &mut kmem::lazy_jobs())
     };
     if !ans.is_empty() {
-        irq::off(|| {
-            crate::heap::nofail(|| {
-                ans.threads().slices().for_each(thread::wake_many);
-                if ans.owed() {
-                    shared.take_owed(&mut |t| thread::wake_many(&[t]));
-                }
-            })
+        // (`wake_ids`: a caller that holds the object lock, a quiet fault's tail sending notices under `bkl::in_trap`, lets it go for the wakes)
+        crate::heap::nofail(|| {
+            ans.threads().slices().for_each(super::wake::wake_ids);
+            if ans.owed() {
+                shared.take_owed(&mut |t| super::wake::wake_ids(&[t]));
+            }
         });
         ans.clear();
     }
@@ -176,8 +175,11 @@ fn pager_wait_free(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), 
         {
             break;
         }
-        // (T324: a read of a page out on swap that waits for a frame or a window page: pages are written out, so that one comes free)
-        if swap_page {
+        // (the tick: the requests not written are tried again, and the pager's channel is looked at: a reader that went is its death, carried out here)
+        let unsent = ksys::pager::pager_wait_tick(&mut env, &mut mem, obj);
+        mem.end();
+        // (T324: a read of a page out on swap that still waits for a frame or a window page: pages are written out, so that one comes free)
+        if swap_page && unsent {
             super::calls::swap_pass(
                 kcore::reclaim::IDLE_BATCH,
                 kcore::reclaim::IDLE_STEPS,
@@ -188,16 +190,8 @@ fn pager_wait_free(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), 
                 },
             );
         }
-        // (the tick: the requests not written are tried again, and the pager's channel is looked at: a reader that went is its death, carried out here)
-        ksys::pager::pager_wait_tick(&mut env, &mut mem, obj);
-        mem.end();
     }
-    // a fault ignores `thread_interrupt` (the flag stays for the next blocking call); a call that was interrupted or killed while it waited
-    // reports INTERRUPTED and takes the flag
-    let stopped = node.result_word() == 0
-        && in_call
-        && (super::lifecycle::killed_now().is_some() || super::lifecycle::take_interrupt());
-    pager_wait_leave(&env, obj, &node, stopped)
+    pager_wait_leave(&env, obj, &node, in_call)
 }
 
 /// The exit of a pager wait: the node's result, or the node taken off its list; one whose pager's object is gone waits (with no lock) for the destroyer to
@@ -207,13 +201,23 @@ fn pager_wait_leave(
     env: &KernelEnv,
     obj: ObjId,
     node: &WaitNode,
-    stopped: bool,
+    in_call: bool,
 ) -> Result<(), Status> {
     loop {
         match ksys::pager::pager_wait_leave(env, obj, node) {
             ksys::pager::Leave::Ended(o) => return o,
-            ksys::pager::Leave::Cancelled if stopped => return Err(Status::Interrupted),
-            ksys::pager::Leave::Cancelled => return Ok(()),
+            // a fault ignores `thread_interrupt` (the flag stays for the next blocking call); a call whose wait was abandoned because it was interrupted or
+            // killed reports INTERRUPTED and takes the flag (a wait an ender answered first keeps it)
+            ksys::pager::Leave::Cancelled => {
+                let stopped = in_call
+                    && (super::lifecycle::killed_now().is_some()
+                        || super::lifecycle::take_interrupt());
+                return if stopped {
+                    Err(Status::Interrupted)
+                } else {
+                    Ok(())
+                };
+            }
             ksys::pager::Leave::Gone => {
                 thread::wait_prepared(
                     || node.result_word() != 0,

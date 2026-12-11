@@ -301,6 +301,12 @@ fn pay(sec: &mut FBox<Section>) {
     let Some(reg) = registry() else {
         return;
     };
+    // (OMM1: a watched peer destroyed with nothing left on the list (a channel end holds nothing and needs no cleanup) is reported by the mask alone: the
+    // pager's death is queued for the memory worker whether or not a slice is paid)
+    let mut d = sec.take_dying();
+    let dead = d.take_dead_peers();
+    sec.put_dying(d);
+    wake::note_dead_peers(dead);
     if sec.dying().is_empty() {
         return;
     }
