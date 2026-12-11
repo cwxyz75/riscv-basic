@@ -2166,3 +2166,166 @@ fn vmo_create_physical_over_the_device_environment_needs_no_address_space() {
     assert_eq!(h.w.objs.live(), objects, "the object goes with its handle");
     assert!(h.timeouts.is_empty());
 }
+
+/// The route of the vector interrupt object behind handle `x`.
+fn route_of(h: &Host<'_>, x: u64) -> ipc::VectorRef {
+    let obj = h.w.handles.get(Handle(x)).unwrap().obj;
+    h.w.objs
+        .with_obj(obj, |o| match o {
+            ipc::KObj::Interrupt(i) => i.vector,
+            _ => None,
+        })
+        .flatten()
+        .expect("a vector's object")
+}
+
+/// ODV3, P14 (ii): a revoke of the route between the grant's object and its attach (the route is no longer live when the attach looks): BAD_STATE, the new handle is
+/// closed (`IoEnv::close_new`), and nothing leaks once the revoke is completed and the domain closed: the objects and the charges at baseline, every identity back.
+/// (`fault-grant-keeps-handle`, the negative control: the handle and its object are left.)
+#[test]
+fn a_revoke_between_a_grants_object_and_its_attach_answers_bad_state_and_leaks_nothing() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    let d = h.domain(res, 9);
+    h.after_obj_hook = Some(Box::new(|h| {
+        let x = vector_handle(h).expect("the grant's handle exists");
+        let v = route_of(h, x);
+        // (another hart's revoke of the route, which has no object yet: `revoke_orphan`'s, under the two tables)
+        let _aia = kcore::order::aia_hold();
+        assert!(h
+            .vecs
+            .revoke_orphan(&mut h.store, h.io, &mut h.sim, v)
+            .is_some());
+    }));
+    let closes = h.closes_new;
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d, 0, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert!(
+        h.after_obj_hook.is_none(),
+        "the revoke ran between the two steps"
+    );
+    assert_eq!(
+        h.closes_new,
+        closes + 1,
+        "the refused attach closed the new handle"
+    );
+    assert_eq!(vector_handle(&h), None, "the new handle was closed");
+    h.settle_domains();
+    assert_eq!(h.vecs.counts().live, 0);
+    h.close(d);
+    h.settle_domains();
+    assert_eq!(grant_baseline(&h), before);
+    assert!(h.timeouts.is_empty());
+}
+
+/// What one call took (ODV3's lock counts, the host's model of the kernel's census for these calls): object locks (`OBJ`, `kcore::order::slot_takes`), stretches of
+/// the caller's `HT`, holds of the interrupt table (`AIA`), creations, and the creations or closes that went to the room path (the full creation over the registry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Took {
+    obj: u64,
+    ht: u64,
+    aia: u64,
+    creates: u64,
+    full: u64,
+}
+
+/// `n` alone (no settle), and what it took.
+fn counted(h: &mut Host<'_>, n: usize, a: [u64; 6]) -> (ksys::Reply, Took) {
+    let (o, t, i, c, f) = (
+        kcore::order::slot_takes(),
+        kcore::order::ht_takes(),
+        kcore::order::aia_takes(),
+        h.creates,
+        h.full_paths,
+    );
+    let r = h.dispatch(n, a).expect("a device call");
+    let took = Took {
+        obj: kcore::order::slot_takes() - o,
+        ht: kcore::order::ht_takes() - t,
+        aia: kcore::order::aia_takes() - i,
+        creates: h.creates - c,
+        full: h.full_paths - f,
+    };
+    h.settle();
+    (r, took)
+}
+
+/// ODV3 (section 1, 8; ODV0's checks table): the device calls over the `View`-based environment, with the locks each takes counted. No call is given the registry's
+/// owner (`IoObj` and `IrqCtx` carry a `View`; the host has no `OBJ0` and the kernel's census checks it), a caller's `HT` is taken **once per handle made** and never
+/// inside a hold of the interrupt table (the oracle panics: H4), no creation goes to the room path when there is room, and only a grant (and a destroy, through the
+/// worker's revokes) holds `AIA`. The lock-order oracle (`kcore::order`) also checks every object lock against the classes after it.
+#[test]
+fn device_calls_over_the_view_take_ht_only_to_make_a_handle_and_never_under_aia() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let none = |ht: u64, creates: u64| (ht, 0u64, creates, 0u64);
+    let shape = |t: Took| (t.ht, if t.aia > 0 { 1 } else { 0 }, t.creates, t.full);
+    let (r, t) = counted(&mut h, nr::IODOMAIN_CREATE, [res, 9, 0, 0, 0, 0]);
+    let d = r.unwrap().0.unwrap();
+    assert_eq!(shape(t), none(1, 1), "iodomain_create: {t:?}");
+    let (r, t) = counted(&mut h, nr::VMO_CREATE_DMA_IN, [res, 4, 0, 0, 0, 0]);
+    let v = r.unwrap().0.unwrap();
+    assert_eq!(shape(t), none(1, 1), "vmo_create_dma_in: {t:?}");
+    let (r, t) = counted(&mut h, nr::IODOMAIN_MAP, [d, v, 0, 4, RW, 0]);
+    let iova = r.unwrap().0.unwrap();
+    assert_eq!(shape(t), none(0, 0), "iodomain_map: {t:?}");
+    assert!(
+        t.obj <= 2,
+        "iodomain_map: the domain and the VMO, one take each: {t:?}"
+    );
+    let (r, t) = counted(&mut h, nr::IODOMAIN_UNMAP, [d, iova, 4, 0, 0, 0]);
+    r.unwrap();
+    assert_eq!(shape(t), none(0, 0), "iodomain_unmap: {t:?}");
+    assert!(t.obj <= 1, "iodomain_unmap: the domain, one take: {t:?}");
+    let (r, t) = counted(&mut h, nr::IODOMAIN_GRANT_VECTOR, [d, 0, 0, 0, 0, 0]);
+    let x = r.unwrap().0.unwrap();
+    assert_eq!(
+        shape(t),
+        (1, 1, 1, 0),
+        "iodomain_grant_vector: one HT for the handle, outside AIA: {t:?}"
+    );
+    let (r, t) = counted(&mut h, nr::IODOMAIN_FAULT_READ, [d, 0, 0, 0, 0, 0]);
+    assert_eq!(r.unwrap_err().0, Status::ShouldWait);
+    assert_eq!(shape(t), none(0, 0), "iodomain_fault_read: {t:?}");
+    let (r, t) = counted(
+        &mut h,
+        nr::VMO_CREATE_PHYSICAL,
+        [res, 0x1000_0000, 0x2000, 0, 0, 0],
+    );
+    let p = r.unwrap().0.unwrap();
+    assert_eq!(shape(t), none(1, 1), "vmo_create_physical: {t:?}");
+    let (r, t) = counted(&mut h, nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0]);
+    r.unwrap();
+    assert_eq!(
+        (t.ht, t.creates, t.full),
+        (0, 0, 0),
+        "iodomain_destroy: {t:?}"
+    );
+    // an error path: a grant refused by a destroy between its two steps makes the handle and closes it (two stretches of `HT`, neither under `AIA`)
+    let d2 = h.domain(res, 10);
+    h.after_obj_hook = Some(Box::new(move |h| {
+        h.ok(nr::IODOMAIN_DESTROY, [d2, 0, 0, 0, 0, 0]);
+    }));
+    let ht = kcore::order::ht_takes();
+    let closes = h.closes_new;
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d2, 0, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert_eq!(h.closes_new, closes + 1);
+    assert!(
+        kcore::order::ht_takes() - ht >= 2,
+        "the insert and the close"
+    );
+    assert_eq!(h.full_paths, 0, "no creation went to the room path");
+    for x in [x, v, p, d, d2] {
+        h.close(x);
+    }
+    h.settle_domains();
+    assert!(h.timeouts.is_empty());
+}

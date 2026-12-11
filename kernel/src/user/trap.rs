@@ -3384,8 +3384,10 @@ fn dtb_words() -> Option<(u64, u64)> {
 #[inline(never)]
 fn resource_dtb_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
     let handles = ksys::Handles::new(p.handles);
-    ipc::resource_of(objs, &handles, Handle(a[0])).map_err(|e| (e, None, None))?;
-    let job = ipc::payer_of(objs, &handles, p.job, a[1]).map_err(|e| (e, None, None))?;
+    // (ODV3: over the view, one take of each object's own lock, no `OBJ0`)
+    let v = objs.view();
+    kcore::ipc_dev::resource_of(&v, &handles, Handle(a[0])).map_err(|e| (e, None, None))?;
+    let job = kcore::ipc_dev::payer_of(&v, &handles, p.job, a[1]).map_err(|e| (e, None, None))?;
     let Some((id, len)) = dtb_words() else {
         return fail(Status::NotSupported);
     };
@@ -3466,9 +3468,13 @@ fn interrupt_create_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> 
     };
     let irq = irq as u32;
     // (the claim: BAD_STATE for a live owner, or a creator that got there first)
-    if let Err(e) = owners.claim(objs.shared().cells(), irq, |o| {
-        ipc::interrupt_owns(objs, o, irq)
-    }) {
+    let claimed = {
+        let v = objs.view();
+        owners.claim(v.cells(), irq, |o| {
+            kcore::ipc_dev::interrupt_owns(&v, o, irq)
+        })
+    };
+    if let Err(e) = claimed {
         return fail(e);
     }
     // an identity on the calling hart's interrupt file first (IOMMU4: the kernel's choice, never source + 1), then the object
@@ -3476,25 +3482,11 @@ fn interrupt_create_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> 
         owners.unclaim(irq);
         return fail(e);
     }
-    // the object, the hot way (the caller's table for the insert alone, never under `AIA`); the use of the job `interrupt_create_check` admitted is held across it
-    let mut handles = ksys::Handles::new(p.handles);
-    let mut lazy = kmem::lazy_jobs();
-    let jobs: &mut dyn kcore::job::JobsAt = &mut lazy;
-    jobs.at(|j| j.retain(payer.job()));
-    let made = ksys::iodomain::make_object(
-        objs,
-        &mut handles,
-        &mut *jobs,
-        |v, t, room, jobs| ipc::hot::interrupt_create(v, t, room, irq, payer, jobs),
-        |objs, t, q| ipc::interrupt_object_create_in(objs, t, irq, q),
-        payer,
-    );
-    ipc::hot::payer_give(jobs, payer);
-    match made {
+    match interrupt_object(objs, p, irq, payer) {
         Ok((hd, obj)) => {
             // (OSP5 item 4: the source's word names the object before the source is unmasked; the external-interrupt path reads it with no lock)
             owners.set(irq, obj);
-            if ipc::interrupt_owns(objs, obj, irq) {
+            if kcore::ipc_dev::interrupt_owns(&objs.view(), obj, irq) {
                 crate::aia::enable(irq);
             } else {
                 // (a sibling thread closed the new handle before the word named it: that burial saw the claim and left the route; this one ends it, ODV3 review M2)
@@ -3511,19 +3503,46 @@ fn interrupt_create_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> 
     }
 }
 
+/// `interrupt_create`'s object, the hot way (`ksys::iodomain::make_object`: the caller's table for the insert alone, never under `AIA`; the room path on `Full`), with the
+/// use of the job `interrupt_create_check` admitted held across it. A frame of its own (KT13).
+#[inline(never)]
+fn interrupt_object(
+    objs: &mut ipc::Kobjs,
+    p: &Caller<'_>,
+    irq: u32,
+    payer: kcore::job::Payer,
+) -> Result<(Handle, kcore::object::ObjId), Status> {
+    let mut handles = ksys::Handles::new(p.handles);
+    let mut lazy = kmem::lazy_jobs();
+    let jobs: &mut dyn kcore::job::JobsAt = &mut lazy;
+    jobs.at(|j| j.retain(payer.job()));
+    let (made, _) = ksys::iodomain::make_object(
+        objs,
+        &mut handles,
+        &mut *jobs,
+        |v, t, room, jobs| ipc::hot::interrupt_create(v, t, room, irq, payer, jobs),
+        |objs, t, q| ipc::interrupt_object_create_in(objs, t, irq, q),
+        payer,
+    );
+    ipc::hot::payer_give(jobs, payer);
+    made
+}
+
 /// `interrupt_create`'s checks, and the job that pays (AC4: `a[2]`, a job handle with MANAGE or 0 for the caller's own): the resource, the job handle, the source (only the sources the tree's admitted devices name on the APLIC: 0, a number past 32 bits
 /// and any other source are refused) and its slot (T183: the table is sized by the highest allowed source, so an allowed source has a slot; a missing one
 /// is refused, not ignored), free (a first look; the claim decides).
 #[inline(never)]
 fn interrupt_create_check(
-    objs: &ipc::Kobjs,
+    objs: &mut ipc::Kobjs,
     irq_owners: &kcore::irqown::IrqOwners,
     p: &Caller<'_>,
     a: [u64; 6],
 ) -> Result<(u64, kcore::job::Payer), Status> {
     let handles = ksys::Handles::new(p.handles);
-    ipc::resource_of(objs, &handles, Handle(a[0]))?;
-    let job = ipc::payer_of(objs, &handles, p.job, a[2])?;
+    // (ODV3: over the view, one take of each object's own lock, no `OBJ0`)
+    let v = objs.view();
+    kcore::ipc_dev::resource_of(&v, &handles, Handle(a[0]))?;
+    let job = kcore::ipc_dev::payer_of(&v, &handles, p.job, a[2])?;
     let irq = a[1];
     if irq == 0 || irq > u64::from(u32::MAX) || !crate::aia::irq_allowed(irq as u32) {
         return Err(Status::InvalidArgs);

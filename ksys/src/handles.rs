@@ -52,6 +52,8 @@ impl<'a> Handles<'a> {
     #[inline]
     #[track_caller]
     pub fn with_table_mut<R>(&mut self, f: impl FnOnce(&mut HandleTable) -> R) -> R {
+        // (the host's lock oracle: counted, and never inside a hold of the interrupt table; nothing in a kernel build)
+        kcore::order::ht_take();
         match &mut self.0 {
             Backing::Cell(cell) | Backing::Locked(cell) => cell.with_table_mut(f),
             Backing::Exclusive(t) => f(t),

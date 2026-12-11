@@ -84,7 +84,8 @@ pub fn vmo_view_object<M: PhysMem>(
         |v, t, room, jobs| ipc::hot::vmo_object_create(v, t, room, (id, rights), payer, jobs),
         |objs, t, q| ipc::vmo_object_create_with(objs, t, id, rights, q),
         payer,
-    );
+    )
+    .0;
     if made.is_err() {
         let f = mem.fam(id);
         let _ = f.vmos.release(f.mm, f.jobs, id);
@@ -406,7 +407,7 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     match physical_store(
         a,
-        (c.objs.registry(), &c.handles, c.job),
+        (&c.objs.view(), &c.handles, c.job),
         &mut *c.mem,
         c.windows,
     ) {
@@ -422,15 +423,15 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 pub(crate) fn physical_store<M: PhysMem>(
     a: &[u64; 6],
     (objs, handles, caller): (
-        &kcore::object::Registry<ipc::KObj>,
+        &kcore::observe::View<'_, ipc::KObj>,
         &dyn kcore::hview::Lookup,
         kcore::job::JobId,
     ),
     mem: &mut dyn MemAccess<M>,
     windows: &[(u64, u64)],
 ) -> Result<(u64, Rights, Payer), Status> {
-    ipc::resource_of(objs, handles, Handle(a[0]))?;
-    let job = ipc::payer_of(objs, handles, caller, a[3])?;
+    kcore::ipc_dev::resource_of(objs, handles, Handle(a[0]))?;
+    let job = kcore::ipc_dev::payer_of(objs, handles, caller, a[3])?;
     let (pa, bytes) = (a[1], a[2]);
     if !kcore::devwin::in_window(windows, pa, bytes) {
         return Err(Status::InvalidArgs);

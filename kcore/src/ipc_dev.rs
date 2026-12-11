@@ -271,3 +271,24 @@ pub fn interrupt_is_vector(v: &View<'_, KObj>, id: ObjId, vr: VectorRef) -> bool
     )
     .unwrap_or(false)
 }
+
+/// A VMO handle (`iodomain_map`'s): the handle's rights and the VMO's id, in one take of the object's lock (WRONG_TYPE for an object that is not a VMO; the
+/// caller checks the rights it needs, after the kind of VMO: 4.3's order).
+pub fn vmo_of(
+    v: &View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+) -> Result<(crate::ipc::ObjRef, u64), Status> {
+    let (r, id) = crate::ipc::resolve_in(
+        v.cells(),
+        table,
+        h,
+        Some(abi::info::kind::VMO),
+        Rights::NONE,
+        |o, _| match o {
+            KObj::Vmo(id) => Some(*id),
+            _ => None,
+        },
+    )?;
+    Ok((r, id.ok_or(Status::WrongType)?))
+}

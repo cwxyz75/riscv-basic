@@ -73,8 +73,8 @@ pub enum Class {
     Thread = 4,
     /// The interrupt controller's route table (OSP7, OD325): the identities of every interrupt file, each source's route and the vector routes. One
     /// instance, the controller's: a lock per hardware unit (SCHED-SMP-SPEC amendment of 2026-12-06 (e), exception 3). Taken only to **change** a route (ODV2:
-    /// an interrupt, a notice, an acknowledgement and a wait read the identities' and the sources' words with no lock). After `HT` (the device-domain calls hold the
-    /// caller's table around it) and before the source locks (`IrqSrc`), the objects (a vector's grant reaches its object under it), the ledger and the IOMMU. Never two.
+    /// an interrupt, a notice, an acknowledgement and a wait read the identities' and the sources' words with no lock). After `HT` (in the order; the device-domain
+    /// calls hold no caller's table around it since ODV3, H4) and before the source locks (`IrqSrc`), the objects (a vector's grant reaches its object under it), the ledger and the IOMMU. Never two.
     Aia = 5,
     /// One instance per wired or kernel-owned interrupt source (ODV2, OD325, SCHED-SMP-SPEC amendment of 2026-12-08 (i); the instance is the source number): the look at the
     /// source's route word, the aim of its APLIC target and its unmask, which a release (mask, then end), a move's aim and an install's end of an old route must not

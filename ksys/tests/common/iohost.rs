@@ -145,7 +145,7 @@ pub struct Host<'m> {
     pub hold_notes: bool,
     /// Another thread's step, run before every look at the store (not while it runs itself), and the looks made outside it.
     pub look_hook: Option<fn(&mut Host<'m>)>,
-    /// Another thread's step, run once at the first `irq_iommu` section after the next `obj` section (ODV3: between a grant's object and its attach).
+    /// Another thread's step, run once at the first `irq_iommu` section after the next `obj` or `create` section (ODV3: between a grant's object and its attach).
     pub after_obj_hook: Option<Hook<'m>>,
     /// The caller's process is told to end (`IoEnv::caller_killed`); `kill_at_relax` sets it at the next `relax` (a build between two of its steps).
     pub caller_killed: bool,
@@ -154,6 +154,11 @@ pub struct Host<'m> {
     pub in_look_hook: bool,
     pub looks: u64,
     pub hook_runs: u64,
+    /// ODV3's lock counts (the model of the kernel's census for these calls): the creations made through `IoEnv::create`, those that went to the room path
+    /// (the full creation over the registry: no `OBJ0` in the kernel either), and the closes of a new handle. `OBJ`, `HT` and `AIA` are counted by `kcore::order`.
+    pub creates: u64,
+    pub full_paths: u64,
+    pub closes_new: u64,
 }
 
 impl<'m> IoEnv for Host<'m> {
@@ -163,17 +168,58 @@ impl<'m> IoEnv for Host<'m> {
     fn obj<T>(&mut self, f: impl FnOnce(IoObj<'_, FakeMem>) -> T) -> Option<T> {
         self.obj_ran = self.after_obj_hook.is_some();
         let w = &mut self.w;
+        // (ODV3: a view of the registry with the section's answer, and the caller's table for lookups only)
+        let mut cx = w.objs.cx();
         Some(f(IoObj {
-            objs: w.objs.cx(),
-            handles: ksys::Handles::exclusive(&mut w.handles),
+            v: cx.view(),
+            ht: ksys::Handles::exclusive(&mut w.handles),
             job: w.job,
             mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         }))
     }
+    fn create<R>(
+        &mut self,
+        payer: kcore::job::Payer,
+        hot: impl FnOnce(
+            &mut kcore::observe::View<'_, KObj>,
+            &mut kcore::handle::HandleTable,
+            &mut kcore::ipc::hot::CreateRoom<'_>,
+            &mut dyn kcore::job::JobsAt,
+        ) -> Result<R, kcore::ipc::HotError>,
+        full: impl FnOnce(
+            &mut kcore::ipc::Kobjs,
+            &mut kcore::handle::HandleTable,
+            &mut Quota,
+        ) -> Result<R, Status>,
+    ) -> Option<Result<R, Status>> {
+        self.obj_ran = self.after_obj_hook.is_some();
+        let w = &mut self.w;
+        let (r, fell) = kio::make_object(
+            &mut w.objs.cx(),
+            &mut ksys::Handles::exclusive(&mut w.handles),
+            &mut w.jobs,
+            hot,
+            full,
+            payer,
+        );
+        self.creates += 1;
+        self.full_paths += u64::from(fell);
+        Some(r)
+    }
+    fn close_new(&mut self, h: Handle, obj: ObjId) {
+        self.closes_new += 1;
+        let w = &mut self.w;
+        kio::close_new(
+            &mut w.objs.cx(),
+            &mut ksys::Handles::exclusive(&mut w.handles),
+            h,
+            obj,
+        );
+    }
     fn obj_iommu<T>(
         &mut self,
         f: impl FnOnce(
-            &mut Kobjs,
+            &mut kcore::observe::View<'_, KObj>,
             &dyn kcore::hview::Lookup,
             &IoMem,
             &mut dyn kio::IommuAt<Self::R>,
@@ -185,7 +231,12 @@ impl<'m> IoEnv for Host<'m> {
             db: &mut self.w.mm.db,
             mark: None,
         };
-        Some(f(&mut self.w.objs.cx(), &self.w.handles, self.io, &mut io))
+        Some(f(
+            &mut self.w.objs.cx().view(),
+            &self.w.handles,
+            self.io,
+            &mut io,
+        ))
     }
     fn mem<T>(
         &mut self,
@@ -268,9 +319,12 @@ impl<'m> IoEnv for Host<'m> {
             }
         }
         let w = &mut self.w;
+        // (the interrupt table's hold, for the lock oracle: no `HT` may be taken inside it, ODV3)
+        let _aia = kcore::order::aia_hold();
+        let mut cx = w.objs.cx();
         Some(f(
             IrqCtx {
-                objs: Some(w.objs.cx()),
+                v: Some(cx.view()),
                 caller: Some((ksys::Handles::exclusive(&mut w.handles), w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
@@ -290,6 +344,8 @@ impl<'m> IoEnv for Host<'m> {
             }
         }
         let w = &mut self.w;
+        let _aia = kcore::order::aia_hold();
+        let mut cx = w.objs.cx();
         let mut io = HostIommu {
             store: &mut self.store,
             sim: &mut self.sim,
@@ -298,7 +354,7 @@ impl<'m> IoEnv for Host<'m> {
         };
         Some(f(
             IrqCtx {
-                objs: Some(w.objs.cx()),
+                v: Some(cx.view()),
                 caller: Some((ksys::Handles::exclusive(&mut w.handles), w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
@@ -461,6 +517,9 @@ impl<'m> Host<'m> {
             in_look_hook: false,
             looks: 0,
             hook_runs: 0,
+            creates: 0,
+            full_paths: 0,
+            closes_new: 0,
         }
     }
 
