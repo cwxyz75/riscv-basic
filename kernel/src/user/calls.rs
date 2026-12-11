@@ -877,14 +877,20 @@ fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
             WalkStep::Done => break,
         }
     }
-    // (OMM1: the area's state under its pager's `OBJ`, the family's `VMO` under it; no `OBJ0`)
-    let Some(env) = super::pagers::KernelEnv::new() else {
-        let mut mem = crate::vmofam::Session::local();
-        kcore::swap::out_abandon(&mut mem, vmo, page, pfn);
-        return kcore::swap::Stage::Full;
-    };
-    let mut mem = crate::vmofam::Session::local();
-    ksys::swap::swap_out_stage(&env, &mut mem, vmo, page, pfn)
+    // (OMM1: the area's state under its pager's `OBJ`, the family's `VMO` under it; no `OBJ0`. Interrupts off for the whole section, as the big lock's
+    // had them: an idle hart runs the pass with them on (`thread::idle_main`), and a family section opened under the `OBJ` take ends after it, so the
+    // `OBJ` guard's own disable does not cover it (smoke 48891454581))
+    irq::off(|| match super::pagers::KernelEnv::new() {
+        Some(env) => {
+            let mut mem = crate::vmofam::Session::local();
+            ksys::swap::swap_out_stage(&env, &mut mem, vmo, page, pfn)
+        }
+        None => {
+            let mut mem = crate::vmofam::Session::local();
+            kcore::swap::out_abandon(&mut mem, vmo, page, pfn);
+            kcore::swap::Stage::Full
+        }
+    })
 }
 
 /// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due.
@@ -1512,11 +1518,15 @@ fn cow_sync_with(between: Between) {
 /// Write the dirty notices that are owed (T317, `ksys::pager::pager_send_notices`). A frame of its own (KT13).
 #[inline(never)]
 fn send_notices() {
-    // (OMM1: each notice's end read under its pager's `OBJ` and written with no lock above the pair's: no `OBJ0`)
-    if let Some(mut env) = super::pagers::KernelEnv::new() {
-        let mut mem = crate::vmofam::Session::call();
-        ksys::pager::pager_send_notices(&mut env, &mut mem);
-    }
+    // (OMM1: each notice's end read under its pager's `OBJ` and written with no lock above the pair's: no `OBJ0`. Interrupts off, as `any_state`'s section
+    // had them: `cow_sync` runs this from a thread killed before it ran (`lifecycle::leave`) and from `thread::block`, with them on, and the write's
+    // epoch read section asserts them off; review of the smoke 48891454581 fix)
+    irq::off(|| {
+        if let Some(mut env) = super::pagers::KernelEnv::new() {
+            let mut mem = crate::vmofam::Session::call();
+            ksys::pager::pager_send_notices(&mut env, &mut mem);
+        }
+    });
 }
 
 /// Give back the pages of the VMOs whose last reference went (T207 PR 3c), a batch at a time under the memory locks, with the switch point between
