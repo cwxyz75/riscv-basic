@@ -605,14 +605,12 @@ fn destroy_detach<E: IoEnv>(e: &mut E, x: &Destroying) -> Option<iod::Detached> 
         Err(_) => {
             // (not done after all: the device worker's destruction goes back in its set for a later unit; a call's own is ended all the same, so no waiter
             // sleeps for ever on it)
-            let (kept, tag) = e.iommu(|s, _, _| {
-                let kept = s.keep_dying(x.domain());
-                (kept, if kept { None } else { s.tag_of(x.domain()) })
-            });
-            if kept {
+            if e.iommu(|s, _, _| s.keep_dying(x.domain())) {
                 e.queue_device_work();
-            } else if let Some(tag) = tag {
-                ended(e, x.domain(), tag);
+            } else {
+                // (a call's own: nothing more will be done for it, so it is abandoned (leaked and counted, its routes with it) and ended, rather than left
+                // detaching for ever)
+                destroy_leak(e, x);
             }
             None
         }

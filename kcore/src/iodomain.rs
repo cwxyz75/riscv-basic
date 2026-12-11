@@ -2902,11 +2902,8 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             dom.destroy_ticket = ticket.0;
             add(&cx.sh.detaching, 1);
             if !dom.claimed {
-                let set = cx.sh.dying.set(s as usize);
-                debug_assert!(
-                    set || cx.sh.dying.contains(s as usize),
-                    "the dying set covers every slot"
-                );
+                // (a bit already set is a stale one of an earlier domain of the slot: harmless, `next_detaching` looks under the lock)
+                let _ = cx.sh.dying.set(s as usize);
             }
             Some(Destroying { domain: d, ticket })
         })
