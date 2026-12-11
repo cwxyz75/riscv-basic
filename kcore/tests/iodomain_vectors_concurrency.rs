@@ -933,43 +933,62 @@ impl PhysMem64 for InjectMem<'_> {
     }
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run, not on
+/// most (`fault-attach-split-takes` was missed on 2 of 15 runs). Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the
+/// fault, replayed with `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. When a change moves the schedules
+/// and the control is no longer caught (`scripts/neg_control.sh` says so), run the control's command with the fault, take the "failing seed" lines from its output
+/// and put them here.
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 /// The grant's end with a message arriving in the middle of the arm (after the enable bit is set, before the pending bit is taken), and its notice on
 /// another hart: whichever of the two fires the object, the object has fired exactly when the file is disabled (D5). The negative control
 /// `fault-attach-split-takes` (the arm and the fire in two takes) must fail this.
 #[test]
 fn shuttle_attach_with_a_message_in_the_arm() {
-    shuttle::check_random(
-        || {
-            let s = setup_with(false);
-            let msg = Arc::new(AtomicBool::new(false));
-            let (p, _) =
-                s.k.with_obj(0, |o| o.vecs.current(&o.ids, s.v))
-                    .expect("the vector has an identity");
-            let notice = {
-                let (k, msg) = (s.k.clone(), msg.clone());
-                thread::spawn(move || {
-                    while !msg.load(Ordering::SeqCst) {
-                        thread::yield_now();
-                    }
-                    notice_lockfree(&k, p);
-                })
+    let model = || {
+        let s = setup_with(false);
+        let msg = Arc::new(AtomicBool::new(false));
+        let (p, _) =
+            s.k.with_obj(0, |o| o.vecs.current(&o.ids, s.v))
+                .expect("the vector has an identity");
+        let notice = {
+            let (k, msg) = (s.k.clone(), msg.clone());
+            thread::spawn(move || {
+                while !msg.load(Ordering::SeqCst) {
+                    thread::yield_now();
+                }
+                notice_lockfree(&k, p);
+            })
+        };
+        let ok = s.k.with_obj(0, |o| {
+            let mem = InjectMem {
+                inner: s.k.mem,
+                done: AtomicBool::new(false),
+                msg: &msg,
             };
-            let ok = s.k.with_obj(0, |o| {
-                let mem = InjectMem {
-                    inner: s.k.mem,
-                    done: AtomicBool::new(false),
-                    msg: &msg,
-                };
-                o.vecs.attach(&mut o.objs.cx(), &mem, s.v, s.obj)
-            });
-            assert!(ok);
-            s.k.file
-                .store(s.k.rw.read(s.v.n).unwrap().file, Ordering::SeqCst);
-            notice.join().unwrap();
-            d5(&s);
-        },
-        SCHEDULES,
-    );
+            o.vecs.attach(&mut o.objs.cx(), &mem, s.v, s.obj)
+        });
+        assert!(ok);
+        s.k.file
+            .store(s.k.rw.read(s.v.n).unwrap().file, Ordering::SeqCst);
+        notice.join().unwrap();
+        d5(&s);
+    };
+    known_schedules(
+        model,
+        &[
+            8204402482164647934,
+            6788306209124448099,
+            5862477440068372365,
+        ],
+    ); // (`fault-attach-split-takes`)
+    shuttle::check_random(model, SCHEDULES);
 }
 
 /// A leak (IO8) against an acknowledgement: the file is disabled at the end whatever the reader did, and a leaked vector sends no notice for ever (8.4).
