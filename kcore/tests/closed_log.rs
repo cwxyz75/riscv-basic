@@ -242,6 +242,14 @@ mod concurrent {
         {
             let f = Arc::new(f);
             let g = f.clone();
+            // T346 (OD160): a search from a fixed seed, run first so that `fault-dead-peers-store` is caught on every run: the PCT scheduler from seed 0
+            // showed it within 5 iterations, so 100 are many times that. The same seed and count give the same schedules on every run.
+            let h = f.clone();
+            shuttle::Runner::new(
+                shuttle::scheduler::PctScheduler::new_from_seed(0, 3, 100),
+                Default::default(),
+            )
+            .run(move || h());
             shuttle::check_random(move || f(), 2000);
             shuttle::check_pct(move || g(), 2000, 3);
         }

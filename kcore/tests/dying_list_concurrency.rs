@@ -141,17 +141,34 @@ fn model() {
     );
 }
 
-fn explore(f: impl Fn() + Send + Sync + 'static) {
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most. Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
+fn explore(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
     #[cfg(loom)]
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(2);
         b.check(f);
+        let _ = seeds;
     }
     #[cfg(shuttle)]
     {
         let f = Arc::new(f);
         let g = f.clone();
+        let h = f.clone();
+        known_schedules(move || h(), seeds);
         shuttle::check_random(move || f(), 2000);
         shuttle::check_pct(move || g(), 2000, 3);
     }
@@ -159,5 +176,6 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
 
 #[test]
 fn two_calls_destroying_through_each_other_pay_each_reference_once() {
-    explore(model);
+    // (`fault-dying-shared`)
+    explore(model, &[13160565807005648999, 16774574072652637433]);
 }

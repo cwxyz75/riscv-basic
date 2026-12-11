@@ -167,34 +167,53 @@ fn alloc_against_drop() {
     at_rest(&main, 2);
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most. Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[cfg(loom)]
-fn check(f: fn()) {
+fn check(f: fn(), seeds: &[u64]) {
     let mut b = loom::model::Builder::new();
     b.preemption_bound = Some(3);
     b.check(f);
+    let _ = seeds;
 }
 
 #[cfg(shuttle)]
-fn check(f: fn()) {
+fn check(f: fn(), seeds: &[u64]) {
+    known_schedules(f, seeds);
     shuttle::check_random(f, 2000);
 }
 
 #[test]
 fn the_last_two_drops_free_the_frame_once() {
-    check(last_two_drops);
+    check(last_two_drops, &[]);
 }
 
 #[test]
 fn a_pin_holds_the_frame_against_the_drops() {
-    check(pin_against_drops);
+    check(pin_against_drops, &[]);
 }
 
 #[test]
 fn pins_balance_under_two_harts() {
-    check(pins_against_pins);
+    check(
+        pins_against_pins,
+        &[17955032310423884995, 8454249496112809654],
+    ); // (`fault-frame-plain-store`)
 }
 
 #[test]
 fn allocation_against_a_drop_hands_out_no_frame_twice() {
-    check(alloc_against_drop);
+    check(alloc_against_drop, &[]);
 }

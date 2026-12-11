@@ -491,12 +491,15 @@ fn explore(f: fn(), seeds: &[u64]) {
 
 #[test]
 fn a_lookup_racing_a_death_and_the_last_unpin_never_yields_a_freed_cell() {
-    explore(lookup_model, &[]);
+    explore(lookup_model, &[8380693570377688510, 12737802279321710169]); // (`fault-famtab-free-early`)
 }
 
 #[test]
 fn a_family_pushed_from_two_harts_is_queued_once() {
-    explore(queue_once_model, &[]);
+    explore(
+        queue_once_model,
+        &[1094589907748763575, 8640759023293265454],
+    ); // (`fault-famtab-queue-no-flag`)
 }
 
 #[test]
@@ -516,10 +519,10 @@ fn a_scrub_racing_a_death_gives_the_place_back_once() {
 
 #[test]
 fn a_push_is_never_left_with_the_hint_down() {
-    explore(hint_model, &[]);
+    explore(hint_model, &[13546010370048916339, 10415959270096645451]); // (`fault-famtab-hint-order`)
 }
 
 #[test]
 fn a_death_is_never_left_with_the_hint_down() {
-    explore(dead_hint_model, &[]);
+    explore(dead_hint_model, &[2950157294733818679, 6968605247116859286]); // (`fault-famtab-hint-order`)
 }
