@@ -74,7 +74,7 @@ pub fn counts() -> (u64, u64, u64, u64) {
 /// The most pages a window holds (the most pages in flight for one area).
 pub const WINDOW_MAX: usize = 64;
 
-/// The wait of a thread that found the machine out of frames and a write-out under way: its `vmo` in `Pagers` (no VMO has this id: a family's tag is below
+/// The wait of a thread that found the machine out of frames and a write-out under way: its `vmo` in the area's list of waiters (no VMO has this id: a family's tag is below
 /// 2^32 in the high half), ended by the next write that is acknowledged.
 pub const ROOM_VMO: u64 = u64::MAX;
 
@@ -601,7 +601,7 @@ pub fn in_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Area, need: P
 /// What the swap pager's answer to a read did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Read {
-    /// The page is in a frame again, in its place; the waiters are owed a wake (`Pagers::supply`).
+    /// The page is in a frame again, in its place; the waiters are owed a wake (`ksys::pager::end_waits`).
     Brought {
         vmo: u64,
         page: u64,

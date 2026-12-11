@@ -751,7 +751,7 @@ pub enum KObj {
     Thread(ThreadObj),
     /// A thread's fault, offered to a handler (EX2).
     Exception(ExceptionObj),
-    /// A pager (MM9): the id of its state in `kcore::pager::Pagers`, and the kernel's end of its request channel (OSP5 item 4).
+    /// A pager (MM9): its number, its state (OMM1: its life, its waiters, its request channel's end, its swap area) under its own `OBJ`.
     Pager(PagerObj),
     Socket(SocketEnd),
     /// A port (its ready list, bindings and waiters are under its second lock: `PortQ`); the object keeps its display name.
