@@ -1546,9 +1546,11 @@ fn drain_dying_with(between: Between) {
         if !more {
             return;
         }
-        // (a caller that holds the BKL, or is on a page fault's path (OMM3: no interrupt is taken there, so the drain would run whole with interrupts off), takes
-        // one step and leaves the rest for the next call's tail, which finds DRAIN_PENDING still set, and gets its wait back only if it had one)
-        if crate::bkl::holds() || between == Between::Switch {
+        // (a caller that holds the BKL, or a bystander on a page fault's path (OMM3: no interrupt is taken there, so other calls' drain would run whole with
+        // interrupts off), takes one step and leaves the rest for the next call's tail, which finds DRAIN_PENDING still set, and gets its wait back only if it had one)
+        // (on a page fault's path only a bystander stops after one step: a thread that owes the drain itself, a VMO it left dying, drains to the end with switch
+        // points, so it is not back in user mode with that VMO still draining)
+        if crate::bkl::holds() || (between == Between::Switch && !mine) {
             crate::percpu::owed(|_, o| o.put_back_drain(mine));
             return;
         }

@@ -2116,6 +2116,8 @@ fn raise_fault(f: ksys::exception::Fault) {
         crate::bkl::flush_wakes(); // the channel is readable now
         park_while_stopped();
     } else {
+        // (the thread leaves its fault's path: its end and its process's teardown are a thread end's, with their own points)
+        super::calls::fault_path(false);
         exit_process(abi::arch::fault::exit_code(f.kind));
     }
 }
