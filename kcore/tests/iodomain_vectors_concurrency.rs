@@ -443,7 +443,10 @@ fn setup_with(attach_now: bool) -> Setup {
         )
         .unwrap();
         if attach_now {
-            assert!(o.vecs.attach(&mut o.objs.cx(), mem, v, obj));
+            assert_eq!(
+                o.vecs.attach(&mut o.objs.cx().view(), mem, v, obj),
+                kcore::iovec::Attached::Done
+            );
         }
         (obj, h)
     });
@@ -467,9 +470,9 @@ fn attach(k: &Kernel, s: &Setup) {
     // (the file's accesses give the scheduler a point each: a notice can come between the arm and the fire, if they are two takes)
     let ok = k.with_obj(0, |o| {
         o.vecs
-            .attach(&mut o.objs.cx(), &YieldMem(k.mem), s.v, s.obj)
+            .attach(&mut o.objs.cx().view(), &YieldMem(k.mem), s.v, s.obj)
     });
-    assert!(ok);
+    assert_eq!(ok, kcore::iovec::Attached::Done);
     k.file
         .store(k.rw.read(s.v.n).unwrap().file, Ordering::SeqCst);
 }
@@ -972,9 +975,9 @@ fn shuttle_attach_with_a_message_in_the_arm() {
                 done: AtomicBool::new(false),
                 msg: &msg,
             };
-            o.vecs.attach(&mut o.objs.cx(), &mem, s.v, s.obj)
+            o.vecs.attach(&mut o.objs.cx().view(), &mem, s.v, s.obj)
         });
-        assert!(ok);
+        assert_eq!(ok, kcore::iovec::Attached::Done);
         s.k.file
             .store(s.k.rw.read(s.v.n).unwrap().file, Ordering::SeqCst);
         notice.join().unwrap();
