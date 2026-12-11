@@ -58,6 +58,12 @@ pub struct FamCell {
     live: AtomicU64,
     /// The heap's bytes of index promised to this family's VMOs and not built (OD228), published inside the ledger's gate.
     promised: AtomicU64,
+    /// The threads asleep on the fences of this family's VMOs (OMM2): the head (the first node's address, 0: empty; nodes are linked at the front, so no
+    /// last is kept: the cell stays one word larger, KT13) of an intrusive list of `kcore::fence::FenceSleeper`s on the sleepers' own stacks
+    /// (`klock::waitlist::WaitList`), **read and written only under the family's lock** (`Session::fence_sleepers`; an atomic only so that the cell
+    /// stays `Sync`, `Relaxed`). A family with a sleeper linked is not empty (`Session::end`), so it stays in the table, where the walk's end finds it
+    /// by its VMO's id.
+    fence_first: AtomicUsize,
 }
 
 /// The queues a family can be on: the drain (VMOs dying in batches), the dirty notices owed to a pager (T317), the families a reclaim sweep may find a clean
@@ -99,6 +105,7 @@ impl FamCell {
             dma: AtomicU64::new(0),
             live: AtomicU64::new(0),
             promised: AtomicU64::new(0),
+            fence_first: AtomicUsize::new(0),
         }
     }
 
@@ -402,6 +409,31 @@ fn lookup(id: u64) -> Option<CellPtr> {
 /// Give a pin back; the cell goes through the epoch when it is dead and this was the last (its lock was let go before: the caller's section ended).
 fn unpin(cell: CellPtr) {
     table().release::<FamCell, _>(&KEpoch, cell.0 as usize);
+}
+
+/// A pin on a family, found by the id of one of its VMOs, held for as long as this lives (OMM2: a walk's fence sleeper holds one from its join to its
+/// leave, across its sleep, so the cell its node is linked in is not freed whatever becomes of the VMO). No lock: the table is read under an epoch, the
+/// pin is an atomic count (MLK3). Not `Send`: given back on the thread that took it.
+pub struct FamPin {
+    cell: CellPtr,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl FamPin {
+    /// Pin the family of VMO `id`; `None` if no family has its tag now (the VMO went with its family).
+    pub fn of(id: u64) -> Option<FamPin> {
+        lookup(id).map(|cell| FamPin {
+            cell,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for FamPin {
+    fn drop(&mut self) {
+        // (the sessions that opened this cell through the pin have ended: each borrowed it, `Session::fam_pinned`)
+        unpin(self.cell);
+    }
 }
 
 /// A `kernel_as` session's states: the kernel's own family, the frames, the ledger and the kernel's address space.
@@ -724,6 +756,7 @@ impl Session {
             vmos.has_swap() && !cell.hdr.queued(Q_SWAP),
         ];
         let empty = vmos.is_empty()
+            && cell.fence_first.load(Ordering::Relaxed) == 0
             && !cell.hdr.is_dead()
             && open.cell.0 as usize != KERNEL.load(Ordering::Relaxed);
         let to_slot = if self.call { need } else { None };
@@ -1082,6 +1115,51 @@ impl MemAccess<DirectMap> for Session {
 }
 
 impl Session {
+    /// The section of the family `pin` holds (OMM2): opened on the pinned cell, with no pin of the session's own (the borrow keeps the pin alive while
+    /// the section is open). The same section goes on if it is that family's already.
+    pub fn fam_pinned(&mut self, pin: &FamPin) -> Sec<'_, DirectMap> {
+        if !self.open.as_ref().is_some_and(|o| o.cell == pin.cell) {
+            self.end();
+            self.open_cell(pin.cell, false);
+        }
+        self.sec()
+    }
+
+    /// The open section's family's store and its list of fence sleepers (OMM2), for `f` (the void's is an empty list, put back empty). The list is over a
+    /// copy of the head in the cell, stored back when `f` returns, all in this hold of the family's lock.
+    #[allow(clippy::expect_used)] // INVARIANT: the caller opened a section (`fam`, `fam_pinned`): a store is open
+    pub fn fence_sleepers<R>(
+        &mut self,
+        f: impl FnOnce(&mut Vmos, &mut klock::waitlist::WaitList<'_, kcore::fence::FenceSleeper>) -> R,
+    ) -> R {
+        let open = self.open.as_mut().expect("an open section");
+        let cell = (open.cell != CellPtr::NONE).then(|| {
+            // SAFETY: the open section's cell: pinned, or kept by a live region, or the kernel's (see `end`).
+            unsafe { open.cell.cell() }
+        });
+        let vmos = open.guard.as_mut().expect("a family's store");
+        // (the list links at the front only, `WaitList::link_front`: its last word is not kept, and what the list writes there is dropped)
+        let mut head = kcore::pager::WaitHead {
+            first: cell.map_or(0, |c| c.fence_first.load(Ordering::Relaxed)),
+            last: 0,
+            claimed: false,
+        };
+        let r = {
+            // SAFETY: the head is this family's list of fence sleepers (a copy of the cell's words, written back below), and the family's lock is held
+            // (the open section's guard) for as long as the list lives; no other list is made over these words while it is held. Every node linked
+            // through it is a `FenceSleeper` on the stack of a thread in `user::fence::wait_free`, which never lets its frame go while the node may be
+            // linked: it unlinks it under this lock, or sees it unlinked by an end (`is_woken`, `Acquire` after the end's `Release`, its last touch) first.
+            let mut l = unsafe { klock::waitlist::WaitList::new(&mut head) };
+            f(vmos, &mut l)
+        };
+        match cell {
+            Some(c) => c.fence_first.store(head.first, Ordering::Relaxed),
+            // (nothing is linked in the void: a join there finds no walker, an end nothing to collect)
+            None => debug_assert!(head.is_empty(), "a fence sleeper linked in the void"),
+        }
+        r
+    }
+
     /// The section of the next family of queue `q` (`notices`, `reclaimable`, `swappable`): the consumers' take of `VMOSTORE` is the pop alone, and the
     /// family's section is opened after it is let go. The pop hands over the queue's pin, which the section gives back at its end; a family still due when
     /// its section ends is queued again (at the back: the sweep goes round them).

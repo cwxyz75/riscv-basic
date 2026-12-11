@@ -250,3 +250,45 @@ fn link_end_and_cancel_from_threads() {
         model();
     }
 }
+
+/// OMM2: the same list over a walk's fence sleepers (`WaitList<FenceSleeper>`, linked at the front): a join links, an end collects the nodes of its
+/// VMOs only (marked woken after the unlink), and a killed sleeper's leave takes its node out of the middle.
+#[cfg(not(loom))]
+#[test]
+fn fence_sleepers_join_and_an_end_collects_its_vmos_only() {
+    use kcore::fence::{self, FenceSleeper, Join};
+    use kcore::pager::ListNode;
+    let mut head = WaitHead::new();
+    let nodes: Vec<Box<FenceSleeper>> = [(1, 7), (2, 8), (3, 7), (4, 7)]
+        .iter()
+        .map(|&(t, v)| Box::new(FenceSleeper::new(t, v)))
+        .collect();
+    // SAFETY: the nodes outlive the list's use and are unlinked before they are dropped.
+    let mut l: WaitList<'_, FenceSleeper> = unsafe { WaitList::new(&mut head) };
+    for n in &nodes {
+        assert_eq!(
+            fence::join(&mut l, WaitList::id_of(n), Some(99), (5, 5)),
+            Join::Joined(99)
+        );
+    }
+    assert_eq!(
+        fence::join(&mut l, WaitList::id_of(&nodes[0]), Some(99), (6, 5)),
+        Join::Ended,
+        "a join after a bump links nothing"
+    );
+    // thread 3 is killed: off the middle of the list
+    assert!(fence::leave(&mut l, WaitList::id_of(&nodes[2]), false));
+    assert!(!nodes[2].is_linked() && !nodes[2].is_woken());
+    // (linked at the front: the newest first)
+    let mut out = [0u64; 1];
+    assert_eq!(fence::collect(&mut l, &[7], &mut out), 1);
+    assert_eq!(out, [4]);
+    let mut out = [0u64; fence::BATCH];
+    assert_eq!(fence::collect(&mut l, &[7], &mut out), 1);
+    assert_eq!(out[0], 1);
+    assert!(nodes[0].is_woken() && nodes[3].is_woken() && !nodes[1].is_woken());
+    assert!(l.contains(&nodes[1]), "the other VMO's sleeper stays");
+    assert!(fence::leave(&mut l, WaitList::id_of(&nodes[1]), false));
+    assert!(head.is_empty());
+    assert!(nodes.iter().all(|n| !n.is_linked()));
+}

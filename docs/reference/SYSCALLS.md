@@ -515,6 +515,12 @@ thread's own, reset as each call enters and kept as it ends, and carried across 
 change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths with no big lock) leave it as it was; they make none. The suite's
 `<call>_takes_windows_in_slices` tests read it straight after the call they measure ("Execution model of a syscall").
 
+`which` 373 and 374 (OMM2, every build, since boot, over every hart): 373 the threads asleep on a walk's fence and linked in a VMO family's list of
+fence sleepers now (a SNAPSHOT's, a `pager_supply`'s or a `pager_writeback_begin`'s walk; 0 at rest: a sleeper leaves the list when the walk's end
+collects it or, killed, by itself), and 374 the joins of a walk's fence since boot (a fault or a kernel copy held off, its thread linked and asleep),
+so a test can see that the threads it meant to hold off were held off (the suite's `fenced_writers_wake_at_the_walks_end_on_four_harts` and
+`killed_fence_sleeper_leaves_the_family_list`).
+
 `which` 371 and 372 (ODV2, admin): 371 the vector placements the device worker made, 372 the ones it could not make (no free identity on the waiter's file, or a move that stayed busy past its bound: the route is asked again at its next first wait or acknowledgement. A fence that timed out is not asked again: the vector is leaked, as IO8 says, and counts in neither). 148 is the route's place, `debug_stat` 145 the wired source's.
 
 `which` 360 to 365 (ODV1, admin, device worker; 364 the lifts of the starvation bound, 365 a diagnostic word, its bits not an interface): 360 the items newly queued to the device worker (a queue of an item already queued counts nothing), 361 the items it has run, 362 the

@@ -197,6 +197,45 @@ impl WaitHead {
     }
 }
 
+/// A record of an intrusive list whose nodes live on their owners' stacks (`klock::waitlist::WaitList`): a pager's waiter ([`WaitNode`]) or a walk's
+/// sleeper (`crate::fence::FenceSleeper`). The links are the neighbours' addresses (0: none), written only under the lock that guards the list's head
+/// ([`WaitHead`]).
+pub trait ListNode {
+    /// The address of the previous node (0: none).
+    fn prev(&self) -> usize;
+    /// The address of the next node (0: none).
+    fn next(&self) -> usize;
+    /// Set the previous link.
+    fn set_prev(&self, a: usize);
+    /// Set the next link.
+    fn set_next(&self, a: usize);
+    /// Is the node on a list?
+    fn is_linked(&self) -> bool;
+    /// Mark the node on a list or off it.
+    fn set_linked(&self, on: bool);
+}
+
+impl ListNode for WaitNode {
+    fn prev(&self) -> usize {
+        WaitNode::prev(self)
+    }
+    fn next(&self) -> usize {
+        WaitNode::next(self)
+    }
+    fn set_prev(&self, a: usize) {
+        WaitNode::set_prev(self, a);
+    }
+    fn set_next(&self, a: usize) {
+        WaitNode::set_next(self, a);
+    }
+    fn is_linked(&self) -> bool {
+        WaitNode::is_linked(self)
+    }
+    fn set_linked(&self, on: bool) {
+        WaitNode::set_linked(self, on);
+    }
+}
+
 /// An abstract sequence of waiter records, oldest first: the rules below run over it (the kernel's is `klock::waitlist::WaitList`, a host test's a `Vec`).
 /// Every `Id` given to a method is one the sequence handed out and is still linked, but for [`Waiters::end`], whose `id` was just unlinked, and
 /// [`Waiters::push_back`], whose `id` is on no list.

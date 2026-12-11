@@ -63,6 +63,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **`HEAP` on `device_interrupt` and `timer_interrupt`**: the trap's tail runs `heap::service` (`trap.rs`: `external_trap`, `ipi_trap`, the timer's kernel-code branch), which calls `heap::rebalance_headroom` (`kernel/src/heap.rs`) when the headroom wants it: it took `JOBS` once (`kmem::jobs`; the class is gone since LGS3, OD342) and `HEAP` twice (`at_jobs` inside it and `with_heaps`). Run 47968164690 saw it on `device_interrupt` (`JOBS` 1, `HEAP` 2); `timer_interrupt` is the same call. Since LGS2 (OD341) the rebalance takes neither (the account and the commit are the machine's atomics; only `PALLOC`, for the leaf's floor). The `HEAP` rows went with `MLK4`.
 - **`HEAP`, `PALLOC`, `KSTACK` and `ENTROPY` since MLK4** (OD315 (5) to (7), OD349): every row of those classes that was `to go: MLK4` is gone but the ones kept. The heap's runs of orders 0 to 4 (2 KiB to 64 KiB) come from the hart's cache of runs (`kcore::runcache`, `heap::cached_run`; the cached run stays the heap's and paid, marked in its record), the promised builds' slab pool has magazines per hart (`percpu::promise_mags`, with `heap::promise_slack` growing the promised part's slack by the frames they can strand), and a free of an early-boot arena block is two atomics, so no call or fault path takes `HEAP` or `PALLOC` for a small or ordinary allocation. A cache's refill or drain, a run above order 4 and a promised build's run are batches under the refill column (exception 1: `heap::bracketed`, `kstack::SetSide`, `entropy::pool_key`). A kernel stack's slot comes from the hart's cache (`kcore::slotcache`), and the admission of stacks is atomics (`kcore::kslots::Admission`), so a thread's creation and reap take no `KSTACK`; the idle trim and `DEBUG_STAT` keep their takes. Entropy: the hart's own generator (`rngcore::hart`), rekeyed from the pool after 16 KiB of output, so `ENTROPY` is taken once per rekey. **What is kept**: `idle` and `collector` (exception 2: the idle loop's trims and flushes and the collector's sweep), `DEBUG_STAT` (exception 4) on `HEAP` and `KSTACK`, `boot` and `other_kernel_thread` (OD328) on all four (and `PALLOC`'s `IODOMAIN_CREATE` and `DEBUG_STAT` from MLK2). **A page fault taken from supervisor mode keeps the interrupted code's path and counts no entry** (census G3, `trap::trap_path`).
 - **The pagers and swap areas since OMM1** (obj0-memory, LA5 F1 to F5, F11, F12): a pager's state (its life, its waiters, its request channel's end object, its swap area) is in its object's body under that object's `OBJ` (amendment (e); a family's `VMO` under it, amendment (l)), the areas' table and the writes and reads in flight are atomics, and the waits sleep prepare-first with no lock. The `OBJ0` Sites row went from 221 to 206: `waits.rs` `pager_wait` (eight `any_state`) and `wake_pager_waiters` (one), `wake.rs` `reap_dead_peers_in`'s pager reap and `destroyed`'s pager arm (one each), `calls.rs` `swap_make_room`'s room area, `send_notices`, `swap_out_page`'s stage and `swap_step`'s flush (one each). A pager's death is found by the memory worker's `PAGER_DEATHS` (on `memory_worker`; its takes are `OBJ`, a family's `VMO`, the per-job lock and refills, none of a covered class) or by a waiter's 10 ms tick, so `notify` reaps no pager on a call's tail. No row is removed: the calls that reach a pager's state still resolve their handles in a section of `OBJ0` (OMM3), and `object_cleanup` keeps its row for the job exception channels' reap (`to go: OLF4`).
+- **The walks' fences since OMM2** (obj0-memory, LA5 F7, F8, M23 to M25, P8): the walker of a fenced VMO is in the VMO's record (`Vmos::walker`, set in the hold that puts the fence up) and the threads asleep on the fence are an intrusive list of nodes on their own stacks in the VMO's family (`kcore::fence`, `klock::waitlist::WaitList<FenceSleeper>`), both under the family's `VMO` lock, where the walk's last section bumps `WALKS_ENDED`: a join looks, links and lends (`PI` after `VMO`) in one hold, the end collects in a later one, and the sleep is the prepare-first one with no lock. `UserState::walkers`, `UserState::fence_links` and `fence::reserve` are gone. **The ten copying calls' rows leave** (`CHANNEL_WRITE`, `CHANNEL_READ`, `CHANNEL_READ_TXID`, `CHANNEL_CALL`, `SOCKET_WRITE`, `SOCKET_READ`, `PORT_QUEUE`, `PORT_WAIT_MANY`, `DEBUG_WRITE`, `OBJECT_SET_NAME`, `to go: OMM2`): their own wait for a page a pager has not supplied (OMM1) and for a walk's fence (`fence_restart`, whose need slot and kill look take no section since MLK3 and ORG4) take no `OBJ0`. `enter@kernel/src/user/fence.rs` leaves the entry points (it is gone), and the `OBJ0` Sites row went from 206 to 200: `fence.rs` `wait` (a `with_state` in the sleep's predicate and an `any_state` after it), the call of `enter` (an entry point) and its `any_state`, and `ended`'s two `any_state` (the wake pass and `unregister`). The fault path's full trap still holds `OBJ0` around `fence::wait` (`page_fault_full`, OMM3), which lets it go for the wait (`bkl::released`).
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
   tests at one, two and four harts) after LA1; its census artifacts, summed with `merge`, gave the pairs below.
 
@@ -70,12 +71,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 
 | Class | Path | Allowed by |
 |---|---|---|
-| OBJ0 | `CHANNEL_CALL` | to go: OMM2 |
-| OBJ0 | `CHANNEL_READ` | to go: OMM2 |
-| OBJ0 | `CHANNEL_READ_TXID` | to go: OMM2 |
-| OBJ0 | `CHANNEL_WRITE` | to go: OMM2 |
 | OBJ0 | `DEBUG_STAT` | to go: ODL1 |
-| OBJ0 | `DEBUG_WRITE` | to go: OMM2 |
 | OBJ0 | `EXCEPTION_RESUME` | to go: OLF4 |
 | OBJ0 | `FUTEX_LOCK_PI` | to go: OLF4 |
 | OBJ0 | `FUTEX_REQUEUE` | to go: OLF4 |
@@ -91,7 +87,6 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `JOB_SET_NONPAGED` | to go: OMM3 |
 | OBJ0 | `JOB_SET_SCHED` | to go: OLF4 |
 | OBJ0 | `OBJECT_GET_INFO` | to go: OLF1 |
-| OBJ0 | `OBJECT_SET_NAME` | to go: OMM2 |
 | OBJ0 | `PAGER_CREATE` | to go: OMM3 |
 | OBJ0 | `PAGER_CREATE_VMO` | to go: OMM3 |
 | OBJ0 | `PAGER_FAIL` | to go: OMM3 |
@@ -99,8 +94,6 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `PAGER_SUPPLY` | to go: OMM3 |
 | OBJ0 | `PAGER_WRITEBACK_BEGIN` | to go: OMM3 |
 | OBJ0 | `PAGER_WRITEBACK_DONE` | to go: OMM3 |
-| OBJ0 | `PORT_QUEUE` | to go: OMM2 |
-| OBJ0 | `PORT_WAIT_MANY` | to go: OMM2 |
 | OBJ0 | `PROCESS_CLONE_HANDLES` | to go: OLF1 |
 | OBJ0 | `PROCESS_CLONE_REGION` | to go: OMM3 |
 | OBJ0 | `PROCESS_CREATE` | to go: OLF1 |
@@ -117,8 +110,6 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `PROCESS_SYNC_ICACHE` | to go: OMM3 |
 | OBJ0 | `PROCESS_UNMAP` | to go: OMM3 |
 | OBJ0 | `RESOURCE_SWAP` | to go: OMM3 |
-| OBJ0 | `SOCKET_READ` | to go: OMM2 |
-| OBJ0 | `SOCKET_WRITE` | to go: OMM2 |
 | OBJ0 | `SWAP_ATTACH` | to go: OMM3 |
 | OBJ0 | `SWAP_DONE` | to go: OMM3 |
 | OBJ0 | `SYSTEM_SET_PLACEMENT` | to go: OLF4 |
@@ -266,7 +257,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 
 | Class | Entry points | Sites |
 |---|---|---|
-| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `range_section`, `reclaim_section`, `large_section_asking`, `copy_section`, `in_process`, `in_process_mem`, `in_process_mem_no_table`, `enter@kernel/src/user/fence.rs` | 206 |
+| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `range_section`, `reclaim_section`, `large_section_asking`, `copy_section`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 200 |
 | COLLECTOR | `COLLECTOR.lock@kernel/src/user/collector.rs` | 6 |
 | AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 15 |
 | VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 7 |
