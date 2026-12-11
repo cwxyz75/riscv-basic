@@ -2,8 +2,8 @@
 //! cleanly at every allocation point.
 //!
 //! * `unmap`, `poll`, `complete`, `Released::settle`, `abandon`, `destroy`, `destroy_complete`, `Detached::next_record` and `finish`,
-//!   `destroy_abandon`, `fault` and `fault_read` count zero allocations with hundreds of mappings live (a counting allocator, as
-//!   `pager_noalloc.rs`). The VMO store's own release is not counted: it is not the store's, and IOMMU6 runs it as `vmo_close` does.
+//!   `destroy_abandon`, `fault` and `fault_read` count zero allocations with hundreds of mappings live (a counting allocator; OMM1
+//!   removed `pager_noalloc.rs`, its first user). The VMO store's own release is not counted: it is not the store's, and IOMMU6 runs it as `vmo_close` does.
 //! * `create` and `map` (with its hold, its charge and its record) fail at the n-th allocation for every n until they succeed, and each
 //!   failure leaves the frames, the store, the VMO's holders and every job's charges exactly as they were (as the `allocfail` tests).
 mod common;

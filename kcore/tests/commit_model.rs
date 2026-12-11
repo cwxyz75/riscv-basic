@@ -294,7 +294,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                     let j = rng.below(2) as usize;
                     let pv = w
                         .vmos
-                        .create_pager_in(&mut w.jobs, 4, w.job_ids[j], 9, seed);
+                        .create_pager_in(&mut w.jobs, 4, w.job_ids[j], (9, None), seed);
                     w.members.push(Member {
                         id: pv,
                         job: j,

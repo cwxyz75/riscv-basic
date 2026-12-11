@@ -104,6 +104,12 @@ impl PairTo {
 }
 
 impl ObjId {
+    /// An id that names no object ever (no slot has the last index): a placeholder in a batch's array.
+    pub const NONE: ObjId = ObjId {
+        index: u32::MAX,
+        gen: u64::MAX,
+    };
+
     /// The id from its two parts (the published copy of a handle table's slot keeps them in atomic words, OSP3).
     pub(crate) fn from_parts(index: u32, gen: u64) -> ObjId {
         ObjId { index, gen }

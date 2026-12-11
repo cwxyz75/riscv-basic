@@ -8,10 +8,13 @@ use kcore::frame::FrameDb;
 use kcore::hview::Lookup;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Jobs};
+use kcore::object::ObjId;
+use kcore::pager::{Outcome, WaitNode};
 use kcore::pagetable::PageTable;
 use kcore::Mm;
 use ksys::pager::*;
 use ksys::{Machine, ProcState, Process, UserState};
+use std::collections::BTreeMap;
 
 mod common;
 use common::FakeMem;
@@ -42,6 +45,29 @@ struct W {
     pager: u64,
     chan: u64,
     tlb: Tlb,
+    /// The pager's number and object (OMM1: the number is the next of a counter every test shares).
+    pid: u64,
+    pobj: ObjId,
+    env: HostEnv,
+    /// The waiters' nodes, by thread (each kept until its wait ended or was cancelled: the list's contract).
+    nodes: BTreeMap<u64, Box<WaitNode>>,
+}
+
+impl Drop for W {
+    /// Every node still linked leaves its list before it goes (a node freed while linked stops the test).
+    fn drop(&mut self) {
+        for (_, n) in std::mem::take(&mut self.nodes) {
+            if n.is_linked() {
+                let _ = pager_wait_leave(&self.env, self.pobj, &n);
+            }
+        }
+    }
+}
+
+/// The pager (number and object) behind handle `h` of process 1.
+fn pager_ref(us: &UserState, h: u64) -> (u64, ObjId) {
+    let p = us.procs.get(&1).unwrap();
+    ipc::pager_ref_of(&us.reg, &p.handles, Handle(h), Rights::NONE).unwrap()
 }
 
 /// A running process `pid` with an empty address space.
@@ -86,8 +112,9 @@ fn world() -> W {
     let mut us = UserState::new();
     ksys::put_process(&mut us.procs, 1, new_process(&mut mm, &kernel, 1));
     let mut jobs = Jobs::new();
-    us.pagers.reserve_room(2048).unwrap();
     let (pager, chan) = pager_create(&mut us, &mut jobs, 1, [0; 6]).unwrap();
+    let (pid, pobj) = pager_ref(&us, pager);
+    let env = HostEnv::new(&us, &jobs);
     W {
         mm,
         vmos: Vmos::new(),
@@ -96,13 +123,17 @@ fn world() -> W {
         pager,
         chan,
         tlb: Tlb::default(),
+        pid,
+        pobj,
+        env,
+        nodes: BTreeMap::new(),
     }
 }
 
 impl W {
     /// Close process 1's handle `pager` to a pager object, its last, and do what the kernel does with the objects that destruction leaves (`bury`): each
-    /// destroyed pager's body (its id and its request channel's kernel end, OSP5 item 4) goes to `pager_destroyed`. Returns the bodies.
-    fn destroy_pager(&mut self, pager: u64) -> Vec<ipc::PagerObj> {
+    /// destroyed pager's body (its id and its request channel's kernel end, OSP5 item 4) goes to `pager_destroyed`. Returns the bodies' ids and ends.
+    fn destroy_pager(&mut self, pager: u64) -> Vec<(u64, Handle)> {
         let p = self.us.procs.get_mut(&1).unwrap();
         p.handles
             .held_mut()
@@ -117,14 +148,68 @@ impl W {
                 bodies.push(b);
             }
         }
-        for &b in &bodies {
+        let mut out = Vec::new();
+        for b in bodies {
+            out.push((b.id, b.end));
             pager_destroyed(
-                &mut self.us,
+                &mut self.env,
                 &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
                 b,
             );
         }
-        bodies
+        out
+    }
+
+    /// The thread's wait ends (it took its result) or is cancelled: `None` for a cancel.
+    fn end(&mut self, tid: u64) -> Option<Outcome> {
+        let n = self.nodes.remove(&tid)?;
+        match pager_wait_leave(&self.env, self.pobj, &n) {
+            Leave::Ended(o) => Some(o),
+            Leave::Cancelled => None,
+            Leave::Gone => n.result(),
+        }
+    }
+
+    /// Has the thread's wait a result?
+    fn done(&self, tid: u64) -> bool {
+        self.nodes.get(&tid).is_some_and(|n| n.result().is_some())
+    }
+
+    /// Is the thread linked and waiting?
+    fn waiting(&self, tid: u64) -> bool {
+        self.nodes.get(&tid).is_some_and(|n| n.is_linked())
+    }
+
+    /// Waiters linked to every pager of the world.
+    fn waits(&mut self) -> usize {
+        pager_leftovers(&mut self.env).0
+    }
+
+    /// The distinct pages the pager's waiters ask for.
+    fn pending(&self) -> usize {
+        let env = &self.env;
+        ipc::with_pager(&env.reg, self.pobj, |p| {
+            let mut n = 0;
+            env.list(&mut p.waiters, &mut |l| n = kcore::pager::pending_pages(l));
+            n
+        })
+        .unwrap_or(0)
+    }
+
+    /// Has the pager a request not written?
+    fn any_unsent(&self) -> bool {
+        let env = &self.env;
+        ipc::with_pager(&env.reg, self.pobj, |p| {
+            let mut n = false;
+            env.list(&mut p.waiters, &mut |l| n = kcore::pager::has_unsent(l));
+            n
+        })
+        .unwrap_or(false)
+    }
+
+    /// Is the pager alive?
+    fn alive(&self) -> bool {
+        ipc::with_pager(&self.env.reg, self.pobj, |p| p.alive) == Some(true)
     }
 
     /// A VMO handle in process 1 for store id `id`.
@@ -141,9 +226,13 @@ impl W {
         .0
     }
     fn pager_vmo(&mut self, key: u64, pages: u64) -> (u64, u64) {
-        let id = self
-            .vmos
-            .create_pager_in(&mut self.jobs, pages, JobId::ROOT, 1, key);
+        let id = self.vmos.create_pager_in(
+            &mut self.jobs,
+            pages,
+            JobId::ROOT,
+            (self.pid, Some(self.pobj)),
+            key,
+        );
         (id, self.vmo_handle(id, Rights::PAGER_VMO))
     }
     /// An anonymous VMO of `pages` committed pages that hold `fill`.
@@ -162,24 +251,31 @@ impl W {
     }
     /// The threads whose wait the last step ended, in order of tid.
     fn woken(&mut self) -> Vec<u64> {
-        let mut out = Vec::new();
-        self.us
-            .pagers
-            .drain_woken(&mut |w| out.extend_from_slice(w));
-        out.sort();
-        out
+        self.env.take_woken()
     }
+    /// A thread's wait as the kernel begins it: the node linked in the pager's hold, then the flush. `Err` when the pager is gone (or found dead by the
+    /// flush's write: the wait ended at once).
     fn begin(&mut self, tid: u64, vmo: u64, page: u64) -> Result<(), Status> {
-        pager_wait_begin(
-            &mut self.us,
-            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
-            tid,
-            PagerNeed {
-                pager: 1,
-                vmo,
-                page,
-            },
-        )
+        let need = PagerNeed {
+            pager: self.pid,
+            vmo,
+            page,
+        };
+        let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+        let obj = need_object(&mut mem, &need).ok_or(Status::PeerClosed)?;
+        let node = Box::new(WaitNode::new(tid, vmo, page));
+        match pager_wait_begin(&self.env, &mut mem, &node, need, obj) {
+            Begin::Linked => {}
+            Begin::Present => return Ok(()),
+            Begin::Failed(s) => return Err(s),
+        }
+        pager_flush(&mut self.env, &mut mem, obj);
+        drop(mem);
+        if let Some(Err(s)) = node.result() {
+            return Err(s);
+        }
+        self.nodes.insert(tid, node);
+        Ok(())
     }
     fn requests(&mut self) -> Vec<[u64; 5]> {
         let p = self.us.procs.get_mut(&1).unwrap();
@@ -215,14 +311,19 @@ impl W {
     /// `pager_supply` by process 1, every address space held (as the kernel does until T335 slice C).
     fn supply_raw(&mut self, a: [u64; 6]) -> Result<(), Status> {
         let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
-        pager_supply(
+        let (ending, r) = pager_supply(
             &mut self.us,
             &mut every,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut self.tlb,
             1,
             a,
-        )
+        );
+        drop(every);
+        if let Some(e) = ending {
+            end_waits(&mut self.env, &e);
+        }
+        r
     }
     /// `pager_query_dirty` by process 1, its own space held.
     fn query_dirty(&mut self, a: [u64; 6]) -> Result<(u64, u64), Status> {
@@ -268,10 +369,10 @@ fn a_page_is_asked_for_once_however_many_wait_and_a_supply_wakes_them_all() {
     w.supply(vh, 3 * 4096, 2 * 4096, sh, 0).unwrap();
     assert_eq!(w.woken(), vec![10, 11, 12]);
     for t in [10, 11, 12] {
-        assert!(pager_wait_done(&w.us, t));
-        assert_eq!(pager_wait_end(&mut w.us, t), Some(Ok(())));
+        assert!(w.done(t));
+        assert_eq!(w.end(t), Some(Ok(())));
     }
-    assert_eq!(w.us.pagers.waits(), 0);
+    assert_eq!(w.waits(), 0);
     // the pages are in the VMO now
     let mut b = [0u8; 4];
     w.vmos.read(&mut w.mm, vmo, 3 * 4096 + 7, &mut b).unwrap();
@@ -287,6 +388,7 @@ fn a_failure_wakes_the_waiters_with_the_status_and_asks_nothing_again_until_some
         pager_fail(
             &mut w.us,
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            &mut w.env,
             1,
             [w.pager, vh, 0, 4096, st as u64, 0],
         )
@@ -299,33 +401,36 @@ fn a_failure_wakes_the_waiters_with_the_status_and_asks_nothing_again_until_some
     assert_eq!(fail(&mut w, -999), Err(Status::InvalidArgs));
     assert_eq!(fail(&mut w, Status::TimedOut.code() as i64), Ok(()));
     assert_eq!(w.woken(), vec![10]);
-    assert_eq!(pager_wait_end(&mut w.us, 10), Some(Err(Status::TimedOut)));
+    assert_eq!(w.end(10), Some(Err(Status::TimedOut)));
     w.requests();
     w.begin(11, vmo, 0).unwrap();
     assert_eq!(w.requests().len(), 1, "a new wait asks again");
 }
 
-/// OSP5 item 4 (OD316): the kernel's end of a pager's request channel is the pager object's own state, under its lock: found through the object (the pager's
-/// id names the object, `Pagers::object`), a channel end in the kernel's table whose peer is the user end the caller got, and handed over with the object's
-/// body when the object is destroyed, which closes it; then the pager names no object and no end.
+/// OSP5 item 4 (OD316), OMM1: the kernel's end of a pager's request channel is the pager object's own state, under its lock: a channel end in the kernel's
+/// table whose peer is the user end the caller got (and its object, by which every write goes), handed over with the object's body when the object is
+/// destroyed, which closes it; then the pager names no object, no end, and is listed under no job.
 #[test]
 fn a_pager_s_request_channel_end_is_its_object_s_and_goes_with_it() {
     let mut w = world();
-    let obj = w.us.pagers.object(1).expect("the pager names its object");
+    let obj = w.pobj;
     let p1 = w.us.procs.get(&1).unwrap();
     assert_eq!(
         p1.handles.held_ref().get(Handle(w.pager)).unwrap().obj,
         obj,
         "the object the caller's handle names"
     );
-    let end = ipc::pager_end(&kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), obj)
-        .expect("the object keeps its end");
-    assert_eq!(pager_end(&w.us, 1), Some(end));
+    let end = ipc::pager_end(&w.us.reg, obj).expect("the object keeps its end");
     let kobj =
         w.us.ktable
             .get(end)
             .expect("a handle in the kernel's table")
             .obj;
+    assert_eq!(
+        ipc::with_pager(&w.us.reg, obj, |p| p.end_obj),
+        Some(kobj),
+        "the end's object, read once at creation"
+    );
     let user = p1.handles.held_ref().get(Handle(w.chan)).unwrap().obj;
     assert_eq!(
         kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec)
@@ -334,16 +439,13 @@ fn a_pager_s_request_channel_end_is_its_object_s_and_goes_with_it() {
         Some(user),
         "the other end of the caller's channel"
     );
+    assert_eq!(pager_leftovers(&mut w.env), (0, 1), "listed under its job");
     let pager = w.pager;
     let bodies = w.destroy_pager(pager);
-    assert_eq!(
-        bodies,
-        vec![ipc::PagerObj { id: 1, end }],
-        "the body brings the end"
-    );
+    assert_eq!(bodies, vec![(w.pid, end)], "the body brings the end");
     assert!(w.us.ktable.get(end).is_err(), "the end is closed");
-    assert_eq!(w.us.pagers.object(1), None);
-    assert_eq!(pager_end(&w.us, 1), None);
+    assert_eq!(ipc::pager_end(&w.us.reg, obj), None);
+    assert_eq!(pager_leftovers(&mut w.env), (0, 0), "unlisted");
 }
 
 #[test]
@@ -355,10 +457,10 @@ fn a_destroyed_pager_fails_every_wait_and_refuses_new_ones() {
     let pager = w.pager;
     assert_eq!(w.destroy_pager(pager).len(), 1, "the pager's object went");
     assert_eq!(w.woken(), vec![10, 11]);
-    assert_eq!(pager_wait_end(&mut w.us, 10), Some(Err(Status::PeerClosed)));
-    assert_eq!(pager_wait_end(&mut w.us, 11), Some(Err(Status::PeerClosed)));
+    assert_eq!(w.end(10), Some(Err(Status::PeerClosed)));
+    assert_eq!(w.end(11), Some(Err(Status::PeerClosed)));
     assert_eq!(w.begin(12, vmo, 0), Err(Status::PeerClosed));
-    assert_eq!(w.us.pagers.waits(), 0);
+    assert_eq!(w.waits(), 0);
 }
 
 #[test]
@@ -366,25 +468,23 @@ fn a_closed_channel_fails_the_waiters_and_a_full_one_keeps_the_request_pending()
     let mut w = world();
     let (vmo, _) = w.pager_vmo(1, 1024);
     // fill the channel: requests that do not fit stay pending, and the waiters stay registered
-    let mut sent = 0;
     for t in 0..(abi::limits::MAX_QUEUED_MSGS as u64 + 5) {
         w.begin(100 + t, vmo, t).unwrap();
-        sent += 1;
     }
-    assert!(sent > 0);
-    assert!(w.us.pagers.any_unsent(), "the channel is full");
-    let before = w.us.pagers.waits();
+    assert!(w.any_unsent(), "the channel is full");
+    let before = w.waits();
     assert_eq!(before as u64, abi::limits::MAX_QUEUED_MSGS as u64 + 5);
     // the pager reads some: a flush writes the rest
     let got = w.requests();
     assert!(!got.is_empty());
     pager_flush(
-        &mut w.us,
+        &mut w.env,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        1,
+        w.pobj,
     );
+    assert!(!w.any_unsent(), "the rest were written");
     assert!(w.woken().is_empty());
-    // the pager closes its end of the channel: the next flush fails everything
+    // the pager closes its end of the channel: the next write fails everything
     let p = w.us.procs.get_mut(&1).unwrap();
     p.handles
         .held_mut()
@@ -394,32 +494,42 @@ fn a_closed_channel_fails_the_waiters_and_a_full_one_keeps_the_request_pending()
         )
         .unwrap();
     assert_eq!(w.begin(1, vmo, 1000), Err(Status::PeerClosed));
-    assert!(!w.us.pagers.exists(1));
+    assert!(!w.alive());
     assert!(!w.woken().is_empty(), "the old waiters end with the pager");
 }
 
+/// OMM1 (owner answer 1, review M3/M4): a reader that went after the request was written is found off the call tail, by the memory worker's walk of every
+/// job's pagers once the registry's count says a watched peer died (`pager_deaths_run`), or by a waiter's 10 ms tick (`pager_wait_tick`).
 #[test]
 fn a_channel_closed_after_the_request_was_sent_kills_the_pager_for_waiters_and_newcomers() {
-    let mut w = world();
-    let (vmo, _) = w.pager_vmo(1, 4);
-    w.begin(10, vmo, 0).unwrap();
-    w.requests();
-    assert!(!w.us.pagers.any_unsent(), "the request was written");
-    let p = w.us.procs.get_mut(&1).unwrap();
-    p.handles
-        .held_mut()
-        .close(
-            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-            Handle(w.chan),
-        )
-        .unwrap();
-    reap_closed_channels(
-        &mut w.us,
-        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-    );
-    assert_eq!(w.woken(), vec![10], "the waiter fails");
-    assert_eq!(pager_wait_end(&mut w.us, 10), Some(Err(Status::PeerClosed)));
-    assert_eq!(w.begin(11, vmo, 0), Err(Status::PeerClosed));
+    for by_tick in [false, true] {
+        let mut w = world();
+        let (vmo, _) = w.pager_vmo(1, 4);
+        w.begin(10, vmo, 0).unwrap();
+        w.requests();
+        assert!(!w.any_unsent(), "the request was written");
+        let p = w.us.procs.get_mut(&1).unwrap();
+        p.handles
+            .held_mut()
+            .close(
+                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                Handle(w.chan),
+            )
+            .unwrap();
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        if by_tick {
+            pager_wait_tick(&mut w.env, &mut mem, w.pobj);
+        } else {
+            assert!(
+                pager_deaths_run(&mut w.env, &mut mem),
+                "a death was counted"
+            );
+        }
+        drop(mem);
+        assert_eq!(w.woken(), vec![10], "the waiter fails");
+        assert_eq!(w.end(10), Some(Err(Status::PeerClosed)));
+        assert_eq!(w.begin(11, vmo, 0), Err(Status::PeerClosed));
+    }
 }
 
 #[test]
@@ -428,26 +538,47 @@ fn a_cancelled_wait_takes_its_request_and_a_supplied_page_is_not_waited_for() {
     let (vmo, vh) = w.pager_vmo(1, 4);
     w.begin(10, vmo, 0).unwrap();
     w.begin(11, vmo, 0).unwrap();
-    assert_eq!(w.us.pagers.pending_requests(), 1);
-    assert_eq!(pager_wait_end(&mut w.us, 10), None);
-    assert_eq!(
-        w.us.pagers.pending_requests(),
-        1,
-        "another thread still waits"
-    );
-    assert_eq!(pager_wait_end(&mut w.us, 11), None);
-    assert_eq!(
-        w.us.pagers.pending_requests(),
-        0,
-        "nobody waits: nothing stays pending"
-    );
+    assert_eq!(w.pending(), 1);
+    assert_eq!(w.end(10), None);
+    assert_eq!(w.pending(), 1, "another thread still waits");
+    assert_eq!(w.end(11), None);
+    assert_eq!(w.pending(), 0, "nobody waits: nothing stays pending");
     let (_, sh) = w.source(1, 3);
     w.supply(vh, 0, 4096, sh, 0).unwrap();
     assert_eq!(w.begin(12, vmo, 0), Ok(()));
+    assert!(!w.waiting(12), "the page is there: nothing registered");
+}
+
+/// P6 (OMM1): a request not written (the channel was full) is carried by the oldest waiter of its page; when that waiter gives up it passes to the next one,
+/// and the next flush writes it once.
+#[test]
+fn an_unsent_request_passes_to_the_next_waiter_and_is_written_once() {
+    let mut w = world();
+    let (vmo, _) = w.pager_vmo(1, 1024);
+    let full = abi::limits::MAX_QUEUED_MSGS as u64;
+    for t in 0..full {
+        w.begin(200 + t, vmo, 1 + t).unwrap();
+    }
+    w.begin(10, vmo, 0).unwrap();
+    w.begin(11, vmo, 0).unwrap();
     assert!(
-        !w.us.pagers.waiting(12),
-        "the page is there: nothing registered"
+        w.any_unsent(),
+        "the channel was full: page 0's request waits"
     );
+    assert_eq!(w.end(10), None, "its carrier gives up");
+    assert!(w.any_unsent(), "the request passed to the other waiter");
+    assert_eq!(w.requests().len() as u64, full);
+    pager_flush(
+        &mut w.env,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        w.pobj,
+    );
+    assert_eq!(
+        w.requests(),
+        vec![[1, 0, 4096, abi::pager::READ, 0]],
+        "written once"
+    );
+    assert!(!w.any_unsent());
 }
 
 #[test]
@@ -605,7 +736,7 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     }
     // the pager is told once, when the first page went dirty: the key, the first run, the kind WRITEBACK
     pager_send_notices(
-        &mut w.us,
+        &mut w.env,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
     );
     assert_eq!(
@@ -614,7 +745,7 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
         "one notice, for the run the store made"
     );
     pager_send_notices(
-        &mut w.us,
+        &mut w.env,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
     );
     assert!(w.requests().is_empty(), "never twice");
@@ -680,14 +811,17 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     );
     // a shrink to two pages: the thread waiting for page 3 (a pager's page that cannot be supplied now) ends with a status
     let (_, vh2) = w.pager_vmo(6, 4);
-    let id2 = w.vmos.create_pager_in(&mut w.jobs, 4, JobId::ROOT, 1, 6);
+    let id2 = w
+        .vmos
+        .create_pager_in(&mut w.jobs, 4, JobId::ROOT, (w.pid, Some(w.pobj)), 6);
     w.vmos.set_resizable(id2);
     w.begin(9, id2, 3).unwrap();
     assert_eq!(w.requests().len(), 1);
     w.vmos.set_size(&mut w.mm, &mut w.jobs, id2, 2).unwrap();
-    pager_shrunk(&mut w.us, mem!(w), id2);
+    let e = pager_shrunk(mem!(w), id2).expect("a pager's VMO");
+    end_waits(&mut w.env, &e);
     assert_eq!(w.woken(), vec![9]);
-    assert_eq!(pager_wait_end(&mut w.us, 9), Some(Err(Status::InvalidArgs)));
+    assert_eq!(w.end(9), Some(Err(Status::InvalidArgs)));
     let _ = vh2;
 }
 
@@ -712,6 +846,7 @@ fn the_range_calls_refuse_a_range_over_their_limit_before_any_effect() {
         pager_fail(
             &mut w.us,
             mem!(w),
+            &mut w.env,
             1,
             [pg, vh, 0, over, Status::NoMemory.code() as i64 as u64, 0]
         ),
@@ -750,6 +885,7 @@ fn the_range_calls_refuse_a_range_over_their_limit_before_any_effect() {
         pager_fail(
             &mut w.us,
             mem!(w),
+            &mut w.env,
             1,
             [
                 pg,
@@ -868,12 +1004,12 @@ fn a_supply_holds_no_space_and_clears_the_sources_mappers_one_at_a_time() {
         vec![1, 2, 3],
         "every mapper of the source, ascending"
     );
-    pager_supply_finish(
-        &mut w.us,
+    let (ending, r) = pager_supply_finish(
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &call,
-    )
-    .unwrap();
+    );
+    r.unwrap();
+    end_waits(&mut w.env, &ending);
     assert_eq!(w.vmos.committed_pages(src), Some(0), "the pages moved");
     assert_eq!(w.vmos.committed_pages(pv), Some(2));
     assert!(!w.vmos.is_walking(src), "the source's mark is down");
@@ -939,18 +1075,27 @@ fn a_writeback_begin_holds_no_space_and_protects_the_mappers_one_at_a_time() {
     }
 }
 
-/// KSC4, ORG1: the pagers whose request channel lost its reader are found when the registry's count of destroyed peers says some died (`dead_peers_take`), not
-/// by a look at every pager at every call. After every step of a random run of creating pagers, closing a channel's user end, destroying a pager and
-/// reaping, a pager the scan (`closed_pagers_scan`) finds is a death the count has not given up yet: it is never 0 while the scan finds one.
+/// KSC4, ORG1, OMM1: the pagers whose request channel lost its reader are found when the registry's count of destroyed peers says some died: the memory
+/// worker's walk (`pager_deaths_run`) swaps the count and walks every job's pagers. After every step of a random run of creating pagers, closing a channel's
+/// user end, destroying a pager and running the walk, a live pager whose reader went is a death the count has not given up yet: it is never 0 while one is
+/// alive; and a run of the walk leaves none alive.
 #[test]
 fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
     let mut w = world();
-    // (pager ids count from 1 in creation order: the vector's index plus one)
-    let mut made = vec![(w.pager, w.chan)];
+    let mut made = vec![(w.pager, w.chan, w.pobj)];
     let mut open = vec![true];
     let mut gone = vec![false];
     let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
     let mut reaped = 0;
+    let dead_alive = |w: &W, made: &[(u64, u64, ObjId)]| -> usize {
+        made.iter()
+            .filter(|&&(_, _, o)| {
+                ipc::with_pager(&w.us.reg, o, |p| {
+                    p.alive && channel_closed(&w.us.reg, p.end_obj)
+                }) == Some(true)
+            })
+            .count()
+    };
     for step in 0..600 {
         seed = seed
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -958,8 +1103,9 @@ fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
         let pick = (seed >> 40) as usize;
         match (seed >> 33) % 5 {
             0 if made.len() < 28 => {
-                let r = pager_create(&mut w.us, &mut w.jobs, 1, [0; 6]).unwrap();
-                made.push(r);
+                let (h, c) = pager_create(&mut w.us, &mut w.jobs, 1, [0; 6]).unwrap();
+                let (_, o) = pager_ref(&w.us, h);
+                made.push((h, c, o));
                 open.push(true);
                 gone.push(false);
             }
@@ -982,24 +1128,23 @@ fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
                 if !gone[i] {
                     let b = w.destroy_pager(made[i].0);
                     assert_eq!(b.len(), 1, "step {step}: the pager's object went");
-                    assert_eq!(b[0].id, i as u64 + 1);
                     gone[i] = true;
                 }
             }
             _ => {
-                let want = closed_pagers_scan(&w.us);
-                reaped += want.len();
-                reap_closed_channels(
-                    &mut w.us,
+                reaped += dead_alive(&w, &made);
+                pager_deaths_run(
+                    &mut w.env,
                     &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                 );
-                for p in want {
-                    assert!(!w.us.pagers.exists(p), "step {step}: pager {p} was reaped");
-                }
-                assert!(closed_pagers_scan(&w.us).is_empty());
+                assert_eq!(
+                    dead_alive(&w, &made),
+                    0,
+                    "step {step}: the walk found them all"
+                );
             }
         }
-        if !closed_pagers_scan(&w.us).is_empty() {
+        if dead_alive(&w, &made) != 0 {
             assert_ne!(
                 w.us.objs()
                     .shared()
@@ -1012,10 +1157,9 @@ fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
     assert!(reaped > 3, "the run reaped some pagers ({reaped})");
 }
 
-/// OSP4 part 2 (charge-then-publish): a pager's death undoes a swap area's I/O in a memory section (`kcore::swap::die`, which keeps the family,
-/// the ledger's gate and `FRAME`), and every caller of it then takes objects (the kernel's end of the pager's channel, the next dead pager's channel, the
-/// next area's). The section ends inside it, before them. The negative control: an object taken with the section left open panics in the host's
-/// order oracle.
+/// OSP4 part 2 (charge-then-publish): a pager's destruction may be handed a memory section left open (a swap area's death undoes its I/O in one, which keeps
+/// the family, the ledger's gate and `FRAME`), and then takes objects (the kernel's end of the pager's channel). The section ends inside it, before them.
+/// The negative control: an object taken with the section left open panics in the host's order oracle.
 #[test]
 fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
     use kcore::vmofam::MemAccess;
@@ -1023,15 +1167,16 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
     let (vmo, _) = w.pager_vmo(1, 4);
     w.begin(10, vmo, 0).unwrap();
     // (the kernel's end, read through the pager's object before any section: OSP5 item 4)
-    let end = pager_end(&w.us, 1).unwrap();
+    let end = ipc::pager_end(&w.us.reg, w.pobj).unwrap();
+    let need = PagerNeed {
+        pager: w.pid,
+        vmo,
+        page: 0,
+    };
     {
         // (the control: a section that reached the family and the ledger, left open, makes the close of the kernel's end panic)
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        let _ = mem.fam(vmo).vmos.still_needed(PagerNeed {
-            pager: 1,
-            vmo,
-            page: 0,
-        });
+        let _ = mem.fam(vmo).vmos.still_needed(need);
         mem.jobs();
         let ksys::UserState {
             reg, sec, ktable, ..
@@ -1043,16 +1188,29 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
         assert!(bad.is_err(), "an object taken under an open section panics");
         mem.end();
     }
-    // (the same section left open by an earlier step: the death ends it before the channel goes)
+    // (the body the object's destruction hands over)
+    let p = w.us.procs.get_mut(&1).unwrap();
+    p.handles
+        .held_mut()
+        .close(
+            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            Handle(w.pager),
+        )
+        .unwrap();
+    let body =
+        w.us.objs()
+            .take_cleanups()
+            .into_iter()
+            .find_map(|o| match o {
+                ipc::KObj::Pager(b) => Some(b),
+                _ => None,
+            })
+            .unwrap();
+    // (the same section left open by an earlier step: the destruction ends it before the channel goes)
     let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-    let _ = mem.fam(vmo).vmos.still_needed(PagerNeed {
-        pager: 1,
-        vmo,
-        page: 0,
-    });
+    let _ = mem.fam(vmo).vmos.still_needed(need);
     mem.jobs();
-    // (the body the object's destruction hands over: its id and its end, OSP5 item 4)
-    pager_destroyed(&mut w.us, &mut mem, ipc::PagerObj { id: 1, end });
+    pager_destroyed(&mut w.env, &mut mem, body);
     drop(mem);
     assert_eq!(w.woken(), vec![10]);
     assert!(w.us.ktable.get(end).is_err(), "the kernel's end is closed");

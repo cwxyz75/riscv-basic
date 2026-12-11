@@ -540,16 +540,21 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) -> 
 /// supplied, so the waits for them end (T317). A frame of its own (KT13).
 #[inline(never)]
 fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
-    let kept = locked_state(|s| {
+    let (kept, ending) = locked_state(|_| {
         let mut mem = crate::vmofam::Session::call();
         let f = mem.fam(call.id);
         let kept = f.vmos.range_end(f.mm, f.jobs, call.id, ok);
-        if ok {
-            ksys::pager::pager_shrunk(s, &mut mem, call.id);
-        }
-        kept
+        let ending = if ok {
+            ksys::pager::pager_shrunk(&mut mem, call.id)
+        } else {
+            None
+        };
+        (kept, ending)
     });
-    super::waits::wake_pager_waiters();
+    // (OMM1: the waits for the pages the shrink took end after the family's section, under the pager's `OBJ` alone)
+    if let (Some(e), Some(mut env)) = (ending, super::pagers::KernelEnv::new()) {
+        ksys::pager::end_waits(&mut env, &e);
+    }
     kept
 }
 
@@ -800,9 +805,8 @@ fn swap_step(between: Between) -> Option<u64> {
         page = page.saturating_add(1);
     }
     if staged > 0 {
-        // (the requests go on the pagers' channels, and a pager found dead ends its waits)
-        locked_state(|s| ksys::swap::swap_flush_all(s, &mut crate::vmofam::Session::local()));
-        super::waits::wake_pager_waiters();
+        // (the requests go on the pagers' channels, and a pager found dead ends its waits: OMM1, under each area's `OBJ`, no `OBJ0`)
+        super::pagers::swap_flush_all();
     }
     Some(staged)
 }
@@ -827,10 +831,14 @@ fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
             WalkStep::Done => break,
         }
     }
-    locked_state(|s| {
-        let _as = AsLocks::none();
-        ksys::swap::swap_out_stage(s, &mut crate::vmofam::Session::local(), vmo, page, pfn)
-    })
+    // (OMM1: the area's state under its pager's `OBJ`, the family's `VMO` under it; no `OBJ0`)
+    let Some(env) = super::pagers::KernelEnv::new() else {
+        let mut mem = crate::vmofam::Session::local();
+        kcore::swap::out_abandon(&mut mem, vmo, page, pfn);
+        return kcore::swap::Stage::Full;
+    };
+    let mut mem = crate::vmofam::Session::local();
+    ksys::swap::swap_out_stage(&env, &mut mem, vmo, page, pfn)
 }
 
 /// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due.
@@ -891,7 +899,7 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
             Between::Switch
         },
     );
-    let Some(area) = any_state(|s| ksys::swap::room_area(s)) else {
+    let Some(area) = ksys::swap::room_area() else {
         return false;
     };
     let need = kcore::aspace::PagerNeed {
@@ -1582,10 +1590,11 @@ pub(crate) fn cow_sync() {
 /// Write the dirty notices that are owed (T317, `ksys::pager::pager_send_notices`). A frame of its own (KT13).
 #[inline(never)]
 fn send_notices() {
-    any_state(|s| {
+    // (OMM1: each notice's end read under its pager's `OBJ` and written with no lock above the pair's: no `OBJ0`)
+    if let Some(mut env) = super::pagers::KernelEnv::new() {
         let mut mem = crate::vmofam::Session::call();
-        ksys::pager::pager_send_notices(s, &mut mem);
-    });
+        ksys::pager::pager_send_notices(&mut env, &mut mem);
+    }
 }
 
 /// Give back the pages of the VMOs whose last reference went (T207 PR 3c), a batch at a time under the memory locks, with the switch point between
@@ -2136,23 +2145,25 @@ pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_supply_call(a: [u64; 6]) -> Reply {
     let mut call = ksys::pager::SupplyCall::EMPTY;
-    let r = match locked_state(|s| pager_supply_first(s, a, &mut call)) {
+    match locked_state(|s| pager_supply_first(s, a, &mut call)) {
         Ok(()) => {
             walk_run(call.walk);
-            let r = match locked_state(|s| {
-                ksys::pager::pager_supply_finish(s, &mut crate::vmofam::Session::call(), &call)
-            }) {
-                Ok(()) => Ok((None, None)),
-                Err(e) => bad(e),
-            };
+            let (ending, r) = locked_state(|_| {
+                ksys::pager::pager_supply_finish(&mut crate::vmofam::Session::call(), &call)
+            });
+            // (P7, OMM1: the frames moved in the family's sections; **then** the waits for them end, under the pager's `OBJ` alone)
+            if let Some(mut env) = super::pagers::KernelEnv::new() {
+                ksys::pager::end_waits(&mut env, &ending);
+            }
             // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
             super::fence::ended(&[call.source()]);
-            r
+            match r {
+                Ok(()) => Ok((None, None)),
+                Err(e) => bad(e),
+            }
         }
         Err(e) => bad(e),
-    };
-    super::waits::wake_pager_waiters();
-    r
+    }
 }
 
 /// `pager_supply`'s first section, under the object lock and the memory locks (no address space: a frame of its own, KT13).
@@ -2242,43 +2253,44 @@ pub(super) fn pager_writeback_done_call(a: [u64; 6]) -> Reply {
 /// `pager_fail(pager, vmo, offset, length, status)` (MM9).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_fail_call(a: [u64; 6]) -> Reply {
-    let r = locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::pager::pager_fail(s, &mut crate::vmofam::Session::call(), me, a)
-            .map_err(|e| (e, None, None))?;
-        Ok((None, None))
-    });
-    super::waits::wake_pager_waiters();
-    r
+    let e = locked_state(|s| {
+        let me = caller_pid(s)?;
+        ksys::pager::pager_fail_check(s, &mut crate::vmofam::Session::call(), me, a)
+    })
+    .map_err(|e| (e, None, None))?;
+    // (OMM1: the waits end under the pager's `OBJ` alone, after the call's section)
+    if let Some(mut env) = super::pagers::KernelEnv::new() {
+        ksys::pager::end_waits(&mut env, &e);
+    }
+    Ok((None, None))
 }
 
 /// `swap_attach(swap, pager, window, window_pages, slots, scope)` (T324, OD254): register a pager as a swap area. Every family is marked due for the swap-out
 /// sweep afterwards (the pages it already has are candidates now).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn swap_attach_call(a: [u64; 6]) -> Reply {
-    let r = locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::swap::swap_attach(s, &mut crate::vmofam::Session::call(), me, a)
-            .map_err(|e| (e, None, None))?;
-        Ok((None, None))
-    });
-    if r.is_ok() {
-        crate::vmofam::swap_mark_all_due();
-    }
-    r
+    let at = locked_state(|s| {
+        let me = caller_pid(s)?;
+        ksys::swap::swap_attach_check(s, &mut crate::vmofam::Session::call(), me, a)
+    })
+    .map_err(|e| (e, None, None))?;
+    // (OMM1: the area is made in its pager's body under its `OBJ`, after the call's section)
+    super::pagers::swap_attach_finish(at).map_err(|e| (e, None, None))?;
+    crate::vmofam::swap_mark_all_due();
+    Ok((None, None))
 }
 
 /// `swap_done(pager, index, status)` (T324, OD254): the swap pager's answer to a request. The threads it ends the waits of are woken.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn swap_done_call(a: [u64; 6]) -> Reply {
-    let r = locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::swap::swap_done(s, &mut crate::vmofam::Session::call(), me, a)
-            .map_err(|e| (e, None, None))?;
-        Ok((None, None))
-    });
-    super::waits::wake_pager_waiters();
-    r
+    let (pager, idx, status) = locked_state(|s| {
+        let me = caller_pid(s)?;
+        ksys::swap::swap_done_check(s, me, a)
+    })
+    .map_err(|e| (e, None, None))?;
+    // (OMM1: the answer under the area's `OBJ` (the page's family under it), the waits ended and the area flushed after it; no `OBJ0`)
+    super::pagers::swap_answer(pager, idx, status).map_err(|e| (e, None, None))?;
+    Ok((None, None))
 }
 
 /// `process_exception_channel(process) -> channel` and `job_exception_channel(job) -> channel` (EX2): the user end of the channel the kernel writes

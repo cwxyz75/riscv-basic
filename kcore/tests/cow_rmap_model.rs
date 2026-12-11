@@ -1622,7 +1622,7 @@ impl W {
         self.vmos.reserve_one().unwrap();
         let dst = self
             .vmos
-            .create_pager_in(&mut self.jobs, size, self.job, 7, 0x77);
+            .create_pager_in(&mut self.jobs, size, self.job, (7, None), 0x77);
         let (n, write) = (1 + self.rng.below(3) as usize, self.rng.chance(50));
         self.mappers((src, size), n, write);
         self.vmos
@@ -1686,7 +1686,7 @@ impl W {
         self.vmos.reserve_one().unwrap();
         let pv = self
             .vmos
-            .create_pager_in(&mut self.jobs, size, self.job, 7, 0x78);
+            .create_pager_in(&mut self.jobs, size, self.job, (7, None), 0x78);
         self.vmos
             .supply(&mut self.mm, &mut self.jobs, pv, 0, size, src, 0)
             .map_err(|e| format!("supply: {e:?}"))?;

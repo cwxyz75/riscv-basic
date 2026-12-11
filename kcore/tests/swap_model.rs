@@ -14,7 +14,7 @@ use kcore::aspace::{ChildMode, VmoError, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits};
 use kcore::pagetable::PhysMem;
-use kcore::swap::{Fetch, Outcome, Read, Stage, Swap, ROOM_VMO};
+use kcore::swap::{Area, Fetch, Outcome, Read, Stage, ROOM_VMO};
 use kcore::vmofam::Single;
 use kcore::Mm;
 use std::collections::HashMap;
@@ -28,7 +28,8 @@ struct W {
     mm: Mm<FakeMem>,
     vmos: Vmos,
     jobs: Jobs,
-    swap: Swap,
+    /// The area (`None` once it died: its pager's body let it go).
+    swap: Option<Area>,
     /// The fake swap device: local slot number to the bytes written there.
     disk: HashMap<u64, Vec<u8>>,
     /// Writes queued and not answered: (window index, local slot, vmo, page).
@@ -49,8 +50,7 @@ fn world() -> W {
         mm.db.pin(f).unwrap();
         frames.push(f);
     }
-    let mut swap = Swap::new();
-    swap.attach(AREA, 0, frames).unwrap();
+    let swap = Some(Area::new(AREA, 0, frames).unwrap());
     assert_eq!(
         jobs.swap_attach(AREA, SLOTS, None),
         kcore::job::SwapAttach::Ok
@@ -160,34 +160,35 @@ impl W {
         // (a full window: the pager answers a write first, which frees a window page; bounded by the window)
         for _ in 0..=WINDOW {
             let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-            if kcore::swap::in_begin(&mut one, &mut self.swap, need) != Fetch::NoWindow {
+            if kcore::swap::in_begin(&mut one, self.swap.as_mut().unwrap(), need) != Fetch::NoWindow
+            {
                 break;
             }
             self.answer(0, true);
         }
         // (the read that began above, found again: it is the one on the table)
         let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-        let f = match self.swap.find_read(AREA, need.vmo, need.page) {
+        let f = match self.swap.as_ref().unwrap().find_read(need.vmo, need.page) {
             Some(i) => Fetch::Started(i),
-            None => kcore::swap::in_begin(&mut one, &mut self.swap, need),
+            None => kcore::swap::in_begin(&mut one, self.swap.as_mut().unwrap(), need),
         };
         let idx = match f {
             Fetch::Started(i) => i,
             Fetch::Joined | Fetch::Gone => return,
             other => panic!("in_begin: {other:?}"),
         };
-        let io = self.swap.io(AREA, idx).unwrap();
+        let io = self.swap.as_ref().unwrap().io(idx).unwrap();
         let local = io.slot & ((1 << kcore::job::SWAP_AREA_SHIFT) - 1);
-        let wp = self.swap.window_pfn(AREA, idx).unwrap();
+        let wp = self.swap.as_ref().unwrap().window_pfn(idx).unwrap();
         let data = self
             .disk
             .get(&local)
             .cloned()
             .unwrap_or_else(|| vec![0u8; PAGE as usize]);
         put_bytes(&mut self.mm, wp, &data);
-        self.swap.mark_sent(AREA, idx);
+        self.swap.as_mut().unwrap().mark_sent(idx);
         let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-        match kcore::swap::in_done(&mut one, &mut self.swap, AREA, idx, true) {
+        match kcore::swap::in_done(&mut one, self.swap.as_mut().unwrap(), idx, true) {
             Read::Brought { vmo, page } => {
                 assert_eq!((vmo, page), (need.vmo, need.page));
             }
@@ -200,10 +201,10 @@ impl W {
     fn out(&mut self, id: u64, page: u64) -> Option<usize> {
         let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
         let pfn = kcore::swap::out_begin(&mut one, id, page)?;
-        match kcore::swap::out_stage(&mut one, &mut self.swap, AREA, id, page, pfn) {
+        match kcore::swap::out_stage(&mut one, self.swap.as_mut().unwrap(), id, page, pfn) {
             Stage::Staged { idx, local } => {
-                let wp = self.swap.window_pfn(AREA, idx).unwrap();
-                self.swap.mark_sent(AREA, idx);
+                let wp = self.swap.as_ref().unwrap().window_pfn(idx).unwrap();
+                self.swap.as_mut().unwrap().mark_sent(idx);
                 self.pending.push((idx, local, id, page));
                 // (the pager writes the window page to its device when it gets the request: the harness does it at the answer, below)
                 let _ = wp;
@@ -217,23 +218,26 @@ impl W {
     fn answer(&mut self, n: usize, ok: bool) -> Outcome {
         let (idx, local, _, _) = self.pending.remove(n);
         if ok {
-            let wp = self.swap.window_pfn(AREA, idx).unwrap();
+            let wp = self.swap.as_ref().unwrap().window_pfn(idx).unwrap();
             let b = bytes_of(&self.mm, wp);
             self.disk.insert(local, b);
         }
         let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-        kcore::swap::out_done(&mut one, &mut self.swap, AREA, idx, ok)
+        kcore::swap::out_done(&mut one, self.swap.as_mut().unwrap(), idx, ok)
     }
 
     /// J6's swap identity and the pins' sum, after a step.
     fn audit(&self) {
         assert_eq!(
             self.jobs.swap_used(),
-            self.vmos.swapped_pages() + self.swap.writes_all(),
+            self.vmos.swapped_pages() + self.swap.as_ref().map_or(0, |a| a.writes() as u64),
             "slots in use are the pages out and the writes in flight"
         );
         self.jobs.swap_audit().unwrap();
-        assert_eq!(self.swap.writes_all() as usize, self.pending.len());
+        assert_eq!(
+            self.swap.as_ref().map_or(0, |a| a.writes() as u64) as usize,
+            self.pending.len()
+        );
     }
 }
 
@@ -315,7 +319,7 @@ fn a_page_is_taken_once_and_a_pinned_one_not_at_all() {
     // a second answer to the same window page is a stray
     let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     assert_eq!(
-        kcore::swap::out_done(&mut one, &mut w.swap, AREA, 0, true),
+        kcore::swap::out_done(&mut one, w.swap.as_mut().unwrap(), 0, true),
         Outcome::Stray
     );
     w.audit();
@@ -329,7 +333,7 @@ fn the_window_bounds_the_writes_in_flight() {
         assert!(w.out(id, p).is_some(), "page {p}");
     }
     assert!(w.out(id, WINDOW).is_none(), "no window page is free");
-    assert_eq!(w.swap.writes_all(), WINDOW);
+    assert_eq!(w.swap.as_ref().unwrap().writes() as u64, WINDOW);
     assert_eq!(w.answer(0, true), Outcome::Swapped);
     assert!(w.out(id, WINDOW).is_some(), "an answer freed one");
     for _ in 0..WINDOW {
@@ -411,20 +415,19 @@ fn the_commit_limit_counts_the_slots_of_a_live_area_only() {
         w.mm.db.pin(f).unwrap();
         mm_frames.push(f);
     }
-    w.swap.attach(2, 0, mm_frames).unwrap();
+    let second = Area::new(2, 0, mm_frames).unwrap();
     assert_eq!(w.jobs.swap_attach(2, 10, None), kcore::job::SwapAttach::Ok);
     assert_eq!(w.jobs.commit_limit(), base.saturating_add(10));
     {
         let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        assert_eq!(kcore::swap::die(&mut one, &mut w.swap, 2), 10);
-        assert_eq!(kcore::swap::die(&mut one, &mut w.swap, 2), 0, "idempotent");
+        // (the area is its pager's: taken out of the body once, so its death runs once)
+        assert_eq!(kcore::swap::die(&mut one, second), 10);
     }
     assert_eq!(
         w.jobs.commit_limit(),
         base,
         "the dead area's slots are not counted"
     );
-    assert!(!w.swap.alive(2));
     // the first area is unaffected
     let id = w.vmo(2, 1);
     assert!(w.out(id, 0).is_some());
@@ -444,7 +447,7 @@ fn a_dead_area_undoes_its_writes_and_fails_its_pages() {
     assert_eq!(w.answer(0, true), Outcome::Swapped);
     {
         let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        kcore::swap::die(&mut one, &mut w.swap, AREA);
+        kcore::swap::die(&mut one, w.swap.take().unwrap());
     }
     w.pending.clear();
     // the page that was in flight kept its frame; the two that were out stay out, and the area is dead
@@ -465,14 +468,9 @@ fn a_dead_area_undoes_its_writes_and_fails_its_pages() {
         Err(VmoError::NeedPager)
     );
     let need = w.vmos.take_need().unwrap();
-    {
-        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        assert_eq!(
-            kcore::swap::in_begin(&mut one, &mut w.swap, need),
-            Fetch::Dead,
-            "a read of a page on a dead area fails (a PAGER exception in the kernel)"
-        );
-    }
+    // (a read of a page on a dead area fails, a PAGER exception in the kernel: the area is gone from its pager's body, and its slot still names it)
+    assert!(w.swap.is_none());
+    assert!(w.vmos.swap_still_needed(need).is_some());
     // the pages that never went out read as ever
     for p in 2..6 {
         assert_eq!(w.read(id, p), 40u8.wrapping_add(p as u8));
@@ -522,7 +520,8 @@ fn run(seed: u64, steps: u64, early_free: bool) {
                         let (idx, _, _, _) = w.pending.remove(w.pending.len() - 1);
                         // (the window page is the harness's to free: the real code frees it when the answer comes)
                         let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-                        let _ = kcore::swap::out_done(&mut one, &mut w.swap, AREA, idx, false);
+                        let _ =
+                            kcore::swap::out_done(&mut one, w.swap.as_mut().unwrap(), idx, false);
                     }
                 }
             }
@@ -601,7 +600,7 @@ fn a_vmo_closed_between_begin_and_stage_frees_the_frame_at_the_stage() {
     w.vmos.release(&mut w.mm, &mut w.jobs, id).unwrap();
     let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     assert_eq!(
-        kcore::swap::out_stage(&mut one, &mut w.swap, AREA, id, 2, pfn),
+        kcore::swap::out_stage(&mut one, w.swap.as_mut().unwrap(), id, 2, pfn),
         Stage::GivenUp
     );
     assert_eq!(w.jobs.swap_used(), 0);

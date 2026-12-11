@@ -112,6 +112,38 @@ pub struct PagerNeed {
     pub page: u64,
 }
 
+/// A pager VMO's pager (MM9; OMM1): its number, the key its requests carry and its object, packed so that the VMO's record keeps its size (KT13). A
+/// pager's number is below 2^32 (`pager_create` refuses past it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PagerTag {
+    key: u64,
+    gen: u64,
+    index: u32,
+    pager: core::num::NonZeroU32,
+}
+
+impl PagerTag {
+    /// The tag of pager `pager` (none for a number that does not fit: such a VMO is never made), whose object is `obj`.
+    fn new(pager: u64, key: u64, obj: Option<crate::object::ObjId>) -> Option<PagerTag> {
+        let [index, gen] = obj.unwrap_or(crate::object::ObjId::NONE).to_words();
+        Some(PagerTag {
+            key,
+            gen,
+            index: u32::try_from(index).ok()?,
+            pager: core::num::NonZeroU32::new(u32::try_from(pager).ok()?)?,
+        })
+    }
+
+    fn pager(self) -> u64 {
+        u64::from(self.pager.get())
+    }
+
+    fn obj(self) -> Option<crate::object::ObjId> {
+        let o = crate::object::ObjId::from_words([u64::from(self.index), self.gen])?;
+        (o != crate::object::ObjId::NONE).then_some(o)
+    }
+}
+
 /// What a fault's first step found (`AddressSpace::fault_lookup`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lookup {
@@ -546,8 +578,9 @@ struct Vmo {
     hidden: bool,
     /// The VMO has had a parent (it may hold translations of the shared zero frame even after a merge made it a root).
     had_parent: bool,
-    /// Made by `pager_create_vmo` (MM9): the pager and the key its requests carry. A page nobody has supplied is not zero: it is asked for.
-    pager: Option<(u64, u64)>,
+    /// Made by `pager_create_vmo` (MM9): the pager, the key its requests carry and the pager's object (OMM1: a wait finds the pager's lock by it, with
+    /// no table from number to object). A page nobody has supplied is not zero: it is asked for. Packed (`PagerTag`): the record keeps its size (KT13).
+    pager: Option<PagerTag>,
     /// The regions that map this VMO (T207 ML1): (the address space's owner id, the region's base) to what the region maps. Kept by `AddressSpace`
     /// under its own lock and the VMO store's, so a holder of either sees its side stable. `refs` counts one reference for each entry.
     maps: crate::fmap::FMap<(u64, u64), MapRef>,
@@ -3342,9 +3375,9 @@ impl Vmos {
         let (mut cur, mut page) = (id, page);
         for _ in 0..=MAX_FAMILY_DEPTH {
             let v = self.vmo(cur)?;
-            if let Some((pager, _)) = v.pager {
+            if let Some(t) = v.pager {
                 return Some(PagerNeed {
-                    pager,
+                    pager: t.pager(),
                     vmo: cur,
                     page,
                 });
@@ -3791,7 +3824,7 @@ impl Vmos {
         let v = Self::vmo_in(&mut self.slots, id)?;
         v.notice_due = false;
         let first = v.committed.first_dirty_run(0, v.pages);
-        let (pager, key) = v.pager.unwrap_or((0, 0));
+        let (pager, key) = v.pager.map_or((0, 0), |t| (t.pager(), t.key));
         if first.is_none() {
             v.told = false; // (nothing to tell: the next page to go dirty owes the notice)
         }
@@ -3879,26 +3912,28 @@ impl Vmos {
     }
 
     /// A VMO whose pages come from `pager` (MM9): nothing is committed; an access to a page nobody has supplied is a `NeedPager`. The key is what
-    /// the pager's requests for it carry.
+    /// the pager's requests for it carry; `obj` the pager's object, recorded beside its number (OMM1: a need names it, with no table).
     pub fn create_pager_in(
         &mut self,
         jobs: &mut dyn JobsAt,
         pages: u64,
         job: JobId,
-        pager: u64,
+        (pager, obj): (u64, Option<crate::object::ObjId>),
         key: u64,
     ) -> u64 {
         // (charged page by page as `pager_supply` delivers, OD192 point 5)
         let id = self.create_node(jobs, pages, job, (false, 0, 0));
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
-            v.pager = Some((pager, key));
+            v.pager = PagerTag::new(pager, key, obj);
         }
         id
     }
 
-    /// The pager and key of a VMO made by `create_pager_in`.
-    pub fn pager_of(&self, id: u64) -> Option<(u64, u64)> {
-        self.vmo(id).and_then(|v| v.pager)
+    /// The pager, key and pager object of a VMO made by `create_pager_in`.
+    pub fn pager_of(&self, id: u64) -> Option<(u64, u64, Option<crate::object::ObjId>)> {
+        self.vmo(id)
+            .and_then(|v| v.pager)
+            .map(|t| (t.pager(), t.key, t.obj()))
     }
 
     /// Give pages `spage ..` of `src` to pages `dpage .. dpage + count` of the pager VMO `dst` (MM9 `pager_supply`): the frames **move**, nothing

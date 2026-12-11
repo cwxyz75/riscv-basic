@@ -307,7 +307,7 @@ pub fn busy() -> bool {
         .is_some_and(|sh| sh.sweep_active() || sh.pass_wanted() || sh.dying_owed() != (0, 0))
         // (a payer that has taken a body out runs its owner's cleanup with no lock held, and the body is counted ended from the taking out)
         || crate::thread::payers_active()
-        // (and the reaps the payers left to their call's end: the pager's table entry of a channel whose user end a cleanup closed goes in them. Read after the payers: a
+        // (and the reaps the payers left: a pager whose channel's user end a cleanup closed is found by the memory worker's `PAGER_DEATHS`, which swaps its counter. Read after the payers: a
         // payer that is gone has marked its reaps already, and one that is not shows in the count above)
         || obj_shared().is_some_and(|sh| {
             sh.dead_peers_pending(kcore::object::CLOSE_PAGER) != 0

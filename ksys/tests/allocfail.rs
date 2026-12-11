@@ -1538,14 +1538,21 @@ fn uscenarios() -> Vec<UScenario> {
                         let [pager, vh, sh, _] = PAGER.with(|p| p.get());
                         // (the world's two processes: every space, held without an allocation, as the kernel's boot-time scratch does)
                         let mut every = ksys::Spaces::pair(&w.us.procs, 1, 2);
-                        ksys::pager::pager_supply(
+                        let (ending, r) = ksys::pager::pager_supply(
                             &mut w.us,
                             &mut every,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                             &mut Tlb,
                             1,
                             [pager, vh, 3 * 4096, 2 * 4096, sh, 0],
-                        )
+                        );
+                        drop(every);
+                        if let Some(e) = ending {
+                            PAGER_ENV.with(|v| {
+                                ksys::pager::end_waits(v.borrow_mut().as_mut().unwrap(), &e)
+                            });
+                        }
+                        r
                     },
                     0,
                 )
@@ -1562,9 +1569,11 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, _| {
                         let [pager, vh, _, _] = PAGER.with(|p| p.get());
-                        ksys::pager::pager_fail(
+                        let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
+                        let r = ksys::pager::pager_fail(
                             &mut w.us,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            &mut env,
                             1,
                             [
                                 pager,
@@ -1574,7 +1583,9 @@ fn uscenarios() -> Vec<UScenario> {
                                 abi::status::Status::TimedOut.code() as i64 as u64,
                                 0,
                             ],
-                        )
+                        );
+                        PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
+                        r
                     },
                     0,
                 )
@@ -1590,18 +1601,19 @@ fn uscenarios() -> Vec<UScenario> {
             setup: |w| {
                 pager_setup(w);
                 let body = pager_close(w);
-                PAGER_BODY.with(|b| b.set(Some(body)));
+                PAGER_BODY.with(|b| *b.borrow_mut() = Some(body));
                 (
                     |w, _| {
-                        let body = PAGER_BODY.with(|b| b.take()).unwrap();
+                        let body = PAGER_BODY.with(|b| b.borrow_mut().take()).unwrap();
+                        let end = body.end;
+                        let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
                         ksys::pager::pager_destroyed(
-                            &mut w.us,
+                            &mut env,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                             body,
                         );
-                        if ksys::pager::pager_end(&w.us, body.id).is_some()
-                            || w.us.ktable.get(body.end).is_ok()
-                        {
+                        PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
+                        if w.us.ktable.get(end).is_ok() {
                             return Err(abi::status::Status::BadState);
                         }
                         Ok(())
@@ -1784,18 +1796,23 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
 thread_local! {
     /// The pager scenarios' handles in process 1: the pager, its VMO, the source VMO; and the pager's id.
     static PAGER: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// The pager scenarios' env (OMM1: made in the setup, so that the scenario allocates nothing for it) and its waiters' nodes (kept until each ended).
+    static PAGER_ENV: std::cell::RefCell<Option<ksys::pager::HostEnv>> = const { std::cell::RefCell::new(None) };
+    static PAGER_NODES: std::cell::RefCell<Vec<(kcore::object::ObjId, Box<kcore::pager::WaitNode>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A pager of process 1's, a VMO of 8 pages it serves with threads 10 and 11 waiting for pages 3 and 4, and a source VMO of two committed pages.
 fn pager_setup(w: &mut UW) {
     use abi::rights::Rights;
     use kcore::job::JobId;
-    w.us.pagers.reserve_room(16).unwrap();
-    let id = w.us.next_pager;
     let (pager, _chan) = ksys::pager::pager_create(&mut w.us, &mut w.jobs, 1, [0; 6]).unwrap();
+    let (id, pobj) = {
+        let p = w.us.procs.get(&1).unwrap();
+        kcore::ipc::pager_ref_of(&w.us.reg, &p.handles, abi::Handle(pager), Rights::NONE).unwrap()
+    };
     let vmo = w
         .vmos
-        .create_pager_in(&mut w.jobs, 8, JobId::ROOT, id, 0x77);
+        .create_pager_in(&mut w.jobs, 8, JobId::ROOT, (id, Some(pobj)), 0x77);
     let src = w.vmos.create(&mut w.jobs, 2);
     w.vmos
         .write(&mut w.mm, &mut w.jobs, src, 0, &[0x42; 2 * 4096])
@@ -1814,39 +1831,47 @@ fn pager_setup(w: &mut UW) {
     };
     let vh = handle(w, vmo, Rights::PAGER_VMO);
     let sh = handle(w, src, Rights::VMO);
+    let mut env = ksys::pager::HostEnv::new(&w.us, &w.jobs);
     for (tid, page) in [(10, 3), (11, 4)] {
-        ksys::pager::pager_wait_begin(
-            &mut w.us,
-            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            tid,
-            kcore::aspace::PagerNeed {
-                pager: id,
-                vmo,
-                page,
-            },
-        )
-        .unwrap();
+        let node = Box::new(kcore::pager::WaitNode::new(tid, vmo, page));
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let need = kcore::aspace::PagerNeed {
+            pager: id,
+            vmo,
+            page,
+        };
+        assert_eq!(
+            ksys::pager::pager_wait_begin(&env, &mut mem, &node, need, pobj),
+            ksys::pager::Begin::Linked
+        );
+        ksys::pager::pager_flush(&mut env, &mut mem, pobj);
+        PAGER_NODES.with(|n| n.borrow_mut().push((pobj, node)));
     }
+    PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
     PAGER.with(|p| p.set([pager, vh, sh, id]));
 }
 
 /// The pager goes (as the kernel does when its last handle closes), and the waits it ended are collected.
 fn pager_teardown(w: &mut UW) {
     let body = pager_close(w);
+    let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
     ksys::pager::pager_destroyed(
-        &mut w.us,
+        &mut env,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         body,
     );
+    PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
     pager_waits_end(w);
 }
 
-/// The waits of the pager scenarios' threads end, and the wakes are collected.
-fn pager_waits_end(w: &mut UW) {
-    for tid in [10, 11] {
-        let _ = ksys::pager::pager_wait_end(&mut w.us, tid);
+/// The waits of the pager scenarios' threads end (each node's own leave), and the env goes.
+fn pager_waits_end(_w: &mut UW) {
+    let env = PAGER_ENV.with(|v| v.borrow_mut().take());
+    for (obj, node) in PAGER_NODES.with(|n| std::mem::take(&mut *n.borrow_mut())) {
+        if let Some(env) = env.as_ref() {
+            let _ = ksys::pager::pager_wait_leave(env, obj, &node);
+        }
     }
-    w.us.pagers.drain_woken(&mut |_| {});
 }
 
 /// Close process 1's handle to the scenario's pager, its last: the object goes, and its body (its id and its request channel's kernel end, OSP5 item 4) is
@@ -1877,7 +1902,7 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
 
 thread_local! {
     /// The body of the pager `pager_destroyed`'s scenario destroyed in its setup.
-    static PAGER_BODY: std::cell::Cell<Option<kcore::ipc::PagerObj>> = const { std::cell::Cell::new(None) };
+    static PAGER_BODY: std::cell::RefCell<Option<kcore::ipc::PagerObj>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {

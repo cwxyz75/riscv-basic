@@ -3879,7 +3879,9 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
     let reader = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let owner = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.procs.get_mut(&2).unwrap().job = reader;
-    let pv = w.vmos.create_pager_in(&mut w.jobs, 4, owner, 7, 0xabc);
+    let pv = w
+        .vmos
+        .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc);
     let v = {
         let p = w.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_in(
@@ -4359,7 +4361,9 @@ fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not()
     let reader = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let owner = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.procs.get_mut(&2).unwrap().job = reader;
-    let pv = w.vmos.create_pager_in(&mut w.jobs, 4, owner, 7, 0xabc);
+    let pv = w
+        .vmos
+        .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc);
     w.vmos.set_resizable(pv);
     let v = {
         let p = w.procs.get_mut(&1).unwrap();

@@ -926,8 +926,8 @@ fn suspend_blocks_obj0() -> u64 {
 fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // (T324: 298 the swap writes in flight, 299 J6's swap identity, both read from the object state)
     match a[1] {
-        298 => return s.swap.writes_all(),
-        299 => return crate::ledger::swap_balance(s),
+        298 => return kcore::swap::writes_all(),
+        299 => return crate::ledger::swap_balance(),
         _ => {}
     }
     match s

@@ -16015,6 +16015,271 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
     Ok(())
 }
 
+/// OMM1: how many of the four readers of `pager_request_once_per_page_on_four_harts` read their byte, and the bytes they saw summed.
+static PG_FOUR_DONE: AtomicU32 = AtomicU32::new(0);
+static PG_FOUR_SUM: AtomicU32 = AtomicU32::new(0);
+
+/// One of four readers of page 4 of the pager's VMO mapped at `PG_MAP` (each faults on it, the page absent: it waits for the pager).
+extern "C" fn pg_four_reader(_arg: usize) -> ! {
+    // SAFETY: PG_MAP is the test's read-write mapping of the pager's VMO; the read waits for page 4.
+    let b = unsafe { core::ptr::read_volatile((PG_MAP + 4 * 4096 + 8) as *const u8) };
+    PG_FOUR_SUM.fetch_add(u32::from(b), Ordering::SeqCst);
+    PG_FOUR_DONE.fetch_add(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// OMM1 (P6, PG1): four threads (on four harts when the machine has them) fault on the same absent page of a user pager's VMO: the waiters link on the pager's
+/// own lock and the first of the page carries the request, so the pager reads exactly one request however many wait; a supply resumes all four, and they
+/// read what it supplied. Nothing more is asked for after.
+fn pager_request_once_per_page_on_four_harts() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            PG_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    PG_FOUR_DONE.store(0, Ordering::SeqCst);
+    PG_FOUR_SUM.store(0, Ordering::SeqCst);
+    let mut ts = Vec::new();
+    for _ in 0..4 {
+        ts.push(new_thread(pg_four_reader, 0)?);
+    }
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (PG_KEY, 4 * 4096, 4096, rt::abi::pager::READ),
+        "the request for page 4"
+    );
+    // (the four have faulted by now: each waits on the pager's lock; a second request would be on the channel)
+    nap_ticks(100);
+    ensure_eq!(
+        st(sys::object_wait(ch, sig::READABLE, sys::clock_get() + 50)),
+        Some(S::TimedOut),
+        "one request for the page however many wait"
+    );
+    ensure_eq!(
+        PG_FOUR_DONE.load(Ordering::SeqCst),
+        0,
+        "nobody has read it yet"
+    );
+    let src = vmo(1)?;
+    let fill = [9u8; 4096];
+    ensure_eq!(
+        st(sys::vmo_write(src, 0, fill.as_ptr(), 4096)),
+        Some(S::Ok),
+        "fill a page"
+    );
+    ensure_eq!(
+        st(sys::pager_supply(pager, v, 4 * 4096, 4096, src, 0)),
+        Some(S::Ok),
+        "supply it"
+    );
+    for &t in &ts {
+        ensure_eq!(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 2000).status,
+            0,
+            "every reader resumes"
+        );
+        sys::handle_close(t);
+    }
+    ensure_eq!(PG_FOUR_DONE.load(Ordering::SeqCst), 4, "all four read");
+    ensure_eq!(PG_FOUR_SUM.load(Ordering::SeqCst), 36, "the page supplied");
+    ensure_eq!(
+        st(sys::object_wait(ch, sig::READABLE, sys::clock_get() + 20)),
+        Some(S::TimedOut),
+        "nothing more was asked for"
+    );
+    ensure_eq!(st(sys::process_unmap(me, PG_MAP)), Some(S::Ok), "unmap");
+    for h in [src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// `pager_death_runs_off_the_call_tail`'s hogs: spin at priority 20 until told to stop.
+static PG_HOG_STOP: AtomicU32 = AtomicU32::new(0);
+static PG_HOGS_UP: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn pg_hog(_arg: usize) -> ! {
+    let _ = sys::thread_set_sched(0, 20, 0);
+    PG_HOGS_UP.fetch_add(1, Ordering::SeqCst);
+    while PG_HOG_STOP.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// The waiter of `pager_death_runs_off_the_call_tail`: at priority 30, it reads page 2 of the pager's VMO (mapped at `PG_MAP`) and waits for the pager.
+extern "C" fn pg_high_reader(_arg: usize) -> ! {
+    let _ = sys::thread_set_sched(0, 30, 0);
+    // SAFETY: PG_MAP is the test's mapping of the pager's VMO; the read waits for page 2 (and after the pager's death, for the handler's replacement).
+    let b = unsafe { core::ptr::read_volatile((PG_MAP + 2 * 4096) as *const u8) };
+    PG_SEEN.store(u32::from(b) + 1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The unrelated thread of `pager_death_runs_off_the_call_tail`: 1,000 reads of an empty channel (each SHOULD_WAIT), at priority 30.
+static PG_READS_CH: AtomicU64 = AtomicU64::new(0);
+static PG_READS_DONE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn pg_reads(_arg: usize) -> ! {
+    let _ = sys::thread_set_sched(0, 30, 0);
+    let ch = PG_READS_CH.load(Ordering::SeqCst);
+    let mut b = [0u8; 8];
+    for _ in 0..1000 {
+        let _ = sys::channel_read(ch, b.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    }
+    PG_READS_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// OMM1 (owner answer 1, review M3): a pager's death is not run on the tail of other calls, and its waiter does not wait for the memory worker. A thread at
+/// priority 30 waits for a page whose request the pager has read; hogs at priority 20 run on every hart (the memory worker, below them, does not run); the
+/// pager's reader closes its channel's end. The waiter takes the PAGER exception within 100 ms (its 10 ms tick finds the closed end and ends the waits itself),
+/// and a third thread's 1,000 reads made meanwhile move neither (`OBJ0`, `CHANNEL_READ`) nor (`OBJ0`, `object_cleanup`): no call's end reaps the pager.
+/// The census cells are skipped (with a line) on a kernel whose census is off; the timing is checked always.
+fn pager_death_runs_off_the_call_tail() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            PG_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let ech = ok(sys::process_exception_channel(me), "the channel")?.a1 as u64;
+    let (ra, rb) = {
+        let r = ok(sys::channel_create(), "an unrelated channel")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    PG_READS_CH.store(ra, Ordering::SeqCst);
+    PG_READS_DONE.store(0, Ordering::SeqCst);
+    PG_SEEN.store(0, Ordering::SeqCst);
+    PG_HOG_STOP.store(0, Ordering::SeqCst);
+    PG_HOGS_UP.store(0, Ordering::SeqCst);
+    // (this thread runs above the hogs while it measures, and goes back after)
+    let _ = sys::thread_set_sched(0, 30, 0);
+    let t = new_thread(pg_high_reader, 0)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 2 * 4096, "it asked for page 2: the request is sent");
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res).max(1);
+    sys::handle_close(res);
+    let mut hogs = Vec::new();
+    for _ in 0..harts {
+        hogs.push(new_thread(pg_hog, 0)?);
+    }
+    let until = sys::clock_get() + 2000;
+    while PG_HOGS_UP.load(Ordering::SeqCst) < harts as u32 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    let census = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0) != u64::MAX;
+    let cells = || {
+        (
+            census_cell(351, rt::abi::syscall::CHANNEL_READ, CLASS_OBJ0),
+            census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0),
+        )
+    };
+    let before = cells();
+    // the reader of the pager's channel goes: the pager is dead
+    let t0 = sys::clock_get();
+    sys::handle_close(ch);
+    let reads = new_thread(pg_reads, 0)?;
+    let took = sys::object_wait(ech, sig::READABLE, t0 + 100);
+    let late = sys::clock_get().saturating_sub(t0);
+    let until = sys::clock_get() + 5000;
+    while PG_READS_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    let after = cells();
+    PG_HOG_STOP.store(1, Ordering::SeqCst);
+    for h in hogs {
+        sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 2000);
+        sys::handle_close(h);
+    }
+    let _ = sys::thread_set_sched(0, 10, 0);
+    ensure_eq!(
+        took.status,
+        0,
+        "the waiter took the PAGER exception within 100 ms of the death ({late} ms): its own tick, not the memory worker"
+    );
+    let (kind, _tid, _pc, addr, cause, th, eh) = ex2_message(ech)?;
+    ensure_eq!(
+        kind,
+        u64::from(rt::abi::arch::fault::PAGER),
+        "a PAGER fault"
+    );
+    ensure_eq!(addr, PG_MAP + 2 * 4096, "at the page");
+    ensure_eq!(
+        cause,
+        S::PeerClosed.code() as i64 as u64,
+        "the pager died: PEER_CLOSED"
+    );
+    ensure_eq!(PG_READS_DONE.load(Ordering::SeqCst), 1, "the reads ran");
+    if census {
+        ensure_eq!(
+            after.0,
+            before.0,
+            "(OBJ0, CHANNEL_READ) moved for the unrelated reads"
+        );
+        ensure_eq!(
+            after.1,
+            before.1,
+            "(OBJ0, object_cleanup) moved: a call's end reaped the pager"
+        );
+    } else {
+        println!("pager_death_runs_off_the_call_tail: census cells skipped, the census is off");
+    }
+    // the handler puts plain memory where the dead pager's VMO was, and the reader retries and ends
+    let plain = vmo(PG_PAGES)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            plain,
+            PG_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE
+        )),
+        Some(S::Ok),
+        "replace the mapping"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::RETRY)),
+        Some(S::Ok),
+        "RETRY"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 2000).status,
+        0,
+        "the reader goes on"
+    );
+    ensure_eq!(
+        PG_SEEN.load(Ordering::SeqCst),
+        1,
+        "and reads the plain page"
+    );
+    for h in [eh, th, ech, t, reads, ra, rb, plain, v, pager] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, PG_MAP)), Some(S::Ok), "unmap");
+    Ok(())
+}
+
 /// The runs `pager_query_dirty` lists for the whole of `v`: (actual, avail, first run's byte offset and length).
 fn dirty_runs_of(pager: u64, v: u64) -> Result<(u64, u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
@@ -48795,6 +49060,14 @@ pub fn app_main() -> i32 {
         (
             "a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry",
             a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry,
+        ),
+        (
+            "pager_request_once_per_page_on_four_harts",
+            pager_request_once_per_page_on_four_harts,
+        ),
+        (
+            "pager_death_runs_off_the_call_tail",
+            pager_death_runs_off_the_call_tail,
         ),
         (
             "pager_calls_check_their_arguments",

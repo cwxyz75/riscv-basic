@@ -281,6 +281,7 @@ fn wake_answer(reg: &kcore::object::Registry<ipc::KObj>, ans: &mut kcore::observ
 fn pay_slice(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) -> (usize, bool) {
     let mut obj: Option<ipc::KObj> = None;
     let out = ipc::Kobjs::new(reg, sec).dying_step(kcore::object::RELEASE_UNITS, &mut obj);
+    wake::note_dead_peers(out.dead_peers);
     if let Some(o) = obj {
         // (the cleanup's sections install the thread's list: it is the call's for as long as the cleanup runs)
         thread::dying_put(sec.take_dying());
@@ -300,6 +301,12 @@ fn pay(sec: &mut FBox<Section>) {
     let Some(reg) = registry() else {
         return;
     };
+    // (OMM1: a watched peer destroyed with nothing left on the list (a channel end holds nothing and needs no cleanup) is reported by the mask alone: the
+    // pager's death is queued for the memory worker whether or not a slice is paid)
+    let mut d = sec.take_dying();
+    let dead = d.take_dead_peers();
+    sec.put_dying(d);
+    wake::note_dead_peers(dead);
     if sec.dying().is_empty() {
         return;
     }
