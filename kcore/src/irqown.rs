@@ -156,10 +156,12 @@ impl IrqOwners {
             #[cfg(feature = "fault-irqown-no-claim")]
             w.store(word_of(obj), Ordering::Release);
             #[cfg(not(feature = "fault-irqown-no-claim"))]
-            let named =
-                w.compare_exchange(CLAIM, word_of(obj), Ordering::AcqRel, Ordering::Acquire);
-            // (only the claimer writes over `CLAIM`: a failed swap would leave a live owner whose word does not name it, and its source masked)
-            debug_assert!(named.is_ok(), "set without the claim");
+            {
+                let swapped =
+                    w.compare_exchange(CLAIM, word_of(obj), Ordering::AcqRel, Ordering::Acquire);
+                // (only the claimer writes over `CLAIM`: a failed swap would leave a live owner whose word does not name it, and its source masked)
+                debug_assert!(swapped.is_ok(), "set without the claim");
+            }
         }
     }
 
