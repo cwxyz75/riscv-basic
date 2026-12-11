@@ -986,11 +986,12 @@ fn shuttle_attach_with_a_message_in_the_arm() {
     known_schedules(
         model,
         &[
-            8204402482164647934,
-            6788306209124448099,
-            5862477440068372365,
+            3659622435998851505,
+            12251023623065858688,
+            3354946570051875579,
+            1752814562990501202,
         ],
-    ); // (`fault-attach-split-takes`)
+    ); // (`fault-attach-split-takes`; taken again after the ODV3 follow-up's live check in `attach` moved the schedules)
     shuttle::check_random(model, SCHEDULES);
 }
 
