@@ -417,16 +417,22 @@ fn interrupt_destroyed(i: &kcore::ipc::IrqObj) {
         crate::iommu::vector_closed(v);
         return;
     }
+    bury_wired(i.irq);
+}
+
+/// A wired source's route ends unless a live object or a creator holds the source (the burial of an interrupt object, and a creator's own look after it named its object: its
+/// handle was closed in between, ODV3 review M2).
+pub(super) fn bury_wired(irq: u32) {
     let (Some(owners), Some(reg)) = (irq_owners(), registry()) else {
         return;
     };
     // (interrupts off from the word's `BURY` to `buried`: a creator waits for it, so this thread is not switched out in between, ODV3 review M3)
     crate::irq::off(|| {
-        if owners.release_unless_owned(reg.shared().cells(), i.irq, |o| {
-            ipc::interrupt_owns(reg, o, i.irq)
+        if owners.release_unless_owned(reg.shared().cells(), irq, |o| {
+            ipc::interrupt_owns(reg, o, irq)
         }) {
-            crate::aia::release(i.irq);
-            owners.buried(i.irq);
+            crate::aia::release(irq);
+            owners.buried(irq);
         }
     });
 }

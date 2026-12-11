@@ -2012,3 +2012,157 @@ fn a_domain_with_more_vectors_than_one_batch_is_terminated_once() {
     assert_eq!(h.ids.free_total(), free_ids, "every identity retired");
     assert_eq!(vector_usage(&mut h, job).0, Some(0));
 }
+
+/// What a grant that did not finish must leave as it found it: the objects, the charges, the interrupt identities, the frames.
+fn grant_baseline(h: &Host<'_>) -> (usize, u64, u64, usize) {
+    (
+        h.w.objs.live(),
+        h.w.jobs.usage(JobId::ROOT).unwrap().kernel_bytes,
+        h.ids.free_total(),
+        h.w.mm.db.free_count(),
+    )
+}
+
+/// The handle of the vector interrupt object the grant has just made (the only handle in the table whose object is an interrupt of a vector).
+fn vector_handle(h: &Host<'_>) -> Option<u64> {
+    h.w.handles.handle_values().map(|x| x.0).find(|&x| {
+        let obj = h.w.handles.get(Handle(x)).unwrap().obj;
+        h.w.objs.with_obj(
+            obj,
+            |o| matches!(o, ipc::KObj::Interrupt(i) if i.vector.is_some()),
+        ) == Some(true)
+    })
+}
+
+/// ODV3, P14 (ii): the grant's object and the caller's handle are made with no `AIA`, and the attach under it checks the route. The domain destroyed between the
+/// two (the route is no longer live): the call is BAD_STATE, the new handle is closed, and nothing is left behind (the objects and charges at baseline once the domain
+/// is closed too, every interrupt identity back).
+#[test]
+fn a_destroy_between_a_grants_object_and_its_attach_answers_bad_state_and_leaks_nothing() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    let d = h.domain(res, 9);
+    h.after_obj_hook = Some(Box::new(move |h| {
+        h.ok(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0]);
+    }));
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d, 0, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert!(
+        h.after_obj_hook.is_none(),
+        "the destroy ran between the two steps"
+    );
+    assert_eq!(vector_handle(&h), None, "the new handle was closed");
+    h.close(d);
+    h.settle_domains();
+    assert_eq!(grant_baseline(&h), before);
+    assert!(h.timeouts.is_empty());
+}
+
+/// ODV3, P14 (ii): a thread of the caller that guesses the new handle and closes it before the attach: the object is dead when the route is to name it. The burial ran
+/// before the route had the object and did nothing, so the attach finds the object gone and revokes the route as an orphan in its own hold: BAD_STATE, no live route
+/// naming a dead object, nothing left behind. (`fault-attach-no-live-check`, the negative control: the dead object is named.)
+#[test]
+fn a_close_between_a_grants_object_and_its_attach_leaves_no_route_naming_a_dead_object() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    let d = h.domain(res, 9);
+    h.after_obj_hook = Some(Box::new(|h| {
+        let x = vector_handle(h).expect("the grant's handle exists");
+        h.close(x);
+    }));
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d, 0, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    // (the route was revoked as an orphan: the worker completes it, and no route is left live while the domain still is)
+    h.settle_domains();
+    assert_eq!(
+        h.vecs.counts().live,
+        0,
+        "no live route names the dead object"
+    );
+    h.close(d);
+    h.settle_domains();
+    assert_eq!(grant_baseline(&h), before);
+    assert!(h.timeouts.is_empty());
+}
+
+/// ODV3, P13: the caller's process is told to end while a DMA VMO's frames are taken: the build is given back (`dma_abort`: its frames, its charge and its place in the
+/// machine's DMA budget) and nothing is published (BAD_STATE, no object, no handle).
+#[test]
+fn a_caller_told_to_end_while_a_dma_build_runs_publishes_nothing() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    let dma_before = h.w.vmos.dma_frames();
+    let pages = RANGE_STEP + 1;
+    h.kill_at_relax = true;
+    assert_eq!(
+        h.err(nr::VMO_CREATE_DMA_IN, [res, pages, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert!(h.caller_killed, "a step of the build passed a relax");
+    h.kill_at_relax = false;
+    h.caller_killed = false;
+    assert_eq!(
+        grant_baseline(&h),
+        before,
+        "no object, no frames, no charge"
+    );
+    assert_eq!(h.w.vmos.dma_frames(), dma_before, "the budget has it back");
+    // and the caller that is not told to end gets its VMO
+    let v = h
+        .ok(nr::VMO_CREATE_DMA_IN, [res, pages, 0, 0, 0, 0])
+        .0
+        .unwrap();
+    h.close(v);
+}
+
+/// ODV3 (section 6): `vmo_create_physical` runs over the device environment, which has **no address space** (a physical VMO maps nothing at creation: the call cannot
+/// reach one, its signature has none): the rows of its error order (the resource, the job, the window, the size, the policy), then a VMO that names the device's pages, with
+/// a handle that maps, reads and writes.
+#[test]
+fn vmo_create_physical_over_the_device_environment_needs_no_address_space() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let c = nr::VMO_CREATE_PHYSICAL;
+    let (pa, len) = (0x1000_0000u64, 0x2000u64);
+    assert_eq!(h.err(c, [0x999, pa, len, 0, 0, 0]), Status::BadHandle);
+    let plain = h.ok(nr::VMO_CREATE, [4096, 0, 0, 0, 0, 0]).0.unwrap();
+    assert_eq!(h.err(c, [plain, pa, len, 0, 0, 0]), Status::WrongType);
+    assert_eq!(
+        h.err(c, [res, pa, len, 0x999, 0, 0]),
+        Status::BadHandle,
+        "the job after the resource"
+    );
+    assert_eq!(
+        h.err(c, [res, 0x2000_0000, len, 0, 0, 0]),
+        Status::InvalidArgs,
+        "outside every window"
+    );
+    assert_eq!(
+        h.err(c, [res, pa, 0x20_0000, 0, 0, 0]),
+        Status::InvalidArgs,
+        "past the window's end"
+    );
+    let objects = h.w.objs.live();
+    let v = h.ok(c, [res, pa, len, 0, 0, 0]).0.unwrap();
+    assert_eq!(h.w.objs.live(), objects + 1);
+    let e = h.w.handles.get(Handle(v)).unwrap();
+    assert!(e.rights.contains(Rights::READ) && e.rights.contains(Rights::WRITE));
+    assert!(
+        !e.rights.contains(Rights(VmoRights::DMA.bits())),
+        "not a DMA VMO"
+    );
+    h.close(v);
+    assert_eq!(h.w.objs.live(), objects, "the object goes with its handle");
+    assert!(h.timeouts.is_empty());
+}

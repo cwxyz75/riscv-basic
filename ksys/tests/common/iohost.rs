@@ -92,11 +92,17 @@ impl Harts for HostHarts {
         IMSIC_BASE + u64::from(f) * 4096
     }
 }
+/// The device windows of the host machine (`vmo_create_physical`'s: page-aligned byte ranges).
+pub const PHYS_WINDOWS: [(u64, u64); 1] = [(0x1000_0000, 0x1010_0000)];
+
 /// The frames the bring-up takes: the directory, the command and fault queues, and the quarantine root.
 pub const BOOT_FRAMES: usize = 7;
 
 /// The machine: the ksys world, the simulated IOMMU brought up as the kernel does (2.4 steps 3 to 5), the store, a clock that runs
 /// only while a call waits, and the fence timeouts it reported.
+/// A step of another thread, run once at a chosen point of a call.
+pub type Hook<'m> = Box<dyn FnOnce(&mut Host<'m>) + 'm>;
+
 pub struct Host<'m> {
     pub w: World,
     pub io: &'m IoMem,
@@ -139,6 +145,12 @@ pub struct Host<'m> {
     pub hold_notes: bool,
     /// Another thread's step, run before every look at the store (not while it runs itself), and the looks made outside it.
     pub look_hook: Option<fn(&mut Host<'m>)>,
+    /// Another thread's step, run once at the first `irq_iommu` section after the next `obj` section (ODV3: between a grant's object and its attach).
+    pub after_obj_hook: Option<Hook<'m>>,
+    /// The caller's process is told to end (`IoEnv::caller_killed`); `kill_at_relax` sets it at the next `relax` (a build between two of its steps).
+    pub caller_killed: bool,
+    pub kill_at_relax: bool,
+    pub obj_ran: bool,
     pub in_look_hook: bool,
     pub looks: u64,
     pub hook_runs: u64,
@@ -149,17 +161,23 @@ impl<'m> IoEnv for Host<'m> {
     type P = IoMem;
     type R = Sim<'m, IoMem>;
     fn obj<T>(&mut self, f: impl FnOnce(IoObj<'_, FakeMem>) -> T) -> Option<T> {
+        self.obj_ran = self.after_obj_hook.is_some();
         let w = &mut self.w;
         Some(f(IoObj {
             objs: w.objs.cx(),
-            handles: &mut w.handles,
+            handles: ksys::Handles::exclusive(&mut w.handles),
             job: w.job,
             mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         }))
     }
     fn obj_iommu<T>(
         &mut self,
-        f: impl FnOnce(&mut Kobjs, &HandleTable, &IoMem, &mut dyn kio::IommuAt<Self::R>) -> T,
+        f: impl FnOnce(
+            &mut Kobjs,
+            &dyn kcore::hview::Lookup,
+            &IoMem,
+            &mut dyn kio::IommuAt<Self::R>,
+        ) -> T,
     ) -> Option<T> {
         let mut io = HostIommu {
             store: &mut self.store,
@@ -216,8 +234,12 @@ impl<'m> IoEnv for Host<'m> {
     fn fence_bound(&self) -> u64 {
         FENCE_BOUND
     }
+    fn caller_killed(&self) -> bool {
+        self.caller_killed
+    }
     fn relax(&mut self) {
         self.clock += 1;
+        self.caller_killed |= self.kill_at_relax;
         if !self.stall {
             // (the device's work, not the kernel's: exempt from the allocation-failure sweep)
             EXEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -249,7 +271,7 @@ impl<'m> IoEnv for Host<'m> {
         Some(f(
             IrqCtx {
                 objs: Some(w.objs.cx()),
-                caller: Some((&mut w.handles, w.job)),
+                caller: Some((ksys::Handles::exclusive(&mut w.handles), w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
                 vecs: &mut self.vecs,
@@ -262,6 +284,11 @@ impl<'m> IoEnv for Host<'m> {
         &mut self,
         f: impl FnOnce(IrqCtx<'_>, &IoMem, &mut dyn kio::IommuAt<Self::R>) -> T,
     ) -> Option<T> {
+        if std::mem::take(&mut self.obj_ran) {
+            if let Some(hook) = self.after_obj_hook.take() {
+                hook(self);
+            }
+        }
         let w = &mut self.w;
         let mut io = HostIommu {
             store: &mut self.store,
@@ -272,7 +299,7 @@ impl<'m> IoEnv for Host<'m> {
         Some(f(
             IrqCtx {
                 objs: Some(w.objs.cx()),
-                caller: Some((&mut w.handles, w.job)),
+                caller: Some((ksys::Handles::exclusive(&mut w.handles), w.job)),
                 jobs: &mut w.jobs,
                 ids: &mut self.ids,
                 vecs: &mut self.vecs,
@@ -427,6 +454,10 @@ impl<'m> Host<'m> {
             late_notes: 0,
             hold_notes: false,
             look_hook: None,
+            after_obj_hook: None,
+            caller_killed: false,
+            kill_at_relax: false,
+            obj_ran: false,
             in_look_hook: false,
             looks: 0,
             hook_runs: 0,
@@ -442,6 +473,7 @@ impl<'m> Host<'m> {
             nr::IODOMAIN_DESTROY => kio::iodomain_destroy(self, a),
             nr::IODOMAIN_FAULT_READ => kio::iodomain_fault_read(self, a),
             nr::VMO_CREATE_DMA_IN => kio::vmo_create_dma_in(self, a),
+            nr::VMO_CREATE_PHYSICAL => kio::vmo_create_physical(self, &PHYS_WINDOWS, a),
             nr::IODOMAIN_GRANT_VECTOR => kio::iodomain_grant_vector(self, a),
             nr::INTERRUPT_ACK => match kio::interrupt_ack_vector(self, a) {
                 Some(r) => r,

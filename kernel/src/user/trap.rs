@@ -2924,6 +2924,7 @@ fn device_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<Re
             | nr::IODOMAIN_FAULT_READ
             | nr::IODOMAIN_GRANT_VECTOR
             | nr::VMO_CREATE_DMA_IN
+            | nr::VMO_CREATE_PHYSICAL
     ) {
         return None;
     }
@@ -3407,10 +3408,15 @@ fn dtb_object(
     id: u64,
     payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
-    p.handles.with_table_mut(|t| {
-        let mut mem = crate::vmofam::Session::call();
-        ksys::vmo_view_object(objs, t, &mut mem, id, payer)
-    })
+    // (the caller's table for the insert alone: a lookup, the family's lock and the object's are taken with `HT` let go)
+    let mut mem = crate::vmofam::Session::call();
+    ksys::vmo_view_object(
+        objs,
+        &mut ksys::Handles::new(p.handles),
+        &mut mem,
+        id,
+        payer,
+    )
 }
 
 /// Make the kernel's one retained copy of the device tree (T342, OD305), at boot after the user state: the tree's bytes with the firmware's seeds zeroed
@@ -3470,18 +3476,32 @@ fn interrupt_create_view(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> 
         owners.unclaim(irq);
         return fail(e);
     }
-    // (the word names the object and the source is unmasked with the caller's table still held: a close of the new handle needs it, so no burial of this object
-    // can come between the insert and `set`, ODV3 review M2)
-    match p.handles.with_table_mut(|t| {
-        let made = with_quota(payer, |q| ipc::interrupt_object_create_in(objs, t, irq, q));
-        if let Ok((_, obj)) = &made {
+    // the object, the hot way (the caller's table for the insert alone, never under `AIA`); the use of the job `interrupt_create_check` admitted is held across it
+    let mut handles = ksys::Handles::new(p.handles);
+    let mut lazy = kmem::lazy_jobs();
+    let jobs: &mut dyn kcore::job::JobsAt = &mut lazy;
+    jobs.at(|j| j.retain(payer.job()));
+    let made = ksys::iodomain::make_object(
+        objs,
+        &mut handles,
+        &mut *jobs,
+        |v, t, room, jobs| ipc::hot::interrupt_create(v, t, room, irq, payer, jobs),
+        |objs, t, q| ipc::interrupt_object_create_in(objs, t, irq, q),
+        payer,
+    );
+    ipc::hot::payer_give(jobs, payer);
+    match made {
+        Ok((hd, obj)) => {
             // (OSP5 item 4: the source's word names the object before the source is unmasked; the external-interrupt path reads it with no lock)
-            owners.set(irq, *obj);
-            crate::aia::enable(irq);
+            owners.set(irq, obj);
+            if ipc::interrupt_owns(objs, obj, irq) {
+                crate::aia::enable(irq);
+            } else {
+                // (a sibling thread closed the new handle before the word named it: that burial saw the claim and left the route; this one ends it, ODV3 review M2)
+                super::wake::bury_wired(irq);
+            }
+            Ok((Some(hd.0), None))
         }
-        made
-    }) {
-        Ok((hd, _)) => Ok((Some(hd.0), None)),
         Err(e) => {
             // (the identity goes back; the source stays masked, as it was; the claim is let go)
             crate::aia::release(irq);

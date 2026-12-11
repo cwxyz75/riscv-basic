@@ -296,13 +296,16 @@ fn store<'a>(g: &'a mut klock::Guard<'_, Option<Store>, crate::bkl::Machine>) ->
 #[allow(clippy::expect_used)] // INVARIANT: boot code: a kernel that cannot hold its first family cannot run
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the store, made once)
 pub fn init(zero: Option<Pfn>, dma_cap: u64) {
-    DMA_BUDGET.store(
-        alloc::sync::Arc::into_raw(alloc::sync::Arc::new(kcore::aspace::DmaBudget::new(
-            dma_cap,
-        )))
-        .cast_mut(),
-        Ordering::Release,
-    );
+    // (a second `init`, a test rebuilding the store, keeps the budget it has: one allocation for the kernel's life, and the old one is not leaked)
+    if DMA_BUDGET.load(Ordering::Acquire).is_null() {
+        DMA_BUDGET.store(
+            alloc::sync::Arc::into_raw(alloc::sync::Arc::new(kcore::aspace::DmaBudget::new(
+                dma_cap,
+            )))
+            .cast_mut(),
+            Ordering::Release,
+        );
+    }
     ZERO.store(zero.unwrap_or(u64::MAX), Ordering::Relaxed);
     // AB3, T261 (test builds): the generations start near their ends, `ff=vmogen:..` for every family's VMO slots and `ff=vmotag:..` for
     // the families' tags, so the end-of-range boot reaches their retirement in a few creations (CNT1)

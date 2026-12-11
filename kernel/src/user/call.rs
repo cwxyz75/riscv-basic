@@ -178,6 +178,11 @@ impl<'a> DevCx<'a> {
         DevCx(cx)
     }
 
+    /// Has the caller's process been told to end (its `killed` word: a read with no lock, `lifecycle::killed_now`)?
+    pub(crate) fn killed(&self) -> bool {
+        super::lifecycle::killed_now().is_some()
+    }
+
     /// The registry with the call's section, the caller's handle-table cell (not locked) and the caller's job.
     pub(crate) fn parts(&mut self) -> (ipc::Kobjs<'_>, &klock::htcell::HtCell, JobId) {
         let (objs, caller) = self.0.split();

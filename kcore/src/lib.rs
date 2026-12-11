@@ -56,6 +56,7 @@ pub mod iodomain;
 pub mod iommutree;
 pub mod iovec;
 pub mod ipc;
+pub mod ipc_dev;
 pub mod irqown;
 pub mod isa;
 pub mod job;

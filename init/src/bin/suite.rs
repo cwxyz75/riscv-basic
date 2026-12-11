@@ -36073,9 +36073,12 @@ fn device_calls_take_no_global_lock() -> Outcome {
             sys::handle_close(v);
             let t = ok(sys::resource_dtb(res), "resource_dtb")?.a1 as u64;
             sys::handle_close(t);
-            if let Some(irq) = rtc_object(res)? {
-                sys::handle_close(irq);
-            }
+            // (this kernel requires the interrupt controller: an RTC source that is not admitted would leave INTERRUPT_CREATE unmeasured, which fails the test)
+            let Some(irq) = rtc_object(res)? else {
+                ensure!(false, "interrupt_create on the RTC was not available: the call's path was not measured");
+                break;
+            };
+            sys::handle_close(irq);
             noise.finished()?;
             let after = read();
             ensure!(
@@ -36125,9 +36128,11 @@ fn device_destroyers_take_no_global_lock() -> Outcome {
                 let g = ok(sys::iodomain_grant_vector(d.sup, 0), "grant a vector")?.a1 as u64;
                 sys::handle_close(g);
                 let _ = device_worker_idle(2000);
-                if let Some(irq) = rtc_object(res)? {
-                    sys::handle_close(irq);
-                }
+                let Some(irq) = rtc_object(res)? else {
+                    ensure!(false, "interrupt_create on the RTC was not available: the wired arm was not exercised");
+                    break;
+                };
+                sys::handle_close(irq);
             }
             let after = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0);
             ensure!(after != u64::MAX, "the census went off during the test");
