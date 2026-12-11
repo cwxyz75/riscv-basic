@@ -67,9 +67,9 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **The memory calls and the user page fault since OMM3** (obj0-memory, LA5 M01 to M22, M28 to M31, M37, M40 to M42, X2; pairs P1 to P5, P10, P13, P14): every memory
   call runs over the call's context (`kernel/src/user/call.rs` `CallCx`, `trap::mem_route`; `pager_create_vmo` and `job_set_nonpaged` through `free_of_obj0`) with **no
   `OBJ0`**: the caller's handles looked up with no lock (OD276), the other processes read from their headers (`user::Index`, `ksys::Procs`: the job, the presence, a
-  walker's share of the space; a target's end is its cell's `ending()`), `HT` only where a call inserts in the caller's table (`vmo_create_child`, `pager_create`;
-  `resource_swap`, `pager_create_vmo` and a LARGE `vmo_create`'s finish make their objects as `ksys::iodomain::make_object` does, which takes it for the insert
-  alone), the spaces in ascending order, then the memory session (`calls::call_section`); every section after a call's begin is memory-only (`calls::mem_section`).
+  walker's share of the space; a target's end is its cell's `ending()`), `HT` where a call inserts in the caller's table or charges a job one of its handles names (`vmo_create_child`, `pager_create`, `resource_swap`, a LARGE
+  `vmo_create`'s begin, `swap_attach` from its check to its area; `pager_create_vmo` and a LARGE `vmo_create`'s finish make their objects as
+  `ksys::iodomain::make_object` does, which takes it for the insert alone), the spaces in ascending order, then the memory session (`calls::call_section`); every section after a call's begin is memory-only (`calls::mem_section`).
   The page fault the quiet path refuses has a branch of its own in `trap_handler_inner` with no `bkl::lock` (as the system call's), and the quiet fault's copy sync
   runs with none (`cow_sync_fault`); the points of a fault's path are switch points (`thread::preempt_point`, X7). **25 rows are gone**: `VMO_READ`, `VMO_WRITE`,
   `VMO_COMMIT`, `VMO_DECOMMIT`, `VMO_SET_SIZE`, `VMO_CREATE_CHILD`, `VMO_CREATE`, `PROCESS_MAP`, `PROCESS_UNMAP`, `PROCESS_PROTECT`, `PROCESS_MAP_INFO`,

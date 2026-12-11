@@ -1007,13 +1007,41 @@ fn target_with(
 }
 
 /// Is process `tpid` in the table, its space one the section names, and not ending (P3, OMM3: its cell's `ending()`, read with no lock; a kill or an exit marks
-/// it before anything of the teardown)? BAD_STATE otherwise: a target that is gone or ending leaves its regions to its teardown. A frame of its own (KT13).
+/// it before anything of the teardown)? BAD_STATE otherwise: a target that is gone or ending leaves its regions to its teardown. **Asked with the target's `AS`
+/// held** (P13, OMM3: the teardown takes the process out of the table, then takes its `AS` to count what it pays back; a presence seen under the hold is one the
+/// teardown has not counted yet, and it counts what this section leaves): the section's spaces are taken here if they are not held (`mem`'s section ended
+/// first). A frame of its own (KT13).
 #[inline(never)]
-fn target_live(procs: &dyn crate::Procs, spaces: &crate::Spaces, tpid: u64) -> Result<(), Status> {
+fn target_live<M: PhysMem>(
+    procs: &dyn crate::Procs,
+    spaces: &crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    tpid: u64,
+) -> Result<(), Status> {
+    if !spaces.holds(tpid) {
+        return Err(Status::BadState);
+    }
+    spaces.hold_before(mem);
     if !procs.present(tpid) || spaces.ending(tpid).is_none_or(|e| e != 0) {
         return Err(Status::BadState);
     }
     Ok(())
+}
+
+/// Is process `tpid` still in the table, asked **with its `AS` held** (as [`target_live`], for a step that runs to its end whatever the target's state: an end step,
+/// an undo, an abort)? False when the section does not name its space. A frame of its own (KT13).
+#[inline(never)]
+fn target_present<M: PhysMem>(
+    procs: &dyn crate::Procs,
+    spaces: &crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    tpid: u64,
+) -> bool {
+    if !spaces.holds(tpid) {
+        return false;
+    }
+    spaces.hold_before(mem);
+    procs.present(tpid)
 }
 
 /// The target of an unmap or a protect, before its regions change: its space takes its job's region limit (PL8), and a process that is ending is
@@ -1032,7 +1060,11 @@ fn ready_target(
     spaces
         .get_mut(tpid)
         .set_region_limit(jobs.at(|j| j.region_limit(job)));
-    target_live(procs, spaces, tpid)
+    // (the space is held now: `get_mut` took it)
+    if !procs.present(tpid) || spaces.ending(tpid).is_none_or(|e| e != 0) {
+        return Err(Status::BadState);
+    }
+    Ok(())
 }
 
 /// The marking of `[start, start + len)` dying (`process_unmap`'s range form), the records of the halves a split makes charged before anything changes
@@ -1117,7 +1149,7 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
         spaces,
         ..
     } = c;
-    target_live(*procs, spaces, call.tpid)?;
+    target_live(*procs, spaces, &mut **mem, call.tpid)?;
     let (cell, space) = spaces.parts(call.tpid);
     let mut gone = kcore::aspace::Gone::new();
     let (done, cleared) = space.unmap_step_in(
@@ -1157,11 +1189,13 @@ pub fn process_unmap_end_step<M: PhysMem, X: Machine>(
         spaces,
         ..
     } = c;
-    let Some(job) = procs.job_of(call.tpid).filter(|_| spaces.holds(call.tpid)) else {
+    // (the target's space before the ledger and the frames: `AS` comes first, OSP4 part 2; its presence asked under the hold, P13)
+    if !target_present(*procs, spaces, &mut **mem, call.tpid) {
+        return true;
+    }
+    let Some(job) = procs.job_of(call.tpid) else {
         return true;
     };
-    // (the target's space before the ledger and the frames: `AS` comes first, OSP4 part 2)
-    spaces.hold_before(&mut **mem);
     let (jobs, mm) = mem.jobs_mm();
     let (cell, space) = spaces.parts(call.tpid);
     if *cursor <= call.start {
@@ -1331,10 +1365,8 @@ pub fn tables_step<M: PhysMem, X: Machine>(
     let CallCtx {
         procs, mem, spaces, ..
     } = c;
-    if !procs.present(plan.tpid) || !spaces.holds(plan.tpid) {
-        return Err(Status::BadState);
-    }
-    // (the target's space before the ledger and the frames: `AS` comes first)
+    // (the target's space before the ledger and the frames: `AS` comes first; the target live under the hold, P13)
+    target_live(*procs, spaces, &mut **mem, plan.tpid)?;
     let space = spaces.get_mut(plan.tpid);
     let (jobs, mm) = mem.jobs_mm();
     // (a table freed since the last slice, by an unmap or another plan's undo while the lock was let go, may be one built here: begin again, which builds
@@ -1421,11 +1453,8 @@ pub fn tables_undo_step<M: PhysMem, X: Machine>(
         spaces,
         ..
     } = c;
-    let there = procs.present(plan.tpid) && spaces.holds(plan.tpid);
-    // (the target's space before the ledger and the frames: `AS` comes first)
-    if there {
-        spaces.hold_before(&mut **mem);
-    }
+    // (the target's space before the ledger and the frames: `AS` comes first; its presence asked under the hold, P13)
+    let there = target_present(*procs, spaces, &mut **mem, plan.tpid);
     let (jobs, mm) = mem.jobs_mm();
     let rem = plan.done % TABLE_CHUNK_PAGES;
     let take = if rem == 0 { TABLE_CHUNK_PAGES } else { rem };
@@ -1594,7 +1623,7 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
         spaces,
         ..
     } = c;
-    target_live(*procs, spaces, call.tpid)?;
+    target_live(*procs, spaces, &mut **mem, call.tpid)?;
     let (cell, space) = spaces.parts(call.tpid);
     if space.refaults() != call.seen {
         call.restarts = call.restarts.saturating_add(1);
@@ -1798,7 +1827,7 @@ pub fn process_replace_abort<M: PhysMem, X: Machine>(
     let CallCtx {
         procs, mem, spaces, ..
     } = c;
-    if procs.present(call.tpid) && spaces.holds(call.tpid) {
+    if target_present(*procs, spaces, &mut **mem, call.tpid) {
         spaces
             .get_mut(call.tpid)
             .replace_abort_in(&mut **mem, (call.start, call.end), call.token);
@@ -1927,7 +1956,7 @@ pub fn process_protect_step<M: PhysMem, X: Machine>(
         spaces,
         ..
     } = c;
-    target_live(*procs, spaces, call.tpid)?;
+    target_live(*procs, spaces, &mut **mem, call.tpid)?;
     let (cell, space) = spaces.parts(call.tpid);
     let (done, st) = space.protect_step_in(
         mem,
@@ -2961,8 +2990,20 @@ fn clone_check_in<M: PhysMem>(
     a: &[u64; 6],
     snapshot: bool,
 ) -> Result<CloneCall, Status> {
-    let vaddr = a[2];
-    let (spid, tpid, caller_job) = clone_procs(objs, caller, a)?;
+    let procs_of = clone_procs(objs, caller, a)?;
+    clone_check_rest((procs, spaces), mem, procs_of, (a[2], snapshot))
+}
+
+/// `clone_check_in` once the handles are resolved: the spaces held, the region, the jobs (a frame of its own: KT13).
+#[inline(never)]
+fn clone_check_rest<M: PhysMem>(
+    (procs, spaces): (&dyn crate::Procs, &crate::Spaces),
+    mem: &mut dyn MemAccess<M>,
+    (spid, tpid, caller_job): (u64, u64, JobId),
+    (vaddr, snapshot): (u64, bool),
+) -> Result<CloneCall, Status> {
+    // (both spaces held before their processes are asked after: P13)
+    hold_pair(spaces, mem, (spid, tpid))?;
     let region = clone_region_of(procs, spaces, (spid, tpid), vaddr)?;
     let (target_job, vmo_job) = clone_jobs(
         procs,
@@ -2997,6 +3038,20 @@ fn clone_jobs<M: PhysMem>(
     Ok((target_job, vmo_job))
 }
 
+/// The spaces of `spid` and `tpid`, which the section must name, taken now (`mem`'s section ended first). A frame of its own (KT13).
+#[inline(never)]
+fn hold_pair<M: PhysMem>(
+    spaces: &crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (spid, tpid): (u64, u64),
+) -> Result<(), Status> {
+    if !spaces.holds(spid) || !spaces.holds(tpid) {
+        return Err(Status::BadState);
+    }
+    spaces.hold_before(mem);
+    Ok(())
+}
+
 /// The source's region that starts at `vaddr` (both processes running).
 #[inline(never)]
 fn clone_region_of(
@@ -3005,9 +3060,12 @@ fn clone_region_of(
     (spid, tpid): (u64, u64),
     vaddr: u64,
 ) -> Result<kcore::aspace::RegionInfo, Status> {
-    // (both running: each in the table, its space held, and its cell not ending, P3)
-    target_live(procs, spaces, spid)?;
-    target_live(procs, spaces, tpid)?;
+    // (both running: each in the table and its cell not ending, asked under the holds the caller took: P3, P13)
+    for pid in [spid, tpid] {
+        if !procs.present(pid) || spaces.ending(pid).is_none_or(|e| e != 0) {
+            return Err(Status::BadState);
+        }
+    }
     match spaces.get(spid).region_at_or_after(vaddr) {
         Some(region) if region.start == vaddr => Ok(region),
         _ => Err(Status::InvalidArgs),

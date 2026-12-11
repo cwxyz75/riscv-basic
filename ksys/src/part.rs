@@ -93,6 +93,9 @@ pub struct UserPart {
     pub sched_flags: AtomicU8,
     /// The thread has left (`UserState::unregister_thread`): the part stays in the table until the record is reaped, and answers nobody.
     pub ended: AtomicBool,
+    /// The thread is on a page fault's path (OMM3, X7): set and cleared by the thread itself around its full fault, read by itself (its waits' copy sync and
+    /// drain take switch points, never a preemption window, while it is set). `Relaxed`: the thread's own.
+    pub in_fault: AtomicBool,
     state: Spin<UThread, HookMachine>,
 }
 
@@ -109,6 +112,7 @@ impl UserPart {
             regs_owed: AtomicBool::new(regs),
             sched_flags: AtomicU8::new(sched_flags),
             ended: AtomicBool::new(false),
+            in_fault: AtomicBool::new(false),
             state: Spin::new(Class::Thread, 0, t),
         }
     }

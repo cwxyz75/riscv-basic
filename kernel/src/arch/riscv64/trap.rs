@@ -705,7 +705,10 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // (LA1: the quiet way was tried and refused: the full way's page fault)
         let _ = crate::census::enter(crate::census::path::FAULT_FULL);
         crate::fp::entry_save(frame);
+        // (X7: the thread's waits on this path, a pager's or a fence's, take switch points and no window: `user::cow_sync`)
+        crate::user::fault_path(true);
         trap_body(frame);
+        crate::user::fault_path(false);
         // (the tail with no lock: a switch a wake asked for, the heap below its mark, or the return's look at the thread's marks)
         if crate::thread::need_resched_pending()
             || crate::heap::needs_service()

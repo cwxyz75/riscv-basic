@@ -966,7 +966,9 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
 /// `HT` for the insert), each block's a memory-only section. A refusal asks the collector for a pass (SFU7).
 #[inline(never)]
 pub(super) fn vmo_create_large_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let make = match large_asking(call_section(cx, (false, Sp::None), |c| {
+    // (the begin under the caller's `HT`: the paying job's handle is looked up and the VMO charged to it in one hold, so no close of the handle frees the job
+    // between, OMM3; the VMO it makes holds a use of the job from there)
+    let make = match large_asking(call_section(cx, (true, Sp::None), |c| {
         ksys::vmo_create_large_begin(c, &a)
     })) {
         Ok(m) => m,
@@ -1334,11 +1336,12 @@ fn process_protect_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> 
 }
 
 /// The memory calls of one section (OMM3: `vmo_create_child`, `process_sync_icache`, `resource_swap`, and a small `process_map` or `process_clone_region`, ORG4's
-/// `Attempt::Small`), with no `OBJ0`: the caller's `HT` for `vmo_create_child`, whose full-path object and publish write the table (`resource_swap` makes its object as `ksys::iodomain::make_object` does, which takes `HT` for the insert alone), the spaces the handles name, the
+/// `Attempt::Small`), with no `OBJ0`: the caller's `HT` for `vmo_create_child` (its full-path object and publish write the table) and `resource_swap` (its paying job's handle looked up and charged in one hold), the spaces the handles name, the
 /// memory session, then `ksys::mem_call`; a SNAPSHOT's write-protect of its source's mappings is a walk after the section, a space at a time (COW1, T335 C).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 fn mem_table_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
-    let inserts = n == nr::VMO_CREATE_CHILD;
+    // (`resource_swap` holds it too: the paying job's handle is looked up and charged in one hold, so no close of it frees the job between, OMM3)
+    let inserts = matches!(n, nr::VMO_CREATE_CHILD | nr::RESOURCE_SWAP);
     let mut walk = None;
     let r = call_section(cx, (inserts, Sp::Call(n, &a)), |c| {
         let r = ksys::mem_call(n, a, c).unwrap_or_else(|| bad(Status::BadSyscall));
@@ -1446,7 +1449,33 @@ fn proc_call_in(
 /// T335 slice E, OD285: `copy_sync`); one look at its own record when it owes nothing. The points between its sections are preemption points
 /// (`irq::window`): a page fault's path runs [`cow_sync_fault`].
 pub(crate) fn cow_sync() {
-    cow_sync_with(Between::Window);
+    // (X7, OMM3: a wait on a page fault's path, a pager's or a fence's, syncs with switch points: no preemption window on the fault's frame)
+    if on_fault_path() {
+        cow_sync_with(Between::Switch);
+    } else {
+        cow_sync_with(Between::Window);
+    }
+}
+
+/// Is the calling thread on a page fault's path (its own flag, set by the trap's fault branch: `fault_path`)?
+pub(crate) fn on_fault_path() -> bool {
+    thread::own_part().is_some_and(|p| p.in_fault.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// A point between two slices of work with nothing held: a preemption point (`irq::window`), or on a page fault's path a switch point (X7, OMM3).
+pub(crate) fn slice_point() {
+    if on_fault_path() {
+        switch_point();
+    } else {
+        irq::window();
+    }
+}
+
+/// The calling thread enters (`true`) or leaves its page fault's path (OMM3, X7).
+pub(crate) fn fault_path(on: bool) {
+    if let Some(p) = thread::own_part() {
+        p.in_fault.store(on, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// `cow_sync` on a page fault's path (OMM3, M31, M42: the quiet fault's tail and the full fault's): with no lock held, and the points between its sections switch
@@ -1500,7 +1529,11 @@ fn send_notices() {
 /// collector, is given no duty, so its next hot call stays quiet), and the rest is drained by the next full-path `cow_sync`, which `DRAIN_PENDING`
 /// still sends there.
 pub(crate) fn drain_dying() {
-    drain_dying_with(Between::Window);
+    if on_fault_path() {
+        drain_dying_with(Between::Switch);
+    } else {
+        drain_dying_with(Between::Window);
+    }
 }
 
 /// `drain_dying` with `between` between two steps (a page fault's path: a switch point, X7).
@@ -1513,9 +1546,9 @@ fn drain_dying_with(between: Between) {
         if !more {
             return;
         }
-        // (the switch point takes the BKL: a caller that already holds it leaves the rest for the next full call, which finds DRAIN_PENDING still
-        // set, and gets its wait back only if it had one)
-        if crate::bkl::holds() {
+        // (a caller that holds the BKL, or is on a page fault's path (OMM3: no interrupt is taken there, so the drain would run whole with interrupts off), takes
+        // one step and leaves the rest for the next call's tail, which finds DRAIN_PENDING still set, and gets its wait back only if it had one)
+        if crate::bkl::holds() || between == Between::Switch {
             crate::percpu::owed(|_, o| o.put_back_drain(mine));
             return;
         }
@@ -2166,16 +2199,19 @@ pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
 /// sweep afterwards (the pages it already has are candidates now). No part takes `OBJ0` (OMM3).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn swap_attach_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let at = call_section(cx, (false, Sp::None), |c| {
+    // (the caller's `HT` held from the handles' lookup to the area's making (OMM3): no thread of the caller closes the scope job's handle or the window's
+    // meanwhile, so the job the area is scoped to and the window VMO are the ones the handles named, not a later job in the same slot)
+    call_section(cx, (true, Sp::None), |c| {
         let ksys::CallCtx {
             objs, handles, mem, ..
         } = c;
         let caller = pager_caller(objs, *handles)?;
-        ksys::swap::swap_attach_check(caller, &mut **mem, a)
+        let at = ksys::swap::swap_attach_check(caller, &mut **mem, a)?;
+        mem.end();
+        // (OMM1: the area is made in its pager's body under its `OBJ` (after `HT` in the order))
+        super::pagers::swap_attach_finish(at)
     })
     .map_err(|e| (e, None, None))?;
-    // (OMM1: the area is made in its pager's body under its `OBJ`, after the call's section)
-    super::pagers::swap_attach_finish(at).map_err(|e| (e, None, None))?;
     crate::vmofam::swap_mark_all_due();
     Ok((None, None))
 }

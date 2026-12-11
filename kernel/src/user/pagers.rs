@@ -108,7 +108,8 @@ fn close_kernel_end(h: Handle) {
             Err(_) if tries < 256 => {
                 tries = tries.saturating_add(1);
                 super::collector::kick();
-                irq::window();
+                // (a pager wait's tick may run this on a page fault's path: a switch point there, X7)
+                super::calls::slice_point();
             }
             Err(_) => thread::sleep_ns(1_000_000),
         }

@@ -1244,6 +1244,10 @@ struct MemRig {
     pv: u64,
     src: u64,
     at: u64,
+    /// The root resource, the swap resource derived from it, and a job of the rig's own (NONPAGED is set on it, for good: no other test uses it).
+    res: u64,
+    swap: u64,
+    jb: u64,
 }
 
 impl MemRig {
@@ -1260,6 +1264,9 @@ impl MemRig {
             "pager_create_vmo",
         )?
         .a1 as u64;
+        let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+        let swap = ok(sys::resource_swap(res), "the swap resource")?.a1 as u64;
+        let jb = job(root_job()?, u64::MAX, u64::MAX, u64::MAX)?;
         Ok(MemRig {
             me: me()?,
             target: proc_create()?,
@@ -1270,6 +1277,9 @@ impl MemRig {
             pv,
             src: vmo(1)?,
             at,
+            res,
+            swap,
+            jb,
         })
     }
 
@@ -1296,7 +1306,7 @@ impl MemRig {
             "process_unmap (the clone)",
             sys::process_unmap(self.target, at),
         )?;
-        want("process_unmap", sys::process_unmap(me, at))?;
+        want("process_unmap", sys::process_unmap_range(me, at, 4 * 4096))?;
         let mut buf = [5u8; 64];
         want(
             "vmo_write",
@@ -1331,6 +1341,36 @@ impl MemRig {
             "pager_fail",
             sys::pager_fail(self.pager, self.pv, 4096, 4096, S::PeerClosed as i32),
         )?;
+        let mut runs = [0u8; 64];
+        want(
+            "pager_query_dirty",
+            sys::pager_query_dirty(self.pager, self.pv, 0, 4 * 4096, runs.as_mut_ptr(), 4),
+        )?;
+        want(
+            "pager_writeback_begin",
+            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096),
+        )?;
+        want(
+            "pager_writeback_done",
+            sys::pager_writeback_done(self.pager, self.pv, 0, 4 * 4096),
+        )?;
+        let p = sys::pager_create();
+        want("pager_create", p)?;
+        let pvm = sys::pager_create_vmo(p.a1 as u64, PG_KEY, 4096, 0);
+        let made = mem_want("pager_create_vmo", pvm);
+        if made.is_ok() {
+            sys::handle_close(pvm.a1 as u64);
+        }
+        sys::handle_close(p.a2 as u64);
+        sys::handle_close(p.a1 as u64);
+        made?;
+        let sw = sys::resource_swap(self.res);
+        want("resource_swap", sw)?;
+        sys::handle_close(sw.a1 as u64);
+        want(
+            "job_set_nonpaged",
+            sys::job_set_nonpaged(self.swap, self.jb),
+        )?;
         // (an answer of a pager that is no swap area: the call's resolve and its look at the area, BAD_STATE)
         let d = sys::swap_done(self.pager, 0, 0);
         if st(d) != Some(S::BadState) {
@@ -1359,7 +1399,7 @@ fn large_create_round() -> Result<(), String> {
 
 impl Drop for MemRig {
     fn drop(&mut self) {
-        let _ = sys::process_unmap(self.me, self.at);
+        let _ = sys::process_unmap_range(self.me, self.at, 4 * 4096);
         for h in [
             self.target,
             self.v,
@@ -1368,6 +1408,9 @@ impl Drop for MemRig {
             self.src,
             self.pager,
             self.ch,
+            self.res,
+            self.swap,
+            self.jb,
         ] {
             sys::handle_close(h);
         }
@@ -1411,7 +1454,7 @@ fn memory_calls_take_no_obj0() -> Outcome {
         println!("memory_calls_take_no_obj0: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
-    let paths: [(&str, usize); 16] = [
+    let paths: [(&str, usize); 23] = [
         ("process_map", nr::PROCESS_MAP),
         ("process_unmap", nr::PROCESS_UNMAP),
         ("process_protect", nr::PROCESS_PROTECT),
@@ -1428,6 +1471,13 @@ fn memory_calls_take_no_obj0() -> Outcome {
         ("pager_supply", nr::PAGER_SUPPLY),
         ("pager_fail", nr::PAGER_FAIL),
         ("swap_done", nr::SWAP_DONE),
+        ("pager_create", nr::PAGER_CREATE),
+        ("pager_create_vmo", nr::PAGER_CREATE_VMO),
+        ("pager_query_dirty", nr::PAGER_QUERY_DIRTY),
+        ("pager_writeback_begin", nr::PAGER_WRITEBACK_BEGIN),
+        ("pager_writeback_done", nr::PAGER_WRITEBACK_DONE),
+        ("resource_swap", nr::RESOURCE_SWAP),
+        ("job_set_nonpaged", nr::JOB_SET_NONPAGED),
     ];
     let read = || paths.map(|(_, path)| census_cell(351, path, CLASS_OBJ0));
     let rig = MemRig::new(0x690_0000)?;
@@ -1438,7 +1488,7 @@ fn memory_calls_take_no_obj0() -> Outcome {
     MEMCALLS_ROUNDS.store(0, Ordering::SeqCst);
     MEMCALLS_ERR.store(0, Ordering::SeqCst);
     let second = new_thread(memcalls_second, 0)?;
-    let mut least = [u64::MAX; 16];
+    let mut least = [u64::MAX; 23];
     let mut passes = 0u64;
     let mut result = Ok(());
     for window in 1..=WINDOWS {
