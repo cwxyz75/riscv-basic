@@ -464,3 +464,5 @@ kernel/src/arch/riscv64/aia.rs	59cb33e5d54f	ok	discover: as the block before it 
 kernel/src/arch/riscv64/aia.rs	986f6b995ff4	ok	request_source_move (ODV2): SRC_WANT is written once by discover at boot and only read after; the words in it are atomics
 kernel/src/arch/riscv64/aia.rs	8278e7431938	ok	run_source_moves (ODV2): as request_source_move
 kernel/src/arch/riscv64/aia.rs	8941b1298c43	ok	move_here (ODV2): SRC_WANT is written once by discover at boot and only read after; the words in it are atomics
+kernel/src/arch/riscv64/aia.rs	aecff3bc2057	ok	src_wants: SRC_WANTS is written once by discover at boot and only read after; `Wants` is atomics (ODV2 review)
+kernel/src/arch/riscv64/aia.rs	90c2b062f9b4	ok	discover: as the blocks before it (one hart, before any reader); now also the source requests `Wants` (ODV2 review)

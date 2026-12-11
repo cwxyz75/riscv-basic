@@ -26,6 +26,19 @@ fault-deferred-look-first = []
 # ignores a raise that came after its look at the ring (`iodomain_fault_seq` must fail)
 fault-notice-split-takes = []
 fault-fault-clear-plain = []
+# ODV2's model controls (the vectors' concurrency model, shuttle, must fail with each): readers of a route's file not counted (a destruction frees a file a
+# reader is still writing), a reader that does not switch a leaked vector's file off again after its operation, the grant's arm and fire in two takes of the
+# object's lock (`fault-attach-split-takes`); the placement word's model (`route_place_concurrency`) with `fault-place-check-outside` (the worker's check that its
+# request was not cancelled made outside the section of the move); the source requests (`wants_concurrency`) with `fault-wants-set-first`; the work loop
+# (`work_loop_concurrency`) with `fault-work-take-before-flag`; the identity words (`msiid_words_concurrency`) with `fault-idword-transient-free`
+fault-readers-uncounted = []
+fault-leak-no-recheck = []
+fault-attach-split-takes = []
+fault-place-check-outside = []
+fault-claim-no-count = []
+fault-wants-set-first = []
+fault-work-take-before-flag = []
+fault-idword-transient-free = []
 fault-deferred-kick-lost = []
 fault-lift-plain-store = []
 fault-help-try-running = []

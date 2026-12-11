@@ -89,8 +89,7 @@ static mut AT: alloc::vec::Vec<AtomicU64> = alloc::vec::Vec::new();
 /// section against `release`, a move's aim and `install_here`'s end of an old route (P8).
 static mut IRQSRC: alloc::vec::Vec<klock::Spin<(), crate::bkl::Machine>> = alloc::vec::Vec::new();
 /// Per source: the file the last acknowledgement came from (the one a source move asked for), and the sources whose move is asked (the device worker takes them).
-static mut SRC_WANT: alloc::vec::Vec<AtomicUsize> = alloc::vec::Vec::new();
-static mut SRC_MOVES: Option<kcore::deferred::PendingSet> = None;
+static mut SRC_WANTS: Option<kcore::deferred::Wants> = None;
 /// Per file: the identities to open or retire (`MsiIds::work`, ODV2), taken by the file's hart in `deliver`.
 static mut WORK_IDS: Option<alloc::sync::Arc<alloc::vec::Vec<kcore::deferred::PendingSet>>> = None;
 
@@ -122,9 +121,9 @@ fn src_lock(s: u32) -> Option<&'static klock::Spin<(), crate::bkl::Machine>> {
     unsafe { (&*core::ptr::addr_of!(IRQSRC)).get(s as usize) }
 }
 
-fn src_moves() -> Option<&'static kcore::deferred::PendingSet> {
-    // SAFETY: written once by `discover`; a `PendingSet` is atomics.
-    unsafe { (&*core::ptr::addr_of!(SRC_MOVES)).as_ref() }
+fn src_wants() -> Option<&'static kcore::deferred::Wants> {
+    // SAFETY: written once by `discover`; `Wants` is atomics.
+    unsafe { (&*core::ptr::addr_of!(SRC_WANTS)).as_ref() }
 }
 
 fn work_ids(file: usize) -> Option<&'static kcore::deferred::PendingSet> {
@@ -272,11 +271,7 @@ pub fn discover(
         *core::ptr::addr_of_mut!(IRQSRC) = (0..=top)
             .map(|s| klock::Spin::new(klock::Class::IrqSrc, s, ()))
             .collect();
-        *core::ptr::addr_of_mut!(SRC_WANT) = (0..=top as usize)
-            .map(|_| AtomicUsize::new(usize::MAX))
-            .collect();
-        *core::ptr::addr_of_mut!(SRC_MOVES) =
-            Some(kcore::deferred::PendingSet::new(top as usize + 1));
+        *core::ptr::addr_of_mut!(SRC_WANTS) = Some(kcore::deferred::Wants::new(top as usize + 1));
         *core::ptr::addr_of_mut!(TABLE) = Some(table);
         *core::ptr::addr_of_mut!(WORK) = (0..files).map(|_| AtomicBool::new(false)).collect();
         *core::ptr::addr_of_mut!(HART_OF_FILE) =
@@ -775,37 +770,29 @@ pub fn reenable(irq: u32) {
 
 /// Ask the device worker to move source `irq` to file `file` (the acknowledging hart's): a request, made with no lock (ODV2).
 fn request_source_move(irq: u32, file: usize) {
-    if let (Some(w), Some(set)) = (
-        // SAFETY: sized once by `discover` at boot; only the atomics inside change afterwards.
-        unsafe { (&*core::ptr::addr_of!(SRC_WANT)).get(irq as usize) },
-        src_moves(),
-    ) {
-        w.store(file, Ordering::Release);
-        if set.set(irq as usize) {
-            crate::deferred::queue_device_unit();
-        }
+    if src_wants().is_some_and(|w| w.ask(irq as usize, file)) {
+        crate::deferred::queue_device_unit();
     }
 }
 
 /// Are source moves asked and not made (the device worker's queue)?
 pub fn source_moves_pending() -> bool {
-    src_moves().is_some_and(|m| m.any())
+    src_wants().is_some_and(|m| m.any())
 }
 
 /// The device worker's source moves (ODV2, at most `max`): each asked source whose route is Live on another file than the one asked for moves there, when that file's
 /// hart is usable and has a free identity (a new identity there, Opening; its hart opens it and aims the source: the evacuation's path). Otherwise nothing: the next
 /// acknowledgement from another hart asks again. Returns how many it looked at.
 pub fn run_source_moves(max: usize) -> usize {
-    let Some(set) = src_moves() else { return 0 };
+    let Some(wants) = src_wants() else { return 0 };
     let mut did = 0usize;
     while did < max {
-        let Some(s) = set.take_from(0) else { break };
+        let Some((s, want)) = wants.take() else { break };
         did = did.saturating_add(1);
         let Ok(irq) = u32::try_from(s) else { continue };
-        // SAFETY: as `request_source_move`.
-        let want = unsafe { (&*core::ptr::addr_of!(SRC_WANT)).get(s) }
-            .map_or(usize::MAX, |w| w.load(Ordering::Acquire));
-        let Ok(f) = u16::try_from(want) else { continue };
+        let Some(Ok(f)) = want.map(u16::try_from) else {
+            continue; // (withdrawn: an explicit move came since)
+        };
         with_table(|t| {
             let _src = src_lock(irq).map(|l| l.lock());
             let Some(at) = at_get(irq) else { return };
@@ -847,9 +834,8 @@ pub fn move_here(irq: u32) -> Result<(), abi::status::Status> {
         }
         move_locked(t, irq, at, hart);
         // (this call is the later word: an earlier acknowledgement's request for another file is withdrawn, the worker finds no file)
-        // SAFETY: as `request_source_move`.
-        if let Some(w) = unsafe { (&*core::ptr::addr_of!(SRC_WANT)).get(irq as usize) } {
-            w.store(usize::MAX, Ordering::Release);
+        if let Some(w) = src_wants() {
+            w.withdraw(irq as usize);
         }
         Ok(())
     })
@@ -1011,6 +997,17 @@ enum Act {
     NoRoute,
 }
 
+/// [`act`], with a vector's identity (found by its word) told apart first: no lock.
+fn classify(p: Place) -> Act {
+    match words()
+        .and_then(|(ids, _)| ids.slot(p))
+        .and_then(kcore::iovec::vector_n)
+    {
+        Some(_) => Act::Vector,
+        None => act(p),
+    }
+}
+
 /// What a message on identity `p` is for, from its word and the source's: no lock (ODV2).
 fn act(p: Place) -> Act {
     let Some((ids, _)) = words() else {
@@ -1067,18 +1064,12 @@ fn act(p: Place) -> Act {
 
 /// Deliver a message on identity `p` of this hart's file. Returns whether an interrupt object was signalled.
 fn deliver_one(p: Place, fired: &mut impl FnMut(u32) -> bool) -> bool {
-    // (a vector's identity is classified by its word: no lock of the route table, ODV2)
-    let a = match words()
-        .and_then(|(ids, _)| ids.slot(p))
-        .and_then(kcore::iovec::vector_n)
-    {
-        Some(_) => Act::Vector,
-        // (`fault-aia-read-locked`, the negative control of `interrupt_path_takes_no_global_lock`: the classification under the table's lock again)
-        #[cfg(feature = "fault-aia-read-locked")]
-        None => with_table(|_| act(p)).unwrap_or(Act::NoRoute),
-        #[cfg(not(feature = "fault-aia-read-locked"))]
-        None => act(p),
-    };
+    // (a vector's identity is classified by its word: no lock of the route table, ODV2. `fault-aia-read-locked`, the negative control of
+    // `interrupt_path_takes_no_global_lock`: the classification, of a vector's identity too, under the table's lock again)
+    #[cfg(feature = "fault-aia-read-locked")]
+    let a = with_table(|_| classify(p)).unwrap_or(Act::NoRoute);
+    #[cfg(not(feature = "fault-aia-read-locked"))]
+    let a = classify(p);
     match a {
         Act::Wired(s, misrouted) => {
             disable(s);

@@ -203,7 +203,8 @@ pub struct RouteWords {
 }
 
 impl RouteWords {
-    fn new(n: usize) -> Option<RouteWords> {
+    /// The words of `n` routes, all ended. `None` without memory.
+    pub fn new(n: usize) -> Option<RouteWords> {
         let mut w = Vec::new();
         w.try_reserve_exact(n).ok()?;
         w.resize_with(n, || RWord {
@@ -229,12 +230,19 @@ impl RouteWords {
     /// between (an odd or a changed head) makes the reader read again (the writer's stores are four).
     /// A reader enters: until [`RouteWords::leave`], no domain's files are freed. Before the read of the route's word.
     pub fn enter(&self) {
+        // (`fault-readers-uncounted`, the negative control of the vectors' concurrency model: readers not counted, so a destruction frees a file one is still writing)
+        if cfg!(feature = "fault-readers-uncounted") {
+            return;
+        }
         self.readers.fetch_add(1, Ordering::SeqCst);
         fence(Ordering::SeqCst);
     }
 
     /// The reader's file operation is over.
     pub fn leave(&self) {
+        if cfg!(feature = "fault-readers-uncounted") {
+            return;
+        }
         self.readers.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -274,7 +282,8 @@ impl RouteWords {
         }
     }
 
-    fn write(&self, n: usize, live: Option<(u32, ObjId, u64)>) {
+    /// Publish route `n`: live (its generation, object and file) or ended. A writer's call, under `AIA` (the writers are serialised); readers take no lock.
+    pub fn write(&self, n: usize, live: Option<(u32, ObjId, u64)>) {
         let Some(w) = self.w.get(n) else { return };
         let s = w.seq.load(Ordering::Relaxed);
         w.seq.store(s.wrapping_add(1), Ordering::Relaxed);
@@ -289,6 +298,25 @@ impl RouteWords {
             None => w.head.store(0, Ordering::Relaxed),
         }
         w.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// [`RouteWords::write`] with an object of no name (the models' routes have none): live with generation `gen` and file `file`, or ended.
+    #[doc(hidden)]
+    pub fn write_for_models(&self, n: usize, live: Option<(u32, u64)>) {
+        self.write(
+            n,
+            live.map(|(gen, file)| (gen, ObjId::from_parts(1, 1), file)),
+        );
+    }
+
+    /// Is route `v`'s placement unclaimed (the state the count of [`RouteWords::unplaced`] counts)?
+    pub fn is_unplaced(&self, v: VectorRef) -> bool {
+        usize::try_from(v.n)
+            .ok()
+            .and_then(|n| self.w.get(n))
+            .is_some_and(|w| {
+                w.place.load(Ordering::Acquire) == u64::from(v.gen) << 32 | PLACE_UNPLACED
+            })
     }
 
     /// Routes attached and not yet claimed by a first wait or acknowledgement.
@@ -308,7 +336,10 @@ impl RouteWords {
             .compare_exchange(from, req, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.unplaced.fetch_sub(1, Ordering::AcqRel);
+            // (`fault-claim-no-count`, the negative control of `route_place_concurrency`: the count of unplaced routes is left where it was)
+            if !cfg!(feature = "fault-claim-no-count") {
+                self.unplaced.fetch_sub(1, Ordering::AcqRel);
+            }
             self.pending.set(usize::try_from(v.n).unwrap_or(usize::MAX));
             true
         } else {
@@ -350,17 +381,20 @@ impl RouteWords {
             })
     }
 
-    /// The worker made the placement it took: the route is placed (nothing if it was cancelled).
-    pub fn finish_place(&self, v: VectorRef) {
-        if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
-            let g = u64::from(v.gen) << 32;
-            let _ = w.place.compare_exchange(
+    /// The worker made the placement it took: the route is placed. False if it was cancelled (an `interrupt_deliver_here` came since) or the route ended.
+    pub fn finish_place(&self, v: VectorRef) -> bool {
+        let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) else {
+            return false;
+        };
+        let g = u64::from(v.gen) << 32;
+        w.place
+            .compare_exchange(
                 g | PLACE_TAKEN,
                 g | PLACE_NONE,
                 Ordering::AcqRel,
                 Ordering::Acquire,
-            );
-        }
+            )
+            .is_ok()
     }
 
     /// The next route whose placement was requested, and the file it was asked for (the worker's step): the request is taken.
@@ -434,7 +468,8 @@ impl RouteWords {
         }
     }
 
-    fn set_unplaced(&self, v: VectorRef) {
+    /// Route `v` is attached: its placement is not claimed yet (a writer's call, under `AIA`).
+    pub fn set_unplaced(&self, v: VectorRef) {
         if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
             w.place
                 .store(u64::from(v.gen) << 32 | PLACE_UNPLACED, Ordering::Release);
@@ -443,7 +478,7 @@ impl RouteWords {
     }
 
     /// Route `v` is placed for good (an ended route): an unclaimed placement is dropped.
-    fn clear_place(&self, v: VectorRef) {
+    pub fn clear_place(&self, v: VectorRef) {
         if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
             let cur = w.place.load(Ordering::Acquire);
             let none = u64::from(v.gen) << 32 | PLACE_NONE;
@@ -492,6 +527,10 @@ pub fn notice_in<M: PhysMem64>(
 /// operation cannot leave it armed. The leak publishes the route's end before it disables the file, so one of the two comes last. In the object's section: the
 /// object outlives the file's frame on a revoke, and `RouteWords::quiet` holds a destruction's frees back.
 fn off_if_gone<M: PhysMem64>(rw: &RouteWords, mem: &M, r: &RouteView) {
+    // (`fault-leak-no-recheck`, a negative control: the reader leaves the file as its operation left it, armed, on a leaked vector)
+    if cfg!(feature = "fault-leak-no-recheck") {
+        return;
+    }
     if rw.read(r.v.n).is_none_or(|x| x.v != r.v) {
         if let Ok(f) = Mrif::new(r.file) {
             let _ = f.disable(mem, VECTOR_DATA);
@@ -613,7 +652,7 @@ pub fn file_arm<M: PhysMem64>(mem: &M, file: u64) -> bool {
 /// The acknowledgement's half of D5 for a vector: `file_arm`. The negative-control builds break it (IOMMU9): `fault-vector-no-unmask`
 /// leaves the identity disabled (nothing is delivered after the first), `fault-vector-no-repend` enables it but drops the message
 /// that came while it was masked.
-fn ack_arm<M: PhysMem64>(mem: &M, file: u64) -> bool {
+pub fn ack_arm<M: PhysMem64>(mem: &M, file: u64) -> bool {
     if cfg!(feature = "fault-vector-no-unmask") {
         return false;
     }
@@ -971,6 +1010,14 @@ impl Vectors {
         let file = r.file;
         self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
         self.words.set_unplaced(v);
+        // (`fault-attach-split-takes`, a negative control: the arm, then the fire in a take of its own, as before ODV2 review: a notice between them leaves the file
+        // enabled and the object fired)
+        if cfg!(feature = "fault-attach-split-takes") {
+            if file_arm(mem, file) {
+                ipc::interrupt_vector_fire(objs, obj);
+            }
+            return true;
+        }
         // (one take of the object's lock for the arm, the claim and the fire: D5)
         ipc::interrupt_vector_arm(objs, obj, v, || file_arm(mem, file));
         true

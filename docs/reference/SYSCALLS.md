@@ -515,7 +515,7 @@ thread's own, reset as each call enters and kept as it ends, and carried across 
 change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths with no big lock) leave it as it was; they make none. The suite's
 `<call>_takes_windows_in_slices` tests read it straight after the call they measure ("Execution model of a syscall").
 
-`which` 371 and 372 (ODV2, admin): 371 the vector placements the device worker made, 372 the ones it could not make (no free identity on the waiter's file, a move that stayed busy past its bound or a fence that timed out: the route is asked again at its next first wait or acknowledgement). 148 is the route's place, `debug_stat` 145 the wired source's.
+`which` 371 and 372 (ODV2, admin): 371 the vector placements the device worker made, 372 the ones it could not make (no free identity on the waiter's file, or a move that stayed busy past its bound: the route is asked again at its next first wait or acknowledgement. A fence that timed out is not asked again: the vector is leaked, as IO8 says, and counts in neither). 148 is the route's place, `debug_stat` 145 the wired source's.
 
 `which` 360 to 365 (ODV1, admin, device worker; 364 the lifts of the starvation bound, 365 a diagnostic word, its bits not an interface): 360 the items newly queued to the device worker (a queue of an item already queued counts nothing), 361 the items it has run, 362 the
 completion waits made for it (an `iodomain_create` refused for a destruction in progress, and an `iodomain_grant_vector` refused while vectors are being given back, sleep until the worker's next completion, lending it the caller's priority), and 363 one
@@ -1112,7 +1112,7 @@ INTERRUPT, sets the enable bit, then reads and clears the file's pending bit, an
 fired) fires the object again at once; it also takes the file's stray bits (data words other than 1, counted in `debug_stat` 147). It
 issues no IOMMU command. The vector's first `object_wait` or acknowledgement asks, once, for it to be moved to the calling hart (placement); the kernel's device worker
 makes the placement after the call has returned (`debug_stat` 148 shows where the route is); a placement that finds no free identity on that hart's file, or
-does not complete, is asked again by the next first wait or acknowledgement (owner answer 4: `debug_stat` 372 counts them, 371 the placements made). After
+whose move stays busy past its bound, is asked again by the next first wait or acknowledgement (owner answer 4: `debug_stat` 372 counts them, 371 the placements made); one whose fence times out leaks the vector (IO8) and is not asked again. After
 that only `interrupt_deliver_here` or a hart going offline moves it. BAD_STATE also for a vector whose domain was destroyed.
 
 ### interrupt_deliver_here(interrupt) -> status

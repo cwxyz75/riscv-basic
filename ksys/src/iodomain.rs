@@ -1703,8 +1703,9 @@ fn place_vectors<E: IoEnv>(e: &mut E, max: usize) -> usize {
             let w = c.vecs.words();
             match r {
                 Ok(()) => {
-                    w.count_placed();
-                    w.finish_place(v);
+                    if w.finish_place(v) {
+                        w.count_placed();
+                    }
                 }
                 Err(MoveError::Dead) => {}
                 Err(MoveError::NoMemory | MoveError::Busy) => w.unplace(v),
@@ -1726,6 +1727,9 @@ fn move_vector_to<E: IoEnv>(e: &mut E, v: VectorRef, to: Option<u16>) -> Result<
     wait_until(e, |e| {
         started = e
             .irq(|c, _| match to {
+                // (a placement the worker took is made in the same section of `AIA` that checks it was not cancelled: an `interrupt_deliver_here` that cancels it then
+                // moves under `AIA` itself, so its move is the later one)
+                Some(_) if !c.vecs.words().still_taken(v) => Ok(Moved::Stays),
                 Some(f) => c.vecs.move_to(c.ids, c.harts, v, f),
                 None => c.vecs.move_here(c.ids, c.harts, v),
             })
