@@ -26,9 +26,9 @@ use crate::ipc::{self, Kobjs, VectorRef};
 use crate::job::JobId;
 use crate::msiid::{MsiIds, Place, Route, Slot};
 use crate::object::ObjId;
+use crate::sync::{fence, AtomicU64, Ordering};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 use iommucore::msi::Mrif;
 use iommucore::{PhysMem64, Regs, TableFrames};
 
@@ -155,17 +155,269 @@ pub enum Moved {
     Retarget,
 }
 
+/// What a lock-free reader of a vector route sees (ODV2): the route, the object that fires for it and the file to notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteView {
+    pub v: VectorRef,
+    pub obj: ObjId,
+    pub file: u64,
+}
+
+/// The `place` word's codes (low 32 bits; the high 32 are the route's generation).
+const PLACE_NONE: u64 = 0;
+const PLACE_UNPLACED: u64 = 1;
+/// Codes from this up are a request to move the route to file `code - PLACE_REQ`.
+const PLACE_REQ: u64 = 2;
+
+struct RWord {
+    /// Even: stable; odd: the writer is storing (the head of the consistency read).
+    seq: AtomicU64,
+    /// The route's generation, plus one in bit 32 when it is live with an object.
+    head: AtomicU64,
+    obj_index: AtomicU64,
+    obj_gen: AtomicU64,
+    file: AtomicU64,
+    /// Placement (8.5): `gen << 32 | code`, a word of its own so that a first wait or acknowledgement takes it with one compare-and-swap, no lock.
+    place: AtomicU64,
+}
+
+/// The vector routes as words, for readers with no lock (ODV2): the interrupt path finds a route's object and file here, and a first wait or
+/// acknowledgement claims the route's placement. Written only by [`Vectors`] (under the route table's lock), by a seqlock for the object and file.
+pub struct RouteWords {
+    w: alloc::boxed::Box<[RWord]>,
+    /// Routes in the unplaced code now (one load for the wait path).
+    unplaced: AtomicU64,
+    /// Stray bits taken from files at acknowledgement (8.4).
+    strays: AtomicU64,
+}
+
+impl RouteWords {
+    fn new(n: usize) -> Option<RouteWords> {
+        let mut w = Vec::new();
+        w.try_reserve_exact(n).ok()?;
+        w.resize_with(n, || RWord {
+            seq: AtomicU64::new(0),
+            head: AtomicU64::new(0),
+            obj_index: AtomicU64::new(0),
+            obj_gen: AtomicU64::new(0),
+            file: AtomicU64::new(0),
+            place: AtomicU64::new(0),
+        });
+        Some(RouteWords {
+            w: w.into_boxed_slice(),
+            unplaced: AtomicU64::new(0),
+            strays: AtomicU64::new(0),
+        })
+    }
+
+    /// The route `n` as it is now, if it is live with an object. No lock: the head is read, then the object and the file, then the head again; a write in
+    /// between (an odd or a changed head) makes the reader read again (the writer's stores are four).
+    pub fn read(&self, n: u32) -> Option<RouteView> {
+        let w = self.w.get(usize::try_from(n).ok()?)?;
+        loop {
+            let s1 = w.seq.load(Ordering::Acquire);
+            if s1 & 1 == 0 {
+                let head = w.head.load(Ordering::Relaxed);
+                let (oi, og) = (
+                    w.obj_index.load(Ordering::Relaxed),
+                    w.obj_gen.load(Ordering::Relaxed),
+                );
+                let file = w.file.load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
+                if w.seq.load(Ordering::Relaxed) == s1 {
+                    if head >> 32 == 0 {
+                        return None;
+                    }
+                    return Some(RouteView {
+                        v: VectorRef {
+                            n,
+                            gen: (head & 0xffff_ffff) as u32,
+                        },
+                        obj: ObjId::from_parts(u32::try_from(oi).ok()?, og),
+                        file,
+                    });
+                }
+            }
+            crate::sync::spin_loop();
+        }
+    }
+
+    fn write(&self, n: usize, live: Option<(u32, ObjId, u64)>) {
+        let Some(w) = self.w.get(n) else { return };
+        let s = w.seq.load(Ordering::Relaxed);
+        w.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        match live {
+            Some((gen, obj, file)) => {
+                w.obj_index.store(u64::from(obj.index()), Ordering::Relaxed);
+                w.obj_gen.store(obj.gen(), Ordering::Relaxed);
+                w.file.store(file, Ordering::Relaxed);
+                w.head.store(1 << 32 | u64::from(gen), Ordering::Relaxed);
+            }
+            None => w.head.store(0, Ordering::Relaxed),
+        }
+        w.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Routes attached and not yet claimed by a first wait or acknowledgement.
+    pub fn unplaced(&self) -> u64 {
+        self.unplaced.load(Ordering::Acquire)
+    }
+
+    /// The first `object_wait` or `interrupt_ack` of route `v`'s object (8.5): claims the placement for file `to`, once, with one compare-and-swap.
+    /// True the first time only (the caller posts the route to the worker, [`RouteWords::take_request`]).
+    pub fn claim_place(&self, v: VectorRef, to: u16) -> bool {
+        let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) else {
+            return false;
+        };
+        let from = u64::from(v.gen) << 32 | PLACE_UNPLACED;
+        let req = u64::from(v.gen) << 32 | (PLACE_REQ.wrapping_add(u64::from(to)));
+        if w.place
+            .compare_exchange(from, req, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.unplaced.fetch_sub(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The placement requested for route `n` (the worker's step): the route and the file, the request taken (the word is none). `None`: nothing requested.
+    pub fn take_request(&self, n: u32) -> Option<(VectorRef, u16)> {
+        let w = self.w.get(usize::try_from(n).ok()?)?;
+        loop {
+            let cur = w.place.load(Ordering::Acquire);
+            let code = cur & 0xffff_ffff;
+            if code < PLACE_REQ {
+                return None;
+            }
+            let none = cur & !0xffff_ffff | PLACE_NONE;
+            if w.place
+                .compare_exchange(cur, none, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some((
+                    VectorRef {
+                        n,
+                        gen: (cur >> 32) as u32,
+                    },
+                    u16::try_from(code.checked_sub(PLACE_REQ)?).ok()?,
+                ));
+            }
+        }
+    }
+
+    /// A request the worker could not carry out yet (another move in flight, an identity not open): put back, unless a newer one came.
+    pub fn retry_request(&self, v: VectorRef, to: u16) {
+        if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
+            let none = u64::from(v.gen) << 32 | PLACE_NONE;
+            let req = u64::from(v.gen) << 32 | (PLACE_REQ.wrapping_add(u64::from(to)));
+            let _ = w
+                .place
+                .compare_exchange(none, req, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    fn set_unplaced(&self, v: VectorRef) {
+        if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
+            w.place
+                .store(u64::from(v.gen) << 32 | PLACE_UNPLACED, Ordering::Release);
+            self.unplaced.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Route `v` is placed for good (an ended route): an unclaimed placement is dropped.
+    fn clear_place(&self, v: VectorRef) {
+        if let Some(w) = usize::try_from(v.n).ok().and_then(|n| self.w.get(n)) {
+            let cur = w.place.load(Ordering::Acquire);
+            let none = u64::from(v.gen) << 32 | PLACE_NONE;
+            if cur >> 32 == u64::from(v.gen)
+                && cur & 0xffff_ffff == PLACE_UNPLACED
+                && w.place
+                    .compare_exchange(cur, none, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.unplaced.fetch_sub(1, Ordering::AcqRel);
+            } else if cur >> 32 == u64::from(v.gen) {
+                let _ = w
+                    .place
+                    .compare_exchange(cur, none, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+}
+
+/// A message on identity `p` (the interrupt path, ODV2: no `AIA`, no `OBJ0`; `ids` and `rw` are the words the writers keep, `v` a view of the objects): if `p`
+/// is a vector's (live, moved away from, or retiring after a move), the notice of 8.5 on the vector's file, in **one take of the object's lock**. Whether an
+/// object was signalled. `None`: not a vector's identity.
+pub fn notice_in<M: PhysMem64>(
+    rw: &RouteWords,
+    ids: &crate::msiid::IdWords,
+    v: &mut crate::observe::View<'_, crate::ipc::KObj>,
+    mem: &M,
+    p: Place,
+) -> Option<bool> {
+    let n = vector_n(ids.slot(p)?)?;
+    let Some(r) = rw.read(n) else {
+        return Some(false); // (granting: the arm takes the bit; revoking or dead: nobody's)
+    };
+    Some(ipc::interrupt_vector_notice(v, r.obj, r.v, || {
+        file_notice(mem, r.file)
+    }))
+}
+
+/// The route a slot of a vector's identity names (live, moved away from, or retiring after a move).
+pub fn vector_n(s: Slot) -> Option<u32> {
+    match s {
+        Slot::Live {
+            route: Route::Vector(n),
+            ..
+        }
+        | Slot::Moved {
+            route: Route::Vector(n),
+            ..
+        }
+        | Slot::Retiring {
+            route: Route::Vector(n),
+            moved: true,
+        } => Some(n),
+        _ => None,
+    }
+}
+
+/// `interrupt_ack` on vector object `obj` (route `vr`, its words in `rw`): BAD_STATE for a dead vector or one that has not fired; else INTERRUPT is cleared, the
+/// file's stray bits are taken and counted (8.4), the file is armed again, and a message that came while it was masked fires it again at once: all in one take
+/// of the object's lock (ODV2). The claims so far.
+pub fn ack_in<M: PhysMem64>(
+    rw: &RouteWords,
+    v: &mut crate::observe::View<'_, crate::ipc::KObj>,
+    mem: &M,
+    obj: ObjId,
+    vr: VectorRef,
+) -> Result<u64, abi::status::Status> {
+    use abi::status::Status;
+    let r = rw
+        .read(vr.n)
+        .filter(|r| r.v == vr && r.obj == obj)
+        .ok_or(Status::BadState)?;
+    ipc::interrupt_vector_ack(v, obj, vr, || {
+        rw.strays
+            .fetch_add(file_strays(mem, r.file), Ordering::AcqRel);
+        ack_arm(mem, r.file)
+    })
+}
+
 /// The vector routes (`Route::Vector(n)` is slot `n`), sized at boot.
 pub struct Vectors {
     routes: Vec<VecRoute>,
     cursor: usize,
     /// Stray bits taken from files at acknowledgement (8.4; the store counts the ones it finds at revoke and release).
-    strays: u64,
     /// Routes not free (granting, live, revoking, dead, spent or leaked).
     used: u64,
     leaked: u64,
-    /// Live vectors not yet placed by a first wait or acknowledgement (the kernel looks at waits only while this is not zero).
-    unplaced: u64,
+    /// The routes as words for readers with no lock (ODV2): the object and the file of a live route, and its placement.
+    words: Arc<RouteWords>,
     spent: u64,
     /// A fence completed naming an identity its route had already moved away from (a hart went offline during a grant or a move):
     /// the caller runs the settle of the moves (`take_resettle`).
@@ -243,13 +495,13 @@ impl Vectors {
         let mut routes = Vec::new();
         routes.try_reserve_exact(n).ok()?;
         routes.resize(n, FREE);
+        let words = Arc::new(RouteWords::new(n)?);
         Some(Vectors {
             routes,
             cursor: 0,
-            strays: 0,
             used: 0,
             leaked: 0,
-            unplaced: 0,
+            words,
             spent: 0,
             resettle: false,
             owed: Arc::new(AtomicU64::new(0)),
@@ -334,15 +586,29 @@ impl Vectors {
             live,
             dead,
             leaked: self.leaked,
-            strays: self.strays,
-            unplaced: self.unplaced,
+            strays: self.words.strays.load(Ordering::Acquire),
+            unplaced: self.words.unplaced(),
             spent: self.spent,
         }
     }
 
     /// The vectors not yet placed by a first wait or acknowledgement (one load for the wait path).
     pub fn unplaced(&self) -> u64 {
-        self.unplaced
+        self.words.unplaced()
+    }
+
+    /// The routes' words, shared with the readers (ODV2): kept by the kernel for good, read with no lock.
+    pub fn words(&self) -> Arc<RouteWords> {
+        Arc::clone(&self.words)
+    }
+
+    /// Store route `n`'s word from its state: live with an object, or not.
+    fn publish(&self, n: usize) {
+        let live = self.routes.get(n).and_then(|r| match (r.state, r.obj) {
+            (RState::Live, Some(o)) => Some((r.gen, o, r.file)),
+            _ => None,
+        });
+        self.words.write(n, live);
     }
 
     // ---- grant ------------------------------------------------------------------------------------------------------------
@@ -524,16 +790,13 @@ impl Vectors {
         }
         r.state = RState::Leaked;
         r.busy = false;
-        let unplaced = !r.placed;
-        r.placed = true;
         if was_revoking {
             // (a leaked route is not given back: nothing is owed for it any more)
             self.owed.fetch_sub(1, Ordering::SeqCst);
         }
         self.leaked = self.leaked.saturating_add(1);
-        if unplaced {
-            self.unplaced = self.unplaced.saturating_sub(1);
-        }
+        self.words.clear_place(v);
+        self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
     }
 
     /// The grant failed before its entry was written (no object, an error to return): the route ends, its identity is retired, and
@@ -557,107 +820,17 @@ impl Vectors {
             return false;
         };
         r.obj = Some(obj);
-        r.placed = false;
         let file = r.file;
-        self.unplaced = self.unplaced.saturating_add(1);
+        self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
+        self.words.set_unplaced(v);
         if file_arm(mem, file) {
             fire(objs, obj);
         }
         true
     }
 
-    // ---- delivery -----------------------------------------------------------------------------------------------------------
-
-    /// A message on identity `p` (the interrupt path, under `OBJ`, no other lock): if it is a vector's (live, moved away from, or
-    /// retiring after a move), the notice of 8.5 on the vector's file. Whether an object was signalled. `None`: not a vector's.
-    pub fn notice<M: PhysMem64>(
-        &mut self,
-        objs: &mut Kobjs,
-        ids: &MsiIds,
-        mem: &M,
-        p: Place,
-    ) -> Option<bool> {
-        let n = match ids.slot(p)? {
-            Slot::Live {
-                route: Route::Vector(n),
-                ..
-            }
-            | Slot::Moved {
-                route: Route::Vector(n),
-                ..
-            }
-            | Slot::Retiring {
-                route: Route::Vector(n),
-                moved: true,
-            } => n,
-            _ => return None,
-        };
-        let Some(r) = self.by_n(n).and_then(|v| self.at(v)) else {
-            return Some(false);
-        };
-        let (Some(obj), RState::Live) = (r.obj, r.state) else {
-            return Some(false); // (granting: the arm takes the bit; revoking or dead: nobody's)
-        };
-        let file = r.file;
-        let fired = ipc::interrupt_fired(objs, obj);
-        if fired {
-            return Some(false); // (a stale notice: the bit is the acknowledgement's to take)
-        }
-        Some(file_notice(mem, file) && fire(objs, obj))
-    }
-
-    /// `interrupt_ack` on vector object `obj` (route `v`), under `OBJ`: BAD_STATE for a dead vector or one that has not fired; else
-    /// INTERRUPT is cleared, the file's stray bits are taken and counted (8.4), the file is armed again, and a message that came while
-    /// it was masked fires it again at once. Returns the claims so far and whether this is the vector's first wait or acknowledgement
-    /// (the caller then moves it to the calling hart: 8.5, placement).
-    pub fn ack<M: PhysMem64>(
-        &mut self,
-        objs: &mut Kobjs,
-        mem: &M,
-        obj: ObjId,
-        v: VectorRef,
-    ) -> Result<(u64, bool), abi::status::Status> {
-        use abi::status::Status;
-        let r = self
-            .at(v)
-            .filter(|r| r.state == RState::Live && r.obj == Some(obj))
-            .ok_or(Status::BadState)?;
-        let file = r.file;
-        let place = !r.placed;
-        ipc::interrupt_vector_clear(objs, obj)?;
-        self.strays = self.strays.saturating_add(file_strays(mem, file));
-        if ack_arm(mem, file) {
-            fire(objs, obj);
-        }
-        if place {
-            self.placed(v);
-        }
-        let claims = ipc::interrupt_claims(objs, obj);
-        Ok((claims, place))
-    }
-
-    fn placed(&mut self, v: VectorRef) {
-        if let Some(r) = self.at_mut(v).filter(|r| !r.placed) {
-            r.placed = true;
-            self.unplaced = self.unplaced.saturating_sub(1);
-        }
-    }
-
-    /// The first `object_wait` on vector object `obj` (8.5, placement): `Some(route)` the first time (the caller moves it to the
-    /// calling hart), `None` after, or for a wired source or a dead vector.
-    pub fn first_wait(
-        &mut self,
-        objs: &crate::object::Registry<crate::ipc::KObj>,
-        obj: ObjId,
-    ) -> Option<VectorRef> {
-        let v = ipc::interrupt_vector(objs, obj)?;
-        let r = self.at(v)?;
-        if r.placed || r.state != RState::Live || r.obj != Some(obj) {
-            return None;
-        }
-        self.placed(v);
-        Some(v)
-    }
+    // ---- delivery ---------------------------------------------------------------------------------------------------------
+    // (the notice, the acknowledgement and the first wait are free functions over the shared words: `notice_in`, `ack_in`, `RouteWords::claim_place`)
 
     // ---- moves --------------------------------------------------------------------------------------------------------------
 
@@ -818,10 +991,11 @@ impl Vectors {
     ) -> Option<Ticket> {
         let r = self.at(v).filter(|r| r.obj.is_some() == closing)?;
         let (d, index, state) = (DomainId::from_raw(r.domain), r.index, r.state);
-        self.placed(v);
+        self.words.clear_place(v);
         if let Some(r) = self.at_mut(v) {
             r.obj = None;
         }
+        self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
         if !matches!(state, RState::Live | RState::Granting) {
             return None;
         }
@@ -830,6 +1004,7 @@ impl Vectors {
             r.state = RState::Revoking;
             self.owed.fetch_add(1, Ordering::SeqCst);
         }
+        self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
         Some(t)
     }
 
@@ -906,7 +1081,8 @@ impl Vectors {
                 self.owed.fetch_add(1, Ordering::SeqCst);
             }
         }
-        self.placed(v);
+        self.words.clear_place(v);
+        self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
         self.check_spent(ids, v);
     }
 
@@ -956,6 +1132,7 @@ impl Vectors {
             gen: r.gen.wrapping_add(1),
             ..FREE
         };
+        self.publish(k);
         self.spent = self.spent.saturating_sub(1);
         self.used = self.used.saturating_sub(1);
         let last = term.filter(|_| self.routes_of(domain) == 0);

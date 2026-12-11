@@ -743,11 +743,10 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer, made_one: &mut bool
             let _ = e.obj_iommu(|objs, _, _, io| {
                 let (s, _, _) = io.get();
                 s.set_tag(d, obj.to_words());
-                let faults = s.has_faults(d);
-                // (the object after `IOMMU`: no fault-queue interrupt comes between, it runs in an object section too)
+                let seq = s.fault_seq(d);
                 io.let_go();
-                if faults {
-                    ipc::iodomain_fault_added(objs, obj);
+                if seq > 0 {
+                    ipc::iodomain_fault_added(objs, obj, seq);
                 }
             });
             Ok((Some(h.0), None))
@@ -1142,31 +1141,35 @@ pub fn iodomain_fault_read<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     e.obj_iommu(|objs, handles, _, io| -> Reply {
         let d = ipc::iodomain_of(objs, handles, Handle(a[0]), Rights::INSPECT)
             .map_err(|x| (x, None, None))?;
-        let read = io
-            .get()
-            .0
-            .fault_read(DomainId::from_raw(d.domain))
-            .ok()
-            .flatten();
+        let dom = DomainId::from_raw(d.domain);
+        let (store, _, _) = io.get();
+        let read = store.fault_read(dom).ok().flatten();
+        // (the records ever added, in the same take of `IOMMU` as the look at the ring: the clear below does not pass a raise that came after it, P11)
+        let seen = read.map_or_else(|| store.fault_seq(dom), |r| r.seen);
         let more = read.is_some_and(|r| r.more);
-        // (the signal after `IOMMU` is let go, in the same object section: the fault-queue interrupt, which adds to the ring, runs in one too)
         io.let_go();
-        ipc::iodomain_set_fault(objs, d.obj, more);
+        ipc::iodomain_fault_read_done(objs, d.obj, more, seen);
         let Some(r) = read else {
             return err(Status::ShouldWait);
         };
-        let dir = match r.record.ttype.direction() {
-            "read" => io::DIR_READ,
-            "write" => io::DIR_WRITE,
-            "exec" => io::DIR_EXEC,
-            _ => io::DIR_NONE,
-        };
-        let word = u64::from(r.record.cause)
-            | dir << io::DIRECTION_SHIFT
-            | u64::from(r.dropped) << io::DROPPED_SHIFT;
-        Ok((Some(word), Some(r.record.iotval)))
+        fault_reply(&r)
     })
     .unwrap_or(Err((Status::BadState, None, None)))
+}
+
+/// The words `iodomain_fault_read` returns for the record `r` (a frame of its own, KT13).
+#[inline(never)]
+fn fault_reply(r: &kcore::iodomain::FaultRead) -> Reply {
+    let dir = match r.record.ttype.direction() {
+        "read" => io::DIR_READ,
+        "write" => io::DIR_WRITE,
+        "exec" => io::DIR_EXEC,
+        _ => io::DIR_NONE,
+    };
+    let word = u64::from(r.record.cause)
+        | dir << io::DIRECTION_SHIFT
+        | u64::from(r.dropped) << io::DROPPED_SHIFT;
+    Ok((Some(word), Some(r.record.iotval)))
 }
 
 // ---- vmo_create_dma_in -----------------------------------------------------------------------------------------------------------
@@ -1770,10 +1773,12 @@ pub fn interrupt_ack_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
                     Err(s) => return Some(Err(s)),
                 };
             let v = kind?;
+            // (the route's words and the one take of the object's lock: `kcore::iovec::ack_in`; the first acknowledgement claims the placement with one compare-and-swap, ODV2)
+            let rw = c.vecs.words();
+            let here = c.harts.here().unwrap_or(0);
             Some(
-                c.vecs
-                    .ack(objs, mem, obj, v)
-                    .map(|(claims, place)| (claims, place.then_some(v))),
+                kcore::iovec::ack_in(&rw, &mut objs.view(), mem, obj, v)
+                    .map(|claims| (claims, rw.claim_place(v, here).then_some(v))),
             )
         },
     )??;
@@ -1802,7 +1807,9 @@ pub fn interrupt_deliver_here_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option
                     return Some(Err(Status::BadState)); // (a dead vector: its route ended or is ending)
                 }
                 // (an explicit placement is the vector's placement: no first wait moves it again)
-                c.vecs.first_wait(objs, obj);
+                let _ = obj;
+                let here = c.harts.here().unwrap_or(0);
+                c.vecs.words().claim_place(v, here);
                 Some(Ok(v))
             }
             Ok((_, None)) => None,
@@ -1839,8 +1846,10 @@ pub fn first_wait_vector<E: IoEnv>(e: &mut E, h: Handle) {
         }
         let (handles, _) = c.caller?;
         let objs = c.objs.as_mut()?;
-        let (obj, _) = ipc::interrupt_kind_of(objs, handles, h, Rights::WAIT).ok()?;
-        c.vecs.first_wait(objs, obj)
+        let (_, v) = ipc::interrupt_kind_of(objs, handles, h, Rights::WAIT).ok()?;
+        let v = v?;
+        let here = c.harts.here().unwrap_or(0);
+        c.vecs.words().claim_place(v, here).then_some(v)
     });
     if let Some(Some(v)) = v {
         let _ = move_vector_here(e, v);

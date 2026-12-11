@@ -581,10 +581,13 @@ impl<'m> Host<'m> {
                 },
             ) => {
                 self.notices += 1;
-                if self
-                    .vecs
-                    .notice(&mut self.w.objs.cx(), &self.ids, self.io, p)
-                    == Some(true)
+                if kcore::iovec::notice_in(
+                    &self.vecs.words(),
+                    &self.ids.words(),
+                    &mut self.w.objs.cx().view(),
+                    self.io,
+                    p,
+                ) == Some(true)
                 {
                     self.fired += 1;
                 }
@@ -788,7 +791,7 @@ impl<'m> Host<'m> {
                 self.store.fault(rec, self.clock, 1000)
             });
             if let Some(obj) = out.tag.and_then(ObjId::from_words) {
-                ipc::iodomain_fault_added(&mut self.w.objs.cx(), obj);
+                ipc::iodomain_fault_added(&mut self.w.objs.cx(), obj, out.seq);
             }
         }
         let head = self.fq.head();

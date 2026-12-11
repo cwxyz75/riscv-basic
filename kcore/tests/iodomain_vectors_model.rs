@@ -167,9 +167,13 @@ impl<'m> M<'m> {
                 expect.map(Route::Vector),
                 "the message is the signalled vector's"
             );
-            let fired = self
-                .vecs
-                .notice(&mut self.objs.cx(), &self.ids, self.w.mem, p);
+            let fired = kcore::iovec::notice_in(
+                &self.vecs.words(),
+                &self.ids.words(),
+                &mut self.objs.cx().view(),
+                self.w.mem,
+                p,
+            );
             let r = self.refs.get_mut(&expect.unwrap()).unwrap();
             assert!(r.armed, "a notice only while the file is enabled");
             assert_eq!(fired, Some(true), "an armed vector's notice fires it");
@@ -379,7 +383,9 @@ impl<'m> M<'m> {
 
     fn ack(&mut self, n: u32) {
         let r = self.refs[&n].clone();
-        let got = self.vecs.ack(&mut self.objs.cx(), self.w.mem, r.obj, r.v);
+        let rw = self.vecs.words();
+        let got = kcore::iovec::ack_in(&rw, &mut self.objs.cx().view(), self.w.mem, r.obj, r.v)
+            .map(|c| (c, rw.claim_place(r.v, self.harts.here)));
         if r.dead || !r.fired {
             assert_eq!(got.map(|_| ()), Err(abi::status::Status::BadState));
             return;
@@ -672,7 +678,11 @@ fn run(seed: u64, steps: usize) -> [u64; 3] {
             }
             65..=72 if n.is_some() => {
                 let x = n.unwrap();
-                let first = m.vecs.first_wait(&m.objs.reg, m.refs[&x].obj);
+                let first = m
+                    .vecs
+                    .words()
+                    .claim_place(m.refs[&x].v, m.harts.here)
+                    .then_some(());
                 if first.is_some() || m.rng.chance(50) {
                     let stale = m.rng.chance(50);
                     if !m.refs[&x].dead {

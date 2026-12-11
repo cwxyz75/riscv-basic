@@ -408,11 +408,6 @@ pub(crate) fn with_caller_opt<R>(
     })
 }
 
-/// The object registry, under the object lock this hart already holds (the IOMMU's fault interrupt raises DEVICE_FAULT through it).
-pub(crate) fn with_objs<R>(f: impl FnOnce(&mut ipc::Kobjs) -> R) -> R {
-    with_state(|s| f(&mut s.objs()))
-}
-
 /// `with_state` for the code that does not hold the object lock yet (a kernel thread, a boot-time check): it takes the lock for the closure.
 #[track_caller]
 pub(crate) fn locked_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
@@ -954,6 +949,7 @@ pub use lifecycle::*;
 pub use loader::*;
 pub use syslib::publish_harts_online;
 pub use trap::*;
+pub(crate) use wake::with_irq_view;
 
 #[allow(unused_imports)]
 pub use waits::*;

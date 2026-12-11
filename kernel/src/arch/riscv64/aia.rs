@@ -83,6 +83,20 @@ struct Table {
 }
 
 static mut TABLE: Option<Table> = None;
+/// The identities' words and the vector routes' words (ODV2): read with no lock by the interrupt path and the waits; set once at boot with the table, only read after.
+static mut WORDS: Option<(
+    alloc::sync::Arc<kcore::msiid::IdWords>,
+    alloc::sync::Arc<kcore::iovec::RouteWords>,
+)> = None;
+
+/// The shared words of the identities and of the vector routes (`None` without a controller).
+pub fn words() -> Option<(
+    &'static kcore::msiid::IdWords,
+    &'static kcore::iovec::RouteWords,
+)> {
+    // SAFETY: `WORDS` is written once at boot, before a second hart or a call exists, and only read after; the words are atomics.
+    unsafe { (*core::ptr::addr_of!(WORDS)).as_ref() }.map(|(i, r)| (&**i, &**r))
+}
 /// The count of vector routes owed their give-back (`Vectors::owed_gauge`), read with no lock: set once at boot with the table, and only read after.
 static mut OWED: Option<alloc::sync::Arc<core::sync::atomic::AtomicU64>> = None;
 
@@ -122,28 +136,12 @@ fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> Option<R> {
     let _g = TABLE_LOCK.lock();
     // SAFETY: `TABLE_LOCK` is held, so no other hart has the table; a nested take on this hart panics in the order checker before it could alias, and the
     // reference does not outlive the closure. The table is written only by `discover`, at boot, before any other hart runs.
-    unsafe { (*core::ptr::addr_of_mut!(TABLE)).as_mut() }.map(|t| {
-        let r = f(t);
-        // (the waits' quick look: published at the end of every section that changed it, before the lock is let go; stored only on a change, so
-        // that the sections of the interrupt notices write no shared line)
-        let n = t.vecs.unplaced();
-        if UNPLACED.load(Ordering::Relaxed) != n {
-            UNPLACED.store(n, Ordering::Release);
-        }
-        r
-    })
+    unsafe { (*core::ptr::addr_of_mut!(TABLE)).as_mut() }.map(f)
 }
 
-/// How many vectors wait for their placement by a first wait (`Vectors::unplaced`), as the last section over the route table left it: what `object_wait`
-/// looks at, with no lock, before it asks the table (IOMMU-SPEC 8.5). A vector is made unplaced by its grant's last section, which publishes the count
-/// as it ends, before the grant call returns: a wait that begins after the grant returned sees the count that includes it. A wait racing the grant
-/// itself (another thread waiting on the handle while it is being made) may miss it and leave the placement to the next wait, as the locked look
-/// did, whose section could come before the grant's and find no handle.
-static UNPLACED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Does a vector wait for its placement? (One load: the quick look of every `object_wait`, see `UNPLACED`.)
+/// Does a vector wait for its placement? (One load: the quick look of every `object_wait`, see `RouteWords::unplaced`.)
 pub fn vectors_unplaced() -> bool {
-    UNPLACED.load(Ordering::Acquire) != 0
+    words().is_some_and(|(_, r)| r.unplaced() != 0)
 }
 
 fn work_flag(file: usize) -> Option<&'static AtomicBool> {
@@ -219,6 +217,7 @@ pub fn discover(
     // SAFETY: boot code, one hart, before anything reads them.
     unsafe {
         *core::ptr::addr_of_mut!(OWED) = Some(table.vecs.owed_gauge());
+        *core::ptr::addr_of_mut!(WORDS) = Some((table.ids.words(), table.vecs.words()));
         *core::ptr::addr_of_mut!(TABLE) = Some(table);
         *core::ptr::addr_of_mut!(WORK) = (0..files).map(|_| AtomicBool::new(false)).collect();
         *core::ptr::addr_of_mut!(HART_OF_FILE) =
@@ -927,7 +926,14 @@ fn act(t: &Table, p: Place) -> Act {
 
 /// Deliver a message on identity `p` of this hart's file. Returns whether an interrupt object was signalled.
 fn deliver_one(p: Place, fired: &mut impl FnMut(u32) -> bool) -> bool {
-    let a = with_table(|t| act(t, p)).unwrap_or(Act::NoRoute);
+    // (a vector's identity is classified by its word: no lock of the route table, ODV2)
+    let a = match words()
+        .and_then(|(ids, _)| ids.slot(p))
+        .and_then(kcore::iovec::vector_n)
+    {
+        Some(_) => Act::Vector,
+        None => with_table(|t| act(t, p)).unwrap_or(Act::NoRoute),
+    };
     match a {
         Act::Wired(s, misrouted) => {
             disable(s);
@@ -963,8 +969,8 @@ fn deliver_one(p: Place, fired: &mut impl FnMut(u32) -> bool) -> bool {
                 TAKEN_OFF_BOOT.fetch_add(1, Ordering::Relaxed);
             }
             NOTICES.fetch_add(1, Ordering::Relaxed);
-            // (a vector's notice reaches its object through the registry, under the object lock and then the table's: taken for it alone, OSP7)
-            let f = crate::bkl::in_trap_uncharged(|| crate::iommu::vector_notice(p));
+            // (a vector's notice reaches its object through the words and one take of the object's own lock, no `OBJ0` and no table lock: ODV2)
+            let f = crate::iommu::vector_notice(p);
             if f {
                 NOTICES_FIRED.fetch_add(1, Ordering::Relaxed);
             }

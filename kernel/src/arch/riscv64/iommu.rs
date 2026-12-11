@@ -379,7 +379,7 @@ fn timed_out(device: Option<u32>) {
 
 /// One record of the fault queue under `IOMMU`: the object of its domain to signal, if any, and whether records are left. `None` before the IOMMU
 /// is up.
-fn fault_one() -> Option<(Option<kcore::object::ObjId>, bool)> {
+fn fault_one() -> Option<(Option<(kcore::object::ObjId, u64)>, bool)> {
     let mut g = STATE.lock();
     let (Some(s), Some(mut r)) = (g.as_mut(), Mmio::new()) else {
         return None;
@@ -396,7 +396,10 @@ fn fault_one() -> Option<(Option<kcore::object::ObjId>, bool)> {
     let d = driver::drain_faults(&mut r, &Direct, fq, 1, |rec| {
         FAULTS.fetch_add(1, Ordering::Relaxed);
         let out = store.fault(rec, now, second);
-        tag = out.tag.and_then(kcore::object::ObjId::from_words);
+        tag = out
+            .tag
+            .and_then(kcore::object::ObjId::from_words)
+            .map(|o| (o, out.seq));
         LAST_DID.store(u64::from(rec.device_id), Ordering::Relaxed);
         LAST_IOVA.store(rec.iotval, Ordering::Relaxed);
         LAST_CAUSE.store(
@@ -428,9 +431,11 @@ fn fault_interrupt(_source: u32) -> bool {
         };
         // 7.4: the record went to the ring of the device's domain, if it has a live one, which raises DEVICE_FAULT on its object (the object
         // section is this handler's, as `iodomain_fault_read`'s is: no read of the ring comes between the record and the signal)
-        if let Some(obj) = tag {
+        if let Some((obj, out_seq)) = tag {
             // (the waiters for DEVICE_FAULT are in the answer of this section: the settle is in the call, and the wake is made as the lock is let go)
-            crate::user::with_objs(|objs| kcore::ipc::iodomain_fault_added(objs, obj));
+            let seq = out_seq;
+            let _ =
+                crate::user::with_irq_view(|v| kcore::ipc::iodomain_fault_added_in(v, obj, seq));
         }
         more = left;
         if !left {
@@ -818,11 +823,13 @@ pub fn call(n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
 /// A message on vector identity `p` of this hart's file (the interrupt path, under the object lock): the notice of IOMMU-SPEC 8.5 on
 /// the vector's file, with atomic operations and no other lock. Whether its object fired.
 pub fn vector_notice(p: kcore::msiid::Place) -> bool {
-    crate::user::with_objs(|objs| {
-        crate::aia::with_irq(|ids, vecs, _| vecs.notice(objs, ids, &Direct, p))
-            .flatten()
-            .unwrap_or(false)
-    })
+    let Some((ids, rw)) = crate::aia::words() else {
+        return false;
+    };
+    // (no `OBJ0`, no table lock: the words, then one take of the object's own lock through a view over the registry's shared part, ODV2)
+    crate::user::with_irq_view(|v| kcore::iovec::notice_in(rw, ids, v, &Direct, p))
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// The last handle of a vector object went (its cleanup, under the object lock): revoke steps 1 to 3 under `IOMMU` (IOMMU-SPEC 8.5);

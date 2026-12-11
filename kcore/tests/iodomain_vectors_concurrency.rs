@@ -208,7 +208,13 @@ fn take_one(o: &mut Obj, mem: &IoMem, p: Place) {
                 moved: true,
             },
         ) => {
-            let _ = o.vecs.notice(&mut o.objs.cx(), &o.ids, mem, p);
+            let _ = kcore::iovec::notice_in(
+                &o.vecs.words(),
+                &o.ids.words(),
+                &mut o.objs.cx().view(),
+                mem,
+                p,
+            );
         }
         Some(Slot::Retiring { moved: false, .. }) => {}
         s => panic!("IO10: a message taken on {p:?}, which is {s:?}"),
@@ -451,7 +457,34 @@ fn move_to(k: &Kernel, s: &Setup, to: u16, early: bool) {
                 ids, vecs, harts, ..
             } = o;
             let Iommu { sim, store } = i;
-            vecs.retarget_begin(ids, harts, store, k.mem, sim, s.v)
+            let r = vecs.retarget_begin(ids, harts, store, k.mem, sim, s.v);
+            if early && matches!(r, Ok(Some(_))) {
+                // (the negative control, in the same section as the rewrite: the invalidation is queued and the device cannot run it, so the old entry is still cached.
+                // The old identity is retired at once, and a message the device sends through the cached entry lands on a free identity. T346's seeds found this
+                // by chance in one schedule in a hundred; the words' scheduling points made the window rarer still, so it is made certain here)
+                let old: Vec<Place> = ids
+                    .places_of(Route::Vector(s.v.n))
+                    .filter(|(_, sl)| matches!(sl, Slot::Moved { .. }))
+                    .map(|(p, _)| p)
+                    .collect();
+                for p in old {
+                    ids.drained(p);
+                    ids.retired(p);
+                    let _ = sim.write(DID, IoDomains::vector_address(K), 1);
+                    let sent = sim.deliveries().last().copied();
+                    if let Some(d) = sent {
+                        let q = Place {
+                            hart: ((d.page - IMSIC) / 4096) as u16,
+                            id: d.identity as u16,
+                        };
+                        assert!(
+                            ids.slot(q) != Some(Slot::Free),
+                            "IO10: the IOMMU sent a notice to {q:?}, a free identity"
+                        );
+                    }
+                }
+            }
+            r
         });
         if r != Err(IoError::NotDone) {
             break r;
@@ -551,7 +584,15 @@ fn shuttle_move_against_an_acknowledgement() {
             let (k, obj, v) = (s.k.clone(), s.obj, s.v);
             let t = thread::spawn(move || {
                 for _ in 0..3 {
-                    let _ = k.with_obj(0, |o| o.vecs.ack(&mut o.objs.cx(), k.mem, obj, v));
+                    let _ = k.with_obj(0, |o| {
+                        kcore::iovec::ack_in(
+                            &o.vecs.words(),
+                            &mut o.objs.cx().view(),
+                            k.mem,
+                            obj,
+                            v,
+                        )
+                    });
                     thread::yield_now();
                 }
             });

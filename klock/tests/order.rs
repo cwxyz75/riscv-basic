@@ -38,12 +38,13 @@ const TWO: [Class; 7] = [
 const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 26] = [
+const ORDER: [Class; 27] = [
     Class::Obj0,
     Class::Collector,
     Class::Ht,
     Class::Thread,
     Class::Aia,
+    Class::IrqSrc,
     Class::Obj,
     Class::Portq,
     Class::Timerq,
@@ -119,7 +120,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 26 * 26 * 9);
+    assert_eq!(pairs, 27 * 27 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -627,7 +628,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
 #[test]
 fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
     // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
-    assert_eq!(Class::SlotList as usize, 26);
+    assert_eq!(Class::SlotList as usize, 27);
     assert_eq!(
         *Class::ALL.last().unwrap(),
         Class::SlotList,
@@ -745,6 +746,48 @@ fn the_route_table_lock_is_after_the_tables_and_before_the_objects() {
         );
     }
     assert!(!Class::Aia.reentrant() && !Class::Aia.allows_two());
+}
+
+/// ODV2 (OD325, SCHED-SMP-SPEC amendment of 2026-12-08 (i)): `IRQSRC`, a lock per wired or kernel-owned source, is taken after `AIA` (a writer of a route takes `AIA`
+/// and then the source's lock) and before the objects (a taker holds no `OBJ`, and nothing takes `AIA` under it); never two (`evacuate` takes each in turn).
+#[test]
+fn the_source_lock_is_after_the_route_table_and_before_the_objects() {
+    assert!(Class::Aia < Class::IrqSrc && Class::IrqSrc < Class::Obj);
+    assert!(!Class::IrqSrc.allows_two() && !Class::IrqSrc.reentrant());
+    let r = held_with(&[(Class::Obj0, 0), (Class::Ht, 3), (Class::Aia, 0)]);
+    assert!(
+        r.check(Class::IrqSrc, 4).is_ok(),
+        "a source under the route table"
+    );
+    assert!(
+        held_with(&[]).check(Class::IrqSrc, 4).is_ok(),
+        "alone, as the interrupt path takes it"
+    );
+    let s = held_with(&[(Class::IrqSrc, 4)]);
+    for c in [
+        Class::Obj,
+        Class::Iommu,
+        Class::Frame,
+        Class::Heap,
+        Class::Uart,
+    ] {
+        assert!(s.check(c, 1).is_ok(), "{c:?} under a source's lock");
+    }
+    assert!(
+        s.check(Class::Aia, 0).is_err(),
+        "nothing takes AIA under a source's lock"
+    );
+    assert!(s.check(Class::IrqSrc, 5).is_err(), "never two");
+    assert!(
+        s.check(Class::IrqSrc, 3).is_err(),
+        "never two, whatever the instance"
+    );
+    for c in [Class::Obj, Class::Portq, Class::Iommu] {
+        assert!(
+            held_with(&[(c, 1)]).check(Class::IrqSrc, 4).is_err(),
+            "a source's lock under {c:?}"
+        );
+    }
 }
 
 // ---- TTB3 (OD335, SCHED-SMP-SPEC amendment of 2026-12-08 (i)): THREAD, one instance per user thread, after HT and before AIA and OBJ, never two ----
