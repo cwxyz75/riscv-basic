@@ -169,6 +169,27 @@ impl CallCx {
     }
 }
 
+/// The call's context as the device-domain layer sees it (ODV3: `arch::iommu::CallEnv`): the registry with the call's section, the caller's table cell and job. A
+/// wrapper so that the context itself stays private to the user layer.
+pub(crate) struct DevCx<'a>(&'a mut CallCx);
+
+impl<'a> DevCx<'a> {
+    pub(super) fn new(cx: &'a mut CallCx) -> DevCx<'a> {
+        DevCx(cx)
+    }
+
+    /// Has the caller's process been told to end (its `killed` word: a read with no lock, `lifecycle::killed_now`)?
+    pub(crate) fn killed(&self) -> bool {
+        super::lifecycle::killed_now().is_some()
+    }
+
+    /// The registry with the call's section, the caller's handle-table cell (not locked) and the caller's job.
+    pub(crate) fn parts(&mut self) -> (ipc::Kobjs<'_>, &klock::htcell::HtCell, JobId) {
+        let (objs, caller) = self.0.split();
+        (objs, caller.handles, caller.job)
+    }
+}
+
 /// This hart's spare section, or a new one (a hart's first call: kept after).
 fn take_section() -> Option<FBox<Section>> {
     if let Some(s) = irq::off(|| crate::percpu::this().cold_sec.take()) {

@@ -1104,9 +1104,12 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     }
     let (mask, deadline) = (a[1] as u32, a[2]);
     // (IOMMU-SPEC 8.5: the first wait on a vector moves it to this hart, with no lock held, as the full path does. Only for an interrupt object: the
-    // move's look takes `OBJ0`, and while any vector of the machine is unplaced every other wait would pay it (OSP4 part 3, the pairs' boot))
-    if crate::aia::vectors_unplaced() && is_interrupt(cx, ans, obj) {
-        crate::iommu::first_wait(a[0]);
+    // request is one look at the object and a compare-and-swap, and while any vector of the machine is unplaced every other wait would pay it (OSP4 part 3,
+    // the pairs' boot); the device worker makes the placement, ODV2)
+    if crate::aia::vectors_unplaced() {
+        if let Some(v) = interrupt_vector(cx, ans, obj) {
+            crate::iommu::request_placement(v);
+        }
     }
     let rec = if deadline != 0 {
         match thread::obs_rec(thread::current()) {
@@ -1119,13 +1122,16 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     object_wait_loop(cx, ans, (h, mask, deadline), rec)
 }
 
-/// Is `obj` a live interrupt object (its kind looked at under its own lock, in one pin)?
+/// The vector route of `obj` when it is a live interrupt object routed by a vector (its look under its own lock, in one pin).
 #[inline(never)]
-fn is_interrupt(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId) -> bool {
+fn interrupt_vector(
+    cx: &Ctx,
+    ans: &mut Answer,
+    obj: kcore::object::ObjId,
+) -> Option<ipc::VectorRef> {
     let _pin = klock::kdomain::pin();
     let v = View::new(cx.shared, cx.timers, ans);
-    v.with_obj(obj, |o| o.kind_code() == abi::info::kind::INTERRUPT)
-        .unwrap_or(false)
+    ipc::interrupt_vector_in(&v, obj)
 }
 
 /// The looks, registrations and sleeps of a hot `object_wait` (a frame of its own, KT13).

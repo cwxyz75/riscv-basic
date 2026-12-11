@@ -9,20 +9,31 @@
 //! free only after the fence that covered every entry naming it completed and its hart retired it; the device checks, at the moment
 //! the IOMMU sends each notice, that its identity is not free. At the end every identity, file frame and charge is back (M3), and the
 //! negative control (the old identity of a move retired before the fence) is caught.
+//!
+//! ODV2: the harts' messages and the acknowledgements run **with no lock of the model** (`take_lockfree`, `ack_lockfree`: the kernel's own `notice_in` and
+//! `ack_in` over the route words and the identity words, a view of the registry's shared part and a memory that gives the scheduler a point before each access),
+//! as the interrupt path runs; the writers (grant, move, revoke, destruction, leak) are under the model's `obj` lock (`AIA`). Added scenarios: a revoke and a
+//! destruction against acknowledgements; a destruction waits for the readers (`RouteWords::quiet`) before the files are freed, and a write to a freed frame
+//! panics (`IoMem::strict`); a leak against an acknowledgement ends with the file disabled; the grant's end (`attach`) against a notice ends with D5 (fired
+//! exactly when the enable bit is clear). Negative controls (each must fail its test): `fault-readers-uncounted`, `fault-leak-no-recheck`, `fault-attach-split-takes`
+//! (kcore features) and the early retirement of a move (caught by the device's IO10 check).
 #![cfg(shuttle)]
 
 mod common;
 mod iodomain_common;
 
 use iodomain_common::*;
+use iommucore::PhysMem64;
 use kcore::handle::HandleTable;
 use kcore::iodomain::*;
 use kcore::iovec::{Harts, Moved, RState, Vectors};
 use kcore::ipc::{self, KObj, Kobjs, Quota, VectorRef};
 use kcore::job::{IoResource, JobId, Jobs};
 use kcore::msiid::{MsiIds, Place, Route, Slot};
-use kcore::object::ObjId;
-use shuttle::sync::atomic::{AtomicBool, Ordering};
+use kcore::object::{ObjId, Shared};
+use kcore::observe::{Answer, View};
+use kcore::timer::TimerSet;
+use shuttle::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use shuttle::sync::{Arc, Mutex};
 use shuttle::thread;
 use std::collections::BTreeSet;
@@ -88,6 +99,79 @@ struct Kernel {
     /// The identities that are free, as of the last object-lock section (a leaf): what the device checks a notice against.
     free: Mutex<BTreeSet<Place>>,
     stop: AtomicBool,
+    /// The device keeps sending until the machine stops (the negative control of a move's early retirement: the window is wide).
+    keep_sending: AtomicBool,
+    /// What the readers share with the writers (ODV2): the registry's shared part, the route words and the identity words.
+    shared: std::sync::Arc<Shared<KObj>>,
+    rw: Arc<kcore::iovec::RouteWords>,
+    idw: Arc<kcore::msiid::IdWords>,
+    /// The vector's interrupt file (its physical address), as granted.
+    file: AtomicU64,
+}
+
+/// The memory a lock-free reader writes: the scheduler gets a point before each access, so the window between a reader's look at a route's word and its write to
+/// the route's file is one the checker explores.
+struct YieldMem<'a>(&'a IoMem);
+
+impl PhysMem64 for YieldMem<'_> {
+    fn read(&self, pa: u64) -> u64 {
+        thread::yield_now();
+        self.0.read(pa)
+    }
+    fn write(&self, pa: u64, value: u64) {
+        thread::yield_now();
+        self.0.write(pa, value)
+    }
+    fn fetch_or(&self, pa: u64, bits: u64) -> u64 {
+        thread::yield_now();
+        self.0.fetch_or(pa, bits)
+    }
+    fn fetch_and(&self, pa: u64, bits: u64) -> u64 {
+        thread::yield_now();
+        self.0.fetch_and(pa, bits)
+    }
+}
+
+/// Run `f` as the interrupt path runs: over a view of the registry's shared part with an answer of the caller's own, holding no lock of the model.
+fn lockfree<T>(k: &Kernel, f: impl FnOnce(&mut View<'_, KObj>, &YieldMem<'_>) -> T) -> T {
+    let timers = TimerSet::new();
+    let mut ans = Answer::new();
+    ans.fit(&k.shared).unwrap();
+    let mut v = View::new(&k.shared, &timers, &mut ans);
+    f(&mut v, &YieldMem(k.mem))
+}
+
+/// A message on identity `p` of a vector, taken with no lock of the model (`notice_in`).
+fn notice_lockfree(k: &Kernel, p: Place) {
+    match k.idw.slot(p) {
+        Some(
+            Slot::Live {
+                route: Route::Vector(_),
+                ..
+            }
+            | Slot::Moved {
+                route: Route::Vector(_),
+                ..
+            }
+            | Slot::Retiring {
+                route: Route::Vector(_),
+                moved: true,
+            },
+        ) => {
+            let _ = lockfree(k, |v, mem| {
+                kcore::iovec::notice_in(&k.rw, &k.idw, v, mem, p)
+            });
+        }
+        Some(Slot::Retiring { moved: false, .. }) => {}
+        s => panic!("IO10: a message taken on {p:?}, which is {s:?}"),
+    }
+}
+
+/// `interrupt_ack` of the vector's object, with no lock of the model (`ack_in`).
+fn ack_lockfree(k: &Kernel, obj: ObjId, v: VectorRef) {
+    let _ = lockfree(k, |view, mem| {
+        kcore::iovec::ack_in(&k.rw, view, mem, obj, v)
+    });
 }
 
 fn memory() -> &'static IoMem {
@@ -96,6 +180,7 @@ fn memory() -> &'static IoMem {
     }
     let m = MEM.with(|m| *m);
     m.clear();
+    m.strict();
     m
 }
 
@@ -158,13 +243,14 @@ impl Kernel {
 /// Hart `f` takes the messages pending in its file, then does the work it was asked to (open, retire): one object-lock section, as
 /// the kernel's `deliver` is. A retiring identity's pending message is taken first (8.1).
 fn hart_step(k: &Kernel, f: u16) {
+    // (the messages are taken with no lock of the model, as the interrupt path takes them: ODV2)
+    let pending: Vec<u16> = std::mem::take(&mut k.files.lock().unwrap()[usize::from(f)])
+        .into_iter()
+        .collect();
+    for id in pending {
+        notice_lockfree(k, Place { hart: f, id });
+    }
     k.with_obj(f, |o| {
-        let pending: Vec<u16> = std::mem::take(&mut k.files.lock().unwrap()[usize::from(f)])
-            .into_iter()
-            .collect();
-        for id in pending {
-            take_one(o, k.mem, Place { hart: f, id });
-        }
         if !o.harts.asked.remove(&f) {
             return;
         }
@@ -208,7 +294,13 @@ fn take_one(o: &mut Obj, mem: &IoMem, p: Place) {
                 moved: true,
             },
         ) => {
-            let _ = o.vecs.notice(&mut o.objs.cx(), &o.ids, mem, p);
+            let _ = kcore::iovec::notice_in(
+                &o.vecs.words(),
+                &o.ids.words(),
+                &mut o.objs.cx().view(),
+                mem,
+                p,
+            );
         }
         Some(Slot::Retiring { moved: false, .. }) => {}
         s => panic!("IO10: a message taken on {p:?}, which is {s:?}"),
@@ -224,7 +316,7 @@ fn device(k: Arc<Kernel>) {
         {
             let mut g = k.iommu.lock().unwrap();
             // (the message first: it may meet an entry the IOMMU still holds from before a rewrite whose invalidation is queued)
-            if sent < MESSAGES {
+            if sent < MESSAGES || k.keep_sending.load(Ordering::Acquire) {
                 let _ = g.sim.write(DID, IoDomains::vector_address(K), 1);
                 sent += 1;
             }
@@ -268,6 +360,11 @@ struct Setup {
 
 /// A domain for `DID` and vector `K` granted (placed on hart 0, the caller), its object armed.
 fn setup() -> Setup {
+    setup_with(true)
+}
+
+/// [`setup`], with the grant's end (`attach`) left for the caller when `attach_now` is false: the object is made, not armed.
+fn setup_with(attach_now: bool) -> Setup {
     let mem = memory();
     let mut w = World::with_frames(mem, false, 512, false);
     let base_free = w.mm.db.free_count();
@@ -275,6 +372,10 @@ fn setup() -> Setup {
     let dom_free = w.mm.db.free_count();
     let ids = MsiIds::new(usize::from(HARTS), NUM_IDS).unwrap();
     let free_ids = ids.free_total();
+    // (each object's slot is under a lock of its own, the checker's: the readers take it with no lock of the model beside it, as the kernel's `OBJ` is)
+    let objs = kcore::ipc::KOwned::new();
+    let vecs = Vectors::new(64).unwrap();
+    let (shared, rw, idw) = (objs.reg.shared().clone(), vecs.words(), ids.words());
     let World {
         sim,
         store,
@@ -286,13 +387,10 @@ fn setup() -> Setup {
     let k = Arc::new(Kernel {
         mem,
         obj: Mutex::new(Obj {
-            // (the registry is behind the model's own `obj` lock: cells of the standard library's, which add no scheduling point inside it)
-            objs: kcore::ipc::KOwned::with(kcore::object::Registry::with_cells(
-                std::sync::Arc::new(kcore::stdcells::SerialCells::new()),
-            )),
+            objs,
             table: HandleTable::new(1000),
             ids,
-            vecs: Vectors::new(64).unwrap(),
+            vecs,
             harts: HState {
                 here: 0,
                 asked: BTreeSet::new(),
@@ -304,6 +402,11 @@ fn setup() -> Setup {
         files: Mutex::new(Default::default()),
         free: Mutex::new(BTreeSet::new()),
         stop: AtomicBool::new(false),
+        keep_sending: AtomicBool::new(false),
+        shared,
+        rw,
+        idw,
+        file: AtomicU64::new(0),
     });
     let v = k.with_obj(0, |o| {
         charge_vector(&mut o.jobs, JobId::ROOT).unwrap();
@@ -322,14 +425,17 @@ fn setup() -> Setup {
             counts: &mut f.counts,
             fail: None,
         };
-        vecs.grant_write(ids, harts, store, mem, sim, &mut fr, v)
+        store.with_io(sim, |s| vecs.grant_write(ids, harts, s, mem, &mut fr, v))
     });
     assert!(t.is_ok(), "placed on the calling hart: open at once");
     k.iommu.lock().unwrap().sim.process_commands();
     k.wait_vector(d, K);
     let (obj, h) = k.with_obj_iommu(0, |o, i, _| {
         assert_eq!(
-            o.vecs.fenced(&mut o.ids, &mut o.harts, &mut i.store, v),
+            {
+                let Iommu { sim, store } = &mut *i;
+                store.with_io(sim, |s| o.vecs.fenced(&mut o.ids, &mut o.harts, s, v))
+            },
             Ok(true)
         );
         let (h, obj) = ipc::vector_object_create_in(
@@ -339,9 +445,17 @@ fn setup() -> Setup {
             &mut Quota::new(&mut o.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
-        assert!(o.vecs.attach(&mut o.objs.cx(), mem, v, obj));
+        if attach_now {
+            assert_eq!(
+                o.vecs.attach(&mut o.objs.cx().view(), mem, v, obj),
+                kcore::iovec::Attached::Done
+            );
+        }
         (obj, h)
     });
+    if attach_now {
+        k.file.store(k.rw.read(v.n).unwrap().file, Ordering::SeqCst);
+    }
     Setup {
         k,
         d,
@@ -352,6 +466,29 @@ fn setup() -> Setup {
         dom_free,
         free_ids,
     }
+}
+
+/// The grant's end, as the kernel's `interrupt_create` of a vector does it: the object attached and the file armed, under the model's `obj` lock (`AIA`).
+fn attach(k: &Kernel, s: &Setup) {
+    // (the file's accesses give the scheduler a point each: a notice can come between the arm and the fire, if they are two takes)
+    let ok = k.with_obj(0, |o| {
+        o.vecs
+            .attach(&mut o.objs.cx().view(), &YieldMem(k.mem), s.v, s.obj)
+    });
+    assert_eq!(ok, kcore::iovec::Attached::Done);
+    k.file
+        .store(k.rw.read(s.v.n).unwrap().file, Ordering::SeqCst);
+}
+
+/// Acknowledgements of the vector's object, with no lock of the model, until the machine stops.
+fn spawn_acker(s: &Setup) -> thread::JoinHandle<()> {
+    let (k, obj, v) = (s.k.clone(), s.obj, s.v);
+    thread::spawn(move || {
+        while !k.stop.load(Ordering::Acquire) {
+            ack_lockfree(&k, obj, v);
+            thread::yield_now();
+        }
+    })
 }
 
 fn spawn_machine(s: &Setup) -> Vec<thread::JoinHandle<()>> {
@@ -411,9 +548,9 @@ fn revoke(k: &Kernel, s: &Setup) {
         for dead in o.objs.cx().take_cleanups() {
             let KObj::Interrupt(x) = dead else { panic!() };
             let Iommu { sim, store } = i;
-            assert!(o
-                .vecs
-                .revoke_begin(store, k.mem, sim, x.vector.unwrap())
+            let vecs = &mut o.vecs;
+            assert!(store
+                .with_io(sim, |st| vecs.revoke_begin(st, k.mem, x.vector.unwrap()))
                 .is_some());
         }
     });
@@ -429,7 +566,9 @@ fn revoke(k: &Kernel, s: &Setup) {
             counts: &mut f.counts,
             fail: None,
         };
-        vecs.revoke_end(ids, harts, &mut i.store, k.mem, &mut fr, s.v)
+        i.store.with_io(&mut i.sim, |st| {
+            vecs.revoke_end(ids, harts, st, k.mem, &mut fr, s.v)
+        })
     });
     assert_eq!(r, Ok(()));
     while k.with_obj(here, |o| o.vecs.state(s.v).is_some()) {
@@ -439,8 +578,11 @@ fn revoke(k: &Kernel, s: &Setup) {
 
 /// A move to hart `to` (`interrupt_deliver_here`): the new identity opened by its hart, the entry rewritten (OBJ, IOMMU), the fence
 /// waited for with no lock, then `fenced` asks the old hart to retire the old identity. `early`: the negative control's bug, the old
-/// identity drained (retired) before the fence.
+/// identity drained and retired before the fence, while the device keeps sending through the entry the IOMMU may still hold.
 fn move_to(k: &Kernel, s: &Setup, to: u16, early: bool) {
+    if early {
+        k.keep_sending.store(true, Ordering::Release);
+    }
     let m = k.with_obj(to, |o| o.vecs.move_here(&mut o.ids, &mut o.harts, s.v));
     if m != Ok(Moved::Retarget) {
         return;
@@ -451,7 +593,7 @@ fn move_to(k: &Kernel, s: &Setup, to: u16, early: bool) {
                 ids, vecs, harts, ..
             } = o;
             let Iommu { sim, store } = i;
-            vecs.retarget_begin(ids, harts, store, k.mem, sim, s.v)
+            store.with_io(sim, |st| vecs.retarget_begin(ids, harts, st, k.mem, s.v))
         });
         if r != Err(IoError::NotDone) {
             break r;
@@ -468,15 +610,17 @@ fn move_to(k: &Kernel, s: &Setup, to: u16, early: bool) {
                 .map(|(p, _)| p)
                 .collect();
             for p in old {
+                // (drained, and retired by its hart at once: the control's bug is the retirement, not the hart's being slow to make it)
                 o.ids.drained(p);
-                o.harts.asked.insert(p.hart);
+                o.ids.retired(p);
             }
         });
     }
     thread::yield_now();
     k.wait_vector(s.d, K);
     let f = k.with_obj_iommu(to, |o, i, _| {
-        o.vecs.fenced(&mut o.ids, &mut o.harts, &mut i.store, s.v)
+        let Iommu { sim, store } = &mut *i;
+        store.with_io(sim, |st| o.vecs.fenced(&mut o.ids, &mut o.harts, st, s.v))
     });
     assert_eq!(f, Ok(true));
 }
@@ -508,6 +652,11 @@ fn destroy(k: &Kernel, s: &Setup) {
     });
     let mut det = det.unwrap().unwrap();
     assert!(det.next_record().is_none());
+    // (the routes have ended: a notice or an acknowledgement that read a route's word before is still inside its file operation. The files are freed after it:
+    // `ksys`' `wait_readers_gone`)
+    while !k.rw.quiet() {
+        thread::yield_now();
+    }
     let mut o = k.obj.lock().unwrap();
     let mut f = k.frames.lock().unwrap();
     let Frames { mm, counts } = &mut *f;
@@ -526,14 +675,15 @@ fn destroy(k: &Kernel, s: &Setup) {
     k.iommu.lock().unwrap().store.destroy_released();
 }
 
-const SCHEDULES: usize = 1000;
+const SCHEDULES: usize = 3000;
 
 #[test]
 fn shuttle_revoke_against_a_message_in_flight() {
     shuttle::check_random(
         || {
             let s = setup();
-            let m = spawn_machine(&s);
+            let mut m = spawn_machine(&s);
+            m.push(spawn_acker(&s));
             revoke(&s.k, &s);
             assert_eq!(s.k.obj.lock().unwrap().vecs.state(s.v), None);
             finish(s, m, 0, false);
@@ -551,7 +701,7 @@ fn shuttle_move_against_an_acknowledgement() {
             let (k, obj, v) = (s.k.clone(), s.obj, s.v);
             let t = thread::spawn(move || {
                 for _ in 0..3 {
-                    let _ = k.with_obj(0, |o| o.vecs.ack(&mut o.objs.cx(), k.mem, obj, v));
+                    ack_lockfree(&k, obj, v);
                     thread::yield_now();
                 }
             });
@@ -573,8 +723,17 @@ fn shuttle_destroy_against_the_notice_interrupt() {
     shuttle::check_random(
         || {
             let s = setup();
-            let m = spawn_machine(&s);
+            // (messages keep coming while the domain is destroyed: a notice or an acknowledgement is in flight whenever the routes end)
+            s.k.keep_sending.store(true, Ordering::Release);
+            let mut m = spawn_machine(&s);
+            m.push(spawn_acker(&s));
             destroy(&s.k, &s);
+            // (the oracle bites: the file's frame is freed, and a write to it panics)
+            let (mem, file) = (s.k.mem, s.k.file.load(Ordering::SeqCst));
+            assert!(
+                std::panic::catch_unwind(|| mem.write(file, 0)).is_err(),
+                "the destroyed domain's file frame is marked freed"
+            );
             {
                 let o = s.k.obj.lock().unwrap();
                 assert!(
@@ -589,7 +748,8 @@ fn shuttle_destroy_against_the_notice_interrupt() {
 }
 
 /// The negative control: a move that retires the old identity before its entry's fence (the IOMMU may still hold the old entry, and
-/// the device keeps sending). The device's check must catch the notice on the freed identity.
+/// the device keeps sending). The device's check (or a hart's, on the identity it finds free) must catch the notice on the freed identity: the oracle of the
+/// positive tests, through some schedule.
 #[test]
 #[should_panic(expected = "IO10")]
 fn shuttle_negative_control_retiring_before_the_fence_is_caught() {
@@ -599,15 +759,270 @@ fn shuttle_negative_control_retiring_before_the_fence_is_caught() {
         move_to(&s.k, &s, 1, true);
         finish(s, m, 1, false);
     };
-    // (T346, OD160: schedules known to show the fault, run before the random search, which alone missed it about one run in three hundred. Each is the "failing seed" a
-    // run that caught it printed; when a change moves the schedules and the control is not caught, take new ones from `--nocapture`.)
-    for seed in [
-        17555747017476255811u64,
-        2682454749928894771,
-        47961959527749382,
-        6922095420970838865,
-    ] {
-        shuttle::check_random_with_seed(model, seed, 1);
-    }
     shuttle::check_random(model, SCHEDULES);
+}
+
+/// What a file looks like to D5 (the object's flag and the file's enable bit), read at the end: the object has fired exactly when the file is disabled.
+fn d5(s: &Setup) {
+    let o = s.k.obj.lock().unwrap();
+    let fired = ipc::interrupt_fired(&o.objs.reg, s.obj);
+    let f = iommucore::msi::Mrif::new(s.k.file.load(Ordering::SeqCst)).unwrap();
+    let enabled = f.is_enabled(s.k.mem, kcore::iodomain::VECTOR_DATA).unwrap();
+    assert_eq!(
+        fired, !enabled,
+        "D5: the object's fired flag ({fired}) and the file's enable bit ({enabled}) disagree"
+    );
+}
+
+/// The grant's end against a message: the file armed and the object fired for a message that came before, in one take of the object's lock.
+#[test]
+fn shuttle_attach_against_a_notice() {
+    shuttle::check_random(
+        || {
+            let s = setup_with(false);
+            s.k.keep_sending.store(true, Ordering::Release);
+            let mut m = spawn_machine(&s);
+            m.push(spawn_acker(&s));
+            attach(&s.k, &s);
+            // (the device's messages are all sent and taken, and the last acknowledgement made, before the check)
+            s.k.stop.store(true, Ordering::Release);
+            for t in m {
+                t.join().unwrap();
+            }
+            for f in 0..HARTS {
+                s.k.obj.lock().unwrap().harts.asked.insert(f);
+                hart_step(&s.k, f);
+            }
+            d5(&s);
+            // (revoke it, so the counts at the end are the machine's: not checked here)
+        },
+        SCHEDULES,
+    );
+}
+
+/// A memory whose first access waits (a reader that read the route's word and was then slow: a straggler) until its file's frame is freed, or the gate opens
+/// (the bound: a destruction that waits for the reader leaves the frame alone until the reader is done).
+struct GateMem<'a> {
+    inner: &'a IoMem,
+    file: u64,
+    reached: &'a AtomicBool,
+    gate: &'a AtomicBool,
+}
+
+impl GateMem<'_> {
+    fn first(&self) {
+        if !self.reached.swap(true, Ordering::SeqCst) {
+            while !(self.gate.load(Ordering::SeqCst) || self.inner.is_freed(self.file)) {
+                thread::yield_now();
+            }
+        }
+    }
+}
+
+impl PhysMem64 for GateMem<'_> {
+    fn read(&self, pa: u64) -> u64 {
+        self.first();
+        self.inner.read(pa)
+    }
+    fn write(&self, pa: u64, value: u64) {
+        self.first();
+        self.inner.write(pa, value)
+    }
+    fn fetch_or(&self, pa: u64, bits: u64) -> u64 {
+        self.first();
+        self.inner.fetch_or(pa, bits)
+    }
+    fn fetch_and(&self, pa: u64, bits: u64) -> u64 {
+        self.first();
+        self.inner.fetch_and(pa, bits)
+    }
+}
+
+/// A thread that runs the IOMMU's command queue until the machine stops (the fence of a destruction needs it), and no device.
+fn spawn_queue_runner(s: &Setup) -> thread::JoinHandle<()> {
+    let k = s.k.clone();
+    thread::spawn(move || {
+        while !k.stop.load(Ordering::Acquire) {
+            k.iommu.lock().unwrap().sim.process_commands();
+            thread::yield_now();
+        }
+    })
+}
+
+/// A destruction against a notice that read the route's word before the routes ended and then stalled (a reader slow to write the file): the destruction waits
+/// for it (`RouteWords::quiet`) before it frees the file, so the reader never writes a freed frame (a write to one panics: `IoMem::strict`). The negative control
+/// `fault-readers-uncounted` (readers not counted) must fail this.
+#[test]
+fn shuttle_destroy_waits_for_a_reader_that_read_the_route_before() {
+    shuttle::check_random(
+        || {
+            let s = setup();
+            let runner = spawn_queue_runner(&s);
+            let reached = Arc::new(AtomicBool::new(false));
+            let gate = Arc::new(AtomicBool::new(false));
+            let (p, _) =
+                s.k.with_obj(0, |o| o.vecs.current(&o.ids, s.v))
+                    .expect("the vector has an identity");
+            let reader = {
+                let (k, reached, gate) = (s.k.clone(), reached.clone(), gate.clone());
+                thread::spawn(move || {
+                    let mem = GateMem {
+                        inner: k.mem,
+                        file: k.file.load(Ordering::SeqCst),
+                        reached: &reached,
+                        gate: &gate,
+                    };
+                    let r = lockfree(&k, |v, _| {
+                        kcore::iovec::notice_in(&k.rw, &k.idw, v, &mem, p)
+                    });
+                    assert!(r.is_some());
+                })
+            };
+            while !reached.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            // (the reader is inside its file operation, before its first access; the gate opens a little later, at whatever point of the destruction)
+            // (the bound: the gate opens after a long while, so that a destruction that waits for the reader ends)
+            let opener = {
+                let gate = gate.clone();
+                thread::spawn(move || {
+                    for _ in 0..3000 {
+                        thread::yield_now();
+                    }
+                    gate.store(true, Ordering::SeqCst);
+                })
+            };
+            destroy(&s.k, &s);
+            opener.join().unwrap();
+            reader.join().unwrap();
+            s.k.stop.store(true, Ordering::Release);
+            runner.join().unwrap();
+        },
+        SCHEDULES,
+    );
+}
+
+/// A memory that, at the grant's end, lets a message arrive in the middle of the arm: after the first change of the file (the enable bit) the message's
+/// pending bit is set and `msg` is raised (the notice that follows it is another thread's).
+struct InjectMem<'a> {
+    inner: &'a IoMem,
+    done: AtomicBool,
+    msg: &'a AtomicBool,
+}
+
+impl InjectMem<'_> {
+    fn after(&self, pa: u64) {
+        if !self.done.swap(true, Ordering::SeqCst) {
+            // (`pa` is the enable word of identity 1: the pending word is the one before it)
+            self.inner
+                .fetch_or(pa - 8, 1 << kcore::iodomain::VECTOR_DATA);
+            self.msg.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl PhysMem64 for InjectMem<'_> {
+    fn read(&self, pa: u64) -> u64 {
+        thread::yield_now();
+        self.inner.read(pa)
+    }
+    fn write(&self, pa: u64, value: u64) {
+        thread::yield_now();
+        self.inner.write(pa, value)
+    }
+    fn fetch_or(&self, pa: u64, bits: u64) -> u64 {
+        thread::yield_now();
+        let old = self.inner.fetch_or(pa, bits);
+        self.after(pa);
+        old
+    }
+    fn fetch_and(&self, pa: u64, bits: u64) -> u64 {
+        thread::yield_now();
+        self.inner.fetch_and(pa, bits)
+    }
+}
+
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run, not on
+/// most (`fault-attach-split-takes` was missed on 2 of 15 runs). Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the
+/// fault, replayed with `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. When a change moves the schedules
+/// and the control is no longer caught (`scripts/neg_control.sh` says so), run the control's command with the fault, take the "failing seed" lines from its output
+/// and put them here.
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
+/// The grant's end with a message arriving in the middle of the arm (after the enable bit is set, before the pending bit is taken), and its notice on
+/// another hart: whichever of the two fires the object, the object has fired exactly when the file is disabled (D5). The negative control
+/// `fault-attach-split-takes` (the arm and the fire in two takes) must fail this.
+#[test]
+fn shuttle_attach_with_a_message_in_the_arm() {
+    let model = || {
+        let s = setup_with(false);
+        let msg = Arc::new(AtomicBool::new(false));
+        let (p, _) =
+            s.k.with_obj(0, |o| o.vecs.current(&o.ids, s.v))
+                .expect("the vector has an identity");
+        let notice = {
+            let (k, msg) = (s.k.clone(), msg.clone());
+            thread::spawn(move || {
+                while !msg.load(Ordering::SeqCst) {
+                    thread::yield_now();
+                }
+                notice_lockfree(&k, p);
+            })
+        };
+        let ok = s.k.with_obj(0, |o| {
+            let mem = InjectMem {
+                inner: s.k.mem,
+                done: AtomicBool::new(false),
+                msg: &msg,
+            };
+            o.vecs.attach(&mut o.objs.cx().view(), &mem, s.v, s.obj)
+        });
+        assert_eq!(ok, kcore::iovec::Attached::Done);
+        s.k.file
+            .store(s.k.rw.read(s.v.n).unwrap().file, Ordering::SeqCst);
+        notice.join().unwrap();
+        d5(&s);
+    };
+    known_schedules(
+        model,
+        &[
+            2800315620642176401,
+            7759713452976504287,
+            14708241751642529153,
+            10276446380192493814,
+            17446678913546414031,
+            17459181969329381623,
+        ],
+    ); // (`fault-attach-split-takes`; taken again after ODV4's route words (`aim`) moved the schedules)
+    shuttle::check_random(model, SCHEDULES);
+}
+
+/// A leak (IO8) against an acknowledgement: the file is disabled at the end whatever the reader did, and a leaked vector sends no notice for ever (8.4).
+#[test]
+fn shuttle_leak_against_an_acknowledgement() {
+    shuttle::check_random(
+        || {
+            let s = setup();
+            let mut m = spawn_machine(&s);
+            m.push(spawn_acker(&s));
+            thread::yield_now();
+            s.k.with_obj_iommu(1, |o, i, _| o.vecs.domain_leaked(s.k.mem, s.d));
+            s.k.stop.store(true, Ordering::Release);
+            for t in m {
+                t.join().unwrap();
+            }
+            let f = iommucore::msi::Mrif::new(s.k.file.load(Ordering::SeqCst)).unwrap();
+            assert!(
+                !f.is_enabled(s.k.mem, kcore::iodomain::VECTOR_DATA).unwrap(),
+                "a leaked vector's file is disabled (8.4: it cannot flood)"
+            );
+        },
+        SCHEDULES,
+    );
 }

@@ -755,14 +755,16 @@ fn an_evacuation_is_all_or_nothing() {
         let id = ids.alloc(2, Route::Vector(k)).unwrap();
         ids.opened(Place { hart: 2, id }).unwrap();
     }
-    let before = ids.clone();
+    let before: Vec<Vec<Option<Slot>>> = (0..3)
+        .map(|hart| (0..=7).map(|id| ids.slot(Place { hart, id })).collect())
+        .collect();
     let mut changes = Vec::new();
     assert_eq!(ids.evacuate(0, |_| true, |c| changes.push(c)), Err(()));
     assert!(changes.is_empty());
     for hart in 0..3 {
         for id in 0..=7 {
             let p = Place { hart, id };
-            assert_eq!(ids.slot(p), before.slot(p));
+            assert_eq!(ids.slot(p), before[usize::from(hart)][usize::from(id)]);
         }
     }
     // free one more: now it fits; every route of hart 0 is moving, none onto hart 0

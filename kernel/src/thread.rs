@@ -1245,7 +1245,7 @@ fn hart_change(
             if sched().offline_refused(v) {
                 return Err(Status::BadState);
             }
-            crate::aia::evacuate_locked(v)?;
+            crate::aia::evacuate(v)?;
             sched().begin_offline(v).map_err(|_| Status::BadState)
         });
         if let Err(e) = r {
@@ -3164,7 +3164,7 @@ pub fn wake_stat(which: u64) -> u64 {
         1 => RESLEEPS.load(Relaxed),
         2 => WAKES.load(Relaxed),
         // (IOMMU7: 146 live vectors, 149 vectors leaked, 162 vector notices, 163 notices that fired their object)
-        3..=5 | 140..=144 | 146 | 149 | 162 | 163 => crate::aia::stat(which),
+        3..=5 | 140..=144 | 146 | 149 | 162 | 163 | 371 | 372 => crate::aia::stat(which),
         // 150 to 157: the IOMMU's counters (IOMMU5, IOMMU-SPEC 7.3); 147: the stray identities taken (IOMMU7)
         147 | 150..=161 => crate::iommu::stat(which),
         // 6: the `time` counter (its rate is selector 105), so a benchmark need not depend on user-mode counter access

@@ -88,22 +88,18 @@ fn register_wait_kind(
     }
 }
 
-/// Does `h` name an interrupt object in the caller's table? A frame of its own (KT13).
+/// The vector route of the interrupt object `h` names in the caller's table (`None` for a wired source or anything else): one take of the object's own lock. A frame of
+/// its own (KT13).
 #[inline(never)]
-fn names_an_interrupt(
+fn interrupt_vector_of(
     cx: &mut super::call::CallCx,
     reg: &kcore::object::Registry<ipc::KObj>,
     h: u64,
-) -> bool {
+) -> Option<ipc::VectorRef> {
     let handles = ksys::Handles::new(cx.ht());
-    ipc::resolve(
-        reg,
-        &handles,
-        Handle(h),
-        Some(abi::info::kind::INTERRUPT),
-        abi::rights::Rights::NONE,
-    )
-    .is_ok()
+    ipc::interrupt_kind_of(reg, &handles, Handle(h), abi::rights::Rights::WAIT)
+        .ok()
+        .and_then(|(_, v)| v)
 }
 
 /// `object_wait`'s sleep (a frame of its own: KT13): the signal word that ended the wait, read in the same step that decided it, or `None` when the wait ended any
@@ -148,11 +144,14 @@ fn sleep_on_object(
     Ok(met)
 }
 
-/// The first wait on a vector (IOMMU-SPEC 8.5), when `h` names an interrupt object and some vector is unplaced (a frame of its own: KT13).
+/// The first wait on a vector (IOMMU-SPEC 8.5), when `h` names an interrupt object and some vector is unplaced (a frame of its own: KT13): the placement is
+/// requested (one compare-and-swap) and the device worker makes it (ODV2); no lock of the interrupt table, no `OBJ0`.
 #[inline(never)]
 fn first_wait_gate(cx: &mut super::call::CallCx, reg: &kcore::object::Registry<ipc::KObj>, h: u64) {
-    if crate::aia::vectors_unplaced() && names_an_interrupt(cx, reg, h) {
-        crate::iommu::first_wait(h);
+    if crate::aia::vectors_unplaced() {
+        if let Some(v) = interrupt_vector_of(cx, reg, h) {
+            crate::iommu::request_placement(v);
+        }
     }
 }
 
@@ -162,7 +161,7 @@ fn first_wait_gate(cx: &mut super::call::CallCx, reg: &kcore::object::Registry<i
 pub(super) fn object_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     let reg = super::registry().ok_or((Status::BadState, None, None))?;
     // (IOMMU-SPEC 8.5: the first wait on a vector moves it to this hart, with no lock held. Only for an interrupt object, and only while some vector is unplaced:
-    // the move's look takes `OBJ0`, and every other wait would pay it, OSP4 part 3)
+    // the request is one look at the object and a compare-and-swap, and every other wait would pay it, OSP4 part 3)
     first_wait_gate(cx, reg, a[0]);
     let w = wait_checked(cx, a)?;
     wait_checked_object(cx, reg, &w)

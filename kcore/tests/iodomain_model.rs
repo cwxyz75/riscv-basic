@@ -1267,6 +1267,12 @@ fn the_fault_ring_keeps_the_sixteen_oldest_and_counts_the_rest() {
         "7.2: at most 16 console lines a second"
     );
     assert!(out[..16].iter().all(|o| o.print));
+    // (ODV2, P11: each record is numbered, a dropped one too; the numbers are the records ever added)
+    assert!(
+        out.iter().enumerate().all(|(i, o)| o.seq == i as u64 + 1),
+        "the records are numbered 1..=20"
+    );
+    assert_eq!(w.store.fault_seq(d), 20);
     assert_eq!(w.store.stats().faults, 20);
     assert_eq!(w.store.stats().faults_unprinted, 4);
     // a second later the console speaks again
@@ -1284,6 +1290,10 @@ fn the_fault_ring_keeps_the_sixteen_oldest_and_counts_the_rest() {
             "the dropped count, reset by a read"
         );
         assert_eq!(r.more, i < 15);
+        assert_eq!(
+            r.seen, 21,
+            "a read says how many records had been added when it looked"
+        );
     }
     assert!(
         w.store.fault_read(d).unwrap().is_none(),

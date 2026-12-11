@@ -661,9 +661,11 @@ fn device_worker_census() -> Result<(), String> {
     }
     // (the smp tests run before the boot's workers are made: idempotent)
     crate::deferred::start();
-    let iommu = klock::Class::Iommu as usize;
+    // (the class the unit takes even with nothing to do: the interrupt table's, `AIA`, for its looks at the routes. Since ODV4 an idle unit takes no `IOMMU`: its
+    // look at the dying domains is a set and a domain's own lock, and "unfinished" is three counters)
+    let aia = klock::Class::Aia as usize;
     let worker = usize::from(crate::census::path::DEVICE_WORKER);
-    let t = |p: usize| crate::census::takes(p, iommu, false);
+    let t = |p: usize| crate::census::takes(p, aia, false);
     let (d0, o0) = (t(worker), t(200));
     let ran0 = crate::deferred::stat(361).unwrap_or(0);
     let before = crate::irq::off(crate::census::path_now);
@@ -695,12 +697,12 @@ fn device_worker_census() -> Result<(), String> {
     let (worked, charged) = (t(worker).wrapping_sub(d0), t(200).wrapping_sub(o0));
     if worked == 0 {
         return Err(String::from(
-            "the unit took no IOMMU lock under the path device_worker",
+            "the unit took no AIA lock under the path device_worker",
         ));
     }
     if charged != 0 {
         return Err(format!(
-            "{charged} takes of IOMMU by the unit were counted under the call's path"
+            "{charged} takes of AIA by the unit were counted under the call's path"
         ));
     }
     Ok(())

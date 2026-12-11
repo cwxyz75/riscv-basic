@@ -17,13 +17,15 @@ pub enum After {
     Vmo = 1,
     /// A job's own lock (`JOB`, LGS3: one instance per job, never two held).
     Job = 2,
-    /// The IOMMU's store and registers (`ksys::iodomain::IommuAt`).
-    Iommu = 3,
-    Frame = 4,
+    /// A device domain's own lock (`IODOM`, ODV4: one per domain, never two held; the host's directory of cells, `kcore::iodomain::HostDir`).
+    Iodom = 3,
+    /// The IOMMU unit and its registers (`kcore::iodomain::UnitAt`).
+    Iommu = 4,
+    Frame = 5,
 }
 
 #[allow(dead_code)] // (the host build's tables only)
-const KINDS: usize = 5;
+const KINDS: usize = 6;
 
 #[cfg(all(feature = "std-cells", not(any(loom, shuttle))))]
 mod imp {
@@ -37,6 +39,36 @@ mod imp {
         static SECTION: [Cell<bool>; KINDS] = const { [const { Cell::new(false) }; KINDS] };
         /// The slot locks this thread has taken (`check_slot`): a host test's count of the takes a call makes (`slot_takes`).
         static SLOT_TAKES: Cell<u64> = const { Cell::new(0) };
+        /// The stretches of a caller's `HT` this thread has opened (`ht_take`), and the interrupt table's holds (`AIA`) it is inside (`aia_hold`): ODV3's counts.
+        static HT_TAKES: Cell<u64> = const { Cell::new(0) };
+        static AIA_HELD: Cell<u32> = const { Cell::new(0) };
+        static AIA_TAKES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn ht_take() -> bool {
+        HT_TAKES.with(|n| n.set(n.get().wrapping_add(1)));
+        AIA_HELD.with(Cell::get) == 0
+    }
+
+    pub(super) fn ht_takes() -> u64 {
+        HT_TAKES.with(Cell::get)
+    }
+
+    pub(super) fn aia(up: bool) {
+        AIA_HELD.with(|n| {
+            n.set(if up {
+                n.get().saturating_add(1)
+            } else {
+                n.get().saturating_sub(1)
+            })
+        });
+        if up {
+            AIA_TAKES.with(|n| n.set(n.get().wrapping_add(1)));
+        }
+    }
+
+    pub(super) fn aia_takes() -> u64 {
+        AIA_TAKES.with(Cell::get)
     }
 
     pub(super) fn count_slot() {
@@ -72,6 +104,7 @@ mod imp {
             After::As,
             After::Vmo,
             After::Job,
+            After::Iodom,
             After::Iommu,
             After::Frame,
         ];
@@ -93,6 +126,7 @@ mod imp {
             After::As,
             After::Vmo,
             After::Job,
+            After::Iodom,
             After::Iommu,
             After::Frame,
         ];
@@ -108,6 +142,16 @@ mod imp {
     use super::After;
     pub(super) fn count_slot() {}
     pub(super) fn slot_takes() -> u64 {
+        0
+    }
+    pub(super) fn ht_take() -> bool {
+        true
+    }
+    pub(super) fn ht_takes() -> u64 {
+        0
+    }
+    pub(super) fn aia(_up: bool) {}
+    pub(super) fn aia_takes() -> u64 {
         0
     }
     pub(super) fn add(_c: After, _up: bool) {}
@@ -169,6 +213,45 @@ pub fn slot_takes() -> u64 {
     imp::slot_takes()
 }
 
+/// A caller's `HT` is taken for a stretch (`ksys::Handles::with_table_mut`, host builds with `std-cells`): counted, and a panic when this thread is inside a hold
+/// of the interrupt table (`AIA`) or holds a class after `OBJ` (ODV3, H4: a handle is never made under `AIA`; `HT` comes before `OBJ` and everything after it).
+#[track_caller]
+#[allow(clippy::panic)] // INVARIANT: host tests only: the order violation the panic reports
+pub fn ht_take() {
+    if !imp::ht_take() {
+        panic!("a caller's HT taken inside a hold of the interrupt table (AIA): ODV3, H4");
+    }
+    if let Some(h) = imp::held() {
+        panic!("a caller's HT taken while this thread holds {h:?}, which comes after it");
+    }
+}
+
+/// The stretches of `HT` this thread has opened so far (host builds with `std-cells`; 0 otherwise).
+pub fn ht_takes() -> u64 {
+    imp::ht_takes()
+}
+
+/// A hold of the interrupt table (`AIA`) for as long as the guard lives (the host's interrupt sections, `IoEnv::irq`).
+#[must_use]
+pub struct AiaHold(());
+
+impl Drop for AiaHold {
+    fn drop(&mut self) {
+        imp::aia(false);
+    }
+}
+
+/// This thread holds the interrupt table (`AIA`) until the guard goes.
+pub fn aia_hold() -> AiaHold {
+    imp::aia(true);
+    AiaHold(())
+}
+
+/// The holds of the interrupt table this thread has taken so far (host builds with `std-cells`; 0 otherwise).
+pub fn aia_takes() -> u64 {
+    imp::aia_takes()
+}
+
 /// The class after `OBJ` this thread holds, if any.
 pub fn held() -> Option<After> {
     imp::held()
@@ -179,7 +262,7 @@ pub fn held() -> Option<After> {
 #[allow(clippy::panic)] // INVARIANT: host tests only: a lock taken under a later class is the order violation the panic reports
 pub fn check_take(c: After) {
     if let Some(h) = imp::held_after(c) {
-        panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2: AS, VMO, JOB, IOMMU, FRAME)");
+        panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2, ODV4: AS, VMO, JOB, IODOM, IOMMU, FRAME)");
     }
 }
 

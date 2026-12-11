@@ -539,23 +539,6 @@ pub fn watched_takes(class: Watched) -> u64 {
         .map_or(0, |c| c.load(Ordering::SeqCst))
 }
 
-/// Run `f`, the work of no thread (a kernel-owned device's handler, an MSI vector's notice, the CPU-clock alarm), taking the object lock by hand as
-/// `in_trap` does: what it takes is not charged to the thread the hart happens to run (`debug_stat` 348).
-pub fn in_trap_uncharged<R>(f: impl FnOnce() -> R) -> R {
-    let me = percpu::this();
-    me.uncharged.store(
-        me.uncharged.load(Ordering::Relaxed).saturating_add(1),
-        Ordering::Relaxed,
-    );
-    let r = in_trap(f);
-    let me = percpu::this();
-    me.uncharged.store(
-        me.uncharged.load(Ordering::Relaxed).saturating_sub(1),
-        Ordering::Relaxed,
-    );
-    r
-}
-
 /// An object lock (`OBJ`) was taken on this hart: the outermost of a nested pair starts the hold's clock (OSP4 part 3, `debug_stat` 318). Interrupts are
 /// off (a spin lock's take), so the hart's record is its own.
 #[inline(always)]

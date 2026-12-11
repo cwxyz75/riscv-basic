@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-memory
-blocked_by: [ODV0]
+blocked_by: []
 refs: [OD326, OD312, OD316, OD327, OD328, OD329, OD333, OD335, OD337, LA5, SCHED-SMP-SPEC, KERNEL-V1-SPEC, docs/records/notes/2026-12-08-obj0-inventory-memory.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/lock-audit.md, docs/prompts/sync-scale.md]
 ---
 

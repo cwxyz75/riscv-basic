@@ -210,9 +210,24 @@ impl Epoch for KEpoch {
 static VOID: Lock<Option<Vmos>> = klock::Spin::new(klock::Class::Vmo, 0, None);
 const VOID_TAG: u32 = 1 << 20;
 
-/// The DMA pages every family holds (the sum of their published `dma`), and the backstop over them (PL8).
-static DMA_TOTAL: AtomicU64 = AtomicU64::new(0);
-static DMA_CAP: AtomicU64 = AtomicU64::new(abi::limits::MAX_DMA_TOTAL_PAGES);
+/// The DMA backstop over every family (PL8, ODV3): one budget every family's store holds (`Vmos::share_dma_budget`), in which a build reserves its
+/// pages in one atomic step, so no lock of another family is taken to know what the others hold. Set once at boot (`init`), an `Arc::into_raw`.
+static DMA_BUDGET: core::sync::atomic::AtomicPtr<kcore::aspace::DmaBudget> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// A new reference to the machine's DMA budget (`None` before `init`).
+fn dma_budget() -> Option<alloc::sync::Arc<kcore::aspace::DmaBudget>> {
+    let p = DMA_BUDGET.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `init` stored a pointer from `Arc::into_raw` that is never freed (the budget lives for the machine's life), so it is valid, and the count
+    // is raised before the new `Arc` is made from it.
+    Some(unsafe {
+        alloc::sync::Arc::increment_strong_count(p);
+        alloc::sync::Arc::from_raw(p)
+    })
+}
 /// The heap's bytes of index promised to every family's VMOs and not built (OD228: the sum of their published `promised`), changed inside the ledger's gate
 /// held: the heap's promised headroom is set from it at every section's end (`heap::at_section_end`).
 static PROMISED: AtomicU64 = AtomicU64::new(0);
@@ -281,7 +296,18 @@ fn store<'a>(g: &'a mut klock::Guard<'_, Option<Store>, crate::bkl::Machine>) ->
 #[allow(clippy::expect_used)] // INVARIANT: boot code: a kernel that cannot hold its first family cannot run
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the store, made once)
 pub fn init(zero: Option<Pfn>, dma_cap: u64) {
-    DMA_CAP.store(dma_cap, Ordering::Relaxed);
+    // (the budget is made once for the kernel's life: a second `init` (a store rebuilt; boot code, one hart) sets the cap of the one there, so no budget is
+    // leaked and none is left with a stale cap)
+    match dma_budget() {
+        Some(b) => b.set_cap(dma_cap),
+        None => DMA_BUDGET.store(
+            alloc::sync::Arc::into_raw(alloc::sync::Arc::new(kcore::aspace::DmaBudget::new(
+                dma_cap,
+            )))
+            .cast_mut(),
+            Ordering::Release,
+        ),
+    }
     ZERO.store(zero.unwrap_or(u64::MAX), Ordering::Relaxed);
     // AB3, T261 (test builds): the generations start near their ends, `ff=vmogen:..` for every family's VMO slots and `ff=vmotag:..` for
     // the families' tags, so the end-of-range boot reaches their retirement in a few creations (CNT1)
@@ -356,6 +382,9 @@ fn make_cell(tag: u32, zero: Option<Pfn>) -> Option<CellPtr> {
 fn fill_store(cell: &mut FamCell, key: u64, zero: Option<Pfn>) {
     *cell.store.get_mut() = Some(Vmos::new_family(cell.tag(), key, zero));
     if let Some(v) = cell.store.get_mut().as_mut() {
+        if let Some(b) = dma_budget() {
+            v.share_dma_budget(b);
+        }
         v.set_first_generation(FIRST_VMO_GEN.load(Ordering::Relaxed));
     }
 }
@@ -630,18 +659,6 @@ impl Session {
             if !room {
                 v.refuse_logging();
             }
-            // (what is left of the DMA backstop for this family: the cap less every other family's pages; only calls, which the object lock
-            // serializes, make DMA pages, so the others cannot grow meanwhile)
-            let others = if cell == CellPtr::NONE {
-                DMA_TOTAL.load(Ordering::Acquire)
-            } else {
-                // SAFETY: as above.
-                let mine = unsafe { cell.cell() }.dma.load(Ordering::Acquire);
-                DMA_TOTAL.load(Ordering::Acquire).saturating_sub(mine)
-            };
-            // (the share is what this family's VMOs may hold together: `dma_begin` takes off what they hold)
-            let cap = DMA_CAP.load(Ordering::Relaxed);
-            v.set_dma_share(cap, cap.saturating_sub(others));
         }
         self.open = Some(Open {
             cell,
@@ -767,12 +784,7 @@ impl Session {
         // (the family's lock is held, so interrupts are off: the frames, the DMA pages and the frames in transit change in one stretch, which the audit, stopping the
         // other harts where they take interrupts, never reads half way)
         cell.frames.store(t.frames, Ordering::Release);
-        let was = cell.dma.swap(t.dma, Ordering::AcqRel);
-        if t.dma >= was {
-            DMA_TOTAL.fetch_add(t.dma - was, Ordering::AcqRel);
-        } else {
-            DMA_TOTAL.fetch_sub(was - t.dma, Ordering::AcqRel);
-        }
+        cell.dma.store(t.dma, Ordering::Release);
         // (frames between two families are counted in the section that moved them)
         if self.transit != 0 {
             TRANSIT.fetch_add(self.transit, Ordering::AcqRel);

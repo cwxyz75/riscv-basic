@@ -29,6 +29,7 @@ fn a_slot_taken_under_each_later_class_panics() {
         After::As,
         After::Vmo,
         After::Job,
+        After::Iodom,
         After::Iommu,
         After::Frame,
     ] {
@@ -55,7 +56,13 @@ fn an_address_space_taken_under_a_memory_lock_panics() {
         "a second space under the first (two at once, ascending)"
     );
     drop(a);
-    for c in [After::Vmo, After::Job, After::Iommu, After::Frame] {
+    for c in [
+        After::Vmo,
+        After::Job,
+        After::Iodom,
+        After::Iommu,
+        After::Frame,
+    ] {
         let h = order::hold(c);
         assert!(take_as(), "AS taken under {c:?} panics");
         drop(h);
@@ -108,7 +115,7 @@ fn the_gate_or_a_jobs_lock_taken_under_the_iommu_or_the_frames_panics() {
     };
     assert!(!enter(&mut jobs), "nothing held: the gate may be entered");
     assert!(!create(&jobs), "nothing held: a job's lock may be taken");
-    for c in [After::Iommu, After::Frame] {
+    for c in [After::Iodom, After::Iommu, After::Frame] {
         let h = order::hold(c);
         assert!(enter(&mut jobs), "the gate entered under {c:?} panics");
         assert!(

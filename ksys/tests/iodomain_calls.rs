@@ -53,6 +53,62 @@ fn a_driver_maps_what_it_holds_and_the_device_reaches_exactly_that() {
     assert!(h.timeouts.is_empty());
 }
 
+/// ODV4 (H8, owner answer 3): a map of 64 pages takes the unit's lock (`IOMMU`) exactly once, to submit its invalidation and fence, and so does an unmap; the
+/// fence is waited for with **no lock** (`IoEnv::fence_seen`), here against a model IOMMU that completes a fence only at every 50th look. Negative control:
+/// `--features fault-fence-look-locked` (each look under the unit's lock again, as the wait was before): about 50 takes, and this fails.
+#[test]
+fn a_map_and_an_unmap_take_the_unit_once_and_wait_with_no_lock() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let sup = h.domain(res, 5);
+    let drv = h.narrow(sup, Rights::IODOMAIN_DRIVER);
+    let v = h.dma(res, 64);
+    // (the device runs the queue only at a look: the model IOMMU)
+    h.stall = true;
+    h.fence_looks = 0;
+    h.fence_every = Some(50);
+    let takes = h.unit_takes;
+    let iova = h.map(drv, v, 0, 64, RW);
+    let (map_takes, map_looks) = (h.unit_takes - takes, h.fence_looks);
+    h.fence_looks = 0;
+    h.ok(nr::IODOMAIN_UNMAP, [drv, iova, 64, 0, 0, 0]);
+    let (unmap_takes, unmap_looks) = (h.unit_takes - takes - map_takes, h.fence_looks);
+    h.fence_every = None;
+    h.stall = false;
+    assert_eq!(
+        map_takes, 1,
+        "a map of 64 pages takes IOMMU once (to submit), {map_looks} looks at its fence"
+    );
+    assert_eq!(
+        unmap_takes, 1,
+        "an unmap takes IOMMU once (to submit), {unmap_looks} looks at its fence"
+    );
+    assert_eq!(
+        (map_looks, unmap_looks),
+        (50, 50),
+        "the fence's looks, each with no lock"
+    );
+    // and the mapping was what it should have been, and is gone
+    assert!(h.blocked(5, iova, 64), "unmap stops the device");
+    assert!(h.timeouts.is_empty());
+    let f = h.frames(v, 0, 64);
+    let again = h.map(drv, v, 0, 64, RW);
+    assert!(h.reaches(5, again, &f), "a map reaches its frames");
+    // the administrative calls (owner answer 8): a create takes the unit twice (the reservation, then the context and its fence), a destroy twice (its
+    // step 1, then its completion's soft-context id, slot and index)
+    let takes = h.unit_takes;
+    let d2 = h.domain(res, 7);
+    assert_eq!(h.unit_takes - takes, 2, "iodomain_create takes IOMMU twice");
+    let takes = h.unit_takes;
+    h.ok(nr::IODOMAIN_DESTROY, [d2, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        h.unit_takes - takes,
+        2,
+        "iodomain_destroy takes IOMMU twice"
+    );
+}
+
 #[test]
 fn iodomain_create_rows() {
     let mem = IoMem::default();
@@ -1162,6 +1218,150 @@ fn the_vector_limit_is_hierarchical_and_a_refusal_charges_nothing() {
     assert_eq!(h.ids.free_total(), free_ids);
 }
 
+/// ODV2 (owner answer 4): the placement a first wait asks for is the device worker's; one that finds the waiter's file full fails, leaves the vector where it was and
+/// counts (`placements().1`), and the next first wait or acknowledgement from that hart asks again and succeeds once an identity is free.
+#[test]
+fn placement_retries_after_a_full_file() {
+    use kcore::msiid::Route;
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 17);
+    h.harts.here = 2;
+    let (x, _) = h.grant(d, 0);
+    let first = hart_of(&h, x);
+    let target: u16 = if first == 3 { 1 } else { 3 };
+    // the target's file is filled to its last identity (routes of sources no object owns)
+    let mut held = Vec::new();
+    let mut s = 1000u32;
+    while let Some(id) = h.ids.alloc(target, Route::Wired(s)) {
+        held.push(kcore::msiid::Place { hart: target, id });
+        s += 1;
+    }
+    assert_eq!(h.ids.free_on(target), 0);
+    let (_, rw) = (0, h.vecs.words());
+    let (placed0, failed0) = rw.placements();
+    h.harts.here = target;
+    kio::first_wait_vector(&mut h, Handle(x));
+    h.settle();
+    assert_eq!(
+        hart_of(&h, x),
+        first,
+        "no room on the waiter's file: it stays where it was"
+    );
+    let (placed1, failed1) = rw.placements();
+    assert_eq!(
+        (placed1, failed1),
+        (placed0, failed0 + 1),
+        "the failed placement is counted"
+    );
+    assert_eq!(
+        rw.unplaced(),
+        1,
+        "the route is unplaced again, so that the next ask is made"
+    );
+    // one identity comes free on the waiter's file; the vector fires and is acknowledged from there
+    let p = held.pop().expect("an identity held");
+    h.ids.end(p).expect("end");
+    h.harts.asked.insert(target);
+    h.relax_harts();
+    assert!(h.ids.free_on(target) > 0, "an identity is free");
+    assert!(h.signal(17, 0).is_ok());
+    assert!(h.interrupt_pending(x));
+    h.ok(nr::INTERRUPT_ACK, [x, 0, 0, 0, 0, 0]);
+    h.settle();
+    assert_eq!(
+        hart_of(&h, x),
+        target,
+        "the acknowledgement asked again and the worker placed it"
+    );
+    assert_eq!(rw.placements().0, placed0 + 1);
+    assert_eq!(rw.unplaced(), 0);
+    for p in held {
+        let _ = h.ids.end(p);
+    }
+    h.relax_harts();
+    h.close(x);
+}
+
+/// ODV2 review: `interrupt_deliver_here` is the later word. A first wait's request that the worker has not made yet is cancelled by it, and the vector stays where
+/// the explicit call put it (the worker would otherwise move it on to the first waiter's hart for good, placement being once).
+#[test]
+fn deliver_here_cancels_an_earlier_placement_request() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 17);
+    h.harts.here = 2;
+    let (x, _) = h.grant(d, 0);
+    let first = hart_of(&h, x);
+    let waiter: u16 = (0..4u16).find(|&f| f != first && f != 2).expect("a hart");
+    h.harts.here = waiter;
+    kio::first_wait_vector(&mut h, Handle(x));
+    // (the request is made, the worker has not run) the explicit call from hart 2
+    h.harts.here = 2;
+    h.ok(nr::INTERRUPT_DELIVER_HERE, [x, 0, 0, 0, 0, 0]);
+    h.settle();
+    assert_eq!(hart_of(&h, x), 2, "the explicit call's placement stands");
+    assert_eq!(h.vecs.words().unplaced(), 0);
+    h.close(x);
+}
+
+/// ODV2 review: the cancel that lands after the worker's pre-check and before its move (the check inside the move's own section is what honours it).
+#[test]
+fn a_cancel_between_the_workers_check_and_its_move_is_honoured() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 17);
+    h.harts.here = 2;
+    let (x, _) = h.grant(d, 0);
+    let first = hart_of(&h, x);
+    let waiter: u16 = (0..4u16).find(|&f| f != first && f != 2).expect("a hart");
+    h.harts.here = waiter;
+    let v = vref(&h, x);
+    h.cancel_taken = Some((v, 1));
+    kio::first_wait_vector(&mut h, Handle(x));
+    h.settle();
+    assert!(
+        h.cancel_taken.is_none(),
+        "the cancel was made in the window"
+    );
+    assert_eq!(
+        hart_of(&h, x),
+        first,
+        "the worker's move did not follow the cancel"
+    );
+    assert_eq!(h.vecs.words().placements().0, 0, "no placement was counted");
+    h.close(x);
+}
+
+/// ODV2 review: an `interrupt_deliver_here` that fails (NO_MEMORY) changes nothing: the placement it cancelled is asked again.
+#[test]
+fn a_failed_deliver_here_leaves_the_vector_unplaced() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 17);
+    h.harts.here = 2;
+    let (x, _) = h.grant(d, 0);
+    assert_eq!(h.vecs.words().unplaced(), 1);
+    // hart 3 has no free identity left
+    let mut s = 1000;
+    while h.ids.alloc(3, kcore::msiid::Route::Wired(s)).is_some() {
+        s += 1;
+    }
+    h.harts.here = 3;
+    let st = h.err(nr::INTERRUPT_DELIVER_HERE, [x, 0, 0, 0, 0, 0]);
+    assert_eq!(st, abi::status::Status::NoMemory);
+    assert_eq!(
+        h.vecs.words().unplaced(),
+        1,
+        "still waiting for its placement"
+    );
+    h.close(x);
+}
+
 #[test]
 fn placement_moves_and_hart_offline_keep_every_message() {
     let mem = IoMem::default();
@@ -1261,9 +1461,10 @@ fn a_hart_going_offline_during_a_move_is_settled_when_the_move_fences() {
         h.vecs.move_here(&mut h.ids, &mut h.harts, v),
         Ok(kcore::iovec::Moved::Retarget)
     );
+    let (ids, harts, vecs, mem) = (&h.ids, &h.harts, &mut h.vecs, h.io);
     let t = h
-        .vecs
-        .retarget_begin(&h.ids, &h.harts, &mut h.store, h.io, &mut h.sim, v);
+        .store
+        .with_io(&mut h.sim, |s| vecs.retarget_begin(ids, harts, s, mem, v));
     let Ok(Some(ticket)) = t else {
         panic!("the move's fence queued: {t:?}")
     };
@@ -1273,8 +1474,10 @@ fn a_hart_going_offline_during_a_move_is_settled_when_the_move_fences() {
     // the fence completes, naming the identity on `to` that the route has left
     h.sim.process_commands();
     let _ = h.store.poll(&mut h.sim, ticket);
+    let (ids, harts, vecs) = (&mut h.ids, &mut h.harts, &mut h.vecs);
     assert_eq!(
-        h.vecs.fenced(&mut h.ids, &mut h.harts, &mut h.store, v),
+        h.store
+            .with_io(&mut h.sim, |s| vecs.fenced(ids, harts, s, v)),
         Ok(true)
     );
     let (now, _) = h.vecs.current(&h.ids, v).unwrap();
@@ -1782,7 +1985,7 @@ fn more_moves_than_one_unit_does_are_all_done() {
     let mut capped_once = false;
     let mut rounds = 0;
     loop {
-        let (progress, capped) = kio::device_unit_capped(&mut h, (4, 8, 16));
+        let (progress, capped) = kio::device_unit_capped(&mut h, (4, 8, 16, 64));
         capped_once |= capped;
         rounds += 1;
         assert!(rounds < 20, "the units end");
@@ -1867,4 +2070,423 @@ fn a_domain_with_more_vectors_than_one_batch_is_terminated_once() {
     );
     assert_eq!(h.ids.free_total(), free_ids, "every identity retired");
     assert_eq!(vector_usage(&mut h, job).0, Some(0));
+}
+
+/// What a grant that did not finish must leave as it found it: the objects, the charges, the interrupt identities, the frames.
+fn grant_baseline(h: &Host<'_>) -> (usize, u64, u64, usize) {
+    (
+        h.w.objs.live(),
+        h.w.jobs.usage(JobId::ROOT).unwrap().kernel_bytes,
+        h.ids.free_total(),
+        h.w.mm.db.free_count(),
+    )
+}
+
+/// The handle of the vector interrupt object the grant has just made (the only handle in the table whose object is an interrupt of a vector).
+fn vector_handle(h: &Host<'_>) -> Option<u64> {
+    h.w.handles.handle_values().map(|x| x.0).find(|&x| {
+        let obj = h.w.handles.get(Handle(x)).unwrap().obj;
+        h.w.objs.with_obj(
+            obj,
+            |o| matches!(o, ipc::KObj::Interrupt(i) if i.vector.is_some()),
+        ) == Some(true)
+    })
+}
+
+/// ODV3, P14 (ii): the grant's object and the caller's handle are made with no `AIA`, and the attach under it checks the route. The domain destroyed between the
+/// two (the route is no longer live): the call is BAD_STATE, the new handle is closed, and nothing is left behind (the objects and charges at baseline once the domain
+/// is closed too, every interrupt identity back).
+#[test]
+fn a_destroy_between_a_grants_object_and_its_attach_answers_bad_state_and_leaks_nothing() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    let d = h.domain(res, 9);
+    h.after_obj_hook = Some(Box::new(move |h| {
+        h.ok(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0]);
+    }));
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d, 0, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert!(
+        h.after_obj_hook.is_none(),
+        "the destroy ran between the two steps"
+    );
+    assert_eq!(vector_handle(&h), None, "the new handle was closed");
+    h.close(d);
+    h.settle_domains();
+    assert_eq!(grant_baseline(&h), before);
+    assert!(h.timeouts.is_empty());
+}
+
+/// ODV3, P14 (ii): a thread of the caller that guesses the new handle and closes it before the attach: the object is dead when the route is to name it. The burial ran
+/// before the route had the object and did nothing, so the attach finds the object gone and revokes the route as an orphan in its own hold: BAD_STATE, no live route
+/// naming a dead object, nothing left behind. (`fault-attach-no-live-check`, the negative control: the dead object is named.)
+#[test]
+fn a_close_between_a_grants_object_and_its_attach_leaves_no_route_naming_a_dead_object() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    let d = h.domain(res, 9);
+    h.after_obj_hook = Some(Box::new(|h| {
+        let x = vector_handle(h).expect("the grant's handle exists");
+        h.close(x);
+    }));
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d, 0, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    // (the route was revoked as an orphan: the worker completes it, and no route is left live while the domain still is)
+    h.settle_domains();
+    assert_eq!(
+        h.vecs.counts().live,
+        0,
+        "no live route names the dead object"
+    );
+    h.close(d);
+    h.settle_domains();
+    assert_eq!(grant_baseline(&h), before);
+    assert!(h.timeouts.is_empty());
+}
+
+/// ODV3, P13: the caller's process is told to end while a DMA VMO's frames are taken: the build is given back (`dma_abort`: its frames, its charge and its place in the
+/// machine's DMA budget) and nothing is published (BAD_STATE, no object, no handle).
+#[test]
+fn a_caller_told_to_end_while_a_dma_build_runs_publishes_nothing() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    let dma_before = h.w.vmos.dma_frames();
+    let pages = RANGE_STEP + 1;
+    h.kill_at_relax = true;
+    assert_eq!(
+        h.err(nr::VMO_CREATE_DMA_IN, [res, pages, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert!(h.caller_killed, "a step of the build passed a relax");
+    h.kill_at_relax = false;
+    h.caller_killed = false;
+    assert_eq!(
+        grant_baseline(&h),
+        before,
+        "no object, no frames, no charge"
+    );
+    assert_eq!(h.w.vmos.dma_frames(), dma_before, "the budget has it back");
+    // and the caller that is not told to end gets its VMO
+    let v = h
+        .ok(nr::VMO_CREATE_DMA_IN, [res, pages, 0, 0, 0, 0])
+        .0
+        .unwrap();
+    h.close(v);
+}
+
+/// ODV3 (section 6): `vmo_create_physical` runs over the device environment, which has **no address space** (a physical VMO maps nothing at creation: the call cannot
+/// reach one, its signature has none): the rows of its error order (the resource, the job, the window, the size, the policy), then a VMO that names the device's pages, with
+/// a handle that maps, reads and writes.
+#[test]
+fn vmo_create_physical_over_the_device_environment_needs_no_address_space() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let c = nr::VMO_CREATE_PHYSICAL;
+    let (pa, len) = (0x1000_0000u64, 0x2000u64);
+    assert_eq!(h.err(c, [0x999, pa, len, 0, 0, 0]), Status::BadHandle);
+    let plain = h.ok(nr::VMO_CREATE, [4096, 0, 0, 0, 0, 0]).0.unwrap();
+    assert_eq!(h.err(c, [plain, pa, len, 0, 0, 0]), Status::WrongType);
+    assert_eq!(
+        h.err(c, [res, pa, len, 0x999, 0, 0]),
+        Status::BadHandle,
+        "the job after the resource"
+    );
+    assert_eq!(
+        h.err(c, [res, 0x2000_0000, len, 0, 0, 0]),
+        Status::InvalidArgs,
+        "outside every window"
+    );
+    assert_eq!(
+        h.err(c, [res, pa, 0x20_0000, 0, 0, 0]),
+        Status::InvalidArgs,
+        "past the window's end"
+    );
+    let objects = h.w.objs.live();
+    let v = h.ok(c, [res, pa, len, 0, 0, 0]).0.unwrap();
+    assert_eq!(h.w.objs.live(), objects + 1);
+    let e = h.w.handles.get(Handle(v)).unwrap();
+    assert!(e.rights.contains(Rights::READ) && e.rights.contains(Rights::WRITE));
+    assert!(
+        !e.rights.contains(Rights(VmoRights::DMA.bits())),
+        "not a DMA VMO"
+    );
+    h.close(v);
+    assert_eq!(h.w.objs.live(), objects, "the object goes with its handle");
+    assert!(h.timeouts.is_empty());
+}
+
+/// The route of the vector interrupt object behind handle `x`.
+fn route_of(h: &Host<'_>, x: u64) -> ipc::VectorRef {
+    let obj = h.w.handles.get(Handle(x)).unwrap().obj;
+    h.w.objs
+        .with_obj(obj, |o| match o {
+            ipc::KObj::Interrupt(i) => i.vector,
+            _ => None,
+        })
+        .flatten()
+        .expect("a vector's object")
+}
+
+/// ODV3, P14 (ii): a revoke of the route between the grant's object and its attach (the route is no longer live when the attach looks): BAD_STATE, the new handle is
+/// closed (`IoEnv::close_new`), and nothing leaks once the revoke is completed and the domain closed: the objects and the charges at baseline, every identity back.
+/// (`fault-grant-keeps-handle`, the negative control: the handle and its object are left.)
+#[test]
+fn a_revoke_between_a_grants_object_and_its_attach_answers_bad_state_and_leaks_nothing() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    let d = h.domain(res, 9);
+    h.after_obj_hook = Some(Box::new(|h| {
+        let x = vector_handle(h).expect("the grant's handle exists");
+        let v = route_of(h, x);
+        // (another hart's revoke of the route, which has no object yet: `revoke_orphan`'s, under the two tables)
+        let _aia = kcore::order::aia_hold();
+        let (vecs, mem) = (&mut h.vecs, h.io);
+        assert!(h
+            .store
+            .with_io(&mut h.sim, |s| vecs.revoke_orphan(s, mem, v))
+            .is_some());
+    }));
+    let closes = h.closes_new;
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d, 0, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert!(
+        h.after_obj_hook.is_none(),
+        "the revoke ran between the two steps"
+    );
+    assert_eq!(
+        h.closes_new,
+        closes + 1,
+        "the refused attach closed the new handle"
+    );
+    assert_eq!(vector_handle(&h), None, "the new handle was closed");
+    h.settle_domains();
+    assert_eq!(h.vecs.counts().live, 0);
+    h.close(d);
+    h.settle_domains();
+    assert_eq!(grant_baseline(&h), before);
+    assert!(h.timeouts.is_empty());
+}
+
+/// What one call took (ODV3's lock counts, the host's model of the kernel's census for these calls): object locks (`OBJ`, `kcore::order::slot_takes`), stretches of
+/// the caller's `HT`, holds of the interrupt table (`AIA`), creations, and the creations or closes that went to the room path (the full creation over the registry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Took {
+    obj: u64,
+    ht: u64,
+    aia: u64,
+    creates: u64,
+    full: u64,
+}
+
+/// `n` alone (no settle), and what it took.
+fn counted(h: &mut Host<'_>, n: usize, a: [u64; 6]) -> (ksys::Reply, Took) {
+    let (o, t, i, c, f) = (
+        kcore::order::slot_takes(),
+        kcore::order::ht_takes(),
+        kcore::order::aia_takes(),
+        h.creates,
+        h.full_paths,
+    );
+    let r = h.dispatch(n, a).expect("a device call");
+    let took = Took {
+        obj: kcore::order::slot_takes() - o,
+        ht: kcore::order::ht_takes() - t,
+        aia: kcore::order::aia_takes() - i,
+        creates: h.creates - c,
+        full: h.full_paths - f,
+    };
+    h.settle();
+    (r, took)
+}
+
+/// ODV3 (section 1, 8; ODV0's checks table): the device calls over the `View`-based environment, with the locks each takes counted. No call is given the registry's
+/// owner (`IoObj` and `IrqCtx` carry a `View`; the host has no `OBJ0` and the kernel's census checks it), a caller's `HT` is taken **once per handle made** and never
+/// inside a hold of the interrupt table (the oracle panics: H4), no creation goes to the room path when there is room, and only a grant (and a destroy, through the
+/// worker's revokes) holds `AIA`. The lock-order oracle (`kcore::order`) also checks every object lock against the classes after it.
+#[test]
+fn device_calls_over_the_view_take_ht_only_to_make_a_handle_and_never_under_aia() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let none = |ht: u64, creates: u64| (ht, 0u64, creates, 0u64);
+    let shape = |t: Took| (t.ht, if t.aia > 0 { 1 } else { 0 }, t.creates, t.full);
+    let (r, t) = counted(&mut h, nr::IODOMAIN_CREATE, [res, 9, 0, 0, 0, 0]);
+    let d = r.unwrap().0.unwrap();
+    assert_eq!(shape(t), none(1, 1), "iodomain_create: {t:?}");
+    let (r, t) = counted(&mut h, nr::VMO_CREATE_DMA_IN, [res, 4, 0, 0, 0, 0]);
+    let v = r.unwrap().0.unwrap();
+    assert_eq!(shape(t), none(1, 1), "vmo_create_dma_in: {t:?}");
+    let (r, t) = counted(&mut h, nr::IODOMAIN_MAP, [d, v, 0, 4, RW, 0]);
+    let iova = r.unwrap().0.unwrap();
+    assert_eq!(shape(t), none(0, 0), "iodomain_map: {t:?}");
+    assert!(
+        t.obj <= 2,
+        "iodomain_map: the domain and the VMO, one take each: {t:?}"
+    );
+    let (r, t) = counted(&mut h, nr::IODOMAIN_UNMAP, [d, iova, 4, 0, 0, 0]);
+    r.unwrap();
+    assert_eq!(shape(t), none(0, 0), "iodomain_unmap: {t:?}");
+    assert!(t.obj <= 1, "iodomain_unmap: the domain, one take: {t:?}");
+    let (r, t) = counted(&mut h, nr::IODOMAIN_GRANT_VECTOR, [d, 0, 0, 0, 0, 0]);
+    let x = r.unwrap().0.unwrap();
+    assert_eq!(
+        shape(t),
+        (1, 1, 1, 0),
+        "iodomain_grant_vector: one HT for the handle, outside AIA: {t:?}"
+    );
+    let (r, t) = counted(&mut h, nr::IODOMAIN_FAULT_READ, [d, 0, 0, 0, 0, 0]);
+    assert_eq!(r.unwrap_err().0, Status::ShouldWait);
+    assert_eq!(shape(t), none(0, 0), "iodomain_fault_read: {t:?}");
+    let (r, t) = counted(
+        &mut h,
+        nr::VMO_CREATE_PHYSICAL,
+        [res, 0x1000_0000, 0x2000, 0, 0, 0],
+    );
+    let p = r.unwrap().0.unwrap();
+    assert_eq!(shape(t), none(1, 1), "vmo_create_physical: {t:?}");
+    let (r, t) = counted(&mut h, nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0]);
+    r.unwrap();
+    assert_eq!(
+        (t.ht, t.creates, t.full),
+        (0, 0, 0),
+        "iodomain_destroy: {t:?}"
+    );
+    // an error path: a grant refused by a destroy between its two steps makes the handle and closes it (two stretches of `HT`, neither under `AIA`)
+    let d2 = h.domain(res, 10);
+    h.after_obj_hook = Some(Box::new(move |h| {
+        h.ok(nr::IODOMAIN_DESTROY, [d2, 0, 0, 0, 0, 0]);
+    }));
+    let ht = kcore::order::ht_takes();
+    let closes = h.closes_new;
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d2, 0, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert_eq!(h.closes_new, closes + 1);
+    assert!(
+        kcore::order::ht_takes() - ht >= 2,
+        "the insert and the close"
+    );
+    assert_eq!(h.full_paths, 0, "no creation went to the room path");
+    for x in [x, v, p, d, d2] {
+        h.close(x);
+    }
+    h.settle_domains();
+    assert!(h.timeouts.is_empty());
+}
+
+/// ODV3 follow-up review, finding 1: with no `HT` across a call's steps, a sibling's close of the payer's job handle can come between the call's resolve of the job
+/// and the creation that charges it. The call holds a use of the job from the take that resolved it (`ipc_dev::job_held`), so the job's record lives until the
+/// object is made and charged to it, and goes only when that object does. (Without the use, the creation charged a job whose record was freed.)
+#[test]
+fn a_close_of_the_payers_job_handle_during_a_creation_leaves_its_record_until_the_object_goes() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let j = h.job_of(job);
+    h.before_create_hook = Some(Box::new(move |h| h.close(job)));
+    let v = h
+        .ok(
+            nr::VMO_CREATE_PHYSICAL,
+            [res, 0x1000_0000, 0x2000, job, 0, 0],
+        )
+        .0
+        .unwrap();
+    assert!(
+        h.before_create_hook.is_none(),
+        "the close ran before the creation"
+    );
+    assert!(
+        h.w.jobs.usage(j).is_some_and(|u| u.objects > 0),
+        "the job's record lives and pays for the VMO's object"
+    );
+    h.close(v);
+    assert!(h.w.jobs.usage(j).is_none(), "and goes with it");
+    assert!(h.timeouts.is_empty());
+}
+
+/// ODV3 follow-up review, test gap 7a: every device creation whose hot way answers `Full` goes to the room path (the full creation over the call's registry, no
+/// `OBJ0`), which makes the same object and handle: a domain, a DMA VMO, a granted vector (which fires), a physical VMO. Closed, they leave the objects, the charges,
+/// the identities and the frames at baseline.
+#[test]
+fn every_device_creation_falls_back_to_the_room_path_on_full() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let before = grant_baseline(&h);
+    h.force_full = true;
+    let d = h.domain(res, 9);
+    let v = h.dma(res, 4);
+    let iova = h.map(d, v, 0, 4, RW);
+    let (x, _) = h.grant(d, 0);
+    assert!(h.signal(9, 0).is_ok());
+    assert!(
+        h.interrupt_pending(x),
+        "the room path's vector object fires"
+    );
+    let p = h
+        .ok(nr::VMO_CREATE_PHYSICAL, [res, 0x1000_0000, 0x2000, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(h.full_paths, 4, "the four creations took the room path");
+    h.force_full = false;
+    h.ok(nr::IODOMAIN_UNMAP, [d, iova, 4, 0, 0, 0]);
+    for x in [x, p, v, d] {
+        h.close(x);
+    }
+    h.settle_domains();
+    assert_eq!(grant_baseline(&h), before);
+    assert!(h.timeouts.is_empty());
+}
+
+/// The same as `a_close_of_the_payers_job_handle_during_a_creation_leaves_its_record_until_the_object_goes`, for `iodomain_create` and `vmo_create_dma_in` (the
+/// re-review's coverage gap): the job handle closed just before the object is made; the domain and the DMA VMO are made and charged to the job, whose record
+/// goes only with the last of them.
+#[test]
+fn a_close_of_the_payers_job_handle_during_a_domain_or_dma_creation_leaves_its_record() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    for n in [nr::IODOMAIN_CREATE, nr::VMO_CREATE_DMA_IN] {
+        let job = h.child_job([NONE; 6]);
+        let j = h.job_of(job);
+        h.before_create_hook = Some(Box::new(move |h| h.close(job)));
+        let a = if n == nr::IODOMAIN_CREATE {
+            [res, 9, job, 0, 0, 0]
+        } else {
+            [res, 4, job, 0, 0, 0]
+        };
+        let x = h.ok(n, a).0.unwrap();
+        assert!(
+            h.before_create_hook.is_none(),
+            "the close ran before the creation"
+        );
+        assert!(
+            h.w.jobs.usage(j).is_some_and(|u| u.objects > 0),
+            "call {n}: the job's record lives and pays for the object"
+        );
+        h.close(x);
+        h.settle_domains();
+        assert!(
+            h.w.jobs.usage(j).is_none(),
+            "call {n}: the record goes with it"
+        );
+    }
+    assert!(h.timeouts.is_empty());
 }

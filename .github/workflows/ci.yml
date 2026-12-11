@@ -185,7 +185,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: The sweep, scheduler, hart set, port and channel negative controls on the host
+      - name: The sweep, attention, port and model negative controls on the host
         run: make os-models-host-controls
 
   models-shuttle-runs:
@@ -319,7 +319,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: The futex requeue negative controls under loom and shuttle
+      - name: The futex requeue negative controls under loom and shuttle, and the scheduler, hart set, port and channel controls on the host
         run: make os-models-futex-requeue
 
   # The feature gate's build: everything that is compiled for the target, built and linted but not run (the OS kernel with its user

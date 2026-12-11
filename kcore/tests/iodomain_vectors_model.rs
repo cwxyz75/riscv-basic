@@ -167,9 +167,13 @@ impl<'m> M<'m> {
                 expect.map(Route::Vector),
                 "the message is the signalled vector's"
             );
-            let fired = self
-                .vecs
-                .notice(&mut self.objs.cx(), &self.ids, self.w.mem, p);
+            let fired = kcore::iovec::notice_in(
+                &self.vecs.words(),
+                &self.ids.words(),
+                &mut self.objs.cx().view(),
+                self.w.mem,
+                p,
+            );
             let r = self.refs.get_mut(&expect.unwrap()).unwrap();
             assert!(r.armed, "a notice only while the file is enabled");
             assert_eq!(fired, Some(true), "an armed vector's notice fires it");
@@ -280,7 +284,12 @@ impl<'m> M<'m> {
                 counts: &mut w.counts,
                 fail: None,
             };
-            vecs.grant_write(ids, harts, &mut w.store, w.mem, &mut w.sim, &mut f, v)
+            {
+                let mem = w.mem;
+                w.store.with_io(&mut w.sim, |s| {
+                    vecs.grant_write(ids, harts, s, mem, &mut f, v)
+                })
+            }
         };
         let mut t = write(self);
         if here.is_some_and(|(_, ready)| !ready) {
@@ -302,8 +311,12 @@ impl<'m> M<'m> {
         assert!(t.is_ok(), "{t:?}");
         self.fence(d, k);
         assert_eq!(
-            self.vecs
-                .fenced(&mut self.ids, &mut self.harts, &mut self.w.store, v),
+            {
+                let (ids, harts, vecs) = (&mut self.ids, &mut self.harts, &mut self.vecs);
+                self.w
+                    .store
+                    .with_io(&mut self.w.sim, |s| vecs.fenced(ids, harts, s, v))
+            },
             Ok(true)
         );
         let (h, obj) = ipc::vector_object_create_in(
@@ -313,7 +326,11 @@ impl<'m> M<'m> {
             &mut Quota::new(&mut self.w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
-        assert!(self.vecs.attach(&mut self.objs.cx(), self.w.mem, v, obj));
+        assert_eq!(
+            self.vecs
+                .attach(&mut self.objs.cx().view(), self.w.mem, v, obj),
+            kcore::iovec::Attached::Done
+        );
         self.refs.insert(
             v.n,
             RV {
@@ -356,7 +373,11 @@ impl<'m> M<'m> {
                 harts,
                 ..
             } = self;
-            vecs.retarget_begin(ids, harts, &mut w.store, w.mem, &mut w.sim, r.v)
+            {
+                let mem = w.mem;
+                w.store
+                    .with_io(&mut w.sim, |s| vecs.retarget_begin(ids, harts, s, mem, r.v))
+            }
         };
         let Ok(Some(_)) = q else {
             assert!(matches!(q, Ok(None)), "{q:?}");
@@ -370,8 +391,12 @@ impl<'m> M<'m> {
         }
         self.fence(d, r.k);
         assert_eq!(
-            self.vecs
-                .fenced(&mut self.ids, &mut self.harts, &mut self.w.store, r.v),
+            {
+                let (ids, harts, vecs) = (&mut self.ids, &mut self.harts, &mut self.vecs);
+                self.w
+                    .store
+                    .with_io(&mut self.w.sim, |s| vecs.fenced(ids, harts, s, r.v))
+            },
             Ok(true)
         );
         self.hart_work();
@@ -379,7 +404,9 @@ impl<'m> M<'m> {
 
     fn ack(&mut self, n: u32) {
         let r = self.refs[&n].clone();
-        let got = self.vecs.ack(&mut self.objs.cx(), self.w.mem, r.obj, r.v);
+        let rw = self.vecs.words();
+        let got = kcore::iovec::ack_in(&rw, &mut self.objs.cx().view(), self.w.mem, r.obj, r.v)
+            .map(|c| (c, rw.claim_place(r.v, self.harts.here)));
         if r.dead || !r.fired {
             assert_eq!(got.map(|_| ()), Err(abi::status::Status::BadState));
             return;
@@ -407,9 +434,11 @@ impl<'m> M<'m> {
                 panic!("only vector objects die here")
             };
             assert_eq!(i.vector, Some(r.v));
+            let (vecs, mem) = (&mut self.vecs, self.w.mem);
             let t = self
-                .vecs
-                .revoke_begin(&mut self.w.store, self.w.mem, &mut self.w.sim, r.v);
+                .w
+                .store
+                .with_io(&mut self.w.sim, |s| vecs.revoke_begin(s, mem, r.v));
             assert_eq!(t.is_some(), !r.dead, "a dead vector has nothing to revoke");
         }
         if r.dead {
@@ -438,7 +467,12 @@ impl<'m> M<'m> {
                 counts: &mut w.counts,
                 fail: None,
             };
-            vecs.revoke_end(ids, harts, &mut w.store, w.mem, &mut f, r.v)
+            {
+                let mem = w.mem;
+                w.store.with_io(&mut kcore::iodomain::NoRegs, |s| {
+                    vecs.revoke_end(ids, harts, s, mem, &mut f, r.v)
+                })
+            }
         };
         assert_eq!(e, Ok(()));
         self.hart_work();
@@ -672,7 +706,11 @@ fn run(seed: u64, steps: usize) -> [u64; 3] {
             }
             65..=72 if n.is_some() => {
                 let x = n.unwrap();
-                let first = m.vecs.first_wait(&m.objs.reg, m.refs[&x].obj);
+                let first = m
+                    .vecs
+                    .words()
+                    .claim_place(m.refs[&x].v, m.harts.here)
+                    .then_some(());
                 if first.is_some() || m.rng.chance(50) {
                     let stale = m.rng.chance(50);
                     if !m.refs[&x].dead {

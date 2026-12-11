@@ -67,6 +67,10 @@ fn rig() -> Rig {
 impl Rig {
     /// A new interrupt object of `IRQ`, its handle in the table, and the source's word naming it (as `interrupt_create` does).
     fn create(&mut self) -> (Handle, ObjId) {
+        let reg = &self.reg.reg;
+        self.owners
+            .claim(reg.shared().cells(), IRQ, |o| interrupt_owns(reg, o, IRQ))
+            .unwrap();
         let (h, obj) = interrupt_object_create_in(
             &mut self.reg.cx(),
             &mut self.t,
@@ -175,4 +179,35 @@ fn a_destroyed_owner_s_word_is_cleared_and_fires_nothing_and_a_newer_owner_is_ke
     assert_eq!(a, 0, "the release allocated");
     assert_eq!(r.owners.owner(cells, IRQ), None);
     assert!(!r.fire(&mut ans, IRQ));
+}
+
+/// ODV3 follow-up review, finding 2: a burial reads its dead owner's word, finds the slot empty, and is about to swap the word to `BURY`; meanwhile a creator
+/// claims the source, makes its object **in the same slot** (a newer generation) and names it. The burial's swap must fail: the new owner's word is a different
+/// word, so its route is not ended. (With the slot index alone in the word the two words were equal and the burial took the new owner's source.)
+#[test]
+fn a_burial_does_not_take_a_word_a_new_owner_in_the_same_slot_wrote_meanwhile() {
+    let owners = IrqOwners::new(8);
+    let old = ObjId::from_words([3, 7]).unwrap();
+    let new = ObjId::from_words([3, 8]).unwrap();
+    owners.claim_with(&|_| Some(7), IRQ, |_| false).unwrap();
+    owners.set(IRQ, old);
+    // the old object dies; the burial's look at the slot is where the creator runs (the slot empty at its claim, then holding the new object)
+    let interleaved = Cell::new(false);
+    let buried = owners.release_unless_owned_with(
+        &|_| {
+            if !interleaved.replace(true) {
+                owners.claim_with(&|_| None, IRQ, |_| false).unwrap();
+                owners.set(IRQ, new);
+            }
+            None
+        },
+        IRQ,
+        |_| false,
+    );
+    assert!(
+        interleaved.get(),
+        "the creator ran inside the burial's look"
+    );
+    assert!(!buried, "the burial left the new owner's source alone");
+    assert_eq!(owners.owner_with(&|_| Some(8), IRQ), Some(new));
 }

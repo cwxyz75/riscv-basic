@@ -62,7 +62,7 @@ fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights, payer: P
 #[inline(never)]
 pub fn vmo_view_object<M: PhysMem>(
     objs: &mut kcore::ipc::Kobjs,
-    handles: &mut kcore::handle::HandleTable,
+    handles: &mut crate::Handles<'_>,
     mem: &mut dyn MemAccess<M>,
     id: u64,
     payer: Payer,
@@ -75,15 +75,17 @@ pub fn vmo_view_object<M: PhysMem>(
             | Rights::INSPECT.0,
     );
     mem.fam(id).vmos.retain(id).map_err(|_| Status::BadState)?;
-    // (the section ends before the object is made: OSP4 part 2)
+    // (the section ends before the object is made: OSP4 part 2; the object and the handle are made the hot way, ODV3: the caller's table for the insert alone)
     mem.end();
-    let made = ipc::vmo_object_create_with(
+    let made = crate::iodomain::make_object(
         objs,
         handles,
-        id,
-        rights,
-        &mut ipc::Quota::new(mem.ledger(), payer),
-    );
+        mem.ledger(),
+        |v, t, room, jobs| ipc::hot::vmo_object_create(v, t, room, (id, rights), payer, jobs),
+        |objs, t, q| ipc::vmo_object_create_with(objs, t, id, rights, q),
+        payer,
+    )
+    .0;
     if made.is_err() {
         let f = mem.fam(id);
         let _ = f.vmos.release(f.mm, f.jobs, id);
@@ -403,32 +405,69 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 /// then `MAX_PHYSICAL_PAGES`), then the policy.
 #[inline(never)]
 fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    if let Err(e) = ipc::resource_of(&c.objs, &c.handles, Handle(a[0])) {
-        return fail(e);
+    match physical_store(
+        a,
+        (&c.objs.view(), &c.handles, c.job),
+        &mut *c.mem,
+        c.windows,
+    ) {
+        Ok((id, rights, payer)) => {
+            let r = vmo_publish(c, id, rights, payer);
+            // (the use of the job `physical_store` held, given back once the object is made or refused)
+            c.mem.ledger().at(|j| j.release(payer.job()));
+            r
+        }
+        Err(e) => fail(e),
     }
-    let job = match ipc::payer_of(&c.objs, &c.handles, c.job, a[3]) {
-        Ok(j) => j,
-        Err(e) => return fail(e),
-    };
+}
+
+/// `vmo_create_physical`'s checks and its store half (the call's everything but the object and the handle, which the caller makes: the full path's `vmo_publish`, or the
+/// device calls' own, `iodomain::vmo_create_physical`, with no `OBJ0`): the resource and the job, the range, the policy, then the VMO in a family of its own over
+/// the pages. The id, the rights its handle carries, and the payer, **with a use of its job held** (`ipc_dev::job_held`: pinned in the take that resolved it), which the
+/// caller gives back once the object is made or refused (on `Err` it is given back here). **No address space** is reached: a physical VMO maps nothing at creation (ODV3).
+/// A frame of its own (KT13).
+#[inline(never)]
+pub(crate) fn physical_store<M: PhysMem>(
+    a: &[u64; 6],
+    (objs, handles, caller): (
+        &kcore::observe::View<'_, ipc::KObj>,
+        &dyn kcore::hview::Lookup,
+        kcore::job::JobId,
+    ),
+    mem: &mut dyn MemAccess<M>,
+    windows: &[(u64, u64)],
+) -> Result<(u64, Rights, Payer), Status> {
+    kcore::ipc_dev::resource_of(objs, handles, Handle(a[0]))?;
+    let job = kcore::ipc_dev::job_held(objs, handles, caller, a[3], mem.ledger())?;
+    let r = physical_held(a, job, mem, windows);
+    if r.is_err() {
+        mem.ledger().at(|j| j.release(job));
+    }
+    r
+}
+
+/// [`physical_store`] once the job is held: the range, the policy, the VMO. A frame of its own (KT13).
+#[inline(never)]
+fn physical_held<M: PhysMem>(
+    a: &[u64; 6],
+    job: kcore::job::JobId,
+    mem: &mut dyn MemAccess<M>,
+    windows: &[(u64, u64)],
+) -> Result<(u64, Rights, Payer), Status> {
     let (pa, bytes) = (a[1], a[2]);
-    if !kcore::devwin::in_window(c.windows, pa, bytes) {
-        return fail(Status::InvalidArgs);
+    if !kcore::devwin::in_window(windows, pa, bytes) {
+        return Err(Status::InvalidArgs);
     }
     // (KW1, AC7: the page index is built here a page at a time, so the range is capped, before the policy and any charge)
     if bytes / 4096 > abi::limits::MAX_PHYSICAL_PAGES {
-        return fail(Status::TooBig);
+        return Err(Status::TooBig);
     }
-    let payer = match c.mem.ledger().at(|j| j.admit(job, abi::deny::VMO)) {
-        Ok(p) => p,
-        Err(e) => return fail(crate::job_status(e)),
-    };
-    let f = match c.mem.fresh() {
-        Ok(f) => f,
-        Err(e) => return fail(e),
-    };
-    if let Err(e) = f.vmos.reserve_one() {
-        return fail(e);
-    }
+    let payer = mem
+        .ledger()
+        .at(|j| j.admit(job, abi::deny::VMO))
+        .map_err(crate::job_status)?;
+    let f = mem.fresh()?;
+    f.vmos.reserve_one()?;
     let id = f.vmos.create_physical(f.jobs, pa >> 12, bytes >> 12);
     let rights = Rights(
         Rights::READ.0
@@ -438,7 +477,7 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
             | Rights::TRANSFER.0
             | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
     );
-    vmo_publish(c, id, rights, payer)
+    Ok((id, rights, payer))
 }
 
 /// `vmo_commit(vmo, offset, length)`: (offset, length) in bytes, page aligned: commit those pages now (slice V).

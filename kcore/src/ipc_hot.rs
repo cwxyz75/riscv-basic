@@ -1677,6 +1677,115 @@ pub fn vmo_object_create(
     )
 }
 
+/// `iodomain_create`'s object and the caller's handle, with no `OBJ0` (ODV3; [`channel_create`]'s rules): the body names store domain `domain`, paid for by `job` (a use of
+/// whose record the object takes now, before it exists, and gives back with its cleanup: on `Err` it goes back here). The object's id too.
+pub fn iodomain_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    (domain, job): (u64, JobId),
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<(Handle, ObjId), HotError> {
+    jobs.at(|j| j.retain(job));
+    let mut made = None;
+    let r = create_one(
+        v,
+        table,
+        room,
+        (payer, abi::deny::DEVICE_DOMAIN, 0),
+        jobs,
+        (
+            move |_| {
+                Some(KObj::IoDomain(IoDomainObj {
+                    domain,
+                    job,
+                    fault: false,
+                    fault_seq: 0,
+                    destroyed: false,
+                    terminated: false,
+                }))
+            },
+            Rights::IODOMAIN,
+        ),
+        |_, id| made = Some(id),
+    );
+    finish_irq_made(r, made, || jobs.at(|j| j.release(job)))
+}
+
+/// `interrupt_create`'s object for wired source `irq` and the caller's handle, with no `OBJ0` (ODV3; [`channel_create`]'s rules). The object's id too.
+pub fn interrupt_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    irq: u32,
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<(Handle, ObjId), HotError> {
+    interrupt_made(v, table, room, (irq, None), payer, jobs)
+}
+
+/// The interrupt object of a vector route `vr` and the caller's handle (`Rights::INTERRUPT`: wait and acknowledge), with no `OBJ0` and no `AIA` (ODV3; [`channel_create`]'s
+/// rules). The object's id too.
+pub fn vector_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    vr: VectorRef,
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<(Handle, ObjId), HotError> {
+    interrupt_made(v, table, room, (0, Some(vr)), payer, jobs)
+}
+
+/// [`interrupt_create`] and [`vector_create`]: one interrupt object, wired (`vector` none) or a vector's.
+fn interrupt_made(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    (irq, vector): (u32, Option<VectorRef>),
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<(Handle, ObjId), HotError> {
+    let mut made = None;
+    let r = create_one(
+        v,
+        table,
+        room,
+        (payer, abi::deny::INTERRUPT, 0),
+        jobs,
+        (
+            move |_| {
+                Some(KObj::Interrupt(IrqObj {
+                    irq,
+                    fired: false,
+                    claims: 0,
+                    vector,
+                }))
+            },
+            Rights::INTERRUPT,
+        ),
+        |_, id| made = Some(id),
+    );
+    finish_irq_made(r, made, || {})
+}
+
+/// The handle and the id of what `create_one` made (`then` recorded the id before the handle was inserted); `undo` runs on `Err`.
+#[allow(clippy::expect_used)] // INVARIANT: `create_one` runs `then` before it inserts the handle it answers
+fn finish_irq_made(
+    r: Result<Handle, HotError>,
+    made: Option<ObjId>,
+    undo: impl FnOnce(),
+) -> Result<(Handle, ObjId), HotError> {
+    match r {
+        Ok(h) => Ok((h, made.expect("then ran"))),
+        Err(e) => {
+            undo();
+            Err(e)
+        }
+    }
+}
+
 /// `port_create(job)` with no `OBJ0` (OSP5; [`channel_create`]'s rules): the room's slab becomes the port's state under its second lock. The answers'
 /// room to name it is counted first (`ObsCounters::port_made`: `Full(Refused)` when the registry's answers have none, which the full path makes).
 pub fn port_create(

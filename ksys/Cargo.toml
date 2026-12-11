@@ -18,6 +18,13 @@ host = ["klock/host-cell"]
 # finishes the pass itself instead of one slice
 fault-collect-restart = ["kcore/fault-collect-restart"]
 fault-collect-help-whole = []
+# ODV3's negative control of the grant's attach test (`tests/iodomain_calls.rs`): the attach does not look at the object, so a dead one is named by the route
+fault-attach-no-live-check = ["kcore/fault-attach-no-live-check"]
+# ODV3's negative control of the grant's refused attach (`tests/iodomain_calls.rs`): the new handle is not closed, and the object and its charge leak
+fault-grant-keeps-handle = []
+# ODV4's negative control of the lock counts (`tests/iodomain_calls.rs`, `a_map_and_an_unmap_take_the_unit_once_and_wait_with_no_lock` must fail): a fence's every
+# look takes the unit's lock (`IOMMU`) again, as the wait did before ODV4
+fault-fence-look-locked = []
 # OSP6's negative control of the liveness test (`tests/collector_model.rs`): KSC6's trigger on the live objects instead of the ones in flight
 fault-collect-live-trigger = ["kcore/fault-collect-live-trigger"]
 

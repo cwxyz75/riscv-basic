@@ -632,8 +632,13 @@ fn run(mutant: u8) {
     mm.mem.zero_frame(zero);
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let budget = std::sync::Arc::new(kcore::aspace::DmaBudget::default());
     let mut fams: Vec<Vmos> = (1..=FAMS as u32)
-        .map(|tag| Vmos::new_family(tag, u64::from(tag), Some(zero)))
+        .map(|tag| {
+            let mut v = Vmos::new_family(tag, u64::from(tag), Some(zero));
+            v.share_dma_budget(std::sync::Arc::clone(&budget));
+            v
+        })
         .collect();
     let mut spaces: Vec<AddressSpace> = (0..3)
         .map(|_| AddressSpace::new(PageTable::new(&mut mm).unwrap()))

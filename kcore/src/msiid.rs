@@ -22,8 +22,14 @@
 //!
 //! Allocation is next-fit, not lowest-fit: reuse is delayed and the whole identity space is exercised. Everything is sized at
 //! construction (from the hart count and `num_ids`): nothing allocates afterwards, so the interrupt and teardown paths that use it
-//! never allocate (T177). Pure: no hardware, no locks (the kernel keeps it under `OBJ`, IOMMU-SPEC 11.1).
+//! never allocate (T177). Pure: no hardware, no locks. **The writer** (`MsiIds`: the kernel keeps it under `AIA`) stores every transition of an identity as one
+//! word ([`IdWord`]) and **readers** ([`IdWords`], shared) load that word with no lock (ODV2): no reader needs two words of one identity to agree. Every
+//! transition to Opening or Retiring also puts the identity in its file's set of work ([`MsiIds::work`]), after the word is stored, so that the hart does not
+//! scan for it.
 
+use crate::deferred::PendingSet;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -100,13 +106,161 @@ pub struct Opened {
     pub held: Option<Place>,
 }
 
+/// The most a route's number may be (a source, or a vector's route number): 24 bits of an [`IdWord`].
+pub const MAX_ROUTE_VALUE: u32 = (1 << 24) - 1;
+
+/// One identity's state as a word (ODV2, `docs/reference/INVARIANTS.md` A1): everything a lock-free reader needs of the slot.
+///
+/// * bits 0-2: the state (0 Free, 1 Opening, 2 Live, 3 Moved, 4 Retiring);
+/// * bit 3: `moved` (Retiring: the route went on elsewhere);
+/// * bits 4-5: the route's kind (0 inter-hart interrupt, 1 kernel source, 2 wired source, 3 vector);
+/// * bits 8-31: the route's number (the source, or the vector route's number: sources are at most 1023 on the APLIC, routes are below 2^24);
+/// * bits 32-58: the link's place (the identity in bits 32-42, the hart's file in bits 43-58): Opening's `from`, Live's `to`, Moved's `to`;
+/// * bit 59: the link is present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdWord(pub u64);
+
+const ST_FREE: u64 = 0;
+const ST_OPENING: u64 = 1;
+const ST_LIVE: u64 = 2;
+const ST_MOVED: u64 = 3;
+const ST_RETIRING: u64 = 4;
+const MOVED_BIT: u64 = 1 << 3;
+const LINK_BIT: u64 = 1 << 59;
+const ID_BITS: u64 = 11;
+
+impl IdWord {
+    /// The word of a Free identity.
+    pub const FREE: IdWord = IdWord(0);
+
+    fn route_bits(r: Route) -> Option<u64> {
+        let (kind, v) = match r {
+            Route::Ipi => (0u64, 0u32),
+            Route::Kernel(s) => (1, s),
+            Route::Wired(s) => (2, s),
+            Route::Vector(n) => (3, n),
+        };
+        (v <= MAX_ROUTE_VALUE).then(|| kind << 4 | u64::from(v) << 8)
+    }
+
+    fn link_bits(p: Option<Place>) -> Option<u64> {
+        match p {
+            None => Some(0),
+            Some(p) if u64::from(p.id) < 1 << ID_BITS => {
+                Some(LINK_BIT | u64::from(p.id) << 32 | u64::from(p.hart) << (32 + ID_BITS))
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// The word of `s`. `None` when the slot does not fit (a route number of 2^24 or more, an identity of 2048 or more).
+    pub fn encode(s: Slot) -> Option<IdWord> {
+        Some(IdWord(match s {
+            Slot::Free => ST_FREE,
+            Slot::Opening { route, from } => {
+                ST_OPENING | Self::route_bits(route)? | Self::link_bits(from)?
+            }
+            Slot::Live { route, to } => ST_LIVE | Self::route_bits(route)? | Self::link_bits(to)?,
+            Slot::Moved { route, to } => {
+                ST_MOVED | Self::route_bits(route)? | Self::link_bits(Some(to))?
+            }
+            Slot::Retiring { route, moved } => {
+                ST_RETIRING | Self::route_bits(route)? | if moved { MOVED_BIT } else { 0 }
+            }
+        }))
+    }
+
+    fn route(self) -> Option<Route> {
+        let v = ((self.0 >> 8) & u64::from(MAX_ROUTE_VALUE)) as u32;
+        Some(match (self.0 >> 4) & 3 {
+            0 => Route::Ipi,
+            1 => Route::Kernel(v),
+            2 => Route::Wired(v),
+            _ => Route::Vector(v),
+        })
+    }
+
+    fn link(self) -> Option<Place> {
+        (self.0 & LINK_BIT != 0).then_some(Place {
+            id: ((self.0 >> 32) & ((1 << ID_BITS) - 1)) as u16,
+            hart: ((self.0 >> (32 + ID_BITS)) & 0xffff) as u16,
+        })
+    }
+
+    /// The slot this word holds. `None` for a word no `encode` makes.
+    pub fn decode(self) -> Option<Slot> {
+        let route = self.route()?;
+        Some(match self.0 & 7 {
+            ST_FREE => Slot::Free,
+            ST_OPENING => Slot::Opening {
+                route,
+                from: self.link(),
+            },
+            ST_LIVE => Slot::Live {
+                route,
+                to: self.link(),
+            },
+            ST_MOVED => Slot::Moved {
+                route,
+                to: self.link()?,
+            },
+            ST_RETIRING => Slot::Retiring {
+                route,
+                moved: self.0 & MOVED_BIT != 0,
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// Every identity's word, shared between the writer ([`MsiIds`], under the route table's lock, storing with `Release`) and any number of readers (loading with
+/// `Acquire`, no lock): sized once, never grown, never freed (ODV2).
+#[derive(Debug)]
+pub struct IdWords {
+    harts: u16,
+    num_ids: u16,
+    words: Box<[crate::sync::AtomicU64]>,
+}
+
+impl IdWords {
+    fn index(&self, p: Place) -> Option<usize> {
+        if p.hart >= self.harts || p.id > self.num_ids {
+            return None;
+        }
+        usize::from(p.hart)
+            .checked_mul(usize::from(self.num_ids).checked_add(1)?)?
+            .checked_add(usize::from(p.id))
+    }
+
+    /// The state of identity `p` as the last transition stored it (`None`: no such identity). No lock: one load.
+    pub fn slot(&self, p: Place) -> Option<Slot> {
+        IdWord(self.words.get(self.index(p)?)?.load(Ordering::Acquire)).decode()
+    }
+
+    fn store(&self, p: Place, s: Slot) {
+        // (`take` refuses a route whose number does not fit, so every slot a transition writes encodes)
+        if let (Some(i), Some(w)) = (self.index(p), IdWord::encode(s)) {
+            if let Some(c) = self.words.get(i) {
+                // (`fault-idword-transient-free`, the negative control of `msiid_words_concurrency`: the word is freed before it is written, so a reader can see a free
+                // identity in the middle of a transition)
+                if cfg!(feature = "fault-idword-transient-free") {
+                    c.store(IdWord::FREE.0, Ordering::Release);
+                }
+                c.store(w.0, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// The identities of every hart's interrupt file and their routes.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct MsiIds {
     harts: u16,
     num_ids: u16,
-    /// `harts * (num_ids + 1)` slots, hart-major.
-    slots: Vec<Slot>,
+    /// `harts * (num_ids + 1)` words, hart-major: the slots, shared with the readers.
+    slots: Arc<IdWords>,
+    /// Per hart: the identities its hart has work on (Opening: to open; Retiring: to close and retire), set after the word of every transition to either.
+    work: Arc<Vec<PendingSet>>,
     /// Per hart: where the next-fit search starts.
     cursor: Vec<u16>,
     /// Per hart: Free identities (2 to `num_ids`).
@@ -125,18 +279,30 @@ impl MsiIds {
         }
         let n = u16::try_from(num_ids).ok()?;
         let per = usize::from(n).checked_add(1)?;
-        let mut slots = alloc::vec![Slot::Free; per.checked_mul(harts)?];
-        for hart in 0..harts {
-            let i = hart.checked_mul(per)?.checked_add(usize::from(IPI))?;
-            *slots.get_mut(i)? = Slot::Live {
-                route: Route::Ipi,
-                to: None,
-            };
+        let total = per.checked_mul(harts)?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(total).ok()?;
+        words.resize_with(total, || crate::sync::AtomicU64::new(0));
+        let slots = Arc::new(IdWords {
+            harts: h,
+            num_ids: n,
+            words: words.into_boxed_slice(),
+        });
+        for hart in 0..h {
+            slots.store(
+                Place { hart, id: IPI },
+                Slot::Live {
+                    route: Route::Ipi,
+                    to: None,
+                },
+            );
         }
+        let work = (0..harts).map(|_| PendingSet::new(per)).collect();
         Some(MsiIds {
             harts: h,
             num_ids: n,
             slots,
+            work: Arc::new(work),
             cursor: alloc::vec![2; harts],
             free: alloc::vec![n.checked_sub(1)?; harts],
             routes: alloc::vec![0; harts],
@@ -153,23 +319,30 @@ impl MsiIds {
         self.num_ids
     }
 
-    fn index(&self, p: Place) -> Option<usize> {
-        if p.hart >= self.harts || p.id > self.num_ids {
-            return None;
-        }
-        usize::from(p.hart)
-            .checked_mul(usize::from(self.num_ids).checked_add(1)?)?
-            .checked_add(usize::from(p.id))
+    /// The words every reader of the identities shares (ODV2): kept by the kernel for good, read with no lock.
+    pub fn words(&self) -> Arc<IdWords> {
+        Arc::clone(&self.slots)
+    }
+
+    /// The per-file sets of the identities to open or retire (one set per file, indexed by identity), shared with the harts that take from them.
+    pub fn work(&self) -> Arc<Vec<PendingSet>> {
+        Arc::clone(&self.work)
     }
 
     /// The state of identity `p` (`None`: no such identity).
     pub fn slot(&self, p: Place) -> Option<Slot> {
-        self.slots.get(self.index(p)?).copied()
+        self.slots.slot(p)
     }
 
+    /// One store of the whole word of `p`.
     fn set(&mut self, p: Place, s: Slot) {
-        if let Some(slot) = self.index(p).and_then(|i| self.slots.get_mut(i)) {
-            *slot = s;
+        self.slots.store(p, s);
+    }
+
+    /// `p`'s hart has work on it: called after the word of a transition to Opening or Retiring is stored (the hart takes the set, then reads the word).
+    fn mark(&self, p: Place) {
+        if let Some(w) = self.work.get(usize::from(p.hart)) {
+            let _ = w.set(usize::from(p.id));
         }
     }
 
@@ -205,7 +378,10 @@ impl MsiIds {
     }
 
     fn take(&mut self, hart: u16, route: Route, from: Option<Place>) -> Option<u16> {
-        if route == Route::Ipi || self.free_on(hart) == 0 {
+        if route == Route::Ipi
+            || self.free_on(hart) == 0
+            || IdWord::encode(Slot::Opening { route, from }).is_none()
+        {
             return None;
         }
         // the identities 2 ..= num_ids, from the cursor round
@@ -216,6 +392,7 @@ impl MsiIds {
             let p = Place { hart, id };
             if self.slot(p) == Some(Slot::Free) {
                 self.set(p, Slot::Opening { route, from });
+                self.mark(p);
                 Self::count(&mut self.free, hart, false);
                 Self::count(&mut self.routes, hart, true);
                 let next = if id >= self.num_ids {
@@ -288,6 +465,7 @@ impl MsiIds {
                 self.set(f, Slot::Moved { route, to: p });
             } else {
                 self.set(f, Slot::Retiring { route, moved: true });
+                self.mark(f);
             }
             Self::count(&mut self.routes, f.hart, false);
         }
@@ -307,6 +485,7 @@ impl MsiIds {
             return None;
         };
         self.set(p, Slot::Retiring { route, moved: true });
+        self.mark(p);
         Some(route)
     }
 
@@ -325,6 +504,7 @@ impl MsiIds {
                         moved: false,
                     },
                 );
+                self.mark(p);
                 Ok(None)
             }
             Some(Slot::Opening { route, from }) => {
@@ -340,6 +520,7 @@ impl MsiIds {
                         moved: false,
                     },
                 );
+                self.mark(p);
                 Self::count(&mut self.routes, p.hart, false);
                 Ok(None)
             }
@@ -354,6 +535,7 @@ impl MsiIds {
                         moved: false,
                     },
                 );
+                self.mark(p);
                 Self::count(&mut self.routes, p.hart, false);
                 let cancelled = to.filter(|&t| {
                     self.slot(t)
@@ -370,6 +552,7 @@ impl MsiIds {
                             moved: false,
                         },
                     );
+                    self.mark(t);
                     Self::count(&mut self.routes, t.hart, false);
                 }
                 Ok(cancelled)

@@ -67,10 +67,13 @@ pub mod path {
     pub const MEMORY_WORKER: u16 = SYSCALLS + 18;
     /// The teardown worker (`deferred::TEARDOWN`, OLF3): a process's teardown after its last thread.
     pub const TEARDOWN_WORKER: u16 = SYSCALLS + 19;
+    /// A route change's second half on the identity's own hart (`aia::route_work`, ODV2): an identity opened or retired by the hart that owns its file, with the one `AIA` take for `opened` or
+    /// `retired` (and the source's lock inside it): the work a route change left for that hart, counted apart from the interrupt (`device_interrupt`) it ran beside.
+    pub const ROUTE_WORK: u16 = SYSCALLS + 20;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
 }
-const _: () = assert!(path::TEARDOWN_WORKER < path::OTHER_THREAD);
+const _: () = assert!(path::ROUTE_WORK < path::OTHER_THREAD);
 
 /// The path id of the kernel thread `name` (the label `thread::spawn` and its siblings were given).
 pub fn kthread_path(name: &str) -> u16 {
@@ -227,6 +230,7 @@ impl fmt::Display for PathName {
             path::DEVICE_WORKER => "device_worker",
             path::MEMORY_WORKER => "memory_worker",
             path::TEARDOWN_WORKER => "teardown_worker",
+            path::ROUTE_WORK => "route_work",
             path::OTHER_THREAD => "other_kernel_thread",
             _ => return write!(f, "path_{n}"),
         })

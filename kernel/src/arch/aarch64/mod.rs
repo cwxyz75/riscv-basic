@@ -65,7 +65,7 @@ pub mod aia {
     pub fn init_hart() {
         unimplemented!()
     }
-    pub fn enable(irq: u32) {
+    pub fn enable_if(irq: u32, still: impl Fn() -> bool) {
         unimplemented!()
     }
     pub fn reenable(irq: u32) {
@@ -81,7 +81,7 @@ pub mod aia {
     pub fn release(irq: u32) {
         unimplemented!()
     }
-    pub fn evacuate_locked(v: usize) -> Result<(), abi::status::Status> {
+    pub fn evacuate(v: usize) -> Result<(), abi::status::Status> {
         unimplemented!()
     }
     pub fn handle(fired: impl FnMut(u32) -> bool) -> bool {
@@ -113,7 +113,7 @@ pub mod iommu {
     pub fn stat(which: u64) -> u64 {
         unimplemented!()
     }
-    pub fn call(n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
+    pub fn call(cx: crate::user::DevCx<'_>, n: usize, a: [u64; 6]) -> Option<ksys::Reply> {
         unimplemented!()
     }
     pub fn closed(domain: u64) {
@@ -132,7 +132,17 @@ pub mod iommu {
     pub fn vector_closed(v: kcore::ipc::VectorRef) {
         unimplemented!()
     }
-    pub fn first_wait(h: u64) {
+    pub fn request_placement(v: kcore::ipc::VectorRef) {
+        unimplemented!()
+    }
+    pub fn interrupt_ack_vector(
+        objs: &mut kcore::ipc::Kobjs,
+        obj: kcore::object::ObjId,
+        v: kcore::ipc::VectorRef,
+    ) -> Result<u64, abi::status::Status> {
+        unimplemented!()
+    }
+    pub fn deliver_here_vector(v: kcore::ipc::VectorRef) -> Result<(), abi::status::Status> {
         unimplemented!()
     }
     pub fn settle_moves() {

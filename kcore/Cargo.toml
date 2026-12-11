@@ -22,6 +22,33 @@ fault-obs-stack-no-tag = []
 # ... and the port bind's check of the key in a take of its own before the one that makes the binding (`port_concurrency`, shuttle).
 fault-bind-check-apart = []
 fault-deferred-look-first = []
+# ODV3's negative controls: a source's creator that makes no claim and a burial that clears the word before it ends the route (`irqown_claim`, loom, must fail),
+# and a family's DMA share taken from a snapshot of the machine's total instead of one reservation (`dma_budget`, loom, must fail)
+fault-irqown-no-claim = []
+fault-dma-share-snapshot = []
+# ODV2's negative controls: a vector's notice in three takes of the object's lock (`iovec_notice_loom`, loom and shuttle, must fail), and a fault read's clear that
+# ignores a raise that came after its look at the ring (`iodomain_fault_seq` must fail)
+fault-notice-split-takes = []
+fault-fault-clear-plain = []
+# ODV2's model controls (the vectors' concurrency model, shuttle, must fail with each): readers of a route's file not counted (a destruction frees a file a
+# reader is still writing), a reader that does not switch a leaked vector's file off again after its operation, the grant's arm and fire in two takes of the
+# object's lock (`fault-attach-split-takes`); the placement word's model (`route_place_concurrency`) with `fault-place-check-outside` (the worker's check that its
+# request was not cancelled made outside the section of the move); the source requests (`wants_concurrency`) with `fault-wants-set-first`; the work loop
+# (`work_loop_concurrency`) with `fault-work-take-before-flag`; the identity words (`msiid_words_concurrency`) with `fault-idword-transient-free`
+fault-readers-uncounted = []
+# ODV4's negative control (`iodomain_cells`, loom, must fail with it): a fault's second hold (the domain's `IODOM`) stores the record without looking again at the
+# domain's state, so a record lands in the ring of a domain whose destruction began between the fault's two holds (P19)
+fault-fault-store-any-state = []
+fault-leak-no-recheck = []
+fault-attach-split-takes = []
+# ODV3 (P14 (ii)): `Vectors::attach` does not look at the object, and a dead one is attached (the close-between host test must fail with it)
+fault-attach-no-live-check = []
+fault-place-check-outside = []
+fault-wants-check-outside = []
+fault-claim-no-count = []
+fault-wants-set-first = []
+fault-work-take-before-flag = []
+fault-idword-transient-free = []
 fault-deferred-kick-lost = []
 fault-lift-plain-store = []
 fault-help-try-running = []

@@ -222,6 +222,44 @@ pub struct IrqObj {
     pub vector: Option<VectorRef>,
 }
 
+impl IrqObj {
+    /// A notice of IOMMU-SPEC 8.5 for this object's vector `v`, in the one take of the object's lock that holds all of it (ODV2, P5 (a); LA4 Q1): `file_op` is
+    /// the file protocol (`kcore::iovec::file_notice`), run only when the object is a vector interrupt of `v` that has not fired; when it took the pending
+    /// bit, the claim is counted and `fired` is set. Whether the object fired now (so INTERRUPT is asserted). Neither the check of the object, the file's
+    /// bits nor the fire may be split from the others: a split leaves the file's enable bit set while the object is fired (D5).
+    pub fn vector_notice(&mut self, v: VectorRef, file_op: impl FnOnce() -> bool) -> bool {
+        if self.vector != Some(v) || self.fired {
+            return false; // (not this vector's, or a stale notice: the bit is the acknowledgement's to take)
+        }
+        if !file_op() {
+            return false;
+        }
+        self.claims = self.claims.saturating_add(1);
+        self.fired = true;
+        true
+    }
+
+    /// The acknowledgement of this object's vector `v`, in one take of the object's lock (ODV2, P5 (a)): `BadState` unless it is a vector interrupt of `v`
+    /// that fired; `fired` is cleared, then `file_op` (the stray bits counted and the file armed: `kcore::iovec::file_arm`) runs, and when it took a bit the
+    /// object fires again at once. The claims so far, and whether it fired again (INTERRUPT is asserted then; else it is cleared).
+    pub fn vector_ack(
+        &mut self,
+        v: VectorRef,
+        file_op: impl FnOnce() -> bool,
+    ) -> Result<(u64, bool), Status> {
+        if self.vector != Some(v) || !self.fired {
+            return Err(Status::BadState);
+        }
+        self.fired = false;
+        let again = file_op();
+        if again {
+            self.claims = self.claims.saturating_add(1);
+            self.fired = true;
+        }
+        Ok((self.claims, again))
+    }
+}
+
 /// A vector object's name for its route: the slot of the kernel's vector table and its generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorRef {
@@ -280,6 +318,8 @@ pub struct IoDomainObj {
     pub domain: u64,
     pub job: JobId,
     pub fault: bool,
+    /// The number of the last fault record whose raise reached this object (`fault_added`): the sequence a clear of `fault` must not pass (ODV2, P11).
+    pub fault_seq: u64,
     /// `iodomain_destroy` was called (maps are BAD_STATE from then on; a second destroy does nothing).
     pub destroyed: bool,
     /// The domain's destruction is over, its vectors' identities retired and their charges credited (ODV1): TERMINATED, level-triggered, never cleared.
@@ -1237,7 +1277,7 @@ fn obj_settled<R>(
 }
 
 /// What a mutation that changed nothing answers (`Registry::with_pair_settled`): nothing is settled.
-fn refused<R>(out: R) -> Settled<R> {
+pub(crate) fn refused<R>(out: R) -> Settled<R> {
     Settled {
         out,
         changed: false,
@@ -4418,18 +4458,7 @@ pub fn interrupt_kind_of(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, Option<VectorRef>), Status> {
-    let (r, v) = resolve_with(
-        reg,
-        table,
-        h,
-        Some(abi::info::kind::INTERRUPT),
-        need,
-        |o| match o {
-            KObj::Interrupt(i) => Ok(i.vector),
-            _ => Err(Status::WrongType),
-        },
-    )?;
-    Ok((r.id, v?))
+    crate::ipc_dev::interrupt_kind_of_cells(&**reg.cells(), table, h, need)
 }
 
 /// The source of an interrupt object handle that carries `need`.
@@ -4439,18 +4468,7 @@ pub fn interrupt_of(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, u32), Status> {
-    let (r, irq) = resolve_with(
-        reg,
-        table,
-        h,
-        Some(abi::info::kind::INTERRUPT),
-        need,
-        |o| match o {
-            KObj::Interrupt(i) => Ok(i.irq),
-            _ => Err(Status::WrongType),
-        },
-    )?;
-    Ok((r.id, irq?))
+    crate::ipc_dev::interrupt_of_cells(&**reg.cells(), table, h, need)
 }
 
 /// The source fired: returns true if `obj` is a live interrupt object for `irq` that was not
@@ -4499,34 +4517,79 @@ pub fn interrupt_fire_owner(
 /// Acknowledge: BAD_STATE unless the source fired. Returns the source to unmask and the number
 /// of claims so far.
 pub fn interrupt_ack(reg: &mut Kobjs, obj: ObjId) -> Result<(u32, u64), Status> {
-    let mut r = Err(Status::BadHandle);
-    obj_settled(reg, obj, |o| {
-        let KObj::Interrupt(i) = o else {
-            return None;
-        };
-        if i.fired && i.vector.is_none() {
-            i.fired = false;
-            r = Ok((i.irq, i.claims));
-            Some(((), 0))
-        } else {
-            r = Err(Status::BadState);
-            None
-        }
-    });
-    r
+    crate::ipc_dev::interrupt_ack(&mut reg.view(), obj)
 }
 
 /// A message arrived for the vector object `obj` (a vector-routed interrupt, IOMMU-SPEC 8): count the claim and assert INTERRUPT (WOB3: each firing asserts).
 /// True if it was not already waiting for its ack; false for an object that is not a live vector interrupt (`kcore::iovec`).
 pub fn interrupt_vector_fire(reg: &mut Kobjs, obj: ObjId) -> bool {
-    obj_settled(reg, obj, |o| match o {
-        KObj::Interrupt(i) if i.vector.is_some() => {
+    interrupt_vector_fire_in(&mut reg.view(), obj)
+}
+
+/// [`interrupt_vector_fire`] over a view.
+pub fn interrupt_vector_fire_in(v: &mut View<'_, KObj>, obj: ObjId) -> bool {
+    v.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Interrupt(i)) if i.vector.is_some() => {
             i.claims = i.claims.saturating_add(1);
             let first = !i.fired;
             i.fired = true;
-            Some((first, signals::INTERRUPT))
+            Settled {
+                out: first,
+                changed: true,
+                asserted: signals::INTERRUPT,
+                arrived: None,
+            }
         }
-        _ => None,
+        _ => refused(false),
+    })
+    .unwrap_or(false)
+}
+
+/// The end of a vector's grant (ODV2, D5): the file is armed and a message that came before fires the object, in **one take** of the object's lock, so that a notice
+/// cannot come between the arm and the fire and leave the enable bit set while the object is fired. False if the object is not the interrupt object of `v`.
+pub fn interrupt_vector_arm(
+    reg: &mut Kobjs,
+    obj: ObjId,
+    v: VectorRef,
+    file_op: impl FnOnce() -> bool,
+) -> bool {
+    interrupt_vector_arm_in(&mut reg.view(), obj, v, file_op)
+}
+
+/// [`interrupt_vector_arm`] over a view.
+pub fn interrupt_vector_arm_in(
+    view: &mut View<'_, KObj>,
+    obj: ObjId,
+    v: VectorRef,
+    file_op: impl FnOnce() -> bool,
+) -> bool {
+    view.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Interrupt(i)) if i.vector == Some(v) => {
+            if i.fired {
+                // (not reached at a grant: the object is new. The file is armed all the same)
+                let _ = file_op();
+                return refused(false);
+            }
+            if file_op() {
+                i.claims = i.claims.saturating_add(1);
+                i.fired = true;
+                Settled {
+                    out: true,
+                    changed: true,
+                    asserted: signals::INTERRUPT,
+                    arrived: None,
+                }
+            } else {
+                // (armed, not fired: false, as before the view version)
+                Settled {
+                    out: false,
+                    changed: true,
+                    asserted: 0,
+                    arrived: None,
+                }
+            }
+        }
+        _ => refused(false),
     })
     .unwrap_or(false)
 }
@@ -4566,6 +4629,66 @@ pub fn interrupt_vector_clear(reg: &mut Kobjs, obj: ObjId) -> Result<(), Status>
     r
 }
 
+/// A message arrived on vector `vr`'s identity (the interrupt path, ODV2; no `OBJ0`, no handle table, nothing allocated): the object `obj` the route's word names,
+/// if it is a live interrupt object of that vector that has not fired, runs `file_op` (the file protocol of IOMMU-SPEC 8.5) and, when it took the pending bit,
+/// counts the claim, fires and asserts INTERRUPT: **one take of the object's own lock** ([`IrqObj::vector_notice`]). True when it fired now.
+pub fn interrupt_vector_notice(
+    v: &mut View<'_, KObj>,
+    obj: ObjId,
+    vr: VectorRef,
+    file_op: impl FnOnce() -> bool,
+) -> bool {
+    v.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Interrupt(i)) => {
+            if i.vector_notice(vr, file_op) {
+                Settled {
+                    out: true,
+                    changed: true,
+                    asserted: signals::INTERRUPT,
+                    arrived: None,
+                }
+            } else {
+                refused(false)
+            }
+        }
+        _ => refused(false),
+    })
+    .unwrap_or(false)
+}
+
+/// The acknowledgement of the vector object `obj` (route `vr`): one take of its lock over the check that it fired, the clear, `file_op` (the stray bits taken
+/// and counted, the file armed) and the fire again when that took a bit ([`IrqObj::vector_ack`]). The claims so far. `BadState` for an object that is not the
+/// vector's or that has not fired, `BadHandle` for one that is gone.
+pub fn interrupt_vector_ack(
+    v: &mut View<'_, KObj>,
+    obj: ObjId,
+    vr: VectorRef,
+    file_op: impl FnOnce() -> bool,
+) -> Result<u64, Status> {
+    v.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Interrupt(i)) => match i.vector_ack(vr, file_op) {
+            Ok((claims, again)) => Settled {
+                out: Ok(claims),
+                changed: true,
+                asserted: if again { signals::INTERRUPT } else { 0 },
+                arrived: None,
+            },
+            Err(e) => refused(Err(e)),
+        },
+        _ => refused(Err(Status::BadState)),
+    })
+    .unwrap_or(Err(Status::BadHandle))
+}
+
+/// The vector route of the interrupt object `obj` over a view (one take of its lock): `None` for a wired source, anything else or an object that is gone.
+pub fn interrupt_vector_in(v: &View<'_, KObj>, obj: ObjId) -> Option<VectorRef> {
+    v.with_obj(obj, |o| match o {
+        KObj::Interrupt(i) => i.vector,
+        _ => None,
+    })
+    .flatten()
+}
+
 /// A new device-domain object for store domain `domain`, paid for by `job` (whose use it takes: released by the object's cleanup), with a
 /// handle carrying `Rights::IODOMAIN` (IOMMU-SPEC 4.1). The object and the handle are charged to `q`'s job (the caller's).
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
@@ -4585,6 +4708,7 @@ pub fn iodomain_object_create_in(
             domain,
             job,
             fault: false,
+            fault_seq: 0,
             destroyed: false,
             terminated: false,
         }),
@@ -4595,52 +4719,55 @@ pub fn iodomain_object_create_in(
     Ok((h, obj))
 }
 
-/// The domain of a device-domain handle that carries `need`: (object, store domain, job).
+/// The domain of a device-domain handle that carries `need`: (object, store domain, job). (`ipc_dev::iodomain_of`'s cells.)
 pub fn iodomain_of(
     reg: &Registry<KObj>,
     table: &dyn Lookup,
     h: Handle,
     need: impl Into<Need<kind::Domain>>,
 ) -> Result<IoDomainRef, Status> {
-    let (r, d) = resolve_with(
-        reg,
-        table,
-        h,
-        Some(abi::info::kind::DEVICE_DOMAIN),
-        need.into().rights(),
-        |o| match o {
-            KObj::IoDomain(d) => Ok((d.domain, d.job, d.destroyed)),
-            _ => Err(Status::WrongType),
-        },
-    )?;
-    let (domain, job, destroyed) = d?;
-    Ok(IoDomainRef {
-        obj: r.id,
-        domain,
-        job,
-        destroyed,
-    })
+    crate::ipc_dev::iodomain_of_cells(&**reg.cells(), table, h, need)
 }
 
-/// Raise or clear DEVICE_FAULT on a device-domain object (the fault path and `iodomain_fault_read`); false if `obj` is not one.
-pub fn iodomain_set_fault(reg: &mut Kobjs, obj: ObjId, fault: bool) -> bool {
-    iodomain_fault(reg, obj, fault, false)
+impl IoDomainObj {
+    /// The fault record numbered `seq` was added to the domain's ring (P11): DEVICE_FAULT is raised, whether or not it was up, and `fault_seq` is at least `seq`
+    /// from now on. One take of the object's lock; the ring is not touched here.
+    pub fn fault_added(&mut self, seq: u64) {
+        self.fault_seq = self.fault_seq.max(seq);
+        self.fault = true;
+    }
+
+    /// A read of the ring that saw `seen` records ever added is done (P11): `more` records are left in it. Whether the flag changed. With `more`, DEVICE_FAULT
+    /// is up (not asserted: nothing new came). Without, it is cleared **unless a raise with a larger number came meanwhile**: that record was added after the
+    /// read's look at the ring, and its raise (before this call or after it) keeps or sets the flag. The other order, the clear then the raise, leaves the flag up
+    /// with the ring empty for a moment: the next read answers SHOULD_WAIT and clears it.
+    pub fn fault_read_done(&mut self, more: bool, seen: u64) -> bool {
+        let want = if more {
+            true
+        } else if cfg!(feature = "fault-fault-clear-plain") || self.fault_seq <= seen {
+            false
+        } else {
+            self.fault
+        };
+        core::mem::replace(&mut self.fault, want) != want
+    }
 }
 
-/// A fault record was added to the domain's ring: DEVICE_FAULT is raised and **asserted** (WOB3), whether or not it was up.
-pub fn iodomain_fault_added(reg: &mut Kobjs, obj: ObjId) -> bool {
-    iodomain_fault(reg, obj, true, true)
+/// A fault record numbered `seq` was added to the domain's ring (the fault-queue interrupt, and a create's tag section): DEVICE_FAULT is raised and **asserted**
+/// (WOB3), whether or not it was up, in one take of the object's lock through the view (no `OBJ0`). False if `obj` is not a device-domain object.
+pub fn iodomain_fault_added_in(v: &mut View<'_, KObj>, obj: ObjId, seq: u64) -> bool {
+    crate::ipc_dev::iodomain_fault_added(v, obj, seq)
 }
 
-fn iodomain_fault(reg: &mut Kobjs, obj: ObjId, fault: bool, assert: bool) -> bool {
-    obj_settled(reg, obj, |o| match o {
-        KObj::IoDomain(d) => {
-            d.fault = fault;
-            Some(((), if assert { signals::DEVICE_FAULT } else { 0 }))
-        }
-        _ => None,
-    })
-    .is_some()
+/// [`iodomain_fault_added_in`] on the registry itself (a section's, and the host tests').
+pub fn iodomain_fault_added(reg: &mut Kobjs, obj: ObjId, seq: u64) -> bool {
+    iodomain_fault_added_in(&mut reg.view(), obj, seq)
+}
+
+/// The read of a domain's ring that saw `seen` records ever added is done and `more` are left (`iodomain_fault_read`): DEVICE_FAULT follows, one take of the
+/// object's lock ([`IoDomainObj::fault_read_done`]). False if `obj` is not a device-domain object.
+pub fn iodomain_fault_read_done(reg: &mut Kobjs, obj: ObjId, more: bool, seen: u64) -> bool {
+    crate::ipc_dev::iodomain_fault_read_done(&mut reg.view(), obj, more, seen)
 }
 
 /// The domain's destruction is over (its records released, its tables freed, its vectors' identities retired and their charges credited): TERMINATED is raised
@@ -4676,19 +4803,12 @@ pub fn iodomain_terminated(reg: &mut Kobjs, obj: ObjId) -> bool {
 
 /// Mark a device-domain object destroyed (`iodomain_destroy`); true if it was not already.
 pub fn iodomain_mark_destroyed(reg: &mut Kobjs, obj: ObjId) -> bool {
-    with_iodomain(reg, obj, |d| !core::mem::replace(&mut d.destroyed, true)).unwrap_or(false)
+    crate::ipc_dev::iodomain_mark_destroyed(&mut reg.view(), obj)
 }
 
 /// Check that `h` is a root resource handle with MANAGE (the right to mint).
 pub fn resource_of(reg: &Registry<KObj>, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
-    resolve(
-        reg,
-        table,
-        h,
-        Some(abi::info::kind::RESOURCE),
-        Rights::MANAGE,
-    )
-    .map(|_| ())
+    crate::ipc_dev::resource_of_cells(&**reg.cells(), table, h)
 }
 
 pub fn vmo_object_create_in(
@@ -5731,17 +5851,7 @@ pub fn job_of(
     h: Handle,
     need: impl Into<Need<kind::Job>>,
 ) -> Result<JobId, Status> {
-    resolve_map(
-        reg,
-        table,
-        h,
-        Some(abi::info::kind::JOB),
-        need.into().rights(),
-        |o| match o {
-            KObj::Job(j) => Ok(j.id),
-            _ => Err(Status::WrongType),
-        },
-    )
+    crate::ipc_dev::job_of_cells(&**reg.cells(), table, h, need)
 }
 
 /// The job a creating call charges (AC4, SYSCALLS.md P5): 0 is the caller's own job `own`; any other value must be a job handle with MANAGE (BAD_HANDLE, WRONG_TYPE,
@@ -5752,11 +5862,7 @@ pub fn payer_of(
     own: JobId,
     value: u64,
 ) -> Result<JobId, Status> {
-    if value == 0 {
-        Ok(own)
-    } else {
-        job_of(reg, table, Handle(value), Rights::MANAGE)
-    }
+    crate::ipc_dev::payer_of_cells(&**reg.cells(), table, own, value)
 }
 
 /// A pager object (MM9) for pager `id`, whose request channel's kernel end is `end` (a handle in the kernel's table, which the object keeps: OSP5 item
