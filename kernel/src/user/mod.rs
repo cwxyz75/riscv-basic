@@ -200,6 +200,25 @@ impl ksys::Owners for Index {
     }
 }
 
+/// The other processes as a memory call reads them with no `OBJ0` (OMM3, PT2): each answer an epoch read of the process's header (its job is immutable), or a
+/// walker's share of its cell.
+impl ksys::Procs for Index {
+    fn job_of(&self, pid: u64) -> Option<JobId> {
+        // (a pin with interrupts off for its length; a pin is no lock and is in no order: the stranger look asks this inside a family's lock, P5)
+        let was = irq::save_and_disable();
+        let job = {
+            let pin = klock::kdomain::pin();
+            proc_head(pid, &pin).map(|h| h.job())
+        };
+        irq::restore(was);
+        job
+    }
+
+    fn space_of(&self, pid: u64) -> Option<alloc::sync::Arc<klock::aslock::AsCell>> {
+        proc_space(pid)
+    }
+}
+
 /// The process of the calling thread, with **no lock** (OSP5 item 3): the hart's publication when it answers (`current_pid`), else the thread's own
 /// record (`thread::user_binding`: the process its last return to user mode ran, which never changes for a thread; no lock at all since TTB1: the thread's own record through the hart). `None`:
 /// a kernel thread, or a user thread that has never returned to user mode (it has made no call and taken no fault). Like `current_pid`, it still

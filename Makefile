@@ -108,6 +108,7 @@ OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
 OS_NOCBZE_ELF := target/os-fault-cbze/$(KERNEL_TARGET)/debug/kernel
 OS_NOTHREADEND_ELF := target/os-fault-thread-end/$(KERNEL_TARGET)/debug/kernel
 OS_NOREGSECTION_ELF := target/os-fault-registry-section/$(KERNEL_TARGET)/debug/kernel
+OS_OMM3LOCKED_ELF := target/os-fault-omm3-resolve-locked/$(KERNEL_TARGET)/debug/kernel
 OS_NOREGWAIT_ELF := target/os-fault-registry-wait-section/$(KERNEL_TARGET)/debug/kernel
 OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
 OS_AIAREADLOCKED_ELF := target/os-fault-aia-read-locked/$(KERNEL_TARGET)/debug/kernel
@@ -806,6 +807,9 @@ os-boot-test-smp-neg: kernel os-interactive
 	# ORG4: one converted call (`object_signals`) routed back through the object lock's section: the takes of `OBJ0` on it rise above zero
 	cd kernel && cargo build --features fault-registry-section --target-dir ../target/os-fault-registry-section
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGSECTION_ELF) registry_calls_take_no_global_lock
+	# OMM3: `process_map`'s pinned resolve run under the object lock again: the takes of `OBJ0` on `PROCESS_MAP` rise above zero
+	cd kernel && cargo build --features fault-omm3-resolve-locked --target-dir ../target/os-fault-omm3-resolve-locked
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_OMM3LOCKED_ELF) memory_calls_take_no_obj0
 	# ORG4 (review): the full path's sleeps (`sleep_on_object`, `port_block`) take the section again: the first waits of the suite's threads then take `OBJ0` on `OBJECT_WAIT` and `PORT_WAIT_MANY`
 	cd kernel && cargo build --features fault-registry-wait-section --target-dir ../target/os-fault-registry-wait-section
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGWAIT_ELF) registry_calls_take_no_global_lock

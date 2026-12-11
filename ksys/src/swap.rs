@@ -19,7 +19,7 @@
 //! `kcore::swap`'s, read with no lock. A family's `VMO` is taken under an area's `OBJ` (the stage, a read's begin and answer: SCHED-SMP-SPEC amendment
 //! 2026-12-08 (l)); nothing here is under `OBJ0`.
 
-use crate::pager::{pager_flush, Env, PagerRef};
+use crate::pager::{pager_flush, Caller, Env, PagerRef};
 use crate::proc::{visit_owner, Machine, PCtx, Shoot};
 use crate::reclaim::{Picked, Step};
 use crate::UserState;
@@ -57,7 +57,7 @@ pub fn swap_attach<M: PhysMem, E: Env + ?Sized>(
     me: u64,
     a: [u64; 6],
 ) -> Result<(), Status> {
-    let at = swap_attach_check(us, mem, me, a)?;
+    let at = swap_attach_check(Caller::of(us, me)?, mem, a)?;
     mem.end();
     swap_attach_finish(env, mem, at)
 }
@@ -65,13 +65,12 @@ pub fn swap_attach<M: PhysMem, E: Env + ?Sized>(
 /// `swap_attach`'s handles and arguments (the call's section of handles; the pager's state, the areas' table and the window are looked at with no section
 /// open, `swap_attach_finish`, in that order: SYSCALLS.md's).
 pub fn swap_attach_check<M: PhysMem>(
-    us: &mut UserState,
+    caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     a: [u64; 6],
 ) -> Result<Attach, Status> {
     let _ = mem; // (the call's memory section: unused since the window is pinned with none open, after the pager's checks)
-    let (pager, vmo, pages, slots, scope) = attach_args(us, me, &a)?;
+    let (pager, vmo, pages, slots, scope) = attach_args(caller, &a)?;
     Ok(Attach {
         pager,
         vmo,
@@ -238,17 +237,13 @@ fn attach_put<M: PhysMem, E: Env + ?Sized>(
 
 /// `swap_attach`'s scope job (0: none), by its handle. A frame of its own (KT13).
 #[inline(never)]
-fn attach_scope(
-    us: &UserState,
-    caller: &crate::Process,
-    h: u64,
-) -> Result<Option<kcore::job::JobId>, Status> {
+fn attach_scope(caller: Caller<'_>, h: u64) -> Result<Option<kcore::job::JobId>, Status> {
     if h == 0 {
         return Ok(None);
     }
     Ok(Some(ipc::job_of(
-        &us.reg,
-        &caller.handles,
+        caller.reg,
+        caller.handles,
         Handle(h),
         JobRights::SET_LIMITS,
     )?))
@@ -256,9 +251,9 @@ fn attach_scope(
 
 /// `swap_attach`'s swap resource and pager. A frame of its own (KT13).
 #[inline(never)]
-fn attach_pager(us: &UserState, caller: &crate::Process, a: &[u64; 6]) -> Result<PagerRef, Status> {
-    ipc::swap_of(&us.reg, &caller.handles, Handle(a[0]))?;
-    let (id, obj) = ipc::pager_ref_of(&us.reg, &caller.handles, Handle(a[1]), Rights::MANAGE)?;
+fn attach_pager(caller: Caller<'_>, a: &[u64; 6]) -> Result<PagerRef, Status> {
+    ipc::swap_of(caller.reg, caller.handles, Handle(a[0]))?;
+    let (id, obj) = ipc::pager_ref_of(caller.reg, caller.handles, Handle(a[1]), Rights::MANAGE)?;
     Ok(PagerRef { id, obj })
 }
 
@@ -266,19 +261,17 @@ fn attach_pager(us: &UserState, caller: &crate::Process, a: &[u64; 6]) -> Result
 #[allow(clippy::type_complexity)]
 #[inline(never)]
 fn attach_args(
-    us: &UserState,
-    me: u64,
+    caller: Caller<'_>,
     a: &[u64; 6],
 ) -> Result<(PagerRef, u64, u64, u64, Option<kcore::job::JobId>), Status> {
-    let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let pager = attach_pager(us, caller, a)?;
+    let pager = attach_pager(caller, a)?;
     let vmo = ipc::vmo_of(
-        &us.reg,
-        &caller.handles,
+        caller.reg,
+        caller.handles,
         Handle(a[2]),
         Rights(Rights::READ.0 | Rights::WRITE.0),
     )?;
-    let scope = attach_scope(us, caller, a[5])?;
+    let scope = attach_scope(caller, a[5])?;
     let (pages, slots) = (a[3], a[4]);
     if pages == 0 || pages > abi::swap::WINDOW_MAX || slots == 0 || slots > abi::swap::SLOTS_MAX {
         return Err(Status::InvalidArgs);
@@ -354,12 +347,10 @@ fn unpin_all<M: PhysMem>(mem: &mut dyn MemAccess<M>, frames: &[Pfn]) {
 /// `swap_done(pager, index, status)`'s handle and status, in the call's section of handles: the pager, the window page and the status.
 #[allow(clippy::type_complexity)]
 pub fn swap_done_check(
-    us: &UserState,
-    me: u64,
+    caller: Caller<'_>,
     a: [u64; 6],
 ) -> Result<(PagerRef, usize, Result<Status, Status>), Status> {
-    let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let (id, obj) = ipc::pager_ref_of(&us.reg, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
+    let (id, obj) = ipc::pager_ref_of(caller.reg, caller.handles, Handle(a[0]), Rights::MANAGE)?;
     let idx = usize::try_from(a[1]).map_err(|_| Status::InvalidArgs);
     // (a status the waiter can act on: as `pager_fail`'s, not one of the codes that mean "try again" or "stopped by the caller")
     let status = i32::try_from(a[2] as i64)
@@ -381,7 +372,7 @@ pub fn swap_done<M: PhysMem, E: Env + ?Sized>(
     me: u64,
     a: [u64; 6],
 ) -> Result<(), Status> {
-    let (pager, idx, status) = swap_done_check(us, me, a)?;
+    let (pager, idx, status) = swap_done_check(Caller::of(us, me)?, a)?;
     mem.end();
     swap_answer(env, mem, pager, idx, status)
 }

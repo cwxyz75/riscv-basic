@@ -51,13 +51,14 @@ impl TableLocks {
         }
     }
 
-    /// The table of a process whose record the caller has in hand (`cell` is its `handles`): `one` without a second look in the process table. The object
-    /// lock is held, and no `AS` or the ledger's gate. Allocates nothing.
+    /// The table of a process whose record the caller has in hand (`cell` is its `handles`), or the caller's own (a call's context, `call::CallCx`): `one` without a
+    /// look in the process table. No `AS` or the ledger's gate is held. Allocates nothing.
     #[track_caller]
     pub(super) fn of_cell(cell: &klock::htcell::HtCell) -> TableLocks {
         TableLocks {
-            // SAFETY: as `hold`: the cell is a process's, inside its record in the process table, which stays there while the object lock is held by
-            // this call (the caller's), and the call holds the lock for as long as it holds this.
+            // SAFETY: the cell is a process's, inside its record: on the legacy path the record stays in the process table while the object lock is held by
+            // this call, which holds it for as long as it holds this; on a path with no object lock (ORG4's `CallCx`, the memory calls since OMM3) the cell is
+            // the caller's own, found through its process's header, and a process is torn down only after its last thread has ended, so it outlives the call.
             first: Some(unsafe { cell.hold() }),
             second: None,
         }

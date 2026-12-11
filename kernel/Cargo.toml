@@ -64,6 +64,9 @@ fault-census-no-thread-end = []
 # ODV1: `cow_sync` runs the device unit at the call's tail again (the work that moved to the device worker), so `device_teardown_is_off_other_calls` must fail (`make os-boot-test-smp-neg`, soak tier).
 # ORG4: `object_signals` is routed back through the object lock's section, so the suite's `registry_calls_take_no_global_lock` must fail (`make os-boot-test-smp-neg`, soak tier).
 fault-registry-section = []
+# OMM3: the pinned resolve of `process_map`'s plan (`calls::map_plan`) is wrapped in the object lock's section again, so the suite's `memory_calls_take_no_obj0` must fail on
+# `PROCESS_MAP` (`make os-boot-test-smp-neg`, soak tier).
+fault-omm3-resolve-locked = []
 # ORG4 (review): the full path's sleeps (`waits::sleep_on_object`, `port_block`) take the object lock's section again, so the suite's `registry_calls_take_no_global_lock` must fail on the first waits of its threads (`make os-boot-test-smp-neg`, soak tier).
 fault-registry-wait-section = []
 fault-deferred-on-tail = []

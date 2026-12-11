@@ -149,6 +149,87 @@ impl<M: PhysMem, X: Machine> PCtx<'_, M, X> {
     }
 }
 
+/// A memory call's context with **no `OBJ0`** (OMM3): the caller as its process's header gives it (its handle table, its job: `user::CallCx` in the kernel),
+/// the other processes through [`crate::Procs`] (their header, read with no lock), the registry with the call's own section, the address spaces the
+/// section holds, the memory and the machine. No process record is read: a target's end is its cell's `ending()` ([`crate::Spaces::ending`]).
+pub struct CallCtx<'a, M: PhysMem, X: Machine> {
+    /// The registry with the call's section: the handles' lookups (over its slot cells, no lock: OD276) and the objects the call makes.
+    pub objs: Kobjs<'a>,
+    /// The caller's handle table (`None`: the caller is not in the process table, and every call that needs it is BAD_STATE).
+    pub handles: Option<&'a klock::htcell::HtCell>,
+    /// The other processes: presence, job, space.
+    pub procs: &'a dyn crate::Procs,
+    /// The calling process.
+    pub pid: u64,
+    /// The caller's job.
+    pub job: JobId,
+    /// The address spaces the section holds (`crate::call_spaces_with` names them).
+    pub spaces: &'a mut crate::Spaces,
+    /// The VMOs (a family at a time), the job ledger and the frames.
+    pub mem: &'a mut dyn MemAccess<M>,
+    pub machine: &'a mut X,
+}
+
+impl<'a, M: PhysMem, X: Machine> CallCtx<'a, M, X> {
+    /// The memory section and the address spaces let go (as `PCtx::end`).
+    pub fn end(&mut self) {
+        self.mem.end();
+        self.spaces.release();
+    }
+
+    /// The caller's handle table, or BAD_STATE (the caller is not in the process table).
+    pub fn caller(&self) -> Result<&'a klock::htcell::HtCell, Status> {
+        self.handles.ok_or(Status::BadState)
+    }
+}
+
+/// What a memory call's entry points take (OMM3): a [`CallCtx`] (the kernel's, with no `OBJ0`), or a [`PCtx`] made into one (the host tests' worlds and the
+/// legacy dispatcher, `proc_call`).
+pub trait AsCall<M: PhysMem, X: Machine> {
+    /// The call's context, borrowed.
+    fn call(&mut self) -> CallCtx<'_, M, X>;
+}
+
+impl<M: PhysMem, X: Machine> AsCall<M, X> for CallCtx<'_, M, X> {
+    fn call(&mut self) -> CallCtx<'_, M, X> {
+        CallCtx {
+            objs: self.objs.reborrow(),
+            handles: self.handles,
+            procs: self.procs,
+            pid: self.pid,
+            job: self.job,
+            spaces: &mut *self.spaces,
+            mem: &mut *self.mem,
+            machine: &mut *self.machine,
+        }
+    }
+}
+
+impl<M: PhysMem, X: Machine> AsCall<M, X> for PCtx<'_, M, X> {
+    fn call(&mut self) -> CallCtx<'_, M, X> {
+        let PCtx {
+            objs,
+            procs,
+            spaces,
+            me,
+            mem,
+            machine,
+        } = self;
+        let procs: &crate::ProcTable = procs;
+        let caller = procs.get(me);
+        CallCtx {
+            objs: objs.reborrow(),
+            handles: caller.map(|p| &*p.handles),
+            job: caller.map_or(JobId::ROOT, |p| p.job),
+            procs,
+            pid: *me,
+            spaces,
+            mem: &mut **mem,
+            machine: &mut **machine,
+        }
+    }
+}
+
 /// Shards of the process table per hart (OSP5 item 3, OD316: at least four; the count is rounded up to a power of two).
 pub const PROC_SHARDS_PER_HART: usize = 4;
 
@@ -542,17 +623,18 @@ fn range_window(
 /// `Ok(None)`: nothing to take away (a growth, or an empty range); otherwise the steps follow (`vmo_range_step` until it says done, then
 /// `Vmos::range_end`, whatever the steps answered).
 pub fn vmo_range_begin<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     n: usize,
     a: [u64; 6],
 ) -> Result<Option<RangeCall>, Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
+    let caller = c.caller()?;
     // (T326, OD241: WRITE says the contents may change, RESIZE that the size and the committed pages may: a file server's writable handle has the first
     // and never the second)
     let need = VmoRights::RESIZE | Rights::WRITE;
-    let id = ipc::vmo_of(&c.objs, &caller.handles, Handle(a[0]), need)?;
+    let id = ipc::vmo_of(&c.objs, caller, Handle(a[0]), need)?;
     let f = c.mem.fam(id);
     let (first, count, new_size) = range_window(f.vmos, id, n, &a)?;
     // (a VMO with children may grow, since a child's window was fixed when it was made and a growth adds nothing to it, but not shrink, since a child
@@ -566,7 +648,7 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
 /// `vmo_range_begin`'s last part: the check of strangers' mappings and the store's `range_begin`. A frame of its own (KT13).
 #[inline(never)]
 fn range_start<M: PhysMem>(
-    procs: &ProcTable,
+    procs: &dyn crate::Procs,
     f: kcore::vmofam::Sec<'_, M>,
     id: u64,
     (first, count): (u64, u64),
@@ -599,7 +681,7 @@ fn range_start<M: PhysMem>(
 /// own job may take pages back; a stranger's mapping stops the call. A frame of its own (KT13).
 #[inline(never)]
 fn range_strangers(
-    procs: &ProcTable,
+    procs: &dyn crate::Procs,
     vmos: &mut Vmos,
     id: u64,
     (first, count): (u64, u64),
@@ -618,7 +700,7 @@ fn range_strangers(
 /// `job` maps pages of the window; **RETRY when the look's budget ended** (nothing has changed: the look is kept in the VMO's family and the call made
 /// again goes on from it, as a call that a walk held off is). The family's small cases are answered in the one look.
 pub(crate) fn stranger_verdict(
-    procs: &ProcTable,
+    procs: &dyn crate::Procs,
     vmos: &mut Vmos,
     id: u64,
     (first, pages): (u64, u64),
@@ -630,7 +712,9 @@ pub(crate) fn stranger_verdict(
         pages,
         job,
     };
-    match vmos.strangers_check(&key, &|o| procs.get(&o).map(|p| p.job)) {
+    // (P5, OMM3: each owner's job from its process's header, an epoch read with no lock, inside the family's lock: a pin is no lock and is in no order. A
+    // process gone meanwhile maps nothing now, PT2: skipped)
+    match vmos.strangers_check(&key, &|o| procs.job_of(o)) {
         kcore::aspace::Strangers::Found => Err(Status::BadState),
         kcore::aspace::Strangers::Clear => Ok(()),
         kcore::aspace::Strangers::More => Err(Status::Retry),
@@ -683,12 +767,12 @@ impl RangeBatch {
 }
 
 /// A: take the next batch out of the VMO's index into `b` (whatever it held before is replaced). Needs the memory locks only.
-pub fn vmo_range_take<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+pub fn vmo_range_take<M: PhysMem>(
+    c: &mut impl crate::WithMem<M>,
     call: RangeCall,
     b: &mut RangeBatch,
 ) -> Result<(), Status> {
-    let f = c.mem.fam(call.id);
+    let f = c.mem_mut().fam(call.id);
     let (vmos, jobs, mm) = (f.vmos, f.jobs, &*f.mm);
     b.clear();
     // (T323: a page whose frame is pinned stays: the pin is another's claim on it)
@@ -704,27 +788,32 @@ pub fn vmo_range_take<M: PhysMem, X: Machine>(
 
 /// The next step of the batch's walk: a space (and node) that maps some of the batch's span, in the VMO or a node below it; `NotYet` (the step's budget
 /// is spent: the caller lets go, passes a switch point and asks again, KW1); or `Done`.
-pub fn vmo_range_next_owner<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+pub fn vmo_range_next_owner<M: PhysMem>(
+    c: &mut impl crate::WithMem<M>,
     call: RangeCall,
     batch: &mut RangeBatch,
 ) -> WalkStep {
-    batch.walk.next(c.mem.fam(call.id).vmos)
+    batch.walk.next(c.mem_mut().fam(call.id).vmos)
 }
 
 /// B: clear the batch's span in the address space of process `visit.owner` (the caller holds it, and no other), in the node the visit names.
 pub fn vmo_range_unmap_owner<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     n: usize,
     batch: &mut RangeBatch,
     visit: Visit,
 ) {
+    let c = &mut c.call();
     let (first, count) = visit.span();
     // (the translations go from every hart before the locks drop (SMP5): a sibling that faults the page in meanwhile must not leave another hart
     // writing the frame this clear took away)
-    let cleared = visit_owner(c, &visit, Shoot::Call(n), |a, mm| {
-        a.unmap_vmo_pages(mm, visit.node, first, count)
-    });
+    let cleared = visit_in(
+        (c.procs, &mut *c.spaces),
+        &mut *c.mem,
+        &mut *c.machine,
+        (&visit, Shoot::Call(n)),
+        |a, mm| a.unmap_vmo_pages(mm, visit.node, first, count),
+    );
     batch.cleared = batch.cleared.saturating_add(cleared);
 }
 
@@ -750,11 +839,12 @@ pub fn vmo_range_unmap_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
 /// B whole: every space the batch's walk visits, one after another (the host tests, where nothing runs between the visits). A frame of its own (KT13).
 #[inline(never)]
 pub fn vmo_range_unmap_all<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     n: usize,
     call: RangeCall,
     batch: &mut RangeBatch,
 ) {
+    let c = &mut c.call();
     loop {
         match vmo_range_next_owner(c, call, batch) {
             WalkStep::Visit(v) => vmo_range_unmap_owner(c, n, batch, v),
@@ -824,14 +914,14 @@ pub fn visit_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
 
 /// C: the VMO gives the frames back (B shot the translations down in each section, so no hart caches one: TLB2). Returns
 /// the status the take stopped with, if any.
-pub fn vmo_range_finish<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+pub fn vmo_range_finish<M: PhysMem>(
+    c: &mut impl crate::WithMem<M>,
     n: usize,
     call: RangeCall,
     batch: &mut RangeBatch,
 ) -> Result<bool, Status> {
     let _ = n;
-    let f = c.mem.fam(call.id);
+    let f = c.mem_mut().fam(call.id);
     let got = batch.frames.get(..batch.n).unwrap_or(&[]);
     f.vmos.range_free(f.mm, got);
     match batch.err {
@@ -842,10 +932,11 @@ pub fn vmo_range_finish<M: PhysMem, X: Machine>(
 
 /// One whole step (the host tests, where nothing runs between its parts).
 pub fn vmo_range_step<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     n: usize,
     call: RangeCall,
 ) -> Result<bool, Status> {
+    let c = &mut c.call();
     let mut batch = RangeBatch::EMPTY;
     vmo_range_take(c, call, &mut batch)?;
     vmo_range_unmap_all(c, n, call, &mut batch);
@@ -854,7 +945,12 @@ pub fn vmo_range_step<M: PhysMem, X: Machine>(
 
 /// `vmo_decommit` / `vmo_set_size` without a switch point between the steps (the host tests, where nothing else runs).
 #[inline(never)] // (KT13: its batch and cursors would otherwise sit in the frame of `proc_call`, and so on the stack of every call)
-fn vmo_range_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, n: usize, a: [u64; 6]) -> Reply {
+fn vmo_range_all<M: PhysMem, X: Machine>(
+    c: &mut impl AsCall<M, X>,
+    n: usize,
+    a: [u64; 6],
+) -> Reply {
+    let c = &mut c.call();
     let call = match vmo_range_begin(c, n, a) {
         Ok(Some(call)) => call,
         Ok(None) => return Ok((None, None)),
@@ -891,44 +987,52 @@ pub const UNMAP_STEP_PTES: u64 = 64;
 /// The process a call on `a0` (a process handle with MAP_INTO) acts on: its id. A frame of its own (KT13).
 fn map_target(
     objs: &kcore::ipc::Kobjs,
-    procs: &ProcTable,
-    me: u64,
+    handles: Option<&klock::htcell::HtCell>,
     a0: u64,
 ) -> Result<u64, Status> {
-    target_with(objs, procs, me, a0, ProcessRights::MAP_INTO)
+    target_with(objs, handles, a0, ProcessRights::MAP_INTO)
 }
 
 /// The process the caller's handle `a0` names, which must carry `rights`: its id. A frame of its own (KT13).
 #[inline(never)]
 fn target_with(
     objs: &kcore::ipc::Kobjs,
-    procs: &ProcTable,
-    me: u64,
+    handles: Option<&klock::htcell::HtCell>,
     a0: u64,
     rights: impl Into<Need<kind::Process>>,
 ) -> Result<u64, Status> {
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, tpid, _, _) = ipc::process_of(objs, &caller.handles, Handle(a0), rights)?;
+    let caller = handles.ok_or(Status::BadState)?;
+    let (_, tpid, _, _) = ipc::process_of(objs, caller, Handle(a0), rights)?;
     Ok(tpid)
+}
+
+/// Is process `tpid` in the table, its space one the section names, and not ending (P3, OMM3: its cell's `ending()`, read with no lock; a kill or an exit marks
+/// it before anything of the teardown)? BAD_STATE otherwise: a target that is gone or ending leaves its regions to its teardown. A frame of its own (KT13).
+#[inline(never)]
+fn target_live(procs: &dyn crate::Procs, spaces: &crate::Spaces, tpid: u64) -> Result<(), Status> {
+    if !procs.present(tpid) || spaces.ending(tpid).is_none_or(|e| e != 0) {
+        return Err(Status::BadState);
+    }
+    Ok(())
 }
 
 /// The target of an unmap or a protect, before its regions change: its space takes its job's region limit (PL8), and a process that is ending is
 /// BAD_STATE. A frame of its own (KT13).
 #[inline(never)]
 fn ready_target(
-    procs: &ProcTable,
+    procs: &dyn crate::Procs,
     spaces: &mut crate::Spaces,
     jobs: &mut dyn JobsAt,
     tpid: u64,
 ) -> Result<(), Status> {
-    let target = procs.get(&tpid).ok_or(Status::BadState)?;
-    spaces
-        .get_mut(tpid)
-        .set_region_limit(jobs.at(|j| j.region_limit(target.job)));
-    if target.exit_code.is_some() || target.killed.is_some() {
+    let job = procs.job_of(tpid).ok_or(Status::BadState)?;
+    if !spaces.holds(tpid) {
         return Err(Status::BadState);
     }
-    Ok(())
+    spaces
+        .get_mut(tpid)
+        .set_region_limit(jobs.at(|j| j.region_limit(job)));
+    target_live(procs, spaces, tpid)
 }
 
 /// The marking of `[start, start + len)` dying (`process_unmap`'s range form), the records of the halves a split makes charged before anything changes
@@ -959,14 +1063,15 @@ fn unmap_range_begin<M: PhysMem>(
 /// `process_unmap`, first part: resolve and check the arguments, split the regions at the edges and mark the ones inside dying. Every failure is
 /// here, before the first page goes.
 pub fn process_unmap_begin<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     a: [u64; 6],
 ) -> Result<UnmapCall, Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let tpid = map_target(&c.objs, c.procs, c.me, a[0])?;
+    let tpid = map_target(&c.objs, c.handles, a[0])?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
-    let PCtx { mem, spaces, .. } = c;
+    let CallCtx { mem, spaces, .. } = c;
     let space = spaces.get_mut(tpid);
     // length 0: the region that starts at `vaddr`, whole (the original call). Otherwise (MM7) every page of `[vaddr, vaddr + length)`:
     // holes are fine, regions are split at the edges.
@@ -999,22 +1104,20 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
 /// went (a VMO's last frees its frames: only after the shootdown, TLB2, as the step lets each family's lock and the frame database's go as it
 /// moves on), and say whether the call is done. A target that is gone or ending leaves its dying regions to its teardown.
 pub fn process_unmap_step<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     call: UnmapCall,
 ) -> Result<bool, Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let PCtx {
+    let CallCtx {
         procs,
         mem,
         machine,
         spaces,
         ..
     } = c;
-    let target = procs.get(&call.tpid).ok_or(Status::BadState)?;
-    if target.exit_code.is_some() || target.killed.is_some() {
-        return Err(Status::BadState);
-    }
+    target_live(*procs, spaces, call.tpid)?;
     let (cell, space) = spaces.parts(call.tpid);
     let mut gone = kcore::aspace::Gone::new();
     let (done, cleared) = space.unmap_step_in(
@@ -1042,21 +1145,21 @@ pub const TABLE_CHUNK_PAGES: u64 = if cfg!(miri) { 512 * 2 } else { 512 * 64 };
 /// keeping the tables of what stays). `cursor` starts at `call.start`; the range is done when it reaches `call.end` (returns true). The records of
 /// regions that went are given back at the first slice. A target that is gone has nothing to credit.
 pub fn process_unmap_end_step<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     call: UnmapCall,
     cursor: &mut u64,
 ) -> bool {
-    let PCtx {
+    let c = &mut c.call();
+    let CallCtx {
         procs,
         machine,
         mem,
         spaces,
         ..
     } = c;
-    let Some(target) = procs.get(&call.tpid) else {
+    let Some(job) = procs.job_of(call.tpid).filter(|_| spaces.holds(call.tpid)) else {
         return true;
     };
-    let job = target.job;
     // (the target's space before the ledger and the frames: `AS` comes first, OSP4 part 2)
     spaces.hold_before(&mut **mem);
     let (jobs, mm) = mem.jobs_mm();
@@ -1076,7 +1179,8 @@ pub fn process_unmap_end_step<M: PhysMem, X: Machine>(
 }
 
 /// `process_unmap_end_step` run to the end (the host tests, and a call that has no switch point to take).
-pub fn process_unmap_end<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, call: UnmapCall) {
+pub fn process_unmap_end<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>, call: UnmapCall) {
+    let c = &mut c.call();
     let mut cursor = call.start;
     while !process_unmap_end_step(c, call, &mut cursor) {}
 }
@@ -1102,11 +1206,11 @@ pub struct TablePlan {
 /// `tables_prepare` for `process_clone_region`: the plan if the region is large and the call will get as far as mapping it. A frame of its own (KT13).
 #[inline(never)]
 fn clone_plan<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     a: &[u64; 6],
     snapshot: bool,
 ) -> Option<TablePlan> {
-    match clone_check(&c.objs, c.procs, c.spaces, &mut *c.mem, (c.me, a), snapshot) {
+    match clone_check(c, a, snapshot) {
         Ok(cl) if cl.region.pages > TABLE_CHUNK_PAGES => Some(TablePlan {
             tpid: cl.tpid,
             job: cl.target_job,
@@ -1133,10 +1237,11 @@ fn clone_plan<M: PhysMem, X: Machine>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the lengths were checked against the user limit by the checks run here
 #[inline(never)]
 pub fn tables_prepare<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     n: usize,
     a: &mut [u64; 6],
 ) -> Result<Option<TablePlan>, Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
     if n == nr::PROCESS_CLONE_REGION {
@@ -1156,7 +1261,7 @@ pub fn tables_prepare<M: PhysMem, X: Machine>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `tables_prepare`
 #[inline(never)]
 fn map_plan<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     a: &mut [u64; 6],
 ) -> Result<Option<TablePlan>, Status> {
     let Some((tpid, anywhere, large)) = map_plan_check(c, a) else {
@@ -1166,13 +1271,13 @@ fn map_plan<M: PhysMem, X: Machine>(
     if pages <= TABLE_CHUNK_PAGES {
         return Ok(None);
     }
-    let PCtx {
+    let CallCtx {
         procs,
         machine,
         spaces,
         ..
     } = c;
-    let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    let target_job = procs.job_of(tpid).ok_or(Status::BadState)?;
     let start = if anywhere {
         map_place(
             spaces.get(tpid),
@@ -1189,7 +1294,7 @@ fn map_plan<M: PhysMem, X: Machine>(
     }
     Ok(Some(TablePlan {
         tpid,
-        job: target.job,
+        job: target_job,
         start,
         pages,
         done: 0,
@@ -1203,10 +1308,10 @@ fn map_plan<M: PhysMem, X: Machine>(
 /// call refuses it, or makes it). A frame of its own (KT13).
 #[inline(never)]
 fn map_plan_check<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     a: &[u64; 6],
 ) -> Option<(u64, bool, bool)> {
-    let (tpid, vid, _, _, _) = map_handles(&c.objs, c.procs, c.me, a).ok()?;
+    let (tpid, vid, _, _, _) = map_handles(&c.objs, (c.handles, c.job), a).ok()?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid).ok()?;
     let vmos = c.mem.fam(vid).vmos;
     let (anywhere, _) = map_flags(vmos, vid, a).ok()?;
@@ -1217,15 +1322,16 @@ fn map_plan_check<M: PhysMem, X: Machine>(
 /// (NO_MEMORY), or the target is gone; the caller undoes what is built with `tables_undo_step`.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= pages, and the range was checked against the user limit
 pub fn tables_step<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     plan: &mut TablePlan,
 ) -> Result<bool, Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let PCtx {
+    let CallCtx {
         procs, mem, spaces, ..
     } = c;
-    if !procs.contains_key(&plan.tpid) {
+    if !procs.present(plan.tpid) || !spaces.holds(plan.tpid) {
         return Err(Status::BadState);
     }
     // (the target's space before the ledger and the frames: `AS` comes first)
@@ -1258,18 +1364,20 @@ pub fn tables_step<M: PhysMem, X: Machine>(
 /// call's handle no longer names the process the plan built for (closed or replaced while the locks were let go: the section holds the spaces the handles name
 /// now, `call_spaces`, and the next plan answers the handle's error). The caller then gives the slices back (`tables_undo_step`) and starts the call again.
 pub fn tables_current<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     n: usize,
     a: &[u64; 6],
     plan: &TablePlan,
 ) -> bool {
-    if !c.procs.contains_key(&plan.tpid) {
+    let c = &mut c.call();
+    // (P2, OMM3: the target's presence from the index and its end from its cell, with no lock; the handles resolved again with the caller's lookup)
+    if !c.procs.present(plan.tpid) || c.spaces.ending(plan.tpid).is_some_and(|e| e != 0) {
         return true; // (the final section says BadState)
     }
     let now = if n == nr::PROCESS_CLONE_REGION {
-        clone_procs(&c.objs, c.procs, c.me, a).map(|(_, t, _)| t)
+        clone_procs(&c.objs, (c.handles, c.job), a).map(|(_, t, _)| t)
     } else {
-        map_target(&c.objs, c.procs, c.me, a[0])
+        map_target(&c.objs, c.handles, a[0])
     };
     if now != Ok(plan.tpid) || !c.spaces.holds(plan.tpid) {
         return false;
@@ -1282,7 +1390,7 @@ pub fn tables_current<M: PhysMem, X: Machine>(
     if n == nr::PROCESS_CLONE_REGION {
         let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
         // (an Err is the call's to report; the region read now is the one `clone_do` maps)
-        if let Ok(cl) = clone_check(&c.objs, c.procs, c.spaces, &mut *c.mem, (c.me, a), snapshot) {
+        if let Ok(cl) = clone_check(c, a, snapshot) {
             // (and with the same block leaves: a sibling may have swapped the region for a VMO of the other kind meanwhile, T318)
             let (vmo, page) = (cl.region.vmo, cl.region.vmo_page);
             return cl.region.pages == plan.pages
@@ -1297,30 +1405,32 @@ pub fn tables_current<M: PhysMem, X: Machine>(
 /// whether nothing is left built.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= pages
 pub fn tables_undo_step<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     plan: &mut TablePlan,
 ) -> bool {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
     if plan.done == 0 {
         return true;
     }
-    let PCtx {
+    let CallCtx {
         procs,
         machine,
         mem,
         spaces,
         ..
     } = c;
+    let there = procs.present(plan.tpid) && spaces.holds(plan.tpid);
     // (the target's space before the ledger and the frames: `AS` comes first)
-    if procs.contains_key(&plan.tpid) {
+    if there {
         spaces.hold_before(&mut **mem);
     }
     let (jobs, mm) = mem.jobs_mm();
     let rem = plan.done % TABLE_CHUNK_PAGES;
     let take = if rem == 0 { TABLE_CHUNK_PAGES } else { rem };
     plan.done -= take;
-    if procs.contains_key(&plan.tpid) {
+    if there {
         // (a target that is gone has its tables credited by its teardown)
         // (TLB2: a hart that touched the range meanwhile may have cached a walk through the tables, and a freed frame is reused at once: the flush is
         // made before the frame operation ends)
@@ -1340,11 +1450,11 @@ pub fn tables_undo_step<M: PhysMem, X: Machine>(
 
 /// `PROCESS_MAP` and `PROCESS_CLONE_REGION` without a switch point between the slices (the host tests).
 #[inline(never)]
-fn map_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, n: usize, a: [u64; 6]) -> Reply {
+fn map_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, n: usize, a: [u64; 6]) -> Reply {
     let mut a = a;
     match tables_prepare(c, n, &mut a) {
         Err(x) => Err(e(x)),
-        Ok(None) => proc_call_in(n, &a, c, false).unwrap_or(Err(e(Status::BadSyscall))),
+        Ok(None) => mem_call_in(n, &a, c, false).unwrap_or(Err(e(Status::BadSyscall))),
         Ok(Some(plan)) => map_planned(c, n, &a, plan),
     }
 }
@@ -1352,13 +1462,13 @@ fn map_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, n: usize, a: [u64; 6]
 /// `map_all` of a large mapping: its tables in slices, then the mapping itself. A frame of its own (KT13).
 #[inline(never)]
 fn map_planned<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     n: usize,
     a: &[u64; 6],
     mut plan: TablePlan,
 ) -> Reply {
     build_all(c, &mut plan).map_err(e)?;
-    match proc_call_in(n, a, c, true).unwrap_or(Err(e(Status::BadSyscall))) {
+    match mem_call_in(n, a, c, true).unwrap_or(Err(e(Status::BadSyscall))) {
         Ok((first, second)) => Ok((plan.placed.or(first), second)),
         Err(x) => {
             undo_all(c, &mut plan);
@@ -1370,7 +1480,7 @@ fn map_planned<M: PhysMem, X: Machine>(
 /// Every slice of `plan`'s tables, built; on an error the ones built are given back. A frame of its own (KT13).
 #[inline(never)]
 fn build_all<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     plan: &mut TablePlan,
 ) -> Result<(), Status> {
     loop {
@@ -1387,7 +1497,7 @@ fn build_all<M: PhysMem, X: Machine>(
 
 /// Every slice of `plan`'s tables built so far, given back. A frame of its own (KT13).
 #[inline(never)]
-fn undo_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, plan: &mut TablePlan) {
+fn undo_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, plan: &mut TablePlan) {
     while !tables_undo_step(c, plan) {}
 }
 
@@ -1427,13 +1537,13 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
 #[allow(clippy::type_complexity)]
 #[inline(never)]
 fn replace_check<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     a: &[u64; 6],
 ) -> Result<(u64, u64, Perms, Perms, u64), Status> {
-    let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, c.procs, c.me, a)?;
+    let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, (c.handles, c.job), a)?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let (_, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
-    let target_job = c.procs.get(&tpid).ok_or(Status::BadState)?.job;
+    let target_job = c.procs.job_of(tpid).ok_or(Status::BadState)?;
     map_admit(&mut *c.mem, caller_job, target_job, (vid, a[3], a[4]))?;
     Ok((tpid, vid, perms, max_perms, koid))
 }
@@ -1443,13 +1553,14 @@ fn replace_check<M: PhysMem, X: Machine>(
 /// arguments is here; the end checks them again (a handle may be closed between).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: vaddr + length was checked against the user limit by `map_flags`
 pub fn process_replace_begin<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     a: [u64; 6],
 ) -> Result<ReplaceCall, Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
     let (tpid, _, _, _, _) = replace_check(c, &a)?;
-    let PCtx { mem, spaces, .. } = c;
+    let CallCtx { mem, spaces, .. } = c;
     let space = spaces.get_mut(tpid);
     let token = space
         .replace_begin_in(&mut **mem, a[2], a[4])
@@ -1470,22 +1581,20 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
 /// page faulted back in since it began; a fault that mapped one starts the pass again (RETRY after `REPLACE_RESTARTS`). A target that ended is
 /// BAD_STATE (its teardown takes its regions).
 pub fn process_replace_step<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     call: &mut ReplaceCall,
 ) -> Result<bool, Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let PCtx {
+    let CallCtx {
         procs,
         mem,
         machine,
         spaces,
         ..
     } = c;
-    let target = procs.get(&call.tpid).ok_or(Status::BadState)?;
-    if target.exit_code.is_some() || target.killed.is_some() {
-        return Err(Status::BadState);
-    }
+    target_live(*procs, spaces, call.tpid)?;
     let (cell, space) = spaces.parts(call.tpid);
     if space.refaults() != call.seen {
         call.restarts = call.restarts.saturating_add(1);
@@ -1515,10 +1624,11 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
 /// the clearing pass began (go back to `process_replace_step`). `Some(Err)`: refused, nothing of the end changed (no table was built); the caller then
 /// calls `process_replace_abort`.
 pub fn process_replace_end<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     a: &[u64; 6],
     call: &ReplaceCall,
 ) -> Option<Result<(), Status>> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
     let (tpid, vid, perms, max_perms, koid) = match replace_check(c, a) {
@@ -1535,28 +1645,43 @@ pub fn process_replace_end<M: PhysMem, X: Machine>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: end > start, both checked by the begin
 #[inline(never)]
 fn replace_swap<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
+    call: &ReplaceCall,
+    what: (u64, u64, u64),
+    perms: (Perms, Perms),
+) -> Option<Result<(), Status>> {
+    let Some(job) = c
+        .procs
+        .job_of(call.tpid)
+        .filter(|_| c.spaces.holds(call.tpid))
+    else {
+        return Some(Err(Status::BadState));
+    };
+    replace_swap_in(
+        (&mut *c.spaces, &mut *c.mem, &mut *c.machine),
+        job,
+        call,
+        what,
+        perms,
+    )
+}
+
+/// `replace_swap` once the target's job is known (a frame of its own: KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: end > start, both checked by the begin
+#[inline(never)]
+fn replace_swap_in<M: PhysMem, X: Machine>(
+    (spaces, mem, machine): (&mut crate::Spaces, &mut dyn MemAccess<M>, &mut X),
+    job: JobId,
     call: &ReplaceCall,
     (vid, koid, vmo_page): (u64, u64, u64),
     (perms, max_perms): (Perms, Perms),
 ) -> Option<Result<(), Status>> {
-    let PCtx {
-        procs,
-        mem,
-        machine,
-        spaces,
-        ..
-    } = c;
-    let Some(target) = procs.get(&call.tpid) else {
-        return Some(Err(Status::BadState));
-    };
-    let job = target.job;
-    if call.cursor < call.end || !replace_reclear(spaces, &mut **mem, &mut **machine, call) {
+    if call.cursor < call.end || !replace_reclear(spaces, &mut *mem, &mut *machine, call) {
         return None;
     }
     let space = spaces.get_mut(call.tpid);
     let fam = match space.replace_prepare_in(
-        &mut **mem,
+        &mut *mem,
         (call.start, call.end - call.start, call.token),
         (vid, vmo_page),
         perms,
@@ -1566,13 +1691,13 @@ fn replace_swap<M: PhysMem, X: Machine>(
     };
     // (T297, OD201: the tables the new region is touched through, built and charged after every check and before anything of the swap, all or
     // nothing; a large mapping's were built in slices before the call began, and only a table a sibling's unmap freed since is missing)
-    if let Err(x) = replace_tables(space, &mut **mem, job, call, (vid, vmo_page)) {
-        space.replace_unprepare_in(&mut **mem, vid, fam);
+    if let Err(x) = replace_tables(space, &mut *mem, job, call, (vid, vmo_page)) {
+        space.replace_unprepare_in(&mut *mem, vid, fam);
         return Some(Err(region_status(x)));
     }
     // (the swap cannot fail; it merges with a neighbour that agrees, at the edges)
     space.replace_swap_in(
-        &mut **mem,
+        &mut *mem,
         (call.start, call.end),
         (vid, koid, vmo_page, fam),
         (perms, max_perms),
@@ -1663,13 +1788,17 @@ fn fam_large_geo<M: PhysMem>(
 }
 
 /// A replacement refused or given up: the old regions as they were (`AddressSpace::replace_abort_in`). A target that is gone has nothing to put back.
-pub fn process_replace_abort<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, call: &ReplaceCall) {
+pub fn process_replace_abort<M: PhysMem, X: Machine>(
+    c: &mut impl AsCall<M, X>,
+    call: &ReplaceCall,
+) {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let PCtx {
+    let CallCtx {
         procs, mem, spaces, ..
     } = c;
-    if procs.contains_key(&call.tpid) {
+    if procs.present(call.tpid) && spaces.holds(call.tpid) {
         spaces
             .get_mut(call.tpid)
             .replace_abort_in(&mut **mem, (call.start, call.end), call.token);
@@ -1679,7 +1808,7 @@ pub fn process_replace_abort<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, cal
 /// `process_map` with REPLACE without a switch point between its parts (the host tests): a large mapping's tables in slices first, then the begin, the
 /// clearing steps and the end; a refusal anywhere puts everything back.
 #[inline(never)]
-fn replace_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, a: [u64; 6]) -> Reply {
+fn replace_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, a: [u64; 6]) -> Reply {
     let mut a = a;
     let mut plan = tables_prepare(c, nr::PROCESS_MAP, &mut a).map_err(e)?;
     if let Some(p) = plan.as_mut() {
@@ -1696,7 +1825,10 @@ fn replace_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, a: [u64; 6]) -> R
 
 /// `replace_all` after the tables: begin, steps, end, or the abort. A frame of its own (KT13).
 #[inline(never)]
-fn replace_run<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, a: &[u64; 6]) -> Result<(), Status> {
+fn replace_run<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    a: &[u64; 6],
+) -> Result<(), Status> {
     let mut call = process_replace_begin(c, *a)?;
     let r = loop {
         match process_replace_step(c, &mut call) {
@@ -1716,7 +1848,7 @@ fn replace_run<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, a: &[u64; 6]) -> 
 
 /// `process_unmap` without a switch point between the steps (the host tests).
 #[inline(never)] // (KT13: its batch and cursors would otherwise sit in the frame of `proc_call`, and so on the stack of every call)
-fn process_unmap_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, a: [u64; 6]) -> Reply {
+fn process_unmap_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, a: [u64; 6]) -> Reply {
     let call = process_unmap_begin(c, a).map_err(e)?;
     let r = loop {
         match process_unmap_step(c, call) {
@@ -1743,13 +1875,14 @@ pub struct ProtectCall {
 
 /// `process_protect`, first part: every check, the split, and the new permissions of the regions. Every failure is here.
 pub fn process_protect_begin<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     a: [u64; 6],
 ) -> Result<ProtectCall, Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
     let (vaddr, length, flags) = (a[1], a[2], a[3]);
-    let tpid = map_target(&c.objs, c.procs, c.me, a[0])?;
+    let tpid = map_target(&c.objs, c.handles, a[0])?;
     if flags & !(PF_R | PF_W | PF_X) != 0
         || flags & PF_W != 0 && flags & PF_X != 0
         || !in_user_range(vaddr, length)
@@ -1757,7 +1890,7 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
         return Err(Status::InvalidArgs);
     }
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
-    let PCtx { mem, spaces, .. } = c;
+    let CallCtx { mem, spaces, .. } = c;
     let perms = flag_perms(flags);
     spaces
         .get_mut(tpid)
@@ -1780,23 +1913,21 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
 
 /// One step: bring a batch of page-table entries to the permissions of their regions. `Ok(true)` when the range is done.
 pub fn process_protect_step<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     n: usize,
     call: &mut ProtectCall,
 ) -> Result<bool, Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let PCtx {
+    let CallCtx {
         procs,
         machine,
         mem,
         spaces,
         ..
     } = c;
-    let target = procs.get(&call.tpid).ok_or(Status::BadState)?;
-    if target.exit_code.is_some() || target.killed.is_some() {
-        return Err(Status::BadState);
-    }
+    target_live(*procs, spaces, call.tpid)?;
     let (cell, space) = spaces.parts(call.tpid);
     let (done, st) = space.protect_step_in(
         mem,
@@ -1819,11 +1950,12 @@ pub fn process_protect_step<M: PhysMem, X: Machine>(
 /// The end: a permission taken away may still be cached by every hart; code made visible must reach every instruction fetch (M9: both before
 /// the call returns).
 pub fn process_protect_end<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     n: usize,
     call: ProtectCall,
 ) {
     let _ = n;
+    let c = &mut c.call();
     let machine = &mut c.machine;
     if call.exec_pages > 0 {
         machine.icache_sync(call.exec_pages);
@@ -1832,7 +1964,7 @@ pub fn process_protect_end<M: PhysMem, X: Machine>(
 
 #[inline(never)] // (KT13: its batch and cursors would otherwise sit in the frame of `proc_call`, and so on the stack of every call)
 fn process_protect_all<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     n: usize,
     a: [u64; 6],
 ) -> Reply {
@@ -1991,22 +2123,20 @@ pub fn place_anywhere(
 
 fn resolve_map_args(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
-    caller: &Process,
+    caller: &klock::htcell::HtCell,
     ph: Handle,
     vh: Handle,
     flags: u64,
 ) -> Result<(u64, u64, Perms), Status> {
     // (both handles are looked at first, so that BAD_HANDLE for either comes before WRONG_TYPE for either)
-    let (pe, tpid) =
-        ipc::resolve_with(objs, &caller.handles, ph, None, Rights::NONE, |o| match o {
-            ipc::KObj::Process(p) => Some(p.pid),
-            _ => None,
-        })?;
-    let (ve, vid) =
-        ipc::resolve_with(objs, &caller.handles, vh, None, Rights::NONE, |o| match o {
-            ipc::KObj::Vmo(id) => Some(*id),
-            _ => None,
-        })?;
+    let (pe, tpid) = ipc::resolve_with(objs, caller, ph, None, Rights::NONE, |o| match o {
+        ipc::KObj::Process(p) => Some(p.pid),
+        _ => None,
+    })?;
+    let (ve, vid) = ipc::resolve_with(objs, caller, vh, None, Rights::NONE, |o| match o {
+        ipc::KObj::Vmo(id) => Some(*id),
+        _ => None,
+    })?;
     let tpid = tpid.ok_or(Status::WrongType)?;
     let vid = vid.ok_or(Status::WrongType)?;
     let mut need = VmoRights::MAP | Rights::READ;
@@ -2036,6 +2166,38 @@ pub fn proc_call<M: PhysMem, X: Machine>(
     a: [u64; 6],
     c: &mut PCtx<'_, M, X>,
 ) -> Option<Reply> {
+    if is_mem_call(n) {
+        return mem_call(n, a, c);
+    }
+    proc_call_in(n, &a, c)
+}
+
+/// Is `n` one of the memory calls (OMM3: they run over a [`CallCtx`], with no `OBJ0` in the kernel)?
+pub fn is_mem_call(n: usize) -> bool {
+    matches!(
+        n,
+        nr::PROCESS_MAP
+            | nr::PROCESS_UNMAP
+            | nr::PROCESS_PROTECT
+            | nr::PROCESS_CLONE_REGION
+            | nr::PROCESS_MAP_INFO
+            | nr::PROCESS_SYNC_ICACHE
+            | nr::VMO_CREATE_CHILD
+            | nr::VMO_DECOMMIT
+            | nr::VMO_SET_SIZE
+            | nr::RESOURCE_SWAP
+    )
+}
+
+/// The memory calls ([`is_mem_call`]) over a call's context, each in one go (the host tests'; the kernel runs a large mapping's slices, an unmap's, a protect's and a
+/// range call's batches as sections of their own with a switch point between them, and the small mapping, `vmo_create_child`, `process_sync_icache` and
+/// `resource_swap` through this). `None`: `n` is not one of them.
+pub fn mem_call<M: PhysMem, X: Machine>(
+    n: usize,
+    a: [u64; 6],
+    c: &mut impl AsCall<M, X>,
+) -> Option<Reply> {
+    let c = &mut c.call();
     if n == nr::PROCESS_UNMAP {
         return Some(process_unmap_all(c, a));
     }
@@ -2054,7 +2216,7 @@ pub fn proc_call<M: PhysMem, X: Machine>(
         // (the steps the kernel runs with a switch point between them, run here one after another)
         return Some(vmo_range_all(c, n, a));
     }
-    proc_call_in(n, &a, c, false)
+    mem_call_in(n, &a, c, false)
 }
 
 /// `proc_call` for `PROCESS_MAP` and `PROCESS_CLONE_REGION` whose page tables `tables_step` has already built (the kernel runs the slices with a
@@ -2062,21 +2224,21 @@ pub fn proc_call<M: PhysMem, X: Machine>(
 pub fn proc_call_prebuilt<M: PhysMem, X: Machine>(
     n: usize,
     a: [u64; 6],
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
 ) -> Option<Reply> {
     if n == nr::PROCESS_MAP || n == nr::PROCESS_CLONE_REGION {
-        proc_call_in(n, &a, c, true)
+        mem_call_in(n, &a, &mut c.call(), true)
     } else {
         None
     }
 }
 
-/// `proc_call`'s calls that run in one section (a frame of its own: KT13).
+/// The memory calls that run in one section (a frame of its own: KT13).
 #[inline(never)]
-fn proc_call_in<M: PhysMem, X: Machine>(
+fn mem_call_in<M: PhysMem, X: Machine>(
     n: usize,
     a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     prebuilt: bool,
 ) -> Option<Reply> {
     // (a section of its own: what an earlier section of the call left open is let go, as the kernel's new session has nothing open; OSP4 part 2)
@@ -2085,15 +2247,32 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::PROCESS_MAP => process_map(a, c, prebuilt),
         nr::VMO_CREATE_CHILD => vmo_create_child(a, c),
         nr::PROCESS_CLONE_REGION => process_clone_region(a, c, prebuilt),
-        nr::PROCESS_CLONE_HANDLES => process_clone_handles(a, c),
         nr::PROCESS_MAP_INFO => process_map_info(a, c),
         nr::PROCESS_SYNC_ICACHE => process_sync_icache(a, c),
+        nr::RESOURCE_SWAP => resource_swap(a, c),
+        _ => return None,
+    };
+    // (no call here runs the copy-on-write sync: the thread that logged a copy walks it over the mappings a space at a time at the tail of its call,
+    // before it is back in user mode: COW1, MM8, T335 slice E)
+    Some(r.map_err(e))
+}
+
+/// `proc_call`'s calls that are not memory calls, in one section (a frame of its own: KT13).
+#[inline(never)]
+fn proc_call_in<M: PhysMem, X: Machine>(
+    n: usize,
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Option<Reply> {
+    // (a section of its own: what an earlier section of the call left open is let go, as the kernel's new session has nothing open; OSP4 part 2)
+    c.end();
+    let r = match n {
+        nr::PROCESS_CLONE_HANDLES => process_clone_handles(a, c),
         // `object_get_info(handle, topic, buffer, size)` (AC5): the record of the topic, a prefix of it copied to the caller
         nr::OBJECT_GET_INFO => crate::info::object_get_info(a, c),
         // `object_set_name(handle, ptr, len)` (OF6): replace the display name; **for display only (NM1)**
         nr::OBJECT_SET_NAME => crate::info::object_set_name(a, c),
         nr::MEMORY_PRESSURE_CREATE => memory_pressure_create(a, c),
-        nr::RESOURCE_SWAP => resource_swap(a, c),
         nr::PROCESS_SELF => process_self(c),
         _ => return None,
     };
@@ -2108,10 +2287,10 @@ fn proc_call_in<M: PhysMem, X: Machine>(
 #[inline(never)]
 fn process_map<M: PhysMem, X: Machine>(
     a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     prebuilt: bool,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
-    let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, c.procs, c.me, a)?;
+    let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, (c.handles, c.job), a)?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let (anywhere, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
     let vaddr = map_vaddr(c, tpid, (anywhere, vid), a)?;
@@ -2127,12 +2306,12 @@ fn process_map<M: PhysMem, X: Machine>(
 /// `map_commit` into process `tpid`'s held space (a frame of its own: KT13).
 #[inline(never)]
 fn map_commit_target<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     (tpid, caller_job): (u64, JobId),
     at: (u64, u64, u64),
     how: (&[u64; 6], Perms, Perms, bool),
 ) -> Result<(), Status> {
-    let tjob = c.procs.get(&tpid).ok_or(Status::BadState)?.job;
+    let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
     map_commit(
         (tjob, c.spaces.get_mut(tpid)),
         &mut *c.mem,
@@ -2147,19 +2326,12 @@ fn map_commit_target<M: PhysMem, X: Machine>(
 #[inline(never)]
 fn map_handles(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
-    procs: &ProcTable,
-    me: u64,
+    (handles, job): (Option<&klock::htcell::HtCell>, JobId),
     a: &[u64; 6],
 ) -> Result<(u64, u64, Perms, JobId, u64), Status> {
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
+    let caller = handles.ok_or(Status::BadState)?;
     let (tpid, vid, max_perms) = resolve_map_args(objs, caller, Handle(a[0]), Handle(a[1]), a[5])?;
-    Ok((
-        tpid,
-        vid,
-        max_perms,
-        caller.job,
-        map_koid(objs, procs, me, a),
-    ))
+    Ok((tpid, vid, max_perms, job, map_koid(objs, caller, a)))
 }
 
 /// The koid of the VMO object the caller's handle `a[1]` names (`Region::koid`, T208): what `process_map_info` reports of the mapping `process_map` makes. The
@@ -2167,13 +2339,11 @@ fn map_handles(
 #[inline(never)]
 fn map_koid(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
-    procs: &ProcTable,
-    me: u64,
+    handles: &klock::htcell::HtCell,
     a: &[u64; 6],
 ) -> u64 {
-    procs
-        .get(&me)
-        .and_then(|p| ipc::resolve(objs, &p.handles, Handle(a[1]), None, Rights::NONE).ok())
+    ipc::resolve(objs, handles, Handle(a[1]), None, Rights::NONE)
+        .ok()
         .and_then(|r| objs.koid(r.id))
         .unwrap_or(0)
 }
@@ -2190,7 +2360,7 @@ fn large_phase<M: PhysMem>(mem: &mut dyn MemAccess<M>, vid: u64, offset: u64) ->
 /// of its own (KT13).
 #[inline(never)]
 fn map_vaddr<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     tpid: u64,
     (anywhere, vid): (bool, u64),
     a: &[u64; 6],
@@ -2199,7 +2369,7 @@ fn map_vaddr<M: PhysMem, X: Machine>(
         return Ok(a[2]);
     }
     let phase = large_phase(&mut *c.mem, vid, a[3]);
-    if !c.procs.contains_key(&tpid) {
+    if !c.procs.present(tpid) || !c.spaces.holds(tpid) {
         return Err(Status::BadState);
     }
     map_place(c.spaces.get(tpid), &mut *c.machine, a[4], phase)
@@ -2373,7 +2543,7 @@ fn child_mode_of(flags: u64) -> Result<(kcore::aspace::ChildMode, bool), Status>
 /// The prepare step of `vmo_create_child`: the child's record and its charge, the source untouched (a frame of its own: KT13).
 #[inline(never)]
 fn child_prepare<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     id: u64,
     (first, pages): (u64, u64),
     job: JobId,
@@ -2401,7 +2571,7 @@ fn child_prepare<M: PhysMem, X: Machine>(
 #[inline(never)]
 fn vmo_create_child<M: PhysMem, X: Machine>(
     a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (offset, bytes, job_handle, flags) = (a[1], a[2], a[3], a[4]);
     let (mode, force_writable) = child_mode_of(flags)?;
@@ -2410,9 +2580,9 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     }
     let (id, payer, writable) = child_source(
         &c.objs,
+        (c.handles, c.job),
         c.procs,
         &mut *c.mem,
-        c.me,
         (a[0], job_handle),
         mode,
     )?;
@@ -2454,37 +2624,26 @@ fn child_rights(src: Rights, writable: bool) -> Rights {
 /// to its source (nothing can fail since `child_prepare`), and a SNAPSHOT's source write-protected (COW1). A frame of its own (KT13).
 #[inline(never)]
 fn child_publish<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     payer: kcore::job::Payer,
     child: u64,
     (id, first, pages): (u64, u64, u64),
     (mode, writable, source): (kcore::aspace::ChildMode, bool, u64),
 ) -> Result<u64, Status> {
-    let PCtx {
-        objs,
-        procs,
-        mem,
-        me,
-        ..
+    let CallCtx {
+        objs, handles, mem, ..
     } = c;
-    let caller = procs.get_mut(me).ok_or(Status::BadState)?;
+    let caller = handles.ok_or(Status::BadState)?;
     let rights = child_rights(
-        ipc::resolve_entry(&caller.handles, Handle(source), Rights::NONE)
-            .map_or(Rights::NONE, |e| e.rights),
+        ipc::resolve_entry(caller, Handle(source), Rights::NONE).map_or(Rights::NONE, |e| e.rights),
         writable,
     );
     // (the object is made with the family's section ended (OSP4 part 2: `OBJ` before `VMO` and the ledger's gate), and its handle published only once the
     // child is attached: nothing reaches the child before)
-    let obj = child_object(
-        objs,
-        caller.handles.held_mut(),
-        &mut **mem,
-        payer,
-        (id, child),
-    )?;
+    let obj = child_object(objs, caller.held_mut(), &mut **mem, payer, (id, child))?;
     child_attach_in(&mut **mem, objs, obj, (id, child, first, pages), mode)?;
     mem.end();
-    let handle = ipc::object_publish(objs, caller.handles.held_mut(), obj, rights);
+    let handle = ipc::object_publish(objs, caller.held_mut(), obj, rights);
     if mode == kcore::aspace::ChildMode::Snapshot {
         crate::walks::snapshot_walk(c, id, child);
     }
@@ -2555,16 +2714,16 @@ fn child_object<M: PhysMem>(
 #[inline(never)]
 fn child_source<M: PhysMem>(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
-    procs: &ProcTable,
+    (handles, own_job): (Option<&klock::htcell::HtCell>, JobId),
+    procs: &dyn crate::Procs,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     (vh, job_handle): (u64, u64),
     mode: kcore::aspace::ChildMode,
 ) -> Result<(u64, kcore::job::Payer, bool), Status> {
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let id = ipc::vmo_of(objs, &caller.handles, Handle(vh), Rights::READ)?;
-    let writable = ipc::resolve_entry(&caller.handles, Handle(vh), Rights::WRITE).is_ok();
-    let job = ipc::payer_of(objs, &caller.handles, caller.job, job_handle)?;
+    let caller = handles.ok_or(Status::BadState)?;
+    let id = ipc::vmo_of(objs, caller, Handle(vh), Rights::READ)?;
+    let writable = ipc::resolve_entry(caller, Handle(vh), Rights::WRITE).is_ok();
+    let job = ipc::payer_of(objs, caller, own_job, job_handle)?;
     if mode == kcore::aspace::ChildMode::Snapshot {
         let vmos = &mut *mem.fam(id).vmos;
         let vmo_job = vmos.job_of(id).ok_or(Status::BadHandle)?;
@@ -2587,7 +2746,7 @@ fn child_source<M: PhysMem>(
 #[inline(never)]
 fn process_clone_region<M: PhysMem, X: Machine>(
     a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     prebuilt: bool,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (vaddr, mode) = (a[2], a[3]);
@@ -2597,7 +2756,7 @@ fn process_clone_region<M: PhysMem, X: Machine>(
         return Err(Status::InvalidArgs);
     }
     let snapshot = mode == abi::clone_mode::SNAPSHOT;
-    let cl = clone_check(&c.objs, c.procs, c.spaces, &mut *c.mem, (c.me, a), snapshot)?;
+    let cl = clone_check(c, a, snapshot)?;
     clone_do(c, &cl, prebuilt)?;
     Ok((None, None))
 }
@@ -2719,7 +2878,7 @@ struct CloneCall {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the page-table estimate is pages / 512 + 4
 #[inline(never)]
 fn clone_do<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     cl: &CloneCall,
     prebuilt: bool,
 ) -> Result<(), Status> {
@@ -2749,7 +2908,7 @@ fn clone_do<M: PhysMem, X: Machine>(
 /// source is write-protected (COW1).
 #[inline(never)]
 fn clone_attach<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     ch: u64,
     region: &kcore::aspace::RegionInfo,
 ) {
@@ -2776,16 +2935,34 @@ fn clone_attach<M: PhysMem, X: Machine>(
 /// and the two jobs. A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's page count was checked when it was mapped
 #[inline(never)]
-fn clone_check<M: PhysMem>(
+fn clone_check<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    a: &[u64; 6],
+    snapshot: bool,
+) -> Result<CloneCall, Status> {
+    clone_check_in(
+        &c.objs,
+        (c.handles, c.job),
+        (c.procs, c.spaces),
+        &mut *c.mem,
+        a,
+        snapshot,
+    )
+}
+
+/// `clone_check` over the parts of the call's context (a frame of its own: KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's page count was checked when it was mapped
+#[inline(never)]
+fn clone_check_in<M: PhysMem>(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
-    procs: &ProcTable,
-    spaces: &crate::Spaces,
+    caller: (Option<&klock::htcell::HtCell>, JobId),
+    (procs, spaces): (&dyn crate::Procs, &crate::Spaces),
     mem: &mut dyn MemAccess<M>,
-    (me, a): (u64, &[u64; 6]),
+    a: &[u64; 6],
     snapshot: bool,
 ) -> Result<CloneCall, Status> {
     let vaddr = a[2];
-    let (spid, tpid, caller_job) = clone_procs(objs, procs, me, a)?;
+    let (spid, tpid, caller_job) = clone_procs(objs, caller, a)?;
     let region = clone_region_of(procs, spaces, (spid, tpid), vaddr)?;
     let (target_job, vmo_job) = clone_jobs(
         procs,
@@ -2808,7 +2985,7 @@ fn clone_check<M: PhysMem>(
 /// `clone_check`'s jobs: the target's (with room for the region) and the VMO's (V1). A frame of its own (KT13).
 #[inline(never)]
 fn clone_jobs<M: PhysMem>(
-    procs: &ProcTable,
+    procs: &dyn crate::Procs,
     spaces: &crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     (tpid, vaddr): (u64, u64),
@@ -2823,20 +3000,14 @@ fn clone_jobs<M: PhysMem>(
 /// The source's region that starts at `vaddr` (both processes running).
 #[inline(never)]
 fn clone_region_of(
-    procs: &ProcTable,
+    procs: &dyn crate::Procs,
     spaces: &crate::Spaces,
     (spid, tpid): (u64, u64),
     vaddr: u64,
 ) -> Result<kcore::aspace::RegionInfo, Status> {
-    let source = procs.get(&spid).ok_or(Status::BadState)?;
-    let target = procs.get(&tpid).ok_or(Status::BadState)?;
-    if source.exit_code.is_some()
-        || source.killed.is_some()
-        || target.exit_code.is_some()
-        || target.killed.is_some()
-    {
-        return Err(Status::BadState);
-    }
+    // (both running: each in the table, its space held, and its cell not ending, P3)
+    target_live(procs, spaces, spid)?;
+    target_live(procs, spaces, tpid)?;
     match spaces.get(spid).region_at_or_after(vaddr) {
         Some(region) if region.start == vaddr => Ok(region),
         _ => Err(Status::InvalidArgs),
@@ -2846,17 +3017,17 @@ fn clone_region_of(
 /// The target of a clone: its job, if it has room for `pages` pages at `vaddr`.
 #[inline(never)]
 fn clone_room(
-    procs: &ProcTable,
+    procs: &dyn crate::Procs,
     spaces: &crate::Spaces,
     jobs: &mut dyn JobsAt,
     tpid: u64,
     (vaddr, pages): (u64, u64),
 ) -> Result<JobId, Status> {
-    let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    let job = procs.job_of(tpid).ok_or(Status::BadState)?;
     // (the space before the ledger: `AS` comes first, so it is reached outside the ledger's closure)
     let space = spaces.get(tpid);
-    jobs.at(|j| target_room((target.job, space), j, vaddr, pages))?;
-    Ok(target.job)
+    jobs.at(|j| target_room((job, space), j, vaddr, pages))?;
+    Ok(job)
 }
 
 /// The target of a clone of `pages` pages at `vaddr`: no region of its own in the range, and room for one more (so that the mapping cannot fail
@@ -2890,26 +3061,19 @@ fn target_room(
 #[inline(never)]
 fn clone_procs(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
-    procs: &ProcTable,
-    me: u64,
+    (handles, job): (Option<&klock::htcell::HtCell>, JobId),
     a: &[u64; 6],
 ) -> Result<(u64, u64, JobId), Status> {
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, spid, _, _) = ipc::process_of(
-        objs,
-        &caller.handles,
-        Handle(a[0]),
-        ProcessRights::CLONE_FROM,
-    )?;
-    let (_, tpid, _, _) =
-        ipc::process_of(objs, &caller.handles, Handle(a[1]), ProcessRights::MAP_INTO)?;
-    Ok((spid, tpid, caller.job))
+    let caller = handles.ok_or(Status::BadState)?;
+    let (_, spid, _, _) = ipc::process_of(objs, caller, Handle(a[0]), ProcessRights::CLONE_FROM)?;
+    let (_, tpid, _, _) = ipc::process_of(objs, caller, Handle(a[1]), ProcessRights::MAP_INTO)?;
+    Ok((spid, tpid, job))
 }
 
 /// `clone_check`'s V1 checks of the region's VMO (as `vmo_create_child` for a SNAPSHOT, as `process_map` for a SHARE): the VMO's job.
 #[inline(never)]
 fn clone_v1<M: PhysMem>(
-    procs: &ProcTable,
+    procs: &dyn crate::Procs,
     mem: &mut dyn MemAccess<M>,
     region: &kcore::aspace::RegionInfo,
     (caller_job, target_job): (JobId, JobId),
@@ -3038,16 +3202,16 @@ fn clone_place<M: PhysMem>(
 /// child (if any) goes and the charge is credited. A frame of its own (KT13).
 #[inline(never)]
 fn clone_map<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
     tpid: u64,
     region: &kcore::aspace::RegionInfo,
     (vaddr, end, target_job, prebuilt): (u64, u64, JobId, bool),
     (map_vmo, map_page, child): (u64, u64, Option<u64>),
 ) -> Result<(), Status> {
-    let PCtx {
+    let CallCtx {
         procs, mem, spaces, ..
     } = c;
-    let tjob = procs.get(&tpid).ok_or(Status::BadState)?.job;
+    let tjob = procs.job_of(tpid).ok_or(Status::BadState)?;
     let target = spaces.get_mut(tpid);
     target.set_region_limit(mem.ledger().at(|j| j.region_limit(tjob)));
     let undo = |mem: &mut dyn MemAccess<M>| {
@@ -3112,26 +3276,27 @@ fn next_region_start(space: &kcore::aspace::AddressSpace, va: u64) -> u64 {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's pages were checked when it was mapped
 #[inline(never)]
 pub fn map_info_begin<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     a: &[u64; 6],
     call: &mut MapInfoCall,
 ) -> Result<(), Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let PCtx {
+    let CallCtx {
         objs,
+        handles,
         procs,
-        me,
         spaces,
         ..
     } = c;
     let (vaddr, buf, size) = (a[1], a[2], a[3]);
-    let tpid = target_with(objs, procs, *me, a[0], Rights::INSPECT)?;
+    let tpid = target_with(objs, *handles, a[0], Rights::INSPECT)?;
     // (the record's size, before the pointer is looked at: "Versioned records")
     if !(abi::map_info::MIN_BYTES..=abi::map_info::MAX_BYTES).contains(&size) {
         return Err(Status::InvalidArgs);
     }
-    if !procs.contains_key(&tpid) {
+    if !procs.present(tpid) || !spaces.holds(tpid) {
         return Err(Status::BadState);
     }
     let space = spaces.get(tpid);
@@ -3173,16 +3338,13 @@ fn map_info_record(space: &kcore::aspace::AddressSpace, vaddr: u64, call: &mut M
 /// the record. Whether the count is done. The VMO may have been freed since the last slice (its mapping was unmapped meanwhile): its id is never valid again
 /// (CNT1), and the count ends with what it had. A frame of its own (KT13).
 #[inline(never)]
-pub fn map_info_count<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-    call: &mut MapInfoCall,
-) -> bool {
+pub fn map_info_count<M: PhysMem>(c: &mut impl crate::WithMem<M>, call: &mut MapInfoCall) -> bool {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.end();
+    c.mem_mut().end();
     if call.at >= call.end {
         return true;
     }
-    let f = c.mem.fam(call.vmo);
+    let f = c.mem_mut().fam(call.vmo);
     match f
         .vmos
         .committed_slice(call.vmo, (call.at, call.end), MAP_INFO_SLICE_LEAVES)
@@ -3200,25 +3362,22 @@ pub fn map_info_count<M: PhysMem, X: Machine>(
 /// written. A bad buffer is INVALID_ARGS and changes nothing. A frame of its own (KT13).
 #[inline(never)]
 pub fn map_info_finish<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+    c: &mut impl AsCall<M, X>,
     call: &MapInfoCall,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
+    let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let PCtx {
-        procs,
-        mem,
-        me,
-        spaces,
-        ..
+    let CallCtx {
+        mem, pid, spaces, ..
     } = c;
     let bytes = call.record.to_bytes();
     let n = bytes.len().min(call.size as usize);
     let out = bytes.get(..n).ok_or(Status::InvalidArgs)?;
-    if !procs.contains_key(me) {
+    if !spaces.holds(*pid) {
         return Err(Status::BadState);
     }
-    kcore::usercopy::copy_to_user_in(&mut spaces.of(*me), mem, call.buf, out)
+    kcore::usercopy::copy_to_user_in(&mut spaces.of(*pid), mem, call.buf, out)
         .map_err(|_| Status::InvalidArgs)?;
     Ok((Some(call.next), Some(n as u64)))
 }
@@ -3228,7 +3387,7 @@ pub fn map_info_finish<M: PhysMem, X: Machine>(
 #[inline(never)]
 fn process_map_info<M: PhysMem, X: Machine>(
     a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let mut call = MapInfoCall::default();
     map_info_begin(c, a, &mut call)?;
@@ -3243,24 +3402,25 @@ fn process_map_info<M: PhysMem, X: Machine>(
 #[inline(never)]
 fn process_sync_icache<M: PhysMem, X: Machine>(
     a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
+    let CallCtx {
         objs,
+        handles,
         procs,
         machine,
-        me,
         ..
     } = c;
-    let tpid = map_target(objs, procs, *me, a[0])?;
-    let target = procs.get(&tpid).ok_or(Status::BadState)?;
-    if target.exit_code.is_some() || target.killed.is_some() {
+    let tpid = map_target(objs, *handles, a[0])?;
+    // (OMM3: the target's space a walker's share from its header, PT2, and its end read from the cell with no lock, P3)
+    let cell = procs.space_of(tpid).ok_or(Status::BadState)?;
+    if cell.ending() != 0 {
         return Err(Status::BadState);
     }
     if !in_user_range(a[1], a[2]) {
         return Err(Status::InvalidArgs);
     }
-    machine.icache_sync_space(&target.aspace);
+    machine.icache_sync_space(&cell);
     Ok((None, None))
 }
 
@@ -3306,26 +3466,31 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
 #[inline(never)]
 fn resource_swap<M: PhysMem, X: Machine>(
     a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
+    c: &mut CallCtx<'_, M, X>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
+    let CallCtx {
         objs,
-        procs,
-        me,
+        handles,
+        job,
         mem,
         ..
     } = c;
-    let jobs = mem.ledger();
-    let caller = procs.get_mut(me).ok_or(Status::BadState)?;
-    ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
+    let caller = handles.ok_or(Status::BadState)?;
+    ipc::resource_of(objs, caller, Handle(a[0]))?;
     // (AC4: the job `a[1]` names pays for the object; the swap resource is made only from the root resource, so it has no bit in the creation policy: an
     // unpoliced charge, T329)
-    let job = ipc::payer_of(objs, &caller.handles, caller.job, a[1])?;
-    ipc::swap_object_create_in(
+    let job = ipc::payer_of(objs, caller, *job, a[1])?;
+    let payer = Payer::unpoliced(job);
+    // (OMM3: the object made the hot way under the caller's `HT` and a pin, `ipc::hot::swap_object_create`, or the full path's when the hot one cannot)
+    crate::iodomain::make_object(
         objs,
-        caller.handles.held_mut(),
-        &mut ipc::Quota::new(jobs, Payer::unpoliced(job)),
+        &mut crate::Handles::new(caller),
+        mem.ledger(),
+        |v, t, room, jobs| ipc::hot::swap_object_create(v, t, room, payer, jobs),
+        ipc::swap_object_create_in,
+        payer,
     )
+    .0
     .map(|h| (Some(h.0), None))
 }
 

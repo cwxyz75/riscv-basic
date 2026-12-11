@@ -1713,6 +1713,60 @@ pub fn vmo_object_create(
     )
 }
 
+/// `resource_swap`'s object (the swap resource) and the caller's handle (`Rights::RESOURCE`), with no `OBJ0` (OMM3; [`channel_create`]'s rules). Its kind is
+/// in no creation policy (the payer is unpoliced: T329).
+pub fn swap_object_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<Handle, HotError> {
+    create_one(
+        v,
+        table,
+        room,
+        (payer, NO_KIND, 0),
+        jobs,
+        (|_| Some(KObj::Swap), Rights::RESOURCE),
+        |_, _| {},
+    )
+}
+
+/// `pager_create`'s pager object (OMM3), which keeps the kernel's end `end` of its request channel (`end_obj` its object) and is listed under `job`, and the
+/// caller's handle with `rights`, with no `OBJ0` ([`channel_create`]'s rules): the object's own id is put in its body (`PagerObj::own`) before its handle is
+/// inserted. The object's id too.
+pub fn pager_object_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    ((id, end, end_obj, job), rights): ((u64, Handle, ObjId, JobId), Rights),
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<(Handle, ObjId), HotError> {
+    let mut made = ObjId::NONE;
+    let h = create_one(
+        v,
+        table,
+        room,
+        (payer, abi::deny::PAGER, 0),
+        jobs,
+        (
+            move |_| Some(KObj::Pager(PagerObj::new(id, end, end_obj, job))),
+            rights,
+        ),
+        |v, o| {
+            made = o;
+            v.with_obj(o, |k| {
+                if let KObj::Pager(p) = k {
+                    p.own = Some(o);
+                }
+            });
+        },
+    )?;
+    Ok((h, made))
+}
+
 /// `iodomain_create`'s object and the caller's handle, with no `OBJ0` (ODV3; [`channel_create`]'s rules): the body names store domain `domain`, paid for by `job` (a use of
 /// whose record the object takes now, before it exists, and gives back with its cleanup: on `Err` it goes back here). The object's id too.
 pub fn iodomain_create(

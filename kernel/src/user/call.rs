@@ -27,6 +27,8 @@ pub(super) fn own_cell(pid: u64) -> Option<(*const klock::htcell::HtCell, JobId)
 
 /// What one converted call knows of itself.
 pub(super) struct CallCx {
+    /// The calling process (0: a kernel thread's context).
+    pub pid: u64,
     /// The caller's handle-table cell, from the process's header.
     ht: *const klock::htcell::HtCell,
     /// The caller's address space (a share, taken when the call begins).
@@ -57,6 +59,7 @@ impl CallCx {
         sec.put_dying(thread::dying_get());
         thread::dying_put(kcore::dying::Dying::new());
         Ok(CallCx {
+            pid,
             ht,
             aspace: Some(aspace),
             job,
@@ -117,6 +120,7 @@ impl CallCx {
         sec.put_dying(thread::dying_get());
         thread::dying_put(kcore::dying::Dying::new());
         Ok(CallCx {
+            pid: 0,
             ht: ktable() as *const klock::htcell::HtCell,
             aspace: None,
             job: JobId::ROOT,
