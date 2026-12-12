@@ -792,7 +792,8 @@ is a handle to an address space, a handle table and (once started) a thread. Rig
 DUPLICATE, TRANSFER, INSPECT (exit code), WAIT and the process rights (START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION, CLONE_FROM; no MANAGE, AC2). A process raises
 the signal **TERMINATED** (bit 3) when it has ended: after its last thread has gone, its handles are closed (and what they alone held is released), its memory
 is freed and its job has been credited for all of it (T308), so a reading of the job (the JOB topic of `object_get_info`) taken once TERMINATED is seen is exact, but
-for the process object itself (its object count and kernel bytes), which a handle to it keeps until that handle is closed. **Closing the last handle to a process
+for the process object itself (its object count and kernel bytes), which a handle to it keeps until that handle is closed, and for the pages of a VMO of more than
+64 committed pages that died with it, which come back, with their charge, when the kernel's memory worker has drained them (OMM4, as after `handle_close`). **Closing the last handle to a process
 kills it** (so a creator that drops its handle cannot leave an unmanageable process behind);
 closing the last handle to a VMO frees it once nothing maps it.
 
