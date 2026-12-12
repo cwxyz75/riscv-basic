@@ -11485,11 +11485,13 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
 }
 
 /// OMM2: the walker of `fenced_writers_wake_at_the_walks_end_on_four_harts` (and of the kill test): at priority `FW_PRIO` (0: as it is) a SNAPSHOT of the
-/// first page of `FW_VMO` (whose walk goes over the source's every mapping), then the time it returned in `FW_DONE`; it waits for `FW_RELEASE` before it
-/// ends, so main can read its priorities after the call.
+/// first page of `FW_VMO` (whose walk goes over the source's every mapping), the time it made the call in `FW_BEGAN` and the time it returned in `FW_DONE`
+/// (and its RETRYs in `FW_RETRIES`); it waits for `FW_RELEASE` before it ends, so main can read its priorities after the call.
 static FW_VMO: AtomicU64 = AtomicU64::new(0);
 static FW_PRIO: AtomicU64 = AtomicU64::new(0);
+static FW_BEGAN: AtomicU64 = AtomicU64::new(0);
 static FW_DONE: AtomicU64 = AtomicU64::new(0);
+static FW_RETRIES: AtomicU64 = AtomicU64::new(0);
 static FW_STATUS: AtomicU64 = AtomicU64::new(0);
 static FW_RELEASE: AtomicU32 = AtomicU32::new(0);
 
@@ -11499,6 +11501,7 @@ extern "C" fn fw_walker(_: usize) -> ! {
         inv_set_sched(prio as u8);
     }
     let v = FW_VMO.load(Ordering::SeqCst);
+    FW_BEGAN.store(sys::clock_get(), Ordering::SeqCst);
     let mut r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
     // (a SNAPSHOT whose source changed between its prepare and its attach answers RETRY and changes nothing: asked again, bounded)
     let mut retries = 0;
@@ -11506,6 +11509,7 @@ extern "C" fn fw_walker(_: usize) -> ! {
         retries += 1;
         r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
     }
+    FW_RETRIES.store(retries, Ordering::SeqCst);
     FW_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
     FW_DONE.store(sys::clock_get().max(1), Ordering::SeqCst);
     if r.status == 0 {
@@ -11521,7 +11525,9 @@ extern "C" fn fw_walker(_: usize) -> ! {
 fn fw_start(v: u64, prio: u64) -> Result<u64, Detail> {
     FW_VMO.store(v, Ordering::SeqCst);
     FW_PRIO.store(prio, Ordering::SeqCst);
+    FW_BEGAN.store(0, Ordering::SeqCst);
     FW_DONE.store(0, Ordering::SeqCst);
+    FW_RETRIES.store(0, Ordering::SeqCst);
     FW_STATUS.store(0, Ordering::SeqCst);
     FW_RELEASE.store(0, Ordering::SeqCst);
     new_thread(fw_walker, 0)
@@ -11535,7 +11541,7 @@ fn fw_end(walker: u64) {
 }
 
 /// OMM2 (the fence in the fenced VMO's family): a SNAPSHOT of a 64 MiB VMO that four writers' processes and then eight mappers map writable, every
-/// page touched (a long walk, a visit each), while a thread in each writer's process, at priority 20, stores into the first page once a millisecond. The
+/// page touched (a long walk, a visit each), while a thread in each writer's process, at priority 20, stores into the first page every `FW_GAP` ms. The
 /// writers' processes are made first, so the walk visits them first and goes on over the eight mappers long after (smoke 48891454581: with the writers
 /// alone the walk after their visits was over before a writer's next store at one and two harts, and no run held one off). The walker, at 5, is lent
 /// their priority while it holds them off; its walk's end wakes them all: every writer goes on storing after the walk (it answers, its stores counted),
@@ -11594,14 +11600,25 @@ fn fenced_writers_wake_at_the_walks_end_on_four_harts() -> Outcome {
     run
 }
 
+/// The writers' sleep between two stores (ms), in `fenced_writers_wake_at_the_walks_end_on_four_harts`. Not 1: at one hart the four writers, at 20, must
+/// leave the walker, at 5, most of the hart, or it never runs while they store. A writer's store and its sleep cost about 0.3 ms of the hart in the debug
+/// kernel on CI's runner (smoke 48924104648, the fail-demo boot: 10,082 stores in the writers' three seconds), so at one store a millisecond four of them
+/// kept the hart busy, the walker took its SNAPSHOT only after they stopped, and no run held one off (debug_stat 374 did not rise; a local boot with the
+/// writers storing with no sleep shows the same). At 5 ms they take about a quarter of it there, and a slow runner's twice that leaves the walker half.
+/// The walk after the writers' visits (eight mappers' visits) is longer than the gap, so each writer stores after its visit and before the walk's end:
+/// measured as the last-visited writer's wait, about 200 ms in the debug kernel at one, two and four harts, 100 ms under `-icount shift=0` and 12 ms
+/// or more in the release kernel (the first writer's wait is the longest: 20 ms or more there).
+const FW_GAP: u32 = 5;
+
 /// One run of `fenced_writers_wake_at_the_walks_end_on_four_harts`: the writers store for three seconds while the walker, at 5, takes its SNAPSHOT;
 /// the walker's priorities after the call, every writer's answer, and no sleeper left linked.
 fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
-    // (each stores into its own word of the first page, its stop word the next one, which nobody sets: they store for three seconds)
+    // (each stores into its own word of the first page, its stop word the next one, which nobody sets: they store for three seconds, every `FW_GAP` ms)
     for (i, w) in writers.iter().enumerate() {
         let at = 64 * i as u32;
-        w.send(b'P', 0, [at, at + 8, 20, 3000, 1])?;
+        w.send(b'P', 0, [at, at + 8, 20, 3000, FW_GAP])?;
     }
+    let sent = sys::clock_get();
     inv_sleep(50);
     let walker = fw_start(v, 5)?;
     let deadline = sys::clock_get() + 20_000;
@@ -11650,8 +11667,11 @@ fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
     );
     answered?;
     println!(
-        "fenced writers: {} joins of the fence since boot; each writer's stores and longest store (ms): {stores:?}",
-        sys::debug_stat(374)
+        "fenced writers: {} joins of the fence since boot; each writer's stores and longest store (ms): {stores:?}; the SNAPSHOT made {} ms after the writers' command, {} ms long, {} RETRYs",
+        sys::debug_stat(374),
+        FW_BEGAN.load(Ordering::SeqCst).saturating_sub(sent),
+        FW_DONE.load(Ordering::SeqCst).saturating_sub(FW_BEGAN.load(Ordering::SeqCst)),
+        FW_RETRIES.load(Ordering::SeqCst)
     );
     ensure_eq!(
         sys::debug_stat(373),
