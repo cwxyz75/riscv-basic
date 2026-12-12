@@ -1483,12 +1483,12 @@ fn slow_returns_and_traps_take_no_global_lock() -> Outcome {
                 procs.push((mode, launch(mode)?));
             }
             // a fault with no handler: an illegal instruction, a null load
-            for mode in [5, 7] {
+            for (mode, code) in [(5, -1002), (7, -1001)] {
                 let (p, m) = launch(mode)?;
                 wait_ended(p, 6000)?;
                 ensure_eq!(
                     sys::process_exit_code(p).a1 as i64,
-                    -1002,
+                    code,
                     "a fault with no handler"
                 );
                 sys::handle_close(m);
