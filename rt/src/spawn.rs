@@ -182,8 +182,8 @@ pub fn spawn_in_exact(
             Ok(r.a1 as u64)
         }
         Err(e) => {
-            // Closing the last handle to a process that never ran frees it with everything
-            // mapped into it.
+            // Closing the last handle to a process that never ran ends it, and frees it with everything
+            // mapped into it (later: the teardown is the kernel's teardown thread's).
             sys::handle_close(proc);
             if !moved {
                 for &h in handles {

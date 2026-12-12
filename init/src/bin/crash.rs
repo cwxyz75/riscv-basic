@@ -2000,7 +2000,7 @@ fn churn(seed: u64) -> i32 {
             6 => {
                 // T265 (T40's process and job churn): a job of its own with one to three processes that never start, each holding a
                 // mapping of committed pages, ended one of three ways: a kill, the close of the last handle (kill on close), or a kill
-                // of the whole job. A never-started process is torn down by the caller, on this hart, while the others churn.
+                // of the whole job. A never-started process is torn down by the kernel's teardown thread (OLF3) while the others churn.
                 let code = job_churn(rnd(3), rnd(3), buf.as_ptr());
                 if code != 0 {
                     return code;
