@@ -13,7 +13,7 @@ use kcore::job::{IoResource, JobId, Limits, Resource, SchedLimits};
 use kcore::pagetable::PageTable;
 use kcore::sched::Tid;
 use kcore::Mm;
-use ksys::{proc_call, Machine, PCtx, ProcState, Process, Reply, SchedReading};
+use ksys::{proc_call, Machine, PCtx, Process, Reply, SchedReading};
 
 mod common;
 use common::FakeMem;
@@ -101,33 +101,25 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
     let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
     space.set_owner_fresh(pid);
     space.set_meter(job);
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }
 
 /// The caller's buffer: one page mapped read-write at `BUF`, nothing after it.
@@ -141,9 +133,9 @@ fn world() -> W {
         mem: FakeMem::default(),
     };
     let kernel = PageTable::new(&mut mm).unwrap();
-    let mut procs = ksys::ProcTable::new();
-    ksys::put_process(&mut procs, 1, process(&mut mm, &kernel, JobId::ROOT, 1));
-    ksys::put_process(&mut procs, 2, process(&mut mm, &kernel, JobId::ROOT, 2));
+    let procs = ksys::ProcTable::new();
+    ksys::put_process(&procs, 1, process(&mut mm, &kernel, JobId::ROOT, 1));
+    ksys::put_process(&procs, 2, process(&mut mm, &kernel, JobId::ROOT, 2));
     let mut w = W {
         objs: ksys::host_kobjs(),
         procs,
@@ -163,10 +155,10 @@ impl W {
         Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
     }
     fn handles(&mut self) -> &mut HandleTable {
-        self.procs.get_mut(&1).unwrap().handles.held_mut()
+        self.procs.get(&1).unwrap().handles.held_mut()
     }
     fn process_handle(&mut self, pid: u64) -> u64 {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         ipc::process_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -183,7 +175,7 @@ impl W {
             .vmos
             .create_with(&mut self.jobs, pages, JobId::ROOT, reserve)
             .unwrap();
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -194,7 +186,7 @@ impl W {
         .0
     }
     fn job_handle(&mut self, id: JobId) -> u64 {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         common::job_handle_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -205,7 +197,7 @@ impl W {
     }
     /// A thread of process `pid`, live as `tid` (registered and among its process's live threads).
     fn thread(&mut self, pid: u64, tid: Tid) -> (u64, kcore::object::ObjId) {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         let (h, o) = ipc::thread_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -214,8 +206,9 @@ impl W {
         )
         .unwrap();
         self.procs
-            .get_mut(&pid)
+            .get(&pid)
             .unwrap()
+            .lock()
             .live_tids
             .try_insert(tid)
             .unwrap();
@@ -224,7 +217,7 @@ impl W {
     }
     /// A duplicate of `h` with `rights` only.
     fn narrowed(&mut self, h: u64, rights: Rights) -> u64 {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .duplicate(&mut self.objs.cx(), abi::Handle(h), rights)
@@ -250,7 +243,7 @@ impl W {
         self.write(BUF, &[SENTINEL; 4096]);
     }
     fn write(&mut self, va: u64, b: &[u8]) {
-        let t = self.procs.get_mut(&1).unwrap();
+        let t = self.procs.get(&1).unwrap();
         kcore::usercopy::copy_to_user_in(
             t.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -260,7 +253,7 @@ impl W {
         .unwrap();
     }
     fn read(&mut self, va: u64, len: usize) -> Vec<u8> {
-        let t = self.procs.get_mut(&1).unwrap();
+        let t = self.procs.get(&1).unwrap();
         kcore::usercopy::copy_from_user_in(
             t.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -317,7 +310,7 @@ fn objects(w: &mut W) -> Objects {
     let child = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let job = w.job_handle(child);
     let (channel, _) = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         ipc::channel_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -326,7 +319,7 @@ fn objects(w: &mut W) -> Objects {
         .unwrap()
     };
     let event = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         ipc::event_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -524,7 +517,7 @@ fn handle_basic_names_the_object_its_peer_its_kind_and_the_rights() {
     let mut w = world();
     let o = objects(&mut w);
     let (a, b) = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         ipc::channel_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -546,7 +539,7 @@ fn handle_basic_names_the_object_its_peer_its_kind_and_the_rights() {
         ra.koid
     );
     {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         p.handles.held_mut().close(&mut w.objs.cx(), b).unwrap();
     }
     assert_eq!(
@@ -594,7 +587,7 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
             .region_at_or_after(BUF)
             .unwrap()
             .vmo;
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         let h = ipc::vmo_object_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -616,7 +609,7 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
         .unwrap();
     w.vmos.set_resizable(id);
     let h = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -645,7 +638,12 @@ fn the_process_topic_is_the_state_the_exit_code_and_the_cpu_time() {
     .unwrap();
     let rec = |w: &mut W| ProcessInfo::from_bytes(&w.record(ph, info::PROCESS));
     // made, not started
-    w.procs.get_mut(&target).unwrap().state = ProcState::Created;
+    w.procs
+        .get(&target)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::CREATED, None, None);
     assert_eq!(
         rec(&mut w),
         ProcessInfo {
@@ -654,7 +652,12 @@ fn the_process_topic_is_the_state_the_exit_code_and_the_cpu_time() {
             cpu_ns: 0
         }
     );
-    w.procs.get_mut(&target).unwrap().state = ProcState::Running;
+    w.procs
+        .get(&target)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::RUNNING, None, None);
     // two live threads: the sum of what the scheduler says
     let (_, o7) = w.thread(target, 7);
     w.thread(target, 9);
@@ -667,11 +670,11 @@ fn the_process_topic_is_the_state_the_exit_code_and_the_cpu_time() {
         }
     );
     // stopped
-    ipc::process_set_stopped(&mut w.objs.cx(), pobj, true);
+    ipc::process_set_stopped(&mut w.objs.cx(), pobj, true, &|| ());
     assert_eq!(rec(&mut w).state, info::state::SUSPENDED);
-    ipc::process_set_stopped(&mut w.objs.cx(), pobj, false);
+    ipc::process_set_stopped(&mut w.objs.cx(), pobj, false, &|| ());
     // thread 7 ends having run 5 us: ended plus live
-    w.procs.get_mut(&target).unwrap().live_tids.remove(&7);
+    w.procs.get(&target).unwrap().lock().live_tids.remove(&7);
     ipc::thread_cpu_final(&mut w.objs.cx(), Some(o7), Some(pobj), 5000);
     assert_eq!(rec(&mut w).cpu_ns, 14_000);
     // a process with a CPU clock (OF2) reports the clock's total, which counts what the sum leaves out (a thread that ended before the process had an object); a stale
@@ -725,7 +728,7 @@ fn the_thread_topic_is_the_state_the_exit_code_the_cpu_time_the_tid_and_the_prio
     assert_eq!(rec(&mut w).state, info::state::SUSPENDED);
     ipc::thread_set_suspended(&mut w.objs.cx(), o, false);
     // it ends: its final time and code from the object, no priorities (the scheduler has forgotten it)
-    w.procs.get_mut(&2).unwrap().live_tids.remove(&9);
+    w.procs.get(&2).unwrap().lock().live_tids.remove(&9);
     ipc::thread_cpu_final(&mut w.objs.cx(), Some(o), None, 4321);
     ipc::thread_mark_terminated(&mut w.objs.cx(), o, -3);
     assert_eq!(
@@ -849,7 +852,7 @@ fn reading_charges_nothing_and_settles_first() {
     let root = w.job_handle(JobId::ROOT);
     let n = JobInfo::from_bytes(&w.record(root, info::JOB)).objects_used;
     {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .close(&mut w.objs.cx(), abi::Handle(o.event))
@@ -891,7 +894,7 @@ fn set_name(w: &mut W, h: u64, bytes: &[u8]) -> Result<(), Status> {
 fn nameable(w: &mut W) -> Vec<(&'static str, u64)> {
     let o = objects(w);
     let port = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         ipc::port_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -901,7 +904,7 @@ fn nameable(w: &mut W) -> Vec<(&'static str, u64)> {
         .0
     };
     let timer = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         ipc::timer_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -1108,7 +1111,7 @@ fn a_thread_that_has_ended_has_no_name_to_set_and_reads_empty() {
     assert_eq!(set_name(&mut w, th2, b"late"), Err(Status::BadState));
     assert!(name_of(&mut w, th2).is_empty());
     // a thread with no tid yet (not registered)
-    let p = w.procs.get_mut(&1).unwrap();
+    let p = w.procs.get(&1).unwrap();
     let (h3, _) = ipc::thread_object_create_in(
         &mut w.objs.cx(),
         p.handles.held_mut(),
@@ -1139,7 +1142,7 @@ fn a_name_is_not_an_identity_two_objects_share_one_and_a_process_has_one_name() 
     // a process has one name though it has two objects (the creator's and a `process_self` view): the name is the process's own object's, while it is in the table
     let first = w.process_handle(2);
     let first_obj = w.handles().get(abi::Handle(first)).unwrap().obj;
-    w.procs.get_mut(&2).unwrap().obj = Some(first_obj);
+    w.procs.get(&2).unwrap().set_obj(first_obj);
     let view = w.process_handle(2);
     set_name(&mut w, view, b"daemon").unwrap();
     assert_eq!(name_of(&mut w, first), b"daemon");

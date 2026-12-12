@@ -182,8 +182,8 @@ pub mod probe {
         locked_state(|s| {
             with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
                 ipc::timer_create_in(
-                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                    &mut s.ktable.lock(),
+                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                    &mut s.shared.ktable.lock(),
                     &env,
                     q,
                 )
@@ -208,8 +208,8 @@ pub mod probe {
             };
             locked_state(|s| {
                 ipc::timer_set_in(
-                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                    &s.ktable,
+                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                    &s.shared.ktable,
                     t,
                     &env,
                     (spec, 0),
@@ -240,8 +240,8 @@ pub mod probe {
             };
             locked_state(|s| {
                 ipc::timer_set_cpu_in(
-                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                    &s.ktable,
+                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                    &s.shared.ktable,
                     t,
                     spec,
                     subject,
@@ -258,8 +258,8 @@ pub mod probe {
             let env = crate::thread::timer_env(abi::syscall::TIMER_TAKE);
             let n = locked_state(|s| {
                 ipc::timer_take_in(
-                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                    &s.ktable,
+                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                    &s.shared.ktable,
                     t,
                     &env,
                 )
@@ -273,8 +273,8 @@ pub mod probe {
     pub fn homed_on(t: Handle) -> Option<usize> {
         locked_state(|s| {
             let (_, hart) = ipc::resolve_with(
-                &s.reg,
-                &s.ktable,
+                &s.shared.reg,
+                &s.shared.ktable,
                 t,
                 Some(abi::info::kind::TIMER),
                 abi::rights::Rights::NONE,
@@ -291,7 +291,8 @@ pub mod probe {
     /// Is `t` signalled?
     pub fn signalled(t: Handle) -> bool {
         locked_state(|s| {
-            ipc::signals_of(&s.reg, &s.ktable, t).is_ok_and(|v| v & abi::signals::SIGNALED != 0)
+            ipc::signals_of(&s.shared.reg, &s.shared.ktable, t)
+                .is_ok_and(|v| v & abi::signals::SIGNALED != 0)
         })
     }
 

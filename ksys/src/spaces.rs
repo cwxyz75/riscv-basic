@@ -299,7 +299,7 @@ impl Spaces {
         let mut many = Vec::new();
         many.try_reserve_exact(procs.len())
             .map_err(|_| Status::NoMemory)?;
-        many.extend(procs.iter().map(|(&pid, p)| (pid, Arc::clone(&p.aspace))));
+        many.extend(procs.iter().map(|(pid, p)| (pid, Arc::clone(&p.aspace))));
         let mut s = Spaces::none();
         s.many = Some(Box::new(Many {
             want: many,

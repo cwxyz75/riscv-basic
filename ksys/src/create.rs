@@ -1,9 +1,8 @@
 //! `process_create` (TS3c): a new process in the Created state, charged to a job, with its page table sharing the kernel half. The kernel's two
 //! machine facts, whether the kernel half of its own table still matches the snapshot and the kernel table itself, are passed in.
 
-use crate::{ProcState, Process, UserState};
+use crate::{AsProcCx, ProcCx, ProcInner, ProcParts, ProcRoom, ProcTable, Process};
 use abi::status::Status;
-use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::fbox::FBox;
 #[allow(unused_imports)]
@@ -26,7 +25,7 @@ use klock::aslock::AsCell;
 #[allow(clippy::too_many_arguments)] // (the machine's parts, as the other calls take them)
 #[inline(never)]
 pub fn process_create<M: PhysMem>(
-    us: &mut UserState,
+    us: &mut impl AsProcCx,
     mm: &mut Mm<M>,
     jobs: &mut dyn JobsAt,
     kernel: &PageTable,
@@ -52,6 +51,8 @@ pub struct CreateBuilt {
     payer: kcore::job::Payer,
     table: PageTable,
     record: FBox<Process>,
+    tag: kcore::asid::AsTag,
+    room: ProcRoom,
 }
 
 /// `process_create`'s first step: the backstops, then the payer named by `a[0]` (its handle is looked up: objects are taken) charged a process, its
@@ -59,16 +60,18 @@ pub struct CreateBuilt {
 /// `HT`). The ledger is reached through `jobs` charge by charge (OSP4 part 2: stay outside the ledger's gate across it).
 #[inline(never)]
 pub fn process_create_charge(
-    us: &mut UserState,
+    us: &mut impl AsProcCx,
     jobs: &mut dyn JobsAt,
     kernel_half_ok: bool,
     me: u64,
     a: [u64; 6],
 ) -> Result<kcore::job::Payer, Status> {
-    if us.procs.len() >= us.backstops.processes || !kernel_half_ok {
+    let us = &mut us.proc_cx();
+    // (the process's unit of the backstop: it goes back with every refusal below, and at the teardown that takes the record out of the table)
+    if !kernel_half_ok || !us.reserve_process() {
         return Err(Status::NoMemory);
     }
-    charge_create(us, jobs, me, a[0])
+    charge_create(us, jobs, me, a[0]).inspect_err(|_| us.release_process())
 }
 
 /// `process_create`'s second step, under the memory locks and taking no object or job lock: the page table and the record. On `Err`
@@ -76,13 +79,14 @@ pub fn process_create_charge(
 /// the memory locks (it may release the job object's structure reference: an object comes before the ledger's gate and `FRAME`).
 #[inline(never)]
 pub fn process_create_build<M: PhysMem>(
-    us: &mut UserState,
+    us: &mut impl AsProcCx,
     mm: &mut Mm<M>,
     jobs: &mut dyn JobsAt,
     kernel: &PageTable,
     payer: kcore::job::Payer,
     stack_hint: u64,
 ) -> Result<CreateBuilt, Status> {
+    let us = &mut us.proc_cx();
     let job = payer.job();
     let Some(table) = PageTable::new_with_kernel_half(mm, kernel) else {
         give_back(jobs, job);
@@ -90,12 +94,14 @@ pub fn process_create_build<M: PhysMem>(
     };
     // (KT9, T177: everything that can fail for want of memory comes first, before the object exists; what follows allocates nothing. The cell comes from the
     // pool, the record and its handle table are fallible boxes, the table has room)
-    let tag = us.asid_allocator().alloc();
-    match make_record(us, tag, job, stack_hint) {
-        Ok(record) => Ok(CreateBuilt {
+    let tag = us.asids.alloc();
+    match make_record(us, job, stack_hint) {
+        Ok((record, room)) => Ok(CreateBuilt {
             payer,
             table,
             record,
+            tag,
+            room,
         }),
         Err(e) => {
             PageTable::destroy_user(table, mm);
@@ -109,12 +115,13 @@ pub fn process_create_build<M: PhysMem>(
 /// signals. On `Err` everything goes back; the page table through `drop_table` (the caller takes its memory locks for it, after the objects).
 #[inline(never)]
 pub fn process_create_publish(
-    us: &mut UserState,
+    us: &mut impl AsProcCx,
     jobs: &mut dyn JobsAt,
     drop_table: &mut dyn FnMut(PageTable),
     me: u64,
     built: CreateBuilt,
 ) -> Result<u64, Status> {
+    let us = &mut us.proc_cx();
     let job = built.payer.job();
     let h = publish(us, jobs, drop_table, me, built)?;
     // (the job and its ancestors have a process now: their NO_PROCESSES falls, T308)
@@ -128,7 +135,7 @@ pub fn process_create_publish(
 /// frame of its own (KT13).
 #[inline(never)]
 fn charge_create(
-    us: &mut UserState,
+    us: &mut ProcCx<'_>,
     jobs: &mut dyn JobsAt,
     me: u64,
     a0: u64,
@@ -184,10 +191,12 @@ fn charge_process(jobs: &mut dyn JobsAt, job: kcore::job::JobId) -> Result<(), S
 /// `process_create`'s build refused (`process_create_build`'s `Err`, which gave the ledger's charges back): the process's count in its job goes back
 /// (JBO1), holding no memory lock. It may release the job object's structure reference (the object lives on while a handle names it).
 pub fn process_create_unbuilt(
-    us: &mut UserState,
+    us: &mut impl AsProcCx,
     heads: &kcore::jobhead::JobHeads,
     payer: kcore::job::Payer,
 ) {
+    let us = &mut us.proc_cx();
+    us.release_process();
     ipc::job_direct_down(&mut us.objs(), heads, payer.job());
 }
 
@@ -205,7 +214,7 @@ fn give_back(jobs: &mut dyn JobsAt, job: kcore::job::JobId) {
 /// record is dropped in its box, not copied out: KT13), the page table and the job's charge.
 #[inline(never)]
 fn undo_publish(
-    us: &mut UserState,
+    us: &mut ProcCx<'_>,
     drop_table: &mut dyn FnMut(PageTable),
     jobs: &mut dyn JobsAt,
     job: kcore::job::JobId,
@@ -215,9 +224,10 @@ fn undo_publish(
     let cell = alloc::sync::Arc::clone(&record.aspace);
     us.clocks.free(record.clock);
     drop(record);
-    us.as_pool.push(cell);
+    us.as_pool.give(cell);
     drop_table(table);
     give_back(jobs, job);
+    us.release_process();
     // (JBO1: and its count in the job, holding no memory lock)
     ipc::job_direct_down(&mut us.objs(), jobs.heads(), job);
 }
@@ -227,7 +237,7 @@ fn undo_publish(
 /// issued twice and the counter never wraps; allocates nothing after the object). On `Err` everything `process_create` took goes back. A frame of its own (KT13).
 #[inline(never)]
 fn publish(
-    us: &mut UserState,
+    us: &mut ProcCx<'_>,
     jobs: &mut dyn JobsAt,
     drop_table: &mut dyn FnMut(PageTable),
     me: u64,
@@ -237,35 +247,46 @@ fn publish(
         payer,
         table,
         record,
+        tag,
+        room,
     } = built;
     let job = payer.job();
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        procs,
-        ..
-    } = us;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let Some(creator) = procs.get_mut(&me) else {
-        // (the creator is gone: everything `process_create` took goes back all the same, the clock and the cell included)
-        undo_publish(us, drop_table, jobs, job, table, record);
-        return Err(Status::BadState);
-    };
-    let (handle, obj, pid) = match ipc::process_object_create_own_in(
-        objs,
-        creator.handles.held_mut(),
-        true,
-        &mut Quota::new(jobs, payer),
-    ) {
+    let shared = us.shared;
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
+    let (handle, obj, pid) = match make_object(objs, shared, jobs, (me, payer)) {
         Ok(x) => x,
         Err(e) => {
+            // (the creator is gone, or the object was refused: everything `process_create` took goes back all the same, the clock and the cell included)
             undo_publish(us, drop_table, jobs, job, table, record);
             return Err(e);
         }
     };
-    install(objs, procs, record, table, (pid, job, obj));
+    install(
+        objs,
+        &shared.procs,
+        (record, room),
+        (table, tag),
+        (pid, job, obj),
+    );
     jobs.at(|jl| jl.add_member(job, pid));
     Ok(handle.0)
+}
+
+/// The new process's object and the creator's handle to it (the creator's `HT` is held). A frame of its own (KT13).
+#[inline(never)]
+fn make_object(
+    objs: &mut ipc::Kobjs,
+    shared: &crate::Shared,
+    jobs: &mut dyn JobsAt,
+    (me, payer): (u64, kcore::job::Payer),
+) -> Result<(abi::Handle, kcore::object::ObjId, u64), Status> {
+    let creator = shared.procs.get(&me).ok_or(Status::BadState)?;
+    ipc::process_object_create_own_in(
+        objs,
+        creator.handles.held_mut(),
+        true,
+        &mut Quota::new(jobs, payer),
+    )
 }
 
 /// The record armed for process `pid` (its space, its table's lock instance, its object and clock) and put in the table: allocates nothing (the room was
@@ -273,9 +294,9 @@ fn publish(
 #[inline(never)]
 fn install(
     objs: &mut ipc::Kobjs,
-    procs: &mut crate::ProcTable,
-    mut record: FBox<Process>,
-    table: PageTable,
+    procs: &ProcTable,
+    (mut record, room): (FBox<Process>, ProcRoom),
+    (table, tag): (PageTable, kcore::asid::AsTag),
     (pid, job, obj): (u64, kcore::job::JobId, kcore::object::ObjId),
 ) {
     // (every key of the table is the koid of a process object that was made, and koids are never issued twice: no entry is there already)
@@ -284,10 +305,12 @@ fn install(
         "a process id is a koid, issued once"
     );
     arm_space(&mut record, table, (pid, job));
+    record.aspace.set_tag(tag);
     record.handles.set_pid(pid);
-    record.obj = Some(obj);
+    record.set_obj(obj);
+    record.set_instance(pid);
     ipc::process_set_clock(objs, obj, record.clock);
-    procs.insert_reserved(pid, record);
+    procs.insert(pid, record, room);
 }
 
 /// The record's pooled cell armed with the process's address space, metered to its job (its regions' records and tables are charged to it: T297). A pooled
@@ -300,61 +323,67 @@ fn arm_space(record: &mut FBox<Process>, table: PageTable, (pid, job): (u64, kco
     debug_assert!(armed.is_ok(), "a pooled address-space cell is shared");
 }
 
-/// `process_create`'s allocations, before the object exists (KT9, T177): room in the table, a pooled address-space cell, the root table's charge
-/// entry, the handle table's box, and the record's box, with the record in it. `NoMemory`: nothing is kept (the cell goes back to the pool). A frame of its own (KT13).
+/// The new process's handle table in its box, over the cell's growth note and directory; `None` without memory. A frame of its own (KT13).
 #[inline(never)]
-fn make_record(
-    us: &mut UserState,
-    tag: kcore::asid::AsTag,
-    job: kcore::job::JobId,
-    stack_hint: u64,
-) -> Result<FBox<Process>, Status> {
-    us.procs.reserve(1).map_err(|_| Status::NoMemory)?;
-    let cell = us.as_pool.pop().ok_or(Status::NoMemory)?;
-    // (its lock's instance is the process id, which the process object gives when it is made: `set_pid`, in `publish`)
-    let Ok(handles) = FBox::try_new(klock::htcell::HtCell::new(
+fn handle_cell(cell: &AsCell) -> Option<FBox<klock::htcell::HtCell>> {
+    FBox::try_new(klock::htcell::HtCell::new(
         0,
         MAX_HANDLES,
         cell.handle_growth().clone(),
         cell.handle_dir().clone(),
-    )) else {
-        us.as_pool.push(cell);
+    ))
+    .ok()
+}
+
+/// A new process's `PROC` lock (`None`: no memory). A frame of its own (KT13).
+#[inline(never)]
+fn proc_lock(stack_hint: u64) -> Option<crate::proc::ProcLock> {
+    Process::lock_box(ProcInner {
+        stack_hint,
+        ..Default::default()
+    })
+}
+
+/// `process_create`'s allocations, before the object exists (KT9, T177): a pooled address-space cell, the handle table's box, the record's box with the
+/// record in it, and the table's room. `NoMemory`: nothing is kept (the cell
+/// goes back to the pool). A frame of its own (KT13).
+#[inline(never)]
+fn make_record(
+    us: &mut ProcCx<'_>,
+    job: kcore::job::JobId,
+    stack_hint: u64,
+) -> Result<(FBox<Process>, ProcRoom), Status> {
+    let cell = us.as_pool.take().ok_or(Status::NoMemory)?;
+    // (its lock's instance is the process id, which the process object gives when it is made: `set_pid`, in `publish`)
+    let Some(handles) = handle_cell(&cell) else {
+        us.as_pool.give(cell);
         return Err(Status::NoMemory);
     };
-    let Some(room) = FBox::room() else {
-        us.as_pool.push(cell);
+    let (Some(boxed), Some(lock), Ok(room)) =
+        (FBox::room(), proc_lock(stack_hint), ProcTable::room())
+    else {
+        us.as_pool.give(cell);
         return Err(Status::NoMemory);
     };
     // (the process's CPU clock: a record of a table made at boot with a slot for every process the backstop allows and for every slot a dead process's
     // threads hold until reaped (at most one for each kernel-stack slot), so a full table is not expected; it is refused all the same, not a process with no clock, T335 F)
     let Some(clock) = us.clocks.alloc() else {
-        us.as_pool.push(cell);
+        us.as_pool.give(cell);
         return Err(Status::NoMemory);
     };
     // (the record is built in its box: KT13)
-    Ok(room.fill_with(move || Process {
-        live_tids: Default::default(),
-        aspace: cell,
-        handles,
-        tag,
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Created,
-        detached: true,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: kcore::fmap::FMap::new(),
-        stack_hint,
-        libsys: Default::default(),
-        clock,
-    }))
+    let record = boxed.fill_with(move || {
+        Process::with_lock(
+            ProcParts {
+                aspace: cell,
+                handles,
+                job,
+                obj: None,
+                detached: true,
+                clock,
+            },
+            lock,
+        )
+    });
+    Ok((record, room))
 }

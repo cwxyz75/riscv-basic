@@ -158,55 +158,81 @@ pub struct AsCell {
     /// The cells of the process's handle table (OSP3, `htdir`): the table writes them and `HtCell` reads them with no lock. It belongs to the cell like the
     /// growth record, so that making a process allocates nothing; `reset_handle_dir` empties it when the cell goes back to the pool.
     handle_dir: Arc<crate::htdir::Dir>,
-    /// How the process was ended, readable with no lock (ORG4, OLF1's encoding): 0 none; else bit 63 set and the code in the low 32 bits. `killed` is the code a
-    /// kill or a whole-process exit marked (the first wins); written in the same section that sets the process's own field, **before** the attention bump, so a reader
-    /// that sees the new attention value sees the word. A cell is made new by `arm` and `vacate`, so a pooled cell starts every process with both words 0.
-    killed: AtomicU64,
-    /// The exit code the process ended with (the first wins), as `killed` is kept.
-    exit_code: AtomicU64,
-}
-
-/// The word of an end code (`AsCell::killed`, `exit_code`): bit 63 set, the code in the low 32 bits.
-const ENDED: u64 = 1 << 63;
-
-fn end_word(code: i32) -> u64 {
-    ENDED | u64::from(code as u32)
-}
-
-fn end_code(w: u64) -> Option<i32> {
-    (w & ENDED != 0).then_some(w as u32 as i32)
+    /// The process's lifecycle words (OLF1): the state, the kill mark and exit code (first code wins, set **before** the attention bump, so a reader
+    /// that sees the new attention value sees the word), whether it is stopped and how many threads live. `arm` and `vacate` make them new.
+    life: kcore::procstate::Life,
+    /// The process's ASID tag (`kcore::asid::AsTag::to_word`): set by `process_create`, refreshed by an install with a compare-and-swap.
+    tag: AtomicU64,
+    /// The cell's slot in the pool (`aspool::AsPool`); `arm` and `vacate` keep it.
+    pool_slot: u32,
 }
 
 impl AsCell {
-    /// Mark the process killed with `code` (ORG4): the first code wins. Call it in the section that sets the process's `killed`, before the attention bump.
-    /// True when this call was the first.
+    /// The process's lifecycle words (see the field).
+    pub fn life(&self) -> &kcore::procstate::Life {
+        &self.life
+    }
+
+    /// Mark the process killed with `code` (ORG4): the first code wins. Before the attention bump. True when this call was the first.
     pub fn set_killed(&self, code: i32) -> bool {
-        self.killed
-            .compare_exchange(0, end_word(code), Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        self.life.set_killed(code)
     }
 
     /// Record the exit code of the process (ORG4): the first code wins. True when this call was the first.
     pub fn set_exit_code(&self, code: i32) -> bool {
-        self.exit_code
-            .compare_exchange(0, end_word(code), Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        self.life.set_exit_code(code)
     }
 
     /// The code the process was killed with, read with no lock (`None`: not killed).
     pub fn killed(&self) -> Option<i32> {
-        end_code(self.killed.load(Ordering::Acquire))
+        self.life.killed()
     }
 
     /// The code the process exited with, read with no lock (`None`: not yet).
     pub fn exit_code(&self) -> Option<i32> {
-        end_code(self.exit_code.load(Ordering::Acquire))
+        self.life.exit_code()
     }
 
     /// The process's end as two bits, read with no lock: bit 0 set when it was killed, bit 1 when it has an exit code (OMM1 to OMM4's test).
     pub fn ending(&self) -> u32 {
-        u32::from(self.killed.load(Ordering::Acquire) != 0)
-            | (u32::from(self.exit_code.load(Ordering::Acquire) != 0) << 1)
+        u32::from(self.life.ending())
+    }
+
+    /// The process's ASID tag.
+    pub fn tag(&self) -> kcore::asid::AsTag {
+        kcore::asid::AsTag::from_word(self.tag.load(Ordering::Acquire))
+    }
+
+    /// Set the tag of a new process (nothing runs it yet).
+    pub fn set_tag(&self, tag: kcore::asid::AsTag) {
+        self.tag.store(tag.to_word(), Ordering::Release);
+    }
+
+    /// Replace the stale tag `old` by `new`: the tag that holds after the call (the winner's, if another hart replaced `old` first).
+    pub fn replace_tag(
+        &self,
+        old: kcore::asid::AsTag,
+        new: kcore::asid::AsTag,
+    ) -> kcore::asid::AsTag {
+        match self.tag.compare_exchange(
+            old.to_word(),
+            new.to_word(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => new,
+            Err(now) => kcore::asid::AsTag::from_word(now),
+        }
+    }
+
+    /// The cell's slot in its pool.
+    pub fn pool_slot(&self) -> u32 {
+        self.pool_slot
+    }
+
+    /// Set by the pool that owns the cell, before anything else holds it.
+    pub(crate) fn set_pool_slot(&mut self, slot: u32) {
+        self.pool_slot = slot;
     }
 
     pub fn new(pid: u64, aspace: AddressSpace) -> AsCell {
@@ -245,8 +271,9 @@ impl AsCell {
             attention: kcore::attention::Word::new(),
             handle_growth: growth,
             handle_dir,
-            killed: AtomicU64::new(0),
-            exit_code: AtomicU64::new(0),
+            life: kcore::procstate::Life::new(),
+            tag: AtomicU64::new(0),
+            pool_slot: u32::MAX, // (not a pool cell: `AsPool::give` drops it; the pool sets its own cells' slots)
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }
@@ -276,6 +303,7 @@ impl AsCell {
                 // (the old cell's `ran_on` goes into the new one, emptied: nothing is allocated)
                 let mut ran_on = core::mem::take(&mut cell.ran_on);
                 ran_on.reset();
+                let slot = cell.pool_slot;
                 *cell = AsCell::with_parts(
                     pid,
                     aspace,
@@ -283,6 +311,7 @@ impl AsCell {
                     cell.handle_dir.clone(),
                     ran_on,
                 );
+                cell.pool_slot = slot;
                 Ok(())
             }
             None => Err(aspace),
@@ -297,13 +326,14 @@ impl AsCell {
             Some(cell) => {
                 // (the vacated cell keeps its counter: nothing is allocated)
                 let ran_on = core::mem::take(&mut cell.ran_on);
-                let vacant = AsCell::with_parts(
+                let mut vacant = AsCell::with_parts(
                     0,
                     AddressSpace::vacant_in(cell.tables.clone()),
                     cell.handle_growth.clone(),
                     cell.handle_dir.clone(),
                     ran_on,
                 );
+                vacant.pool_slot = cell.pool_slot;
                 core::mem::replace(cell, vacant).lock.into_inner()
             }
             None => panic!("an address space torn down while another holder has it"),

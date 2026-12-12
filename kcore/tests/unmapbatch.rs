@@ -262,7 +262,7 @@ fn the_absorbed_batch_is_the_union() {
 fn the_set_holds_the_current_asid_and_the_old_ones_a_refresh_left() {
     let s = AsidSet::new();
     assert!(s.snapshot_after_change().asids().is_empty());
-    let mut asids = Asids::new(2); // 3 ASIDs per generation
+    let asids = Asids::new(2); // 3 ASIDs per generation
     let mut tag = asids.alloc();
     s.note(tag);
     assert_eq!(s.snapshot_after_change().asids(), &[tag.asid]);

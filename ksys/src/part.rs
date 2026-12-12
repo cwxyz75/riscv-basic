@@ -47,6 +47,8 @@ pub struct UThread {
     pub parked: bool,
     /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257).
     pub exc_room: Option<FBox<crate::exception::ExcRoom>>,
+    /// What the thread starts with (OLF1): written by its spawner before the record is published, taken by the thread at its first run.
+    pub start: Option<crate::ThreadStart>,
 }
 
 impl UThread {

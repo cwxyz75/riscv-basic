@@ -1119,6 +1119,446 @@ fn registry_calls_take_no_global_lock() -> Outcome {
     Ok(())
 }
 
+/// OLF1: one round of `process_calls_take_no_global_lock`: a child is made, started and given a thread (`process_create`, `process_start`, `thread_spawn`), read
+/// (`object_get_info`, PROCESS and THREAD), named, stopped and resumed (`process_suspend`, `process_resume`); `process_self` and `process_clone_handles` (our own
+/// handles into a process that never starts), then everything goes.
+fn process_round() -> Outcome {
+    let (p, m) = launch(16)?;
+    let t = child_thread(p, 0, 16)?;
+    let mut info = [0u8; 128];
+    ok(
+        sys::object_get_info(p, rt::abi::info::PROCESS, &mut info),
+        "the PROCESS topic",
+    )?;
+    ok(
+        sys::object_get_info(t, rt::abi::info::THREAD, &mut info),
+        "the THREAD topic",
+    )?;
+    ok(sys::object_set_name(p, b"olf1"), "a process's name")?;
+    ok(sys::process_suspend(p), "suspend")?;
+    ok(sys::process_resume(p), "resume")?;
+    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let q = proc_create()?;
+    ok(sys::process_clone_handles(me, q), "clone our handles")?;
+    // (killed before it is closed: its table holds a copy of ours, the other thread's process among it, and theirs may hold ours: two processes that never
+    // start and hold each other are live for ever, their tables being roots)
+    ok(sys::process_kill(q, 5), "kill the clone's target")?;
+    sys::handle_close(q);
+    sys::handle_close(me);
+    ok(sys::process_kill(p, 5), "kill the child")?;
+    wait_ended(p, 2000)?;
+    sys::handle_close(t);
+    sys::handle_close(m);
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// The second hart's share of `process_calls_take_no_global_lock`.
+static PCALLS_STOP: AtomicU32 = AtomicU32::new(0);
+static PCALLS_ERR: AtomicU32 = AtomicU32::new(0);
+extern "C" fn process_calls_second(_: usize) -> ! {
+    while PCALLS_STOP.load(Ordering::SeqCst) == 0 {
+        if process_round().is_err() {
+            PCALLS_ERR.store(1, Ordering::SeqCst);
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// OLF1 (acceptance): `process_create`, `process_start`, `thread_spawn`, `process_suspend`, `process_resume`, `process_self`, `process_clone_handles`,
+/// `object_get_info` (PROCESS and THREAD) and the name of a process take **no `OBJ0`** on their own paths. 200 rounds, a second thread making the same rounds on
+/// another hart and ORG5's `census_noise()` beside them; the `OBJ0` cell of each path does not rise (the least of up to three windows). Fails before OLF1 on every
+/// one. Skipped, with a line, on a kernel whose census is off.
+fn process_calls_take_no_global_lock() -> Outcome {
+    const ROUNDS: usize = 200;
+    const WINDOWS: u32 = 3;
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::PROCESS_CREATE, 0) == u64::MAX {
+        println!("process_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let paths: [(&str, usize); 9] = [
+        ("process_create", nr::PROCESS_CREATE),
+        ("process_start", nr::PROCESS_START),
+        ("thread_spawn", nr::THREAD_SPAWN),
+        ("process_suspend", nr::PROCESS_SUSPEND),
+        ("process_resume", nr::PROCESS_RESUME),
+        ("process_self", nr::PROCESS_SELF),
+        ("process_clone_handles", nr::PROCESS_CLONE_HANDLES),
+        ("object_get_info", nr::OBJECT_GET_INFO),
+        ("object_set_name", nr::OBJECT_SET_NAME),
+    ];
+    let read = || paths.map(|(_, path)| census_cell(351, path, CLASS_OBJ0));
+    PCALLS_STOP.store(0, Ordering::SeqCst);
+    PCALLS_ERR.store(0, Ordering::SeqCst);
+    // (a first round outside the count: whatever grows is charged once)
+    process_round()?;
+    let second = new_thread(process_calls_second, 0)?;
+    let mut least = [u64::MAX; 9];
+    let mut result = Ok(());
+    for window in 1..=WINDOWS {
+        let before = read();
+        let noise = census_noise()?;
+        for _ in 0..ROUNDS {
+            if let Err(e) = process_round() {
+                result = Err(e);
+                break;
+            }
+        }
+        let rounds = noise.finished()?;
+        let after = read();
+        ensure!(
+            !after.contains(&u64::MAX),
+            "the census went off during the test"
+        );
+        for (i, (&a, &b)) in after.iter().zip(before.iter()).enumerate() {
+            let r = a.wrapping_sub(b);
+            println!(
+                "process_calls_take_no_global_lock: window {window}: {rounds} noise rounds: {} took OBJ0 {r} times",
+                paths[i].0
+            );
+            least[i] = least[i].min(r);
+        }
+        if result.is_err() || least.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+    PCALLS_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(second, sig::TERMINATED, sys::clock_get() + 30_000);
+    sys::handle_close(second);
+    result?;
+    ensure!(
+        PCALLS_ERR.load(Ordering::SeqCst) == 0,
+        "a call failed in the second thread"
+    );
+    for (i, (name, _)) in paths.iter().enumerate() {
+        ensure_eq!(
+            least[i],
+            0,
+            "takes of OBJ0 on {name} (the least of {WINDOWS} windows): the call takes the global lock"
+        );
+    }
+    Ok(())
+}
+
+/// Processes made until the call refuses (NO_MEMORY: the backstop), and their handles.
+fn processes_until_refused() -> Result<Vec<u64>, Detail> {
+    let mut made = Vec::new();
+    loop {
+        let r = sys::process_create();
+        if st(r) != Some(S::Ok) {
+            ensure_eq!(
+                st(r),
+                Some(S::NoMemory),
+                "the refusal after {} processes",
+                made.len()
+            );
+            return Ok(made);
+        }
+        made.push(r.a1 as u64);
+        ensure!(made.len() <= 8192, "no process was refused");
+    }
+}
+
+static BACKSTOP_ERR: AtomicU32 = AtomicU32::new(0);
+/// A helper of the backstop test: makes and closes processes on whatever hart it runs, leaving that hart a stock of reserved units.
+extern "C" fn stock_processes(_: usize) -> ! {
+    for _ in 0..40 {
+        let r = sys::process_create();
+        if st(r) == Some(S::Ok) {
+            sys::handle_close(r.a1 as u64);
+        } else {
+            BACKSTOP_ERR.store(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// A thread that ends at once (the threads the backstop tests stock and race).
+extern "C" fn ends_at_once(_: usize) -> ! {
+    sys::thread_exit(0)
+}
+
+/// A helper of the backstop test: the same for user threads.
+extern "C" fn stock_threads(_: usize) -> ! {
+    let rec = rt::SpawnArgs {
+        entry: ends_at_once as *const () as usize as u64,
+        flags: rt::abi::spawn::DETACHED,
+        ..rt::SpawnArgs::default()
+    };
+    let Ok(me) = me() else {
+        BACKSTOP_ERR.store(1, Ordering::SeqCst);
+        sys::thread_exit(1)
+    };
+    for _ in 0..40 {
+        if st(sys::thread_spawn(me, &rec)) != Some(S::Ok) {
+            BACKSTOP_ERR.store(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// Run three of `f` at once (other harts), wait for them and for the threads and processes they left.
+fn on_other_harts(f: extern "C" fn(usize) -> !) -> Outcome {
+    let mut ts = [0u64; 3];
+    for t in ts.iter_mut() {
+        *t = new_thread(f, 0)?;
+    }
+    for &t in &ts {
+        wait_signal(t, sig::TERMINATED, 30_000, "a stocking helper ended")?;
+        sys::handle_close(t);
+    }
+    nap(50)?;
+    ensure!(
+        BACKSTOP_ERR.load(Ordering::SeqCst) == 0,
+        "a stocking call failed"
+    );
+    Ok(())
+}
+
+/// Processes to the backstop `limit`: exactly `limit` exist (the root job counts them), and the ones made go again.
+fn fill_processes(root: u64, limit: u64) -> Outcome {
+    let made = processes_until_refused()?;
+    let used = job_use(root, R::Processes)?.0;
+    let n = made.len();
+    for p in made {
+        sys::handle_close(p);
+    }
+    ensure_eq!(
+        used,
+        limit,
+        "processes in the system when process_create was refused (this test made {n})"
+    );
+    Ok(())
+}
+
+/// Threads in a child to the backstop `limit`: exactly `limit` user threads exist, and the child's go with it.
+fn fill_threads(root: u64, limit: u64) -> Outcome {
+    let (p, m) = launch(16)?;
+    let entry = child_entry(p)?;
+    let rec = rt::SpawnArgs {
+        entry,
+        flags: rt::abi::spawn::CALLER_STACK | rt::abi::spawn::DETACHED,
+        sp: entry & !0xf,
+        ..rt::SpawnArgs::default()
+    };
+    // (the process is stopped first, so none of its new threads ever runs: their entry and stack are not a program)
+    ok(sys::process_suspend(p), "suspend the child")?;
+    let mut made = 0u64;
+    let refused = loop {
+        let r = sys::thread_spawn(p, &rec);
+        if st(r) != Some(S::Ok) || made > limit {
+            break st(r);
+        }
+        made += 1;
+    };
+    let used = job_use(root, R::Threads)?.0;
+    ok(sys::process_kill(p, 5), "kill the child")?;
+    wait_ended(p, 20_000)?;
+    sys::handle_close(m);
+    sys::handle_close(p);
+    ensure_eq!(
+        refused,
+        Some(S::NoMemory),
+        "the refusal after {made} threads"
+    );
+    ensure_eq!(
+        used,
+        limit,
+        "user threads in the system when thread_spawn was refused (this test made {made})"
+    );
+    Ok(())
+}
+
+/// OLF1 (acceptance, owner answer 7): the backstops are exact although each hart keeps a stock of reserved units: with stock left on the other harts, `process_create`
+/// (and `thread_spawn`) on this one succeeds until exactly the backstop's number exists. Negative control: the kernel feature `fault-backstop-no-drain` (a refusal that
+/// does not take the other harts' stock back).
+fn the_process_backstop_is_exact_with_stock_on_other_harts() -> Outcome {
+    let root = root_job()?;
+    let (processes, threads) = (sys::debug_stat(122), sys::debug_stat(123));
+    BACKSTOP_ERR.store(0, Ordering::SeqCst);
+    on_other_harts(stock_processes)?;
+    fill_processes(root, processes)?;
+    nap(50)?;
+    on_other_harts(stock_threads)?;
+    fill_threads(root, threads)?;
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// OLF1 (P5): a `thread_spawn` into a process whose only thread is ending is refused BAD_STATE or the thread is counted and runs: 1,000 rounds, the spawner and
+/// the ending thread on different harts. No panic (a thread started for no process), and no thread left in a torn-down process (the job's thread count settles at 0).
+fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
+    const ROUNDS: u64 = 1000;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    // (the race needs two harts: on one, the child has ended before we look at it, or its thread has ended before we run again)
+    if job_use(root, R::Processors)?.0 < 2 {
+        println!(
+            "a_spawn_racing_the_last_thread_exit_is_refused_or_counted: one hart: no race to run"
+        );
+        sys::handle_close(j);
+        sys::handle_close(root);
+        return Ok(());
+    }
+    let (mut accepted, mut refused) = (0u64, 0u64);
+    for round in 0..ROUNDS {
+        let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 160 + round % 8, j)?;
+        // (the child may have ended before we look at it, on one hart above all: that round's spawn would have been refused)
+        let entry = match child_entry(p) {
+            Ok(entry) => entry,
+            Err(e) => {
+                wait_ended(p, 5000).map_err(|_| e)?;
+                sys::handle_close(m);
+                sys::handle_close(p);
+                continue;
+            }
+        };
+        let rec = rt::SpawnArgs {
+            entry,
+            arg: 168,
+            flags: rt::abi::spawn::DETACHED,
+            ..rt::SpawnArgs::default()
+        };
+        for _ in 0..64 {
+            // (one spawned thread at a time beside the child's own: with a queue of them the process never runs out of threads while we spawn, and the
+            // round makes 64 spawns for nothing)
+            let until = sys::clock_get() + 30_000;
+            while job_use(j, R::Threads)?.0 > 1 {
+                ensure!(
+                    sys::clock_get() < until,
+                    "round {round}: the threads did not end"
+                );
+                sys::thread_yield();
+            }
+            // (that one may still be on its way out: a third of the rounds spawn against its exit, the others give it time to end first)
+            if round % 3 != 0 {
+                nap(round % 3)?;
+            }
+            let r = sys::thread_spawn(p, &rec);
+            match st(r) {
+                Some(S::Ok) => accepted += 1,
+                Some(S::BadState) => {
+                    refused += 1;
+                    break;
+                }
+                other => ensure!(false, "round {round}: thread_spawn answered {other:?}"),
+            }
+        }
+        wait_ended(p, 5000)?;
+        sys::handle_close(m);
+        sys::handle_close(p);
+        // (a line now and then: the kernel reports a stall after 30 s without output)
+        if round % 100 == 99 {
+            println!(
+                "a_spawn_racing_the_last_thread_exit_is_refused_or_counted: {} rounds",
+                round + 1
+            );
+        }
+    }
+    println!("a_spawn_racing_the_last_thread_exit_is_refused_or_counted: {accepted} spawns counted, {refused} rounds ended in a refusal");
+    ensure!(
+        accepted > 0 && refused > 0,
+        "no race was run: {accepted} accepted, {refused} refused"
+    );
+    job_settled(j, R::Threads, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// What `a_thread_runs_only_after_its_record_is_complete`'s threads are started with in `tp`: the argument under this mark (the negative control delays the start
+/// of a thread that carries it).
+const START_MARK: u64 = 0x5742_0000_0000_0000;
+static START_SPAWNED: AtomicU64 = AtomicU64::new(0);
+static START_DONE: AtomicU64 = AtomicU64::new(0);
+static START_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that reads its own start at once: `tp` is its argument under the mark.
+extern "C" fn reads_its_start(arg: usize) -> ! {
+    let tp: u64;
+    // SAFETY: reads a register.
+    unsafe { core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack)) };
+    if tp != arg as u64 | START_MARK {
+        START_BAD.fetch_add(1, Ordering::SeqCst);
+    }
+    START_DONE.fetch_add(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// Spawn `n` such threads, never more than 64 alive at once.
+fn spawn_readers(n: u64, from: u64) -> Outcome {
+    let me = me()?;
+    for i in from..from + n {
+        let rec = rt::SpawnArgs {
+            entry: reads_its_start as *const () as usize as u64,
+            arg: i,
+            tp: i | START_MARK,
+            flags: rt::abi::spawn::DETACHED,
+            ..rt::SpawnArgs::default()
+        };
+        let until = sys::clock_get() + 60_000;
+        while START_SPAWNED.load(Ordering::SeqCst) - START_DONE.load(Ordering::SeqCst) >= 64 {
+            ensure!(sys::clock_get() < until, "the threads did not end");
+            sys::thread_yield();
+        }
+        // (a line now and then: the kernel reports a stall after 30 s without output)
+        if i % 1000 == 999 {
+            println!(
+                "a_thread_runs_only_after_its_record_is_complete: {} spawned",
+                i + 1
+            );
+        }
+        START_SPAWNED.fetch_add(1, Ordering::SeqCst);
+        ok(sys::thread_spawn(me, &rec), "spawn a reader")?;
+    }
+    Ok(())
+}
+
+static START_ERR: AtomicU32 = AtomicU32::new(0);
+extern "C" fn second_spawner(_: usize) -> ! {
+    if spawn_readers(5000, 5000).is_err() {
+        START_ERR.store(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// OLF1 (OLF3 item 1): a thread runs only after its record holds its start: 10,000 spawns from two threads, each new thread reading its own start at once.
+/// Negative control: the kernel feature `fault-start-after-wake` (the start of a marked thread written after the thread is runnable): the kernel stops.
+fn a_thread_runs_only_after_its_record_is_complete() -> Outcome {
+    START_SPAWNED.store(0, Ordering::SeqCst);
+    START_DONE.store(0, Ordering::SeqCst);
+    START_BAD.store(0, Ordering::SeqCst);
+    START_ERR.store(0, Ordering::SeqCst);
+    let noise = census_noise()?;
+    let second = new_thread(second_spawner, 0)?;
+    let mine = spawn_readers(5000, 0);
+    wait_signal(second, sig::TERMINATED, SLOW_MS, "the second spawner ended")?;
+    sys::handle_close(second);
+    noise.finished()?;
+    mine?;
+    ensure!(
+        START_ERR.load(Ordering::SeqCst) == 0,
+        "the second spawner failed"
+    );
+    let until = sys::clock_get() + 60_000;
+    while START_DONE.load(Ordering::SeqCst) < 10_000 && sys::clock_get() < until {
+        nap(5)?;
+    }
+    ensure_eq!(
+        START_DONE.load(Ordering::SeqCst),
+        10_000,
+        "threads that ran"
+    );
+    ensure_eq!(
+        START_BAD.load(Ordering::SeqCst),
+        0,
+        "threads that read another start"
+    );
+    Ok(())
+}
+
 /// ORG1: a destruction is cleaned up by the call that made it, with no lock, on its own path: no call does the cleanup another call left. A thread closes the last
 /// handle of a VMO, and of a pager and its channel, over and over (the VMO's pages are freed, the pager's waiters answered and its kernel end closed, each by the closer, at the
 /// end of its call), while this thread loops `object_signals` on an event. Before ORG1 the destruction went to a registry-wide graveyard and the next call to end, whichever,
@@ -1866,7 +2306,7 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
     Ok(())
 }
 
-/// KSC1: the lock-take counters count per class, exactly. On one hart, a `handle_duplicate` and a `handle_close` of an event take `OBJ` exactly as
+/// KSC1: the lock-take counters count per class, exactly. On one hart, a `hart_info` and a `handle_close` of a duplicate take `OBJ0` exactly as
 /// many times as the code makes sections, and never `AS`.
 ///
 /// The sections, read from `kernel/src/arch/riscv64/trap.rs` and `kernel/src/user/trap.rs`. Since OSP7 a call costs nothing outside its own sections:
@@ -1874,9 +2314,8 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
 /// (`user::return_tail`: `activate_current`'s quick way reads the thread's binding and the hart's attention word; `park_while_stopped` and
 /// `apply_pending_regs` run only when a mark or a register write is pending, which can only add, hence the least of several attempts). Before OSP7
 /// these were four sections (the entry, and three on the way back). Then:
-/// * `handle_duplicate` (`object_call`): the call's section (`bkl::section(dispatch)`, 1; what it leaves for the waiters is taken at its end, and woken after the
-///   lock is let go, WOB2: no section of its own; the call is not in the list that runs `notify`, and a duplicate grows no table, so `settle_handle_table`
-///   returns before the lock): 1.
+/// * `hart_info` with no resource handle (`hart_call`): the one section that checks the handle and refuses (`process_self` was this call until OLF1 took it
+///   off the lock): 1.
 /// * `handle_close`: a hot call since OSP5 item 5 (`kernel/src/user/hot.rs`, `close_hot`): the close of a duplicate takes the table's `HT` and the
 ///   object's slot, and no `OBJ0` at all (a hot call returns on the quiet path of `lock_free_syscall`): 0. (Before OSP5 it was the call's section and
 ///   one section for the rest, OD322, 2 in all; 3 before OD322.)
@@ -1890,7 +2329,7 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
 /// hart's count, and the retries, which stop once `OBJ` is exact, kept it (red epic gate 47895947248, `os-ktest-4` and the two-hart `ff=` boot). The
 /// `OBJ` counts stay the hart's, the least over attempts.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = 1; // (`process_self`'s own section, a call still on the full path since ORG4 took the registry's calls off it; the hot close adds none, the entry and the return none since OSP7)
+    const OBJ_SECTIONS: u64 = 1; // (`hart_info`'s own section, a call still on the full path until OLF4; the hot close adds none, the entry and the return none since OSP7)
     /// The takes of `AS` charged to this thread since the watch was set (`debug_stat` 350).
     fn own_as() -> Result<u64, Detail> {
         let r = rt::syscall(
@@ -1930,14 +2369,16 @@ fn lock_takes_are_counted_per_class() -> Outcome {
     );
     ensure!(r.status == 0 && r.a1 == 1, "the calling thread is watched");
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
-    let d = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let e = event()?;
+    let d = ok(sys::handle_duplicate(e, Rights::WAIT.0), "duplicate")?.a1 as u64;
     ok(sys::handle_close(d), "close")?;
     // over up to eight attempts (a thread moved between harts, or another thread's takes on the same hart, which can only add): the least raw delta and
     // the least calibration delta of each bracket are kept, and the one is taken from the other
     let mut least: [Option<(LockTakes, LockTakes)>; 3] = [None, None, None];
     let byte = [1u8];
     let mut pair_of = || -> Outcome {
-        let d = ok(sys::process_self(), "process_self")?.a1 as u64;
+        ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
+        let d = ok(sys::handle_duplicate(e, Rights::WAIT.0), "duplicate")?.a1 as u64;
         ok(sys::handle_close(d), "close")?;
         Ok(())
     };
@@ -2270,10 +2711,9 @@ fn object_calls_take_no_global_lock() -> Outcome {
             0,
         )?;
         check(
-            "a full-path call (process_self) and its return",
+            "a full-path call (hart_info) and its return",
             &mut || {
-                let d = ok(sys::process_self(), "process_self")?.a1 as u64;
-                ok(sys::handle_close(d), "close")?;
+                ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
                 Ok(())
             },
             &mut nothing,
@@ -3063,46 +3503,39 @@ fn census_takes(path: usize, class: usize) -> u64 {
 }
 
 /// TTB1 (OD315 (8), LA6 G2): a call of the full path takes **no thread-table lock**: the binding it reads on the way back to user mode is the calling thread's own
-/// record, found through the hart (`PerHart::running_rec`). 1,000 calls each of `object_signals` (a hot call), `handle_duplicate` (a full-path call, whose return read the
+/// record, found through the hart (`PerHart::running_rec`). 1,000 calls each of `object_signals` (a hot call), `hart_info` (a full-path call, whose return read the
 /// binding four times: 4.00 `TT` takes per call before) and `SYSCALL_2` (an unassigned number: it fails on the full path) take zero `TT` on their own census paths (the
 /// least of up to eight attempts: another thread's reap only adds). The positive control: the census moves for a class this path does take (`OBJ0` on
-/// `handle_duplicate`), so the zero is not a counter that never moves. Skipped, with a line saying so, on a kernel whose census is off.
+/// `hart_info`), so the zero is not a counter that never moves. Skipped, with a line saying so, on a kernel whose census is off.
 fn full_path_calls_take_no_thread_table_lock() -> Outcome {
     const OBJ0: usize = lock_class::OBJ0;
     const CALLS: usize = 1000;
-    let dup = rt::abi::syscall::PROCESS_SELF;
+    let full = rt::abi::syscall::HART_INFO;
     let sig = rt::abi::syscall::OBJECT_SIGNALS;
     let unassigned = 2usize;
-    if census_takes(dup, TT_CLASS) == u64::MAX {
+    if census_takes(full, TT_CLASS) == u64::MAX {
         println!("full_path_calls_take_no_thread_table_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
     let e = event()?;
-    // (a first round outside the count: the handle table grows once)
-    let d = ok(sys::process_self(), "process_self")?.a1 as u64;
-    ok(sys::handle_close(d), "close")?;
     let mut least = [u64::MAX; 3];
     let mut obj = 0u64;
     for _ in 0..8 {
         let before = [
             census_takes(sig, TT_CLASS),
-            census_takes(dup, TT_CLASS),
+            census_takes(full, TT_CLASS),
             census_takes(unassigned, TT_CLASS),
         ];
-        let obj_before = census_takes(dup, OBJ0);
+        let obj_before = census_takes(full, OBJ0);
         for _ in 0..CALLS {
             ensure_eq!(sys::object_signals(e).status, 0, "object_signals");
         }
-        let mid = census_takes(dup, TT_CLASS);
-        let mut made = Vec::new();
+        let mid = census_takes(full, TT_CLASS);
         for _ in 0..CALLS {
-            made.push(ok(sys::process_self(), "process_self")?.a1 as u64);
+            ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
         }
-        let after_dup = census_takes(dup, TT_CLASS);
-        obj = census_takes(dup, OBJ0).wrapping_sub(obj_before);
-        for h in made {
-            ok(sys::handle_close(h), "close")?;
-        }
+        let after_full = census_takes(full, TT_CLASS);
+        obj = census_takes(full, OBJ0).wrapping_sub(obj_before);
         let un_before = census_takes(unassigned, TT_CLASS);
         for _ in 0..CALLS {
             let _ = rt::syscall(unassigned, [0; 6]);
@@ -3110,7 +3543,7 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
         let un = census_takes(unassigned, TT_CLASS).wrapping_sub(un_before);
         let took = [
             census_takes(sig, TT_CLASS).wrapping_sub(before[0]),
-            after_dup.wrapping_sub(mid),
+            after_full.wrapping_sub(mid),
             un,
         ];
         let _ = (mid, before);
@@ -3122,15 +3555,15 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
         }
     }
     println!(
-        "full_path_calls_take_no_thread_table_lock: TT takes over {CALLS} calls: object_signals {}, handle_duplicate {}, SYSCALL_2 {}; OBJ0 takes of the duplicates {obj}",
+        "full_path_calls_take_no_thread_table_lock: TT takes over {CALLS} calls: object_signals {}, hart_info {}, SYSCALL_2 {}; OBJ0 takes of the duplicates {obj}",
         least[0], least[1], least[2]
     );
     ensure!(
         obj >= CALLS as u64,
-        "OBJ0 takes of {CALLS} handle_duplicate calls: {obj}; the census does not count"
+        "OBJ0 takes of {CALLS} hart_info calls: {obj}; the census does not count"
     );
     ensure_eq!(least[0], 0, "TT takes of {CALLS} object_signals calls");
-    ensure_eq!(least[1], 0, "TT takes of {CALLS} handle_duplicate calls");
+    ensure_eq!(least[1], 0, "TT takes of {CALLS} hart_info calls");
     ensure_eq!(least[2], 0, "TT takes of {CALLS} SYSCALL_2 calls");
     sys::handle_close(e);
     Ok(())
@@ -50714,6 +51147,22 @@ pub fn app_main() -> i32 {
         (
             "registry_calls_take_no_global_lock",
             registry_calls_take_no_global_lock,
+        ),
+        (
+            "process_calls_take_no_global_lock",
+            process_calls_take_no_global_lock,
+        ),
+        (
+            "the_process_backstop_is_exact_with_stock_on_other_harts",
+            the_process_backstop_is_exact_with_stock_on_other_harts,
+        ),
+        (
+            "a_spawn_racing_the_last_thread_exit_is_refused_or_counted",
+            a_spawn_racing_the_last_thread_exit_is_refused_or_counted,
+        ),
+        (
+            "a_thread_runs_only_after_its_record_is_complete",
+            a_thread_runs_only_after_its_record_is_complete,
         ),
         (
             "destruction_cleans_up_in_the_closer",

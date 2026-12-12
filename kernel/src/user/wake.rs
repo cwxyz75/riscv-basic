@@ -112,12 +112,8 @@ pub(crate) fn call_end() -> bool {
     let mut owed = false;
     let mut kick = false;
     with_state(|s| {
-        let UserState {
-            reg: objs_reg,
-            sec: objs_sec,
-            ..
-        } = s;
-        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
+        let UserState { shared, sec, .. } = s;
+        let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, sec);
         if let Some(spent) = me.wakes.with(|c| c.take()) {
             // (the answer a hart held while threads were admitted elsewhere is short of their room: its top-up is an ordinary allocation (class R: more than a
             // frame at a thousand threads, which class N may not ask for) and may be refused, in which case the spare is kept short and the audit counts it)
@@ -493,9 +489,10 @@ fn run_deferred_teardowns_in() {
             let mut pids = [0u64; 16];
             let mut n = 0usize;
             while let (Some(slot), Some(pid)) = (pids.get_mut(n), s.deferred_head) {
-                let next = s.procs.get_mut(&pid).and_then(|p| {
-                    p.teardown_deferred = false;
-                    p.teardown_next.take()
+                let next = s.procs.get(&pid).and_then(|p| {
+                    let mut g = p.lock();
+                    g.teardown_deferred = false;
+                    g.teardown_next.take()
                 });
                 s.deferred_head = next;
                 *slot = pid;
@@ -567,20 +564,20 @@ pub(super) fn wake_threads_of(pid: u64) {
     let sliced = !crate::bkl::holds();
     let mut after = 0;
     loop {
-        let (batch, n) = any_state(|s| {
+        // (OLF1: the record found with no lock, the set read under its `PROC`; a batch copied out, and nothing is woken with a lock held)
+        let (batch, n) = super::with_process(pid, |p| {
             let mut batch = [0; BATCH];
             let mut n: usize = 0;
-            if let Some(p) = s.procs.get(&pid) {
-                for (slot, &t) in batch.iter_mut().zip(p.live_tids.range((
-                    core::ops::Bound::Excluded(after),
-                    core::ops::Bound::Unbounded,
-                ))) {
-                    *slot = t;
-                    n = n.saturating_add(1);
-                }
+            for (slot, &t) in batch.iter_mut().zip(p.lock().live_tids.range((
+                core::ops::Bound::Excluded(after),
+                core::ops::Bound::Unbounded,
+            ))) {
+                *slot = t;
+                n = n.saturating_add(1);
             }
             (batch, n)
-        });
+        })
+        .unwrap_or(([0; BATCH], 0));
         if n == 0 {
             return;
         }
@@ -609,48 +606,46 @@ pub(super) fn request_kill(pid: u64, code: i32) {
     }
 }
 
+/// The teardown of a process that never ran, which the caller owes (a start that lost to a kill: OLF1). ORG5: its work is `thread_end`'s, not the call's.
+pub(super) fn teardown_unstarted(pid: u64) {
+    let was = crate::census::enter_off(crate::census::path::THREAD_END);
+    teardown(pid);
+    crate::census::set_path_off(was);
+}
+
 /// The kill's section: the mark, and the teardown of a process that never started (`defer`: left to the payer). True when the threads of a running process are to be woken.
 fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
-    let direct = any_state(|s| {
-        let r = match s.procs.get_mut(&pid) {
-            Some(p) if p.state == ProcState::Created => {
-                p.exit_code = Some(code);
-                p.aspace.set_exit_code(code);
-                super::dying::note(pid, super::dying::Stage::Ending);
-                true
-            }
-            Some(p) => {
-                // A victim running user code on another hart sees the kill at its next trap: the flag is set first, then the process's attention word
-                // moves, and the kick (to the harts that run a thread of this process, KSC2) comes in the same locked region, so a hart that handles
-                // the IPI always finds the flag (the next timer tick would do it within a millisecond; this makes it prompt).
-                // (the cell's own reference: the mark below borrows the process whole)
-                let cell = p.aspace.clone();
-                crate::smp::raise_attention(
-                    cell.attention(),
-                    pid,
-                    !cfg!(feature = "fault-skip-kill-ipi"),
-                    || {
-                        p.killed.get_or_insert(code);
-                        // (ORG4: the cell's word, in the same section and before the bump `raise_attention` makes after this closure)
-                        cell.set_killed(code);
-                        super::dying::note(pid, super::dying::Stage::Ending);
-                    },
-                );
-                false
-            }
-            None => false,
-        };
-        r
+    let direct = any_state(|s| match s.procs.get(&pid) {
+        Some(p) => {
+            // A victim running user code on another hart sees the kill at its next trap: the mark is set first, then the process's attention word
+            // moves, and the kick (to the harts that run a thread of this process, KSC2) comes in the same locked region, so a hart that handles
+            // the IPI always finds the mark (the next timer tick would do it within a millisecond; this makes it prompt).
+            // (OLF1: the mark is one compare-and-swap of the process's words, with no lock: a process never started goes `Created -> Dead`, which a
+            // start's `Created -> Starting` loses to; a started one is marked, and a spawn or a start's commit under `PROC` refuses a marked one)
+            let mut never = false;
+            crate::smp::raise_attention(
+                p.aspace.attention(),
+                pid,
+                !cfg!(feature = "fault-skip-kill-ipi"),
+                || {
+                    never = p.aspace.life().kill(code) == kcore::procstate::Killed::NeverStarted;
+                    super::dying::note(pid, super::dying::Stage::Ending);
+                },
+            );
+            never
+        }
+        None => false,
     });
     // (T308, ORG1: a kill made by a destruction's cleanup leaves the teardown to the outermost payer, which runs it when its list is paid. The note is a flag in the
     // process, set in the section that marked it, so the destruction allocates nothing and cannot be refused room; the runner finds it by a scan)
     if direct && defer {
         any_state(|s| {
             let head = s.deferred_head;
-            if let Some(p) = s.procs.get_mut(&pid) {
-                if !p.teardown_deferred {
-                    p.teardown_deferred = true;
-                    p.teardown_next = head;
+            if let Some(p) = s.shared.procs.get(&pid) {
+                let mut g = p.lock();
+                if !g.teardown_deferred {
+                    g.teardown_deferred = true;
+                    g.teardown_next = head;
                     s.deferred_head = Some(pid);
                     // (counted in the section that lists it: the runner pops in a section too, so the count never runs behind)
                     DEFERRED_PENDING.fetch_add(1, Ordering::SeqCst);
@@ -661,9 +656,7 @@ fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
     }
     if direct {
         // (ORG5: the end of a process that never started is `thread_end`'s work, not the kill call's)
-        let was = crate::census::enter_off(crate::census::path::THREAD_END);
-        teardown(pid);
-        crate::census::set_path_off(was);
+        teardown_unstarted(pid);
         return false;
     }
     true

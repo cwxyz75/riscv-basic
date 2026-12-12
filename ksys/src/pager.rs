@@ -116,13 +116,10 @@ pub fn pager_create(
     me: u64,
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
-    let UserState {
-        reg,
-        sec,
-        ktable,
-        procs,
-        ..
-    } = us;
+    let UserState { shared, sec, .. } = us;
+    let crate::Shared {
+        reg, ktable, procs, ..
+    } = &**shared;
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     pager_create_in(
         &mut Kobjs::new(reg, sec),

@@ -153,6 +153,8 @@ pub struct ProcessObj {
     /// For a process the loader started (no creator holds a handle to its object): the handle in the kernel's own table that keeps the object
     /// alive and reachable for the sweep while the process lives; the teardown closes it. `None` for a process a creator holds.
     pub kernel_hold: Option<Handle>,
+    /// Its teardown took the record of a process that no `process_start` had committed (OLF1): the PROCESS topic reports NEW until ENDED.
+    pub never_ran: bool,
     /// The display name (OF6, NM1: **for display only**, never compared, keyed or decided by).
     pub name: crate::name::DisplayName,
 }
@@ -6020,6 +6022,7 @@ pub fn process_object_create_in(
             clock: 0,
             kill_on_close,
             kernel_hold: None,
+            never_ran: false,
             name: crate::name::DisplayName::EMPTY,
         }),
     );
@@ -6058,6 +6061,7 @@ pub fn process_object_create_own_in(
             clock: 0,
             kill_on_close,
             kernel_hold: None,
+            never_ran: false,
             name: crate::name::DisplayName::EMPTY,
         })
     });
@@ -6082,6 +6086,13 @@ pub fn process_set_clock(reg: &mut Kobjs, obj: ObjId, clock: crate::cpuclock::Cl
 pub fn process_set_kernel_hold(reg: &mut Kobjs, obj: ObjId, hold: Handle) {
     with_process(reg, obj, |p| {
         p.kernel_hold = Some(hold);
+    });
+}
+
+/// The teardown of a process that never ran is about to take its record out of the process table (see `ProcessObj::never_ran`).
+pub fn process_set_never_ran(reg: &mut Kobjs, obj: ObjId) {
+    with_process(reg, obj, |p| {
+        p.never_ran = true;
     });
 }
 
@@ -6126,9 +6137,12 @@ pub fn process_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
 }
 
 /// Record that the process behind `obj` was stopped or continued (raises or clears STOPPED).
-pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool) {
+/// `mark` (the process's own stopped word) runs in the same hold of the object's lock, so that the word and the object agree whichever of a racing
+/// `process_suspend` and `process_resume` comes last (OLF1: no lock spans the two calls).
+pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool, mark: &dyn Fn()) {
     obj_settled(reg, obj, |o| match o {
         KObj::Process(p) => {
+            mark();
             p.stopped = stopped;
             Some(((), 0))
         }

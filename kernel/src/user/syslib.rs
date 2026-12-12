@@ -3,6 +3,8 @@
 //! The first thread gets the base in `a2`; the process records the base and the text range.
 
 use super::*;
+use alloc::boxed::Box;
+use core::sync::atomic::AtomicPtr;
 use kcore::vmofam::MemAccess;
 use libsys::page::{self, Page};
 
@@ -17,16 +19,13 @@ pub(super) struct Lib {
     text_end: u64,
 }
 
-// (guarded by the big kernel lock, like the user state)
-static mut LIB: Option<Lib> = None;
+/// The library, published once and never written again (OLF1: `process_start` reads it with no lock). Null until the first build.
+static LIB: AtomicPtr<Lib> = AtomicPtr::new(core::ptr::null_mut());
 
-fn slot() -> &'static mut Option<Lib> {
-    debug_assert!(
-        crate::bkl::held(),
-        "the library state needs the big kernel lock"
-    );
-    // SAFETY: the big kernel lock is held (debug-checked); every caller drops the reference before a context switch.
-    unsafe { &mut *addr_of_mut!(LIB) }
+fn lib() -> Option<&'static Lib> {
+    // SAFETY: the pointer is null or a `Lib` leaked by `build_lib`, published with `Release` after it was made whole and never written or freed
+    // after, so the `Acquire` load sees it whole.
+    unsafe { LIB.load(Ordering::Acquire).as_ref() }
 }
 
 /// What the kernel puts in the data page.
@@ -78,7 +77,7 @@ pub fn publish_harts_online() {
 
 /// Make the library's VMOs, once (the first process start, which is the boot loader's start of `init`).
 pub(super) fn ensure(mem: &mut dyn MemAccess<kmem::DirectMap>) {
-    if slot().is_none() {
+    if lib().is_none() {
         build_lib(mem);
     }
 }
@@ -140,11 +139,15 @@ fn build_lib(mem: &mut dyn MemAccess<kmem::DirectMap>) {
             perms: seg.perms,
         });
     }
-    *slot() = Some(Lib {
-        segs,
-        span: parsed.span,
-        text_end,
-    });
+    // (only the boot loader builds: no program can call `process_start` before its first start, so there is one writer)
+    LIB.store(
+        Box::into_raw(Box::new(Lib {
+            segs,
+            span: parsed.span,
+            text_end,
+        })),
+        Ordering::Release,
+    );
 }
 
 /// Map the library into `aspace` at a random place: the text read-only and executable, the data page read-only. `Err(NoMemory)` when no gap is left or
@@ -156,7 +159,7 @@ pub(super) fn map_into(
     job: kcore::job::JobId,
     aspace: &mut AddressSpace,
 ) -> Result<(ksys::LibRange, u64), Status> {
-    let lib = slot().as_ref().ok_or(Status::BadState)?;
+    let lib = lib().ok_or(Status::BadState)?;
     let base = ksys::place_anywhere(
         &mut |n| crate::entropy::placement_below(n),
         aspace,
@@ -197,7 +200,7 @@ impl ksys::StartMap<kmem::DirectMap> for KernelLib {
         span: u64,
     ) {
         // (the segments are known: the library's list is rebuilt from the kernel's own)
-        if let Some(lib) = slot().as_ref() {
+        if let Some(lib) = lib() {
             ksys::lib_unmap(mem, job, aspace, (range.base, span, &lib.segs));
         }
     }

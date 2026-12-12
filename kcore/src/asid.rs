@@ -20,40 +20,39 @@ impl AsTag {
     pub const KERNEL: AsTag = AsTag { asid: 0, gen: 0 };
 }
 
-/// The allocator: the ASIDs a hart implements, and where the current generation is up to.
+/// The allocator: the ASIDs a hart implements, and where the current generation is up to, in one word (OLF1: no lock; LA6 P19).
 #[derive(Debug)]
 pub struct Asids {
     /// The highest ASID the harts implement (`2^bits - 1`, at most 0xffff).
     max: u16,
-    gen: u64,
-    /// The next ASID to hand out in this generation.
-    next: u32,
-    /// The generation, readable with no lock (`generation_cell`): a thread whose tag is of this generation may keep its ASID with no look at the allocator.
+    /// The generation (high 32 bits) and the next ASID to hand out in it.
+    word: core::sync::atomic::AtomicU64,
+    /// The generation, readable through a share (`generation_cell`): a thread whose tag is of this generation may keep its ASID with no look at
+    /// the allocator. At least the generation of every tag handed out (published before `alloc` returns).
     published: alloc::sync::Arc<core::sync::atomic::AtomicU64>,
 }
 
 impl Asids {
-    /// An allocator for harts whose ASID field is `bits` wide (1 to 16: probed at boot). The first generation is 1 (generation 0 is the
-    /// kernel's).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: bits is clamped to 1..=16 on the next line, so 16 - bits does not underflow
+    /// An allocator for harts that implement `bits` bits of ASID (1 to 16; a hart may implement fewer than the 16 the format has).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: bits is clamped to 1..=16, so the shift is at most 15
     pub fn new(bits: u32) -> Asids {
         let bits = bits.clamp(1, 16);
         Asids {
             max: u16::MAX >> (16 - bits), // (bits is 1 to 16: 2^bits - 1)
-            gen: 1,
-            next: 1,
+            word: core::sync::atomic::AtomicU64::new((1 << 32) | 1),
             published: alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(1)),
         }
     }
 
-    /// The cell that holds the current generation, for readers that do not hold the allocator's lock.
+    /// The cell that holds the current generation, for readers that have no share of the allocator.
     pub fn generation_cell(&self) -> alloc::sync::Arc<core::sync::atomic::AtomicU64> {
         self.published.clone()
     }
 
     /// The generation ASIDs are being handed out in now.
     pub fn generation(&self) -> u64 {
-        self.gen
+        self.word.load(core::sync::atomic::Ordering::Acquire) >> 32
     }
 
     /// The highest ASID.
@@ -62,33 +61,62 @@ impl Asids {
     }
 
     /// A fresh tag. When this generation's ASIDs are used up the generation advances first.
-    pub fn alloc(&mut self) -> AsTag {
-        if self.next > u32::from(self.max) {
-            self.gen = self.gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
-            self.next = 1;
-            self.published
-                .store(self.gen, core::sync::atomic::Ordering::Release);
-        }
-        let asid = self.next as u16; // (<= max <= 0xffff)
-        self.next = self.next.saturating_add(1);
-        AsTag {
-            asid,
-            gen: self.gen,
+    pub fn alloc(&self) -> AsTag {
+        use core::sync::atomic::Ordering;
+        let mut word = self.word.load(Ordering::Acquire);
+        loop {
+            let (mut gen, mut next) = (word >> 32, word & 0xffff_ffff);
+            if next > u64::from(self.max) {
+                gen = gen.saturating_add(1); // (32 bits of generations of up to 65535 tags each: more than any run makes)
+                next = 1;
+            }
+            let new = (gen << 32) | next.saturating_add(1);
+            match self
+                .word
+                .compare_exchange(word, new, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    if self.published.load(Ordering::Acquire) < gen {
+                        self.published.fetch_max(gen, Ordering::AcqRel);
+                    }
+                    return AsTag {
+                        asid: next as u16, // (<= max <= 0xffff)
+                        gen,
+                    };
+                }
+                Err(now) => word = now,
+            }
         }
     }
 
     /// Is `tag` of the current generation (so its ASID is its own)?
     pub fn is_current(&self, tag: AsTag) -> bool {
-        tag.gen == self.gen
+        tag.gen == self.generation()
     }
 
     /// Give a stale tag a fresh one. Returns whether it changed. The kernel's tag is never stale.
-    pub fn refresh(&mut self, tag: &mut AsTag) -> bool {
+    pub fn refresh(&self, tag: &mut AsTag) -> bool {
         if *tag == AsTag::KERNEL || self.is_current(*tag) {
             return false;
         }
         *tag = self.alloc();
         true
+    }
+}
+
+impl AsTag {
+    /// The tag in one word (`gen << 16 | asid`): what a process's cell holds.
+    #[must_use]
+    pub fn to_word(self) -> u64 {
+        (self.gen << 16) | u64::from(self.asid)
+    }
+
+    #[must_use]
+    pub fn from_word(word: u64) -> AsTag {
+        AsTag {
+            asid: word as u16,
+            gen: word >> 16,
+        }
     }
 }
 

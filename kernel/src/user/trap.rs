@@ -2,28 +2,29 @@
 
 use super::*;
 
-pub(super) fn aspace_token_of(p: &Process) -> u64 {
-    crate::arch::aspace_token_asid(p.aspace.root(), p.tag.asid)
-}
-
 /// The token to install for `p` on this hart (interrupts off, big lock held): a tag of an older generation names an ASID that may be
 /// another space's now, so the space takes a fresh one first, and this hart flushes everything if it has not since the generation turned
 /// (TLB1 per generation, L18).
-pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) -> u64 {
-    asids.refresh(&mut p.tag);
+pub(super) fn install_token_of(asids: &kcore::asid::Asids, p: &Process) -> u64 {
+    // (the tag is the cell's word: a stale one is replaced, and a hart that replaced it first wins)
+    let old = p.aspace.tag();
+    let mut tag = old;
+    if asids.refresh(&mut tag) {
+        tag = p.aspace.replace_tag(old, tag);
+    }
     let me = crate::percpu::this();
     // (T312, T205 item 3: the tag's ASID is in the space's set **before** the `satp` write too, so that a flush by ASID names the one this hart caches under, also
     // when a refresh left another hart on the old one; the old one stays until every hart that ran the space has flushed since)
-    p.aspace.asids().note(p.tag);
+    p.aspace.asids().note(tag);
     // (OD158 (1), TLB2: this hart is in the space's `ran_on` **before** it writes `satp` with the space's root, so an unmapper that reads the set after it
     // changed the table either sees the bit, or this hart's walks see the change; both callers install the token this returns, `activate_current` and
     // `user_thread_main` through `enter_token`)
     p.aspace.ran_on().note(me.index.load(Ordering::Relaxed));
-    if p.tag.gen > me.asid_seen.load(Ordering::Relaxed)
+    if tag.gen > me.asid_seen.load(Ordering::Relaxed)
         && !cfg!(feature = "fault-asid-reuse-no-flush")
     {
         crate::arch::tlb_flush_all();
-        me.asid_seen.store(p.tag.gen, Ordering::Relaxed);
+        me.asid_seen.store(tag.gen, Ordering::Relaxed);
     }
     if p.aspace.asids().has_old() {
         // (the old ASIDs are dead once every online hart that ran the space has flushed for a newer generation: `HartGen`)
@@ -32,7 +33,7 @@ pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) 
             .asids()
             .prune(|gen| crate::smp::flushed_beyond(ran, gen));
     }
-    aspace_token_of(p)
+    crate::arch::aspace_token_asid(p.aspace.root(), tag.asid)
 }
 
 /// Register writes (`thread_write_state`) that were left for this thread while it was parked: applied here, by the thread to its own frame (the
@@ -274,11 +275,11 @@ fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
     {
         let token = with_state(|s| {
             let pid = s.pid_of(thread::current()).unwrap_or(0);
-            let UserState { asids, procs, .. } = s;
-            let p = procs.get_mut(&pid);
-            let (ls, le) = p
-                .as_ref()
-                .map_or((0, 0), |p| (p.libsys.text_start, p.libsys.text_end));
+            let p = s.shared.procs.get(&pid);
+            let (ls, le) = p.map_or((0, 0), |p| {
+                let lib = p.libsys();
+                (lib.text_start, lib.text_end)
+            });
             crate::percpu::this()
                 .cur_lib_start
                 .store(ls, Ordering::Relaxed);
@@ -288,22 +289,23 @@ fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
             let p = p?;
             // (a tag of an older generation names an ASID that may be another space's now: take a fresh one before this space is installed,
             // and flush this hart if it has not since the generation turned (TLB1 per generation, L18))
-            let token = install_token_of(asids, p);
+            let token = install_token_of(&s.shared.asids, p);
+            let tag = p.aspace.tag();
             // (what the next return of this thread can use with no big lock: `activate_current_quiet`; written only when the thread or its tag is not what
             // this hart wrote last: the common syscall returns to the same thread under the same tag and takes no table for it)
             let me = crate::percpu::this();
             let tid = thread::current() as u64;
-            let key = (p.tag.gen << 16) | u64::from(p.tag.asid);
+            let key = (tag.gen << 16) | u64::from(tag.asid);
             if me.bound_tid.load(Ordering::Relaxed) != tid
                 || me.bound_tag.load(Ordering::Relaxed) != key
             {
                 thread::bind_user(thread::UserBinding {
                     pid,
-                    tag: p.tag,
+                    tag,
                     token,
                     aspace: alloc::sync::Arc::as_ptr(&p.aspace) as usize,
                     handles: &*p.handles as *const klock::htcell::HtCell as usize,
-                    lib: (p.libsys.text_start, p.libsys.text_end),
+                    lib: (ls, le),
                 });
                 me.bound_tid.store(tid, Ordering::Relaxed);
                 me.bound_tag.store(key, Ordering::Relaxed);
@@ -594,14 +596,9 @@ fn commit_deferred(
         return ksys::Committed::Done(fail(Status::BadState));
     };
     let _ht = super::htlocks::TableLocks::one(s, pid); // (the reader's table takes the handles: `HT` before `AS`)
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        procs,
-        ..
-    } = s;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    match procs.get_mut(&pid).filter(|p| p.killed.is_none()) {
+    let UserState { shared, sec, .. } = s;
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, sec);
+    match shared.procs.get(&pid).filter(|p| p.killed().is_none()) {
         Some(p) => commit_deferred_in(objs, p, d, lent),
         None => {
             ksys::deferred_abort(objs, d);
@@ -614,7 +611,7 @@ fn commit_deferred(
 #[inline(never)]
 fn commit_deferred_in(
     objs: &mut ipc::Kobjs,
-    p: &mut ksys::Process,
+    p: &ksys::Process,
     d: ksys::Deferred,
     lent: &mut Option<(u64, u64)>,
 ) -> ksys::Committed {
@@ -709,7 +706,7 @@ fn hart_call(n: usize, a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        ipc::resource_of(&s.reg, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
+        ipc::resource_of(&s.shared.reg, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
         Ok((None, None))
     })?;
     if n == nr::SYSTEM_SUSPEND {
@@ -795,7 +792,7 @@ fn watch_call(handle: u64, add: bool) -> Reply {
 fn debug_caller(s: &UserState, h: Handle) -> Result<u64, ReplyErr> {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
     let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-    ipc::debug_of(&s.reg, &p.handles, h, Rights::INSPECT).map_err(|e| (e, None, None))?;
+    ipc::debug_of(&s.shared.reg, &p.handles, h, Rights::INSPECT).map_err(|e| (e, None, None))?;
     Ok(me)
 }
 
@@ -825,7 +822,7 @@ fn stat_or_collector(s: &mut UserState, me: u64, a: [u64; 6]) -> u64 {
 
 #[inline(never)]
 fn collector_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
-    collector_stat_of(&s.reg, a)
+    collector_stat_of(&s.shared.reg, a)
 }
 
 /// `collector_stat` over the registry alone (ORG4: the selectors are atomics, read with no lock, and 327 is a compare-and-swap loop on the cap, P26).
@@ -998,9 +995,9 @@ fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
         return None;
     }
     Some(
-        ipc::process_of(&s.reg, &p.handles, Handle(a[2]), Rights::NONE)
+        ipc::process_of(&s.shared.reg, &p.handles, Handle(a[2]), Rights::NONE)
             .ok()
-            .filter(|&(obj, pid, _, _)| s.procs.get(&pid).is_some_and(|q| q.obj == Some(obj)))
+            .filter(|&(obj, pid, _, _)| s.procs.get(&pid).is_some_and(|q| q.obj() == Some(obj)))
             .map_or(u64::MAX, |(_, pid, _, _)| pid),
     )
 }
@@ -1012,7 +1009,7 @@ fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
 fn family_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
     Some(match a[1] {
         247 => crate::vmofam::family_spins(),
-        248 => ipc::vmo_of(&s.reg, &p.handles, Handle(a[2]), Rights::NONE)
+        248 => ipc::vmo_of(&s.shared.reg, &p.handles, Handle(a[2]), Rights::NONE)
             .ok()
             .and_then(crate::vmofam::spins_of)
             .unwrap_or(u64::MAX),
@@ -1305,7 +1302,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // 148 (IOMMU7): where the vector of the caller's interrupt handle `a2` sends its notices (the fenced entry's target), as
     // (interrupt file << 16) | identity, or all ones for anything else
     if a[1] == 148 {
-        let at = crate::iommu::vector_route(&s.reg, &*p.handles, a[2]);
+        let at = crate::iommu::vector_route(&s.shared.reg, &*p.handles, a[2]);
         return at.unwrap_or(u64::MAX);
     }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
@@ -1425,7 +1422,7 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
     let aspace = locked_state(|s| -> Result<_, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        ipc::debug_of(&s.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
+        ipc::debug_of(&s.shared.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
             .map_err(|e| (e, None, None))?;
         Ok(p.aspace.clone())
     })?;
@@ -2828,13 +2825,16 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::INTERRUPT_CREATE
         | nr::RESOURCE_DTB
         | nr::DEBUG_WRITE => true,
-        // (the topics that read a process record, `live_tids` and the CPU sums, and the name of a process, keep their section until OLF1)
-        nr::OBJECT_GET_INFO => match a[1] {
-            abi::info::PROCESS | abi::info::THREAD => false,
-            abi::info::NAME => !names_a_process(a[0]),
-            _ => true,
-        },
-        nr::OBJECT_SET_NAME => !names_a_process(a[0]),
+        // (OLF1: the process and thread calls, `proccalls`; every topic of `object_get_info` and every `object_set_name`, a process's included)
+        nr::PROCESS_CREATE
+        | nr::PROCESS_START
+        | nr::PROCESS_SELF
+        | nr::PROCESS_CLONE_HANDLES
+        | nr::PROCESS_SUSPEND
+        | nr::PROCESS_RESUME
+        | nr::THREAD_SPAWN
+        | nr::OBJECT_GET_INFO
+        | nr::OBJECT_SET_NAME => true,
         // (`debug_stat`: the handle check and the selectors that are atomics, the registry's, the collector's, the lock census's; the others keep their owners'
         // sections)
         nr::DEBUG_STAT => {
@@ -2849,12 +2849,12 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
 }
 
 /// Does `h` name a process in the caller's table (or can the caller's table not be read)? Asked with no lock: the table's header in an epoch read section. A
-/// process's name is kept in the process's own object, which the process table says (`ProcTable`), so `object_set_name` and the NAME topic of a process keep their
-/// section until OLF1; handle 0 names the calling thread. The answer is the call's choice of path and is not held: a handle another thread of the process
+/// process's name is kept in the process's own object, which the process table says (`ProcTable`), so `object_set_name` and the NAME topic of a process run
+/// over the process table (`proccalls`); handle 0 names the calling thread. The answer is the call's choice of path and is not held: a handle another thread of the process
 /// replaces between this look and the call's own resolution is a race the program made, and the call then names what the handle names at its own look (a process
 /// named through a handle that was no process when the path was chosen has its name kept on that object, not on the process's own).
 #[inline(never)]
-fn names_a_process(h: u64) -> bool {
+pub(super) fn names_a_process(h: u64) -> bool {
     if h == 0 {
         return false;
     }
@@ -3086,6 +3086,9 @@ fn dispatch_view_routed(
     staged: Option<ksys::Staged>,
     out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
+    if let Some(r) = super::proccalls::route(cx, n, a) {
+        return r;
+    }
     if let Some(r) = device_call(cx, n, a) {
         return r;
     }
@@ -3264,14 +3267,9 @@ fn dispatch_in(
     // (the tables the call changes, before anything that comes after `HT` in the order: `AS`, `JOB`, the memory locks; a lookup takes none. Nearly every
     // call changes the caller's table alone, which is taken through the record found below, not looked up again)
     let mut _ht = super::htlocks::TableLocks::of_call_or_mine(s, pid, n, &a);
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        procs,
-        ..
-    } = s;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
+    let UserState { shared, sec, .. } = s;
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, sec);
+    let p: &ksys::Process = shared.procs.get(&pid).expect("process exists");
     if let super::htlocks::CallTables::Mine = _ht {
         _ht = super::htlocks::CallTables::Held(super::htlocks::TableLocks::of_cell(&p.handles));
     }
@@ -3287,7 +3285,7 @@ fn dispatch_in(
 #[inline(never)]
 fn wide_sections(
     objs: &mut ipc::Kobjs,
-    p: &mut ksys::Process,
+    p: &ksys::Process,
     n: usize,
     a: [u64; 6],
     out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
@@ -3332,7 +3330,7 @@ fn ksys_faults() -> ksys::Faults {
 #[inline(never)]
 fn narrow_sections(
     objs: &mut ipc::Kobjs,
-    p: &mut ksys::Process,
+    p: &ksys::Process,
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,

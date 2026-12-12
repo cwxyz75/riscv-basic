@@ -13,7 +13,7 @@ use kcore::pager::{Outcome, WaitNode};
 use kcore::pagetable::PageTable;
 use kcore::Mm;
 use ksys::pager::*;
-use ksys::{Machine, ProcState, Process, UserState};
+use ksys::{Machine, Process, UserState};
 use std::collections::BTreeMap;
 
 mod common;
@@ -66,41 +66,33 @@ impl Drop for W {
 
 /// The pager (number and object) behind handle `h` of process 1.
 fn pager_ref(us: &UserState, h: u64) -> (u64, ObjId) {
-    let p = us.procs.get(&1).unwrap();
-    ipc::pager_ref_of(&us.reg, &p.handles, Handle(h), Rights::NONE).unwrap()
+    let p = us.shared.procs.get(&1).unwrap();
+    ipc::pager_ref_of(&us.shared.reg, &p.handles, Handle(h), Rights::NONE).unwrap()
 }
 
 /// A running process `pid` with an empty address space.
 fn new_process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
     let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
     space.set_owner_fresh(pid); // (the lists of mappings name processes: the walks find a space by its owner, T335)
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job: JobId::ROOT,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job: JobId::ROOT,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }
 
 fn world() -> W {
@@ -110,7 +102,7 @@ fn world() -> W {
     };
     let kernel = PageTable::new(&mut mm).unwrap();
     let mut us = UserState::new();
-    ksys::put_process(&mut us.procs, 1, new_process(&mut mm, &kernel, 1));
+    ksys::put_process(&us.shared.procs, 1, new_process(&mut mm, &kernel, 1));
     let mut jobs = Jobs::new();
     let (pager, chan) = pager_create(&mut us, &mut jobs, 1, [0; 6]).unwrap();
     let (pid, pobj) = pager_ref(&us, pager);
@@ -134,11 +126,11 @@ impl W {
     /// Close process 1's handle `pager` to a pager object, its last, and do what the kernel does with the objects that destruction leaves (`bury`): each
     /// destroyed pager's body (its id and its request channel's kernel end, OSP5 item 4) goes to `pager_destroyed`. Returns the bodies' ids and ends.
     fn destroy_pager(&mut self, pager: u64) -> Vec<(u64, Handle)> {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .close(
-                &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
                 Handle(pager),
             )
             .unwrap();
@@ -214,9 +206,9 @@ impl W {
 
     /// A VMO handle in process 1 for store id `id`.
     fn vmo_handle(&mut self, id: u64, rights: Rights) -> u64 {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         ipc::vmo_object_create_with(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             id,
             rights,
@@ -278,10 +270,10 @@ impl W {
         Ok(())
     }
     fn requests(&mut self) -> Vec<[u64; 5]> {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         let mut out = vec![];
         while let Ok(r) = ipc::channel_read_in(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             Handle(self.chan),
             64,
@@ -310,7 +302,7 @@ impl W {
     }
     /// `pager_supply` by process 1, every address space held (as the kernel does until T335 slice C).
     fn supply_raw(&mut self, a: [u64; 6]) -> Result<(), Status> {
-        let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
+        let mut every = ksys::Spaces::every(&self.us.shared.procs).unwrap();
         let (ending, r) = pager_supply(
             &mut self.us,
             &mut every,
@@ -327,7 +319,7 @@ impl W {
     }
     /// `pager_query_dirty` by process 1, its own space held.
     fn query_dirty(&mut self, a: [u64; 6]) -> Result<(u64, u64), Status> {
-        let mut own = ksys::Spaces::one(&self.us.procs, 1);
+        let mut own = ksys::Spaces::one(&self.us.shared.procs, 1);
         pager_query_dirty(
             &mut self.us,
             &mut own,
@@ -338,7 +330,7 @@ impl W {
     }
     /// `pager_writeback_begin` by process 1, every address space held (as the kernel does until T335 slice C).
     fn writeback_begin(&mut self, a: [u64; 6]) -> Result<u64, Status> {
-        let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
+        let mut every = ksys::Spaces::every(&self.us.shared.procs).unwrap();
         pager_writeback_begin(
             &mut self.us,
             &mut every,
@@ -414,26 +406,27 @@ fn a_failure_wakes_the_waiters_with_the_status_and_asks_nothing_again_until_some
 fn a_pager_s_request_channel_end_is_its_object_s_and_goes_with_it() {
     let mut w = world();
     let obj = w.pobj;
-    let p1 = w.us.procs.get(&1).unwrap();
+    let p1 = w.us.shared.procs.get(&1).unwrap();
     assert_eq!(
         p1.handles.held_ref().get(Handle(w.pager)).unwrap().obj,
         obj,
         "the object the caller's handle names"
     );
-    let end = ipc::pager_end(&w.us.reg, obj).expect("the object keeps its end");
+    let end = ipc::pager_end(&w.us.shared.reg, obj).expect("the object keeps its end");
     let kobj =
-        w.us.ktable
+        w.us.shared
+            .ktable
             .get(end)
             .expect("a handle in the kernel's table")
             .obj;
     assert_eq!(
-        ipc::with_pager(&w.us.reg, obj, |p| p.end_obj),
+        ipc::with_pager(&w.us.shared.reg, obj, |p| p.end_obj),
         Some(kobj),
         "the end's object, read once at creation"
     );
     let user = p1.handles.held_ref().get(Handle(w.chan)).unwrap().obj;
     assert_eq!(
-        kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec)
+        kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec)
             .with_obj(kobj, |o| kcore::object::Object::peer(o))
             .flatten(),
         Some(user),
@@ -443,8 +436,8 @@ fn a_pager_s_request_channel_end_is_its_object_s_and_goes_with_it() {
     let pager = w.pager;
     let bodies = w.destroy_pager(pager);
     assert_eq!(bodies, vec![(w.pid, end)], "the body brings the end");
-    assert!(w.us.ktable.get(end).is_err(), "the end is closed");
-    assert_eq!(ipc::pager_end(&w.us.reg, obj), None);
+    assert!(w.us.shared.ktable.get(end).is_err(), "the end is closed");
+    assert_eq!(ipc::pager_end(&w.us.shared.reg, obj), None);
     assert_eq!(pager_leftovers(&mut w.env), (0, 0), "unlisted");
 }
 
@@ -485,11 +478,11 @@ fn a_closed_channel_fails_the_waiters_and_a_full_one_keeps_the_request_pending()
     assert!(!w.any_unsent(), "the rest were written");
     assert!(w.woken().is_empty());
     // the pager closes its end of the channel: the next write fails everything
-    let p = w.us.procs.get_mut(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     p.handles
         .held_mut()
         .close(
-            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
             Handle(w.chan),
         )
         .unwrap();
@@ -508,11 +501,11 @@ fn a_channel_closed_after_the_request_was_sent_kills_the_pager_for_waiters_and_n
         w.begin(10, vmo, 0).unwrap();
         w.requests();
         assert!(!w.any_unsent(), "the request was written");
-        let p = w.us.procs.get_mut(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .close(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 Handle(w.chan),
             )
             .unwrap();
@@ -608,11 +601,11 @@ fn supply_checks_its_arguments_in_order() {
     );
     // a source without WRITE
     let ro = {
-        let p = w.us.procs.get_mut(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 Handle(sh),
                 Rights::READ,
             )
@@ -638,7 +631,7 @@ fn a_supply_fences_the_harts_of_the_spaces_that_mapped_the_source() {
     let kernel = PageTable::new(&mut w.mm).unwrap();
     for pid in [2, 3] {
         let p = new_process(&mut w.mm, &kernel, pid);
-        ksys::put_process(&mut w.us.procs, pid, p);
+        ksys::put_process(&w.us.shared.procs, pid, p);
     }
     let (src, sh) = w.source(2, 7);
     let (_, vh) = w.pager_vmo(5, 4);
@@ -648,7 +641,7 @@ fn a_supply_fences_the_harts_of_the_spaces_that_mapped_the_source() {
     };
     // process 1 and 2 map the source and touch it; process 3 does not. Each ran on its own harts.
     for (pid, harts) in [(1u64, [1usize, 2]), (2, [3, 4]), (3, [5, 6])] {
-        let p = w.us.procs.get_mut(&pid).unwrap();
+        let p = w.us.shared.procs.get(&pid).unwrap();
         for h in harts {
             p.aspace.ran_on().note(h);
         }
@@ -687,7 +680,7 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     let mut w = world();
     let kernel = PageTable::new(&mut w.mm).unwrap();
     let p2 = new_process(&mut w.mm, &kernel, 2);
-    ksys::put_process(&mut w.us.procs, 2, p2);
+    ksys::put_process(&w.us.shared.procs, 2, p2);
     let (src, sh) = w.source(4, 7);
     let _ = src;
     let (pv, vh) = w.pager_vmo(5, 4);
@@ -699,7 +692,7 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     };
     // process 1 maps the pager's VMO and stores to pages 1 and 2; process 2 maps it and only reads, after (a read of a dirty page maps it writable)
     for (pid, harts) in [(1u64, [1usize, 2]), (2, [3, 4])] {
-        let p = w.us.procs.get_mut(&pid).unwrap();
+        let p = w.us.shared.procs.get(&pid).unwrap();
         for h in harts {
             p.aspace.ran_on().note(h);
         }
@@ -722,7 +715,7 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     // the caller's buffer for the query: a page of its own
     let buf = w.vmos.create(&mut w.jobs, 1);
     {
-        let a = w.us.procs.get_mut(&1).unwrap().aspace.held_mut();
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
         a.map_region(&mut w.vmos, 0x40_0000, 1, buf, 0, user_rw)
             .unwrap();
         a.handle_fault(
@@ -792,8 +785,9 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     assert_eq!(again, Ok(0));
     assert!(w.tlb.asked.is_empty());
     // a store in process 1 now faults (write was taken away) and makes page 1 dirty again; done cleans the other one only
-    w.us.procs
-        .get_mut(&1)
+    w.us.shared
+        .procs
+        .get(&1)
         .unwrap()
         .aspace
         .held_mut()
@@ -918,14 +912,14 @@ impl W {
                 &mut walk,
             );
             let Some(v) = v else { break };
-            let mut one = ksys::Spaces::one(&self.us.procs, v.owner);
+            let mut one = ksys::Spaces::one(&self.us.shared.procs, v.owner);
             assert_eq!(
                 one.pids(),
                 vec![v.owner],
                 "a visit holds its owner's space alone"
             );
             ksys::walks::walk_visit(
-                (&self.us.procs, &mut one),
+                (&self.us.shared.procs, &mut one),
                 &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
                 &mut self.tlb,
                 &walk,
@@ -951,7 +945,7 @@ fn mappers(w: &mut W, vmo: u64, pages: u64, write: bool) {
     for pid in [2, 3] {
         if !w.us.procs.contains_key(&pid) {
             let p = new_process(&mut w.mm, &kernel, pid);
-            ksys::put_process(&mut w.us.procs, pid, p);
+            ksys::put_process(&w.us.shared.procs, pid, p);
         }
     }
     let user_rw = Perms {
@@ -959,7 +953,7 @@ fn mappers(w: &mut W, vmo: u64, pages: u64, write: bool) {
         ..Perms::RW
     };
     for pid in [1u64, 2, 3] {
-        let a = w.us.procs.get_mut(&pid).unwrap().aspace.held_mut();
+        let a = w.us.shared.procs.get(&pid).unwrap().aspace.held_mut();
         a.map_region(&mut w.vmos, 0x40_0000, pages, vmo, 0, user_rw)
             .unwrap();
         let access = if write { Access::Write } else { Access::Read };
@@ -987,7 +981,7 @@ fn a_supply_holds_no_space_and_clears_the_sources_mappers_one_at_a_time() {
     .unwrap();
     // the fence: a fault on the source (any access) is held off, and a call that would change it answers RETRY
     // (through a mapping made now: the pages already mapped are the walk's to take away)
-    let a = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+    let a = w.us.shared.procs.get(&2).unwrap().aspace.held_mut();
     let user_r = kcore::pagetable::Perms {
         user: true,
         ..kcore::pagetable::Perms::R
@@ -1088,8 +1082,8 @@ fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
     let dead_alive = |w: &W, made: &[(u64, u64, ObjId)]| -> usize {
         made.iter()
             .filter(|&&(_, _, o)| {
-                ipc::with_pager(&w.us.reg, o, |p| {
-                    p.alive && channel_closed(&w.us.reg, p.end_obj)
+                ipc::with_pager(&w.us.shared.reg, o, |p| {
+                    p.alive && channel_closed(&w.us.shared.reg, p.end_obj)
                 }) == Some(true)
             })
             .count()
@@ -1110,11 +1104,11 @@ fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
             1 | 2 => {
                 let i = pick % made.len();
                 if open[i] {
-                    let p = w.us.procs.get_mut(&1).unwrap();
+                    let p = w.us.shared.procs.get(&1).unwrap();
                     p.handles
                         .held_mut()
                         .close(
-                            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                             Handle(made[i].1),
                         )
                         .unwrap();
@@ -1165,7 +1159,7 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
     let (vmo, _) = w.pager_vmo(1, 4);
     w.begin(10, vmo, 0).unwrap();
     // (the kernel's end, read through the pager's object before any section: OSP5 item 4)
-    let end = ipc::pager_end(&w.us.reg, w.pobj).unwrap();
+    let end = ipc::pager_end(&w.us.shared.reg, w.pobj).unwrap();
     let need = PagerNeed {
         pager: w.pid,
         vmo,
@@ -1176,9 +1170,8 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
         let _ = mem.fam(vmo).vmos.still_needed(need);
         mem.jobs();
-        let ksys::UserState {
-            reg, sec, ktable, ..
-        } = &mut w.us;
+        let ksys::UserState { shared, sec, .. } = &mut w.us;
+        let ksys::Shared { reg, ktable, .. } = &**shared;
         let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
         let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ipc::channel_peer_closed(objs, ktable, end)
@@ -1187,11 +1180,11 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
         mem.end();
     }
     // (the body the object's destruction hands over)
-    let p = w.us.procs.get_mut(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     p.handles
         .held_mut()
         .close(
-            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
             Handle(w.pager),
         )
         .unwrap();
@@ -1211,5 +1204,8 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
     pager_destroyed(&mut w.env, &mut mem, body);
     drop(mem);
     assert_eq!(w.woken(), vec![10]);
-    assert!(w.us.ktable.get(end).is_err(), "the kernel's end is closed");
+    assert!(
+        w.us.shared.ktable.get(end).is_err(),
+        "the kernel's end is closed"
+    );
 }

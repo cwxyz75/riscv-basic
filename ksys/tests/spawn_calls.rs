@@ -9,7 +9,7 @@ use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Limits, Resource, SchedLimits};
 use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
-use ksys::{ProcState, Process, UserState};
+use ksys::{Process, UserState};
 
 mod common;
 use common::FakeMem;
@@ -19,36 +19,28 @@ const CODE: u64 = 0x40_0000;
 const REC: u64 = 0x50_0000;
 
 fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
-            1,
-            AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
-        )),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
+                1,
+                AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
+            )),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }
 
 struct W {
@@ -68,37 +60,40 @@ fn world() -> W {
     };
     let kernel = PageTable::new(&mut mm).unwrap();
     let mut us = UserState::new();
-    ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
-    ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, JobId::ROOT));
+    ksys::put_process(&us.shared.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
+    ksys::put_process(&us.shared.procs, 2, process(&mut mm, &kernel, JobId::ROOT));
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let code = vmos.create(&mut jobs, 1);
-    us.procs
-        .get_mut(&2)
+    us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .aspace
         .held_mut()
         .map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
         .unwrap();
     let data = vmos.create(&mut jobs, 1);
-    us.procs
-        .get_mut(&2)
+    us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .aspace
         .held_mut()
         .map_region(&mut vmos, CODE + 0x10_000, 1, data, 0, Perms::RW.user())
         .unwrap();
     let rec = vmos.create(&mut jobs, 1);
-    us.procs
-        .get_mut(&1)
+    us.shared
+        .procs
+        .get(&1)
         .unwrap()
         .aspace
         .held_mut()
         .map_region(&mut vmos, REC, 1, rec, 0, Perms::RW.user())
         .unwrap();
-    let p = us.procs.get_mut(&1).unwrap();
+    let p = us.shared.procs.get(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
-        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,
@@ -117,7 +112,7 @@ fn world() -> W {
 impl W {
     fn record(&mut self, w: [u64; 7]) {
         let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         kcore::usercopy::copy_to_user_in(
             p.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -139,11 +134,9 @@ impl W {
     }
     /// `spawn`, then what the kernel's spawner does in the same section: the thread gets its tid and is registered, which puts it in its process's set
     /// (and so in its count of threads).
-    fn spawn_registered(&mut self, rec: [u64; 7]) -> Result<ksys::Spawn, Status> {
-        let mut s = self.spawn(rec)?;
+    fn register(&mut self, s: &mut ksys::Spawn) {
         let tid = 1000 + self.us.parts.count() as u64;
-        ksys::thread_registered_by_spawner(&mut self.us, tid, &mut s);
-        Ok(s)
+        ksys::thread_registered_by_spawner(&mut self.us, tid, s);
     }
     fn plain(&self) -> [u64; 7] {
         [CODE, 7, 0x1234, 0, 0, 0, 0]
@@ -159,9 +152,11 @@ impl W {
 #[test]
 fn a_thread_gets_a_stack_between_guards_in_the_arena() {
     let mut w = world();
-    let s = w.spawn_registered(w.plain()).unwrap();
-    let st = &w.us.starts[&s.token];
-    let stack = st.stack.expect("the kernel provisioned a stack");
+    let mut s = w.spawn(w.plain()).unwrap();
+    // (the start is read from the register image, which the registration moves into the thread's record)
+    let st = s.start();
+    let stack = s.stack.expect("the kernel provisioned a stack");
+    w.register(&mut s);
     assert!((STACK_ARENA_BASE..STACK_ARENA_END).contains(&stack.region));
     assert_eq!(
         st.sp,
@@ -169,7 +164,7 @@ fn a_thread_gets_a_stack_between_guards_in_the_arena() {
         "the thread starts at the top of the default stack"
     );
     assert_eq!(
-        (st.tp, st.arg, st.entry, st.spawned, st.rr, st.pid),
+        (st.tp, st.arg, st.entry, st.spawned, s.rr, st.pid),
         (0x1234, 7, CODE, true, false, 2)
     );
     assert!(
@@ -180,13 +175,13 @@ fn a_thread_gets_a_stack_between_guards_in_the_arena() {
             .is_ok(),
         "a joinable thread has a handle"
     );
-    let t = &w.us.procs[&2];
+    let t = &w.us.shared.procs[&2];
     assert_eq!(t.threads_alive(), 1);
     assert!(
         t.aspace.held_ref().table_pages() > 0,
         "the stack's page tables were built and charged"
     );
-    assert_eq!(t.stack_hint, stack.region + sp::DEFAULT_STACK);
+    assert_eq!(t.lock().stack_hint, stack.region + sp::DEFAULT_STACK);
     // the guard below the stack and the guard above are not mapped: the next stack is not flush
     assert!(t
         .aspace
@@ -199,7 +194,7 @@ fn a_thread_gets_a_stack_between_guards_in_the_arena() {
         .region_perms_at(stack.region + sp::DEFAULT_STACK)
         .is_none());
     let s2 = w.spawn(w.plain()).unwrap();
-    let r2 = w.us.starts[&s2.token].stack.unwrap().region;
+    let r2 = s2.stack.unwrap().region;
     assert!(
         r2 >= stack.region + sp::DEFAULT_STACK + 4096,
         "a guard page lies between two stacks"
@@ -213,14 +208,14 @@ fn flags_detached_round_robin_and_a_stack_of_the_callers_own() {
     r[5] = u64::from(sp::DETACHED | sp::ROUND_ROBIN) << 32;
     let s = w.spawn(r).unwrap();
     assert_eq!(s.handle, 0, "a detached thread has no handle");
-    assert!(w.us.starts[&s.token].rr && w.us.starts[&s.token].obj.is_none());
+    assert!(s.rr && s.obj.is_none());
     let mut r = w.plain();
     r[5] = u64::from(sp::CALLER_STACK) << 32;
     r[6] = BASE + 0x10_000;
     let s = w.spawn(r).unwrap();
-    let st = &w.us.starts[&s.token];
+    let st = &s.start();
     assert!(
-        st.stack.is_none(),
+        s.stack.is_none(),
         "nothing provisioned for a caller's stack"
     );
     assert_eq!(st.sp, BASE + 0x10_000);
@@ -253,13 +248,14 @@ fn the_error_rows_in_order() {
         Err(Status::BadHandle)
     );
     let weak =
-        w.us.procs
-            .get_mut(&1)
+        w.us.shared
+            .procs
+            .get(&1)
             .unwrap()
             .handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 abi::Handle(w.ph),
                 Rights::INSPECT,
             )
@@ -294,9 +290,15 @@ fn the_error_rows_in_order() {
     assert_eq!(w.spawn(r2).unwrap().prio, 4);
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     // state
-    w.us.procs.get_mut(&2).unwrap().killed = Some(1);
+    w.us.shared.procs.get(&2).unwrap().aspace.set_killed(1);
     assert_eq!(w.spawn(w.plain()), Err(Status::BadState));
-    w.us.procs.get_mut(&2).unwrap().killed = None;
+    w.us.shared
+        .procs
+        .get(&2)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::RUNNING, None, None);
     for (name, mutate) in [
         ("entry not executable", (0usize, CODE + 0x10_000)),
         ("priority over 63", (5, 64)),
@@ -374,7 +376,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
     );
     assert_eq!(w.threads_charged(none), 0, "the thread's charge went back");
     assert_eq!(w.us.procs[&2].threads_alive(), 0);
-    assert!(w.us.starts.is_empty() && w.us.procs[&2].stacks.is_empty());
+    assert!(w.us.procs[&2].lock().stacks.is_empty());
     // the job's region limit: the stack's mapping does not fit, QUOTA (OD188), and nothing is left behind
     let few = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.jobs.set_region_limit(few, 0).unwrap();
@@ -382,7 +384,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
     assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
     assert_eq!((w.threads_charged(few), w.pages_used(few)), (0, 0));
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
-    assert!(w.us.procs[&2].stacks.is_empty());
+    assert!(w.us.procs[&2].lock().stacks.is_empty());
     // (no per-process constant any more, PL8: the job's thread level and the system-wide backstop bound the threads)
     // (the system's count of threads is the registry's own, kept with each process's `live_tids`: T335 F)
     for t in 0..w.us.backstops.user_threads as u64 {
@@ -435,13 +437,17 @@ fn a_full_handle_table_refuses_with_quota_and_charges_nothing() {
     let mut held = Vec::new();
     {
         let ksys::UserState {
-            reg: objs_reg,
+            shared,
             sec: objs_sec,
-            procs,
             ..
         } = &mut w.us;
+        let ksys::Shared {
+            reg: objs_reg,
+            procs,
+            ..
+        } = &**shared;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-        let p = procs.get_mut(&1).unwrap();
+        let p = procs.get(&1).unwrap();
         while let Ok(h) = kcore::ipc::event_create(objs, p.handles.held_mut()) {
             held.push(h);
         }
@@ -452,13 +458,17 @@ fn a_full_handle_table_refuses_with_quota_and_charges_nothing() {
     assert_eq!(w.us.procs[&2].threads_alive(), 0, "nothing was started");
     assert_eq!(w.threads_charged(JobId::ROOT), 0, "nothing was charged");
     let ksys::UserState {
-        reg: objs_reg,
+        shared,
         sec: objs_sec,
-        procs,
         ..
     } = &mut w.us;
+    let ksys::Shared {
+        reg: objs_reg,
+        procs,
+        ..
+    } = &**shared;
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let p = procs.get_mut(&1).unwrap();
+    let p = procs.get(&1).unwrap();
     p.handles
         .held_mut()
         .close(objs, held.pop().unwrap())
@@ -481,7 +491,7 @@ fn a_suspended_thread_is_made_with_its_object_stopped_and_a_register_image() {
     // the object says SUSPENDED from the start, and the image is the entry, the stack and the argument (a1 is filled with the tid later)
     let obj = s.obj.unwrap();
     assert_eq!(
-        ipc::signals_of_object(&w.us.reg, obj).unwrap() & signals::SUSPENDED,
+        ipc::signals_of_object(&w.us.shared.reg, obj).unwrap() & signals::SUSPENDED,
         signals::SUSPENDED
     );
     let image = s.image.as_ref().unwrap();
@@ -504,7 +514,7 @@ fn a_suspended_thread_is_made_with_its_object_stopped_and_a_register_image() {
     let (tid, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle).unwrap();
     assert_eq!((tid, wake), (77, true));
     assert_eq!(
-        ipc::signals_of_object(&w.us.reg, obj).unwrap() & signals::SUSPENDED,
+        ipc::signals_of_object(&w.us.shared.reg, obj).unwrap() & signals::SUSPENDED,
         0
     );
     assert_eq!(
@@ -737,7 +747,7 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
             w.jobs.committed() - w.jobs.heap_grant(),
             w.mm.db.free_count(),
             w.us.procs[&2].threads_alive(),
-            w.us.procs[&2].stacks.len(),
+            w.us.procs[&2].lock().stacks.len(),
         )
     };
     // pages full, kernel bytes with room: it spawns
@@ -853,6 +863,7 @@ fn a_thread_record_is_charged_as_kernel_bytes_all_or_nothing() {
 /// Every live spawned stack of process 2, registered (as the kernel's spawner does in the same section), with its guard: (start, end, guard).
 fn live_stacks(w: &W) -> Vec<(u64, u64, u64)> {
     w.us.procs[&2]
+        .lock()
         .stacks
         .values()
         .map(|s| (s.region, s.region + s.len, s.guard))
@@ -911,7 +922,7 @@ fn a_stack_with_a_small_guard_never_sits_in_a_neighbours_large_guard() {
     // below: a hint that puts the small stack's gap (guard, stack, guard) just under the big stack's start, inside its guard
     let mut w = world();
     let (a_start, _) = spawn_guarded(&mut w, 101, 0, BIG).unwrap();
-    w.us.procs.get_mut(&2).unwrap().stack_hint = a_start - BIG - sp::DEFAULT_STACK - 4096;
+    w.us.shared.procs.get(&2).unwrap().lock().stack_hint = a_start - BIG - sp::DEFAULT_STACK - 4096;
     let (_, b_end) = spawn_guarded(&mut w, 102, 0, 0).unwrap();
     assert!(
         b_end <= a_start - BIG || b_end > a_start,
@@ -939,7 +950,8 @@ fn stacks_of_random_sizes_and_guards_at_random_hints_keep_every_guard() {
             let live = live_stacks(&w);
             if let Some(&(s, e, _)) = live.get(next(live.len() as u64 + 1) as usize) {
                 let span = e - s + 2 * 1024 * 1024;
-                w.us.procs.get_mut(&2).unwrap().stack_hint = (s - 1024 * 1024 + next(span)) & !4095;
+                w.us.shared.procs.get(&2).unwrap().lock().stack_hint =
+                    (s - 1024 * 1024 + next(span)) & !4095;
             }
             spawn_guarded(&mut w, 1000 + round * 100 + i, stack, guard).unwrap();
             assert_guards_hold(&w, &format!("round {round}, stack {i}"));
@@ -955,8 +967,9 @@ fn the_spawn_record_is_a_versioned_ptr_size_record() {
     let mut w = world();
     // a second page after the record's, so that a record can cross the boundary
     let more = w.vmos.create(&mut w.jobs, 1);
-    w.us.procs
-        .get_mut(&1)
+    w.us.shared
+        .procs
+        .get(&1)
         .unwrap()
         .aspace
         .held_mut()
@@ -969,7 +982,7 @@ fn the_spawn_record_is_a_versioned_ptr_size_record() {
         v
     };
     let put = |w: &mut W, at: u64, data: &[u8]| {
-        let p = w.us.procs.get_mut(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         kcore::usercopy::copy_to_user_in(
             p.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -1059,7 +1072,7 @@ fn a_spawn_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
     let plain = w.plain();
     w.record(plain);
     let a = [w.ph, REC, 56, 0, 0, 0];
-    let mut own = ksys::Spaces::one(&w.us.procs, 1);
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
     let rec = ksys::thread_spawn_record(
         &w.us,
         &mut own,
@@ -1075,13 +1088,13 @@ fn a_spawn_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
     );
     drop(own);
     let t = ksys::spawn_target(
-        &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-        &w.us.procs,
+        &kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        &w.us.shared.procs,
         1,
         a[0],
     );
     assert_eq!(t, Some(2), "the handle resolved to the target first");
-    let mut target = ksys::Spaces::one(&w.us.procs, 2);
+    let mut target = ksys::Spaces::one(&w.us.shared.procs, 2);
     assert_eq!(
         target.pids(),
         vec![2],
