@@ -207,7 +207,7 @@ pub fn app_main() -> i32 {
         }
         160..=167 => {
             // OLF1 (P5): the only thread ends after a short spin whose length the mode varies, as its parent spawns into the process
-            for _ in 0..(rt::start_arg() - 160) * 2000 {
+            for _ in 0..(rt::start_arg() - 160) * 20_000 {
                 core::hint::spin_loop();
             }
             rt::sys::thread_exit(0);
