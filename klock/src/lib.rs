@@ -26,6 +26,7 @@
 extern crate alloc;
 
 pub mod aslock;
+pub mod aspool;
 pub mod census;
 pub mod epoch;
 pub mod famtab;

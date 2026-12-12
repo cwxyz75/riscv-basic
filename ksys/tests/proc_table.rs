@@ -1,5 +1,5 @@
-//! OSP5 item 3: the process table (`ksys::ProcTable` over `klock::ptab`) against a reference map, over random inserts, replaces and removes: the
-//! full path's view (pid order, `get`, `get_mut`, `len`, `range`) and the lock-free index (`head`, read in an epoch section with no lock) agree with the
+//! OSP5 item 3 and OLF1: the process table (`ksys::ProcTable` over `klock::ptab`) against a reference map, over random inserts and removes: the owner's
+//! view (pid order, `get`, `get_mut`, `len`, `range_from`) and the lock-free index (`head`, read in an epoch section with no lock) agree with the
 //! reference after every step, a removed process's header is gone, and the shard count follows the hart count.
 use kcore::aspace::AddressSpace;
 use kcore::job::JobId;
@@ -7,33 +7,20 @@ use ksys::{ProcState, ProcTable, Process};
 use std::collections::BTreeMap;
 
 fn process(pid: u64, job: u32) -> Process {
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, AddressSpace::vacant())),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(pid, 8))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: pid,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job: JobId::from_index(job),
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, AddressSpace::vacant())),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(pid, 8))
+                .ok()
+                .expect("a handle table"),
+            job: JobId::from_index(job),
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner::default(),
+    )
+    .started_with(kcore::asid::AsTag { asid: 1, gen: 1 }, ProcState::Running)
 }
 
 fn boxed(p: Process) -> kcore::fbox::FBox<Process> {
@@ -51,17 +38,18 @@ impl Rng {
     }
 }
 
-/// The table equals the reference (pid -> the record's `entry`, which the test sets and changes through `get_mut`), on both paths.
+/// The table equals the reference (pid -> the record's entry, which the test sets through `get_mut`), on both paths.
 fn agree(t: &ProcTable, reference: &BTreeMap<u64, u64>, what: &str) {
     assert_eq!(t.len(), reference.len(), "{what}: len");
-    let keys: Vec<u64> = t.keys().copied().collect();
+    let keys: Vec<u64> = t.keys().collect();
     let want: Vec<u64> = reference.keys().copied().collect();
     assert_eq!(keys, want, "{what}: the processes in pid order");
     let pin = klock::kdomain::pin();
     for (&pid, &entry) in reference {
         let p = t.get(&pid).expect("in the table");
-        assert_eq!(p.entry, entry, "{what}: the record of {pid}");
+        assert_eq!(p.entry(), entry, "{what}: the record of {pid}");
         let h = t
+            .shared()
             .head(pid, &pin)
             .expect("a header for every process in the table");
         assert_eq!(h.pid(), pid, "{what}: the header's id");
@@ -76,7 +64,7 @@ fn agree(t: &ProcTable, reference: &BTreeMap<u64, u64>, what: &str) {
     for pid in 0..300u64 {
         if !reference.contains_key(&pid) {
             assert!(
-                t.head(pid, &pin).is_none(),
+                t.shared().head(pid, &pin).is_none(),
                 "{what}: a header for {pid}, which is not in the table"
             );
         }
@@ -98,39 +86,38 @@ fn the_table_and_its_lock_free_index_agree_with_a_reference() {
         let pid = r.next(256) + 1;
         match r.next(4) {
             0 | 1 => {
-                t.reserve(1).expect("room");
+                if reference.contains_key(&pid) {
+                    continue; // (a process id is issued once: no replace)
+                }
+                let room = ProcTable::room().expect("room");
+                t.insert(pid, boxed(process(pid, (pid % 3) as u32)), room);
+                // (the body changes in place; the header does not move)
                 let entry = step + 1000;
-                let old = t.insert_reserved(pid, boxed(process(pid, (pid % 3) as u32)));
-                assert_eq!(
-                    old.map(|p| p.entry),
-                    reference.insert(pid, pid),
-                    "step {step}: a replace returns the old record"
-                );
-                // (the body changes through the full path; the header does not move)
-                t.get_mut(&pid).expect("just put in").entry = entry;
+                t.get_mut(&pid)
+                    .expect("just put in")
+                    .set_start(entry, 0, Default::default());
                 reference.insert(pid, entry);
             }
             2 => {
                 assert_eq!(
-                    t.remove(&pid).map(|p| p.entry),
+                    t.remove(&pid).map(|p| p.entry()),
                     reference.remove(&pid),
                     "step {step}: remove {pid}"
                 );
             }
             _ => {
                 let lo = r.next(256);
-                let got: Vec<u64> = t.range(lo..lo + 40).map(|(&k, _)| k).collect();
+                let got: Vec<u64> = t
+                    .range_from(lo)
+                    .map(|(k, _)| k)
+                    .take_while(|&k| k < lo + 40)
+                    .collect();
                 let want: Vec<u64> = reference.range(lo..lo + 40).map(|(&k, _)| k).collect();
                 assert_eq!(got, want, "step {step}: range");
             }
         }
         agree(&t, &reference, &format!("step {step}"));
     }
-    assert_eq!(t.short_inserts(), 0, "every insert had its room reserved");
-    for p in t.values_mut() {
-        p.entry = 1;
-    }
-    assert!(t.values().all(|p| p.entry == 1));
 }
 
 #[test]
@@ -145,14 +132,17 @@ fn the_shards_are_four_per_hart_rounded_up_to_a_power_of_two() {
 
 #[test]
 fn a_put_process_is_in_both_halves() {
-    let mut t = ProcTable::new();
-    ksys::put_process(&mut t, 5, process(5, 2));
+    let t = ProcTable::new();
+    ksys::put_process(&t, 5, process(5, 2));
     let pin = klock::kdomain::pin();
-    assert_eq!(t.head(5, &pin).map(|h| h.job()), Some(JobId::from_index(2)));
+    assert_eq!(
+        t.shared().head(5, &pin).map(|h| h.job()),
+        Some(JobId::from_index(2))
+    );
     drop(pin);
     let p = t.remove(&5).expect("in the table");
-    assert_eq!(p.entry, 5);
+    assert_eq!(p.job, JobId::from_index(2));
     let pin = klock::kdomain::pin();
-    assert!(t.head(5, &pin).is_none());
+    assert!(t.shared().head(5, &pin).is_none());
     assert!(t.is_empty());
 }

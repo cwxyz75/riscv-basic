@@ -28,7 +28,7 @@ pub fn kill_target(
 /// killed process is BAD_STATE. The caller moves the process's attention word and, to stop, kicks the harts that run its threads.
 pub fn stop_target(
     objs: &mut Kobjs,
-    procs: &mut crate::ProcTable,
+    procs: &crate::ProcTable,
     me: u64,
     ph: Handle,
     stop: bool,
@@ -36,13 +36,14 @@ pub fn stop_target(
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let (_, tpid, terminated, _) =
         ipc::process_of(objs, &caller.handles, ph, ProcessRights::SUSPEND)?;
-    let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
-    if terminated || target.exit_code.is_some() || target.killed.is_some() {
+    let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    if terminated || target.exit_code().is_some() || target.killed().is_some() {
         return Err(Status::BadState);
     }
-    target.stopped = stop;
-    if let Some(obj) = target.obj {
-        ipc::process_set_stopped(objs, obj, stop);
+    let mark = || target.aspace.life().set_stopped(stop);
+    match target.obj() {
+        Some(obj) => ipc::process_set_stopped(objs, obj, stop, &mark),
+        None => mark(),
     }
     Ok(tpid)
 }

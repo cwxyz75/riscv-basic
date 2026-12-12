@@ -6,7 +6,7 @@
 //! `Created -> Dead` by the swap; otherwise it sets the `killed` mark (the first code wins), which a start's commit reads under `PROC` and a thread
 //! reads at its next look.
 
-use crate::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use crate::sync::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 pub const CREATED: u8 = 0;
 pub const STARTING: u8 = 1;
@@ -16,6 +16,10 @@ pub const DEAD: u8 = 4;
 
 /// A code word: 0 none, else bit 63 and the code.
 const SET: u64 = 1 << 63;
+
+fn word_of(code: Option<i32>) -> u64 {
+    code.map_or(0, |c| SET | u64::from(c as u32))
+}
 
 fn code_of(word: u64) -> Option<i32> {
     (word & SET != 0).then_some(word as u32 as i32)
@@ -39,6 +43,8 @@ pub struct Life {
     exit_code: AtomicU64,
     stopped: AtomicBool,
     threads: AtomicU32,
+    /// A start left the process `Dead` for a kill and nobody has taken its teardown yet.
+    owed: AtomicBool,
 }
 
 impl Default for Life {
@@ -56,6 +62,7 @@ impl Life {
             exit_code: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             threads: AtomicU32::new(0),
+            owed: AtomicBool::new(false),
         }
     }
 
@@ -65,23 +72,24 @@ impl Life {
         self.exit_code.store(0, Ordering::Release);
         self.stopped.store(false, Ordering::Release);
         self.threads.store(0, Ordering::Release);
+        self.owed.store(false, Ordering::Release);
         self.state.store(CREATED, Ordering::Release);
     }
 
     #[must_use]
     pub fn state(&self) -> u8 {
-        self.state.load(Ordering::Acquire)
+        self.state.load(Ordering::SeqCst)
     }
 
     fn step(&self, from: u8, to: u8) -> bool {
         self.state
-            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
     #[must_use]
     pub fn killed(&self) -> Option<i32> {
-        code_of(self.killed.load(Ordering::Acquire))
+        code_of(self.killed.load(Ordering::SeqCst))
     }
 
     #[must_use]
@@ -101,8 +109,8 @@ impl Life {
             .compare_exchange(
                 0,
                 SET | u64::from(code as u32),
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             )
             .is_ok()
     }
@@ -144,9 +152,25 @@ impl Life {
         self.step(CREATED, STARTING)
     }
 
-    /// A start that failed before its commit: `Starting -> Created`.
+    /// A start that failed before its commit: `Starting -> Created`. A kill that landed while it was `Starting` set the mark alone: the process is then
+    /// `Created -> Dead` here, and its teardown is owed ([`Life::take_owed`]).
     pub fn start_undo(&self) {
         self.step(STARTING, CREATED);
+        // (this side writes the state and then looks at the mark; the kill writes the mark and then looks at the state: a fence on each side, so
+        // at least one of the two sees the other's write)
+        fence(Ordering::SeqCst);
+        if let Some(code) = self.killed() {
+            self.set_exit_code(code);
+            if self.step(CREATED, DEAD) {
+                self.owed.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Take the teardown a start left owed (true once).
+    #[must_use]
+    pub fn take_owed(&self) -> bool {
+        self.owed.swap(false, Ordering::SeqCst)
     }
 
     /// A start's commit (under `PROC`, after the first thread is in the set): `Starting -> Running`. False if a kill landed: `Dead`, and the
@@ -154,7 +178,9 @@ impl Life {
     #[must_use]
     pub fn start_commit(&self) -> bool {
         if self.killed().is_some() {
-            self.step(STARTING, DEAD);
+            if self.step(STARTING, DEAD) {
+                self.owed.store(true, Ordering::SeqCst);
+            }
             return false;
         }
         self.step(STARTING, RUNNING)
@@ -182,10 +208,25 @@ impl Life {
             }
         }
         self.set_killed(code);
+        fence(Ordering::SeqCst);
+        // (a start that failed may have put the process back to `Created` between the look and the mark, and not seen the mark)
+        if self.state() == CREATED {
+            self.set_exit_code(code);
+            if self.step(CREATED, DEAD) {
+                return Killed::NeverStarted;
+            }
+        }
         Killed::Marked
     }
 
     /// The teardown takes the process (under `PROC`): `Ending`, `Starting` or a killed never-started `Dead` become `Dead`.
+    /// Make the words say a state no call leads to (tests that build a world by hand; nothing else calls it).
+    pub fn force(&self, state: u8, killed: Option<i32>, exit_code: Option<i32>) {
+        self.state.store(state, Ordering::SeqCst);
+        self.killed.store(word_of(killed), Ordering::SeqCst);
+        self.exit_code.store(word_of(exit_code), Ordering::SeqCst);
+    }
+
     pub fn teardown(&self) {
         if !self.step(ENDING, DEAD) && !self.step(STARTING, DEAD) {
             self.step(RUNNING, DEAD);

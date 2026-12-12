@@ -2,7 +2,7 @@
 //! job's, then each ancestor's), and what the handler does about it. Pure: the kernel stops the thread and wakes it; this decides where the
 //! exception goes and who resolves it, exactly once.
 
-use crate::{Process, UserState};
+use crate::{AsProcCx, ProcCx, Process, Shared, UserState};
 use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
@@ -82,7 +82,7 @@ pub fn deliver(
 fn level_channel(us: &UserState, pid: u64, l: ExcLevel) -> Option<abi::Handle> {
     let p = us.procs.get(&pid)?;
     let chan = match l {
-        ExcLevel::Process => p.exc_channel,
+        ExcLevel::Process => p.lock().exc_channel,
         ExcLevel::Job(j) if us.job_heads.has_channel(j) => {
             ipc::job_exc(&us.reg, us.job_heads.obj(j)?)
         }
@@ -124,7 +124,7 @@ fn send_offer(
     f: &Fault,
     l: ExcLevel,
 ) -> bool {
-    let serial = us.next_exc;
+    let serial = us.next_exc.load(core::sync::atomic::Ordering::Relaxed);
     // (the room is taken out under the thread's lock and the send runs with none held: it takes `HT` and the channel's `OBJ`, which are before `THREAD`)
     let Some(mut room) = room_out(us, tid) else {
         return false;
@@ -133,7 +133,10 @@ fn send_offer(
     us.with_thread(tid, |t| t.exc_pending = Some(serial));
     let sent = send_from_room(us, jobs, chan, (pid, tid), (f, l, serial), &mut room);
     if sent {
-        us.next_exc = serial.saturating_add(1);
+        us.next_exc.store(
+            serial.saturating_add(1),
+            core::sync::atomic::Ordering::Relaxed,
+        );
     } else {
         us.with_thread(tid, |t| t.exc_pending = None);
     }
@@ -147,17 +150,10 @@ fn send_from_room(
     us: &mut UserState,
     jobs: &mut dyn JobsAt,
     chan: abi::Handle,
-    (pid, tid): (u64, Tid),
-    (f, l, serial): (&Fault, ExcLevel, u64),
+    who: (u64, Tid),
+    fault: (&Fault, ExcLevel, u64),
     room: &mut ExcRoom,
 ) -> bool {
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        ktable,
-        ..
-    } = us;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let Some(th) = room.th else {
         return false;
     };
@@ -168,6 +164,47 @@ fn send_from_room(
     let Some(ticket) = room.paid.pop() else {
         return false;
     };
+    // (a share of the shared part, so that the section and the kernel's table are borrowed apart)
+    let shared = alloc::sync::Arc::clone(&us.shared);
+    let sent = send_locked(
+        &mut kcore::ipc::Kobjs::new(&shared.reg, &mut us.sec),
+        &shared.ktable,
+        chan,
+        (who, fault, (th, job, ticket)),
+        (&mut slot.data, &mut slot.entries),
+        jobs,
+    );
+    if let Err(unused) = sent {
+        // (a refused send leaves the promise's slot in the message: back in the room)
+        if let Some(t) = unused {
+            room.paid.push(t);
+        }
+        return false;
+    }
+    // (the room's exception object is the message's now, and its charge with it, and the slot's buffers: the room is made whole again when this
+    // exception is resolved or its object goes, `room_refill`; what is left of it serves a NEXT)
+    let _ = room.slots.pop();
+    true
+}
+
+/// What `send_locked` sends: the thread, the fault with its level and serial, and the room's handle, job and promised slot.
+type Offer<'a> = (
+    (u64, Tid),
+    (&'a Fault, ExcLevel, u64),
+    (Handle, JobId, kcore::object::SlotTicket),
+);
+
+/// `ipc::exception_send` of the fault's message under the kernel's table (its own frame: KT13). `Err` gives back the promised slot the message did
+/// not use.
+#[inline(never)]
+fn send_locked(
+    objs: &mut kcore::ipc::Kobjs,
+    ktable: &klock::htcell::HtCell,
+    chan: abi::Handle,
+    ((pid, tid), (f, l, serial), (th, job, ticket)): Offer<'_>,
+    bufs: (&mut Vec<u8>, &mut Vec<kcore::handle::Entry>),
+    jobs: &mut dyn JobsAt,
+) -> Result<(), Option<kcore::object::SlotTicket>> {
     let words = message_words(f, tid);
     let m = ipc::ExceptionMessage {
         words: &words,
@@ -186,39 +223,9 @@ fn send_from_room(
         job: Some(job),
         ticket: core::cell::Cell::new(Some(ticket)),
     };
-    if send_locked(
-        objs,
-        ktable,
-        chan,
-        &m,
-        (&mut slot.data, &mut slot.entries),
-        jobs,
-    )
-    .is_err()
-    {
-        // (a refused send leaves the promise's slot in the message: back in the room)
-        if let Some(t) = m.ticket.take() {
-            room.paid.push(t);
-        }
-        return false;
-    }
-    // (the room's exception object is the message's now, and its charge with it, and the slot's buffers: the room is made whole again when this
-    // exception is resolved or its object goes, `room_refill`; what is left of it serves a NEXT)
-    let _ = room.slots.pop();
-    true
-}
-
-/// `ipc::exception_send` under the kernel's table (its own frame: KT13).
-#[inline(never)]
-fn send_locked(
-    objs: &mut kcore::ipc::Kobjs,
-    ktable: &klock::htcell::HtCell,
-    chan: abi::Handle,
-    m: &ipc::ExceptionMessage<'_>,
-    bufs: (&mut Vec<u8>, &mut Vec<kcore::handle::Entry>),
-    jobs: &mut dyn JobsAt,
-) -> Result<kcore::object::ObjId, Status> {
-    ipc::exception_send(objs, &*ktable.lock(), chan, m, bufs, jobs)
+    ipc::exception_send(objs, &*ktable.lock(), chan, &m, bufs, jobs)
+        .map(|_| ())
+        .map_err(|_| m.ticket.take())
 }
 
 /// Thread `tid`'s room, taken out of its part under its lock (`None`: a kernel thread, an ended thread, or one with no room). The caller works on it with
@@ -238,8 +245,8 @@ fn room_back_in(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid, room: FBox<
     });
     if let Some(room) = room {
         room_release(
-            &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
-            &us.ktable,
+            &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut us.sec),
+            &us.shared.ktable,
             jobs,
             room,
         );
@@ -317,18 +324,18 @@ fn slot_new() -> Result<Slot, Status> {
 
 /// Is a thread of process `pid` covered by an exception channel (its process's, or its job's or an ancestor's)? A channel whose user end has closed
 /// still counts until it is replaced or reaped.
-pub fn covered(us: &UserState, pid: u64) -> bool {
+pub fn covered(us: &Shared, pid: u64) -> bool {
     levels(us, pid, None) > 0
 }
 
 /// How many levels cover a thread of process `pid`: its process's channel, its job's and each ancestor's, counting a channel about to be made on
 /// `adding` (a process, or a job) as there. A channel whose user end has closed still counts until it is replaced or reaped. JBO2: the job levels are
 /// read from the heads' mirror bits and parents with no lock at all (no job object's `OBJ`, no ledger: a spawn in a covered process takes neither).
-fn levels(us: &UserState, pid: u64, adding: Option<Result<u64, JobId>>) -> u32 {
+fn levels(us: &Shared, pid: u64, adding: Option<Result<u64, JobId>>) -> u32 {
     let Some(p) = us.procs.get(&pid) else {
         return 0;
     };
-    let mut n = u32::from(p.exc_channel.is_some() || adding == Some(Ok(pid)));
+    let mut n = u32::from(p.has_exc_channel() || adding == Some(Ok(pid)));
     let heads = &*us.job_heads;
     if !heads.any_channel() && !matches!(adding, Some(Err(_))) {
         return n;
@@ -367,11 +374,12 @@ fn unpay_object(
 /// Make the room of a thread of process `pid` (see `ExcRoom`), as deep as the levels that cover it now, with a thread object to make when it is
 /// installed if `with_object` (the thread will have none of its own). QUOTA or NO_MEMORY with nothing changed.
 pub fn room_make(
-    us: &mut UserState,
+    us: &mut impl AsProcCx,
     jobs: &mut dyn JobsAt,
     pid: u64,
     with_object: bool,
 ) -> Result<FBox<ExcRoom>, Status> {
+    let us = &mut us.proc_cx();
     let depth = levels(us, pid, None).max(1);
     room_new(us, jobs, (pid, depth), with_object)
 }
@@ -394,7 +402,7 @@ fn room_record(job: JobId) -> Result<FBox<ExcRoom>, Status> {
 /// nothing changed. A frame of its own (KT13).
 #[inline(never)]
 fn room_new(
-    us: &mut UserState,
+    us: &mut ProcCx<'_>,
     jobs: &mut dyn JobsAt,
     (pid, depth): (u64, u32),
     with_object: bool,
@@ -415,14 +423,14 @@ fn room_new(
         }
     }
     if let Err(e) = room_grow(
-        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut *us.sec),
         jobs,
         &mut room,
         depth,
     ) {
         room_release(
-            &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
-            &us.ktable,
+            &mut kcore::ipc::Kobjs::new(&us.shared.reg, us.sec),
+            &us.shared.ktable,
             jobs,
             room,
         );
@@ -501,7 +509,8 @@ fn room_shrink(objs: &mut ipc::Kobjs, jobs: &mut dyn JobsAt, room: &mut ExcRoom,
 /// Put a room made by `room_make` on thread `tid` of `pid` (nothing can fail): the kernel's handle to the thread's object `obj` (a reference of its
 /// own), or to an object made now in the room promised for it. The thread's record then names that object.
 #[inline(never)]
-pub fn room_install(us: &mut UserState, tid: Tid, mut room: FBox<ExcRoom>, obj: Option<ObjId>) {
+pub fn room_install(us: &mut impl AsProcCx, tid: Tid, mut room: FBox<ExcRoom>, obj: Option<ObjId>) {
+    let us = &mut us.proc_cx();
     let Some(pid) = us.pid_of(tid) else {
         // (the callers registered the thread just before, under the same lock: not reached. Were it, the room's charges would stay with its job,
         // which is the lesser fault next to giving back what the thread's end will give back too)
@@ -511,13 +520,9 @@ pub fn room_install(us: &mut UserState, tid: Tid, mut room: FBox<ExcRoom>, obj: 
     let mut new_obj = None;
     // (the handles and the object are made with the thread's lock let go: `HT` and `OBJ` are before it; the part takes the result)
     {
-        let UserState {
-            reg: objs_reg,
-            sec: objs_sec,
-            ktable,
-            ..
-        } = us;
-        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
+        let shared = us.shared;
+        let ktable = &shared.ktable;
+        let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
         // (the kernel's table, held by the spawner when the room was made under an address-space section, or locked here)
         ktable.with_table_mut(|ktable| {
             if let Some(ticket) = room.thread_obj.take() {
@@ -617,11 +622,15 @@ pub fn room_refill(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid) -> bool 
     let had = obj;
     {
         let UserState {
-            reg: objs_reg,
+            shared,
             sec: objs_sec,
-            ktable,
             ..
         } = &mut *us;
+        let crate::Shared {
+            reg: objs_reg,
+            ktable,
+            ..
+        } = &**shared;
         let mut ktable_g = ktable.lock();
         let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
@@ -732,7 +741,7 @@ fn cover_one(
     let obj = obj.filter(|&o| us.objs().is_alive(o));
     let want = levels(us, pid, Some(target)).max(1);
     if !has {
-        let room = room_new(us, jobs, (pid, want), obj.is_none())?;
+        let room = room_new(&mut us.proc_cx(), jobs, (pid, want), obj.is_none())?;
         room_install(us, tid, room, obj);
         return Ok(());
     }
@@ -759,7 +768,7 @@ fn in_reach(
     tids.try_reserve(n).map_err(|_| Status::NoMemory)?;
     let mut cur = Reach::new(jobs, target);
     while let Some((_, p)) = next_reach(us, jobs, &mut cur) {
-        for t in p.live_tids.iter() {
+        for t in p.lock().live_tids.iter() {
             if let Some(depth) =
                 us.with_thread(*t, |r| r.exc_room.as_deref().map_or(0, |r| r.depth))
             {
@@ -795,11 +804,11 @@ fn next_reach<'a>(
     cur: &mut Reach,
 ) -> Option<(u64, &'a Process)> {
     match cur {
-        Reach::One(t) => t.take().and_then(|t| us.procs.get(&t).map(|p| (t, &**p))),
+        Reach::One(t) => t.take().and_then(|t| us.procs.get(&t).map(|p| (t, p))),
         Reach::Sub(w) => {
             while let Some(pid) = jobs.at(|l| l.walk_next(w)) {
                 if let Some(p) = us.procs.get(&pid) {
-                    return Some((pid, &**p));
+                    return Some((pid, p));
                 }
             }
             None
@@ -817,7 +826,7 @@ fn reach_count(
     let mut n = 0usize;
     let mut cur = Reach::new(jobs, target);
     while let Some((_, p)) = next_reach(us, jobs, &mut cur) {
-        n = n.saturating_add(p.live_tids.len());
+        n = n.saturating_add(p.threads_alive());
     }
     n
 }
@@ -832,8 +841,8 @@ fn uncover<'a>(
         if before == 0 {
             if let Some(room) = room_out(us, tid) {
                 room_release(
-                    &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
-                    &us.ktable,
+                    &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut us.sec),
+                    &us.shared.ktable,
                     jobs,
                     room,
                 );
@@ -895,12 +904,12 @@ fn release_thread(us: &mut UserState, pid: u64, tid: Tid) -> bool {
 }
 
 fn alive(p: Option<&Process>) -> bool {
-    p.is_some_and(|p| p.exit_code.is_none() && p.killed.is_none())
+    p.is_some_and(|p| p.exit_code().is_none() && p.killed().is_none())
 }
 
 /// Is `e` the exception its thread is stopped for, in a process that lives?
 fn current(us: &UserState, e: &ExceptionObj) -> bool {
-    alive(us.procs.get(&e.pid).map(|p| &**p))
+    alive(us.procs.get(&e.pid))
         && us.with_thread(e.tid, |t| t.exc_pending).flatten() == Some(e.serial)
 }
 
@@ -1004,9 +1013,37 @@ pub fn exception_channel(
         .at(|j| j.admit(job, abi::deny::CHANNEL))
         .map_err(crate::job_status)?;
     // (every thread the channel covers holds the room for its exception from now on: made first, undone if the channel cannot be made, T257)
-    let made = cover(us, jobs, serves.map_err(|(j, _)| j))?;
-    exc_make(us, jobs, me, (existing, payer, serves))
-        .inspect_err(|_| uncover(us, jobs, made.iter()))
+    cover_and_make(us, jobs, me, (existing, payer, serves))
+}
+
+/// The rooms, the channel, then the rooms of the threads that started meanwhile. A frame of its own (KT13).
+#[inline(never)]
+fn cover_and_make(
+    us: &mut UserState,
+    jobs: &mut dyn JobsAt,
+    me: u64,
+    (existing, payer, serves): (Option<Handle>, Payer, Serves),
+) -> Result<u64, Status> {
+    let target = serves.map_err(|(j, _)| j);
+    let made = cover(us, jobs, target)?;
+    let end = exc_make(us, jobs, me, (existing, payer, serves))
+        .inspect_err(|_| uncover(us, jobs, made.iter()))?;
+    cover_late(us, jobs, target);
+    Ok(end)
+}
+
+/// The threads that started between the first pass and the channel's install (OLF1: `thread_spawn` runs under its process's `PROC`, beside this
+/// call): a spawn that took `PROC` before the install saw no channel and made no room, and is in the set this pass lists under the same lock; one that
+/// takes it after sees the channel and makes its own. A refused room leaves that one thread's exceptions to the levels it has room for, and takes
+/// nothing from the others. A frame of its own (KT13).
+#[inline(never)]
+fn cover_late(us: &mut UserState, jobs: &mut dyn JobsAt, target: Result<u64, kcore::job::JobId>) {
+    let Ok(tids) = in_reach(us, jobs, target) else {
+        return;
+    };
+    for &(tid, _) in tids.iter() {
+        let _ = cover_one(us, jobs, tid, target);
+    }
 }
 
 /// What an exception channel serves: a process (`Ok`), or a job and its one object (`Err`, JBO2: the job's end is the object's).
@@ -1033,7 +1070,7 @@ fn exc_target(
     }
     // (room for the handle is made first, so that the insert below cannot fail and strand the user end: T248)
     us.procs
-        .get_mut(&me)
+        .get(&me)
         .ok_or(Status::BadState)?
         .handles
         .held_mut()
@@ -1070,10 +1107,11 @@ fn exc_of_process(
         ProcessRights::EXCEPTION,
     )?;
     let p = us.procs.get(&tpid).ok_or(Status::BadState)?;
-    if terminated || p.exit_code.is_some() || p.killed.is_some() {
+    if terminated || p.exit_code().is_some() || p.killed().is_some() {
         return Err(Status::BadState);
     }
-    Ok((p.exc_channel, p.job, Ok(tpid)))
+    let channel = p.lock().exc_channel;
+    Ok((channel, p.job, Ok(tpid)))
 }
 
 /// `exc_of` for a job: its end read under its object's `OBJ` in the take that resolves the handle (a frame of its own: KT13).
@@ -1098,12 +1136,16 @@ fn exc_make(
     (existing, payer, serves): (Option<Handle>, Payer, Serves),
 ) -> Result<u64, Status> {
     let UserState {
-        reg: objs_reg,
+        shared,
         sec: objs_sec,
+        ..
+    } = us;
+    let crate::Shared {
+        reg: objs_reg,
         ktable,
         procs,
         ..
-    } = us;
+    } = &**shared;
     let mut ktable_g = ktable.lock();
     let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
@@ -1126,13 +1168,13 @@ fn exc_make(
 #[inline(never)]
 fn exc_install(
     objs: &mut Kobjs,
-    (ktable, procs, jobs): (&mut HandleTable, &mut crate::ProcTable, &mut dyn JobsAt),
+    (ktable, procs, jobs): (&mut HandleTable, &crate::ProcTable, &mut dyn JobsAt),
     (me, handle): (u64, Handle),
     (serves, existing, kernel_end): (Serves, Option<Handle>, Handle),
 ) -> Result<(), Status> {
     let old = match serves {
-        Ok(tpid) => match procs.get_mut(&tpid) {
-            Some(p) => p.exc_channel.replace(kernel_end),
+        Ok(tpid) => match procs.get(&tpid) {
+            Some(p) => p.set_exc_channel(&mut p.lock(), Some(kernel_end)),
             None => existing,
         },
         Err((_, obj)) => job_install(
@@ -1160,14 +1202,14 @@ fn exc_install(
 fn job_install(
     objs: &mut Kobjs,
     ktable: &mut HandleTable,
-    procs: &mut crate::ProcTable,
+    procs: &crate::ProcTable,
     jobs: &mut dyn JobsAt,
     (me, handle): (u64, Handle),
     (obj, existing, kernel_end): (ObjId, Option<Handle>, Handle),
 ) -> Result<Option<Handle>, Status> {
     ipc::job_set_exc(objs, jobs.heads(), obj, (existing, Some(kernel_end))).inspect_err(|_| {
         let _ = ktable.close(objs, kernel_end);
-        if let Some(p) = procs.get_mut(&me) {
+        if let Some(p) = procs.get(&me) {
             let _ = p.handles.held_mut().close(objs, handle);
         }
     })
@@ -1178,7 +1220,7 @@ fn job_install(
 fn exc_user_end(
     objs: &mut Kobjs,
     ktable: &mut HandleTable,
-    procs: &mut crate::ProcTable,
+    procs: &crate::ProcTable,
     me: u64,
     (kernel_end, user_end): (Handle, Handle),
 ) -> Result<Handle, Status> {
@@ -1186,7 +1228,7 @@ fn exc_user_end(
         .remove_for_transfer(objs, user_end)
         .map_err(|_| Status::BadState)?;
     match procs
-        .get_mut(&me)
+        .get(&me)
         .ok_or(Status::BadState)?
         .handles
         .held_mut()
@@ -1314,11 +1356,15 @@ pub fn reap_closed_job_channels(us: &mut UserState, jobs: &mut dyn JobsAt) {
             continue;
         };
         let UserState {
-            reg: objs_reg,
+            shared,
             sec: objs_sec,
-            ktable,
             ..
         } = us;
+        let crate::Shared {
+            reg: objs_reg,
+            ktable,
+            ..
+        } = &**shared;
         let mut ktable_g = ktable.lock();
         let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);

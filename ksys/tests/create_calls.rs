@@ -30,9 +30,9 @@ impl W {
         self.jobs.usage(job).unwrap().get(r)
     }
     fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         common::job_handle_in(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut self.jobs,
             job,
@@ -59,11 +59,17 @@ fn a_process_is_made_in_the_created_state_and_charged() {
         e.rights.contains(Rights::PROCESS),
         "the creator holds the process's authority"
     );
-    let pid = *w.us.procs.keys().max().unwrap();
+    let pid = w.us.procs.keys().max().unwrap();
     assert_ne!(pid, 1);
-    let p = &w.us.procs[&pid];
+    let p = &w.us.shared.procs[&pid];
     assert_eq!(
-        (p.state, p.detached, p.exit_code, p.threads_alive(), p.job),
+        (
+            p.state(),
+            p.detached,
+            p.exit_code(),
+            p.threads_alive(),
+            p.job
+        ),
         (ProcState::Created, true, None, 0, JobId::ROOT)
     );
     assert_eq!(
@@ -135,7 +141,8 @@ fn a_process_record_is_charged_as_kernel_bytes_and_a_short_job_refuses_it() {
 /// The koid of the object a handle of process 1 names (what `object_get_info`'s HANDLE_BASIC reports).
 fn koid_of(w: &W, h: u64) -> u64 {
     let entry =
-        w.us.procs
+        w.us.shared
+            .procs
             .get(&1)
             .unwrap()
             .handles
@@ -156,9 +163,9 @@ fn a_created_process_s_id_is_its_objects_koid() {
         w.job_handle(JobId::ROOT, Rights::JOB);
         let h = w.create(true, [0; 6]).unwrap();
         let koid = koid_of(&w, h);
-        let p = w.us.procs.get(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         let (obj, pid, _, _) = ipc::process_of(
-            &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            &kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
             &p.handles,
             abi::Handle(h),
             Rights::NONE,
@@ -166,10 +173,11 @@ fn a_created_process_s_id_is_its_objects_koid() {
         .unwrap();
         assert_eq!(pid, koid, "the object names its process by its own koid");
         let rec =
-            w.us.procs
+            w.us.shared
+                .procs
                 .get(&koid)
                 .expect("the process is held under its koid");
-        assert_eq!(rec.obj, Some(obj), "and its record names that object");
+        assert_eq!(rec.obj(), Some(obj), "and its record names that object");
         assert!(!seen.contains(&koid), "no two processes share an id");
         seen.push(koid);
     }
@@ -218,9 +226,9 @@ fn the_job_handle_is_checked_and_the_new_process_is_charged_to_that_job() {
         w.create(true, [0x999, 0, 0, 0, 0, 0]),
         Err(Status::BadHandle)
     );
-    let ev = w.us.procs.get_mut(&1).unwrap();
+    let ev = w.us.shared.procs.get(&1).unwrap();
     let e = ipc::event_create_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         ev.handles.held_mut(),
         &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
@@ -424,38 +432,30 @@ mod payer {
     ];
 
     fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> ksys::Process {
-        ksys::Process {
-            live_tids: Default::default(),
-            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
-                pid,
-                kcore::aspace::AddressSpace::new(
-                    PageTable::new_with_kernel_half(mm, kernel).unwrap(),
-                ),
-            )),
-            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-                .ok()
-                .expect("a handle table"),
-            tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-            vmos: Vec::new(),
-            entry: 0,
-            arg: 0,
-            exit_code: None,
-            teardown_deferred: false,
-            teardown_next: None,
-            kernel_end: None,
-            exc_channel: None,
-            start_sp: 0,
-            obj: None,
-            state: ProcState::Running,
-            detached: false,
-            killed: None,
-            stopped: false,
-            job,
-            stacks: Default::default(),
-            stack_hint: 0,
-            libsys: Default::default(),
-            clock: 0,
-        }
+        ksys::Process::new(
+            ksys::ProcParts {
+                aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
+                    pid,
+                    kcore::aspace::AddressSpace::new(
+                        PageTable::new_with_kernel_half(mm, kernel).unwrap(),
+                    ),
+                )),
+                handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                    .ok()
+                    .expect("a handle table"),
+                job,
+                obj: None,
+                detached: false,
+                clock: 0,
+            },
+            ksys::ProcInner {
+                ..Default::default()
+            },
+        )
+        .started_with(
+            kcore::asid::AsTag { asid: 1, gen: 1 },
+            ksys::ProcState::Running,
+        )
     }
 
     fn q(jobs: &mut Jobs, job: JobId) -> Quota<'_> {
@@ -495,17 +495,20 @@ mod payer {
             let mut us = UserState::new();
             // (the state's job heads are the ledger's, as the kernel shares them, JBO2)
             us.job_heads = jobs.heads_shared().clone();
-            ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, a, 1));
-            ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, b, 2));
-            let mut p3 = process(&mut mm, &kernel, b, 3);
-            p3.state = ProcState::Created;
-            ksys::put_process(&mut us.procs, 3, p3);
+            ksys::put_process(&us.shared.procs, 1, process(&mut mm, &kernel, a, 1));
+            ksys::put_process(&us.shared.procs, 2, process(&mut mm, &kernel, b, 2));
+            let p3 = process(&mut mm, &kernel, b, 3);
+            p3.aspace
+                .life()
+                .force(kcore::procstate::CREATED, None, None);
+            ksys::put_process(&us.shared.procs, 3, p3);
             let mut vmos = Vmos::new();
             // (the setup is charged to the root: it is not what the cases measure)
             for pid in [2, 3] {
                 let code = vmos.create(&mut jobs, 1);
-                us.procs
-                    .get_mut(&pid)
+                us.shared
+                    .procs
+                    .get(&pid)
                     .unwrap()
                     .aspace
                     .held_mut()
@@ -513,8 +516,9 @@ mod payer {
                     .unwrap();
             }
             let rec = vmos.create(&mut jobs, 1);
-            us.procs
-                .get_mut(&1)
+            us.shared
+                .procs
+                .get(&1)
                 .unwrap()
                 .aspace
                 .held_mut()
@@ -544,16 +548,16 @@ mod payer {
             r.a_manage = r.job_handle(a, Rights::JOB);
             r.b_manage = r.job_handle(b, Rights::JOB);
             r.b_plain = r.job_handle(b, Rights(Rights::JOB.0 & !Rights::MANAGE.0));
-            let p = r.us.procs.get_mut(&1).unwrap();
+            let p = r.us.shared.procs.get(&1).unwrap();
             r.wrong = ipc::event_create_in(
-                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
             .unwrap()
             .0;
             r.resource = ipc::resource_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
@@ -561,7 +565,7 @@ mod payer {
             .0;
             let id = r.vmos.create_in(&mut r.jobs, 4, JobId::ROOT).unwrap();
             r.source = ipc::vmo_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 id,
                 &mut q(&mut r.jobs, JobId::ROOT),
@@ -569,7 +573,7 @@ mod payer {
             .unwrap()
             .0;
             r.process2 = ipc::process_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 2,
                 false,
@@ -579,7 +583,7 @@ mod payer {
             .0
              .0;
             r.process3 = ipc::process_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 3,
                 false,
@@ -598,9 +602,9 @@ mod payer {
         }
 
         fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
-            let p = self.us.procs.get_mut(&1).unwrap();
+            let p = self.us.shared.procs.get(&1).unwrap();
             super::common::job_handle_in(
-                &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
                 p.handles.held_mut(),
                 &mut self.jobs,
                 job,
@@ -623,7 +627,14 @@ mod payer {
             (
                 ids.iter().map(|&j| self.jobs.usage(j).unwrap()).collect(),
                 self.us.reg.live(),
-                self.us.procs.get(&1).unwrap().handles.held_ref().room(),
+                self.us
+                    .shared
+                    .procs
+                    .get(&1)
+                    .unwrap()
+                    .handles
+                    .held_ref()
+                    .room(),
                 self.us.procs.len(),
                 self.jobs.kernel_frames(),
             )
@@ -631,7 +642,7 @@ mod payer {
 
         fn record(&mut self, words: &[u64]) {
             let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let p = self.us.procs.get_mut(&1).unwrap();
+            let p = self.us.shared.procs.get(&1).unwrap();
             kcore::usercopy::copy_to_user_in(
                 p.aspace.held_mut(),
                 &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -644,13 +655,17 @@ mod payer {
         /// `vmo_create_physical(resource, pa, bytes, job)`, with the caller's resource.
         pub fn physical(&mut self, pa: u64, bytes: u64, job: u64) -> Result<(), Status> {
             let UserState {
-                reg: objs_reg,
+                shared,
                 sec: objs_sec,
-                procs,
                 ..
             } = &mut self.us;
+            let ksys::Shared {
+                reg: objs_reg,
+                procs,
+                ..
+            } = &**shared;
             let objs = kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-            let p = procs.get_mut(&1).unwrap();
+            let p = procs.get(&1).unwrap();
             let cell = p.aspace.clone();
             let mut c = Ctx {
                 objs,
@@ -691,10 +706,10 @@ mod payer {
                         "timer_create" => nr::TIMER_CREATE,
                         _ => nr::PORT_CREATE,
                     };
-                    let p = self.us.procs.get_mut(&1).unwrap();
+                    let p = self.us.shared.procs.get(&1).unwrap();
                     let mut c = ksys::JobCtx {
                         o: ksys::ObjCtx {
-                            objs: kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+                            objs: kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
                             handles: ksys::Handles::new(&p.handles),
                             job: self.a,
                             faults: ksys::Faults::default(),
@@ -736,13 +751,17 @@ mod payer {
                         }
                     };
                     let UserState {
-                        reg: objs_reg,
+                        shared,
                         sec: objs_sec,
-                        procs,
                         ..
                     } = &mut self.us;
+                    let ksys::Shared {
+                        reg: objs_reg,
+                        procs,
+                        ..
+                    } = &**shared;
                     let objs = kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-                    let p = procs.get_mut(&1).unwrap();
+                    let p = procs.get(&1).unwrap();
                     let cell = p.aspace.clone();
                     let mut c = Ctx {
                         objs,
@@ -779,13 +798,17 @@ mod payer {
                         "process_self" => (nr::PROCESS_SELF, [0; 6]),
                         _ => (nr::RESOURCE_SWAP, [self.resource, job, 0, 0, 0, 0]),
                     };
-                    let mut held = ksys::Spaces::every(&self.us.procs).unwrap();
+                    let mut held = ksys::Spaces::every(&self.us.shared.procs).unwrap();
                     let UserState {
-                        reg: objs_reg,
+                        shared,
                         sec: objs_sec,
-                        procs,
                         ..
                     } = &mut self.us;
+                    let ksys::Shared {
+                        reg: objs_reg,
+                        procs,
+                        ..
+                    } = &**shared;
                     let objs = kcore::ipc::Kobjs::new(objs_reg, objs_sec);
                     let mut m =
                         kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);

@@ -185,7 +185,7 @@ fn apply(w: &mut World, op: &Op) -> String {
         }
         Op::ProcStop(t, h, b) => {
             if let Ok(e) = tables[*t].get(*h) {
-                process_set_stopped(&mut reg.cx(), e.obj, *b);
+                process_set_stopped(&mut reg.cx(), e.obj, *b, &|| ());
             }
             String::new()
         }

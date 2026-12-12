@@ -8,7 +8,7 @@ use kcore::ipc::{self, Quota};
 use kcore::job::JobId;
 use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
-use ksys::{ProcState, Process, UserState};
+use ksys::{Process, UserState};
 use std::cell::Cell;
 
 mod common;
@@ -36,7 +36,7 @@ fn wake(w: &W, pid: u64, a: [u64; 6]) -> Result<Vec<u64>, Status> {
 // ---- the calls of `ksys::wait` as the host world has them: one `UserState`, the caller's table in its process (ORG4 gave the functions their parts) ----
 
 fn object_wait_check(us: &UserState, me: u64, a: [u64; 6]) -> Result<ksys::ObjectWait, Status> {
-    let p = us.procs.get(&me).ok_or(Status::BadState)?;
+    let p = us.shared.procs.get(&me).ok_or(Status::BadState)?;
     ksys::object_wait_check(&p.handles, a)
 }
 
@@ -51,9 +51,8 @@ fn port_poll_many(
     cap: usize,
     rec: usize,
 ) -> Result<usize, Status> {
-    let UserState {
-        reg, sec, procs, ..
-    } = us;
+    let UserState { shared, sec, .. } = us;
+    let ksys::Shared { reg, procs, .. } = &**shared;
     let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
     let p = procs.get(&me).ok_or(Status::BadState)?;
     ksys::port_poll_many(objs, &p.handles, space, mem, h, buf, cap, rec)
@@ -70,9 +69,8 @@ fn channel_call_send(
     a: [u64; 6],
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<ksys::Call, Status> {
-    let UserState {
-        reg, sec, procs, ..
-    } = us;
+    let UserState { shared, sec, .. } = us;
+    let ksys::Shared { reg, procs, .. } = &**shared;
     let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
     let p = procs.get(&me).ok_or(Status::BadState)?;
     let mut handles = ksys::Handles::new(&p.handles);
@@ -98,9 +96,8 @@ fn channel_call_send_staged(
     staged: Option<ksys::Staged>,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<ksys::Call, Status> {
-    let UserState {
-        reg, sec, procs, ..
-    } = us;
+    let UserState { shared, sec, .. } = us;
+    let ksys::Shared { reg, procs, .. } = &**shared;
     let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
     let p = procs.get(&me).ok_or(Status::BadState)?;
     let mut handles = ksys::Handles::new(&p.handles);
@@ -128,9 +125,8 @@ fn channel_call_reply_deferred(
     defer_out: bool,
     take_interrupt: impl FnOnce() -> bool,
 ) -> ksys::Reply {
-    let UserState {
-        reg, sec, procs, ..
-    } = us;
+    let UserState { shared, sec, .. } = us;
+    let ksys::Shared { reg, procs, .. } = &**shared;
     let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
     let Some(p) = procs.get(&me) else {
         return Err((Status::BadState, None, None));
@@ -157,9 +153,8 @@ fn channel_call_reply(
     c: &ksys::Call,
     take_interrupt: impl FnOnce() -> bool,
 ) -> ksys::Reply {
-    let UserState {
-        reg, sec, procs, ..
-    } = us;
+    let UserState { shared, sec, .. } = us;
+    let ksys::Shared { reg, procs, .. } = &**shared;
     let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
     let Some(p) = procs.get(&me) else {
         return Err((Status::BadState, None, None));
@@ -169,14 +164,14 @@ fn channel_call_reply(
 }
 
 fn channel_call_ready(us: &UserState, me: u64, c: &ksys::Call, interrupted: bool) -> bool {
-    let Some(p) = us.procs.get(&me) else {
+    let Some(p) = us.shared.procs.get(&me) else {
         return true;
     };
     ksys::channel_call_ready(
-        &us.reg,
+        &us.shared.reg,
         p.handles.held_ref(),
         c,
-        p.killed.is_some() || interrupted,
+        p.killed().is_some() || interrupted,
     )
 }
 
@@ -187,41 +182,37 @@ fn channel_call_waits_again(
     r: &ksys::Reply,
     now_ns: u64,
 ) -> bool {
-    let killed_or_gone = !us.procs.get(&me).is_some_and(|p| p.killed.is_none());
+    let killed_or_gone = !us
+        .shared
+        .procs
+        .get(&me)
+        .is_some_and(|p| p.killed().is_none());
     ksys::channel_call_waits_again(killed_or_gone, c, r, now_ns)
 }
 
 fn process(pid: u64, aspace: AddressSpace) -> Process {
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace)),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag {
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job: JobId::ROOT,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag {
             asid: pid as u16,
             gen: 1,
         },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job: JobId::ROOT,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+        ksys::ProcState::Running,
+    )
 }
 
 fn world() -> W {
@@ -238,8 +229,8 @@ fn world() -> W {
         .map_region(&mut vmos, MEM, 4, v, 0, Perms::RW.user())
         .unwrap();
     let p = process(1, aspace);
-    let mut us = UserState::new();
-    ksys::put_process(&mut us.procs, 1, p);
+    let us = UserState::new();
+    ksys::put_process(&us.shared.procs, 1, p);
     W {
         us,
         vmos,
@@ -255,10 +246,10 @@ impl W {
         Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
     }
     fn event(&mut self) -> u64 {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
 
         ipc::event_create_in(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut Self::q(&mut self.jobs),
         )
@@ -266,9 +257,9 @@ impl W {
         .0
     }
     fn channel(&mut self) -> (u64, u64) {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         let (a, b) = ipc::channel_create_in(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut Self::q(&mut self.jobs),
         )
@@ -276,7 +267,7 @@ impl W {
         (a.0, b.0)
     }
     fn poke(&mut self, at: u64, d: &[u8]) {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         kcore::usercopy::copy_to_user(
             p.aspace.held_mut(),
             &mut self.mm,
@@ -288,7 +279,7 @@ impl W {
         .unwrap();
     }
     fn peek(&mut self, at: u64, n: usize) -> Vec<u8> {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         kcore::usercopy::copy_from_user(
             p.aspace.held_mut(),
             &mut self.mm,
@@ -318,13 +309,14 @@ fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
         Err(Status::BadHandle)
     );
     let no_wait =
-        w.us.procs
-            .get_mut(&1)
+        w.us.shared
+            .procs
+            .get(&1)
             .unwrap()
             .handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 abi::Handle(e),
                 Rights::SIGNAL,
             )
@@ -444,17 +436,17 @@ fn port_wait_many_takes_a_full_register_handle_and_reports() {
 #[test]
 fn a_port_poll_finds_a_ready_binding() {
     let mut w = world();
-    let p = w.us.procs.get_mut(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     let port = ipc::port_create_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         p.handles.held_mut(),
         &mut W::q(&mut w.jobs),
     )
     .unwrap();
     let e = w.event();
-    let p = w.us.procs.get(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     ipc::port_bind_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         &p.handles,
         port,
         abi::Handle(e),
@@ -464,7 +456,7 @@ fn a_port_poll_finds_a_ready_binding() {
     )
     .unwrap();
     let poll = |w: &mut W, h: abi::Handle| {
-        let mut own = ksys::Spaces::one(&w.us.procs, 1);
+        let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
         port_poll_many(
             &mut w.us,
             &mut own.of(1),
@@ -478,8 +470,8 @@ fn a_port_poll_finds_a_ready_binding() {
     };
     assert_eq!(poll(&mut w, port), Ok(0));
     ipc::event_signal(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-        &w.us.procs[&1].handles,
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        &w.us.shared.procs[&1].handles,
         abi::Handle(e),
         0,
         1 << 24,
@@ -504,18 +496,18 @@ fn a_port_poll_finds_a_ready_binding() {
 #[test]
 fn a_port_poll_writes_user_packets_by_the_record_size() {
     let mut w = world();
-    let p = w.us.procs.get_mut(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     let port = ipc::port_create_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         p.handles.held_mut(),
         &mut W::q(&mut w.jobs),
     )
     .unwrap();
     let e = w.event();
     let post = |w: &mut W, key: u64, tag: u8| {
-        let p = w.us.procs.get(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         ipc::port_queue_in(
-            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
             &p.handles,
             port,
             key,
@@ -525,7 +517,7 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
         .unwrap();
     };
     let poll = |w: &mut W, cap: usize, rec: usize| {
-        let mut own = ksys::Spaces::one(&w.us.procs, 1);
+        let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
         port_poll_many(
             &mut w.us,
             &mut own.of(1),
@@ -569,9 +561,9 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
     );
     assert_eq!(poll(&mut w, 1, 48), Ok(0), "taken once");
     // a batch: a signal, a packet, a signal: with 16-byte records the call writes the first and stops at the packet
-    let p = w.us.procs.get(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     ipc::port_bind_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         &p.handles,
         port,
         abi::Handle(e),
@@ -581,8 +573,8 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
     )
     .unwrap();
     ipc::event_signal(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-        &w.us.procs[&1].handles,
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        &w.us.shared.procs[&1].handles,
         abi::Handle(e),
         0,
         1 << 24,
@@ -608,7 +600,7 @@ use ksys::FutexCheck;
 
 /// `futex_wait` of `who` in process `pid`, by the kernel's two halves.
 fn wait_in(w: &mut W, pid: u64, who: u64, a: [u64; 6]) -> Result<FutexCheck, Status> {
-    let mut own = ksys::Spaces::one(&w.us.procs, pid);
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, pid);
     ksys::futex_wait_check(
         (&w.us, &mut own),
         &w.futexes,
@@ -719,7 +711,7 @@ fn share(w: &mut W, pid: u64, at: u64, first: u64, perms: Perms) {
     space
         .map_region(&mut w.vmos, at, 4 - first, w.vmo, first, perms.user())
         .unwrap();
-    ksys::put_process(&mut w.us.procs, pid, process(pid, space));
+    ksys::put_process(&w.us.shared.procs, pid, process(pid, space));
 }
 
 const SHARED: u64 = abi::futex_flags::SHARED;
@@ -741,7 +733,7 @@ fn a_shared_futex_is_the_vmo_and_the_offset() {
     let mut ids = Vec::new();
     let n = ksys::futex_wake_in(
         &w.futexes,
-        w.us.procs.get(&1).unwrap().aspace.held_ref(),
+        w.us.shared.procs.get(&1).unwrap().aspace.held_ref(),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         1,
         [MEM + 0x1000, 9, SHARED, 0, 0, 0],
@@ -769,7 +761,7 @@ fn a_shared_wake_needs_a_writable_mapping() {
     let mut try_wake = |w: &mut W, pid: u64, addr: u64| {
         ksys::futex_wake_in(
             &w.futexes,
-            w.us.procs.get(&pid).unwrap().aspace.held_ref(),
+            w.us.shared.procs.get(&pid).unwrap().aspace.held_ref(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             pid,
             [addr, 9, SHARED, 0, 0, 0],
@@ -799,10 +791,10 @@ fn a_private_or_cow_mapping_refuses_the_shared_flag() {
             .child_prepare(&mut w.jobs, w.vmo, 0, 4, JobId::ROOT, mode)
             .unwrap();
         w.vmos.child_attach(&mut w.jobs, c, w.vmo, 0, 4, mode);
-        if w.us.procs.get(&2).is_none() {
+        if w.us.shared.procs.get(&2).is_none() {
             share(&mut w, 2, 0x90_0000, 0, Perms::R);
         }
-        let space = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+        let space = w.us.shared.procs.get(&2).unwrap().aspace.held_mut();
         space
             .map_region(&mut w.vmos, at, 4, c, 0, Perms::RW.user())
             .unwrap();
@@ -826,7 +818,7 @@ fn a_private_or_cow_mapping_refuses_the_shared_flag() {
     );
     // a plain mapping of a VMO of its own is fine; the refusal is made before the page is read
     let v2 = w.vmos.create(&mut w.jobs, 1);
-    let space = w.us.procs.get_mut(&1).unwrap().aspace.held_mut();
+    let space = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
     space
         .map_region(&mut w.vmos, 0x80_0000, 1, v2, 0, Perms::RW.user())
         .unwrap();
@@ -889,7 +881,7 @@ fn a_bitset_wake_leaves_the_sleepers_it_does_not_name() {
 
 /// `futex_requeue` in process `pid`, by the kernel's two halves.
 fn requeue(w: &mut W, pid: u64, a: [u64; 6]) -> Result<(usize, usize, Vec<u64>), Status> {
-    let mut own = ksys::Spaces::one(&w.us.procs, pid);
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, pid);
     let r = ksys::futex_requeue_resolve(
         &w.us,
         &mut own,
@@ -996,7 +988,7 @@ fn a_shared_requeue_needs_both_words_writable_and_shared_keys() {
     let mut ids = Vec::new();
     let n = ksys::futex_wake_in(
         &w.futexes,
-        w.us.procs.get(&2).unwrap().aspace.held_ref(),
+        w.us.shared.procs.get(&2).unwrap().aspace.held_ref(),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         2,
         [OTHER + 8, 9, SHARED, 0, 0, 0],
@@ -1029,7 +1021,7 @@ fn a_child_made_after_the_wait_does_not_strand_the_sleeper() {
         let mut ids = Vec::new();
         let n = ksys::futex_wake_in(
             &w.futexes,
-            w.us.procs.get(&1).unwrap().aspace.held_ref(),
+            w.us.shared.procs.get(&1).unwrap().aspace.held_ref(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             [MEM + 8, 9, SHARED, 0, 0, 0],
@@ -1043,7 +1035,7 @@ fn a_child_made_after_the_wait_does_not_strand_the_sleeper() {
         let mut ids = Vec::new();
         let n = ksys::futex_wake_in(
             &w.futexes,
-            w.us.procs.get(&1).unwrap().aspace.held_ref(),
+            w.us.shared.procs.get(&1).unwrap().aspace.held_ref(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             [MEM, 9, SHARED, 0, 0, 0],
@@ -1101,7 +1093,7 @@ fn call_record(w: &mut W, ch: u64, nbytes: u32, deadline: u64) -> [u64; 6] {
 
 /// `channel_call`'s reply half in process 1, holding its space (as the kernel does).
 fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
-    let mut own = ksys::Spaces::one(&w.us.procs, 1);
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
     channel_call_reply(
         &mut w.us,
         (
@@ -1120,7 +1112,7 @@ fn send(w: &mut W, a: [u64; 6], interrupted: bool) -> Result<ksys::Call, Status>
 
 /// `send` for the call numbered `w_next` (the kernel's counter is a static: the number is the caller's).
 fn send_as(w: &mut W, a: [u64; 6], interrupted: bool, w_next: u64) -> Result<ksys::Call, Status> {
-    let mut own = ksys::Spaces::one(&w.us.procs, 1);
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
     channel_call_send(
         &mut w.us,
         (
@@ -1147,16 +1139,23 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
         channel_call_ready(&w.us, 1, &call, true),
         "an interrupt ends the sleep"
     );
-    w.us.procs.get_mut(&1).unwrap().killed = Some(1);
+    w.us.shared.procs.get(&1).unwrap().aspace.set_killed(1);
     assert!(channel_call_ready(&w.us, 1, &call, false), "so does a kill");
-    w.us.procs.get_mut(&1).unwrap().killed = None;
+    w.us.shared
+        .procs
+        .get(&1)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::RUNNING, None, None);
     assert!(
         channel_call_ready(&w.us, 9, &call, false),
         "and a process that is gone"
     );
     // an unrelated reply does not end it; the one with the transaction id does
     let ph =
-        w.us.procs
+        w.us.shared
+            .procs
             .get(&1)
             .unwrap()
             .handles
@@ -1167,8 +1166,8 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     let mut other = vec![8u8, 0, 0, 0];
     other.extend_from_slice(b"no");
     ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &other,
         &[],
@@ -1179,8 +1178,8 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     let mut mine = vec![7u8, 0, 0, 0];
     mine.extend_from_slice(b"yes");
     ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &mine,
         &[],
@@ -1229,13 +1228,14 @@ fn the_request_half_checks_in_order() {
     let a = call_record(&mut w, e, 8, 9);
     assert_eq!(send(&mut w, a, false), Err(Status::WrongType));
     let ro =
-        w.us.procs
-            .get_mut(&1)
+        w.us.shared
+            .procs
+            .get(&1)
             .unwrap()
             .handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 abi::Handle(client),
                 Rights::READ,
             )
@@ -1264,8 +1264,8 @@ fn the_reply_half_reports_by_what_is_there() {
     let mut big = vec![7u8, 0, 0, 0];
     big.extend_from_slice(&[0u8; 100]);
     ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &big,
         &[],
@@ -1308,8 +1308,8 @@ fn a_call_is_numbered_by_the_number_it_is_given() {
     send_as(&mut w, a, false, before).unwrap();
     let mut lent = None;
     {
-        let p = w.us.procs.get(&1).unwrap();
-        let mut oc = kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec);
+        let p = w.us.shared.procs.get(&1).unwrap();
+        let mut oc = kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
         let mut v = oc.view();
         let r = kcore::ipc::hot::read_begin(
             &v,
@@ -1342,8 +1342,8 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
     let mut mine = vec![7u8, 0, 0, 0];
     mine.extend_from_slice(b"yes");
     ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &mine,
         &[],
@@ -1353,8 +1353,8 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
     assert!(channel_call_ready(&w.us, 1, &call, false), "the reply came");
     // a sibling thread's hot read of the client's end holds the reply (between the wait's look and the reply half's take)
     let held = {
-        let p = w.us.procs.get(&1).unwrap();
-        let mut oc = kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec);
+        let p = w.us.shared.procs.get(&1).unwrap();
+        let mut oc = kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
         let v = oc.view();
         kcore::ipc::hot::read_begin(
             &v,
@@ -1394,7 +1394,7 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
         ),
         "nor for any other answer"
     );
-    w.us.procs.get_mut(&1).unwrap().killed = Some(9);
+    w.us.shared.procs.get(&1).unwrap().aspace.set_killed(9);
     assert!(
         channel_call_ready(&w.us, 1, &call, false),
         "a kill ends the wait at once"
@@ -1403,7 +1403,13 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
         !channel_call_waits_again(&w.us, 1, &call, &r, 10),
         "A1: so a killed caller leaves with the TIMED_OUT instead of waiting again for ever"
     );
-    w.us.procs.get_mut(&1).unwrap().killed = None;
+    w.us.shared
+        .procs
+        .get(&1)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::RUNNING, None, None);
     // the holder's copy fails: the reply goes back and the reply half takes it
     {
         let mut oc = w.us.objs();
@@ -1433,7 +1439,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         data: body.clone(),
         handles: Vec::new(),
     };
-    let mut own = ksys::Spaces::one(&w.us.procs, 1);
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
     let call = channel_call_send_staged(
         &mut w.us,
         (
@@ -1459,8 +1465,8 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     let mut reply = vec![7u8, 0, 0, 0];
     reply.extend((0..2044u32).map(|i| (i % 241) as u8));
     ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &reply,
         &[],
@@ -1468,7 +1474,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     )
     .unwrap();
     let mut deferred = None;
-    let mut own = ksys::Spaces::one(&w.us.procs, 1);
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
     let r = channel_call_reply_deferred(
         &mut w.us,
         (
@@ -1493,19 +1499,23 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     // (OD161) nothing was taken either: the reply is queued (held by the read, which every other read skips) until the caller has copied it out and
     // committed
     let still = |w: &W| {
-        let p = w.us.procs.get(&1).unwrap();
-        still_queued(&w.us.reg, p.handles.held_ref(), client)
+        let p = w.us.shared.procs.get(&1).unwrap();
+        still_queued(&w.us.shared.reg, p.handles.held_ref(), client)
     };
     assert_eq!(still(&w), Some(2048));
     {
         let ksys::UserState {
-            reg: objs_reg,
+            shared,
             sec: objs_sec,
-            procs,
             ..
         } = &mut w.us;
+        let ksys::Shared {
+            reg: objs_reg,
+            procs,
+            ..
+        } = &**shared;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-        let p = procs.get_mut(&1).unwrap();
+        let p = procs.get(&1).unwrap();
         ksys::deferred_copy(
             p.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -1515,7 +1525,6 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         )
         .unwrap();
         assert_eq!(still_queued(objs, p.handles.held_ref(), client), Some(2048));
-        let p = &mut **p;
         let done = ksys::deferred_commit(
             objs,
             p.handles.held_mut(),
@@ -1592,14 +1601,15 @@ fn futex_wait_makes_the_process_index_and_the_end_of_the_process_uses_it() {
     w.poke(MEM, &5u32.to_le_bytes());
     w.poke(MEM + 0x40, &5u32.to_le_bytes());
     {
-        let p = w.us.procs.get(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         assert!(p.aspace.held_ref().futex_index_if_any().is_none());
     }
     slept(wait_in(&mut w, 1, 40, [MEM, 5, 9, 0, 0, 0]));
     slept(wait_in(&mut w, 1, 41, [MEM, 5, 9, 0, 0, 0]));
     slept(wait_in(&mut w, 1, 42, [MEM + 0x40, 5, 9, 0, 0, 0]));
     let index =
-        w.us.procs
+        w.us.shared
+            .procs
             .get(&1)
             .unwrap()
             .aspace
@@ -1630,12 +1640,12 @@ fn the_pi_give_up_finds_its_word_by_translation_alone() {
     let key = Key::private(1, MEM);
     // the page is not there (a lazily backed page nobody touched): nothing is found, and nothing is made
     {
-        let own = ksys::Spaces::one(&w.us.procs, 1);
+        let own = ksys::Spaces::one(&w.us.shared.procs, 1);
         assert_eq!(ksys::futex_pi_peek(&own, &w.mm, 1, MEM, key), None);
     }
     // the lock call resolved it for writing (the page is committed)
     let word = {
-        let mut own = ksys::Spaces::one(&w.us.procs, 1);
+        let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
         ksys::futex_pi_resolve(
             &w.us,
             &mut own,
@@ -1648,7 +1658,7 @@ fn the_pi_give_up_finds_its_word_by_translation_alone() {
         .unwrap()
     };
     let frames_before = w.mm.db.free_count();
-    let own = ksys::Spaces::one(&w.us.procs, 1);
+    let own = ksys::Spaces::one(&w.us.shared.procs, 1);
     let found = ksys::futex_pi_peek(&own, &w.mm, 1, MEM, key).expect("the page is there");
     assert_eq!((found.pa, found.key), (word.pa, key));
     assert_eq!(

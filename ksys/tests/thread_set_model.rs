@@ -7,43 +7,35 @@ use kcore::frame::FrameDb;
 use kcore::job::JobId;
 use kcore::pagetable::PageTable;
 use kcore::Mm;
-use ksys::{ProcState, Process, UserState};
+use ksys::{Process, UserState};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod common;
 use common::FakeMem;
 
 fn process(pid: u64, aspace: AddressSpace) -> Process {
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace)),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag {
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job: JobId::ROOT,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag {
             asid: pid as u16,
             gen: 1,
         },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job: JobId::ROOT,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+        ksys::ProcState::Running,
+    )
 }
 
 struct Rng(u64);
@@ -62,8 +54,8 @@ fn agree(us: &UserState, reference: &BTreeMap<u64, BTreeSet<u64>>, what: &str) {
     assert_eq!(us.procs.len(), reference.len(), "{what}: the processes");
     let mut total = 0;
     for (pid, want) in reference {
-        let p = &us.procs[pid];
-        let got: BTreeSet<u64> = p.live_tids.iter().copied().collect();
+        let p = &us.shared.procs[pid];
+        let got: BTreeSet<u64> = p.lock().live_tids.iter().copied().collect();
         assert_eq!(&got, want, "{what}: the set of process {pid}");
         let mut records: BTreeSet<u64> = BTreeSet::new();
         us.parts.each(&mut |tid, p| {
@@ -104,7 +96,7 @@ fn run(seed: u64, steps: usize) {
                     let a = AddressSpace::new(
                         PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap(),
                     );
-                    ksys::put_process(&mut us.procs, next_pid, process(next_pid, a));
+                    ksys::put_process(&us.shared.procs, next_pid, process(next_pid, a));
                     reference.insert(next_pid, BTreeSet::new());
                     next_pid += 1;
                 }
@@ -132,7 +124,7 @@ fn run(seed: u64, steps: usize) {
             _ => {
                 let pid = pids[rng.next(pids.len() as u64) as usize];
                 let p = us.procs.remove(&pid).unwrap();
-                for tid in p.live_tids.iter() {
+                for tid in p.lock().live_tids.iter() {
                     assert!(us.unregister_thread(*tid, &mut jobs).is_some(), "{what}");
                 }
                 reference.remove(&pid);
@@ -163,11 +155,17 @@ fn a_set_that_keeps_an_ended_thread_is_seen() {
     let mut jobs = kcore::job::Jobs::new();
     let mut us = UserState::new();
     let a = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
-    ksys::put_process(&mut us.procs, 1, process(1, a));
+    ksys::put_process(&us.shared.procs, 1, process(1, a));
     us.add_thread(100, 1, None).unwrap();
     us.add_thread(101, 1, None).unwrap();
     us.unregister_thread(100, &mut jobs).unwrap();
-    us.procs.get_mut(&1).unwrap().live_tids.insert_reserved(100); // the stale entry
+    us.shared
+        .procs
+        .get(&1)
+        .unwrap()
+        .lock()
+        .live_tids
+        .insert_reserved(100); // the stale entry
     let reference = BTreeMap::from([(1u64, BTreeSet::from([101u64]))]);
     agree(&us, &reference, "mutant");
 }

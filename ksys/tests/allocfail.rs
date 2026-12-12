@@ -624,33 +624,25 @@ fn pprocess(
         kcore::pagetable::PageTable::new_with_kernel_half(mm, kernel).unwrap(),
     );
     space.set_owner_fresh(pid);
-    ksys::Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ksys::ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job: kcore::job::JobId::ROOT,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job: kcore::job::JobId::ROOT,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }
 
 fn pworld() -> PW {
@@ -659,9 +651,9 @@ fn pworld() -> PW {
         mem: FakeMem::default(),
     };
     let kernel = kcore::pagetable::PageTable::new(&mut mm).unwrap();
-    let mut procs = ksys::ProcTable::new();
-    ksys::put_process(&mut procs, 1, pprocess(&mut mm, &kernel, 1));
-    ksys::put_process(&mut procs, 2, pprocess(&mut mm, &kernel, 2));
+    let procs = ksys::ProcTable::new();
+    ksys::put_process(&procs, 1, pprocess(&mut mm, &kernel, 1));
+    ksys::put_process(&procs, 2, pprocess(&mut mm, &kernel, 2));
     PW {
         objs: ksys::host_kobjs(),
         procs,
@@ -682,7 +674,7 @@ impl PW {
     }
     /// A handle in process 1 to process 2, and one to a fresh VMO of `pages` pages.
     fn handles(&mut self, pages: u64) -> (u64, u64) {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         let (ph, _) = kcore::ipc::process_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -802,7 +794,7 @@ fn pscenarios() -> Vec<PScenario> {
                 let nodup = abi::rights::Rights(
                     abi::rights::Rights::EVENT.0 & !abi::rights::Rights::DUPLICATE.0,
                 );
-                let p = w.procs.get_mut(&1).unwrap();
+                let p = w.procs.get(&1).unwrap();
                 let (h1, _) = kcore::ipc::process_object_create_in(
                     &mut w.objs.cx(),
                     p.handles.held_mut(),
@@ -841,7 +833,7 @@ fn pscenarios() -> Vec<PScenario> {
             run: |w, go| {
                 let (ph, v) = w.handles(2);
                 let me = {
-                    let p = w.procs.get_mut(&1).unwrap();
+                    let p = w.procs.get(&1).unwrap();
                     kcore::ipc::process_object_create_in(
                         &mut w.objs.cx(),
                         p.handles.held_mut(),
@@ -880,7 +872,7 @@ fn pscenarios() -> Vec<PScenario> {
             run: |w, go| {
                 let (ph, v) = w.handles(2);
                 let me = {
-                    let p = w.procs.get_mut(&1).unwrap();
+                    let p = w.procs.get(&1).unwrap();
                     kcore::ipc::process_object_create_in(
                         &mut w.objs.cx(),
                         p.handles.held_mut(),
@@ -951,7 +943,7 @@ fn pchild(name: &str, n: usize, persist: bool) {
     (sc.run)(&mut w, &mut go);
     PERSIST.store(0, Ordering::Relaxed);
     // everything closed: nothing alive, nothing charged
-    for p in w.procs.values_mut() {
+    for p in w.procs.values() {
         p.handles.held_mut().drain(&mut w.objs.cx());
     }
     w.cleanup();
@@ -1001,8 +993,8 @@ fn uworld(created: bool) -> UW {
     };
     let kernel = PageTable::new(&mut mm).unwrap();
     let mut us = ksys::UserState::new();
-    ksys::put_process(&mut us.procs, 1, pprocess(&mut mm, &kernel, 1));
-    ksys::put_process(&mut us.procs, 2, pprocess(&mut mm, &kernel, 2));
+    ksys::put_process(&us.shared.procs, 1, pprocess(&mut mm, &kernel, 1));
+    ksys::put_process(&us.shared.procs, 2, pprocess(&mut mm, &kernel, 2));
     let mut vmos = kcore::aspace::Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     // (the state's job heads are the ledger's, as the kernel shares them: delivery reads them with no lock, JBO2)
@@ -1017,17 +1009,18 @@ fn uworld(created: bool) -> UW {
         (1, REC, Perms::RW.user()),
     ] {
         let v = vmos.create(&mut jobs, 1);
-        us.procs
-            .get_mut(&pid)
+        us.shared
+            .procs
+            .get(&pid)
             .unwrap()
             .aspace
             .held_mut()
             .map_region(&mut vmos, at, 1, v, 0, perms)
             .unwrap();
     }
-    let p = us.procs.get_mut(&1).unwrap();
+    let p = us.shared.procs.get(&1).unwrap();
     let (h, _) = kcore::ipc::process_object_create_in(
-        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,
@@ -1038,7 +1031,13 @@ fn uworld(created: bool) -> UW {
     )
     .unwrap();
     if created {
-        us.procs.get_mut(&2).unwrap().state = ksys::ProcState::Created;
+        us.shared
+            .procs
+            .get(&2)
+            .unwrap()
+            .aspace
+            .life()
+            .force(kcore::procstate::CREATED, None, None);
     }
     UW {
         us,
@@ -1074,9 +1073,9 @@ impl UW {
     }
     /// A channel end in process 1 (both ends its own).
     fn channel(&mut self) -> u64 {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         kcore::ipc::channel_create_in(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut PW::quota(&mut self.jobs),
         )
@@ -1086,7 +1085,7 @@ impl UW {
     }
     fn record(&mut self, rec: &[u64]) {
         let bytes: Vec<u8> = rec.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         kcore::usercopy::copy_to_user(
             p.aspace.held_mut(),
             &mut self.mm,
@@ -1127,11 +1126,11 @@ enum Class {
 /// The kernel's half of an exception setup undone: thread `tid` ends (its room goes) and process 2's kernel end of its exception channel closes.
 fn exc_teardown(w: &mut UW, tid: kcore::sched::Tid) {
     w.us.unregister_thread(tid, &mut w.jobs);
-    if let Some(h) = w.us.procs.get_mut(&2).unwrap().exc_channel.take() {
-        let _ =
-            w.us.ktable
-                .lock()
-                .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), h);
+    if let Some(h) = w.us.shared.procs.get(&2).unwrap().lock().exc_channel.take() {
+        let _ = w.us.shared.ktable.lock().close(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            h,
+        );
     }
 }
 
@@ -1167,9 +1166,9 @@ fn uscenarios() -> Vec<UScenario> {
             name: "process_start_no_bootstrap",
             created: true,
             setup: |w| {
-                let t = w.us.procs.get_mut(&2).unwrap();
+                let t = w.us.shared.procs.get(&2).unwrap();
                 kcore::ipc::event_create(
-                    &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                    &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                     t.handles.held_mut(),
                 )
                 .unwrap();
@@ -1405,21 +1404,20 @@ fn uscenarios() -> Vec<UScenario> {
             created: false,
             setup: |w| {
                 let eh = delivered(w);
-                let p = w.us.procs.get_mut(&1).unwrap();
+                let p = w.us.shared.procs.get(&1).unwrap();
                 let obj = p.handles.held_ref().get(abi::Handle(eh)).unwrap().obj;
-                let e =
-                    match kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec).with_obj(
-                        obj,
-                        |o| match o {
-                            kcore::ipc::KObj::Exception(e) => Some(e.clone()),
-                            _ => None,
-                        },
-                    ) {
-                        Some(Some(e)) => e,
-                        _ => panic!("an exception"),
-                    };
+                let e = match kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec).with_obj(
+                    obj,
+                    |o| match o {
+                        kcore::ipc::KObj::Exception(e) => Some(e.clone()),
+                        _ => None,
+                    },
+                ) {
+                    Some(Some(e)) => e,
+                    _ => panic!("an exception"),
+                };
                 let _ = p.handles.held_mut().close(
-                    &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                    &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                     abi::Handle(eh),
                 );
                 GONE.with(|g| *g.borrow_mut() = Some(e));
@@ -1442,13 +1440,13 @@ fn uscenarios() -> Vec<UScenario> {
             created: false,
             setup: |w| {
                 let h = {
-                    let p1 = w.us.procs.get_mut(&1).unwrap();
+                    let p1 = w.us.shared.procs.get(&1).unwrap();
                     let mut q = kcore::ipc::Quota::new(
                         &mut w.jobs,
                         kcore::job::Payer::unpoliced(kcore::job::JobId::ROOT),
                     );
                     let (h, obj) = kcore::ipc::thread_object_create_in(
-                        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                         p1.handles.held_mut(),
                         2,
                         &mut q,
@@ -1490,7 +1488,7 @@ fn uscenarios() -> Vec<UScenario> {
                     [0; 6],
                 )
                 .unwrap();
-                let pid = *w.us.procs.keys().max().unwrap();
+                let pid = w.us.procs.keys().max().unwrap();
                 ksys::exception::exception_channel(
                     &mut w.us,
                     &mut w.jobs,
@@ -1499,9 +1497,9 @@ fn uscenarios() -> Vec<UScenario> {
                 )
                 .unwrap();
                 // (a handle of its own: a channel whose other end process 1 holds)
-                let p1 = w.us.procs.get_mut(&1).unwrap();
+                let p1 = w.us.shared.procs.get(&1).unwrap();
                 let (a, _b) = kcore::ipc::channel_create_in(
-                    &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                    &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                     p1.handles.held_mut(),
                     &mut PW::quota(&mut w.jobs),
                 )
@@ -1509,13 +1507,16 @@ fn uscenarios() -> Vec<UScenario> {
                 let e = p1
                     .handles
                     .held_mut()
-                    .remove_for_transfer(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), a)
+                    .remove_for_transfer(
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                        a,
+                    )
                     .unwrap();
-                let p = w.us.procs.get_mut(&pid).unwrap();
+                let p = w.us.shared.procs.get(&pid).unwrap();
                 p.handles
                     .held_mut()
                     .insert(
-                        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                         e.obj,
                         e.rights,
                     )
@@ -1537,7 +1538,7 @@ fn uscenarios() -> Vec<UScenario> {
                     |w, _| {
                         let [pager, vh, sh, _] = PAGER.with(|p| p.get());
                         // (the world's two processes: every space, held without an allocation, as the kernel's boot-time scratch does)
-                        let mut every = ksys::Spaces::pair(&w.us.procs, 1, 2);
+                        let mut every = ksys::Spaces::pair(&w.us.shared.procs, 1, 2);
                         let (ending, r) = ksys::pager::pager_supply(
                             &mut w.us,
                             &mut every,
@@ -1613,7 +1614,7 @@ fn uscenarios() -> Vec<UScenario> {
                             body,
                         );
                         PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
-                        if w.us.ktable.get(end).is_ok() {
+                        if w.us.shared.ktable.get(end).is_ok() {
                             return Err(abi::status::Status::BadState);
                         }
                         Ok(())
@@ -1631,11 +1632,11 @@ fn uscenarios() -> Vec<UScenario> {
             created: false,
             setup: |w| {
                 let ch = exception_channel_on(w, true);
-                let p = w.us.procs.get_mut(&1).unwrap();
+                let p = w.us.shared.procs.get(&1).unwrap();
                 p.handles
                     .held_mut()
                     .close(
-                        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                         abi::Handle(ch),
                     )
                     .unwrap();
@@ -1659,9 +1660,9 @@ fn uscenarios() -> Vec<UScenario> {
             name: "job_object_destroyed_with_channel",
             created: false,
             setup: |w| {
-                let p = w.us.procs.get_mut(&1).unwrap();
+                let p = w.us.shared.procs.get(&1).unwrap();
                 let h = kcore::ipc::job_object_create(
-                    &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                    &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                     p.handles.held_mut(),
                     kcore::job::JobId::ROOT,
                     abi::rights::Rights::JOB,
@@ -1678,10 +1679,13 @@ fn uscenarios() -> Vec<UScenario> {
                     ksys::exception::Target::Job(h.0),
                 )
                 .unwrap();
-                let p = w.us.procs.get_mut(&1).unwrap();
+                let p = w.us.shared.procs.get(&1).unwrap();
                 p.handles
                     .held_mut()
-                    .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), h)
+                    .close(
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                        h,
+                    )
                     .unwrap();
                 (
                     |w, _| {
@@ -1713,28 +1717,38 @@ fn uscenarios() -> Vec<UScenario> {
 fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     use kcore::job::Resource;
     let p =
-        w.us.procs
-            .get_mut(&pid)
+        w.us.shared
+            .procs
+            .get(&pid)
             .ok_or(abi::status::Status::BadState)?;
-    if p.state != ksys::ProcState::Created {
+    if p.state() != ksys::ProcState::Created {
         return Err(abi::status::Status::BadState);
     }
-    p.exit_code = Some(-9);
-    let mut process = w.us.procs.remove(&pid).unwrap();
+    p.aspace.set_exit_code(-9);
+    let mut process =
+        w.us.procs
+            .remove(&pid)
+            .unwrap()
+            .reclaim(&mut klock::ptab::KernelQuiesce(|_| ()), 1)
+            .ok()
+            .expect("no reader");
     let (charge, regions) = {
         let a = process.aspace.held_ref();
         (a.table_pages().saturating_add(1), a.regions_paid())
     };
     // the handles and the kernel's ends
     while !process.handles.held_mut().drain_some(&mut w.us.objs(), 256) {}
-    for end in [process.kernel_end.take(), process.exc_channel.take()]
-        .into_iter()
-        .flatten()
+    for end in {
+        let mut g = process.lock();
+        [g.kernel_end.take(), g.exc_channel.take()]
+    }
+    .into_iter()
+    .flatten()
     {
-        let _ =
-            w.us.ktable
-                .lock()
-                .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), end);
+        let _ = w.us.shared.ktable.lock().close(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            end,
+        );
     }
     ksys::exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
     // KSC6: the teardown asks for a pass in the section that read its mark, allocates nothing for it and is over; the collector's pass runs after it, here under
@@ -1762,7 +1776,7 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     }
     while !aspace.destroy_tables_chunk(&mut w.mm, 64) {}
     aspace.finish_destroy_user(&mut w.mm);
-    while let Some(id) = process.vmos.pop() {
+    while let Some(id) = process.lock().vmos.pop() {
         let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
     }
     // the credits, and the end
@@ -1781,9 +1795,9 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     w.jobs
         .credit(job, Resource::KernelBytes, kcore::job::PROCESS_RECORD_BYTES);
     let cell = std::sync::Arc::clone(&process.aspace);
-    let obj = process.obj;
+    let obj = process.obj();
     drop(process);
-    w.us.return_as_cell(cell);
+    w.us.as_pool.give(cell);
     w.jobs.credit(job, Resource::Processes, 1);
     kcore::ipc::sync_job_signals(&mut w.us.objs(), &mut w.jobs, job);
     w.jobs.release(job);
@@ -1807,8 +1821,14 @@ fn pager_setup(w: &mut UW) {
     use kcore::job::JobId;
     let (pager, _chan) = ksys::pager::pager_create(&mut w.us, &mut w.jobs, 1, [0; 6]).unwrap();
     let (id, pobj) = {
-        let p = w.us.procs.get(&1).unwrap();
-        kcore::ipc::pager_ref_of(&w.us.reg, &p.handles, abi::Handle(pager), Rights::NONE).unwrap()
+        let p = w.us.shared.procs.get(&1).unwrap();
+        kcore::ipc::pager_ref_of(
+            &w.us.shared.reg,
+            &p.handles,
+            abi::Handle(pager),
+            Rights::NONE,
+        )
+        .unwrap()
     };
     let vmo = w
         .vmos
@@ -1818,9 +1838,9 @@ fn pager_setup(w: &mut UW) {
         .write(&mut w.mm, &mut w.jobs, src, 0, &[0x42; 2 * 4096])
         .unwrap();
     let handle = |w: &mut UW, v, rights| {
-        let p = w.us.procs.get_mut(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         kcore::ipc::vmo_object_create_with(
-            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
             p.handles.held_mut(),
             v,
             rights,
@@ -1878,11 +1898,11 @@ fn pager_waits_end(_w: &mut UW) {
 /// what the kernel's cleanup hands `pager_destroyed`. The other objects the close left dead are cleaned as `UW::cleanup` does.
 fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
     let pager = PAGER.with(|p| p.get())[0];
-    let p = w.us.procs.get_mut(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     p.handles
         .held_mut()
         .close(
-            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
             abi::Handle(pager),
         )
         .unwrap();
@@ -1913,9 +1933,9 @@ thread_local! {
 /// An exception channel set by process 1 on process 2 (`job`: on its job, the root), unarmed: the user end's handle.
 fn exception_channel_on(w: &mut UW, job: bool) -> u64 {
     let target = if job {
-        let p = w.us.procs.get_mut(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         let h = kcore::ipc::job_object_create(
-            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
             p.handles.held_mut(),
             kcore::job::JobId::ROOT,
             abi::rights::Rights::JOB,
@@ -1952,9 +1972,9 @@ fn delivered(w: &mut UW) -> u64 {
     w.us.add_thread(5, 2, None).unwrap();
     let ch = exception_channel_on(w, false);
     deliver_once(w, 0).unwrap();
-    let p = w.us.procs.get_mut(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     let r = kcore::ipc::channel_read_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         p.handles.held_mut(),
         abi::Handle(ch),
         64,
@@ -1971,9 +1991,9 @@ fn delivered_with_the_job(w: &mut UW) -> u64 {
     let _ = exception_channel_on(w, true);
     let ch = exception_channel_on(w, false);
     deliver_once(w, 0).unwrap();
-    let p = w.us.procs.get_mut(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     let r = kcore::ipc::channel_read_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         p.handles.held_mut(),
         abi::Handle(ch),
         64,
@@ -2027,10 +2047,10 @@ fn uchild(name: &str, n: usize, persist: bool) {
     }
     PERSIST.store(0, Ordering::Relaxed);
     (sc.teardown)(&mut w);
-    for p in w.us.procs.values_mut() {
+    for p in w.us.shared.procs.values() {
         p.handles
             .held_mut()
-            .drain(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec));
+            .drain(&mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec));
     }
     w.cleanup();
     w.us.objs().sweep(&[]);

@@ -6126,9 +6126,12 @@ pub fn process_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
 }
 
 /// Record that the process behind `obj` was stopped or continued (raises or clears STOPPED).
-pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool) {
+/// `mark` (the process's own stopped word) runs in the same hold of the object's lock, so that the word and the object agree whichever of a racing
+/// `process_suspend` and `process_resume` comes last (OLF1: no lock spans the two calls).
+pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool, mark: &dyn Fn()) {
     obj_settled(reg, obj, |o| match o {
         KObj::Process(p) => {
+            mark();
             p.stopped = stopped;
             Some(((), 0))
         }

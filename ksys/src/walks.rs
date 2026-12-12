@@ -264,7 +264,7 @@ pub fn walk_next_in<M: PhysMem>(c: &mut impl WithMem<M>, w: &mut VmoWalk) -> Wal
 /// `walk_visit` in a call's context (a section that holds `v.owner`'s space alone).
 pub fn walk_visit_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &VmoWalk, v: Visit) -> u64 {
     walk_visit(
-        (&*c.procs, &mut *c.spaces),
+        (c.procs, &mut *c.spaces),
         &mut *c.mem,
         &mut *c.machine,
         w,

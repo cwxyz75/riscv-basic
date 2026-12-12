@@ -112,6 +112,10 @@ fault-skip-kernel-satp = []
 # translations when `satp` changes, so no boot shows it (T205): the host model in `kcore/tests/asid_model.rs` is the oracle.
 fault-asid-reuse-no-flush = []
 fault-skip-kill-ipi = []
+# OLF1: a new thread's start is written into its record after the thread is runnable (the negative control of `a_thread_runs_only_after_its_record_is_complete`).
+fault-start-after-wake = []
+# OLF1: the process and thread backstops refuse without taking the other harts' stock back (the negative control of the backstop test).
+fault-backstop-no-drain = ["kcore/fault-backstop-no-drain"]
 # (slice A) forget to save dirty FP registers at a trap: the FP isolation test must fail.
 fault-skip-fp-save = []
 # (slice W; WOB2) the waiters registered through a handle that `replace` removed are not woken: a thread waiting on

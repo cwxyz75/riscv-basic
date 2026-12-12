@@ -165,6 +165,28 @@ mod race {
         });
     }
 
+    /// A start that fails puts the process back: a kill racing it is never lost as a mark on a `Created` process, and the teardown is one side's alone.
+    #[test]
+    fn a_failed_start_against_a_kill() {
+        explore(|| {
+            let life = Arc::new(Life::new());
+            assert!(life.start_begin());
+            let start = {
+                let life = life.clone();
+                thread::spawn(move || life.start_undo())
+            };
+            let killed = life.kill(3);
+            start.join().unwrap();
+            let owed = life.take_owed();
+            assert_eq!(life.state(), DEAD, "a killed process is never left Created");
+            assert_ne!(
+                killed == Killed::NeverStarted,
+                owed,
+                "exactly one side owes the teardown"
+            );
+        });
+    }
+
     #[test]
     fn a_spawn_against_the_last_threads_end() {
         explore(|| {

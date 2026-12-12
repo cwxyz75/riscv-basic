@@ -23,7 +23,7 @@ use kcore::job::JobId;
 use kcore::pagetable::{PageTable, Translation};
 use kcore::usercopy::{copy_from_user, copy_to_user};
 use kcore::Mm;
-use ksys::{proc_call, Machine, PCtx, ProcState, Process};
+use ksys::{proc_call, Machine, PCtx, Process};
 use std::collections::BTreeMap;
 
 mod common;
@@ -156,36 +156,28 @@ struct World {
 fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
     let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
     space.set_owner_fresh(pid);
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 256))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag {
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 256))
+                .ok()
+                .expect("a handle table"),
+            job: JobId::ROOT,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag {
             asid: asid_of(pid),
             gen: 1,
         },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job: JobId::ROOT,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+        ksys::ProcState::Running,
+    )
 }
 
 /// Process 1 calls; process 2 is the one whose threads, on every hart, touch the pages (the caller holds a MANAGE handle to it).
@@ -195,9 +187,9 @@ fn world(skip_remote: bool) -> (World, u64) {
         mem: FakeMem::default(),
     };
     let kernel = PageTable::new(&mut mm).unwrap();
-    let mut procs = ksys::ProcTable::new();
-    ksys::put_process(&mut procs, 1, process(&mut mm, &kernel, 1));
-    ksys::put_process(&mut procs, 2, process(&mut mm, &kernel, 2));
+    let procs = ksys::ProcTable::new();
+    ksys::put_process(&procs, 1, process(&mut mm, &kernel, 1));
+    ksys::put_process(&procs, 2, process(&mut mm, &kernel, 2));
     let mut w = World {
         objs: ksys::host_kobjs(),
         procs,
@@ -206,7 +198,7 @@ fn world(skip_remote: bool) -> (World, u64) {
         jobs: kcore::job::Jobs::new(),
         harts: Harts::new(skip_remote),
     };
-    let p = w.procs.get_mut(&1).unwrap();
+    let p = w.procs.get(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
         &mut w.objs.cx(),
         p.handles.held_mut(),
@@ -224,7 +216,7 @@ impl World {
             .vmos
             .create_in(&mut self.jobs, pages, JobId::ROOT)
             .unwrap();
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -249,7 +241,7 @@ impl World {
     }
     /// A thread of process 2 touches page `va` (read, or write when `write`): the page is faulted in as the kernel would.
     fn touch(&mut self, va: u64, write: bool) {
-        let t = self.procs.get_mut(&2).unwrap();
+        let t = self.procs.get(&2).unwrap();
         if write {
             copy_to_user(
                 t.aspace.held_mut(),
@@ -286,7 +278,7 @@ impl World {
                 self.procs[&2].aspace.ran_on().note(h);
             }
             // (the install notes the tag's ASID in the space's set too, before the walks)
-            self.procs[&2].aspace.asids().note(self.procs[&2].tag);
+            self.procs[&2].aspace.asids().note(self.procs[&2].tag());
         }
         let mut leaves = Vec::new();
         self.procs[&2]
@@ -610,7 +602,7 @@ impl World {
             .vmos
             .create_in(&mut self.jobs, pages, JobId::ROOT)
             .unwrap();
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         let h = ipc::vmo_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -637,7 +629,7 @@ impl World {
     }
     /// What a thread of process 2 reads at `va` (one byte), or `None` when the access faults (nothing mapped, or no access).
     fn peek(&mut self, va: u64) -> Option<u8> {
-        let t = self.procs.get_mut(&2).unwrap();
+        let t = self.procs.get(&2).unwrap();
         copy_from_user(
             t.aspace.held_mut(),
             &mut self.mm,
@@ -650,7 +642,7 @@ impl World {
         .map(|v| v[0])
     }
     fn poke(&mut self, va: u64, b: u8) {
-        let t = self.procs.get_mut(&2).unwrap();
+        let t = self.procs.get(&2).unwrap();
         copy_to_user(
             t.aspace.held_mut(),
             &mut self.mm,
@@ -663,7 +655,7 @@ impl World {
     }
     /// Process 1 closes handle `h`; a VMO whose last reference that was is freed.
     fn close(&mut self, h: u64) {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .close(&mut self.objs.cx(), abi::Handle(h))

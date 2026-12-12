@@ -2,84 +2,68 @@
 //! syscall functions that act on it take `&mut UserState` and what the machine provides, so they run on the host.
 
 use crate::part::{PartDir, UThread, UserPart};
-use crate::proc::SpawnStack;
-use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU64;
 use kcore::ipc::Kobjs;
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
 use kcore::sched::Tid;
 
-/// What a new user thread needs to start (looked up by the thread itself: a thread's start argument is one word).
+/// What a new user thread needs to start: written by its spawner into the thread's own record before the record is published (OLF1), and taken by the
+/// thread itself at its first run.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ThreadStart {
     pub pid: u64,
+    /// The registers the thread starts with, for one that has no register image of its own.
     pub entry: u64,
     pub sp: u64,
     pub arg: u64,
-    pub obj: Option<kcore::object::ObjId>,
-    /// `thread_spawn` extras: the `tp` register, the stack the kernel provisioned, round robin, and whether `a1` is the tid.
+    /// `thread_spawn`'s thread pointer, and whether `a1` is the tid.
     pub tp: u64,
-    pub stack: Option<SpawnStack>,
-    pub rr: bool,
     pub spawned: bool,
-    /// Made with `spawn::SUSPENDED` (EX1): the spawner builds its first register image and it runs only after `thread_resume`.
-    pub suspended: bool,
-    /// The value of register `a2` at the thread's first instruction: the base of the system library (AB7) for the first thread of a process, else 0.
+    /// The value of register `a2` at the thread's first instruction: the base of the system library (AB7).
     pub a2: u64,
 }
 
-/// Everything the syscall layer keeps about user mode: the kernel objects, the processes and threads, the wait tables, and the kernel's own handles.
-pub struct UserState {
-    // ======== domain SLOTS ========
-    // The slot allocator and koids: what hands out numbers and cells. Its future lock: per-hart caches refilled in batches, and an atomic for what is global
-    // (OSP5, OD316); until then the one `OBJ`. Accessors: `take_token`, `asid_allocator`, `as_cells`.
+// (by hand, not derived: the derived `fmt` of this many fields is over KT13's 1 KiB frame in an unoptimised build)
+impl core::fmt::Debug for ThreadStart {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ThreadStart of {} at {:#x}", self.pid, self.entry)
+    }
+}
+
+/// The part of the user state every hart reaches with no global lock (OLF1): the tables with locks of their own and the words and counters that are
+/// atomics. The kernel keeps a share of it for good; a call with no `OBJ0` runs over it and a section of its own ([`ProcCx`]).
+pub struct Shared {
     /// Vacant address-space cells, made at boot (KT9, T177: an `Arc` cannot be made fallibly, so `process_create` arms one of these and teardown gives it
-    /// back). Its capacity never changes after `fill_as_pool`.
-    pub as_pool: kcore::chunkvec::ChunkVec<alloc::sync::Arc<klock::aslock::AsCell>>,
+    /// back).
+    pub as_pool: klock::aspool::AsPool,
     /// The address-space identifier allocator (L18): every process holds a tag from it.
     pub asids: kcore::asid::Asids,
-    pub next_token: usize,
     /// The next exception serial.
-    pub next_exc: u64,
+    pub next_exc: AtomicU64,
     /// The generation new handle tables start their slots at (0; `ff=handlegen:` in test builds).
     pub first_handle_gen: u64,
-    // ======== domain HT ========
-    // The handle tables: one per process (in `procs`, behind `Process::handles`) and the kernel's own. Their future lock: `HT`, one per table, after `OBJ`
-    // is replaced by per-object locks and before `AS` (OD276, SCHED-SMP-SPEC amendment (b)). Accessors: `kernel_handles`, `handles_of`.
-    /// Handles the kernel itself holds (the creator's ends of bootstrap channels).
-    /// A share of the kernel's table: the cell is kept for good by `user::ktable()` (so no `&mut UserState` ever covers the cell a reader reaches through it).
+    /// Handles the kernel itself holds (the creator's ends of bootstrap channels): an `HtCell` of the last instance of `HT`.
     pub ktable: alloc::sync::Arc<klock::htcell::HtCell>,
-    // ======== domain OBJ ========
-    // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the
-    // creating calls' room waits; OMM2 moved the walks' fences into the fenced VMOs' families; OMM1 moved the pagers' waits and the swap areas into the pager objects' bodies). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
-    // ready list, `TIMERQ` for the timers; what has no owner stays under the residual lock of the epic that removes it (OSP2 to OSP6). OSP5 item 4 gave three
-    // their owners: a pager's request-channel end is in its object (`ipc::PagerObj`), a job's exception channel in its job's record (`kcore::job::Jobs`), and
-    // the owner of each interrupt source is a word read with no lock (`irq_owners`). Accessors: `objects`, `objects_mut`, `timers`, `timers_mut`.
+    /// The objects: the registry with its observers, timers and ports.
     pub reg: alloc::sync::Arc<kcore::object::Registry<kcore::ipc::KObj>>,
-    /// The answer the sections under `OBJ0` collect in (ORG1, LA3 K22): one for the one holder of the lock, never the registry's. Reached with the registry as
-    /// `objs()`, an `ObjsCx` whose methods keep the registry's names; a converted call (ORG4) brings its own answer.
-    pub sec: kcore::observe::Section,
     /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object and IPC ones live in the registry.
     pub backstops: kcore::limits::Backstops,
+    /// The processes that are out under `backstops.processes`: exact, with a stock per hart.
+    pub process_count: kcore::backstop::Backstop,
+    /// The user threads that are out under `backstops.user_threads`.
+    pub thread_count: kcore::backstop::Backstop,
     /// The interrupt object that owns each source, by source number (S6a-2): sized once at boot to the controller's source count (`with_irq_slots`;
     /// empty without a controller) and never grown, so no syscall allocates here. A word per source read by the external-interrupt path with no lock
     /// (OSP5 item 4, `kcore::irqown`); the kernel keeps a share for that path.
     pub irq_owners: alloc::sync::Arc<kcore::irqown::IrqOwners>,
-    /// The root job's one object (JBO1, OD336 (1)): made once at boot (`crate::roots::make_root_job`), its creating reference the kernel's for good, and
-    /// given to each program it starts as a new handle (`crate::roots::give_root_job`). A root of every whole-graph sweep. `None` until made (and in the
-    /// host worlds that make none).
-    pub root_job: Option<kcore::object::ObjId>,
     /// The job heads (JBO1, `kcore::jobhead`): a share of the ledger's (`Jobs::heads_shared`), which the kernel sets at boot and a host world that pairs a
     /// ledger with this state sets from it; a fresh, empty table otherwise. Read by the whole-graph sweep for its roots: a job object held only by its
     /// structure reference (`JobHeads::held_objects`) is reachable.
     pub job_heads: alloc::sync::Arc<kcore::jobhead::JobHeads>,
-    // ======== domain PROCS ========
-    // The process table and the per-thread records: processes (their handle tables, address-space cells, jobs), the user threads' records, thread starts and
-    // teardown queues. Their future lock: the process table's own (`PROCS`, planned order row 3) with `HT` below it for a process's table; thread records
-    // move to the thread tables of TTB. Accessors: `process_table`, `process_table_mut`, `process`, `process_mut`, `thread`, `thread_mut`.
+    /// The process table (`klock::ptab`: a lock per shard for an insert and a remove, none to read).
     pub procs: crate::ProcTable,
-    /// The top of the stack of never-started processes whose teardown a destruction's kill left to the outermost payer (T308, ORG1; through `Process::teardown_next`).
-    pub deferred_head: Option<u64>,
     /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
     /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
     pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
@@ -87,38 +71,137 @@ pub struct UserState {
     /// directory (the kernel installs its own at boot; the host tests' is a map of their own). Everything a thread's later life writes is a field of its
     /// part, so nothing after the spawn can fail for want of memory (KT9, T177).
     pub parts: &'static dyn PartDir,
-    /// Thread starts waiting for their thread to run, by token.
-    pub starts: kcore::fmap::FMap<usize, ThreadStart>,
-    /// The threads running the deferred teardowns (T308: `Process::teardown_deferred`): a teardown's own cleanup on such a thread leaves what it adds to that thread's loop, so
+}
+
+/// Everything the syscall layer keeps about user mode: what every hart reaches ([`Shared`]), and what is the one holder's of `OBJ0`.
+pub struct UserState {
+    pub shared: alloc::sync::Arc<Shared>,
+    /// The answer the sections under `OBJ0` collect in (ORG1, LA3 K22): one for the one holder of the lock, never the registry's. Reached with the registry as
+    /// `objs()`, an `ObjsCx` whose methods keep the registry's names; a converted call (ORG4) brings its own answer.
+    pub sec: kcore::observe::Section,
+    /// The root job's one object (JBO1, OD336 (1)): made once at boot (`crate::roots::make_root_job`), its creating reference the kernel's for good, and
+    /// given to each program it starts as a new handle (`crate::roots::give_root_job`). A root of every whole-graph sweep. `None` until made (and in the
+    /// host worlds that make none).
+    pub root_job: Option<kcore::object::ObjId>,
+    /// The top of the stack of never-started processes whose teardown a destruction's kill left to the outermost payer (T308, ORG1; through
+    /// `ProcInner::teardown_next`).
+    pub deferred_head: Option<u64>,
+    /// The threads running the deferred teardowns (T308: `ProcInner::teardown_deferred`): a teardown's own cleanup on such a thread leaves what it adds to that thread's loop, so
     /// teardowns run from the list never nest more than one deep. The list is one for all threads: a cleanup loop takes the big lock for each
     /// step and adds a pid and finishes without letting it go in between, and a teardown is taken once (`teardown_take`), so whichever runner
     /// takes a pid, it is torn down once; until then the process is `Created` with its code set and no handle names it.
     pub deferred_runners: kcore::fmap::FSet<Tid>,
-    // ======== domain OUTPUT ========
-    // The boot self-test's output and tally (no lock of its own: boot and tests).
-    /// Output of user programs, assembled into lines.
-    pub line: String,
+}
+
+impl core::ops::Deref for UserState {
+    type Target = Shared;
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
+}
+
+/// The host tests set up their worlds by field. The kernel's writes go through [`UserState::boot_mut`].
+#[cfg(feature = "host")]
+impl core::ops::DerefMut for UserState {
+    fn deref_mut(&mut self) -> &mut Shared {
+        self.boot_mut()
+    }
+}
+
+/// What a process or thread call runs over (OLF1): the shared state and the call's own section.
+pub struct ProcCx<'a> {
+    pub shared: &'a Shared,
+    pub sec: &'a mut kcore::observe::Section,
+}
+
+impl core::ops::Deref for ProcCx<'_> {
+    type Target = Shared;
+    fn deref(&self) -> &Shared {
+        self.shared
+    }
+}
+
+impl ProcCx<'_> {
+    /// The registry with the call's section.
+    pub fn objs(&mut self) -> Kobjs<'_> {
+        Kobjs::new(&self.shared.reg, self.sec)
+    }
+}
+
+/// What the process and thread calls' entry points take: a [`ProcCx`] (the kernel's, with no `OBJ0`) or a whole [`UserState`] (the host tests').
+pub trait AsProcCx {
+    fn proc_cx(&mut self) -> ProcCx<'_>;
+}
+
+impl AsProcCx for UserState {
+    fn proc_cx(&mut self) -> ProcCx<'_> {
+        ProcCx {
+            shared: &self.shared,
+            sec: &mut self.sec,
+        }
+    }
+}
+
+impl AsProcCx for ProcCx<'_> {
+    fn proc_cx(&mut self) -> ProcCx<'_> {
+        ProcCx {
+            shared: self.shared,
+            sec: &mut *self.sec,
+        }
+    }
+}
+
+/// The hart this runs on (the host tests' is 0).
+pub fn hart() -> usize {
+    <klock::aslock::HookMachine as klock::Machine>::hart()
+}
+
+impl Shared {
+    /// One more process under its backstop: false at it.
+    #[must_use]
+    pub fn reserve_process(&self) -> bool {
+        self.process_count
+            .reserve(hart(), self.backstops.processes as u64)
+    }
+
+    pub fn release_process(&self) {
+        self.process_count
+            .release(hart(), self.backstops.processes as u64);
+    }
+
+    /// One more user thread under its backstop: false at it.
+    #[must_use]
+    pub fn reserve_thread_slot(&self) -> bool {
+        self.thread_count
+            .reserve(hart(), self.backstops.user_threads as u64)
+    }
+
+    pub fn release_thread_slot(&self) {
+        self.thread_count
+            .release(hart(), self.backstops.user_threads as u64);
+    }
+
+    /// The next exception serial.
+    pub fn next_exc_serial(&self) -> u64 {
+        self.next_exc
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl UserState {
-    /// Make `n` vacant address-space cells for `process_create` (boot, and the host tests' worlds: an allocation failure there is a failure to start).
-    #[allow(clippy::expect_used)] // INVARIANT: boot and test setup only: allocation failure there is a failure to start
-    pub fn fill_as_pool(&mut self, n: usize) {
-        // (in blocks of the stated order: one run for every process the backstop allows would pass it, T335 F)
-        self.as_pool
-            .try_reserve(n.saturating_sub(self.as_pool.len()))
-            .expect("memory for the address-space cells");
-        while self.as_pool.len() < n {
-            self.as_pool
-                .push(alloc::sync::Arc::new(klock::aslock::AsCell::vacant()));
-        }
+    /// The shared state, to set up: boot and the host tests only, while nothing else holds a share of it.
+    #[allow(clippy::expect_used)] // INVARIANT: boot, before the kernel keeps its share
+    pub fn boot_mut(&mut self) -> &mut Shared {
+        alloc::sync::Arc::get_mut(&mut self.shared)
+            .expect("the shared state is set up while something holds a share of it")
     }
 
-    /// Give a cell back to the pool (its space was taken out: `AsCell::vacate`). The pool's capacity was made by `fill_as_pool`, so this allocates nothing.
-    pub fn return_as_cell(&mut self, cell: alloc::sync::Arc<klock::aslock::AsCell>) {
-        if self.as_pool.len() < self.as_pool.capacity() {
-            self.as_pool.push(cell);
-        }
+    /// Make the pool of `n` vacant address-space cells for `process_create` (boot, and the host tests' worlds: an allocation failure there is a failure
+    /// to start). Before any cell is taken.
+    #[allow(clippy::expect_used)] // INVARIANT: boot and test setup only: allocation failure there is a failure to start
+    pub fn fill_as_pool(&mut self, n: usize) {
+        self.boot_mut().as_pool =
+            klock::aspool::AsPool::try_new(n).expect("memory for the address-space cells");
     }
 
     /// The kernel's own roots (its handle table, the root job, the structure-held jobs), for the root walk of a sweep.
@@ -142,16 +225,20 @@ impl UserState {
         budget: usize,
     ) -> kcore::object::SweepStep {
         let UserState {
-            reg,
+            shared,
             sec,
-            procs,
-            ktable,
             root_job,
-            job_heads,
             ..
         } = self;
+        let Shared {
+            reg,
+            procs,
+            ktable,
+            job_heads,
+            ..
+        } = &**shared;
         let k = crate::collect::KernelRoots {
-            ktable: &*ktable,
+            ktable,
             root_job: *root_job,
             job_heads,
         };
@@ -170,16 +257,20 @@ impl UserState {
         budget: usize,
     ) -> Unit {
         let UserState {
-            reg,
+            shared,
             sec,
-            procs,
-            ktable,
             root_job,
-            job_heads,
             ..
         } = self;
+        let Shared {
+            reg,
+            procs,
+            ktable,
+            job_heads,
+            ..
+        } = &**shared;
         let k = crate::collect::KernelRoots {
-            ktable: &*ktable,
+            ktable,
             root_job: *root_job,
             job_heads,
         };
@@ -201,16 +292,20 @@ impl UserState {
     /// Finish a running pass, then run a whole-graph sweep from every root, to its end (`collect::sweep_whole`).
     pub fn sweep_whole(&mut self, col: &mut kcore::collect::Collector, budget: usize) {
         let UserState {
-            reg,
+            shared,
             sec,
-            procs,
-            ktable,
             root_job,
-            job_heads,
             ..
         } = self;
+        let Shared {
+            reg,
+            procs,
+            ktable,
+            job_heads,
+            ..
+        } = &**shared;
         let k = crate::collect::KernelRoots {
-            ktable: &*ktable,
+            ktable,
             root_job: *root_job,
             job_heads,
         };
@@ -240,7 +335,7 @@ impl UserState {
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
     pub fn with_irq_slots(slots: usize) -> UserState {
         let mut s = UserState::new();
-        s.irq_owners = alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(slots));
+        s.boot_mut().irq_owners = alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(slots));
         s
     }
 
@@ -252,7 +347,7 @@ impl UserState {
         parts: &'static dyn crate::part::PartDir,
     ) -> UserState {
         let mut s = UserState::over(cells, parts);
-        s.irq_owners = alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(slots));
+        s.boot_mut().irq_owners = alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(slots));
         s
     }
 
@@ -268,25 +363,22 @@ impl UserState {
 
     #[allow(clippy::large_stack_frames)]
     // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
-    #[allow(clippy::panic)] // INVARIANT: a failure to get the first room is a failure to start (boot, the tests)
+    #[allow(clippy::panic, clippy::expect_used)] // INVARIANT: a failure to get the first room is a failure to start (boot, the tests)
     fn over(
         cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
         parts: &'static dyn crate::part::PartDir,
     ) -> UserState {
-        let mut s = UserState {
+        let backstops = kcore::limits::Backstops::DEFAULT;
+        let shared = Shared {
             reg: alloc::sync::Arc::new(kcore::object::Registry::with_cells(cells)),
-            sec: kcore::observe::Section::new(),
             procs: crate::ProcTable::new(),
-            deferred_head: None,
-            as_pool: kcore::chunkvec::ChunkVec::new(),
+            as_pool: klock::aspool::AsPool::try_new(16)
+                .expect("memory for the address-space cells"),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
-            next_exc: 1,
-            starts: kcore::fmap::FMap::new(),
+            next_exc: AtomicU64::new(1),
             parts,
-            deferred_runners: kcore::fmap::FSet::new(),
-            next_token: 1,
             // (one end of each process's and job's exception channel lives here, and the creators' ends of bootstrap channels: bounded by the
             // object cap, whose charges the objects themselves carry)
             ktable: alloc::sync::Arc::new(klock::htcell::HtCell::new(
@@ -295,14 +387,19 @@ impl UserState {
                 alloc::sync::Arc::new(kcore::handle::Growth::new()),
                 alloc::sync::Arc::new(klock::htdir::Dir::new()),
             )),
-            backstops: kcore::limits::Backstops::DEFAULT,
+            backstops,
+            process_count: kcore::backstop::Backstop::new(PROCESS_BATCH, 1),
+            thread_count: kcore::backstop::Backstop::new(THREAD_BATCH, 1),
             irq_owners: alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(0)),
-            root_job: None,
             job_heads: alloc::sync::Arc::new(kcore::jobhead::JobHeads::new()),
-            line: String::new(),
         };
-        // (the host tests' worlds and the kernel until it knows its RAM: a few vacant cells; the kernel refills to its process backstop)
-        s.fill_as_pool(16);
+        let mut s = UserState {
+            shared: alloc::sync::Arc::new(shared),
+            sec: kcore::observe::Section::new(),
+            root_job: None,
+            deferred_head: None,
+            deferred_runners: kcore::fmap::FSet::new(),
+        };
         // (WOB2: every registry observes: the section's answer has its room first)
         if s.objs().obs_enable().is_err() {
             panic!("the object registry's first room");
@@ -315,42 +412,14 @@ impl UserState {
 /// day a lock is added the sites that will take it are the sites that call its accessors. The fields stay `pub` (the host tests build and read worlds by field,
 /// and a borrow of two domains at once, `&mut objs` with `&procs`, is how most of the syscall layer works); **new code asks for a domain by its accessor**.
 impl UserState {
-    // ---- the slot allocator and koids (future: per-hart caches, refilled a batch at a time, and an atomic for the global counter: OSP5, OD316) ----
-
-    /// The next thread-start token (future lock: an atomic).
-    pub fn take_token(&mut self) -> usize {
-        let t = self.next_token;
-        self.next_token = t.saturating_add(1);
-        t
-    }
-
-    /// The address-space identifier allocator (future lock: its own leaf lock, with a per-hart cache of identifiers: OSP5).
-    pub fn asid_allocator(&mut self) -> &mut kcore::asid::Asids {
-        &mut self.asids
-    }
-
-    /// The pool of vacant address-space cells (future lock: the same leaf lock as the identifiers, or a per-hart stock).
-    pub fn as_cells(
-        &mut self,
-    ) -> &mut kcore::chunkvec::ChunkVec<alloc::sync::Arc<klock::aslock::AsCell>> {
-        &mut self.as_pool
-    }
-
-    // ---- the handle tables (future lock: `HT`, one per table; after the object locks are per object, before `AS`) ----
-
-    /// The kernel's own handle table (future lock: its own `HT` instance, the lowest, as the kernel's table is the last the sweep's cursor reaches).
+    /// The kernel's own handle table (the lowest instance the sweep's cursor reaches last).
     pub fn kernel_handles(&self) -> &klock::htcell::HtCell {
-        &self.ktable
+        &self.shared.ktable
     }
 
     /// The handle table of process `pid`, behind its `HT` lock: a lookup through it takes none, a change takes it (`HtCell`).
     pub fn handles_of(&self, pid: u64) -> Option<&klock::htcell::HtCell> {
-        self.procs.get(&pid).map(|p| &*p.handles)
-    }
-
-    /// The handle table of process `pid`, to own: no lock (the host tests' worlds, before anything runs).
-    pub fn handles_of_mut(&mut self, pid: u64) -> Option<&mut klock::htcell::HtCell> {
-        self.procs.get_mut(&pid).map(|p| &mut *p.handles)
+        self.shared.procs.get(&pid).map(|p| &*p.handles)
     }
 
     // ---- the objects (future: `OBJ` per object, two in ascending `ObjId` (`ObjPair`); `PORTQ` per port for its ready list; `TIMERQ` for the timers) ----
@@ -358,12 +427,12 @@ impl UserState {
     /// The object registry, to read (future lock: the object's own `OBJ`, taken through `kcore::ipc::resolve`; the registry's slot map under the lock of the
     /// epic that gives it one).
     pub fn objects(&self) -> &kcore::object::Registry<kcore::ipc::KObj> {
-        &self.reg
+        &self.shared.reg
     }
 
     /// The registry with the section's answer (ORG1, K22): what the calls take (`&mut s.objs()`). Its methods keep the registry's names.
     pub fn objs(&mut self) -> Kobjs<'_> {
-        Kobjs::new(&self.reg, &mut self.sec)
+        Kobjs::new(&self.shared.reg, &mut self.sec)
     }
 
     /// The object registry, to change (future lock: the `OBJ` of each object touched, two in `ObjId` order).
@@ -375,7 +444,9 @@ impl UserState {
     /// call over it holds `&Registry`). A share held elsewhere is a kernel bug.
     #[allow(clippy::expect_used)] // INVARIANT: boot, before the kernel keeps its share
     pub fn reg_boot(&mut self) -> &mut kcore::object::Registry<kcore::ipc::KObj> {
-        alloc::sync::Arc::get_mut(&mut self.reg)
+        let shared = alloc::sync::Arc::get_mut(&mut self.shared)
+            .expect("the shared state is set up while something holds a share of it");
+        alloc::sync::Arc::get_mut(&mut shared.reg)
             .expect("the registry is changed while a call holds it")
     }
 
@@ -384,30 +455,20 @@ impl UserState {
         &self.reg.timers
     }
 
-    // ---- the process table (future lock: `PROCS`, with `HT` below it for a process's handle table) ----
+    // ---- the process table ----
 
-    /// The process table, to read (future lock: `PROCS`, shared).
+    /// The process table (its own locks).
     pub fn process_table(&self) -> &crate::ProcTable {
-        &self.procs
+        &self.shared.procs
     }
 
-    /// The process table, to change (future lock: `PROCS`, exclusive).
-    pub fn process_table_mut(&mut self) -> &mut crate::ProcTable {
-        &mut self.procs
-    }
-
-    /// The process `pid` (future lock: `PROCS` shared, or the process's own record lock once the table is split).
+    /// The process `pid` (the rule of `ProcTable::get`).
     pub fn process(&self, pid: u64) -> Option<&crate::Process> {
-        self.procs.get(&pid).map(|p| &**p)
-    }
-
-    /// The process `pid`, to change (future lock: `PROCS`, or the process's own record lock).
-    pub fn process_mut(&mut self, pid: u64) -> Option<&mut crate::Process> {
-        self.procs.get_mut(&pid).map(|p| &mut **p)
+        self.shared.procs.get(&pid)
     }
 }
 
-impl UserState {
+impl Shared {
     /// The process a user thread belongs to (none: not a registered user thread). No lock: the pid is immutable from the record's insert.
     pub fn pid_of(&self, tid: Tid) -> Option<u64> {
         crate::part::with_part(self.parts, tid, |p| p.pid())
@@ -450,29 +511,9 @@ impl UserState {
         self.with_part(tid, |p| p.interrupt_pending())
             .unwrap_or(false)
     }
+}
 
-    /// Register a thread: its part is in the directory (the kernel handed it to the record at the spawn; the host's takes it here), and it joins its
-    /// process's set with the room `reserve_thread` made.
-    #[inline(never)]
-    pub fn register_thread(
-        &mut self,
-        tid: Tid,
-        pid: u64,
-        part: Option<kcore::fbox::FBox<UserPart>>,
-        stack: Option<SpawnStack>,
-    ) {
-        if let Some(mut part) = part {
-            part.published(tid); // (the kernel's spawner did this in the insert, before the thread could run)
-            self.parts.adopt(tid, part);
-        }
-        if let Some(p) = self.procs.get_mut(&pid) {
-            p.live_tids.insert_reserved(tid);
-            if let Some(st) = stack {
-                p.stacks.insert_reserved(tid, st);
-            }
-        }
-    }
-
+impl UserState {
     /// Register a bare thread record (the tests' stand-in for a spawner: no image, no stack). Makes its own room.
     pub fn add_thread(
         &mut self,
@@ -480,9 +521,16 @@ impl UserState {
         pid: u64,
         obj: Option<kcore::object::ObjId>,
     ) -> Result<(), abi::status::Status> {
-        let room = self.reserve_thread(pid)?;
+        let room = self.shared.reserve_part()?;
+        if let Some(p) = self.shared.procs.get(&pid) {
+            p.lock().reserve_thread()?;
+        }
+        let _ = self.shared.reserve_thread_slot();
         let part = room.fill_with(|| UserPart::new(pid, 0, false, UThread::new(obj, None)));
-        self.register_thread(tid, pid, Some(part), None);
+        self.shared.adopt_thread(tid, Some(part));
+        if let Some(p) = self.shared.procs.get(&pid) {
+            p.thread_joins(&mut p.lock(), tid, None);
+        }
         if let Some(o) = obj {
             kcore::ipc::thread_set_tid(&mut self.objs(), o, tid);
         }
@@ -500,14 +548,26 @@ impl UserState {
         tid: Tid,
         jobs: &mut dyn kcore::job::JobsAt,
     ) -> Option<Left> {
+        self.leave_thread(tid, jobs, None)
+    }
+
+    /// [`UserState::unregister_thread`] of a thread that leaves with exit code `code`: if it was its process's last, the process's exit code is set
+    /// (a kill's code wins) and its state goes `Running -> Ending` **in the same hold of `PROC`** as the removal (OLF1), so a spawn either joins before
+    /// (and the process is not ending) or is refused.
+    pub fn leave_thread(
+        &mut self,
+        tid: Tid,
+        jobs: &mut dyn kcore::job::JobsAt,
+        code: Option<i32>,
+    ) -> Option<Left> {
         let left = self.mark_ended(tid)?;
-        self.unregister_rest(tid, left.pid, jobs);
+        self.unregister_rest(tid, left.pid, jobs, code);
         let mut left = left;
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = left.exc_room.take() {
             crate::exception::room_release(
-                &mut kcore::ipc::Kobjs::new(&self.reg, &mut self.sec),
-                &self.ktable,
+                &mut kcore::ipc::Kobjs::new(&self.shared.reg, &mut self.sec),
+                &self.shared.ktable,
                 jobs,
                 room,
             );
@@ -543,29 +603,47 @@ impl UserState {
         out
     }
 
-    /// `unregister_thread`'s accounts of the thread that ended (a frame of its own: KT13).
+    /// `unregister_thread`'s accounts of the thread that ended (a frame of its own: KT13): it leaves its process's set under `PROC`, and its unit of the
+    /// thread backstop goes back.
     #[inline(never)]
-    fn unregister_rest(&mut self, tid: Tid, pid: u64, _jobs: &mut dyn kcore::job::JobsAt) {
-        if let Some(p) = self.procs.get_mut(&pid) {
-            p.live_tids.remove(&tid);
+    fn unregister_rest(
+        &mut self,
+        tid: Tid,
+        pid: u64,
+        _jobs: &mut dyn kcore::job::JobsAt,
+        code: Option<i32>,
+    ) {
+        if let Some(p) = self.shared.procs.get(&pid) {
+            let mut g = p.lock();
+            if p.thread_leaves(&mut g, tid) == 0 {
+                if let Some(code) = code {
+                    // (the negative control `fault-spawn-unlocked` is in the spawn's look, not here)
+                    p.aspace
+                        .life()
+                        .last_thread_ended(p.killed().unwrap_or(code));
+                }
+            }
+        }
+        self.shared.release_thread_slot();
+    }
+}
+
+impl Shared {
+    /// The part of a new thread, if the spawner did not hand it to the record at the spawn (the host's directory takes it here).
+    pub fn adopt_thread(&self, tid: Tid, part: Option<kcore::fbox::FBox<UserPart>>) {
+        if let Some(mut part) = part {
+            part.published(tid); // (the kernel's spawner did this in the insert, before the thread could run)
+            self.parts.adopt(tid, part);
         }
     }
 
-    /// Room, before a call changes anything, for one more thread: its part (the room is returned: the spawner fills it, allocating nothing), one more
-    /// `live_tids` entry of `pid`, one more start, and the directory's own room (the host's).
-    pub fn reserve_thread(
-        &mut self,
-        pid: u64,
-    ) -> Result<kcore::fbox::Room<UserPart>, abi::status::Status> {
+    /// Room, before a call changes anything, for one more thread's part (the spawner fills it, allocating nothing) and the directory's own room (the
+    /// host's). Its place in its process's set is [`crate::ProcInner::reserve_thread`], under the guard the caller holds.
+    pub fn reserve_part(&self) -> Result<kcore::fbox::Room<UserPart>, abi::status::Status> {
         use abi::status::Status::NoMemory;
         let room = kcore::fbox::FBox::<UserPart>::room().ok_or(NoMemory)?;
         if !self.parts.reserve() {
             return Err(NoMemory);
-        }
-        self.starts.reserve(1).map_err(|_| NoMemory)?;
-        if let Some(p) = self.procs.get_mut(&pid) {
-            p.live_tids.reserve(1).map_err(|_| NoMemory)?;
-            p.stacks.reserve(1).map_err(|_| NoMemory)?;
         }
         Ok(room)
     }
@@ -580,6 +658,10 @@ pub struct Left {
     pub had_pending_regs: bool,
     pub had_suspend: bool,
 }
+
+/// How many processes a hart's stock of the backstop takes at a time, and how many threads.
+pub const PROCESS_BATCH: u32 = 4;
+pub const THREAD_BATCH: u32 = 16;
 
 /// The host's store of object slots (OSP4): `klock::objcells::SpinCells` over the hook machine, the store the kernel's is built like (a take
 /// allocates nothing, so the allocation-failure tests see the kernel's paths). The host tests' worlds use it through [`host_kobjs`].

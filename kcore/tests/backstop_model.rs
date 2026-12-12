@@ -20,12 +20,12 @@ fn a_reservation_answers_as_an_exact_counter_does() {
         let harts = 1 + r.below(8) as usize;
         let limit = r.below(300);
         let batch = [1u32, 4, 16][r.below(3) as usize];
-        let b = Backstop::new(limit, batch, harts);
+        let b = Backstop::new(batch, harts);
         let mut live = 0u64;
         for step in 0..3000 {
             let hart = r.below(harts as u64) as usize;
             if r.below(5) < 3 {
-                let got = b.reserve(hart);
+                let got = b.reserve(hart, limit);
                 assert_eq!(
                     got,
                     live < limit,
@@ -33,7 +33,7 @@ fn a_reservation_answers_as_an_exact_counter_does() {
                 );
                 live += u64::from(got);
             } else if live > 0 {
-                b.release(hart);
+                b.release(hart, limit);
                 live -= 1;
             }
             assert!(b.reserved() <= limit, "seed {seed}");
@@ -45,7 +45,7 @@ fn a_reservation_answers_as_an_exact_counter_does() {
 /// The stocks are small beside the limit: at most an eighth of it over all harts (one unit each at the least).
 #[test]
 fn the_refill_is_capped_by_the_limit() {
-    let b = Backstop::new(64, 16, 4);
-    assert!(b.reserve(0));
+    let b = Backstop::new(16, 4);
+    assert!(b.reserve(0, 64));
     assert_eq!(b.stocked(), 1, "64 / (8 * 4) = 2 a refill");
 }

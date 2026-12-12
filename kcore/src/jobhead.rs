@@ -44,6 +44,10 @@ pub struct JobHead {
     /// LGS3: the value of NO_PROCESSES the job's object shows (true at creation: a new job has no process), stored in the take of the object's `OBJ`
     /// that sets the signal, so `ipc::sync_job_signals` skips a level whose flag would not change with no lock at all.
     np_shown: AtomicBool,
+    /// OLF1: the number ([`JobHeads::kills`]) of the last `job_kill` of this job, and its exit code (the low 32 bits). A creation that overlapped the
+    /// kill reads them after its process is in the job's members, which the kill's walk reads under the same job's lock.
+    killed_at: AtomicU64,
+    kill_code: AtomicU64,
 }
 
 /// `exc_state`'s bit 0: the job's object holds the kernel's end of an exception channel.
@@ -58,6 +62,8 @@ impl JobHead {
             direct: AtomicU64::new(0),
             exc_state: AtomicU64::new(0),
             np_shown: AtomicBool::new(true),
+            killed_at: AtomicU64::new(0),
+            kill_code: AtomicU64::new(0),
         }
     }
 }
@@ -79,6 +85,8 @@ pub struct JobHeads {
     heads: Vec<JobHead>,
     /// JBO2: how many jobs have `exc_state` bit 0 set (never fewer: see the module comment).
     with_channel: AtomicUsize,
+    /// OLF1: how many `job_kill`s there have been.
+    kills: AtomicU64,
 }
 
 impl Default for JobHeads {
@@ -103,6 +111,7 @@ impl JobHeads {
         JobHeads {
             heads,
             with_channel: AtomicUsize::new(0),
+            kills: AtomicU64::new(0),
         }
     }
 
@@ -117,6 +126,35 @@ impl JobHeads {
         let i = h.obj_index.load(Ordering::Acquire);
         let index = i.checked_sub(1)?;
         ObjId::from_words([u64::from(index), h.obj_gen.load(Ordering::Acquire)])
+    }
+
+    /// How many `job_kill`s have marked a job so far: what a creation reads **before** it is charged ([`JobHeads::killed_since`]).
+    pub fn kills(&self) -> u64 {
+        self.kills.load(Ordering::SeqCst)
+    }
+
+    /// `job_kill` of `id` with `code`: after the job's limits went to 0, before its walk looks at any member. Kills are serialised by their caller.
+    pub fn note_kill(&self, id: JobId, code: i32) {
+        let n = self.kills.load(Ordering::SeqCst).saturating_add(1);
+        if let Some(h) = self.head(id) {
+            h.kill_code.store(u64::from(code as u32), Ordering::SeqCst);
+            h.killed_at.store(n, Ordering::SeqCst);
+        }
+        self.kills.store(n, Ordering::SeqCst);
+    }
+
+    /// The code of a `job_kill` of `id` or an ancestor made after `kills` was read (the nearest job's), if any. A creation asks once its process is a
+    /// member: a kill whose walk missed the process marked before it looked, so the mark is seen here.
+    pub fn killed_since(&self, id: JobId, kills: u64) -> Option<i32> {
+        let mut j = Some(id);
+        while let Some(x) = j {
+            let h = self.head(x)?;
+            if h.killed_at.load(Ordering::SeqCst) > kills {
+                return Some(h.kill_code.load(Ordering::SeqCst) as u32 as i32);
+            }
+            j = self.parent(x);
+        }
+        None
     }
 
     /// Set or clear the job's object. Under the job's own lock (LGS3) (`Jobs::object_made`, `Jobs::object_gone`): the set before the object's first handle, the
@@ -182,6 +220,7 @@ impl JobHeads {
             h.direct.store(0, Ordering::Release);
             h.exc_state.store(0, Ordering::Release);
             h.np_shown.store(true, Ordering::SeqCst);
+            h.killed_at.store(0, Ordering::SeqCst);
         }
     }
 

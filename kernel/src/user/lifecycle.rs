@@ -3,7 +3,7 @@
 use super::*;
 use kcore::sched2::MS;
 
-pub(super) fn user_thread_main(token: usize) {
+pub(super) fn user_thread_main(_arg: usize) {
     let top = thread::current_stack_top();
     // Interrupts stay off from here until `enter_user` is in U-mode: a kill that arrives in
     // between would otherwise be seen only at the next trap, after user code had run. The big
@@ -11,7 +11,7 @@ pub(super) fn user_thread_main(token: usize) {
     // jump to user mode (nothing user-visible runs under it).
     let _ = irq::save_and_disable();
     crate::bkl::lock();
-    let (ts, killed) = take_start(token);
+    let (ts, killed) = take_start();
     // Killed before it ever ran: it never runs user code.
     if let Some(code) = killed {
         crate::bkl::unlock();
@@ -60,36 +60,36 @@ pub(super) fn user_thread_main(token: usize) {
     unsafe { crate::arch::enter_user_frame(entry_frame, token, top) }
 }
 
-/// The new thread's start record (taken out of the table) and the kill mark of its process, with its job's CPU account and its priority clamp
-/// set (each step of `user_thread_main` a frame of its own: KT13).
+/// The new thread's start (taken out of its own record, where the spawner put it before the record was in the table: OLF1, P6) and the kill mark of its
+/// process, with its job's CPU account and its priority clamp set (each step of `user_thread_main` a frame of its own: KT13).
 #[allow(clippy::expect_used)]
-// INVARIANT: the start record was registered by the spawner for this token, and the process of a running thread exists (both under the big lock)
+// INVARIANT: the start was written into the record before the spawn made the thread runnable, and the process of a running thread exists
 #[inline(never)]
-fn take_start(token: usize) -> (ksys::ThreadStart, Option<i32>) {
+fn take_start() -> (ksys::ThreadStart, Option<i32>) {
+    let tid = thread::current();
     with_state(|s| {
         let ts = s
-            .starts
-            .remove(&token)
-            .expect("a thread start was registered");
-        // (KT9: the spawner registered the thread, with its record, its register image and the donation graph's node, in the section that
-        // made it: all that is left here is what only the thread's own first slice can do)
-        let tid = thread::current();
-        // (its CPU time is charged to its process's job from its first slice on: SCHED-SMP-SPEC 4.10)
-        if let Some(p) = s.procs.get(&ts.pid) {
-            thread::set_job(tid, thread::job_sched().tag(p.job.index()));
-        }
+            .with_thread(tid, |t| t.start.take())
+            .flatten()
+            .expect("a thread start in the record");
         let p = s
             .procs
-            .get_mut(&ts.pid)
+            .get(&ts.pid)
             .expect("a process lives while one of its threads does");
+        // (OLF1: the spawner holds the process's `PROC` over the spawn and the registration of this thread (its place in the process's set, the room for
+        // its exceptions): this take waits for it, so the thread does nothing its registration has not been made for. `OBJ0` before `PROC`: the spawner
+        // holds no `OBJ0`)
+        drop(p.lock());
+        // (its CPU time is charged to its process's job from its first slice on: SCHED-SMP-SPEC 4.10)
+        thread::set_job(tid, thread::job_sched().tag(p.job.index()));
         // A thread that was created before its job's maximum was lowered has not been seen by the clamp (it was in
         // no table yet): clamp it now (PR1; review of task 8).
         let max = kmem::jobs().jobs().sched(p.job).map_or(63, |j| j.max_prio);
-        let late_clamp = thread::priority_of(thread::current()).is_some_and(|now| now > max);
+        let late_clamp = thread::priority_of(tid).is_some_and(|now| now > max);
         if late_clamp {
-            thread::set_priority(thread::current(), max);
+            thread::set_priority(tid, max);
         }
-        (ts, p.killed)
+        (ts, p.killed())
     })
 }
 
@@ -98,21 +98,22 @@ fn take_start(token: usize) -> (ksys::ThreadStart, Option<i32>) {
 #[inline(never)]
 fn enter_token(pid: u64) -> u64 {
     with_state(|s| {
-        let UserState { asids, procs, .. } = s;
-        let p = procs
-            .get_mut(&pid)
+        let p = s
+            .procs
+            .get(&pid)
             .expect("a process lives while one of its threads does");
         crate::percpu::this().cur_as.store(
             alloc::sync::Arc::as_ptr(&p.aspace).cast_mut(),
             Ordering::Release,
         );
+        let lib = p.libsys();
         crate::percpu::this()
             .cur_lib_start
-            .store(p.libsys.text_start, Ordering::Relaxed);
+            .store(lib.text_start, Ordering::Relaxed);
         crate::percpu::this()
             .cur_lib_end
-            .store(p.libsys.text_end, Ordering::Relaxed);
-        install_token_of(asids, p)
+            .store(lib.text_end, Ordering::Relaxed);
+        install_token_of(&s.asids, p)
     })
 }
 
@@ -193,21 +194,21 @@ pub fn finish(pid: u64, tid: Tid) -> i32 {
 pub(super) fn teardown(pid: u64) -> i32 {
     // Back to the kernel's own page table before the process's root is freed.
     kmem::use_kernel_table();
-    let Some(mut process) = teardown_take(pid) else {
+    let Some(process) = teardown_take(pid) else {
         // Another killer got here first (two kills of a never-started process can race): it
         // does the teardown.
         return i32::MIN;
     };
     dying::note(pid, dying::Stage::Taken);
     // A process that vanished without a recorded code is not mistaken for `exit(-1)`.
-    let code = process.exit_code.or(process.killed).unwrap_or(i32::MIN);
-    let (obj, job) = (process.obj, process.job);
+    let code = process.exit_code().or(process.killed()).unwrap_or(i32::MIN);
+    let (obj, job) = (process.obj(), process.job);
     // The process is private to this thread now: let the big lock go **completely** for the two long steps. A thread that comes here from a trap holds it at
     // depth 1 (and a nested critical section is at depth 2, which never reaches a switch point), so without this the slices below would be slices of
     // one hold. The slices take it themselves, one at a time (`bkl::section` ends in a switch point at depth 1); nothing here holds a borrow of the state.
     let depth = crate::bkl::release_all();
     crate::chaos::point(crate::chaos::Point::Teardown);
-    teardown_objects(&mut process);
+    teardown_objects(&process);
     // (IOMMU6, IOMMU-SPEC 10.2) the device domains whose last handle was the process's are quarantined now, before its memory goes: the cleanup begins each
     // destruction under the object lock (step 1: the device is blocked at once, its mappings' holds keep the VMOs' pages); the device worker ends it (ODV1)
     crate::chaos::point(crate::chaos::Point::Teardown);
@@ -283,16 +284,31 @@ fn cpu_subject_gone(objs: &mut kcore::ipc::Kobjs, subject: kcore::timer::Subject
     ipc::cpu_subject_gone(objs, subject);
 }
 
+/// The set of the live threads of a process that left the table, moved out from under its `PROC` (a frame of its own: KT13).
+#[inline(never)]
+fn take_tids(p: &Process) -> kcore::fmap::FSet<Tid> {
+    core::mem::take(&mut p.lock().live_tids)
+}
+
+/// The kernel's ends a torn-down process still holds, taken (a frame of its own: KT13).
+#[inline(never)]
+fn take_ends(p: &Process) -> (Option<Handle>, Option<Handle>) {
+    let mut g = p.lock();
+    (g.kernel_end.take(), g.exc_channel.take())
+}
+
 /// The threads that end with the process: their CPU time goes to their objects and the process's total (AB6), their timers fire (OF2), and the
 /// process's clock record is free for another process. A frame of its own (KT13).
 #[inline(never)]
 fn end_threads(s: &mut UserState, p: &Process) {
-    for tid in p.live_tids.iter() {
+    // (the set is taken out whole, moved, not copied: the process is out of the table, and nothing else reaches the set)
+    let tids = take_tids(p);
+    for tid in tids.iter() {
         // (its exception room goes back to its job: T257)
         let tobj = s
             .unregister_thread(*tid, &mut kmem::lazy_jobs())
             .and_then(|t| t.obj);
-        ipc::thread_cpu_final(&mut s.objs(), tobj, p.obj, thread::cpu_ns(*tid));
+        ipc::thread_cpu_final(&mut s.objs(), tobj, p.obj(), thread::cpu_ns(*tid));
         // (OF2: a timer on the thread's CPU clock fires once, whether or not its deadline was reached, and is disarmed)
         cpu_subject_gone(&mut s.objs(), kcore::timer::Subject::Thread(*tid));
         if let Some(o) = tobj {
@@ -300,15 +316,21 @@ fn end_threads(s: &mut UserState, p: &Process) {
         }
         s.clocks.thread_ended(p.clock);
     }
+    end_clock(s, p);
+}
+
+/// The process's CPU clock at its end: the total kept in its object, its timers fired, the record freed. A frame of its own (KT13).
+#[inline(never)]
+fn end_clock(s: &mut UserState, p: &Process) {
     // (the process object keeps the clock's total once the record is gone: the PROCESS topic does not step back)
-    if let (Some(o), Some(total)) = (p.obj, s.clocks.accrued(p.clock)) {
+    if let (Some(o), Some(total)) = (p.obj(), s.clocks.accrued(p.clock)) {
         ipc::process_cpu_floor(&mut s.objs(), o, total);
     }
     // (and the process's own: its threads are all gone, no more CPU time can pass)
     cpu_subject_gone(&mut s.objs(), kcore::timer::Subject::Process(p.clock));
     s.clocks.free(p.clock);
     // (the object lives on until the teardown ends, and the slot may be handed out again meanwhile: its tag must not name the new use)
-    if let Some(o) = p.obj {
+    if let Some(o) = p.obj() {
         ipc::process_set_clock(&mut s.objs(), o, kcore::cpuclock::RELEASED);
     }
 }
@@ -320,27 +342,41 @@ fn unlink_deferred(s: &mut UserState, pid: u64, next: Option<u64>) {
     } else {
         let mut cur = s.deferred_head;
         while let Some(c) = cur {
-            let Some(q) = s.procs.get_mut(&c) else { break };
-            if q.teardown_next == Some(pid) {
-                q.teardown_next = next;
+            let Some(q) = s.shared.procs.get(&c) else {
+                break;
+            };
+            let mut g = q.lock();
+            if g.teardown_next == Some(pid) {
+                g.teardown_next = next;
                 break;
             }
-            cur = q.teardown_next;
+            cur = g.teardown_next;
         }
     }
     super::wake::DEFERRED_PENDING.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
 }
 
 #[inline(never)]
-pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
+pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
     any_state(|s| {
+        // (OLF1: `Dead` under the process's `PROC`, so a spawn that holds it has finished and one that takes it after is refused; then out of the table)
+        if let Some(p) = s.shared.procs.get(&pid) {
+            let _g = p.lock();
+            p.aspace.life().teardown();
+        }
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
-        let process = s.procs.remove(&pid);
+        let process = s.shared.procs.remove(&pid);
         // (the buckets it has sleepers in, which the end of the process visits and no others: KSC3)
         let mut futex_index = None;
         if let Some(p) = process.as_ref() {
-            if p.teardown_deferred {
-                unlink_deferred(s, pid, p.teardown_next);
+            // (the record has left the table: its unit of the process backstop goes back)
+            s.release_process();
+            let (deferred, next) = {
+                let g = p.lock();
+                (g.teardown_deferred, g.teardown_next)
+            };
+            if deferred {
+                unlink_deferred(s, pid, next);
             }
             // (it is no longer one of its job's processes, so no `job_kill` or exception channel looks at it; it still holds its use of the job until
             // `teardown_end`, so the chain is whole: T335 F)
@@ -355,7 +391,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
                 (a.table_pages().saturating_add(1), a.regions_paid())
             };
             crate::ledger::dying_begin(pid, p.aspace.root(), (charge, regions));
-            if !p.live_tids.is_empty() {
+            if p.threads_alive() != 0 {
                 thread::charge_running(); // (the threads that end with the process may be running on any hart)
             }
             end_threads(s, p);
@@ -373,57 +409,68 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
 /// removed-handle notes of such a slice (K22).
 const TEARDOWN_HANDLES: usize = kcore::observe::SECTION_GONE;
 
+/// `drain_slice`'s last step, once the table is empty: the kernel's ends of a torn-down process are closed. A frame of its own (KT13).
+#[inline(never)]
+fn close_ends(s: &mut UserState, process: &Process) {
+    let (kernel_end, exc_channel) = take_ends(process);
+    if let Some(end) = kernel_end {
+        close_kernel(s, end);
+    }
+    // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
+    // for a process whose creator has closed its handle: OD158 (5))
+    if let Some(h) = process.obj().and_then(|o| {
+        ipc::process_take_kernel_hold(&mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec), o)
+    }) {
+        close_kernel(s, h);
+    }
+    if let Some(end) = exc_channel {
+        close_kernel(s, end);
+    }
+}
+
+/// Close handle `h` of the kernel's own table, a long cleanup left to the payer (a frame of its own: KT13).
+#[inline(never)]
+fn close_kernel(s: &mut UserState, h: Handle) {
+    let _ = s
+        .shared
+        .ktable
+        .lock()
+        .close_bounded(&mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec), h);
+}
+
 /// One slice of `teardown_objects`'s drain, in its own frame: the removed-handle notes of the slice are on this frame (K22, `TEARDOWN_HANDLES` of them), and it is gone
 /// before the slice's payment (`pay_dying`, whose chain is the deepest a thread's end takes), so the notes' room is not under it (KT13: the stack budget).
 /// `Some(mark)` when the table is drained, with the sweep number read in the section that finished it.
 #[inline(never)]
-fn drain_slice(process: &mut Process) -> Option<u64> {
+fn drain_slice(process: &Process) -> Option<u64> {
     locked_state(|s| {
         // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
         let done = process.handles.lock().drain_some(
-            &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
+            &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
             TEARDOWN_HANDLES,
         );
         if done {
-            if let Some(end) = process.kernel_end.take() {
-                let _ = s
-                    .ktable
-                    .lock()
-                    .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
-            }
-            // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
-            // for a process whose creator has closed its handle: OD158 (5))
-            if let Some(h) = process.obj.and_then(|o| {
-                ipc::process_take_kernel_hold(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), o)
-            }) {
-                let _ = s
-                    .ktable
-                    .lock()
-                    .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
-            }
-            if let Some(end) = process.exc_channel.take() {
-                let _ = s
-                    .ktable
-                    .lock()
-                    .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
-            }
-            return Some(kcore::ipc::Kobjs::new(&s.reg, &mut s.sec).sweep_epoch());
+            close_ends(s, process);
+            return Some(kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec).sweep_epoch());
         }
         None
     })
 }
 
 #[inline(never)]
-pub(super) fn teardown_objects(process: &mut Process) {
+pub(super) fn teardown_objects(process: &Process) {
     // (T297 fixer, soak 2026-11-30: a process that never started, with no handle and no end of a kernel channel, drops no reference by ending, so it can
     // leave nothing unreachable for the sweep to collect, and a process of that kind costs no pass over every live object: a program that makes processes
     // it never starts, up to its job's limit, had each one of them end only after its own sweep, some nine milliseconds apiece, and the job's charge for
     // the program, which is credited last, came back that much later)
-    let leaves_nothing = process.state == ProcState::Created
+    // (never started: no start wrote an entry; its state is `Dead` by now whichever way it got here)
+    let leaves_nothing = process.entry() == 0
         && process.handles.with_table(|t| t.is_empty())
-        && process.kernel_end.is_none()
-        && process.exc_channel.is_none()
-        && process.live_tids.is_empty();
+        && {
+            let g = process.lock();
+            g.kernel_end.is_none() && g.exc_channel.is_none()
+        }
+        && process.threads_alive() == 0;
     // 1. the handles, a slice at a time: each slice is its own critical section, so the big lock is let go (and a switch taken) between them.
     // The last slice reads the sweep number (T265): any sweep that begins after it no longer has these handles among its roots.
     let mark = loop {
@@ -445,14 +492,6 @@ pub(super) fn teardown_objects(process: &mut Process) {
     if !leaves_nothing && locked_state(|s| s.objs().request_pass_after(mark)) {
         super::collector::kick();
     }
-    // 3. what the process printed and did not end with a newline (its object is TERMINATED at the end of the teardown, after its memory and its
-    // job's credits: `teardown_end`, T308)
-    locked_state(|s| {
-        if !s.line.is_empty() {
-            let line = core::mem::take(&mut s.line);
-            let _ = writeln!(Console, "{line}");
-        }
-    });
 }
 
 /// A hart that is going offline (PM1) has flushed its whole TLB and runs no user space: take its bit out of every address space's `ran_on` (KERNEL-V1-SPEC
@@ -467,7 +506,7 @@ pub fn forget_hart(hart: usize) {
     // a process made after the cursor passed has an empty `ran_on`, and nothing runs a user space on this hart now)
     let mut after = 0u64;
     while let Some(last) = locked_state(|s| {
-        for (n, (&pid, p)) in s.procs.range(after.saturating_add(1)..).enumerate() {
+        for (n, (pid, p)) in s.procs.range_from(after.saturating_add(1)).enumerate() {
             p.aspace.ran_on().forget(hart);
             if n.saturating_add(1) >= FORGET_SLICE {
                 return Some(pid);
@@ -488,24 +527,31 @@ const TEARDOWN_CHUNK: u64 = 64;
 /// The page tables one slice of a teardown frees (the tables of a huge sparse mapping go in slices too: T297, X4).
 const TEARDOWN_TABLES: u64 = 64;
 
+/// The harts and ASIDs that ran the removed process's space (a frame of its own: KT13).
+#[inline(never)]
+fn ran_asids(removed: &ksys::RemovedProc) -> kcore::asid::AsidSnapshot {
+    removed.aspace.asids().snapshot_after_change()
+}
+
 /// Free the memory of a process that is gone from the table (L19). **No big kernel lock**: the process is private to this thread (nothing can fault in
 /// its space, no call can name it), so what is left is the memory locks, taken for one chunk of at most `TEARDOWN_CHUNK` pages at a time and let go
 /// between chunks, which are switch points even for a caller whose trap left interrupts off, so that no section is proportional to what the process
 /// mapped or owned. Each chunk is shot down before its locks are let go (TLB2).
 #[inline(never)]
-pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
-    // (the process stays in its box while the teardown works on it: only the end takes its cell out, KT13)
-    let mut process = process;
+pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     // (KT9, T177: the address-space cell goes back to the pool when the space is out of it)
     // (the harts that ran the space, taken before the cell is vacated: its threads are all gone, so no hart can install it again, and a hart that ran it
     // and went offline since has flushed; OD158 (1), TLB2: each chunk's shootdown below reaches these)
     // (OD279: the bits stay in the vacated cell, which keeps them until it is armed again, so no set is made here: a teardown allocates nothing it cannot be refused)
-    let asids = process.aspace.asids().snapshot_after_change();
+    let asids = ran_asids(&removed);
     // (OSP5 item 3, PT2: a walker that found the process's header before `teardown_take` removed it took a share of the cell with no lock; the cell is
     // vacated only after a grace period, when no such walker can still be about to take one, and after every share it took was dropped)
     // (ORG3: the collector's roots walk reads the process's handle table through the same header, under `ProcHead::handles_in`; the table is the record's, dropped
     // at the `drop(process)` below, after this wait, so a walk that found the header before the removal still has its table)
-    wait_walkers(pid, &process.aspace);
+    wait_walkers(pid, &removed.aspace);
+    // (OLF1: the body comes back by value after a grace period: a call that found the record before it left the table has ended with it, so the record is
+    // this thread's alone. The process stays in its box: only the end takes its cell out, KT13)
+    let mut process = reclaim(pid, removed);
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
     {
         let ran = process.aspace.ran_on().after_change();
@@ -513,7 +559,7 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     }
     // (OMM4: a big VMO's pages go back in batches on the memory worker, whose `DRAIN_WORK` each release's section end queued: the teardown does not drain on
     // its own path, so its pages come back when the worker has drained them, as a close's do)
-    teardown_vmos(&mut process);
+    teardown_vmos(&process);
     if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire) {
         crate::deferred::queue_drain();
     }
@@ -527,7 +573,28 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // (OSP3: the cells the process's table published are taken out of the pooled cell and retired through the epoch, so that the next process to use the
     // cell starts with none: a reader that began before this has finished with them before they are freed)
     cell.reset_handle_dir();
-    any_state(|s| s.return_as_cell(cell));
+    super::shared().as_pool.give(cell);
+}
+
+/// The body of the removed record of process `pid`, after a grace period (`ksys::RemovedProc::reclaim`): between looks a switch point, a word on the
+/// console after a second, and a panic after `WALKERS_GIVE_UP_NS`, as `wait_walkers`.
+#[inline(never)]
+#[allow(clippy::panic)] // INVARIANT: as `wait_walkers`: a read section lasts one call's step
+fn reclaim(pid: u64, removed: ksys::RemovedProc) -> kcore::fbox::FBox<Process> {
+    let mut q = klock::ptab::KernelQuiesce(|_round: u64| irq::window());
+    let start = thread::now_ns();
+    let mut removed = removed;
+    loop {
+        match removed.reclaim(&mut q, WALKERS_LOOKS) {
+            Ok(body) => return body,
+            Err((back, stuck)) => {
+                removed = back;
+                if thread::now_ns().saturating_sub(start) > WALKERS_GIVE_UP_NS {
+                    panic!("the record of process {pid} is still read after a minute: {stuck:?}");
+                }
+            }
+        }
+    }
 }
 
 /// The looks one call of `klock::ptab::wait_walkers` makes (a share lasts one visit, a few microseconds, held with interrupts off; each look after the
@@ -664,20 +731,10 @@ fn teardown_finish(
 
 /// `teardown_memory`, part 2.
 #[inline(never)]
-fn teardown_vmos(process: &mut Process) {
+fn teardown_vmos(process: &Process) {
     // 2. the VMOs the process owned: the pages of one that nothing else holds go back in chunks, then the VMO itself
     // (popped one at a time, from the process's own lists: nothing is collected, so this cannot fail for want of memory: T248)
-    loop {
-        let id = match process.vmos.pop() {
-            Some(id) => id,
-            None => match process.stacks.first_key_value().map(|(&t, st)| (t, st.vmo)) {
-                Some((t, vmo)) => {
-                    process.stacks.remove(&t);
-                    vmo
-                }
-                None => break,
-            },
-        };
+    while let Some(id) = next_owned_vmo(process) {
         irq::window(); // a preemption point (X4, KW1)
         let pages = teardown_vmo_pages(id);
         let mut first = 0;
@@ -688,6 +745,18 @@ fn teardown_vmos(process: &mut Process) {
         }
         teardown_vmo_release(id);
     }
+}
+
+/// The next VMO the process owned, taken out of its lists under its `PROC`: its own, then the spawn stacks'.
+#[inline(never)]
+fn next_owned_vmo(process: &Process) -> Option<u64> {
+    let mut g = process.lock();
+    if let Some(id) = g.vmos.pop() {
+        return Some(id);
+    }
+    let (t, vmo) = g.stacks.first_key_value().map(|(&t, st)| (t, st.vmo))?;
+    g.stacks.remove(&t);
+    Some(vmo)
 }
 
 /// `teardown_vmos`: how many pages VMO `id` has to give back in chunks (0 for one that is shared or not plain). A frame of its own (KT13: a
@@ -751,8 +820,8 @@ fn teardown_credits(pid: u64, process: &Process) {
 /// kernel stack, so the stack it stood on in user mode is nobody's; the shootdown comes before the frames can be reused.
 /// The stack goes by its VMO (T306): every region of the stack's VMO in its range, so a stack its program protected in part (a guard page at its
 /// foot, say, which splits the region) is freed whole, not only the region that starts at its base.
-pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
-    let Some(st) = p.stacks.remove(&tid) else {
+pub(super) fn free_spawn_stack(p: &Process, tid: Tid) {
+    let Some(st) = p.lock().stacks.remove(&tid) else {
         return;
     };
     let mut held = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
@@ -829,22 +898,17 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
 #[inline(never)]
 fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool, usize, bool)> {
     let tid = thread::current();
-    let (pid, tobj) = retire_thread(s, tid)?;
+    let (pid, tobj) = retire_thread(s, tid, code)?;
     pi_thread_gone(s, tid, pid); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23; nothing allocated, T257)
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        procs,
-        clocks,
-        ..
-    } = s;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let p = procs.get_mut(&pid)?;
+    let UserState { shared, sec, .. } = s;
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, sec);
+    let p = shared.procs.get(&pid)?;
+    let clocks = &shared.clocks;
     // A code the process was already given by a kill wins over this thread's own.
-    let code = p.killed.unwrap_or(code);
-    let first = whole && p.killed.is_none();
+    let code = p.killed().unwrap_or(code);
+    let first = whole && p.killed().is_none();
     let cpu = thread::charge_and_cpu_ns(); // (this thread's last interval counts; it runs here)
-    ipc::thread_cpu_final(objs, tobj, p.obj, cpu);
+    ipc::thread_cpu_final(objs, tobj, p.obj(), cpu);
     cpu_subject_gone(objs, kcore::timer::Subject::Thread(tid)); // (OF2: see `teardown_take`)
     clocks.thread_ended(p.clock);
     if let Some(o) = tobj {
@@ -869,8 +933,7 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
 
 /// The process's exit code, the first one (`exit_code`, and the cell's word for readers with no lock: ORG4). A frame of its own (KT13).
 #[inline(never)]
-fn set_exit_code(p: &mut ksys::Process, code: i32) {
-    p.exit_code.get_or_insert(code);
+fn set_exit_code(p: &ksys::Process, code: i32) {
     p.aspace.set_exit_code(code);
 }
 
@@ -878,16 +941,14 @@ fn set_exit_code(p: &mut ksys::Process, code: i32) {
 /// L13, nothing else would stop them). KSC2: the process's word moves after the mark, and the harts that run a thread of the process are kicked, no others.
 /// A frame of its own (KT13).
 #[inline(never)]
-fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
-    // (the cell's own reference: the mark below borrows the process whole)
-    let cell = p.aspace.clone();
+fn mark_whole_exit(p: &ksys::Process, pid: u64, code: i32) {
+    let cell = &p.aspace;
     crate::smp::raise_attention(
         cell.attention(),
         pid,
         !cfg!(feature = "fault-skip-kill-ipi"),
         || {
-            p.killed.get_or_insert(code);
-            // (ORG4: the cell's word, before the bump)
+            // (the mark is the cell's word, the first code wins: before the bump)
             cell.set_killed(code);
             dying::note(pid, dying::Stage::Ending);
         },
@@ -897,13 +958,18 @@ fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
 /// The leaving thread's record goes, and with it its flags, its suspend state, its register images and its pending interrupt: its process and its
 /// thread object, `None` for a thread with no record.
 #[inline(never)]
-fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::object::ObjId>)> {
+fn retire_thread(
+    s: &mut UserState,
+    tid: Tid,
+    code: i32,
+) -> Option<(u64, Option<kcore::object::ObjId>)> {
     crate::fp::thread_gone(tid);
     if let Some(rec) = thread::obs_rec(tid) {
         thread::set_obs_rec(tid, None);
         s.objs().obs_retire_rec(rec);
     }
-    let rec = s.unregister_thread(tid, &mut kmem::lazy_jobs()); // (its exception room goes back to its job: T257)
+    // (its exception room goes back to its job: T257; OLF1: the process's last thread moves it to `Ending` in the same hold of `PROC` as the removal)
+    let rec = s.leave_thread(tid, &mut kmem::lazy_jobs(), Some(code));
     rec.map(|r| (r.pid, r.obj))
 }
 
@@ -994,7 +1060,7 @@ pub(super) fn killed_now() -> Option<i32> {
 /// `killed_now` for a caller that has the state open already.
 pub(super) fn killed_in(s: &UserState) -> Option<i32> {
     let pid = s.pid_of(thread::current())?;
-    s.procs.get(&pid)?.killed
+    s.procs.get(&pid)?.killed()
 }
 
 /// Where a stopped process stops, a suspended thread stops (`thread_suspend`, EX1) and a killed one dies: the calling thread's return to user
@@ -1012,7 +1078,7 @@ pub(super) fn park_while_stopped() {
             // this is told to this hart by its kick, or moves the word this hart will find moved at its next trap. A pass after a sleep, perhaps on another
             // hart, publishes there)
             super::trap::publish_running(pid.unwrap_or(0), p.map(|p| (&p.aspace, &*p.handles)));
-            (p.and_then(|p| p.killed), p.is_some_and(|p| p.stopped))
+            (p.and_then(|p| p.killed()), p.is_some_and(|p| p.stopped()))
         });
         let suspended = suspended_now();
         if let Some(code) = killed {
@@ -1126,6 +1192,6 @@ pub(super) fn stopped_now() -> bool {
     with_state(|s| {
         s.pid_of(thread::current())
             .and_then(|pid| s.procs.get(&pid))
-            .is_some_and(|p| p.stopped)
+            .is_some_and(|p| p.stopped())
     })
 }

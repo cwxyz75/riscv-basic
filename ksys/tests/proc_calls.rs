@@ -13,7 +13,7 @@ use kcore::job::{JobId, Limits, Resource};
 use kcore::pagetable::PageTable;
 use kcore::usercopy::{copy_from_user, copy_to_user};
 use kcore::Mm;
-use ksys::{proc_call, Machine, PCtx, ProcState, Process, Reply};
+use ksys::{proc_call, Machine, PCtx, Process, Reply};
 
 mod common;
 use common::FakeMem;
@@ -97,33 +97,25 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
     let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
     space.set_owner_fresh(pid); // (the lists of mappings name processes)
     space.set_meter(job); // (a process's region records are charged as kernel bytes: T297)
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }
 
 /// Process 1 is the caller, process 2 the target; the caller holds a MANAGE handle to the target (`ph`).
@@ -147,9 +139,9 @@ fn world_full(frames: usize, cell: Option<&'static kcore::pressure::PressureCell
         mem: FakeMem::default(),
     };
     let kernel = PageTable::new(&mut mm).unwrap();
-    let mut procs = ksys::ProcTable::new();
-    ksys::put_process(&mut procs, 1, process(&mut mm, &kernel, JobId::ROOT, 1));
-    ksys::put_process(&mut procs, 2, process(&mut mm, &kernel, JobId::ROOT, 2));
+    let procs = ksys::ProcTable::new();
+    ksys::put_process(&procs, 1, process(&mut mm, &kernel, JobId::ROOT, 1));
+    ksys::put_process(&procs, 2, process(&mut mm, &kernel, JobId::ROOT, 2));
     let mut w = W {
         objs: ksys::host_kobjs(),
         procs,
@@ -184,7 +176,7 @@ impl W {
     }
     /// A handle in process 1 to process `pid`, with all the rights a creator has.
     fn handle_to(&mut self, pid: u64) -> u64 {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         let (h, _) = ipc::process_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -197,7 +189,7 @@ impl W {
     }
     /// A handle in process 1 to the root job, as the kernel makes it for `init`'s startup message (AC1: no call makes one).
     fn root_job(&mut self) -> u64 {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         common::job_handle_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -208,7 +200,7 @@ impl W {
     }
     /// A handle in process 1 to the root resource, as the kernel makes it for the startup message.
     fn root_resource(&mut self) -> u64 {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         ipc::resource_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -219,7 +211,7 @@ impl W {
     }
     /// A handle in process 1 to a debug resource, as the kernel makes it for the startup message.
     fn debug_resource(&mut self) -> u64 {
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         ipc::debug_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -230,7 +222,7 @@ impl W {
     }
     fn vmo(&mut self, pages: u64, job: JobId) -> u64 {
         let id = self.vmos.create_in(&mut self.jobs, pages, job).unwrap();
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
 
         ipc::vmo_object_create_in(
             &mut self.objs.cx(),
@@ -251,7 +243,7 @@ impl W {
             .vmos
             .create_with(&mut self.jobs, pages, job, reserve)
             .unwrap();
-        let p = self.procs.get_mut(&1).unwrap();
+        let p = self.procs.get(&1).unwrap();
         let h = ipc::vmo_object_create_in(
             &mut self.objs.cx(),
             p.handles.held_mut(),
@@ -322,7 +314,7 @@ fn process_map_maps_into_the_target_and_charges_its_tables() {
         "exactly the tables built are charged to the target's job (T297), in kernel bytes, as kernel frames (T254), beside the region's record"
     );
     // the target's memory shows it, the caller's does not
-    let t = w.procs.get_mut(&2).unwrap();
+    let t = w.procs.get(&2).unwrap();
     copy_to_user(
         t.aspace.held_mut(),
         &mut w.mm,
@@ -344,7 +336,7 @@ fn process_map_maps_into_the_target_and_charges_its_tables() {
         .unwrap(),
         b"hi"
     );
-    let me = w.procs.get_mut(&1).unwrap();
+    let me = w.procs.get(&1).unwrap();
     assert!(copy_from_user(
         me.aspace.held_mut(),
         &mut w.mm,
@@ -378,7 +370,7 @@ fn process_map_rows_in_order() {
     );
     // rights: MANAGE on the process; MAP|READ (+WRITE, +EXECUTE for those flags) on the VMO
     let no_manage = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
 
         p.handles
             .held_mut()
@@ -391,7 +383,7 @@ fn process_map_rows_in_order() {
         Status::AccessDenied
     );
     let ro = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
 
         p.handles
             .held_mut()
@@ -466,8 +458,8 @@ fn process_map_of_a_stranger_vmo_must_be_committed_and_a_dead_target_is_refused(
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R]);
     // a target that has been killed, or has ended (OMM3: the memory calls read the end from the process's cell, with no lock, and a cell's end is one-way:
     // the kill first, then the exit as well)
-    let w2 = w.procs.get_mut(&2).unwrap();
-    w2.killed = Some(9);
+    let w2 = w.procs.get(&2).unwrap();
+    w2.aspace.set_killed(9);
     w2.aspace.set_killed(9);
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA + 0x10_0000, 0, 4096, R]),
@@ -477,8 +469,8 @@ fn process_map_of_a_stranger_vmo_must_be_committed_and_a_dead_target_is_refused(
         w.err(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]),
         Status::BadState
     );
-    let w2 = w.procs.get_mut(&2).unwrap();
-    w2.exit_code = Some(0);
+    let w2 = w.procs.get(&2).unwrap();
+    w2.aspace.set_exit_code(0);
     w2.aspace.set_exit_code(0);
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA + 0x10_0000, 0, 4096, R]),
@@ -656,7 +648,7 @@ fn resource_swap_needs_the_root_resource_and_makes_a_narrower_one() {
     );
     let root = w.root_resource();
     let weak = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .duplicate(&mut w.objs.cx(), abi::Handle(root), Rights::DUPLICATE)
@@ -725,7 +717,7 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
     // the root resource, narrowed to a right that is not MANAGE
     let root = w.root_resource();
     let weak = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .duplicate(&mut w.objs.cx(), abi::Handle(root), Rights::DUPLICATE)
@@ -887,7 +879,7 @@ fn process_self_gives_views_that_cannot_be_sent_away() {
 // ---- the decisions of kill, suspend, job_kill and the scheduling calls ----
 
 fn narrow(w: &mut W, h: u64, r: Rights) -> abi::Handle {
-    let p = w.procs.get_mut(&1).unwrap();
+    let p = w.procs.get(&1).unwrap();
     p.handles
         .held_mut()
         .duplicate(&mut w.objs.cx(), abi::Handle(h), r)
@@ -895,7 +887,7 @@ fn narrow(w: &mut W, h: u64, r: Rights) -> abi::Handle {
 }
 
 fn job_handle(w: &mut W, job: JobId) -> u64 {
-    let p = w.procs.get_mut(&1).unwrap();
+    let p = w.procs.get(&1).unwrap();
     common::job_handle_in(
         &mut w.objs.cx(),
         p.handles.held_mut(),
@@ -924,29 +916,29 @@ fn kill_and_stop_name_their_target_and_refuse_the_ended() {
         Err(Status::AccessDenied)
     );
     assert_eq!(
-        ksys::stop_target(&mut w.objs.cx(), &mut w.procs, 1, no_kill, true),
+        ksys::stop_target(&mut w.objs.cx(), &w.procs, 1, no_kill, true),
         Err(Status::AccessDenied)
     );
     assert_eq!(ksys::kill_target(&w.objs, &w.procs, 1, h), Ok(2));
     // stop and resume: idempotent, and the flag follows
     assert_eq!(
-        ksys::stop_target(&mut w.objs.cx(), &mut w.procs, 1, h, true),
+        ksys::stop_target(&mut w.objs.cx(), &w.procs, 1, h, true),
         Ok(2)
     );
     assert_eq!(
-        ksys::stop_target(&mut w.objs.cx(), &mut w.procs, 1, h, true),
+        ksys::stop_target(&mut w.objs.cx(), &w.procs, 1, h, true),
         Ok(2)
     );
-    assert!(w.procs[&2].stopped);
+    assert!(w.procs[&2].stopped());
     assert_eq!(
-        ksys::stop_target(&mut w.objs.cx(), &mut w.procs, 1, h, false),
+        ksys::stop_target(&mut w.objs.cx(), &w.procs, 1, h, false),
         Ok(2)
     );
-    assert!(!w.procs[&2].stopped);
+    assert!(!w.procs[&2].stopped());
     // a process that has ended, been killed, or is gone
-    w.procs.get_mut(&2).unwrap().killed = Some(1);
+    w.procs.get(&2).unwrap().aspace.set_killed(1);
     assert_eq!(
-        ksys::stop_target(&mut w.objs.cx(), &mut w.procs, 1, h, true),
+        ksys::stop_target(&mut w.objs.cx(), &w.procs, 1, h, true),
         Err(Status::BadState)
     );
     let (obj, ..) = ipc::process_of(&w.objs, &w.procs[&1].handles, h, Rights::INSPECT).unwrap();
@@ -1026,7 +1018,7 @@ fn thread_target_and_set_sched_rows() {
     );
     // a thread object of process 2 that has a live kernel thread, and one that has ended
     let (th, tobj) = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         ipc::thread_object_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -1041,8 +1033,9 @@ fn thread_target_and_set_sched_rows() {
         "never started"
     );
     w.procs
-        .get_mut(&2)
+        .get(&2)
         .unwrap()
+        .lock()
         .live_tids
         .try_insert(other)
         .unwrap();
@@ -1162,7 +1155,7 @@ fn job_set_sched_rows() {
 
 /// Fault a page of process `pid` in (a write through its address space maps it).
 fn touch(w: &mut W, pid: u64, va: u64) {
-    let t = w.procs.get_mut(&pid).unwrap();
+    let t = w.procs.get(&pid).unwrap();
     copy_to_user(
         t.aspace.held_mut(),
         &mut w.mm,
@@ -1311,7 +1304,7 @@ fn process_map_anywhere_picks_free_places_that_do_not_overlap_and_returns_them()
 
 /// A handle in process 1 to the same VMO as `h` with only `rights`.
 fn weaker(w: &mut W, h: u64, rights: Rights) -> u64 {
-    let p = w.procs.get_mut(&1).unwrap();
+    let p = w.procs.get(&1).unwrap();
     p.handles
         .held_mut()
         .duplicate(&mut w.objs.cx(), abi::Handle(h), rights)
@@ -1335,7 +1328,7 @@ fn info_sized(w: &mut W, buf: u64, ph: u64, at: u64, size: u64) -> (Option<u64>,
 
 /// The bytes at `buf` in process 1's memory.
 fn read_buf(w: &mut W, buf: u64, n: usize) -> Vec<u8> {
-    let t = w.procs.get_mut(&1).unwrap();
+    let t = w.procs.get(&1).unwrap();
     copy_from_user(
         t.aspace.held_mut(),
         &mut w.mm,
@@ -1564,7 +1557,7 @@ fn map_info_reports_the_koid_of_the_vmo_object_and_never_the_store_id() {
     assert_eq!(info(&mut w, buf, ph1, VA).0[4], kv);
     // the handle closed: the mapping keeps the memory alive, and still says which object it came from (the koid is never reused, CNT1)
     w.procs
-        .get_mut(&1)
+        .get(&1)
         .unwrap()
         .handles
         .held_mut()
@@ -1815,7 +1808,7 @@ fn the_record_takes_any_size_from_a_word_to_4096_and_writes_the_prefix_it_has() 
     let (full, _) = info(&mut w, buf, ph, VA);
     assert_eq!(full[7], 1);
     let sentinel = |w: &mut W| {
-        let t = w.procs.get_mut(&1).unwrap();
+        let t = w.procs.get(&1).unwrap();
         copy_to_user(
             t.aspace.held_mut(),
             &mut w.mm,
@@ -1884,7 +1877,7 @@ fn the_record_takes_any_size_from_a_word_to_4096_and_writes_the_prefix_it_has() 
         Status::WrongType
     );
     let blind = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .duplicate(
@@ -1960,7 +1953,7 @@ fn process_sync_icache_fences_the_harts_that_ran_the_space_and_checks_its_argume
         Status::WrongType
     );
     let weak = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .duplicate(
@@ -1976,8 +1969,8 @@ fn process_sync_icache_fences_the_harts_that_ran_the_space_and_checks_its_argume
         Status::AccessDenied
     );
     // an ended process: BAD_STATE (checked before the range; OMM3: read from the process's cell)
-    let p2 = w.procs.get_mut(&2).unwrap();
-    p2.exit_code = Some(0);
+    let p2 = w.procs.get(&2).unwrap();
+    p2.aspace.set_exit_code(0);
     p2.aspace.set_exit_code(0);
     assert_eq!(
         w.err(nr::PROCESS_SYNC_ICACHE, [ph, VA, 4096, 0, 0, 0]),
@@ -2071,7 +2064,7 @@ fn the_range_calls_stay_in_the_user_half_and_anywhere_checks_its_arguments_first
 // ---- MM8: vmo_create_child and process_clone_region ----
 
 fn byte(w: &mut W, pid: u64, va: u64) -> u8 {
-    let t = w.procs.get_mut(&pid).unwrap();
+    let t = w.procs.get(&pid).unwrap();
     let b = kcore::usercopy::copy_from_user_in(
         t.aspace.held_mut(),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -2089,7 +2082,7 @@ fn byte(w: &mut W, pid: u64, va: u64) -> u8 {
 }
 
 fn put(w: &mut W, pid: u64, va: u64, b: u8) {
-    let t = w.procs.get_mut(&pid).unwrap();
+    let t = w.procs.get(&pid).unwrap();
     kcore::usercopy::copy_to_user_in(
         t.aspace.held_mut(),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -2121,7 +2114,7 @@ fn a_call_that_holds_no_address_space_leaves_the_copy_log_to_the_kernels_sync() 
         [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0],
     );
     // a store to the snapshotted page copies it: the log has an entry nobody synced
-    let t = w.procs.get_mut(&1).unwrap();
+    let t = w.procs.get(&1).unwrap();
     kcore::usercopy::copy_to_user_in(
         t.aspace.held_mut(),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -2262,7 +2255,7 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
     );
     // a job handle other than the source's job: a SNAPSHOT is refused, a PRIVATE child may be charged elsewhere
     let jh = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         common::job_handle_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -2295,7 +2288,7 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
     // a call that fails for want of a handle slot changes nothing (no hidden node, the source stays as it was)
     let vmos_before = w.vmos.count();
     let full = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         let mut n = 0;
         while p.handles.held_ref().room() > 0 {
             // (handles to the root job's one object fill the table)
@@ -2330,7 +2323,7 @@ fn a_child_of_a_handle_without_write_is_read_only_and_costs_only_its_record() {
     let narrow =
         Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
     let ro_src = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .duplicate(&mut w.objs.cx(), abi::Handle(v), narrow)
@@ -2488,8 +2481,8 @@ fn process_clone_region_shares_or_snapshots_a_region_into_another_process() {
         if dead == 1 {
             w.ok(nr::PROCESS_UNMAP, [ph1, VA, 0, 0, 0, 0]);
         }
-        let d = w.procs.get_mut(&dead).unwrap();
-        d.exit_code = Some(0);
+        let d = w.procs.get(&dead).unwrap();
+        d.aspace.set_exit_code(0);
         d.aspace.set_exit_code(0);
         for va in [VA + 0x10_0000, VA] {
             assert_eq!(
@@ -2573,7 +2566,7 @@ fn random_memory_calls_never_panic_and_keep_their_audits() {
                 8 | 9 => {
                     // a touch: a write or a read through the process's address space, wherever it is mapped
                     let pid = if p == ph1 { 1 } else { 2 };
-                    let t = w.procs.get_mut(&pid).unwrap();
+                    let t = w.procs.get(&pid).unwrap();
                     let _ = kcore::usercopy::copy_to_user_in(
                         t.aspace.held_mut(),
                         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -2684,14 +2677,14 @@ fn the_stack_arena_refuses_process_map_and_process_unmap() {
     let stack = w.vmos.create(&mut w.jobs, 4);
     let at = LO + 0x20_0000;
     w.procs
-        .get_mut(&2)
+        .get(&2)
         .unwrap()
         .aspace
         .held_mut()
         .reserve_regions(&mut w.jobs, 1)
         .unwrap();
     w.procs
-        .get_mut(&2)
+        .get(&2)
         .unwrap()
         .aspace
         .held_mut()
@@ -3148,7 +3141,7 @@ const ANYWHERE: u64 = abi::map_flags::ANYWHERE;
 
 /// A read by a thread of process `pid` at `va`, or `None` when it faults.
 fn try_byte(w: &mut W, pid: u64, va: u64) -> Option<u8> {
-    let t = w.procs.get_mut(&pid).unwrap();
+    let t = w.procs.get(&pid).unwrap();
     copy_from_user(
         t.aspace.held_mut(),
         &mut w.mm,
@@ -3175,7 +3168,7 @@ fn a_mapping_with_no_permissions_has_no_access_until_a_protect_gives_it_some() {
         None,
         "a read of a no-access page faults"
     );
-    let t = w.procs.get_mut(&2).unwrap();
+    let t = w.procs.get(&2).unwrap();
     assert!(
         copy_to_user(
             t.aspace.held_mut(),
@@ -3502,7 +3495,7 @@ fn a_decommit_of_a_snapshot_source_gives_back_its_own_commitment_not_the_childs_
 
 /// An event in process 1's table (all its rights).
 fn event(w: &mut W) -> abi::Handle {
-    let p = w.procs.get_mut(&1).unwrap();
+    let p = w.procs.get(&1).unwrap();
     ipc::event_create(&mut w.objs.cx(), p.handles.held_mut()).unwrap()
 }
 
@@ -3527,7 +3520,7 @@ fn process_clone_handles_copies_every_handle_with_duplicate_into_the_same_slot_w
     let e0 = event(&mut w);
     let gone = event(&mut w);
     w.procs
-        .get_mut(&1)
+        .get(&1)
         .unwrap()
         .handles
         .held_mut()
@@ -3592,7 +3585,7 @@ fn process_clone_handles_copies_every_handle_with_duplicate_into_the_same_slot_w
     }
     // the copies work in the target as the originals do in the source: closing them gives the references back
     w.procs
-        .get_mut(&2)
+        .get(&2)
         .unwrap()
         .handles
         .held_mut()
@@ -3668,38 +3661,58 @@ fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target
         Status::AccessDenied
     );
     // (ACCESS_DENIED for another job comes before BAD_STATE for an ended process)
-    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    w.procs.get(&2).unwrap().aspace.set_exit_code(0);
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
         Status::AccessDenied,
         "another job and an ended target: the job first"
     );
-    w.procs.get_mut(&2).unwrap().exit_code = None;
+    w.procs
+        .get(&2)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::RUNNING, None, None);
     w.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     nothing_yet(&w);
     // a process that has ended or been killed, on either side
-    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    w.procs.get(&2).unwrap().aspace.set_exit_code(0);
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
         Status::BadState
     );
-    w.procs.get_mut(&2).unwrap().exit_code = None;
-    w.procs.get_mut(&2).unwrap().killed = Some(9);
+    w.procs
+        .get(&2)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::RUNNING, None, None);
+    w.procs.get(&2).unwrap().aspace.set_killed(9);
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
         Status::BadState
     );
-    w.procs.get_mut(&2).unwrap().killed = None;
-    w.procs.get_mut(&1).unwrap().killed = Some(9);
+    w.procs
+        .get(&2)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::RUNNING, None, None);
+    w.procs.get(&1).unwrap().aspace.set_killed(9);
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
         Status::BadState
     );
-    w.procs.get_mut(&1).unwrap().killed = None;
+    w.procs
+        .get(&1)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::RUNNING, None, None);
     nothing_yet(&w);
     // a target that has a handle (one is enough), also one it closed again: its generation says the value was issued
     let held = {
-        let t = w.procs.get_mut(&2).unwrap();
+        let t = w.procs.get(&2).unwrap();
         ipc::event_create(&mut w.objs.cx(), t.handles.held_mut()).unwrap()
     };
     let refs = w.objs.live();
@@ -3717,7 +3730,7 @@ fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target
     // a target that closed it again is empty, but its slot has been through a generation the source's handle in it has not: the clone would give
     // the value an earlier handle of this table had (H2), so it is refused too
     w.procs
-        .get_mut(&2)
+        .get(&2)
         .unwrap()
         .handles
         .held_mut()
@@ -3753,7 +3766,7 @@ fn process_clone_handles_refuses_a_source_table_over_its_slot_limit_before_any_e
     };
     // fill the source's table to the limit (the slots are what the copy walks: a duplicate each)
     while w.procs[&1].handles.held_ref().slot_count() < cap {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .duplicate(&mut w.objs.cx(), e, Rights::SAME)
@@ -3762,7 +3775,7 @@ fn process_clone_handles_refuses_a_source_table_over_its_slot_limit_before_any_e
     assert_eq!(w.procs[&1].handles.held_ref().slot_count(), cap);
     // one slot more: refused, and nothing changed (no reference taken, nothing charged, the target as it was)
     let extra = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .duplicate(&mut w.objs.cx(), e, Rights::SAME)
@@ -3796,16 +3809,21 @@ fn process_clone_handles_refuses_a_source_table_over_its_slot_limit_before_any_e
     );
     nothing_yet(&w);
     // (the order: a refusal of the handles or the state comes first)
-    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    w.procs.get(&2).unwrap().aspace.set_exit_code(0);
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
         Status::BadState,
         "an ended target before the size"
     );
-    w.procs.get_mut(&2).unwrap().exit_code = None;
+    w.procs
+        .get(&2)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::RUNNING, None, None);
     // a table that went back under the limit is not: the slots are what is counted, and a closed slot stays a slot
     w.procs
-        .get_mut(&1)
+        .get(&1)
         .unwrap()
         .handles
         .held_mut()
@@ -3892,7 +3910,7 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
         .vmos
         .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc);
     let v = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -3939,7 +3957,7 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
         "the pager's job got its pages back"
     );
     // the stranger's next touch is a request to the pager and no charge to anyone
-    let t = w.procs.get_mut(&2).unwrap();
+    let t = w.procs.get(&2).unwrap();
     let r = t
         .aspace
         .held_mut()
@@ -4133,7 +4151,7 @@ fn a_clone_gets_no_handle_to_its_own_process_object() {
         .get(abi::Handle(ph))
         .unwrap()
         .obj;
-    w.procs.get_mut(&2).unwrap().obj = Some(own);
+    w.procs.get(&2).unwrap().set_obj(own);
     w.ok(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]);
     let t = table_of(&w, 2);
     assert!(
@@ -4153,7 +4171,7 @@ fn a_target_that_held_a_handle_is_refused_though_its_table_is_empty_now() {
     let (mut w, ph) = world();
     let ph1 = w.handle_to(1);
     w.procs
-        .get_mut(&1)
+        .get(&1)
         .unwrap()
         .handles
         .held_mut()
@@ -4161,11 +4179,11 @@ fn a_target_that_held_a_handle_is_refused_though_its_table_is_empty_now() {
         .unwrap();
     let ph = w.handle_to(2);
     let held = {
-        let t = w.procs.get_mut(&2).unwrap();
+        let t = w.procs.get(&2).unwrap();
         ipc::event_create(&mut w.objs.cx(), t.handles.held_mut()).unwrap()
     };
     w.procs
-        .get_mut(&2)
+        .get(&2)
         .unwrap()
         .handles
         .held_mut()
@@ -4375,7 +4393,7 @@ fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not()
         .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc);
     w.vmos.set_resizable(pv);
     let v = {
-        let p = w.procs.get_mut(&1).unwrap();
+        let p = w.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
             &mut w.objs.cx(),
             p.handles.held_mut(),
@@ -4399,7 +4417,7 @@ fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not()
     assert_eq!(w.vmos.pages(pv), Some(2));
     // (the source's 4 pages stay charged to it whole: OD192; the pager's VMO holds the two pages inside)
     assert_eq!(w.jobs.usage(owner).unwrap().get(Resource::Pages), 4 + 2);
-    let t = w.procs.get_mut(&2).unwrap();
+    let t = w.procs.get(&2).unwrap();
     let r = t.aspace.held_mut().handle_fault(
         &mut w.mm,
         &mut w.vmos,
@@ -4431,7 +4449,7 @@ fn large_vmo(w: &mut W, blocks: u64, job: JobId) -> (u64, u64) {
         .vmos
         .create_large_in(&mut w.mm, &mut w.jobs, blocks * 512, job)
         .unwrap();
-    let p = w.procs.get_mut(&1).unwrap();
+    let p = w.procs.get(&1).unwrap();
     let h = ipc::vmo_object_create_in(
         &mut w.objs.cx(),
         p.handles.held_mut(),
@@ -4610,7 +4628,7 @@ fn world_of_four(frames: usize) -> (W, u64, u64) {
     let kernel = PageTable::new(&mut w.mm).unwrap();
     for pid in [3, 4] {
         let p = process(&mut w.mm, &kernel, JobId::ROOT, pid);
-        ksys::put_process(&mut w.procs, pid, p);
+        ksys::put_process(&w.procs, pid, p);
         w.jobs.reserve_member(JobId::ROOT).unwrap();
         w.jobs.add_member(JobId::ROOT, pid);
     }
@@ -4837,7 +4855,7 @@ fn a_large_mapping_whose_handle_closes_before_its_final_section_starts_again() {
             .unwrap()
         {}
         w.procs
-            .get_mut(&1)
+            .get(&1)
             .unwrap()
             .handles
             .held_mut()
@@ -4935,7 +4953,7 @@ fn a_snapshot_child_holds_no_space_and_walks_the_mappers_one_at_a_time() {
     let walk = walk.expect("the write-protect is left for a walk");
     // the fence: until the walk ends, a write that would copy is held off, and the source is busy for another SNAPSHOT
     assert!(w.vmos.is_snapshotting(id));
-    let t = w.procs.get_mut(&3).unwrap();
+    let t = w.procs.get(&3).unwrap();
     assert_eq!(
         kcore::usercopy::copy_to_user_in(
             t.aspace.held_mut(),

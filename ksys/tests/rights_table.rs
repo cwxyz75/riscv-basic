@@ -13,7 +13,7 @@ use kcore::job::JobId;
 use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
 use ksys::exception::{self, Target};
-use ksys::{Machine, PCtx, ProcState, Process, UserState};
+use ksys::{Machine, PCtx, Process, UserState};
 
 mod common;
 use common::iohost::*;
@@ -50,33 +50,25 @@ impl Machine for Tlb {
 fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Process {
     let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
     space.set_owner_fresh(pid);
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }
 
 struct PW {
@@ -89,8 +81,9 @@ struct PW {
 
 fn map_region(w: &mut PW, pid: u64, va: u64, perms: Perms) {
     let v = w.vmos.create(&mut w.jobs, 1);
-    w.us.procs
-        .get_mut(&pid)
+    w.us.shared
+        .procs
+        .get(&pid)
         .unwrap()
         .aspace
         .held_mut()
@@ -104,10 +97,24 @@ fn pw() -> PW {
         mem: FakeMem::default(),
     };
     let kernel = PageTable::new(&mut mm).unwrap();
-    let mut us = UserState::new();
-    ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, JobId::ROOT, 1));
-    ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, JobId::ROOT, 2));
-    us.procs.get_mut(&2).unwrap().state = ProcState::Created;
+    let us = UserState::new();
+    ksys::put_process(
+        &us.shared.procs,
+        1,
+        process(&mut mm, &kernel, JobId::ROOT, 1),
+    );
+    ksys::put_process(
+        &us.shared.procs,
+        2,
+        process(&mut mm, &kernel, JobId::ROOT, 2),
+    );
+    us.shared
+        .procs
+        .get(&2)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::CREATED, None, None);
     let mut w = PW {
         us,
         vmos: Vmos::new(),
@@ -122,7 +129,7 @@ fn pw() -> PW {
     map_region(&mut w, 1, REC, Perms::RW);
     map_region(&mut w, 2, VA, Perms::RW); // something for unmap and protect to find
                                           // (process 2's region records are charged to its job from now on, as a real process's are, and the ones already there are paid for: T297)
-    let space = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+    let space = w.us.shared.procs.get(&2).unwrap().aspace.held_mut();
     space.set_meter(JobId::ROOT);
     space.reserve_regions(&mut w.jobs, 0).unwrap();
     w
@@ -131,9 +138,9 @@ fn pw() -> PW {
 impl PW {
     /// A handle in process 1 to process `pid` with exactly `rights` (made, as everything is, from a full one).
     fn handle_to(&mut self, pid: u64, rights: Rights) -> u64 {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         let (h, _) = ipc::process_object_create_in(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             pid,
             false,
@@ -144,7 +151,7 @@ impl PW {
             .handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
                 h,
                 rights,
             )
@@ -154,11 +161,11 @@ impl PW {
     /// A VMO handle in process 1 with exactly `rights`.
     fn vmo_with(&mut self, rights: Rights) -> u64 {
         let id = self.vmos.create_in(&mut self.jobs, 2, JobId::ROOT).unwrap();
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         // (a RESIZABLE VMO, so that `vmo_set_size` reaches its right rather than a "not resizable" refusal that is the same status)
         self.vmos.set_resizable(id);
         ipc::vmo_object_create_with(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             id,
             rights,
@@ -168,9 +175,9 @@ impl PW {
         .0
     }
     fn job_handle(&mut self, rights: Rights) -> u64 {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         common::job_handle_in(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut self.jobs,
             JobId::ROOT,
@@ -179,9 +186,9 @@ impl PW {
     }
     fn proc_call(&mut self, n: usize, a: [u64; 6]) -> Status {
         let mut c = PCtx {
-            spaces: &mut ksys::Spaces::every(&self.us.procs).unwrap(),
-            objs: kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-            procs: &mut self.us.procs,
+            spaces: &mut ksys::Spaces::every(&self.us.shared.procs).unwrap(),
+            objs: kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+            procs: &self.us.shared.procs,
             me: 1,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             machine: &mut self.tlb,
@@ -335,7 +342,7 @@ fn process_rows() -> Vec<Row> {
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
             kcore::usercopy::copy_to_user_in(
-                w.us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+                w.us.shared.procs.get(&1).unwrap().aspace.held_mut(),
                 &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                 REC,
                 &rec,
@@ -367,14 +374,18 @@ fn process_rows() -> Vec<Row> {
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
             kcore::usercopy::copy_to_user_in(
-                w.us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+                w.us.shared.procs.get(&1).unwrap().aspace.held_mut(),
                 &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                 REC,
                 &rec,
             )
             .unwrap();
             // (the target runs, so that a spawn into it is not BAD_STATE for want of a first thread)
-            w.us.procs.get_mut(&2).unwrap().state = ProcState::Running;
+            w.us.shared.procs.get(&2).unwrap().aspace.life().force(
+                kcore::procstate::RUNNING,
+                None,
+                None,
+            );
             let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
             let r = st(ksys::thread_spawn_sections(
                 &mut w.us,
@@ -398,8 +409,8 @@ fn process_rows() -> Vec<Row> {
             let mut w = w;
             let ph = w.handle_to(2, r);
             st(ksys::kill_target(
-                &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-                &w.us.procs,
+                &kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                &w.us.shared.procs,
                 1,
                 Handle(ph),
             ))
@@ -416,8 +427,8 @@ fn process_rows() -> Vec<Row> {
                 let mut w = pw();
                 let ph = w.handle_to(2, r);
                 st(ksys::stop_target(
-                    &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-                    &mut w.us.procs,
+                    &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                    &w.us.shared.procs,
                     1,
                     Handle(ph),
                     stop,
@@ -508,9 +519,9 @@ fn vmo_rows() -> Vec<Row> {
                 .vmos
                 .create_with(&mut w.jobs, 2, JobId::ROOT, true)
                 .unwrap();
-            let p = w.us.procs.get_mut(&1).unwrap();
+            let p = w.us.shared.procs.get(&1).unwrap();
             let h = ipc::vmo_object_create_with(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 p.handles.held_mut(),
                 id,
                 r,
@@ -518,8 +529,8 @@ fn vmo_rows() -> Vec<Row> {
             )
             .unwrap();
             let (_, rights) = ksys::vmo_and_rights(
-                &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-                &w.us.procs.get(&1).unwrap().handles,
+                &kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                &w.us.shared.procs.get(&1).unwrap().handles,
                 h,
             )
             .unwrap();
@@ -545,8 +556,8 @@ fn job_rows() -> Vec<Row> {
         let mut w = pw();
         let jh = w.job_handle(r);
         st(ksys::job_kill_begin(
-            &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-            &w.us.procs,
+            &kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            &w.us.shared.procs,
             &mut w.jobs,
             1,
             Handle(jh),
@@ -562,8 +573,8 @@ fn job_rows() -> Vec<Row> {
             let mut w = pw();
             let jh = w.job_handle(r);
             st(ksys::job_set_sched(
-                &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-                &w.us.procs,
+                &kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                &w.us.shared.procs,
                 &mut w.jobs,
                 1,
                 [jh, 10, 0, 100, 0, 0],
@@ -789,10 +800,10 @@ fn no_call_takes_manage_on_a_process() {
     let p = w.handle_to(2, Rights::PROCESS);
     let e = w.us.procs[&1].handles.held_ref().get(Handle(p)).unwrap();
     assert!(!e.rights.contains(Rights::MANAGE));
-    let pr = w.us.procs.get_mut(&1).unwrap();
+    let pr = w.us.shared.procs.get(&1).unwrap();
     assert_eq!(
         pr.handles.held_mut().duplicate(
-            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
             Handle(p),
             Rights::MANAGE
         ),

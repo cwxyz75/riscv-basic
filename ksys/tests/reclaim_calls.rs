@@ -12,7 +12,7 @@ use kcore::pagetable::PageTable;
 use kcore::vmofam::{Families, MemAccess};
 use kcore::Mm;
 use ksys::reclaim::{reclaim_all, reclaim_pick, Picked};
-use ksys::{proc_call, Machine, PCtx, ProcState, Process, UserState};
+use ksys::{proc_call, Machine, PCtx, Process, UserState};
 
 mod common;
 use common::FakeMem;
@@ -49,33 +49,25 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
     let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
     space.set_owner_fresh(pid);
     space.set_meter(JobId::ROOT);
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job: JobId::ROOT,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job: JobId::ROOT,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }
 
 /// Process 1 is the caller and the pager's; process 2 maps too.
@@ -86,8 +78,8 @@ fn world() -> W {
     };
     let kernel = PageTable::new(&mut mm).unwrap();
     let mut us = UserState::new();
-    ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, 1));
-    ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, 2));
+    ksys::put_process(&us.shared.procs, 1, process(&mut mm, &kernel, 1));
+    ksys::put_process(&us.shared.procs, 2, process(&mut mm, &kernel, 2));
     let mut jobs = Jobs::new();
     let mut fams = Families::new();
     fams.ensure_zero(&mut mm);
@@ -108,9 +100,9 @@ const R: u64 = 1;
 
 impl W {
     fn handle(&mut self, id: u64, rights: Rights) -> u64 {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         ipc::vmo_object_create_with(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             id,
             rights,
@@ -120,9 +112,9 @@ impl W {
         .0
     }
     fn process_handle(&mut self, pid: u64) -> u64 {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         ipc::process_object_create_in(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             pid,
             false,
@@ -140,9 +132,9 @@ impl W {
     fn pager_vmo_in(&mut self, job: JobId, key: u64, pages: u64) -> (u64, u64) {
         // (OMM1: the pager's number is the next of a counter every test shares, and its object is recorded with it)
         let pref = {
-            let p = self.us.procs.get(&1).unwrap();
+            let p = self.us.shared.procs.get(&1).unwrap();
             kcore::ipc::pager_ref_of(
-                &self.us.reg,
+                &self.us.shared.reg,
                 &p.handles,
                 abi::Handle(self.pager),
                 Rights::NONE,
@@ -173,7 +165,7 @@ impl W {
             self.handle(id, Rights::PAGER_VMO),
             self.handle(src, Rights::VMO),
         );
-        let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
+        let mut every = ksys::Spaces::every(&self.us.shared.procs).unwrap();
         let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
         // (no waiter: the waits the supply would end are none)
         ksys::pager::pager_supply(
@@ -191,9 +183,9 @@ impl W {
     fn map(&mut self, pid: u64, vh: u64, va: u64, pages: u64) {
         let ph = self.process_handle(pid);
         let mut c = PCtx {
-            spaces: &mut ksys::Spaces::every(&self.us.procs).unwrap(),
-            objs: kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-            procs: &mut self.us.procs,
+            spaces: &mut ksys::Spaces::every(&self.us.shared.procs).unwrap(),
+            objs: kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+            procs: &self.us.shared.procs,
             me: 1,
             mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
             machine: &mut self.tlb,
@@ -205,9 +197,9 @@ impl W {
     /// A pass with no limit but `steps`.
     fn reclaim(&mut self, want: u64, steps: u64) -> u64 {
         let mut c = PCtx {
-            spaces: &mut ksys::Spaces::every(&self.us.procs).unwrap(),
-            objs: kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
-            procs: &mut self.us.procs,
+            spaces: &mut ksys::Spaces::every(&self.us.shared.procs).unwrap(),
+            objs: kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+            procs: &self.us.shared.procs,
             me: 1,
             mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
             machine: &mut self.tlb,
@@ -216,7 +208,7 @@ impl W {
     }
     /// A load at `va` in process `pid` as the hardware makes it: the page fault of a page that is not mapped, or (Svade) of one whose flag is clear.
     fn load(&mut self, pid: u64, va: u64) {
-        let p = &self.us.procs[&pid];
+        let p = &self.us.shared.procs[&pid];
         let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
         p.aspace
             .held_mut()
@@ -257,9 +249,9 @@ fn a_pass_goes_round_the_families_and_gives_everything_back() {
     let mut seen = vec![];
     {
         let mut c = PCtx {
-            spaces: &mut ksys::Spaces::every(&w.us.procs).unwrap(),
-            objs: kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-            procs: &mut w.us.procs,
+            spaces: &mut ksys::Spaces::every(&w.us.shared.procs).unwrap(),
+            objs: kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            procs: &w.us.shared.procs,
             me: 1,
             mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
             machine: &mut w.tlb,
@@ -334,9 +326,9 @@ fn aging_and_dropping_reach_every_mapping_of_a_page_including_a_private_childs()
     let (v, vh) = w.pager_vmo(7, 64);
     let ch = {
         let mut c = PCtx {
-            spaces: &mut ksys::Spaces::every(&w.us.procs).unwrap(),
-            objs: kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-            procs: &mut w.us.procs,
+            spaces: &mut ksys::Spaces::every(&w.us.shared.procs).unwrap(),
+            objs: kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            procs: &w.us.shared.procs,
             me: 1,
             mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
             machine: &mut w.tlb,
@@ -547,9 +539,9 @@ fn a_drop_whose_walk_needs_a_second_hold_goes_on_and_ends_the_same_as_one_that_d
         let frames = w.frames_held();
         let (holds, run) = {
             let mut c = PCtx {
-                spaces: &mut ksys::Spaces::every(&w.us.procs).unwrap(),
-                objs: kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-                procs: &mut w.us.procs,
+                spaces: &mut ksys::Spaces::every(&w.us.shared.procs).unwrap(),
+                objs: kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                procs: &w.us.shared.procs,
                 me: 1,
                 mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
                 machine: &mut w.tlb,
