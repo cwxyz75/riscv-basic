@@ -1665,9 +1665,7 @@ const BACKSTOP_THREADS_FILLED: u64 = 16_384;
 extern "C" fn stock_processes(_: usize) -> ! {
     for _ in 0..40 {
         let r = sys::process_create();
-        if st(r) == Some(S::Ok) {
-            sys::handle_close(r.a1 as u64);
-        } else {
+        if st(r) != Some(S::Ok) || end_unstarted(r.a1 as u64).is_err() {
             BACKSTOP_ERR.store(1, Ordering::SeqCst);
         }
     }
@@ -1722,7 +1720,7 @@ fn fill_processes(root: u64, limit: u64) -> Outcome {
     let used = job_use(root, R::Processes)?.0;
     let n = made.len();
     for p in made {
-        sys::handle_close(p);
+        end_unstarted(p)?;
     }
     ensure_eq!(
         used,
@@ -5165,7 +5163,7 @@ fn job_usage_is_exact() -> Outcome {
 }
 
 /// LGS3 (OD342): a process's creation and end take its own job's lock alone, never an ancestor's. 1,000 `process_create`s in a child of the root
-/// job, each closed at once (the never-started process is torn down: its end), on this thread and on a second thread on another hart (on one hart:
+/// job, each killed at once, its end awaited, and closed (the never-started process is torn down: its end), on this thread and on a second thread on another hart (on one hart:
 /// this thread alone): the root job's own lock (`JOB`, instance 0, `debug_stat` 355) is not taken across them (the processes' index is each job's own,
 /// T335 F; their counts are the ledger's atomics; NO_PROCESSES skips a level whose flag does not change), in the least of [`CHURN_ROUNDS`] rounds. The
 /// child's lock is taken three times a pair (the control).
@@ -5214,6 +5212,18 @@ static CHURN_PAIRS: AtomicU32 = AtomicU32::new(0);
 static CHURN_ERR: AtomicU32 = AtomicU32::new(0);
 static CHURN_JOB: AtomicU64 = AtomicU64::new(0);
 
+/// Kill the never-started process `p` and wait for its end, then close it: its teardown is the teardown worker's (OLF3), and a close alone would leave
+/// what it was charged to come back later.
+fn end_unstarted(p: u64) -> Outcome {
+    ok(
+        sys::process_kill(p, 0),
+        "kill the process that never started",
+    )?;
+    wait_ended(p, 5_000)?;
+    sys::handle_close(p);
+    Ok(())
+}
+
 /// `process_churn_takes_no_ancestor_job_lock`'s second thread: process creations and ends in `CHURN_JOB` until told to stop.
 extern "C" fn churn(_arg: usize) -> ! {
     let j = CHURN_JOB.load(Ordering::SeqCst);
@@ -5223,7 +5233,10 @@ extern "C" fn churn(_arg: usize) -> ! {
             CHURN_ERR.store(r.status as u32, Ordering::SeqCst);
             sys::thread_exit(1)
         }
-        sys::handle_close(r.a1 as u64);
+        if end_unstarted(r.a1 as u64).is_err() {
+            CHURN_ERR.store(1, Ordering::SeqCst);
+            sys::thread_exit(1)
+        }
         CHURN_PAIRS.fetch_add(1, Ordering::SeqCst);
     }
     sys::thread_exit(0)
@@ -5253,8 +5266,7 @@ fn churn_round(j: u64, harts: u64) -> Result<(u64, u64, u32), Detail> {
     let pairs_before = CHURN_PAIRS.load(Ordering::SeqCst);
     let mine = (|| -> Outcome {
         for _ in 0..1000 {
-            let p = proc_create_in(j)?;
-            sys::handle_close(p);
+            end_unstarted(proc_create_in(j)?)?;
         }
         Ok(())
     })();
@@ -8461,8 +8473,13 @@ fn every_creating_call_names_its_payer() -> Outcome {
                 before,
                 "{name}: the refused calls charged nothing"
             );
-            // what the calls made goes again (the handles of the made objects; a pair's second too)
+            // what the calls made goes again (the handles of the made objects; a pair's second too). A process is ended first: its teardown is not
+            // its close's (OLF3), and the next rows count objects
             for r in [made, zero] {
+                if name == "process_create" {
+                    ok(sys::process_kill(r.a1 as u64, 0), "kill the made process")?;
+                    wait_ended(r.a1 as u64, 5_000)?;
+                }
                 sys::handle_close(r.a1 as u64);
                 if matches!(name, "channel_create" | "socket_create" | "pager_create") {
                     sys::handle_close(r.a2 as u64);
@@ -18569,6 +18586,8 @@ fn drain_help_round(hogs: bool, clone: bool) -> Result<(Option<S>, u64, u64), De
         for p in [source, target] {
             if p != 0 {
                 sys::process_kill(p, -1);
+                // (the end before the next round's readings: the teardown is the teardown worker's, OLF3)
+                sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 10_000);
                 sys::handle_close(p);
             }
         }
@@ -20985,6 +21004,17 @@ fn sweep_stat(which: u64, arg: u64) -> u64 {
     r.a1 as u64
 }
 
+/// End a never-started process inside a scenario of the allocation sweep, with allocations failing: kill, wait for TERMINATED (its teardown is the
+/// teardown worker's, OLF3; polled, since a wait would be refused its record) and close. The scenario's counts are read after it.
+fn sweep_end(p: u64) {
+    sys::process_kill(p, 0);
+    let until = sys::clock_get() + 2000;
+    while sys::object_signals(p).a1 as u32 & sig::TERMINATED == 0 && sys::clock_get() < until {
+        sys::thread_yield();
+    }
+    sys::handle_close(p);
+}
+
 /// KT9, the guest half: with the kernel built with `fault-alloc` (`make os-allocfail`), fail the Nth kernel heap allocation of each scenario, for N = 1, 2, ...
 /// until the scenario completes with no failure injected. Every call must return (an error or success); an infallible allocation on the path is a kernel panic,
 /// and the line printed before each run names the scenario and N. Without the feature the test passes at once.
@@ -21075,7 +21105,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("process create", || {
             let p = sys::process_create();
             if p.status == 0 {
-                sys::handle_close(p.a1 as u64);
+                sweep_end(p.a1 as u64);
             }
         }),
         ("thread spawn and join", || {
@@ -21212,7 +21242,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             }
         }),
         ("exception channel (process)", || {
-            // (a process that has not started: the channel covers no thread yet; closing its handle kills it, and its teardown, which allocates
+            // (a process that has not started: the channel covers no thread yet; ending it kills it, and its teardown, which allocates
             // nothing, sweeps for the channel's kernel end, T257)
             let p = sys::process_create();
             if p.status == 0 {
@@ -21220,7 +21250,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 if c.status == 0 {
                     sys::handle_close(c.a1 as u64);
                 }
-                sys::handle_close(p.a1 as u64);
+                sweep_end(p.a1 as u64);
             }
         }),
         ("exception channel (job)", || {
@@ -46280,9 +46310,10 @@ fn jobs_do_not_leak() -> Outcome {
         let p = proc_create_in(j)?;
         let v = ok(sys::vmo_create_in(2, j), "vmo")?.a1 as u64;
         ok(sys::vmo_write(v, 0, b"x".as_ptr(), 1), "commit a page")?;
-        for h in [v, p, j] {
-            sys::handle_close(h);
-        }
+        sys::handle_close(v);
+        // (the process ended before its job's handle goes: a close alone would leave the job's record held until the teardown worker got to it, OLF3)
+        end_unstarted(p)?;
+        sys::handle_close(j);
     }
     job_settled(top, R::Processes, 0)?;
     job_is(top, R::Pages, 0)?;
@@ -49081,6 +49112,20 @@ impl Drop for Closing {
     }
 }
 
+/// Never-started processes ended when it goes out of scope, each waited for: a close alone would leave their teardowns owed (OLF3), and the next
+/// row makes processes up to the system's backstop.
+struct Unstarted(Vec<u64>);
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        for &p in &self.0 {
+            if end_unstarted(p).is_err() {
+                sys::handle_close(p);
+            }
+        }
+    }
+}
+
 /// Mappings of this process removed when it goes out of scope.
 struct Unmapping(u64, Vec<u64>);
 
@@ -49247,22 +49292,22 @@ fn scale_children(n: u64) -> Result<Figures, Detail> {
 }
 
 fn scale_process_children(n: u64) -> Result<Figures, Detail> {
-    let mut procs = Vec::new();
-    let r = (|| -> Result<Figures, Detail> {
-        for _ in 0..n {
-            procs.push(proc_create()?);
-        }
-        let proc = instr_per_op(8, || {
-            let p = proc_create()?;
-            sys::handle_close(p);
-            Ok(())
-        })?;
-        Ok(vec![("process_create_close", proc)])
-    })();
-    for h in procs {
-        sys::handle_close(h);
+    let mut procs = Unstarted(Vec::new());
+    for _ in 0..n {
+        procs.0.push(proc_create()?);
     }
-    r
+    // (the whole life: the end is the teardown worker's, OLF3; a plain wait, so that the figure holds the calls and nothing else)
+    let proc = instr_per_op(8, || {
+        let p = proc_create()?;
+        ok(sys::process_kill(p, 0), "kill")?;
+        ok(
+            sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5_000),
+            "the end",
+        )?;
+        sys::handle_close(p);
+        Ok(())
+    })?;
+    Ok(vec![("process_create_close", proc)])
 }
 
 fn scale_timers(n: u64) -> Result<Figures, Detail> {
@@ -49947,8 +49992,9 @@ fn scale_call_with_objects_elsewhere(n: u64) -> Result<Figures, Detail> {
     for _ in 0..n {
         held.0.push(event()?);
     }
+    let mut procs = Unstarted(Vec::new());
     for _ in 0..64 {
-        held.0.push(proc_create()?);
+        procs.0.push(proc_create()?);
     }
     let (mine, theirs) = channel()?;
     held.0.push(theirs);
@@ -50184,11 +50230,12 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
 /// took every process's address space. None may cost more for more processes.
 fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
     let mut held = Closing(Vec::new());
+    let mut procs = Unstarted(Vec::new());
     for _ in 0..n {
-        held.0.push(proc_create()?);
+        procs.0.push(proc_create()?);
     }
     let t = proc_create()?;
-    held.0.push(t);
+    procs.0.push(t);
     let (cp, cm) = launch(16)?;
     held.0.extend([cp, cm]);
     let v = vmo(1)?;
@@ -50284,13 +50331,14 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
 fn scale_mappers(n: u64) -> Result<Figures, Detail> {
     let v = vmo(1)?;
     let empty = vmo(1)?; // (no mapper: the fixed cost of the same calls, taken off so the figure is the walk's alone)
-    let mut held = Closing(vec![v, empty]);
+    let _held = Closing(vec![v, empty]);
     for h in [v, empty] {
         ok(sys::vmo_write(h, 0, [1u8].as_ptr(), 1), "fill")?;
     }
+    let mut procs = Unstarted(Vec::new());
     for _ in 0..n {
         let p = proc_create()?;
-        held.0.push(p);
+        procs.0.push(p);
         map_anywhere(p, v, 4096, PF_R | PF_W, "a mapper")?;
     }
     let snap = |h: u64| {
