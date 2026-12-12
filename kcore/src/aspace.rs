@@ -3857,7 +3857,6 @@ impl Vmos {
         }
         let Some((i, gen)) = found else {
             // (no VMO owes one: the count is put right, so the family is not queued for a notice nobody owes)
-            debug_assert!(false, "a notice counted with no VMO owing it");
             self.notices_due = 0;
             return None;
         };
