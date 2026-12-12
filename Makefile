@@ -822,6 +822,8 @@ os-boot-test-smp-neg: kernel os-interactive
 	# OMM4: a call refused for room does not help the drain: the create right after the close of a 32 MiB VMO at the job's quota answers QUOTA
 	cd kernel && cargo build --features fault-omm4-no-help --target-dir ../target/os-fault-omm4-no-help
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_OMM4NOHELP_ELF) refused_commit_helps_the_drain
+	# (and the SNAPSHOT clone right after the same close answers QUOTA: the help of `room_refusal_helps`'s calls, red gate 48930398038)
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_OMM4NOHELP_ELF) refused_clone_helps_the_drain
 	# OMM4 (LA5 O2): a switch point inside a reclaim drop's stretch with interrupts off: the debug kernel panics in the reclaim suite
 	cd kernel && cargo build --features fault-omm4-point-in-drop --target-dir ../target/os-fault-omm4-point-in-drop
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "a switch point inside a reclaim drop's stretch" $(OS_OMM4POINT_ELF)

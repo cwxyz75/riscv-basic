@@ -2395,11 +2395,34 @@ fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
     Some(bytes.div_ceil(kcore::frame::PAGE_SIZE))
 }
 
+/// The calls besides `commit_pages`'s list, the LARGE and DMA `vmo_create` and the creating calls whose refusal for want of room (QUOTA or NO_MEMORY) helps a
+/// pending drain (OMM4, ODV1 1.4 exception 2): each charges the job's pages, kernel bytes or the machine's commit, which a drained VMO gives back, and each
+/// changes nothing when it is refused (SYSCALLS.md: "Nothing changes on an error"; a `vmo_read` or `vmo_write` refused part-way rereads or rewrites the same
+/// bytes), so making it again once is the call made after the room came back. A `fork` is made of them (`process_create`, `process_clone_handles`,
+/// `process_clone_region`'s SNAPSHOT charge, `process_map`, `process_start`): a `fork` right after a `munmap` of a large mapping is refused only when the
+/// memory is not there once the drain has run (the ctest `fork limit`, red smoke 48930398038). Not in it: `pager_supply` (a refusal may come after some
+/// pages moved), the IPC calls (their room, IPC bytes, is not what a drain gives back), and `process_unmap` and `process_protect` (a region split's record
+/// only; they answer at once, as SYSCALLS.md's `handle_close` says of every call not named there).
+fn room_refusal_helps(n: usize) -> bool {
+    matches!(
+        n,
+        nr::VMO_READ
+            | nr::VMO_WRITE
+            | nr::PROCESS_CREATE
+            | nr::PROCESS_MAP
+            | nr::PROCESS_START
+            | nr::PROCESS_CLONE_REGION
+            | nr::PROCESS_CLONE_HANDLES
+            | nr::THREAD_SPAWN
+            | nr::JOB_CREATE
+    )
+}
+
 /// The call was refused for want of room (QUOTA or NO_MEMORY) while a drain of dying VMOs is pending (OMM4, owner answer 1; amendment (e) exception 2: a
 /// creating call helps a background thread only when short of room): a call of `commit_pages`'s list, a LARGE or DMA `vmo_create` (their room is what a
-/// drain gives back, the pages or the DMA backstop's) or a creating call (`is_creating`) helps the drain (`vmofam::help_drain`: units run here, a sleep on
-/// the memory worker's completion for the units other harts run, to the goal the refusal set), and says whether the call is to be made again (once).
-/// Nothing is held here. A frame of its own (KT13).
+/// drain gives back, the pages or the DMA backstop's), a creating call (`is_creating`) or a call of `room_refusal_helps`'s list helps the drain
+/// (`vmofam::help_drain`: units run here, a sleep on the memory worker's completion for the units other harts run, to the goal the refusal set), and says
+/// whether the call is to be made again (once). Nothing is held here. A frame of its own (KT13).
 #[inline(never)]
 fn help_after_refusal(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> bool {
     let status = frame.arg(10) as i64;
@@ -2409,7 +2432,8 @@ fn help_after_refusal(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> 
     let room_call = commit_pages(n, a).is_some()
         || n == nr::VMO_CREATE
         || n == nr::VMO_CREATE_DMA_IN
-        || is_creating(n);
+        || is_creating(n)
+        || room_refusal_helps(n);
     // (the test kernels' forced refusal of `vmo_commit`, `debug_stat` 375, is for the reclaim pass and its retry: no help, which would make the retry succeed first)
     let me = (thread::current() as u64).wrapping_add(1);
     if FORCED_REFUSAL.load(Ordering::Relaxed) == me

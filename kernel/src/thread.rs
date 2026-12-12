@@ -1593,7 +1593,8 @@ pub fn pin_next_spawn() {
 
 /// The affinity of a user thread the current thread's creating call (`thread_spawn`, `process_start`) makes: its hart if the creator asked
 /// for the pin, free placement otherwise. Called first in the call, so the slot is consumed by it whatever its outcome (a refused call
-/// leaves no pin for a later one).
+/// leaves no pin for a later one; so the call made again after a refusal for room helped a pending drain, OMM4's `help_after_refusal`, is
+/// not pinned: a test that pins a spawn does not make it at its job's limit with a drain pending).
 pub fn take_spawn_pin() -> Option<usize> {
     let want = current().saturating_add(1) << 8;
     (SPAWN_PIN.load(Ordering::Relaxed) == want
