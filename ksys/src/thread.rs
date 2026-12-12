@@ -1084,14 +1084,13 @@ pub fn process_start_commit(
         text_start: base.saturating_add(u64::from(from)),
         text_end: base.saturating_add(u64::from(to)),
     };
-    target.set_start(spawn.word(31), spawn.word(9), lib);
     if target.aspace.life().start_commit() {
-        // (only now: a start that lost to a kill leaves the caller's handle with the caller, SYSCALLS.md "on any error nothing changes")
+        // (only now, so that a start that lost to a kill leaves no entry, which is what says "never ran", and leaves the caller's handle with the
+        // caller, SYSCALLS.md "on any error nothing changes". Whoever reads the entry or the library before the first thread runs holds `PROC`)
+        target.set_start(spawn.word(31), spawn.word(9), lib);
         move_bootstrap(us, (me, target), &rec.a);
         return Ok(());
     }
-    // (and the never-started process reports NEW until it is ENDED)
-    target.set_start(0, 0, crate::LibRange::default());
     process_start_abandon(us, jobs, target, spawn);
     Err(Status::BadState)
 }

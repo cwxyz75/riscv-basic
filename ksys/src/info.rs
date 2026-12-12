@@ -237,12 +237,14 @@ fn process<M: PhysMem, X: Machine>(p: &ipc::ProcessObj, c: &InfoCtx<'_, M, X>, w
         info::state::ENDED
     } else if p.stopped {
         info::state::SUSPENDED
-    } else if rec.is_some_and(|r| {
-        matches!(
-            r.state(),
-            crate::ProcState::Created | crate::ProcState::Starting
-        ) || (r.state() == crate::ProcState::Dead && r.entry() == 0)
-    }) {
+    } else if p.never_ran
+        || rec.is_some_and(|r| {
+            matches!(
+                r.state(),
+                crate::ProcState::Created | crate::ProcState::Starting
+            ) || (r.state() == crate::ProcState::Dead && r.entry() == 0)
+        })
+    {
         info::state::NEW
     } else {
         info::state::RUNNING

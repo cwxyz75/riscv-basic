@@ -46,6 +46,8 @@ pub(super) fn user_thread_main(_arg: usize) {
     crate::percpu::this()
         .cur_pid
         .store(ts.pid, Ordering::SeqCst);
+    // (between the store and the look, as `kcore::attention::quiet_return`: the raiser fences between its mark and its scan)
+    core::sync::atomic::fence(Ordering::SeqCst);
     // (OLF1: `process_suspend` takes no big lock. One that marked after the look above and scanned before the store found no hart to kick: this hart sees its
     // mark now, or it saw this store. The interrupt to itself is taken as soon as the thread is in user mode, before an instruction of it, and parks it)
     if stopped_now() {
@@ -362,6 +364,19 @@ fn unlink_deferred(s: &mut UserState, pid: u64, next: Option<u64>) {
     super::wake::DEFERRED_PENDING.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
 }
 
+/// A process that never ran says so on its object before its record goes: the PROCESS topic reads the one or the other (OLF1). A frame of its own (KT13).
+#[inline(never)]
+fn note_never_ran(s: &mut UserState, pid: u64) {
+    if let Some((obj, 0)) = s
+        .shared
+        .procs
+        .get(&pid)
+        .and_then(|p| p.obj().map(|o| (o, p.entry())))
+    {
+        ipc::process_set_never_ran(&mut s.objs(), obj);
+    }
+}
+
 #[inline(never)]
 pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
     any_state(|s| {
@@ -370,6 +385,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
             let _g = p.lock();
             p.aspace.life().teardown();
         }
+        note_never_ran(s, pid);
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
         let process = s.shared.procs.remove(&pid);
         // (the buckets it has sleepers in, which the end of the process visits and no others: KSC3)
