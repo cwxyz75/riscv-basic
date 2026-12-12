@@ -688,6 +688,9 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             crate::user::syscall_entry_epoch()
         };
         trap_body(frame);
+        // (OMM4: a memory section of the call that ended under an `AS` lock may have queued the memory worker's item with its wake owed: made here, no lock held;
+        // one load when nothing is owed. A quiet return makes no other point where it would be)
+        crate::deferred::kick_owed();
         // The tail takes the lock only when there is something to do under it: a switch a wake asked for, the heap below its mark, or a return that is
         // not quiet (a kill, a stop or a suspend recorded, the thread's space not installed on this hart). What the call touched was committed to the
         // waiters at the end of its own critical sections (`bkl::section`, W1'), so there is nothing to commit here.
@@ -709,6 +712,8 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::user::fault_path(true);
         trap_body(frame);
         crate::user::fault_path(false);
+        // (OMM4: as the system call's: a wake owed to the memory worker by a section that ended under the fault's `AS` lock)
+        crate::deferred::kick_owed();
         // (the tail with no lock: a switch a wake asked for, the heap below its mark, or the return's look at the thread's marks)
         if crate::thread::need_resched_pending()
             || crate::heap::needs_service()

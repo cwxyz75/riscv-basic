@@ -2411,7 +2411,12 @@ fn help_after_refusal(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> 
         || n == nr::VMO_CREATE_DMA_IN
         || is_creating(n);
     // (the test kernels' forced refusal of `vmo_commit`, `debug_stat` 375, is for the reclaim pass and its retry: no help, which would make the retry succeed first)
-    if FORCED_REFUSAL.swap(0, Ordering::Relaxed) == (thread::current() as u64).wrapping_add(1) {
+    let me = (thread::current() as u64).wrapping_add(1);
+    if FORCED_REFUSAL.load(Ordering::Relaxed) == me
+        && FORCED_REFUSAL
+            .compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
         return false;
     }
     room_call && crate::vmofam::help_drain(help_stop)
