@@ -38,10 +38,11 @@ const TWO: [Class; 7] = [
 const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 28] = [
+const ORDER: [Class; 30] = [
     Class::Obj0,
     Class::Collector,
     Class::Ht,
+    Class::Proc,
     Class::Thread,
     Class::Aia,
     Class::IrqSrc,
@@ -50,6 +51,7 @@ const ORDER: [Class; 28] = [
     Class::Timerq,
     Class::Cputimers,
     Class::As,
+    Class::Procs,
     Class::Futex,
     Class::Vmo,
     Class::VmoStore,
@@ -121,7 +123,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 28 * 28 * 9);
+    assert_eq!(pairs, 30 * 30 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -629,7 +631,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
 #[test]
 fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
     // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
-    assert_eq!(Class::SlotList as usize, 28);
+    assert_eq!(Class::SlotList as usize, 30);
     assert_eq!(
         *Class::ALL.last().unwrap(),
         Class::SlotList,
