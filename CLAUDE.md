@@ -113,6 +113,8 @@ boots, `// SAFETY:` comments, the feature gate and the epic gate). In addition:
   that is frozen: its targets, contract and testing regime). Design decisions are logged in
   `docs/records/decisions.md` (OD numbers, append-only), not in `home/DESIGN.md`. Open questions are `kind: decision` items
   (`scripts/work.py decisions`): stop and ask rather than guessing.
+- Before adding or changing a lock, a wait or a retry, read `docs/reference/CONCURRENCY.md` (the owner's design principles);
+  reviewers check the change against it. Briefs to subagents that touch such code point to it.
 - All code is AI-written and the human is the product owner, so nothing relies on a
   human reading the code. Every milestone needs a **runnable acceptance check,
   written before the code**.
