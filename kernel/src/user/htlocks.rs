@@ -26,10 +26,10 @@ impl Drop for TableLocks {
 #[track_caller]
 fn hold(procs: &ksys::ProcTable, pid: u64) -> Option<klock::htcell::HtHold> {
     procs.get(&pid).map(|p| {
-        // SAFETY: the process's record is where it is, with its cell, for as long as the hold lives. A call with the object lock keeps it in the table (a
-        // record leaves it only in the teardown and in `undo_publish`, both under that lock). A call with no object lock (OLF1: the process and thread calls)
-        // is inside an epoch pin with interrupts off, and a teardown waits a grace period before it takes a removed record by value, so the record and its
-        // cell outlive the call even when the process is torn down meanwhile.
+        // SAFETY: the process's record is where it is, with its cell, for as long as the hold lives. Every caller that names another process's table is
+        // inside an epoch pin with interrupts off for the whole of the hold (a section of the object lock: `with_state` pins; a call with no object lock,
+        // OLF1: its own pin), and a teardown, which takes no object lock (OLF3), waits a grace period before it takes a removed record by value; the
+        // caller's own process is not torn down while its thread is in the call.
         unsafe { p.handles.hold() }
     })
 }
@@ -57,9 +57,8 @@ impl TableLocks {
     #[track_caller]
     pub(super) fn of_cell(cell: &klock::htcell::HtCell) -> TableLocks {
         TableLocks {
-            // SAFETY: the cell is a process's, inside its record: on the legacy path the record stays in the process table while the object lock is held by
-            // this call, which holds it for as long as it holds this; on a path with no object lock (ORG4's `CallCx`, the memory calls since OMM3) the cell is
-            // the caller's own, found through its process's header, and a process is torn down only after its last thread has ended, so it outlives the call.
+            // SAFETY: every caller passes its own process's cell (a record's or a call context's), and a process is torn down only after its last thread
+            // has ended (a teardown takes no object lock, OLF3), so the record and its cell outlive the call.
             first: Some(unsafe { cell.hold() }),
             second: None,
         }

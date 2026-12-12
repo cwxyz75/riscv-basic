@@ -1,8 +1,8 @@
 //! Deferred work (ODV1, the obj0-registry epic): work that one call or interrupt begins and nobody has to wait for, run on a kernel thread of its own.
 //!
 //! Three machine-wide kinds, one thread each: [`DEVICE`] (the destructions of device domains, the revokes and moves of vectors, the charges of freed
-//! vectors: `iommu::device_unit`), [`MEMORY`] (the dying VMOs' pages and the pagers' notices: OMM4) and [`TEARDOWN`] (a process's teardown after its last
-//! thread: OLF3). The threads run at [`DEFERRED_PRIO`], the collector's.
+//! vectors: `iommu::device_unit`), [`MEMORY`] (the dying VMOs' pages and the pagers' notices: OMM4) and [`TEARDOWN`] (the teardown of a process none of whose
+//! threads will run one, a process that never started: OLF3). The threads run at [`DEFERRED_PRIO`], the collector's.
 //!
 //! * **An item** (`klock::workq::Item`) is part of what it is about (a static, or a record's own field) and is queued by a lock-free push: once at a time (a
 //!   second queue of an item already queued does nothing), so the queue allocates nothing and a queue is legal in **any** context, with any lock held. The worker
@@ -55,7 +55,8 @@ pub static DEVICE: Worker = Worker::new("device_worker", KIND_DEVICE);
 /// The memory worker: the pagers' deaths (OMM1, `PAGER_DEATHS`), the drain of the dying VMOs and the pagers' dirty notices (OMM4, `DRAIN_WORK` and `NOTICE_WORK`).
 /// Helpable: a call refused for room while a drain is pending runs the drain's units itself (`vmofam::help_drain`).
 pub static MEMORY: Worker = Worker::new("memory_worker", KIND_MEMORY);
-/// The teardown worker (OLF3): no unit is queued to it yet.
+/// The teardown worker (OLF3): the teardowns that are no thread's own last act (a process killed before it started, a start that lost to a kill),
+/// each an item in the process's record ([`queue_teardown`]).
 pub static TEARDOWN: Worker = Worker::new("teardown_worker", KIND_TEARDOWN);
 
 static WORKERS: [&Worker; 3] = [&DEVICE, &MEMORY, &TEARDOWN];
@@ -145,6 +146,21 @@ fn run_device_unit(_: *const Item) -> Unit {
     }
 }
 
+/// What a process's teardown item runs on the teardown worker: the teardown of the process whose id is its word.
+fn run_teardown(pid: usize) -> Unit {
+    let _ = crate::user::teardown(pid as u64);
+    Unit::Done
+}
+
+/// Leave the teardown of the process `p` (id `pid`) to the teardown worker. Only the one side that owes it calls this (`kcore::procstate::Life`: the
+/// kill of a process never started, or the start that lost to a kill), once. No allocation; legal in any context.
+pub fn queue_teardown(pid: u64, p: &ksys::Process) {
+    p.teardown_work.set_arg(pid as usize);
+    // SAFETY: the item is a field of the process's record, which leaves the table only in the teardown this item runs (nothing else tears down a
+    // process no thread of which ever ran), so it is alive and in place until the run has started.
+    unsafe { TEARDOWN.queue_record(&p.teardown_work) };
+}
+
 /// Leave work for the device worker (a destruction begun, a vector revoked, moved or retired, a refused grant): queue its item and wake the thread, or owe the
 /// wake (see the module's text). Legal in any context: no lock, no allocation.
 pub fn queue_device_unit() {
@@ -183,7 +199,17 @@ impl Worker {
 
     /// Queue `item` (once at a time) and kick the thread.
     pub fn queue(&'static self, item: &'static Item) {
-        if self.q.queue_static(item) {
+        // SAFETY: a static item lives for ever.
+        unsafe { self.queue_record(item) }
+    }
+
+    /// [`Worker::queue`] of an item that is a record's own field (a process's teardown, OLF3).
+    ///
+    /// # Safety
+    /// As [`Queue::queue`]: the item stays alive and in place until its `run` has started.
+    pub unsafe fn queue_record(&'static self, item: &Item) {
+        // SAFETY: the caller's contract is `queue`'s.
+        if unsafe { self.q.queue(item) } {
             self.queued.fetch_add(1, Ordering::Relaxed);
             let _ = self.since.compare_exchange(
                 0,
@@ -258,10 +284,29 @@ impl Worker {
         }
     }
 
+    /// Items run since boot: moves while the worker is still busy with its batch, before the completion it ends with.
+    pub fn items_run(&self) -> u64 {
+        self.ran.load(Ordering::SeqCst)
+    }
+
+    /// [`Worker::wait_completion_until`], ended also when `give_up` holds (looked at with interrupts off and no lock).
+    pub fn wait_completion_unless(
+        &'static self,
+        seen: u64,
+        deadline: u64,
+        give_up: impl Fn() -> bool,
+    ) {
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.wait_on_list(seen, deadline, give_up);
+    }
+
     /// Sleep until the worker's completions differ from `seen` (read by the caller before it looked at what it waits for), lending the worker the caller's
     /// priority, but no later than `deadline` (`thread::now_ns` time; `u64::MAX`: no bound). Called with no lock held. A completion that happened already ends the wait at once.
     pub fn wait_completion_until(&'static self, seen: u64, deadline: u64) {
-        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.wait_completion_unless(seen, deadline, || false);
+    }
+
+    fn wait_on_list(&'static self, seen: u64, deadline: u64, give_up: impl Fn() -> bool) {
         let me = thread::current();
         let prio = thread::effective_priority_of(me).unwrap_or(DEFERRED_PRIO);
         self.lift.raise(prio);
@@ -275,7 +320,7 @@ impl Worker {
         }
         // (prepare first, then the look: a completion, or a finisher that took the node, after the look finds the thread prepared)
         let _ = thread::wait_prepared(
-            || node.woken() || self.completions() != seen,
+            || node.woken() || self.completions() != seen || give_up(),
             || Registered::Yes,
             deadline,
         );
@@ -292,7 +337,9 @@ impl Worker {
 
     /// 1 while the queue is not empty or an item is running (`debug_stat` 363).
     pub fn pending(&self) -> bool {
-        self.busy.load(Ordering::SeqCst) || !self.q.is_empty()
+        // (the queue first: the worker sets `busy` before it takes the queue, so a look that finds the queue already taken finds `busy` set, or clear
+        // again with the items it ran counted)
+        !self.q.is_empty() || self.busy.load(Ordering::SeqCst)
     }
 }
 
@@ -380,7 +427,7 @@ fn worker_main(i: usize) {
         w.since.store(0, Ordering::Release);
         let mut batch = w.q.take_all();
         while batch.run_next().is_some() {
-            w.ran.fetch_add(1, Ordering::Relaxed);
+            w.ran.fetch_add(1, Ordering::Release);
             kick_owed();
             // (a batch left unfinished is waiting too: timed from here, so the bound sees a worker that a thread preempts in the middle of its work)
             if !w.q.is_empty() {
@@ -429,6 +476,7 @@ fn worker_main(i: usize) {
 /// Make the three worker threads (boot, once the scheduler runs and before the first user thread: they live as long as the kernel, so they are part of the
 /// threads' baseline the end-of-suite check compares with). Does nothing the second time.
 pub fn start() {
+    klock::workq::set_teardown_hook(run_teardown);
     let kinds = [
         BootKthread::DeviceWorker,
         BootKthread::MemoryWorker,

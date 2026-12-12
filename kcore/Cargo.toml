@@ -73,6 +73,8 @@ fault-clock-pop-aba = []
 # state without its lock (`proc_state_model`, loom, must fail)
 fault-backstop-no-drain = []
 fault-spawn-unlocked = []
+# OLF3: a never-started process's teardown pushed by the killer and by the start that lost to the kill (negative control of `proc_state_model`).
+fault-teardown-pushed-twice = []
 # OF3's negative controls (`port_model`, `channel_model`, `port_concurrency` must each fail with one): a packet taken is not removed, a taken packet's charge is not
 # credited, a reported binding stays at the head of the ready list (the others starve), a port's binders are not woken when it is touched (the waiters are not woken), and
 # a channel is WRITABLE with room for some message (the rule before OF3).

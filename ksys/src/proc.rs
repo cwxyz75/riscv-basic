@@ -279,9 +279,9 @@ pub struct ProcRoom(klock::ptab::PRoom<ProcRec>);
 /// The process table (OSP5 item 3, `klock::ptab`; OLF1: no owner-only map, the records are the shared index's). Every operation takes `&self`:
 /// an insert and a remove take the shard's `PROCS` lock, a lookup and a walk take none.
 ///
-/// **The rule of [`ProcTable::get`] and the walks:** the caller is inside an epoch read section (the kernel pins its whole section of a call with no
-/// `OBJ0`), or holds `OBJ0`, under which alone a process is removed (the teardown), for as long as it uses the reference; a host test is the one
-/// thread of control.
+/// **The rule of [`ProcTable::get`] and the walks:** the caller is inside an epoch read section for as long as it uses the reference (the kernel pins
+/// its whole section of a call with no `OBJ0`, and its every section of the object lock: a teardown takes no `OBJ0`, OLF3), or is a thread of the
+/// process, which is not torn down while it is counted; a host test is the one thread of control.
 pub struct ProcTable(Tab);
 
 impl Default for ProcTable {
@@ -464,10 +464,6 @@ pub struct ProcInner {
     pub kernel_end: Option<Handle>,
     /// The kernel's end of the channel exceptions of this process's threads are delivered on (EX2). Set with [`Process::set_exc_channel`].
     pub exc_channel: Option<Handle>,
-    /// A kill made by a destruction's cleanup (ORG1, T308) marked this never-started process and left its teardown to the outermost payer.
-    pub teardown_deferred: bool,
-    /// The next process on the deferred-teardown stack (`UserState::deferred_head`).
-    pub teardown_next: Option<u64>,
 }
 
 impl ProcInner {
@@ -496,6 +492,10 @@ pub struct Process {
     has_exc: AtomicBool,
     /// Boxed: the record is small, so that the calls that make and move one keep small frames (KT13).
     inner: ProcLock,
+    /// The process's teardown when it is not its last thread's own (OLF3): queued to the teardown worker by the one side that owes it (a kill of a
+    /// process never started, a start that lost to a kill), with the process's id in its word. It is in the body, so the queue allocates nothing; the
+    /// body leaves the table only in the teardown it runs.
+    pub teardown_work: klock::workq::Item,
 }
 
 /// A process's `PROC` lock in its box.
@@ -561,6 +561,7 @@ impl Process {
             lib: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             has_exc: AtomicBool::new(false),
             inner,
+            teardown_work: klock::workq::Item::teardown(),
         }
     }
 

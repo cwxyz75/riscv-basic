@@ -8,6 +8,7 @@
 
 use super::call::CallCx;
 use super::*;
+use crate::deferred;
 use abi::status::Status;
 use abi::Handle;
 use kcore::job::JobId;
@@ -48,6 +49,9 @@ pub(super) fn route(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
 
 // ---- process_create ----
 
+/// How long a refused `process_create` waits for one batch of the teardown worker.
+const REFUSAL_WAIT_NS: u64 = 1_000_000_000;
+
 /// `process_create(job, flags)`. A `job_kill` that ran while the process was being made (its walk may have looked at the job before the process was in
 /// it) is applied to the new process here: it is created, and killed with that kill's code.
 #[inline(never)]
@@ -55,7 +59,28 @@ fn create(cx: &mut CallCx, a: [u64; 6]) -> Reply {
     let me = cx.pid;
     // (before the charge: a kill that marked after this look, and before the charge, has already made the charge fail)
     let kills = kmem::job_heads().kills();
-    let made = pinned(|| create_pinned(cx, me, a, kills));
+    let mut made;
+    // (OLF3: the teardown of a process that never started runs on the teardown worker, so what it gives back may still be on its way when a creation is
+    // refused for it: a refusal with a teardown owed, or one run or ended since before the attempt, waits for the worker's batch, lending it this
+    // priority, and tries again. Two retries: what was queued at the first refusal is in the batch that runs or in the next one. A caller told to die
+    // does not wait)
+    let mut retries = 0u32;
+    loop {
+        let worker = &deferred::TEARDOWN;
+        let (seen, ran) = (worker.completions(), worker.items_run());
+        made = pinned(|| create_pinned(cx, me, a, kills));
+        let refused = matches!(made, Err(Status::NoMemory | Status::Quota));
+        let owed = worker.pending() || worker.completions() != seen || worker.items_run() != ran;
+        let dying = || lifecycle::killed_now().is_some();
+        if !refused || !owed || retries >= 2 || dying() {
+            break;
+        }
+        retries = retries.saturating_add(1);
+        if worker.completions() == seen {
+            let until = thread::now_ns().saturating_add(REFUSAL_WAIT_NS);
+            worker.wait_completion_unless(seen, until, dying);
+        }
+    }
     let (handle, killed) = made.map_err(|e| (e, None, None))?;
     if let Some((pid, code)) = killed {
         request_kill(pid, code);

@@ -2616,7 +2616,7 @@ pub fn pi_leaving(tid: Tid) {
     irq::off(|| kcore::donate::leaving(&KGraph::new(), tid));
 }
 
-/// A user thread has exited and its PI futexes are settled: the donations it made and received lapse. Big lock held.
+/// A user thread has exited and its PI futexes are settled: the donations it made and received lapse.
 pub fn pi_gone(tid: Tid) {
     irq::off(|| pi_op(|g, sink| kcore::donate::gone(g, tid, sink)));
 }

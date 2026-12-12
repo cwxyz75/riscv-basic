@@ -52,7 +52,7 @@ pub mod path {
     /// The FP and vector slow ways at a trap's entry and return (`fp::entry_save`'s and `return_to_user_with`'s lock branches: the save of another thread's state from the unit
     /// and the claim of the thread's own). It is the trap's work on the units, not the call's (ORG5, SCHED-SMP-SPEC (g)'s "FP trap").
     pub const FP_SLOW: u16 = SYSCALLS + 14;
-    /// A thread's end and a process's teardown, wherever they run (`lifecycle::leave`, `wake::run_deferred_teardowns`): the work of ending the process, not of the call
+    /// A thread's end and a process's teardown, wherever they run (`lifecycle::leave`): the work of ending the process, not of the call
     /// the thread was in (ORG5, (j)).
     pub const THREAD_END: u16 = SYSCALLS + 15;
     /// The payment of a call's own destructions (`wake::pay_dying`: the references of the objects it destroyed, in slices, and the owners' cleanups, run with no lock held) and the reaps
@@ -64,13 +64,13 @@ pub mod path {
     pub const DEVICE_WORKER: u16 = SYSCALLS + 17;
     /// The memory worker (`deferred::MEMORY`, OMM4): the dying VMOs' pages and the pagers' dirty notices.
     pub const MEMORY_WORKER: u16 = SYSCALLS + 18;
-    /// The teardown worker (`deferred::TEARDOWN`, OLF3): a process's teardown after its last thread.
+    /// The teardown worker (`deferred::TEARDOWN`, OLF3): the teardowns no thread of the process runs (a process killed before it started).
     pub const TEARDOWN_WORKER: u16 = SYSCALLS + 19;
     /// A route change's second half on the identity's own hart (`aia::route_work`, ODV2): an identity opened or retired by the hart that owns its file, with the one `AIA` take for `opened` or
     /// `retired` (and the source's lock inside it): the work a route change left for that hart, counted apart from the interrupt (`device_interrupt`) it ran beside.
     pub const ROUTE_WORK: u16 = SYSCALLS + 20;
-    /// A user thread's first run, from its first instruction to its first trap (`user::user_thread_main`, which holds `OBJ0` until OLF3): kept apart from
-    /// the return's tail, which takes no `OBJ0` since OLF2.
+    /// A user thread's first run, from its first instruction to its first trap (`user::user_thread_main`, which takes no `OBJ0` since OLF3): kept apart
+    /// from the return's tail.
     pub const FIRST_RUN: u16 = SYSCALLS + 21;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
