@@ -282,11 +282,18 @@ fn spawn_registered(
     let clock = p.clock;
     // (TTB3: the user part goes into the record at the insert, complete)
     let part = spawn.take_part();
-    // (the negative control of `a_thread_runs_only_after_its_record_is_complete`: the start is written after the thread is runnable)
+    // (the negative control of `a_thread_runs_only_after_its_record_is_complete`: the start of a thread that carries the test's mark in `tp` is written
+    // after the thread is runnable)
     #[cfg(feature = "fault-start-after-wake")]
-    let late = part
-        .as_ref()
-        .and_then(|p| p.try_lock().and_then(|mut t| t.start.take()));
+    let late = part.as_ref().and_then(|p| {
+        p.try_lock().and_then(|mut t| {
+            if t.start.is_some_and(|s| s.tp >> 48 == 0x5742) {
+                t.start.take()
+            } else {
+                None
+            }
+        })
+    });
     let tid = thread::spawn_prepared(
         prepared,
         "user",
@@ -297,12 +304,14 @@ fn spawn_registered(
         (clock, part),
     );
     #[cfg(feature = "fault-start-after-wake")]
-    {
+    if late.is_some() {
         let began = crate::timer::now_ns();
         while crate::timer::now_ns().saturating_sub(began) < 200_000 {
             core::hint::spin_loop();
         }
-        us.shared.with_thread(tid, |t| t.start = late);
+        if late.is_some() {
+            us.shared.with_thread(tid, |t| t.start = late);
+        }
     }
     us.shared.clocks.thread_started(clock); // (OF2: how many threads can run the process's clock at once, for its alarm's arming)
     ksys::thread_registered_locked(us, tid, spawn, Some((p, g)));

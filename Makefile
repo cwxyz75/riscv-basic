@@ -113,6 +113,8 @@ OS_OMM4NOHELP_ELF := target/os-fault-omm4-no-help/$(KERNEL_TARGET)/debug/kernel
 OS_OMM4POINT_ELF := target/os-fault-omm4-point-in-drop/$(KERNEL_TARGET)/debug/kernel
 OS_NOREGWAIT_ELF := target/os-fault-registry-wait-section/$(KERNEL_TARGET)/debug/kernel
 OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
+OS_LATESTART_ELF := target/os-fault-start-after-wake/$(KERNEL_TARGET)/debug/kernel
+OS_NODRAIN_ELF := target/os-fault-backstop-no-drain/$(KERNEL_TARGET)/debug/kernel
 OS_AIAREADLOCKED_ELF := target/os-fault-aia-read-locked/$(KERNEL_TARGET)/debug/kernel
 OS_NOBOOST_ELF := target/os-fault-no-boost/$(KERNEL_TARGET)/debug/kernel
 OS_NOTICKARM_ELF := target/os-fault-no-tick-arm/$(KERNEL_TARGET)/debug/kernel
@@ -259,6 +261,11 @@ os-models-loom-core:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test frame_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-frame-plain-store was not caught by frame_concurrency (loom)' cargo test -p kcore --release --features fault-frame-plain-store --test frame_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test quiesce_concurrency --target-dir target/loom
+	# OLF1: the exact backstop with a per-hart stock, and the process state words (start against kill, spawn against the last thread's end), with their negative controls
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test backstop_concurrency --test proc_state_model --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-backstop-no-drain was not caught by backstop_concurrency (loom)' cargo test -p kcore --release --features fault-backstop-no-drain --test backstop_concurrency --target-dir target/neg-loom
+	@scripts/neg_control.sh 'fault-backstop-no-drain was not caught by backstop_model' cargo test -p kcore --features fault-backstop-no-drain --test backstop_model --target-dir target/neg-backstop
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-spawn-unlocked was not caught by proc_state_model (loom)' cargo test -p kcore --release --features fault-spawn-unlocked --test proc_state_model --target-dir target/neg-loom
 	# ODV2: a vector's notice and acknowledgement as one take of the object's lock each (D5), and its negative control (the three steps of a notice in three takes)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test iovec_notice_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-notice-split-takes was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-notice-split-takes --test iovec_notice_loom --target-dir target/neg-loom
@@ -830,6 +837,12 @@ os-boot-test-smp-neg: kernel os-interactive
 	# ORG4 (review): the full path's sleeps (`sleep_on_object`, `port_block`) take the section again: the first waits of the suite's threads then take `OBJ0` on `OBJECT_WAIT` and `PORT_WAIT_MANY`
 	cd kernel && cargo build --features fault-registry-wait-section --target-dir ../target/os-fault-registry-wait-section
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGWAIT_ELF) registry_calls_take_no_global_lock
+	# OLF1: a thread's start written into its record after the thread is runnable: the kernel stops in the first run of a thread of `a_thread_runs_only_after_its_record_is_complete`
+	cd kernel && cargo build --features fault-start-after-wake --target-dir ../target/os-fault-start-after-wake
+	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "a thread start in the record" $(OS_LATESTART_ELF)
+	# OLF1: a backstop that refuses without taking the other harts' stock back: the process and thread backstops are not exact
+	cd kernel && cargo build --features fault-backstop-no-drain --target-dir ../target/os-fault-backstop-no-drain
+	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODRAIN_ELF) the_process_backstop_is_exact_with_stock_on_other_harts
 	# ODV1: the device unit run at the tail of a call again (`cow_sync`): the takes of `AIA` and `IOMMU` rise on `channel_write`, `channel_read` and `vmo_read` beside the churn of domains and vectors
 	cd kernel && cargo build --features fault-deferred-on-tail --target-dir ../target/os-fault-deferred
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODEFERRED_ELF) device_teardown_is_off_other_calls

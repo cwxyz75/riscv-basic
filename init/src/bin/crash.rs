@@ -205,6 +205,14 @@ pub fn app_main() -> i32 {
                 99
             })
         }
+        160..=167 => {
+            // OLF1 (P5): the only thread ends after a short spin whose length the mode varies, as its parent spawns into the process
+            for _ in 0..(rt::start_arg() - 160) * 2000 {
+                core::hint::spin_loop();
+            }
+            rt::sys::thread_exit(0);
+        }
+        168 => rt::sys::thread_exit(0),
         16 => {
             // block forever in a wait (only a kill ends this)
             rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::USER_MASK, u64::MAX);
