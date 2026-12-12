@@ -49,7 +49,8 @@ harness fails a `k` boot that lacks a Kernel test or ran a System test.
 | Target | What |
 |---|---|
 | `make os-boot-test-smoke-a`, `-b`, `-c` | one shard of the whole suite at four harts (`os-boot-test-smoke`: all three, one after the other) |
-| `make os-ktest-small` | the kernel-only boot at one and two harts, without the tests marked `slow` |
+| `make os-ktest-small` | the kernel-only boot at one hart under `aslr=off`, without the tests marked `slow` (and `kaslr_check.py`) |
+| `make os-ktest-2` | the kernel-only boot at two harts with every counter started 16 below 2^32 (AB3), without the tests marked `slow` (CI: the second step of the job `kernel (ktest 4 harts, swap)`) |
 | `make os-ktest-4` | the kernel-only boot at four harts, every Kernel test |
 | `make os-ktest-release` | the kernel-only boot of the optimised build at four harts (CI: the job `kernel (ktest release)`; `os-ktest-release-content` is its own job, `kernel (ktest release content)`, since the two in one job took over 10 minutes, 2026-12-03) |
 | `scripts/check_ecall.py DIR [--self-test]` | AB7: no embedded user program has an `ecall` instruction (every call goes through `libsys`); only `crash` is exempt (its AB8 test makes a call from outside the library on purpose); run by `os-ktest-release-content` |
