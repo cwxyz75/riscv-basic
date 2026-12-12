@@ -377,7 +377,7 @@ fn lazy_of(bits: u64, clean: u64, dirty: u64) -> kcore::fp::Lazy {
 /// Save what the user left dirty in the FP and vector units without the big lock, when this hart's claim names the running thread (so its
 /// registers are in the unit and its saved copy is at a known address): the trap paths that take no lock (L12b, L12c) use it so that a thread
 /// whose compiled code touches vector registers (the whole user build is RVA23U64) still gets the quiet path. Returns false if state is
-/// dirty that it could not save: the caller takes the full path, whose `trap_entry` saves under the lock.
+/// dirty that it could not save: the caller takes the full path, whose `entry_save` saves under the thread's lock.
 pub fn light_save(frame: &mut TrapFrame) -> bool {
     use core::sync::atomic::Ordering::Acquire;
     if frame.sstatus & (1 << 8) != 0 {
@@ -807,6 +807,9 @@ pub fn thread_gone(tid: u64) {
     // (the lock-free return's copies go before the boxes do)
     crate::thread::set_fp_bufs(tid, [0, 0]);
     crate::thread::KERNEL_PARTS.with(tid, &mut |part| {
+        // (first: a debugger's write or read holds this lock alone, and one that comes after this hold finds the thread gone, so that it makes no
+        // record, charge or retain that nothing would give back)
+        part.lock().regs_gone = true;
         // (a claim must not outlive the state it names: `retire` drops it and takes the registers in one hold)
         let regs = kcore::fp::retire(&FpCells, &FpOf(part), tid);
         let vregs = kcore::fp::retire(&VecCells, &VecOf(part), tid);

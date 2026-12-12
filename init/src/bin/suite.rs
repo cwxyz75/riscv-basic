@@ -1297,7 +1297,7 @@ static OLF2_PONG: AtomicU32 = AtomicU32::new(0);
 static OLF2_REQ: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 static OLF2_PI: AtomicU64 = AtomicU64::new(0);
 static OLF2_ERR: AtomicU32 = AtomicU32::new(0);
-const OLF2_WAITS: u32 = 500;
+const OLF2_WAITS: u32 = 1000;
 const OLF2_PI_ROUNDS: u32 = 100;
 
 /// Wait, on a private futex, until `word` is at least `want`.
@@ -1383,7 +1383,12 @@ fn private_futex_calls_take_no_global_lock() -> Outcome {
         ("futex_unlock_pi", nr::FUTEX_UNLOCK_PI),
         ("futex_requeue", nr::FUTEX_REQUEUE),
     ];
-    let entered = [nr::FUTEX_LOCK_PI, nr::FUTEX_UNLOCK_PI, nr::FUTEX_REQUEUE];
+    let entered = [
+        nr::FUTEX_WAIT,
+        nr::FUTEX_LOCK_PI,
+        nr::FUTEX_UNLOCK_PI,
+        nr::FUTEX_REQUEUE,
+    ];
     OLF2_ERR.store(0, Ordering::SeqCst);
     paths_take_no_global_lock(
         "private_futex_calls_take_no_global_lock",

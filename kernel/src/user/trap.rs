@@ -61,8 +61,8 @@ fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
 
 /// KSC2 (K6): this hart is about to return to user mode with the calling thread, of process `pid` whose address-space cell is `cell` (`None`: no such
 /// process). Publish the process (`cur_pid`) and its cell (`cur_as`, which the quiet paths read the attention word through), read the process's attention
-/// word and keep it as `attention_seen`, **before** the caller reads the process's marks (`kcore::attention::enter` has the protocol and its rules). Under
-/// the object lock, on the hart the thread will return on: a thread that slept after this (a parked one) publishes again where it wakes.
+/// word and keep it as `attention_seen`, **before** the caller reads the process's marks (`kcore::attention::enter` has the protocol and its rules). With
+/// interrupts off and no lock needed (OLF2), on the hart the thread will return on: a thread that slept after this (a parked one) publishes again where it wakes.
 pub(super) fn publish_running(
     pid: u64,
     cell: Option<(
@@ -153,7 +153,7 @@ pub(super) fn running_growth() -> Option<&'static kcore::handle::Growth> {
 /// names the thread's process: a switch clears it), so the value of the process's attention word the hart saw then is the thread's own; if the word has
 /// not moved since, nothing was marked (no kill, stop or suspend) and the marks this hart read then were clear, no thread has register writes left for
 /// it, and the thread's own record (`thread::user_binding`) gives its space, tag and token: `activate_quick`. Anything else (a mark, a thread switched
-/// since, a tag of an older generation, a thread's first return) takes the slow way below, which reads the process under the object lock.
+/// since, a tag of an older generation, a thread's first return) takes the slow way below, which reads the process in an epoch read section, with no lock (OLF2).
 pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
     if activate_quick((0, 0)) {
         return;
@@ -195,8 +195,8 @@ pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce
     crate::deferred::kick_owed();
     thread::preempt_point();
     if !activate_quick(before) {
-        // (the slow way's section end delivers its wakes after the preemption point above: a hand-off designated to this hart is taken here, and the
-        // thread that comes back goes the slow way again, bounded by the wakes each section makes; OSP7 re-review)
+        // (a wake or a tick may have asked for a switch after the preemption point above: it is taken here, and the thread that comes back goes the
+        // slow way again; OSP7 re-review)
         loop {
             SLOW_RETURNS.fetch_add(1, Ordering::Relaxed);
             activate_current_slow(frame);
@@ -210,7 +210,7 @@ pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce
     crate::census::set_path(tagged);
 }
 
-/// The returns to user mode that took `activate_current`'s slow way (the object lock), since boot: `debug_stat` 344.
+/// The returns to user mode that took `activate_current`'s slow way, since boot: `debug_stat` 344.
 pub static SLOW_RETURNS: AtomicU64 = AtomicU64::new(0);
 
 /// The `futex_wait`s that slept on the quiet path (`futex_wait_quiet` got as far as the sleep) since boot: `debug_stat` 358 (TTB3: the suite's

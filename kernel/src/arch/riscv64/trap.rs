@@ -726,12 +726,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::fp::entry_save(frame);
         trap_body(frame);
         crate::deferred::kick_owed();
-        if crate::thread::need_resched_pending()
-            || crate::heap::needs_service()
-            || !crate::user::return_to_user_is_quiet(None)
-        {
-            crate::user::return_tail(frame);
-        }
+        crate::user::return_tail(frame);
     } else {
         // (a trap from kernel mode: the pair until ODL1)
         crate::bkl::lock();

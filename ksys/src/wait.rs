@@ -315,7 +315,7 @@ pub struct FutexWord {
 
 /// First half of `futex_wait(addr, expected, deadline, flags, bitset)` (the big kernel lock held, and the memory locks, which are let go before the second
 /// half): validate the arguments and translate the word, committing a lazily backed page, so that the word is in a frame. The frame cannot
-/// go while the big lock is held (every unmap, decommit and teardown takes it), which is what keeps it from the second half's read.
+/// go while the caller holds its space's `AS` (and, for a shared futex, the object lock), which is what keeps it for the second half's read.
 pub fn futex_wait_resolve<M: PhysMem>(
     us: &Shared,
     spaces: &mut crate::Spaces,
@@ -520,7 +520,7 @@ pub fn futex_pi_word_present<M: PhysMem>(
 /// page must be mapped and user-writable now, and `addr` must still name the futex (a private one is the process and the address; a shared one is the VMO
 /// and the offset of the mapping there now). Nothing is committed, no copy-on-write is broken and no pager need is raised: a thread on its way out of the
 /// call does not make pages. `None` for anything else, and the waiter's give-up clears no bit then (`PiFutexes::cancel`). The caller holds `me`'s space
-/// (`spaces`) and the big kernel lock, so the frame stays.
+/// (`spaces`: its `AS`, and for a shared futex the object lock too), so the frame stays.
 pub fn futex_pi_peek<M: PhysMem>(
     spaces: &crate::Spaces,
     mm: &kcore::Mm<M>,

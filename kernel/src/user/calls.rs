@@ -1956,9 +1956,10 @@ fn copy_state_in(me: u64, buf: u64, len: usize) -> Result<alloc::vec::Vec<u8>, S
     kcore::usercopy::copy_from_user_in(&mut *own, &mut mem, buf, len)
 }
 
-/// The write's check (P16): the target is stopped and parked at the return to user mode, under its lock.
+/// The write's check (P16): the target is stopped and parked at the return to user mode, and is not on its way out (a killed thread's marks stay up
+/// while it leaves), under its lock.
 fn writable(t: &ksys::Locked<'_>) -> Result<(), Status> {
-    if t.suspend().is_some_and(|s| s.stopped() && s.parked()) {
+    if !t.regs_gone && t.suspend().is_some_and(|s| s.stopped() && s.parked()) {
         Ok(())
     } else {
         Err(Status::BadState)
@@ -2068,7 +2069,7 @@ fn general_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
 
 /// A read's check: the target is still stopped, under its lock.
 fn readable(t: &ksys::Locked<'_>) -> Result<(), Status> {
-    if t.suspend().is_some_and(|s| s.stopped()) {
+    if !t.regs_gone && t.suspend().is_some_and(|s| s.stopped()) {
         Ok(())
     } else {
         Err(Status::BadState)

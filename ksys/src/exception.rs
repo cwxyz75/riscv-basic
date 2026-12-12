@@ -157,6 +157,7 @@ fn send_offer(
     let Some(Some((taken, serial))) = taken else {
         return false;
     };
+    let job = taken.job;
     match send_from_room(us, jobs, chan, (pid, tid), (f, l, serial), taken) {
         // (the room's exception object is the message's now, and its charge with it, and the slot's buffers: the room is made whole again when this
         // exception is resolved or its object goes, `room_refill`; what is left of it serves a NEXT)
@@ -164,30 +165,31 @@ fn send_offer(
         // (a refused send: the pending exception is taken back, and what was taken goes back into the room)
         Err((slot, ticket)) => {
             us.shared.with_thread(tid, |t| t.exc_pending = None);
-            room_give_back(us, jobs, tid, slot, ticket);
+            room_give_back(us, jobs, (tid, job), slot, ticket);
             false
         }
     }
 }
 
-/// Put back the slot and the paid object a refused send did not use. A room that has been filled up meanwhile (a refill), or a thread with none, does
-/// not take them: the buffers are freed and the object's charge given back.
+/// Put back the slot and the paid object a refused send did not use. A room that has been filled up meanwhile (a refill), or a thread with none (it
+/// ended, or a cover's rollback took the room), does not take them: the buffers are freed and the object's charge given back to `job`, the job the
+/// room they came from was charged to.
 fn room_give_back(
     us: &mut ProcCx<'_>,
     jobs: &mut dyn JobsAt,
-    tid: Tid,
+    (tid, job): (Tid, JobId),
     slot: Option<Slot>,
     ticket: Option<kcore::object::SlotTicket>,
 ) {
     let mut slot = slot;
     let mut ticket = ticket;
-    let job = us.shared.with_thread(tid, |t| {
-        let room = t.exc_room.as_deref_mut()?;
-        room_push_slot(room, &mut slot);
-        room_push_paid(room, &mut ticket);
-        Some(room.job)
+    us.shared.with_thread(tid, |t| {
+        if let Some(room) = t.exc_room.as_deref_mut() {
+            room_push_slot(room, &mut slot);
+            room_push_paid(room, &mut ticket);
+        }
     });
-    if let (Some(t), Some(job)) = (ticket, job.flatten()) {
+    if let Some(t) = ticket {
         unpay_object(&mut us.objs(), jobs, job, t);
     }
     drop(slot); // (freed with no lock held)
@@ -573,10 +575,14 @@ pub fn room_install(
         });
     }
     let mut room = Some(room);
-    us.shared.with_thread(tid, |t| {
+    let mut stray = None;
+    let shared = us.shared;
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
+    shared.with_thread(tid, |t| {
         if let Some(o) = new_obj {
-            if t.obj.is_none() {
-                t.obj = Some(o);
+            if !adopt(objs, t, o) {
+                // (another maker gave the thread its object first: the handle made here names one nobody else will see)
+                stray = room.as_mut().and_then(|r| r.th.take());
             }
         }
         // (a second room can be there: the thread's own delivery makes one when it has none, beside a cover under `OBJ0`. The deeper one stays)
@@ -588,7 +594,62 @@ pub fn room_install(
             _ => room = core::mem::replace(&mut t.exc_room, room.take()),
         }
     });
+    if let Some(h) = stray {
+        let _ = shared.ktable.with_table_mut(|t| t.close(objs, h));
+        give_handle(us, tid);
+    }
     room
+}
+
+/// Thread `t`'s object is `o`, made now, unless it has a living one already (one object per thread: its signals and its handles name the same one).
+/// Whether `o` is the thread's object. The thread's lock is held.
+fn adopt(objs: &mut ipc::Kobjs, t: &mut crate::part::Locked<'_>, o: ObjId) -> bool {
+    if t.obj.is_none_or(|have| !objs.is_alive(have)) {
+        t.obj = Some(o);
+    }
+    t.obj == Some(o)
+}
+
+/// A new kernel handle to the living object `o`, with a reference of its own.
+fn handle_to(
+    objs: &mut ipc::Kobjs,
+    ktable: &mut kcore::handle::HandleTable,
+    o: ObjId,
+) -> Option<Handle> {
+    if !objs.retain(o) {
+        return None;
+    }
+    match ktable.insert(objs, o, Rights::THREAD) {
+        Ok(h) => Some(h),
+        Err(_) => {
+            objs.release(o);
+            None
+        }
+    }
+}
+
+/// Thread `tid`'s room, if it has no handle, gets one to the object the thread has (best effort). A frame of its own (KT13).
+#[inline(never)]
+fn give_handle(us: &mut ProcCx<'_>, tid: Tid) {
+    let shared = us.shared;
+    let Some(Some(o)) = shared.with_thread(tid, |t| {
+        t.exc_room.as_deref().filter(|r| r.th.is_none())?;
+        t.obj
+    }) else {
+        return;
+    };
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
+    let mut handle = shared.ktable.with_table_mut(|t| handle_to(objs, t, o));
+    shared.with_thread(tid, |t| {
+        if let Some(room) = t.exc_room.as_deref_mut() {
+            if room.th.is_none() {
+                room.th = handle.take();
+            }
+        }
+    });
+    if let Some(h) = handle {
+        let _ = shared.ktable.with_table_mut(|t| t.close(objs, h));
+    }
 }
 
 /// Give back everything a room holds (its thread ends, or the call that made it is undone): the promises and the charges of the objects it still
@@ -724,18 +785,7 @@ fn new_handle(
     let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
     match tobj.filter(|&o| objs.is_alive(o)) {
         // (the thread has an object, made since the room was installed: the kernel's handle is to it, never to a second one)
-        Some(o) => {
-            if !objs.retain(o) {
-                return None;
-            }
-            match ktable.insert(objs, o, Rights::THREAD) {
-                Ok(h) => Some((h, None)),
-                Err(_) => {
-                    objs.release(o);
-                    None
-                }
-            }
-        }
+        Some(o) => handle_to(objs, ktable, o).map(|h| (h, None)),
         // (it has none: one is made now, charged as any)
         None => {
             let (h, o) = ipc::thread_object_create_in(
@@ -767,10 +817,13 @@ fn refill_handle(us: &mut ProcCx<'_>, jobs: &mut dyn JobsAt, tid: Tid) {
         return;
     };
     let mut handle = Some(h);
+    let mut lost = false;
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
     shared.with_thread(tid, |t| {
         if let Some(o) = new_obj {
-            if t.obj.is_none() {
-                t.obj = Some(o);
+            if !adopt(objs, t, o) {
+                lost = true;
+                return;
             }
         }
         if let Some(room) = t.exc_room.as_deref_mut() {
@@ -780,8 +833,10 @@ fn refill_handle(us: &mut ProcCx<'_>, jobs: &mut dyn JobsAt, tid: Tid) {
         }
     });
     if let Some(h) = handle {
-        let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
         let _ = shared.ktable.with_table_mut(|t| t.close(objs, h));
+    }
+    if lost {
+        give_handle(us, tid);
     }
 }
 

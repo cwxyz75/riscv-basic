@@ -18,7 +18,7 @@
 //!   state returns with the unit off.
 //!
 //! Tokens are unique and never reused, so a stale hart (the thread ran elsewhere and changed its
-//! state in between) always reloads. The model runs under the big kernel lock; the kernel's lock-free paths (claims, `kernel/src/arch/riscv64/fp.rs`) only skip a load or save this model would have done as a no-op or do the save into the same buffer.
+//! state in between) always reloads. The model's steps run under the thread's `THREAD` lock (OLF2); the kernel's lock-free paths (claims, `kernel/src/arch/riscv64/fp.rs`) only skip a load or save this model would have done as a no-op or do the save into the same buffer.
 //!
 //! **The claim decides (OSP4 part 3).** The kernel's return to user mode loads unless this hart's **claim** names the thread ([`FpHart::return_claimed`]):
 //! a claim is set by the save or load that put the thread's latest state in the hart's registers and cleared on every other hart then ([`claim`],

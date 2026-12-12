@@ -45,6 +45,9 @@ pub struct UThread {
     pub exc_pending: Option<u64>,
     /// Asleep in the park at the return to user mode, so that a suspend that finds it there knows it is not blocked in a call.
     pub parked: bool,
+    /// The thread is leaving and its FP and vector records have been taken for good (`fp::thread_gone`): no `thread_write_state` may make one again,
+    /// and `thread_read_state` answers nothing (OLF2: the two hold only this lock between them).
+    pub regs_gone: bool,
     /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257).
     pub exc_room: Option<FBox<crate::exception::ExcRoom>>,
     /// What the thread starts with (OLF1): written by its spawner before the record is published, taken by the thread at its first run.

@@ -266,7 +266,7 @@ pub(crate) fn own_pid() -> Option<u64> {
 /// hart publishes it at every return to user mode, for the thread it returns with (`trap::publish_running`), and clears it at every switch
 /// (`thread::reschedule`'s `kcore::attention::leave`), so a value that is not 0 is the running thread's own: the thread has not been switched since it
 /// was published (a trap from user mode, a fault, a call before it slept). `None` (0): the thread was switched since, or is a kernel thread; the caller
-/// asks the thread table under the object lock (`UserState::pid_of`). Read with interrupts off (the thread cannot move between the read and the use).
+/// asks the thread's own record (`own_pid`). Read with interrupts off (the thread cannot move between the read and the use).
 pub(crate) fn current_pid() -> Option<u64> {
     let was = crate::irq::save_and_disable();
     let pid = crate::percpu::this()
