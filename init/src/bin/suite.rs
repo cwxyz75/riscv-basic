@@ -1140,6 +1140,9 @@ fn process_round() -> Outcome {
     let me = ok(sys::process_self(), "process_self")?.a1 as u64;
     let q = proc_create()?;
     ok(sys::process_clone_handles(me, q), "clone our handles")?;
+    // (killed before it is closed: its table holds a copy of ours, the other thread's process among it, and theirs may hold ours: two processes that never
+    // start and hold each other are live for ever, their tables being roots)
+    ok(sys::process_kill(q, 5), "kill the clone's target")?;
     sys::handle_close(q);
     sys::handle_close(me);
     ok(sys::process_kill(p, 5), "kill the child")?;
