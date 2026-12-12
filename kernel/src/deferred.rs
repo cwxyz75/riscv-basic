@@ -61,6 +61,11 @@ pub static TEARDOWN: Worker = Worker::new("teardown_worker", KIND_TEARDOWN);
 
 static WORKERS: [&Worker; 3] = [&DEVICE, &MEMORY, &TEARDOWN];
 
+/// Some worker has an item queued or running: what it is still to free or credit is owed, not leaked (the boot's leak checks wait for it).
+pub fn any_pending() -> bool {
+    WORKERS.iter().any(|w| w.pending())
+}
+
 /// The device worker's one item (a static: it is queued by anything that leaves device work, and runs [`crate::iommu::device_unit`]).
 static DEVICE_UNIT: Item = Item::new(run_device_unit);
 
