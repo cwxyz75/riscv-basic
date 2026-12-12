@@ -537,10 +537,11 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
-      - run: make os-ktest-4-swap
+      - id: swap
+        run: make os-ktest-4-swap
       # (the two-hart kernel-only boot with the counters near 2^32: moved here from `kernel (ktest)`, which met its 10 minutes on the obj0-memory epic's smokes; TESTING.md,
-      # Budgets. It runs when the swap half failed too, so that the job says how both went)
-      - if: ${{ !cancelled() }}
+      # Budgets. It runs when the swap half failed too, so that the job says how both went, but not when the set-up before it failed)
+      - if: ${{ !cancelled() && steps.swap.conclusion != 'skipped' }}
         run: make os-ktest-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
