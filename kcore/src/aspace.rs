@@ -3833,8 +3833,11 @@ impl Vmos {
             return;
         }
         v.told = true;
-        v.notice_due = true;
-        self.notices_due = self.notices_due.saturating_add(1);
+        // (a notice still owed is owed once: the pager may look (`dirty_query`, which re-arms `told`) before the memory worker has sent it, OMM4)
+        if !v.notice_due {
+            v.notice_due = true;
+            self.notices_due = self.notices_due.saturating_add(1);
+        }
     }
 
     /// The dirty notice owed to a pager, if one is (taken: it is not owed again). `None` when none is.
@@ -3852,7 +3855,12 @@ impl Vmos {
                 break;
             }
         }
-        let (i, gen) = found?;
+        let Some((i, gen)) = found else {
+            // (no VMO owes one: the count is put right, so the family is not queued for a notice nobody owes)
+            debug_assert!(false, "a notice counted with no VMO owing it");
+            self.notices_due = 0;
+            return None;
+        };
         let id = self.id_at(i, gen);
         let v = Self::vmo_in(&mut self.slots, id)?;
         v.notice_due = false;
