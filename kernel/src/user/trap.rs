@@ -2400,7 +2400,9 @@ fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
 /// changes nothing when it is refused (SYSCALLS.md: "Nothing changes on an error"; a `vmo_read` or `vmo_write` refused part-way rereads or rewrites the same
 /// bytes), so making it again once is the call made after the room came back. A `fork` is made of them (`process_create`, `process_clone_handles`,
 /// `process_clone_region`'s SNAPSHOT charge, `process_map`, `process_start`): a `fork` right after a `munmap` of a large mapping is refused only when the
-/// memory is not there once the drain has run (the ctest `fork limit`, red smoke 48930398038).
+/// memory is not there once the drain has run (the ctest `fork limit`, red smoke 48930398038). Not in it: `pager_supply` (a refusal may come after some
+/// pages moved), the IPC calls (their room, IPC bytes, is not what a drain gives back), and `process_unmap` and `process_protect` (a region split's record
+/// only; they answer at once, as SYSCALLS.md's `handle_close` says of every call not named there).
 fn room_refusal_helps(n: usize) -> bool {
     matches!(
         n,
