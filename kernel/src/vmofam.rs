@@ -973,7 +973,7 @@ pub fn scrub_due() -> bool {
 
 /// An idle hart's scrub: a unit of the drain ([`drain_unit`]) whose sweep goes ahead whatever the count of dead places. True when more is left.
 pub fn scrub_idle() -> bool {
-    drain_unit(true) == DrainUnit::Ran
+    drain_unit(true, false) == DrainUnit::Ran
 }
 
 static DEAD_PLACES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -1231,16 +1231,16 @@ static DRAIN_UNITS: AtomicU64 = AtomicU64::new(0);
 /// back on the list if it has more. With the list empty, the scrub of the dead places takes a step (`force`: an idle hart's, which is not deferred). Run by
 /// the memory worker (`deferred::DRAIN_WORK`), by a call refused for room ([`help_drain`]) and by an idle hart's scrub (`scrub_idle`). A unit's end is a
 /// completion of the memory kind when it leaves no unit in flight (a helper sleeping for the units of other harts wakes).
-pub fn drain_unit(force: bool) -> DrainUnit {
+pub fn drain_unit(force: bool, worker: bool) -> DrainUnit {
     let was = crate::irq::save_and_disable();
-    let r = drain_unit_off(force);
+    let r = drain_unit_off(force, worker);
     crate::irq::restore(was);
     r
 }
 
-/// [`drain_unit`] with interrupts off. A frame of its own (KT13).
+/// [`drain_unit`] with interrupts off (`worker`: the memory worker's own run, which goes on to the end of the list itself). A frame of its own (KT13).
 #[inline(never)]
-fn drain_unit_off(force: bool) -> DrainUnit {
+fn drain_unit_off(force: bool, worker: bool) -> DrainUnit {
     let next = {
         let mut g = STORE.lock();
         let st = store(&mut g);
@@ -1277,16 +1277,23 @@ fn drain_unit_off(force: bool) -> DrainUnit {
         return DrainUnit::Empty;
     };
     DRAIN_UNITS.fetch_add(1, Ordering::Relaxed);
+    let done0 = kcore::aspace::DRAINS_DONE.load(Ordering::SeqCst);
     {
         let mut s = Session::local();
         s.open_cell(c, true);
         let f = s.sec();
         let _ = f.vmos.drain_dying(f.mm, f.jobs, kcore::aspace::RANGE_STEP);
     } // (the section's end puts the family back on the list if it has more, and queues the drain's work again)
-    if DRAINS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel) == 1 {
-        // (the last unit in flight: the waiters for the units of other harts wake, and the worker takes one more look, which lowers the hint when nothing is
-        // left: a helper that stopped at its goal, or a worker that found the list empty while this unit ran, leaves no hint up with nothing behind it)
+    let finished = kcore::aspace::DRAINS_DONE.load(Ordering::SeqCst) != done0;
+    let last = DRAINS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel) == 1;
+    if last && !worker {
+        // (the last unit in flight, a helper's or an idle hart's: the worker takes one more look, which lowers the hint when nothing is left, so a helper that stopped
+        // at its goal, or a worker that found the list empty while this unit ran, leaves no hint up with nothing behind it. The worker's own run goes on to the
+        // end of the list itself)
         crate::deferred::queue_drain();
+    }
+    if last || finished {
+        // (the helpers asleep for the units of other harts wake: none is left in flight, or a dying VMO is done and a goal may be met)
         crate::deferred::MEMORY.note_completion();
     }
     DrainUnit::Ran
@@ -1297,13 +1304,14 @@ pub fn drain_units() -> u64 {
     DRAIN_UNITS.load(Ordering::Relaxed)
 }
 
-/// A call refused for want of room (QUOTA or NO_MEMORY) while a drain is pending **helps it** (OMM4, amendment (e) exception 2, ODV1 1.4's contract): its goal is
-/// the count of dying VMOs queued so far (`kcore::aspace::DRAINS_QUEUED`); it runs units itself, a preemption point between two, while the list is not empty; with
-/// the list empty and units in flight on other harts (each with interrupts off, so short), it sleeps on the memory kind's completion until none is; it stops when
-/// as many dying VMOs have been drained as were queued at its refusal (`DRAINS_DONE`: the ones queued after it are not its to wait for), or when nothing is
-/// dying. No refusal and no spin. Its takes (`VMOSTORE`'s pops) are counted on the memory worker's census path. Whether it did anything (the call is then made
-/// again once). Call with no lock held, interrupts on or off.
-pub fn help_drain() -> bool {
+/// A call (or a page fault) refused for want of room (QUOTA or NO_MEMORY) while a drain is pending **helps it** (OMM4, amendment (e) exception 2, ODV1 1.4's
+/// contract): its goal is the count of dying VMOs queued so far (`kcore::aspace::DRAINS_QUEUED`); it runs units itself, a point between two (`calls::slice_point`:
+/// a preemption point, on a page fault's path a switch point, X7), while the list is not empty; with the list empty and units in flight on other harts (each
+/// with interrupts off, so short), it sleeps on the memory kind's completion until none is or a dying VMO is done; it stops when as many dying VMOs have been
+/// drained as were queued at its refusal (`DRAINS_DONE`: the ones queued after it are not its to wait for), when nothing is dying, or when `stop` says so (the
+/// caller was killed). No refusal and no spin. Its takes (`VMOSTORE`'s pops) are counted on the memory worker's census path. Whether it did anything (the
+/// call or the fault is then tried again once). Call with no lock held, interrupts on or off.
+pub fn help_drain(stop: fn() -> bool) -> bool {
     use kcore::aspace::{DRAINS_DONE, DRAINS_QUEUED, DRAIN_PENDING};
     if cfg!(feature = "fault-omm4-no-help") || !DRAIN_PENDING.load(Ordering::Acquire) {
         return false;
@@ -1311,11 +1319,11 @@ pub fn help_drain() -> bool {
     let goal = DRAINS_QUEUED.load(Ordering::SeqCst);
     let was = crate::census::enter_off(crate::census::path::MEMORY_WORKER);
     let mut helped = false;
-    while DRAINS_DONE.load(Ordering::SeqCst) < goal {
-        match drain_unit(false) {
+    while DRAINS_DONE.load(Ordering::SeqCst) < goal && !stop() {
+        match drain_unit(false, false) {
             DrainUnit::Ran => {
                 helped = true;
-                crate::irq::window();
+                crate::user::slice_point();
             }
             DrainUnit::Busy => {
                 helped = true;
@@ -1337,7 +1345,7 @@ pub fn help_drain() -> bool {
 pub fn drain_all_now() {
     let was = crate::census::enter_off(crate::census::path::MEMORY_WORKER);
     loop {
-        match drain_unit(false) {
+        match drain_unit(false, false) {
             DrainUnit::Ran => crate::irq::window(),
             DrainUnit::Busy => {
                 let seen = crate::deferred::MEMORY.completions();

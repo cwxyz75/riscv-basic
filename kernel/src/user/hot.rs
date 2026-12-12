@@ -441,8 +441,8 @@ fn finish_full(ans: &mut Answer) {
         Err(_) => finish_without_cx(ans),
     }
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
-    // completed by the device worker (IOMMU6, IOMMU7, ODV1), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`
-    // found the vector still live after a hot close. A switch it makes is seen by `tail`)
+    // completed by the device worker (IOMMU6, IOMMU7, ODV1), a dying VMO's pages and a pager's notice by the memory worker (OMM4); what is left here is the copy
+    // sync; `msi_revoke_stops_the_vector` found the vector still live after a hot close. A switch it makes is seen by `tail`)
     super::calls::cow_sync();
 }
 
@@ -470,7 +470,9 @@ fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
         moved = true;
     }
     let quiet = !moved || activate_current_quiet(cx.seen);
-    // (OMM4: a dying VMO's pages and a dirty notice are the memory worker's, queued by the section's end: neither sends a hot call down the full return)
+    // (OMM4: a dying VMO's pages and a dirty notice are the memory worker's, queued by the section's end: neither sends a hot call down the full return. A queue made
+    // with a lock held owes the worker's wake: made here, where none is; one load when nothing is owed)
+    crate::deferred::kick_owed();
     if !quiet
         || crate::percpu::owed(|_, o| o.is_pending())
         || thread::need_resched_pending()

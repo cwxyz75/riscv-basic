@@ -93,7 +93,7 @@ const DRAIN_UNITS_PER_RUN: u32 = 16;
 
 fn run_drain(_: *const Item) -> Unit {
     for _ in 0..DRAIN_UNITS_PER_RUN {
-        match crate::vmofam::drain_unit(false) {
+        match crate::vmofam::drain_unit(false, true) {
             crate::vmofam::DrainUnit::Ran => crate::irq::window(),
             // (the list is empty: units on other harts (helpers) put their families back and queue this again if they have more)
             crate::vmofam::DrainUnit::Busy | crate::vmofam::DrainUnit::Empty => return Unit::Done,
@@ -375,6 +375,8 @@ fn worker_main(i: usize) {
         // (prepare first, then look at the queue: a queue made after the look finds the thread prepared)
         thread::wait_prepared(|| !w.q.is_empty(), || Registered::Yes, u64::MAX);
         w.busy.store(true, Ordering::SeqCst);
+        // (a batch is an entry of the worker's census path: its takes are counted there anyway, and the entries say how often it ran, OMM4)
+        let _ = crate::census::enter_off(crate::census::kthread_path(w.name));
         w.since.store(0, Ordering::Release);
         let mut batch = w.q.take_all();
         while batch.run_next().is_some() {

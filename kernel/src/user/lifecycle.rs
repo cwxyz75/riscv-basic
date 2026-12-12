@@ -514,6 +514,9 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // (OMM4: a big VMO's pages go back in batches on the memory worker, whose `DRAIN_WORK` each release's section end queued: the teardown does not drain on
     // its own path, so its pages come back when the worker has drained them, as a close's do)
     teardown_vmos(&mut process);
+    if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+        crate::deferred::queue_drain();
+    }
     // 3. what the process was charged
     crate::chaos::point(crate::chaos::Point::Teardown);
     teardown_credits(pid, &process);

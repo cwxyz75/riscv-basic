@@ -17256,7 +17256,13 @@ fn drain_help_round(hogs: bool) -> Result<(Option<S>, u64, u64), Detail> {
             "a 32 MiB VMO at the job's quota",
         )?
         .a1 as u64;
-        ok(sys::vmo_commit(v, 0, HELP_PAGES * 4096), "commit it whole")?;
+        let mut at = 0;
+        while at < HELP_PAGES {
+            // (a call commits at most `MAX_COMMIT_PAGES` pages)
+            let n = (HELP_PAGES - at).min(1024);
+            ok(sys::vmo_commit(v, at * 4096, n * 4096), "commit it whole")?;
+            at += n;
+        }
         let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
         let harts = hart_count(res).max(1);
         sys::handle_close(res);
@@ -17317,30 +17323,34 @@ fn refused_commit_helps_the_drain() -> Outcome {
     Ok(())
 }
 
-/// OMM4 (owner answer 1): a close of a VMO's last reference returns before its pages are freed. A VMO of 256 MiB, committed whole, in a job of its own, is closed:
-/// the close returns with the drain still pending (`debug_stat` 376), and within one second the job's page charge has fallen by the VMO's pages (the memory
-/// worker drained it; this thread sleeps meanwhile and helps nothing).
+/// OMM4 (owner answer 1): a close of a VMO's last reference returns before its pages are freed. A VMO of 64 MiB (a quarter of the kernel-only boot's 256 MiB:
+/// the ticket's 256 MiB does not fit there), committed whole, in a job of its own, is closed: the close returns with the drain still pending (`debug_stat` 376),
+/// and within one second the job's page charge has fallen by the VMO's pages (the memory worker drained it; this thread sleeps meanwhile and helps nothing).
+/// The readings are the JOB topic's own (`job_use` would wait for the drain first).
 fn close_returns_before_the_drain() -> Outcome {
-    const PAGES: u64 = 65_536;
+    const PAGES: u64 = 16_384;
+    let pages_of = |j: u64| -> Result<u64, Detail> {
+        Ok(ok(sys::job_usage(j, R::Pages), "the JOB topic")?.a1 as u64)
+    };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let r = (|| -> Outcome {
-        let v = ok(sys::vmo_create_in(PAGES, j), "a 256 MiB VMO")?.a1 as u64;
+        let v = ok(sys::vmo_create_in(PAGES, j), "a 64 MiB VMO")?.a1 as u64;
         let mut at = 0;
         while at < PAGES {
-            let n = (PAGES - at).min(4096);
+            let n = (PAGES - at).min(1024);
             ok(sys::vmo_commit(v, at * 4096, n * 4096), "commit it")?;
             at += n;
         }
-        let before = job_use(j, R::Pages)?.0;
+        let before = pages_of(j)?;
         ensure!(before >= PAGES, "the job is charged {before} pages for it");
         sys::handle_close(v);
         let pending = sys::debug_stat(376);
         let t0 = sys::clock_get();
-        let mut now = job_use(j, R::Pages)?.0;
+        let mut now = pages_of(j)?;
         while now > before - PAGES && sys::clock_get() < t0 + 1000 {
             nap(2)?;
-            now = job_use(j, R::Pages)?.0;
+            now = pages_of(j)?;
         }
         let took = sys::clock_get() - t0;
         println!(
@@ -17349,11 +17359,11 @@ fn close_returns_before_the_drain() -> Outcome {
         ensure_eq!(
             pending,
             1,
-            "the close of a 256 MiB VMO returned with its drain still pending"
+            "the close of a 64 MiB VMO returned with its drain still pending"
         );
         ensure!(
-            now <= before - PAGES,
-            "the job's charge fell from {before} to {now} in {took} ms, not by the VMO's {PAGES} pages"
+            now <= before - PAGES && took <= 1000,
+            "the job's charge fell from {before} to {now} in {took} ms, not by the VMO's {PAGES} pages within one second"
         );
         Ok(())
     })();
@@ -18203,6 +18213,8 @@ fn a_closed_pager_vmo_leaves_no_family_behind() -> Outcome {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let settle = |want: u64| {
+        // (OMM4: the dead families' places are given back by the drain's scrub, on the memory worker)
+        let _ = memory_worker_idle(5000);
         let until = sys::clock_get() + 500;
         while sys::debug_stat(250) > want && sys::clock_get() < until {
             rt::io::nap(2);
@@ -40354,7 +40366,9 @@ fn job_kb(
 /// (used, limit) of a job's resource: a reading of the JOB topic (AC5). It first waits (bounded) for the drain of the dying VMOs to be idle (OMM4: a closed VMO's
 /// pages, and a torn-down process's, come back on the memory worker after the close or the TERMINATED, so the reading an event promised is exact once it is).
 fn job_use(j: u64, which: R) -> Result<(u64, u64), Detail> {
-    let _ = memory_worker_idle(5000);
+    if !memory_worker_idle(5000) {
+        println!("job_use: the drain of the dying VMOs was still pending after 5 s (debug_stat 376); reading the job anyway");
+    }
     let r = ok(sys::job_usage(j, which), "the JOB topic")?;
     Ok((r.a1 as u64, r.a2 as u64))
 }

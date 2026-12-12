@@ -661,6 +661,8 @@ fn put_need_back(pager: Option<kcore::aspace::PagerNeed>) {
 /// The thread (its id plus one, 0: none) whose next `vmo_commit` answers NO_MEMORY before it does anything (`debug_stat` 375, test kernels: the suite's
 /// `memory_calls_take_no_obj0` sees the call's reclaim pass and retry land on the census path `reclaim_pass`).
 static COMMIT_NO_MEMORY: AtomicU64 = AtomicU64::new(0);
+/// The thread (plus one) whose `vmo_commit` the forced refusal of `debug_stat` 375 refused last: its refusal does not help the drain (`help_after_refusal`).
+static FORCED_REFUSAL: AtomicU64 = AtomicU64::new(0);
 
 /// `vmo_commit` (T215, OMM3): the handle looked up with no lock, the zeroing of up to `MAX_COMMIT_PAGES` pages under the memory locks only.
 #[inline(never)]
@@ -675,6 +677,10 @@ fn vmo_commit_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
             )
             .is_ok()
     {
+        FORCED_REFUSAL.store(
+            (thread::current() as u64).wrapping_add(1),
+            Ordering::Relaxed,
+        );
         return fail(Status::NoMemory);
     }
     // (the right it needs depends on the VMO's kind, which the store knows: checked under the memory locks, `ksys::commit_right`)
@@ -1506,6 +1512,9 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         // (T317, OMM4: the notice a store to a clean page of a pager's VMO owes the pager is the memory worker's, queued by the section's end: nothing here)
         r
     };
+    // (OMM4: the section's end queued the memory worker's item (a notice, a drain) with the `AS` lock held, so its wake is owed: made here, where no lock is held;
+    // one load when nothing is owed. The quiet return makes no other point where it would be)
+    crate::deferred::kick_owed();
     // (T335 slice E, OD285) what this thread owes before it runs on is its own, read after `AS` is let go: its space's flush is done just above, and a
     // copy this fault logged is synced by this thread alone, on the full return (the walk takes the big lock and can switch threads). No global flag,
     // and nothing another hart does can add to it.
@@ -1655,7 +1664,10 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     // thread keeps running on whichever hart after a sleep, but the reference is also read after a sleep, on whichever hart (the word, in `quiet_sleep`'s `ready` and `cell.attention()`): the cell lives while this thread does.
     let cell = unsafe { &*cell };
     let who = thread::current() as u64;
-    let w = match futex_wait_enter(cell, a, pid, who) {
+    let entered = futex_wait_enter(cell, a, pid, who);
+    // (OMM4: a memory section of the key's resolution ended under the `AS` lock may have queued the memory worker's item with its wake owed: made here, no lock held)
+    crate::deferred::kick_owed();
+    let w = match entered {
         QuietEnter::Fallback => return false,
         QuietEnter::Done(status) => {
             reply(frame, fail(status));
@@ -1914,9 +1926,17 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 #[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
 fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, bool) {
-    let (mut ok, mut need, miss) = resolve_user_fault_once(va, access);
+    let (mut ok, mut need, mut miss) = resolve_user_fault_once(va, access);
     if let Miss::Fenced = miss {
         return (false, need, true);
+    }
+    // (OMM4, owner answer 1: a page refused for want of room while a drain of dying VMOs is pending (a VMO this thread closed holds its pages and their charge
+    // until the memory worker gives them back) helps the drain, with switch points between its units (X7), and is tried once more)
+    if matches!(miss, Miss::NoMemory | Miss::Quota) && crate::vmofam::help_drain(help_stop) {
+        (ok, need, miss) = resolve_user_fault_once(va, access);
+        if let Miss::Fenced = miss {
+            return (false, need, true);
+        }
     }
     let mut no_memory = miss == Miss::NoMemory;
     // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held: the fault's path holds
@@ -1952,6 +1972,11 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
     (ok, need, false)
 }
 
+/// A help to the drain (a refused call's or a fault's) stops for a thread that was killed (its process's end is published with no lock, ORG4).
+fn help_stop() -> bool {
+    super::lifecycle::killed_now().is_some()
+}
+
 /// Why `resolve_user_fault_once` did not resolve a fault, where the caller acts on it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Miss {
@@ -1959,6 +1984,8 @@ enum Miss {
     Other,
     /// No memory: a reclaim pass, or swap, and the fault is tried again.
     NoMemory,
+    /// The VMO's job is at a limit (QUOTA, OD188): with a drain pending, the fault helps it and is tried again once (OMM4).
+    Quota,
     /// A walk over the page's VMO's mappings holds it off (`FaultError::Fenced`, T335 C): the thread sleeps until a walk has ended since the value of
     /// `WALKS_ENDED` here (read under the family's lock when the fault was refused), then the instruction is tried again.
     /// (The fence's need is the try's need.)
@@ -2033,6 +2060,7 @@ fn resolve_user_fault_once(
             }
             let miss = match &r {
                 Err(kcore::aspace::FaultError::NoMemory) => Miss::NoMemory,
+                Err(kcore::aspace::FaultError::Quota) => Miss::Quota,
                 Err(kcore::aspace::FaultError::Fenced) => Miss::Fenced,
                 _ => Miss::Other,
             };
@@ -2382,7 +2410,11 @@ fn help_after_refusal(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> 
         || n == nr::VMO_CREATE
         || n == nr::VMO_CREATE_DMA_IN
         || is_creating(n);
-    room_call && crate::vmofam::help_drain()
+    // (the test kernels' forced refusal of `vmo_commit`, `debug_stat` 375, is for the reclaim pass and its retry: no help, which would make the retry succeed first)
+    if FORCED_REFUSAL.swap(0, Ordering::Relaxed) == (thread::current() as u64).wrapping_add(1) {
+        return false;
+    }
+    room_call && crate::vmofam::help_drain(help_stop)
 }
 
 /// The call was refused for the machine's limit (OD153): run one reclaim pass sized from the request and say whether it dropped any page, so that the
@@ -2777,7 +2809,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         // (`debug_stat`: the handle check and the selectors that are atomics, the registry's, the collector's, the lock census's; the others keep their owners'
         // sections)
         nr::DEBUG_STAT => {
-            matches!(a[1], 164 | 216..=218 | 300 | 310..=318 | 320..=334 | 347..=353 | 366 | 367 | 375)
+            matches!(a[1], 164 | 216..=218 | 300 | 310..=318 | 320..=334 | 347..=353 | 366 | 367 | 375..=378)
         }
         // (a LARGE VMO is `syscall_special`'s, over the call's context: `mem_route`, OMM3)
         nr::VMO_CREATE => a[2] & abi::vmo_flags::LARGE == 0,
