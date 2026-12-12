@@ -241,7 +241,7 @@ fn process<M: PhysMem, X: Machine>(p: &ipc::ProcessObj, c: &InfoCtx<'_, M, X>, w
         matches!(
             r.state(),
             crate::ProcState::Created | crate::ProcState::Starting
-        )
+        ) || (r.state() == crate::ProcState::Dead && r.entry() == 0)
     }) {
         info::state::NEW
     } else {

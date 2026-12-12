@@ -63,3 +63,23 @@ fn a_reservation_beside_a_refill_is_not_refused_below_the_limit() {
         assert!(!b.reserve(1, 32));
     });
 }
+
+/// The window between a drain's emptying of a stock and its subtraction (OLF1 review): with two units free and two harts asking, neither is refused,
+/// although each may drain the stock the other is about to need.
+#[test]
+fn a_reservation_beside_a_drain_is_not_refused_below_the_limit() {
+    explore(|| {
+        // (72 over three harts: a refill of three; 70 units are out on hart 2 with two stocked there)
+        let b = Arc::new(Backstop::new(3, 3));
+        for _ in 0..70 {
+            assert!(b.reserve(2, 72));
+        }
+        assert_eq!((b.reserved(), b.stocked()), (72, 2));
+        let other = {
+            let b = b.clone();
+            thread::spawn(move || b.reserve(1, 72))
+        };
+        let here = b.reserve(0, 72);
+        assert!(other.join().unwrap() && here, "refused below the limit");
+    });
+}

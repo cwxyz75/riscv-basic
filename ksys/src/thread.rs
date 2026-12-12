@@ -594,6 +594,11 @@ fn spawn_checks(
     w: &[u64; 7],
 ) -> Result<(JobId, StackLens, Option<u64>), Status> {
     let (target, inner) = target.ok_or(Status::BadState)?;
+    // (OLF1: the record was found before its `PROC` was taken. A teardown marks `Dead` under `PROC` before it takes the record out, so a target that is
+    // not `Dead` here keeps its space while the lock is held; a `Dead` one may have none left to look up)
+    if target.state() == crate::ProcState::Dead {
+        return Err(Status::BadState);
+    }
     let space = spaces.get(tpid);
     jobs.at(|j| spawn_valid((target, space), j, w))?;
     if !us.reserve_thread_slot() {
@@ -987,7 +992,7 @@ pub fn process_start_sections<M: PhysMem>(
     let mut cx = us.proc_cx();
     if let Some(p) = cx.shared.procs.get(&spawn.pid) {
         let _g = p.lock();
-        process_start_commit(&mut cx, mem.ledger(), p, &mut spawn)?;
+        process_start_commit(&mut cx, mem.ledger(), (me, &rec), p, &mut spawn)?;
     }
     Ok(spawn)
 }
@@ -1047,7 +1052,7 @@ pub fn process_start<M: PhysMem>(
         target.aspace.life().start_undo();
         return Err(Status::NoMemory);
     }
-    start_checked(us, spaces, mem, map, (me, tpid), a).inspect_err(|_| {
+    start_checked(us, spaces, mem, map, tpid, a).inspect_err(|_| {
         us.release_thread_slot();
         target.aspace.life().start_undo();
     })
@@ -1066,6 +1071,7 @@ pub fn process_start_reserve(target: &Process) -> Result<(), Status> {
 pub fn process_start_commit(
     us: &mut ProcCx<'_>,
     jobs: &mut dyn JobsAt,
+    (me, rec): (u64, &StartRecord),
     target: &Process,
     spawn: &mut Spawn,
 ) -> Result<(), Status> {
@@ -1080,8 +1086,12 @@ pub fn process_start_commit(
     };
     target.set_start(spawn.word(31), spawn.word(9), lib);
     if target.aspace.life().start_commit() {
+        // (only now: a start that lost to a kill leaves the caller's handle with the caller, SYSCALLS.md "on any error nothing changes")
+        move_bootstrap(us, (me, target), &rec.a);
         return Ok(());
     }
+    // (and the never-started process reports NEW until it is ENDED)
+    target.set_start(0, 0, crate::LibRange::default());
     process_start_abandon(us, jobs, target, spawn);
     Err(Status::BadState)
 }
@@ -1107,11 +1117,11 @@ fn start_checked<M: PhysMem>(
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
-    (me, tpid): (u64, u64),
+    tpid: u64,
     a: &[u64; 6],
 ) -> Result<Spawn, Status> {
     let (tjob, pieces) = start_pieces(us, spaces, mem, tpid, a)?;
-    start_rest(us, spaces, mem, map, (me, tpid, tjob), a, pieces)
+    start_rest(us, spaces, mem, map, (tpid, tjob), a, pieces)
 }
 
 /// `start_checked`'s first half: the first thread's record, start and register image are made before anything changes (KT9), its charge is made, and the
@@ -1156,7 +1166,7 @@ fn start_pieces<M: PhysMem>(
     Ok((tjob, (image, room)))
 }
 
-/// `process_start` once the thread is charged: the library (`start_lib`), the commit (`start_commit`) and the first thread's start.
+/// `process_start` once the thread is charged: the library (`start_lib`) and the first thread's start.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)] // (the call's state, its locks and its record: one frame, KT13)
 fn start_rest<M: PhysMem>(
@@ -1164,7 +1174,7 @@ fn start_rest<M: PhysMem>(
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
-    (me, tpid, tjob): (u64, u64, JobId),
+    (tpid, tjob): (u64, JobId),
     a: &[u64; 6],
     (image, room): (
         NewImage,
@@ -1172,7 +1182,7 @@ fn start_rest<M: PhysMem>(
     ),
 ) -> Result<Spawn, Status> {
     // (on a refusal the room for the first thread's exceptions goes back: the steps undo their own work)
-    let lib = match start_lib_and_commit(us, spaces, mem, map, (me, tpid, tjob), a) {
+    let lib = match start_lib_section(us, spaces, mem, map, (tpid, tjob), a) {
         Ok(lib) => lib,
         Err(e) => {
             room_back(us, mem.ledger(), room);
@@ -1194,17 +1204,17 @@ fn start_main_stack(us: &Shared, spaces: &mut crate::Spaces, tpid: u64, sp: u64)
     }
 }
 
-/// `start_rest`'s library (`start_lib`) and commit (`start_commit`). A frame of its own (KT13).
+/// `start_rest`'s library (`start_lib`), its section ended. A frame of its own (KT13).
 #[inline(never)]
-fn start_lib_and_commit<M: PhysMem>(
+fn start_lib_section<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
-    (me, tpid, tjob): (u64, u64, JobId),
+    (tpid, tjob): (u64, JobId),
     a: &[u64; 6],
 ) -> Result<crate::LibRange, Status> {
-    let (lib, span) = start_lib(
+    let (lib, _span) = start_lib(
         us,
         spaces,
         mem,
@@ -1212,10 +1222,9 @@ fn start_lib_and_commit<M: PhysMem>(
         (tpid, tjob),
         a[5] & abi::start_features::NO_BOOTSTRAP != 0,
     )?;
-    // (the library's section and the target's space end before the commit moves the bootstrap handle: OBJ comes first)
+    // (the library's section and the target's space end here: the commit moves the bootstrap handle, and OBJ comes first)
     mem.end();
     spaces.release();
-    start_commit(us, spaces, mem, map, (me, tpid, tjob), a, (lib, span))?;
     Ok(lib)
 }
 
@@ -1357,70 +1366,29 @@ fn start_lib<M: PhysMem>(
     }
 }
 
-/// `process_start`'s commit (with NO_BOOTSTRAP only the start record: nothing moves, nothing is inserted): the channel end moves into the new process as its handle 1 (a failure to take it from the caller undoes the
-/// library, its charge and the thread's), and the process gets its entry, argument, stack pointer and library, and is Running with one thread.
-#[allow(clippy::expect_used, clippy::panic)]
-// INVARIANT: the caller and the target were looked up under the same lock; without NO_BOOTSTRAP a Created process's table never held a handle and its room was reserved, so the moved handle is handle 1
+/// `process_start_commit`'s bootstrap channel end moved from the caller's table to the target's (with NO_BOOTSTRAP, OD238, nothing moves). A frame of its own
+/// (KT13).
+#[allow(clippy::expect_used)]
+// INVARIANT: `start_target` found the handle a channel with TRANSFER, and the call has held the caller's `HT` since
 #[inline(never)]
-#[allow(clippy::too_many_arguments)] // (the call's state, its locks and its record: one frame, KT13)
-fn start_commit<M: PhysMem>(
-    us: &mut ProcCx<'_>,
-    spaces: &mut crate::Spaces,
-    mem: &mut dyn MemAccess<M>,
-    map: &mut dyn crate::StartMap<M>,
-    (me, tpid, tjob): (u64, u64, JobId),
-    a: &[u64; 6],
-    (lib, span): (crate::LibRange, u64),
-) -> Result<(), Status> {
-    // (OD238: with NO_BOOTSTRAP no channel moves and no handle is inserted; the table is the clone's, or empty)
+fn move_bootstrap(us: &mut ProcCx<'_>, (me, target): (u64, &crate::Process), a: &[u64; 6]) {
     if a[5] & abi::start_features::NO_BOOTSTRAP != 0 {
-        return Ok(());
+        return;
     }
     let shared = us.shared;
     let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
-    let first_gen = shared.first_handle_gen;
-    if let Err(e) = move_bootstrap(&shared.procs, objs, (me, tpid), a, first_gen) {
-        undo_lib(spaces.get_mut(tpid), mem, map, tjob, (lib, span));
-        return Err(e);
-    }
-    Ok(())
-}
-
-/// `start_commit`'s bootstrap channel end moved from the caller's table to the target's, and the target started. A frame of its own (KT13).
-#[allow(clippy::expect_used)] // INVARIANT: as `start_commit`
-#[inline(never)]
-fn move_bootstrap(
-    procs: &crate::ProcTable,
-    objs: &mut kcore::ipc::Kobjs,
-    (me, tpid): (u64, u64),
-    a: &[u64; 6],
-    first_gen: u64,
-) -> Result<(), Status> {
-    let caller = procs.get(&me).expect("caller exists");
+    let caller = shared.procs.get(&me).expect("caller exists");
     let moved = caller
         .handles
         .held_mut()
-        .remove_for_transfer(objs, Handle(a[3]))?;
-    let target = procs.get(&tpid).expect("target exists");
-    insert_bootstrap(target, objs, moved, first_gen);
-    Ok(())
-}
-
-/// Undo `start_lib`: the library unmapped (and its tables), the thread's charge credited.
-#[inline(never)]
-fn undo_lib<M: PhysMem>(
-    space: &mut kcore::aspace::AddressSpace,
-    mem: &mut dyn MemAccess<M>,
-    map: &mut dyn crate::StartMap<M>,
-    tjob: JobId,
-    (lib, span): (crate::LibRange, u64),
-) {
-    map.unmap(space, mem, tjob, lib, span);
-    credit_thread(mem.ledger(), tjob);
+        .remove_for_transfer(objs, Handle(a[3]))
+        .expect("the bootstrap handle was checked under this hold of the table");
+    insert_bootstrap(target, objs, moved, shared.first_handle_gen);
 }
 
 /// The channel end `moved` arrives in the new process `target` as its handle 1 (a Created process's table is empty and its room was reserved).
-#[allow(clippy::expect_used, clippy::panic)] // INVARIANT: as `start_commit`
+#[allow(clippy::expect_used, clippy::panic)]
+// INVARIANT: a `Created` process's table never held a handle and `start_lib` reserved its room, so the moved handle is handle 1
 #[inline(never)]
 fn insert_bootstrap(
     target: &crate::Process,

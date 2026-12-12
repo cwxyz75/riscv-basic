@@ -228,7 +228,9 @@ fn start_and_spawn(
     #[allow(clippy::expect_used)] // INVARIANT: a `Starting` process is torn down by its start alone
     let p = shared.procs.get(&tpid).expect("a starting process stays");
     let mut g = p.lock();
-    if let Err(status) = ksys::process_start_commit(us, &mut kmem::lazy_jobs(), p, &mut spawn) {
+    if let Err(status) =
+        ksys::process_start_commit(us, &mut kmem::lazy_jobs(), (me, rec), p, &mut spawn)
+    {
         drop(g);
         return Err(Refused {
             status,

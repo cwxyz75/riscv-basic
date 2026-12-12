@@ -26,9 +26,10 @@ impl Drop for TableLocks {
 #[track_caller]
 fn hold(procs: &ksys::ProcTable, pid: u64) -> Option<klock::htcell::HtHold> {
     procs.get(&pid).map(|p| {
-        // SAFETY: the process's record is where it is, with its cell, for as long as the hold lives: a record leaves the process table only in the
-        // teardown (`lifecycle`) and in `undo_publish`, both under the object lock, which the call that takes these holds keeps (or, for a section that
-        // drops it, is the one thread of the process that is alive, and the teardown waits for the process's threads to end first).
+        // SAFETY: the process's record is where it is, with its cell, for as long as the hold lives. A call with the object lock keeps it in the table (a
+        // record leaves it only in the teardown and in `undo_publish`, both under that lock). A call with no object lock (OLF1: the process and thread calls)
+        // is inside an epoch pin with interrupts off, and a teardown waits a grace period before it takes a removed record by value, so the record and its
+        // cell outlive the call even when the process is torn down meanwhile.
         unsafe { p.handles.hold() }
     })
 }
@@ -42,7 +43,7 @@ impl TableLocks {
         }
     }
 
-    /// Process `pid`'s table (nothing when it is absent). The object lock is held, and no `AS` or the ledger's gate. Allocates nothing.
+    /// Process `pid`'s table (nothing when it is absent). No `AS` or the ledger's gate is held. Allocates nothing.
     #[track_caller]
     pub(super) fn one(s: &ksys::Shared, pid: u64) -> TableLocks {
         TableLocks {
@@ -81,7 +82,7 @@ impl TableLocks {
         }
     }
 
-    /// The tables of call `n` (arguments `a`, caller `me`): `ksys::call_tables`, resolved now with the object lock held.
+    /// The tables of call `n` (arguments `a`, caller `me`): `ksys::call_tables`, resolved now (under the object lock or an epoch pin).
     #[track_caller]
     pub(super) fn of_call(s: &ksys::Shared, me: u64, n: usize, a: &[u64; 6]) -> TableLocks {
         TableLocks::need(s, ksys::call_tables(&s.reg, &s.procs, me, n, a))
@@ -117,7 +118,8 @@ pub(super) struct KernelHold {
 
 impl KernelHold {
     /// The kernel's table, when a thread of process `pid` is covered by an exception channel (`ksys::exception::covered`): only then does the call make an exception
-    /// room, so a spawn in an uncovered process holds no lock of the kernel's. The object lock is held, so the answer cannot change before the call's use of it.
+    /// room, so a spawn in an uncovered process holds no lock of the kernel's. A channel can begin to cover the process after this look: `thread_spawn` looks again
+    /// under the target's `PROC`, and a room is made only with this hold (`ksys`'s `spawn_room`), the delivery making it otherwise.
     #[track_caller]
     pub(super) fn if_covered(s: &ksys::Shared, pid: u64) -> KernelHold {
         KernelHold {

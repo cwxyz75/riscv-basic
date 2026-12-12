@@ -46,6 +46,12 @@ pub(super) fn user_thread_main(_arg: usize) {
     crate::percpu::this()
         .cur_pid
         .store(ts.pid, Ordering::SeqCst);
+    // (OLF1: `process_suspend` takes no big lock. One that marked after the look above and scanned before the store found no hart to kick: this hart sees its
+    // mark now, or it saw this store. The interrupt to itself is taken as soon as the thread is in user mode, before an instruction of it, and parks it)
+    if stopped_now() {
+        let me = crate::percpu::this().index.load(Ordering::Relaxed);
+        crate::smp::send_ipi(me, crate::percpu::IPI_RESCHED);
+    }
     // The lock is released here, with interrupts still off: only `enter_user`'s own instructions
     // (loads from this thread's stack and CSR writes) run before `sret`.
     // (EX1) the image the thread starts from (the spawner's or an earlier `thread_write_state`'s, or the one made at registration), with its FP and

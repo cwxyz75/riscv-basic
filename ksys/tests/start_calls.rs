@@ -1175,7 +1175,7 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
         let mut cx = ksys::AsProcCx::proc_cx(&mut w.us);
         let target = cx.shared.procs.get(&2).unwrap();
         let _g = target.lock();
-        ksys::process_start_commit(&mut cx, &mut w.jobs, target, &mut sp).unwrap();
+        ksys::process_start_commit(&mut cx, &mut w.jobs, (1, &rec), target, &mut sp).unwrap();
     }
     assert_eq!(w.us.procs[&2].state(), ProcState::Running);
     // (OSP4 part 2: the start lets the target's space go before it returns, the main stack noted; the kernel's spawner registers the thread

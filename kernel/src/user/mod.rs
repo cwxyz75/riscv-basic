@@ -1021,14 +1021,15 @@ fn dump_threads(s: &UserState, f: impl Fn(&ksys::UThread) -> bool) -> alloc::vec
 #[inline(never)]
 fn dump_process(pid: u64, p: &Process) {
     use core::fmt::Write;
+    let g = p.lock(); // (one take: two guards in one statement would be a recursive take)
     let _ = writeln!(
         crate::console::Console,
         "##SCHED proc {pid}: state {:?} stopped {} killed {:?} exc_channel {:?} threads {:?} job {:?}",
         p.state(),
         p.stopped(),
         p.killed(),
-        p.lock().exc_channel,
-        p.lock().live_tids,
+        g.exc_channel,
+        g.live_tids,
         p.job
     );
 }

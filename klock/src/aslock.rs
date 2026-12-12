@@ -273,7 +273,7 @@ impl AsCell {
             handle_dir,
             life: kcore::procstate::Life::new(),
             tag: AtomicU64::new(0),
-            pool_slot: 0,
+            pool_slot: u32::MAX, // (not a pool cell: `AsPool::give` drops it; the pool sets its own cells' slots)
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }

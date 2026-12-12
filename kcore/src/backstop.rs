@@ -17,7 +17,7 @@ use crate::sync::{spin_loop, AtomicU64, Ordering};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-/// One hart's stock, alone on its line: the count in the low 24 bits, the refills in flight in the next 8, the version above.
+/// One hart's stock, alone on its line: the count in the low 24 bits, the refills and drains in flight in the next 8, the version above.
 #[repr(align(64))]
 struct Stock(AtomicU64);
 
@@ -175,12 +175,18 @@ impl Backstop {
         }
     }
 
-    /// Take every hart's stock back.
+    /// Take every hart's stock back. Between the update that empties a stock and the subtraction from `used` the units are in neither place, so the
+    /// stock is marked in flight for that stretch, as a refill marks it: [`Backstop::full`] does not count it as settled.
     pub fn drain(&self) {
+        const LOW: u64 = VERSION_ONE - 1;
         for s in &self.stocks {
-            let old = Self::update(&s.0, |w| (w & COUNT != 0).then_some(w & PENDING));
+            let old = Self::update(&s.0, |w| {
+                (w & COUNT != 0 && w & PENDING != PENDING)
+                    .then(|| (w & PENDING).wrapping_add(PENDING_ONE))
+            });
             if let Some(w) = old {
                 self.used.fetch_sub(w & COUNT, Ordering::SeqCst);
+                let _ = Self::update(&s.0, |w| Some((w & LOW).wrapping_sub(PENDING_ONE)));
             }
         }
     }
