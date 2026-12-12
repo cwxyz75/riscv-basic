@@ -19,7 +19,7 @@ pub(super) fn install_token_of(asids: &kcore::asid::Asids, p: &Process) -> u64 {
     // (OD158 (1), TLB2: this hart is in the space's `ran_on` **before** it writes `satp` with the space's root, so an unmapper that reads the set after it
     // changed the table either sees the bit, or this hart's walks see the change; both callers install the token this returns, `activate_current` and
     // `user_thread_main` through `enter_token`. And **before** the ASID is noted (OLF2: nothing serialises this with another hart's install and prune),
-    // so that a prune that does not see this hart's bit has changed the set before `note` reads it: `AsidSet`)
+    // so that a prune that does not see this hart's bit either finds the ASID current, and keeps it, or has its swap fail: `AsidSet`)
     p.aspace.ran_on().note(me.index.load(Ordering::Relaxed));
     p.aspace.asids().note(tag);
     if tag.gen > me.asid_seen.load(Ordering::Relaxed)

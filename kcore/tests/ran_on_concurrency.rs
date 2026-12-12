@@ -168,3 +168,80 @@ fn two_installs_of_new_tags_lose_no_asid() {
     #[cfg(shuttle)]
     shuttle::check_random(two_installs_race, 5000);
 }
+
+/// OLF2: the set's two writers with no lock, two installs and a prune. Harts 0 to 2; `ran` is the space's `ran_on` (a bit a hart) and `seen` each hart's
+/// `asid_seen` (the generation it last flushed for). Hart 0 ran the space long ago and has flushed for generation 4, as hart 2 has (hart 1 has not); harts 1 and 2 install a tag each
+/// (bit first, then `note`, then the flush of a newer generation) while hart 0 prunes (`trap::install_token_of`). Afterwards every ASID a hart installed
+/// and runs under is in the set.
+fn installs_against_a_prune(before: &'static [(u16, u64)], installs: [(u16, u64); 2]) {
+    use kcore::asid::{AsTag, AsidSet};
+    let set = Arc::new(AsidSet::new());
+    for &(asid, gen) in before {
+        set.note(AsTag { asid, gen });
+    }
+    let ran = Arc::new(AtomicU64::new(1));
+    let seen: Arc<[AtomicU64; 3]> = Arc::new([4, 0, 4].map(AtomicU64::new));
+    let threads: Vec<_> = installs
+        .into_iter()
+        .zip(1usize..)
+        .map(|((asid, gen), hart)| {
+            let (set, ran, seen) = (set.clone(), ran.clone(), seen.clone());
+            thread::spawn(move || {
+                ran.fetch_or(1 << hart, Ordering::SeqCst);
+                set.note(AsTag { asid, gen });
+                seen[hart].store(gen, Ordering::Relaxed);
+            })
+        })
+        .collect();
+    // (a thread of its own, so that the model is free to run any of the three first)
+    let pruner = {
+        let (set, ran, seen) = (set.clone(), ran.clone(), seen.clone());
+        thread::spawn(move || {
+            set.prune(|gen| {
+                let ran = ran.load(Ordering::SeqCst);
+                (0..3).all(|h| ran & (1 << h) == 0 || seen[h].load(Ordering::Relaxed) > gen)
+            });
+        })
+    };
+    pruner.join().unwrap();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let got = set.snapshot_after_change();
+    for (asid, _) in installs {
+        assert!(
+            got.asids().contains(&asid) || got.overflow(),
+            "ASID {asid} was lost from the set: {:?}",
+            got.asids()
+        );
+    }
+}
+
+/// An install of the tag that is current (it writes nothing) beside one that replaces it: the prune must not drop the replaced ASID out of the old
+/// ones while it is still current.
+fn a_prune_beside_an_install_of_the_current_tag() {
+    installs_against_a_prune(&[(1, 1)], [(1, 1), (2, 4)]);
+}
+
+/// The set holds ASID 2 as the current one and among the old ones, and ASID 1 among the old ones: installs of 1 and then 2 change no ASID in the old
+/// word, only its count, and a prune that looked before them must not take 1 out.
+fn a_prune_beside_installs_of_tags_already_held() {
+    installs_against_a_prune(&[(1, 2), (2, 2), (1, 2), (2, 2)], [(1, 2), (3, 4)]);
+}
+
+fn explore_prune(f: fn()) {
+    #[cfg(loom)]
+    {
+        let mut b = loom::model::Builder::new();
+        b.preemption_bound = Some(3);
+        b.check(f);
+    }
+    #[cfg(shuttle)]
+    shuttle::check_random(f, 20000);
+}
+
+#[test]
+fn a_prune_beside_two_installs_loses_no_asid() {
+    explore_prune(a_prune_beside_an_install_of_the_current_tag);
+    explore_prune(a_prune_beside_installs_of_tags_already_held);
+}

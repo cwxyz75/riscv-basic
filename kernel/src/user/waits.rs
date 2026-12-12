@@ -273,19 +273,28 @@ fn caller() -> Result<u64, Status> {
     super::own_pid().ok_or(Status::BadState)
 }
 
-/// The region of a futex call: a **private** futex takes no `OBJ0` (OLF2): interrupts off and an epoch read section (the process's and the threads'
-/// records), its address space's `AS` lock and its bucket's lock. A `SHARED` one's key is still resolved under one section of the object lock (IPF3 of
-/// the plan removes it), which covers the step that uses the word's frame, the frame being held in place by the `AS` lock taken inside it.
-fn futex_region<R>(flags: u64, f: impl FnOnce() -> R) -> R {
-    let pinned = || {
+/// The region of a futex call (OLF2): interrupts off and an epoch read section (the process's and the threads' records). Under it the call resolves its
+/// word under its address space's `AS` lock (`resolving`) and then makes its step under the bucket's lock; no `OBJ0` is held for the step.
+fn futex_region<R>(f: impl FnOnce() -> R) -> R {
+    irq::off(|| {
         let _pin = klock::kdomain::pin();
         f()
-    };
-    if flags & abi::futex_flags::SHARED != 0 {
-        crate::bkl::section(pinned)
-    } else {
-        irq::off(pinned)
+    })
+}
+
+/// Run `resolve`, which translates a futex word and takes the `AS` lock or locks of the call's space set at its first reach (interrupts off:
+/// `futex_region`). A `SHARED` key's resolution is one critical section of the object lock (IPF3 of the plan removes it): `OBJ0` is taken before
+/// those `AS` locks (the order) and let go when the resolution ends, **with them still held** by the caller's `AsLocks`, so the word's frame stays for the
+/// step. The release is the quiet one: a resolution changes no object, so the section has collected nothing, and the end of a section that looks
+/// takes `OBJ` and the ledger, which come before `AS`. A private key takes no `OBJ0`.
+fn resolving<R>(flags: u64, resolve: impl FnOnce() -> R) -> R {
+    if flags & abi::futex_flags::SHARED == 0 {
+        return resolve();
     }
+    crate::bkl::lock();
+    let r = resolve();
+    crate::bkl::unlock_quiet();
+    r
 }
 
 /// `futex_wait(addr, expected, deadline, flags, bitset)` (S7b, SYSCALLS.md): sleep on the 32-bit word at `addr`
@@ -296,7 +305,7 @@ fn futex_region<R>(flags: u64, f: impl FnOnce() -> R) -> R {
 pub(super) fn futex_wait(a: [u64; 6]) -> Reply {
     let who = thread::current() as u64;
     let deadline = a[2];
-    let (key, mark) = match futex_region(a[3], || futex_wait_queue(a, who)) {
+    let (key, mark) = match futex_region(|| futex_wait_queue(a, who)) {
         Ok(ksys::FutexCheck::Sleep { key, mark }) => (key, mark),
         Ok(ksys::FutexCheck::Done(status)) => return fail(status),
         Err(e) => return fail(e),
@@ -322,10 +331,10 @@ fn futex_wait_queue(a: [u64; 6], who: u64) -> Result<ksys::FutexCheck, Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
-    let w = {
+    let w = resolving(a[3], || {
         let mut mem = crate::vmofam::Session::call();
-        ksys::futex_wait_resolve(s, &mut own, &mut mem, me, (a, futex_table().bucket_count()))?
-    }; // (the memory locks are let go: `FUTEX` is before them in the order)
+        ksys::futex_wait_resolve(s, &mut own, &mut mem, me, (a, futex_table().bucket_count()))
+    })?; // (the memory locks are let go: `FUTEX` is before them in the order)
     Ok(ksys::futex_wait_enqueue(
         &futex_table(),
         &kmem::DirectMap,
@@ -502,7 +511,7 @@ fn pi_lock_pair(
 #[inline(never)]
 fn pi_owner_now(s: &ksys::Shared, me: u64, a: [u64; 6]) -> Result<Option<u64>, Status> {
     let mut own = AsLocks::one(s, me);
-    let w = pi_resolve((s, &mut own), me, a[0], a[2], true)?;
+    let w = resolving(a[2], || pi_resolve((s, &mut own), me, a[0], a[2], true))?;
     let v = kcore::pifutex::Word::load(&kmem::PhysWord(w.pa));
     Ok(match v & kcore::pifutex::OWNER_MASK {
         0 => None,
@@ -518,7 +527,7 @@ fn pi_lock_held(
     a: [u64; 6],
     who: Tid,
 ) -> Result<(Key, PiStep), Status> {
-    let w = pi_resolve((s, &mut *held), me, a[0], a[2], true)?;
+    let w = resolving(a[2], || pi_resolve((s, &mut *held), me, a[0], a[2], true))?;
     let outcome = pi_lock_step((s, &*held), me, &w, who, a[1])?;
     Ok((w.key, outcome))
 }
@@ -530,7 +539,7 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
     let deadline = a[1];
     // translate the word (for writing), then, under its bucket lock and the donation graph's, take it, queue, or (a poll)
     // find it held. A poll is decided here and nothing is queued, so a hand-over cannot land between a queue and a cancel.
-    let step = futex_region(a[2], || pi_lock_section(a, who)).map_err(|e| (e, None, None))?;
+    let step = futex_region(|| pi_lock_section(a, who)).map_err(|e| (e, None, None))?;
     let (key, acquired) = step;
     match acquired {
         Some(true) => return Ok((None, None)),
@@ -547,7 +556,7 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
         deadline,
     );
     // how it ended: the owner handed the lock over or died (an outcome waits for us), or we give up (a deadline, a kill, an interrupt)
-    let ended = futex_region(0, || pi_ended(who, a[0], key));
+    let ended = futex_region(|| pi_ended(who, a[0], key));
     match ended {
         Some(kcore::pifutex::Outcome::Granted) => Ok((None, None)),
         Some(kcore::pifutex::Outcome::Died) => fail(Status::BadState),
@@ -587,7 +596,7 @@ fn pi_ended(who: Tid, addr: u64, key: Key) -> Option<kcore::pifutex::Outcome> {
 /// `futex_unlock_pi(addr, flags)`: hand the lock to the waiter with the best effective priority (waking it), or free it.
 pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
     let who = thread::current();
-    futex_region(a[1], || pi_unlock(a, who))
+    futex_region(|| pi_unlock(a, who))
         .map(|()| (None, None))
         .map_err(|e| (e, None, None))
 }
@@ -598,7 +607,7 @@ fn pi_unlock(a: [u64; 6], who: Tid) -> Result<(), Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
-    let w = pi_resolve((s, &mut own), me, a[0], a[1], false)?;
+    let w = resolving(a[1], || pi_resolve((s, &mut own), me, a[0], a[1], false))?;
     pi_unlock_step(&w, who)
 }
 
@@ -721,7 +730,7 @@ fn requeue_resolve(
 /// `futex_requeue(addr1, addr2, wake, requeue, expected, flags)` (OF4): if the word at `addr1` is still `expected`, wake up to `wake` of its sleepers and
 /// move up to `requeue` of the rest to `addr2`, both buckets locked (in index order) for the whole step. Returns `(woken, requeued)`.
 pub(super) fn futex_requeue(a: [u64; 6]) -> Reply {
-    futex_region(a[5], || {
+    futex_region(|| {
         let s = super::shared();
         let me = caller()?;
         let mut own = AsLocks::one(s, me);
@@ -738,7 +747,7 @@ fn requeue_step(
     me: u64,
     a: [u64; 6],
 ) -> Result<(usize, usize), Status> {
-    let w = requeue_resolve((s, own), me, a)?;
+    let w = resolving(a[5], || requeue_resolve((s, &mut *own), me, a))?;
     ksys::futex_requeue(
         &futex_table(),
         &kmem::DirectMap,

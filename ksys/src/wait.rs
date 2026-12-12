@@ -313,9 +313,10 @@ pub struct FutexWord {
     pub index: alloc::sync::Arc<kcore::futex::ProcIndex>,
 }
 
-/// First half of `futex_wait(addr, expected, deadline, flags, bitset)` (the big kernel lock held, and the memory locks, which are let go before the second
+/// First half of `futex_wait(addr, expected, deadline, flags, bitset)` (the memory locks, which are let go before the second
 /// half): validate the arguments and translate the word, committing a lazily backed page, so that the word is in a frame. The frame cannot
-/// go while the caller holds its space's `AS` (and, for a shared futex, the object lock), which is what keeps it for the second half's read.
+/// go while the caller holds its space's `AS` (every removal of a mapping takes it), which is what keeps it for the second half's read. A shared key's resolution is under the object lock too
+/// (`waits::resolving`, until IPF3).
 pub fn futex_wait_resolve<M: PhysMem>(
     us: &Shared,
     spaces: &mut crate::Spaces,
@@ -450,9 +451,9 @@ pub struct PiWord {
     pub key: Key,
 }
 
-/// First half of `futex_lock_pi` and `futex_unlock_pi` (the big kernel lock held, and the caller's `AS` lock and the memory locks, which are let go
+/// First half of `futex_lock_pi` and `futex_unlock_pi` (the caller's `AS` lock and the memory locks, which are let go
 /// before the second half): translate the word for writing, committing a page that is lazily backed or copy-on-write. The frame cannot go while
-/// the big lock is held. `flags` is the call's flags word: only SHARED is defined for it (the word must then be in a writable mapping; a lock, which reads the word through its frame, also needs the VMO's pages to be its own, an unlock, which names
+/// that `AS` is held. `flags` is the call's flags word: only SHARED is defined for it (the word must then be in a writable mapping; a lock, which reads the word through its frame, also needs the VMO's pages to be its own, an unlock, which names
 /// its sleepers by the key, does not). `lock` is whether the call is `futex_lock_pi`.
 pub fn futex_pi_resolve<M: PhysMem>(
     us: &Shared,
@@ -520,7 +521,7 @@ pub fn futex_pi_word_present<M: PhysMem>(
 /// page must be mapped and user-writable now, and `addr` must still name the futex (a private one is the process and the address; a shared one is the VMO
 /// and the offset of the mapping there now). Nothing is committed, no copy-on-write is broken and no pager need is raised: a thread on its way out of the
 /// call does not make pages. `None` for anything else, and the waiter's give-up clears no bit then (`PiFutexes::cancel`). The caller holds `me`'s space
-/// (`spaces`: its `AS`, and for a shared futex the object lock too), so the frame stays.
+/// (`spaces`: its `AS`), so the frame stays.
 pub fn futex_pi_peek<M: PhysMem>(
     spaces: &crate::Spaces,
     mm: &kcore::Mm<M>,
