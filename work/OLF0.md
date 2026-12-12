@@ -33,6 +33,7 @@ every wait loop here use).
 | 2 | OLF2 | The trap paths: the slow return and the full trap with no lock, the FP and vector records per thread, the probes, the private futex calls, the thread-state calls | 1200-1800 | **Fable**; **smoke by hand after it** | OLF1 |
 | 3 | OLF3 | The start in the record and the first run, teardown and the deferred teardowns on the deferred-work thread, the cleaning guards deleted | 1300-1900 | **Fable** | OLF2 |
 | 4 | OLF4 | SUSPENDED strict; the exception channels; scheduling limits by a generation; the administrative calls; `hart_set_online` under `AIA` | 900-1400 | **Fable** | OLF3 |
+| 5 | OLF5 | `object_wait` latches the signal that woke a waiter (added 2026-12-12 by the owner; not part of the `OBJ0` removal, no allow-list row) | 200-500 | **Fable** | OLF4 |
 
 **Riskiest slice: OLF2** (it changes the trap's entry and return on every hart, and the FP save and load). The epic's one smoke started by hand is
 after OLF2 merges (`gh workflow run ci.yml --ref epic/obj0-lifecycle`); the epic gate at the end is the other.
