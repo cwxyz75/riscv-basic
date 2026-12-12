@@ -52,7 +52,8 @@ pub struct Worker {
 
 /// The device worker: `iommu::device_unit`.
 pub static DEVICE: Worker = Worker::new("device_worker", KIND_DEVICE);
-/// The memory worker: the pagers' deaths (OMM1, `PAGER_DEATHS`); the drain and the notices are OMM4's.
+/// The memory worker: the pagers' deaths (OMM1, `PAGER_DEATHS`), the drain of the dying VMOs and the pagers' dirty notices (OMM4, `DRAIN_WORK` and `NOTICE_WORK`).
+/// Helpable: a call refused for room while a drain is pending runs the drain's units itself (`vmofam::help_drain`).
 pub static MEMORY: Worker = Worker::new("memory_worker", KIND_MEMORY);
 /// The teardown worker (OLF3): no unit is queued to it yet.
 pub static TEARDOWN: Worker = Worker::new("teardown_worker", KIND_TEARDOWN);
@@ -61,6 +62,11 @@ static WORKERS: [&Worker; 3] = [&DEVICE, &MEMORY, &TEARDOWN];
 
 /// The device worker's one item (a static: it is queued by anything that leaves device work, and runs [`crate::iommu::device_unit`]).
 static DEVICE_UNIT: Item = Item::new(run_device_unit);
+
+/// The memory worker's census entries, for the suite (`debug_stat` 378: items run by the memory worker).
+pub fn memory_ran() -> u64 {
+    MEMORY.ran.load(Ordering::Relaxed)
+}
 
 /// The memory worker's walk for the pagers whose request channel lost its reader (OMM1: `user::pagers::pager_deaths_unit`, queued by the payer of the dying list
 /// that destroyed the reader; a death during the run queues it again).
@@ -74,6 +80,54 @@ fn run_pager_deaths(_: *const Item) -> Unit {
 /// A watched pager's reader was destroyed (`StepOut::dead_peers`): queue the memory worker's walk. Legal in any context: no lock, no allocation.
 pub fn queue_pager_deaths() {
     MEMORY.queue(&PAGER_DEATHS);
+}
+
+/// The drain of the dying VMOs (OMM4): queued by a section's end that put a family on the drain list or counted a dead family's place for the scrub
+/// (`vmofam::Session::end`), after the family's lock. Its run is up to [`DRAIN_UNITS_PER_RUN`] units of the drain (`vmofam::drain_unit`: each a pop under one
+/// short hold of `VMOSTORE` and a step of `RANGE_STEP` pages with interrupts off), a preemption point between two; `More` after them, so it interleaves with
+/// the other items, `Done` when nothing is left (a unit that leaves its family with more queues the item again at its section's end).
+static DRAIN_WORK: Item = Item::new(run_drain);
+
+/// The units one run of [`DRAIN_WORK`] makes at most.
+const DRAIN_UNITS_PER_RUN: u32 = 16;
+
+fn run_drain(_: *const Item) -> Unit {
+    for _ in 0..DRAIN_UNITS_PER_RUN {
+        match crate::vmofam::drain_unit(false) {
+            crate::vmofam::DrainUnit::Ran => crate::irq::window(),
+            // (the list is empty: units on other harts (helpers) put their families back and queue this again if they have more)
+            crate::vmofam::DrainUnit::Busy | crate::vmofam::DrainUnit::Empty => return Unit::Done,
+        }
+    }
+    Unit::More
+}
+
+/// Leave the drain to the memory worker (a section's end, after the family's lock). Legal in any context: no lock, no allocation.
+pub fn queue_drain() {
+    MEMORY.queue(&DRAIN_WORK);
+}
+
+/// The pagers' dirty notices (T317, OMM4): queued by a section's end that put a family on the notice list (`vmofam::Session::end`), after the family's lock.
+/// Its run writes up to [`NOTICES_PER_RUN`] notices (`user::pagers::send_notice`: the pop under `VMOSTORE`, the family's section, then the pager's `OBJ` and the
+/// channel's), each with interrupts off, a preemption point between two. Not helpable: nobody waits for a notice.
+static NOTICE_WORK: Item = Item::new(run_notices);
+
+/// The notices one run of [`NOTICE_WORK`] writes at most.
+const NOTICES_PER_RUN: u32 = 16;
+
+fn run_notices(_: *const Item) -> Unit {
+    for _ in 0..NOTICES_PER_RUN {
+        if !crate::user::send_notice() {
+            return Unit::Done;
+        }
+        crate::irq::window();
+    }
+    Unit::More
+}
+
+/// Leave the dirty notices to the memory worker. Legal in any context: no lock, no allocation.
+pub fn queue_notices() {
+    MEMORY.queue(&NOTICE_WORK);
 }
 
 /// The unit made progress since the worker last ended a batch (a batch that did nothing is no completion: a waiter woken by it would only queue the unit again).

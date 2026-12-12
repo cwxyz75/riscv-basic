@@ -494,8 +494,8 @@ pub fn swap_alive() -> bool {
 }
 
 /// Pick: the next step of the swap-out sweep (under the family's lock).
-pub fn swap_pick<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>) -> Picked {
-    let Some(f) = c.mem.swappable() else {
+pub fn swap_pick<M: PhysMem>(c: &mut impl crate::WithMem<M>) -> Picked {
+    let Some(f) = c.mem_mut().swappable() else {
         return Picked::Nothing;
     };
     let jobs = f.jobs;
@@ -510,16 +510,14 @@ pub fn swap_pick<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>) -> Picked {
 
 /// Decide, after the aging: the pages whose mappings showed a use keep their frames (their `recent` bit is set again). The run to write out, or `None` when a
 /// victim was used (the run is kept whole for a later round, as the reclaim sweep's is) or the pick had no run.
-pub fn swap_settle<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-    step: &Step,
-) -> Option<(u64, u64)> {
+pub fn swap_settle<M: PhysMem>(c: &mut impl crate::WithMem<M>, step: &Step) -> Option<(u64, u64)> {
     let victims = step.pick.victims();
     if step.used() != 0 {
-        c.mem
-            .fam(step.pick.vmo)
-            .vmos
-            .reclaim_keep(step.pick.vmo, step.pick.base, step.used());
+        c.mem_mut().fam(step.pick.vmo).vmos.reclaim_keep(
+            step.pick.vmo,
+            step.pick.base,
+            step.used(),
+        );
     }
     if step.used() & victims == 0 {
         step.pick.run
@@ -530,23 +528,26 @@ pub fn swap_settle<M: PhysMem, X: Machine>(
 
 /// Begin the write-out of page `page` of VMO `vmo`: the page is in transit and its frame pinned (`kcore::swap::out_begin`), and the walk over the spaces
 /// that map it begins in the same hold of the family's lock (T335 A). `None`: it is not one to take.
-pub fn swap_out_begin<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+pub fn swap_out_begin<M: PhysMem>(
+    c: &mut impl crate::WithMem<M>,
     vmo: u64,
     page: u64,
 ) -> Option<(Pfn, MapperWalk)> {
-    let pfn = ks::out_begin(&mut *c.mem, vmo, page)?;
-    Some((pfn, MapperWalk::new(c.mem.fam(vmo).vmos, vmo, page, 1)))
+    let pfn = ks::out_begin(c.mem_mut(), vmo, page)?;
+    Some((
+        pfn,
+        MapperWalk::new(c.mem_mut().fam(vmo).vmos, vmo, page, 1),
+    ))
 }
 
 /// The next step of the walk over the spaces that map the page, in the VMO or a node below it: a space (and node), `NotYet` (the step's budget is
 /// spent: the caller lets go, passes a switch point and asks again, KW1) or `Done`.
-pub fn swap_unmap_next<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+pub fn swap_unmap_next<M: PhysMem>(
+    c: &mut impl crate::WithMem<M>,
     vmo: u64,
     walk: &mut MapperWalk,
 ) -> WalkStep {
-    walk.next(c.mem.fam(vmo).vmos)
+    walk.next(c.mem_mut().fam(vmo).vmos)
 }
 
 /// Take the page out of process `visit.owner`'s address space (the caller holds it, and no other), in the node the visit names, and have every hart that

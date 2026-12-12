@@ -929,6 +929,16 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
     })
 }
 
+/// `debug_stat` 376 to 378 (OMM4): the drain pending, its units begun, the memory worker's items run. A frame of its own (KT13).
+#[inline(never)]
+fn drain_stat(which: u64) -> u64 {
+    match which {
+        376 => u64::from(kcore::aspace::DRAIN_PENDING.load(Ordering::Acquire)),
+        377 => crate::vmofam::drain_units(),
+        _ => crate::deferred::memory_ran(),
+    }
+}
+
 /// The takes of the object lock made inside `suspend_blocks` since boot (`debug_stat` 357): none, since it reads the thread's own flag and takes its own lock.
 fn suspend_blocks_obj0() -> u64 {
     super::lifecycle::SUSPEND_BLOCKS_OBJ0.load(Ordering::Relaxed)
@@ -1114,6 +1124,9 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
 fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
     match a[1] {
         310..=318 | 348..=353 => Some(lock_stat_value(a)),
+        // (OMM4) 376: 1 while a drain of dying VMOs is pending (`DRAIN_PENDING`), 377 the units of the drain begun since boot (by the memory worker, a helper or an idle
+        // hart's scrub), 378 the items the memory worker has run since boot
+        376..=378 => Some(drain_stat(a[1])),
         _ => collector_stat_of(objs, a),
     }
 }
@@ -1475,7 +1488,7 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     // SAFETY: see above: the hart runs a thread of the process the cell belongs to, so the cell's `Arc` is alive for the whole call.
     let cell = unsafe { &*cell };
     let access = fault.access.unwrap_or(Access::Read);
-    let (r, log_pending) = {
+    let r = {
         let _as = cell.lock();
         let space = cell.held_mut();
         let r = {
@@ -1490,17 +1503,16 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
             // (the harts and ASIDs that ran this space, read now that its entries are gone, and the page that was replaced: OD158 (1), T312)
             crate::smp::flush_space(cell, &space.take_batch(), true);
         }
-        // (T317: the notice a store to a clean page of a pager's VMO owes the pager)
-        (r, kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire))
+        // (T317, OMM4: the notice a store to a clean page of a pager's VMO owes the pager is the memory worker's, queued by the section's end: nothing here)
+        r
     };
     // (T335 slice E, OD285) what this thread owes before it runs on is its own, read after `AS` is let go: its space's flush is done just above, and a
     // copy this fault logged is synced by this thread alone, on the full return (the walk takes the big lock and can switch threads). No global flag,
     // and nothing another hart does can add to it.
-    let log_pending = log_pending
-        || crate::percpu::owed(|_, o| {
-            o.take_own();
-            o.is_pending()
-        });
+    let log_pending = crate::percpu::owed(|_, o| {
+        o.take_own();
+        o.is_pending()
+    });
     let Ok(m) = r else {
         return false;
     };
@@ -1636,7 +1648,6 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         || thread::stop_owed_own()
         || thread::interrupt_pending_own()
         || crate::percpu::owed(|_, o| o.is_pending())
-        || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
     {
         return false;
     }
@@ -1666,7 +1677,6 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     );
     if !activate_current_quiet(seen)
         || crate::percpu::owed(|_, o| o.is_pending())
-        || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
         || thread::need_resched_pending()
     {
         // (a system call's tail: the owed syncs take their own locks and may take windows, then the return with no object lock, OSP7)
@@ -2135,6 +2145,12 @@ fn dispatch_and_retry(
     mut cx: Option<&mut super::call::CallCx>,
 ) {
     dispatch_call(frame, n, a, cx.as_deref_mut());
+    // (OMM4, owner answer 1: a call refused for room while a drain is pending helps the drain to the goal its refusal set, then is made again once, before
+    // the reclaim pass below)
+    if help_after_refusal(frame, n, a) {
+        crate::irq::window();
+        dispatch_call(frame, n, a, cx.as_deref_mut());
+    }
     // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, and the commit
     // refused for want of frames, again for each write that completes, until the commit is made or nothing more can be written out)
     let mut tries = 0u32;
@@ -2349,6 +2365,24 @@ fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
         _ => return None,
     };
     Some(bytes.div_ceil(kcore::frame::PAGE_SIZE))
+}
+
+/// The call was refused for want of room (QUOTA or NO_MEMORY) while a drain of dying VMOs is pending (OMM4, owner answer 1; amendment (e) exception 2: a
+/// creating call helps a background thread only when short of room): a call of `commit_pages`'s list, a LARGE or DMA `vmo_create` (their room is what a
+/// drain gives back, the pages or the DMA backstop's) or a creating call (`is_creating`) helps the drain (`vmofam::help_drain`: units run here, a sleep on
+/// the memory worker's completion for the units other harts run, to the goal the refusal set), and says whether the call is to be made again (once).
+/// Nothing is held here. A frame of its own (KT13).
+#[inline(never)]
+fn help_after_refusal(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> bool {
+    let status = frame.arg(10) as i64;
+    if status != i64::from(Status::NoMemory.code()) && status != i64::from(Status::Quota.code()) {
+        return false;
+    }
+    let room_call = commit_pages(n, a).is_some()
+        || n == nr::VMO_CREATE
+        || n == nr::VMO_CREATE_DMA_IN
+        || is_creating(n);
+    room_call && crate::vmofam::help_drain()
 }
 
 /// The call was refused for the machine's limit (OD153): run one reclaim pass sized from the request and say whether it dropped any page, so that the

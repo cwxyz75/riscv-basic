@@ -359,33 +359,37 @@ fn the_last_close_of_a_big_vmo_drains_in_batches_with_the_ledger_exact_at_each()
     assert!(mm.db.free_count() > free);
 }
 
-/// Red epic gate 47867517144: the wait for a drain is the releaser's alone. A release that leaves a VMO dying marks its section
-/// (`take_left_dying`, which the kernel keeps with the thread), once; a release of a small VMO, a section that only drains, and a section after the
-/// mark was taken leave none, whatever else is still dying.
+/// OMM4: a release that leaves a VMO dying counts one range queued (`DRAINS_QUEUED`), and the drain step that gives its last page back counts it done
+/// (`DRAINS_DONE`); a small VMO's release counts neither. (The counts are the machine's and only grow; other tests of this binary move them too, so the
+/// checks are lower bounds.)
 #[test]
-fn only_the_release_that_leaves_a_vmo_dying_marks_its_section() {
+fn a_dying_vmo_counts_one_range_queued_and_done() {
+    use core::sync::atomic::Ordering::SeqCst;
+    use kcore::aspace::{DRAINS_DONE, DRAINS_QUEUED};
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    assert!(!vmos.take_left_dying(), "nothing was released");
     let big = vmos.create_in(&mut jobs, 400, job).unwrap();
     let small = vmos.create_in(&mut jobs, 4, job).unwrap();
     for p in 0..400u64 {
         vmos.write(&mut mm, &mut jobs, big, p * PAGE, &[1]).unwrap();
     }
     vmos.write(&mut mm, &mut jobs, small, 0, &[1]).unwrap();
+    let (q0, d0) = (DRAINS_QUEUED.load(SeqCst), DRAINS_DONE.load(SeqCst));
     vmos.release(&mut mm, &mut jobs, big).unwrap();
     assert!(
-        vmos.take_left_dying(),
-        "a big VMO's release leaves it dying"
+        DRAINS_QUEUED.load(SeqCst) > q0,
+        "a big VMO's release queues a range"
     );
-    assert!(!vmos.take_left_dying(), "taken once");
-    // (the big one still drains: a release of a small one in the meantime goes at once and leaves its section owing nothing)
     vmos.release(&mut mm, &mut jobs, small).unwrap();
-    assert!(!vmos.take_left_dying(), "a small VMO goes at once");
+    let mut steps = 0;
     while vmos.drain_dying(&mut mm, &mut jobs, RANGE_STEP) {
-        assert!(!vmos.take_left_dying(), "a drain leaves nothing dying");
+        steps += 1;
     }
-    assert!(!vmos.take_left_dying());
+    assert!(steps >= 5, "{steps} steps");
+    assert!(
+        DRAINS_DONE.load(SeqCst) > d0,
+        "its last step counts it done"
+    );
     exact(&vmos, &jobs, job);
 }
 

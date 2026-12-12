@@ -67,6 +67,12 @@ fault-registry-section = []
 # OMM3: the pinned resolve of `process_map`'s plan (`calls::map_plan`) is wrapped in the object lock's section again, so the suite's `memory_calls_take_no_obj0` must fail on
 # `PROCESS_MAP` (`make os-boot-test-smp-neg`, soak tier).
 fault-omm3-resolve-locked = []
+# OMM4: a call refused for room while a drain is pending does not help it (`vmofam::help_drain` answers at once), so the suite's `refused_commit_helps_the_drain` must
+# fail: the create right after the close of a VMO at the job's quota answers QUOTA (`make os-boot-test-smp-neg`, soak tier).
+fault-omm4-no-help = []
+# OMM4 (LA5 O2): a switch point (`thread::preempt_point`) inside a reclaim drop's stretch with interrupts off (`calls::DropStretch::visit`): the debug kernel must panic
+# ("a switch point inside a reclaim drop's stretch") in the reclaim suite (`make os-boot-test-smp-neg`, soak tier).
+fault-omm4-point-in-drop = []
 # ORG4 (review): the full path's sleeps (`waits::sleep_on_object`, `port_block`) take the object lock's section again, so the suite's `registry_calls_take_no_global_lock` must fail on the first waits of its threads (`make os-boot-test-smp-neg`, soak tier).
 fault-registry-wait-section = []
 fault-deferred-on-tail = []

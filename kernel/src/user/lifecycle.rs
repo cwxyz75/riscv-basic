@@ -511,12 +511,9 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
         let ran = process.aspace.ran_on().after_change();
         teardown_mappings(pid, aspace, &ran, &asids);
     }
+    // (OMM4: a big VMO's pages go back in batches on the memory worker, whose `DRAIN_WORK` each release's section end queued: the teardown does not drain on
+    // its own path, so its pages come back when the worker has drained them, as a close's do)
     teardown_vmos(&mut process);
-    // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
-    // (other calls' deferred work, counted as the call tails' are: `call_tail_drain`, not on the teardown's path)
-    let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
-    super::calls::drain_dying();
-    crate::census::set_path_off(was);
     // 3. what the process was charged
     crate::chaos::point(crate::chaos::Point::Teardown);
     teardown_credits(pid, &process);

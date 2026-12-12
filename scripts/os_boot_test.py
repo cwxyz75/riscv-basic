@@ -968,10 +968,11 @@ EXHAUST_TEST = "user_memory_is_refused_before_the_kernel_runs_dry"
 # every Kernel test but `BIG_THREADS_TEST` (the one that makes 33,000 threads: 98 s of guest time), `OS_KPART=threads` runs that one test alone (after the kernel's own).
 KPART = os.environ.get("OS_KPART", "")
 BIG_THREADS_TEST = "more_threads_than_the_old_stack_window_held"
-# The four-hart debug boot (`make os-ktest-4`, `os-ktest-4-swap`) is two boots for the same reason: `OS_KPART=noswap` runs every Kernel test but `SWAP_HEAVY` (the three swap
-# tests, 134 s of guest time), `OS_KPART=swap` runs those three alone after the kernel's own.
+# The four-hart debug boot (`make os-ktest-4`, `os-ktest-4-swap`) is two boots for the same reason: `OS_KPART=noswap` runs every Kernel test but `SWAP_HEAVY` (the three heavy
+# swap tests, 134 s of guest time, and OMM4's `passes_take_no_obj0`, which attaches a swap area too), `OS_KPART=swap` runs those alone after the kernel's own.
 SWAP_PREREQ = "fetch_the_program_image"  # (the swap tests launch children from the image it fetches)
-SWAP_HEAVY = ["committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails_only_the_pages_on_swap", "a_fork_child_on_swap_sees_its_snapshot"]
+SWAP_HEAVY = ["committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails_only_the_pages_on_swap", "a_fork_child_on_swap_sees_its_snapshot",
+              "passes_take_no_obj0"]
 if KPART not in ("", "rest", "threads", "noswap", "swap"):
     sys.exit(f"OS_KPART must be rest, threads, noswap or swap, not {KPART!r}")
 if KPART and os.environ.get("OS_SHARD") != "k":

@@ -213,21 +213,38 @@ pub fn dying_end(pid: u64) {
     }
 }
 
-/// Read the processes' side of the books.
+/// Read the processes' side of the books (OMM4, M46: with no `OBJ0`): the live processes from the process table's index (ORG3's ordered walk,
+/// `klock::ptab::Shared::next_at_or_after`), inside an epoch read section, each header's address-space cell giving its root and its published table count. The
+/// other harts are stopped (`read`), so no process is made or torn down meanwhile and the reading is one instant's.
 #[inline(never)]
-fn read_processes(t: &mut Terms, s: &ksys::UserState) {
-    for p in s.procs.values() {
-        let frames = PageTable::from_root(p.aspace.root()).table_frames(&DirectMap, true);
+fn read_processes(t: &mut Terms) {
+    let Some(procs) = user::proc_index() else {
+        return;
+    };
+    let pin = klock::kdomain::pin();
+    let mut next = 0u64;
+    while let Some(h) = procs.next_at_or_after(next, &pin) {
+        let last = h.pid() == u64::MAX;
+        next = h.pid().saturating_add(1);
+        // SAFETY: the header was found by this open epoch read section and the other harts are stopped: the process's teardown removes the header and waits
+        // for a grace period before it vacates the cell (`ProcHead::aspace_arc`'s contract, PT2), so the cell is the process's while the share is held here.
+        let cell = unsafe { h.aspace_arc() };
+        let frames = PageTable::from_root(cell.root()).table_frames(&DirectMap, true);
         // (a live process's tables are charged exactly, T297: its root, and one frame for each table its regions need, which `reserve_tables` counts as it
-        // builds them. The count is read with no AS lock, and agrees with the tables there are because both change only under the memory locks, which this
-        // reading holds. A process that holds more or fewer than it counts, hence than its job was charged for, is L3 here, and shows in L2 too.)
-        let counted = p.aspace.published_tables().saturating_add(1);
+        // builds them. The count is read with no AS lock, and agrees with the tables there are because both change only under the memory locks and the other
+        // harts are stopped where they take interrupts, outside every section. A process that holds more or fewer than it counts, hence than its job was charged
+        // for, is L3 here, and shows in L2 too.)
+        let counted = cell.published_tables().saturating_add(1);
+        drop(cell);
         t.user_tables += frames;
         t.table_charge += counted;
         if frames != counted {
             t.table_over += frames.abs_diff(counted);
         }
         t.processes += 1;
+        if last {
+            break;
+        }
     }
 }
 
@@ -258,14 +275,14 @@ fn read_dying(t: &mut Terms) {
 /// Read the frame database, the job books, the processes on their way out and the kernel's own table, stacks and heap, under the memory
 /// locks, the kernel table's lock and the heap's lock.
 #[inline(never)]
-fn read_books(t: &mut Terms, s: &ksys::UserState) {
+fn read_books(t: &mut Terms) {
     // (`VMOSTORE`, the job ledger's gate shut, `KPT`, `FRAME`, `HEAP`: no family is made or freed, no stack slot made, no family's section half-published, T305 B,
     // and no slab refilled or emptied and no heap run taken or given back, T271)
-    crate::vmofam::audit(|families| read_locked(t, s, families));
+    crate::vmofam::audit(|families| read_locked(t, families));
 }
 
 #[inline(never)]
-fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTotals, i64)) {
+fn read_locked(t: &mut Terms, families: &dyn Fn() -> (VmoTotals, i64)) {
     // (the ledger's gate shut, where `JOBS` was taken: no hart charges or credits while the books are read, LGS3)
     let _gate = kmem::audit_gate();
     let _kpt = kmem::KPT.lock();
@@ -273,7 +290,7 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
     let jobs = kmem::ledger();
     let mm = f_g.mm();
     // (the live processes' tables are walked under the memory locks too: a fault builds a table with no big lock, under the memory locks)
-    read_processes(t, s);
+    read_processes(t);
     read_dying(t);
     t.kernel_tables = kmem::kernel_table().table_frames(&DirectMap, false);
     t.kstack = crate::kstack::leaf_frames_held() as u64;
@@ -341,9 +358,10 @@ pub fn read() -> Option<Terms> {
         return None;
     }
     let mut t = Terms::ZERO;
-    user::any_state(|s| {
-        read_books(&mut t, s);
-    });
+    // (OMM4, M46: no `OBJ0`; the processes from the table's index, with the other harts stopped. Interrupts off: an epoch read section needs them off)
+    let was = crate::irq::save_and_disable();
+    read_books(&mut t);
+    crate::irq::restore(was);
     (kmem::cache_flushes() == before && kmem::machine().commit().moves() == moves).then_some(t)
 }
 

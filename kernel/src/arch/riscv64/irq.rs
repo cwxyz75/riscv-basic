@@ -81,6 +81,7 @@ pub fn window() {
     {
         let me = crate::percpu::this();
         crate::bkl::switch_point("irq::window");
+        crate::percpu::check_switch_allowed("irq::window");
         debug_assert!(!crate::bkl::holds(), "irq::window with the big lock held");
         debug_assert!(
             me.held.with(|h| h.is_empty()),

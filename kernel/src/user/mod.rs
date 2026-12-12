@@ -583,15 +583,15 @@ pub(crate) static REPORTED_FAIL: core::sync::atomic::AtomicU32 =
 /// J2). A destroyed object's credits are already in (LGS3: credited at once). The kernel bytes exclude the page-index leaves of the VMOs that are alive (T249: each VMO's
 /// index is charged to its job while it lives; the tests count the surviving VMOs themselves), so a leaf charge that outlives its VMO shows.
 pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
-    // (`any_state`: as `process_count`)
-    any_state(|s| {
+    // (OMM4, M48: no `OBJ0`: each family under its own lock, the root job's object from its published copy, the ledger's own counters)
+    {
         // (the memory locks before the job ledger's: the lock order)
         let mut index = 0u64;
         crate::vmofam::each_family(|v| {
             index = index.saturating_add(v.index_bytes_of_job(JobId::ROOT))
         });
         // (JBO1: the root job's one object is the kernel's for good, charged to the root at boot: not a leak, so not counted)
-        let (root_objects, root_bytes) = if s.root_job.is_some() {
+        let (root_objects, root_bytes) = if root_job().is_some() {
             (1, ipc::OBJECT_BYTES)
         } else {
             (0, 0)
@@ -609,7 +609,7 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
                 .saturating_sub(index)
                 .saturating_sub(root_bytes),
         )
-    })
+    }
 }
 
 pub fn process_count() -> usize {
