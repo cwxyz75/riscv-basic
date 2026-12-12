@@ -285,8 +285,14 @@ pub fn run_all() -> Report {
     );
     // (KSC6, OD297: what the last teardowns left unreachable is the collector's, and it runs when it is asked and a hart is free: wait, bounded, for it to have
     // run, so the checks below see the objects its pass frees; a collector that never runs fails them, which is the point of them)
+    // (and what teardowns left to the workers, which run below this thread: the device worker credits a revoked vector's charge to its job only after
+    // its fence and its harts' retires, `iommu::device_outstanding`; until then the job and its parents are still held, by a release on its way)
+    let owed = || crate::deferred::any_pending() || crate::iommu::device_outstanding();
+    let owed_at_end = owed();
+    // (work goes both ways, a worker's to the collector too: each idle reading is taken twice, so a handoff between the two reads of one is seen)
+    let idle = || !user::collector::busy() && !owed();
     for _ in 0..LEAK_RESAMPLE_TICKS {
-        if !user::collector::busy() {
+        if idle() && idle() {
             break;
         }
         thread::sleep_ns(MS);
@@ -299,9 +305,10 @@ pub fn run_all() -> Report {
     let _ = core::fmt::Write::write_fmt(
         &mut crate::console::Console,
         format_args!(
-            "leak: settle {took} ms: {left} processes in the table when init ended, {} charged to the root job now, {} sweeps begun meanwhile\n",
+            "leak: settle {took} ms: {left} processes in the table when init ended, {} charged to the root job now, {} sweeps begun meanwhile, deferred work owed {owed_at_end} when the teardowns ended and {} now\n",
             user::job_ledger().1,
-            user::sweep_epoch().wrapping_sub(sweeps0)
+            user::sweep_epoch().wrapping_sub(sweeps0),
+            owed()
         ),
     );
     let reported = user::reported();
@@ -353,6 +360,11 @@ pub fn run_all() -> Report {
     );
     // (read once, where the check reads it: what a failing check prints is what it saw, not what is left by the time the report is made)
     let (pager_parts, pager_text) = user::pager_leftover_parts();
+    let owed_then = (
+        crate::deferred::any_pending(),
+        crate::iommu::device_outstanding(),
+        user::collector::busy(),
+    );
     push(
         "no_process_or_vmo_survives_init",
         if user::process_count() == 0
@@ -375,7 +387,7 @@ pub fn run_all() -> Report {
             leak_reported = true;
             let summary = format!(
                 "{} processes and {} VMOs left (wanted 0 and {vmos_before}), {} futex sleepers, {} pager waiters or pagers (waiting threads, live pager objects, pager table entries: {:?}); (jobs, \
-                 processes, threads) {:?}, wanted (1, 0, 0, 0, 0, 0); device domains, I/O-mapped pages, leaked holds {:?}; vectors live and                  leaked {:?}",
+                 processes, threads) {:?}, wanted (1, 0, 0, 0, 0, 0); device domains, I/O-mapped pages, leaked holds {:?}; vectors live and leaked {:?}; (workers' items, device work, collector) owed when read {:?}",
                 user::process_count(),
                 crate::bkl::section(|| crate::vmofam::vmo_count() as usize),
                 user::futex_sleepers(),
@@ -383,7 +395,8 @@ pub fn run_all() -> Report {
                 (pager_parts, &pager_text),
                 user::job_ledger(),
                 [159, 160, 161].map(crate::iommu::stat),
-                [146, 149].map(crate::aia::stat)
+                [146, 149].map(crate::aia::stat),
+                owed_then
             );
             // (T278: then wait a few seconds more and say what is left, so a teardown that is only slow is told from one that is stuck;
             // the check has failed already, on the counts above)
