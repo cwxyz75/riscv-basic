@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// The token to install for `p` on this hart (interrupts off, big lock held): a tag of an older generation names an ASID that may be
+/// The token to install for `p` on this hart (interrupts off; no lock: the tag is the cell's atomic word and the sets take their writers one at a
+/// time, OLF2): a tag of an older generation names an ASID that may be
 /// another space's now, so the space takes a fresh one first, and this hart flushes everything if it has not since the generation turned
 /// (TLB1 per generation, L18).
 pub(super) fn install_token_of(asids: &kcore::asid::Asids, p: &Process) -> u64 {
@@ -15,11 +16,12 @@ pub(super) fn install_token_of(asids: &kcore::asid::Asids, p: &Process) -> u64 {
     let me = crate::percpu::this();
     // (T312, T205 item 3: the tag's ASID is in the space's set **before** the `satp` write too, so that a flush by ASID names the one this hart caches under, also
     // when a refresh left another hart on the old one; the old one stays until every hart that ran the space has flushed since)
-    p.aspace.asids().note(tag);
     // (OD158 (1), TLB2: this hart is in the space's `ran_on` **before** it writes `satp` with the space's root, so an unmapper that reads the set after it
     // changed the table either sees the bit, or this hart's walks see the change; both callers install the token this returns, `activate_current` and
-    // `user_thread_main` through `enter_token`)
+    // `user_thread_main` through `enter_token`. And **before** the ASID is noted (OLF2: nothing serialises this with another hart's install and prune),
+    // so that a prune that does not see this hart's bit has changed the set before `note` reads it: `AsidSet`)
     p.aspace.ran_on().note(me.index.load(Ordering::Relaxed));
+    p.aspace.asids().note(tag);
     if tag.gen > me.asid_seen.load(Ordering::Relaxed)
         && !cfg!(feature = "fault-asid-reuse-no-flush")
     {
@@ -244,7 +246,7 @@ fn activate_quick(before: (u64, u64)) -> bool {
     activate_current_quiet(seen)
 }
 
-/// `activate_current`'s slow way: the marks and the process under the object lock.
+/// `activate_current`'s slow way: the marks, the register writes and the token, with **no lock** (OLF2).
 fn activate_current_slow(frame: &mut crate::trap::TrapFrame) {
     // (ORG5: the slow return is the trap's own work, on the census path `return_tail` wherever it runs; the tag is put back at the end)
     let was = crate::census::enter_off(crate::census::path::RETURN_TAIL);
@@ -252,78 +254,71 @@ fn activate_current_slow(frame: &mut crate::trap::TrapFrame) {
     crate::census::set_path_off(was);
 }
 
-/// `activate_current_slow`'s body, on the path `return_tail`.
+/// `activate_current_slow`'s body, on the path `return_tail`: **one region with interrupts off and no switch point** but the park, after which it starts
+/// again from the publication of the process (a switch between the publication and the install would return this thread with the hart's published
+/// process, table and attention value another thread's).
 fn activate_current_slow_in(frame: &mut crate::trap::TrapFrame) {
-    // (OSP7 review finding 2: the marks, the register writes and the token in one hold of the object lock, taken by hand: the end of an outermost
-    // `bkl::section` (each `any_state` of the steps, with no lock held) is a preemption point, and a switch between the publication and the install
-    // would return this thread with the hart's published process, table and attention value another thread's)
-    crate::bkl::in_trap(|| activate_current_slow_held(frame));
+    irq::off(|| {
+        // A process that was killed while its thread was not running dies here, at the point
+        // where it would otherwise return to user mode. (KSC2: the process is published and its attention word read there, before the marks, in the
+        // same pass: `publish_running`)
+        park_while_stopped();
+        apply_pending_regs(frame);
+        install_own_space();
+    });
 }
 
-/// `activate_current_slow` with the object lock held.
-fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
-    // A process that was killed while its thread was not running dies here, at the point
-    // where it would otherwise return to user mode. (KSC2: the process is published and its attention word read there, in the same section as
-    // the marks, before them: `publish_running`)
-    park_while_stopped();
-    apply_pending_regs(frame);
-    // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241. Not
-    // `bkl::section`, whose outermost end is a preemption point: a switch after the install would return this thread to user mode in whatever space the
-    // hart was left in; interrupts are off, as on every trap's return)
-    // (`activate_current_slow` holds the object lock: the token is computed and installed in that one hold)
-    debug_assert!(crate::bkl::holds());
-    {
-        let token = with_state(|s| {
-            let pid = s.pid_of(thread::current()).unwrap_or(0);
-            let p = s.shared.procs.get(&pid);
-            let (ls, le) = p.map_or((0, 0), |p| {
-                let lib = p.libsys();
-                (lib.text_start, lib.text_end)
+/// Install the calling thread's address space with a token of the current generation, and record what its next returns use with no look at the process
+/// (interrupts off; no lock). The process is found by the thread's own part, its header read in an epoch read section that ends before `satp` is
+/// written: the cell lives while this thread does. A tag another thread of the process refreshes after this one read it is caught by the generation
+/// check of the next quick return (P19 of LA6).
+#[inline(never)]
+fn install_own_space() {
+    let Some(part) = thread::own_part() else {
+        return;
+    };
+    let pid = part.pid();
+    let token = super::with_process(pid, |p| {
+        let lib = p.libsys();
+        let me = crate::percpu::this();
+        me.cur_lib_start.store(lib.text_start, Ordering::Relaxed);
+        me.cur_lib_end.store(lib.text_end, Ordering::Relaxed);
+        // (a tag of an older generation names an ASID that may be another space's now: take a fresh one before this space is installed,
+        // and flush this hart if it has not since the generation turned (TLB1 per generation, L18))
+        let token = install_token_of(&super::shared().asids, p);
+        let tag = p.aspace.tag();
+        // (what the next return of this thread can use with no look at the process: `activate_current_quiet`; written only when the thread or its tag
+        // is not what this hart wrote last: the common syscall returns to the same thread under the same tag and writes nothing)
+        let tid = thread::current() as u64;
+        let key = (tag.gen << 16) | u64::from(tag.asid);
+        if me.bound_tid.load(Ordering::Relaxed) != tid
+            || me.bound_tag.load(Ordering::Relaxed) != key
+        {
+            thread::bind_user(thread::UserBinding {
+                pid,
+                tag,
+                token,
+                aspace: alloc::sync::Arc::as_ptr(&p.aspace) as usize,
+                handles: &*p.handles as *const klock::htcell::HtCell as usize,
+                lib: (lib.text_start, lib.text_end),
             });
-            crate::percpu::this()
-                .cur_lib_start
-                .store(ls, Ordering::Relaxed);
-            crate::percpu::this()
-                .cur_lib_end
-                .store(le, Ordering::Relaxed);
-            let p = p?;
-            // (a tag of an older generation names an ASID that may be another space's now: take a fresh one before this space is installed,
-            // and flush this hart if it has not since the generation turned (TLB1 per generation, L18))
-            let token = install_token_of(&s.shared.asids, p);
-            let tag = p.aspace.tag();
-            // (what the next return of this thread can use with no big lock: `activate_current_quiet`; written only when the thread or its tag is not what
-            // this hart wrote last: the common syscall returns to the same thread under the same tag and takes no table for it)
-            let me = crate::percpu::this();
-            let tid = thread::current() as u64;
-            let key = (tag.gen << 16) | u64::from(tag.asid);
-            if me.bound_tid.load(Ordering::Relaxed) != tid
-                || me.bound_tag.load(Ordering::Relaxed) != key
-            {
-                thread::bind_user(thread::UserBinding {
-                    pid,
-                    tag,
-                    token,
-                    aspace: alloc::sync::Arc::as_ptr(&p.aspace) as usize,
-                    handles: &*p.handles as *const klock::htcell::HtCell as usize,
-                    lib: (ls, le),
-                });
-                me.bound_tid.store(tid, Ordering::Relaxed);
-                me.bound_tag.store(key, Ordering::Relaxed);
-            }
-            Some(token)
-        });
-        if let Some(token) = token {
-            if crate::percpu::this()
-                .active_aspace
-                .swap(token, Ordering::SeqCst)
-                != token
-                || crate::arch::aspace_current() != token
-            {
-                // SAFETY: `token` names a live process root whose upper half is the kernel's, with an ASID from the allocator (never 0) of
-                // the current generation (`install_token_of` refreshed it and flushed this hart if the generation had turned just above).
-                // No flush: translations are tagged with the ASID (L18).
-                unsafe { crate::arch::aspace_install_noflush(token) };
-            }
+            me.bound_tid.store(tid, Ordering::Relaxed);
+            me.bound_tag.store(key, Ordering::Relaxed);
+        }
+        token
+    });
+    if let Some(token) = token {
+        if crate::percpu::this()
+            .active_aspace
+            .swap(token, Ordering::SeqCst)
+            != token
+            || crate::arch::aspace_current() != token
+        {
+            // SAFETY: `token` names a live process root (the calling thread's own process) whose upper half is the kernel's, with an ASID from the
+            // allocator (never 0) of the current generation as this hart read it (`install_token_of` refreshed it and flushed this hart if the
+            // generation had turned just above).
+            // No flush: translations are tagged with the ASID (L18).
+            unsafe { crate::arch::aspace_install_noflush(token) };
         }
     }
 }
@@ -2131,30 +2126,57 @@ fn fault_or_exit(fault: &crate::arch::Fault) {
     });
 }
 
-/// `fault_or_exit` for a fault already described (a PAGER fault, MM9, has the pager's status as its cause).
+/// `fault_or_exit` for a fault already described (a PAGER fault, MM9, has the pager's status as its cause). **No `OBJ0`** (OLF2): the delivery
+/// takes, one at a time, the process's `PROC`, each covering job's object, the thread's `THREAD` and the channel's object.
 fn raise_fault(f: ksys::exception::Fault) {
-    let delivered = any_state(|s| {
-        let tid = thread::current();
-        let Some(pid) = s.pid_of(tid) else {
-            return false;
-        };
-        // (P26, TTB3: the thread is stopped **before** the message is sent, so a handler that reads it and resolves it at once always finds the stop; a fault
-        // nobody takes lets the stop go again)
-        ksys::exception::stop_thread(s, tid);
-        if !ksys::exception::deliver(s, &mut kmem::lazy_jobs(), pid, tid, &f, None) {
-            ksys::exception::unstop_thread(s, tid);
-            return false;
-        }
-        true
-    });
-    if delivered {
-        crate::bkl::flush_wakes(); // the channel is readable now
+    if deliver_fault(&f) {
         park_while_stopped();
     } else {
         // (the thread leaves its fault's path: its end and its process's teardown are a thread end's, with their own points)
         super::calls::fault_path(false);
         exit_process(abi::arch::fault::exit_code(f.kind));
     }
+}
+
+/// The delivery of `raise_fault`, with a call's context of its own (its section: what it releases, the waiters of the channel's object). True when a
+/// level took it: the thread is stopped then. A frame of its own (KT13).
+#[inline(never)]
+fn deliver_fault(f: &ksys::exception::Fault) -> bool {
+    let tid = thread::current();
+    let Some(pid) = thread::own_part().map(|p| p.pid()) else {
+        return false;
+    };
+    // (no section: the process is being torn down, or a thread killed while it waited for memory: the thread ends)
+    let Ok(mut cx) = super::call::CallCx::new_patient() else {
+        return false;
+    };
+    let delivered = offer_fault(cx.sec(), pid, tid, f);
+    super::call::call_end(cx);
+    super::wake::pay_dying();
+    delivered
+}
+
+/// The offer to each level, in an epoch read section with interrupts off (the process's header and record). A frame of its own (KT13).
+#[inline(never)]
+fn offer_fault(
+    sec: &mut kcore::observe::Section,
+    pid: u64,
+    tid: kcore::sched::Tid,
+    f: &ksys::exception::Fault,
+) -> bool {
+    let shared = super::shared();
+    let mut us = ksys::ProcCx { shared, sec };
+    crate::irq::off(|| {
+        let _pin = klock::kdomain::pin();
+        // (P26, TTB3: the thread is stopped **before** the message is sent, in the hold that takes its room's slot, so a handler that reads it and
+        // resolves it at once always finds the stop; a fault nobody takes lets the stop go again)
+        let delivered =
+            ksys::exception::deliver(&mut us, &mut kmem::lazy_jobs(), pid, tid, f, None);
+        if !delivered {
+            ksys::exception::unstop_thread(shared, tid);
+        }
+        delivered
+    })
 }
 
 pub(super) fn status_ret(frame: &mut crate::trap::TrapFrame, s: Status) {

@@ -157,7 +157,7 @@ fn a_fault_goes_to_the_process_channel_and_is_resolved_once() {
         &FAULT,
         None
     ));
-    exception::stop_thread(&mut w.us, 5);
+    exception::stop_thread(&w.us, 5);
     // (the thread parks as it returns to user mode)
     let _ = w.us.with_suspend(5, |s| s.return_to_user()).unwrap();
     let (data, handles) = w.read(ch);
@@ -208,7 +208,7 @@ fn next_reaches_the_job_then_the_ancestors_and_with_none_left_the_process_ends_a
         &FAULT,
         None
     ));
-    exception::stop_thread(&mut w.us, 5);
+    exception::stop_thread(&w.us, 5);
     let (_, h) = w.read(pch);
     assert_eq!(
         exception::exception_resume(&mut w.us, &mut w.jobs, 1, h[1].0, abi::exception::NEXT),
@@ -248,7 +248,7 @@ fn next_reaches_the_next_level_while_the_job_is_at_its_object_limit() {
         &FAULT,
         None
     ));
-    exception::stop_thread(&mut w.us, 5);
+    exception::stop_thread(&w.us, 5);
     let (_, h) = w.read(pch);
     // (the faulting job can be charged no other object or kernel byte: the refill at the NEXT is refused)
     let u = w.jobs.usage(w.child).unwrap();
@@ -664,7 +664,7 @@ fn the_thread_handle_in_a_message_takes_its_own_reference_and_closing_it_leaves_
         "the thread's own handle still names a live object"
     );
     // a second fault of the thread (after the handler resolved the first) reaches the handler with a live thread handle too
-    exception::stop_thread(&mut w.us, 5);
+    exception::stop_thread(&w.us, 5);
     assert!(matches!(
         exception::exception_resume(&mut w.us, &mut w.jobs, 1, h[1].0, abi::exception::RETRY),
         Ok(Resolved::Retry { .. })
@@ -740,7 +740,7 @@ fn thread_resume_does_not_release_a_thread_stopped_for_an_exception() {
         &FAULT,
         None
     ));
-    exception::stop_thread(&mut w.us, 5);
+    exception::stop_thread(&w.us, 5);
     let _ = w.us.with_suspend(5, |s| s.return_to_user()).unwrap();
     let (_, h) = w.read(ch);
     // `thread_resume` from the handler: the thread is not suspended (BAD_STATE) and stays stopped
@@ -769,7 +769,7 @@ fn thread_resume_does_not_release_a_thread_stopped_for_an_exception() {
         &FAULT,
         None
     ));
-    exception::stop_thread(&mut w.us, 5);
+    exception::stop_thread(&w.us, 5);
     let (_, e) = ipc::exception_of(
         &kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         &w.us.shared.procs[&1].handles,
@@ -1064,7 +1064,7 @@ fn a_job_channel_outlives_the_job_handles() {
         &FAULT,
         None
     ));
-    exception::stop_thread(&mut w.us, 5);
+    exception::stop_thread(&w.us, 5);
     let (data, h) = w.read(jch);
     assert_eq!(
         data.len(),

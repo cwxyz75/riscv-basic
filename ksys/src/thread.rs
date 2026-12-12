@@ -1551,24 +1551,6 @@ pub fn part_resume(
     r.ok_or(Status::BadState)?
 }
 
-/// The thread `tid` of `pid` reached the return to user mode: does it park (and has SUSPENDED risen)? Called by the thread itself.
-pub fn thread_at_return(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> AtReturn {
-    let parts = us.parts;
-    let objs = &mut us.objs();
-    // (SUSPENDED rises inside the thread's own hold, as `part_suspend`'s does)
-    crate::part::with_thread(parts, tid, |t| {
-        let r = t.suspend_mut()?.return_to_user();
-        if let AtReturn::Park { raise: true } = r {
-            if let Some(obj) = t.obj.filter(|_| t.part().pid() == pid) {
-                ipc::thread_set_suspended(objs, obj, true);
-            }
-        }
-        Some(r)
-    })
-    .flatten()
-    .unwrap_or(AtReturn::Run)
-}
-
 /// The thread is about to block in a call with a suspend pending and SUSPENDED not yet up: it has stopped where it is.
 pub fn thread_blocks(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> bool {
     let parts = us.parts;
@@ -1606,7 +1588,7 @@ pub fn thread_unparked(us: &mut UserState, tid: kcore::sched::Tid) {
 /// What `thread_read_state` and `thread_write_state` may act on: the thread (MANAGE) that has stopped: suspended and parked at the return to
 /// user mode, or (for a read) blocked in a call where it was suspended. BAD_STATE otherwise, and for a write while the thread is blocked.
 pub fn thread_state_target(
-    us: &UserState,
+    us: &crate::Shared,
     me: u64,
     current: kcore::sched::Tid,
     h: u64,
@@ -1670,7 +1652,9 @@ pub fn thread_registered_locked(
     }
     // (the room for its exceptions, with the kernel's handle to its object, or an object made now: T257)
     if let Some(room) = sp.exc_room.take() {
-        crate::exception::room_install(us, tid, room, sp.obj);
+        // (a thread that has not run has no room of its own yet: nothing comes back)
+        let spare = crate::exception::room_install(us, tid, room, sp.obj);
+        debug_assert!(spare.is_none(), "a new thread had a room");
     }
     if let Some(o) = sp.obj {
         ipc::thread_set_tid(&mut us.objs(), o, tid);

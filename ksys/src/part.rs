@@ -49,6 +49,12 @@ pub struct UThread {
     pub exc_room: Option<FBox<crate::exception::ExcRoom>>,
     /// What the thread starts with (OLF1): written by its spawner before the record is published, taken by the thread at its first run.
     pub start: Option<crate::ThreadStart>,
+    /// The thread's saved FP state, made at its first use of the unit (or a `thread_write_state`), and its vector state (OLF2).
+    pub fp: Option<FBox<kcore::fp::FpThread>>,
+    pub vec: Option<FBox<kcore::fp::VecThread>>,
+    /// What each was charged to its job's kernel bytes (MM5): credited when the thread ends.
+    pub fp_charge: Option<(kcore::job::JobId, u64)>,
+    pub vec_charge: Option<(kcore::job::JobId, u64)>,
 }
 
 impl UThread {

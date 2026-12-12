@@ -134,3 +134,37 @@ fn an_unmapper_that_reads_the_set_before_it_clears_the_entry_is_caught() {
         );
     }
 }
+
+/// OLF2: two threads of one process return to user mode on two harts with no lock, each with a tag of its own (one refreshed the space's after the other
+/// read it), while the space's set holds an ASID already: both note theirs, and no ASID is lost, so a flush by ASID names every one a hart may run under.
+fn two_installs_race() {
+    use kcore::asid::{AsTag, AsidSet};
+    let set = Arc::new(AsidSet::new());
+    set.note(AsTag { asid: 1, gen: 1 });
+    let threads: Vec<_> = [AsTag { asid: 2, gen: 2 }, AsTag { asid: 3, gen: 2 }]
+        .into_iter()
+        .map(|tag| {
+            let set = set.clone();
+            thread::spawn(move || set.note(tag))
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let got = set.snapshot_after_change();
+    for asid in 1..=3u16 {
+        assert!(
+            got.asids().contains(&asid),
+            "ASID {asid} was lost from the set: {:?}",
+            got.asids()
+        );
+    }
+}
+
+#[test]
+fn two_installs_of_new_tags_lose_no_asid() {
+    #[cfg(loom)]
+    loom::model(two_installs_race);
+    #[cfg(shuttle)]
+    shuttle::check_random(two_installs_race, 5000);
+}

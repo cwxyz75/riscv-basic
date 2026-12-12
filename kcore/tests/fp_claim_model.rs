@@ -3,7 +3,7 @@
 //! sees its own registers, a kept token is never stale, and a claim never outlives the state it names.
 //!
 //! Mutations checked by hand (TESTING.md rule 9), reverted after each; all but the second make this test fail with the named invariant.
-//! 1. `claim` without `f.forget()` on the old hart: I2 (a kept token on a hart whose claim is gone) and I3.
+//! 1. (Gone with OLF2: `claim` no longer touches another hart's `FpHart`, which only that hart writes; the token decides nothing.)
 //! 2. `light_target` without the `claim == tid` compare: **survives**. A thread's claim on its own hart cannot change between its return and its trap (only a
 //!    load on that hart replaces it, and the hart runs this thread), so the compare is defence in depth for the lock-free reader, not something a walk reaches.
 //! 3. `quiet_return` accepting `Initial`: I3 (the zero state is never loaded).
@@ -19,16 +19,24 @@
 //! 8. `return_claimed` skipping the load when the hart's token matches (the old rule) with quiet claims in the walk: I3.
 //! 9. `claim_quiet` without the load: I3.
 //!
-//! Since OSP4 part 3, mutations 1 and 3 **survive**: 1 because no return goes by the hart's token any more (`forget` is bookkeeping), 3 because every
+//! Since OSP4 part 3, mutation 3 **survives**: every
 //! claim of a thread is cleared when its state is dropped or replaced (`drop_claim` looks at every hart), so no walk reaches a claim of an `Initial` frame
 //! (the `Initial` arm stays as defence in depth). 4 and 6-9 fail as named; the loom/shuttle test `fp_claim_concurrency` covers the race of a lock-free
 //! claim with a locked takeover.
 
 use kcore::fp::{
-    claim, claim_quiet, drop_claim, light_target, quiet_return, ClaimCells, FpHart, FpRegs,
-    FpThread, Fs, Lazy, StateUnit, Tokens,
+    claim, claim_quiet, drop_claim, light_target, quiet_return, retire, ClaimCells, FpHart, FpRegs,
+    FpThread, Fs, Held, Lazy, StateUnit, Tokens,
 };
 use std::cell::RefCell;
+
+/// One thread's record behind its own lock (the kernel's `THREAD`): borrowed for a hold.
+struct Record<'a>(RefCell<&'a mut FpThread>);
+impl Held<FpRegs> for Record<'_> {
+    fn hold<X>(&self, f: impl FnOnce(&mut FpThread) -> X) -> X {
+        f(&mut self.0.borrow_mut())
+    }
+}
 
 struct Rng(u64);
 impl Rng {
@@ -110,7 +118,7 @@ fn run(seed: u64, nh: usize, nt: usize, steps: usize) {
 fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
     let mut rng = Rng(seed);
     let cells = Cells(RefCell::new(vec![(0, 0); nh]));
-    let mut tokens = Tokens::starting_at(first);
+    let tokens = Tokens::starting_at(first);
     let mut units: Vec<Unit> = (0..nh)
         .map(|_| Unit {
             regs: garbage(&mut rng),
@@ -142,7 +150,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                             &mut ts,
                             &mut units,
                             &mut frame,
-                            &mut tokens,
+                            &tokens,
                             h,
                             old,
                             tid(old),
@@ -159,7 +167,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                         &mut units,
                         &want,
                         &mut frame,
-                        &mut tokens,
+                        &tokens,
                         h,
                         t,
                         tid(t),
@@ -176,7 +184,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                         &mut ts,
                         &mut units,
                         &mut frame,
-                        &mut tokens,
+                        &tokens,
                         h,
                         t,
                         tid(t),
@@ -189,7 +197,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                         &mut units,
                         &want,
                         &mut frame,
-                        &mut tokens,
+                        &tokens,
                         h,
                         t,
                         tid(t),
@@ -201,7 +209,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
             6 | 7 => {
                 if let Some(t) = cur[h] {
                     if want[t].is_none() {
-                        assert!(ts[t].enable(&mut tokens));
+                        assert!(ts[t].enable(&tokens));
                         want[t] = Some(FpRegs::ZERO);
                         frame[t] = Lazy::Initial;
                         ret(
@@ -211,7 +219,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                             &mut units,
                             &want,
                             &mut frame,
-                            &mut tokens,
+                            &tokens,
                             h,
                             t,
                             tid(t),
@@ -230,9 +238,9 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
             8 => {
                 let t = rng.below(nt as u64) as usize;
                 if alive[t] && want[t].is_some() && !on_some_hart(&cur, t) {
-                    drop_claim(&cells, &ts[t], &mut harts, tid(t), true);
+                    drop_claim(&cells, tid(t));
                     let r = garbage(&mut rng);
-                    ts[t].replace_regs(&mut tokens, r.clone());
+                    ts[t].replace_regs(&tokens, r.clone());
                     want[t] = Some(r);
                     frame[t] = Lazy::Initial;
                 }
@@ -241,8 +249,8 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
             _ => {
                 let t = rng.below(nt as u64) as usize;
                 if alive[t] && !on_some_hart(&cur, t) && rng.below(4) == 0 {
-                    drop_claim(&cells, &ts[t], &mut harts, tid(t), false);
-                    ts[t] = FpThread::new();
+                    retire(&cells, &Record(RefCell::new(&mut ts[t])), tid(t));
+                    assert!(!ts[t].enabled(), "a retired thread keeps no state");
                     alive[t] = false;
                     want[t] = None;
                     frame[t] = Lazy::Off;
@@ -292,7 +300,7 @@ fn ret(
     units: &mut [Unit],
     want: &[Option<FpRegs>],
     frame: &mut [Lazy],
-    _tokens: &mut Tokens,
+    _tokens: &Tokens,
     h: usize,
     t: usize,
     tid: u64,
@@ -312,7 +320,7 @@ fn ret(
             let here = cells.claim(h) == tid;
             let fs = harts[h].return_claimed(&ts[t], &mut units[h], here);
             assert_eq!(fs, Fs::Clean);
-            claim(cells, &mut ts[t], harts, tid, h);
+            claim(cells, &mut ts[t], &harts[h], tid, h);
             if frame[t] == Lazy::Initial {
                 frame[t] = Lazy::Clean;
             }
@@ -334,7 +342,7 @@ fn trap(
     ts: &mut [FpThread],
     units: &mut [Unit],
     frame: &mut [Lazy],
-    tokens: &mut Tokens,
+    tokens: &Tokens,
     h: usize,
     t: usize,
     tid: u64,
@@ -359,7 +367,7 @@ fn trap(
         }
     }
     assert!(harts[h].trap_entry(&mut ts[t], true, tokens, &mut units[h]));
-    claim(cells, &mut ts[t], harts, tid, h);
+    claim(cells, &mut ts[t], &harts[h], tid, h);
     frame[t] = Lazy::Clean;
 }
 
@@ -397,18 +405,18 @@ fn claims_hold_across_the_end_of_the_token_counter() {
 #[test]
 fn a_thread_alone_on_its_hart_loads_once_and_returns_without_the_lock() {
     let cells = Cells(RefCell::new(vec![(0, 0)]));
-    let mut tokens = Tokens::new();
+    let tokens = Tokens::new();
     let mut unit = Unit {
         regs: FpRegs::ZERO,
         loads: 0,
     };
-    let mut harts = vec![FpHart::new()];
+    let mut harts = [FpHart::new()];
     let mut t = FpThread::new();
-    t.enable(&mut tokens);
+    t.enable(&tokens);
     // first return: Initial, the lock is owed, one load
     assert!(!quiet_return(&cells, 0, 1, Lazy::Initial));
     assert_eq!(harts[0].return_to_user(&t, &mut unit), Fs::Clean);
-    claim(&cells, &mut t, &mut harts, 1, 0);
+    claim(&cells, &mut t, &harts[0], 1, 0);
     // later returns: quiet, no load
     for frame in [Lazy::Clean, Lazy::Dirty] {
         assert!(quiet_return(&cells, 0, 1, frame));
@@ -419,7 +427,7 @@ fn a_thread_alone_on_its_hart_loads_once_and_returns_without_the_lock() {
 #[test]
 fn another_threads_claim_is_not_cleared_by_a_stale_holder() {
     let cells = Cells(RefCell::new(vec![(0, 0); 2]));
-    let mut tokens = Tokens::new();
+    let tokens = Tokens::new();
     let mut u = [
         Unit {
             regs: FpRegs::ZERO,
@@ -430,20 +438,20 @@ fn another_threads_claim_is_not_cleared_by_a_stale_holder() {
             loads: 0,
         },
     ];
-    let mut harts = vec![FpHart::new(), FpHart::new()];
+    let mut harts = [FpHart::new(), FpHart::new()];
     let (mut a, mut b) = (FpThread::new(), FpThread::new());
-    a.enable(&mut tokens);
-    b.enable(&mut tokens);
+    a.enable(&tokens);
+    b.enable(&tokens);
     // A claims hart 0, then B takes hart 0 over (A's holder is stale), then A runs on hart 1
     harts[0].return_to_user(&a, &mut u[0]);
-    claim(&cells, &mut a, &mut harts, 1, 0);
+    claim(&cells, &mut a, &harts[0], 1, 0);
     harts[0].return_to_user(&b, &mut u[0]);
-    claim(&cells, &mut b, &mut harts, 2, 0);
+    claim(&cells, &mut b, &harts[0], 2, 0);
     harts[1].return_to_user(&a, &mut u[1]);
-    claim(&cells, &mut a, &mut harts, 1, 1);
+    claim(&cells, &mut a, &harts[1], 1, 1);
     assert_eq!(cells.claim(0), 2, "B keeps hart 0");
     assert_eq!(cells.claim(1), 1);
-    drop_claim(&cells, &a, &mut harts, 1, false);
+    drop_claim(&cells, 1);
     assert_eq!(cells.claim(1), 0);
     assert_eq!(cells.claim(0), 2);
 }
@@ -454,17 +462,17 @@ fn another_threads_claim_is_not_cleared_by_a_stale_holder() {
 #[test]
 fn two_threads_taking_turns_on_one_hart_load_with_no_lock() {
     let cells = Cells(RefCell::new(vec![(0, 0)]));
-    let mut tokens = Tokens::new();
+    let tokens = Tokens::new();
     let mut unit = Unit {
         regs: FpRegs::ZERO,
         loads: 0,
     };
-    let mut harts = vec![FpHart::new()];
+    let mut harts = [FpHart::new()];
     let mut ts = [FpThread::new(), FpThread::new()];
     let mut want = [FpRegs::ZERO, FpRegs::ZERO];
     let mut locked = 0u32;
     for t in &mut ts {
-        assert!(t.enable(&mut tokens));
+        assert!(t.enable(&tokens));
     }
     for round in 0..50u64 {
         for i in 0..2usize {
@@ -475,7 +483,7 @@ fn two_threads_taking_turns_on_one_hart_load_with_no_lock() {
                     // (the first: Initial, the locked way)
                     locked += 1;
                     harts[0].return_claimed(&ts[i], &mut unit, cells.claim(0) == tid);
-                    claim(&cells, &mut ts[i], &mut harts, tid, 0);
+                    claim(&cells, &mut ts[i], &harts[0], tid, 0);
                 } else {
                     let p = ts[i].regs_ptr().unwrap();
                     // SAFETY: `ts[i]`'s box, alive, not aliased here.

@@ -43,6 +43,13 @@ pub fn held() -> bool {
 
 // ---- the lock-order checker ----
 
+/// Does this hart hold thread `tid`'s own lock (`THREAD`, instance the thread id)? For the assertions of what only that lock guards.
+pub fn thread_held(tid: u64) -> bool {
+    percpu::this()
+        .held
+        .with(|h| h.holds_instance(Class::Thread, tid as u32))
+}
+
 /// Would taking `class` now break the order (the hart holds a class with a higher number)?
 pub fn violates(class: Class) -> bool {
     percpu::this().held.with(|h| h.check(class, 0).is_err())
@@ -242,23 +249,6 @@ pub fn ensure<R>(f: impl FnOnce() -> R) -> R {
     } else {
         section(f)
     }
-}
-
-/// Run `f` under the lock in a trap's context (interrupts off): taken and let go by hand when this hart does not hold it, so the end is **not** a
-/// preemption point (the end of an outermost `bkl::section` is one, and a trap must reach its own return before it switches). For the trap paths' rare
-/// ways that still read the user state (OSP7: a device interrupt's kernel-owned and vector sources, the FP bookkeeping's slow save, the return's slow
-/// way). The wakes the section collected are made as the lock is let go (`unlock`).
-#[track_caller]
-pub fn in_trap<R>(f: impl FnOnce() -> R) -> R {
-    let held = holds();
-    if !held {
-        lock();
-    }
-    let r = f();
-    if !held {
-        unlock();
-    }
-    r
 }
 
 /// Take the BKL only if it is free.

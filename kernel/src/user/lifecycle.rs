@@ -148,7 +148,7 @@ fn entry_frame_of(ts: &ksys::ThreadStart) -> *const crate::trap::TrapFrame {
     };
     *slot = crate::trap::TrapFrame::from_general(image);
     crate::fp::mark_present(thread::current(), slot);
-    crate::fp::return_to_user_held(slot);
+    crate::fp::return_to_user(slot);
     slot as *const crate::trap::TrapFrame
 }
 
@@ -312,6 +312,8 @@ fn end_threads(s: &mut UserState, p: &Process) {
     // (the set is taken out whole, moved, not copied: the process is out of the table, and nothing else reaches the set)
     let tids = take_tids(p);
     for tid in tids.iter() {
+        // (the register state of a thread that never ran, written by a debugger, goes back to its job; a thread that ran dropped its own on its way out)
+        crate::fp::thread_gone(*tid);
         // (its exception room goes back to its job: T257)
         let tobj = s
             .unregister_thread(*tid, &mut kmem::lazy_jobs())
@@ -1005,13 +1007,10 @@ pub(super) fn take_interrupt() -> bool {
     thread::take_interrupt_own()
 }
 
-/// The job the user thread `tid` belongs to (`None` for a kernel thread): who pays for the register state the kernel keeps for it (MM5).
-/// Needs the big kernel lock.
-pub(crate) fn job_of_thread(tid: Tid) -> Option<JobId> {
-    with_state(|s| {
-        let pid = s.pid_of(tid)?;
-        Some(s.procs.get(&pid)?.job)
-    })
+/// The job of the user thread whose part is `part`, the calling one (`None`: its process is gone): who pays for the register state the kernel keeps for
+/// it (MM5). No lock.
+pub(crate) fn job_of_own(part: &ksys::UserPart) -> Option<JobId> {
+    with_process(part.pid(), |p| p.job)
 }
 
 /// `settle_handle_table` for a call that runs with no `OBJ0` (ORG4, A8): the caller's table cell and job from the call's context, the growth settled under its `HT`.
@@ -1088,20 +1087,12 @@ pub(super) fn killed_in(s: &UserState) -> Option<i32> {
 /// Where a stopped process stops, a suspended thread stops (`thread_suspend`, EX1) and a killed one dies: the calling thread's return to user
 /// mode. A thread of a process that `process_suspend` stopped, or whose own suspend count is above 0, sleeps here (woken by id, like a
 /// futex sleeper) until `process_resume`, `thread_resume` or a kill; a killed process ends here too. SUSPENDED rises when the thread parks.
-/// Nothing is held across the sleep but the big lock, which follows the thread as it does in every blocking call.
+/// No lock (OLF2): the marks are atomics of the process's cell and the thread's own flags, the thread's own `THREAD` is taken only when it owes a stop,
+/// and nothing is held across the sleep. A pass after a sleep starts again with the publication of the process. Returns with interrupts as they were,
+/// and with no switch point since the pass's publication.
 pub(super) fn park_while_stopped() {
     loop {
-        // (one lookup of the process for both questions: this runs on every slow return to user mode)
-        let (killed, stopped) = any_state(|s| {
-            let tid = thread::current();
-            let pid = s.pid_of(tid);
-            let p = pid.and_then(|pid| s.procs.get(&pid));
-            // (KSC2, K6: this hart publishes the process and reads its attention word **before** the marks below: a kill, stop or suspend that lands after
-            // this is told to this hart by its kick, or moves the word this hart will find moved at its next trap. A pass after a sleep, perhaps on another
-            // hart, publishes there)
-            super::trap::publish_running(pid.unwrap_or(0), p.map(|p| (&p.aspace, &*p.handles)));
-            (p.and_then(|p| p.killed()), p.is_some_and(|p| p.stopped()))
-        });
+        let (killed, stopped) = publish_and_look();
         let suspended = suspended_now();
         if let Some(code) = killed {
             exit_process(code);
@@ -1111,25 +1102,58 @@ pub(super) fn park_while_stopped() {
         }
         if suspended {
             // (the signal rises, once: the thread has stopped)
-            any_state(|s| {
-                if let Some(pid) = s.pid_of(thread::current()) {
-                    ksys::thread_at_return(s, pid, thread::current());
-                }
-            });
+            at_return_own();
         }
-        crate::bkl::flush_wakes(); // (wakes this trap made are made before this thread sleeps, as at every blocking site)
         set_parked(true);
-        thread::wait_deadline_private(
+        thread::wait_prepared(
             || {
                 killed_now().is_some()
                 || (!stopped_now() && !suspended_now())
                 // (resumed and suspended again before this thread ran: it parks afresh, which raises SUSPENDED)
                 || (suspended_now() && stop_pending_own())
             },
+            || thread::Registered::Yes,
             u64::MAX,
         );
         set_parked(false);
     }
+}
+
+/// One pass's publication and look: the hart publishes the calling thread's process and reads its attention word **before** the marks (KSC2, K6: a
+/// kill, stop or suspend that lands after this is told to this hart by its kick, or moves the word this hart will find moved at its next trap; a pass
+/// after a sleep, perhaps on another hart, publishes there), then the process's kill and stop marks (atomics). No lock.
+#[inline(never)]
+fn publish_and_look() -> (Option<i32>, bool) {
+    let pid = thread::own_part().map(|p| p.pid());
+    let looked = pid.and_then(|pid| {
+        with_process(pid, |p| {
+            super::trap::publish_running(pid, Some((&p.aspace, &*p.handles)));
+            (p.killed(), p.stopped())
+        })
+    });
+    looked.unwrap_or_else(|| {
+        super::trap::publish_running(0, None);
+        (None, false)
+    })
+}
+
+/// The calling thread, suspended, reached the return to user mode: it parks, and SUSPENDED rises in the thread's own hold if it was not up (`THREAD`
+/// before the object's lock, as `suspend_blocks`).
+fn at_return_own() {
+    let Some(p) = thread::own_part() else {
+        return;
+    };
+    irq::off(|| {
+        let mut g = p.lock();
+        let obj = g.obj;
+        let at = g.suspend_mut().map(|s| s.return_to_user());
+        if at == Some(kcore::suspend::AtReturn::Park { raise: true }) {
+            if let Some(obj) = obj {
+                let _ =
+                    super::wake::with_irq_view(|v| ipc::hot::thread_set_suspended(v, obj, true));
+            }
+        }
+    });
 }
 
 /// The calling thread's own part, with its lock held for `f` (a kernel thread has none: `None`).
@@ -1211,9 +1235,5 @@ pub(crate) fn suspend_blocks() {
 
 /// Is the calling thread's process stopped (`process_suspend`)?
 pub(super) fn stopped_now() -> bool {
-    with_state(|s| {
-        s.pid_of(thread::current())
-            .and_then(|pid| s.procs.get(&pid))
-            .is_some_and(|p| p.stopped())
-    })
+    thread::own_part().is_some_and(|part| with_process(part.pid(), |p| p.stopped()) == Some(true))
 }

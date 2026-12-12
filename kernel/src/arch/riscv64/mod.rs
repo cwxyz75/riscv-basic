@@ -17,7 +17,7 @@ pub mod usermode;
 /// Size the architecture code's per-hart tables from the device tree's hart count (OD279): once, on the boot hart, after the heap.
 pub fn size_for(harts: usize) {
     aia::size_for(harts);
-    fp::size_for(harts);
+    fp::init_tokens();
     trap::size_for(harts);
 }
 

@@ -1963,7 +1963,7 @@ fn deliver_once(w: &mut UW, _: u64) -> Result<(), abi::status::Status> {
     if !ksys::exception::deliver(&mut w.us, &mut w.jobs, 2, 5, &f, None) {
         return Err(abi::status::Status::NoMemory);
     }
-    ksys::exception::stop_thread(&mut w.us, 5);
+    ksys::exception::stop_thread(&w.us, 5);
     Ok(())
 }
 

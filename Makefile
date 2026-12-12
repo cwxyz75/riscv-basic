@@ -282,6 +282,7 @@ os-models-loom-waits:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test usync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test thread_flags_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fp-free-before-unclaim was not caught by fp_claim_concurrency (loom)' cargo test -p kcore --release --features fault-fp-free-before-unclaim --test fp_claim_concurrency --target-dir target/neg-loom
 	# ODV4: the lock-free fence look (`cmdq_seen`: the waiter never counts more than the IOMMU retired; head-first must fail) and the store's split on one domain
 	# (`iodomain_cells`: a map's steps, a destroy and a fault's two holds; a fault stored without its state check must fail). Placed here: this job ran about
 	# 155 s of its 10 minutes (run 48813917357); the two runs are seconds, the controls' rebuilds about a minute

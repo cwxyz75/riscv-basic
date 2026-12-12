@@ -4,7 +4,7 @@
 //! Every function takes `me`, the calling process, and the state it acts on; `interrupted` and `killed` are the kernel's facts about the calling
 //! thread (a pending `thread_interrupt`, a kill), which the caller reads under the same lock.
 
-use crate::{Handles, Reply, UserState};
+use crate::{Handles, Reply, Shared};
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
 use abi::rights::Rights;
 use abi::status::Status;
@@ -317,7 +317,7 @@ pub struct FutexWord {
 /// half): validate the arguments and translate the word, committing a lazily backed page, so that the word is in a frame. The frame cannot
 /// go while the big lock is held (every unmap, decommit and teardown takes it), which is what keeps it from the second half's read.
 pub fn futex_wait_resolve<M: PhysMem>(
-    us: &UserState,
+    us: &Shared,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
@@ -412,7 +412,7 @@ pub fn futex_wait_enqueue<M: PhysMem, B: Buckets>(
 /// `futex_wait` in one call, for the host tests (the kernel calls the halves, letting go of the memory locks between them).
 #[allow(clippy::too_many_arguments)]
 pub fn futex_wait_check<M: PhysMem, B: Buckets>(
-    (us, spaces): (&UserState, &mut crate::Spaces),
+    (us, spaces): (&Shared, &mut crate::Spaces),
     table: &FutexTable<B>,
     mem: &mut dyn MemAccess<M>,
     me: u64,
@@ -455,7 +455,7 @@ pub struct PiWord {
 /// the big lock is held. `flags` is the call's flags word: only SHARED is defined for it (the word must then be in a writable mapping; a lock, which reads the word through its frame, also needs the VMO's pages to be its own, an unlock, which names
 /// its sleepers by the key, does not). `lock` is whether the call is `futex_lock_pi`.
 pub fn futex_pi_resolve<M: PhysMem>(
-    us: &UserState,
+    us: &Shared,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
@@ -501,7 +501,7 @@ pub fn futex_pi_resolve<M: PhysMem>(
 /// `futex_pi_resolve` for a word whose page is mapped and writable now, or `None`: a lookup that allocates nothing and faults nothing in (T257: the
 /// death of a PI futex's owner, which cannot be refused, tries this first).
 pub fn futex_pi_word_present<M: PhysMem>(
-    us: &UserState,
+    us: &Shared,
     spaces: &crate::Spaces,
     mm: &kcore::Mm<M>,
     me: u64,
@@ -833,7 +833,7 @@ fn requeue_word<M: PhysMem>(
 /// then lie in writable mappings of VMOs whose pages are their own, OD151), the two futexes (which must differ: INVALID_ARGS) and the first word's
 /// frame. The second word is not read (it must be mapped).
 pub fn futex_requeue_resolve<M: PhysMem>(
-    us: &UserState,
+    us: &Shared,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,

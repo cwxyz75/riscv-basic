@@ -535,6 +535,32 @@ fn a_dead_owner_that_no_one_handed_the_lock_on_poisons_it() {
     );
 }
 
+/// OLF2: with no lock between them, the owner can end between a locker's look at it and the edge the locker makes to it: the edge is refused (the owner is
+/// leaving), and the word is poisoned as the look would have done.
+#[test]
+fn an_owner_that_ends_between_the_look_and_the_edge_poisons_the_word() {
+    let mut d = HostGraph::new();
+    let mut pi = PiFutexes::new();
+    let w = W(Cell::new(0));
+    d.add(1, 5);
+    d.add(2, 6);
+    w.0.set(1);
+    donate::leaving(&d, 1);
+    let looks = Cell::new(0);
+    let live = |_| {
+        looks.set(looks.get() + 1);
+        looks.get() == 1
+    };
+    assert_eq!(
+        pi.lock(&d, &w, (1, 0), 2, live, true, &mut |_| {}),
+        Err(PiError::BadState)
+    );
+    assert!(w.0.get() & OWNER_DIED != 0, "the word says the owner died");
+    assert!(!pi.still_waiting(2));
+    d.audit().unwrap();
+    pi.audit(&d).unwrap();
+}
+
 /// T335 slice D: a shared PI futex's lock holds the address space of the owner it read from the word before its locks. Under the bucket lock the word
 /// may name another owner (a process rewrote it): `live` answers `Recheck`, and the lock changes nothing (no word, no record, no donation) and says which
 /// owner to start again with.

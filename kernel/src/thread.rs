@@ -526,9 +526,9 @@ pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
     });
 }
 
-/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the big lock): in its record, and on this hart if the thread is the one it runs.
+/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the thread's lock): in its record, and on this hart if the thread is the one it runs.
 /// The callers are the thread itself (its first use, its slow save or load, `thread_gone`) or a parked thread (`write_fp`, `write_vec` of `thread_write_state`,
-/// which require the target stopped and parked: a flag, so the thread may already be switched in on another hart, waiting for the big lock). The switch that runs it loads the record's copy
+/// which require the target stopped and parked: a flag, so the thread may already be switched in on another hart, waiting for its own lock). The switch that runs it loads the record's copy
 /// (`pick_next`, `Acquire`), and a thread that was written for reloads its hart's copy before it uses it (`refresh_running_fp_bufs`, from `fp::apply_written` and `fp::mark_present`).
 /// P23 of LA6: the claim names the thread, and the box is freed only by the thread's own `thread_gone`, after it cleared the pointer here.
 pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
@@ -545,7 +545,7 @@ pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
 }
 
 /// Reload this hart's copy of where the running thread's saved FP and vector copies are from its record (`fp`, where a write made for a thread that was already
-/// switched in elsewhere, waiting for the big lock, has replaced them: its own hart's copy named the old boxes). Interrupts off, called by the thread itself.
+/// switched in elsewhere, waiting for its own lock, has replaced them: its own hart's copy named the old boxes). Interrupts off, called by the thread itself.
 pub fn refresh_running_fp_bufs() {
     irq::off(|| {
         if let Some(r) = running_rec_opt() {
@@ -2820,50 +2820,9 @@ pub enum Registered {
     Met,
 }
 
-/// `wait_deadline_private` for a wait whose waker holds no big kernel lock (L14, the futex): the thread **prepares first** and only then
-/// looks at its condition (SCHED-SMP-SPEC 3.7), so a wake that dequeues the thread after the look finds it prepared and is not lost. (Every wait now prepares
-/// first, `wait_deadline_registered` too: a waker that takes no big lock, as `thread_resume`'s hot path, can come at any point.) A thread that leaves cancels the
-/// preparation, so it never runs user code with a park word set.
-#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
-pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
-    let mut slept = false;
-    loop {
-        let result = crate::bkl::section(|| {
-            // (EX1, MM8: a stop the thread owes and the translations a copy made stale, before it prepares: the stop can itself block it)
-            crate::user::suspend_blocks();
-            crate::user::cow_sync();
-            let _ = sched().prepare_block_on(hart());
-            if crate::user::suspend_unrecorded() {
-                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
-                let _ = sched().cancel_block_on(hart());
-                return None;
-            }
-            if ready() {
-                let _ = sched().cancel_block_on(hart()); // (a wake that dequeued us after the look is spent: nothing stays prepared)
-                return Some(true);
-            }
-            if now_ns() >= deadline {
-                let _ = sched().cancel_block_on(hart());
-                return Some(false);
-            }
-            count_sleep(&mut slept);
-            if sched()
-                .sleep_until_on(hart(), deadline)
-                .expect("running thread")
-            {
-                reschedule();
-            }
-            None
-        });
-        if let Some(r) = result {
-            return r;
-        }
-    }
-}
-
-/// `wait_deadline_futex` for the quiet path of L19: **no big kernel lock** (the thread table is read under the epoch, the scheduler has its own locks, the switch
+/// The futex wait of the quiet path of L19: **no big kernel lock** (the thread table is read under the epoch, the scheduler has its own locks, the switch
 /// releases a lock the thread does not hold). Interrupts are off (it runs inside a trap). `ready` must be readable with no lock. The thread
-/// prepares to block before it looks, as the full version does; nothing else of the full version is needed (the caller took the quiet path only
+/// prepares to block before it looks, as [`wait_prepared`] does; nothing else of [`wait_prepared`] is needed (the caller took the quiet path only
 /// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the running process's attention word moved).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
@@ -3482,7 +3441,7 @@ pub fn current_stack_top() -> u64 {
 
 /// Where the registers of a user thread's last trap from user mode are: the frame at the top of its kernel stack (EX1). `None` for a thread
 /// that has no kernel stack of its own. The frame is meaningful while the thread is in the kernel after a trap from user mode (blocked in a
-/// call, or parked at the return to user mode); the caller holds the big kernel lock, which every other access to it holds too.
+/// call, or parked at the return to user mode); the caller reads it only in a hold of the thread's own lock that shows the thread stopped (OLF2).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a kernel stack is far larger than the 288-byte frame
 pub fn user_frame_ptr(tid: Tid) -> Option<*mut crate::trap::TrapFrame> {
     // (the stack's top is fixed when the record is made: an epoch read, no lock)

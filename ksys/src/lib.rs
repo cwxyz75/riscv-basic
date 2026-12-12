@@ -85,11 +85,10 @@ pub use thread::process_start_sections;
 pub use thread::{
     charge_thread, clamp_prio, credit_thread, initial_general, part_resume, part_suspend,
     process_start, process_start_commit, process_start_record, process_start_reserve,
-    thread_at_return, thread_blocks, thread_is_suspended, thread_registered_by_spawner,
-    thread_registered_locked, thread_resume, thread_spawn, thread_spawn_locked,
-    thread_spawn_record, thread_spawn_sections, thread_state_target, thread_stop_pending,
-    thread_suspend, thread_suspend_forget, thread_unparked, total_threads, Spawn, SpawnRecord,
-    StartRecord, KSTACK_PAGES,
+    thread_blocks, thread_is_suspended, thread_registered_by_spawner, thread_registered_locked,
+    thread_resume, thread_spawn, thread_spawn_locked, thread_spawn_record, thread_spawn_sections,
+    thread_state_target, thread_stop_pending, thread_suspend, thread_suspend_forget,
+    thread_unparked, total_threads, Spawn, SpawnRecord, StartRecord, KSTACK_PAGES,
 };
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_hot_args,

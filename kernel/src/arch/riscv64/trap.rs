@@ -601,9 +601,8 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // SAFETY: clears sstatus.FS and sstatus.VS (bits 14:13 and 10:9) only, turning the FP and vector units off for the kernel; the user's values stay in the frame.
         unsafe { core::arch::asm!("csrc sstatus, {}", in(reg) (3usize << 13) | (3usize << 9)) };
     }
-    // Since OSP7 no trap takes the object lock for its own entry or return in the steady state (INVARIANTS K6): a syscall's sections take it, and
-    // the rare ways (a mark, a thread's first FP save) take it by hand. Interrupts are off (the trap cleared SIE). The interrupted code held it only
-    // if it was in a locked region, which the lock's reentrancy covers.
+    // No trap from user mode takes the object lock (OSP7, OLF2; INVARIANTS K6): a syscall's sections take it where the call still has them. A trap from
+    // kernel mode that is not one of the quiet ones keeps the pair until ODL1. Interrupts are off (the trap cleared SIE).
     //
     let cause = frame.scause;
     let ready = crate::thread::scheduler_ready();
@@ -702,9 +701,9 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         }
     } else if from_user && ready && matches!(cause, 12 | 13 | 15) {
         // OMM3 (M30): a page fault from user mode that the quiet path refused runs as the system call does, with **no big kernel lock**: the FP save at
-        // entry and the tail take none in the steady state, and the fault's own path (`user_page_fault`: the resolve, a reclaim pass, a pager's or a fence's
-        // wait, the copy sync) holds none across it and takes no window (X7: its points are switch points). Only an unresolved fault's exception delivery
-        // (`raise_fault`, LA6's state) takes the object lock, in a section of its own.
+        // entry and the tail take none, and the fault's own path (`user_page_fault`: the resolve, a reclaim pass, a pager's or a fence's
+        // wait, the copy sync) holds none across it and takes no window (X7: its points are switch points). Nor does an unresolved fault's exception
+        // delivery (`raise_fault`, OLF2).
         // (LA1: the quiet way was tried and refused: the full way's page fault)
         let _ = crate::census::enter(crate::census::path::FAULT_FULL);
         crate::fp::entry_save(frame);
@@ -721,18 +720,22 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         {
             crate::user::return_tail(frame);
         }
-    } else {
-        crate::bkl::lock();
-        crate::fp::trap_entry(frame);
+    } else if from_user {
+        // OLF2: every other trap from user mode (a first FP or vector use, an illegal instruction, a breakpoint, a misaligned or refused access) runs
+        // with **no object lock**, as a page fault does: the FP save at entry, the trap's own work, then the tail.
+        crate::fp::entry_save(frame);
         trap_body(frame);
-        if from_user {
-            // whatever this trap touched is woken before the switch it asks for (the wakes themselves are made as the lock is let go)
-            crate::bkl::flush_wakes();
-            // the return to user mode is a defined point for the switch a wake asked for (X7)
-            crate::thread::preempt_point();
-            // (a switch away and back: load this thread's address space again, as every other path through `trap_body` does)
-            crate::user::activate_current(frame);
+        crate::deferred::kick_owed();
+        if crate::thread::need_resched_pending()
+            || crate::heap::needs_service()
+            || !crate::user::return_to_user_is_quiet(None)
+        {
+            crate::user::return_tail(frame);
         }
+    } else {
+        // (a trap from kernel mode: the pair until ODL1)
+        crate::bkl::lock();
+        trap_body(frame);
         crate::heap::service(); // (a safe point: headroom for the next allocations, see heap.rs)
         crate::bkl::unlock();
     }
