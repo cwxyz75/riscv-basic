@@ -1639,8 +1639,8 @@ file is disabled and its entry made invalid); its identities are retired and its
 more than 64 committed pages (OMM4, owner answer 1) makes it gone at once (its id answers BAD_HANDLE) and returns **before its pages are freed**: its frames and
 its job's charge for them come back when the kernel's memory worker has drained it, a step of 64 pages at a time, as a process teardown's VMOs do. A call that
 is then refused for room (QUOTA or NO_MEMORY: a commit, a `vmo_create`, `vmo_create_child`, `vmo_set_size`, `vmo_create_dma_in`, a creating call) while a drain
-is pending runs the drain itself first, up to the VMOs that were dying when it was refused, and is made again once: so a refusal is reported only after the
-drain.
+is pending runs the drain itself first, up to the VMOs that were dying when it was refused, and is made again once: so a refusal of one of these calls (and of a
+user page fault) is reported only after the drain. Other calls refused for room (`process_create`, `process_map`, `vmo_write` with swap off) do not help it.
 Preconditions: none beyond a valid handle. Rights: none. Blocking: never.
 Effects: the slot's generation changes. If that was the last reference the object is
 destroyed (see Object lifetime below).
