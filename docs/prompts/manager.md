@@ -43,12 +43,14 @@ of `blocked_by`. If you are not given a name and an umbrella, ask the user once,
 ## Landing the epic
 
 1. Merge `main` into `epic/<name>` if `main` moved (resolve conflicts yourself; run no test as a routine).
-2. Start the epic gate by hand: `gh workflow run ci.yml --ref epic/<name>`, and wait for it. Never start a soak or long
-   run (only the owner does), and do not put one on a schedule or a label.
-3. **Green:** make the closing commit on the epic: `scripts/work.py done <id> "what was done" <PR>` for each completed
+2. Do **not** start a smoke by hand just before opening the pull request into `main`: that pull request's gate is the same
+   smoke, and running both wastes a cycle. Open the pull request into `main` (step 3) and treat its gate as the epic gate. (A
+   hand-started smoke, `gh workflow run ci.yml --ref epic/<name>`, is only a mid-epic checkpoint after a risky slice, as the
+   umbrella ticket says.) Never start a soak or long run (only the owner does), and do not put one on a schedule or a label.
+3. Open a pull request `epic/<name>` into `main` and wait for its gate. **Green:** make the closing commit on the epic (a
+   `work/`-only change, which CI does not boot for; it goes through a small pull request into the epic, as direct pushes are refused): `scripts/work.py done <id> "what was done" <PR>` for each completed
    ticket (an item closes only now, when its acceptance is backed by the green smoke; say plainly which boots ran and at
-   how many harts), and push. Open a pull request `epic/<name>` into `main`; the epic gate runs on it. When it is green,
-   merge it with a **merge commit** (not a squash, not a rebase), so the epic's commits survive on `main`.
+   how many harts), and merge it into the epic. When the pull request into `main` is green again, merge it with a **merge commit** (not a squash, not a rebase), so the epic's commits survive on `main`.
    **Then prune**, so merged work leaves nothing behind: `git fetch --prune`; remove the worktrees of this epic's engineers
    (`git worktree remove <path>`; a worktree with uncommitted changes is reported, not forced); delete the local branches
    whose upstream is gone or whose pull request merged (feature branches are squash-merged, so `git branch -d` refuses:
