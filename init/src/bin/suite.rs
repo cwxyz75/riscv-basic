@@ -17268,16 +17268,22 @@ fn drain_help_round(hogs: bool) -> Result<(Option<S>, u64, u64), Detail> {
         sys::handle_close(res);
         let mut made = Vec::new();
         if hogs {
+            // (this thread above the hogs first: they spin at 20 on every hart, and a thread below them would not run again; it sleeps while they start)
+            ok(sys::thread_set_sched(0, 30, 0), "this thread to 30")?;
             PG_HOG_STOP.store(0, Ordering::SeqCst);
             PG_HOGS_UP.store(0, Ordering::SeqCst);
             for _ in 0..harts {
-                made.push(new_thread(pg_hog, 0)?);
+                match new_thread(pg_hog, 0) {
+                    Ok(t) => made.push(t),
+                    Err(_) => break,
+                }
             }
             let t0 = sys::clock_get();
-            while PG_HOGS_UP.load(Ordering::SeqCst) < harts as u32 && sys::clock_get() < t0 + 2000 {
-                sys::thread_yield();
+            while PG_HOGS_UP.load(Ordering::SeqCst) < made.len() as u32
+                && sys::clock_get() < t0 + 2000
+            {
+                let _ = nap(1);
             }
-            let _ = sys::thread_set_sched(0, 30, 0);
         }
         let units0 = sys::debug_stat(377);
         sys::handle_close(v);
@@ -17286,12 +17292,13 @@ fn drain_help_round(hogs: bool) -> Result<(Option<S>, u64, u64), Detail> {
         let took = sys::clock_get() - t0;
         let units = sys::debug_stat(377).wrapping_sub(units0);
         if hogs {
-            let _ = sys::thread_set_sched(0, 10, 0);
+            // (the hogs stopped while this thread is still above them, then its own priority back)
             PG_HOG_STOP.store(1, Ordering::SeqCst);
             for h in made {
                 sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 10_000);
                 sys::handle_close(h);
             }
+            let _ = sys::thread_set_sched(0, 10, 0);
         }
         if st(w) == Some(S::Ok) {
             sys::handle_close(w.a1 as u64);
