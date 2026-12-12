@@ -171,6 +171,8 @@ The one- and two-hart kernel-only boot (`kernel (ktest)`, `make os-ktest-small`)
 The host tests were split the same way (2026-12-01): one `host` job outgrew its then budget of 7 minutes (kcore's tests about 127 s, every other crate's about
 96 s, each with its build), so `host` runs kcore's and `host (rest)` the others', side by side.
 
+The release-content job (`kernel (ktest release content)`) gave up its second step the same way (2026-12-12): on the obj0-lifecycle epic's checkpoint smoke (49003932294) it was cancelled at its 10 minutes in `make os-ktest-window-neg`, which takes about 2 minutes; on `main` the job had taken 9 minutes 18 seconds (48937637314). The control is unchanged and now runs as the second step of `kernel (ktest 4 GiB, threads)` (3 minutes 27 to 29 seconds before; it runs when the threads boot failed too). No job was added. The same smoke's other time failures (the two-hart boot and the 4 GiB boot) were the epic's new suite tests, and were cut at the source: the spawn race (15 to 37 s a boot) does 200 rounds that each race instead of 1,000 that mostly did not; `process_calls_take_no_global_lock` (up to 30 s) does 50 rounds of its take count instead of 200; and the backstop test leaves its thread half out where the backstop is above 16,384 threads (65,536 on the 4 GiB machine, 80 s on a runner).
+
 **The one exception: the tool-build job** (2026-11-26). CI's QEMU is built from its release tarball and cached (`TEST-TOOLS.md`,
 "CI's QEMU"), because the distribution's QEMU is too old for the IOMMU. The `qemu` job of `ci.yml` looks the cache entry up and, only
 when it is missing, builds it before the boots start. Its timeout is 20 minutes, not 7: a cold build does not fit the gate's budget,

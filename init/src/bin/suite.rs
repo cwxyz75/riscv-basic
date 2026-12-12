@@ -1170,11 +1170,12 @@ extern "C" fn process_calls_second(_: usize) -> ! {
 }
 
 /// OLF1 (acceptance): `process_create`, `process_start`, `thread_spawn`, `process_suspend`, `process_resume`, `process_self`, `process_clone_handles`,
-/// `object_get_info` (PROCESS and THREAD) and the name of a process take **no `OBJ0`** on their own paths. 200 rounds, a second thread making the same rounds on
+/// `object_get_info` (PROCESS and THREAD) and the name of a process take **no `OBJ0`** on their own paths. 50 rounds, a second thread making the same rounds on
 /// another hart and ORG5's `census_noise()` beside them; the `OBJ0` cell of each path does not rise (the least of up to three windows). Fails before OLF1 on every
 /// one. Skipped, with a line, on a kernel whose census is off.
 fn process_calls_take_no_global_lock() -> Outcome {
-    const ROUNDS: usize = 200;
+    // (a take is made by the call, not by chance: fifty rounds on each of two harts make every call often enough, and a round launches a program)
+    const ROUNDS: usize = 50;
     const WINDOWS: u32 = 3;
     use rt::abi::syscall as nr;
     if census_cell(353, nr::PROCESS_CREATE, 0) == u64::MAX {
@@ -1664,6 +1665,8 @@ fn processes_until_refused() -> Result<Vec<u64>, Detail> {
 }
 
 static BACKSTOP_ERR: AtomicU32 = AtomicU32::new(0);
+/// The largest user-thread backstop the backstop test fills.
+const BACKSTOP_THREADS_FILLED: u64 = 16_384;
 /// A helper of the backstop test: makes and closes processes on whatever hart it runs, leaving that hart a stock of reserved units.
 extern "C" fn stock_processes(_: usize) -> ! {
     for _ in 0..40 {
@@ -1783,49 +1786,59 @@ fn the_process_backstop_is_exact_with_stock_on_other_harts() -> Outcome {
     on_other_harts(stock_processes)?;
     fill_processes(root, processes)?;
     nap(50)?;
-    on_other_harts(stock_threads)?;
-    fill_threads(root, threads)?;
+    // (the thread half makes every user thread the machine may have: 65,536 on the 4 GiB boot, about 80 s of it on a CI runner, for the same counter and the same
+    // stock the boots with 4,096 check, so a machine that large leaves it out)
+    if threads <= BACKSTOP_THREADS_FILLED {
+        on_other_harts(stock_threads)?;
+        fill_threads(root, threads)?;
+    } else {
+        println!("the_process_backstop_is_exact_with_stock_on_other_harts: threads left out at a backstop of {threads}");
+    }
     sys::handle_close(root);
     Ok(())
 }
 
-/// OLF1 (P5): a `thread_spawn` into a process whose only thread is ending is refused BAD_STATE or the thread is counted and runs: 1,000 rounds, the spawner and
-/// the ending thread on different harts. No panic (a thread started for no process), and no thread left in a torn-down process (the job's thread count settles at 0).
+/// OLF1 (P5): a `thread_spawn` into a process whose only thread is ending is refused BAD_STATE or the thread is counted and runs. The child's only thread waits for
+/// this thread's word, so every round first makes a spawn that must be counted (the child is alive), then lets the child go and spawns against its end until a
+/// refusal. No panic (a thread started for no process), and no thread left in a torn-down process (the job's thread count settles at 0).
 fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
-    const ROUNDS: u64 = 1000;
+    const ROUNDS: u64 = 200;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    // (the race needs two harts: on one, the child has ended before we look at it, or its thread has ended before we run again)
-    if job_use(root, R::Processors)?.0 < 2 {
-        println!(
-            "a_spawn_racing_the_last_thread_exit_is_refused_or_counted: one hart: no race to run"
-        );
-        sys::handle_close(j);
-        sys::handle_close(root);
-        return Ok(());
-    }
     let (mut accepted, mut refused) = (0u64, 0u64);
     for round in 0..ROUNDS {
-        let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 160 + round % 8, j)?;
-        // (the child may have ended before we look at it, on one hart above all: that round's spawn would have been refused)
-        let entry = match child_entry(p) {
-            Ok(entry) => entry,
-            Err(e) => {
-                wait_ended(p, 5000).map_err(|_| e)?;
-                sys::handle_close(m);
-                sys::handle_close(p);
-                continue;
-            }
-        };
+        let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 160, j)?;
         let rec = rt::SpawnArgs {
-            entry,
+            entry: child_entry(p)?,
             arg: 168,
             flags: rt::abi::spawn::DETACHED,
             ..rt::SpawnArgs::default()
         };
+        ensure_eq!(
+            st(sys::thread_spawn(p, &rec)),
+            Some(S::Ok),
+            "round {round}: a spawn into the waiting child"
+        );
+        accepted += 1;
+        ok(
+            sys::channel_write(m, b"go".as_ptr(), 2, core::ptr::null(), 0),
+            "the child's word",
+        )?;
+        // (the first spawn comes from none to some way into the child's wake and exit: the rounds vary it)
+        for _ in 0..(round % 8) * 2_000 {
+            core::hint::spin_loop();
+        }
+        let mut over = false;
         for _ in 0..64 {
-            // (one spawned thread at a time beside the child's own: with a queue of them the process never runs out of threads while we spawn, and the
-            // round makes 64 spawns for nothing)
+            match st(sys::thread_spawn(p, &rec)) {
+                Some(S::Ok) => accepted += 1,
+                Some(S::BadState) => {
+                    over = true;
+                    break;
+                }
+                other => ensure!(false, "round {round}: thread_spawn answered {other:?}"),
+            }
+            // (one spawned thread at a time beside the child's own: with a queue of them the process never runs out of threads while we spawn)
             let until = sys::clock_get() + 30_000;
             while job_use(j, R::Threads)?.0 > 1 {
                 ensure!(
@@ -1838,16 +1851,9 @@ fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
             if round % 3 != 0 {
                 nap(round % 3)?;
             }
-            let r = sys::thread_spawn(p, &rec);
-            match st(r) {
-                Some(S::Ok) => accepted += 1,
-                Some(S::BadState) => {
-                    refused += 1;
-                    break;
-                }
-                other => ensure!(false, "round {round}: thread_spawn answered {other:?}"),
-            }
         }
+        ensure!(over, "round {round}: no spawn was refused");
+        refused += 1;
         wait_ended(p, 5000)?;
         sys::handle_close(m);
         sys::handle_close(p);
@@ -1860,10 +1866,6 @@ fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
         }
     }
     println!("a_spawn_racing_the_last_thread_exit_is_refused_or_counted: {accepted} spawns counted, {refused} rounds ended in a refusal");
-    ensure!(
-        accepted > 0 && refused > 0,
-        "no race was run: {accepted} accepted, {refused} refused"
-    );
     job_settled(j, R::Threads, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
@@ -13868,6 +13870,20 @@ fn swap_rig_with(small: bool, body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome
     r
 }
 
+/// The swap slots still charged once a VMO with pages on swap has been closed, waiting up to 20 s for the last one. The close only starts the VMO's destruction,
+/// and the slot of a page that is not in memory is given back with no frame changing, so `reclaim_settle` (which watches the free frames) can return while slots
+/// are still being given back (seen as 2,976 slots left on a CI runner).
+fn swap_slots_left() -> u64 {
+    let until = sys::clock_get() + 20_000;
+    loop {
+        let used = sys::debug_stat(296);
+        if used == 0 || sys::clock_get() >= until {
+            return used;
+        }
+        rt::io::nap(2);
+    }
+}
+
 /// T324 (OD254): memory committed beyond RAM survives on swap. With a fake backend (a process in a NONPAGED job, keeping a page as one byte) the area's slots count
 /// in the commit limit: a VMO of `ceiling + slots / 2` pages, more than the hog's job could commit without the area, is made, filled with a byte a page (the
 /// kernel writes pages out as the machine fills, and the writer's calls wait for the room), and read back whole. Pages were written out and read back, the slots in
@@ -13897,8 +13913,8 @@ fn committed_memory_beyond_ram_survives_on_swap() -> Outcome {
         reclaim_settle();
         ensure_eq!(sys::debug_stat(299), 0, "slots == pages on swap, at rest");
         sys::handle_close(v);
+        ensure_eq!(swap_slots_left(), 0, "no slot is left in use");
         reclaim_settle();
-        ensure_eq!(sys::debug_stat(296), 0, "no slot is left in use");
         ensure_eq!(sys::debug_stat(299), 0, "the books balance with it closed");
         Ok(())
     })
@@ -13926,6 +13942,11 @@ fn swapd_death_fails_only_the_pages_on_swap() -> Outcome {
         // the machine is up: the area's slots are off the commit limit, and the VMO that was committed beyond it is given back with its slots, so that a
         // new VMO is made and used
         sys::handle_close(v);
+        ensure_eq!(
+            swap_slots_left(),
+            0,
+            "the closed VMO's slots are given back"
+        );
         reclaim_settle();
         let w = r.keep(ok(sys::vmo_create_in(64, r.hog), "a new VMO")?.a1 as u64);
         sw_fill(w, 0, 64, 3)?;
@@ -13988,8 +14009,8 @@ fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
         for h in [child, v, press] {
             sys::handle_close(h);
         }
+        ensure_eq!(swap_slots_left(), 0, "no slot is left in use");
         reclaim_settle();
-        ensure_eq!(sys::debug_stat(296), 0, "no slot is left in use");
         ensure_eq!(sys::debug_stat(299), 0, "the books balance");
         Ok(())
     })

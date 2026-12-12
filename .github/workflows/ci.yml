@@ -598,7 +598,12 @@ jobs:
           key: ktestbig
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
-      - run: make os-ktest-big-threads
+      - id: threads
+        run: make os-ktest-big-threads
+      # (the SFU6 negative control: moved here from `kernel (ktest release content)`, which met its 10 minutes on the obj0-lifecycle epic's smoke; TESTING.md,
+      # Budgets. It runs when the threads boot failed too, but not when the set-up before it failed)
+      - if: ${{ !cancelled() && steps.threads.conclusion != 'skipped' }}
+        run: make os-ktest-window-neg
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -655,7 +660,6 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-release-content
-      - run: make os-ktest-window-neg
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
