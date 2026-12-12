@@ -41176,10 +41176,65 @@ fn rtc_file() -> Option<u64> {
     (r != u64::MAX).then_some(r >> 16)
 }
 
+/// Brings the RTC's route to the hart this thread runs on, on a thread of its own (the caller spins meanwhile, so it is another hart than the caller's).
+extern "C" fn mv_bringer(_: usize) -> ! {
+    let r = st(sys::interrupt_deliver_here(MV_IRQ.load(Ordering::SeqCst)));
+    MV_SPIN_STOP.store(1, Ordering::SeqCst);
+    sys::thread_exit(u64::from(r != Some(S::Ok)) as _)
+}
+
+/// Take each hart but the boot hart offline and back, one at a time, until the route has left the interrupt file it was on. Whether it did.
+fn route_leaves_an_offline_hart(res: u64, harts: u64) -> Result<bool, Detail> {
+    let from = rtc_file().ok_or_else(|| msg_at(line!()))?;
+    for h in 1..harts {
+        ensure_eq!(st(sys::hart_set_online(res, h, 0)), Some(S::Ok), "offline");
+        // (the new identity is live when the hart the route moved to has opened it)
+        let until = sys::clock_get() + 100;
+        while rtc_file() == Some(from) && sys::clock_get() < until {
+            nap_ticks(1);
+        }
+        ensure_eq!(st(sys::hart_set_online(res, h, 1)), Some(S::Ok), "online");
+        if rtc_file().is_some_and(|f| f != from) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A hart going offline moves the route off it (IOMMU-SPEC 8.5). Nobody acknowledges here and the line is low, so nothing else moves it. The route has to be on
+/// a hart that can go offline: it is brought to this thread's hart, or (that may be the boot hart) to another one, by a thread that runs while this one spins.
+fn route_leaves_with_its_hart(res: u64, irq: u64, harts: u64) -> Result<(), Detail> {
+    for _ in 0..3 {
+        ensure_eq!(
+            st(sys::interrupt_deliver_here(irq)),
+            Some(S::Ok),
+            "interrupt_deliver_here"
+        );
+        if route_leaves_an_offline_hart(res, harts)? {
+            return Ok(());
+        }
+        MV_SPIN_STOP.store(0, Ordering::SeqCst);
+        let t = new_thread(mv_bringer, 0)?;
+        let until = sys::clock_ns() + 1_000_000_000;
+        while MV_SPIN_STOP.load(Ordering::SeqCst) == 0 && sys::clock_ns() < until {
+            core::hint::spin_loop();
+        }
+        let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(t);
+        ensure_eq!(st(r), Some(S::Ok), "the bringing thread ended");
+        if route_leaves_an_offline_hart(res, harts)? {
+            return Ok(());
+        }
+    }
+    ensure!(false, "the route did not leave a hart taken offline");
+    Ok(())
+}
+
 /// The source follows the acknowledging hart (SYSCALLS.md, `interrupt_ack`). Nothing makes an acknowledgement come from another hart by itself: the woken
 /// thread on the route's own hart usually wins every time on an optimised build. So the route is brought to a hart, and a thread of the acknowledgers'
 /// priority plus one is pinned there (`debug_stat` 219) and spins: it raises the line, the acknowledgements can only come from other harts, and the
-/// route must leave. Nothing else moves it meanwhile. Three tries (this thread may change hart between bringing the route and pinning the spinner).
+/// route must leave. Nothing else moves it meanwhile. Three tries (this thread may change hart between bringing the route and pinning the spinner). (On the
+/// round-robin class the spinner only shares its hart, and most acknowledgements still come from the idle ones.)
 fn route_follows_the_acknowledger(irq: u64, mine: u8) -> Result<(), Detail> {
     for _ in 0..3 {
         let top = own_stack()?;
@@ -41222,7 +41277,7 @@ fn route_follows_the_acknowledger(irq: u64, mine: u8) -> Result<(), Detail> {
 
 /// IOMMU4: an object acknowledged from changing harts a few thousand times while its device keeps firing, and moved off harts taken
 /// offline under it: every request completes, no message reaches an identity with no route, and every identity comes back (the free
-/// count at the end equals the start). At two harts and more the route must follow an acknowledgement from another hart.
+/// count at the end equals the start). At two harts and more, first, the route must leave a hart taken offline and follow an acknowledgement from another one.
 fn interrupt_moves_do_not_lose_or_leak() -> Outcome {
     with_rtc(moves_do_not_lose_or_leak)
 }
@@ -41250,6 +41305,12 @@ fn moves_do_not_lose_or_leak(res: u64) -> Outcome {
     rtc_quiet();
     let mut threads = Vec::new();
     let mut failed: Option<alloc::string::String> = None;
+    let lossy = |e: Detail| Some(alloc::string::String::from_utf8_lossy(e.as_bytes()).into_owned());
+    if harts > 1 {
+        if let Err(e) = route_leaves_with_its_hart(res, irq, harts) {
+            failed = lossy(e);
+        }
+    }
     for _ in 0..harts.clamp(2, 4) {
         match new_thread(mv_acker, 0) {
             Ok(t) => threads.push(t),
@@ -41268,7 +41329,7 @@ fn moves_do_not_lose_or_leak(res: u64) -> Outcome {
         }
         if failed.is_none() {
             if let Err(e) = route_follows_the_acknowledger(irq, mine) {
-                failed = Some(alloc::string::String::from_utf8_lossy(e.as_bytes()).into_owned());
+                failed = lossy(e);
             }
         }
         for t in &threads {
@@ -41277,12 +41338,14 @@ fn moves_do_not_lose_or_leak(res: u64) -> Outcome {
             }
         }
     }
+    // (the stress counts from here: the step above acknowledged some thousands of times itself)
+    MV_DONE.store(0, Ordering::SeqCst);
     rtc_raise();
     const WANT: u64 = 3000;
     let until = sys::clock_get() + 60_000;
     let mut cycled = 0u64;
     while failed.is_none()
-        && MV_DONE.load(Ordering::SeqCst) < WANT
+        && (MV_DONE.load(Ordering::SeqCst) < WANT || harts > 1 && cycled == 0)
         && MV_LOST.load(Ordering::SeqCst) == 0
     {
         if sys::clock_get() > until {
@@ -41350,9 +41413,6 @@ fn moves_do_not_lose_or_leak(res: u64) -> Outcome {
     );
     ensure_eq!(sys::debug_stat(140), no_route, "messages with no route");
     ensure_eq!(sys::debug_stat(5), misrouted, "misrouted messages");
-    if harts > 1 {
-        ensure!(moved > 0, "the route never moved on {harts} harts");
-    }
     Ok(())
 }
 
