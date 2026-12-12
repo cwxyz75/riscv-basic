@@ -3287,7 +3287,7 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
 /// hart's count, and the retries, which stop once `OBJ` is exact, kept it (red epic gate 47895947248, `os-ktest-4` and the two-hart `ff=` boot). The
 /// `OBJ` counts stay the hart's, the least over attempts.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = 1; // (`hart_info`'s own section, a call still on the full path until OLF4; the hot close adds none, the entry and the return none since OSP7)
+    const OBJ_SECTIONS: u64 = 1; // (`debug_stat` 125's own section: the hot close adds none, the entry and the return none since OSP7, and `hart_info` none since OLF4)
     /// The takes of `AS` charged to this thread since the watch was set (`debug_stat` 350).
     fn own_as() -> Result<u64, Detail> {
         let r = rt::syscall(
@@ -3335,7 +3335,7 @@ fn lock_takes_are_counted_per_class() -> Outcome {
     let mut least: [Option<(LockTakes, LockTakes)>; 3] = [None, None, None];
     let byte = [1u8];
     let mut pair_of = || -> Outcome {
-        ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
+        let _ = sys::debug_stat(125); // (the one full-path take of `OBJ0` in the pair)
         let d = ok(sys::handle_duplicate(e, Rights::WAIT.0), "duplicate")?.a1 as u64;
         ok(sys::handle_close(d), "close")?;
         Ok(())
@@ -3414,7 +3414,7 @@ fn lock_takes_are_counted_per_class() -> Outcome {
 /// * an `object_wait` on an event that blocks until the helper signals it (the helper waits for this thread's `event_signal` of a gate);
 /// * a device interrupt: the RTC's alarm raised, taken while this thread polls its interrupt object (`object_wait` with a deadline already past)
 ///   (the acknowledgement, a full-path call, is outside the bracket; a machine with no RTC window or no controller skips this part, said);
-/// * a full-path return: `handle_duplicate` takes `OBJ0` exactly once, for its own section (`bkl::section(dispatch)`), and the entry's FP save and the
+/// * a full-path return: `debug_stat` takes `OBJ0` exactly once, for its own section, `hart_info` none (OLF4), and the entry's FP save and the
 ///   way back to user mode none (they took four before OSP7); the hot `handle_close` of the duplicate takes none.
 ///
 /// The count is exact, not the least of several attempts (the OSP7 follow-up, the Fable review's finding 6): the kernel charges each take of the two
@@ -3672,6 +3672,15 @@ fn object_calls_take_no_global_lock() -> Outcome {
             "a full-path call (hart_info) and its return",
             &mut || {
                 ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
+                Ok(())
+            },
+            &mut nothing,
+            0,
+        )?;
+        check(
+            "debug_stat, whose counters are read in a section of OBJ0, and its return",
+            &mut || {
+                let _ = sys::debug_stat(125);
                 Ok(())
             },
             &mut nothing,
@@ -4484,7 +4493,6 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
             census_takes(full, TT_CLASS),
             census_takes(unassigned, TT_CLASS),
         ];
-        let obj_before = census_takes(full, OBJ0);
         for _ in 0..CALLS {
             ensure_eq!(sys::object_signals(e).status, 0, "object_signals");
         }
@@ -4493,7 +4501,12 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
             ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
         }
         let after_full = census_takes(full, TT_CLASS);
-        obj = census_takes(full, OBJ0).wrapping_sub(obj_before);
+        // (the control that the census counts: a call that still has a section of `OBJ0`)
+        let obj_before = census_takes(rt::abi::syscall::DEBUG_STAT, OBJ0);
+        for _ in 0..CALLS {
+            let _ = sys::debug_stat(125);
+        }
+        obj = census_takes(rt::abi::syscall::DEBUG_STAT, OBJ0).wrapping_sub(obj_before);
         let un_before = census_takes(unassigned, TT_CLASS);
         for _ in 0..CALLS {
             let _ = rt::syscall(unassigned, [0; 6]);
@@ -4513,12 +4526,12 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
         }
     }
     println!(
-        "full_path_calls_take_no_thread_table_lock: TT takes over {CALLS} calls: object_signals {}, hart_info {}, SYSCALL_2 {}; OBJ0 takes of the duplicates {obj}",
+        "full_path_calls_take_no_thread_table_lock: TT takes over {CALLS} calls: object_signals {}, hart_info {}, SYSCALL_2 {}; OBJ0 takes of the debug_stat calls {obj}",
         least[0], least[1], least[2]
     );
     ensure!(
         obj >= CALLS as u64,
-        "OBJ0 takes of {CALLS} hart_info calls: {obj}; the census does not count"
+        "OBJ0 takes of {CALLS} debug_stat calls: {obj}; the census does not count"
     );
     ensure_eq!(least[0], 0, "TT takes of {CALLS} object_signals calls");
     ensure_eq!(least[1], 0, "TT takes of {CALLS} hart_info calls");
@@ -36464,23 +36477,31 @@ fn admin_round(res: u64, harts: u64, thread: u64, round: usize) -> Outcome {
     Ok(())
 }
 
+/// Stores to the address it is given, which `admin_resumes` mapped read-only.
+extern "C" fn admin_writer(page: usize) -> ! {
+    // SAFETY: the page is mapped read-only by the test, so this store faults; the handler makes it writable and retries.
+    unsafe { core::ptr::write_volatile(page as *mut u32, 0xe2e2) };
+    sys::thread_exit(0)
+}
+
 /// [`ADMIN_ROUNDS`] faults of one thread, each read from our own channel, resumed with RETRY and the exception's last handle closed; then the page
 /// is made writable and the thread ends.
 fn admin_resumes() -> Outcome {
     let me = me()?;
     let v = vmo(1)?;
+    let page = next_fixed(0x1000)?;
     ensure_eq!(
-        st(sys::process_map(me, v, EX2_PAGE, 0, 4096, PF_R)),
+        st(sys::process_map(me, v, page, 0, 4096, PF_R)),
         Some(S::Ok),
         "map read-only"
     );
     let ch = ok(sys::process_exception_channel(me), "the channel")?.a1 as u64;
-    let t = new_thread(ex2_writer, 0)?;
+    let t = new_thread(admin_writer, page as usize)?;
     for i in 0..=ADMIN_ROUNDS {
         let (_kind, _tid, _pc, _addr, _cause, th, eh) = ex2_message(ch)?;
         if i == ADMIN_ROUNDS {
             ensure_eq!(
-                st(sys::process_protect(me, EX2_PAGE, 4096, PF_R | PF_W)),
+                st(sys::process_protect(me, page, 4096, PF_R | PF_W)),
                 Some(S::Ok),
                 "make the page writable"
             );
@@ -36495,7 +36516,7 @@ fn admin_resumes() -> Outcome {
     }
     wait_signal(t, sig::TERMINATED, SLOW_MS, "the thread ended")?;
     ensure_eq!(
-        st(sys::process_unmap(me, EX2_PAGE)),
+        st(sys::process_unmap(me, page)),
         Some(S::Ok),
         "unmap the page"
     );
@@ -40086,18 +40107,31 @@ fn device_destroyers_take_no_global_lock() -> Outcome {
         Ok(())
     })?;
     ensure_eq!(least, 0, "the destroyers' arms took OBJ0 in every window");
-    // the control: a job's exception channel closed is reaped under `OBJ0` still (OLF4), on the same path, so the cell is the one that counts
+    // the control: a job's exception channel closed is reaped on the same path, under the channel's own `OBJ` and no `OBJ0` since OLF4, so the path's
+    // cells are the ones that count
     let root = root_job()?;
-    let before = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0);
+    let cells = || {
+        (
+            census_cell(351, CENSUS_OBJECT_CLEANUP, lock_class::OBJ),
+            census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0),
+        )
+    };
+    let before = cells();
     for _ in 0..ROUNDS {
         let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
         let c = ok(sys::job_exception_channel(j), "a job's exception channel")?.a1 as u64;
         sys::handle_close(c);
         sys::handle_close(j);
     }
+    let after = cells();
     ensure!(
-        census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0).wrapping_sub(before) > 0,
-        "the control (a closed exception channel) took no OBJ0 on object_cleanup: the cell does not count what this test looks for"
+        after.0.wrapping_sub(before.0) > 0,
+        "the control (a closed exception channel) took no OBJ on object_cleanup: the cell does not count what this test looks for"
+    );
+    ensure_eq!(
+        after.1.wrapping_sub(before.1),
+        0,
+        "takes of OBJ0 on object_cleanup by closed exception channels"
     );
     Ok(())
 }

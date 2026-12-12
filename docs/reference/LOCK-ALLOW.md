@@ -79,7 +79,9 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   `system_set_placement`, `hart_set_online`, `hart_info`, `system_suspend`, the two exception-channel calls and `exception_resume` run with no `OBJ0`, and so
   do the idle loop (`forget_hart` walks the process table under a pin) and the cleanup of an exception object and of an exception channel's end, so the last
   fourteen `to go: OLF4` rows are gone. `hart_set_online` holds `AIA` across its reservation, the routes' move and its commit (`exception 4`, as before).
-  `object_call`'s section is gone. The `OBJ0` Sites row fell from 101 to 87.
+  `object_call`'s section is gone. The `OBJ0` Sites row fell from 101 to 87. One row is new: `TT` on `DEBUG_STAT`, the insert and the
+  reap of the kernel thread that the test kernels' `debug_stat` 380 makes pinned to a hart and ends (the suite's only way to name a hart in a
+  creation; OD315 (8): `TT` is kept for the paths that insert or remove a thread's record).
 - **The memory calls and the user page fault since OMM3** (obj0-memory, LA5 M01 to M22, M28 to M31, M37, M40 to M42, X2; pairs P1 to P5, P10, P13, P14): every memory
   call runs over the call's context (`kernel/src/user/call.rs` `CallCx`, `trap::mem_route`; `pager_create_vmo` and `job_set_nonpaged` through `free_of_obj0`) with **no
   `OBJ0`**: the caller's handles looked up with no lock (OD276), the other processes read from their headers (`user::Index`, `ksys::Procs`: the job, the presence, a
@@ -151,6 +153,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | VMOSTORE | `memory_worker` | exception 2 |
 | VMOSTORE | `other_kernel_thread` | OD328 |
 | VMOSTORE | `reclaim_pass` | exception 2 |
+| TT | `DEBUG_STAT` | OD315 |
 | TT | `PROCESS_START` | OD315 |
 | TT | `THREAD_SPAWN` | OD315 |
 | TT | `boot` | OD315 |
