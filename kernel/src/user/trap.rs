@@ -673,12 +673,38 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     if (310..=318).contains(&a[1]) || (347..=353).contains(&a[1]) {
         return lock_stat_call(a);
     }
+    // 380 (OLF4; test kernels): `a2` names a hart and `a3` is 1 to make a kernel thread pinned to it (1: made; 0: refused, the hart is offline or going)
+    // or 0 to end that thread. Run with no lock held: the thread's end is waited for.
+    if a[1] == 380 {
+        return pin_probe_call(a);
+    }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
     if a[1] == 230 {
         locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
         return Ok((Some(crate::ledger::stat()), None));
     }
     locked_state(|s| debug_stat_locked(s, a))
+}
+
+/// `debug_stat` 380: the pinned probe thread (a frame of its own, KT13). A release kernel answers 0 and does nothing.
+#[inline(never)]
+fn pin_probe_call(a: [u64; 6]) -> Reply {
+    let me = super::current_pid().ok_or((Status::BadState, None, None))?;
+    super::proccalls::pinned(|| -> Result<(), Status> {
+        let shared = super::shared();
+        let p = shared.procs.get(&me).ok_or(Status::BadState)?;
+        ipc::debug_of(&shared.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
+    })
+    .map_err(|e| (e, None, None))?;
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    let done = match (usize::try_from(a[2]), a[3]) {
+        (Ok(h), 1) => thread::start_pin_probe(h),
+        (_, 0) => thread::end_pin_probe(),
+        _ => false,
+    };
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    let done = false;
+    Ok((Some(u64::from(done)), None))
 }
 
 /// `debug_stat` 300: the window passes of the calling thread's last call (a frame of its own, KT13).

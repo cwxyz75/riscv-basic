@@ -1147,7 +1147,7 @@ fn hart_idle_step() -> bool {
     match me.hart_state.load(Ordering::Acquire) {
         HART_DRAINING => {
             if sched().is_scheduler_online(hart()) {
-                return false; // (the call has published Draining but `begin_offline` has not finished, or was refused: nothing to drain yet)
+                return false; // (the call has published Draining but `offline_commit` has not been made, or the call was refused: nothing to drain yet)
             }
             // (OF1) the kernel timer objects homed here go to an online hart too: they fire there from now on
             let timers_left = crate::user::timers::evacuate(hart());
@@ -1167,7 +1167,7 @@ fn hart_idle_step() -> bool {
             crate::arch::tlb_flush_all();
             // (KERNEL-V1-SPEC 5.3: this hart is out of every address space's `ran_on` before it is out of `online`: it has no translation of any, and a hart
             // that returns flushes again before it installs one, so a shootdown that skips it in between loses nothing)
-            // (`forget_hart` takes the process table's lock, a switch point: nothing here relies on staying on this hart's run state across it, and the hart is draining)
+            // (`forget_hart` has preemption points: nothing here relies on staying on this hart's run state across it, and the hart is draining)
             crate::user::forget_hart(crate::percpu::this().index.load(Ordering::Relaxed));
             me.online.store(false, Ordering::SeqCst);
             crate::user::publish_harts_online(); // (T236: the data page's count, after the flag and before the caller sees Offline)
@@ -1238,15 +1238,19 @@ fn hart_change(
     }
     if !online {
         // IOMMU-SPEC 8.5: every interrupt route on it moves first, to the online hart with the fewest routes, and only if the hart may
-        // go at all; under the object lock, so nothing places a route or pins a thread in between. A refusal changes nothing:
-        // BAD_STATE (the last hart, a pinned thread), NO_MEMORY (the others have too few free identities). A hart that is Draining is
-        // no target, so nothing moves back to it.
-        let r = crate::bkl::section(|| {
-            if sched().offline_refused(v) {
-                return Err(Status::BadState);
+        // go at all. A refusal changes nothing: BAD_STATE (the last hart, a pinned thread), NO_MEMORY (the others have too few free
+        // identities). A hart that is Draining is no target, so nothing moves back to it.
+        // (OLF4, P34, P35: `AIA` is held across the three steps, so no route is placed in between, and the hart's idle step starts to
+        // drain only once it is out of the scheduler, after its routes moved. The pin is held by the hart's run-queue lock: the
+        // reservation closes the door on a new pinned thread under it)
+        let r = crate::aia::with_routes_held(|routes| {
+            sched().offline_reserve(v).map_err(|_| Status::BadState)?;
+            if let Err(e) = routes.evacuate(v) {
+                sched().offline_cancel(v);
+                return Err(e);
             }
-            crate::aia::evacuate(v)?;
-            sched().begin_offline(v).map_err(|_| Status::BadState)
+            sched().offline_commit(v);
+            Ok(())
         });
         if let Err(e) = r {
             st.hart_state.store(HART_ONLINE, Ordering::Release);
@@ -1436,17 +1440,17 @@ fn register_kthread(
     clock: kcore::cpuclock::ClockTag,
 ) -> Tid {
     // (class N: the scheduler's queues, timers and maps grow here, and a thread that has been made cannot be refused; `prepare_user_thread` made the
-    // room that can be refused: the stack)
-    register_kthread_inner(thread, prio, affinity, clock)
+    // room that can be refused: the stack. The one refusal left is a pin to a hart that is offline or going offline, which the kernel's own threads
+    // and the test-only pin do not ask for)
+    register_kthread_inner(thread, prio, affinity, clock).expect("valid priority, an online hart")
 }
 
-#[allow(clippy::expect_used)] // INVARIANT: as above
 fn register_kthread_inner(
     thread: ThreadRec,
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
-) -> Tid {
+) -> Option<Tid> {
     irq::off(|| {
         heap::nofail(|| {
             // (the record's room is made here, before any lock: nothing is allocated under the shard's lock, KT9; the thread's own cell is the one its record
@@ -1484,11 +1488,62 @@ fn register_kthread_inner(
                         }
                     },
                 )
-                .expect("valid priority");
+                .ok()?;
             note_resched();
-            tid
+            Some(tid)
         })
     })
+}
+
+/// The pinned thread of `debug_stat` 380 (OLF4; test kernels): its id, 0 for none, and the word that tells it to end.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static PIN_PROBE: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static PIN_PROBE_END: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+fn pin_probe(_arg: usize) {
+    loop {
+        prepare_block(); // (before the look: a wake that comes after it counts)
+        if PIN_PROBE_END.load(Ordering::SeqCst) {
+            irq::off(|| {
+                let _ = sched().cancel_block_on(hart());
+            });
+            return;
+        }
+        block();
+    }
+}
+
+/// Make a kernel thread pinned to hart `h` that waits until `end_pin_probe` (`debug_stat` 380: a suite test's only way to name a hart in a
+/// creation). Whether it was made: false when the hart is offline or going offline (the refusal `spawn_published` decides under that hart's run-queue
+/// lock), there is no such hart, or one is there already. No lock is held.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub fn start_pin_probe(h: usize) -> bool {
+    if h >= crate::smp::started() || PIN_PROBE.load(Ordering::SeqCst) != 0 {
+        return false;
+    }
+    PIN_PROBE_END.store(false, Ordering::SeqCst);
+    let thread = new_kthread("pin_probe", pin_probe, 0, false);
+    match register_kthread_inner(thread, 20, Some(h), 0) {
+        Some(tid) => {
+            PIN_PROBE.store(tid, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
+/// End the probe and wait until it is gone. Whether there was one.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub fn end_pin_probe() -> bool {
+    let tid = PIN_PROBE.swap(0, Ordering::SeqCst);
+    if tid == 0 {
+        return false;
+    }
+    PIN_PROBE_END.store(true, Ordering::SeqCst);
+    wake(tid);
+    join(tid)
 }
 
 /// A user thread's kernel stack, made before the call that creates the thread changes anything (KT9, T177: running out of stack memory is

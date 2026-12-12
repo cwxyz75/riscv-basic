@@ -457,6 +457,7 @@ os-models-host-controls:
 	# ORG1's negative control (OD353): a finished body left in its slot on no list is out of `live`, the meter and the ledger; the shells outstanding (`Shared::dying_owed`) must show it
 	@scripts/neg_control.sh 'fault-dying-leak-shell was not caught by dying_refs_oracle' cargo test -p kcore --features fault-dying-leak-shell --test dying_refs_oracle --target-dir target/neg-leakshell
 	@scripts/neg_control.sh 'fault-offline-skip-blocked was not caught by sched_offline' cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline
+	@scripts/neg_control.sh 'fault-offline-pin-open was not caught by sched2_smp_model' cargo test -p kcore --features fault-offline-pin-open --test sched2_smp_model --target-dir target/neg-offline
 	# ODV2 (review): the lock-free reads of the vectors' words against the writers (the vectors' concurrency model with its memory that panics on a write to a freed frame), the identity words, the placement word, the
 	# work loop and the source requests; each control is a feature of kcore that the model must catch
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-readers-uncounted was not caught by iodomain_vectors_concurrency' cargo test -p kcore --release --features fault-readers-uncounted --test iodomain_vectors_concurrency --target-dir target/neg-shuttle

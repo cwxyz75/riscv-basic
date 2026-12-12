@@ -581,3 +581,122 @@ fn harts_are_poked_up_to_the_last_one_at_every_count_that_matters() {
         w.check(&format!("{harts} harts"), 0, 0);
     }
 }
+
+// ---- OLF4, P34: going offline as a reservation and a commit (or a cancel)
+
+/// A machine of `harts` harts with the boot thread on hart 0.
+fn booted(harts: usize) -> Sched2<FixedPrio> {
+    let s = Sched2::new(harts, FixedPrio::new);
+    s.adopt_current_on(
+        0,
+        SchedAttr {
+            prio: 20,
+            rr: false,
+        },
+        None,
+    )
+    .unwrap();
+    s
+}
+
+fn pin(s: &Sched2<FixedPrio>, h: usize) -> Result<Tid, kcore::sched2::Error> {
+    s.spawn_on(
+        0,
+        SchedAttr {
+            prio: 10,
+            rr: false,
+        },
+        Some(h),
+    )
+}
+
+/// Every hart looks at its queues, then the invariants of a quiet machine hold.
+fn quiet(s: &Sched2<FixedPrio>) {
+    for h in 0..s.harts() {
+        s.reschedule_on(h);
+    }
+    s.audit(true).unwrap();
+}
+
+fn online(s: &Sched2<FixedPrio>) -> Vec<bool> {
+    (0..s.harts()).map(|h| s.is_scheduler_online(h)).collect()
+}
+
+#[test]
+fn a_reservation_then_a_commit_does_what_begin_offline_does() {
+    for harts in 1..=4 {
+        for pinned in [None, Some(0), Some(harts - 1)] {
+            for v in 0..=harts {
+                let (old, new) = (booted(harts), booted(harts));
+                if let Some(h) = pinned {
+                    pin(&old, h).unwrap();
+                    pin(&new, h).unwrap();
+                }
+                let a = old.begin_offline(v);
+                let b = new.offline_reserve(v).map(|()| new.offline_commit(v));
+                assert_eq!(a, b, "{harts} harts, pin {pinned:?}, hart {v}");
+                assert_eq!(online(&old), online(&new));
+                quiet(&old);
+                quiet(&new);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pin_and_a_reservation_exactly_one_wins() {
+    // the pin first: the reservation is refused
+    let s = booted(2);
+    pin(&s, 1).unwrap();
+    assert_eq!(s.offline_reserve(1), Err(kcore::sched2::Error::BadState));
+    quiet(&s);
+    // the reservation first: the pin is refused, before the commit and after it, and nothing else is
+    let s = booted(3);
+    s.offline_reserve(1).unwrap();
+    assert!(
+        s.is_scheduler_online(1),
+        "a reservation changes nothing a hart sees"
+    );
+    assert_eq!(pin(&s, 1), Err(kcore::sched2::Error::BadState));
+    pin(&s, 2).unwrap();
+    s.spawn_on(
+        0,
+        SchedAttr {
+            prio: 10,
+            rr: false,
+        },
+        None,
+    )
+    .unwrap();
+    quiet(&s);
+    assert_eq!(
+        s.offline_reserve(1),
+        Err(kcore::sched2::Error::BadState),
+        "one change of a hart at a time"
+    );
+    s.offline_commit(1);
+    assert!(!s.is_scheduler_online(1));
+    assert_eq!(pin(&s, 1), Err(kcore::sched2::Error::BadState));
+    quiet(&s);
+}
+
+#[test]
+fn a_cancelled_reservation_leaves_the_hart_as_before() {
+    let s = booted(2);
+    s.offline_reserve(1).unwrap();
+    assert_eq!(
+        s.offline_reserve(0),
+        Err(kcore::sched2::Error::BadState),
+        "the other hart is reserved: this one is the last"
+    );
+    quiet(&s);
+    s.offline_cancel(1);
+    s.offline_cancel(1); // (without a reservation: nothing)
+    s.offline_commit(1); // (likewise)
+    assert_eq!(online(&s), vec![true, true]);
+    quiet(&s);
+    pin(&s, 1).unwrap();
+    s.offline_reserve(0).unwrap();
+    s.offline_cancel(0);
+    quiet(&s);
+}

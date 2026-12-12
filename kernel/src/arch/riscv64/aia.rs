@@ -933,23 +933,38 @@ pub fn release(irq: u32) {
     });
 }
 
-/// Hart `v` (`percpu` index) goes offline (IOMMU-SPEC 8.5): move every route on its file to the online hart with the fewest routes.
-/// All or nothing: `NoMemory`, with nothing changed, when the other harts have too few free identities (or there is no other online
-/// hart and `v` has routes). The harts the routes move to open them and aim the sources; `v` retires the old identities (an offline
-/// hart still takes its file's messages). The caller holds the object lock with interrupts off (`hart_set_online`, which also checks
-/// first that the hart may go).
-pub fn evacuate(v: usize) -> Result<(), abi::status::Status> {
-    let Some(file) = FILE_OF_HART
-        .try_get(v)
-        .map(|a| a.load(Ordering::Acquire))
-        .filter(|&f| f != usize::MAX)
-    else {
-        return Ok(()); // (no file: no routes)
-    };
-    let Ok(from) = u16::try_from(file) else {
-        return Ok(());
-    };
-    with_table(|t| {
+/// `AIA` held by a call that takes a hart offline (OLF4, P34; SCHED-SMP-SPEC amendment 2026-12-08 (l)): every route placement takes `AIA`, so none lands
+/// between `evacuate` and the hart's leaving the scheduler. Made by [`with_routes_held`] alone, so a holder of one holds the lock.
+pub struct Routes<'a>(Option<&'a mut Table>);
+
+/// Run `f` with `AIA` held (interrupts off for as long as the lock is).
+#[track_caller]
+pub fn with_routes_held<R>(f: impl FnOnce(&mut Routes<'_>) -> R) -> R {
+    let _g = TABLE_LOCK.lock();
+    // SAFETY: as in `with_table`: `TABLE_LOCK` is held, and the reference does not outlive the closure.
+    let table = unsafe { (*core::ptr::addr_of_mut!(TABLE)).as_mut() };
+    f(&mut Routes(table))
+}
+
+impl Routes<'_> {
+    /// Hart `v` (`percpu` index) goes offline (IOMMU-SPEC 8.5): move every route on its file to the online hart with the fewest routes.
+    /// All or nothing: `NoMemory`, with nothing changed, when the other harts have too few free identities (or there is no other online
+    /// hart and `v` has routes). The harts the routes move to open them and aim the sources; `v` retires the old identities (an offline
+    /// hart still takes its file's messages).
+    pub fn evacuate(&mut self, v: usize) -> Result<(), abi::status::Status> {
+        let Some(file) = FILE_OF_HART
+            .try_get(v)
+            .map(|a| a.load(Ordering::Acquire))
+            .filter(|&f| f != usize::MAX)
+        else {
+            return Ok(()); // (no file: no routes)
+        };
+        let Ok(from) = u16::try_from(file) else {
+            return Ok(());
+        };
+        let Some(t) = self.0.as_deref_mut() else {
+            return Ok(()); // (no controller)
+        };
         let Table { ids, vecs: _ } = t;
         ids.evacuate(from, usable_file, |c| match c {
             kcore::msiid::Evacuated::Cancelled { at: p, .. } => ask(usize::from(p.hart)),
@@ -967,9 +982,8 @@ pub fn evacuate(v: usize) -> Result<(), abi::status::Status> {
                 ask(usize::from(to.hart));
             }
         })
-    })
-    .unwrap_or(Ok(()))
-    .map_err(|()| abi::status::Status::NoMemory)
+        .map_err(|()| abi::status::Status::NoMemory)
+    }
 }
 
 /// Mask source `irq`.

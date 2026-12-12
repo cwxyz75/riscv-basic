@@ -143,7 +143,7 @@ impl Policy {
 /// after a change, like the hints, and are **read only as hints**: every use is re-checked under the locks, so a stale bit costs a wasted look, never a wrong move.
 struct Masks {
     online: AtomicHartSet,
-    /// How many harts `online` holds: the "is this the last online hart" decision of `begin_offline` cannot be made from several words as one step, so it is made on
+    /// How many harts `online` holds that are not reserved to go (`offline_reserve`): the "is this the last online hart" decision cannot be made from several words as one step, so it is made on
     /// this count (a compare-and-swap that never takes it below one), with the hart's own bit claimed first.
     online_count: AtomicUsize,
     idle: AtomicHartSet,
@@ -480,20 +480,6 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         self.marks.load(Ordering::Relaxed)
     }
 
-    /// Would `begin_offline(v)` refuse now (no such hart, the last one online, or a thread pinned to it)? For a caller that must change
-    /// something else first, and only if the hart may go (the kernel moves the hart's interrupt routes): it makes one offline call at a
-    /// time, and a thread's affinity is given when the thread is made, so the answer holds until its `begin_offline` unless a pinned
-    /// thread is made on `v` in between (then `begin_offline` still refuses, and the caller says so).
-    pub fn offline_refused(&self, v: usize) -> bool {
-        if v >= self.harts() {
-            return true;
-        }
-        if !self.masks.online.contains(v, Ordering::SeqCst) {
-            return false; // (already offline: `begin_offline` says OK)
-        }
-        self.masks.online_count.load(Ordering::SeqCst) <= 1 || self.lq(v).has_pinned(v)
-    }
-
     pub fn harts(&self) -> usize {
         self.rqs.len()
     }
@@ -528,22 +514,33 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     /// Take hart `v` out of the scheduler (PM1, KERNEL-V1-SPEC 5.3): refused (`BadState`) if it is the last online hart or a thread is pinned to it. It leaves
     /// the `online` mask at once (nothing is placed, pushed or marked there from now on) and runs only its idle thread; what it was running is displaced when it
     /// next looks at its queues (the caller pokes it), and `evacuate` moves the records homed there. Already offline: nothing to do.
-    #[allow(clippy::indexing_slicing)] // INVARIANT: v was checked below the hart count
+    /// It is `offline_reserve` and `offline_commit`: a caller with something of its own to do in between (the kernel moves the hart's interrupt routes) makes
+    /// the two calls, and `offline_cancel` if its step fails.
     pub fn begin_offline(&self, v: usize) -> Result<(), Error> {
+        self.offline_reserve(v)?;
+        self.offline_commit(v);
+        Ok(())
+    }
+
+    /// The first half of going offline (OLF4, P34): every refusal is decided here, under `v`'s run-queue lock, which every creation of a thread pinned to `v`
+    /// also takes (SFU3). If it says yes, `v` is **leaving**: no thread pinned to it can be made from now on (they refuse as for an offline hart), and it counts
+    /// as gone for the "last online hart" refusal of the others. It stays online in the scheduler: nothing else changes. Already offline: `Ok`, and the commit
+    /// does nothing. A hart already leaving: `BadState` (one change of a hart at a time).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: v was checked below the hart count
+    pub fn offline_reserve(&self, v: usize) -> Result<(), Error> {
         if v >= self.harts() {
             return Err(Error::NoSuchThread);
         }
         // (SFU3, exact under any interleaving of callers: the call changes nothing, not even for a moment, until every refusal that depends on the hart itself is
-        // decided, and it decides them with `v`'s run-queue lock held, which every other call for `v` and every creation of a thread pinned to `v` also takes.
-        // So the count it takes down is taken down for a call that will succeed: a call that is refused, because a thread is pinned to `v`, never lowers it, and
-        // another call, which races on the count, never sees a figure that a refusal is about to give back. The count is the number of harts online, and the
-        // refusal "the last online hart" is made on it, since the set spans several words and no single step covers them: a compare-and-swap that refuses to take it
-        // to zero, which two calls taking each other's hart offline cannot both pass, since the count they race on is one word)
+        // decided. So the count it takes down is taken down for a call that will succeed or be cancelled by its caller: a call that is refused, because a thread
+        // is pinned to `v`, never lowers it. The count is the harts online that no call is taking down, and the refusal "the last online hart" is made on it,
+        // since the set spans several words and no single step covers them: a compare-and-swap that refuses to take it to zero, which two calls taking each
+        // other's hart offline cannot both pass, since the count they race on is one word)
         let mut q = self.lq(v);
         if !self.masks.online.contains(v, Ordering::SeqCst) {
             return Ok(()); // already offline
         }
-        if q.has_pinned(v) {
+        if q.is_leaving() || q.has_pinned(v) {
             return Err(Error::BadState);
         }
         loop {
@@ -560,16 +557,44 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                 break;
             }
         }
+        q.set_leaving(true);
+        Ok(())
+    }
+
+    /// The second half: `v` leaves the scheduler. It cannot refuse: no pin could be made since `offline_reserve`. Without a reservation (`v` was already
+    /// offline) it does nothing.
+    #[allow(clippy::indexing_slicing)] // INVARIANT: a reservation was made for a hart below the hart count
+    pub fn offline_commit(&self, v: usize) {
+        if v >= self.harts() {
+            return;
+        }
+        let mut q = self.lq(v);
+        if !q.is_leaving() {
+            return;
+        }
+        q.set_leaving(false);
         if !self.masks.online.remove(v, Ordering::SeqCst) {
-            // (`set_online`, the boot's and the tests' way of changing a hart's state, took it between the look and the claim, and kept the count itself)
+            // (`set_online`, the boot's and the tests' way of changing a hart's state, took it since the reservation, and counted it itself)
             self.masks.online_count.fetch_add(1, Ordering::SeqCst);
-            return Ok(());
+            return;
         }
         q.set_offline(true);
         drop(q);
         // (last: the hart's own idle step starts draining only when it sees this flag, so everything above has happened by then)
         self.online[v].store(false, Ordering::SeqCst);
-        Ok(())
+    }
+
+    /// Give a reservation up: `v` is as it was before `offline_reserve`. Without one it does nothing.
+    pub fn offline_cancel(&self, v: usize) {
+        if v >= self.harts() {
+            return;
+        }
+        let mut q = self.lq(v);
+        if !q.is_leaving() {
+            return;
+        }
+        q.set_leaving(false);
+        self.masks.online_count.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Move the records homed on offline hart `v` to online harts (PM1): queued threads and blocked ones with their timers, each under both harts' locks in
@@ -1469,12 +1494,15 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         let target = loop {
             let target = self.select_hart(&probe);
             let mut q = self.lq(target);
+            // (pinned to a hart that is offline, or that a call is taking offline: OLF4, P34. The negative control leaves the door of a leaving hart open)
+            if affinity.is_some()
+                && (q.is_offline() || (q.is_leaving() && !cfg!(feature = "fault-offline-pin-open")))
+            {
+                drop(q);
+                unpublish(tid);
+                return Err(Error::BadState);
+            }
             if q.is_offline() {
-                if affinity.is_some() {
-                    drop(q);
-                    unpublish(tid);
-                    return Err(Error::BadState); // (pinned to a hart that is offline)
-                }
                 continue; // (it went offline since `select_hart` looked)
             }
             // (the checks above made the record valid: `fresh_as` fails only on a priority past the maximum)
@@ -1943,14 +1971,16 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     pub fn audit(&self, quiescent: bool) -> Result<(), String> {
         let n = self.harts();
         if quiescent {
-            // (SMP6: the count `begin_offline` decides the last hart on is the number of bits set, once no call is between its two steps)
+            // (SMP6: the count the "last online hart" refusal is made on is the number of bits set less the harts reserved to go (OLF4), once no call is
+            // between its two steps)
+            let leaving = (0..n).filter(|&x| self.lq(x).is_leaving()).count();
             let (c, bits) = (
                 self.masks.online_count.load(Ordering::SeqCst),
                 self.masks.online.count(Ordering::SeqCst),
             );
-            if c != bits {
+            if c.saturating_add(leaving) != bits {
                 return Err(alloc::format!(
-                    "online_count {c} but {bits} harts are in the online set"
+                    "online_count {c} and {leaving} leaving but {bits} harts are in the online set"
                 ));
             }
         }

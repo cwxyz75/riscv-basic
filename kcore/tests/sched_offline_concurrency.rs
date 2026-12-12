@@ -110,3 +110,29 @@ fn three_harts_two_go_offline_whatever_the_order() {
         3000,
     );
 }
+
+/// OLF4 (P34): a creation of a thread pinned to hart 1 against the two halves of going offline: exactly one of the two wins, whatever the interleaving, and no
+/// pinned thread is left on an offline hart.
+#[test]
+fn a_pin_racing_a_reservation_never_lands_on_a_hart_that_goes() {
+    shuttle::check_random(
+        || {
+            let s = machine(2);
+            let (a, b) = (s.clone(), s.clone());
+            let call = thread::spawn(move || {
+                a.offline_reserve(1).map(|()| {
+                    thread::yield_now(); // (the kernel moves the hart's interrupt routes here)
+                    a.offline_commit(1);
+                })
+            });
+            let made = thread::spawn(move || b.spawn_on(0, attr(10), Some(1)).map(|_| ()));
+            let (call, made) = (call.join().unwrap(), made.join().unwrap());
+            assert!(
+                call.is_ok() != made.is_ok(),
+                "offline {call:?}, pinned creation {made:?}"
+            );
+            assert_eq!(s.is_scheduler_online(1), call.is_err());
+        },
+        3000,
+    );
+}

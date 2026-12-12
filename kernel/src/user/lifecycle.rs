@@ -1,5 +1,6 @@
 //! A user thread's life: its first code, ending a process, the kernel's own probes of kill, stop and interrupt.
 
+use super::proccalls::pinned;
 use super::*;
 use kcore::sched2::MS;
 
@@ -476,29 +477,30 @@ pub(super) fn teardown_objects(process: &Process) {
 /// A hart that is going offline (PM1) has flushed its whole TLB and runs no user space: take its bit out of every address space's `ran_on` (KERNEL-V1-SPEC
 /// 5.3: it starts with an empty TLB when it comes back, and `ran_on` is written again by each space it installs then). The one clear of a `ran_on` bit,
 /// made by the hart whose bit it is, after its flush and before its `online` flag drops. A space that is being torn down is not in the table: its
-/// teardown took its set before, and a hart missing from `online` is not asked. Takes the object lock (the idle loop holds nothing).
+/// teardown took its set before, and a hart missing from `online` is not asked. Takes no lock (OLF4, C5): the process table is walked under a pin, and the
+/// bits are atomics.
 pub fn forget_hart(hart: usize) {
     if !USER_READY.load(Ordering::Acquire) {
         return; // (no process has ever been made)
     }
-    // (T335 F, KW1: at most `FORGET_SLICE` spaces in a section, a cursor by process id between them, which survives the table changing and is a switch point;
-    // a process made after the cursor passed has an empty `ran_on`, and nothing runs a user space on this hart now)
-    let mut after = 0u64;
-    while let Some(last) = locked_state(|s| {
-        for (n, (pid, p)) in s.procs.range_from(after.saturating_add(1)).enumerate() {
-            p.aspace.ran_on().forget(hart);
-            if n.saturating_add(1) >= FORGET_SLICE {
-                return Some(pid);
+    // (T335 F, KW1: at most `FORGET_SLICE` spaces under one pin, a cursor by process id between them, which survives the table changing and is a preemption
+    // point; a process made after the cursor passed has an empty `ran_on`, and nothing runs a user space on this hart now)
+    let mut from = Some(0u64);
+    while let Some(next) = from {
+        from = pinned(|| {
+            for (n, (pid, p)) in shared().procs.range_from(next).enumerate() {
+                p.aspace.ran_on().forget(hart);
+                if n.saturating_add(1) >= FORGET_SLICE {
+                    return pid.checked_add(1);
+                }
             }
-        }
-        None
-    }) {
-        after = last;
+            None
+        });
         irq::window();
     }
 }
 
-/// The spaces `forget_hart` clears in one section.
+/// The spaces `forget_hart` clears under one pin.
 const FORGET_SLICE: usize = 128;
 
 /// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: 64 pages).
