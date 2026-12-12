@@ -493,6 +493,13 @@ def ci_changes_problems(ci):
     `docs` runs always; `changes` is scripts/ci_changes.py."""
     out = []
     jobs = ci_jobs(ci)
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import ci_changes
+    push = yaml_block("\n".join(yaml_block(ci, "on", 0) or []), "push", 2) or []
+    listed = [m.group(1) for l in push if (m := re.fullmatch(r" {6}- '([^']*)'", l))]
+    wanted = ci_changes.push_paths(ci_changes.scan_readers())
+    if listed != wanted or any(k not in ("branches", "paths") for k in keys_at(push, 4)):
+        out.append(f"ci.yml: the push trigger's `paths` must be exactly {wanted} (push_paths in scripts/ci_changes.py): another list can leave a push to main that changes code untested (SFU1)")
     for name in CI_CONSTANT_JOBS:
         if name not in jobs:
             out.append(f"ci.yml: the job `{name}` is missing (SFU1)")
@@ -594,6 +601,9 @@ def ci_changes_self_test():
     plant("a `changes` job that does not run the script", ch, ch.replace("scripts/ci_changes.py", "true"), "must run scripts/ci_changes.py")
     plant("a `changes` job that does not export `docs_only`", ch, ch.replace("docs_only", "doc_only"), "export `docs_only`")
     plant("no `docs` job", dj, "", "`docs` is missing")
+    plant("a push filter that drops a Markdown file code reads", "      - 'docs/reference/SYSCALLS.md'\n", "", "push trigger")
+    plant("a push filter that ignores code", "      - '!home/*.md'\n", "      - '!home/*.md'\n      - '!kernel/**'\n", "push trigger")
+    plant("a push trigger with `paths-ignore`", "    paths:\n", "    paths-ignore:\n", "push trigger")
     if ci_changes_problems(ci):
         raise SystemExit("ci.yml fails its own SFU1 rules: " + "; ".join(ci_changes_problems(ci)))
     for what, (text, want) in plants.items():
