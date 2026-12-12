@@ -305,7 +305,7 @@ impl Worker {
             crate::irq::off(|| self.wake());
         }
         // (prepare first, then the look: a completion, or a finisher that took the node, after the look finds the thread prepared)
-        let _ = thread::wait_prepared(
+        let _ = thread::wait_unstopping(
             || node.woken() || self.completions() != seen,
             || Registered::Yes,
             deadline,

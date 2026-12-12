@@ -1593,6 +1593,8 @@ fn quiet_sleep(
         || {
             word.load() != seen
                 || thread::interrupt_pending_own()
+                // (OLF4: a suspended thread stops at its full path's wait, `suspend_blocks`)
+                || thread::stop_owed_own()
                 || !futex_table().still_queued(key, mark, who)
         },
         deadline,
@@ -2958,8 +2960,7 @@ fn thread_call_free(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Repl
 /// `thread_suspend` of `tid` (process `pid`) with no `OBJ0` (a frame of its own: KT13).
 #[inline(never)]
 fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Reply {
-    let blocked = thread::is_blocked(tid);
-    let raised = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, blocked, &mut |obj, on| {
+    let parked = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
         set_suspended_free(cx, obj, on)
     })
     .map_err(|e| (e, None, None))?;
@@ -2967,9 +2968,9 @@ fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Repl
     if let Some(sp) = super::proc_space(pid) {
         crate::smp::raise_attention(sp.attention(), pid, true, || ());
     }
-    if !raised {
-        // (the target was not blocked when it was looked at, and may have gone on to block past its own look at the flag: the flag is set, so a wake
-        // makes it look again, TTB3)
+    if !parked {
+        // (OLF4: the target raises SUSPENDED itself at its stop point. One blocked in a call is woken to its wait's head; one that has not blocked yet
+        // sees the flag there, after it prepares, so the wake is not needed for it; one running user code is kicked above)
         super::wake::wake_id(tid);
     }
     Ok((None, None))

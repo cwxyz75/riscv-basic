@@ -2929,37 +2929,89 @@ pub fn wait_deadline_registered_held(
 /// dequeues the thread after the look finds it prepared and is not lost. A thread that leaves cancels the preparation.
 ///
 /// `ready` and `register` run with interrupts off and **no lock held by this function** (not the object lock: the point of it). A user thread first syncs what it owes
-/// (a stop, the copies' translations: `suspend_blocks`, `cow_sync`, with interrupts on, before it prepares: they can block it); a kernel thread has none to sync.
-/// Returns whether `ready` held.
-#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
+/// (the copies' translations: `cow_sync`; and a `thread_suspend`: `suspend_blocks`, where it **stops and sleeps until resumed**, OLF4; with interrupts on,
+/// before it prepares: they can block it); a kernel thread has none to sync. Returns whether `ready` held.
 pub fn wait_prepared(
+    ready: impl FnMut() -> bool,
+    register: impl FnMut() -> Registered,
+    deadline: u64,
+) -> bool {
+    wait_at(AtHead::Stop, ready, register, deadline) == Waited::Ready
+}
+
+/// [`wait_prepared`] that does not stop a suspended thread: for the stop itself (`suspend_blocks`, the park at the return to user mode) and for a wait that
+/// is inside the kernel's own work and certain to end soon (the deferred workers' completions: the waiter lends the worker its priority, which a stop
+/// would leave lent for as long as it lasts). The thread stops at its next wait or at its return.
+pub fn wait_unstopping(
+    ready: impl FnMut() -> bool,
+    register: impl FnMut() -> Registered,
+    deadline: u64,
+) -> bool {
+    wait_at(AtHead::Never, ready, register, deadline) == Waited::Ready
+}
+
+/// [`wait_prepared`] that comes back with [`Waited::Stop`] instead of stopping: for a wait that holds something another waiter needs (a port's poller, which
+/// may hold the port's baton): the caller hands it on, calls `suspend_blocks` itself and waits again.
+pub fn wait_leaving(
+    ready: impl FnMut() -> bool,
+    register: impl FnMut() -> Registered,
+    deadline: u64,
+) -> Waited {
+    wait_at(AtHead::Leave, ready, register, deadline)
+}
+
+/// What a wait does at the head of its loop when its thread is to stop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtHead {
+    Stop,
+    Never,
+    Leave,
+}
+
+/// How a wait ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    Ready,
+    Deadline,
+    /// A `thread_suspend` is pending ([`wait_leaving`] alone).
+    Stop,
+}
+
+#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
+fn wait_at(
+    at_head: AtHead,
     mut ready: impl FnMut() -> bool,
     mut register: impl FnMut() -> Registered,
     deadline: u64,
-) -> bool {
+) -> Waited {
     let mut slept = false;
     let mut met_run = 0u32;
     loop {
         // (1) what the thread owes, with interrupts on and before it prepares: a user thread's only
         if own_part().is_some() {
-            crate::user::suspend_blocks();
+            match at_head {
+                AtHead::Stop => crate::user::suspend_blocks(),
+                AtHead::Leave if crate::user::suspend_unrecorded() => return Waited::Stop,
+                AtHead::Leave | AtHead::Never => {}
+            }
             crate::user::cow_sync();
         }
         let result = irq::off(|| {
             // (2) prepared, (3) then the look
             let _ = sched().prepare_block_on(hart());
-            if own_part().is_some() && crate::user::suspend_unrecorded() {
-                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
+            if at_head != AtHead::Never && own_part().is_some() && crate::user::suspend_unrecorded()
+            {
+                // (suspended after the look at the head of this wait: go round, the head stops the thread; a wake of the suspender's would be lost on a thread not yet prepared)
                 let _ = sched().cancel_block_on(hart());
                 return None;
             }
             if ready() {
                 let _ = sched().cancel_block_on(hart());
-                return Some(true);
+                return Some(Waited::Ready);
             }
             if now_ns() >= deadline {
                 let _ = sched().cancel_block_on(hart());
-                return Some(false);
+                return Some(Waited::Deadline);
             }
             // (4) the registration
             let mut registered = register();

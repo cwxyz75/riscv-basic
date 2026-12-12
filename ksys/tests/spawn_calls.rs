@@ -552,22 +552,34 @@ fn a_thread_asleep_in_the_park_at_the_return_counts_as_parked_not_blocked_in_a_c
     let mut w = world();
     let mut s = w.spawn(w.plain()).unwrap();
     ksys::thread_registered_by_spawner(&mut w.us, 88, &mut s);
-    // the thread is asleep in the park of a stopped process (the scheduler says "blocked"): a suspend finds it there
+    // the thread is asleep in the park of a stopped process: a suspend finds it stopped there
     w.us.with_thread(88, |t| t.parked = true).unwrap();
-    ksys::thread_suspend(&mut w.us, 1, 5, s.handle, |_| true).unwrap();
+    ksys::thread_suspend(&mut w.us, 1, 5, s.handle).unwrap();
     assert!(
         ksys::thread_state_target(&w.us, 1, 5, s.handle, true).is_ok(),
         "its registers can be written: it is parked at the return to user mode"
     );
-    // a thread that is blocked in a call and not parked there: a read, no write
+    // a thread that is blocked in a call and not parked there: nothing until it reaches its stop point, then a read, no write (OLF4: strict)
     let mut s2 = w.spawn(w.plain()).unwrap();
     ksys::thread_registered_by_spawner(&mut w.us, 89, &mut s2);
-    ksys::thread_suspend(&mut w.us, 1, 5, s2.handle, |_| true).unwrap();
+    let (_, parked) = ksys::thread_suspend(&mut w.us, 1, 5, s2.handle).unwrap();
+    assert!(!parked);
+    assert_eq!(
+        ksys::thread_state_target(&w.us, 1, 5, s2.handle, false),
+        Err(Status::BadState),
+        "it has not stopped yet"
+    );
+    assert!(
+        ksys::thread_blocks(&mut w.us, 1, 89),
+        "it stops in its call"
+    );
     assert!(ksys::thread_state_target(&w.us, 1, 5, s2.handle, false).is_ok());
     assert_eq!(
         ksys::thread_state_target(&w.us, 1, 5, s2.handle, true),
         Err(Status::BadState)
     );
+    let (_, wake) = ksys::thread_resume(&mut w.us, 1, 5, s2.handle).unwrap();
+    assert!(wake, "a thread stopped in its call is woken by the resume");
 }
 
 #[test]
@@ -577,14 +589,21 @@ fn a_suspend_that_finds_a_thread_still_asleep_in_the_park_raises_suspended() {
     let mut s = w.spawn(w.plain()).unwrap();
     ksys::thread_registered_by_spawner(&mut w.us, 90, &mut s);
     w.us.with_thread(90, |t| t.parked = true).unwrap();
-    let (_, raised) = ksys::thread_suspend(&mut w.us, 1, 5, s.handle, |_| false).unwrap();
-    assert!(raised, "parked at the return: stopped, SUSPENDED up");
+    let stopped = |w: &mut W| {
+        w.us.with_thread(90, |t| t.suspend().is_some_and(|s| s.stopped()))
+            .unwrap()
+    };
+    ksys::thread_suspend(&mut w.us, 1, 5, s.handle).unwrap();
+    assert!(
+        stopped(&mut w),
+        "parked at the return: stopped, SUSPENDED up"
+    );
     let (_, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle).unwrap();
     assert!(wake);
     // the thread has not run: it is still parked
-    let (_, raised) = ksys::thread_suspend(&mut w.us, 1, 5, s.handle, |_| false).unwrap();
+    ksys::thread_suspend(&mut w.us, 1, 5, s.handle).unwrap();
     assert!(
-        raised,
+        stopped(&mut w),
         "suspended again while still in the park: SUSPENDED rises again"
     );
 }

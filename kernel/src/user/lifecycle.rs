@@ -1075,7 +1075,7 @@ pub(super) fn park_while_stopped() {
             at_return_own();
         }
         set_parked(true);
-        thread::wait_prepared(
+        thread::wait_unstopping(
             || {
                 killed_now().is_some()
                 || (!stopped_now() && !suspended_now())
@@ -1164,35 +1164,66 @@ pub(super) static SUSPEND_BLOCKS_OBJ0: core::sync::atomic::AtomicU64 =
 pub(super) static SUSPEND_BLOCKS_FLAGGED: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// Called before a thread blocks in a call: a thread that was suspended after it entered the call has stopped where it is (SUSPENDED rises). **No object
-/// lock** (TTB3, re-review major 1: it is step 1 of every wait): it reads its own `stop_owed` flag; only when that is set it takes its own `THREAD` to record
+/// The head of a blocking call's wait loop (`thread::wait_prepared`): a thread that was suspended **stops here** (OLF4: SUSPENDED rises, raised by the
+/// thread itself) and sleeps until it is resumed or killed; its call then goes on, so every wait looks at its condition only after. **No object lock**
+/// (TTB3, re-review major 1: it is step 1 of every wait): it reads its own `stop_owed` flag; only when that is set it takes its own `THREAD` to record
 /// "stopped in its call" and, inside that same hold, raises SUSPENDED in one take of the object's lock through the interrupt view (`THREAD` before `OBJ`:
-/// legal), so the word and the state change as one.
+/// legal), so the word and the state change as one. Nothing is held across the sleep.
 pub(crate) fn suspend_blocks() {
-    let Some(p) = thread::own_part() else {
-        return;
-    };
-    if !p.stop_owed() {
-        return;
+    loop {
+        let Some(p) = thread::own_part() else {
+            return;
+        };
+        if !p.stop_owed() || killed_now().is_some() {
+            return;
+        }
+        debug_assert!(
+            !crate::bkl::holds(),
+            "a thread stops holding the object lock"
+        );
+        SUSPEND_BLOCKS_FLAGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if !stop_in_call(p) {
+            return;
+        }
+        thread::wait_unstopping(
+            || {
+                killed_now().is_some()
+                    || !suspended_now()
+                    // (resumed and suspended again before this thread ran: it stops afresh, which raises SUSPENDED)
+                    || stop_pending_own()
+            },
+            || thread::Registered::Yes,
+            u64::MAX,
+        );
     }
-    SUSPEND_BLOCKS_FLAGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The thread records its stop inside its call and raises SUSPENDED, in one hold of its own `THREAD`. False: nothing is pending (it goes on).
+#[inline(never)]
+fn stop_in_call(p: &ksys::part::UserPart) -> bool {
     irq::off(|| {
         // (with interrupts off the thread is neither switched nor moved: the hart's count of object-lock takes is this code's alone)
         let takes0 = crate::percpu::this()
             .bkl_takes
             .load(core::sync::atomic::Ordering::Relaxed);
-        {
+        let active = {
             // (SUSPENDED rises inside the thread's own hold, as `ksys::part_suspend`'s does: the word and the state change as one)
             let mut g = p.lock();
             let obj = g.obj;
-            if g.suspend_mut().is_some_and(|s| s.blocks()) {
-                if let Some(obj) = obj {
-                    let _ = super::wake::with_irq_view(|v| {
-                        ipc::hot::thread_set_suspended(v, obj, true)
-                    });
+            match g.suspend_mut() {
+                Some(s) => {
+                    if s.blocks() {
+                        if let Some(obj) = obj {
+                            let _ = super::wake::with_irq_view(|v| {
+                                ipc::hot::thread_set_suspended(v, obj, true)
+                            });
+                        }
+                    }
+                    s.active()
                 }
+                None => false,
             }
-        }
+        };
         SUSPEND_BLOCKS_OBJ0.fetch_add(
             crate::percpu::this()
                 .bkl_takes
@@ -1200,7 +1231,8 @@ pub(crate) fn suspend_blocks() {
                 .saturating_sub(takes0),
             core::sync::atomic::Ordering::Relaxed,
         );
-    });
+        active
+    })
 }
 
 /// Is the calling thread's process stopped (`process_suspend`)?

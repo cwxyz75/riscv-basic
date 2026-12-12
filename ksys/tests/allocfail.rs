@@ -1455,7 +1455,7 @@ fn uscenarios() -> Vec<UScenario> {
                     w.us.add_thread(5, 2, Some(obj)).unwrap();
                     h
                 };
-                ksys::thread_suspend(&mut w.us, 1, 7, h.0, |_| true).unwrap();
+                ksys::thread_suspend(&mut w.us, 1, 7, h.0).unwrap();
                 (
                     |w, h| ksys::thread_resume(&mut w.us, 1, 7, h).map(|_| ()),
                     h.0,

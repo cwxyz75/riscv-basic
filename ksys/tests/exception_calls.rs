@@ -750,7 +750,7 @@ fn thread_resume_does_not_release_a_thread_stopped_for_an_exception() {
     );
     assert!(ksys::thread_is_suspended(&w.us, 5));
     // a `thread_suspend` on top, then RETRY: still stopped until the suspend is resumed
-    ksys::thread_suspend(&mut w.us, 1, 7, h[0].0, |_| false).unwrap();
+    ksys::thread_suspend(&mut w.us, 1, 7, h[0].0).unwrap();
     assert_eq!(
         exception::exception_resume(&mut w.us, &mut w.jobs, 1, h[1].0, abi::exception::RETRY),
         Ok(Resolved::Retry {

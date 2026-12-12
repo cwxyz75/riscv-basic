@@ -149,7 +149,7 @@ fn send_offer(
             slot: room.slots.pop()?,
             ticket: room.paid.pop()?,
         };
-        let _ = t.suspend_entry().stop_for_exception(false);
+        t.suspend_entry().stop_for_exception();
         let serial = next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         t.exc_pending = Some(serial);
         Some((taken, serial))
@@ -1065,7 +1065,7 @@ fn uncover<'a>(
 /// **before** `deliver` sends the exception (P26).
 pub fn stop_thread(us: &Shared, tid: Tid) {
     us.with_thread(tid, |t| {
-        let _ = t.suspend_entry().stop_for_exception(false);
+        t.suspend_entry().stop_for_exception();
     });
 }
 

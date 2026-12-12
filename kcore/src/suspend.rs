@@ -1,13 +1,15 @@
-//! The suspend count of one thread (EX1, KERNEL-V1-SPEC 3.6): `thread_suspend` raises it, `thread_resume` lowers it, and the thread runs only
-//! while it is 0. The machine around it decides *where* the thread is (blocked in a call, returning to user mode) and calls the matching
-//! event; this type says what each event means: whether the SUSPENDED signal rises or falls, and whether a parked thread must be woken.
+//! The suspend count of one thread (EX1, KERNEL-V1-SPEC 3.6; strict since OLF4): `thread_suspend` raises it, `thread_resume` lowers it, and the thread
+//! runs only while it is 0. The machine around it decides *where* the thread is and calls the matching event; this type says what each event means:
+//! whether the SUSPENDED signal rises or falls, and whether a stopped thread must be woken.
+//!
+//! **SUSPENDED is up only while the thread has actually stopped**: parked at the return to user mode, or stopped inside a blocking call. The thread
+//! records its own stop (`return_to_user`, `blocks`); a suspender raises only for a thread that is parked already (it calls `return_to_user` for it).
 //!
 //! * A thread stops at its next return to user mode (`return_to_user`): it parks and SUSPENDED rises.
-//! * A thread blocked in a call counts as stopped where it is: `suspend(true)` raises SUSPENDED at once. When its wait ends it reaches the
-//!   return to user mode, finds the count above 0 and parks (SUSPENDED is already up).
-//! * `resume` lowering the count to 0 drops SUSPENDED; a thread that is parked is woken, one that is still inside its call just goes on.
+//! * A thread blocked in a call is woken to the head of its wait's loop, where it stops (`blocks`) and sleeps until resumed. Its call is not ended.
+//! * `resume` lowering the count to 0 drops SUSPENDED, and a thread that is stopped is woken.
 //! * A resume of a thread that is not suspended is an error, and never loses a wake: whatever the order of the events, a thread whose count
-//!   is 0 is not parked once the machine has acted on the answers.
+//!   is 0 is not stopped once the machine has acted on the answers.
 
 /// How many suspends one thread may hold.
 pub const MAX_SUSPEND: u32 = 1 << 20;
@@ -17,7 +19,7 @@ pub const MAX_SUSPEND: u32 = 1 << 20;
 pub enum Resumed {
     /// The count fell but is still above 0.
     Still,
-    /// The count fell to 0: SUSPENDED falls if it was up, and `wake` says a parked thread is to be woken.
+    /// The count fell to 0: SUSPENDED falls if it was up, and `wake` says a stopped thread (parked, or in its call) is to be woken.
     Running { clear: bool, wake: bool },
 }
 
@@ -36,10 +38,12 @@ pub struct Suspend {
     count: u32,
     /// Stopped for an exception (EX2), apart from the count: `thread_resume` does not release it, only the exception's resolution does.
     exc: bool,
-    /// SUSPENDED is up: the thread has stopped (parked, or blocked in a call).
+    /// SUSPENDED is up: the thread has stopped (parked, or in its call).
     stopped: bool,
     /// The thread is parked at the return to user mode (and must be woken to leave it).
     parked: bool,
+    /// The thread is stopped inside a blocking call (and must be woken to go on with it). Its registers are not writable: the call writes its reply.
+    held: bool,
 }
 
 impl Suspend {
@@ -49,6 +53,7 @@ impl Suspend {
             exc: false,
             stopped: false,
             parked: false,
+            held: false,
         }
     }
 
@@ -72,18 +77,14 @@ impl Suspend {
         self.parked
     }
 
-    /// `thread_suspend`: `blocked` says the thread is blocked in a call (it has stopped where it is). Returns whether SUSPENDED rises now,
-    /// or `None` when the count is at its limit (nothing changed).
-    pub fn suspend(&mut self, blocked: bool) -> Option<bool> {
+    /// `thread_suspend`: the count goes up. It raises nothing by itself: a thread that is not parked raises SUSPENDED itself at its stop point.
+    /// False when the count is at its limit (nothing changed).
+    pub fn suspend(&mut self) -> bool {
         if self.count >= MAX_SUSPEND {
-            return None;
+            return false;
         }
         self.count = self.count.saturating_add(1);
-        let raise = blocked && !self.stopped;
-        if raise {
-            self.stopped = true;
-        }
-        Some(raise)
+        true
     }
 
     /// `thread_resume`: `None` when the count is 0 (BAD_STATE).
@@ -95,20 +96,28 @@ impl Suspend {
         if self.active() {
             return Some(Resumed::Still);
         }
-        let (clear, wake) = (self.stopped, self.parked);
-        self.stopped = false;
-        self.parked = false;
-        Some(Resumed::Running { clear, wake })
+        Some(self.run())
     }
 
-    /// The thread is about to block in a call while its count is above 0 and SUSPENDED is not up yet (it entered the call after the suspend):
-    /// it counts as stopped where it is. Returns whether SUSPENDED rises now.
+    /// Nothing holds the thread any more: what falls and whom to wake.
+    fn run(&mut self) -> Resumed {
+        let (clear, wake) = (self.stopped, self.parked || self.held);
+        self.stopped = false;
+        self.parked = false;
+        self.held = false;
+        Resumed::Running { clear, wake }
+    }
+
+    /// The thread, inside a blocking call with a stop pending, is at the head of its wait's loop: it stops there. Returns whether SUSPENDED rises
+    /// now. With nothing pending it goes on (false, and [`Suspend::active`] is false).
     pub fn blocks(&mut self) -> bool {
-        if self.active() && !self.stopped {
-            self.stopped = true;
-            return true;
+        if !self.active() {
+            return false;
         }
-        false
+        self.held = true;
+        let raise = !self.stopped;
+        self.stopped = true;
+        raise
     }
 
     /// The thread reached the return to user mode.
@@ -122,15 +131,10 @@ impl Suspend {
         AtReturn::Park { raise }
     }
 
-    /// The thread took an exception (EX2): it stays stopped until `release_exception`, whatever `thread_suspend` and `thread_resume` do. Returns
-    /// whether SUSPENDED rises now (a thread blocked in a call is stopped where it is; the faulting thread parks and raises it itself).
-    pub fn stop_for_exception(&mut self, blocked: bool) -> bool {
+    /// The thread took an exception (EX2): it stays stopped until `release_exception`, whatever `thread_suspend` and `thread_resume` do. It raises
+    /// nothing by itself: the faulting thread parks and raises.
+    pub fn stop_for_exception(&mut self) {
         self.exc = true;
-        let raise = blocked && !self.stopped;
-        if raise {
-            self.stopped = true;
-        }
-        raise
     }
 
     /// The exception was resolved with RETRY. `None` when there was none; otherwise as `resume`.
@@ -142,10 +146,7 @@ impl Suspend {
         if self.active() {
             return Some(Resumed::Still);
         }
-        let (clear, wake) = (self.stopped, self.parked);
-        self.stopped = false;
-        self.parked = false;
-        Some(Resumed::Running { clear, wake })
+        Some(self.run())
     }
 
     /// Has the thread an exception pending?

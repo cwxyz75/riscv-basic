@@ -17175,7 +17175,7 @@ fn suspend_and_state_calls_check_their_arguments_and_rights() -> Outcome {
     ensure_eq!(st(sys::thread_resume(b)), Some(S::Ok), "resume it");
     ensure_eq!(ex1_signals(b) & sig::SUSPENDED, 0, "SUSPENDED falls");
     ensure_eq!(ex1_signals(b) & sig::TERMINATED, 0, "it goes on waiting");
-    // a suspend that arrives while it is blocked and a wake that ends the wait: it parks instead of returning
+    // a suspend that arrives while it is blocked and a wake that ends the wait: it stays stopped in its call instead of returning
     ensure_eq!(st(sys::thread_suspend(b)), Some(S::Ok), "suspend again");
     ensure_eq!(
         sys::object_wait(b, sig::SUSPENDED, sys::clock_get() + 500).status,
@@ -17191,7 +17191,7 @@ fn suspend_and_state_calls_check_their_arguments_and_rights() -> Outcome {
     ensure_eq!(
         ex1_signals(b) & sig::TERMINATED,
         0,
-        "it has not returned from its call: it is parked"
+        "it has not returned from its call: it is stopped in it"
     );
     ensure_eq!(st(sys::thread_resume(b)), Some(S::Ok), "resume");
     ensure_eq!(
@@ -20449,8 +20449,8 @@ extern "C" fn sw_port_waiter(arg: usize) -> ! {
 
 /// A thread suspended while it is blocked in a wait and then woken stops where it is (SUSPENDED stays up) and takes no global lock to do it: the
 /// `suspend_blocks` at the head of the wait reads the thread's own flag and its own lock (`debug_stat` 357 counts the takes of the object lock made
-/// inside it). 200 rounds each of `object_wait` and `port_wait_many`: blocked, suspended, SUSPENDED observed, suspended again (the wake that leaves the wait's sleep with the stop owed: the positive control), the wait's object signalled (the thread
-/// wakes into the stop), resumed, the wait's end observed.
+/// inside it). 200 rounds each of `object_wait` and `port_wait_many`: blocked, suspended, SUSPENDED observed (the thread raised it in `suspend_blocks`: the positive control), the wait's object signalled, resumed, the wait's end
+/// observed.
 fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
     const ROUNDS: u32 = 200;
     fn takes() -> Result<u64, Detail> {
@@ -20491,6 +20491,7 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
                 "the waiter entered its wait (kind {kind}, round {round})"
             );
             nap_ticks(1); // (it blocks)
+            let before = sys::debug_stat(359);
             ensure_eq!(
                 st(sys::thread_suspend(t)),
                 Some(S::Ok),
@@ -20501,32 +20502,10 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
                 0,
                 "SUSPENDED is observed (kind {kind}, round {round})"
             );
-            // (the positive control, deterministic: the thread is asleep in its wait with the stop owed, and a second suspend wakes it without ending the wait
-            // (the target is stopped already, so it raises nothing and wakes the thread by id). It leaves the wait's sleep, goes round the wait's loop and meets
-            // `suspend_blocks` with its flag set: `debug_stat` 359 must rise. A wake that ends the wait (the signal below) need not: the full path's `port_wait_many`
-            // polls first and returns, and the stop is then taken at the return to user mode. A count of the signalled
-            // rounds is a timing: it was 241, then 359, of 400 in two smokes)
-            // (a wake of a thread that has not prepared to sleep is dropped, so a nudge that lands while it is between its look and its sleep, which a first
-            // suspend that came before it slept can cause, is repeated: each nudge is one more suspend, resumed below)
-            let mut nudges = 0u32;
-            let mut rose = false;
-            while nudges < 20 && !rose {
-                let before = sys::debug_stat(359);
-                ensure_eq!(
-                    st(sys::thread_suspend(t)),
-                    Some(S::Ok),
-                    "suspend again (kind {kind}, round {round})"
-                );
-                nudges += 1;
-                let until = sys::clock_get() + 100;
-                while sys::debug_stat(359) == before && sys::clock_get() < until {
-                    sys::thread_yield();
-                }
-                rose = sys::debug_stat(359) > before;
-            }
+            // (the positive control: a thread blocked in a call raises SUSPENDED only in `suspend_blocks`, with its flag set: `debug_stat` 359 rose)
             ensure!(
-                rose,
-                "the woken suspended waiter went through suspend_blocks with its flag set (kind {kind}, round {round}, {nudges} nudges)"
+                sys::debug_stat(359) > before,
+                "the woken suspended waiter stopped in suspend_blocks (kind {kind}, round {round})"
             );
             flagged += 1;
             // (its wait's object is signalled: the thread wakes into the stop and stays there)
@@ -20549,13 +20528,11 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
                 ex1_signals(t) & sig::SUSPENDED != 0,
                 "SUSPENDED stays up (kind {kind}, round {round})"
             );
-            for _ in 0..=nudges {
-                ensure_eq!(
-                    st(sys::thread_resume(t)),
-                    Some(S::Ok),
-                    "resume (kind {kind}, round {round})"
-                );
-            }
+            ensure_eq!(
+                st(sys::thread_resume(t)),
+                Some(S::Ok),
+                "resume (kind {kind}, round {round})"
+            );
             let until = sys::clock_get() + 2_000;
             while SW_DONE.load(Ordering::SeqCst) <= round && sys::clock_get() < until {
                 sys::thread_yield();
@@ -20607,6 +20584,125 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
         2 * ROUNDS,
         "rounds whose waiter went through suspend_blocks with its flag set"
     );
+    Ok(())
+}
+
+/// OLF4's race words: the futex, the rounds the waker was told to fire, the waits the waiter has ended, and the stop.
+static STRICT_WORD: AtomicU32 = AtomicU32::new(0);
+static STRICT_GO: AtomicU32 = AtomicU32::new(0);
+static STRICT_WAITS: AtomicU32 = AtomicU32::new(0);
+static STRICT_STOP: AtomicU32 = AtomicU32::new(0);
+
+/// Waits on the futex over and over, counting each wait that ended.
+extern "C" fn strict_waiter(_: usize) -> ! {
+    while STRICT_STOP.load(Ordering::SeqCst) == 0 {
+        let v = STRICT_WORD.load(Ordering::SeqCst);
+        let _ = sys::futex_wait(STRICT_WORD.as_ptr(), v, sys::clock_get() + 5_000);
+        STRICT_WAITS.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// Wakes the waiter once for each round it is told of, after a delay that differs from round to round.
+extern "C" fn strict_waker(_: usize) -> ! {
+    let mut seen = 0u32;
+    while STRICT_STOP.load(Ordering::SeqCst) == 0 {
+        let go = STRICT_GO.load(Ordering::SeqCst);
+        if go == seen {
+            core::hint::spin_loop();
+            continue;
+        }
+        seen = go;
+        strict_spin(go.wrapping_mul(7919) % 401);
+        STRICT_WORD.fetch_add(1, Ordering::SeqCst);
+        let _ = sys::futex_wake(STRICT_WORD.as_ptr(), 1);
+    }
+    sys::thread_exit(0)
+}
+
+fn strict_spin(n: u32) {
+    for _ in 0..n {
+        core::hint::spin_loop();
+    }
+}
+
+/// OLF4 (P14): SUSPENDED rises only when the thread has stopped. A thread in a futex wait is woken by one thread while another suspends it, 2,000 rounds:
+/// whenever SUSPENDED is observed, `thread_read_state` succeeds, the registers are the same at a second read a moment later, and the thread has ended no
+/// wait meanwhile. Before OLF4 the suspender raised the signal for a thread it found blocked, which the wake then ran on.
+fn suspended_rises_only_when_the_thread_has_stopped() -> Outcome {
+    const ROUNDS: u32 = 2_000;
+    STRICT_STOP.store(0, Ordering::SeqCst);
+    STRICT_GO.store(0, Ordering::SeqCst);
+    STRICT_WAITS.store(0, Ordering::SeqCst);
+    let t = new_thread(strict_waiter, 0)?;
+    let waker = new_thread(strict_waker, 0)?;
+    let end = sys::clock_get() + SLOW_MS;
+    let mut r = Ok(());
+    for round in 0..ROUNDS {
+        r = strict_round(t, round, end);
+        if r.is_err() {
+            break;
+        }
+    }
+    STRICT_STOP.store(1, Ordering::SeqCst);
+    let _ = sys::thread_resume(t);
+    STRICT_WORD.fetch_add(1, Ordering::SeqCst);
+    let _ = sys::futex_wake(STRICT_WORD.as_ptr(), 1);
+    for h in [t, waker] {
+        sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(h);
+    }
+    r
+}
+
+#[inline(never)]
+fn strict_round(t: u64, round: u32, end: u64) -> Outcome {
+    let waits = STRICT_WAITS.load(Ordering::SeqCst);
+    // (the waiter is back in a wait, or on its way to one: the delay that follows differs from round to round)
+    strict_spin(round.wrapping_mul(613) % 997);
+    STRICT_GO.store(round + 1, Ordering::SeqCst);
+    strict_spin(round.wrapping_mul(271) % 409);
+    ensure_eq!(
+        st(sys::thread_suspend(t)),
+        Some(S::Ok),
+        "suspend (round {round})"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::SUSPENDED, sys::clock_get() + 2_000).status,
+        0,
+        "SUSPENDED rises (round {round})"
+    );
+    let at = STRICT_WAITS.load(Ordering::SeqCst);
+    let first = ex1_read(t)?;
+    strict_spin(2_000);
+    let second = ex1_read(t)?;
+    ensure_eq!(
+        first,
+        second,
+        "the registers of a SUSPENDED thread do not change (round {round})"
+    );
+    ensure_eq!(
+        STRICT_WAITS.load(Ordering::SeqCst),
+        at,
+        "a SUSPENDED thread does not run (round {round})"
+    );
+    ensure_eq!(
+        st(sys::thread_resume(t)),
+        Some(S::Ok),
+        "resume (round {round})"
+    );
+    // (the wake of this round ends a wait, if it has not already; a waker that was early, before the waiter read the word, is made up for here)
+    while STRICT_WAITS.load(Ordering::SeqCst) == waits {
+        ensure!(
+            sys::clock_get() < end,
+            "the waiter's wait did not end (round {round})"
+        );
+        sys::thread_yield();
+        if STRICT_WAITS.load(Ordering::SeqCst) == waits {
+            STRICT_WORD.fetch_add(1, Ordering::SeqCst);
+            let _ = sys::futex_wake(STRICT_WORD.as_ptr(), 1);
+        }
+    }
     Ok(())
 }
 
@@ -52110,6 +52206,10 @@ pub fn app_main() -> i32 {
         (
             "a_suspended_waiter_takes_no_global_lock",
             a_suspended_waiter_takes_no_global_lock,
+        ),
+        (
+            "suspended_rises_only_when_the_thread_has_stopped",
+            suspended_rises_only_when_the_thread_has_stopped,
         ),
         (
             "thread_calls_take_no_global_lock",

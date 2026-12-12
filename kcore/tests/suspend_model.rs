@@ -1,8 +1,9 @@
-//! EX1: the suspend count against a model of the machine around it. A thread is running user code, inside a call (possibly blocked) or parked at
-//! the return to user mode; random `thread_suspend`, `thread_resume`, traps, calls that block, waits that end and kills. After every step:
-//! SUSPENDED is up exactly when the count is above 0 and the thread has stopped (parked, or blocked in a call); a parked thread has a count
-//! above 0; a resume to 0 leaves nothing parked (no lost wake: the machine that acts on the answer wakes the thread); a thread whose count is
-//! 0 runs.
+//! EX1 and OLF4: the suspend count against a model of the machine around it, with the **strict** rule: SUSPENDED is up exactly while the thread is
+//! parked at the return to user mode or stopped inside a blocking call. A thread is running user code, inside a call, asleep in a wait, stopped in a
+//! wait's loop head (`suspend_blocks`) or parked; random `thread_suspend`, `thread_resume`, traps, calls that block, wakes, exceptions and kills. The
+//! suspender does what `ksys::part_suspend` does under the target's `THREAD` (raise only for a parked thread, else count and wake) and the thread does
+//! what `park_while_stopped` and `suspend_blocks` do. The negative control runs the old rule (raise for a thread found blocked), with a wake landing
+//! between the look and the raise: the oracle must fail.
 use kcore::suspend::{owed_entry, owed_remove, AtReturn, Resumed, Suspend, MAX_SUSPEND};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -12,168 +13,234 @@ use common::Rng;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Where {
     User,
-    /// in a call that is running (not blocked)
+    /// in a call that is running (at, or on its way to, a wait's loop head)
     InCall,
-    /// in a call, blocked
-    Blocked,
+    /// asleep in a wait
+    Waiting,
+    /// stopped at a wait's loop head (`suspend_blocks`)
+    Held,
+    /// in the park at the return to user mode (its `UT.parked` is set)
     Parked,
 }
 
-#[test]
-fn the_suspend_count_never_loses_a_wake_and_raises_the_signal_exactly_when_stopped() {
-    for seed in 1..=300u64 {
-        let mut rng = Rng::new(seed);
-        let mut s = Suspend::new();
-        let mut at = Where::User;
-        let mut signal = false;
-        for step in 0..300 {
-            let ctx = format!("seed {seed} step {step} at {at:?}");
-            match rng.below(9) {
-                0 | 1 => {
-                    // thread_suspend: a thread blocked in a call has stopped at once
-                    let blocked = at == Where::Blocked;
-                    let raise = s.suspend(blocked).unwrap();
-                    if raise {
-                        assert!(!signal, "{ctx}: raised twice");
-                        signal = true;
-                    }
+/// What the model does when `thread_suspend` lands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    Strict,
+    /// The negative control: look whether the thread is blocked, and raise for it (a wake may land in between).
+    RaiseForBlocked,
+}
+
+struct Machine {
+    s: Suspend,
+    at: Where,
+    signal: bool,
+    /// The thread was killed: it ends, and the model starts a new one.
+    killed: bool,
+}
+
+impl Machine {
+    fn new() -> Machine {
+        Machine {
+            s: Suspend::new(),
+            at: Where::User,
+            signal: false,
+            killed: false,
+        }
+    }
+
+    fn raise(&mut self, ctx: &str) -> Result<(), String> {
+        if self.signal {
+            return Err(format!("{ctx}: raised twice"));
+        }
+        self.signal = true;
+        Ok(())
+    }
+
+    fn suspend(&mut self, rule: Rule, rng: &mut Rng, ctx: &str) -> Result<(), String> {
+        let looked_blocked = self.at == Where::Waiting;
+        if rule == Rule::RaiseForBlocked && looked_blocked && rng.below(2) == 0 {
+            // (the wake lands between the look and the raise: the thread runs in its call again)
+            self.at = Where::InCall;
+        }
+        assert!(self.s.suspend());
+        if self.at == Where::Parked {
+            if let AtReturn::Park { raise: true } = self.s.return_to_user() {
+                self.raise(ctx)?;
+            }
+            return Ok(());
+        }
+        if rule == Rule::RaiseForBlocked && looked_blocked {
+            if self.s.blocks() {
+                self.raise(ctx)?;
+            }
+            return Ok(());
+        }
+        // (the wake by id: a sleeper runs its wait's loop once more)
+        if self.at == Where::Waiting {
+            self.at = Where::InCall;
+        }
+        Ok(())
+    }
+
+    fn resumed(&mut self, r: Option<Resumed>, ctx: &str) -> Result<(), String> {
+        if let Some(Resumed::Running { clear, wake }) = r {
+            if clear {
+                if !self.signal {
+                    return Err(format!("{ctx}: cleared what was not up"));
                 }
-                2 | 3 => match s.resume() {
-                    None => assert_eq!(s.count(), 0, "{ctx}: a resume with a count"),
-                    Some(Resumed::Still) => assert!(s.active()),
-                    Some(Resumed::Running { clear, wake }) => {
-                        assert_eq!(s.count(), 0);
-                        if clear {
-                            assert!(signal, "{ctx}: cleared what was not up");
-                            signal = false;
-                        }
-                        if wake {
-                            assert_eq!(
-                                at,
-                                Where::Parked,
-                                "{ctx}: a wake for a thread that is not parked"
-                            );
-                            at = Where::User;
-                        }
-                    }
-                },
-                4 => match at {
-                    // a trap and its return to user mode
-                    Where::User | Where::InCall => match s.return_to_user() {
-                        AtReturn::Run => at = Where::User,
-                        AtReturn::Park { raise } => {
-                            if raise {
-                                assert!(!signal, "{ctx}: raised twice");
-                                signal = true;
-                            }
-                            at = Where::Parked;
-                        }
-                    },
-                    _ => {}
-                },
-                5 => match at {
-                    // a call that blocks
-                    Where::User => at = Where::InCall,
-                    Where::InCall => {
-                        if s.blocks() {
-                            assert!(!signal);
-                            signal = true;
-                        }
-                        at = Where::Blocked;
-                    }
-                    // the wait ends: the call returns, through the return to user mode
-                    Where::Blocked => match s.return_to_user() {
-                        AtReturn::Run => at = Where::User,
-                        AtReturn::Park { raise } => {
-                            if raise {
-                                signal = true;
-                            }
-                            at = Where::Parked;
-                        }
-                    },
+                self.signal = false;
+            }
+            if wake {
+                match self.at {
+                    // (the park's wake: it stays parked until it runs)
                     Where::Parked => {}
-                },
-                7 => {
-                    // an exception stops the thread (only a thread that is running user code, or in a call, takes one)
-                    if !s.has_exception() && matches!(at, Where::User | Where::InCall) {
-                        if s.stop_for_exception(false) {
-                            panic!("{ctx}: raised by a thread that is not blocked");
-                        }
-                        // the faulting thread parks as it returns
-                        match s.return_to_user() {
-                            AtReturn::Run => panic!("{ctx}: an exception must park"),
-                            AtReturn::Park { raise } => {
-                                if raise {
-                                    signal = true;
-                                }
-                                at = Where::Parked;
-                            }
-                        }
-                    }
+                    Where::Held => self.at = Where::InCall,
+                    at => return Err(format!("{ctx}: a wake for a thread at {at:?}")),
                 }
-                8 => match s.release_exception() {
-                    None => assert!(!s.has_exception(), "{ctx}"),
-                    Some(Resumed::Still) => assert!(s.active(), "{ctx}"),
-                    Some(Resumed::Running { clear, wake }) => {
-                        assert!(!s.active(), "{ctx}");
-                        if clear {
-                            assert!(signal, "{ctx}");
-                            signal = false;
-                        }
-                        if wake {
-                            assert_eq!(at, Where::Parked, "{ctx}");
-                            at = Where::User;
-                        }
-                    }
-                },
-                _ => {
-                    // killed while parked or blocked: it leaves without a wake
-                    if at == Where::Parked && rng.below(8) == 0 {
-                        s.unparked();
-                        at = Where::User;
-                        // (the thread ends: the model starts a new one)
-                        s = Suspend::new();
-                        signal = false;
-                    }
-                }
-            }
-            assert_eq!(
-                s.stopped(),
-                signal,
-                "{ctx}: the signal is the stopped state"
-            );
-            if signal {
-                assert!(
-                    s.active(),
-                    "{ctx}: stopped while not suspended or in an exception"
-                );
-            }
-            if at == Where::Parked {
-                assert!(
-                    s.active() && s.parked() && signal,
-                    "{ctx}: parked without a reason"
-                );
-            }
-            if !s.active() {
-                assert!(
-                    at != Where::Parked,
-                    "{ctx}: a thread with count 0 is parked: a lost wake"
-                );
-                assert!(!signal);
-            }
-            if at == Where::Blocked && s.active() {
-                // (a blocked thread with a suspend counts as stopped: it was either raised by the suspend or by `blocks`)
-                assert!(signal, "{ctx}: blocked with a count and not stopped");
+            } else if self.at == Where::Held {
+                return Err(format!("{ctx}: a lost wake: the thread stays stopped"));
             }
         }
+        Ok(())
+    }
+
+    /// The thread's own next step.
+    fn run(&mut self, rng: &mut Rng, ctx: &str) -> Result<(), String> {
+        match self.at {
+            // a trap: a call, or an interrupt and the return
+            Where::User => {
+                if rng.below(2) == 0 {
+                    self.at = Where::InCall;
+                } else {
+                    self.at_return(ctx)?;
+                }
+            }
+            // the wait's loop head, or the call's end
+            Where::InCall => {
+                if rng.below(3) == 0 {
+                    self.at_return(ctx)?;
+                } else if self.s.active() {
+                    if self.s.blocks() {
+                        self.raise(ctx)?;
+                    }
+                    self.at = Where::Held;
+                } else {
+                    self.at = Where::Waiting;
+                }
+            }
+            // its condition comes true
+            Where::Waiting => self.at = Where::InCall,
+            Where::Held => {}
+            Where::Parked => {
+                if !self.s.active() {
+                    self.s.unparked();
+                    self.at = Where::User;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn at_return(&mut self, ctx: &str) -> Result<(), String> {
+        match self.s.return_to_user() {
+            AtReturn::Run => self.at = Where::User,
+            AtReturn::Park { raise } => {
+                if raise {
+                    self.raise(ctx)?;
+                }
+                self.at = Where::Parked;
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&self, ctx: &str) -> Result<(), String> {
+        let stopped_somewhere = matches!(self.at, Where::Held | Where::Parked);
+        let want = stopped_somewhere && self.s.active();
+        if self.signal != want {
+            return Err(format!(
+                "{ctx}: SUSPENDED is {} with the thread at {:?}, active {}",
+                self.signal,
+                self.at,
+                self.s.active()
+            ));
+        }
+        if self.s.stopped() != self.signal {
+            return Err(format!("{ctx}: the state and the signal differ"));
+        }
+        if self.at == Where::Held && !self.s.active() {
+            return Err(format!("{ctx}: a thread with count 0 is held: a lost wake"));
+        }
+        Ok(())
+    }
+}
+
+fn run(seed: u64, rule: Rule) -> Result<(), String> {
+    let mut rng = Rng::new(seed);
+    let mut m = Machine::new();
+    for step in 0..300 {
+        let ctx = format!("seed {seed} step {step}");
+        match rng.below(12) {
+            0 | 1 => m.suspend(rule, &mut rng, &ctx)?,
+            2 | 3 => {
+                let r = m.s.resume();
+                if r.is_none() && m.s.count() != 0 {
+                    return Err(format!("{ctx}: a resume refused with a count"));
+                }
+                m.resumed(r, &ctx)?;
+            }
+            4 => {
+                // an exception stops a thread that is running user code: it stops itself, then parks and raises
+                if !m.s.has_exception() && m.at == Where::User {
+                    m.s.stop_for_exception();
+                    m.at_return(&ctx)?;
+                    if m.at != Where::Parked {
+                        return Err(format!("{ctx}: an exception must park"));
+                    }
+                }
+            }
+            5 => {
+                let r = m.s.release_exception();
+                m.resumed(r, &ctx)?;
+            }
+            6 => {
+                // killed where it is: it leaves without a resume
+                if rng.below(16) == 0 {
+                    m.killed = true;
+                }
+            }
+            _ => m.run(&mut rng, &ctx)?,
+        }
+        if m.killed {
+            m = Machine::new();
+        }
+        m.check(&ctx)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn suspended_is_up_exactly_while_the_thread_is_parked_or_stopped_in_its_call() {
+    for seed in 1..=2000u64 {
+        run(seed, Rule::Strict).unwrap();
     }
     // the limit
     let mut s = Suspend::new();
     for _ in 0..MAX_SUSPEND {
-        assert!(s.suspend(false).is_some());
+        assert!(s.suspend());
     }
-    assert_eq!(s.suspend(false), None, "the count has a limit");
+    assert!(!s.suspend(), "the count has a limit");
     assert_eq!(s.count(), MAX_SUSPEND);
+}
+
+#[test]
+fn raising_for_a_thread_found_blocked_is_caught() {
+    let failed = (1..=300u64).any(|seed| run(seed, Rule::RaiseForBlocked).is_err());
+    assert!(
+        failed,
+        "the oracle does not see a wake between the look and the raise"
+    );
 }
 
 /// TTB3: the per-thread flag `stop_owed` (what the thread's own return and waits read with no lock, in place of the global count of suspended threads) equals
@@ -190,8 +257,7 @@ fn the_stop_owed_flag_is_the_suspend_state_after_every_step() {
             match rng.below(8) {
                 0 | 1 => {
                     // thread_suspend (the state is made if there is none)
-                    let blocked = rng.below(2) == 0;
-                    let _ = owed_entry(&mut slot, &owed).suspend(blocked);
+                    let _ = owed_entry(&mut slot, &owed).suspend();
                 }
                 2 | 3 => {
                     // thread_resume: the state goes when the count falls to 0 and no exception holds it
@@ -203,7 +269,7 @@ fn the_stop_owed_flag_is_the_suspend_state_after_every_step() {
                 }
                 4 => {
                     // a fault: the thread stops for its exception (state made if none)
-                    let _ = owed_entry(&mut slot, &owed).stop_for_exception(false);
+                    owed_entry(&mut slot, &owed).stop_for_exception();
                 }
                 5 => {
                     // the exception is resolved with RETRY
@@ -214,7 +280,7 @@ fn the_stop_owed_flag_is_the_suspend_state_after_every_step() {
                     }
                 }
                 6 => {
-                    // the return to user mode, and a block in a call
+                    // the return to user mode, and a stop in a call
                     if let Some(s) = slot.as_mut() {
                         let _ = s.return_to_user();
                         let _ = s.blocks();
