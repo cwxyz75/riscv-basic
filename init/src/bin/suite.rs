@@ -36411,7 +36411,7 @@ const ADMIN_ROUNDS: usize = 50;
 
 /// A thread that waits on the event `gate` and ends: the thread the scheduling calls name.
 extern "C" fn admin_waiter(gate: usize) -> ! {
-    sys::object_wait(gate as u64, sig::SIGNALED, sys::clock_get() + SLOW_MS);
+    sys::object_wait(gate as u64, 1 << 24, sys::clock_get() + SLOW_MS);
     sys::thread_exit(0)
 }
 
@@ -36611,7 +36611,7 @@ fn admin_calls_take_no_global_lock() -> Outcome {
         }
     }
     ensure_eq!(
-        st(sys::event_signal(gate, sig::SIGNALED, 0)),
+        st(sys::event_signal(gate, 1 << 24, 0)),
         Some(S::Ok),
         "open the gate"
     );
