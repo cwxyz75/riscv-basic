@@ -653,7 +653,7 @@ fn pi_owner_ended(s: &mut UserState, (tid, pid): (Tid, u64), donor: Tid, key: Ke
         // (a word found in the VMO, with no mapping, has its page written first: a write-out ends, a pager's page is dirty. The big lock and the
         // `AS` lock are held from the lookup to here, so the frame is the one looked up)
         ksys::futex_pi_word_poisoned(&mut crate::vmofam::Session::local(), &w);
-        kcore::pifutex::PiFutexes::poison(&kmem::PhysWord(w.pa));
+        kcore::pifutex::PiFutexes::poison(&kmem::PhysWord(w.pa), tid);
     }
 }
 

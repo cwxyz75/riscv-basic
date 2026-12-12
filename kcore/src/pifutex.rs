@@ -538,12 +538,17 @@ impl PiFutexes {
         true
     }
 
-    /// Mark the word of a poisoned futex: `OWNER_DIED`, owner kept, no `WAITERS`.
+    /// Mark the word of a futex whose owner `dead` has gone: `OWNER_DIED`, owner kept, no `WAITERS`. Only a word that still names `dead` and is not
+    /// marked is written: the owner's end read the word before it took the record's bucket lock and marks it after letting that go (OLF2: no lock holds a
+    /// locker out meanwhile), and a locker that found `dead` gone may have poisoned the word itself and a thread have taken it over in user mode since.
     /// A word that other harts keep changing is given up on after `SETTLE_TRIES` looks (its waiters have ended with `Died` already, and the next
     /// `lock` finds the owner gone and poisons it: the kernel's `Owner::Gone`).
-    pub fn poison<W: Word>(w: &W) {
+    pub fn poison<W: Word>(w: &W, dead: Tid) {
         for _ in 0..SETTLE_TRIES {
             let v = w.load();
+            if v & OWNER_MASK != dead || v & OWNER_DIED != 0 {
+                return;
+            }
             if w.cas(v, (v | OWNER_DIED) & !WAITERS).is_ok() {
                 return;
             }
