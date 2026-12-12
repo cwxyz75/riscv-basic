@@ -41132,16 +41132,22 @@ static MV_IRQ: AtomicU64 = AtomicU64::new(0);
 static MV_STOP: AtomicU32 = AtomicU32::new(0);
 static MV_DONE: AtomicU64 = AtomicU64::new(0);
 static MV_LOST: AtomicU32 = AtomicU32::new(0);
+static MV_SPIN_STOP: AtomicU32 = AtomicU32::new(0);
 
 /// One of the acknowledging threads: wait for the interrupt and acknowledge it (whichever thread is first; the others find it
-/// acknowledged already, BAD_STATE, and wait again). A wait that times out is a request that never completed: the object did not fire
-/// within 3 s although the line stays high. (`object_wait` says OK when the signal ended the wait, even if another thread acknowledged
-/// it before this one returned: before IOMMU4 it read the signals again after the sleep and could say TIMED_OUT early.)
+/// acknowledged already, BAD_STATE, and wait again). A wait that times out **with no acknowledgement by anyone meanwhile** is a request that
+/// never completed: the object did not fire within 3 s although the line stays high. (One that times out while the others went on
+/// acknowledging lost the race every time: a woken waiter looks at the signal again, and another may have cleared it. A lost request
+/// stops the one source, so nobody acknowledges after it.)
 extern "C" fn mv_acker(_: usize) -> ! {
     let irq = MV_IRQ.load(Ordering::SeqCst);
     while MV_STOP.load(Ordering::SeqCst) == 0 {
+        let done = MV_DONE.load(Ordering::SeqCst);
         let r = sys::object_wait(irq, sig::INTERRUPT, sys::clock_get() + 3000);
         if st(r) != Some(S::Ok) {
+            if st(r) == Some(S::TimedOut) && MV_DONE.load(Ordering::SeqCst) != done {
+                continue;
+            }
             if MV_STOP.load(Ordering::SeqCst) == 0 {
                 MV_LOST.store(1, Ordering::SeqCst);
             }
@@ -41154,9 +41160,69 @@ extern "C" fn mv_acker(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// Holds the hart it is pinned to: raises the RTC's line, then spins until told to stop (2 s at the most).
+extern "C" fn mv_holder(_: usize) -> ! {
+    rtc_raise();
+    let until = sys::clock_ns() + 2_000_000_000;
+    while MV_SPIN_STOP.load(Ordering::SeqCst) == 0 && sys::clock_ns() < until {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// The interrupt file the RTC's source is delivered to (`debug_stat` 145), `None` while it has no Live route.
+fn rtc_file() -> Option<u64> {
+    let r = sys::debug_stat2(145, u64::from(RTC_IRQ));
+    (r != u64::MAX).then_some(r >> 16)
+}
+
+/// The source follows the acknowledging hart (SYSCALLS.md, `interrupt_ack`). Nothing makes an acknowledgement come from another hart by itself: the woken
+/// thread on the route's own hart usually wins every time on an optimised build. So the route is brought to a hart, and a thread of the acknowledgers'
+/// priority plus one is pinned there (`debug_stat` 219) and spins: it raises the line, the acknowledgements can only come from other harts, and the
+/// route must leave. Nothing else moves it meanwhile. Three tries (this thread may change hart between bringing the route and pinning the spinner).
+fn route_follows_the_acknowledger(irq: u64, mine: u8) -> Result<(), Detail> {
+    for _ in 0..3 {
+        let top = own_stack()?;
+        ensure_eq!(
+            st(sys::interrupt_deliver_here(irq)),
+            Some(S::Ok),
+            "interrupt_deliver_here"
+        );
+        let from = rtc_file().ok_or_else(|| msg_at(line!()))?;
+        MV_SPIN_STOP.store(0, Ordering::SeqCst);
+        ensure_eq!(sys::debug_stat(219), 1, "the test-only pin is set");
+        let rec = rt::SpawnArgs {
+            entry: mv_holder as *const () as usize as u64,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: top,
+            priority: u32::from(mine),
+            ..rt::SpawnArgs::default()
+        };
+        let holder = ok(sys::thread_spawn(me()?, &rec), "thread_spawn")?.a1 as u64;
+        let until = sys::clock_get() + 1000;
+        let mut left = false;
+        while !left && sys::clock_get() < until {
+            nap_ticks(1);
+            left = rtc_file().is_some_and(|f| f != from);
+        }
+        MV_SPIN_STOP.store(1, Ordering::SeqCst);
+        let r = sys::object_wait(holder, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(holder);
+        ensure_eq!(st(r), Some(S::Ok), "the spinning thread ended");
+        if left {
+            return Ok(());
+        }
+    }
+    ensure!(
+        false,
+        "the route did not follow an acknowledgement from another hart"
+    );
+    Ok(())
+}
+
 /// IOMMU4: an object acknowledged from changing harts a few thousand times while its device keeps firing, and moved off harts taken
 /// offline under it: every request completes, no message reaches an identity with no route, and every identity comes back (the free
-/// count at the end equals the start). At two harts and more the route must have moved.
+/// count at the end equals the start). At two harts and more the route must follow an acknowledgement from another hart.
 fn interrupt_moves_do_not_lose_or_leak() -> Outcome {
     with_rtc(moves_do_not_lose_or_leak)
 }
@@ -41176,7 +41242,12 @@ fn moves_do_not_lose_or_leak(res: u64) -> Outcome {
     MV_STOP.store(0, Ordering::SeqCst);
     MV_DONE.store(0, Ordering::SeqCst);
     MV_LOST.store(0, Ordering::SeqCst);
-    rtc_raise();
+    let mine = (ok(sys::thread_sched(0), "the THREAD topic")?.a1 & 0xff) as u8;
+    ensure!(
+        mine > 1,
+        "the suite runs above the lowest priority (it runs at {mine})"
+    );
+    rtc_quiet();
     let mut threads = Vec::new();
     let mut failed: Option<alloc::string::String> = None;
     for _ in 0..harts.clamp(2, 4) {
@@ -41188,6 +41259,25 @@ fn moves_do_not_lose_or_leak(res: u64) -> Outcome {
             }
         }
     }
+    if harts > 1 && failed.is_none() {
+        // (the acknowledgers below the thread that holds a hart, for this step)
+        for t in &threads {
+            if st(sys::thread_set_sched(*t, mine - 1, 0)) != Some(S::Ok) {
+                failed = Some("an acknowledging thread's priority was not set".into());
+            }
+        }
+        if failed.is_none() {
+            if let Err(e) = route_follows_the_acknowledger(irq, mine) {
+                failed = Some(alloc::string::String::from_utf8_lossy(e.as_bytes()).into_owned());
+            }
+        }
+        for t in &threads {
+            if st(sys::thread_set_sched(*t, mine, 0)) != Some(S::Ok) && failed.is_none() {
+                failed = Some("an acknowledging thread's priority was not restored".into());
+            }
+        }
+    }
+    rtc_raise();
     const WANT: u64 = 3000;
     let until = sys::clock_get() + 60_000;
     let mut cycled = 0u64;
