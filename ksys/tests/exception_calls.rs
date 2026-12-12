@@ -1108,3 +1108,78 @@ fn a_job_channel_outlives_the_job_handles() {
         "the channel's charge is back and J's record goes"
     );
 }
+
+/// Two rooms can be made for one thread before either is installed (a new channel's cover beside the thread's own delivery), each with a thread object
+/// promised. The thread has one object all the same: the second install's object is nobody's, its handle is closed, and the room that stays (the
+/// deeper one) gets a handle to the object the thread has.
+#[test]
+fn a_second_room_installed_with_an_object_of_its_own_gets_its_handle_to_the_thread_s_one() {
+    let mut w = world();
+    let first = exception::room_make(&mut w.us, &mut w.jobs, 2, true).unwrap();
+    let pch =
+        exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Process(w.ph)).unwrap();
+    let _jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    // (made with two channels above the process: deeper than the first)
+    let second = exception::room_make(&mut w.us, &mut w.jobs, 2, true).unwrap();
+    w.us.add_thread(6, 2, None).unwrap();
+    assert!(exception::room_install(&mut w.us, 6, first, None).is_none());
+    let obj = w.us.shared.with_thread(6, |t| t.obj).flatten().unwrap();
+    let live = w.us.shared.reg.live();
+    let back =
+        exception::room_install(&mut w.us, 6, second, None).expect("the shallower room comes back");
+    exception::room_release(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        &w.us.shared.ktable,
+        &mut w.jobs,
+        back,
+    );
+    assert_eq!(w.us.shared.with_thread(6, |t| t.obj).flatten(), Some(obj));
+    assert_eq!(
+        w.us.shared.reg.live(),
+        live,
+        "the second object is gone, with its handle"
+    );
+    // and the message's thread handle names the thread's one object
+    assert!(exception::deliver(
+        &mut w.us,
+        &mut w.jobs,
+        2,
+        6,
+        &FAULT,
+        None
+    ));
+    let (_, h) = w.read(pch);
+    let named = w.us.shared.procs[&1].handles.held_mut().get(h[0]).unwrap();
+    assert_eq!(named.obj, obj);
+}
+
+/// FP4, the end of a thread: it is marked leaving, under its lock, before the lock-free return's copies are cleared and before its records are taken, so
+/// a debugger's write or read that takes the lock from then on finds it gone (and makes no record, charge or published copy).
+#[test]
+fn a_thread_that_is_leaving_takes_no_register_write_from_before_its_copies_are_cleared() {
+    let w = world();
+    exception::stop_thread(&w.us, 5);
+    let _ = w.us.shared.with_suspend(5, |s| s.return_to_user()).unwrap();
+    let may = |part: &ksys::UserPart| {
+        let t = part.lock();
+        (t.registers_writable(), t.registers_readable())
+    };
+    let mut steps = 0;
+    let found = w.us.shared.parts.with(5, &mut |part| {
+        assert_eq!(may(part), (true, true), "stopped and parked");
+        let mut cleared = false;
+        part.leave_registers(
+            || {
+                assert_eq!(may(part), (false, false), "before the copies are cleared");
+                cleared = true;
+            },
+            |part| {
+                assert_eq!(may(part), (false, false), "while the records are taken");
+                steps += 1;
+            },
+        );
+        assert!(cleared);
+    });
+    assert!(found);
+    assert_eq!(steps, 1);
+}

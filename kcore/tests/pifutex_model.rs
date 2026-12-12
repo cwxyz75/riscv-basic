@@ -323,7 +323,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                     poison_keys.sort();
                     assert_eq!(poison_keys, want_poisoned, "{ctx}: the futexes it poisons");
                     for &kk in &poison_keys {
-                        PiFutexes::poison(&words[kk as usize]);
+                        PiFutexes::poison(&words[kk as usize], t);
                         assert!(words[kk as usize].0.get() & OWNER_DIED != 0, "{ctx}");
                     }
                     let mut got = Vec::new();
@@ -426,7 +426,7 @@ fn the_word_codec_at_thread_ids_near_2_pow_62() {
         assert_eq!((donor, dkey), (c, key.into()));
         assert!(pi.owner_died_one(&d, (b, donor), dkey, Some(w.0.get()), &mut |_| {}));
         assert!(!donate::first_donor(&d, b).is_some(), "no donor is left");
-        PiFutexes::poison(&w);
+        PiFutexes::poison(&w, b);
         assert_eq!(w.0.get(), b | OWNER_DIED, "owner kept, no WAITERS");
         assert_eq!(pi.take_outcome(c), Some(Outcome::Died));
         assert_eq!(
@@ -559,6 +559,29 @@ fn an_owner_that_ends_between_the_look_and_the_edge_poisons_the_word() {
     assert!(!pi.still_waiting(2));
     d.audit().unwrap();
     pi.audit(&d).unwrap();
+}
+
+/// OLF2: the owner's end reads the word, ends its record under the bucket's lock, and marks the word after letting that lock go. A locker with no
+/// lock in common with it can meanwhile find the owner gone, poison the word, and take the word over in user mode (the robust lock): the late mark
+/// leaves it alone.
+#[test]
+fn a_dead_owner_s_late_poison_leaves_a_word_another_thread_has_taken_over() {
+    let mut d = HostGraph::new();
+    let mut pi = PiFutexes::new();
+    let w = W(Cell::new(0));
+    d.add(1, 5);
+    d.add(2, 6);
+    w.0.set(1 | WAITERS);
+    assert_eq!(
+        pi.lock(&d, &w, (1, 0), 2, |t| t != 1, true, &mut |_| {}),
+        Err(PiError::BadState)
+    );
+    assert_eq!(w.0.get(), 1 | OWNER_DIED, "the locker poisoned it");
+    PiFutexes::poison(&w, 1);
+    assert_eq!(w.0.get(), 1 | OWNER_DIED, "a poisoned word keeps its state");
+    w.0.set(2); // thread 2's user-mode robust lock takes it over
+    PiFutexes::poison(&w, 1);
+    assert_eq!(w.0.get(), 2, "the word is thread 2's now");
 }
 
 /// T335 slice D: a shared PI futex's lock holds the address space of the owner it read from the word before its locks. Under the bucket lock the word
@@ -735,7 +758,7 @@ fn a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed(
     pi.audit(&d).unwrap();
     // poison returns after its bounded tries
     let p = Churn::new(2 | WAITERS);
-    PiFutexes::poison(&p);
+    PiFutexes::poison(&p, 2);
     assert_eq!(p.loads.get(), SETTLE_TRIES);
 }
 

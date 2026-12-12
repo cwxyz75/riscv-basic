@@ -804,30 +804,35 @@ impl Held<VecRegs> for VecOf<'_> {
 /// A thread has ended (or never ran and never will): forget its FP and vector state. By the thread itself on its way out, or by the teardown of its
 /// process for a thread that is on no hart.
 pub fn thread_gone(tid: u64) {
-    // (first: a debugger's write or read holds this lock alone, and one that comes after this hold finds the thread gone, so that it makes no
-    // record, charge or retain that nothing would give back, and publishes no copy after the clearing below)
-    crate::thread::KERNEL_PARTS.with(tid, &mut |part| part.lock().regs_gone = true);
-    // (the lock-free return's copies go before the boxes do)
-    crate::thread::set_fp_bufs(tid, [0, 0]);
     crate::thread::KERNEL_PARTS.with(tid, &mut |part| {
-        // (a claim must not outlive the state it names: `retire` drops it and takes the registers in one hold)
-        let regs = kcore::fp::retire(&FpCells, &FpOf(part), tid);
-        let vregs = kcore::fp::retire(&VecCells, &VecOf(part), tid);
-        let (rec, vrec, charge, vcharge) = {
-            let mut g = part.lock();
-            (
-                g.fp.take(),
-                g.vec.take(),
-                g.fp_charge.take(),
-                g.vec_charge.take(),
-            )
-        };
-        let n = usize::from(rec.is_some()) + usize::from(vrec.is_some());
-        RECORDS.fetch_sub(n, Ordering::Relaxed);
-        drop((regs, vregs, rec, vrec)); // (freed with no lock held)
-        credit_state(charge);
-        credit_state(vcharge);
+        // (marked, then the lock-free return's copies cleared, then the boxes taken: the order is `leave_registers`'s)
+        part.leave_registers(
+            || crate::thread::set_fp_bufs(tid, [0, 0]),
+            |part| take_state(tid, part),
+        );
     });
+}
+
+/// The take of `thread_gone` (a frame of its own: KT13).
+#[inline(never)]
+fn take_state(tid: u64, part: &ksys::UserPart) {
+    // (a claim must not outlive the state it names: `retire` drops it and takes the registers in one hold)
+    let regs = kcore::fp::retire(&FpCells, &FpOf(part), tid);
+    let vregs = kcore::fp::retire(&VecCells, &VecOf(part), tid);
+    let (rec, vrec, charge, vcharge) = {
+        let mut g = part.lock();
+        (
+            g.fp.take(),
+            g.vec.take(),
+            g.fp_charge.take(),
+            g.vec_charge.take(),
+        )
+    };
+    let n = usize::from(rec.is_some()) + usize::from(vrec.is_some());
+    RECORDS.fetch_sub(n, Ordering::Relaxed);
+    drop((regs, vregs, rec, vrec)); // (freed with no lock held)
+    credit_state(charge);
+    credit_state(vcharge);
 }
 
 /// (the end-of-range boot, T261 A5) Have the FP and the vector token counters handed out their last token (`kcore::fp::Tokens::exhausted`)?

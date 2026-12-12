@@ -121,6 +121,10 @@ fault-skip-overloaded = []
 fault-hartset-low-word = []
 # OLF2's negative control: a thread's FP registers taken out of its record before its claim is dropped; `fp_claim_concurrency`'s save race must fail.
 fault-fp-free-before-unclaim = []
+# OLF2's negative controls of the ASID set with no lock (`ran_on_concurrency`, the loom prune races must fail): a prune that drops the current ASID too,
+# and an old-ASIDs word with no change count (a prune swaps out an ASID noted again since it looked).
+fault-asid-prune-drops-current = []
+fault-asid-uncounted-old = []
 # KSC6's negative control (`ksys`'s `collector_model` must fail with it): a pass that starts over whenever the graph changed, which churn keeps from ever ending.
 fault-collect-restart = []
 fault-lift-help-sets = []

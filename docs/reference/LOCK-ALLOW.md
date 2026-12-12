@@ -68,7 +68,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **The slow return, the traps and the private futex calls since OLF2** (obj0-lifecycle): no trap from user mode takes `OBJ0`, nor does the slow return to user
   mode, `thread_read_state`, `thread_write_state` or a **private** futex call, so the rows of `return_tail`, `fp_trap`, `fp_slow`, `other_exception`, `page_fault_full`,
   `THREAD_READ_STATE` and `THREAD_WRITE_STATE` are gone. The register state and its charges are fields of the thread's record under its `THREAD`; a hart's claim
-  bookkeeping is in its `PerHart`. The four futex rows are kept for a `SHARED` key alone (one section around its resolution, `waits::futex_region`: IPF3). A user
+  bookkeeping is in its `PerHart`. The four futex rows are kept for a `SHARED` key alone (one section around each resolution of the key, `waits::resolving`: the lock is let go with the space's `AS` held, and no step of the call is under it: IPF3). A user
   thread's first run holds `OBJ0` still (`user_thread_main`, OLF3) and was counted on `return_tail`; it has a path of its own now, `first_run`
   (`census::path::FIRST_RUN`), with its row. A kernel-mode trap keeps its pair until ODL1. The `OBJ0` Sites row fell from 136 to 118.
 - **The memory calls and the user page fault since OMM3** (obj0-memory, LA5 M01 to M22, M28 to M31, M37, M40 to M42, X2; pairs P1 to P5, P10, P13, P14): every memory
