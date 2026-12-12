@@ -69,13 +69,10 @@ fn process_call_more(n: usize, a: [u64; 6]) -> Reply {
     }
 }
 
-/// `process_call`'s exception, pager and thread-state calls.
+/// `process_call`'s thread-state calls.
 #[inline(never)]
 fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
     match n {
-        nr::PROCESS_EXCEPTION_CHANNEL => exception_channel_call(a, false),
-        nr::JOB_EXCEPTION_CHANNEL => exception_channel_call(a, true),
-        nr::EXCEPTION_RESUME => exception_resume_call(a),
         nr::THREAD_READ_STATE => thread_state_call(a, false),
         nr::THREAD_WRITE_STATE => thread_state_call(a, true),
         _ => bad(Status::BadSyscall),
@@ -1765,24 +1762,6 @@ pub(super) fn swap_done_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply
     Ok((None, None))
 }
 
-/// `process_exception_channel(process) -> channel` and `job_exception_channel(job) -> channel` (EX2): the user end of the channel the kernel writes
-/// the exceptions of that process's threads (or of the processes below that job) on.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn exception_channel_call(a: [u64; 6], job: bool) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let _ht = super::htlocks::TableLocks::one(s, me); // (before the ledger's gate)
-        let target = if job {
-            ksys::exception::Target::Job(a[0])
-        } else {
-            ksys::exception::Target::Process(a[0])
-        };
-        let h = ksys::exception::exception_channel(s, &mut kmem::lazy_jobs(), me, target)
-            .map_err(|e| (e, None, None))?;
-        Ok((Some(h), None))
-    })
-}
-
 /// Do what a decision about an exception comes to: wake a retried thread, end a process.
 pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
     use ksys::exception::Resolved;
@@ -1795,18 +1774,6 @@ pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
         Some(Resolved::Kill { pid, code }) => request_kill(pid, code),
         Some(Resolved::Passed) | None => {}
     }
-}
-
-/// `exception_resume(exception, how)` (EX2): RETRY, NEXT or KILL.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
-    let r = locked_state(|s| -> Result<ksys::exception::Resolved, ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::exception::exception_resume(s, &mut kmem::lazy_jobs(), me, a[0], a[1])
-            .map_err(|e| (e, None, None))
-    })?;
-    act_on_resolution(Some(r));
-    Ok((None, None))
 }
 
 /// The user registers of a stopped thread, in the GENERAL layout, into `out`: its starting image if it has not run, else its saved frame. False when

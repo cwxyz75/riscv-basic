@@ -1064,6 +1064,36 @@ pub fn process_start_reserve(target: &Process) -> Result<(), Status> {
     target.lock().reserve_thread()
 }
 
+/// OLF4: is the room made for the start's first thread short of what covers its process now (a channel installed since it was made)? Read under the
+/// target's `PROC`, in the hold that commits and registers: an install after that hold finds the thread.
+pub fn process_start_room_short(us: &Shared, spawn: &Spawn) -> bool {
+    spawn.first.is_some() && crate::exception::room_short(us, spawn.pid, spawn.exc_room.as_deref())
+}
+
+/// The first thread's room let go and made again for the levels that cover its process now (no `PROC` held; the caller holds the kernel's table). QUOTA or
+/// NO_MEMORY with no room made: the caller then abandons the start ([`process_start_abandoned`]).
+pub fn process_start_room_remake(
+    us: &mut impl AsProcCx,
+    jobs: &mut dyn JobsAt,
+    spawn: &mut Spawn,
+) -> Result<(), Status> {
+    let us = &mut us.proc_cx();
+    room_back(us, jobs, spawn.exc_room.take());
+    spawn.exc_room = spawn_room(us, jobs, spawn.pid, true)?;
+    Ok(())
+}
+
+/// A start that fails before its commit, after [`process_start`] succeeded: what it charged is given back and the process is `Created` again (`Dead`, with
+/// its teardown owed, if a kill landed meanwhile).
+pub fn process_start_abandoned(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt, spawn: &mut Spawn) {
+    let us = &mut us.proc_cx();
+    let shared = us.shared;
+    if let Some(target) = shared.procs.get(&spawn.pid) {
+        process_start_abandon(us, jobs, target, spawn);
+        target.aspace.life().start_undo();
+    }
+}
+
 /// The commit of a `process_start` (OLF1), under the target's `PROC` lock, which the caller holds over the spawn and the registration of the first thread
 /// that follow: the entry, argument and library are written and the process is `Running`. A process killed while it was being started is `Dead`
 /// instead: BAD_STATE, what the call made is given back, and the caller owes the teardown (the thread is not to be spawned).

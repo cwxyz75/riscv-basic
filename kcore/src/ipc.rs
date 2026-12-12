@@ -5110,6 +5110,45 @@ pub fn job_set_exc(
     .unwrap_or(Err(Status::BadState))
 }
 
+/// Mark an exception channel install under way on job object `obj`, number `serial` (not 0), in one take of its `OBJ` (OLF4, P25). BAD_STATE when
+/// one is already, or `obj` is no live job object.
+pub fn job_begin_install(
+    reg: &Registry<KObj>,
+    heads: &crate::jobhead::JobHeads,
+    obj: ObjId,
+    serial: u64,
+) -> Result<(), Status> {
+    reg.with_obj(obj, |o| match o {
+        KObj::Job(j) if heads.begin_install(j.id, serial) => Ok(()),
+        _ => Err(Status::BadState),
+    })
+    .unwrap_or(Err(Status::BadState))
+}
+
+/// The install on job `job` (object `obj`) is being undone: spawns stop counting it, and no second one starts until [`job_end_install`].
+pub fn job_refuse_install(
+    reg: &Registry<KObj>,
+    heads: &crate::jobhead::JobHeads,
+    obj: ObjId,
+    job: JobId,
+) {
+    if reg.with_obj(obj, |_| heads.refuse_install(job)).is_none() {
+        heads.refuse_install(job); // (the object went: nothing else writes the word)
+    }
+}
+
+/// The install on job `job` is over.
+pub fn job_end_install(
+    reg: &Registry<KObj>,
+    heads: &crate::jobhead::JobHeads,
+    obj: ObjId,
+    job: JobId,
+) {
+    if reg.with_obj(obj, |_| heads.end_install(job)).is_none() {
+        heads.end_install(job);
+    }
+}
+
 /// Take job object `obj`'s exception channel end out if it is still `end` (the reap of an end whose peer closed, JBO2): the comparison and the take are
 /// one take of its `OBJ`, so an end replaced since the reaper looked at it is left alone (the check-then-act of "peer closed" then "take out"). True:
 /// taken (the head's bit and count cleared in the same take), and the caller closes `end` after it lets go.
@@ -6302,10 +6341,9 @@ pub fn channel_end_closed(reg: &Registry<KObj>, end: ObjId) -> bool {
     .unwrap_or(true)
 }
 
-pub fn exception_set_resolved(reg: &mut Kobjs, obj: ObjId) {
-    with_exception(reg, obj, |e| {
-        e.resolved = true;
-    });
+/// Mark exception object `obj` resolved, in one take of its own lock. False: it was already, or the object has gone.
+pub fn exception_set_resolved(reg: &mut Kobjs, obj: ObjId) -> bool {
+    with_exception(reg, obj, |e| !core::mem::replace(&mut e.resolved, true)) == Some(true)
 }
 
 /// A thread object for a user thread of `pid`, with a handle in `table` (default thread rights).

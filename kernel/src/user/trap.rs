@@ -2568,9 +2568,6 @@ fn syscall_special(
         | nr::OBJECT_SET_NAME
         | nr::THREAD_INTERRUPT
         | nr::THREAD_SUSPEND
-        | nr::PROCESS_EXCEPTION_CHANNEL
-        | nr::JOB_EXCEPTION_CHANNEL
-        | nr::EXCEPTION_RESUME
         | nr::THREAD_RESUME
         | nr::THREAD_READ_STATE
         | nr::THREAD_WRITE_STATE
@@ -2861,6 +2858,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::THREAD_SPAWN
         | nr::OBJECT_GET_INFO
         | nr::OBJECT_SET_NAME => true,
+        // (OLF4: the exception channels and the decision about an exception)
+        nr::PROCESS_EXCEPTION_CHANNEL | nr::JOB_EXCEPTION_CHANNEL | nr::EXCEPTION_RESUME => true,
         // (`debug_stat`: the handle check and the selectors that are atomics, the registry's, the collector's, the lock census's; the others keep their owners'
         // sections)
         nr::DEBUG_STAT => {
