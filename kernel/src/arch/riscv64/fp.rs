@@ -804,12 +804,12 @@ impl Held<VecRegs> for VecOf<'_> {
 /// A thread has ended (or never ran and never will): forget its FP and vector state. By the thread itself on its way out, or by the teardown of its
 /// process for a thread that is on no hart.
 pub fn thread_gone(tid: u64) {
+    // (first: a debugger's write or read holds this lock alone, and one that comes after this hold finds the thread gone, so that it makes no
+    // record, charge or retain that nothing would give back, and publishes no copy after the clearing below)
+    crate::thread::KERNEL_PARTS.with(tid, &mut |part| part.lock().regs_gone = true);
     // (the lock-free return's copies go before the boxes do)
     crate::thread::set_fp_bufs(tid, [0, 0]);
     crate::thread::KERNEL_PARTS.with(tid, &mut |part| {
-        // (first: a debugger's write or read holds this lock alone, and one that comes after this hold finds the thread gone, so that it makes no
-        // record, charge or retain that nothing would give back)
-        part.lock().regs_gone = true;
         // (a claim must not outlive the state it names: `retire` drops it and takes the registers in one hold)
         let regs = kcore::fp::retire(&FpCells, &FpOf(part), tid);
         let vregs = kcore::fp::retire(&VecCells, &VecOf(part), tid);
