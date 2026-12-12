@@ -2432,7 +2432,7 @@ const CAP_ROUNDS: u32 = 1_000;
 extern "C" fn cap_racer(_: usize) -> ! {
     for round in 1..=CAP_ROUNDS {
         while CAP_ROUND.load(Ordering::SeqCst) < round {
-            core::hint::spin_loop();
+            race_pause();
         }
         // (ACCESS_DENIED when the job's maximum is already lowered)
         let _ = sys::thread_set_sched(CAP_THREAD.load(Ordering::SeqCst), 30, 0);
@@ -2446,6 +2446,7 @@ extern "C" fn cap_racer(_: usize) -> ! {
 fn a_lowered_job_maximum_caps_a_racing_thread_set_sched() -> Outcome {
     const HIGH: u8 = 40;
     const LOW: u8 = 10;
+    race_setup()?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, j)?;
@@ -2481,7 +2482,7 @@ fn a_lowered_job_maximum_caps_a_racing_thread_set_sched() -> Outcome {
             );
             while CAP_DONE.load(Ordering::SeqCst) < round {
                 ensure!(sys::clock_get() < until, "out of time in round {round}");
-                core::hint::spin_loop();
+                race_pause();
             }
             let base = ok(sys::thread_sched(th), "the thread's priority")?.a1 as u8;
             ensure!(
@@ -20806,6 +20807,26 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
     Ok(())
 }
 
+/// Whether the machine has one hart, for [`race_pause`].
+static RACE_ONE_HART: AtomicU32 = AtomicU32::new(0);
+
+fn race_setup() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    RACE_ONE_HART.store(u32::from(hart_count(res) == 1), Ordering::SeqCst);
+    sys::handle_close(res);
+    Ok(())
+}
+
+/// One turn of a wait for a racing thread: a spin where each thread has its hart (so the two sides run into each other), a yield on one hart
+/// (where a spin only waits out its own time slice).
+fn race_pause() {
+    if RACE_ONE_HART.load(Ordering::SeqCst) == 1 {
+        sys::thread_yield();
+    } else {
+        core::hint::spin_loop();
+    }
+}
+
 /// OLF4's race words: the futex, the rounds the waker was told to fire, the waits the waiter has ended, and the stop.
 static STRICT_WORD: AtomicU32 = AtomicU32::new(0);
 static STRICT_GO: AtomicU32 = AtomicU32::new(0);
@@ -20828,7 +20849,7 @@ extern "C" fn strict_waker(_: usize) -> ! {
     while STRICT_STOP.load(Ordering::SeqCst) == 0 {
         let go = STRICT_GO.load(Ordering::SeqCst);
         if go == seen {
-            core::hint::spin_loop();
+            race_pause();
             continue;
         }
         seen = go;
@@ -20850,6 +20871,7 @@ fn strict_spin(n: u32) {
 /// wait meanwhile. Before OLF4 the suspender raised the signal for a thread it found blocked, which the wake then ran on.
 fn suspended_rises_only_when_the_thread_has_stopped() -> Outcome {
     const ROUNDS: u32 = 2_000;
+    race_setup()?;
     STRICT_STOP.store(0, Ordering::SeqCst);
     STRICT_GO.store(0, Ordering::SeqCst);
     STRICT_WAITS.store(0, Ordering::SeqCst);
@@ -36611,7 +36633,7 @@ fn admin_calls_take_no_global_lock() -> Outcome {
         }
     }
     ensure_eq!(
-        st(sys::event_signal(gate, 1 << 24, 0)),
+        st(sys::event_signal(gate, 0, 1 << 24)),
         Some(S::Ok),
         "open the gate"
     );
