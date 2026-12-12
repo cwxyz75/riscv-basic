@@ -408,7 +408,7 @@ a record the full path would refuse, a CPU clock, a subject, or a timer on a CPU
 kernel in the steady state: the trap entry saves the user's FP and vector state in place, and the return to user mode switches if a wake asked for
 it and reinstalls the thread's space from its own record, comparing its process's attention word, all with no object lock. A full-path call takes
 `OBJ0` for its own sections only (`bkl::section(dispatch)`, one for most calls), and its `notify` takes it only when a section left something to
-clean (a destroyed object that needs cleanup, a deferred teardown, a pager's channel destroyed or a pager waiter to wake). The object lock is taken
+clean (a destroyed object that needs cleanup, a pager's channel destroyed or a pager waiter to wake). The object lock is taken
 on the way out only by the rare cases: a kill, stop or suspend of the caller's process (`park_while_stopped`), a register write pending for one of
 its threads, a thread's first FP or vector save, an older ASID generation. Timer expiries and device interrupts wake their waiters with no object
 lock either (the timer's or the interrupt object's own `OBJ`).
@@ -1302,7 +1302,7 @@ On any error nothing changes (the handle stays with the caller). Tests: `process
 End the process with exit code `code` (as if it had called `process_exit(code)`): its threads
 stop, its handle table is closed, its address space is torn down, TERMINATED is raised.
 Rights: KILL (nothing else opens it). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (already ended).
-A thread blocked in a wait is woken to die. A kill is never refused for want of memory and allocates nothing (T257): the threads of a started process are woken in batches from an array, and the teardown of one that never started has its sweep's room from `process_create` (`ksys/tests/allocfail.rs` `kill_unstarted`). Tests: `process_kill_*`.
+A thread blocked in a wait is woken to die. The call returns before the process is gone (OLF3): the threads of a started process tear it down as the last of them ends, and a process that never started is torn down by a kernel thread of the teardown's own, so TERMINATED may rise after the return in both cases (wait for it); `job_kill` and a job's kill-on-close are the same. A kill is never refused for want of memory and allocates nothing (T257): the threads of a started process are woken in batches from an array, and the teardown of one that never started has its sweep's room from `process_create` (`ksys/tests/allocfail.rs` `kill_unstarted`). Tests: `process_kill_*`.
 
 ### process_suspend(process) / process_resume(process) -> status
 

@@ -71,6 +71,10 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   bookkeeping is in its `PerHart`. The four futex rows are kept for a `SHARED` key alone (one section around each resolution of the key, `waits::resolving`: the lock is let go with the space's `AS` held, and no step of the call is under it: IPF3). A user
   thread's first run holds `OBJ0` still (`user_thread_main`, OLF3) and was counted on `return_tail`; it has a path of its own now, `first_run`
   (`census::path::FIRST_RUN`), with its row. A kernel-mode trap keeps its pair until ODL1. The `OBJ0` Sites row fell from 136 to 118.
+- **A process's and a thread's end since OLF3** (obj0-lifecycle): a new thread's first run, a thread's last step (`leave`), `process_kill` and a
+  process's teardown take no `OBJ0`, so the rows of `PROCESS_EXIT`, `PROCESS_KILL`, `THREAD_EXIT`, `first_run` and `thread_end` are gone. The
+  teardown of a process that never ran is the teardown worker's (`teardown_worker`, no row), and `job_object_destroyed` takes none (`object_cleanup`
+  keeps the exception arm's, OLF4). `OBJ0` on `timer_interrupt` is the test builds' timer probes alone (ODL1). The `OBJ0` Sites row fell from 118 to 101.
 - **The memory calls and the user page fault since OMM3** (obj0-memory, LA5 M01 to M22, M28 to M31, M37, M40 to M42, X2; pairs P1 to P5, P10, P13, P14): every memory
   call runs over the call's context (`kernel/src/user/call.rs` `CallCx`, `trap::mem_route`; `pager_create_vmo` and `job_set_nonpaged` through `free_of_obj0`) with **no
   `OBJ0`**: the caller's handles looked up with no lock (OD276), the other processes read from their headers (`user::Index`, `ksys::Procs`: the job, the presence, a
@@ -123,19 +127,14 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `JOB_SET_LIMITS` | to go: OLF4 |
 | OBJ0 | `JOB_SET_SCHED` | to go: OLF4 |
 | OBJ0 | `PROCESS_EXCEPTION_CHANNEL` | to go: OLF4 |
-| OBJ0 | `PROCESS_EXIT` | to go: OLF3 |
-| OBJ0 | `PROCESS_KILL` | to go: OLF3 |
 | OBJ0 | `SYSTEM_SET_PLACEMENT` | to go: OLF4 |
 | OBJ0 | `SYSTEM_SUSPEND` | to go: OLF4 |
-| OBJ0 | `THREAD_EXIT` | to go: OLF3 |
 | OBJ0 | `THREAD_SET_SCHED` | to go: OLF4 |
 | OBJ0 | `boot` | to go: OD326 |
-| OBJ0 | `first_run` | to go: OLF3 |
 | OBJ0 | `idle` | to go: OLF4 |
 | OBJ0 | `object_cleanup` | to go: OLF4 |
 | OBJ0 | `other_kernel_thread` | to go: OD326 |
-| OBJ0 | `thread_end` | to go: OLF3 |
-| OBJ0 | `timer_interrupt` | to go: OD326 |
+| OBJ0 | `timer_interrupt` | to go: ODL1 |
 | COLLECTOR | `CHANNEL_CREATE` | exception 2 |
 | COLLECTOR | `EVENT_CREATE` | exception 2 |
 | COLLECTOR | `INTERRUPT_CREATE` | exception 2 |
@@ -253,7 +252,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 
 | Class | Entry points | Sites |
 |---|---|---|
-| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 118 |
+| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 101 |
 | COLLECTOR | `COLLECTOR.lock@kernel/src/user/collector.rs` | 6 |
 | AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 15 |
 | VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 7 |

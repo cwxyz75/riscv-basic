@@ -237,40 +237,29 @@ pub(super) fn wake_id(tid: Tid) {
 }
 
 /// The end of a call (ORG1): pay what the call's own sections left on its **dying list** (the references of the objects it destroyed, the cleanups those
-/// objects need, `pay_dying`), then the reaps of the deaths of watched peers (a counter each, one load when none died) and the teardowns kills left
-/// (`run_deferred_teardowns`), then the heap's safe point. No call does cleanup another call left (WOB2: the wakes of a section are made at its end).
+/// objects need, `pay_dying`), then the reaps of the deaths of watched peers (a counter each, one load when none died), then the heap's safe point. No call does cleanup another call left (WOB2: the wakes of a section are made at its end).
 pub fn notify() {
     notify_with();
 }
 
 fn notify_with() {
-    // (nearly every call destroyed nothing that needs cleaning: no object lock; the loads below are this thread's own list, two counters and the teardown count)
+    // (nearly every call destroyed nothing that needs cleaning: the loads below are this thread's own list and a counter)
     if !crate::bkl::holds() {
         pay_dying();
         reap_dead_peers();
-        if DEFERRED_PENDING.load(Ordering::SeqCst) != 0 {
-            run_deferred_teardowns();
-        }
         crate::heap::service();
         return;
     }
-    // (a caller that holds the lock at the trap's depth (a call that goes on in the kernel, a teardown a thread makes on its way out, which never returns to a
-    // call's end): the lock is let go for the payment, as for the wakes (`wake_ids`), and taken again. Nothing here holds a borrow of the state)
+    // (a caller that holds the lock at the trap's depth (a call that goes on in the kernel): the lock is let go for the payment, as for the wakes
+    // (`wake_ids`), and taken again. Nothing here holds a borrow of the state)
     if !thread::dying_get().is_empty() {
         crate::bkl::released(|| {
             pay_dying();
             reap_dead_peers();
-            if DEFERRED_PENDING.load(Ordering::SeqCst) != 0 {
-                run_deferred_teardowns();
-            }
         });
     }
     crate::heap::service();
 }
-
-/// The teardowns a kill left (`request_kill_deferred`), as a count read with no lock.
-pub(super) static DEFERRED_PENDING: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
 
 /// Reap what the deaths of watched peers asked for: a job's exception channel whose user end closed (JBO2). One load of the counter when none died
 /// (`Shared::dead_peers_pending`); the swap and the look at what the owner keeps are the reaper's, under the object lock. (A pager whose request channel
@@ -334,37 +323,17 @@ fn pay_dying_in(force: bool) -> u64 {
     if !force && thread::dying_get().is_empty() {
         return 0;
     }
+    // (a thread that pays further up leaves its list to that loop; `call::pay` takes the mark for the payment itself)
     if !thread::paying_enter() {
         return 0;
     }
-    let mut slices = 0u64;
-    // (ORG5: the payment is the work of the destructions, not of the call that is current: the census's `object_cleanup`)
-    let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
-    loop {
-        let mut obj: Option<ipc::KObj> = None;
-        let out = locked_state(|s| s.objs().dying_step(kcore::object::RELEASE_UNITS, &mut obj));
-        note_dead_peers(out.dead_peers);
-        if out.units > 0 {
-            slices = slices.wrapping_add(1);
-            // (published as paid, not at the end: a payer that is preempted between slices is seen by `debug_stat` 333 as having paid them)
-            publish_slice();
-        }
-        if let Some(o) = obj {
-            destroyed(o);
-        }
-        // (the step's `more` was decided before the cleanup ran, and a cleanup puts what it releases on this list: the list itself says whether it is paid)
-        if !out.more && thread::dying_get().is_empty() {
-            break;
-        }
-        // (KW1: a preemption point between two slices)
-        irq::window();
-    }
     thread::paying_leave();
-    crate::census::set_path_off(was);
-    // (T308: the teardowns kills made from the cleanups ask for, run now that the list is paid: each is its own call's worth of work)
-    if DEFERRED_PENDING.load(Ordering::SeqCst) != 0 {
-        run_deferred_teardowns();
-    }
+    // (a section of its own, with no `OBJ0` (OLF3): the thread's list is the section's for the payment, which gives it back if the thread pays further up)
+    let mut sec = super::call::ending_section();
+    sec.put_dying(thread::dying_get());
+    thread::dying_put(kcore::dying::Dying::new());
+    let slices = super::call::pay(&mut sec, force);
+    super::call::give_section(sec);
     slices
 }
 
@@ -396,9 +365,7 @@ fn destroyed_other(obj: ipc::KObj) {
         // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
         ipc::KObj::Vmo(id) => crate::vmofam::release_vmo(id),
         // (a kill cannot be refused, and allocates nothing: an unstarted process's teardown has its sweep's room from `process_create`, T257)
-        ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => {
-            request_kill_deferred(p.pid, -2000)
-        }
+        ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => request_kill(p.pid, -2000),
         // the last handle of a device domain (IOMMU-SPEC 4.5): its destruction begins (6.3 step 1, under `IOMMU`) and is completed
         // with no lock held at the tail of this call or fault (the device worker, ODV1); the object's use of its job goes
         ipc::KObj::IoDomain(d) => {
@@ -407,9 +374,8 @@ fn destroyed_other(obj: ipc::KObj) {
         }
         // (ODV3: an interrupt's destruction takes no `OBJ0`: a vector's revoke begins under `AIA` and `IOMMU`, and a wired source's word and route are atomics and `AIA`)
         ipc::KObj::Interrupt(ref i) => interrupt_destroyed(i),
-        o @ (ipc::KObj::Job(_) | ipc::KObj::Exception(_)) => {
-            act_on_resolution(destroyed_in_state(o))
-        }
+        ipc::KObj::Job(ref j) => job_destroyed(j),
+        o @ ipc::KObj::Exception(_) => act_on_resolution(destroyed_in_state(o)),
         _ => {}
     }
 }
@@ -443,73 +409,25 @@ pub(super) fn bury_wired(irq: u32) {
     });
 }
 
-/// The destructions that need the state, each in its one section of the object lock (a frame of its own: KT13). An exception's resolution is acted on by the
-/// caller, after the section. What a section releases (a job's structure reference, a pager's kernel end) is on the thread's list, which `pay_dying`'s loop pays.
+/// The last handle of a job's object went (JBO1: its head names nothing and its use of the record goes, then its parent's count; a parent's object
+/// that loses its structure reference is destroyed in turn, by this payer's next round. JBO2: its exception channel end goes with it, closed last).
+/// A section of its own with no `OBJ0` (OLF3); what it releases is on the thread's list, which the payer's loop pays. A frame of its own (KT13).
+#[inline(never)]
+fn job_destroyed(j: &ipc::JobObj) {
+    super::call::with_section(|s| ksys::job_object_destroyed(s, &mut kmem::lazy_jobs(), j));
+}
+
+/// The last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the thread's room,
+/// OD155 (4)); its room is made whole again best effort (T257). In a section of the object lock (OLF4's to remove); the resolution is acted on by the
+/// caller, after it. A frame of its own (KT13).
 #[inline(never)]
 fn destroyed_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
     locked_state(|s| match obj {
-        // (JBO1: its head names nothing and its use of the record goes, then its parent's count; a parent's object that loses its structure reference
-        // is destroyed in turn, by this payer's next round. JBO2: its exception channel end goes with it, closed last)
-        ipc::KObj::Job(ref j) => {
-            ksys::job_object_destroyed(s, &mut kmem::lazy_jobs(), j);
-            None
-        }
-        // the last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the
-        // thread's room, OD155 (4)); its room is made whole again best effort (T257)
         ipc::KObj::Exception(ref e) => {
             ksys::exception::exception_gone(s, &mut kmem::lazy_jobs(), e)
         }
         _ => None,
     })
-}
-
-/// The teardowns kills left to the payer (T308). A frame of its own, not the cleanup's (KT13). Each teardown pays its own list, which comes back here: a thread
-/// already running the list further up its stack returns at once and leaves what it added to the outer loop, which takes the list whole until it is
-/// empty. So a teardown run from here nests at most one level, whatever the chain of processes whose objects kill the next. The price: a process killed by
-/// the cleanup of a teardown run from here is torn down after that teardown's TERMINATED (J8 says so).
-#[inline(never)]
-pub(crate) fn run_deferred_teardowns() {
-    // (ORG5: a teardown a kill made is the end of a process, not the work of the call that was current: `thread_end`)
-    let was = crate::census::enter_off(crate::census::path::THREAD_END);
-    run_deferred_teardowns_in();
-    crate::census::set_path_off(was);
-}
-
-#[inline(never)]
-fn run_deferred_teardowns_in() {
-    let me = thread::current();
-    if !any_state(|s| {
-        !s.deferred_runners.contains(&me) && s.deferred_runners.try_insert(me).unwrap_or(true)
-    }) {
-        return; // (this thread runs the list further up; its loop takes what was added)
-    }
-    loop {
-        // (at most sixteen a section, popped off the stack: the work is the number deferred, not the number of processes)
-        let pids = any_state(|s| {
-            let mut pids = [0u64; 16];
-            let mut n = 0usize;
-            while let (Some(slot), Some(pid)) = (pids.get_mut(n), s.deferred_head) {
-                let next = s.procs.get(&pid).and_then(|p| {
-                    let mut g = p.lock();
-                    g.teardown_deferred = false;
-                    g.teardown_next.take()
-                });
-                s.deferred_head = next;
-                *slot = pid;
-                n = n.saturating_add(1);
-            }
-            DEFERRED_PENDING.fetch_sub(n, Ordering::SeqCst);
-            (pids, n)
-        });
-        let (pids, n) = pids;
-        if n == 0 {
-            break;
-        }
-        for &pid in pids.iter().take(n) {
-            teardown(pid);
-        }
-    }
-    any_state(|s| s.deferred_runners.remove(&me));
 }
 
 /// End process `pid` with `code`, from any other thread: a process with no thread yet is
@@ -590,74 +508,44 @@ pub(super) fn wake_threads_of(pid: u64) {
     }
 }
 
-/// `request_kill` for a process whose last handle went (a destruction's cleanup, ORG1): the mark is set, and the teardown **always** waits on
-/// `deferred_teardowns` for the outermost payer (`pay_dying`, `notify`): the note is a link in the process itself, so nothing is allocated.
-pub(super) fn request_kill_deferred(pid: u64, code: i32) {
-    if request_kill_marked(pid, code, true) {
-        wake_threads_of(pid);
-    }
-}
-
+/// End process `pid` with `code`: the mark, and for a process that never ran its teardown, pushed to the teardown worker (OLF3: the caller does not
+/// run it, so a kill nests no teardown and costs what the mark costs); a running process's threads are woken, after every lock is let go and sliced
+/// when the caller holds none (KW1). No `OBJ0`.
 pub(super) fn request_kill(pid: u64, code: i32) {
-    // (the mark, or the exit code of a process that never started, in one section; that process's teardown after it, in sections of its own; the wakes of a running
-    // process's threads last, after every lock is let go and sliced when the caller holds none: KW1)
-    if request_kill_marked(pid, code, false) {
+    if mark_killed(pid, code) {
         wake_threads_of(pid);
     }
 }
 
-/// The teardown of a process that never ran, which the caller owes (a start that lost to a kill: OLF1). ORG5: its work is `thread_end`'s, not the call's.
+/// The teardown of a process that never ran, which the caller owes (a start that lost to a kill: OLF1): pushed to the teardown worker.
 pub(super) fn teardown_unstarted(pid: u64) {
-    let was = crate::census::enter_off(crate::census::path::THREAD_END);
-    teardown(pid);
-    crate::census::set_path_off(was);
+    with_process(pid, |p| crate::deferred::queue_teardown(pid, p));
 }
 
-/// The kill's section: the mark, and the teardown of a process that never started (`defer`: left to the payer). True when the threads of a running process are to be woken.
-fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
-    let direct = any_state(|s| match s.procs.get(&pid) {
-        Some(p) => {
-            // A victim running user code on another hart sees the kill at its next trap: the mark is set first, then the process's attention word
-            // moves, and the kick (to the harts that run a thread of this process, KSC2) comes in the same locked region, so a hart that handles
-            // the IPI always finds the mark (the next timer tick would do it within a millisecond; this makes it prompt).
-            // (OLF1: the mark is one compare-and-swap of the process's words, with no lock: a process never started goes `Created -> Dead`, which a
-            // start's `Created -> Starting` loses to; a started one is marked, and a spawn or a start's commit under `PROC` refuses a marked one)
-            let mut never = false;
-            crate::smp::raise_attention(
-                p.aspace.attention(),
-                pid,
-                !cfg!(feature = "fault-skip-kill-ipi"),
-                || {
-                    never = p.aspace.life().kill(code) == kcore::procstate::Killed::NeverStarted;
-                    super::dying::note(pid, super::dying::Stage::Ending);
-                },
-            );
-            never
+/// The kill's mark. True when the threads of a running process are to be woken. Inside an epoch read section, so the record stays for the look and
+/// for the push of its teardown item.
+#[inline(never)]
+fn mark_killed(pid: u64, code: i32) -> bool {
+    // A victim running user code on another hart sees the kill at its next trap: the mark is set first, then the process's attention word moves, and
+    // the kick (to the harts that run a thread of this process, KSC2) comes with interrupts off, so a hart that handles the IPI always finds the
+    // mark (the next timer tick would do it within a millisecond; this makes it prompt).
+    // (OLF1: the mark is one compare-and-swap of the process's words, with no lock: a process never started goes `Created -> Dead`, which a start's
+    // `Created -> Starting` loses to; a started one is marked, and a spawn or a start's commit under `PROC` refuses a marked one)
+    with_process(pid, |p| {
+        let mut never = false;
+        crate::smp::raise_attention(
+            p.aspace.attention(),
+            pid,
+            !cfg!(feature = "fault-skip-kill-ipi"),
+            || {
+                never = p.aspace.life().kill(code) == kcore::procstate::Killed::NeverStarted;
+                super::dying::note(pid, super::dying::Stage::Ending);
+            },
+        );
+        if never {
+            crate::deferred::queue_teardown(pid, p);
         }
-        None => false,
-    });
-    // (T308, ORG1: a kill made by a destruction's cleanup leaves the teardown to the outermost payer, which runs it when its list is paid. The note is a flag in the
-    // process, set in the section that marked it, so the destruction allocates nothing and cannot be refused room; the runner finds it by a scan)
-    if direct && defer {
-        any_state(|s| {
-            let head = s.deferred_head;
-            if let Some(p) = s.shared.procs.get(&pid) {
-                let mut g = p.lock();
-                if !g.teardown_deferred {
-                    g.teardown_deferred = true;
-                    g.teardown_next = head;
-                    s.deferred_head = Some(pid);
-                    // (counted in the section that lists it: the runner pops in a section too, so the count never runs behind)
-                    DEFERRED_PENDING.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        });
-        return false;
-    }
-    if direct {
-        // (ORG5: the end of a process that never started is `thread_end`'s work, not the kill call's)
-        teardown_unstarted(pid);
-        return false;
-    }
-    true
+        !never
+    })
+    .unwrap_or(false)
 }

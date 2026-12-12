@@ -1,6 +1,7 @@
 //! OLF1: a process's state word under interleaved start, spawn, last-thread end, kill and teardown. The sequential model runs on the host; the
 //! races run under loom (`RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test proc_state_model`), with the negative control
-//! `fault-spawn-unlocked` (a spawn that looks at the state without the process's lock).
+//! `fault-spawn-unlocked` (a spawn that looks at the state without the process's lock). OLF3: a process that never ran is torn down by a worker, so
+//! the side that owes the teardown pushes it; the negative control `fault-teardown-pushed-twice` pushes on the killer's and on the start's side.
 
 use kcore::procstate::{Killed, Life, CREATED, DEAD, ENDING, RUNNING, STARTING};
 
@@ -237,5 +238,57 @@ mod race {
                 "a spawn into an Ending process"
             );
         });
+    }
+    /// The teardown worker's queue as the two sides see it: how often the process was pushed to it (OLF3).
+    #[cfg(loom)]
+    use loom::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(shuttle)]
+    use shuttle::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A killer: pushes when its kill took the never-started process to `Dead`.
+    fn killer(life: &Life, pushes: &AtomicUsize) {
+        if life.kill(3) == Killed::NeverStarted {
+            pushes.fetch_add(1, Ordering::SeqCst);
+        } else if cfg!(feature = "fault-teardown-pushed-twice") && life.state() == DEAD {
+            pushes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A start that begins and fails (or is refused at its commit): pushes when the kill that met it left the teardown to it.
+    fn failed_start(life: &Life, pushes: &AtomicUsize) {
+        if !life.start_begin() {
+            return;
+        }
+        life.start_undo();
+        let owed = life.take_owed();
+        if owed || (cfg!(feature = "fault-teardown-pushed-twice") && life.state() == DEAD) {
+            pushes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// OLF3: `other` beside a killer: the killed process, which never ran, is pushed to the teardown worker exactly once, whoever wins.
+    fn pushed_once_beside(other: fn(&Life, &AtomicUsize)) {
+        explore(move || {
+            let life = Arc::new(Life::new());
+            let pushes = Arc::new(AtomicUsize::new(0));
+            let second = {
+                let (life, pushes) = (life.clone(), pushes.clone());
+                thread::spawn(move || other(&life, &pushes))
+            };
+            killer(&life, &pushes);
+            second.join().unwrap();
+            assert_eq!(life.state(), DEAD);
+            assert_eq!(pushes.load(Ordering::SeqCst), 1, "torn down exactly once");
+        });
+    }
+
+    #[test]
+    fn a_kill_and_a_losing_start_push_one_teardown() {
+        pushed_once_beside(failed_start);
+    }
+
+    #[test]
+    fn two_kills_of_a_never_started_process_push_one_teardown() {
+        pushed_once_beside(killer);
     }
 }

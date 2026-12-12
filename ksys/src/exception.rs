@@ -546,9 +546,8 @@ pub fn room_install(
 ) -> Option<FBox<ExcRoom>> {
     let us = &mut us.proc_cx();
     let Some(pid) = us.pid_of(tid) else {
-        // (the callers registered the thread just before, under the same lock: not reached. Were it, the room's charges would stay with its job,
-        // which is the lesser fault next to giving back what the thread's end will give back too)
-        debug_assert!(false, "a room installed on a thread with no record");
+        // (OLF3: the thread ended since the room was reserved, which a cover or a delivery beside its end can meet: the room goes back to the
+        // caller, which releases it)
         return Some(room);
     };
     let mut new_obj = None;
@@ -1375,10 +1374,7 @@ fn exc_install(
     (serves, existing, kernel_end): (Serves, Option<Handle>, Handle),
 ) -> Result<(), Status> {
     let old = match serves {
-        Ok(tpid) => match procs.get(&tpid) {
-            Some(p) => p.set_exc_channel(&mut p.lock(), Some(kernel_end)),
-            None => existing,
-        },
+        Ok(tpid) => process_install(objs, ktable, procs, me, (tpid, handle, kernel_end))?,
         Err((_, obj)) => job_install(
             objs,
             ktable,
@@ -1393,6 +1389,30 @@ fn exc_install(
         let _ = ktable.close(objs, old);
     }
     Ok(())
+}
+
+/// `exc_make`'s install on a process: the new end stored under its `PROC`, the old one returned for the caller to close once that lock is let go. A
+/// process whose teardown has begun since the handle was resolved (OLF3: a teardown takes no `OBJ0`; `-> Dead` under `PROC` comes before it takes the
+/// ends) is BAD_STATE and undoes the channel: the kernel's end and the caller's new handle go. A frame of its own (KT13).
+#[inline(never)]
+fn process_install(
+    objs: &mut Kobjs,
+    ktable: &mut HandleTable,
+    procs: &crate::ProcTable,
+    me: u64,
+    (tpid, handle, kernel_end): (u64, Handle, Handle),
+) -> Result<Option<Handle>, Status> {
+    if let Some(p) = procs.get(&tpid) {
+        let mut g = p.lock();
+        if p.aspace.life().state() != kcore::procstate::DEAD {
+            return Ok(p.set_exc_channel(&mut g, Some(kernel_end)));
+        }
+    }
+    let _ = ktable.close(objs, kernel_end);
+    if let Some(p) = procs.get(&me) {
+        let _ = p.handles.held_mut().close(objs, handle);
+    }
+    Err(Status::BadState)
 }
 
 /// `exc_make`'s install on a job (JBO2): the job's end is its object's, the new one stored in place of `existing` (the end `exc_target` tested, whose

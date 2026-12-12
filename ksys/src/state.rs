@@ -83,14 +83,6 @@ pub struct UserState {
     /// given to each program it starts as a new handle (`crate::roots::give_root_job`). A root of every whole-graph sweep. `None` until made (and in the
     /// host worlds that make none).
     pub root_job: Option<kcore::object::ObjId>,
-    /// The top of the stack of never-started processes whose teardown a destruction's kill left to the outermost payer (T308, ORG1; through
-    /// `ProcInner::teardown_next`).
-    pub deferred_head: Option<u64>,
-    /// The threads running the deferred teardowns (T308: `ProcInner::teardown_deferred`): a teardown's own cleanup on such a thread leaves what it adds to that thread's loop, so
-    /// teardowns run from the list never nest more than one deep. The list is one for all threads: a cleanup loop takes the big lock for each
-    /// step and adds a pid and finishes without letting it go in between, and a teardown is taken once (`teardown_take`), so whichever runner
-    /// takes a pid, it is torn down once; until then the process is `Created` with its code set and no handle names it.
-    pub deferred_runners: kcore::fmap::FSet<Tid>,
 }
 
 impl core::ops::Deref for UserState {
@@ -397,8 +389,6 @@ impl UserState {
             shared: alloc::sync::Arc::new(shared),
             sec: kcore::observe::Section::new(),
             root_job: None,
-            deferred_head: None,
-            deferred_runners: kcore::fmap::FSet::new(),
         };
         // (WOB2: every registry observes: the section's answer has its room first)
         if s.objs().obs_enable().is_err() {
@@ -551,35 +541,68 @@ impl UserState {
         self.leave_thread(tid, jobs, None)
     }
 
-    /// [`UserState::unregister_thread`] of a thread that leaves with exit code `code`: if it was its process's last, the process's exit code is set
-    /// (a kill's code wins) and its state goes `Running -> Ending` **in the same hold of `PROC`** as the removal (OLF1), so a spawn either joins before
-    /// (and the process is not ending) or is refused.
+    /// [`ProcCx::leave_thread`] over this state (the host tests).
     pub fn leave_thread(
         &mut self,
         tid: Tid,
         jobs: &mut dyn kcore::job::JobsAt,
         code: Option<i32>,
     ) -> Option<Left> {
-        let left = self.mark_ended(tid)?;
-        self.unregister_rest(tid, left.pid, jobs, code);
-        let mut left = left;
+        self.proc_cx().leave_thread(tid, jobs, code)
+    }
+}
+
+impl ProcCx<'_> {
+    /// A thread is gone, with no exit code of its own (a process's teardown, a rollback).
+    pub fn unregister_thread(
+        &mut self,
+        tid: Tid,
+        jobs: &mut dyn kcore::job::JobsAt,
+    ) -> Option<Left> {
+        self.leave_thread(tid, jobs, None)
+    }
+
+    /// A thread that leaves with exit code `code`: [`ProcCx::mark_ended`], then [`ProcCx::finish_leave`].
+    pub fn leave_thread(
+        &mut self,
+        tid: Tid,
+        jobs: &mut dyn kcore::job::JobsAt,
+        code: Option<i32>,
+    ) -> Option<Left> {
+        let mut left = self.mark_ended(tid)?;
+        self.finish_leave(tid, &mut left, jobs, code);
+        Some(left)
+    }
+
+    /// The second half of [`ProcCx::leave_thread`], after [`ProcCx::mark_ended`]: the thread leaves its process's set (from here its process may be torn
+    /// down by another of its threads, so what a leaving thread does to the process comes **before** this: OLF3), its room for exceptions goes back and
+    /// its record forgets it. If it was the last one and `code` is given, the process's exit code is set (a kill's code wins) and its state goes
+    /// `Running -> Ending` in the same hold of `PROC` as the removal (OLF1), so a spawn either joins before (and the process is not ending) or is
+    /// refused. `left.alive` is how many threads that hold left.
+    pub fn finish_leave(
+        &mut self,
+        tid: Tid,
+        left: &mut Left,
+        jobs: &mut dyn kcore::job::JobsAt,
+        code: Option<i32>,
+    ) {
+        left.alive = self.unregister_rest(tid, left.pid, code);
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = left.exc_room.take() {
             crate::exception::room_release(
-                &mut kcore::ipc::Kobjs::new(&self.shared.reg, &mut self.sec),
+                &mut kcore::ipc::Kobjs::new(&self.shared.reg, &mut *self.sec),
                 &self.shared.ktable,
                 jobs,
                 room,
             );
         }
-        self.parts.forget(tid);
-        Some(left)
+        self.shared.parts.forget(tid);
     }
 
-    /// `unregister_thread`'s step under the thread's lock: `ended` set, the images taken out.
+    /// The first step of a thread's end, under the thread's lock: `ended` set (from here nothing finds the thread), the images taken out.
     #[inline(never)]
-    fn mark_ended(&mut self, tid: Tid) -> Option<Left> {
-        let dir = self.parts;
+    pub fn mark_ended(&mut self, tid: Tid) -> Option<Left> {
+        let dir = self.shared.parts;
         let mut out = None;
         dir.with(tid, &mut |p| {
             let mut g = p.lock();
@@ -598,33 +621,32 @@ impl UserState {
                 had_pending_regs: pending.is_some(),
                 had_suspend,
                 obj: g.obj,
+                alive: 0,
             });
         });
         out
     }
 
-    /// `unregister_thread`'s accounts of the thread that ended (a frame of its own: KT13): it leaves its process's set under `PROC`, and its unit of the
-    /// thread backstop goes back.
+    /// The thread leaves its process's set under `PROC` (the threads left in it are returned), and its unit of the thread backstop goes back (a
+    /// frame of its own: KT13).
     #[inline(never)]
-    fn unregister_rest(
-        &mut self,
-        tid: Tid,
-        pid: u64,
-        _jobs: &mut dyn kcore::job::JobsAt,
-        code: Option<i32>,
-    ) {
+    fn unregister_rest(&mut self, tid: Tid, pid: u64, code: Option<i32>) -> usize {
+        let mut alive = 0;
         if let Some(p) = self.shared.procs.get(&pid) {
             let mut g = p.lock();
-            if p.thread_leaves(&mut g, tid) == 0 {
+            alive = p.thread_leaves(&mut g, tid);
+            if alive == 0 {
                 if let Some(code) = code {
                     // (the negative control `fault-spawn-unlocked` is in the spawn's look, not here)
-                    p.aspace
-                        .life()
-                        .last_thread_ended(p.killed().unwrap_or(code));
+                    let code = p.killed().unwrap_or(code);
+                    // (a teardown takes this `PROC` before it reads the code: `finish`, which waits for the count with no lock, included)
+                    p.aspace.set_exit_code(code);
+                    p.aspace.life().last_thread_ended(code);
                 }
             }
         }
         self.shared.release_thread_slot();
+        alive
     }
 }
 
@@ -657,6 +679,8 @@ pub struct Left {
     pub had_initial_regs: bool,
     pub had_pending_regs: bool,
     pub had_suspend: bool,
+    /// The threads of the process left after this one (set by [`ProcCx::finish_leave`]).
+    pub alive: usize,
 }
 
 /// How many processes a hart's stock of the backstop takes at a time, and how many threads.

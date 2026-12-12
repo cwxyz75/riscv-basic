@@ -208,10 +208,77 @@ fn new_section() -> Option<FBox<Section>> {
     FBox::try_new_with(Section::new).ok()
 }
 
+/// What a section's work leaves to be done once it ends: the bindings made through the handles it removed end, the references it could not give back
+/// go on its dying list, and the wakes it collected are made (after every lock, as one batch). A frame of its own (KT13).
+#[inline(never)]
+fn settle(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) {
+    let mut objs = ipc::Kobjs::new(reg, sec);
+    // bindings made through a handle that was removed end (L21c); the ports they leave are settled, so their pollers are in the answer
+    if objs.gone_pending() {
+        let gone = objs.take_gone();
+        // (the ledger lazily: the bindings' objects are taken between their credits, as in a legacy section)
+        let mut jobs = kmem::lazy_jobs();
+        crate::heap::nofail(|| ipc::end_bindings_made_through(&mut objs, &mut jobs, &gone));
+        objs.put_gone(gone);
+    }
+    // the references the call could not give back go on its list, paid below
+    let owed: alloc::vec::Vec<kcore::object::ObjId> = {
+        let ans = objs.answer();
+        // (the references are owed and cannot be dropped: the list's room comes from the class-N reserve if it must)
+        crate::heap::nofail(|| ans.release().iter().copied().collect())
+    };
+    for o in owed {
+        objs.release_later(o);
+    }
+    // the wakes: every woken thread is runnable before any of them runs (T62), then the reschedule they asked for is the caller's next preemption point
+    wake_answer(reg, objs.answer());
+}
+
+/// A section for work that cannot be refused (a thread's end, a teardown, a cleanup, a payment): the hart's spare, or a new one from the class-N
+/// reserve. Its room for wakes is made if there is memory for it: a wake past the room is owed on its record and made by `take_owed`.
+#[allow(clippy::expect_used)] // INVARIANT: a section is small, and the class-N reserve is there for what cannot be refused (KT9)
+pub(super) fn ending_section() -> FBox<Section> {
+    let mut sec = take_section().unwrap_or_else(|| {
+        crate::heap::nofail(|| FBox::try_new_with(Section::new).ok()).expect("a section")
+    });
+    if let Some(reg) = registry() {
+        let _ = sec.fit_call(reg.shared());
+    }
+    sec
+}
+
 /// The section back to this hart (the hart's own if it has none; another is dropped, with no lock held).
-fn give_section(mut s: FBox<Section>) {
+pub(super) fn give_section(mut s: FBox<Section>) {
     s.clear_call();
     drop(irq::off(|| crate::percpu::this().cold_sec.put(s)));
+}
+
+/// Run `f` over the process table and a section of its own, with **no `OBJ0`**, interrupts off (OLF3): the work of a thread's end, of a teardown's
+/// step or of a cleanup, which is no system call's. The thread's dying list is the section's while `f` runs and the thread's again after, with what
+/// `f` released on it; the caller pays it (`wake::notify`, `wake::pay_dying`). The section's end makes its wakes, and this is a safe point of the
+/// epoch. A frame of its own (KT13).
+#[allow(clippy::expect_used)] // INVARIANT: the registry exists once a user thread does
+#[inline(never)]
+pub(super) fn with_section<R>(f: impl FnOnce(&mut ksys::ProcCx<'_>) -> R) -> R {
+    let reg = registry().expect("the registry");
+    let r = irq::off(|| {
+        let mut sec = ending_section();
+        sec.put_dying(thread::dying_get());
+        thread::dying_put(kcore::dying::Dying::new());
+        let r = f(&mut ksys::ProcCx {
+            shared: super::shared(),
+            sec: &mut sec,
+        });
+        settle(reg, &mut sec);
+        thread::dying_put(sec.take_dying());
+        if crate::ledger::PRESSURE.moved() {
+            super::collector::kick();
+        }
+        give_section(sec);
+        r
+    });
+    epoch_safe_point();
+    r
 }
 
 /// The end of a call (ORG4; the one "caller with no `OBJ0`" of the plan): the bindings made through the handles the call removed end, the references it
@@ -223,33 +290,13 @@ pub(super) fn call_end(mut cx: CallCx) {
     let Some(mut sec) = cx.sec.take() else {
         return;
     };
-    let reg = registry();
-    if let Some(reg) = reg {
-        let mut objs = ipc::Kobjs::new(reg, &mut sec);
-        // bindings made through a handle that was removed end (L21c); the ports they leave are settled, so their pollers are in the answer
-        if objs.gone_pending() {
-            let gone = objs.take_gone();
-            // (the ledger lazily: the bindings' objects are taken between their credits, as in a legacy section)
-            let mut jobs = kmem::lazy_jobs();
-            crate::heap::nofail(|| ipc::end_bindings_made_through(&mut objs, &mut jobs, &gone));
-            objs.put_gone(gone);
-        }
-        // the references the call could not give back go on its list, paid below
-        let owed: alloc::vec::Vec<kcore::object::ObjId> = {
-            let ans = objs.answer();
-            // (the references are owed and cannot be dropped: the list's room comes from the class-N reserve if it must)
-            crate::heap::nofail(|| ans.release().iter().copied().collect())
-        };
-        for o in owed {
-            objs.release_later(o);
-        }
-        // the wakes: every woken thread is runnable before any of them runs (T62), then the reschedule they asked for is the caller's next preemption point
-        wake_answer(reg, objs.answer());
+    if let Some(reg) = registry() {
+        settle(reg, &mut sec);
     }
     if crate::ledger::PRESSURE.moved() {
         super::collector::kick();
     }
-    pay(&mut sec);
+    let _ = pay(&mut sec, false);
     give_section(sec);
     // (the reaps of the deaths of watched peers and the teardowns kills left: no call does the work another call left, WOB2; and the heap's safe point. Not on a
     // page fault's path (OMM3, X7: a pager wait's tick that closed a dead pager's end): that work takes windows and the object lock, and is left to the next call's
@@ -305,9 +352,9 @@ fn pay_slice(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) 
 /// slices. While a cleanup runs, the list is the thread's own (`thread::dying_put`): what the cleanup releases is added to it, and the loop takes the list whole
 /// again. A call that is paying already, further up its thread's stack, leaves the list to it.
 #[inline(never)]
-fn pay(sec: &mut FBox<Section>) {
+pub(super) fn pay(sec: &mut FBox<Section>, force: bool) -> u64 {
     let Some(reg) = registry() else {
-        return;
+        return 0;
     };
     // (OMM1: a watched peer destroyed with nothing left on the list (a channel end holds nothing and needs no cleanup) is reported by the mask alone: the
     // pager's death is queued for the memory worker whether or not a slice is paid)
@@ -315,18 +362,22 @@ fn pay(sec: &mut FBox<Section>) {
     let dead = d.take_dead_peers();
     sec.put_dying(d);
     wake::note_dead_peers(dead);
-    if sec.dying().is_empty() {
-        return;
+    if sec.dying().is_empty() && !force {
+        return 0;
     }
     if !thread::paying_enter() {
         // (the thread pays further up: its list is the thread's again)
         thread::dying_put(sec.take_dying());
-        return;
+        return 0;
     }
     let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
+    let mut slices = 0u64;
     loop {
         let (units, more) = pay_slice(reg, sec);
+        // (what the slice's releases woke, and the references it could not give back, before the next slice)
+        settle(reg, sec);
         if units > 0 {
+            slices = slices.saturating_add(1);
             wake::publish_slice();
         }
         if !more && sec.dying().is_empty() {
@@ -337,4 +388,5 @@ fn pay(sec: &mut FBox<Section>) {
     }
     thread::paying_leave();
     crate::census::set_path_off(was);
+    slices
 }

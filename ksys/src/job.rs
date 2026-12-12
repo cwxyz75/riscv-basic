@@ -176,17 +176,18 @@ pub fn process_left_job(
 /// a live child job object holds it.
 /// Allocates nothing (KT9).
 pub fn job_object_destroyed(
-    us: &mut crate::UserState,
+    us: &mut impl crate::AsProcCx,
     jobs: &mut dyn kcore::job::JobsAt,
     j: &ipc::JobObj,
 ) {
+    let us = us.proc_cx();
     if let Some(end) = ipc::job_object_gone(
-        &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut *us.sec),
         jobs,
         j,
     ) {
         let _ = us.shared.ktable.lock().close_bounded(
-            &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut us.sec),
+            &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut *us.sec),
             end,
         );
     }

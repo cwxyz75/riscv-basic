@@ -145,8 +145,12 @@ const DYING: usize = 128;
 
 /// The processes on their way out of the books (the teardown has taken them out of the process table, and their memory and their charges are
 /// still counted): each slot is a pid (0: free), the root of the process's table (0: its tables are freed) and the table frames it was charged.
-/// A slot is written under the object lock (`dying_begin`) or under the memory locks (the other two), and the audit reads them with all of
-/// those held, so no reading falls between a process leaving the table and its charges and frames leaving the books (T294).
+/// A slot is claimed with a compare-and-swap (`dying_begin`: two teardowns run at once, OLF3) and filled with interrupts off, in the region that
+/// takes the process out of the table, or written under the memory locks (the other two); the audit reads them with the other harts stopped where
+/// they take interrupts and the memory locks held, so no reading falls between a process leaving the table and its charges and frames leaving the
+/// books (T294).
+/// A slot claimed and not yet filled (no process has this id).
+const CLAIMED: u64 = u64::MAX;
 static D_PID: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 static D_ROOT: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 static D_CHARGE: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
@@ -155,10 +159,14 @@ static D_FREEING: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 /// The region records it was charged as kernel bytes (credited with its job at `dying_end`).
 static D_REGIONS: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 
-/// Process `pid` leaves the process table (`teardown_take`, under the object lock) with the root of its table and the table frames it was charged.
+/// Process `pid` leaves the process table (`teardown_take`, interrupts off) with the root of its table and the table frames it was charged.
 pub fn dying_begin(pid: u64, root: u64, (charge, regions): (u64, u64)) {
     for i in 0..DYING {
-        if D_PID[i].load(Ordering::Acquire) == 0 {
+        // (claimed before it is filled, so another teardown does not fill the same slot)
+        if D_PID[i]
+            .compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
             D_ROOT[i].store(root, Ordering::Release);
             D_CHARGE[i].store(charge, Ordering::Release);
             D_REGIONS[i].store(regions, Ordering::Release);

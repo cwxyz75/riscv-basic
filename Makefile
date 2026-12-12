@@ -266,6 +266,7 @@ os-models-loom-core:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-backstop-no-drain was not caught by backstop_concurrency (loom)' cargo test -p kcore --release --features fault-backstop-no-drain --test backstop_concurrency --target-dir target/neg-loom
 	@scripts/neg_control.sh 'fault-backstop-no-drain was not caught by backstop_model' cargo test -p kcore --features fault-backstop-no-drain --test backstop_model --target-dir target/neg-backstop
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-spawn-unlocked was not caught by proc_state_model (loom)' cargo test -p kcore --release --features fault-spawn-unlocked --test proc_state_model --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-teardown-pushed-twice was not caught by proc_state_model (loom)' cargo test -p kcore --release --features fault-teardown-pushed-twice --test proc_state_model --target-dir target/neg-loom
 	# ODV2: a vector's notice and acknowledgement as one take of the object's lock each (D5), and its negative control (the three steps of a notice in three takes)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test iovec_notice_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-notice-split-takes was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-notice-split-takes --test iovec_notice_loom --target-dir target/neg-loom

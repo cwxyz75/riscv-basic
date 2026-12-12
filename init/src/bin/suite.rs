@@ -401,6 +401,8 @@ fn lock_census_counts_by_path() -> Outcome {
 const CENSUS_FP_SLOW: usize = rt::abi::syscall::LIMIT + 14;
 const CENSUS_THREAD_END: usize = rt::abi::syscall::LIMIT + 15;
 const CENSUS_OBJECT_CLEANUP: usize = rt::abi::syscall::LIMIT + 16;
+const CENSUS_TEARDOWN_WORKER: usize = rt::abi::syscall::LIMIT + 19;
+const CENSUS_FIRST_RUN: usize = rt::abi::syscall::LIMIT + 21;
 const CENSUS_FP_TRAP: usize = rt::abi::syscall::LIMIT + 4;
 const CENSUS_OTHER_EXCEPTION: usize = rt::abi::syscall::LIMIT + 5;
 const CENSUS_RETURN_TAIL: usize = rt::abi::syscall::LIMIT + 6;
@@ -1975,6 +1977,314 @@ fn a_thread_runs_only_after_its_record_is_complete() -> Outcome {
         0,
         "threads that read another start"
     );
+    Ok(())
+}
+
+/// OLF3: one round of `lifecycle_calls_take_no_global_lock`: a running process is killed after a thread made in it has ended; a process exits by
+/// itself (`process_exit`); a process that never started is killed (its teardown is the teardown worker's).
+fn lifecycle_round() -> Outcome {
+    let (p, m) = launch(16)?;
+    let t = child_thread(p, 0, 168)?;
+    wait_signal(t, sig::TERMINATED, 2000, "the child's second thread ended")?;
+    ok(sys::process_kill(p, 5), "kill the running child")?;
+    wait_ended(p, 2000)?;
+    sys::handle_close(t);
+    sys::handle_close(m);
+    sys::handle_close(p);
+    let (q, m) = launch(8)?;
+    wait_ended(q, 2000)?;
+    sys::handle_close(m);
+    sys::handle_close(q);
+    let r = proc_create()?;
+    ok(
+        sys::process_kill(r, 5),
+        "kill the process that never started",
+    )?;
+    wait_ended(r, 2000)?;
+    sys::handle_close(r);
+    Ok(())
+}
+
+/// The second half of `lifecycle_calls_take_no_global_lock`'s body: a process with fifty threads that yield in a loop, killed.
+fn lifecycle_kills_yielding_threads() -> Outcome {
+    let (p, m) = launch(16)?;
+    let mut threads = [0u64; 50];
+    for t in threads.iter_mut() {
+        *t = child_thread(p, 0, 81)?;
+    }
+    ok(sys::process_kill(p, 5), "kill fifty yielding threads")?;
+    wait_ended(p, 4000)?;
+    for t in threads {
+        sys::handle_close(t);
+    }
+    sys::handle_close(m);
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// OLF3 (acceptance): a process's and a thread's whole life takes **no `OBJ0`**: `process_create`, `process_start`, a new thread's first run,
+/// `thread_spawn`, `thread_exit`, `process_exit`, `process_kill` of a running and of a never-started process, a thread's end and the teardown of its
+/// process (`thread_end`) and the teardown worker's (`teardown_worker`). 200 rounds and fifty yielding threads killed, ORG5's `census_noise()` beside
+/// them; no path's `OBJ0` cell rises. Skipped, with a line, on a kernel whose census is off.
+fn lifecycle_calls_take_no_global_lock() -> Outcome {
+    const ROUNDS: usize = 200;
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::PROCESS_KILL, 0) == u64::MAX {
+        println!("lifecycle_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let paths: [(&str, usize); 9] = [
+        ("process_create", nr::PROCESS_CREATE),
+        ("process_start", nr::PROCESS_START),
+        ("process_kill", nr::PROCESS_KILL),
+        ("thread_spawn", nr::THREAD_SPAWN),
+        ("thread_exit", nr::THREAD_EXIT),
+        ("process_exit", nr::PROCESS_EXIT),
+        ("first_run", CENSUS_FIRST_RUN),
+        ("thread_end", CENSUS_THREAD_END),
+        ("teardown_worker", CENSUS_TEARDOWN_WORKER),
+    ];
+    // (a first round outside the count: whatever grows is charged once)
+    lifecycle_round()?;
+    paths_take_no_global_lock(
+        "lifecycle_calls_take_no_global_lock",
+        &paths,
+        &[CENSUS_FIRST_RUN, CENSUS_THREAD_END, CENSUS_TEARDOWN_WORKER],
+        &mut || {
+            for _ in 0..ROUNDS {
+                lifecycle_round()?;
+            }
+            lifecycle_kills_yielding_threads()
+        },
+    )
+}
+
+/// OLF3 (acceptance): `process_kill` of a process that never started returns before its teardown, which is the teardown worker's: TERMINATED is not up
+/// at the return and rises later, and the PROCESS topic says ENDED only once it is up. A thread spins on every other hart meanwhile, so the worker,
+/// which runs below them, waits for this thread (or for the starvation bound, 20 ms).
+fn process_kill_of_a_created_process_returns_before_its_teardown() -> Outcome {
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let others = hart_count(res).clamp(1, 8) as usize - 1;
+    let p = proc_create()?;
+    HOG_STOP.store(0, Ordering::SeqCst);
+    let mut hogs = [0u64; 8];
+    let mut made = 0usize;
+    let r = (|| -> Outcome {
+        for slot in hogs.iter_mut().take(others) {
+            *slot = new_thread(hog_main, 0)?;
+            made += 1;
+        }
+        ok(
+            sys::process_kill(p, 5),
+            "kill the process that never started",
+        )?;
+        // (the topic first, then the signal: ENDED read with TERMINATED still down is the failure)
+        let info = sys::process_record(p).map_err(|r| detail_of("PROCESS", r))?;
+        let down = sys::object_signals(p).a1 as u32 & sig::TERMINATED == 0;
+        ensure!(down, "TERMINATED was up when process_kill returned");
+        ensure!(
+            info.state != rt::abi::info::state::ENDED,
+            "the PROCESS topic said ENDED before TERMINATED"
+        );
+        Ok(())
+    })();
+    HOG_STOP.store(1, Ordering::SeqCst);
+    for &h in hogs.iter().take(made) {
+        sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::handle_close(h);
+    }
+    r?;
+    wait_ended(p, 2000)?;
+    let info = sys::process_record(p).map_err(|r| detail_of("PROCESS", r))?;
+    ensure_eq!(
+        info.state,
+        rt::abi::info::state::ENDED,
+        "ENDED once TERMINATED"
+    );
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        5,
+        "with the kill's code"
+    );
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// The process `covered_spawner` spawns into, its entry point, the stacks it uses, and what it made.
+static COVER_PROC: AtomicU64 = AtomicU64::new(0);
+static COVER_ENTRY: AtomicU64 = AtomicU64::new(0);
+static COVER_STACKS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static COVER_THREADS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static COVER_GO: AtomicU32 = AtomicU32::new(0);
+static COVER_ERR: AtomicU32 = AtomicU32::new(0);
+
+/// Spawns eight threads (role 144: wait for the bootstrap channel to be readable, then an illegal instruction) into the covered process.
+extern "C" fn covered_spawner(first: usize) -> ! {
+    while COVER_GO.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    for i in first..first + 8 {
+        let r = sys::thread_on_stack(
+            COVER_PROC.load(Ordering::SeqCst),
+            COVER_ENTRY.load(Ordering::SeqCst),
+            COVER_STACKS[i].load(Ordering::SeqCst),
+            144,
+        );
+        if r.status != 0 {
+            COVER_ERR.store(1, Ordering::SeqCst);
+            break;
+        }
+        COVER_THREADS[i].store(r.a1 as u64, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// Read `n` exception messages from `ch`, each an illegal instruction. Their handles are closed only when all have been read: an exception closed
+/// unanswered kills the process, which would end the threads whose faults are still to come.
+fn covered_faults(ch: u64, n: usize) -> Outcome {
+    let mut held = [0u64; 34];
+    let mut count = 0;
+    let r = (|| -> Outcome {
+        for _ in 0..n {
+            let (kind, _tid, _pc, _addr, _cause, th, eh) = ex2_message(ch)?;
+            held[count] = th;
+            held[count + 1] = eh;
+            count += 2;
+            ensure_eq!(
+                kind,
+                u64::from(rt::abi::arch::fault::ILLEGAL),
+                "an illegal instruction"
+            );
+        }
+        Ok(())
+    })();
+    for &h in &held[..count] {
+        sys::handle_close(h);
+    }
+    r
+}
+
+/// One round with a running process: sixteen threads spawned into it from two threads while its exception channel is installed; then each faults,
+/// and every fault reaches the channel (the first thread's too).
+fn covered_spawn_round() -> Outcome {
+    let (p, mine) = launch(144)?;
+    child_ready(p, mine)?;
+    COVER_PROC.store(p, Ordering::SeqCst);
+    COVER_ENTRY.store(child_entry(p)?, Ordering::SeqCst);
+    for s in &COVER_STACKS {
+        let v = vmo(4)?;
+        s.store(map_child_stack(p, v)? + 4 * 4096, Ordering::SeqCst);
+        sys::handle_close(v);
+    }
+    COVER_GO.store(0, Ordering::SeqCst);
+    let a = new_thread(covered_spawner, 0)?;
+    let b = new_thread(covered_spawner, 8)?;
+    COVER_GO.store(1, Ordering::SeqCst);
+    let ch = ok(sys::process_exception_channel(p), "the channel")?.a1 as u64;
+    for t in [a, b] {
+        wait_signal(t, sig::TERMINATED, SLOW_MS, "the spawner ended")?;
+        sys::handle_close(t);
+    }
+    ensure!(COVER_ERR.load(Ordering::SeqCst) == 0, "a spawn failed");
+    ensure_eq!(
+        st(sys::channel_write(
+            mine,
+            [1u8].as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "tell the threads to fault"
+    );
+    covered_faults(ch, 17)?;
+    ok(sys::process_kill(p, 3), "kill it")?;
+    wait_ended(p, 2000)?;
+    for t in &COVER_THREADS {
+        sys::handle_close(t.swap(0, Ordering::SeqCst));
+    }
+    for h in [ch, mine, p] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The process `covered_starter` starts.
+static COVER_STARTED: AtomicU32 = AtomicU32::new(0);
+static COVER_ARGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+extern "C" fn covered_starter(_: usize) -> ! {
+    while COVER_GO.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    let r = sys::process_start(
+        COVER_PROC.load(Ordering::SeqCst),
+        COVER_ARGS[0].load(Ordering::SeqCst),
+        COVER_ARGS[1].load(Ordering::SeqCst),
+        COVER_ARGS[2].load(Ordering::SeqCst),
+        144,
+    );
+    if r.status == 0 {
+        COVER_STARTED.store(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// One round with a process started while its exception channel is installed: its first thread's fault reaches the channel.
+fn covered_start_round(image: &kcore::elf::Image, bytes: &[u8]) -> Outcome {
+    let p = proc_create()?;
+    let (entry, stack_top) =
+        rt::spawn::map_image(p, image, bytes, 0).map_err(|_| detail("map the image"))?;
+    let (mine, theirs) = channel()?;
+    for (slot, v) in COVER_ARGS.iter().zip([entry, stack_top, theirs]) {
+        slot.store(v, Ordering::SeqCst);
+    }
+    COVER_PROC.store(p, Ordering::SeqCst);
+    COVER_STARTED.store(0, Ordering::SeqCst);
+    COVER_GO.store(0, Ordering::SeqCst);
+    let t = new_thread(covered_starter, 0)?;
+    COVER_GO.store(1, Ordering::SeqCst);
+    let ch = ok(sys::process_exception_channel(p), "the channel")?.a1 as u64;
+    wait_signal(t, sig::TERMINATED, SLOW_MS, "the starter ended")?;
+    sys::handle_close(t);
+    ensure!(
+        COVER_STARTED.load(Ordering::SeqCst) == 1,
+        "the start failed"
+    );
+    child_ready(p, mine)?;
+    ensure_eq!(
+        st(sys::channel_write(
+            mine,
+            [1u8].as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "tell the thread to fault"
+    );
+    covered_faults(ch, 1)?;
+    ok(sys::process_kill(p, 3), "kill it")?;
+    wait_ended(p, 2000)?;
+    for h in [ch, mine, p] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// OLF3 (the exception room's reserve-then-install; OLF4 names it too): a thread spawned, or a first thread started, while `process_exception_channel`
+/// is installing on its process is covered: every fault reaches the channel.
+fn a_thread_spawned_during_a_process_channel_install_is_covered() -> Outcome {
+    const ROUNDS: usize = 20;
+    let image = IMAGE.load(Ordering::Relaxed);
+    ensure!(image != 0, "no image was fetched");
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    for _ in 0..ROUNDS {
+        covered_spawn_round()?;
+        covered_start_round(&parsed, &bytes)?;
+    }
     Ok(())
 }
 
@@ -15972,6 +16282,7 @@ fn process_sync_icache_errors() -> Outcome {
         "a process not yet started"
     );
     ensure_eq!(st(sys::process_kill(p, 1)), Some(S::Ok), "kill it");
+    wait_ended(p, 2000)?;
     ensure_eq!(
         st(sys::process_sync_icache(p, 0x1000, 4096)),
         Some(S::BadState),
@@ -51763,6 +52074,18 @@ pub fn app_main() -> i32 {
         (
             "a_thread_runs_only_after_its_record_is_complete",
             a_thread_runs_only_after_its_record_is_complete,
+        ),
+        (
+            "lifecycle_calls_take_no_global_lock",
+            lifecycle_calls_take_no_global_lock,
+        ),
+        (
+            "process_kill_of_a_created_process_returns_before_its_teardown",
+            process_kill_of_a_created_process_returns_before_its_teardown,
+        ),
+        (
+            "a_thread_spawned_during_a_process_channel_install_is_covered",
+            a_thread_spawned_during_a_process_channel_install_is_covered,
         ),
         (
             "destruction_cleans_up_in_the_closer",

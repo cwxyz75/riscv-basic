@@ -1560,17 +1560,20 @@ pub(super) fn caller_pid(s: &UserState) -> Result<u64, Status> {
 pub(super) fn process_kill(a: [u64; 6]) -> Reply {
     let ph = Handle(a[0]);
     let code = a[1] as i32;
-    let (tpid, me) = locked_state(|s| -> Result<(u64, u64), ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let tpid = ksys::kill_target(&s.shared.reg, &s.shared.procs, me, ph)
-            .map_err(|e| (e, None, None))?;
-        Ok((tpid, me))
-    })?;
+    // (OLF3: no `OBJ0`. The target is read from the caller's own handle and the process table, inside a read section; a target that ends between
+    // this look and the kill is a kill of a process already gone, which does nothing)
+    let s = super::shared();
+    let me = super::own_pid().ok_or((Status::BadState, None, None))?;
+    let tpid = irq::off(|| {
+        let _pin = klock::kdomain::pin();
+        ksys::kill_target(&s.reg, &s.procs, me, ph)
+    })
+    .map_err(|e| (e, None, None))?;
     if tpid == me {
         exit_process(code);
     }
     // (a kill cannot be refused and allocates nothing, T257: a started process's threads are woken sixteen at a time, an unstarted one's teardown
-    // has its sweep's room from `process_create`)
+    // is an item of its record, pushed to the teardown worker (OLF3), and has its sweep's room from `process_create`)
     request_kill(tpid, code);
     Ok((None, None))
 }

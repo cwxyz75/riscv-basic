@@ -611,10 +611,15 @@ fn pi_unlock(a: [u64; 6], who: Tid) -> Result<(), Status> {
     pi_unlock_step(&w, who)
 }
 
-/// The lock word of the PI futex `key` that a thread of process `pid` owned, found for the poisoning at its end (the big lock and `pid`'s `AS` lock held; no
+/// The lock word of the PI futex `key` that a thread of process `pid` owned, found for the poisoning at its end (`pid`'s `AS` lock held; no
 /// allocation unless the word's page must be faulted in, which only a private word's can need).
 #[inline(never)]
-fn pi_word_of(s: &UserState, own: &mut ksys::Spaces, pid: u64, key: Key) -> Option<ksys::PiWord> {
+fn pi_word_of(
+    s: &ksys::Shared,
+    own: &mut ksys::Spaces,
+    pid: u64,
+    key: Key,
+) -> Option<ksys::PiWord> {
     // (a local session, so the memory locks are let go on return, before the bucket lock: a page of a pager's VMO that is not there is a need this thread,
     // which is leaving, does not wait for)
     let mut mem = crate::vmofam::Session::local();
@@ -640,7 +645,7 @@ fn pi_word_of(s: &UserState, own: &mut ksys::Spaces, pid: u64, key: Key) -> Opti
 /// BAD_STATE), and the word is poisoned **inside the owner's `AS` region** (T258: the page cannot go between the lookup and the write; what the word says
 /// now is read outside the bucket lock, the memory locks being after it).
 #[inline(never)]
-fn pi_owner_ended(s: &mut UserState, (tid, pid): (Tid, u64), donor: Tid, key: Key) {
+fn pi_owner_ended(s: &ksys::Shared, (tid, pid): (Tid, u64), donor: Tid, key: Key) {
     let mut own = AsLocks::one(s, pid);
     let word = pi_word_of(s, &mut own, pid, key);
     let value = word.map(|w| kcore::pifutex::Word::load(&kmem::PhysWord(w.pa)));
@@ -650,17 +655,17 @@ fn pi_owner_ended(s: &mut UserState, (tid, pid): (Tid, u64), donor: Tid, key: Ke
         p
     });
     if let (true, Some(w)) = (poison, word) {
-        // (a word found in the VMO, with no mapping, has its page written first: a write-out ends, a pager's page is dirty. The big lock and the
-        // `AS` lock are held from the lookup to here, so the frame is the one looked up)
+        // (a word found in the VMO, with no mapping, has its page written first: a write-out ends, a pager's page is dirty. The `AS` lock is held
+        // from the lookup to here, so a mapped word's frame is the one looked up)
         ksys::futex_pi_word_poisoned(&mut crate::vmofam::Session::local(), &w);
         kcore::pifutex::PiFutexes::poison(&kmem::PhysWord(w.pa), tid);
     }
 }
 
-/// A user thread has gone (big lock held): the PI futexes it owned that had waiters are poisoned (`OWNER_DIED`) and their waiters woken to report
+/// A user thread is ending (no `OBJ0`, OLF3: its own process, which it is still one of the threads of): the PI futexes it owned that had waiters are poisoned (`OWNER_DIED`) and their waiters woken to report
 /// BAD_STATE; and it leaves the donation graph. The futexes it owned are found through its donors (a waiter's edge names the futex it waits for), one at
 /// a time and nothing collected; a thread nobody lends to is not looked up at all, and no bucket is visited for it (KSC3, PF1).
-pub(super) fn pi_thread_gone(s: &mut UserState, tid: Tid, pid: u64) {
+pub(super) fn pi_thread_gone(s: &ksys::Shared, tid: Tid, pid: u64) {
     // (no edge is made to or from it from here: a waiter that comes to a futex it owned meanwhile is refused, not stranded)
     thread::pi_leaving(tid);
     // (T70, hazard 7: each turn looks at the head of the donors' list with the nodes' locks alone and lets them go before `pi_owner_ended` takes the

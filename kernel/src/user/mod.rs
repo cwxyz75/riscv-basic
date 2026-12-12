@@ -289,10 +289,19 @@ pub(crate) fn with_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
     let _one = StateOpen::enter();
     let s = state();
     install_dying(s);
-    let r = f(s);
+    let r = in_read_section(s, f);
     remove_dying(s);
     epoch_safe_point();
     r
+}
+
+/// The closure of an object-lock section, inside an epoch read section (OLF3): a process leaves the table with no object lock (its teardown), so a
+/// section that reads a process's header or body is one of the readers the reclaim waits for. Its closure reaches no switch point (which the pin
+/// would refuse): it holds the state for itself.
+#[inline]
+fn in_read_section<R>(s: &mut UserState, f: impl FnOnce(&mut UserState) -> R) -> R {
+    let _pin = klock::kdomain::pin();
+    f(s)
 }
 
 /// The section opens: the running thread's own list of destructions (`kcore::dying`, ORG1) goes into the registry for the section, so the references the
@@ -421,7 +430,7 @@ pub(crate) fn locked_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
         let _one = StateOpen::enter();
         let s = state();
         install_dying(s);
-        let r = f(s);
+        let r = in_read_section(s, f);
         remove_dying(s);
         epoch_safe_point();
         r
