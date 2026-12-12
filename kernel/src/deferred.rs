@@ -284,10 +284,29 @@ impl Worker {
         }
     }
 
+    /// Items run since boot: moves while the worker is still busy with its batch, before the completion it ends with.
+    pub fn items_run(&self) -> u64 {
+        self.ran.load(Ordering::SeqCst)
+    }
+
+    /// [`Worker::wait_completion_until`], ended also when `give_up` holds (looked at with interrupts off and no lock).
+    pub fn wait_completion_unless(
+        &'static self,
+        seen: u64,
+        deadline: u64,
+        give_up: impl Fn() -> bool,
+    ) {
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.wait_on_list(seen, deadline, give_up);
+    }
+
     /// Sleep until the worker's completions differ from `seen` (read by the caller before it looked at what it waits for), lending the worker the caller's
     /// priority, but no later than `deadline` (`thread::now_ns` time; `u64::MAX`: no bound). Called with no lock held. A completion that happened already ends the wait at once.
     pub fn wait_completion_until(&'static self, seen: u64, deadline: u64) {
-        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.wait_completion_unless(seen, deadline, || false);
+    }
+
+    fn wait_on_list(&'static self, seen: u64, deadline: u64, give_up: impl Fn() -> bool) {
         let me = thread::current();
         let prio = thread::effective_priority_of(me).unwrap_or(DEFERRED_PRIO);
         self.lift.raise(prio);
@@ -301,7 +320,7 @@ impl Worker {
         }
         // (prepare first, then the look: a completion, or a finisher that took the node, after the look finds the thread prepared)
         let _ = thread::wait_prepared(
-            || node.woken() || self.completions() != seen,
+            || node.woken() || self.completions() != seen || give_up(),
             || Registered::Yes,
             deadline,
         );

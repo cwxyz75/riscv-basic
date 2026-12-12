@@ -57,9 +57,8 @@ impl TableLocks {
     #[track_caller]
     pub(super) fn of_cell(cell: &klock::htcell::HtCell) -> TableLocks {
         TableLocks {
-            // SAFETY: the cell is a process's, inside its record: on the legacy path the record stays in the process table while the object lock is held by
-            // this call, which holds it for as long as it holds this; on a path with no object lock (ORG4's `CallCx`, the memory calls since OMM3) the cell is
-            // the caller's own, found through its process's header, and a process is torn down only after its last thread has ended, so it outlives the call.
+            // SAFETY: every caller passes its own process's cell (a record's or a call context's), and a process is torn down only after its last thread
+            // has ended (a teardown takes no object lock, OLF3), so the record and its cell outlive the call.
             first: Some(unsafe { cell.hold() }),
             second: None,
         }

@@ -430,9 +430,6 @@ fn destroyed_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
     })
 }
 
-/// End process `pid` with `code`, from any other thread: a process with no thread yet is
-/// torn down at once; a running one is told to die and woken (its thread exits at its next
-/// return to user mode).
 /// How many harts are in (or just entering) user mode now, and the most there have been at once.
 pub(super) static USER_NOW: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);

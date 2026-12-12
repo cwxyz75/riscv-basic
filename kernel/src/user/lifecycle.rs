@@ -28,6 +28,10 @@ pub(super) fn user_thread_main(_arg: usize) {
     crate::percpu::this()
         .active_aspace
         .store(token, Ordering::SeqCst);
+    // (a thread's first trap takes the full path, which looks at everything again: its first fault or call is not a quiet one)
+    crate::percpu::this()
+        .attention_seen
+        .store(0, Ordering::SeqCst);
     // (EX1) the image the thread starts from (the spawner's or an earlier `thread_write_state`'s, or the one made at registration), with its FP and
     // vector state loaded if a write gave it any, in this hart's entry frame
     let entry_frame = entry_frame_of(&ts);
@@ -419,6 +423,11 @@ fn drain_slice(process: &Process) -> Option<u64> {
     })
 }
 
+/// The preemption points between two slices of a teardown's handle drain since boot (`debug_stat` 379, OLF3: a teardown is not the call that asked for
+/// it, so a test of its slicing cannot read them off a call; on the teardown worker, which runs with interrupts on, `irq::window` counts none).
+pub(super) static DRAIN_POINTS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 #[inline(never)]
 pub(super) fn teardown_objects(process: &Process) {
     // (T297 fixer, soak 2026-11-30: a process that never started, with no handle and no end of a kernel channel, drops no reference by ending, so it can
@@ -445,6 +454,7 @@ pub(super) fn teardown_objects(process: &Process) {
             break mark;
         }
         irq::window(); // (T206: interrupts are taken between the slices)
+        DRAIN_POINTS.fetch_add(1, Ordering::Relaxed);
     };
     // 2. anything still alive that nothing can reach (reference cycles) is the collector's (KSC6, OD297 layer 4): this teardown asks for a pass, in the
     // section that decides whether one that began after its drain exists, and goes on: it runs no slice of a pass and waits for none. A pass that began after the

@@ -708,9 +708,9 @@ fn census_noise() -> Result<Noise, Detail> {
 /// `thread_suspend`, `thread_resume` and `thread_interrupt` (a thread of another process) and `object_signals`, with `census_noise()` running beside them: the takes of `OBJ0` on
 /// the four thread calls and of `AIA` and `IOMMU` on `object_signals` do not rise (the least of up to three windows, as `ledger_paths_take_no_job_lock`: a window may meet a
 /// take that is the call's own fall-back), while the entries of `thread_end` and `object_cleanup` do (the noise ran), those of `fp_slow` by at least the slow saves the kernel counted
-/// (`debug_stat` 343 and 338), and the takes of `OBJ0` on `thread_end` reach one per process the noise ended. Skipped, with a line, on a kernel whose census is off. Negative control: the
+/// (`debug_stat` 343 and 338), and `thread_end` has an entry for each process the noise ended. Skipped, with a line, on a kernel whose census is off. Negative control: the
 /// kernel feature `fault-census-no-thread-end` leaves `leave` on the path it found: the end of a thread killed at its return to user mode runs inside the slow return (the path
-/// `return_tail`, whose `OBJ0` row stays), so what shows the missing wrap is `thread_end`'s takes, which fall below one per ended process.
+/// `return_tail`), and `thread_end` has no entry.
 fn incidental_work_has_its_own_paths() -> Outcome {
     const ROUNDS: usize = 200;
     const WINDOWS: u32 = 3;
@@ -756,12 +756,10 @@ fn incidental_work_has_its_own_paths() -> Outcome {
     ensure!(reports_arrive(mine, 500), "the child counts");
     let mut least = [u64::MAX; 6];
     for window in 1..=WINDOWS {
-        let end_takes = || census_cell(351, CENSUS_THREAD_END, CLASS_OBJ0);
-        let (takes0, entries0, slow0, end0) = (
+        let (takes0, entries0, slow0) = (
             read(),
             entries(),
             sys::debug_stat(343).wrapping_add(sys::debug_stat(338)),
-            end_takes(),
         );
         let noise = census_noise()?;
         // (at least ROUNDS rounds, and more until the noise has made a whole round, so that the calls overlap it; at most 50 times as many)
@@ -781,7 +779,7 @@ fn incidental_work_has_its_own_paths() -> Outcome {
         let rounds = noise.finished()?;
         // (the counters first: a slow save counts before it enters its path, so entries read after them cannot fall behind)
         let slow1 = sys::debug_stat(343).wrapping_add(sys::debug_stat(338));
-        let (takes, entries1, end1) = (read(), entries(), end_takes());
+        let (takes, entries1) = (read(), entries());
         ensure!(
             !takes.contains(&u64::MAX) && !entries1.contains(&u64::MAX),
             "the census went off during the test"
@@ -791,17 +789,11 @@ fn incidental_work_has_its_own_paths() -> Outcome {
         let cleaned = rose(entries1[1], entries0[1]);
         let fp = rose(entries1[2], entries0[2]);
         let slow = rose(slow1, slow0);
-        let end_took = rose(end1, end0);
-        println!("incidental_work_has_its_own_paths: window {window}: {rounds} noise rounds: thread_end {ended} entries and {end_took} OBJ0 takes, object_cleanup {cleaned}, fp_slow {fp} (the kernel counted {slow} slow saves and locked returns)");
+        println!("incidental_work_has_its_own_paths: window {window}: {rounds} noise rounds: thread_end {ended} entries, object_cleanup {cleaned}, fp_slow {fp} (the kernel counted {slow} slow saves and locked returns)");
+        // (each round of the noise ends at least four processes, and each end enters the path: `leave` is its only way in)
         ensure!(
-            ended > 0,
-            "no entry of thread_end in a window with {rounds} rounds of noise: the end of a thread is not on its path"
-        );
-        // (each round of the noise ends at least four processes, and an end takes the object lock at least once: `leave`'s record, on `thread_end`. The entries alone
-        // do not show the wrap of `leave` (the deferred teardowns of a cleanup enter `thread_end` too); the takes do)
-        ensure!(
-            end_took >= 4 * u64::from(rounds),
-            "{end_took} takes of OBJ0 on thread_end for {rounds} rounds of noise that ended four processes each: the end of a thread is on another path"
+            ended >= 4 * u64::from(rounds),
+            "{ended} entries of thread_end for {rounds} rounds of noise that ended four processes each: the end of a thread is on another path"
         );
         ensure!(
             cleaned > 0,
@@ -2061,30 +2053,61 @@ fn lifecycle_calls_take_no_global_lock() -> Outcome {
 
 /// OLF3 (acceptance): `process_kill` of a process that never started returns before its teardown, which is the teardown worker's: TERMINATED is not up
 /// at the return and rises later, and the PROCESS topic says ENDED only once it is up. A thread spins on every other hart meanwhile, so the worker,
-/// which runs below them, waits for this thread (or for the starvation bound, 20 ms).
+/// which runs below them, waits for this thread (or for the starvation bound, 20 ms: a pause of the host that long between the two calls lets it run
+/// first, so one round in [`CREATED_KILL_ROUNDS`] that finds TERMINATED down is enough; a teardown made in the call finds it up in every one).
 fn process_kill_of_a_created_process_returns_before_its_teardown() -> Outcome {
+    const CREATED_KILL_ROUNDS: u32 = 8;
     let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
-    let others = hart_count(res).clamp(1, 8) as usize - 1;
-    let p = proc_create()?;
+    let others = hart_count(res).saturating_sub(1).min(16) as usize;
     HOG_STOP.store(0, Ordering::SeqCst);
-    let mut hogs = [0u64; 8];
+    HOG_UP.store(0, Ordering::SeqCst);
+    let mut hogs = [0u64; 16];
     let mut made = 0usize;
     let r = (|| -> Outcome {
         for slot in hogs.iter_mut().take(others) {
-            *slot = new_thread(hog_main, 0)?;
+            *slot = new_thread(counted_hog, 0)?;
             made += 1;
         }
-        ok(
-            sys::process_kill(p, 5),
-            "kill the process that never started",
-        )?;
-        // (the topic first, then the signal: ENDED read with TERMINATED still down is the failure)
-        let info = sys::process_record(p).map_err(|r| detail_of("PROCESS", r))?;
-        let down = sys::object_signals(p).a1 as u32 & sig::TERMINATED == 0;
-        ensure!(down, "TERMINATED was up when process_kill returned");
+        let until = sys::clock_get() + 5_000;
+        while (HOG_UP.load(Ordering::SeqCst) as usize) < others && sys::clock_get() < until {
+            sys::thread_yield();
+        }
+        let mut down_seen = false;
+        for _ in 0..CREATED_KILL_ROUNDS {
+            let p = proc_create()?;
+            ok(
+                sys::process_kill(p, 5),
+                "kill the process that never started",
+            )?;
+            let down = sys::object_signals(p).a1 as u32 & sig::TERMINATED == 0;
+            // (the topic first, then the signal: ENDED read with TERMINATED still down is the failure)
+            let info = sys::process_record(p).map_err(|r| detail_of("PROCESS", r))?;
+            let after = sys::object_signals(p).a1 as u32 & sig::TERMINATED != 0;
+            ensure!(
+                info.state != rt::abi::info::state::ENDED || after,
+                "the PROCESS topic said ENDED before TERMINATED"
+            );
+            wait_ended(p, 2000)?;
+            let info = sys::process_record(p).map_err(|r| detail_of("PROCESS", r))?;
+            ensure_eq!(
+                info.state,
+                rt::abi::info::state::ENDED,
+                "ENDED once TERMINATED"
+            );
+            ensure_eq!(
+                sys::process_exit_code(p).a1 as i64,
+                5,
+                "with the kill's code"
+            );
+            sys::handle_close(p);
+            if down {
+                down_seen = true;
+                break;
+            }
+        }
         ensure!(
-            info.state != rt::abi::info::state::ENDED,
-            "the PROCESS topic said ENDED before TERMINATED"
+            down_seen,
+            "TERMINATED was up when process_kill returned, in every round"
         );
         Ok(())
     })();
@@ -2093,21 +2116,16 @@ fn process_kill_of_a_created_process_returns_before_its_teardown() -> Outcome {
         sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 5000);
         sys::handle_close(h);
     }
-    r?;
-    wait_ended(p, 2000)?;
-    let info = sys::process_record(p).map_err(|r| detail_of("PROCESS", r))?;
-    ensure_eq!(
-        info.state,
-        rt::abi::info::state::ENDED,
-        "ENDED once TERMINATED"
-    );
-    ensure_eq!(
-        sys::process_exit_code(p).a1 as i64,
-        5,
-        "with the kill's code"
-    );
-    sys::handle_close(p);
-    Ok(())
+    r
+}
+
+/// The hogs of the test above that are running.
+static HOG_UP: AtomicU32 = AtomicU32::new(0);
+
+/// `hog_main`, counted once it runs.
+extern "C" fn counted_hog(arg: usize) -> ! {
+    HOG_UP.fetch_add(1, Ordering::SeqCst);
+    hog_main(arg)
 }
 
 /// The process `covered_spawner` spawns into, its entry point, the stacks it uses, and what it made.
@@ -2164,6 +2182,13 @@ fn covered_faults(ch: u64, n: usize) -> Outcome {
     r
 }
 
+/// Kill a covered process whose faults have been read: the exceptions closed unanswered may have ended it already.
+fn covered_end(p: u64) -> Outcome {
+    let k = st(sys::process_kill(p, 3));
+    ensure!(matches!(k, Some(S::Ok | S::BadState)), "kill it: {k:?}");
+    Ok(())
+}
+
 /// One round with a running process: sixteen threads spawned into it from two threads while its exception channel is installed; then each faults,
 /// and every fault reaches the channel (the first thread's too).
 fn covered_spawn_round() -> Outcome {
@@ -2198,7 +2223,7 @@ fn covered_spawn_round() -> Outcome {
         "tell the threads to fault"
     );
     covered_faults(ch, 17)?;
-    ok(sys::process_kill(p, 3), "kill it")?;
+    covered_end(p)?;
     wait_ended(p, 2000)?;
     for t in &COVER_THREADS {
         sys::handle_close(t.swap(0, Ordering::SeqCst));
@@ -2264,7 +2289,7 @@ fn covered_start_round(image: &kcore::elf::Image, bytes: &[u8]) -> Outcome {
         "tell the thread to fault"
     );
     covered_faults(ch, 1)?;
-    ok(sys::process_kill(p, 3), "kill it")?;
+    covered_end(p)?;
     wait_ended(p, 2000)?;
     for h in [ch, mine, p] {
         sys::handle_close(h);
@@ -11905,11 +11930,8 @@ fn a_process_that_never_started_can_be_killed() -> Outcome {
         Some(S::Ok),
         "kill it before it ran"
     );
-    ensure_eq!(
-        sys::object_signals(p).a1 as u32 & sig::TERMINATED,
-        sig::TERMINATED,
-        "TERMINATED at once"
-    );
+    // (OLF3: the teardown is the teardown worker's: TERMINATED comes when it has run)
+    wait_ended(p, 2000)?;
     ensure_eq!(sys::process_exit_code(p).a1 as i64, 5, "exit code");
     ensure_eq!(
         st(sys::process_map(p, v, 0x2_0000, 0, 4096, PF_R)),
@@ -13179,8 +13201,8 @@ fn handle_close_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
-/// `process_kill` of a process that never started tears it down in the call: its handles are closed `TEARDOWN_HANDLES` (256) at a time, a preemption
-/// point between two (T206, KW1).
+/// The teardown of a process that never started, which its kill leaves to the teardown worker (OLF3), closes its handles `TEARDOWN_HANDLES` (256) at a
+/// time, a preemption point between two (T206, KW1): `debug_stat` 379 counts them.
 fn process_kill_takes_windows_in_slices() -> Outcome {
     const HANDLES: u64 = 4096;
     // the unstarted process: given a copy of a table that holds `HANDLES` duplicates (a copy is the only way into the table of a process that has not
@@ -13198,11 +13220,12 @@ fn process_kill_takes_windows_in_slices() -> Outcome {
     }
     sys::handle_close(src);
     ok(r, "copy the table into the new process")?;
+    let before = sys::debug_stat(379);
     let r = sys::process_kill(p, 1);
-    let got = windows_of_last_call();
     ensure_eq!(st(r), Some(S::Ok), "kill the unstarted process");
-    at_least_between_slices("process_kill (teardown)", got, HANDLES, 256)?;
     wait_ended(p, 3000)?;
+    let got = sys::debug_stat(379).wrapping_sub(before);
+    at_least_between_slices("process_kill (teardown)", got, HANDLES, 256)?;
     sys::handle_close(p);
     sys::handle_close(e);
     Ok(())
@@ -21372,12 +21395,16 @@ fn kernel_allocation_failure_sweep() -> Outcome {
     sys::handle_close(c);
     stat(208, 1);
     let k = sys::process_kill(p, 3);
+    // (OLF3: the teardown is the teardown worker's: allocations fail until it has run. Polled: a wait would be refused its record)
+    let until = sys::clock_get() + 2000;
+    let mut ended = false;
+    while !ended && sys::clock_get() < until {
+        ended = sys::object_signals(p).a1 as u32 & sig::TERMINATED != 0;
+        sys::thread_yield();
+    }
     stat(201, 0);
     ensure_eq!(st(k), Some(S::Ok), "the kill with every allocation failing");
-    ensure!(
-        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 2000).status == 0,
-        "the killed process ended"
-    );
+    ensure!(ended, "the killed process ended");
     sys::handle_close(p);
     stat(205, 0);
     ensure_eq!(stat(204, 0), vmos_before, "the kill left a VMO behind");
@@ -24480,6 +24507,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
         let p = ok(sys::process_create_in(j), "process_create_in")?.a1 as u64;
         let m = rt::spawn::map_image(p, &parsed, &copy, j);
         sys::handle_close(p);
+        job_quiet(j)?;
         ensure!(
             m == Err(rt::spawn::SpawnError::AbiMismatch),
             "{what}: map_image answered {m:?}"
