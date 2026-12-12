@@ -2192,14 +2192,7 @@ fn covered_end(p: u64) -> Outcome {
 fn covered_spawn_round() -> Outcome {
     let (p, mine) = launch(144)?;
     child_ready(p, mine)?;
-    COVER_PROC.store(p, Ordering::SeqCst);
-    COVER_ENTRY.store(child_entry(p)?, Ordering::SeqCst);
-    for s in &COVER_STACKS {
-        let v = vmo(4)?;
-        s.store(map_child_stack(p, v)? + 4 * 4096, Ordering::SeqCst);
-        sys::handle_close(v);
-    }
-    COVER_GO.store(0, Ordering::SeqCst);
+    covered_prepare(p)?;
     let a = new_thread(covered_spawner, 0)?;
     let b = new_thread(covered_spawner, 8)?;
     COVER_GO.store(1, Ordering::SeqCst);
@@ -2208,28 +2201,7 @@ fn covered_spawn_round() -> Outcome {
         wait_signal(t, sig::TERMINATED, SLOW_MS, "the spawner ended")?;
         sys::handle_close(t);
     }
-    ensure!(COVER_ERR.load(Ordering::SeqCst) == 0, "a spawn failed");
-    ensure_eq!(
-        st(sys::channel_write(
-            mine,
-            [1u8].as_ptr(),
-            1,
-            core::ptr::null(),
-            0
-        )),
-        Some(S::Ok),
-        "tell the threads to fault"
-    );
-    covered_faults(ch, 17)?;
-    covered_end(p)?;
-    wait_ended(p, 2000)?;
-    for t in &COVER_THREADS {
-        sys::handle_close(t.swap(0, Ordering::SeqCst));
-    }
-    for h in [ch, mine, p] {
-        sys::handle_close(h);
-    }
-    Ok(())
+    covered_finish(p, mine, ch, 17)
 }
 
 /// The process `covered_starter` starts.
@@ -2307,6 +2279,145 @@ fn a_thread_spawned_during_a_process_channel_install_is_covered() -> Outcome {
     for _ in 0..ROUNDS {
         covered_spawn_round()?;
         covered_start_round(&parsed, &bytes)?;
+    }
+    Ok(())
+}
+
+/// OLF4 (P25): a thread spawned into a process below a job while `job_exception_channel` installs on the job is covered: every fault reaches the job's
+/// channel. A job between the two has no channel, so the install's walk goes down the tree.
+fn a_thread_spawned_during_a_job_channel_install_is_covered() -> Outcome {
+    const ROUNDS: usize = 20;
+    let root = root_job()?;
+    for _ in 0..ROUNDS {
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let below = job(j, u64::MAX, u64::MAX, u64::MAX)?;
+        // (the channel is installed on the upper job while the threads are spawned into the process of the lower one)
+        covered_job_round(j, below)?;
+        job_settled(below, R::Processes, 0)?;
+        sys::handle_close(below);
+        job_settled(j, R::Processes, 0)?;
+        sys::handle_close(j);
+    }
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// `covered_spawn_round` with the process in `below` and the channel on `j`.
+fn covered_job_round(j: u64, below: u64) -> Outcome {
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, below)?;
+    child_ready(p, mine)?;
+    covered_prepare(p)?;
+    let a = new_thread(covered_spawner, 0)?;
+    let b = new_thread(covered_spawner, 8)?;
+    COVER_GO.store(1, Ordering::SeqCst);
+    let ch = ok(sys::job_exception_channel(j), "the job's channel")?.a1 as u64;
+    for t in [a, b] {
+        wait_signal(t, sig::TERMINATED, SLOW_MS, "the spawner ended")?;
+        sys::handle_close(t);
+    }
+    covered_finish(p, mine, ch, 17)
+}
+
+/// OLF4 (P25): a `job_exception_channel` refused at the job's kernel-byte limit changes nothing: the use stays, no channel is left (the next install is
+/// not BAD_STATE), and the threads it had covered before the refusal are not held to it. The limit rises a little each try, so that the refusal comes at
+/// every point of the install; the try that succeeds gets every thread's fault.
+fn a_refused_job_channel_install_changes_nothing() -> Outcome {
+    const STEP: u64 = 64;
+    const TRIES: u64 = 2_000;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let below = job(j, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, below)?;
+    child_ready(p, mine)?;
+    covered_prepare(p)?;
+    let a = new_thread(covered_spawner, 0)?;
+    COVER_GO.store(1, Ordering::SeqCst);
+    wait_signal(a, sig::TERMINATED, SLOW_MS, "the spawner ended")?;
+    sys::handle_close(a);
+    let mut used = pin_kernel_bytes(j)?;
+    let objects = job_use(j, R::Objects)?.0;
+    let mut refused = 0u64;
+    let mut made = None;
+    let until = sys::clock_get() + SLOW_MS;
+    for k in 0..TRIES {
+        ensure!(sys::clock_get() < until, "out of time after {k} tries");
+        let limit = |kernel: u64| {
+            let mut l = [u64::MAX; 8];
+            l[6] = kernel;
+            sys::job_set_limits(j, &l)
+        };
+        ensure_eq!(st(limit(used + k * STEP)), Some(S::Ok), "set the limit");
+        let r = sys::job_exception_channel(j);
+        ensure_eq!(st(limit(u64::MAX)), Some(S::Ok), "lift the limit");
+        match st(r) {
+            Some(S::Ok) => {
+                made = Some(r.a1 as u64);
+                break;
+            }
+            Some(S::Quota) => {
+                refused += 1;
+                let now = job_use(j, R::KernelBytes)?.0;
+                ensure!(
+                    now <= used,
+                    "a refused install kept {} kernel bytes",
+                    now - used
+                );
+                used = now;
+                ensure_eq!(
+                    job_use(j, R::Objects)?.0,
+                    objects,
+                    "a refused install kept an object"
+                );
+            }
+            _ => return Err(detail_of("job_exception_channel", r)),
+        }
+    }
+    let ch = made.ok_or_else(|| detail("no limit was enough"))?;
+    ensure!(refused > 4, "only {refused} tries were refused");
+    covered_finish(p, mine, ch, 9)?;
+    job_settled(below, R::Processes, 0)?;
+    sys::handle_close(below);
+    job_settled(j, R::Processes, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// The stacks and the words `covered_spawner` needs for process `p`; `COVER_GO` is left down.
+fn covered_prepare(p: u64) -> Outcome {
+    COVER_PROC.store(p, Ordering::SeqCst);
+    COVER_ENTRY.store(child_entry(p)?, Ordering::SeqCst);
+    for s in &COVER_STACKS {
+        let v = vmo(4)?;
+        s.store(map_child_stack(p, v)? + 4 * 4096, Ordering::SeqCst);
+        sys::handle_close(v);
+    }
+    COVER_GO.store(0, Ordering::SeqCst);
+    Ok(())
+}
+
+/// The process's threads are told to fault, `n` faults are read from `ch`, the process ends and the handles go.
+fn covered_finish(p: u64, mine: u64, ch: u64, n: usize) -> Outcome {
+    ensure!(COVER_ERR.load(Ordering::SeqCst) == 0, "a spawn failed");
+    ensure_eq!(
+        st(sys::channel_write(
+            mine,
+            [1u8].as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "tell the threads to fault"
+    );
+    covered_faults(ch, n)?;
+    covered_end(p)?;
+    wait_ended(p, 2000)?;
+    for t in &COVER_THREADS {
+        sys::handle_close(t.swap(0, Ordering::SeqCst));
+    }
+    for h in [ch, mine, p] {
+        sys::handle_close(h);
     }
     Ok(())
 }
@@ -52262,6 +52373,14 @@ pub fn app_main() -> i32 {
         (
             "a_thread_spawned_during_a_process_channel_install_is_covered",
             a_thread_spawned_during_a_process_channel_install_is_covered,
+        ),
+        (
+            "a_thread_spawned_during_a_job_channel_install_is_covered",
+            a_thread_spawned_during_a_job_channel_install_is_covered,
+        ),
+        (
+            "a_refused_job_channel_install_changes_nothing",
+            a_refused_job_channel_install_changes_nothing,
         ),
         (
             "destruction_cleans_up_in_the_closer",

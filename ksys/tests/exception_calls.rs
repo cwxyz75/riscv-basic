@@ -1183,3 +1183,22 @@ fn a_thread_that_is_leaving_takes_no_register_write_from_before_its_copies_are_c
     assert!(found);
     assert_eq!(steps, 1);
 }
+
+#[test]
+fn a_second_job_install_while_one_runs_is_bad_state_and_a_refused_one_leaves_no_mark() {
+    let mut w = world();
+    let mut first = exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    assert!(matches!(
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)),
+        Err(Status::BadState)
+    ));
+    exception::install_refuse(&mut w.us, &mut w.jobs, &mut first);
+    // (while it is being undone the serial is still held)
+    assert!(matches!(
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)),
+        Err(Status::BadState)
+    ));
+    while exception::uncover_step(&mut w.us, &mut w.jobs, &mut first) {}
+    let ch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    assert!(ch != 0);
+}
