@@ -17263,14 +17263,44 @@ const CENSUS_MEMORY_WORKER: usize = rt::abi::syscall::LIMIT + 18;
 /// The pages of `refused_commit_helps_the_drain`'s VMOs: 32 MiB.
 const HELP_PAGES: u64 = 8192;
 
-/// One round of `refused_commit_helps_the_drain`: a job whose page limit is a 32 MiB VMO and a little, the VMO made in it and committed whole (so its close leaves
-/// it dying: its pages go back in batches), closed, and at once another of 32 MiB made in the job. With `hogs`, a thread at priority 20 spins on every hart (the
-/// memory worker, at 8, does not run but for its starvation lift) and this thread is at 30 meanwhile. Returns the create's status, the milliseconds it took and the
-/// units of the drain begun across it (`debug_stat` 377).
-fn drain_help_round(hogs: bool) -> Result<(Option<S>, u64, u64), Detail> {
+/// The pages of the region `refused_clone_helps_the_drain` clones with SNAPSHOT: 4 MiB, far more than the 64 pages of room its job has beside the dying VMO.
+/// The region's VMO is charged to the job too (a SNAPSHOT clone is of a VMO charged to the target's job, mapped by no process of another job).
+const HELP_CLONE_PAGES: u64 = 1024;
+
+/// One round of `refused_commit_helps_the_drain` (`clone` false) or `refused_clone_helps_the_drain` (`clone` true): a job whose page limit is a 32 MiB VMO and a
+/// little, the VMO made in it and committed whole (so its close leaves it dying: its pages go back in batches), closed, and at once either another of 32 MiB made
+/// in the job, or (`clone`) a region of 4 MiB of one process of the job cloned with SNAPSHOT into another (both, and the region's VMO, made before the VMO; the
+/// snapshot is charged its whole size to the job: what a `fork` right after a `munmap` does). With `hogs`, a thread at priority 20 spins on every hart (the memory worker, at 8, does
+/// not run but for its starvation lift) and this thread is at 30 meanwhile. Returns the call's status, the milliseconds it took and the units of the drain
+/// begun across it (`debug_stat` 377).
+fn drain_help_round(hogs: bool, clone: bool) -> Result<(Option<S>, u64, u64), Detail> {
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, HELP_PAGES + 64)?;
+    let extra = if clone { HELP_CLONE_PAGES } else { 0 };
+    let j = job(root, u64::MAX, u64::MAX, HELP_PAGES + extra + 64)?;
+    // (`clone`: the job's two processes, and the region of the first that the second gets a snapshot of; made before the VMO, so the job's room is the dying
+    // VMO's pages and its 64)
+    let mut procs = None;
+    let mut region = None;
     let r = (|| -> Result<(Option<S>, u64, u64), Detail> {
+        if clone {
+            let source = proc_create_in(j)?;
+            procs = Some((source, 0));
+            procs = Some((source, proc_create_in(j)?));
+            let src = ok(
+                sys::vmo_create_in(HELP_CLONE_PAGES, j),
+                "the region's VMO, in the job",
+            )?
+            .a1 as u64;
+            region = Some((src, 0));
+            let at = map_anywhere(
+                source,
+                src,
+                HELP_CLONE_PAGES * 4096,
+                PF_R | PF_W,
+                "the region to clone",
+            )?;
+            region = Some((src, at));
+        }
         let v = ok(
             sys::vmo_create_in(HELP_PAGES, j),
             "a 32 MiB VMO at the job's quota",
@@ -17308,7 +17338,12 @@ fn drain_help_round(hogs: bool) -> Result<(Option<S>, u64, u64), Detail> {
         let units0 = sys::debug_stat(377);
         sys::handle_close(v);
         let t0 = sys::clock_get();
-        let w = sys::vmo_create_in(HELP_PAGES, j);
+        let w = match (procs, region) {
+            (Some((source, target)), Some((_, at))) => {
+                sys::process_clone_region(source, target, at, rt::abi::clone_mode::SNAPSHOT)
+            }
+            _ => sys::vmo_create_in(HELP_PAGES, j),
+        };
         let took = sys::clock_get() - t0;
         let units = sys::debug_stat(377).wrapping_sub(units0);
         if hogs {
@@ -17320,11 +17355,22 @@ fn drain_help_round(hogs: bool) -> Result<(Option<S>, u64, u64), Detail> {
             }
             let _ = sys::thread_set_sched(0, 10, 0);
         }
-        if st(w) == Some(S::Ok) {
+        if st(w) == Some(S::Ok) && !clone {
             sys::handle_close(w.a1 as u64);
         }
         Ok((st(w), took, units))
     })();
+    if let Some((source, target)) = procs {
+        for p in [source, target] {
+            if p != 0 {
+                sys::process_kill(p, -1);
+                sys::handle_close(p);
+            }
+        }
+    }
+    if let Some((src, _)) = region {
+        sys::handle_close(src);
+    }
     sys::handle_close(j);
     r
 }
@@ -17336,7 +17382,7 @@ fn drain_help_round(hogs: bool) -> Result<(Option<S>, u64, u64), Detail> {
 /// helper ran the units itself and waited for no preempted worker). Negative control: a kernel built with `fault-omm4-no-help` answers QUOTA.
 fn refused_commit_helps_the_drain() -> Outcome {
     for hogs in [false, true] {
-        let (status, took, units) = drain_help_round(hogs)?;
+        let (status, took, units) = drain_help_round(hogs, false)?;
         println!(
             "refused_commit_helps_the_drain: hogs {hogs}: the create answered {status:?} after {took} ms, {units} units of the drain begun meanwhile"
         );
@@ -17346,6 +17392,27 @@ fn refused_commit_helps_the_drain() -> Outcome {
             "the create of 32 MiB right after the close of 32 MiB at the job's quota (hogs: {hogs})"
         );
         ensure!(took < 2000, "the create took {took} ms (hogs: {hogs})");
+    }
+    Ok(())
+}
+
+/// OMM4 (ODV1 1.4 exception 2), red smoke 48930398038 (the ctest `fork limit`: a `fork` right after the `munmap` of 1,300 pages was refused): the help is not
+/// only the commits' and the creating calls'. A `process_clone_region` with SNAPSHOT from one process of a job to another, charged its 4 MiB to the job, whose
+/// room is a 32 MiB VMO closed just before (dying, its pages not yet back) and 64 pages, succeeds: its refusal ran the drain and the call was made again. With and without a thread at priority 20 on
+/// every hart (the memory worker at 8 does not run; this thread at 30), within 2 s. Mutation check: with `process_clone_region` taken out of
+/// `room_refusal_helps`'s list (`kernel/src/user/trap.rs`) it answers QUOTA.
+fn refused_clone_helps_the_drain() -> Outcome {
+    for hogs in [false, true] {
+        let (status, took, units) = drain_help_round(hogs, true)?;
+        println!(
+            "refused_clone_helps_the_drain: hogs {hogs}: the SNAPSHOT clone answered {status:?} after {took} ms, {units} units of the drain begun meanwhile"
+        );
+        ensure_eq!(
+            status,
+            Some(S::Ok),
+            "the SNAPSHOT clone of 4 MiB right after the close of 32 MiB at the job's quota (hogs: {hogs})"
+        );
+        ensure!(took < 2000, "the clone took {took} ms (hogs: {hogs})");
     }
     Ok(())
 }
@@ -50481,6 +50548,7 @@ pub fn app_main() -> i32 {
             pager_death_runs_off_the_call_tail,
         ),
         ("refused_commit_helps_the_drain", refused_commit_helps_the_drain),
+        ("refused_clone_helps_the_drain", refused_clone_helps_the_drain),
         ("close_returns_before_the_drain", close_returns_before_the_drain),
         ("notices_run_off_the_call_tail", notices_run_off_the_call_tail),
         ("passes_take_no_obj0", passes_take_no_obj0),
