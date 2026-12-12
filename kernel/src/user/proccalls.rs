@@ -36,6 +36,21 @@ pub(super) fn route(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
         nr::PROCESS_SUSPEND => stop(cx, a, true),
         nr::PROCESS_RESUME => stop(cx, a, false),
         nr::THREAD_SPAWN => thread_spawn_call(cx, a),
+        nr::OBJECT_GET_INFO
+            if matches!(a[1], abi::info::PROCESS | abi::info::THREAD)
+                || (a[1] == abi::info::NAME && trap::names_a_process(a[0])) =>
+        {
+            table_call(cx, n, a)
+        }
+        nr::OBJECT_SET_NAME if trap::names_a_process(a[0]) => table_call(cx, n, a),
+        _ => return route_admin(cx, n, a),
+    })
+}
+
+/// `route`'s calls on exceptions, scheduling limits, jobs and harts (OLF4; a frame of its own: KT13).
+#[inline(never)]
+fn route_admin(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
+    Some(match n {
         nr::PROCESS_EXCEPTION_CHANNEL => {
             exception_channel(cx, ksys::exception::Target::Process(a[0]))
         }
@@ -44,13 +59,7 @@ pub(super) fn route(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
         nr::THREAD_SET_SCHED => jobcalls::thread_set_sched(cx, a),
         nr::JOB_SET_SCHED => jobcalls::job_set_sched(cx, a),
         nr::JOB_KILL => jobcalls::job_kill(cx, a),
-        nr::OBJECT_GET_INFO
-            if matches!(a[1], abi::info::PROCESS | abi::info::THREAD)
-                || (a[1] == abi::info::NAME && trap::names_a_process(a[0])) =>
-        {
-            table_call(cx, n, a)
-        }
-        nr::OBJECT_SET_NAME if trap::names_a_process(a[0]) => table_call(cx, n, a),
+        nr::HART_SET_ONLINE | nr::HART_INFO | nr::SYSTEM_SUSPEND => jobcalls::hart_call(cx, n, a),
         _ => return None,
     })
 }

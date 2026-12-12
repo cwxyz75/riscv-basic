@@ -2,6 +2,7 @@
 //! a time with a preemption point between two.
 
 use super::call::CallCx;
+use super::calls::bad;
 use super::proccalls::pinned;
 use super::*;
 use abi::status::Status;
@@ -143,4 +144,35 @@ pub(super) fn job_kill(cx: &mut CallCx, a: [u64; 6]) -> Reply {
         request_kill(me, code);
     }
     Ok((None, None))
+}
+
+/// `hart_set_online(resource, index, online)`, `hart_info(resource, index)` (PM1) and `system_suspend(resource)`: the resource is looked up with no
+/// lock, and no lock is held while the call waits for the hart (its displaced threads need their run queues).
+#[inline(never)]
+pub(super) fn hart_call(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Reply {
+    let me = cx.pid;
+    pinned(|| -> Result<(), Status> {
+        let shared = shared();
+        let p = shared.procs.get(&me).ok_or(Status::BadState)?;
+        ipc::resource_of(&shared.reg, &p.handles, Handle(a[0]))?;
+        Ok(())
+    })
+    .map_err(|e| (e, None, None))?;
+    if n == nr::SYSTEM_SUSPEND {
+        // (PM3: with no system-suspend extension nothing is done; with it, the kernel still cannot stop its harts for the firmware, T229)
+        return bad(Status::NotSupported);
+    }
+    if n == nr::HART_INFO {
+        return match thread::hart_state_of(a[1]) {
+            Some(st) => Ok((Some(st), None)),
+            None => bad(Status::InvalidArgs),
+        };
+    }
+    if a[2] > 1 {
+        return bad(Status::InvalidArgs);
+    }
+    match thread::hart_set_online(a[1], a[2] == 1) {
+        Ok(()) => Ok((None, None)),
+        Err(e) => bad(e),
+    }
 }

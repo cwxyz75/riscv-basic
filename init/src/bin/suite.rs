@@ -1019,7 +1019,7 @@ extern "C" fn registry_second(arg: usize) -> ! {
 /// of the last handle of a pager's channel end. Counted with `debug_stat` 351 read before and after, over 100 rounds, a second thread making the same calls on another hart
 /// and ORG5's `census_noise()` beside them (the work that lands on whichever call is current has paths of its own): the `OBJ0` cell of each of those paths does not rise
 /// (the least of up to three windows, as `incidental_work_has_its_own_paths`: a window may meet a take that is the call's own fall-back). Fails before ORG4 on every one.
-/// Negative control: one converted call routed back through `object_call`'s section (the kernel feature `fault-registry-section`) fails it. Skipped, with a line, on a
+/// Negative control: one converted call made to take the object lock again (the kernel feature `fault-registry-section`) fails it. Skipped, with a line, on a
 /// kernel whose census is off.
 fn registry_calls_take_no_global_lock() -> Outcome {
     const ROUNDS: usize = 100;

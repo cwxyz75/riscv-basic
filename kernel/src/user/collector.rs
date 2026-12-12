@@ -291,7 +291,7 @@ pub(super) fn triggers(n: usize, creating: bool, status: Option<abi::status::Sta
     wake | ask.wake | ask.lift
 }
 
-/// The refusal trigger for the calls that run in a section of their own (`process_create`, `thread_spawn` and the blocks of a LARGE `vmo_create`: not `dispatch`'s):
+/// The refusal trigger for the calls that run in a section of their own (`process_create`, `thread_spawn` and the blocks of a LARGE `vmo_create`: not `dispatch_view`'s):
 /// called with the status the call is answering. Returns whether the caller wakes the collector.
 pub(super) fn refused_in_section(n: usize, status: Option<abi::status::Status>) -> bool {
     triggers(n, false, status)
