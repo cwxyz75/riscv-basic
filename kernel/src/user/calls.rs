@@ -1575,12 +1575,6 @@ pub(super) fn process_kill(a: [u64; 6]) -> Reply {
     Ok((None, None))
 }
 
-/// The job of user thread `tid`, from the state the caller holds (`fp::write_fp` charges the register state to it and must not open the state again).
-fn job_of(s: &UserState, tid: kcore::sched::Tid) -> Option<kcore::job::JobId> {
-    let pid = s.pid_of(tid)?;
-    Some(s.procs.get(&pid)?.job)
-}
-
 /// The caller of a pager or swap call as `ksys::pager` reads it (OMM3): the registry, the caller's table (looked up with no lock) and the other processes' headers.
 fn pager_caller<'a>(
     objs: &'a ipc::Kobjs<'_>,
@@ -1815,36 +1809,33 @@ pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
 /// The user registers of a stopped thread, in the GENERAL layout, into `out`: its starting image if it has not run, else its saved frame. False when
 /// there is neither. (Written in place: a register image is a quarter of a KiB, and a frame holds one copy of it, not one per path: KT13.)
 #[inline(never)]
-fn general_into(
-    s: &UserState,
-    tid: Tid,
-    frame: Option<*mut crate::trap::TrapFrame>,
-    out: &mut [u64; 32],
-) -> bool {
+fn general_into(tid: Tid, frame: Option<*mut crate::trap::TrapFrame>, out: &mut [u64; 32]) -> bool {
     // (the starting image, or a write the thread has not applied yet, which is what it will have; else the saved frame: all read under the thread's lock,
     // with "stopped" checked again in the same hold, so a resume (which takes that lock) cannot land between the check and the read, TTB3)
-    s.with_thread(tid, |t| {
-        if let Some(image) = t.initial_regs.as_deref() {
-            *out = *image;
-            return true;
-        }
-        if let Some(g) = t.pending_regs().and_then(|p| p.general.as_ref()) {
-            *out = *g;
-            return true;
-        }
-        let Some(frame) = frame else {
-            return false;
-        };
-        if !t.suspend().is_some_and(|s| s.stopped()) {
-            return false;
-        }
-        // SAFETY: the thread is stopped in the kernel after a trap from user mode (checked above, under its lock), so the frame at the top of its kernel stack
-        // is its saved registers and is mapped. A thread whose wait just ended writes its reply before it parks, so a read in that window can see old and new
-        // register values mixed (T241, part 2: not corruption).
-        *out = unsafe { (*frame).general() };
-        true
-    })
-    .unwrap_or(false)
+    super::shared()
+        .with_thread(tid, |t| {
+            if let Some(image) = t.initial_regs.as_deref() {
+                *out = *image;
+                return true;
+            }
+            if let Some(g) = t.pending_regs().and_then(|p| p.general.as_ref()) {
+                *out = *g;
+                return true;
+            }
+            let Some(frame) = frame else {
+                return false;
+            };
+            if !t.suspend().is_some_and(|s| s.stopped()) {
+                return false;
+            }
+            // SAFETY: the thread is stopped in the kernel after a trap from user mode (checked above, under its lock), so the frame at the top of its kernel stack
+            // is its saved registers, and it is mapped for the whole hold: `with_thread` answers only for a thread that has not ended, and a thread ends (under
+            // this lock) before its stack is freed. The hold keeps the thread in its stop: a resume takes the same lock. A thread whose wait just ended writes
+            // its reply before it parks, so a read in that window can see old and new register values mixed (T241, part 2: not corruption).
+            *out = unsafe { (*frame).general() };
+            true
+        })
+        .unwrap_or(false)
 }
 
 /// `thread_read_state(thread, kind, buffer, length)` and `thread_write_state(...)` (EX1): the registers of a thread that has stopped. The
@@ -1868,17 +1859,31 @@ pub(super) fn thread_state_call(a: [u64; 6], write: bool) -> Reply {
     if len != want {
         return bad(Status::InvalidArgs);
     }
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (tid, _) = ksys::thread_state_target(s, me, thread::current(), a[0], write)
-            .map_err(|e| (e, None, None))?;
-        // (before the memory locks: the frame lookup takes the big lock, which must not be taken under a later lock)
-        let frame_ptr = thread::user_frame_ptr(tid);
-        if write {
-            state_write(s, me, tid, kind, buf, len as usize, frame_ptr)
-        } else {
-            state_read(s, me, tid, kind, buf, frame_ptr)
-        }
+    // (no `OBJ0`, OLF2: the target is resolved with no lock, its registers are read and written under its own `THREAD`, and the user buffer is copied
+    // under the caller's `AS` with no thread lock held)
+    let Some(me) = super::own_pid() else {
+        return bad(Status::BadState);
+    };
+    let target = state_target(me, a[0], write);
+    let tid = match target {
+        Ok(tid) => tid,
+        Err(e) => return bad(e),
+    };
+    if write {
+        state_write(me, tid, kind, buf, len as usize)
+    } else {
+        state_read(me, tid, kind, buf)
+    }
+}
+
+/// The thread a state call may act on (`ksys::thread_state_target`), in an epoch read section with interrupts off (the caller's process and table, and
+/// the target's record). A frame of its own (KT13).
+#[inline(never)]
+fn state_target(me: u64, h: u64, write: bool) -> Result<Tid, Status> {
+    irq::off(|| {
+        let _pin = klock::kdomain::pin();
+        ksys::thread_state_target(super::shared(), me, thread::current(), h, write)
+            .map(|(tid, _)| tid)
     })
 }
 
@@ -1911,19 +1916,10 @@ fn words_to_bytes(words: &[u64]) -> Result<alloc::vec::Vec<u8>, Status> {
 }
 
 #[inline(never)]
-fn state_write(
-    s: &mut UserState,
-    me: u64,
-    tid: Tid,
-    kind: u64,
-    buf: u64,
-    len: usize,
-    frame_ptr: Option<*mut crate::trap::TrapFrame>,
-) -> Reply {
+fn state_write(me: u64, tid: Tid, kind: u64, buf: u64, len: usize) -> Reply {
     use abi::thread_state as ts;
-    let _ = frame_ptr;
-    // (the memory locks are held for the copy only: writing FP or vector state charges the job, which takes them itself)
-    let data = match copy_state_in(s, me, buf, len) {
+    // (the memory locks are held for the copy only: writing FP or vector state charges the job)
+    let data = match copy_state_in(me, buf, len) {
         Ok(data) => data,
         Err(e) => return bad(e),
     };
@@ -1931,12 +1927,11 @@ fn state_write(
     // A thread that has not run is written through its starting image. One that has is parked at the return to user mode holding a `&mut` to its
     // own frame, so nobody else writes the frame: the write is left for it (`pending_regs`) and it applies it itself when it wakes.
     // (P16, TTB3: the check that the thread is stopped and parked, the write, and the flag are one hold of the target's lock: `thread_resume` and the thread's own
-    // unpark take the same lock, so the thread cannot run between them. The job that pays for FP and vector state is looked up before, with the object lock)
-    let job = job_of(s, tid);
+    // unpark take the same lock, so the thread cannot run between them. The job that pays for FP and vector state is looked up before)
     let r = match kind {
-        ts::GENERAL => write_general(s, tid, &data),
-        ts::FP => write_fp_state(s, tid, job, &data),
-        _ => write_vec_state(s, tid, job, &data),
+        ts::GENERAL => write_general(tid, &data),
+        ts::FP => write_fp_state(tid, job_of(tid), &data),
+        _ => write_vec_state(tid, job_of(tid), &data),
     };
     match r {
         Ok(()) => Ok((None, None)),
@@ -1944,15 +1939,16 @@ fn state_write(
     }
 }
 
+/// The job of user thread `tid` (who pays for register state written to it), found with no lock.
+fn job_of(tid: Tid) -> Option<kcore::job::JobId> {
+    let pid = super::shared().pid_of(tid)?;
+    super::with_process(pid, |p| p.job)
+}
+
 /// The bytes of `thread_write_state` copied from the caller's buffer, under its address-space lock and the memory locks.
 #[inline(never)]
-fn copy_state_in(
-    s: &mut UserState,
-    me: u64,
-    buf: u64,
-    len: usize,
-) -> Result<alloc::vec::Vec<u8>, Status> {
-    let mut own = AsLocks::one(s, me);
+fn copy_state_in(me: u64, buf: u64, len: usize) -> Result<alloc::vec::Vec<u8>, Status> {
+    let mut own = AsLocks::one(super::shared(), me);
     if !own.holds(me) {
         return Err(Status::BadState);
     }
@@ -1960,9 +1956,10 @@ fn copy_state_in(
     kcore::usercopy::copy_from_user_in(&mut *own, &mut mem, buf, len)
 }
 
-/// The write's check (P16): the target is stopped and parked at the return to user mode, under its lock.
+/// The write's check (P16): the target is stopped and parked at the return to user mode, and is not on its way out (a killed thread's marks stay up
+/// while it leaves), under its lock.
 fn writable(t: &ksys::Locked<'_>) -> Result<(), Status> {
-    if t.suspend().is_some_and(|s| s.stopped() && s.parked()) {
+    if !t.regs_gone && t.suspend().is_some_and(|s| s.stopped() && s.parked()) {
         Ok(())
     } else {
         Err(Status::BadState)
@@ -1972,7 +1969,7 @@ fn writable(t: &ksys::Locked<'_>) -> Result<(), Status> {
 /// A GENERAL write: into the starting image of a thread that has not run, else left for the thread to apply (`pending_regs`).
 /// (the words are decoded where they go, not into a copy on the stack first: KT13)
 #[inline(never)]
-fn write_general(s: &UserState, tid: Tid, data: &[u8]) -> Result<(), Status> {
+fn write_general(tid: Tid, data: &[u8]) -> Result<(), Status> {
     // the pc (word 31) is a user address, on a 2-byte boundary
     let pc = data
         .get(31 * 8..32 * 8)
@@ -1981,120 +1978,136 @@ fn write_general(s: &UserState, tid: Tid, data: &[u8]) -> Result<(), Status> {
     if !(abi::user::BASE..abi::user::TOP).contains(&pc) || pc & 1 != 0 {
         return Err(Status::InvalidArgs);
     }
-    s.with_thread(tid, |t| {
-        writable(t)?;
-        if let Some(image) = t.initial_regs.as_deref_mut() {
-            le_into(data, image);
-        } else {
-            // (the record is made at an R point: no room is NO_MEMORY, with nothing written)
-            let p = t.pending_regs_entry()?;
-            le_into(data, p.general.insert([0; 32]));
-        }
-        Ok(())
-    })
-    .unwrap_or(Err(Status::BadState))
+    super::shared()
+        .with_thread(tid, |t| {
+            writable(t)?;
+            if let Some(image) = t.initial_regs.as_deref_mut() {
+                le_into(data, image);
+            } else {
+                // (the record is made at an R point: no room is NO_MEMORY, with nothing written)
+                let p = t.pending_regs_entry()?;
+                le_into(data, p.general.insert([0; 32]));
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(Status::BadState))
 }
 
-/// An FP write (the record of a thread that ran is made first, at an R point). `FP.*` keeps the object lock until OLF2, taken before the thread's lock.
+/// An FP write (the record of a thread that ran is made first, at an R point), all under the target's lock.
 #[inline(never)]
-fn write_fp_state(
-    s: &UserState,
-    tid: Tid,
-    job: Option<kcore::job::JobId>,
-    data: &[u8],
-) -> Result<(), Status> {
+fn write_fp_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Result<(), Status> {
     let g: [u64; 33] = le_array(data);
-    s.with_thread(tid, |t| {
-        writable(t)?;
-        let ran = t.initial_regs.is_none();
-        if ran {
-            t.pending_regs_entry()?;
-        }
-        if !crate::fp::write_fp(tid, job, &g) {
-            return Err(Status::Quota);
-        }
-        if ran {
-            if let Ok(p) = t.pending_regs_entry() {
-                p.fp = true;
+    super::shared()
+        .with_thread(tid, |t| {
+            writable(t)?;
+            let ran = t.initial_regs.is_none();
+            if ran {
+                t.pending_regs_entry()?;
             }
-        }
-        Ok(())
-    })
-    .unwrap_or(Err(Status::BadState))
+            if !crate::fp::write_fp(t, tid, job, &g) {
+                return Err(Status::Quota);
+            }
+            if ran {
+                if let Ok(p) = t.pending_regs_entry() {
+                    p.fp = true;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(Status::BadState))
 }
 
-/// A VECTOR write (as `write_fp_state`).
+/// A VECTOR write (as `write_fp_state`; the registers are made before the lock).
 #[inline(never)]
-fn write_vec_state(
-    s: &UserState,
-    tid: Tid,
-    job: Option<kcore::job::JobId>,
-    data: &[u8],
-) -> Result<(), Status> {
-    s.with_thread(tid, |t| {
-        writable(t)?;
-        let ran = t.initial_regs.is_none();
-        if ran {
-            t.pending_regs_entry()?;
-        }
-        if !crate::fp::write_vec(tid, job, data) {
-            return Err(Status::Quota);
-        }
-        if ran {
-            if let Ok(p) = t.pending_regs_entry() {
-                p.vec = true;
+fn write_vec_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Result<(), Status> {
+    let regs = crate::fp::vec_regs(data).ok_or(Status::Quota)?;
+    super::shared()
+        .with_thread(tid, |t| {
+            writable(t)?;
+            let ran = t.initial_regs.is_none();
+            if ran {
+                t.pending_regs_entry()?;
             }
-        }
-        Ok(())
-    })
-    .unwrap_or(Err(Status::BadState))
+            if !crate::fp::write_vec(t, tid, job, regs) {
+                return Err(Status::Quota);
+            }
+            if ran {
+                if let Ok(p) = t.pending_regs_entry() {
+                    p.vec = true;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(Status::BadState))
 }
 
 #[inline(never)]
-fn state_read(
-    s: &mut UserState,
-    me: u64,
-    tid: Tid,
-    kind: u64,
-    buf: u64,
-    frame_ptr: Option<*mut crate::trap::TrapFrame>,
-) -> Reply {
+fn state_read(me: u64, tid: Tid, kind: u64, buf: u64) -> Reply {
     use abi::thread_state as ts;
     let bytes = match kind {
-        ts::GENERAL => general_bytes(s, tid, frame_ptr),
+        ts::GENERAL => general_bytes(tid),
         ts::FP => fp_bytes(tid),
-        _ => crate::fp::read_vec(tid).ok_or(Status::NoMemory),
+        _ => vec_bytes(tid),
     };
     match bytes {
-        Ok(bytes) => copy_state_out(s, me, buf, &bytes),
+        Ok(bytes) => copy_state_out(me, buf, &bytes),
         Err(e) => bad(e),
     }
 }
 
 /// A stopped thread's GENERAL registers as the layout's bytes.
 #[inline(never)]
-fn general_bytes(
-    s: &UserState,
-    tid: Tid,
-    frame_ptr: Option<*mut crate::trap::TrapFrame>,
-) -> Result<alloc::vec::Vec<u8>, Status> {
+fn general_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
     let mut g = [0u64; 32];
-    if !general_into(s, tid, frame_ptr, &mut g) {
+    // (looked up before the thread's lock; the frame is read only while that lock shows a live, stopped thread: a thread that ends takes it first, so its
+    // stack is there)
+    if !general_into(tid, thread::user_frame_ptr(tid), &mut g) {
         return Err(Status::BadState);
     }
     words_to_bytes(&g)
 }
 
-/// A thread's FP registers as the layout's bytes.
+/// A read's check: the target is still stopped, under its lock.
+fn readable(t: &ksys::Locked<'_>) -> Result<(), Status> {
+    if !t.regs_gone && t.suspend().is_some_and(|s| s.stopped()) {
+        Ok(())
+    } else {
+        Err(Status::BadState)
+    }
+}
+
+/// A thread's FP registers as the layout's bytes (the room for them is made before the thread's lock is taken).
 #[inline(never)]
 fn fp_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
-    words_to_bytes(&crate::fp::read_fp(tid))
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(crate::fp::FP_STATE_LEN)
+        .map_err(|_| Status::NoMemory)?;
+    super::shared()
+        .with_thread(tid, |t| {
+            readable(t).map(|()| crate::fp::read_fp(t, &mut out))
+        })
+        .unwrap_or(Err(Status::BadState))?;
+    Ok(out)
+}
+
+/// A thread's vector registers as the layout's bytes (the room for them is made before the thread's lock is taken).
+#[inline(never)]
+fn vec_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(crate::fp::vec_state_len())
+        .map_err(|_| Status::NoMemory)?;
+    super::shared()
+        .with_thread(tid, |t| {
+            readable(t).map(|()| crate::fp::read_vec(t, &mut out))
+        })
+        .unwrap_or(Err(Status::BadState))?;
+    Ok(out)
 }
 
 /// The bytes of `thread_read_state` copied to the caller's buffer, under its address-space lock and the memory locks.
 #[inline(never)]
-fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
-    let mut own = AsLocks::one(s, me);
+fn copy_state_out(me: u64, buf: u64, bytes: &[u8]) -> Reply {
+    let mut own = AsLocks::one(super::shared(), me);
     if !own.holds(me) {
         return Err((Status::BadState, None, None));
     }

@@ -62,7 +62,7 @@ fn run_model(seed: u64, harts: usize, threads: usize, steps: usize) -> (u32, u32
 /// `run_model` with the token counter started at `first` (CNT1: a run from near `u64::MAX` crosses the counter's end).
 fn run_model_from(seed: u64, harts: usize, threads: usize, steps: usize, first: u64) -> (u32, u32) {
     let mut rng = Rng(seed);
-    let mut tokens = Tokens::starting_at(first);
+    let tokens = Tokens::starting_at(first);
     let mut units: Vec<Unit> = (0..harts).map(|_| Unit::new(&mut rng)).collect();
     let mut hs: Vec<FpHart> = (0..harts).map(|_| FpHart::new()).collect();
     let mut ts: Vec<FpThread> = (0..threads).map(|_| FpThread::new()).collect();
@@ -90,8 +90,8 @@ fn run_model_from(seed: u64, harts: usize, threads: usize, steps: usize, first: 
         let mut dirty = false;
         // ... first use: an illegal-instruction trap enables it (from zeros), then it retries
         if want[t].is_none() && rng.below(3) == 0 {
-            assert!(ts[t].enable(&mut tokens));
-            assert!(!ts[t].enable(&mut tokens), "a second enable is refused");
+            assert!(ts[t].enable(&tokens));
+            assert!(!ts[t].enable(&tokens), "a second enable is refused");
             want[t] = Some(FpRegs::ZERO);
             let fs = hs[h].return_to_user(&ts[t], &mut units[h]);
             assert_eq!(fs, Fs::Clean);
@@ -119,7 +119,7 @@ fn run_model_from(seed: u64, harts: usize, threads: usize, steps: usize, first: 
             }
         }
         // the trap back into the kernel
-        assert!(hs[h].trap_entry(&mut ts[t], dirty, &mut tokens, &mut units[h]));
+        assert!(hs[h].trap_entry(&mut ts[t], dirty, &tokens, &mut units[h]));
         if let Some(w) = &want[t] {
             assert_eq!(
                 ts[t].regs().unwrap(),
@@ -152,14 +152,14 @@ fn threads_keep_their_own_state_across_the_end_of_the_token_counter() {
         run_model_from(seed * 7919, 1, 3, 400, u64::MAX - 3);
         run_model_from(seed * 104729, 4, 6, 600, u64::MAX - 3);
     }
-    let mut t = Tokens::starting_at(u64::MAX - 1);
+    let t = Tokens::starting_at(u64::MAX - 1);
     let mut th = FpThread::new();
     assert!(!t.exhausted());
-    th.enable(&mut t);
+    th.enable(&t);
     assert_eq!(th.token(), Some(u64::MAX), "the last value is issued once");
     assert!(t.exhausted());
     let mut th2 = FpThread::new();
-    th2.enable(&mut t);
+    th2.enable(&t);
     assert_eq!(th2.token(), Some(kcore::fp::NO_TOKEN), "then no token");
     let mut rng = Rng(3);
     let mut unit = Unit::new(&mut rng);
@@ -177,20 +177,20 @@ fn threads_keep_their_own_state_across_the_end_of_the_token_counter() {
 #[test]
 fn a_hart_that_already_holds_the_state_does_not_reload_it() {
     let mut rng = Rng(5);
-    let mut tokens = Tokens::new();
+    let tokens = Tokens::new();
     let mut unit = Unit::new(&mut rng);
     let mut hart = FpHart::new();
     let mut t = FpThread::new();
-    t.enable(&mut tokens);
+    t.enable(&tokens);
     assert_eq!(hart.return_to_user(&t, &mut unit), Fs::Clean);
     assert_eq!(unit.loads, 1);
     // a syscall and back with no FP use: nothing to save, nothing to load
-    assert!(hart.trap_entry(&mut t, false, &mut tokens, &mut unit));
+    assert!(hart.trap_entry(&mut t, false, &tokens, &mut unit));
     assert_eq!(hart.return_to_user(&t, &mut unit), Fs::Clean);
     assert_eq!((unit.loads, unit.saves), (1, 0));
     // after it dirtied the registers: one save, and still no reload
     unit.regs.f[3] = 42;
-    assert!(hart.trap_entry(&mut t, true, &mut tokens, &mut unit));
+    assert!(hart.trap_entry(&mut t, true, &tokens, &mut unit));
     assert_eq!(hart.return_to_user(&t, &mut unit), Fs::Clean);
     assert_eq!((unit.loads, unit.saves), (1, 1));
     assert_eq!(t.regs().unwrap().f[3], 42);
@@ -199,29 +199,29 @@ fn a_hart_that_already_holds_the_state_does_not_reload_it() {
 #[test]
 fn dirty_state_for_a_thread_that_never_enabled_fp_is_a_bug_and_is_reported() {
     let mut rng = Rng(9);
-    let mut tokens = Tokens::new();
+    let tokens = Tokens::new();
     let mut unit = Unit::new(&mut rng);
     let mut hart = FpHart::new();
     let mut t = FpThread::new();
-    assert!(!hart.trap_entry(&mut t, true, &mut tokens, &mut unit));
+    assert!(!hart.trap_entry(&mut t, true, &tokens, &mut unit));
 }
 
 #[test]
 fn a_stale_hart_reloads_after_the_thread_ran_elsewhere() {
     let mut rng = Rng(11);
-    let mut tokens = Tokens::new();
+    let tokens = Tokens::new();
     let mut a = Unit::new(&mut rng);
     let mut b = Unit::new(&mut rng);
     let (mut ha, mut hb) = (FpHart::new(), FpHart::new());
     let mut t = FpThread::new();
-    t.enable(&mut tokens);
+    t.enable(&tokens);
     ha.return_to_user(&t, &mut a);
     a.regs.f[0] = 1;
-    ha.trap_entry(&mut t, true, &mut tokens, &mut a);
+    ha.trap_entry(&mut t, true, &tokens, &mut a);
     // the thread moves to hart B and changes its state there
     hb.return_to_user(&t, &mut b);
     b.regs.f[0] = 2;
-    hb.trap_entry(&mut t, true, &mut tokens, &mut b);
+    hb.trap_entry(&mut t, true, &tokens, &mut b);
     // back on hart A, whose registers still hold the old value: it must reload
     ha.return_to_user(&t, &mut a);
     assert_eq!(a.regs.f[0], 2);

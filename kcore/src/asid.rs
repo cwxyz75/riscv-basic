@@ -150,7 +150,7 @@ impl HartGen {
 
 // ---- the ASIDs an address space may be cached under (T312, T205 item 3) ----
 
-use crate::sync::{fence, AtomicU64, Ordering};
+use crate::sync::{fence, AtomicBool, AtomicU64, Ordering};
 
 /// How many old ASIDs a space remembers besides its current one; one more than that and the set says "overflow" (a flush of it is the whole TLB).
 pub const OLD_SLOTS: usize = 3;
@@ -225,19 +225,20 @@ impl AsidSnapshot {
 /// Normally the set is one ASID; after a refresh it is two, until every hart that ran the space has flushed since (the old one is then dead, and
 /// [`AsidSet::prune`] drops it). It remembers at most [`SET_MAX`]; more is an overflow, which a flush answers with the whole TLB.
 ///
-/// The protocol is `ranon`'s (a store-buffering shape): the installing hart calls [`AsidSet::note`] **before** it writes `satp` with the space's tag,
-/// and the unmapper reads [`AsidSet::snapshot_after_change`] **after** it changed the table. Writers (`note`, `prune`) are serialised by the caller (the
-/// object lock: the tag is changed there); readers need no lock.
+/// The protocol is `ranon`'s (a store-buffering shape): the installing hart puts itself in the space's `ran_on`, then calls [`AsidSet::note`] **before** it
+/// writes `satp` with the space's tag, and the unmapper reads [`AsidSet::snapshot_after_change`] **after** it changed the table. Readers need no lock. Writers
+/// ([`AsidSet::note`] with a tag the set does not hold as its current one, and [`AsidSet::prune`]) are several harts at once (OLF2: a return to user mode
+/// holds no lock), and go one at a time by the set's own `writing` bit: held with interrupts off, for a few stores, with nothing taken under it.
 #[derive(Debug)]
 pub struct AsidSet {
-    /// The space's current ASID (0: none yet).
+    /// The space's current tag (`AsTag::to_word`: generation and ASID; 0: none yet).
     cur: AtomicU64,
-    /// The generation `cur` was handed out in.
-    cur_gen: AtomicU64,
     /// The old ASIDs, 16 bits each (0: empty), and the overflow bit.
     old: AtomicU64,
     /// The newest generation any old ASID belongs to: they are all dead once every hart that ran the space has flushed since then.
     old_gen: AtomicU64,
+    /// A writer is changing the set.
+    writing: AtomicBool,
 }
 
 impl Default for AsidSet {
@@ -251,42 +252,65 @@ impl AsidSet {
     pub fn new() -> AsidSet {
         AsidSet {
             cur: AtomicU64::new(0),
-            cur_gen: AtomicU64::new(0),
             old: AtomicU64::new(0),
             old_gen: AtomicU64::new(0),
+            writing: AtomicBool::new(false),
         }
     }
 
-    /// The space's tag is about to be installed on some hart (before its `satp` write). A tag whose ASID is the current one changes nothing but the
-    /// generation recorded; a new ASID pushes the current one onto the old ones first, so that a reader never sees a set without the ASID a hart
-    /// may still run under (it reads the current one first, then the old ones; this writes the old ones first).
+    /// The space's tag is about to be installed on some hart (before its `satp` write; the hart is in `ran_on` already). A tag the set holds as its current
+    /// one, of this generation or a later one, changes nothing; anything else becomes the current one, the one before it going onto the old ones first,
+    /// so that a reader never sees a set without the ASID a hart may still run under (it reads the current one first, then the old ones; this writes the
+    /// old ones first).
     pub fn note(&self, tag: AsTag) {
-        let cur = self.cur.load(Ordering::Relaxed);
-        if cur == u64::from(tag.asid) {
-            if self.cur_gen.load(Ordering::Relaxed) != tag.gen {
-                self.cur_gen.store(tag.gen, Ordering::Relaxed);
+        // (the hart's bit in `ran_on` is visible before the set is read: a pruner that did not see the bit changed `cur` before this reads it)
+        fence(Ordering::SeqCst);
+        let cur = AsTag::from_word(self.cur.load(Ordering::SeqCst));
+        if cur.asid != tag.asid || cur.gen < tag.gen {
+            self.writing(|| self.note_held(tag));
+        }
+        // (and what was read, or written, is ordered before this hart's walks: the unmapper reads the set after its change to the table)
+        fence(Ordering::SeqCst);
+    }
+
+    fn note_held(&self, tag: AsTag) {
+        let cur = AsTag::from_word(self.cur.load(Ordering::Relaxed));
+        if cur.asid == tag.asid {
+            if cur.gen < tag.gen {
+                self.cur.store(tag.to_word(), Ordering::SeqCst);
             }
             return;
         }
-        if cur != 0 {
+        if cur.asid != 0 {
+            let asid = u64::from(cur.asid);
             let mut old = self.old.load(Ordering::Relaxed);
-            let present = (0..OLD_SLOTS).any(|i| slot_of(old, i) == cur);
+            let present = (0..OLD_SLOTS).any(|i| slot_of(old, i) == asid);
             if !present {
                 match (0..OLD_SLOTS).find(|&i| slot_of(old, i) == 0) {
-                    Some(i) => old = with_slot(old, i, cur),
+                    Some(i) => old = with_slot(old, i, asid),
                     None => old |= OVERFLOW,
                 }
             }
-            let g = self.old_gen.load(Ordering::Relaxed);
-            let cg = self.cur_gen.load(Ordering::Relaxed);
-            if cg > g {
-                self.old_gen.store(cg, Ordering::Relaxed);
+            if cur.gen > self.old_gen.load(Ordering::Relaxed) {
+                self.old_gen.store(cur.gen, Ordering::Relaxed);
             }
             self.old.store(old, Ordering::SeqCst);
         }
-        self.cur_gen.store(tag.gen, Ordering::Relaxed);
-        self.cur.store(u64::from(tag.asid), Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        self.cur.store(tag.to_word(), Ordering::SeqCst);
+    }
+
+    /// Run `f` as the set's one writer (interrupts off on the caller's hart, so the holder is not switched out).
+    fn writing<T>(&self, f: impl FnOnce() -> T) -> T {
+        while self
+            .writing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            crate::sync::spin_loop();
+        }
+        let out = f();
+        self.writing.store(false, Ordering::Release);
+        out
     }
 
     /// Does the set hold old ASIDs (so a [`AsidSet::prune`] may have something to drop)? One load, for the install path.
@@ -297,11 +321,19 @@ impl AsidSet {
     /// Forget the old ASIDs if `dead(gen)` says no hart can still cache translations under an ASID of generation `gen` or older (every hart that ran
     /// the space has since flushed everything for a newer generation: `HartGen`). A writer: serialised with `note`.
     pub fn prune(&self, dead: impl FnOnce(u64) -> bool) -> bool {
-        if self.old.load(Ordering::Relaxed) == 0 || !dead(self.old_gen.load(Ordering::Relaxed)) {
+        if self.old.load(Ordering::Relaxed) == 0 {
             return false;
         }
-        self.old.store(0, Ordering::SeqCst);
-        true
+        self.writing(|| {
+            // (the set's change is visible before `ran_on` is read: see `note`)
+            fence(Ordering::SeqCst);
+            if self.old.load(Ordering::Relaxed) == 0 || !dead(self.old_gen.load(Ordering::Relaxed))
+            {
+                return false;
+            }
+            self.old.store(0, Ordering::SeqCst);
+            true
+        })
     }
 
     /// The ASIDs the space may be cached under, read **after** the caller changed the table (a full fence comes first, so the change is visible

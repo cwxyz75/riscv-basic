@@ -252,19 +252,21 @@ impl ksys::Procs for Index {
 }
 
 /// The process of the calling thread, with **no lock** (OSP5 item 3): the hart's publication when it answers (`current_pid`), else the thread's own
-/// record (`thread::user_binding`: the process its last return to user mode ran, which never changes for a thread; no lock at all since TTB1: the thread's own record through the hart). `None`:
-/// a kernel thread, or a user thread that has never returned to user mode (it has made no call and taken no fault). Like `current_pid`, it still
-/// names the process after the thread left the thread table (its exit, its process's teardown): a caller that needs the process looks it up and finds
-/// it gone (process ids are never reused).
+/// record (`thread::user_binding`, written by its returns to user mode: the thread's own record through the hart), else its user part, which every
+/// user thread has from its spawn (OLF2: a thread on its first run that faults and then sleeps for its pager has neither of the other two, and its
+/// exception's delivery asks here). `None`: a kernel thread. Like `current_pid`, it still names the process after the thread left the thread table
+/// (its exit, its process's teardown): a caller that needs the process looks it up and finds it gone (process ids are never reused).
 pub(crate) fn own_pid() -> Option<u64> {
-    current_pid().or_else(|| thread::user_binding().map(|b| b.pid))
+    current_pid()
+        .or_else(|| thread::user_binding().map(|b| b.pid))
+        .or_else(|| thread::own_part().map(|p| p.pid()))
 }
 
 /// The process of the thread running on this hart, with **no lock** (OSP5 item 3, `pid_of` for the running thread): the hart's published `cur_pid`. The
 /// hart publishes it at every return to user mode, for the thread it returns with (`trap::publish_running`), and clears it at every switch
 /// (`thread::reschedule`'s `kcore::attention::leave`), so a value that is not 0 is the running thread's own: the thread has not been switched since it
 /// was published (a trap from user mode, a fault, a call before it slept). `None` (0): the thread was switched since, or is a kernel thread; the caller
-/// asks the thread table under the object lock (`UserState::pid_of`). Read with interrupts off (the thread cannot move between the read and the use).
+/// asks the thread's own record (`own_pid`). Read with interrupts off (the thread cannot move between the read and the use).
 pub(crate) fn current_pid() -> Option<u64> {
     let was = crate::irq::save_and_disable();
     let pid = crate::percpu::this()

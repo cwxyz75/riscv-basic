@@ -65,6 +65,12 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **The pagers and swap areas since OMM1** (obj0-memory, LA5 F1 to F5, F11, F12): a pager's state (its life, its waiters, its request channel's end object, its swap area) is in its object's body under that object's `OBJ` (amendment (e); a family's `VMO` under it, amendment (l)), the areas' table and the writes and reads in flight are atomics, and the waits sleep prepare-first with no lock. The `OBJ0` Sites row went from 221 to 206: `waits.rs` `pager_wait` (eight `any_state`) and `wake_pager_waiters` (one), `wake.rs` `reap_dead_peers_in`'s pager reap and `destroyed`'s pager arm (one each), `calls.rs` `swap_make_room`'s room area, `send_notices`, `swap_out_page`'s stage and `swap_step`'s flush (one each). A pager's death is found by the memory worker's `PAGER_DEATHS` (on `memory_worker`; its takes are `OBJ`, a family's `VMO`, the per-job lock and refills, none of a covered class) or by a waiter's 10 ms tick, so `notify` reaps no pager on a call's tail. No row is removed: the calls that reach a pager's state still resolve their handles in a section of `OBJ0` (OMM3), and `object_cleanup` keeps its row for the job exception channels' reap (`to go: OLF4`).
 - **The walks' fences since OMM2** (obj0-memory, LA5 F7, F8, M23 to M25, P8): the walker of a fenced VMO is in the VMO's record (`Vmos::walker`, set in the hold that puts the fence up) and the threads asleep on the fence are an intrusive list of nodes on their own stacks in the VMO's family (`kcore::fence`, `klock::waitlist::WaitList<FenceSleeper>`), both under the family's `VMO` lock, where the walk's last section bumps `WALKS_ENDED`: a join looks, links and lends (`PI` after `VMO`) in one hold, the end collects in a later one, and the sleep is the prepare-first one with no lock. `UserState::walkers`, `UserState::fence_links` and `fence::reserve` are gone. **Nine of the ten copying calls' rows leave** (`CHANNEL_WRITE`, `CHANNEL_READ`, `CHANNEL_READ_TXID`, `CHANNEL_CALL`, `SOCKET_WRITE`, `SOCKET_READ`, `PORT_QUEUE`, `PORT_WAIT_MANY`, `DEBUG_WRITE`, `to go: OMM2`): their own wait for a page a pager has not supplied (OMM1) and for a walk's fence (`fence_restart`, whose need slot and kill look take no section since MLK3 and ORG4) take no `OBJ0`. **`OBJECT_SET_NAME` is relabelled `to go: OLF1`, not removed**: the four-hart kernel-only boot of this change (census) still showed 128 takes in 597 entries, the call's own section for the name of a **process** (`process_table_call`, routed there by `trap.rs` `names_a_process`: "the name of a process keeps its section until OLF1"), not a wait of its copy. `enter@kernel/src/user/fence.rs` leaves the entry points (it is gone), and the `OBJ0` Sites row went from 206 to 200: `fence.rs` `wait` (a `with_state` in the sleep's predicate and an `any_state` after it), the call of `enter` (an entry point) and its `any_state`, and `ended`'s two `any_state` (the wake pass and `unregister`). The fault path's full trap still holds `OBJ0` around `fence::wait` (`page_fault_full`, OMM3), which lets it go for the wait (`bkl::released`).
 - **The process record since OLF1** (obj0-lifecycle): `PROCESS_CREATE`, `PROCESS_START`, `PROCESS_SELF`, `PROCESS_CLONE_HANDLES`, `PROCESS_SUSPEND`, `PROCESS_RESUME`, `THREAD_SPAWN`, `OBJECT_GET_INFO` and `OBJECT_SET_NAME` of a process run with no `OBJ0` (`kernel/src/user/proccalls.rs`), so their rows are gone; `PROCESS_EXIT` and `PROCESS_KILL` keep theirs for the teardown (OLF3). The process table is read under an epoch pin; a record's changing part is under its own `PROC` and the table's writers under their shard's `PROCS` (both one instance per record or shard: not covered classes). The `OBJ0` Sites row fell from 146 to 136.
+- **The slow return, the traps and the private futex calls since OLF2** (obj0-lifecycle): no trap from user mode takes `OBJ0`, nor does the slow return to user
+  mode, `thread_read_state`, `thread_write_state` or a **private** futex call, so the rows of `return_tail`, `fp_trap`, `fp_slow`, `other_exception`, `page_fault_full`,
+  `THREAD_READ_STATE` and `THREAD_WRITE_STATE` are gone. The register state and its charges are fields of the thread's record under its `THREAD`; a hart's claim
+  bookkeeping is in its `PerHart`. The four futex rows are kept for a `SHARED` key alone (one section around its resolution, `waits::futex_region`: IPF3). A user
+  thread's first run holds `OBJ0` still (`user_thread_main`, OLF3) and was counted on `return_tail`; it has a path of its own now, `first_run`
+  (`census::path::FIRST_RUN`), with its row. A kernel-mode trap keeps its pair until ODL1. The `OBJ0` Sites row fell from 136 to 118.
 - **The memory calls and the user page fault since OMM3** (obj0-memory, LA5 M01 to M22, M28 to M31, M37, M40 to M42, X2; pairs P1 to P5, P10, P13, P14): every memory
   call runs over the call's context (`kernel/src/user/call.rs` `CallCx`, `trap::mem_route`; `pager_create_vmo` and `job_set_nonpaged` through `free_of_obj0`) with **no
   `OBJ0`**: the caller's handles looked up with no lock (OD276), the other processes read from their headers (`user::Index`, `ksys::Procs`: the job, the presence, a
@@ -104,10 +110,10 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 |---|---|---|
 | OBJ0 | `DEBUG_STAT` | to go: ODL1 |
 | OBJ0 | `EXCEPTION_RESUME` | to go: OLF4 |
-| OBJ0 | `FUTEX_LOCK_PI` | to go: OLF4 |
-| OBJ0 | `FUTEX_REQUEUE` | to go: OLF4 |
-| OBJ0 | `FUTEX_UNLOCK_PI` | to go: OLF4 |
-| OBJ0 | `FUTEX_WAIT` | to go: OLF4 |
+| OBJ0 | `FUTEX_LOCK_PI` | to go: IPF3 |
+| OBJ0 | `FUTEX_REQUEUE` | to go: IPF3 |
+| OBJ0 | `FUTEX_UNLOCK_PI` | to go: IPF3 |
+| OBJ0 | `FUTEX_WAIT` | to go: IPF3 |
 | OBJ0 | `FUTEX_WAKE` | to go: IPF3 |
 | OBJ0 | `HART_INFO` | to go: OLF4 |
 | OBJ0 | `HART_SET_ONLINE` | to go: OLF4 |
@@ -122,18 +128,12 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `SYSTEM_SET_PLACEMENT` | to go: OLF4 |
 | OBJ0 | `SYSTEM_SUSPEND` | to go: OLF4 |
 | OBJ0 | `THREAD_EXIT` | to go: OLF3 |
-| OBJ0 | `THREAD_READ_STATE` | to go: OLF2 |
 | OBJ0 | `THREAD_SET_SCHED` | to go: OLF4 |
-| OBJ0 | `THREAD_WRITE_STATE` | to go: OLF2 |
 | OBJ0 | `boot` | to go: OD326 |
-| OBJ0 | `fp_slow` | to go: OLF2 |
-| OBJ0 | `fp_trap` | to go: OD326 |
+| OBJ0 | `first_run` | to go: OLF3 |
 | OBJ0 | `idle` | to go: OLF4 |
 | OBJ0 | `object_cleanup` | to go: OLF4 |
-| OBJ0 | `other_exception` | to go: OD326 |
 | OBJ0 | `other_kernel_thread` | to go: OD326 |
-| OBJ0 | `page_fault_full` | to go: OLF2 |
-| OBJ0 | `return_tail` | to go: OD326 |
 | OBJ0 | `thread_end` | to go: OLF3 |
 | OBJ0 | `timer_interrupt` | to go: OD326 |
 | COLLECTOR | `CHANNEL_CREATE` | exception 2 |
@@ -253,7 +253,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 
 | Class | Entry points | Sites |
 |---|---|---|
-| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 136 |
+| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 118 |
 | COLLECTOR | `COLLECTOR.lock@kernel/src/user/collector.rs` | 6 |
 | AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 15 |
 | VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 7 |

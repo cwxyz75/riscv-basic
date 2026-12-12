@@ -269,10 +269,22 @@ impl PiFutexes {
             // (the word names another owner than the record does: user code stored to it outside the protocol; the old waiters are ended)
             let r = self.block_on(d, key, me, owner, spare, sink);
             if r.is_err() {
-                // (refused after `WAITERS` was set: nobody is queued for it)
-                self.clear_waiters(w, key);
+                self.refused(w, key, owner, matches!(live(owner).into(), Owner::Gone));
             }
             return r;
+        }
+    }
+
+    /// A refused edge, after `WAITERS` was set: nobody is queued for it. An owner that is `gone` by now ended between the look and the edge (on
+    /// another hart, with no lock between them): the word is poisoned, as the look would have done. A frame of its own (KT13).
+    #[inline(never)]
+    fn refused<W: Word>(&self, w: &W, key: Key, owner: Tid, gone: bool) {
+        self.clear_waiters(w, key);
+        if gone {
+            let v = w.load();
+            if v & OWNER_MASK == owner && v & OWNER_DIED == 0 {
+                let _ = w.cas(v, (v | OWNER_DIED) & !WAITERS);
+            }
         }
     }
 

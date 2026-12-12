@@ -375,6 +375,12 @@ impl Held {
         self.stack[..self.len].iter().any(|&(c, _)| c == class)
     }
 
+    /// Is the lock `(class, instance)` held?
+    #[allow(clippy::indexing_slicing)] // INVARIANT: as `holds`
+    pub fn holds_instance(&self, class: Class, instance: u32) -> bool {
+        self.stack[..self.len].contains(&(class, instance))
+    }
+
     /// Is a lock of class `a` or of class `b` held? One pass over the stack (the allocator asks on every request, KT5).
     #[allow(clippy::indexing_slicing)] // INVARIANT: as `holds`
     pub fn holds_either(&self, a: Class, b: Class) -> bool {

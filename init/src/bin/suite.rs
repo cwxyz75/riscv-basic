@@ -401,6 +401,9 @@ fn lock_census_counts_by_path() -> Outcome {
 const CENSUS_FP_SLOW: usize = rt::abi::syscall::LIMIT + 14;
 const CENSUS_THREAD_END: usize = rt::abi::syscall::LIMIT + 15;
 const CENSUS_OBJECT_CLEANUP: usize = rt::abi::syscall::LIMIT + 16;
+const CENSUS_FP_TRAP: usize = rt::abi::syscall::LIMIT + 4;
+const CENSUS_OTHER_EXCEPTION: usize = rt::abi::syscall::LIMIT + 5;
+const CENSUS_RETURN_TAIL: usize = rt::abi::syscall::LIMIT + 6;
 /// The lock classes' census numbers (`klock::Class`): `OBJ0`, `AIA` and `IOMMU`.
 const CLASS_OBJ0: usize = lock_class::OBJ0;
 const CLASS_AIA: usize = lock_class::AIA;
@@ -1240,6 +1243,405 @@ fn process_calls_take_no_global_lock() -> Outcome {
         );
     }
     Ok(())
+}
+
+/// OLF2: `OBJ0` on each of `paths` across `body`, with ORG5's `census_noise()` beside it: zero in the least of up to three windows. Every path in `entered` (whose
+/// entry count `body` must move) is checked to have been entered, so a test that stopped reaching its path fails rather than passes.
+fn paths_take_no_global_lock(
+    test: &str,
+    paths: &[(&str, usize)],
+    entered: &[usize],
+    body: &mut dyn FnMut() -> Outcome,
+) -> Outcome {
+    const WINDOWS: u32 = 3;
+    let mut least = vec![u64::MAX; paths.len()];
+    for window in 1..=WINDOWS {
+        let before: Vec<u64> = paths
+            .iter()
+            .map(|&(_, p)| census_cell(351, p, CLASS_OBJ0))
+            .collect();
+        let entries0: Vec<u64> = entered.iter().map(|&p| census_cell(353, p, 0)).collect();
+        let noise = census_noise()?;
+        let result = body();
+        let rounds = noise.finished()?;
+        result?;
+        for (&p, &was) in entered.iter().zip(entries0.iter()) {
+            ensure!(
+                census_cell(353, p, 0) > was,
+                "the test never entered census path {p}"
+            );
+        }
+        for (i, (&(name, p), &was)) in paths.iter().zip(before.iter()).enumerate() {
+            let r = census_cell(351, p, CLASS_OBJ0).wrapping_sub(was);
+            println!("{test}: window {window}: {rounds} noise rounds: {name} took OBJ0 {r} times");
+            least[i] = least[i].min(r);
+        }
+        if least.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+    for (&(name, _), &r) in paths.iter().zip(least.iter()) {
+        ensure_eq!(
+            r,
+            0,
+            "takes of OBJ0 on {} (the least of {WINDOWS} windows): the path takes the global lock",
+            name
+        );
+    }
+    Ok(())
+}
+
+static OLF2_STOP: AtomicU32 = AtomicU32::new(0);
+static OLF2_PING: AtomicU32 = AtomicU32::new(0);
+static OLF2_PONG: AtomicU32 = AtomicU32::new(0);
+static OLF2_REQ: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static OLF2_PI: AtomicU64 = AtomicU64::new(0);
+static OLF2_ERR: AtomicU32 = AtomicU32::new(0);
+const OLF2_WAITS: u32 = 1000;
+const OLF2_PI_ROUNDS: u32 = 100;
+
+/// Wait, on a private futex, until `word` is at least `want`.
+fn olf2_await(word: &AtomicU32, want: u32) {
+    loop {
+        let now = word.load(Ordering::SeqCst);
+        if now >= want {
+            return;
+        }
+        let r = sys::futex_wait(word.as_ptr(), now, sys::clock_get() + 30_000);
+        if st(r) == Some(S::TimedOut) {
+            OLF2_ERR.store(1, Ordering::SeqCst);
+            return;
+        }
+    }
+}
+
+fn olf2_post(word: &AtomicU32, v: u32) {
+    word.store(v, Ordering::SeqCst);
+    sys::futex_wake(word.as_ptr(), 1);
+}
+
+fn olf2_pi_rounds() {
+    for _ in 0..OLF2_PI_ROUNDS {
+        if st(sys::futex_lock_pi(
+            OLF2_PI.as_ptr(),
+            sys::clock_get() + 30_000,
+        )) != Some(S::Ok)
+        {
+            OLF2_ERR.store(1, Ordering::SeqCst);
+            return;
+        }
+        sys::thread_yield();
+        if st(sys::futex_unlock_pi(OLF2_PI.as_ptr())) != Some(S::Ok) {
+            OLF2_ERR.store(1, Ordering::SeqCst);
+            return;
+        }
+    }
+}
+
+/// The other side of the ping-pong and of the PI contention.
+extern "C" fn olf2_futex_partner(_: usize) -> ! {
+    for i in 1..=OLF2_WAITS {
+        olf2_await(&OLF2_PING, i);
+        olf2_post(&OLF2_PONG, i);
+    }
+    olf2_pi_rounds();
+    sys::thread_exit(0)
+}
+
+/// A sleeper for `futex_requeue` to move.
+extern "C" fn olf2_requeue_sleeper(_: usize) -> ! {
+    while OLF2_STOP.load(Ordering::SeqCst) == 0 {
+        sys::futex_wait(OLF2_REQ[0].as_ptr(), 0, sys::clock_get() + 2);
+    }
+    sys::thread_exit(0)
+}
+
+/// Let a suspended `ex1_spin_a1` thread go to its end.
+fn olf2_release(t: u64) -> Outcome {
+    let mut g = ex1_read(t)?;
+    g[10] = EX1_MAGIC;
+    ensure_eq!(ex1_write(t, &g), Some(S::Ok), "set a1");
+    ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "resume");
+    wait_signal(t, sig::TERMINATED, 2000, "the spinning thread ended")?;
+    sys::handle_close(t);
+    Ok(())
+}
+
+/// OLF2 (acceptance): the private futex calls take **no `OBJ0`**: `futex_wait` that blocks and is woken from another thread, `futex_wake`, `futex_lock_pi` and
+/// `futex_unlock_pi` with contention, and `futex_requeue` with a sleeper. The sleeper is suspended and resumed as they go, so that returns are not quiet and
+/// waits go the full way. Fails before OLF2 on wait, lock_pi, unlock_pi and requeue. Skipped, with a line, on a kernel whose census is off.
+fn private_futex_calls_take_no_global_lock() -> Outcome {
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::FUTEX_WAIT, 0) == u64::MAX {
+        println!("private_futex_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let paths = [
+        ("futex_wait", nr::FUTEX_WAIT),
+        ("futex_wake", nr::FUTEX_WAKE),
+        ("futex_lock_pi", nr::FUTEX_LOCK_PI),
+        ("futex_unlock_pi", nr::FUTEX_UNLOCK_PI),
+        ("futex_requeue", nr::FUTEX_REQUEUE),
+    ];
+    let entered = [
+        nr::FUTEX_WAIT,
+        nr::FUTEX_LOCK_PI,
+        nr::FUTEX_UNLOCK_PI,
+        nr::FUTEX_REQUEUE,
+    ];
+    OLF2_ERR.store(0, Ordering::SeqCst);
+    paths_take_no_global_lock(
+        "private_futex_calls_take_no_global_lock",
+        &paths,
+        &entered,
+        &mut || {
+            OLF2_STOP.store(0, Ordering::SeqCst);
+            OLF2_PING.store(0, Ordering::SeqCst);
+            OLF2_PONG.store(0, Ordering::SeqCst);
+            OLF2_PI.store(0, Ordering::SeqCst);
+            let sleeper = new_thread(olf2_requeue_sleeper, 0)?;
+            let partner = new_thread(olf2_futex_partner, 0)?;
+            for i in 1..=OLF2_WAITS {
+                if i % 16 == 0 {
+                    ensure_eq!(st(sys::thread_suspend(sleeper)), Some(S::Ok), "suspend");
+                    ensure_eq!(st(sys::thread_resume(sleeper)), Some(S::Ok), "resume");
+                    ensure_eq!(
+                        st(sys::futex_requeue(
+                            OLF2_REQ[0].as_ptr(),
+                            OLF2_REQ[1].as_ptr(),
+                            0,
+                            1,
+                            0,
+                            0
+                        )),
+                        Some(S::Ok),
+                        "requeue"
+                    );
+                    sys::futex_wake(OLF2_REQ[1].as_ptr(), 1);
+                }
+                olf2_post(&OLF2_PING, i);
+                olf2_await(&OLF2_PONG, i);
+            }
+            olf2_pi_rounds();
+            OLF2_STOP.store(1, Ordering::SeqCst);
+            for t in [partner, sleeper] {
+                wait_signal(t, sig::TERMINATED, 30_000, "a futex helper ended")?;
+                sys::handle_close(t);
+            }
+            ensure!(
+                OLF2_ERR.load(Ordering::SeqCst) == 0,
+                "a futex call failed or a wake was lost"
+            );
+            Ok(())
+        },
+    )
+}
+
+/// OLF2 (acceptance): the slow return and the full traps from user mode take **no `OBJ0`**: returns forced slow (a child is suspended and resumed, which moves
+/// its process's attention word, over and over), first uses of the FP and vector units by threads that yield between harts, a breakpoint and a page fault that an
+/// exception channel answers, and faults with no handler. Fails before OLF2 on `return_tail`, `fp_trap`, `fp_slow`, `other_exception` and `page_fault_full`.
+/// Skipped, with a line, on a kernel whose census is off.
+fn slow_returns_and_traps_take_no_global_lock() -> Outcome {
+    if census_cell(353, CENSUS_FAULT_FULL, 0) == u64::MAX {
+        println!("slow_returns_and_traps_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let paths = [
+        ("return_tail", CENSUS_RETURN_TAIL),
+        ("fp_trap", CENSUS_FP_TRAP),
+        ("fp_slow", CENSUS_FP_SLOW),
+        ("other_exception", CENSUS_OTHER_EXCEPTION),
+        ("page_fault_full", CENSUS_FAULT_FULL),
+    ];
+    let entered = [
+        CENSUS_RETURN_TAIL,
+        CENSUS_FP_TRAP,
+        CENSUS_OTHER_EXCEPTION,
+        CENSUS_FAULT_FULL,
+    ];
+    paths_take_no_global_lock(
+        "slow_returns_and_traps_take_no_global_lock",
+        &paths,
+        &entered,
+        &mut || {
+            // slow returns: each cycle moves the child's attention word, and its threads park and come back
+            let (p, mine) = launch(71)?;
+            let t = child_thread(p, 0, 71)?;
+            ensure!(reports_arrive(mine, 500), "the child counts");
+            let slow0 = sys::debug_stat(344);
+            for _ in 0..30 {
+                ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "process_suspend");
+                nap(2)?; // (the child's threads take their kick and park)
+                ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "process_resume");
+            }
+            ensure!(sys::debug_stat(344) > slow0, "no return went the slow way");
+            drain_reports(mine);
+            ensure!(reports_arrive(mine, 500), "the child runs again");
+            sys::process_kill(p, 0);
+            wait_ended(p, 2000)?;
+            for h in [t, mine, p] {
+                sys::handle_close(h);
+            }
+            // first FP and vector uses, several threads at a time, yielding between harts
+            let mut procs = Vec::new();
+            for mode in [61, 62, 93, 94, 62, 94] {
+                procs.push((mode, launch(mode)?));
+            }
+            // a fault with no handler: an illegal instruction, a null load
+            for (mode, code) in [(5, -1002), (7, -1001)] {
+                let (p, m) = launch(mode)?;
+                wait_ended(p, 6000)?;
+                ensure_eq!(
+                    sys::process_exit_code(p).a1 as i64,
+                    code,
+                    "a fault with no handler"
+                );
+                sys::handle_close(m);
+                sys::handle_close(p);
+            }
+            for (mode, (p, m)) in procs {
+                wait_ended(p, 30_000)?;
+                ensure_eq!(
+                    sys::process_exit_code(p).a1 as i64,
+                    0,
+                    "first uses in mode {}",
+                    mode
+                );
+                sys::handle_close(m);
+                sys::handle_close(p);
+            }
+            // a breakpoint, then a page fault the handler answers
+            for mode in [156u64, 157] {
+                let ch = core::cell::Cell::new(0u64);
+                let (p, m) = launch_image_with(IMAGE.load(Ordering::Relaxed), mode, 0, &|p| {
+                    ch.set(ok(sys::process_exception_channel(p), "the child's channel")?.a1 as u64);
+                    Ok(())
+                })?;
+                let (kind, _tid, _pc, addr, _cause, th, eh) = ex2_message(ch.get())?;
+                if mode == 156 {
+                    ensure_eq!(
+                        kind,
+                        u64::from(rt::abi::arch::fault::BREAKPOINT),
+                        "a breakpoint"
+                    );
+                    ensure_eq!(
+                        st(sys::exception_resume(eh, rt::abi::exception::KILL)),
+                        Some(S::Ok),
+                        "KILL"
+                    );
+                    wait_ended(p, 2000)?;
+                } else {
+                    ensure_eq!(addr, 0x700_0000, "the child's load");
+                    let v = vmo(1)?;
+                    ensure_eq!(
+                        st(sys::process_map(p, v, 0x700_0000, 0, 4096, PF_R)),
+                        Some(S::Ok),
+                        "map the page"
+                    );
+                    sys::handle_close(v);
+                    ensure_eq!(
+                        st(sys::exception_resume(eh, rt::abi::exception::RETRY)),
+                        Some(S::Ok),
+                        "RETRY"
+                    );
+                    wait_ended(p, 2000)?;
+                    ensure_eq!(
+                        sys::process_exit_code(p).a1 as i64,
+                        0,
+                        "the load went through"
+                    );
+                }
+                for h in [eh, th, ch.get(), m, p] {
+                    sys::handle_close(h);
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+/// OLF2 (acceptance): `thread_read_state` and `thread_write_state` (the general, FP and vector registers) on a suspended thread take **no `OBJ0`**: 100 rounds.
+/// Fails before OLF2 on both. Skipped, with a line, on a kernel whose census is off.
+fn thread_state_calls_take_no_global_lock() -> Outcome {
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::THREAD_READ_STATE, 0) == u64::MAX {
+        println!("thread_state_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let paths = [
+        ("thread_read_state", nr::THREAD_READ_STATE),
+        ("thread_write_state", nr::THREAD_WRITE_STATE),
+    ];
+    let entered = [nr::THREAD_READ_STATE, nr::THREAD_WRITE_STATE];
+    let (t, _) = ex1_spawn(ex1_spin_a1, 0)?;
+    ex1_pause(2)?;
+    ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
+    wait_signal(t, sig::SUSPENDED, 2000, "the thread stops")?;
+    // (the vector register length, if there is a vector unit: the size the call accepts)
+    let mut vec_state = Vec::new();
+    for vlenb in [16usize, 32, 64, 128, 256] {
+        let mut v = vec![0u8; 32 + 32 * vlenb];
+        if st(sys::thread_read_state(t, VECK, v.as_mut_ptr(), v.len())) == Some(S::Ok) {
+            vec_state = v;
+            break;
+        }
+    }
+    ensure!(!vec_state.is_empty(), "the machine has a vector unit");
+    let general = ex1_read(t)?;
+    let result = paths_take_no_global_lock(
+        "thread_state_calls_take_no_global_lock",
+        &paths,
+        &entered,
+        &mut || {
+            let mut fp = [0u64; 33];
+            for i in 0..100u64 {
+                ensure_eq!(ex1_write(t, &general), Some(S::Ok), "write GENERAL");
+                ensure_eq!(ex1_read(t)?, general, "GENERAL round-trips");
+                fp[(i % 32) as usize] = i + 1;
+                ensure_eq!(
+                    st(sys::thread_write_state(
+                        t,
+                        FPK,
+                        fp.as_ptr() as *const u8,
+                        264
+                    )),
+                    Some(S::Ok),
+                    "write FP"
+                );
+                let mut back = [0u64; 33];
+                ensure_eq!(
+                    st(sys::thread_read_state(
+                        t,
+                        FPK,
+                        back.as_mut_ptr() as *mut u8,
+                        264
+                    )),
+                    Some(S::Ok),
+                    "read FP"
+                );
+                ensure_eq!(back, fp, "FP round-trips");
+                ensure_eq!(
+                    st(sys::thread_write_state(
+                        t,
+                        VECK,
+                        vec_state.as_ptr(),
+                        vec_state.len()
+                    )),
+                    Some(S::Ok),
+                    "write VECTOR"
+                );
+                let mut v = vec![0u8; vec_state.len()];
+                ensure_eq!(
+                    st(sys::thread_read_state(t, VECK, v.as_mut_ptr(), v.len())),
+                    Some(S::Ok),
+                    "read VECTOR"
+                );
+            }
+            Ok(())
+        },
+    );
+    olf2_release(t)?;
+    result
 }
 
 /// Processes made until the call refuses (NO_MEMORY: the backstop), and their handles.
@@ -51151,6 +51553,18 @@ pub fn app_main() -> i32 {
         (
             "process_calls_take_no_global_lock",
             process_calls_take_no_global_lock,
+        ),
+        (
+            "private_futex_calls_take_no_global_lock",
+            private_futex_calls_take_no_global_lock,
+        ),
+        (
+            "slow_returns_and_traps_take_no_global_lock",
+            slow_returns_and_traps_take_no_global_lock,
+        ),
+        (
+            "thread_state_calls_take_no_global_lock",
+            thread_state_calls_take_no_global_lock,
         ),
         (
             "the_process_backstop_is_exact_with_stock_on_other_harts",

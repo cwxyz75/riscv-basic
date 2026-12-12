@@ -119,6 +119,8 @@ fault-futex-moved-to-drops = []
 fault-skip-overloaded = []
 # KSC5's negative control: a hart set that drops the harts from 64 up (the 64-bit mask of before OD279); the 65-hart walk of `sched2_kernel_walk` and `hartset` must fail.
 fault-hartset-low-word = []
+# OLF2's negative control: a thread's FP registers taken out of its record before its claim is dropped; `fp_claim_concurrency`'s save race must fail.
+fault-fp-free-before-unclaim = []
 # KSC6's negative control (`ksys`'s `collector_model` must fail with it): a pass that starts over whenever the graph changed, which churn keeps from ever ending.
 fault-collect-restart = []
 fault-lift-help-sets = []

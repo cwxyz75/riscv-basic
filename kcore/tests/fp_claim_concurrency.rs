@@ -3,22 +3,27 @@
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fp_claim_concurrency
 //! (`make os-test` does both). Without either cfg this file is empty.
 //!
-//! Hart 0 runs thread T and reads its own cells without a lock (`light_target`, `quiet_return`). Hart 1, under a mutex standing for the big lock,
-//! takes over thread U, which held hart 0's claim before T was loaded there (the `clear(old)` of `claim`, guarded by `claim(old) == tid`). Hart 0,
-//! also under the mutex, loads T and claims (`set`). Asserted, over every interleaving: until T's claim is set hart 0 never gets a save address and
+//! Hart 0 runs thread T and reads its own cells without a lock (`light_target`, `quiet_return`). Hart 1, holding only thread U's own lock (OLF2: no lock
+//! covers two threads),
+//! takes over thread U, which held hart 0's claim before T was loaded there (the `clear(old)` of `claim`, guarded by `claim(old) == tid`). Hart 0
+//! loads T and claims (`set`). Asserted, over every interleaving: until T's claim is set hart 0 never gets a save address and
 //! never a quiet return; once set, it gets exactly T's own address and a quiet return, whatever hart 1 does next.
 //!
 //! Mutations (by hand, `kcore/src/fp.rs`): `light_target` without the `claim == tid` compare returns U's address before T's claim (first assert);
 //! `claim` without the `== tid` guard on the old hart wipes T's claim after the set (second assert).
 //!
-//! OSP4 part 3, `quiet_claim_races_a_locked_takeover`: hart 0 returns T to user mode with no lock (`claim_quiet`) while hart 1, under the lock, takes over
+//! OSP4 part 3, `quiet_claim_races_a_locked_takeover`: hart 0 returns T to user mode with no lock (`claim_quiet`) while hart 1, under U's lock, takes over
 //! U, which hart 0 claimed before. Asserted: T's claim on hart 0 stands, whatever the order. Mutation: this file's `clear_if` as a load then a store (the
 //! trait's default, not one compare-and-swap) wipes T's claim when hart 1 compares before hart 0 sets and clears after.
+//!
+//! OLF2, `a_save_into_a_claimed_buffer_races_the_thread_ending`: hart 0 saves into the buffer of the thread its unit holds, under that thread's own lock and
+//! only while its claim still names the thread, while hart 1 ends the thread (`retire`). Asserted: a claim read under the thread's lock always names the
+//! thread's live box. Negative control: the feature `fault-fp-free-before-unclaim` makes `retire` take the box out before it drops the claim.
 #![cfg(any(loom, shuttle))]
 
 use kcore::fp::{
-    claim, claim_quiet, light_target, quiet_return, ClaimCells, FpHart, Lazy, StateUnit, Tokens,
-    UnitThread,
+    claim, claim_quiet, light_target, quiet_return, retire, ClaimCells, FpHart, Held, Lazy,
+    StateUnit, Tokens, UnitThread,
 };
 use kcore::sync::{AtomicU64, AtomicUsize, Ordering};
 
@@ -87,19 +92,17 @@ fn takeover_races_the_light_path() {
     });
     // U was last loaded on hart 0
     cells.set(0, U, ADDR_U);
-    let big_lock = Arc::new(Mutex::new(()));
-    let (c1, l1) = (cells.clone(), big_lock.clone());
+    let c1 = cells.clone();
     let other = thread::spawn(move || {
         // hart 1 loads U (U's holder was hart 0): the old hart's claim goes, if it still names U
-        let _g = l1.lock().unwrap();
         // (the protocol's own `claim`, not a copy of it: it clears hart 0's claim only if it still names U, and sets hart 1's)
-        let mut tokens = Tokens::new();
+        let tokens = Tokens::new();
         let mut u = UnitThread::<u8>::new();
-        u.enable_with(&mut tokens, 0);
-        let mut harts = [FpHart::new(), FpHart::new()];
-        harts[1].return_to_user(&u, &mut Dummy);
+        u.enable_with(&tokens, 0);
+        let mut mine = FpHart::new();
+        mine.return_to_user(&u, &mut Dummy);
         u.set_holder(Some(0));
-        claim(&*c1, &mut u, &mut harts, U, 1);
+        claim(&*c1, &mut u, &mine, U, 1);
     });
     // hart 0 is running T, whose state is not in the registers yet: the lock-free paths must say no
     assert_eq!(
@@ -111,11 +114,8 @@ fn takeover_races_the_light_path() {
         !quiet_return(&*cells, 0, T, Lazy::Clean),
         "a quiet return for a thread that holds no claim"
     );
-    {
-        // the locked load of T, then its claim
-        let _g = big_lock.lock().unwrap();
-        cells.set(0, T, ADDR_T);
-    }
+    // the load of T (under T's own lock), then its claim
+    cells.set(0, T, ADDR_T);
     other.join().unwrap();
     // whatever hart 1 did, T's claim stands and names T's own buffer
     assert_eq!(
@@ -146,16 +146,14 @@ fn quiet_claim_races_a_locked_takeover() {
     });
     // U ran last on hart 0, and is now runnable on hart 1
     cells.set(0, U, ADDR_U);
-    let big_lock = Arc::new(Mutex::new(()));
-    let (c1, l1) = (cells.clone(), big_lock.clone());
+    let c1 = cells.clone();
     let other = thread::spawn(move || {
-        let _g = l1.lock().unwrap();
-        let mut tokens = Tokens::new();
+        let tokens = Tokens::new();
         let mut u = UnitThread::<u8>::new();
-        u.enable_with(&mut tokens, 0);
-        let mut harts = [FpHart::new(), FpHart::new()];
-        harts[1].return_to_user(&u, &mut Dummy);
-        claim(&*c1, &mut u, &mut harts, U, 1);
+        u.enable_with(&tokens, 0);
+        let mut mine = FpHart::new();
+        mine.return_to_user(&u, &mut Dummy);
+        claim(&*c1, &mut u, &mine, U, 1);
     });
     // hart 0 returns T with no lock: its saved copy goes in, and hart 0 claims it
     let t_regs: u8 = 7;
@@ -165,6 +163,55 @@ fn quiet_claim_races_a_locked_takeover() {
     other.join().unwrap();
     assert_eq!(cells.claim(0), T, "the takeover of U wiped T's quiet claim");
     assert_eq!(cells.claim(1), U);
+}
+
+/// A thread's record behind its own lock (the kernel's `THREAD`).
+struct Record(Mutex<UnitThread<u8>>);
+
+impl Held<u8> for Record {
+    fn hold<X>(&self, f: impl FnOnce(&mut UnitThread<u8>) -> X) -> X {
+        f(&mut self.0.lock().unwrap())
+    }
+}
+
+fn a_save_into_a_claimed_buffer_races_the_thread_ending() {
+    let cells = Arc::new(Cells {
+        claim: [AtomicU64::new(0), AtomicU64::new(0)],
+        buf: [AtomicUsize::new(0), AtomicUsize::new(0)],
+    });
+    let tokens = Tokens::new();
+    let mut t = UnitThread::<u8>::new();
+    t.enable_with(&tokens, 0);
+    // hart 0's unit holds T's state: its claim names T and T's box
+    cells.set(0, T, t.regs_ptr().unwrap() as usize);
+    let record = Arc::new(Record(Mutex::new(t)));
+    let (c1, r1) = (cells.clone(), record.clone());
+    let other = thread::spawn(move || {
+        drop(retire(&*c1, &*r1, T));
+    });
+    record.hold(|t| {
+        if let Some(buf) = light_target(&*cells, 0, T) {
+            assert_eq!(
+                t.regs_ptr().map(|p| p as usize),
+                Some(buf),
+                "a save into a box that is gone"
+            );
+        }
+    });
+    other.join().unwrap();
+    assert_eq!(cells.claim(0), 0, "a claim outlived the state it names");
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_a_save_into_a_claimed_buffer_races_the_thread_ending() {
+    loom::model(a_save_into_a_claimed_buffer_races_the_thread_ending);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_save_into_a_claimed_buffer_races_the_thread_ending() {
+    shuttle::check_random(a_save_into_a_claimed_buffer_races_the_thread_ending, 2000);
 }
 
 #[cfg(loom)]

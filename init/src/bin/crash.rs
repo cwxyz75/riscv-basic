@@ -1014,6 +1014,16 @@ pub fn app_main() -> i32 {
                 core::hint::spin_loop();
             }
         }
+        156 => {
+            // OLF2: a breakpoint, for a parent's exception channel
+            // SAFETY: `ebreak` traps to the kernel and touches no memory.
+            unsafe { asm!("ebreak") };
+        }
+        157 => {
+            // OLF2: a load from a page nothing maps yet: the parent's exception handler maps a zero page there and retries
+            // SAFETY: the load faults until the parent has mapped the page, and then reads it.
+            return unsafe { core::ptr::read_volatile(0x700_0000 as *const u32) } as i32;
+        }
         72 => {
             // SIG2: stop the whole process (this thread included), and say so once resumed, then exit 4
             // (its own `process_self` handle has no KILL, so the parent sends it a handle to the process that has)

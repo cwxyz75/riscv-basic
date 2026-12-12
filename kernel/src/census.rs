@@ -30,7 +30,7 @@ pub mod path {
     pub const FP_TRAP: u16 = SYSCALLS + 4;
     /// Any other exception (and a call number that is no call).
     pub const OTHER_EXCEPTION: u16 = SYSCALLS + 5;
-    /// The return to user mode's tail (`user::return_tail`, `return_tail_after`), and a user thread's first run.
+    /// The return to user mode's tail (`user::return_tail`, `return_tail_after`).
     pub const RETURN_TAIL: u16 = SYSCALLS + 6;
     /// Boot, before the first user thread runs (and the boot thread after it).
     pub const BOOT: u16 = SYSCALLS + 7;
@@ -69,10 +69,13 @@ pub mod path {
     /// A route change's second half on the identity's own hart (`aia::route_work`, ODV2): an identity opened or retired by the hart that owns its file, with the one `AIA` take for `opened` or
     /// `retired` (and the source's lock inside it): the work a route change left for that hart, counted apart from the interrupt (`device_interrupt`) it ran beside.
     pub const ROUTE_WORK: u16 = SYSCALLS + 20;
+    /// A user thread's first run, from its first instruction to its first trap (`user::user_thread_main`, which holds `OBJ0` until OLF3): kept apart from
+    /// the return's tail, which takes no `OBJ0` since OLF2.
+    pub const FIRST_RUN: u16 = SYSCALLS + 21;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
 }
-const _: () = assert!(path::ROUTE_WORK < path::OTHER_THREAD);
+const _: () = assert!(path::FIRST_RUN < path::OTHER_THREAD);
 
 /// The path id of the kernel thread `name` (the label `thread::spawn` and its siblings were given).
 pub fn kthread_path(name: &str) -> u16 {
@@ -83,7 +86,7 @@ pub fn kthread_path(name: &str) -> u16 {
         "memory_worker" => path::MEMORY_WORKER,
         "teardown_worker" => path::TEARDOWN_WORKER,
         "serial" => path::SERIAL_BRIDGE,
-        "user" => path::RETURN_TAIL,
+        "user" => path::FIRST_RUN,
         _ => path::OTHER_THREAD,
     }
 }
@@ -227,6 +230,7 @@ impl fmt::Display for PathName {
             path::OBJECT_CLEANUP => "object_cleanup",
             path::DEVICE_WORKER => "device_worker",
             path::MEMORY_WORKER => "memory_worker",
+            path::FIRST_RUN => "first_run",
             path::TEARDOWN_WORKER => "teardown_worker",
             path::ROUTE_WORK => "route_work",
             path::OTHER_THREAD => "other_kernel_thread",

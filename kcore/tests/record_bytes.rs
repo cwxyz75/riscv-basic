@@ -5,7 +5,7 @@
 //!
 //! * a VMO's record (`VMO_RECORD_BYTES`: its slot in the store, its page index's own map, its list of mappings) and its index leaves (`LEAF_BYTES`);
 //! * a region's record (`REGION_RECORD_BYTES`: its entry in the space's map of regions and its entry in its VMO's list of mappings);
-//! * a thread's FP and vector state (`fp::FP_STATE_BYTES`, `fp::vec_state_bytes`: the boxed registers and the two map entries);
+//! * a thread's FP and vector state (`fp::FP_STATE_BYTES`, `fp::vec_state_bytes`: the boxed registers and the boxed record);
 //! * the bounds the derivations use: `job::btree_entry_bytes` against `alloc`'s own `BTreeMap`.
 //!
 //! The thread's and the process's records are built by the syscall layer: `ksys/tests/record_bytes.rs`.
@@ -345,24 +345,20 @@ fn a_map_that_shrank_holds_no_more_than_it_is_charged() {
     }
 }
 
-/// The FP and vector state of many threads in the kernel's maps (`kernel/src/arch/riscv64/fp.rs`: a map of states and a map of charges, by tid):
-/// at most `FP_STATE_BYTES` and `vec_state_bytes(vlenb)` each.
+/// The FP and vector state of many threads as the kernel holds it (`kernel/src/arch/riscv64/fp.rs`: a boxed record in the thread's own part, the
+/// registers in a box of their own): at most `FP_STATE_BYTES` and `vec_state_bytes(vlenb)` each.
 #[test]
 fn a_threads_fp_and_vector_state_pay_for_what_they_hold() {
     use kcore::fp::{FpRegs, FpThread, Tokens, VecRegs, VecThread, FP_STATE_BYTES};
-    use std::collections::BTreeMap;
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     for n in [16u64, 64, 500] {
-        let mut tokens = Tokens::new();
-        let mut states: BTreeMap<u64, FpThread> = BTreeMap::new();
-        let mut charges: BTreeMap<u64, (JobId, u64)> = BTreeMap::new();
+        let tokens = Tokens::new();
+        let mut states: Vec<Box<FpThread>> = Vec::with_capacity(n as usize);
         let h0 = held();
-        for tid in 0..n {
-            charges.insert(tid, (JobId::ROOT, FP_STATE_BYTES));
-            assert!(states
-                .entry(tid)
-                .or_default()
-                .enable_with(&mut tokens, FpRegs::ZERO));
+        for _ in 0..n {
+            let mut t = Box::new(FpThread::new());
+            assert!(t.enable_with(&tokens, FpRegs::ZERO));
+            states.push(t);
         }
         let heap = held() - h0;
         println!("{n} FP states: heap {heap}, charged {}", n * FP_STATE_BYTES);
@@ -372,15 +368,12 @@ fn a_threads_fp_and_vector_state_pay_for_what_they_hold() {
         );
         for vlenb in [16usize, 32, 64] {
             let per = kcore::fp::vec_state_bytes(vlenb);
-            let mut states: BTreeMap<u64, VecThread> = BTreeMap::new();
-            let mut charges: BTreeMap<u64, (JobId, u64)> = BTreeMap::new();
+            let mut states: Vec<Box<VecThread>> = Vec::with_capacity(n as usize);
             let h0 = held();
-            for tid in 0..n {
-                charges.insert(tid, (JobId::ROOT, per));
-                assert!(states
-                    .entry(tid)
-                    .or_default()
-                    .enable_with(&mut tokens, VecRegs::zero(vlenb)));
+            for _ in 0..n {
+                let mut t = Box::new(VecThread::new());
+                assert!(t.enable_with(&tokens, VecRegs::zero(vlenb)));
+                states.push(t);
             }
             let heap = held() - h0;
             assert!(
