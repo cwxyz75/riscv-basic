@@ -19,12 +19,7 @@ pub(super) fn process_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::C
     if let Some(cx) = cx {
         return mem_process_call(cx, n, a);
     }
-    match n {
-        nr::JOB_SET_SCHED => job_set_sched(a),
-        nr::THREAD_SET_SCHED => thread_set_sched(a),
-        nr::JOB_KILL => job_kill(a),
-        _ => process_call_more(n, a),
-    }
+    process_call_more(n, a)
 }
 
 /// The memory calls of `process_call` (OMM3: they run with **no `OBJ0`**, over the call's context `cx`, which `trap::dispatch_call` passes them: `trap::mem_route`
@@ -2097,134 +2092,6 @@ pub(super) fn creator_prio(s: &ksys::Shared) -> u8 {
     } else {
         10
     }
-}
-
-/// `thread_set_sched(thread, priority, flags)`: set a thread's base priority (1 to 63) and flags (bit 0: round robin
-/// within its level). Needs MANAGE on the handle (none for 0, the caller), and the priority may not exceed the
-/// thread's job's `max_prio`.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (tid, prio, flags) = ksys::thread_set_sched_target(
-            &s.shared.reg,
-            &s.shared.procs,
-            &mut kmem::lazy_jobs(),
-            me,
-            s.parts,
-            thread::current(),
-            a,
-        )
-        .map_err(|e| (e, None, None))?;
-        // (an atomic of the thread's own part: no lock)
-        s.with_part(tid, |p| {
-            p.sched_flags
-                .store(flags, core::sync::atomic::Ordering::Relaxed)
-        });
-        thread::set_priority(tid, prio);
-        Ok((None, None))
-    })
-}
-
-/// `job_set_sched(job, max_prio, rt_budget_ns, cpu_weight)`: needs SET_LIMITS. No value may exceed the parent job's;
-/// lowering `max_prio` lowers the base priority of every thread in the job and below that is above it.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn job_set_sched(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        match job_set_limits_in(s, me, a) {
-            Ok(job) => {
-                cap_priorities(s, job);
-                Ok((None, None))
-            }
-            Err(e) => bad(e),
-        }
-    })
-}
-
-/// `job_set_sched`'s change to the ledger, and the scheduler's mirror of every job's RT budget. (The job's lock is held only while the ledger is read:
-/// `thread::priority_of` takes the big kernel lock, which comes before it.)
-#[inline(never)]
-fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::JobId, Status> {
-    // (the handle before the ledger: OBJ comes before the ledger's gate, so the call enters the ledger's gate for its change alone)
-    let job = ksys::job_set_sched(
-        &s.shared.reg,
-        &s.shared.procs,
-        &mut kmem::lazy_jobs(),
-        me,
-        a,
-    )?;
-    let mut jobs_g = kmem::jobs();
-    thread::job_sched().sync_budgets(jobs_g.parts().jobs);
-    Ok(job)
-}
-
-/// PR1: the threads of `job` and everything below it are held to the maximum their own job now allows. One thread at a time, in the caller's
-/// critical section: nothing is collected, so the call cannot fail for want of memory (T248).
-#[inline(never)]
-fn cap_priorities(s: &UserState, job: kcore::job::JobId) {
-    // (a walk of the thread table's shards under a pin, TTB3: a thread's pid is immutable, so no thread lock is taken)
-    s.parts.each(&mut |tid, p| {
-        let max = {
-            let mut jobs_g = kmem::jobs();
-            let jobs = jobs_g.parts();
-            let Some(pj) = s.procs.get(&p.pid()).map(|p| p.job) else {
-                return;
-            };
-            match jobs.jobs.sched(pj) {
-                Some(l) if jobs.jobs.is_within(pj, job) => l.max_prio,
-                _ => return,
-            }
-        };
-        if thread::priority_of(tid).is_some_and(|now| now > max) {
-            thread::set_priorities(&[(tid, max)]);
-        }
-    });
-}
-
-/// `job_kill(job, code)`: end every process in the job and its descendants with exit code
-/// `code` and forbid new processes and threads there (their limits become 0). Needs KILL. A
-/// caller inside the job ends too, last.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn job_kill(a: [u64; 6]) -> Reply {
-    let code = a[1] as i32;
-    let (mut walk, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (walk, me_inside) = ksys::job_kill_begin(
-            &s.shared.reg,
-            &s.shared.procs,
-            &mut kmem::lazy_jobs(),
-            me,
-            Handle(a[0]),
-        )
-        .map_err(|e| (e, None, None))?;
-        // (OLF1: `process_create` runs beside this walk: one that charged before the limits went to 0 sees this mark when its process is in the job)
-        kmem::job_heads().note_kill(walk.target(), code);
-        Ok((walk, me_inside, me))
-    })?;
-    // (a cursor on the job and the process id, one victim per step (LGS3): no list is made, so nothing here can be refused for want of memory,
-    // and a step costs the same however many other processes exist. The handle is looked at again at every step: a victim's teardown can let go
-    // of the big lock, the caller's other threads can close the handle, and a job id is reused once its job is gone. The loop runs to the walk's
-    // end, which gives back the use of the job the walk stands on)
-    while let Some(pid) = locked_state(|s| {
-        ksys::job_kill_next(
-            &s.shared.reg,
-            &s.shared.procs,
-            &mut kmem::lazy_jobs(),
-            me,
-            Handle(a[0]),
-            &mut walk,
-        )
-    }) {
-        // (each kill allocates nothing: T257)
-        request_kill(pid, code);
-        // (KW1, AC7: a preemption point between two victims; a kill is a mark set once and wakes, so a victim seen twice is killed once, J1, J2)
-        irq::window();
-    }
-    if me_inside {
-        exit_process(code);
-    }
-    Ok((None, None))
 }
 
 /// Where a new process's `thread_spawn` stacks start looking for a gap (HD2): a random page in the lower half of the stack arena (first fit from its

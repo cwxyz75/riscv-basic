@@ -134,6 +134,17 @@ pub fn thread_target(
     }
 }
 
+/// What `thread_set_sched` is to do, checked against the maximum of the thread's process's job as it was at generation `gen` of the job's scheduling
+/// limits (P28: the caller sets the priority, then looks again if the generation moved).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct SchedTarget {
+    pub tid: Tid,
+    pub prio: u8,
+    pub flags: u8,
+    pub job: JobId,
+    pub gen: u64,
+}
+
 /// `thread_set_sched(thread, priority, flags)`: validate and name the thread, with the priority and flags to set. The priority may
 /// not exceed the thread's job's `max_prio`.
 pub fn thread_set_sched_target(
@@ -144,20 +155,24 @@ pub fn thread_set_sched_target(
     dir: &dyn crate::PartDir,
     current: Tid,
     a: [u64; 6],
-) -> Result<(Tid, u8, u8), Status> {
+) -> Result<SchedTarget, Status> {
     let (prio, flags) = (a[1], a[2]);
     if !(1..=63).contains(&prio) || flags & !1 != 0 {
         return Err(Status::InvalidArgs);
     }
     let (tid, pid) = thread_target(objs, procs, dir, me, current, a[0], Rights::MANAGE)?;
     let job = procs.get(&pid).ok_or(Status::BadState)?.job;
-    let max = jobs
-        .at(|jl| jl.sched(job).map(|j| j.max_prio))
-        .ok_or(Status::BadState)?;
+    let (max, gen) = jobs.at(|jl| jl.max_prio_gen(job)).ok_or(Status::BadState)?;
     if prio as u8 > max {
         return Err(Status::AccessDenied);
     }
-    Ok((tid, prio as u8, flags as u8))
+    Ok(SchedTarget {
+        tid,
+        prio: prio as u8,
+        flags: flags as u8,
+        job,
+        gen,
+    })
 }
 
 /// `job_set_sched(job, max_prio, rt_budget_ns, cpu_weight)`: needs SET_LIMITS; no value may exceed the parent job's. Sets the job's

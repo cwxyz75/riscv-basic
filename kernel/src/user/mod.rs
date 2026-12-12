@@ -948,6 +948,7 @@ pub(crate) mod dying;
 mod fence;
 pub(crate) mod hot;
 mod htlocks;
+mod jobcalls;
 mod kobjects;
 mod lifecycle;
 mod loader;

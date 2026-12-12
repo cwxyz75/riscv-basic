@@ -379,6 +379,9 @@ pub struct JobBody {
     /// `pager_create` after the object exists (room made first, so the insert allocates nothing under this lock, KT9) and unlisted by the pager's
     /// destruction (`ksys::pager::pager_destroyed`). A walk copies a few under this lock, lets it go, and takes each pager's `OBJ` with its generation.
     pagers: crate::fmap::FSet<crate::object::ObjId>,
+    /// Moves every time the job's scheduling limits are set or lowered ([`Jobs::set_sched`], OLF4, P28): a priority set against a maximum read
+    /// with an older generation is looked at again. Under the job's lock, with the limits.
+    sched_gen: u64,
 }
 
 impl JobBody {
@@ -389,6 +392,7 @@ impl JobBody {
             members: crate::fmap::FSet::new(),
             pressure_objs: crate::fmap::FSet::new(),
             pagers: crate::fmap::FSet::new(),
+            sched_gen: 0,
         }
     }
 }
@@ -1686,6 +1690,27 @@ impl Jobs {
         Some(unpack_sched(self.hot(id)?.sched.load(Ordering::Acquire)))
     }
 
+    /// Run `f` on the job's scheduling limits and their generation in one take of its lock (OLF4): a `set_sched` comes before or after `f`, never
+    /// during it. `None` for a job that is gone. `f` takes no lock.
+    pub fn with_sched_locked<R>(
+        &self,
+        id: JobId,
+        f: impl FnOnce(SchedLimits, u64) -> R,
+    ) -> Option<R> {
+        if !self.exists(id) {
+            return None;
+        }
+        let hot = self.hot(id)?;
+        self.locked(id, |b| {
+            f(unpack_sched(hot.sched.load(Ordering::Acquire)), b.sched_gen)
+        })
+    }
+
+    /// The job's highest base priority and the generation of its scheduling limits, read together under its lock (P28).
+    pub fn max_prio_gen(&self, id: JobId) -> Option<(u8, u64)> {
+        self.with_sched_locked(id, |s, gen| (s.max_prio, gen))
+    }
+
     /// The most regions one address space of a process of `id` may hold: the smallest limit set on the job and its ancestors (`UNLIMITED` if none).
     /// No lock.
     pub fn region_limit(&self, id: JobId) -> u64 {
@@ -1774,7 +1799,7 @@ impl Jobs {
         let hot = self.hot(id).ok_or(SchedError::NoSuchJob)?;
         let parent_hot = parent.and_then(|p| self.hot(p));
         let set = self
-            .locked(id, |_| {
+            .locked(id, |b| {
                 if let Some(p) = parent_hot {
                     let ps = unpack_sched(p.sched.load(Ordering::Acquire));
                     if s.max_prio > ps.max_prio || s.rt_budget > ps.rt_budget {
@@ -1782,6 +1807,7 @@ impl Jobs {
                     }
                 }
                 hot.sched.store(pack_sched(s), Ordering::Release);
+                b.sched_gen = b.sched_gen.wrapping_add(1);
                 Ok(())
             })
             .unwrap_or(Err(SchedError::NoSuchJob));
@@ -1790,11 +1816,12 @@ impl Jobs {
         let mut w = self.walk(id);
         while let Some(j) = self.walk_jobs_next(&mut w) {
             if let Some(h) = self.hot(j) {
-                let _ = self.locked(j, |_| {
+                let _ = self.locked(j, |b| {
                     let mut cur = unpack_sched(h.sched.load(Ordering::Acquire));
                     cur.max_prio = cur.max_prio.min(s.max_prio);
                     cur.rt_budget = cur.rt_budget.min(s.rt_budget);
                     h.sched.store(pack_sched(cur), Ordering::Release);
+                    b.sched_gen = b.sched_gen.wrapping_add(1);
                 });
             }
         }

@@ -58,7 +58,7 @@ pub mod exception;
 pub use job::{job_call, job_ledger_call, job_object_destroyed, job_status, process_left_job};
 pub use lifecycle::{
     job_kill_begin, job_kill_next, job_set_sched, kill_target, stop_target,
-    thread_set_sched_target, thread_target,
+    thread_set_sched_target, thread_target, SchedTarget,
 };
 #[cfg(feature = "host")]
 pub use part::HostParts;

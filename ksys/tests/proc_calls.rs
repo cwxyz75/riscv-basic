@@ -1073,7 +1073,8 @@ fn thread_target_and_set_sched_rows() {
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 1)),
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 1))
+            .map(|t| (t.tid, t.prio, t.flags)),
         Ok((other, 5, 1))
     );
     let low = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
@@ -1094,7 +1095,8 @@ fn thread_target_and_set_sched_rows() {
         "above the job's maximum"
     );
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 0)),
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 0))
+            .map(|t| (t.tid, t.prio, t.flags)),
         Ok((other, 5, 0))
     );
 }

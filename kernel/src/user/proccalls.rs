@@ -7,6 +7,7 @@
 //! `Dead` (the teardown takes `PROC` before it takes the record out).
 
 use super::call::CallCx;
+use super::jobcalls;
 use super::*;
 use abi::status::Status;
 use abi::Handle;
@@ -15,7 +16,7 @@ use kcore::sched::Tid;
 use ksys::ProcCx;
 
 /// `f` in an epoch read section with interrupts off (`ksys::ProcTable::get`'s rule for a caller with no `OBJ0`). `f` reaches no switch point.
-fn pinned<R>(f: impl FnOnce() -> R) -> R {
+pub(super) fn pinned<R>(f: impl FnOnce() -> R) -> R {
     let was = irq::save_and_disable();
     let r = {
         let _pin = klock::kdomain::pin();
@@ -40,6 +41,9 @@ pub(super) fn route(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
         }
         nr::JOB_EXCEPTION_CHANNEL => exception_channel(cx, ksys::exception::Target::Job(a[0])),
         nr::EXCEPTION_RESUME => exception_resume(cx, a),
+        nr::THREAD_SET_SCHED => jobcalls::thread_set_sched(cx, a),
+        nr::JOB_SET_SCHED => jobcalls::job_set_sched(cx, a),
+        nr::JOB_KILL => jobcalls::job_kill(cx, a),
         nr::OBJECT_GET_INFO
             if matches!(a[1], abi::info::PROCESS | abi::info::THREAD)
                 || (a[1] == abi::info::NAME && trap::names_a_process(a[0])) =>

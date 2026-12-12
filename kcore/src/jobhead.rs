@@ -141,14 +141,14 @@ impl JobHeads {
         self.kills.load(Ordering::SeqCst)
     }
 
-    /// `job_kill` of `id` with `code`: after the job's limits went to 0, before its walk looks at any member. Kills are serialised by their caller.
+    /// `job_kill` of `id` with `code`: after the job's limits went to 0, before its walk looks at any member. Kills may be made at once (OLF4): each takes its own
+    /// number, and the mark of a job keeps the later one.
     pub fn note_kill(&self, id: JobId, code: i32) {
-        let n = self.kills.load(Ordering::SeqCst).saturating_add(1);
+        let n = self.kills.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         if let Some(h) = self.head(id) {
             h.kill_code.store(u64::from(code as u32), Ordering::SeqCst);
-            h.killed_at.store(n, Ordering::SeqCst);
+            h.killed_at.fetch_max(n, Ordering::SeqCst);
         }
-        self.kills.store(n, Ordering::SeqCst);
     }
 
     /// The code of a `job_kill` of `id` or an ancestor made after `kills` was read (the nearest job's), if any. A creation asks once its process is a

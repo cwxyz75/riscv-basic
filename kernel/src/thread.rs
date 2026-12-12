@@ -2621,20 +2621,27 @@ pub fn pi_gone(tid: Tid) {
     irq::off(|| pi_op(|g, sink| kcore::donate::gone(g, tid, sink)));
 }
 
+/// How many shards the thread table has.
+pub fn shards() -> usize {
+    tab().shards()
+}
+
+/// Run `f` on the user part of every thread in shard `shard` of the thread table, in one epoch read section with interrupts off (no lock): a walk of
+/// the table with a preemption point between two shards is a call per shard.
+pub fn each_user_part_in(shard: usize, mut f: impl FnMut(Tid, &ksys::UserPart)) {
+    irq::off(|| {
+        let pin = klock::kdomain::pin();
+        tab().for_each_in(shard, &pin, |tid, r| {
+            if let Some(p) = r.part.as_deref() {
+                f(tid as Tid, p);
+            }
+        });
+    });
+}
+
 /// A thread's current priority (its base: nothing donates yet).
 pub fn priority_of(tid: Tid) -> Option<Prio> {
     irq::off(|| sched().priority(tid))
-}
-
-/// Set several threads' priorities in one critical section and reschedule once (a clamp must reach every thread
-/// before anything can run on the new, lower limit; review of task 8).
-pub fn set_priorities(changes: &[(Tid, Prio)]) {
-    irq::off(|| {
-        for &(tid, prio) in changes {
-            set_priority_held(tid, prio);
-        }
-        note_resched();
-    });
 }
 
 pub fn set_priority(tid: Tid, prio: Prio) {

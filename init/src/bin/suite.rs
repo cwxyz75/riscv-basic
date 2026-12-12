@@ -2422,6 +2422,101 @@ fn covered_finish(p: u64, mine: u64, ch: u64, n: usize) -> Outcome {
     Ok(())
 }
 
+/// The thread `cap_racer` sets, the round it is to do and the round it has done.
+static CAP_THREAD: AtomicU64 = AtomicU64::new(0);
+static CAP_ROUND: AtomicU32 = AtomicU32::new(0);
+static CAP_DONE: AtomicU32 = AtomicU32::new(0);
+const CAP_ROUNDS: u32 = 1_000;
+
+/// Each round: `thread_set_sched(CAP_THREAD, 30)`, begun as the round's number appears.
+extern "C" fn cap_racer(_: usize) -> ! {
+    for round in 1..=CAP_ROUNDS {
+        while CAP_ROUND.load(Ordering::SeqCst) < round {
+            core::hint::spin_loop();
+        }
+        // (ACCESS_DENIED when the job's maximum is already lowered)
+        let _ = sys::thread_set_sched(CAP_THREAD.load(Ordering::SeqCst), 30, 0);
+        CAP_DONE.store(round, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// OLF4 (P28): `job_set_sched` lowering a job's maximum while `thread_set_sched` raises a thread of it: after both return the thread's base priority
+/// is never above the new maximum; a thread made afterwards is held to it too.
+fn a_lowered_job_maximum_caps_a_racing_thread_set_sched() -> Outcome {
+    const HIGH: u8 = 40;
+    const LOW: u8 = 10;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, j)?;
+    child_ready(p, mine)?;
+    covered_prepare(p)?;
+    // (a second thread of the child, which waits for the message nobody sends, is the one that is set)
+    let stack = COVER_STACKS[0].load(Ordering::SeqCst);
+    let entry = COVER_ENTRY.load(Ordering::SeqCst);
+    let th = ok(
+        sys::thread_on_stack(p, entry, stack, 144),
+        "a thread in the job",
+    )?
+    .a1 as u64;
+    CAP_THREAD.store(th, Ordering::SeqCst);
+    CAP_ROUND.store(0, Ordering::SeqCst);
+    CAP_DONE.store(0, Ordering::SeqCst);
+    let racer = new_thread(cap_racer, 0)?;
+    let until = sys::clock_get() + SLOW_MS;
+    let mut r: Outcome = Ok(());
+    for round in 1..=CAP_ROUNDS {
+        r = (|| {
+            ensure_eq!(
+                st(sys::job_set_sched(j, HIGH, 0, 1024)),
+                Some(S::Ok),
+                "raise the maximum"
+            );
+            ensure_eq!(st(sys::thread_set_sched(th, 1, 0)), Some(S::Ok), "set low");
+            CAP_ROUND.store(round, Ordering::SeqCst);
+            ensure_eq!(
+                st(sys::job_set_sched(j, LOW, 0, 1024)),
+                Some(S::Ok),
+                "lower the maximum"
+            );
+            while CAP_DONE.load(Ordering::SeqCst) < round {
+                ensure!(sys::clock_get() < until, "out of time in round {round}");
+                core::hint::spin_loop();
+            }
+            let base = ok(sys::thread_sched(th), "the thread's priority")?.a1 as u8;
+            ensure!(
+                base <= LOW,
+                "round {round}: the thread is at {base}, above its job's maximum {LOW}"
+            );
+            Ok(())
+        })();
+        if r.is_err() {
+            break;
+        }
+    }
+    CAP_ROUND.store(CAP_ROUNDS, Ordering::SeqCst);
+    wait_signal(racer, sig::TERMINATED, SLOW_MS, "the racer ended")?;
+    sys::handle_close(racer);
+    r?;
+    // a thread made now starts no higher than the maximum
+    let late = COVER_STACKS[1].load(Ordering::SeqCst);
+    let th2 = ok(sys::thread_on_stack(p, entry, late, 144), "a later thread")?.a1 as u64;
+    let base = ok(sys::thread_sched(th2), "its priority")?.a1 as u8;
+    ensure!(
+        base <= LOW,
+        "a new thread is at {base}, above the maximum {LOW}"
+    );
+    sys::process_kill(p, 3);
+    wait_ended(p, 2000)?;
+    for h in [th, th2, mine, p] {
+        sys::handle_close(h);
+    }
+    job_settled(j, R::Processes, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// ORG1: a destruction is cleaned up by the call that made it, with no lock, on its own path: no call does the cleanup another call left. A thread closes the last
 /// handle of a VMO, and of a pager and its channel, over and over (the VMO's pages are freed, the pager's waiters answered and its kernel end closed, each by the closer, at the
 /// end of its call), while this thread loops `object_signals` on an event. Before ORG1 the destruction went to a registry-wide graveyard and the next call to end, whichever,
@@ -52381,6 +52476,10 @@ pub fn app_main() -> i32 {
         (
             "a_refused_job_channel_install_changes_nothing",
             a_refused_job_channel_install_changes_nothing,
+        ),
+        (
+            "a_lowered_job_maximum_caps_a_racing_thread_set_sched",
+            a_lowered_job_maximum_caps_a_racing_thread_set_sched,
         ),
         (
             "destruction_cleans_up_in_the_closer",

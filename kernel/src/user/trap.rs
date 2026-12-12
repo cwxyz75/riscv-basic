@@ -2544,9 +2544,6 @@ fn syscall_special(
         nr::PROCESS_EXIT => exit_process(a[0] as i32),
         nr::THREAD_EXIT => leave(a[0] as i32, false),
         nr::PROCESS_CREATE
-        | nr::JOB_SET_SCHED
-        | nr::THREAD_SET_SCHED
-        | nr::JOB_KILL
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP
@@ -2858,6 +2855,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::THREAD_SPAWN
         | nr::OBJECT_GET_INFO
         | nr::OBJECT_SET_NAME => true,
+        // (OLF4: the scheduling limits and `job_kill`)
+        nr::THREAD_SET_SCHED | nr::JOB_SET_SCHED | nr::JOB_KILL => true,
         // (OLF4: the exception channels and the decision about an exception)
         nr::PROCESS_EXCEPTION_CHANNEL | nr::JOB_EXCEPTION_CHANNEL | nr::EXCEPTION_RESUME => true,
         // (`debug_stat`: the handle check and the selectors that are atomics, the registry's, the collector's, the lock census's; the others keep their owners'

@@ -64,20 +64,27 @@ fn take_start() -> (ksys::ThreadStart, Option<i32>) {
     // (its CPU time is charged to its process's job from its first slice on: SCHED-SMP-SPEC 4.10)
     thread::set_job(tid, thread::job_sched().tag(job.index()));
     // A spawner that read the job's maximum before it was lowered, and published the thread after `cap_priorities` walked, has not been clamped:
-    // clamp it now (PR1; review of task 8). No `OBJ0`: the maximum only falls, so the clamp is made again until the maximum it used still stands.
-    let max_of = || kmem::jobs().jobs().sched(job).map_or(63, |j| j.max_prio);
-    let mut max = max_of();
+    // clamp it now (PR1; review of task 8; P28)
+    cap_new_thread(tid, job);
+    (ts, killed)
+}
+
+/// A new thread held to its job's maximum: capped against (maximum, generation) read under the job's lock, and looked at again if the generation
+/// moved while it was (P28). A frame of its own (KT13).
+#[inline(never)]
+fn cap_new_thread(tid: Tid, job: kcore::job::JobId) {
+    let read = || kmem::jobs().jobs().max_prio_gen(job).unwrap_or((63, 0));
+    let (mut max, mut gen) = read();
     loop {
         if thread::priority_of(tid).is_some_and(|now| now > max) {
             thread::set_priority(tid, max);
         }
-        let now = max_of();
-        if now == max {
+        let (now_max, now_gen) = read();
+        if now_gen == gen {
             break;
         }
-        max = now;
+        (max, gen) = (now_max, now_gen);
     }
-    (ts, killed)
 }
 
 /// The address-space token the thread enters user mode with, its process's library range published for this hart's lock-free paths (the space and the
