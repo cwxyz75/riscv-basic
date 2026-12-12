@@ -727,13 +727,17 @@ pub fn report_processes() {
             .chain(s.procs.iter()
             .map(|(pid, p)| {
                 // (what its handles name, by kind: a fingerprint of which program it is, since a process has no name)
-                let mut kinds = [0usize; KIND_NAMES.len()];
-                for o in p.handles.with_table(|t| t.objects().collect::<alloc::vec::Vec<_>>()) {
-                    let k = ipc::kind_index_of(&s.shared.reg, o).unwrap_or(KIND_GONE);
-                    if let Some(c) = kinds.get_mut(k) {
-                        *c = c.saturating_add(1);
+                // (counted under the table's lock, with no list of them: a table of thousands of handles would be one block past the heap's order)
+                let kinds = p.handles.with_table(|t| {
+                    let mut kinds = [0usize; KIND_NAMES.len()];
+                    for o in t.objects() {
+                        let k = ipc::kind_index_of(&s.shared.reg, o).unwrap_or(KIND_GONE);
+                        if let Some(c) = kinds.get_mut(k) {
+                            *c = c.saturating_add(1);
+                        }
                     }
-                }
+                    kinds
+                });
                 let held: alloc::vec::Vec<(&str, usize)> = KIND_NAMES
                     .iter()
                     .zip(kinds)

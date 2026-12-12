@@ -515,10 +515,18 @@ fn obj_words(obj: Option<kcore::object::ObjId>) -> [u64; 2] {
 impl Process {
     /// A record whose lock's instance is set when the process has its id ([`Process::set_instance`]).
     pub fn new(parts: ProcParts, inner: ProcInner) -> Process {
+        // (what the record says beside its lock is read before the lock is made: a record nobody else has is not locked, and the boot loader makes one
+        // while it holds the memory locks, which are after `PROC`)
+        let (has_exc, threads) = (inner.exc_channel.is_some(), inner.live_tids.len());
         #[allow(clippy::expect_used)]
         // INVARIANT: the boot loader and the host tests only (`process_create` makes its box with `Process::lock_box`, which refuses)
         let lock = Process::lock_box(inner).expect("memory for a process's lock at boot");
-        Process::with_lock(parts, lock)
+        let process = Process::with_lock(parts, lock);
+        process.has_exc.store(has_exc, Ordering::SeqCst);
+        #[allow(clippy::cast_possible_truncation)]
+        // INVARIANT: a count of live threads is far below 2^32
+        process.aspace.life().set_threads(threads as u32);
+        process
     }
 
     /// The record's `PROC` lock around `inner`, in its box (`None`: no memory). A frame of its own (KT13): the record stays small.
@@ -528,7 +536,7 @@ impl Process {
         Some(room.fill_with(move || klock::Spin::new(klock::Class::Proc, 0, inner)))
     }
 
-    /// [`Process::new`] with the lock made by the caller.
+    /// [`Process::new`] with the lock made by the caller, around a part that has no thread and no exception channel (a new process's).
     #[inline(never)]
     pub fn with_lock(parts: ProcParts, inner: ProcLock) -> Process {
         let ProcParts {
@@ -539,13 +547,6 @@ impl Process {
             detached,
             clock,
         } = parts;
-        let (has_exc, threads) = {
-            let g = inner.lock();
-            (g.exc_channel.is_some(), g.live_tids.len())
-        };
-        #[allow(clippy::cast_possible_truncation)]
-        // INVARIANT: a count of live threads is far below 2^32
-        aspace.life().set_threads(threads as u32);
         // (the object's words made in place, not stored into a moved record: KT13)
         let [index, gen] = obj_words(obj);
         Process {
@@ -558,7 +559,7 @@ impl Process {
             entry: AtomicU64::new(0),
             arg: AtomicU64::new(0),
             lib: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-            has_exc: AtomicBool::new(has_exc),
+            has_exc: AtomicBool::new(false),
             inner,
         }
     }

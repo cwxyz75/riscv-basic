@@ -1336,10 +1336,12 @@ fn fill_threads(root: u64, limit: u64) -> Outcome {
     let entry = child_entry(p)?;
     let rec = rt::SpawnArgs {
         entry,
-        flags: rt::abi::spawn::CALLER_STACK | rt::abi::spawn::SUSPENDED | rt::abi::spawn::DETACHED,
+        flags: rt::abi::spawn::CALLER_STACK | rt::abi::spawn::DETACHED,
         sp: entry & !0xf,
         ..rt::SpawnArgs::default()
     };
+    // (the process is stopped first, so none of its new threads ever runs: their entry and stack are not a program)
+    ok(sys::process_suspend(p), "suspend the child")?;
     let mut made = 0u64;
     let refused = loop {
         let r = sys::thread_spawn(p, &rec);
@@ -1388,10 +1390,28 @@ fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
     const ROUNDS: u64 = 1000;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    // (the race needs two harts: on one, the child has ended before we look at it, or its thread has ended before we run again)
+    if job_use(root, R::Processors)?.0 < 2 {
+        println!(
+            "a_spawn_racing_the_last_thread_exit_is_refused_or_counted: one hart: no race to run"
+        );
+        sys::handle_close(j);
+        sys::handle_close(root);
+        return Ok(());
+    }
     let (mut accepted, mut refused) = (0u64, 0u64);
     for round in 0..ROUNDS {
         let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 160 + round % 8, j)?;
-        let entry = child_entry(p)?;
+        // (the child may have ended before we look at it, on one hart above all: that round's spawn would have been refused)
+        let entry = match child_entry(p) {
+            Ok(entry) => entry,
+            Err(e) => {
+                wait_ended(p, 5000).map_err(|_| e)?;
+                sys::handle_close(m);
+                sys::handle_close(p);
+                continue;
+            }
+        };
         let rec = rt::SpawnArgs {
             entry,
             arg: 168,
@@ -1399,6 +1419,20 @@ fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
             ..rt::SpawnArgs::default()
         };
         for _ in 0..64 {
+            // (one spawned thread at a time beside the child's own: with a queue of them the process never runs out of threads while we spawn, and the
+            // round makes 64 spawns for nothing)
+            let until = sys::clock_get() + 30_000;
+            while job_use(j, R::Threads)?.0 > 1 {
+                ensure!(
+                    sys::clock_get() < until,
+                    "round {round}: the threads did not end"
+                );
+                sys::thread_yield();
+            }
+            // (that one may still be on its way out: a third of the rounds spawn against its exit, the others give it time to end first)
+            if round % 3 != 0 {
+                nap(round % 3)?;
+            }
             let r = sys::thread_spawn(p, &rec);
             match st(r) {
                 Some(S::Ok) => accepted += 1,
@@ -1412,6 +1446,13 @@ fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
         wait_ended(p, 5000)?;
         sys::handle_close(m);
         sys::handle_close(p);
+        // (a line now and then: the kernel reports a stall after 30 s without output)
+        if round % 100 == 99 {
+            println!(
+                "a_spawn_racing_the_last_thread_exit_is_refused_or_counted: {} rounds",
+                round + 1
+            );
+        }
     }
     println!("a_spawn_racing_the_last_thread_exit_is_refused_or_counted: {accepted} spawns counted, {refused} rounds ended in a refusal");
     ensure!(
@@ -1458,6 +1499,13 @@ fn spawn_readers(n: u64, from: u64) -> Outcome {
         while START_SPAWNED.load(Ordering::SeqCst) - START_DONE.load(Ordering::SeqCst) >= 64 {
             ensure!(sys::clock_get() < until, "the threads did not end");
             sys::thread_yield();
+        }
+        // (a line now and then: the kernel reports a stall after 30 s without output)
+        if i % 1000 == 999 {
+            println!(
+                "a_thread_runs_only_after_its_record_is_complete: {} spawned",
+                i + 1
+            );
         }
         START_SPAWNED.fetch_add(1, Ordering::SeqCst);
         ok(sys::thread_spawn(me, &rec), "spawn a reader")?;
@@ -2255,7 +2303,7 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
     Ok(())
 }
 
-/// KSC1: the lock-take counters count per class, exactly. On one hart, a `handle_duplicate` and a `handle_close` of an event take `OBJ` exactly as
+/// KSC1: the lock-take counters count per class, exactly. On one hart, a `hart_info` and a `handle_close` of a duplicate take `OBJ0` exactly as
 /// many times as the code makes sections, and never `AS`.
 ///
 /// The sections, read from `kernel/src/arch/riscv64/trap.rs` and `kernel/src/user/trap.rs`. Since OSP7 a call costs nothing outside its own sections:
@@ -2263,9 +2311,8 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
 /// (`user::return_tail`: `activate_current`'s quick way reads the thread's binding and the hart's attention word; `park_while_stopped` and
 /// `apply_pending_regs` run only when a mark or a register write is pending, which can only add, hence the least of several attempts). Before OSP7
 /// these were four sections (the entry, and three on the way back). Then:
-/// * `handle_duplicate` (`object_call`): the call's section (`bkl::section(dispatch)`, 1; what it leaves for the waiters is taken at its end, and woken after the
-///   lock is let go, WOB2: no section of its own; the call is not in the list that runs `notify`, and a duplicate grows no table, so `settle_handle_table`
-///   returns before the lock): 1.
+/// * `hart_info` with no resource handle (`hart_call`): the one section that checks the handle and refuses (`process_self` was this call until OLF1 took it
+///   off the lock): 1.
 /// * `handle_close`: a hot call since OSP5 item 5 (`kernel/src/user/hot.rs`, `close_hot`): the close of a duplicate takes the table's `HT` and the
 ///   object's slot, and no `OBJ0` at all (a hot call returns on the quiet path of `lock_free_syscall`): 0. (Before OSP5 it was the call's section and
 ///   one section for the rest, OD322, 2 in all; 3 before OD322.)
@@ -2279,7 +2326,7 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
 /// hart's count, and the retries, which stop once `OBJ` is exact, kept it (red epic gate 47895947248, `os-ktest-4` and the two-hart `ff=` boot). The
 /// `OBJ` counts stay the hart's, the least over attempts.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = 1; // (`process_self`'s own section, a call still on the full path since ORG4 took the registry's calls off it; the hot close adds none, the entry and the return none since OSP7)
+    const OBJ_SECTIONS: u64 = 1; // (`hart_info`'s own section, a call still on the full path until OLF4; the hot close adds none, the entry and the return none since OSP7)
     /// The takes of `AS` charged to this thread since the watch was set (`debug_stat` 350).
     fn own_as() -> Result<u64, Detail> {
         let r = rt::syscall(
@@ -2319,14 +2366,16 @@ fn lock_takes_are_counted_per_class() -> Outcome {
     );
     ensure!(r.status == 0 && r.a1 == 1, "the calling thread is watched");
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
-    let d = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let e = event()?;
+    let d = ok(sys::handle_duplicate(e, Rights::WAIT.0), "duplicate")?.a1 as u64;
     ok(sys::handle_close(d), "close")?;
     // over up to eight attempts (a thread moved between harts, or another thread's takes on the same hart, which can only add): the least raw delta and
     // the least calibration delta of each bracket are kept, and the one is taken from the other
     let mut least: [Option<(LockTakes, LockTakes)>; 3] = [None, None, None];
     let byte = [1u8];
     let mut pair_of = || -> Outcome {
-        let d = ok(sys::process_self(), "process_self")?.a1 as u64;
+        ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
+        let d = ok(sys::handle_duplicate(e, Rights::WAIT.0), "duplicate")?.a1 as u64;
         ok(sys::handle_close(d), "close")?;
         Ok(())
     };
@@ -2659,10 +2708,9 @@ fn object_calls_take_no_global_lock() -> Outcome {
             0,
         )?;
         check(
-            "a full-path call (process_self) and its return",
+            "a full-path call (hart_info) and its return",
             &mut || {
-                let d = ok(sys::process_self(), "process_self")?.a1 as u64;
-                ok(sys::handle_close(d), "close")?;
+                ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
                 Ok(())
             },
             &mut nothing,
@@ -3452,46 +3500,39 @@ fn census_takes(path: usize, class: usize) -> u64 {
 }
 
 /// TTB1 (OD315 (8), LA6 G2): a call of the full path takes **no thread-table lock**: the binding it reads on the way back to user mode is the calling thread's own
-/// record, found through the hart (`PerHart::running_rec`). 1,000 calls each of `object_signals` (a hot call), `handle_duplicate` (a full-path call, whose return read the
+/// record, found through the hart (`PerHart::running_rec`). 1,000 calls each of `object_signals` (a hot call), `hart_info` (a full-path call, whose return read the
 /// binding four times: 4.00 `TT` takes per call before) and `SYSCALL_2` (an unassigned number: it fails on the full path) take zero `TT` on their own census paths (the
 /// least of up to eight attempts: another thread's reap only adds). The positive control: the census moves for a class this path does take (`OBJ0` on
-/// `handle_duplicate`), so the zero is not a counter that never moves. Skipped, with a line saying so, on a kernel whose census is off.
+/// `hart_info`), so the zero is not a counter that never moves. Skipped, with a line saying so, on a kernel whose census is off.
 fn full_path_calls_take_no_thread_table_lock() -> Outcome {
     const OBJ0: usize = lock_class::OBJ0;
     const CALLS: usize = 1000;
-    let dup = rt::abi::syscall::PROCESS_SELF;
+    let full = rt::abi::syscall::HART_INFO;
     let sig = rt::abi::syscall::OBJECT_SIGNALS;
     let unassigned = 2usize;
-    if census_takes(dup, TT_CLASS) == u64::MAX {
+    if census_takes(full, TT_CLASS) == u64::MAX {
         println!("full_path_calls_take_no_thread_table_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
     let e = event()?;
-    // (a first round outside the count: the handle table grows once)
-    let d = ok(sys::process_self(), "process_self")?.a1 as u64;
-    ok(sys::handle_close(d), "close")?;
     let mut least = [u64::MAX; 3];
     let mut obj = 0u64;
     for _ in 0..8 {
         let before = [
             census_takes(sig, TT_CLASS),
-            census_takes(dup, TT_CLASS),
+            census_takes(full, TT_CLASS),
             census_takes(unassigned, TT_CLASS),
         ];
-        let obj_before = census_takes(dup, OBJ0);
+        let obj_before = census_takes(full, OBJ0);
         for _ in 0..CALLS {
             ensure_eq!(sys::object_signals(e).status, 0, "object_signals");
         }
-        let mid = census_takes(dup, TT_CLASS);
-        let mut made = Vec::new();
+        let mid = census_takes(full, TT_CLASS);
         for _ in 0..CALLS {
-            made.push(ok(sys::process_self(), "process_self")?.a1 as u64);
+            ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
         }
-        let after_dup = census_takes(dup, TT_CLASS);
-        obj = census_takes(dup, OBJ0).wrapping_sub(obj_before);
-        for h in made {
-            ok(sys::handle_close(h), "close")?;
-        }
+        let after_full = census_takes(full, TT_CLASS);
+        obj = census_takes(full, OBJ0).wrapping_sub(obj_before);
         let un_before = census_takes(unassigned, TT_CLASS);
         for _ in 0..CALLS {
             let _ = rt::syscall(unassigned, [0; 6]);
@@ -3499,7 +3540,7 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
         let un = census_takes(unassigned, TT_CLASS).wrapping_sub(un_before);
         let took = [
             census_takes(sig, TT_CLASS).wrapping_sub(before[0]),
-            after_dup.wrapping_sub(mid),
+            after_full.wrapping_sub(mid),
             un,
         ];
         let _ = (mid, before);
@@ -3511,15 +3552,15 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
         }
     }
     println!(
-        "full_path_calls_take_no_thread_table_lock: TT takes over {CALLS} calls: object_signals {}, handle_duplicate {}, SYSCALL_2 {}; OBJ0 takes of the duplicates {obj}",
+        "full_path_calls_take_no_thread_table_lock: TT takes over {CALLS} calls: object_signals {}, hart_info {}, SYSCALL_2 {}; OBJ0 takes of the duplicates {obj}",
         least[0], least[1], least[2]
     );
     ensure!(
         obj >= CALLS as u64,
-        "OBJ0 takes of {CALLS} handle_duplicate calls: {obj}; the census does not count"
+        "OBJ0 takes of {CALLS} hart_info calls: {obj}; the census does not count"
     );
     ensure_eq!(least[0], 0, "TT takes of {CALLS} object_signals calls");
-    ensure_eq!(least[1], 0, "TT takes of {CALLS} handle_duplicate calls");
+    ensure_eq!(least[1], 0, "TT takes of {CALLS} hart_info calls");
     ensure_eq!(least[2], 0, "TT takes of {CALLS} SYSCALL_2 calls");
     sys::handle_close(e);
     Ok(())
