@@ -337,7 +337,9 @@ impl Worker {
 
     /// 1 while the queue is not empty or an item is running (`debug_stat` 363).
     pub fn pending(&self) -> bool {
-        self.busy.load(Ordering::SeqCst) || !self.q.is_empty()
+        // (the queue first: the worker sets `busy` before it takes the queue, so a look that finds the queue already taken finds `busy` set, or clear
+        // again with the items it ran counted)
+        !self.q.is_empty() || self.busy.load(Ordering::SeqCst)
     }
 }
 
