@@ -17541,10 +17541,13 @@ fn notices_run_off_the_call_tail() -> Outcome {
 }
 
 /// OMM4 (LA5 M33 to M36, M38): the reclaim and swap passes take no `OBJ0`. With a swap area attached (`swap_rig_with`, the machine not made small) and a VMO of
-/// 1,024 written pages in the area's scope, 200 `vmo_commit` calls each refused once as if the machine had no frame (`debug_stat` 375), so that each runs a
-/// reclaim pass and, with swap attached and the commit's room there, a swap pass that writes pages out and waits for one write (`swap_make_room`), with ORG5's
-/// `census_noise()` running beside them: the `OBJ0` cells of `VMO_COMMIT` and of `reclaim_pass` do not move (the least of up to three windows), and
-/// `reclaim_pass`'s entries rise (the control that the passes ran), and pages were written out. Skipped, with a line, on a kernel whose census is off.
+/// 1,024 pages in the area's scope, filled before each window with one byte a page (`sw_fill`: the fake backend keeps only such a page and refuses the write of
+/// any other; the fill also brings back the pages the window before wrote out, so that every window's passes have pages to write), 200 `vmo_commit` calls each
+/// refused once as if the machine had no frame (`debug_stat` 375), so that each runs a reclaim pass and, with swap attached and the commit's room there, a swap
+/// pass that writes pages out and waits for one write (`swap_make_room`), with ORG5's `census_noise()` running beside them: the `OBJ0` cells of `VMO_COMMIT` and
+/// of `reclaim_pass` do not move (the least of up to three windows, counting only a window in which pages were written out: a window whose swap passes found
+/// nothing to write would show no take whatever the passes do), and `reclaim_pass`'s entries rise (the control that the passes ran). Skipped, with a line, on a
+/// kernel whose census is off.
 fn passes_take_no_obj0() -> Outcome {
     use rt::abi::syscall as nr;
     const CALLS: usize = 200;
@@ -17565,26 +17568,20 @@ fn passes_take_no_obj0() -> Outcome {
             .a1 as u64,
         );
         let target = rig.keep(ok(sys::vmo_create_in(2, rig.hog), "the commit's VMO")?.a1 as u64);
-        for p in 0..PAGES {
-            let b = [p as u8 | 1; 8];
-            ok(
-                sys::vmo_write(v, p * 4096, b.as_ptr(), b.len()),
-                "write a page",
-            )?;
-        }
         let read = || {
             [
                 census_cell(351, nr::VMO_COMMIT, CLASS_OBJ0),
                 census_cell(351, CENSUS_RECLAIM_PASS, CLASS_OBJ0),
             ]
         };
-        let (mut least, mut entries, written0) = (
-            [u64::MAX; 2],
-            0u64,
-            sys::debug_stat(292).wrapping_add(sys::debug_stat(298)),
-        );
+        // (the pages written out and acknowledged: a counter, where the writes in flight (298) are a gauge, and one the next window's fill may lower without a
+        // write; each forced call's `swap_make_room` waits for a write to be acknowledged)
+        let writes = || sys::debug_stat(292);
+        let (mut least, mut entries, mut counted) = ([u64::MAX; 2], 0u64, 0u32);
         for window in 1..=WINDOWS {
-            let (before, e0) = (read(), census_cell(353, CENSUS_RECLAIM_PASS, 0));
+            // (every byte of a page the same, `sw_byte` of the page salted by the window: resident again, and a page the backend keeps)
+            sw_fill(v, 0, PAGES, u64::from(window))?;
+            let (before, e0, w0) = (read(), census_cell(353, CENSUS_RECLAIM_PASS, 0), writes());
             let noise = census_noise()?;
             for _ in 0..CALLS {
                 sys::debug_stat(375);
@@ -17597,7 +17594,7 @@ fn passes_take_no_obj0() -> Outcome {
                 sys::vmo_decommit(target, 4096, 4096);
             }
             let rounds = noise.finished()?;
-            let after = read();
+            let (after, written) = (read(), writes().wrapping_sub(w0));
             ensure!(
                 !after.contains(&u64::MAX),
                 "the census went off during the test"
@@ -17608,35 +17605,35 @@ fn passes_take_no_obj0() -> Outcome {
                 after[1].wrapping_sub(before[1]),
             ];
             println!(
-                "passes_take_no_obj0: window {window}: {rounds} noise rounds: OBJ0 on VMO_COMMIT {}, on reclaim_pass {}; {entries} entries of reclaim_pass",
+                "passes_take_no_obj0: window {window}: {rounds} noise rounds: OBJ0 on VMO_COMMIT {}, on reclaim_pass {}; {entries} entries of reclaim_pass; {written} pages written out",
                 d[0], d[1]
             );
+            if written == 0 {
+                continue;
+            }
+            counted += 1;
             least = [least[0].min(d[0]), least[1].min(d[1])];
             if least == [0, 0] {
                 break;
             }
         }
-        let written = sys::debug_stat(292)
-            .wrapping_add(sys::debug_stat(298))
-            .wrapping_sub(written0);
-        println!("passes_take_no_obj0: {written} pages written out or in flight");
+        ensure!(
+            counted > 0,
+            "no page was written out in any window: the swap passes staged no write, or the backend refused every one"
+        );
         ensure_eq!(
             least[0],
             0,
-            "takes of OBJ0 on VMO_COMMIT (the least of {WINDOWS} windows)"
+            "takes of OBJ0 on VMO_COMMIT (the least of {counted} windows that wrote pages out)"
         );
         ensure_eq!(
             least[1],
             0,
-            "takes of OBJ0 on reclaim_pass (the least of {WINDOWS} windows)"
+            "takes of OBJ0 on reclaim_pass (the least of {counted} windows that wrote pages out)"
         );
         ensure!(
             entries >= CALLS as u64,
             "{entries} entries of reclaim_pass for {CALLS} forced refusals: the passes did not run"
-        );
-        ensure!(
-            written > 0,
-            "no page was written out: the swap passes did not run"
         );
         Ok(())
     })
