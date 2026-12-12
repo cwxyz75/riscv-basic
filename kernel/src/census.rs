@@ -43,9 +43,8 @@ pub mod path {
     /// The switch's own work after it: `thread::switch_done` (the scheduler's note that the switch ended) and `thread::reap_prev`, the free of the detached thread the hart replaced (its kernel stack and record). It is the work of the
     /// switch and of no thread, so it is not charged to the path of the thread that resumed (run 47968164690: a reap counted as a take of `process_create`).
     pub const SWITCH_REAP: u16 = SYSCALLS + 11;
-    /// The deferred work at the tail of a call or a fault (`calls::cow_sync`): the dying VMOs' pages (`drain_dying`) and the pagers' dirty notices (`send_notices`), completed on whichever call is current.
-    /// It is the work of other calls, so it is not charged to the path of the call it runs on.
-    pub const CALL_TAIL_DRAIN: u16 = SYSCALLS + 12;
+    // (SYSCALLS + 12 was `call_tail_drain`, the deferred work at the tail of a call or a fault: deleted with it in OMM4, the dying VMOs' pages and the dirty
+    // notices being the memory worker's. The number is not reused, so a census table of an older kernel reads the same)
     /// A reclaim or swap-out pass run by a thread that met memory pressure (`calls::reclaim_pass` and `calls::swap_pass`, from `retry_after_reclaim`, a fault's retry,
     /// `swap_make_room` and the swap wait): the sweep goes over every family's queue and works on other VMOs' pages, so it is not charged to the call's path. The idle
     /// loop's own passes keep the path `idle`.
@@ -222,7 +221,6 @@ impl fmt::Display for PathName {
             path::COLLECTOR => "collector",
             path::SERIAL_BRIDGE => "serial_bridge",
             path::SWITCH_REAP => "switch_reap",
-            path::CALL_TAIL_DRAIN => "call_tail_drain",
             path::RECLAIM_PASS => "reclaim_pass",
             path::FP_SLOW => "fp_slow",
             path::THREAD_END => "thread_end",

@@ -641,38 +641,12 @@ fn snapshot_run(sc: (u64, u64)) {
     walk_run(w);
 }
 
-/// One section of the reclaim sweep (T321) under the locks it needs: the object lock, the memory locks, and the address space of process `own` if there is
-/// one. The sweep has no caller (the idle loop runs it; a call that was refused memory runs it with nothing held), so none of its parts needs `me`.
+/// One section of the reclaim and swap-out sweeps (T321, T324) with **no `OBJ0`** (OMM4, M33): interrupts off (as under the object lock before: the idle loop
+/// runs the passes with them on), the memory session alone (a local one: the sweeps have no caller), and `f` gets OMM3's memory-only context. A step's visits
+/// are `visit_section`s (the owner's `AS` through the process table's index, PT2, then the family's). A frame of its own (KT13).
 #[inline(never)]
-fn reclaim_section<R>(
-    own: Option<u64>,
-    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
-) -> R {
-    locked_state(|s| reclaim_in(s, own, f))
-}
-
-/// `reclaim_section` inside a hold of the object lock the caller has (the drop of a run is one hold: see `reclaim_drop`).
-#[inline(never)]
-fn reclaim_in<R>(
-    s: &mut UserState,
-    own: Option<u64>,
-    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
-) -> R {
-    let mut machine = KernelMachine::default();
-    let mut held = match own {
-        Some(pid) => AsLocks::one(s, pid),
-        None => AsLocks::none(),
-    };
-    let mut mem = crate::vmofam::Session::local();
-    let mut ctx = ksys::PCtx {
-        objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-        procs: &mut s.procs,
-        spaces: &mut held,
-        me: 0,
-        mem: &mut mem,
-        machine: &mut machine,
-    };
-    f(&mut ctx)
+fn pass_section<R>(f: impl FnOnce(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> R) -> R {
+    mem_section(true, f)
 }
 
 /// One step of the reclaim sweep (T321, `ksys::reclaim`): pick a leaf of a pager's VMO, take the accessed flag from the mappings of the pages it ages and
@@ -680,13 +654,13 @@ fn reclaim_in<R>(
 /// dropped, `None` when no family is due. A frame of its own (KT13).
 #[inline(never)]
 fn reclaim_step(between: Between) -> Option<u64> {
-    let mut step = match reclaim_section(None, ksys::reclaim::reclaim_pick) {
+    let mut step = match pass_section(|c| ksys::reclaim::reclaim_pick(c)) {
         ksys::reclaim::Picked::Nothing => return None,
         ksys::reclaim::Picked::Drained => return Some(0),
         ksys::reclaim::Picked::Step(st) => st,
     };
     loop {
-        match reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
+        match pass_section(|c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
             WalkStep::Visit(v) => {
                 visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
                     ksys::reclaim::reclaim_age_in(owners, mem, machine, &mut step, v)
@@ -697,10 +671,10 @@ fn reclaim_step(between: Between) -> Option<u64> {
             WalkStep::Done => break,
         }
     }
-    if !reclaim_section(None, |c| ksys::reclaim::reclaim_settle(c, &step)) {
+    if !pass_section(|c| ksys::reclaim::reclaim_settle(c, &step)) {
         return Some(0);
     }
-    // (one hold of the object lock for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
+    // (one stretch with interrupts off for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
     // supply and a mapping of the VMO would answer RETRY until it ran again. The run is at most one batch of 64 pages, as a decommit's)
     Some(reclaim_drop(&step, between))
 }
@@ -708,37 +682,53 @@ fn reclaim_step(between: Between) -> Option<u64> {
 /// The drop of a step's run: the kernel's own decommit of a pager VMO's pages, as `vmo_range_call` runs it for the call (A the pages leave the index, B
 /// every mapping goes and is shot down, C the frames go back, the pager VMO's job is credited), with no caller. Returns the pages dropped.
 ///
-/// **One hold of the object lock per `ksys::reclaim::reclaim_drop_hold`**, which is the whole run for a walk that fits its budget and ends at a `NotYet` of
-/// the walk or `DROP_HOLD_VISITS` visits (ASF1, KW1, OD290, OD291): this pass's own point (`between`) is passed there, and the next hold takes the walk up
-/// from its cursor. The VMO stays busy across that point, as a `vmo_decommit`'s does across its windows. A frame of its own (KT13).
+/// **One stretch with interrupts off and no lock between its sections per `ksys::reclaim::reclaim_drop_hold`** (OMM4, LA5 O2; it was one hold of `OBJ0`,
+/// whose only other effect, keeping other harts out of the lock, is not needed: the VMO's busy mark keeps them off the VMO), which is the whole run for a
+/// walk that fits its budget and ends at a `NotYet` of the walk or `DROP_HOLD_VISITS` visits (ASF1, KW1, OD290, OD291; the shootdowns of the visits ran with
+/// interrupts off inside the hold before, so their handshake is safe here): nothing inside the stretch is a switch point (a debug kernel checks it: the
+/// hart's `no_switch` is raised for the stretch, and `irq::window` and `thread::preempt_point` assert it is down). This pass's own point (`between`) comes
+/// after the stretch, and the next takes the walk up from its cursor. The VMO stays busy across that point, as a `vmo_decommit`'s does across its windows.
+/// A frame of its own (KT13).
 #[inline(never)]
 fn reclaim_drop(step: &ksys::reclaim::Step, between: Between) -> u64 {
     let mut run = ksys::reclaim::DropRun::new();
     let mut batch = ksys::RangeBatch::EMPTY;
-    while !locked_state(|s| {
-        ksys::reclaim::reclaim_drop_hold(
-            &mut HeldSections(s),
+    loop {
+        let was = irq::save_and_disable();
+        crate::percpu::no_switch_enter();
+        let over = ksys::reclaim::reclaim_drop_hold(
+            &mut DropStretch,
             step,
             &mut run,
             &mut batch,
             ksys::reclaim::DROP_HOLD_VISITS,
-        )
-    }) {
+        );
+        crate::percpu::no_switch_leave();
+        irq::restore(was);
+        if over {
+            break;
+        }
         between.point();
     }
     run.dropped
 }
 
-/// The kernel's sections of a drop (`ksys::reclaim::DropSections`): one hold of the object lock, in which each part is a `reclaim_in` section.
-struct HeldSections<'a>(&'a mut UserState);
+/// The kernel's sections of a drop (`ksys::reclaim::DropSections`), inside `reclaim_drop`'s stretch with interrupts off: each part a memory-only section
+/// (`pass_section`), each visit a `visit_section` (the owner's `AS` alone, then the family's). No lock is held between two.
+struct DropStretch;
 
-impl ksys::reclaim::DropSections<kmem::DirectMap, KernelMachine> for HeldSections<'_> {
-    fn section<R>(
-        &mut self,
-        own: Option<u64>,
-        f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
-    ) -> R {
-        reclaim_in(self.0, own, f)
+impl ksys::reclaim::DropSections<kmem::DirectMap> for DropStretch {
+    fn section<R>(&mut self, f: impl FnOnce(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> R) -> R {
+        pass_section(f)
+    }
+
+    fn visit(&mut self, batch: &mut ksys::RangeBatch, v: kcore::mapwalk::Visit) {
+        visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
+            ksys::vmo_range_unmap_in(owners, mem, machine, (nr::VMO_DECOMMIT, batch), v)
+        });
+        // (the negative control of the stretch's check: a switch point inside it, which a debug kernel refuses)
+        #[cfg(feature = "fault-omm4-point-in-drop")]
+        crate::thread::preempt_point();
     }
 }
 
@@ -818,13 +808,13 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
 /// (K5). Returns the pages whose write was queued, `None` when no family is due. A frame of its own (KT13).
 #[inline(never)]
 fn swap_step(between: Between) -> Option<u64> {
-    let mut step = match reclaim_section(None, ksys::swap::swap_pick) {
+    let mut step = match pass_section(|c| ksys::swap::swap_pick(c)) {
         ksys::reclaim::Picked::Nothing => return None,
         ksys::reclaim::Picked::Drained => return Some(0),
         ksys::reclaim::Picked::Step(st) => st,
     };
     loop {
-        match reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
+        match pass_section(|c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
             WalkStep::Visit(v) => {
                 visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
                     ksys::reclaim::reclaim_age_in(owners, mem, machine, &mut step, v)
@@ -835,7 +825,7 @@ fn swap_step(between: Between) -> Option<u64> {
             WalkStep::Done => break,
         }
     }
-    let Some((first, end)) = reclaim_section(None, |c| ksys::swap::swap_settle(c, &step)) else {
+    let Some((first, end)) = pass_section(|c| ksys::swap::swap_settle(c, &step)) else {
         return Some(0);
     };
     let vmo = step.pick.vmo;
@@ -861,12 +851,11 @@ fn swap_step(between: Between) -> Option<u64> {
 /// harts that ran it shot down (TLB2), and stage the write if nothing touched the page meanwhile. A frame of its own (KT13).
 #[inline(never)]
 fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
-    let Some((pfn, mut walk)) = reclaim_section(None, |c| ksys::swap::swap_out_begin(c, vmo, page))
-    else {
+    let Some((pfn, mut walk)) = pass_section(|c| ksys::swap::swap_out_begin(c, vmo, page)) else {
         return kcore::swap::Stage::GivenUp;
     };
     loop {
-        match reclaim_section(None, |c| ksys::swap::swap_unmap_next(c, vmo, &mut walk)) {
+        match pass_section(|c| ksys::swap::swap_unmap_next(c, vmo, &mut walk)) {
             WalkStep::Visit(v) => {
                 visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
                     ksys::swap::swap_unmap_in(owners, mem, machine, v)
@@ -1453,7 +1442,8 @@ fn proc_call_in(
 
 /// After a call, and before a thread blocks or ends: what the thread owes before it runs on. The copies it logged are synced by it (COW1,
 /// T335 slice E, OD285: `copy_sync`); one look at its own record when it owes nothing. The points between its sections are preemption points
-/// (`irq::window`): a page fault's path runs [`cow_sync_fault`].
+/// (`irq::window`): a page fault's path runs [`cow_sync_fault`]. Nothing of other calls' is done here (OMM4: the dying VMOs' pages and the pagers' dirty
+/// notices are the memory worker's, `deferred::DRAIN_WORK` and `NOTICE_WORK`; ODV1: the device work is the device worker's).
 pub(crate) fn cow_sync() {
     // (X7, OMM3: a wait on a page fault's path, a pager's or a fence's, syncs with switch points: no preemption window on the fault's frame)
     if on_fault_path() {
@@ -1492,80 +1482,30 @@ pub(crate) fn cow_sync_fault() {
 
 /// `cow_sync` with `between` between two sections (a call's tail: a preemption point; a fault's: a switch point).
 fn cow_sync_with(between: Between) {
-    if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire)
-        || crate::percpu::owed(|_, o| o.drain_owed())
-    {
-        // (LA1: the pages of VMOs that other calls closed: deferred work of others, counted under its own path with the drain and the notices below)
-        let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
-        drain_dying_with(between);
-        crate::census::set_path_off(was);
-    }
     // (ODV1: a device domain whose last handle went is the device worker's to finish: nothing of it is done here. The negative control does it again)
     #[cfg(feature = "fault-deferred-on-tail")]
     crate::iommu::device_unit_inline();
-    // (T317) a pager whose VMO went dirty is told: a hint written to its channel, once, never queued
-    if kcore::aspace::NOTICE_PENDING.load(core::sync::atomic::Ordering::Acquire) {
-        let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
-        send_notices();
-        crate::census::set_path_off(was);
-    }
     if !crate::percpu::owed(|_, o| o.is_pending()) {
         return;
     }
     copy_sync(between);
 }
 
-/// Write the dirty notices that are owed (T317, `ksys::pager::pager_send_notices`). A frame of its own (KT13).
+/// Write one dirty notice that is owed (T317, `ksys::pager::pager_send_notice`), on the memory worker (OMM4, `deferred::NOTICE_WORK`): the pop of the next family
+/// that owes one (`VMOSTORE`, the store's consumer), its section, then its pager's `OBJ` (`alive`, the end) and the write (the channel's two `OBJ`s, `PORTQ` if a
+/// port is bound, the message's charge); no `OBJ0`. Interrupts off for the step (the write's epoch read section asserts them off, and the family's section
+/// opened under the pager's `OBJ` take ends after it). False when nothing is owed. A frame of its own (KT13).
 #[inline(never)]
-fn send_notices() {
-    // (OMM1: each notice's end read under its pager's `OBJ` and written with no lock above the pair's: no `OBJ0`. Interrupts off, as `any_state`'s section
-    // had them: `cow_sync` runs this from a thread killed before it ran (`lifecycle::leave`) and from `thread::block`, with them on, and the write's
-    // epoch read section asserts them off; review of the smoke 48891454581 fix)
-    irq::off(|| {
-        if let Some(mut env) = super::pagers::KernelEnv::new() {
-            let mut mem = crate::vmofam::Session::call();
-            ksys::pager::pager_send_notices(&mut env, &mut mem);
+pub(crate) fn send_notice() -> bool {
+    irq::off(|| match super::pagers::KernelEnv::new() {
+        Some(mut env) => {
+            let mut mem = crate::vmofam::Session::local();
+            let more = ksys::pager::pager_send_notice(&mut env, &mut mem);
+            drop(mem);
+            more
         }
-    });
-}
-
-/// Give back the pages of the VMOs whose last reference went (T207 PR 3c), a batch at a time under the memory locks, with the switch point between
-/// batches; nothing is held at it. Run by `cow_sync` at the tail of a full call or fault while `DRAIN_PENDING` is up or the thread owes a drain, by a
-/// hot call's tail only when the thread owes one (`cowsync::Owed::owe_drain`, set by a section of its that left a VMO dying: HOT1), and by teardown;
-/// so no thread is back in user mode with a VMO it left dying still draining.
-///
-/// The calling thread's wait is taken here: it is met when this returns with nothing dying anywhere. A caller holding the BKL takes one step and
-/// leaves the rest; the wait goes back to it only if it was its own (a bystander that drains for others there, a stopped thread's park or the
-/// collector, is given no duty, so its next hot call stays quiet), and the rest is drained by the next full-path `cow_sync`, which `DRAIN_PENDING`
-/// still sends there.
-pub(crate) fn drain_dying() {
-    if on_fault_path() {
-        drain_dying_with(Between::Switch);
-    } else {
-        drain_dying_with(Between::Window);
-    }
-}
-
-/// `drain_dying` with `between` between two steps (a page fault's path: a switch point, X7).
-fn drain_dying_with(between: Between) {
-    let mine = crate::percpu::owed(|_, o| o.take_drain());
-    loop {
-        let was = irq::save_and_disable();
-        let more = crate::vmofam::drain_step(kcore::aspace::RANGE_STEP);
-        irq::restore(was);
-        if !more {
-            return;
-        }
-        // (a caller that holds the BKL, or a bystander on a page fault's path (OMM3: no interrupt is taken there, so other calls' drain would run whole with
-        // interrupts off), takes one step and leaves the rest for the next call's tail, which finds DRAIN_PENDING still set, and gets its wait back only if it had one)
-        // (on a page fault's path only a bystander stops after one step: a thread that owes the drain itself, a VMO it left dying, drains to the end with switch
-        // points, so it is not back in user mode with that VMO still draining)
-        if crate::bkl::holds() || (between == Between::Switch && !mine) {
-            crate::percpu::owed(|_, o| o.put_back_drain(mine));
-            return;
-        }
-        between.point();
-    }
+        None => false,
+    })
 }
 
 /// The running thread's copy sync (T335 section 3 (5), slice E, OD285): its own space's translations a copy-on-write fault replaced are dropped on every

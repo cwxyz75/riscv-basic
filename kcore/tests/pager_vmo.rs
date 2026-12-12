@@ -340,6 +340,26 @@ fn a_query_that_reaches_the_end_rearms_the_notice() {
     );
 }
 
+/// OMM4 (the memory worker sends the notices after the call that owed one has returned): a pager that looks at its VMO while a notice is still owed, and a
+/// page that goes dirty after the look, owe **one** notice, not two. A second count with no VMO to name kept the family on the notice queue for ever (the
+/// memory worker took it and gave it back in a loop: the one-hart kernel-only boot's stall in `many_processes_and_the_calls_that_once_locked_every_space`).
+#[test]
+fn a_notice_owed_across_a_look_is_owed_once() {
+    let (mut mm, mut vmos, mut jobs, _a, pv) = dirty_world(4);
+    for p in 0..4 {
+        supply_one(&mut mm, &mut vmos, &mut jobs, pv, p, 0x11);
+    }
+    vmos.write(&mut mm, &mut jobs, pv, 0, &[1]).unwrap();
+    assert!(vmos.has_notices(), "a notice is owed");
+    // the pager looks before the notice was sent, then another page goes dirty
+    let mut runs = [(0, 0); 4];
+    assert_eq!(vmos.dirty_query(pv, 0, 4, &mut runs), Ok((1, 1)));
+    vmos.write(&mut mm, &mut jobs, pv, 4096, &[1]).unwrap();
+    assert!(vmos.take_notice().is_some(), "the notice");
+    assert!(!vmos.has_notices(), "nothing more is owed");
+    assert_eq!(vmos.take_notice(), None);
+}
+
 #[test]
 fn a_writeback_begin_takes_write_away_and_a_store_meanwhile_is_dirty_again() {
     let (mut mm, mut vmos, mut jobs, mut a, pv) = dirty_world(4);

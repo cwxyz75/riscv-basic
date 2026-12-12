@@ -392,6 +392,9 @@ pub struct PerHart {
     /// thread's, and a thread that runs here meanwhile asking for it again would find the hart its owner (a wake the reading's own section ends with, such as an owed
     /// worker's, asked for a switch at `thread::preempt_point`). Written and read by this hart only, interrupts off.
     pub stopping: AtomicBool,
+    /// OMM4 (LA5 O2): this hart is inside a reclaim drop's stretch with interrupts off (`calls::reclaim_drop`), in which no switch point may come: `irq::window`
+    /// and `thread::preempt_point` assert it is down (debug builds). Written and read by this hart only, interrupts off.
+    pub no_switch: AtomicBool,
     /// T206: this hart is inside `irq::window()` (a syscall's interrupts-on gap); a trap taken then only sets `need_resched` (never switches or grows the heap on the syscall's stack).
     pub syscall_window: AtomicBool,
     /// AC6 (KW1): the `irq::window()` passes of the system call the running thread is in (reset as the call enters, `user::trap::user_syscall`),
@@ -623,6 +626,7 @@ impl PerHart {
             run_fp_bufs: [AtomicUsize::new(0), AtomicUsize::new(0)],
             prev: AtomicU64::new(0),
             need_resched: AtomicBool::new(false),
+            no_switch: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             syscall_window: AtomicBool::new(false),
             call_windows: AtomicU64::new(0),
@@ -732,4 +736,24 @@ pub fn bind(index: usize, hart_id: usize) {
     } // (the others' were made by `size_for`)
       // SAFETY: `h` is this hart's own record, which lives for ever.
     unsafe { crate::arch::set_thread_pointer(h as *const PerHart as usize) };
+}
+
+/// A stretch in which no switch point may come begins on this hart (OMM4: a reclaim drop's, `calls::reclaim_drop`). Interrupts must be off.
+pub fn no_switch_enter() {
+    let was = this().no_switch.swap(true, Ordering::Relaxed);
+    debug_assert!(!was, "a stretch with no switch point inside another");
+}
+
+/// The stretch ends (interrupts still off).
+pub fn no_switch_leave() {
+    this().no_switch.store(false, Ordering::Relaxed);
+}
+
+/// A switch point is about to be passed on this hart: it must not be inside a stretch with no switch point (debug builds; interrupts off).
+#[inline(always)]
+pub fn check_switch_allowed(what: &str) {
+    debug_assert!(
+        !this().no_switch.load(Ordering::Relaxed),
+        "a switch point inside a reclaim drop's stretch: {what}"
+    );
 }

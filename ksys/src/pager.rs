@@ -1420,32 +1420,40 @@ pub fn pager_writeback_done_in<M: PhysMem>(
 /// (its channel is full, it is gone) finds the dirty pages by asking on its own interval, and the next page to go dirty is announced again. The end is
 /// read under the pager's `OBJ` (a dead pager's is not written), and written with no lock held (OMM1, F11).
 pub fn pager_send_notices<M: PhysMem, E: Env + ?Sized>(env: &mut E, mem: &mut dyn MemAccess<M>) {
-    loop {
-        let (n, obj) = match mem.notices() {
-            Some(f) => {
-                let n = f.vmos.take_notice();
-                let obj = n.and_then(|n| f.vmos.pager_of(n.vmo)).and_then(|t| t.2);
-                (n, obj)
-            }
-            None => return,
-        };
-        let Some(n) = n else { continue };
-        mem.end(); // (the notice's section ends before its pager and its channel are taken: OBJ comes first)
-        let end = obj.and_then(|o| {
-            ipc::with_pager(env.reg(), o, |p| p.alive.then_some(p.end_obj)).flatten()
-        });
-        let msg = request_bytes([
-            n.key,
-            n.page.saturating_mul(4096),
-            n.pages.saturating_mul(4096),
-            abi::pager::WRITEBACK,
-            0,
-        ]);
-        let sent = end.is_some_and(|e| env.write(e, &msg).is_ok());
-        if !sent {
-            mem.fam(n.vmo).vmos.notice_undelivered(n.vmo);
+    while pager_send_notice(env, mem) {}
+}
+
+/// One step of [`pager_send_notices`] (OMM4: the memory worker's `NOTICE_WORK` runs it a notice at a time, with interrupts off for each and a preemption point
+/// between two): pop the next family that owes a notice (the store's consumer pop), take its notice and end the section, then write it under the pager's
+/// `OBJ` and the channel's. False when no family owes one.
+pub fn pager_send_notice<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+) -> bool {
+    let (n, obj) = match mem.notices() {
+        Some(f) => {
+            let n = f.vmos.take_notice();
+            let obj = n.and_then(|n| f.vmos.pager_of(n.vmo)).and_then(|t| t.2);
+            (n, obj)
         }
+        None => return false,
+    };
+    let Some(n) = n else { return true };
+    mem.end(); // (the notice's section ends before its pager and its channel are taken: OBJ comes first)
+    let end =
+        obj.and_then(|o| ipc::with_pager(env.reg(), o, |p| p.alive.then_some(p.end_obj)).flatten());
+    let msg = request_bytes([
+        n.key,
+        n.page.saturating_mul(4096),
+        n.pages.saturating_mul(4096),
+        abi::pager::WRITEBACK,
+        0,
+    ]);
+    let sent = end.is_some_and(|e| env.write(e, &msg).is_ok());
+    if !sent {
+        mem.fam(n.vmo).vmos.notice_undelivered(n.vmo);
     }
+    true
 }
 
 /// The host tests' [`Env`] (the `host` feature, which only this crate's own tests turn on): the world's registry and kernel table, a section of its own for

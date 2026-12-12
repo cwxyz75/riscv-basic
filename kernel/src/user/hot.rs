@@ -13,7 +13,7 @@
 //! The thread's observer record is cached in its own record (`thread::obs_rec`, set where the full path admits it, cleared where it retires).
 //!
 //! **Fallbacks** (the call returns `false` with **nothing changed** and the trap takes the full path, which makes the call from the start): a return that
-//! is not quiet at entry (the attention word moved, a suspend or interrupt pending anywhere, a copy-on-write sync owed, a pager notice pending); a
+//! is not quiet at entry (the attention word moved, a suspend or interrupt pending anywhere, a copy-on-write sync owed); a
 //! 32-bit argument too wide; a size over its limit; a thread not yet admitted to the observers (for a wait: the full path admits it once); a staging
 //! failure (a bad pointer, a page a pager owes, no memory: the full path reports the error in the order SYSCALLS.md gives); a copy out that failed, or
 //! a read whose process was marked or whose thread was interrupted during its copy (the hot read put everything back); `HotError::Full` (an allocation under a lock, a credit owed, a port to prune,
@@ -165,7 +165,6 @@ fn enter() -> Option<Ctx> {
         || thread::stop_owed_own()
         || thread::interrupt_pending_own()
         || crate::percpu::owed(|_, o| o.is_pending())
-        || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
     {
         return None;
     }
@@ -442,8 +441,8 @@ fn finish_full(ans: &mut Answer) {
         Err(_) => finish_without_cx(ans),
     }
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
-    // completed by the device worker (IOMMU6, IOMMU7, ODV1), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`
-    // found the vector still live after a hot close. A switch it makes is seen by `tail`)
+    // completed by the device worker (IOMMU6, IOMMU7, ODV1), a dying VMO's pages and a pager's notice by the memory worker (OMM4); what is left here is the copy
+    // sync; `msi_revoke_stops_the_vector` found the vector still live after a hot close. A switch it makes is seen by `tail`)
     super::calls::cow_sync();
 }
 
@@ -471,15 +470,11 @@ fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
         moved = true;
     }
     let quiet = !moved || activate_current_quiet(cx.seen);
-    // (a dying VMO's pages are given back before the thread is back in user mode, as after a full call (`calls::cow_sync`): a hot close that
-    // destroyed a VMO of more than `RANGE_STEP` pages leaves them to `drain_dying`, and a quiet return left a DMA VMO's pages counted in the
-    // backstop until some later call's tail, so the caller's next `vmo_create_dma_in` was NO_MEMORY: `dma_runs_are_allocated_and_freed_repeatedly`,
-    // red epic gate 47849355044, from OSP5. The thread's own wait (`Owed::drain_owed`, left by its section that made the VMO dying), not the
-    // global `DRAIN_PENDING`: a hot call of a thread that left nothing dying stays quiet while another's VMO drains, red epic gate 47867517144,
-    // where a `handle_close` of an event took the full return and the caller's `AS`)
+    // (OMM4: a dying VMO's pages and a dirty notice are the memory worker's, queued by the section's end: neither sends a hot call down the full return. A queue made
+    // with a lock held owes the worker's wake: made here, where none is; one load when nothing is owed)
+    crate::deferred::kick_owed();
     if !quiet
-        || crate::percpu::owed(|_, o| o.is_pending() || o.drain_owed())
-        || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
+        || crate::percpu::owed(|_, o| o.is_pending())
         || thread::need_resched_pending()
         || crate::heap::needs_service()
     {
