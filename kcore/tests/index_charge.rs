@@ -126,7 +126,7 @@ fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
     vmos.commit(&mut mm, &mut jobs, src, 0, 2).unwrap();
     assert_eq!(kb(&jobs, rich), LEAF_BYTES);
     assert_eq!(jobs.usage(rich).unwrap().get(Resource::Pages), 2);
-    let pv = vmos.create_pager_in(&mut jobs, 4, poor, 7, 1);
+    let pv = vmos.create_pager_in(&mut jobs, 4, poor, (7, None), 1);
     assert_eq!(
         vmos.supply(&mut mm, &mut jobs, pv, 0, 1, src, 0),
         Err((0, VmoError::Quota))
@@ -141,7 +141,7 @@ fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
         (2, 0),
         "no page was charged for the supply that failed"
     );
-    let pv2 = vmos.create_pager_in(&mut jobs, 4, rich, 8, 2);
+    let pv2 = vmos.create_pager_in(&mut jobs, 4, rich, (8, None), 2);
     assert_eq!(vmos.supply(&mut mm, &mut jobs, pv2, 0, 2, src, 0), Ok(2));
     assert_eq!(vmos.committed_pages(src), Some(0));
     assert_eq!(

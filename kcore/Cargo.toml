@@ -230,6 +230,17 @@ fault-donate-pair-unordered = []
 fault-dying-leak-shell = []
 fault-dying-shared = []
 fault-dead-peers-store = []
+# (OMM1: `tests/pager_waitlist.rs` (loom, shuttle) must FAIL with each) the supplier ends the waits before it moves the frames (a waiter that looked
+# before the move sleeps for good); the waiter links without the presence check in the same hold of the pager's lock (a waiter that looked before the
+# move links after the end); the flusher writes the oldest request without the sending claim (two flushers write it twice)
+fault-pager-end-before-move = []
+fault-pager-link-unchecked = []
+fault-pager-no-claim = []
+# (OMM2: `tests/fence_model.rs` (loom, shuttle) must FAIL with each) a fence sleeper's join looks at `WALKS_ENDED` and the walker in one hold of the
+# family's lock and links in another (an end between them leaves it linked for good); a walk's end collects its sleepers before its last section bumps
+# `WALKS_ENDED` (a sleeper that looks between them joins a walk whose end has passed)
+fault-fence-join-split = []
+fault-fence-collect-before-bump = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

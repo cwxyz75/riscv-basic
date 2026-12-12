@@ -112,6 +112,38 @@ pub struct PagerNeed {
     pub page: u64,
 }
 
+/// A pager VMO's pager (MM9; OMM1): its number, the key its requests carry and its object, packed so that the VMO's record keeps its size (KT13). A
+/// pager's number is below 2^32 (`pager_create` refuses past it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PagerTag {
+    key: u64,
+    gen: u64,
+    index: u32,
+    pager: core::num::NonZeroU32,
+}
+
+impl PagerTag {
+    /// The tag of pager `pager` (none for a number that does not fit: such a VMO is never made), whose object is `obj`.
+    fn new(pager: u64, key: u64, obj: Option<crate::object::ObjId>) -> Option<PagerTag> {
+        let [index, gen] = obj.unwrap_or(crate::object::ObjId::NONE).to_words();
+        Some(PagerTag {
+            key,
+            gen,
+            index: u32::try_from(index).ok()?,
+            pager: core::num::NonZeroU32::new(u32::try_from(pager).ok()?)?,
+        })
+    }
+
+    fn pager(self) -> u64 {
+        u64::from(self.pager.get())
+    }
+
+    fn obj(self) -> Option<crate::object::ObjId> {
+        let o = crate::object::ObjId::from_words([u64::from(self.index), self.gen])?;
+        (o != crate::object::ObjId::NONE).then_some(o)
+    }
+}
+
 /// What a fault's first step found (`AddressSpace::fault_lookup`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lookup {
@@ -508,6 +540,29 @@ pub struct RangeStep {
     pub err: Option<VmoError>,
 }
 
+/// `Vmo::restore`: a shrink under way's size and `inherit` to go back to, packed in two words (`pages` `u64::MAX` for none: no VMO has that many pages),
+/// not an `Option` of a pair (three words), so that a VMO's slot keeps its size with the walker beside it (KT13, OMM2: the slot is built in a frame of its
+/// own, `SlotTable::push_vacant`, which must stay under the stack-frame bound).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Restore(u64, u64);
+
+impl Restore {
+    const NONE: Restore = Restore(u64::MAX, 0);
+
+    fn of(pages: u64, inherit: u64) -> Restore {
+        debug_assert!(pages != u64::MAX, "a VMO of u64::MAX pages");
+        Restore(pages, inherit)
+    }
+
+    fn get(self) -> Option<(u64, u64)> {
+        (self.0 != u64::MAX).then_some((self.0, self.1))
+    }
+
+    fn take(&mut self) -> Option<(u64, u64)> {
+        core::mem::replace(self, Restore::NONE).get()
+    }
+}
+
 struct Vmo {
     kind: VmoKind,
     /// The job charged for this VMO's committed pages (it holds one use of it).
@@ -546,8 +601,9 @@ struct Vmo {
     hidden: bool,
     /// The VMO has had a parent (it may hold translations of the shared zero frame even after a merge made it a root).
     had_parent: bool,
-    /// Made by `pager_create_vmo` (MM9): the pager and the key its requests carry. A page nobody has supplied is not zero: it is asked for.
-    pager: Option<(u64, u64)>,
+    /// Made by `pager_create_vmo` (MM9): the pager, the key its requests carry and the pager's object (OMM1: a wait finds the pager's lock by it, with
+    /// no table from number to object). A page nobody has supplied is not zero: it is asked for. Packed (`PagerTag`): the record keeps its size (KT13).
+    pager: Option<PagerTag>,
     /// The regions that map this VMO (T207 ML1): (the address space's owner id, the region's base) to what the region maps. Kept by `AddressSpace`
     /// under its own lock and the VMO store's, so a holder of either sees its side stable. `refs` counts one reference for each entry.
     maps: crate::fmap::FMap<(u64, u64), MapRef>,
@@ -557,8 +613,13 @@ struct Vmo {
     /// The walks over the VMO's mappings under way that hold other changes to it off (T335 slice C), as bits (one byte: a VMO's slot is held at its
     /// size, KT13): `WALK_SUPPLYING`, `WALK_SNAPSHOT`, `WALK_PROTECT` (each one's comment says what it holds off).
     walk: u8,
+    /// The thread that runs the walk the mark in `walk` stands for (OMM2, OD284: a thread the fence holds off lends it its priority): set in the section that
+    /// puts the fence up (`snapshot_fence`, `supply_hold`, `protect_begin`: the section's logger, the running thread), cleared by that thread after its walk's
+    /// end has woken the sleepers (`clear_walker`). A second walk of the VMO overwrites it. Read and written under the family's lock only. 0: none (thread
+    /// ids start at 1); a plain word, not an `Option`, so that a VMO's slot stays within its size class (KT13, `record_bytes`).
+    walker: crate::sched::Tid,
     /// A shrink under way: the size and `inherit` to go back to when it stops short (`range_end(id, false)`), so that no tail stays reachable but unmapped-from.
-    restore: Option<(u64, u64)>,
+    restore: Restore,
     /// A child made from a handle without WRITE (OD213 (9), T307): it is never written, committed, decommitted or resized, so it was charged
     /// nothing for its size (only its record, as kernel bytes, with its handle's object). Its `charge` is the frames it holds (none, until a
     /// hidden node it hangs under is merged into it: those frames bring their pages with them), as a hidden node's is.
@@ -1251,9 +1312,20 @@ impl core::ops::IndexMut<usize> for SlotTable {
     }
 }
 
-/// Set when a VMO is dying (`Vmos::drain_dying` has work): the kernel looks here after every call and fault, so the common case costs one load.
+/// Set when a VMO is dying (`Vmos::drain_dying` has work): the drain's queue hint (OMM4: a call refused for room looks here before it helps the drain).
 pub static DRAIN_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// Dying VMOs ever made (`stash_dying`) and dying VMOs whose last page went back (`drain_dying`): counts that only grow (OMM4). A call refused for room while a
+/// drain is pending reads the first as its goal and helps the drain until the second reaches it (ranges that die after its refusal are not its to wait for).
+pub static DRAINS_QUEUED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DRAINS_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A dying VMO's last page went back (`Vmos::drain_dying`): one more range done. A frame of its own (KT13: the drain's frame is at its bound).
+#[inline(never)]
+fn note_drained() {
+    DRAINS_DONE.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+}
 
 /// All memory objects, by id.
 #[derive(Default)]
@@ -1300,7 +1372,7 @@ pub struct Vmos {
     /// The last page a pager must supply that an access found absent (set by `page_for`; the kernel takes it after a call that failed with it).
     need: Option<PagerNeed>,
     /// Pager VMOs with a dirty notice owed to their pager's channel (T317, `Vmo::notice_due`): the kernel looks for them after every call and fault
-    /// (`NOTICE_PENDING`, then `take_notice`).
+    /// (the family's place on the notice queue, then `take_notice`).
     notices_due: u32,
     /// The reclaim sweep's place (T321): the slot of the pager's VMO it is in and the page it goes on from. Per family: the sweep takes one family at a
     /// time (`vmofam::MemAccess::reclaimable`).
@@ -1469,8 +1541,6 @@ const FAMILY_GEN_MAX: u32 = 0xffff;
 const OWE_LOGGED: u32 = 1;
 const OWE_REPLACED: u32 = 2;
 const OWE_REFUSED: u32 = 4;
-/// This section left a VMO dying (`stash_dying`): the thread it runs for gives the pages back before it is in user mode again (`take_left_dying`).
-const OWE_DRAIN: u32 = 64;
 const SYNCING_SHIFT: u32 = 7;
 /// Flags kept in `Vmos::copy_state` below the count of walks (so that three bools do not make the record a word longer: the family's cell has a byte
 /// budget, `vmofam::FAMILY_CELL_BYTES`).
@@ -1533,10 +1603,6 @@ pub const LOOK_PAGER: u64 = u64::MAX - 1;
 
 /// Set when `Vmos::need` holds a page a pager must supply: the kernel looks here after every call, so the common case costs one load and no lock.
 pub static PAGER_NEED_PENDING: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// Set when a family's store has a dirty notice owed (T317, `Vmos::notices_due`): one load after every call and fault when nothing is.
-pub static NOTICE_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// What a pager is told when a page of one of its VMOs goes dirty and it has not been told since it last asked (`Vmos::take_notice`): the request
@@ -2977,7 +3043,8 @@ impl Vmos {
             maps: crate::fmap::FMap::new(),
             busy: None,
             walk: 0,
-            restore: None,
+            walker: 0,
+            restore: Restore::NONE,
             pager: None,
             inherit: 0,
             read_only: false,
@@ -3014,7 +3081,8 @@ impl Vmos {
             maps: crate::fmap::FMap::new(),
             busy: None,
             walk: 0,
-            restore: None,
+            walker: 0,
+            restore: Restore::NONE,
             pager: None,
             inherit: 0,
             read_only: false,
@@ -3342,9 +3410,9 @@ impl Vmos {
         let (mut cur, mut page) = (id, page);
         for _ in 0..=MAX_FAMILY_DEPTH {
             let v = self.vmo(cur)?;
-            if let Some((pager, _)) = v.pager {
+            if let Some(t) = v.pager {
                 return Some(PagerNeed {
-                    pager,
+                    pager: t.pager(),
                     vmo: cur,
                     page,
                 });
@@ -3765,15 +3833,16 @@ impl Vmos {
             return;
         }
         v.told = true;
-        v.notice_due = true;
-        self.notices_due = self.notices_due.saturating_add(1);
-        self.flag(&NOTICE_PENDING, true);
+        // (a notice still owed is owed once: the pager may look (`dirty_query`, which re-arms `told`) before the memory worker has sent it, OMM4)
+        if !v.notice_due {
+            v.notice_due = true;
+            self.notices_due = self.notices_due.saturating_add(1);
+        }
     }
 
     /// The dirty notice owed to a pager, if one is (taken: it is not owed again). `None` when none is.
     pub fn take_notice(&mut self) -> Option<DirtyNotice> {
         if self.notices_due == 0 {
-            self.flag(&NOTICE_PENDING, false);
             return None;
         }
         let mut found = None;
@@ -3786,19 +3855,20 @@ impl Vmos {
                 break;
             }
         }
-        let (i, gen) = found?;
+        let Some((i, gen)) = found else {
+            // (no VMO owes one: the count is put right, so the family is not queued for a notice nobody owes)
+            self.notices_due = 0;
+            return None;
+        };
         let id = self.id_at(i, gen);
         let v = Self::vmo_in(&mut self.slots, id)?;
         v.notice_due = false;
         let first = v.committed.first_dirty_run(0, v.pages);
-        let (pager, key) = v.pager.unwrap_or((0, 0));
+        let (pager, key) = v.pager.map_or((0, 0), |t| (t.pager(), t.key));
         if first.is_none() {
             v.told = false; // (nothing to tell: the next page to go dirty owes the notice)
         }
         self.notices_due = self.notices_due.saturating_sub(1);
-        if self.notices_due == 0 {
-            self.flag(&NOTICE_PENDING, false);
-        }
         // (nothing dirty any more: the page was written back or shrunk away before the notice went, so there is nothing to tell)
         let (page, pages) = first?;
         Some(DirtyNotice {
@@ -3879,26 +3949,28 @@ impl Vmos {
     }
 
     /// A VMO whose pages come from `pager` (MM9): nothing is committed; an access to a page nobody has supplied is a `NeedPager`. The key is what
-    /// the pager's requests for it carry.
+    /// the pager's requests for it carry; `obj` the pager's object, recorded beside its number (OMM1: a need names it, with no table).
     pub fn create_pager_in(
         &mut self,
         jobs: &mut dyn JobsAt,
         pages: u64,
         job: JobId,
-        pager: u64,
+        (pager, obj): (u64, Option<crate::object::ObjId>),
         key: u64,
     ) -> u64 {
         // (charged page by page as `pager_supply` delivers, OD192 point 5)
         let id = self.create_node(jobs, pages, job, (false, 0, 0));
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
-            v.pager = Some((pager, key));
+            v.pager = PagerTag::new(pager, key, obj);
         }
         id
     }
 
-    /// The pager and key of a VMO made by `create_pager_in`.
-    pub fn pager_of(&self, id: u64) -> Option<(u64, u64)> {
-        self.vmo(id).and_then(|v| v.pager)
+    /// The pager, key and pager object of a VMO made by `create_pager_in`.
+    pub fn pager_of(&self, id: u64) -> Option<(u64, u64, Option<crate::object::ObjId>)> {
+        self.vmo(id)
+            .and_then(|v| v.pager)
+            .map(|t| (t.pager(), t.key, t.obj()))
     }
 
     /// Give pages `spage ..` of `src` to pages `dpage .. dpage + count` of the pager VMO `dst` (MM9 `pager_supply`): the frames **move**, nothing
@@ -4024,9 +4096,11 @@ impl Vmos {
     /// until `snapshot_unfence`. Meanwhile a write to a page either does not own is `FaultError::Fenced` (no frame is taken) and every call that
     /// would change their pages or their family is refused `Busy`.
     pub fn snapshot_fence(&mut self, source: u64, child: u64) {
+        let walker = self.section_thread();
         for id in [source, child] {
             if let Some(v) = Self::vmo_in(&mut self.slots, id) {
                 v.walk |= WALK_SNAPSHOT;
+                v.walker = walker.unwrap_or(0);
             }
         }
     }
@@ -4042,6 +4116,33 @@ impl Vmos {
         walk_ended();
     }
 
+    /// The thread this section runs for (`set_logger`), as a walker: `None` when nobody set it (a host test's store of every VMO).
+    fn section_thread(&self) -> Option<crate::sched::Tid> {
+        (self.logger != 0).then_some(self.logger)
+    }
+
+    /// Thread `tid` walks VMO `id`'s mappings (OMM2): the thread a fenced access lends to. The fence-up calls set it themselves (`snapshot_fence`,
+    /// `supply_hold`, `protect_begin`); this is for a holder that puts a fence up some other way, and for the host tests.
+    pub fn set_walker(&mut self, id: u64, tid: crate::sched::Tid) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.walker = tid;
+        }
+    }
+
+    /// The thread that walks VMO `id`'s mappings (`None`: no walk fences it, or the VMO went).
+    pub fn walker(&self, id: u64) -> Option<crate::sched::Tid> {
+        self.vmo(id).map(|v| v.walker).filter(|&t| t != 0)
+    }
+
+    /// The walk thread `tid` ran over VMO `id` has ended and its sleepers were woken: the walker goes, unless a later walk took the VMO over.
+    pub fn clear_walker(&mut self, id: u64, tid: crate::sched::Tid) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            if v.walker == tid {
+                v.walker = 0;
+            }
+        }
+    }
+
     /// Is VMO `id` fenced by a SNAPSHOT walk under way?
     pub fn is_snapshotting(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.walk & WALK_SNAPSHOT != 0)
@@ -4050,11 +4151,13 @@ impl Vmos {
     /// A `pager_writeback_begin` of VMO `id` walks its mappings from here until `protect_end` (T335 slice C): another walk, range call, supply,
     /// writeback or reclaim of the VMO is refused `Busy` meanwhile. `Busy` when a walk is under way already, and nothing is changed.
     pub fn protect_begin(&mut self, id: u64) -> Result<(), VmoError> {
+        let walker = self.section_thread();
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         if Self::walking(v) {
             return Err(VmoError::Busy);
         }
         v.walk |= WALK_PROTECT;
+        v.walker = walker.unwrap_or(0);
         Ok(())
     }
 
@@ -4085,8 +4188,10 @@ impl Vmos {
         if (spage..send).any(|p| s.committed.get(p).is_none()) {
             return Err(VmoError::NotSuppliable);
         }
+        let walker = self.section_thread();
         if let Some(v) = Self::vmo_in(&mut self.slots, src) {
             v.walk |= WALK_SUPPLYING;
+            v.walker = walker.unwrap_or(0);
         }
         Ok(())
     }
@@ -4645,7 +4750,8 @@ impl Vmos {
             maps: crate::fmap::FMap::new(),
             busy: None,
             walk: 0,
-            restore: None,
+            walker: 0,
+            restore: Restore::NONE,
             pager: None,
             inherit: 0,
             read_only: false,
@@ -5168,15 +5274,6 @@ impl Vmos {
         owed
     }
 
-    /// Did this section leave a VMO dying (a release of more than `RANGE_STEP` pages, whose pages go back in batches: `drain_dying`), since the
-    /// last call? The holder of the families reads it as the section ends and keeps it with the thread (`cowsync::Owed::owe_drain`): that thread,
-    /// and no other, waits for the drain before it is back in user mode, so a thread that left nothing dying does not pay for another's.
-    pub fn take_left_dying(&mut self) -> bool {
-        let left = self.copy_state & OWE_DRAIN != 0;
-        self.copy_state &= !OWE_DRAIN;
-        left
-    }
-
     /// A fault of this section took translations away from its space (`take_owed`).
     fn note_replaced(&mut self) {
         self.copy_state |= OWE_REPLACED;
@@ -5454,9 +5551,6 @@ impl Vmos {
         if v.notice_due {
             // (a pager's VMO that goes owes its pager nothing: the notice is not delivered)
             self.notices_due = self.notices_due.saturating_sub(1);
-            if self.notices_due == 0 {
-                self.flag(&NOTICE_PENDING, false);
-            }
         }
         if self.live == 0 {
             self.free_zero(mm);
@@ -5567,15 +5661,14 @@ impl Vmos {
         });
         slot.dying_next = head;
         self.dying_head = slot_i as u32 + 1;
-        self.copy_state |= OWE_DRAIN;
+        // (OMM4: a dying VMO is a range of the drain; a call refused for room helps the drain until as many have ended as had begun when it was refused)
+        DRAINS_QUEUED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         self.flag(&DRAIN_PENDING, true);
     }
 
     /// Give back up to `budget` pages of the VMOs that are dying (T207 PR 3c): the frames' references go, the job is credited as they do, and a VMO
-    /// that has nothing left releases its job and frees its slot. Returns whether work is left. Every caller of `release` that leaves a VMO dying
-    /// marks its section (`take_left_dying`), which the kernel keeps as the thread's own wait for the drain: that thread reaches a call to this before it
-    /// goes back to user mode (the full call and fault tails, a hot call's tail when it owes the wait, and teardown). A caller holding the big lock
-    /// takes one step and leaves the rest to the next full call (the kernel's `DRAIN_PENDING`), and keeps the wait only if it was its own.
+    /// that has nothing left releases its job and frees its slot (counted in [`DRAINS_DONE`]). Returns whether work is left. The kernel runs it on its memory
+    /// worker, a step of `RANGE_STEP` pages at a time, and a call refused for room helps it (OMM4): a close returns before its pages are back.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: dying_head - 1 is a slot with a dying VMO; the leaf count only falls
     pub fn drain_dying<M: PhysMem>(
         &mut self,
@@ -5650,6 +5743,7 @@ impl Vmos {
             }
             ledger.release(d.job);
             let retire = d.retire;
+            note_drained();
             slot.dying = None;
             slot.dying_next = 0;
             self.dying_head = next;
@@ -6527,7 +6621,7 @@ impl Vmos {
             }
             // (the new size is in force at once: a touch past it is refused; the pages past it go in the steps)
             if first < end {
-                v.restore = Some((v.pages, v.inherit));
+                v.restore = Restore::of(v.pages, v.inherit);
             }
             v.pages = new;
             v.inherit = v.inherit.min(new);
@@ -6632,12 +6726,12 @@ impl Vmos {
         let ((lo, end, inherit), (windowed, out, pinned)) = (at, how);
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         // (a decommit, not a shrink, keeps the pages whose frames are pinned, T323; a shrink takes them: the pin holds the frame, not the page)
-        let pinned = v.restore.is_none().then_some(pinned);
+        let pinned = v.restore.get().is_none().then_some(pinned);
         let (at, n, err, kept) = if windowed {
             v.hole_step(jobs, lo, end.min(inherit), out, pinned)
         } else {
             // (a pager's VMO that is decommitted, not shrunk, keeps the pages that are not written back, T317)
-            let keep = v.pager.is_some() && v.restore.is_none();
+            let keep = v.pager.is_some() && v.restore.get().is_none();
             let (at, n, swaps) = v.clear_step(jobs, lo, end, out, keep, pinned);
             (at, n, None, swaps)
         };
@@ -6655,7 +6749,7 @@ impl Vmos {
         mask: (bool, u64, bool),
     ) -> (u64, Option<u64>) {
         let (lo, end, inherit) = at;
-        let was = self.vmo(id).and_then(|v| v.restore).map(|(_, i)| i);
+        let was = self.vmo(id).and_then(|v| v.restore.get()).map(|(_, i)| i);
         let shown = if mask.0 {
             self.shown_mask(id, lo, end.min(inherit).min(lo.saturating_add(mask.1)))
         } else if let (true, Some(w)) = (mask.2, was) {

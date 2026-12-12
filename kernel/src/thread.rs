@@ -1593,7 +1593,8 @@ pub fn pin_next_spawn() {
 
 /// The affinity of a user thread the current thread's creating call (`thread_spawn`, `process_start`) makes: its hart if the creator asked
 /// for the pin, free placement otherwise. Called first in the call, so the slot is consumed by it whatever its outcome (a refused call
-/// leaves no pin for a later one).
+/// leaves no pin for a later one; so the call made again after a refusal for room helped a pending drain, OMM4's `help_after_refusal`, is
+/// not pinned: a test that pins a spawn does not make it at its job's limit with a drain pending).
 pub fn take_spawn_pin() -> Option<usize> {
     let want = current().saturating_add(1) << 8;
     (SPAWN_PIN.load(Ordering::Relaxed) == want
@@ -1793,6 +1794,13 @@ pub fn need_resched_pending() -> bool {
 /// lets the lock go completely for the switch itself.
 #[inline]
 pub fn preempt_point() {
+    // (OMM4: never inside a reclaim drop's stretch with no switch point; read with interrupts off, the hart's own flag)
+    #[cfg(debug_assertions)]
+    {
+        let was = irq::save_and_disable();
+        crate::percpu::check_switch_allowed("thread::preempt_point");
+        irq::restore(was);
+    }
     let me = crate::percpu::this();
     // (a hart that holds the others stopped keeps its thread: the switch is made at the first point after the hold, `need_resched` stays set)
     if me.need_resched.load(Ordering::Relaxed) && !me.stopping.load(Ordering::Relaxed) {
@@ -1929,8 +1937,6 @@ fn reschedule() {
         me.last_call_windows.store(windows.1, Ordering::Relaxed);
         crate::percpu::owed(|_, o| {
             debug_assert!(!o.is_pending(), "a hart starts a thread owing nothing");
-            // (the wait for a drain is carried with the record too: the hart's was taken by the switch that left it, so none is left here)
-            debug_assert!(!o.drain_owed(), "a hart starts a thread owing no drain");
             *o = owed;
         });
     }
@@ -2675,8 +2681,6 @@ pub fn exit() -> ! {
     if owed.has_need() {
         crate::vmofam::need_dropped();
     }
-    // (a wait for a drain may still be owed here, by a thread that left a VMO dying and could not finish the drain, a caller holding the big lock: it
-    // goes with the record, and the VMO is not lost: it stays on the drains list under `DRAIN_PENDING`, which the next full-path `cow_sync` drains)
     drop(owed);
     irq::off(|| {
         let h = hart();

@@ -53,8 +53,38 @@ pub fn call_spaces(
     n: usize,
     a: &[u64; 6],
 ) -> SpaceNeed {
+    match procs.get(&me) {
+        Some(caller) => call_spaces_with(objs, &caller.handles, me, n, a),
+        None => call_spaces_with(objs, &NoTable, me, n, a),
+    }
+}
+
+/// A caller with no table (it is not in the process table): every lookup is BAD_HANDLE, so the call holds its own space and refuses.
+struct NoTable;
+
+impl kcore::hview::Lookup for NoTable {
+    fn get(&self, _: Handle) -> Result<kcore::handle::Entry, Status> {
+        Err(Status::BadHandle)
+    }
+    fn id(&self) -> u64 {
+        0
+    }
+}
+
+/// [`call_spaces`] over the caller's handle table `handles` (OMM3: the memory calls resolve with no `OBJ0`, the caller's table found through its process's
+/// header, and each lookup an epoch read of the table's cells: OD276).
+pub fn call_spaces_with(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    handles: &dyn kcore::hview::Lookup,
+    me: u64,
+    n: usize,
+    a: &[u64; 6],
+) -> SpaceNeed {
+    let resolve = |h: u64, rights: ProcessRights| -> Result<u64, Status> {
+        ipc::process_of(objs, handles, Handle(h), rights).map(|(_, pid, _, _)| pid)
+    };
     let target = |h: u64, rights: ProcessRights| -> SpaceNeed {
-        match resolve(objs, procs, me, h, rights) {
+        match resolve(h, rights) {
             Ok(t) => SpaceNeed::One(t),
             Err(_) => SpaceNeed::One(me),
         }
@@ -63,14 +93,15 @@ pub fn call_spaces(
         nr::PROCESS_MAP | nr::PROCESS_UNMAP | nr::PROCESS_PROTECT => {
             target(a[0], ProcessRights::MAP_INTO)
         }
-        nr::PROCESS_MAP_INFO => match resolve(objs, procs, me, a[0], Rights::INSPECT) {
-            Ok(t) => SpaceNeed::One(t),
+        nr::PROCESS_MAP_INFO => match ipc::process_of(objs, handles, Handle(a[0]), Rights::INSPECT)
+        {
+            Ok((_, t, _, _)) => SpaceNeed::One(t),
             Err(_) => SpaceNeed::One(me),
         },
         nr::PROCESS_CLONE_REGION => {
             // (SNAPSHOT too: its write-protect of the source's other mappers is a walk a space at a time after the call's section, T335 C)
-            let source = resolve(objs, procs, me, a[0], ProcessRights::CLONE_FROM);
-            let dest = resolve(objs, procs, me, a[1], ProcessRights::MAP_INTO);
+            let source = resolve(a[0], ProcessRights::CLONE_FROM);
+            let dest = resolve(a[1], ProcessRights::MAP_INTO);
             match (source, dest) {
                 (Ok(s), Ok(t)) => SpaceNeed::Pair(s, t),
                 _ => SpaceNeed::One(me),
@@ -129,6 +160,25 @@ pub trait Owners {
 impl Owners for ProcTable {
     fn present(&self, pid: u64) -> bool {
         self.contains_key(&pid)
+    }
+}
+
+/// What a memory call reads of a process other than through its handles (OMM3, OD276, PT2): whether it is in the table, its job (immutable: the process's
+/// header) and a walker's share of its address-space cell. The full path's table (`ProcTable`, under the object lock: the host tests), or the kernel's
+/// index read with no lock (`user::Index`, each answer an epoch read of the process's header).
+pub trait Procs: Owners {
+    /// The job process `pid` is charged to (`None`: not in the table).
+    fn job_of(&self, pid: u64) -> Option<kcore::job::JobId>;
+    /// A share of process `pid`'s address-space cell (`None`: not in the table). Hold it for a section, never across a sleep.
+    fn space_of(&self, pid: u64) -> Option<Arc<AsCell>>;
+}
+
+impl Procs for ProcTable {
+    fn job_of(&self, pid: u64) -> Option<kcore::job::JobId> {
+        self.get(&pid).map(|p| p.job)
+    }
+    fn space_of(&self, pid: u64) -> Option<Arc<AsCell>> {
+        self.get(&pid).map(|p| Arc::clone(&p.aspace))
     }
 }
 
@@ -258,6 +308,17 @@ impl Spaces {
         Ok(s)
     }
 
+    /// The spaces of the cells `all` names, ascending, taken at the first reach (a negative control's: more than the checker allows).
+    pub fn of_many(mut all: Vec<(u64, Arc<AsCell>)>) -> Spaces {
+        all.sort_by_key(|w| w.0);
+        let mut s = Spaces::none();
+        s.many = Some(Box::new(Many {
+            want: all,
+            held: OnceCell::new(),
+        }));
+        s
+    }
+
     /// The spaces `need` names.
     pub fn lock(procs: &ProcTable, need: SpaceNeed) -> Result<Spaces, Status> {
         Ok(match need {
@@ -327,6 +388,17 @@ impl Spaces {
     /// The process ids whose spaces the section names, ascending (the order they are taken in).
     pub fn pids(&self) -> Vec<u64> {
         self.named().collect()
+    }
+
+    /// Process `pid`'s end as `AsCell::ending` reads it with no lock (bit 0: killed; bit 1: an exit code), from the cell the section names (OMM3: what the
+    /// memory calls look at instead of the process record's `killed` and `exit_code`); `None` when the section does not name it.
+    pub fn ending(&self, pid: u64) -> Option<u32> {
+        self.want
+            .iter()
+            .flatten()
+            .chain(self.many.iter().flat_map(|m| m.want.iter()))
+            .find(|w| w.0 == pid)
+            .map(|w| w.1.ending())
     }
 
     /// Does the section name process `pid`'s space?

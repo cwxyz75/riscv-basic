@@ -270,14 +270,44 @@ pub struct VectorRef {
 /// A device domain (IOMMU-SPEC 4): the domain's id in the kernel's store (`kcore::iodomain::DomainId::raw`), the job that pays for it
 /// (the object holds a use of it until its last handle goes: 4.5), and whether a fault record waits in its ring (DEVICE_FAULT, 7.4).
 /// The last handle destroys the domain (`needs_cleanup`).
-/// A pager object (MM9; OSP5 item 4, OD316): its id (the name its VMOs and its waits know it by, `kcore::pager::Pagers`, which finds the object by it) and
-/// the kernel's end of its request channel (a handle in the kernel's own table), the pager's own state under its `OBJ`. Set when the object is made and
-/// never changed; the object's destruction hands it to the owner's cleanup, which closes it (`ksys::pager::pager_destroyed`), so the end lives exactly as
-/// long as the pager object and nothing is allocated or looked up to find it (KT9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A pager object (MM9; OSP5 item 4, OD316; OMM1): the pager's state, all of it under the object's own `OBJ` (SCHED-SMP-SPEC amendment 2026-12-06 (e):
+/// "pagers ... are under their own objects' locks"; a swap area is a pager, so its state is here too).
+///
+/// * `id`: the pager's number (small, sequential: a swap slot carries an area's in its high bits), what its VMOs and needs name it by beside the object.
+/// * `end`: the kernel's end of its request channel, a handle in the kernel's own table (the root that keeps the end alive), closed by the destruction
+///   (`ksys::pager::pager_destroyed`); `end_obj` is that end's object, read once at creation: every write goes by it, with no table (F11).
+/// * `job`: the job that pays for the pager, whose list of pagers names it (`kcore::job::Jobs::pager_add`); the object holds a use of it until its
+///   destruction has taken it off the list.
+/// * `alive`: false from the moment the pager is found dead or is destroyed; every path checks it first, under the lock (P15).
+/// * `waiters`: the head of the threads waiting for its pages (`klock::waitlist`, nodes on the waiters' stacks; the rules are `kcore::pager`'s).
+/// * `area`: the swap area this pager is, once `swap_attach` made it one (T324).
+/// * `own`: the object's own id, set by its creator once it is made (the destruction, which gets the body by value, unlists it by this).
+#[derive(Debug)]
 pub struct PagerObj {
     pub id: u64,
+    pub own: Option<ObjId>,
     pub end: Handle,
+    pub end_obj: ObjId,
+    pub job: JobId,
+    pub alive: bool,
+    pub waiters: crate::pager::WaitHead,
+    pub area: Option<alloc::boxed::Box<crate::swap::Area>>,
+}
+
+impl PagerObj {
+    /// A live pager with no waiter and no area.
+    pub fn new(id: u64, end: Handle, end_obj: ObjId, job: JobId) -> PagerObj {
+        PagerObj {
+            id,
+            own: None,
+            end,
+            end_obj,
+            job,
+            alive: true,
+            waiters: crate::pager::WaitHead::new(),
+            area: None,
+        }
+    }
 }
 
 /// A job object (S4.5): the ledger id, of which it holds one use, and whether the job and every job below it have no process (the level signal
@@ -721,7 +751,7 @@ pub enum KObj {
     Thread(ThreadObj),
     /// A thread's fault, offered to a handler (EX2).
     Exception(ExceptionObj),
-    /// A pager (MM9): the id of its state in `kcore::pager::Pagers`, and the kernel's end of its request channel (OSP5 item 4).
+    /// A pager (MM9): its number, its state (OMM1: its life, its waiters, its request channel's end, its swap area) under its own `OBJ`.
     Pager(PagerObj),
     Socket(SocketEnd),
     /// A port (its ready list, bindings and waiters are under its second lock: `PortQ`); the object keeps its display name.
@@ -5866,22 +5896,57 @@ pub fn payer_of(
 }
 
 /// A pager object (MM9) for pager `id`, whose request channel's kernel end is `end` (a handle in the kernel's table, which the object keeps: OSP5 item
-/// 4), with a handle in `table`, charged to `q`.
+/// 4; its object `end_obj`), paid for by `job`, with a handle in `table`, charged to `q`.
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn pager_object_create_in(
     reg: &mut Kobjs,
     table: &mut HandleTable,
-    (id, end): (u64, Handle),
+    (id, end, end_obj, job): (u64, Handle, ObjId, JobId),
     rights: Rights,
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
     q.objects(reg, 1, abi::deny::PAGER)?;
-    let obj = q.make(reg, KObj::Pager(PagerObj { id, end }));
+    let obj = q.make(reg, KObj::Pager(PagerObj::new(id, end, end_obj, job)));
+    let _ = with_pager(reg, obj, |p| p.own = Some(obj));
     Ok((
         table.insert(reg, obj, rights).expect("room was checked"),
         obj,
     ))
+}
+
+/// The pager behind a pager handle that carries `need`: its number and its object.
+pub fn pager_ref_of(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<(u64, ObjId), Status> {
+    let (r, id) = resolve_with(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::PAGER),
+        need,
+        |o| match o {
+            KObj::Pager(p) => Ok(p.id),
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    Ok((id?, r.id))
+}
+
+/// Run `f` on the body of pager object `obj` under its `OBJ` (`None`: not a live pager object).
+pub fn with_pager<R>(
+    reg: &Registry<KObj>,
+    obj: ObjId,
+    f: impl FnOnce(&mut PagerObj) -> R,
+) -> Option<R> {
+    reg.with_obj(obj, |o| match o {
+        KObj::Pager(p) => Some(f(p)),
+        _ => None,
+    })
+    .flatten()
 }
 
 /// The pager id behind a pager handle that carries `need`.
@@ -6203,6 +6268,24 @@ pub fn channel_peer_closed(reg: &Registry<KObj>, table: &dyn Lookup, h: Handle) 
         Ok((_, closed)) => closed,
         Err(_) => true,
     }
+}
+
+/// The object of channel end `h` (in `table`): what the kernel keeps beside its handle to write by, with no table (OMM1: a pager's request channel).
+pub fn channel_end_obj(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+) -> Result<ObjId, Status> {
+    channel_of(reg, table, h, Rights::NONE)
+}
+
+/// Has the peer of channel end `end` (by its object: the kernel's own ends, OMM1) closed? One take of the end's lock; an end that is gone counts as closed.
+pub fn channel_end_closed(reg: &Registry<KObj>, end: ObjId) -> bool {
+    reg.with_obj(end, |o| match o {
+        KObj::Channel(c) => c.peer_closed,
+        _ => true,
+    })
+    .unwrap_or(true)
 }
 
 pub fn exception_set_resolved(reg: &mut Kobjs, obj: ObjId) {

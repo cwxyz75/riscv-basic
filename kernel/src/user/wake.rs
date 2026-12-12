@@ -276,14 +276,13 @@ fn notify_with() {
 pub(super) static DEFERRED_PENDING: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-/// Reap what the deaths of watched peers asked for: a pager whose request channel lost its reader (MM9), a job's exception channel whose user end closed
-/// (JBO2). One load of each counter when none died (`Shared::dead_peers_pending`); the swap and the look at what the owner keeps are the reaper's, under the
-/// object lock.
+/// Reap what the deaths of watched peers asked for: a job's exception channel whose user end closed (JBO2). One load of the counter when none died
+/// (`Shared::dead_peers_pending`); the swap and the look at what the owner keeps are the reaper's, under the object lock. (A pager whose request channel
+/// lost its reader is not reaped here since OMM1: the payer that destroyed the reader queues the memory worker's `PAGER_DEATHS`, and nothing runs on another
+/// call's tail.)
 pub(super) fn reap_dead_peers() {
     let Some(shared) = obj_shared() else { return };
-    if shared.dead_peers_pending(kcore::object::CLOSE_PAGER) == 0
-        && shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) == 0
-    {
+    if shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) == 0 {
         return;
     }
     let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
@@ -293,15 +292,6 @@ pub(super) fn reap_dead_peers() {
 
 #[inline(never)]
 fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
-    if shared.dead_peers_pending(kcore::object::CLOSE_PAGER) != 0 {
-        any_state(|s| {
-            // (T324: a swap pager's death undoes its I/O under the memory locks, as a pager's supply takes them)
-            let mut mem = crate::vmofam::Session::call();
-            ksys::pager::reap_closed_channels(s, &mut mem)
-        });
-        // (MM9: the waits of a pager that died fail)
-        super::waits::wake_pager_waiters();
-    }
     if shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) != 0 {
         any_state(|s| ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs()));
     }
@@ -338,6 +328,13 @@ fn pay_dying_in(force: bool) -> u64 {
         !crate::bkl::holds(),
         "a dying list is paid with no object lock held (ORG1)"
     );
+    // (OMM1: the deaths of watched peers the list's destructions told, reported even when nothing is left to pay: see `call::pay`)
+    let mut d = thread::dying_get();
+    let dead = d.take_dead_peers();
+    if dead != 0 {
+        thread::dying_put(d);
+        note_dead_peers(dead);
+    }
     if !force && thread::dying_get().is_empty() {
         return 0;
     }
@@ -350,6 +347,7 @@ fn pay_dying_in(force: bool) -> u64 {
     loop {
         let mut obj: Option<ipc::KObj> = None;
         let out = locked_state(|s| s.objs().dying_step(kcore::object::RELEASE_UNITS, &mut obj));
+        note_dead_peers(out.dead_peers);
         if out.units > 0 {
             slices = slices.wrapping_add(1);
             // (published as paid, not at the end: a payer that is preempted between slices is seen by `debug_stat` 333 as having paid them)
@@ -374,10 +372,30 @@ fn pay_dying_in(force: bool) -> u64 {
     slices
 }
 
+/// The payer of a dying list was told (`StepOut::dead_peers`) that a destruction destroyed a watched peer: for a pager's request channel the memory worker's
+/// `PAGER_DEATHS` is queued (OMM1: legal under any lock, no allocation; the worker walks the pagers once the counter says so).
+pub(super) fn note_dead_peers(bits: u8) {
+    if bits & (1u8 << kcore::object::CLOSE_PAGER) != 0 {
+        crate::deferred::queue_pager_deaths();
+    }
+}
+
 /// What the destruction of one object calls for, **with no lock held** (the kernel's half of destroying: the registry cannot reach the frame database, the
 /// process table or the controllers). A frame of its own: the object is by value, and a registry object is large (KT13).
 #[inline(never)]
 pub(super) fn destroyed(obj: ipc::KObj) {
+    // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9; OMM1, M45: no `OBJ0`; the body is the
+    // caller's, its waiters ended and woken, a swap area's I/O undone, the kernel's end closed under the kernel table's `HT`)
+    if matches!(obj, ipc::KObj::Pager(_)) {
+        super::pagers::pager_destroyed(obj);
+        return;
+    }
+    destroyed_other(obj);
+}
+
+/// `destroyed` for every kind but a pager. A frame of its own (KT13).
+#[inline(never)]
+fn destroyed_other(obj: ipc::KObj) {
     match obj {
         // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
         ipc::KObj::Vmo(id) => crate::vmofam::release_vmo(id),
@@ -390,14 +408,6 @@ pub(super) fn destroyed(obj: ipc::KObj) {
         ipc::KObj::IoDomain(d) => {
             crate::iommu::closed(d.domain);
             kmem::jobs().jobs().release(d.job);
-        }
-        // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9)
-        ipc::KObj::Pager(p) => {
-            any_state(|s| {
-                let mut mem = crate::vmofam::Session::call();
-                ksys::pager::pager_destroyed(s, &mut mem, p)
-            });
-            super::waits::wake_pager_waiters();
         }
         // (ODV3: an interrupt's destruction takes no `OBJ0`: a vector's revoke begins under `AIA` and `IOMMU`, and a wired source's word and route are atomics and `AIA`)
         ipc::KObj::Interrupt(ref i) => interrupt_destroyed(i),

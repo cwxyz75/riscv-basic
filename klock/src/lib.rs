@@ -41,6 +41,7 @@ pub mod ptab;
 pub mod slotpool;
 pub mod stats;
 pub mod ttab;
+pub mod waitlist;
 pub mod workq;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
@@ -114,8 +115,8 @@ pub enum Class {
     Job = 15,
     /// One instance per thread (TTB2, OD352: the thread's id, `kcore::donate`): the thread's node in the donation graph, its base and effective priority, its one
     /// out-edge and the summary of its donors. An edge is made and ended under two of them, **the lower thread id first** (`allows_two`); a walk along a chain takes
-    /// one, lets go, takes the next. Taken under a futex bucket's lock (a PI futex's lock, unlock and cancel), an object's (a `channel_call`'s read) and the
-    /// fence's; under it nothing is taken (thread records are found by an epoch read, and the scheduler is told after the lock is let go).
+    /// one, lets go, takes the next. Taken under a futex bucket's lock (a PI futex's lock, unlock and cancel), an object's (a `channel_call`'s read) and a VMO
+    /// family's (a walk's fence sleeper lends to the walker in the hold that links it, OMM2); under it nothing is taken (thread records are found by an epoch read, and the scheduler is told after the lock is let go).
     Pi = 16,
     /// One instance per shard of the thread table (TTB1, OD315 (8): `klock::ttab`, the shard's index): the lock of a **writer** of that shard, an insert at a spawn or a
     /// remove at a reap. A lookup, a switch and a wake take none (records are read under the epoch). Never two held (`allows_two` is false). Under it only the run queue's

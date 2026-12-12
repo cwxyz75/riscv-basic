@@ -2961,7 +2961,9 @@ fn cloned_signaller() -> i32 {
 /// (the reply to `b'D'` comes after a `b'U'`, and never after a `b'X'`); `b'F'` store `a` and `c` at o1 by turns, as fast as it can, for `b` ms or until the word
 /// at o2 (32 bits) is not 0, the two 64-bit values being the words at o2 + 8 and o2 + 16 (a1 is how many stores: T335 slice D's rewriter of a PI word); `b'A'` touch every page of the mapping (a1 is how many); `b'H'` at priority `a`, sleep on o1 (with the flags)
 /// until it is not 0, `b` ms at most, then spin for `c` ms or until the word at o2 is not 0 (a busy thread outside the tested process: OD284's inversion test; the
-/// status is `thread_set_sched`'s, or a refused sleep's). The process ends when the channel closes or a command is not one of these.
+/// status is `thread_set_sched`'s, or a refused sleep's); `b'P'` at priority `a` (0: as it is), store an increasing 64-bit count at o1, sleeping `c` ms
+/// between two stores (0: none), for `b` ms or until the word at o2 is not 0 (a1 is how many stores, a2 the longest store in ms: OMM2's writers that a
+/// walk's fence holds off). The process ends when the channel closes or a command is not one of these.
 fn futex_peer() -> i32 {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
@@ -3098,6 +3100,35 @@ fn futex_peer() -> i32 {
                     core::hint::spin_loop();
                 }
                 (set, 0, 0)
+            }
+            b'P' => {
+                // (a writer in a process of its own: each store may meet a walk's fence and sleep until the walk ends, so the longest is the wait)
+                let set = if a == 0 {
+                    0
+                } else {
+                    rt::sys::thread_set_sched(0, a as u8, 0).status
+                };
+                let until = rt::sys::clock_get() + u64::from(bb);
+                let (mut n, mut longest) = (0u32, 0u64);
+                // SAFETY: as above (the stop word at o2).
+                while set == 0
+                    && rt::sys::clock_get() < until
+                    && unsafe { core::ptr::read_volatile(word(o2)) } == 0
+                {
+                    let t0 = rt::sys::clock_get();
+                    n = n.wrapping_add(1);
+                    // SAFETY: as above (an 8-aligned word inside a writable mapping).
+                    unsafe { core::ptr::write_volatile(word64(o1) as *mut u64, u64::from(n)) };
+                    longest = longest.max(rt::sys::clock_get() - t0);
+                    if cc != 0 {
+                        rt::sys::futex_wait(
+                            NEVER.as_ptr(),
+                            0,
+                            rt::sys::clock_get() + u64::from(cc),
+                        );
+                    }
+                }
+                (set, n, longest.min(u64::from(u32::MAX)) as u32)
             }
             b'D' => {
                 // (a sleep on a word nobody wakes: the wait ends by its deadline)

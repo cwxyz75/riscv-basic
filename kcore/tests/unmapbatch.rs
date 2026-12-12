@@ -550,7 +550,7 @@ fn freeing_tables_makes_the_batch_whole() {
 #[test]
 fn a_writeback_begin_notes_a_downgrade_of_exactly_the_dirty_pages() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 16, job, 1, 1);
+    let pv = vmos.create_pager_in(&mut jobs, 16, job, (1, None), 1);
     a.map_region(&mut vmos, BASE, 16, pv, 0, Perms::RW).unwrap();
     for p in 0..16 {
         let src = vmos.create(&mut jobs, 1);
@@ -662,7 +662,7 @@ fn a_two_mib_leaf_is_one_range() {
 #[test]
 fn aging_a_mapped_page_notes_a_downgrade_of_exactly_the_pages_that_were_accessed() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 16, job, 1, 1);
+    let pv = vmos.create_pager_in(&mut jobs, 16, job, (1, None), 1);
     a.map_region(&mut vmos, BASE, 16, pv, 0, Perms::RW).unwrap();
     for p in 0..16 {
         let src = vmos.create(&mut jobs, 1);

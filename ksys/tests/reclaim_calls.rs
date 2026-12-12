@@ -91,7 +91,6 @@ fn world() -> W {
     let mut jobs = Jobs::new();
     let mut fams = Families::new();
     fams.ensure_zero(&mut mm);
-    us.pagers.reserve_room(2048).unwrap();
     let (pager, _chan) = ksys::pager::pager_create(&mut us, &mut jobs, 1, [0; 6]).unwrap();
     W {
         mm,
@@ -139,10 +138,23 @@ impl W {
     }
     /// `pager_vmo`, charged to `job`.
     fn pager_vmo_in(&mut self, job: JobId, key: u64, pages: u64) -> (u64, u64) {
+        // (OMM1: the pager's number is the next of a counter every test shares, and its object is recorded with it)
+        let pref = {
+            let p = self.us.procs.get(&1).unwrap();
+            kcore::ipc::pager_ref_of(
+                &self.us.reg,
+                &p.handles,
+                abi::Handle(self.pager),
+                Rights::NONE,
+            )
+            .unwrap()
+        };
         let (id, src) = {
             let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
             let f = acc.fresh().unwrap();
-            let id = f.vmos.create_pager_in(f.jobs, pages, job, 1, key);
+            let id = f
+                .vmos
+                .create_pager_in(f.jobs, pages, job, (pref.0, Some(pref.1)), key);
             let f = acc.fresh().unwrap();
             let src = f.vmos.create(f.jobs, pages);
             f.vmos
@@ -163,6 +175,7 @@ impl W {
         );
         let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
         let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
+        // (no waiter: the waits the supply would end are none)
         ksys::pager::pager_supply(
             &mut self.us,
             &mut every,
@@ -171,6 +184,7 @@ impl W {
             1,
             [self.pager, vh, 0, pages * 4096, sh, 0],
         )
+        .1
         .unwrap();
         (id, vh)
     }

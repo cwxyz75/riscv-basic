@@ -28,27 +28,6 @@ pub struct ThreadStart {
     pub a2: u64,
 }
 
-/// What a thread asleep on a walk's fence keeps (T335 C, OD284), moved out of the thread's record by TTB3 (OMM2 deletes it with the fence): `ksys::fence` links
-/// sleepers through **other threads'** entries, which under the thread locks would need two at once, so the links stay here, under `OBJ0`, in
-/// `UserState::fence_links`, an entry made by `register_thread` (inside its `OBJ0` section, so a join allocates nothing) and removed when the thread ends.
-#[derive(Default, Clone, Copy)]
-pub struct FenceLink {
-    /// The VMO whose walk (over its mappings) the thread is asleep on, held off by its fence: set while the thread is on that walk's list of sleepers
-    /// (`prev`/`next`, intrusive: nothing is allocated) or woken and not yet left, lending its effective priority to the walker (`crate::fence`).
-    pub fence: Option<u64>,
-    /// The walk's end has taken the thread off the list and woken it; it leaves its wait (`fence_leave`) as it runs again.
-    pub woken: bool,
-    /// The thread's neighbours on its walk's list of sleepers.
-    pub prev: Option<Tid>,
-    pub next: Option<Tid>,
-    /// The thread lent when it joined (the graph did not refuse). Asleep, its only edge in the donation graph is that lend, to the walker it joined
-    /// under, so its leave takes back its edge, whichever walk's end woke it.
-    pub lent: bool,
-}
-
-/// The fence links of the user threads, by thread.
-pub type FenceLinks = kcore::fmap::FMap<Tid, FenceLink>;
-
 /// Everything the syscall layer keeps about user mode: the kernel objects, the processes and threads, the wait tables, and the kernel's own handles.
 pub struct UserState {
     // ======== domain SLOTS ========
@@ -60,8 +39,6 @@ pub struct UserState {
     /// The address-space identifier allocator (L18): every process holds a tag from it.
     pub asids: kcore::asid::Asids,
     pub next_token: usize,
-    /// The next pager id.
-    pub next_pager: u64,
     /// The next exception serial.
     pub next_exc: u64,
     /// The generation new handle tables start their slots at (0; `ff=handlegen:` in test builds).
@@ -73,8 +50,8 @@ pub struct UserState {
     /// A share of the kernel's table: the cell is kept for good by `user::ktable()` (so no `&mut UserState` ever covers the cell a reader reaches through it).
     pub ktable: alloc::sync::Arc<klock::htcell::HtCell>,
     // ======== domain OBJ ========
-    // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers' waits, swap areas,
-    // the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
+    // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the
+    // creating calls' room waits; OMM2 moved the walks' fences into the fenced VMOs' families; OMM1 moved the pagers' waits and the swap areas into the pager objects' bodies). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
     // ready list, `TIMERQ` for the timers; what has no owner stays under the residual lock of the epic that removes it (OSP2 to OSP6). OSP5 item 4 gave three
     // their owners: a pager's request-channel end is in its object (`ipc::PagerObj`), a job's exception channel in its job's record (`kcore::job::Jobs`), and
     // the owner of each interrupt source is a word read with no lock (`irq_owners`). Accessors: `objects`, `objects_mut`, `timers`, `timers_mut`.
@@ -84,14 +61,6 @@ pub struct UserState {
     pub sec: kcore::observe::Section,
     /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object and IPC ones live in the registry.
     pub backstops: kcore::limits::Backstops,
-    /// Pagers (each with its object, which keeps its request channel's kernel end: `ipc::PagerObj`) and the threads waiting for their pages (MM9).
-    pub pagers: kcore::pager::Pagers,
-    /// The swap areas and the I/O in flight on them (T324): an area is a pager that was registered with `swap_attach`.
-    pub swap: kcore::swap::Swap,
-    /// The VMOs a walk over their mappings fences (T335 C, OD284), by id: the walker and its sleepers (`crate::fence`). Room is made before the call
-    /// that puts the fence up (NO_MEMORY, nothing changed), the record made in the section that puts it up, and taken away once the walk's sleepers are
-    /// woken.
-    pub walkers: crate::fence::Walkers,
     /// The interrupt object that owns each source, by source number (S6a-2): sized once at boot to the controller's source count (`with_irq_slots`;
     /// empty without a controller) and never grown, so no syscall allocates here. A word per source read by the external-interrupt path with no lock
     /// (OSP5 item 4, `kcore::irqown`); the kernel keeps a share for that path.
@@ -118,8 +87,6 @@ pub struct UserState {
     /// directory (the kernel installs its own at boot; the host tests' is a map of their own). Everything a thread's later life writes is a field of its
     /// part, so nothing after the spawn can fail for want of memory (KT9, T177).
     pub parts: &'static dyn PartDir,
-    /// The fence links of the user threads (T335 C): one entry per registered thread, under `OBJ0` until OMM2 deletes the fences.
-    pub fence_links: FenceLinks,
     /// Thread starts waiting for their thread to run, by token.
     pub starts: kcore::fmap::FMap<usize, ThreadStart>,
     /// The threads running the deferred teardowns (T308: `Process::teardown_deferred`): a teardown's own cleanup on such a thread leaves what it adds to that thread's loop, so
@@ -315,14 +282,9 @@ impl UserState {
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
-            pagers: kcore::pager::Pagers::new(),
-            next_pager: 1,
-            swap: kcore::swap::Swap::new(),
             next_exc: 1,
             starts: kcore::fmap::FMap::new(),
             parts,
-            fence_links: kcore::fmap::FMap::new(),
-            walkers: kcore::fmap::FMap::new(),
             deferred_runners: kcore::fmap::FSet::new(),
             next_token: 1,
             // (one end of each process's and job's exception channel lives here, and the creators' ends of bootstrap channels: bounded by the
@@ -489,8 +451,8 @@ impl UserState {
             .unwrap_or(false)
     }
 
-    /// Register a thread: its part is in the directory (the kernel handed it to the record at the spawn; the host's takes it here), its fence link goes
-    /// in with the room `reserve_thread` made, and it joins its process's set.
+    /// Register a thread: its part is in the directory (the kernel handed it to the record at the spawn; the host's takes it here), and it joins its
+    /// process's set with the room `reserve_thread` made.
     #[inline(never)]
     pub fn register_thread(
         &mut self,
@@ -503,7 +465,6 @@ impl UserState {
             part.published(tid); // (the kernel's spawner did this in the insert, before the thread could run)
             self.parts.adopt(tid, part);
         }
-        self.fence_links.insert_reserved(tid, FenceLink::default());
         if let Some(p) = self.procs.get_mut(&pid) {
             p.live_tids.insert_reserved(tid);
             if let Some(st) = stack {
@@ -528,8 +489,8 @@ impl UserState {
         Ok(())
     }
 
-    /// A thread ends (its `leave`): its part is marked `ended` under its lock (so nothing finds it after), its register images and its room come out,
-    /// and its fence link goes, so a sleeper on a walk leaves the list whole. The thread leaves its process's set (`live_tids`) in the same step, so the
+    /// A thread ends (its `leave`): its part is marked `ended` under its lock (so nothing finds it after), its register images and its room come out
+    /// (a thread never ends asleep on a walk's fence: its wait always leaves the family's list first, OMM2). The thread leaves its process's set (`live_tids`) in the same step, so the
     /// set and the records cannot disagree (T191); a process already out of the table (a teardown walks its own set) has no set to keep. The record
     /// itself is freed by the reap (TTB1). The room is released **after** the thread's lock is let go (`room_release` takes `HT` and `OBJ`, which are
     /// before `THREAD`). Returns what the thread had (for the kernel's own accounts), or `None` if it was no user thread or had ended already.
@@ -585,15 +546,13 @@ impl UserState {
     /// `unregister_thread`'s accounts of the thread that ended (a frame of its own: KT13).
     #[inline(never)]
     fn unregister_rest(&mut self, tid: Tid, pid: u64, _jobs: &mut dyn kcore::job::JobsAt) {
-        // (a thread that ends asleep on a walk leaves its list of sleepers whole, OD284)
-        crate::fence::forget((&mut self.fence_links, &mut self.walkers), tid);
         if let Some(p) = self.procs.get_mut(&pid) {
             p.live_tids.remove(&tid);
         }
     }
 
     /// Room, before a call changes anything, for one more thread: its part (the room is returned: the spawner fills it, allocating nothing), one more
-    /// fence link, one more `live_tids` entry of `pid`, one more start, and the directory's own room (the host's).
+    /// `live_tids` entry of `pid`, one more start, and the directory's own room (the host's).
     pub fn reserve_thread(
         &mut self,
         pid: u64,
@@ -603,12 +562,7 @@ impl UserState {
         if !self.parts.reserve() {
             return Err(NoMemory);
         }
-        self.fence_links.reserve(1).map_err(|_| NoMemory)?;
         self.starts.reserve(1).map_err(|_| NoMemory)?;
-        // (room for the new thread to wait for a page: T248)
-        self.pagers
-            .reserve_room(self.parts.count().saturating_add(1))
-            .map_err(|_| NoMemory)?;
         if let Some(p) = self.procs.get_mut(&pid) {
             p.live_tids.reserve(1).map_err(|_| NoMemory)?;
             p.stacks.reserve(1).map_err(|_| NoMemory)?;

@@ -58,6 +58,12 @@ pub struct FamCell {
     live: AtomicU64,
     /// The heap's bytes of index promised to this family's VMOs and not built (OD228), published inside the ledger's gate.
     promised: AtomicU64,
+    /// The threads asleep on the fences of this family's VMOs (OMM2): the head (the first node's address, 0: empty; nodes are linked at the front, so no
+    /// last is kept: the cell stays one word larger, KT13) of an intrusive list of `kcore::fence::FenceSleeper`s on the sleepers' own stacks
+    /// (`klock::waitlist::WaitList`), **read and written only under the family's lock** (`Session::fence_sleepers`; an atomic only so that the cell
+    /// stays `Sync`, `Relaxed`). A family with a sleeper linked is not empty (`Session::end`), so it stays in the table, where the walk's end finds it
+    /// by its VMO's id.
+    fence_first: AtomicUsize,
 }
 
 /// The queues a family can be on: the drain (VMOs dying in batches), the dirty notices owed to a pager (T317), the families a reclaim sweep may find a clean
@@ -99,6 +105,7 @@ impl FamCell {
             dma: AtomicU64::new(0),
             live: AtomicU64::new(0),
             promised: AtomicU64::new(0),
+            fence_first: AtomicUsize::new(0),
         }
     }
 
@@ -402,6 +409,31 @@ fn lookup(id: u64) -> Option<CellPtr> {
 /// Give a pin back; the cell goes through the epoch when it is dead and this was the last (its lock was let go before: the caller's section ended).
 fn unpin(cell: CellPtr) {
     table().release::<FamCell, _>(&KEpoch, cell.0 as usize);
+}
+
+/// A pin on a family, found by the id of one of its VMOs, held for as long as this lives (OMM2: a walk's fence sleeper holds one from its join to its
+/// leave, across its sleep, so the cell its node is linked in is not freed whatever becomes of the VMO). No lock: the table is read under an epoch, the
+/// pin is an atomic count (MLK3). Not `Send`: given back on the thread that took it.
+pub struct FamPin {
+    cell: CellPtr,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl FamPin {
+    /// Pin the family of VMO `id`; `None` if no family has its tag now (the VMO went with its family).
+    pub fn of(id: u64) -> Option<FamPin> {
+        lookup(id).map(|cell| FamPin {
+            cell,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for FamPin {
+    fn drop(&mut self) {
+        // (the sessions that opened this cell through the pin have ended: each borrowed it, `Session::fam_pinned`)
+        unpin(self.cell);
+    }
 }
 
 /// A `kernel_as` session's states: the kernel's own family, the frames, the ledger and the kernel's address space.
@@ -712,11 +744,6 @@ impl Session {
             let noted = crate::percpu::owed(|_, o| o.note(id, owed));
             debug_assert!(noted, "room was made for the family as its section opened");
         }
-        // (a VMO this section left dying is the thread's to wait for, as its copies are: the thread's own return drains, `calls::cow_sync`, and a hot
-        // call's quiet return looks at this and not at the global `DRAIN_PENDING`, so a thread that left nothing dying never pays for another's drain)
-        if vmos.take_left_dying() {
-            crate::percpu::owed(|_, o| o.owe_drain());
-        }
         let wants = [
             vmos.has_dying() && !cell.hdr.queued(Q_DRAIN),
             vmos.has_notices() && !cell.hdr.queued(Q_NOTICE),
@@ -724,6 +751,7 @@ impl Session {
             vmos.has_swap() && !cell.hdr.queued(Q_SWAP),
         ];
         let empty = vmos.is_empty()
+            && cell.fence_first.load(Ordering::Relaxed) == 0
             && !cell.hdr.is_dead()
             && open.cell.0 as usize != KERNEL.load(Ordering::Relaxed);
         let to_slot = if self.call { need } else { None };
@@ -732,13 +760,24 @@ impl Session {
         }
         // (the family that went is pinned by the table's removal as well, so its cell outlives its own lock's release: a pin for the session's own,
         // if it had one, and that one, each given back)
-        let gone = (wants.contains(&true) || empty || to_slot.is_some())
-            && tell_store(open.cell, wants, empty, to_slot);
+        let told = if wants.contains(&true) || empty || to_slot.is_some() {
+            tell_store(open.cell, wants, empty, to_slot)
+        } else {
+            Told::NOTHING
+        };
         drop(open.guard);
+        // (OMM4: the work the section left for the memory worker, queued once the family's lock is let go: the drain of its dying VMOs, the dirty notices it
+        // owes. A queue allocates nothing and is legal here, with the caller's locks held: the worker's wake is then owed to the next point with none)
+        if told.drain {
+            crate::deferred::queue_drain();
+        }
+        if told.notice {
+            crate::deferred::queue_notices();
+        }
         if open.pinned {
             unpin(open.cell);
         }
-        if gone {
+        if told.gone {
             unpin(open.cell);
         }
     }
@@ -833,22 +872,43 @@ impl Session {
     }
 }
 
+/// What [`tell_store`] did that the section's end acts on after the family's lock: the family has gone (its cell is pinned once more for the end of the
+/// section, which gives that pin back after the family's lock is let go); it was put on the drain queue, or a place of a dead family was counted for the
+/// drain's scrub (the memory worker's `DRAIN_WORK` is queued); it was put on the notice queue (`NOTICE_WORK`).
+#[derive(Clone, Copy)]
+struct Told {
+    gone: bool,
+    drain: bool,
+    notice: bool,
+}
+
+impl Told {
+    const NOTHING: Told = Told {
+        gone: false,
+        drain: false,
+        notice: false,
+    };
+}
+
 /// What a section's end tells the rest of the system, with **no lock**: the queues the family is to be put on (a lock-free push, once: its flag), the
-/// pager need for the thread's own slot, and whether the family has gone (it is taken out of the table, and its tag is never valid again). Whether the
-/// family has gone, so that its cell is pinned once more for the end of the section, which gives that pin back after the family's lock is let go. A frame of
+/// pager need for the thread's own slot, and whether the family has gone (it is taken out of the table, and its tag is never valid again). A frame of
 /// its own (KT13).
 ///
 /// A family that is still on a queue when it goes stays alive there (the queue's place is a pin), and the consumer that pops it opens its section
 /// (the store is in the cell until the cell is freed) and gives the pin back.
 #[inline(never)]
-fn tell_store(at: CellPtr, wants: [bool; QUEUES], empty: bool, to_slot: Option<PagerNeed>) -> bool {
+fn tell_store(at: CellPtr, wants: [bool; QUEUES], empty: bool, to_slot: Option<PagerNeed>) -> Told {
     // SAFETY: the caller's open section's cell: pinned, or kept by a live region, or the kernel's.
     let cell = unsafe { at.cell() };
+    let mut told = Told::NOTHING;
     for (q, &want) in wants.iter().enumerate() {
         // (the hint raised after the push, the consumer's lowering and look again: a push is never left with the hint down, `famtab::lower_and_look`)
         if want {
             if let Some(queue) = QUEUE.get(q) {
-                let _ = queue.push_hinted(cell, q, hint(q));
+                if queue.push_hinted(cell, q, hint(q)) {
+                    told.drain |= q == Q_DRAIN;
+                    told.notice |= q == Q_NOTICE;
+                }
             }
         }
     }
@@ -862,19 +922,23 @@ fn tell_store(at: CellPtr, wants: [bool; QUEUES], empty: bool, to_slot: Option<P
         FAMILIES.fetch_sub(1, Ordering::Relaxed);
         let places = (Q_NOTICE..=Q_SWAP).filter(|&q| cell.hdr.queued(q)).count();
         if places != 0 {
-            // (its places on the queues are given back by the next drain steps: counted, then the drain's hint raised)
+            // (its places on the queues are given back by the next drain steps: counted, then the drain's hint raised and its work queued)
             note_dead(&DEAD_PLACES, places, hint(Q_DRAIN));
+            told.drain = true;
         }
-        return true;
+        told.gone = true;
     }
-    false
+    told
 }
+
+/// The notice queue's hint (OMM4: the queue's own, for its consumer's lower-and-look; nothing else reads it: the memory worker's `NOTICE_WORK` is the signal).
+static NOTICE_HINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The kernel's one cell: where a hint that a queue holds a family is kept (`kcore::aspace::DRAIN_PENDING` and the others).
 fn hint(q: usize) -> &'static core::sync::atomic::AtomicBool {
     match q {
         Q_DRAIN => &kcore::aspace::DRAIN_PENDING,
-        Q_NOTICE => &kcore::aspace::NOTICE_PENDING,
+        Q_NOTICE => &NOTICE_HINT,
         Q_RECLAIM => &kcore::reclaim::RECLAIM_PENDING,
         _ => &kcore::swap::SWAP_PENDING,
     }
@@ -907,9 +971,9 @@ pub fn scrub_due() -> bool {
     SCRUB_DUE.load(Ordering::Acquire)
 }
 
-/// An idle hart's scrub: a drain step (`drain_step_with`) whose sweep goes ahead whatever the count of dead places. True when more is left.
+/// An idle hart's scrub: a unit of the drain ([`drain_unit`]) whose sweep goes ahead whatever the count of dead places. True when more is left.
 pub fn scrub_idle() -> bool {
-    drain_step_with(kcore::aspace::RANGE_STEP, true)
+    drain_unit(true, false) == DrainUnit::Ran
 }
 
 static DEAD_PLACES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -992,7 +1056,7 @@ fn scrub_step(st: &mut Store, d: usize, force: bool) -> bool {
     true
 }
 
-/// The next family of queue `q`, with no hint touched (`pop_queue`, `drain_step`).
+/// The next family of queue `q`, with no hint touched (`pop_queue`, `drain_unit`).
 fn pop_one(q: usize, st: &mut Store) -> Option<CellPtr> {
     // SAFETY: only `tell_store` pushes, each cell as queue `q` of a `FamCell`.
     let a = unsafe { st.private.get_mut(q)?.pop::<FamCell>(QUEUE.get(q)?, q) }?;
@@ -1082,6 +1146,51 @@ impl MemAccess<DirectMap> for Session {
 }
 
 impl Session {
+    /// The section of the family `pin` holds (OMM2): opened on the pinned cell, with no pin of the session's own (the borrow keeps the pin alive while
+    /// the section is open). The same section goes on if it is that family's already.
+    pub fn fam_pinned(&mut self, pin: &FamPin) -> Sec<'_, DirectMap> {
+        if !self.open.as_ref().is_some_and(|o| o.cell == pin.cell) {
+            self.end();
+            self.open_cell(pin.cell, false);
+        }
+        self.sec()
+    }
+
+    /// The open section's family's store and its list of fence sleepers (OMM2), for `f` (the void's is an empty list, put back empty). The list is over a
+    /// copy of the head in the cell, stored back when `f` returns, all in this hold of the family's lock.
+    #[allow(clippy::expect_used)] // INVARIANT: the caller opened a section (`fam`, `fam_pinned`): a store is open
+    pub fn fence_sleepers<R>(
+        &mut self,
+        f: impl FnOnce(&mut Vmos, &mut klock::waitlist::WaitList<'_, kcore::fence::FenceSleeper>) -> R,
+    ) -> R {
+        let open = self.open.as_mut().expect("an open section");
+        let cell = (open.cell != CellPtr::NONE).then(|| {
+            // SAFETY: the open section's cell: pinned, or kept by a live region, or the kernel's (see `end`).
+            unsafe { open.cell.cell() }
+        });
+        let vmos = open.guard.as_mut().expect("a family's store");
+        // (the list links at the front only, `WaitList::link_front`: its last word is not kept, and what the list writes there is dropped)
+        let mut head = kcore::pager::WaitHead {
+            first: cell.map_or(0, |c| c.fence_first.load(Ordering::Relaxed)),
+            last: 0,
+            claimed: false,
+        };
+        let r = {
+            // SAFETY: the head is this family's list of fence sleepers (a copy of the cell's words, written back below), and the family's lock is held
+            // (the open section's guard) for as long as the list lives; no other list is made over these words while it is held. Every node linked
+            // through it is a `FenceSleeper` on the stack of a thread in `user::fence::wait_free`, which never lets its frame go while the node may be
+            // linked: it unlinks it under this lock, or sees it unlinked by an end (`is_woken`, `Acquire` after the end's `Release`, its last touch) first.
+            let mut l = unsafe { klock::waitlist::WaitList::new(&mut head) };
+            f(vmos, &mut l)
+        };
+        match cell {
+            Some(c) => c.fence_first.store(head.first, Ordering::Relaxed),
+            // (nothing is linked in the void: a join there finds no walker, an end nothing to collect)
+            None => debug_assert!(head.is_empty(), "a fence sleeper linked in the void"),
+        }
+        r
+    }
+
     /// The section of the next family of queue `q` (`notices`, `reclaimable`, `swappable`): the consumers' take of `VMOSTORE` is the pop alone, and the
     /// family's section is opened after it is let go. The pop hands over the queue's pin, which the section gives back at its end; a family still due when
     /// its section ends is queued again (at the back: the sweep goes round them).
@@ -1097,23 +1206,41 @@ impl Session {
     }
 }
 
-/// Families popped off the drains list by `drain_step` whose batch is under way (each goes back on the list at its section's end if it has
-/// more). Changed with the store's lock held at the pop and after the section's end, so a `drain_step` that finds the list empty and this zero
-/// knows that no VMO is dying anywhere.
+/// Families popped off the drains list by a unit of the drain ([`drain_unit`]) whose step is under way: the kind's `inflight` (ODV1 1.4). Raised under the store's
+/// lock at the pop and lowered after the section's end (which puts the family back on the list if it has more), so a unit that finds the list empty and this
+/// zero knows that no VMO is dying anywhere.
 static DRAINS_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 
-/// Give back up to `budget` pages of one family's dying VMOs (`Vmos::drain_dying`); whether any family still has some, **or is being drained
-/// on another hart**: a caller that loops while this says so (`calls::drain_dying`, unless it holds the big lock: then it takes one step and
-/// leaves the rest, which only the sleep paths that do not return to user mode do) returns only when nothing is dying, so a thread whose call
-/// left a VMO dying is never back in user mode while another hart still holds that VMO's batches (the Fable review of the red epic gate
-/// 47849355044's fix: the empty list seen while another hart had the family popped cleared `DRAIN_PENDING` and let the closer return with its
-/// DMA pages still in the backstop).
-pub fn drain_step(budget: usize) -> bool {
-    drain_step_with(budget, false)
+/// What one unit of the drain found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DrainUnit {
+    /// A family's step ran (or the scrub of the dead places did, or a family was pushed meanwhile): there may be more.
+    Ran,
+    /// The list is empty and units are running on other harts (`inflight > 0`): their families come back on the list at their ends if they have more.
+    Busy,
+    /// Nothing is dying anywhere and nothing is in flight.
+    Empty,
 }
 
-/// [`drain_step`]; with `force`, the scrub of the dead places is not deferred (an idle hart's).
-fn drain_step_with(budget: usize, force: bool) -> bool {
+/// Units of the drain begun (a family popped and stepped), for the suite (`debug_stat` 377, OMM4).
+static DRAIN_UNITS: AtomicU64 = AtomicU64::new(0);
+
+/// One **unit** of the drain (OMM4, ODV1 1.4: the plan's one helpable work): pop one dying family under one short hold of `VMOSTORE` (the pop is the claim),
+/// then give back up to `RANGE_STEP` pages of its dying VMOs (`Vmos::drain_dying`) in its section, **with interrupts off and no switch point** from the pop to
+/// the end (so a unit is never preempted: a helper never waits for a preempted worker, and the worker never for a helper); the section's end puts the family
+/// back on the list if it has more. With the list empty, the scrub of the dead places takes a step (`force`: an idle hart's, which is not deferred). Run by
+/// the memory worker (`deferred::DRAIN_WORK`), by a call refused for room ([`help_drain`]) and by an idle hart's scrub (`scrub_idle`). A unit's end is a
+/// completion of the memory kind when it leaves no unit in flight (a helper sleeping for the units of other harts wakes).
+pub fn drain_unit(force: bool, worker: bool) -> DrainUnit {
+    let was = crate::irq::save_and_disable();
+    let r = drain_unit_off(force, worker);
+    crate::irq::restore(was);
+    r
+}
+
+/// [`drain_unit`] with interrupts off (`worker`: the memory worker's own run, which goes on to the end of the list itself). A frame of its own (KT13).
+#[inline(never)]
+fn drain_unit_off(force: bool, worker: bool) -> DrainUnit {
     let next = {
         let mut g = STORE.lock();
         let st = store(&mut g);
@@ -1123,41 +1250,113 @@ fn drain_step_with(budget: usize, force: bool) -> bool {
                 Some(c)
             }
             None => {
-                // (a batch under way on another hart puts its family back on the queue at its end if it has more, and only then leaves the
-                // count: the flag stays up, and the caller looks again, until it is done)
+                // (a step under way on another hart puts its family back on the queue at its end if it has more, and only then leaves the count)
                 if DRAINS_IN_FLIGHT.load(Ordering::Acquire) != 0 {
-                    return true;
+                    return DrainUnit::Busy;
                 }
                 // (the hint lowered, then the drain queue and the count of dead places looked at: a push or a death meanwhile raises it again, or is seen
                 // here, `famtab::idle_look`. The families that went while they were on a queue give their places back: a sweep that never comes, with no
                 // memory pressure, must not keep their cells)
                 let Some(drain_queue) = QUEUE.get(Q_DRAIN) else {
-                    return false;
+                    return DrainUnit::Empty;
                 };
                 let d = idle_look(&kcore::aspace::DRAIN_PENDING, drain_queue, &DEAD_PLACES);
                 DEAD_PLACES.fetch_sub(d, Ordering::SeqCst);
-                if scrub_step(st, d, force) {
-                    // (more to look at: the next call tail goes on)
+                let more = scrub_step(st, d, force);
+                if more {
                     let _ = kcore::aspace::DRAIN_PENDING.swap(true, Ordering::SeqCst);
                 }
-                if !drain_queue.is_empty() {
-                    return true;
+                if more || !drain_queue.is_empty() {
+                    return DrainUnit::Ran;
                 }
                 None
             }
         }
     };
     let Some(c) = next else {
-        return false;
+        return DrainUnit::Empty;
     };
+    DRAIN_UNITS.fetch_add(1, Ordering::Relaxed);
+    let done0 = kcore::aspace::DRAINS_DONE.load(Ordering::SeqCst);
     {
         let mut s = Session::local();
         s.open_cell(c, true);
         let f = s.sec();
-        let _ = f.vmos.drain_dying(f.mm, f.jobs, budget);
-    } // (the section's end puts the family back on the list if it has more)
-    DRAINS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-    true // (the next step pops the family again, another, or finds the list empty and nothing in flight, and clears the flag)
+        let _ = f.vmos.drain_dying(f.mm, f.jobs, kcore::aspace::RANGE_STEP);
+    } // (the section's end puts the family back on the list if it has more, and queues the drain's work again)
+    let finished = kcore::aspace::DRAINS_DONE.load(Ordering::SeqCst) != done0;
+    let last = DRAINS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel) == 1;
+    if last && !worker {
+        // (the last unit in flight, a helper's or an idle hart's: the worker takes one more look, which lowers the hint when nothing is left, so a helper that stopped
+        // at its goal, or a worker that found the list empty while this unit ran, leaves no hint up with nothing behind it. The worker's own run goes on to the
+        // end of the list itself)
+        crate::deferred::queue_drain();
+    }
+    if last || finished {
+        // (the helpers asleep for the units of other harts wake: none is left in flight, or a dying VMO is done and a goal may be met)
+        crate::deferred::MEMORY.note_completion();
+    }
+    DrainUnit::Ran
+}
+
+/// The units the drain has begun (`debug_stat` 377).
+pub fn drain_units() -> u64 {
+    DRAIN_UNITS.load(Ordering::Relaxed)
+}
+
+/// A call (or a page fault) refused for want of room (QUOTA or NO_MEMORY) while a drain is pending **helps it** (OMM4, amendment (e) exception 2, ODV1 1.4's
+/// contract): its goal is the count of dying VMOs queued so far (`kcore::aspace::DRAINS_QUEUED`); it runs units itself, a point between two (`calls::slice_point`:
+/// a preemption point, on a page fault's path a switch point, X7), while the list is not empty; with the list empty and units in flight on other harts (each
+/// with interrupts off, so short), it sleeps on the memory kind's completion until none is or a dying VMO is done; it stops when as many dying VMOs have been
+/// drained as were queued at its refusal (`DRAINS_DONE`: the ones queued after it are not its to wait for), when nothing is dying, or when `stop` says so (the
+/// caller was killed). No refusal and no spin. Its takes (`VMOSTORE`'s pops) are counted on the memory worker's census path. Whether it did anything (the
+/// call or the fault is then tried again once). Call with no lock held, interrupts on or off.
+pub fn help_drain(stop: fn() -> bool) -> bool {
+    use kcore::aspace::{DRAINS_DONE, DRAINS_QUEUED, DRAIN_PENDING};
+    if cfg!(feature = "fault-omm4-no-help") || !DRAIN_PENDING.load(Ordering::Acquire) {
+        return false;
+    }
+    let goal = DRAINS_QUEUED.load(Ordering::SeqCst);
+    let was = crate::census::enter_off(crate::census::path::MEMORY_WORKER);
+    let mut helped = false;
+    while DRAINS_DONE.load(Ordering::SeqCst) < goal && !stop() {
+        match drain_unit(false, false) {
+            DrainUnit::Ran => {
+                helped = true;
+                crate::user::slice_point();
+            }
+            DrainUnit::Busy => {
+                helped = true;
+                // (the completion count read before the look at `inflight`: a unit that ends after the look moves it, and the wait returns at once)
+                let seen = crate::deferred::MEMORY.completions();
+                if DRAINS_IN_FLIGHT.load(Ordering::Acquire) != 0 {
+                    crate::deferred::MEMORY.wait_completion_until(seen, u64::MAX);
+                }
+            }
+            DrainUnit::Empty => break,
+        }
+    }
+    crate::census::set_path_off(was);
+    helped
+}
+
+/// Drain until nothing is dying anywhere (the kernel's own tests: the leak checks at the end of the run, which wait for every page to come back). Units run
+/// here, with a preemption point between two; on the census path of the memory worker.
+pub fn drain_all_now() {
+    let was = crate::census::enter_off(crate::census::path::MEMORY_WORKER);
+    loop {
+        match drain_unit(false, false) {
+            DrainUnit::Ran => crate::irq::window(),
+            DrainUnit::Busy => {
+                let seen = crate::deferred::MEMORY.completions();
+                if DRAINS_IN_FLIGHT.load(Ordering::Acquire) != 0 {
+                    crate::deferred::MEMORY.wait_completion_until(seen, u64::MAX);
+                }
+            }
+            DrainUnit::Empty => break,
+        }
+    }
+    crate::census::set_path_off(was);
 }
 
 /// Take the pager need the calling thread's call left (another thread's is never taken: it is that thread's to wait for). The need is in the thread's own
@@ -1279,7 +1478,7 @@ pub fn swap_mark_all_due() {
         if let Some(v) = g.as_mut() {
             v.mark_swap_due();
             if v.has_swap() && !cell.hdr.queued(Q_SWAP) {
-                // (the family is not empty, so it is not retired by this)
+                // (the family is not empty, so it is not retired by this, and it is put on no queue of the memory worker's)
                 let _ = tell_store(c, [false, false, false, true], false, None);
             }
         }

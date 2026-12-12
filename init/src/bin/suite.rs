@@ -1217,6 +1217,655 @@ fn destruction_cleans_up_in_the_closer() -> Outcome {
     Ok(())
 }
 
+/// The census path of a user page fault the quiet path took (`census::path::FAULT_QUIET`), and of one it refused (`FAULT_FULL`).
+const CENSUS_FAULT_QUIET: usize = rt::abi::syscall::LIMIT + 2;
+const CENSUS_FAULT_FULL: usize = rt::abi::syscall::LIMIT + 3;
+/// The census path of the reclaim and swap passes a thread runs under memory pressure (`census::path::RECLAIM_PASS`, MLK3).
+const CENSUS_RECLAIM_PASS: usize = rt::abi::syscall::LIMIT + 13;
+
+/// A call of `MemRig::round` that must succeed: `Err` names it and its status.
+fn mem_want(what: &str, r: Ret) -> Result<(), String> {
+    if r.status == 0 {
+        Ok(())
+    } else {
+        Err(format!("{what}: status {}", r.status))
+    }
+}
+
+/// What one thread of `memory_calls_take_no_obj0` makes its rounds over: its process, an unstarted process to clone into, a VMO of four pages, a resizable one,
+/// a pager with a VMO of its own, a page to supply from, and the address it maps at (each thread its own).
+struct MemRig {
+    me: u64,
+    target: u64,
+    v: u64,
+    r: u64,
+    pager: u64,
+    ch: u64,
+    pv: u64,
+    src: u64,
+    at: u64,
+    /// The root resource, the swap resource derived from it, and a job of the rig's own (NONPAGED is set on it, for good: no other test uses it).
+    res: u64,
+    swap: u64,
+    jb: u64,
+}
+
+impl MemRig {
+    fn new(at: u64) -> Result<MemRig, Detail> {
+        let r = ok(
+            sys::vmo_create_flags(1, 0, rt::abi::vmo_flags::RESIZABLE),
+            "a resizable VMO",
+        )?
+        .a1 as u64;
+        let p = ok(sys::pager_create(), "pager_create")?;
+        let (pager, ch) = (p.a1 as u64, p.a2 as u64);
+        let pv = ok(
+            sys::pager_create_vmo(pager, PG_KEY, 4 * 4096, 0),
+            "pager_create_vmo",
+        )?
+        .a1 as u64;
+        let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+        let swap = ok(sys::resource_swap(res), "the swap resource")?.a1 as u64;
+        let jb = job(root_job()?, u64::MAX, u64::MAX, u64::MAX)?;
+        Ok(MemRig {
+            me: me()?,
+            target: proc_create()?,
+            v: vmo(4)?,
+            r,
+            pager,
+            ch,
+            pv,
+            src: vmo(1)?,
+            at,
+            res,
+            swap,
+            jb,
+        })
+    }
+
+    /// One round of every memory call `memory_calls_take_no_obj0` watches (`large`: a LARGE `vmo_create` of 4 MiB too). `Err`: the call that failed and its status.
+    fn round(&self, large: bool) -> Result<(), String> {
+        let want = mem_want;
+        let (me, at) = (self.me, self.at);
+        want(
+            "process_map",
+            sys::process_map(me, self.v, at, 0, 4 * 4096, PF_R | PF_W),
+        )?;
+        want("process_protect", sys::process_protect(me, at, 4096, PF_R))?;
+        let mut rec = [0u64; 8];
+        want("process_map_info", sys::process_map_info(me, at, &mut rec))?;
+        want(
+            "process_sync_icache",
+            sys::process_sync_icache(me, at, 4096),
+        )?;
+        want(
+            "process_clone_region",
+            sys::process_clone_region(me, self.target, at, rt::abi::clone_mode::SHARE),
+        )?;
+        want(
+            "process_unmap (the clone)",
+            sys::process_unmap(self.target, at),
+        )?;
+        want("process_unmap", sys::process_unmap_range(me, at, 4 * 4096))?;
+        let mut buf = [5u8; 64];
+        want(
+            "vmo_write",
+            sys::vmo_write(self.v, 0, buf.as_ptr(), buf.len()),
+        )?;
+        want(
+            "vmo_read",
+            sys::vmo_read(self.v, 0, buf.as_mut_ptr(), buf.len()),
+        )?;
+        want("vmo_commit", sys::vmo_commit(self.v, 4096, 4096))?;
+        want("vmo_decommit", sys::vmo_decommit(self.v, 4096, 4096))?;
+        want("vmo_set_size (grow)", sys::vmo_set_size(self.r, 2 * 4096))?;
+        want("vmo_set_size (shrink)", sys::vmo_set_size(self.r, 4096))?;
+        let c = sys::vmo_create_child(self.v, 0, 4096, 0, rt::abi::child_flags::PRIVATE);
+        want("vmo_create_child", c)?;
+        sys::handle_close(c.a1 as u64);
+        // (a user pager's supply of a page nobody waits for, the page taken away again, and a failure of another that nobody waits for)
+        let fill = [7u8; 4096];
+        want(
+            "fill the source",
+            sys::vmo_write(self.src, 0, fill.as_ptr(), 4096),
+        )?;
+        want(
+            "pager_supply",
+            sys::pager_supply(self.pager, self.pv, 0, 4096, self.src, 0),
+        )?;
+        want(
+            "vmo_decommit (the pager's)",
+            sys::vmo_decommit(self.pv, 0, 4096),
+        )?;
+        want(
+            "pager_fail",
+            sys::pager_fail(self.pager, self.pv, 4096, 4096, S::PeerClosed as i32),
+        )?;
+        let mut runs = [0u8; 64];
+        want(
+            "pager_query_dirty",
+            sys::pager_query_dirty(self.pager, self.pv, 0, 4 * 4096, runs.as_mut_ptr(), 4),
+        )?;
+        want(
+            "pager_writeback_begin",
+            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096),
+        )?;
+        want(
+            "pager_writeback_done",
+            sys::pager_writeback_done(self.pager, self.pv, 0, 4 * 4096),
+        )?;
+        let p = sys::pager_create();
+        want("pager_create", p)?;
+        let pvm = sys::pager_create_vmo(p.a1 as u64, PG_KEY, 4096, 0);
+        let made = mem_want("pager_create_vmo", pvm);
+        if made.is_ok() {
+            sys::handle_close(pvm.a1 as u64);
+        }
+        sys::handle_close(p.a2 as u64);
+        sys::handle_close(p.a1 as u64);
+        made?;
+        let sw = sys::resource_swap(self.res);
+        want("resource_swap", sw)?;
+        sys::handle_close(sw.a1 as u64);
+        want(
+            "job_set_nonpaged",
+            sys::job_set_nonpaged(self.swap, self.jb),
+        )?;
+        // (an answer of a pager that is no swap area: the call's resolve and its look at the area, BAD_STATE)
+        let d = sys::swap_done(self.pager, 0, 0);
+        if st(d) != Some(S::BadState) {
+            return Err(format!("swap_done: status {}", d.status));
+        }
+        if large {
+            large_create_round()?;
+        }
+        Ok(())
+    }
+}
+
+/// A LARGE `vmo_create` of 4 MiB, closed again (`memory_calls_take_no_obj0`'s, every hundred rounds): OK, or NO_MEMORY on a machine short of 2 MiB blocks (the
+/// call's path is the same).
+fn large_create_round() -> Result<(), String> {
+    let l = sys::vmo_create_bytes(4 << 20, 0, rt::abi::vmo_flags::LARGE);
+    match st(l) {
+        Some(S::Ok) => {
+            sys::handle_close(l.a1 as u64);
+            Ok(())
+        }
+        Some(S::NoMemory) => Ok(()),
+        _ => Err(format!("vmo_create LARGE: status {}", l.status)),
+    }
+}
+
+impl Drop for MemRig {
+    fn drop(&mut self) {
+        let _ = sys::process_unmap_range(self.me, self.at, 4 * 4096);
+        for h in [
+            self.target,
+            self.v,
+            self.r,
+            self.pv,
+            self.src,
+            self.pager,
+            self.ch,
+            self.res,
+            self.swap,
+            self.jb,
+        ] {
+            sys::handle_close(h);
+        }
+    }
+}
+
+static MEMCALLS_STOP: AtomicU32 = AtomicU32::new(0);
+static MEMCALLS_ROUNDS: AtomicU32 = AtomicU32::new(0);
+static MEMCALLS_ERR: AtomicU32 = AtomicU32::new(0);
+
+/// The second hart's share of `memory_calls_take_no_obj0`: the same rounds over a rig of its own until told to stop.
+extern "C" fn memcalls_second(_arg: usize) -> ! {
+    let Ok(rig) = MemRig::new(0x6a0_0000) else {
+        MEMCALLS_ERR.store(1, Ordering::SeqCst);
+        sys::thread_exit(1)
+    };
+    while MEMCALLS_STOP.load(Ordering::SeqCst) == 0 {
+        if let Err(e) = rig.round(false) {
+            println!("memory_calls_take_no_obj0: the second thread: {e}");
+            MEMCALLS_ERR.store(2, Ordering::SeqCst);
+            break;
+        }
+        MEMCALLS_ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+    drop(rig);
+    sys::thread_exit(0)
+}
+
+/// OMM3 (OD326, LA5 M01 to M22): the memory calls take no `OBJ0`. 500 rounds of `process_map`, `process_protect`, `process_map_info`, `process_sync_icache`,
+/// `process_clone_region` (SHARE, into an unstarted process), `process_unmap`, `vmo_write`, `vmo_read`, `vmo_commit`, `vmo_decommit`, `vmo_set_size`,
+/// `vmo_create_child`, `pager_supply` and `pager_fail` from a user pager, and `swap_done` (of a pager that is no swap area: its resolve and its look), with a LARGE
+/// `vmo_create` of 4 MiB every hundred rounds and a `vmo_commit` forced to NO_MEMORY once (`debug_stat` 375: its reclaim pass and retry run on `reclaim_pass`,
+/// whose entries rise), while a second thread makes the same rounds on another hart and ORG5's `census_noise()` runs beside them: the `OBJ0` cell of each path
+/// (`debug_stat` 351) does not rise (the least of up to three windows: a window may meet a take that is not the call's). Skipped, with a line, on a kernel whose
+/// census is off. Negative control: `fault-omm3-resolve-locked` (the pinned resolve of `process_map`'s plan under `OBJ0`) must fail it on `PROCESS_MAP`.
+fn memory_calls_take_no_obj0() -> Outcome {
+    const ROUNDS: usize = 500;
+    const WINDOWS: u32 = 3;
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::VMO_READ, 0) == u64::MAX {
+        println!("memory_calls_take_no_obj0: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let paths: [(&str, usize); 23] = [
+        ("process_map", nr::PROCESS_MAP),
+        ("process_unmap", nr::PROCESS_UNMAP),
+        ("process_protect", nr::PROCESS_PROTECT),
+        ("process_map_info", nr::PROCESS_MAP_INFO),
+        ("process_clone_region", nr::PROCESS_CLONE_REGION),
+        ("process_sync_icache", nr::PROCESS_SYNC_ICACHE),
+        ("vmo_read", nr::VMO_READ),
+        ("vmo_write", nr::VMO_WRITE),
+        ("vmo_commit", nr::VMO_COMMIT),
+        ("vmo_decommit", nr::VMO_DECOMMIT),
+        ("vmo_set_size", nr::VMO_SET_SIZE),
+        ("vmo_create_child", nr::VMO_CREATE_CHILD),
+        ("vmo_create", nr::VMO_CREATE),
+        ("pager_supply", nr::PAGER_SUPPLY),
+        ("pager_fail", nr::PAGER_FAIL),
+        ("swap_done", nr::SWAP_DONE),
+        ("pager_create", nr::PAGER_CREATE),
+        ("pager_create_vmo", nr::PAGER_CREATE_VMO),
+        ("pager_query_dirty", nr::PAGER_QUERY_DIRTY),
+        ("pager_writeback_begin", nr::PAGER_WRITEBACK_BEGIN),
+        ("pager_writeback_done", nr::PAGER_WRITEBACK_DONE),
+        ("resource_swap", nr::RESOURCE_SWAP),
+        ("job_set_nonpaged", nr::JOB_SET_NONPAGED),
+    ];
+    let read = || paths.map(|(_, path)| census_cell(351, path, CLASS_OBJ0));
+    let rig = MemRig::new(0x690_0000)?;
+    // (a first round outside the count: the pages, the handle table and the caches are made once)
+    rig.round(true)
+        .map_err(|e| detail(&format!("a first round: {e}")))?;
+    MEMCALLS_STOP.store(0, Ordering::SeqCst);
+    MEMCALLS_ROUNDS.store(0, Ordering::SeqCst);
+    MEMCALLS_ERR.store(0, Ordering::SeqCst);
+    let second = new_thread(memcalls_second, 0)?;
+    let mut least = [u64::MAX; 23];
+    let mut passes = 0u64;
+    let mut result = Ok(());
+    for window in 1..=WINDOWS {
+        let before = read();
+        let passes0 = census_cell(353, CENSUS_RECLAIM_PASS, 0);
+        let noise = census_noise()?;
+        let mut done = 0usize;
+        while done < ROUNDS || (NOISE_ROUNDS.load(Ordering::SeqCst) == 0 && done < 50 * ROUNDS) {
+            if let Err(e) = rig.round(done.is_multiple_of(100)) {
+                result = Err(detail(&e));
+                break;
+            }
+            if done == 0 {
+                if let Err(e) = forced_commit(rig.v) {
+                    result = Err(detail(&e));
+                    break;
+                }
+            }
+            done += 1;
+        }
+        let rounds = noise.finished()?;
+        let after = read();
+        passes = passes.max(census_cell(353, CENSUS_RECLAIM_PASS, 0).wrapping_sub(passes0));
+        ensure!(
+            !after.contains(&u64::MAX),
+            "the census went off during the test"
+        );
+        for (i, (&a, &b)) in after.iter().zip(before.iter()).enumerate() {
+            let r = a.wrapping_sub(b);
+            println!(
+                "memory_calls_take_no_obj0: window {window}: {rounds} noise rounds: {} took OBJ0 {r} times",
+                paths[i].0
+            );
+            least[i] = least[i].min(r);
+        }
+        if result.is_err() || least.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+    MEMCALLS_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(second, sig::TERMINATED, sys::clock_get() + 60_000);
+    sys::handle_close(second);
+    drop(rig);
+    result?;
+    ensure_eq!(
+        MEMCALLS_ERR.load(Ordering::SeqCst),
+        0,
+        "a call failed in the second thread"
+    );
+    println!(
+        "memory_calls_take_no_obj0: {} rounds in the second thread, {passes} entries of reclaim_pass",
+        MEMCALLS_ROUNDS.load(Ordering::SeqCst)
+    );
+    for (i, (name, _)) in paths.iter().enumerate() {
+        ensure_eq!(
+            least[i],
+            0,
+            "takes of OBJ0 on {name} (the least of {WINDOWS} windows): the memory call takes the global lock"
+        );
+    }
+    ensure!(
+        passes > 0,
+        "the forced NO_MEMORY of vmo_commit ran no reclaim pass on its path"
+    );
+    Ok(())
+}
+
+/// `memory_calls_take_no_obj0`'s forced refusal (`debug_stat` 375): the next `vmo_commit` of page 1 of `v` is refused for want of memory before it does anything, so the
+/// call's reclaim pass and its retry run, on their own path; the call answers OK (the retry committed the page) or the refusal (the pass freed nothing).
+fn forced_commit(v: u64) -> Result<(), String> {
+    sys::debug_stat(375);
+    let c = sys::vmo_commit(v, 4096, 4096);
+    if matches!(st(c), Some(S::Ok | S::NoMemory)) {
+        Ok(())
+    } else {
+        Err(format!("the forced vmo_commit: status {}", c.status))
+    }
+}
+
+/// Where `pager_faults_take_no_obj0` maps its pager's VMO, and how many of its pages each of the two faulting threads touches.
+const PF_FAULT_MAP: u64 = 0x700_0000;
+const PF_FAULT_PAGES: u64 = 256;
+static PF_FAULTED: AtomicU32 = AtomicU32::new(0);
+static PF_FAULT_BAD: AtomicU32 = AtomicU32::new(0);
+
+/// One of the two faulting threads of `pager_faults_take_no_obj0`: reads the first byte of each of its `PF_FAULT_PAGES` pages (half `arg` of the mapping), each absent:
+/// a fault the quiet path refuses, a wait for the pager on the full one.
+extern "C" fn pf_faulter(arg: usize) -> ! {
+    let base = PF_FAULT_MAP + arg as u64 * PF_FAULT_PAGES * 4096;
+    for i in 0..PF_FAULT_PAGES {
+        let page = arg as u64 * PF_FAULT_PAGES + i;
+        // SAFETY: the test mapped the pager's VMO read-write at PF_FAULT_MAP, `2 * PF_FAULT_PAGES` pages; the read waits for the pager's page.
+        let b = unsafe { core::ptr::read_volatile((base + i * 4096) as *const u8) };
+        if b != (page + 1) as u8 {
+            PF_FAULT_BAD.fetch_add(1, Ordering::SeqCst);
+        }
+        PF_FAULTED.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// OMM3 (M30): a page fault the quiet path refuses runs with no `OBJ0`. 512 faults on absent pages of a user pager's VMO, from two threads (on two harts when the
+/// machine has them), the pager's server on a third: each fault waits for the pager on the full path and resumes with the page it supplied, and the census cell
+/// (`OBJ0`, `page_fault_full`) does not rise (the least of up to three runs; only an unresolved fault's exception delivery takes it). Skipped, with a line, on a
+/// kernel whose census is off.
+fn pager_faults_take_no_obj0() -> Outcome {
+    if census_cell(353, CENSUS_FAULT_FULL, 0) == u64::MAX {
+        println!("pager_faults_take_no_obj0: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let me = me()?;
+    let mut least = u64::MAX;
+    for run in 1..=3u32 {
+        let r = ok(sys::pager_create(), "pager_create")?;
+        let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+        let v = ok(
+            sys::pager_create_vmo(pager, PG_KEY, 2 * PF_FAULT_PAGES * 4096, 0),
+            "pager_create_vmo",
+        )?
+        .a1 as u64;
+        ensure_eq!(
+            st(sys::process_map(
+                me,
+                v,
+                PF_FAULT_MAP,
+                0,
+                2 * PF_FAULT_PAGES * 4096,
+                PF_R | PF_W
+            )),
+            Some(S::Ok),
+            "map the pager's VMO"
+        );
+        PG_PAGER.store(pager, Ordering::SeqCst);
+        PG_CH.store(ch, Ordering::SeqCst);
+        PG_VMO.store(v, Ordering::SeqCst);
+        PG_STOP.store(0, Ordering::SeqCst);
+        PG_SERVED.store(0, Ordering::SeqCst);
+        PG_BAD.store(0, Ordering::SeqCst);
+        PF_FAULTED.store(0, Ordering::SeqCst);
+        PF_FAULT_BAD.store(0, Ordering::SeqCst);
+        let server = new_thread(pg_server, 0)?;
+        let before = (
+            census_cell(351, CENSUS_FAULT_FULL, CLASS_OBJ0),
+            census_cell(353, CENSUS_FAULT_FULL, 0),
+        );
+        let faulters = [new_thread(pf_faulter, 0)?, new_thread(pf_faulter, 1)?];
+        for t in faulters {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 120_000);
+            sys::handle_close(t);
+        }
+        let after = (
+            census_cell(351, CENSUS_FAULT_FULL, CLASS_OBJ0),
+            census_cell(353, CENSUS_FAULT_FULL, 0),
+        );
+        PG_STOP.store(1, Ordering::SeqCst);
+        sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(server);
+        ensure_eq!(
+            st(sys::process_unmap(me, PF_FAULT_MAP)),
+            Some(S::Ok),
+            "unmap"
+        );
+        for h in [v, pager, ch] {
+            sys::handle_close(h);
+        }
+        ensure_eq!(
+            PF_FAULTED.load(Ordering::SeqCst),
+            2 * PF_FAULT_PAGES as u32,
+            "every fault resumed"
+        );
+        ensure_eq!(
+            PF_FAULT_BAD.load(Ordering::SeqCst),
+            0,
+            "the faults read what the pager supplied"
+        );
+        ensure_eq!(PG_BAD.load(Ordering::SeqCst), 0, "the server's supplies");
+        ensure!(
+            after.0 != u64::MAX && after.1 != u64::MAX,
+            "the census went off during the test"
+        );
+        let (took, entries) = (
+            after.0.wrapping_sub(before.0),
+            after.1.wrapping_sub(before.1),
+        );
+        println!("pager_faults_take_no_obj0: run {run}: {entries} entries of page_fault_full, {took} takes of OBJ0 on it, {} pages served", PG_SERVED.load(Ordering::SeqCst));
+        ensure!(
+            entries >= 2 * PF_FAULT_PAGES,
+            "{entries} entries of page_fault_full for {} faults on absent pages of a pager's VMO: the faults did not take the full path",
+            2 * PF_FAULT_PAGES
+        );
+        least = least.min(took);
+        if least == 0 {
+            break;
+        }
+    }
+    ensure_eq!(
+        least,
+        0,
+        "takes of OBJ0 on page_fault_full over 512 pager faults (the least of three runs)"
+    );
+    Ok(())
+}
+
+/// OMM3 (M31): the quiet fault's copy sync takes no `OBJ0`. A VMO of 512 pages, each written, mapped writable, with a SNAPSHOT child: then the first write to each
+/// page of the source is a copy the fault logs and syncs before the thread runs on (the logged-copy quiet fault), 512 of them; the census cell (`OBJ0`,
+/// `page_fault_quiet`) does not rise (the least of up to three runs), and neither does (`OBJ0`, `page_fault_full`). Skipped, with a line, on a kernel whose census is off.
+fn snapshot_faults_take_no_obj0() -> Outcome {
+    const PAGES: u64 = 512;
+    const AT: u64 = 0x740_0000;
+    if census_cell(353, CENSUS_FAULT_QUIET, 0) == u64::MAX {
+        println!("snapshot_faults_take_no_obj0: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let me = me()?;
+    let mut least = u64::MAX;
+    for run in 1..=3u32 {
+        let v = vmo(PAGES)?;
+        ensure_eq!(
+            st(sys::process_map(me, v, AT, 0, PAGES * 4096, PF_R | PF_W)),
+            Some(S::Ok),
+            "map the VMO"
+        );
+        for p in 0..PAGES {
+            // SAFETY: the VMO is mapped read-write at AT, PAGES pages.
+            unsafe { core::ptr::write_volatile((AT + p * 4096) as *mut u8, 1) };
+        }
+        let child = snapshot_child(v, PAGES)?;
+        let before = (
+            census_cell(351, CENSUS_FAULT_QUIET, CLASS_OBJ0),
+            census_cell(351, CENSUS_FAULT_FULL, CLASS_OBJ0),
+            census_cell(353, CENSUS_FAULT_QUIET, 0),
+        );
+        for p in 0..PAGES {
+            // SAFETY: as above; the write copies the page (the child keeps the old one).
+            unsafe { core::ptr::write_volatile((AT + p * 4096) as *mut u8, 2) };
+        }
+        let after = (
+            census_cell(351, CENSUS_FAULT_QUIET, CLASS_OBJ0),
+            census_cell(351, CENSUS_FAULT_FULL, CLASS_OBJ0),
+            census_cell(353, CENSUS_FAULT_QUIET, 0),
+        );
+        // (the child kept what the source had: the snapshot is real)
+        let mut b = [0u8; 1];
+        ensure_eq!(
+            st(sys::vmo_read(child, (PAGES - 1) * 4096, b.as_mut_ptr(), 1)),
+            Some(S::Ok),
+            "read the child"
+        );
+        ensure_eq!(b[0], 1, "the child keeps the page as it was");
+        ensure_eq!(st(sys::process_unmap(me, AT)), Some(S::Ok), "unmap");
+        sys::handle_close(child);
+        sys::handle_close(v);
+        ensure!(
+            after.0 != u64::MAX && after.1 != u64::MAX && after.2 != u64::MAX,
+            "the census went off during the test"
+        );
+        let took = after.0.wrapping_sub(before.0) + after.1.wrapping_sub(before.1);
+        let entries = after.2.wrapping_sub(before.2);
+        println!("snapshot_faults_take_no_obj0: run {run}: {entries} entries of page_fault_quiet, {took} takes of OBJ0 on the two fault paths");
+        ensure!(
+            entries >= PAGES,
+            "{entries} entries of page_fault_quiet for {PAGES} first writes after a SNAPSHOT: the writes did not fault quietly"
+        );
+        least = least.min(took);
+        if least == 0 {
+            break;
+        }
+    }
+    ensure_eq!(
+        least,
+        0,
+        "takes of OBJ0 on the fault paths over 512 logged-copy faults (the least of three runs)"
+    );
+    Ok(())
+}
+
+/// A SNAPSHOT child of the first `pages` pages of `v` (asked again while it answers RETRY, bounded: a SNAPSHOT whose source changed between its prepare and its
+/// attach changes nothing).
+fn snapshot_child(v: u64, pages: u64) -> Result<u64, Detail> {
+    let mut c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
+    let mut tries = 0;
+    while st(c) == Some(S::Retry) && tries < 1000 {
+        tries += 1;
+        c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
+    }
+    Ok(ok(c, "the SNAPSHOT child")?.a1 as u64)
+}
+
+static LIN_H: AtomicU64 = AtomicU64::new(0);
+static LIN_CLOSED: AtomicU32 = AtomicU32::new(0);
+static LIN_OK: AtomicU32 = AtomicU32::new(0);
+static LIN_BAD: AtomicU32 = AtomicU32::new(0);
+static LIN_AFTER: AtomicU32 = AtomicU32::new(0);
+static LIN_OTHER: AtomicU32 = AtomicU32::new(0);
+
+/// The writer of `vmo_write_after_close_is_linearised_at_lookup`: `vmo_write` in a loop, the closer's flag read before each; stops a few writes after it saw
+/// the flag.
+extern "C" fn lin_writer(_arg: usize) -> ! {
+    let h = LIN_H.load(Ordering::SeqCst);
+    let buf = [3u8; 256];
+    let mut seen_for = 0u32;
+    for _ in 0..1_000_000u32 {
+        let seen = LIN_CLOSED.load(Ordering::SeqCst) != 0;
+        let r = sys::vmo_write(h, 0, buf.as_ptr(), buf.len());
+        match st(r) {
+            Some(S::Ok) => {
+                LIN_OK.fetch_add(1, Ordering::SeqCst);
+                if seen {
+                    LIN_AFTER.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Some(S::BadHandle) => {
+                LIN_BAD.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {
+                LIN_OTHER.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if seen {
+            seen_for += 1;
+            if seen_for >= 16 {
+                break;
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// OMM3 (P1, Q-b12, owner answer 12): a `vmo_write` is linearised at its handle's lookup. A writer loops `vmo_write` on a VMO (on another hart when the machine has
+/// one) while this thread closes the last handle and then raises a flag; every write answers OK or BAD_HANDLE, and none answers OK after the writer saw the flag
+/// (its lookup came after the close's return). Repeated over five VMOs.
+fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
+    for round in 0..5u32 {
+        let v = vmo(1)?;
+        LIN_H.store(v, Ordering::SeqCst);
+        LIN_CLOSED.store(0, Ordering::SeqCst);
+        LIN_OK.store(0, Ordering::SeqCst);
+        LIN_BAD.store(0, Ordering::SeqCst);
+        LIN_AFTER.store(0, Ordering::SeqCst);
+        LIN_OTHER.store(0, Ordering::SeqCst);
+        let t = new_thread(lin_writer, 0)?;
+        // (the writer is under way: some writes have succeeded)
+        let until = sys::clock_get() + 5_000;
+        while LIN_OK.load(Ordering::SeqCst) < 100 && sys::clock_get() < until {
+            sys::thread_yield();
+        }
+        ensure_eq!(
+            st(sys::handle_close(v)),
+            Some(S::Ok),
+            "close the last handle"
+        );
+        LIN_CLOSED.store(1, Ordering::SeqCst);
+        ensure_eq!(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 30_000).status,
+            0,
+            "the writer ends"
+        );
+        sys::handle_close(t);
+        let (oks, bads, after, other) = (
+            LIN_OK.load(Ordering::SeqCst),
+            LIN_BAD.load(Ordering::SeqCst),
+            LIN_AFTER.load(Ordering::SeqCst),
+            LIN_OTHER.load(Ordering::SeqCst),
+        );
+        println!("vmo_write_after_close_is_linearised_at_lookup: round {round}: {oks} writes succeeded, {bads} answered BAD_HANDLE, {after} succeeded after the close was seen");
+        ensure!(oks >= 100, "the writer made {oks} writes before the close");
+        ensure_eq!(other, 0, "writes that answered neither OK nor BAD_HANDLE");
+        ensure!(bads >= 1, "no write answered BAD_HANDLE after the close");
+        ensure_eq!(
+            after,
+            0,
+            "writes that succeeded after the writer saw the close's return"
+        );
+    }
+    Ok(())
+}
+
 /// KSC1: the lock-take counters count per class, exactly. On one hart, a `handle_duplicate` and a `handle_close` of an event take `OBJ` exactly as
 /// many times as the code makes sections, and never `AS`.
 ///
@@ -2096,7 +2745,7 @@ fn ledger_charges_take_no_global_lock() -> Outcome {
 /// `process_map` then `process_unmap`, on this hart while a second thread does the same on another (on one hart: this thread alone), and the lock census's takes of
 /// `VMOSTORE` (`abi::lock_class::VMOSTORE`, outside refills: the tags come from the hart's cache and a refill takes `SLOTLIST`) on the paths of those calls (`vmo_read`, `vmo_write`,
 /// `vmo_create`, `handle_close`, `process_map`, `process_unmap`) show none: the least over three attempts (another process's call only adds). The pages a closed
-/// VMO gives back are drained on the call tail (`call_tail_drain`, where `VMOSTORE` stays until the memory worker, OMM4), which is why the count is by path and not
+/// VMO gives back are drained by the memory worker (`memory_worker`, OMM4: it pops the dying families under `VMOSTORE`), which is why the count is by path and not
 /// the class's total. The positive control: a debug audit (`debug_stat` 230) takes `VMOSTORE` and is seen on the class's total. Skipped, with a line, on a kernel
 /// whose census is off. Fails before MLK3: every call looked its family up and pinned it under `VMOSTORE`.
 fn vmo_calls_take_no_global_lock() -> Outcome {
@@ -10835,6 +11484,327 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
     Ok(())
 }
 
+/// OMM2: the walker of `fenced_writers_wake_at_the_walks_end_on_four_harts` (and of the kill test): at priority `FW_PRIO` (0: as it is) a SNAPSHOT of the
+/// first page of `FW_VMO` (whose walk goes over the source's every mapping), the time it made the call in `FW_BEGAN` and the time it returned in `FW_DONE`
+/// (and its RETRYs in `FW_RETRIES`); it waits for `FW_RELEASE` before it ends, so main can read its priorities after the call.
+static FW_VMO: AtomicU64 = AtomicU64::new(0);
+static FW_PRIO: AtomicU64 = AtomicU64::new(0);
+static FW_BEGAN: AtomicU64 = AtomicU64::new(0);
+static FW_DONE: AtomicU64 = AtomicU64::new(0);
+static FW_RETRIES: AtomicU64 = AtomicU64::new(0);
+static FW_STATUS: AtomicU64 = AtomicU64::new(0);
+static FW_RELEASE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn fw_walker(_: usize) -> ! {
+    let prio = FW_PRIO.load(Ordering::SeqCst);
+    if prio != 0 {
+        inv_set_sched(prio as u8);
+    }
+    let v = FW_VMO.load(Ordering::SeqCst);
+    FW_BEGAN.store(sys::clock_get(), Ordering::SeqCst);
+    let mut r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+    // (a SNAPSHOT whose source changed between its prepare and its attach answers RETRY and changes nothing: asked again, bounded)
+    let mut retries = 0;
+    while r.status == rt::abi::status::Status::Retry.code() && retries < 1000 {
+        retries += 1;
+        r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+    }
+    FW_RETRIES.store(retries, Ordering::SeqCst);
+    FW_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    FW_DONE.store(sys::clock_get().max(1), Ordering::SeqCst);
+    if r.status == 0 {
+        sys::handle_close(r.a1 as u64);
+    }
+    while FW_RELEASE.load(Ordering::SeqCst) == 0 {
+        inv_sleep(1);
+    }
+    sys::thread_exit(0)
+}
+
+/// Start `fw_walker` over `v` at `prio`.
+fn fw_start(v: u64, prio: u64) -> Result<u64, Detail> {
+    FW_VMO.store(v, Ordering::SeqCst);
+    FW_PRIO.store(prio, Ordering::SeqCst);
+    FW_BEGAN.store(0, Ordering::SeqCst);
+    FW_DONE.store(0, Ordering::SeqCst);
+    FW_RETRIES.store(0, Ordering::SeqCst);
+    FW_STATUS.store(0, Ordering::SeqCst);
+    FW_RELEASE.store(0, Ordering::SeqCst);
+    new_thread(fw_walker, 0)
+}
+
+/// Let `fw_walker` end, and wait for it.
+fn fw_end(walker: u64) {
+    FW_RELEASE.store(1, Ordering::SeqCst);
+    sys::object_wait(walker, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(walker);
+}
+
+/// OMM2 (the fence in the fenced VMO's family): a SNAPSHOT of a 64 MiB VMO that four writers' processes and then eight mappers map writable, every
+/// page touched (a long walk, a visit each), while a thread in each writer's process, at priority 20, stores into the first page every `FW_GAP` ms. The
+/// writers' processes are made first, so the walk visits them first and goes on over the eight mappers long after (smoke 48891454581: with the writers
+/// alone the walk after their visits was over before a writer's next store at one and two harts, and no run held one off). The walker, at 5, is lent
+/// their priority while it holds them off; its walk's end wakes them all: every writer goes on storing after the walk (it answers, its stores counted),
+/// the joins of the fence rose (`debug_stat` 374: a writer was held off), no sleeper is left linked (373 is 0), and the walker's effective priority (the
+/// THREAD topic, as OD284's suite reads it) is its own again after the call: no lend left behind. A run in which no writer was held off is made again,
+/// three times at most.
+fn fenced_writers_wake_at_the_walks_end_on_four_harts() -> Outcome {
+    const PAGES: u64 = 16384;
+    const WRITERS: u32 = 4;
+    const MAPPERS: u32 = 8;
+    let v = vmo(PAGES)?;
+    let mut writers = Vec::new();
+    let mut mappers = Vec::new();
+    let (mut joined, mut runs) = (0, 0);
+    let run = (|| -> Outcome {
+        for _ in 0..WRITERS {
+            let w = start_fpeer(v, 3)?;
+            ensure_eq!(
+                w.call(b'A', 0, [0, 0, 0, 0, 0])?.1 as u64,
+                PAGES,
+                "a writer's process touches every page"
+            );
+            writers.push(w);
+        }
+        // (after the writers: the rest of the walk, visited after theirs, during which each writer's next store meets the fence)
+        for _ in 0..MAPPERS {
+            let m = start_fpeer(v, 3)?;
+            ensure_eq!(
+                m.call(b'A', 0, [0, 0, 0, 0, 0])?.1 as u64,
+                PAGES,
+                "a mapper touches every page"
+            );
+            mappers.push(m);
+        }
+        // (a run in which no writer stored between the visit of its space and the walk's end held none off: made again, three times at most; each run's
+        // SNAPSHOT fences the first page again, which the writers' stores after the last walk made the source's own)
+        for _ in 0..3 {
+            runs += 1;
+            let joins = sys::debug_stat(374);
+            fenced_writers_run(&writers, v)?;
+            joined = sys::debug_stat(374).wrapping_sub(joins);
+            if joined >= 1 {
+                break;
+            }
+        }
+        ensure!(
+            joined >= 1,
+            "in {runs} runs no writer was held off by the walk's fence (debug_stat 374 did not rise)"
+        );
+        Ok(())
+    })();
+    for w in writers.into_iter().chain(mappers) {
+        w.end();
+    }
+    sys::handle_close(v);
+    run
+}
+
+/// The writers' sleep between two stores (ms), in `fenced_writers_wake_at_the_walks_end_on_four_harts`. Not 1: at one hart the four writers, at 20, must
+/// leave the walker, at 5, most of the hart, or it never runs while they store. A writer's store and its sleep cost about 0.3 ms of the hart in the debug
+/// kernel on CI's runner (smoke 48924104648, the fail-demo boot: 10,082 stores in the writers' three seconds), so at one store a millisecond four of them
+/// kept the hart busy, the walker took its SNAPSHOT only after they stopped, and no run held one off (debug_stat 374 did not rise; a local boot with the
+/// writers storing with no sleep shows the same). At 5 ms they take about a quarter of it there, and a slow runner's twice that leaves the walker half.
+/// The walk after the writers' visits (eight mappers' visits) is longer than the gap, so each writer stores after its visit and before the walk's end:
+/// measured as the last-visited writer's wait, about 200 ms in the debug kernel at one, two and four harts, 100 ms under `-icount shift=0` and 12 ms
+/// or more in the release kernel (the first writer's wait is the longest: 20 ms or more there).
+const FW_GAP: u32 = 5;
+
+/// One run of `fenced_writers_wake_at_the_walks_end_on_four_harts`: the writers store for three seconds while the walker, at 5, takes its SNAPSHOT;
+/// the walker's priorities after the call, every writer's answer, and no sleeper left linked.
+fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
+    // (each stores into its own word of the first page, its stop word the next one, which nobody sets: they store for three seconds, every `FW_GAP` ms)
+    for (i, w) in writers.iter().enumerate() {
+        let at = 64 * i as u32;
+        w.send(b'P', 0, [at, at + 8, 20, 3000, FW_GAP])?;
+    }
+    let sent = sys::clock_get();
+    inv_sleep(50);
+    let walker = fw_start(v, 5)?;
+    let deadline = sys::clock_get() + 20_000;
+    while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
+        inv_sleep(1);
+    }
+    let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+    let got = sys::object_get_info(walker, rt::abi::info::THREAD, &mut buf).status;
+    let info = rt::abi::info::ThreadInfo::from_bytes(&buf);
+    fw_end(walker);
+    // (every writer answers: none is left asleep on the fence after the walk's end; read them all before any check, so the next run starts clean)
+    let mut stores = Vec::new();
+    let mut answered = Ok(());
+    for w in writers {
+        match w.reply(20_000) {
+            Ok((st, n, longest)) => {
+                if st != 0 && answered.is_ok() {
+                    answered = Err(detail(&format!(
+                        "a writer's thread_set_sched(20) answered {st}"
+                    )));
+                }
+                stores.push((n, longest));
+            }
+            Err(e) => {
+                if answered.is_ok() {
+                    answered = Err(e);
+                }
+            }
+        }
+    }
+    ensure!(
+        FW_DONE.load(Ordering::SeqCst) != 0,
+        "the walker's SNAPSHOT never returned"
+    );
+    ensure_eq!(FW_STATUS.load(Ordering::SeqCst), 0, "the SNAPSHOT");
+    ensure_eq!(
+        INV_SCHED_BAD.swap(0, Ordering::SeqCst),
+        0,
+        "the walker's thread_set_sched"
+    );
+    ensure_eq!(got, 0, "the walker's THREAD topic");
+    ensure_eq!(
+        (info.base_priority, info.effective_priority),
+        (5, 5),
+        "the walker's base and effective priority after its walk: a writer's lend was left in place"
+    );
+    answered?;
+    println!(
+        "fenced writers: {} joins of the fence since boot; each writer's stores and longest store (ms): {stores:?}; the SNAPSHOT made {} ms after the writers' command, {} ms long, {} RETRYs",
+        sys::debug_stat(374),
+        FW_BEGAN.load(Ordering::SeqCst).saturating_sub(sent),
+        FW_DONE.load(Ordering::SeqCst).saturating_sub(FW_BEGAN.load(Ordering::SeqCst)),
+        FW_RETRIES.load(Ordering::SeqCst)
+    );
+    ensure_eq!(
+        sys::debug_stat(373),
+        0,
+        "fence sleepers left linked after the walk"
+    );
+    Ok(())
+}
+
+/// OMM2: a writer that a walk's fence holds off is killed while it sleeps; it leaves the family's list of fence sleepers by itself, while the walk still
+/// runs, and after the walk's end the families' count of linked fence sleepers (`debug_stat` 373) is 0. Two writers' processes (`W1`, `W2`) per run, all
+/// made before twelve mappers of the 32 MiB VMO that touch every page, so the walk visits the writers first and the rest of the walk is long; each writer
+/// stores into the first page once a millisecond at priority 20, above the walker's 5, so its first store after its visit meets the fence whatever the
+/// hart count. When both sleep on the fence (373 is 2), `W1` is killed: once its process has ended, 373 is 1. That is the proof, with no timing in it,
+/// that `W1` left by itself while the walk ran: the walk's end collects every sleeper, `W2` with it, so a 1 there means the end had not come (smoke
+/// 48891454581: the timed form, a sleep of 5 ms and a look at the walker's return, failed at one and two harts). A run in which the walk ended before
+/// both slept, or before `W1`'s process ended, is made again, three times at most, each with writers of its own (made first: a writer made after the
+/// mappers would be visited last). Main runs at 31 for the runs, above the walker's lend (20), so its look each millisecond is not kept off the hart.
+/// At one hart the killed writer and the walker, lent the same 20 until the writer leaves, share the hart round-robin (a 10 ms slice), and nearly all
+/// of the walk is still ahead at the kill, so the writer leaves first at every hart count.
+fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
+    const PAGES: u64 = 8192;
+    const RUNS: usize = 3;
+    let v = vmo(PAGES)?;
+    let mut writers: Vec<Option<FPeer>> = Vec::new();
+    let mut mappers = Vec::new();
+    let (mut seen, mut runs) = (false, 0);
+    let run = (|| -> Outcome {
+        for _ in 0..2 * RUNS {
+            writers.push(Some(start_fpeer(v, 3)?));
+        }
+        for _ in 0..12 {
+            let m = start_fpeer(v, 3)?;
+            ensure_eq!(
+                m.call(b'A', 0, [0, 0, 0, 0, 0])?.1 as u64,
+                PAGES,
+                "a mapper touches every page"
+            );
+            mappers.push(m);
+        }
+        ok(
+            sys::thread_set_sched(0, 31, 0),
+            "main to the top of the normal band",
+        )?;
+        for r in 0..RUNS {
+            runs += 1;
+            ensure_eq!(
+                sys::debug_stat(373),
+                0,
+                "fence sleepers linked before the run"
+            );
+            // (each writer stores into its own word of the first page, its stop word the next one, which nobody sets, once a millisecond at 20)
+            for (i, w) in writers[2 * r..2 * r + 2].iter().enumerate() {
+                let at = 64 * i as u32;
+                if let Some(w) = w {
+                    w.send(b'P', 0, [at, at + 8, 20, 30_000, 1])?;
+                }
+            }
+            inv_sleep(20);
+            let walker = fw_start(v, 5)?;
+            let deadline = sys::clock_get() + 20_000;
+            let mut asleep = false;
+            while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
+                if sys::debug_stat(373) >= 2 {
+                    asleep = true;
+                    break;
+                }
+                inv_sleep(1);
+            }
+            let mut outcome = Ok(());
+            if asleep {
+                // W1 is killed while both sleep on the fence: it leaves the list by itself and its process ends; W2 is still linked unless the walk ended
+                if let Some(w1) = writers[2 * r].take() {
+                    sys::process_kill(w1.proc, 0);
+                    let ended = wait_ended(w1.proc, 10_000);
+                    let linked = sys::debug_stat(373);
+                    w1.end();
+                    outcome = ended.and_then(|()| {
+                        ensure!(
+                            linked <= 1,
+                            "{linked} fence sleepers linked after the killed writer's process ended: its node is still linked"
+                        );
+                        Ok(())
+                    });
+                    seen = linked == 1;
+                }
+            }
+            while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
+                inv_sleep(1);
+            }
+            fw_end(walker);
+            for w in writers[2 * r..2 * r + 2].iter_mut() {
+                if let Some(w) = w.take() {
+                    w.end();
+                }
+            }
+            outcome?;
+            ensure!(
+                FW_DONE.load(Ordering::SeqCst) != 0,
+                "the walker's SNAPSHOT never returned"
+            );
+            ensure_eq!(FW_STATUS.load(Ordering::SeqCst), 0, "the SNAPSHOT");
+            ensure_eq!(
+                INV_SCHED_BAD.swap(0, Ordering::SeqCst),
+                0,
+                "the walker's thread_set_sched"
+            );
+            ensure_eq!(
+                sys::debug_stat(373),
+                0,
+                "fence sleepers left linked after the walk's end"
+            );
+            if seen {
+                break;
+            }
+        }
+        ensure!(
+            seen,
+            "in {runs} runs the killed writer was never seen gone from the list with the other writer still asleep on the fence"
+        );
+        println!(
+            "killed fence sleeper: left the family's list in run {runs}, the other writer still asleep on the fence"
+        );
+        Ok(())
+    })();
+    let _ = sys::thread_set_sched(0, 10, 0);
+    for w in writers.into_iter().flatten().chain(mappers) {
+        w.end();
+    }
+    sys::handle_close(v);
+    run
+}
+
 /// A 1 GiB RESERVE VMO (charged as it is committed, so it costs nothing until touched) mapped where the kernel chooses: the mapping the next four tests
 /// change, and its address. A RESERVE VMO's mapping costs its page tables only.
 const KW1_MAP_BYTES: u64 = 1 << 30;
@@ -11991,6 +12961,12 @@ fn sw_pad(job: u64, pages: u64) -> Result<u64, Detail> {
 
 /// Run `body` with a swap area attached (see `SwapRig`): `slots` slots, the scope the rig's `hog` job.
 fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
+    swap_rig_with(true, body)
+}
+
+/// `swap_rig`; with `small` false the machine is not made small first (no pad: OMM4's `passes_take_no_obj0` needs the area and its backend, not the pressure,
+/// which its forced refusals stand in for), and `ceiling` is the hog's room as it is.
+fn swap_rig_with(small: bool, body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
     let root = root_job()?;
@@ -12004,7 +12980,7 @@ fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
     reclaim_settle();
     ensure!(ceiling0 > 12_000, "the machine has room: {ceiling0}");
     // the machine, made small: the pad leaves the hog about 5000 pages (less what the service takes below)
-    let pad = sw_pad(padjob, ceiling0 - 5000)?;
+    let pad = sw_pad(padjob, if small { ceiling0 - 5000 } else { 1 })?;
     let pager = ok(sys::pager_create(), "pager_create")?;
     let (pg, ch) = (pager.a1 as u64, pager.a2 as u64);
     let window = ok(sys::vmo_create_in(SW_WIN, svc), "the window")?.a1 as u64;
@@ -12017,7 +12993,7 @@ fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
     let ceiling = reclaim_ceiling(hog)?;
     reclaim_settle();
     ensure!(
-        ceiling > 2000 && ceiling < 6000,
+        !small || (ceiling > 2000 && ceiling < 6000),
         "the hog's room is what the pad left: {ceiling}"
     );
     // (the commit the area adds is more than the frames the commit limit leaves over: what the limit does not count, the kernel's reserve and the slack of the
@@ -16015,6 +16991,741 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
     Ok(())
 }
 
+/// OMM1: how many of the four readers of `pager_request_once_per_page_on_four_harts` read their byte, and the bytes they saw summed.
+static PG_FOUR_DONE: AtomicU32 = AtomicU32::new(0);
+static PG_FOUR_SUM: AtomicU32 = AtomicU32::new(0);
+
+/// One of four readers of page 4 of the pager's VMO mapped at `PG_MAP` (each faults on it, the page absent: it waits for the pager).
+extern "C" fn pg_four_reader(_arg: usize) -> ! {
+    // SAFETY: PG_MAP is the test's read-write mapping of the pager's VMO; the read waits for page 4.
+    let b = unsafe { core::ptr::read_volatile((PG_MAP + 4 * 4096 + 8) as *const u8) };
+    PG_FOUR_SUM.fetch_add(u32::from(b), Ordering::SeqCst);
+    PG_FOUR_DONE.fetch_add(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// OMM1 (P6, PG1): four threads (on four harts when the machine has them) fault on the same absent page of a user pager's VMO: the waiters link on the pager's
+/// own lock and the first of the page carries the request, so the pager reads exactly one request however many wait; a supply resumes all four, and they
+/// read what it supplied. Nothing more is asked for after.
+fn pager_request_once_per_page_on_four_harts() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            PG_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    PG_FOUR_DONE.store(0, Ordering::SeqCst);
+    PG_FOUR_SUM.store(0, Ordering::SeqCst);
+    let mut ts = Vec::new();
+    for _ in 0..4 {
+        ts.push(new_thread(pg_four_reader, 0)?);
+    }
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (PG_KEY, 4 * 4096, 4096, rt::abi::pager::READ),
+        "the request for page 4"
+    );
+    // (the four have faulted by now: each waits on the pager's lock; a second request would be on the channel)
+    nap_ticks(100);
+    ensure_eq!(
+        st(sys::object_wait(ch, sig::READABLE, sys::clock_get() + 50)),
+        Some(S::TimedOut),
+        "one request for the page however many wait"
+    );
+    ensure_eq!(
+        PG_FOUR_DONE.load(Ordering::SeqCst),
+        0,
+        "nobody has read it yet"
+    );
+    let src = vmo(1)?;
+    let fill = [9u8; 4096];
+    ensure_eq!(
+        st(sys::vmo_write(src, 0, fill.as_ptr(), 4096)),
+        Some(S::Ok),
+        "fill a page"
+    );
+    ensure_eq!(
+        st(sys::pager_supply(pager, v, 4 * 4096, 4096, src, 0)),
+        Some(S::Ok),
+        "supply it"
+    );
+    for &t in &ts {
+        ensure_eq!(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 2000).status,
+            0,
+            "every reader resumes"
+        );
+        sys::handle_close(t);
+    }
+    ensure_eq!(PG_FOUR_DONE.load(Ordering::SeqCst), 4, "all four read");
+    ensure_eq!(PG_FOUR_SUM.load(Ordering::SeqCst), 36, "the page supplied");
+    ensure_eq!(
+        st(sys::object_wait(ch, sig::READABLE, sys::clock_get() + 20)),
+        Some(S::TimedOut),
+        "nothing more was asked for"
+    );
+    ensure_eq!(st(sys::process_unmap(me, PG_MAP)), Some(S::Ok), "unmap");
+    for h in [src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// `pager_death_runs_off_the_call_tail`'s hogs: spin at priority 20 until told to stop.
+static PG_HOG_STOP: AtomicU32 = AtomicU32::new(0);
+static PG_HOGS_UP: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn pg_hog(_arg: usize) -> ! {
+    let _ = sys::thread_set_sched(0, 20, 0);
+    PG_HOGS_UP.fetch_add(1, Ordering::SeqCst);
+    while PG_HOG_STOP.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// The waiter of `pager_death_runs_off_the_call_tail`: at priority 30, it reads page 2 of the pager's VMO (mapped at `PG_MAP`) and waits for the pager.
+extern "C" fn pg_high_reader(_arg: usize) -> ! {
+    let _ = sys::thread_set_sched(0, 30, 0);
+    // SAFETY: PG_MAP is the test's mapping of the pager's VMO; the read waits for page 2 (and after the pager's death, for the handler's replacement).
+    let b = unsafe { core::ptr::read_volatile((PG_MAP + 2 * 4096) as *const u8) };
+    PG_SEEN.store(u32::from(b) + 1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The unrelated thread of `pager_death_runs_off_the_call_tail`: 1,000 reads of an empty channel (each SHOULD_WAIT), at priority 30.
+static PG_READS_CH: AtomicU64 = AtomicU64::new(0);
+static PG_READS_DONE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn pg_reads(_arg: usize) -> ! {
+    let _ = sys::thread_set_sched(0, 30, 0);
+    let ch = PG_READS_CH.load(Ordering::SeqCst);
+    let mut b = [0u8; 8];
+    for _ in 0..1000 {
+        let _ = sys::channel_read(ch, b.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    }
+    PG_READS_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// OMM1 (owner answer 1, review M3): a pager's death is not run on the tail of other calls, and its waiter does not wait for the memory worker. A thread at
+/// priority 30 waits for a page whose request the pager has read; hogs at priority 20 run on every hart (the memory worker, below them, does not run); the
+/// pager's reader closes its channel's end. The waiter takes the PAGER exception within 100 ms (its 10 ms tick finds the closed end and ends the waits itself),
+/// and a third thread's 1,000 reads made meanwhile move neither (`OBJ0`, `CHANNEL_READ`) nor (`OBJ0`, `object_cleanup`): no call's end reaps the pager.
+/// The census cells are skipped (with a line) on a kernel whose census is off; the timing is checked always.
+fn pager_death_runs_off_the_call_tail() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            PG_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let ech = ok(sys::process_exception_channel(me), "the channel")?.a1 as u64;
+    let (ra, rb) = {
+        let r = ok(sys::channel_create(), "an unrelated channel")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    PG_READS_CH.store(ra, Ordering::SeqCst);
+    PG_READS_DONE.store(0, Ordering::SeqCst);
+    PG_SEEN.store(0, Ordering::SeqCst);
+    PG_HOG_STOP.store(0, Ordering::SeqCst);
+    PG_HOGS_UP.store(0, Ordering::SeqCst);
+    // (this thread runs above the hogs while it measures, and goes back after)
+    let _ = sys::thread_set_sched(0, 30, 0);
+    let t = new_thread(pg_high_reader, 0)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 2 * 4096, "it asked for page 2: the request is sent");
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res).max(1);
+    sys::handle_close(res);
+    let mut hogs = Vec::new();
+    for _ in 0..harts {
+        hogs.push(new_thread(pg_hog, 0)?);
+    }
+    let until = sys::clock_get() + 2000;
+    while PG_HOGS_UP.load(Ordering::SeqCst) < harts as u32 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    let census = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0) != u64::MAX;
+    let cells = || {
+        (
+            census_cell(351, rt::abi::syscall::CHANNEL_READ, CLASS_OBJ0),
+            census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0),
+        )
+    };
+    let before = cells();
+    // the reader of the pager's channel goes: the pager is dead
+    let t0 = sys::clock_get();
+    sys::handle_close(ch);
+    let reads = new_thread(pg_reads, 0)?;
+    let took = sys::object_wait(ech, sig::READABLE, t0 + 100);
+    let late = sys::clock_get().saturating_sub(t0);
+    let until = sys::clock_get() + 5000;
+    while PG_READS_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    let after = cells();
+    PG_HOG_STOP.store(1, Ordering::SeqCst);
+    for h in hogs {
+        sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 2000);
+        sys::handle_close(h);
+    }
+    let _ = sys::thread_set_sched(0, 10, 0);
+    ensure_eq!(
+        took.status,
+        0,
+        "the waiter took the PAGER exception within 100 ms of the death ({late} ms): its own tick, not the memory worker"
+    );
+    let (kind, _tid, _pc, addr, cause, th, eh) = ex2_message(ech)?;
+    ensure_eq!(
+        kind,
+        u64::from(rt::abi::arch::fault::PAGER),
+        "a PAGER fault"
+    );
+    ensure_eq!(addr, PG_MAP + 2 * 4096, "at the page");
+    ensure_eq!(
+        cause,
+        S::PeerClosed.code() as i64 as u64,
+        "the pager died: PEER_CLOSED"
+    );
+    ensure_eq!(PG_READS_DONE.load(Ordering::SeqCst), 1, "the reads ran");
+    if census {
+        ensure_eq!(
+            after.0,
+            before.0,
+            "(OBJ0, CHANNEL_READ) moved for the unrelated reads"
+        );
+        ensure_eq!(
+            after.1,
+            before.1,
+            "(OBJ0, object_cleanup) moved: a call's end reaped the pager"
+        );
+    } else {
+        println!("pager_death_runs_off_the_call_tail: census cells skipped, the census is off");
+    }
+    // the handler puts plain memory where the dead pager's VMO was, and the reader retries and ends
+    let plain = vmo(PG_PAGES)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            plain,
+            PG_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE
+        )),
+        Some(S::Ok),
+        "replace the mapping"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::RETRY)),
+        Some(S::Ok),
+        "RETRY"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 2000).status,
+        0,
+        "the reader goes on"
+    );
+    ensure_eq!(
+        PG_SEEN.load(Ordering::SeqCst),
+        1,
+        "and reads the plain page"
+    );
+    for h in [eh, th, ech, t, reads, ra, rb, plain, v, pager] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, PG_MAP)), Some(S::Ok), "unmap");
+    Ok(())
+}
+
+// ---- OMM4: the drain and the notices on the memory worker, the passes with no OBJ0 ----
+
+/// The census path of the memory worker (`census::path::MEMORY_WORKER`): the drain's and the notices' items, and the units a call refused for room runs (OMM4).
+const CENSUS_MEMORY_WORKER: usize = rt::abi::syscall::LIMIT + 18;
+/// The pages of `refused_commit_helps_the_drain`'s VMOs: 32 MiB.
+const HELP_PAGES: u64 = 8192;
+
+/// The pages of the region `refused_clone_helps_the_drain` clones with SNAPSHOT: 4 MiB, far more than the 64 pages of room its job has beside the dying VMO.
+/// The region's VMO is charged to the job too (a SNAPSHOT clone is of a VMO charged to the target's job, mapped by no process of another job).
+const HELP_CLONE_PAGES: u64 = 1024;
+
+/// One round of `refused_commit_helps_the_drain` (`clone` false) or `refused_clone_helps_the_drain` (`clone` true): a job whose page limit is a 32 MiB VMO and a
+/// little, the VMO made in it and committed whole (so its close leaves it dying: its pages go back in batches), closed, and at once either another of 32 MiB made
+/// in the job, or (`clone`) a region of 4 MiB of one process of the job cloned with SNAPSHOT into another (both, and the region's VMO, made before the VMO; the
+/// snapshot is charged its whole size to the job: what a `fork` right after a `munmap` does). With `hogs`, a thread at priority 20 spins on every hart (the memory worker, at 8, does
+/// not run but for its starvation lift) and this thread is at 30 meanwhile. Returns the call's status, the milliseconds it took and the units of the drain
+/// begun across it (`debug_stat` 377).
+fn drain_help_round(hogs: bool, clone: bool) -> Result<(Option<S>, u64, u64), Detail> {
+    let root = root_job()?;
+    let extra = if clone { HELP_CLONE_PAGES } else { 0 };
+    let j = job(root, u64::MAX, u64::MAX, HELP_PAGES + extra + 64)?;
+    // (`clone`: the job's two processes, and the region of the first that the second gets a snapshot of; made before the VMO, so the job's room is the dying
+    // VMO's pages and its 64)
+    let mut procs = None;
+    let mut region = None;
+    let r = (|| -> Result<(Option<S>, u64, u64), Detail> {
+        if clone {
+            let source = proc_create_in(j)?;
+            procs = Some((source, 0));
+            procs = Some((source, proc_create_in(j)?));
+            let src = ok(
+                sys::vmo_create_in(HELP_CLONE_PAGES, j),
+                "the region's VMO, in the job",
+            )?
+            .a1 as u64;
+            region = Some((src, 0));
+            let at = map_anywhere(
+                source,
+                src,
+                HELP_CLONE_PAGES * 4096,
+                PF_R | PF_W,
+                "the region to clone",
+            )?;
+            region = Some((src, at));
+        }
+        let v = ok(
+            sys::vmo_create_in(HELP_PAGES, j),
+            "a 32 MiB VMO at the job's quota",
+        )?
+        .a1 as u64;
+        let mut at = 0;
+        while at < HELP_PAGES {
+            // (a call commits at most `MAX_COMMIT_PAGES` pages)
+            let n = (HELP_PAGES - at).min(1024);
+            ok(sys::vmo_commit(v, at * 4096, n * 4096), "commit it whole")?;
+            at += n;
+        }
+        let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+        let harts = hart_count(res).max(1);
+        sys::handle_close(res);
+        let mut made = Vec::new();
+        if hogs {
+            // (this thread above the hogs first: they spin at 20 on every hart, and a thread below them would not run again; it sleeps while they start)
+            ok(sys::thread_set_sched(0, 30, 0), "this thread to 30")?;
+            PG_HOG_STOP.store(0, Ordering::SeqCst);
+            PG_HOGS_UP.store(0, Ordering::SeqCst);
+            for _ in 0..harts {
+                match new_thread(pg_hog, 0) {
+                    Ok(t) => made.push(t),
+                    Err(_) => break,
+                }
+            }
+            let t0 = sys::clock_get();
+            while PG_HOGS_UP.load(Ordering::SeqCst) < made.len() as u32
+                && sys::clock_get() < t0 + 2000
+            {
+                let _ = nap(1);
+            }
+        }
+        let units0 = sys::debug_stat(377);
+        sys::handle_close(v);
+        let t0 = sys::clock_get();
+        let w = match (procs, region) {
+            (Some((source, target)), Some((_, at))) => {
+                sys::process_clone_region(source, target, at, rt::abi::clone_mode::SNAPSHOT)
+            }
+            _ => sys::vmo_create_in(HELP_PAGES, j),
+        };
+        let took = sys::clock_get() - t0;
+        let units = sys::debug_stat(377).wrapping_sub(units0);
+        if hogs {
+            // (the hogs stopped while this thread is still above them, then its own priority back)
+            PG_HOG_STOP.store(1, Ordering::SeqCst);
+            for h in made {
+                sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 10_000);
+                sys::handle_close(h);
+            }
+            let _ = sys::thread_set_sched(0, 10, 0);
+        }
+        if st(w) == Some(S::Ok) && !clone {
+            sys::handle_close(w.a1 as u64);
+        }
+        Ok((st(w), took, units))
+    })();
+    if let Some((source, target)) = procs {
+        for p in [source, target] {
+            if p != 0 {
+                sys::process_kill(p, -1);
+                sys::handle_close(p);
+            }
+        }
+    }
+    if let Some((src, _)) = region {
+        sys::handle_close(src);
+    }
+    sys::handle_close(j);
+    r
+}
+
+/// OMM4 (owner answer 1, OD333 (9); amendment (e) exception 2, ODV1 1.4): a call refused for want of room while a drain is pending helps the drain, so the refusal
+/// is reported only after it. A job at its quota closes a 32 MiB VMO it committed whole (its pages go back in batches on the memory worker) and at once creates
+/// another of 32 MiB: the create succeeds, its refusal having run the drain's units itself (`debug_stat` 377 rises across it). And the review's M3 case: the same
+/// with a thread at priority 20 spinning on every hart (the memory worker at 8 does not run) and this thread at 30: the create still succeeds within 2 s (the
+/// helper ran the units itself and waited for no preempted worker). Negative control: a kernel built with `fault-omm4-no-help` answers QUOTA.
+fn refused_commit_helps_the_drain() -> Outcome {
+    for hogs in [false, true] {
+        let (status, took, units) = drain_help_round(hogs, false)?;
+        println!(
+            "refused_commit_helps_the_drain: hogs {hogs}: the create answered {status:?} after {took} ms, {units} units of the drain begun meanwhile"
+        );
+        ensure_eq!(
+            status,
+            Some(S::Ok),
+            "the create of 32 MiB right after the close of 32 MiB at the job's quota (hogs: {hogs})"
+        );
+        ensure!(took < 2000, "the create took {took} ms (hogs: {hogs})");
+    }
+    Ok(())
+}
+
+/// OMM4 (ODV1 1.4 exception 2), red smoke 48930398038 (the ctest `fork limit`: a `fork` right after the `munmap` of 1,300 pages was refused): the help is not
+/// only the commits' and the creating calls'. A `process_clone_region` with SNAPSHOT from one process of a job to another, charged its 4 MiB to the job, whose
+/// room is a 32 MiB VMO closed just before (dying, its pages not yet back) and 64 pages, succeeds: its refusal ran the drain and the call was made again. With and without a thread at priority 20 on
+/// every hart (the memory worker at 8 does not run; this thread at 30), within 2 s. Mutation check: with `process_clone_region` taken out of
+/// `room_refusal_helps`'s list (`kernel/src/user/trap.rs`) it answers QUOTA.
+fn refused_clone_helps_the_drain() -> Outcome {
+    for hogs in [false, true] {
+        let (status, took, units) = drain_help_round(hogs, true)?;
+        println!(
+            "refused_clone_helps_the_drain: hogs {hogs}: the SNAPSHOT clone answered {status:?} after {took} ms, {units} units of the drain begun meanwhile"
+        );
+        ensure_eq!(
+            status,
+            Some(S::Ok),
+            "the SNAPSHOT clone of 4 MiB right after the close of 32 MiB at the job's quota (hogs: {hogs})"
+        );
+        ensure!(took < 2000, "the clone took {took} ms (hogs: {hogs})");
+    }
+    Ok(())
+}
+
+/// OMM4 (owner answer 1): a close of a VMO's last reference returns before its pages are freed. A VMO of 64 MiB (a quarter of the kernel-only boot's 256 MiB:
+/// the ticket's 256 MiB does not fit there), committed whole, in a job of its own, is closed: the close returns with the drain still pending (`debug_stat` 376),
+/// and within one second the job's page charge has fallen by the VMO's pages (the memory worker drained it; this thread sleeps meanwhile and helps nothing).
+/// The readings are the JOB topic's own (`job_use` would wait for the drain first).
+fn close_returns_before_the_drain() -> Outcome {
+    const PAGES: u64 = 16_384;
+    let pages_of = |j: u64| -> Result<u64, Detail> {
+        Ok(ok(sys::job_usage(j, R::Pages), "the JOB topic")?.a1 as u64)
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let r = (|| -> Outcome {
+        let v = ok(sys::vmo_create_in(PAGES, j), "a 64 MiB VMO")?.a1 as u64;
+        let mut at = 0;
+        while at < PAGES {
+            let n = (PAGES - at).min(1024);
+            ok(sys::vmo_commit(v, at * 4096, n * 4096), "commit it")?;
+            at += n;
+        }
+        let before = pages_of(j)?;
+        ensure!(before >= PAGES, "the job is charged {before} pages for it");
+        sys::handle_close(v);
+        let pending = sys::debug_stat(376);
+        let t0 = sys::clock_get();
+        let mut now = pages_of(j)?;
+        while now > before - PAGES && sys::clock_get() < t0 + 1000 {
+            nap(2)?;
+            now = pages_of(j)?;
+        }
+        let took = sys::clock_get() - t0;
+        println!(
+            "close_returns_before_the_drain: drain pending {pending} as the close returned; the charge {before} -> {now} in {took} ms"
+        );
+        ensure_eq!(
+            pending,
+            1,
+            "the close of a 64 MiB VMO returned with its drain still pending"
+        );
+        ensure!(
+            now <= before - PAGES && took <= 1000,
+            "the job's charge fell from {before} to {now} in {took} ms, not by the VMO's {PAGES} pages within one second"
+        );
+        Ok(())
+    })();
+    sys::handle_close(j);
+    r
+}
+
+/// The pages of `notices_run_off_the_call_tail`'s pager VMO, and where it maps them.
+const NOTICE_PAGES: u64 = 100;
+const NOTICE_MAP: u64 = 0x780_0000;
+
+/// OMM4 (LA5 M39): the pagers' dirty notices are the memory worker's, not the call or fault tail's. A user pager's VMO of 100 pages is mapped read-write and read
+/// whole (each page supplied clean); then ten times over, a first store to each of its 100 clean pages (1,000 in all, each a fault that marks the page dirty and
+/// owes the pager a notice), a wait for the notice, and a writeback of the pages (`pager_writeback_begin` and `_done`: clean again) and a look at the dirty pages
+/// (the pager asks: the next store is announced again). The pager receives the notices; the memory worker's census entries rise; the census shows no take of
+/// `VMOSTORE` on the paths of the faults (quiet and full) and of the pager calls the test makes; and the `OBJ0` cell of `page_fault_quiet` does not move.
+/// The census cells are skipped (with a line) on a kernel whose census is off; the notices are checked always.
+fn notices_run_off_the_call_tail() -> Outcome {
+    use rt::abi::syscall as nr;
+    const VMOSTORE: usize = lock_class::VMOSTORE;
+    const ROUNDS: u64 = 10;
+    let census = census_cell(353, CENSUS_MEMORY_WORKER, 0) != u64::MAX;
+    let me = me()?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, NOTICE_PAGES * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    PG_NOTICES.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    let watched: [(&str, usize, usize); 6] = [
+        ("page_fault_quiet VMOSTORE", CENSUS_FAULT_QUIET, VMOSTORE),
+        ("page_fault_full VMOSTORE", CENSUS_FAULT_FULL, VMOSTORE),
+        (
+            "pager_writeback_begin VMOSTORE",
+            nr::PAGER_WRITEBACK_BEGIN,
+            VMOSTORE,
+        ),
+        (
+            "pager_writeback_done VMOSTORE",
+            nr::PAGER_WRITEBACK_DONE,
+            VMOSTORE,
+        ),
+        (
+            "pager_query_dirty VMOSTORE",
+            nr::PAGER_QUERY_DIRTY,
+            VMOSTORE,
+        ),
+        ("page_fault_quiet OBJ0", CENSUS_FAULT_QUIET, CLASS_OBJ0),
+    ];
+    let read = || watched.map(|(_, path, class)| census_cell(351, path, class));
+    let r = (|| -> Outcome {
+        ensure_eq!(
+            st(sys::process_map(
+                me,
+                v,
+                NOTICE_MAP,
+                0,
+                NOTICE_PAGES * 4096,
+                PF_R | PF_W
+            )),
+            Some(S::Ok),
+            "map the pager's VMO"
+        );
+        for p in 0..NOTICE_PAGES {
+            // SAFETY: mapped read-write at NOTICE_MAP above; the read waits for the pager's page.
+            let b = unsafe { core::ptr::read_volatile((NOTICE_MAP + p * 4096) as *const u8) };
+            ensure_eq!(u64::from(b), (p + 1) & 0xff, "page {p} as supplied");
+        }
+        let mut dirty = [0u8; 16 * 16];
+        let (mut least, mut entries, mut stores) = ([u64::MAX; 6], 0u64, 0u64);
+        // (the least of up to three windows, each with ORG5's noise beside it: a window may meet a take that is not the faults' or the calls' own)
+        for window in 1..=3u32 {
+            let (before, entries0) = (read(), census_cell(353, CENSUS_MEMORY_WORKER, 0));
+            let noise = census_noise()?;
+            for round in 0..ROUNDS {
+                let seen = PG_NOTICES.load(Ordering::SeqCst);
+                for p in 0..NOTICE_PAGES {
+                    // SAFETY: as above: a first store to a clean page of the pager's VMO.
+                    unsafe { core::ptr::write_volatile((NOTICE_MAP + p * 4096 + 8) as *mut u8, 7) };
+                }
+                stores += NOTICE_PAGES;
+                let t0 = sys::clock_get();
+                while PG_NOTICES.load(Ordering::SeqCst) == seen && sys::clock_get() < t0 + 2000 {
+                    nap(1)?;
+                }
+                ensure!(
+                    PG_NOTICES.load(Ordering::SeqCst) > seen,
+                    "window {window}, round {round}: no notice reached the pager within 2 s of 100 first stores"
+                );
+                ok(
+                    sys::pager_writeback_begin(pager, v, 0, NOTICE_PAGES * 4096),
+                    "pager_writeback_begin",
+                )?;
+                ok(
+                    sys::pager_writeback_done(pager, v, 0, NOTICE_PAGES * 4096),
+                    "pager_writeback_done",
+                )?;
+                ok(
+                    sys::pager_query_dirty(
+                        pager,
+                        v,
+                        0,
+                        NOTICE_PAGES * 4096,
+                        dirty.as_mut_ptr(),
+                        16,
+                    ),
+                    "pager_query_dirty",
+                )?;
+            }
+            let rounds = noise.finished()?;
+            let after = read();
+            entries = entries.max(census_cell(353, CENSUS_MEMORY_WORKER, 0).wrapping_sub(entries0));
+            println!(
+                "notices_run_off_the_call_tail: window {window}: {rounds} noise rounds; {} notices for {stores} first stores; memory_worker entered {entries} times",
+                PG_NOTICES.load(Ordering::SeqCst)
+            );
+            if !census {
+                println!("notices_run_off_the_call_tail: census cells skipped, the census is off (the kernel line has no census=on)");
+                break;
+            }
+            ensure!(
+                !after.contains(&u64::MAX),
+                "the census went off during the test"
+            );
+            for (i, (&a, &b)) in after.iter().zip(before.iter()).enumerate() {
+                let d = a.wrapping_sub(b);
+                println!(
+                    "notices_run_off_the_call_tail: window {window}: {}: {d} takes",
+                    watched[i].0
+                );
+                least[i] = least[i].min(d);
+            }
+            if least.iter().all(|&d| d == 0) {
+                break;
+            }
+        }
+        ensure_eq!(PG_BAD.load(Ordering::SeqCst), 0, "the server's supplies");
+        if !census {
+            return Ok(());
+        }
+        for (i, (name, _, _)) in watched.iter().enumerate() {
+            ensure_eq!(
+                least[i],
+                0,
+                "takes of {name} across the notices (the least of the windows)"
+            );
+        }
+        ensure!(entries > 0, "the memory worker never ran");
+        Ok(())
+    })();
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(server);
+    let _ = sys::process_unmap(me, NOTICE_MAP);
+    for h in [v, pager, ch] {
+        sys::handle_close(h);
+    }
+    r
+}
+
+/// OMM4 (LA5 M33 to M36, M38): the reclaim and swap passes take no `OBJ0`. With a swap area attached (`swap_rig_with`, the machine not made small) and a VMO of
+/// 1,024 pages in the area's scope, filled before each window with one byte a page (`sw_fill`: the fake backend keeps only such a page and refuses the write of
+/// any other; the fill also brings back the pages the window before wrote out, so that every window's passes have pages to write), 200 `vmo_commit` calls each
+/// refused once as if the machine had no frame (`debug_stat` 375), so that each runs a reclaim pass and, with swap attached and the commit's room there, a swap
+/// pass that writes pages out and waits for one write (`swap_make_room`), with ORG5's `census_noise()` running beside them: the `OBJ0` cells of `VMO_COMMIT` and
+/// of `reclaim_pass` do not move (the least of up to three windows, counting only a window in which pages were written out: a window whose swap passes found
+/// nothing to write would show no take whatever the passes do), and `reclaim_pass`'s entries rise (the control that the passes ran). Skipped, with a line, on a
+/// kernel whose census is off.
+fn passes_take_no_obj0() -> Outcome {
+    use rt::abi::syscall as nr;
+    const CALLS: usize = 200;
+    const WINDOWS: u32 = 3;
+    const PAGES: u64 = 1024;
+    if census_cell(353, CENSUS_RECLAIM_PASS, 0) == u64::MAX {
+        println!(
+            "passes_take_no_obj0: skipped, the census is off (the kernel line has no census=on)"
+        );
+        return Ok(());
+    }
+    swap_rig_with(false, |rig| {
+        let v = rig.keep(
+            ok(
+                sys::vmo_create_in(PAGES, rig.hog),
+                "a VMO in the area's scope",
+            )?
+            .a1 as u64,
+        );
+        let target = rig.keep(ok(sys::vmo_create_in(2, rig.hog), "the commit's VMO")?.a1 as u64);
+        let read = || {
+            [
+                census_cell(351, nr::VMO_COMMIT, CLASS_OBJ0),
+                census_cell(351, CENSUS_RECLAIM_PASS, CLASS_OBJ0),
+            ]
+        };
+        // (the pages written out and acknowledged: a counter, where the writes in flight (298) are a gauge, and one the next window's fill may lower without a
+        // write; each forced call's `swap_make_room` waits for a write to be acknowledged)
+        let writes = || sys::debug_stat(292);
+        let (mut least, mut entries, mut counted) = ([u64::MAX; 2], 0u64, 0u32);
+        for window in 1..=WINDOWS {
+            // (every byte of a page the same, `sw_byte` of the page salted by the window: resident again, and a page the backend keeps)
+            sw_fill(v, 0, PAGES, u64::from(window))?;
+            let (before, e0, w0) = (read(), census_cell(353, CENSUS_RECLAIM_PASS, 0), writes());
+            let noise = census_noise()?;
+            for _ in 0..CALLS {
+                sys::debug_stat(375);
+                let c = sys::vmo_commit(target, 4096, 4096);
+                ensure!(
+                    matches!(st(c), Some(S::Ok | S::NoMemory)),
+                    "a forced vmo_commit: status {}",
+                    c.status
+                );
+                sys::vmo_decommit(target, 4096, 4096);
+            }
+            let rounds = noise.finished()?;
+            let (after, written) = (read(), writes().wrapping_sub(w0));
+            ensure!(
+                !after.contains(&u64::MAX),
+                "the census went off during the test"
+            );
+            entries = entries.max(census_cell(353, CENSUS_RECLAIM_PASS, 0).wrapping_sub(e0));
+            let d = [
+                after[0].wrapping_sub(before[0]),
+                after[1].wrapping_sub(before[1]),
+            ];
+            println!(
+                "passes_take_no_obj0: window {window}: {rounds} noise rounds: OBJ0 on VMO_COMMIT {}, on reclaim_pass {}; {entries} entries of reclaim_pass; {written} pages written out",
+                d[0], d[1]
+            );
+            if written == 0 {
+                continue;
+            }
+            counted += 1;
+            least = [least[0].min(d[0]), least[1].min(d[1])];
+            if least == [0, 0] {
+                break;
+            }
+        }
+        ensure!(
+            counted > 0,
+            "no page was written out in any window: the swap passes staged no write, or the backend refused every one"
+        );
+        ensure_eq!(
+            least[0],
+            0,
+            "takes of OBJ0 on VMO_COMMIT (the least of {counted} windows that wrote pages out)"
+        );
+        ensure_eq!(
+            least[1],
+            0,
+            "takes of OBJ0 on reclaim_pass (the least of {counted} windows that wrote pages out)"
+        );
+        ensure!(
+            entries >= CALLS as u64,
+            "{entries} entries of reclaim_pass for {CALLS} forced refusals: the passes did not run"
+        );
+        Ok(())
+    })
+}
+
 /// The runs `pager_query_dirty` lists for the whole of `v`: (actual, avail, first run's byte offset and length).
 fn dirty_runs_of(pager: u64, v: u64) -> Result<(u64, u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
@@ -16593,6 +18304,8 @@ fn a_closed_pager_vmo_leaves_no_family_behind() -> Outcome {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let settle = |want: u64| {
+        // (OMM4: the dead families' places are given back by the drain's scrub, on the memory worker)
+        let _ = memory_worker_idle(5000);
         let until = sys::clock_get() + 500;
         while sys::debug_stat(250) > want && sys::clock_get() < until {
             rt::io::nap(2);
@@ -37116,6 +38829,24 @@ fn device_worker_idle(ms: u64) -> bool {
     }
 }
 
+/// OMM4: wait (bounded, napping between looks: the memory worker runs below a user thread) until no drain of dying VMOs is pending (`debug_stat` 376). A reading of a
+/// job's pages or kernel bytes after a close or a process's end first waits for this (`job_use`): those pages come back on the worker.
+fn memory_worker_idle(ms: u64) -> bool {
+    if sys::debug_stat(376) == 0 {
+        return true;
+    }
+    let t0 = sys::clock_get();
+    loop {
+        device_nap();
+        if sys::debug_stat(376) == 0 {
+            return true;
+        }
+        if sys::clock_get() > t0 + ms {
+            return false;
+        }
+    }
+}
+
 /// A short sleep for a test that waits on the device worker (ODV1): the worker runs below a default user thread, so a poll that only yields would keep it off its hart; a
 /// sleep gives it the hart. (A caller that waits on a handle lends its priority; a poll on a counter has nothing to lend.)
 fn device_nap() {
@@ -38723,8 +40454,12 @@ fn job_kb(
     .a1 as u64)
 }
 
-/// (used, limit) of a job's resource: a reading of the JOB topic (AC5).
+/// (used, limit) of a job's resource: a reading of the JOB topic (AC5). It first waits (bounded) for the drain of the dying VMOs to be idle (OMM4: a closed VMO's
+/// pages, and a torn-down process's, come back on the memory worker after the close or the TERMINATED, so the reading an event promised is exact once it is).
 fn job_use(j: u64, which: R) -> Result<(u64, u64), Detail> {
+    if !memory_worker_idle(5000) {
+        println!("job_use: the drain of the dying VMOs was still pending after 5 s (debug_stat 376); reading the job anyway");
+    }
     let r = ok(sys::job_usage(j, which), "the JOB topic")?;
     Ok((r.a1 as u64, r.a2 as u64))
 }
@@ -48561,6 +50296,14 @@ pub fn app_main() -> i32 {
             a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker,
         ),
         (
+            "fenced_writers_wake_at_the_walks_end_on_four_harts",
+            fenced_writers_wake_at_the_walks_end_on_four_harts,
+        ),
+        (
+            "killed_fence_sleeper_leaves_the_family_list",
+            killed_fence_sleeper_leaves_the_family_list,
+        ),
+        (
             "process_map_takes_windows_in_slices",
             process_map_takes_windows_in_slices,
         ),
@@ -48797,6 +50540,19 @@ pub fn app_main() -> i32 {
             a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry,
         ),
         (
+            "pager_request_once_per_page_on_four_harts",
+            pager_request_once_per_page_on_four_harts,
+        ),
+        (
+            "pager_death_runs_off_the_call_tail",
+            pager_death_runs_off_the_call_tail,
+        ),
+        ("refused_commit_helps_the_drain", refused_commit_helps_the_drain),
+        ("refused_clone_helps_the_drain", refused_clone_helps_the_drain),
+        ("close_returns_before_the_drain", close_returns_before_the_drain),
+        ("notices_run_off_the_call_tail", notices_run_off_the_call_tail),
+        ("passes_take_no_obj0", passes_take_no_obj0),
+        (
             "pager_calls_check_their_arguments",
             pager_calls_check_their_arguments,
         ),
@@ -48962,6 +50718,13 @@ pub fn app_main() -> i32 {
         (
             "destruction_cleans_up_in_the_closer",
             destruction_cleans_up_in_the_closer,
+        ),
+        ("memory_calls_take_no_obj0", memory_calls_take_no_obj0),
+        ("pager_faults_take_no_obj0", pager_faults_take_no_obj0),
+        ("snapshot_faults_take_no_obj0", snapshot_faults_take_no_obj0),
+        (
+            "vmo_write_after_close_is_linearised_at_lookup",
+            vmo_write_after_close_is_linearised_at_lookup,
         ),
         (
             "thread_priority_is_bounded_by_the_job",
@@ -49330,10 +51093,12 @@ pub fn app_main() -> i32 {
     const BIG_THREADS: &str = "more_threads_than_the_old_stack_window_held";
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the three heavy swap tests; `kpart=swap`, 4:
     // those three alone, 134 s of guest time between them): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
-    const SWAP_HEAVY: [&str; 3] = [
+    // (OMM4's `passes_take_no_obj0` attaches a swap area too, and runs with them)
+    const SWAP_HEAVY: [&str; 4] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
+        "passes_take_no_obj0",
     ];
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:

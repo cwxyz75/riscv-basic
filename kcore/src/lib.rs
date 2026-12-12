@@ -44,6 +44,7 @@ pub mod elf;
 pub mod fbox;
 pub mod fcache;
 pub mod fdt;
+pub mod fence;
 pub mod fmap;
 pub mod fp;
 pub mod frame;

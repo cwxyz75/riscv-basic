@@ -305,7 +305,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: The attention word under loom, and the attention, clock, collector and futex-model negative controls
+      - name: The attention word under loom, and the attention, clock, collector, futex-model, pager and fence negative controls
         run: make os-models-futex-model
 
   models-futex-requeue:
@@ -460,7 +460,8 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
-  # The kernel-only boot (KT1), in three parallel jobs: one and two harts (without the slow tests), four harts, and the optimised kernel at four.
+  # The kernel-only boot (KT1), in parallel jobs: one hart (without the slow tests), four harts in two halves (the second half's job also boots two harts,
+  # without the slow tests, `os-ktest-2`), the 4 GiB machine in two, and the optimised kernel at four.
   kernel-only:
     name: kernel (ktest)
     needs: [changes, qemu]
@@ -536,7 +537,12 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
-      - run: make os-ktest-4-swap
+      - id: swap
+        run: make os-ktest-4-swap
+      # (the two-hart kernel-only boot with the counters near 2^32: moved here from `kernel (ktest)`, which met its 10 minutes on the obj0-memory epic's smokes; TESTING.md,
+      # Budgets. It runs when the swap half failed too, so that the job says how both went, but not when the set-up before it failed)
+      - if: ${{ !cancelled() && steps.swap.conclusion != 'skipped' }}
+        run: make os-ktest-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4

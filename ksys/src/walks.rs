@@ -173,8 +173,8 @@ pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) {
 
 /// The whole walk in one section that holds every space it may visit (the host tests' one-go form; the kernel runs `walk_next` and `walk_visit` as
 /// sections of their own). Does not run `walk_end`.
-pub fn walk_all<M: PhysMem, X: Machine>(
-    (procs, spaces): (&ProcTable, &mut Spaces),
+pub fn walk_all<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
+    (procs, spaces): (&O, &mut Spaces),
     mem: &mut dyn MemAccess<M>,
     machine: &mut X,
     w: &mut VmoWalk,
@@ -189,14 +189,18 @@ pub fn walk_all<M: PhysMem, X: Machine>(
 /// space at a time before the call answers), or else run whole, and ended, in this section, which then holds every space it visits (the host tests'
 /// one-go form). A frame of its own (KT13).
 #[inline(never)]
-pub fn snapshot_walk<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, source: u64, child: u64) {
+pub fn snapshot_walk<M: PhysMem, X: Machine>(
+    c: &mut crate::CallCtx<'_, M, X>,
+    source: u64,
+    child: u64,
+) {
     if c.machine.defer_snapshot((source, child)) {
         return;
     }
     let mut w = VmoWalk::EMPTY;
     snapshot_walk_begin(c, (source, child), &mut w);
     walk_all(
-        (&*c.procs, &mut *c.spaces),
+        (c.procs, &mut *c.spaces),
         &mut *c.mem,
         &mut *c.machine,
         &mut w,
@@ -209,12 +213,12 @@ pub fn snapshot_walk<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, source: u64
 /// now is no smaller than the one at the attach (owner ids are never reused), and a space that mapped the source since then holds no writable
 /// translation of a page it does not own (its write faults met the fence). A frame of its own (KT13).
 #[inline(never)]
-pub fn snapshot_walk_begin<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
+pub fn snapshot_walk_begin<M: PhysMem>(
+    c: &mut impl WithMem<M>,
     (source, child): (u64, u64),
     w: &mut VmoWalk,
 ) {
-    let f = c.mem.fam(source);
+    let f = c.mem_mut().fam(source);
     let pages = f.vmos.pages(source).unwrap_or(0);
     w.begin_own(
         f.vmos,
@@ -238,6 +242,12 @@ impl<M: PhysMem, X: Machine> WithMem<M> for PCtx<'_, M, X> {
 /// A walk's context with **nothing but the memory**: no objects, no process table, no address space (the copy sync's begin, next and end sections).
 pub struct MemCtx<'a, M: PhysMem> {
     pub mem: &'a mut dyn MemAccess<M>,
+}
+
+impl<M: PhysMem, X: Machine> WithMem<M> for crate::CallCtx<'_, M, X> {
+    fn mem_mut(&mut self) -> &mut dyn MemAccess<M> {
+        &mut *self.mem
+    }
 }
 
 impl<M: PhysMem> WithMem<M> for MemCtx<'_, M> {

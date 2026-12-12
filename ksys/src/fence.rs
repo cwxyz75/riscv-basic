@@ -1,48 +1,23 @@
-//! The threads a walk over a VMO's mappings holds off (T335 slice C, OD283, OD284): a thread whose access met the fence (`FaultError::Fenced`), or whose
-//! call a walk refused, sleeps until the walk ends **lending its effective priority to the walker** (the thread that runs the walk) through the
+//! The threads a walk over a VMO's mappings holds off (T335 slice C, OD283, OD284; OMM2): a thread whose access met the fence (`FaultError::Fenced`),
+//! or whose call a walk refused, sleeps until the walk ends **lending its effective priority to the walker** (the thread that runs the walk) through the
 //! donation graph, as a PI futex's waiter lends to the owner and a `channel_call` caller to its server (SCHED-SMP-SPEC 4.8): a walker of low priority
 //! that a busier thread would keep off its hart runs at the priority of the best thread it holds off.
 //!
-//! **No table and no cap.** Each fenced VMO has a record (`WalkRec`, in `UserState::walkers`: the walker and the head of its sleepers), and the sleepers
-//! form an intrusive list through their own fence links (`FenceLink::next`/`prev`, `UserState::fence_links`): joining, leaving and waking allocate nothing and cost
-//! what they touch. A thread whose lend the graph refuses (a chain of lends into it already as long as the graph allows) is on the list all the same,
-//! and is woken with the rest. Pure: the kernel holds the object lock, makes its edges in the graph (`sink` applies the priority changes) and wakes by id.
+//! **No table and no cap.** The sleepers are an intrusive list of nodes on their own stacks in the fenced VMO's family (`kcore::fence`), and the
+//! walker is in the VMO's record (`Vmos::walker`), both under the family's `VMO` lock: joining, leaving and waking allocate nothing and cost what they
+//! touch. A thread whose lend the graph refuses (a chain of lends into it already as long as the graph allows) is on the list all the same, and is
+//! woken with the rest. Pure: the kernel holds the family's lock, makes the edges in the graph (`sink` applies the priority changes) and wakes by id.
 
-use crate::state::FenceLinks;
 use kcore::donate::{self, Change, Graph, Kind};
-use kcore::fmap::FMap;
+use kcore::fence::{Join, Sleepers};
 use kcore::sched::Tid;
 
-/// A VMO a walk fences: its walker, and the first of the threads asleep on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WalkRec {
-    pub walker: Tid,
-    head: Option<Tid>,
-}
-
-/// The walk records, by the fenced VMO's id.
-pub type Walkers = FMap<u64, WalkRec>;
-
-/// The calling thread `walker` walks the VMOs `vmos` fence (in the section that put the fence up, after `Walkers::reserve`). A record still there
-/// belongs to an earlier walk of the same VMO that has ended (its mark is down, or this walk could not have begun) but whose end has not yet woken its
-/// sleepers (that is done after the walk's last section, with nothing held): this walk takes the record over **with its list**, so the sleepers stay
-/// reachable. Whichever end comes first wakes them; each takes back its own lend as it leaves (`FenceLink::lent`), and a sleeper of this walk that
-/// the earlier end woke finds this walk still running and joins it again.
-pub fn register(walkers: &mut Walkers, vmos: &[u64], walker: Tid) {
-    for &v in vmos {
-        match walkers.get_mut(&v) {
-            Some(r) => r.walker = walker,
-            None => {
-                let _ = walkers.insert_reserved(v, WalkRec { walker, head: None });
-            }
-        }
-    }
-}
-
-/// How `fence_enter` left the thread.
+/// How [`fence_join`] left the thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entered {
-    /// No walk fences the VMO (it has ended): look again.
+    /// A walk ended since the access was refused (`WALKS_ENDED` moved): try the access again. Not linked.
+    Ended,
+    /// No walk fences the VMO: try the access again. Not linked.
     NoWalk,
     /// Asleep on the walk and lending to the walker.
     Lent,
@@ -50,146 +25,56 @@ pub enum Entered {
     Unlent,
 }
 
-/// Thread `me` is held off by the walk that fences VMO `vmo`: it joins the walk's sleepers and lends its effective priority to the walker.
-pub fn fence_enter<G: Graph>(
-    (links, walkers): (&mut FenceLinks, &mut Walkers),
+/// Thread `me` (its node `id`) is held off by the walk that fences the node's VMO, whose walker is `walker`, with `WALKS_ENDED` `now` and `seen` when the
+/// access was refused (both read in this hold of the family's lock, `kcore::fence::join`): it joins the walk's sleepers and lends its effective priority
+/// to the walker, in the same hold. Whether the lend went through is kept in the node, for the leave.
+pub fn fence_join<S: Sleepers + ?Sized, G: Graph>(
+    s: &mut S,
     d: &G,
-    (me, vmo): (Tid, u64),
+    (id, me): (S::Id, Tid),
+    walker: Option<Tid>,
+    (now, seen): (u64, u64),
     sink: &mut dyn FnMut(Change),
 ) -> Entered {
-    let Some(rec) = walkers.get_mut(&vmo) else {
-        return Entered::NoWalk;
-    };
-    let (walker, old_head) = (rec.walker, rec.head);
-    let Some(t) = links.get_mut(&me) else {
-        return Entered::NoWalk;
-    };
-    t.fence = Some(vmo);
-    t.woken = false;
-    t.prev = None;
-    t.next = old_head;
-    rec.head = Some(me);
-    if let Some(h) = old_head.and_then(|h| links.get_mut(&h)) {
-        h.prev = Some(me);
-    }
-    let lent = walker != me && donate::donate(d, (me, walker), Kind::Fence, sink).is_ok();
-    if let Some(t) = links.get_mut(&me) {
-        t.lent = lent;
-    }
-    if lent {
-        Entered::Lent
-    } else {
-        Entered::Unlent
-    }
-}
-
-/// Is thread `me` still asleep on a walk (not yet woken by its end)?
-pub fn is_fenced(links: &FenceLinks, me: Tid) -> bool {
-    links
-        .get(&me)
-        .is_some_and(|t| t.fence.is_some() && !t.woken)
-}
-
-/// Thread `me` leaves its wait (woken, killed): off the walk's sleepers if the end has not taken it off already, its mark cleared, and its lend to
-/// the walker it lent to when it joined revoked if it is still in place (a lend of its to anyone else is left alone).
-pub fn fence_leave<G: Graph>(
-    (links, walkers): (&mut FenceLinks, &mut Walkers),
-    d: &G,
-    me: Tid,
-    sink: &mut dyn FnMut(Change),
-) {
-    let Some(t) = links.get_mut(&me) else {
-        return;
-    };
-    let Some(vmo) = t.fence.take() else {
-        return;
-    };
-    let woken = core::mem::take(&mut t.woken);
-    let (prev, next) = (t.prev.take(), t.next.take());
-    let lent = core::mem::take(&mut t.lent);
-    if !woken {
-        unlink((links, walkers), vmo, (prev, next));
-    }
-    // (asleep, the thread's one edge is the lend it made on joining: to that walker, whichever walk holds the record now)
-    if let Some(w) = donate::target(d, me).filter(|_| lent) {
-        fence_unlend(d, me, w, sink);
-    }
-}
-
-/// A thread's record goes (it ended) while it is still on a walk's list of sleepers: it is taken off, so the list stays whole (its lend goes with its
-/// node in the graph, `donate::gone`), and its link goes.
-pub(crate) fn forget((links, walkers): (&mut FenceLinks, &mut Walkers), tid: Tid) {
-    let Some(mut l) = links.remove(&tid) else {
-        return;
-    };
-    l.lent = false;
-    if let (Some(vmo), false) = (l.fence.take(), core::mem::take(&mut l.woken)) {
-        let (prev, next) = (l.prev.take(), l.next.take());
-        unlink((links, walkers), vmo, (prev, next));
-    }
-}
-
-/// Take a sleeper (its neighbours `prev`, `next`) off VMO `vmo`'s list.
-fn unlink(
-    (links, walkers): (&mut FenceLinks, &mut Walkers),
-    vmo: u64,
-    (prev, next): (Option<Tid>, Option<Tid>),
-) {
-    match prev.and_then(|p| links.get_mut(&p)) {
-        Some(p) => p.next = next,
-        None => {
-            if let Some(r) = walkers.get_mut(&vmo) {
-                r.head = next;
+    match kcore::fence::join(s, id, walker, (now, seen)) {
+        Join::Ended => Entered::Ended,
+        Join::NoWalk => Entered::NoWalk,
+        Join::Joined(w) => {
+            let lent = w != me && donate::donate(d, (me, w), Kind::Fence, sink).is_ok();
+            s.set_lent(id, lent);
+            if lent {
+                Entered::Lent
+            } else {
+                Entered::Unlent
             }
         }
     }
-    if let Some(n) = next.and_then(|n| links.get_mut(&n)) {
-        n.prev = prev;
+}
+
+/// Thread `me` (its node `id`) leaves its wait, under the family's lock (killed, or after an end woke it: `woken`, read in this hold): off the list if no
+/// end took it off, and its lend to the walker it lent to when it joined revoked if it is still in place (a lend of its to anyone else is left alone).
+/// Whether it unlinked the node.
+pub fn fence_leave<S: Sleepers + ?Sized, G: Graph>(
+    s: &mut S,
+    d: &G,
+    (id, me): (S::Id, Tid),
+    woken: bool,
+    sink: &mut dyn FnMut(Change),
+) -> bool {
+    let unlinked = kcore::fence::leave(s, id, woken);
+    let lent = s.lent(id);
+    s.set_lent(id, false);
+    if lent {
+        fence_take_back(d, me, sink);
     }
+    unlinked
 }
 
-/// The walk that fences VMO `vmo` has ended: up to `out.len()` of its sleepers are taken off the list, marked woken and written to `out`, for the
-/// kernel to wake and then to take their lends back (`fence_unlend`). How many; the kernel calls again until none is left. Each call costs what it
-/// takes.
-pub fn fence_wake(
-    (links, walkers): (&mut FenceLinks, &mut Walkers),
-    vmo: u64,
-    out: &mut [Tid],
-) -> usize {
-    let Some(rec) = walkers.get_mut(&vmo) else {
-        return 0;
-    };
-    let mut n = 0usize;
-    while let (Some(slot), Some(t)) = (out.get_mut(n), rec.head) {
-        let next = links.get_mut(&t).and_then(|r| {
-            r.woken = true;
-            r.prev = None;
-            r.next.take()
-        });
-        rec.head = next;
-        if let Some(nx) = next.and_then(|x| links.get_mut(&x)) {
-            nx.prev = None;
-        }
-        *slot = t;
-        n = n.saturating_add(1);
-    }
-    n
-}
-
-/// The walker of the walk that fences VMO `vmo` (`None`: none does).
-pub fn walker_of(walkers: &Walkers, vmo: u64) -> Option<Tid> {
-    walkers.get(&vmo).map(|r| r.walker)
-}
-
-/// The walk over `vmos` has ended and its sleepers have been woken: their records go (a record with a sleeper left is kept: `fence_wake` again).
-pub fn unregister(walkers: &mut Walkers, vmos: &[u64], walker: Tid) {
-    for v in vmos {
-        if walkers
-            .get(v)
-            .is_some_and(|r| r.walker == walker && r.head.is_none())
-        {
-            walkers.remove(v);
-        }
+/// A sleeper's own take-back of its lend as it leaves (after an end took its node off, the node is its own and no lock is needed): asleep, the thread's
+/// one edge was the lend it made on joining, to that walker, so the fence edge it has now, if any, is that one.
+pub fn fence_take_back<G: Graph>(d: &G, me: Tid, sink: &mut dyn FnMut(Change)) {
+    if let Some(w) = donate::target(d, me) {
+        fence_unlend(d, me, w, sink);
     }
 }
 

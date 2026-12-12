@@ -111,8 +111,33 @@ fn run(start: u64) {
     assert_eq!(sorted.len(), got.len(), "a record was read twice: {got:?}");
 }
 
+/// Schedules known to show the planted fault (T346's scheme, OD160), run before the random search so that the negative control is caught on every run,
+/// not on most: with a fresh random seed, 3000 schedules of each start missed it about one run in ten (CI 48914899641, and 4 of 40 local runs). Each seed
+/// is one schedule of shuttle's random scheduler, the one a run that catches the fault prints as "failing seed", replayed with
+/// `check_random_with_seed(.., seed, 1)`; without the fault they are a few more schedules of the search. A seed names a schedule of this model over this
+/// code: when a change moves the schedules and the control is no longer caught (`scripts/neg_control.sh` says so), run the control's command with the
+/// fault, take the new "failing seed" lines from its output and put them here.
+const EMPTY_START: &[u64] = &[
+    2578074124490403618,
+    11905672969929322359,
+    6890026903426121900,
+];
+const ONE_START: &[u64] = &[
+    7292074555340374027,
+    17481638042771721205,
+    7812589996019792820,
+];
+
+fn known_schedules(start: u64, seeds: &[u64]) {
+    for &seed in seeds {
+        shuttle::check_random_with_seed(move || run(start), seed, 1);
+    }
+}
+
 #[test]
 fn the_flag_is_never_clear_with_a_record_in_the_ring() {
+    known_schedules(0, EMPTY_START);
+    known_schedules(1, ONE_START);
     shuttle::check_random(|| run(0), 3000);
     shuttle::check_random(|| run(1), 3000);
 }

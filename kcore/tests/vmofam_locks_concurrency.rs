@@ -670,7 +670,7 @@ fn run(mutant: u8) {
     }
     // C: a pager's VMO, mapped in space 2; D: the supply's source, written
     let pager = 7;
-    let c_vmo = fams[C].create_pager_in(&mut jobs, PAGES, job, pager, 0);
+    let c_vmo = fams[C].create_pager_in(&mut jobs, PAGES, job, (pager, None), 0);
     spaces[2]
         .map_region(&mut fams[C], BASE[2], PAGES, c_vmo, 0, Perms::R)
         .unwrap();

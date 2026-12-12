@@ -318,10 +318,9 @@ pub fn run_all() -> Report {
     );
     // (frames in flight settle: a dead thread's stack goes back as its hart switches away, a heap service moves frames between the terms; a leak does not
     // settle, so the check waits a bounded time for the count to come back before it fails; T227)
-    // (T207: a dying VMO's pages go back at the tail of the next call, and a system that has stopped calling has nothing to run it: the check is that
-    // memory is returned once something does)
+    // (T207, OMM4: a dying VMO's pages go back on the memory worker; the check drains what is left itself, so that it waits for no thread)
     for _ in 0..200 {
-        crate::user::drain_dying();
+        crate::vmofam::drain_all_now();
         if free_frames() == frames {
             break;
         }
@@ -334,7 +333,7 @@ pub fn run_all() -> Report {
         } else {
             let pending = kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire);
             let at = free_frames();
-            crate::user::drain_dying();
+            crate::vmofam::drain_all_now();
             let terms = frame_terms();
             Err(format!(
                 "free frames {} -> {} (database, caches, stacks, heap: {:?} -> {:?}; a dying VMO still to drain: {pending}; after one more drain: {}; \

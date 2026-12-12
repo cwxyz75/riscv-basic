@@ -260,15 +260,16 @@ pub struct LargeMake {
 /// The first section of a chunked LARGE `vmo_create`: the arguments and the job checked, the VMO made and its charge taken (QUOTA, NO_MEMORY).
 #[inline(never)]
 pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
-    c: &mut crate::PCtx<'_, M, X>,
+    c: &mut impl crate::AsCall<M, X>,
     a: &[u64; 6],
 ) -> Result<LargeMake, Status> {
+    let c = &mut c.call();
     let pages = large_pages_of(a)?;
-    let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
+    let caller = c.caller()?;
     let payer = crate::payer_admit(
         &c.objs,
-        &caller.handles,
-        caller.job,
+        caller,
+        c.job,
         c.mem.ledger(),
         (a[1], abi::deny::VMO),
     )?;
@@ -302,23 +303,29 @@ pub fn vmo_create_large_step<M: PhysMem>(
 /// The last section of a chunked LARGE `vmo_create`: the VMO's object and the caller's handle to it (without them the VMO goes again).
 #[inline(never)]
 pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
-    c: &mut crate::PCtx<'_, M, X>,
+    c: &mut impl crate::AsCall<M, X>,
     make: LargeMake,
 ) -> Reply {
-    let Some(caller) = c.procs.get_mut(&c.me) else {
+    let c = &mut c.call();
+    let Some(caller) = c.handles else {
         vmo_create_large_abort(c.mem, make);
         return fail(Status::BadState);
     };
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
-    let mut quota = ipc::Quota::new(c.mem.ledger(), make.payer);
-    match ipc::vmo_object_create_with(
+    let payer = make.payer;
+    let rights = large_rights();
+    // (OMM3: the object made the hot way under the caller's `HT` and a pin, `ipc::hot::vmo_object_create`, or on the full path when the hot one cannot)
+    let made = crate::iodomain::make_object(
         &mut c.objs,
-        caller.handles.held_mut(),
-        make.id,
-        large_rights(),
-        &mut quota,
-    ) {
+        &mut crate::Handles::new(caller),
+        c.mem.ledger(),
+        |v, t, room, jobs| ipc::hot::vmo_object_create(v, t, room, (make.id, rights), payer, jobs),
+        |objs, t, q| ipc::vmo_object_create_with(objs, t, make.id, rights, q),
+        payer,
+    )
+    .0;
+    match made {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             vmo_create_large_abort(c.mem, make);
@@ -356,12 +363,21 @@ fn vmo_create_made<M: PhysMem>(
     Ok(id)
 }
 
+/// `pager_create_vmo`'s pager: its number and object. A frame of its own (KT13).
+#[inline(never)]
+fn pager_vmo_pager<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+) -> Result<(u64, kcore::object::ObjId), Status> {
+    ipc::pager_ref_of(&c.objs, &c.handles, Handle(a[0]), Rights::MANAGE)
+}
+
 /// `pager_create_vmo(pager, key, bytes, flags, job)`: a VMO whose pages the pager supplies (MM9); the memory and the object are charged to the job `a[4]` names
 /// (a handle with MANAGE, or 0 for the caller's own, AC4). `flags` is `RESIZABLE` or 0 (OD248, T317): a resizable one can be grown and shrunk with
 /// `vmo_set_size`, by a handle with RESIZE. The handles are checked in argument order (the pager, then the job), then the arguments, then the job's policy.
 #[inline(never)]
 fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let pager = match ipc::pager_of(&c.objs, &c.handles, Handle(a[0]), Rights::MANAGE) {
+    let pager = match pager_vmo_pager(a, c) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -377,27 +393,37 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         return fail(Status::InvalidArgs);
     }
     // (T324: a swap area's pager supplies swap pages only: a VMO made over it could never be served)
-    if c.mem.ledger().at(|j| j.swap_is_area(pager)) {
+    if c.mem.ledger().at(|j| j.swap_is_area(pager.0)) {
         return fail(Status::BadState);
     }
     let payer = match c.mem.ledger().at(|j| j.admit(job, abi::deny::VMO)) {
         Ok(p) => p,
         Err(e) => return fail(crate::job_status(e)),
     };
-    let f = match c.mem.fresh() {
-        Ok(f) => f,
+    let id = match pager_vmo_make(a, c, job, pager) {
+        Ok(id) => id,
         Err(e) => return fail(e),
     };
-    if let Err(e) = f.vmos.reserve_one() {
-        return fail(e);
-    }
+    vmo_publish(c, id, Rights::PAGER_VMO, payer)
+}
+
+/// `pager_create_vmo`'s VMO in a fresh family (its room made first). A frame of its own (KT13).
+#[inline(never)]
+fn pager_vmo_make<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    job: kcore::job::JobId,
+    pager: (u64, kcore::object::ObjId),
+) -> Result<u64, Status> {
+    let f = c.mem.fresh()?;
+    f.vmos.reserve_one()?;
     let id = f
         .vmos
-        .create_pager_in(f.jobs, a[2] / 4096, job, pager, a[1]);
+        .create_pager_in(f.jobs, a[2] / 4096, job, (pager.0, Some(pager.1)), a[1]);
     if a[3] & abi::vmo_flags::RESIZABLE != 0 {
         f.vmos.set_resizable(id);
     }
-    vmo_publish(c, id, Rights::PAGER_VMO, payer)
+    Ok(id)
 }
 
 /// `vmo_create_physical(resource, pa, bytes, job)`: a VMO over device memory inside one of the device windows (PL5). The VMO's object (it has no pages to

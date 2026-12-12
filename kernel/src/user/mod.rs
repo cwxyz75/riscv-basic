@@ -200,6 +200,25 @@ impl ksys::Owners for Index {
     }
 }
 
+/// The other processes as a memory call reads them with no `OBJ0` (OMM3, PT2): each answer an epoch read of the process's header (its job is immutable), or a
+/// walker's share of its cell.
+impl ksys::Procs for Index {
+    fn job_of(&self, pid: u64) -> Option<JobId> {
+        // (a pin with interrupts off for its length; a pin is no lock and is in no order: the stranger look asks this inside a family's lock, P5)
+        let was = irq::save_and_disable();
+        let job = {
+            let pin = klock::kdomain::pin();
+            proc_head(pid, &pin).map(|h| h.job())
+        };
+        irq::restore(was);
+        job
+    }
+
+    fn space_of(&self, pid: u64) -> Option<alloc::sync::Arc<klock::aslock::AsCell>> {
+        proc_space(pid)
+    }
+}
+
 /// The process of the calling thread, with **no lock** (OSP5 item 3): the hart's publication when it answers (`current_pid`), else the thread's own
 /// record (`thread::user_binding`: the process its last return to user mode ran, which never changes for a thread; no lock at all since TTB1: the thread's own record through the hart). `None`:
 /// a kernel thread, or a user thread that has never returned to user mode (it has made no call and taken no fault). Like `current_pid`, it still
@@ -564,15 +583,15 @@ pub(crate) static REPORTED_FAIL: core::sync::atomic::AtomicU32 =
 /// J2). A destroyed object's credits are already in (LGS3: credited at once). The kernel bytes exclude the page-index leaves of the VMOs that are alive (T249: each VMO's
 /// index is charged to its job while it lives; the tests count the surviving VMOs themselves), so a leaf charge that outlives its VMO shows.
 pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
-    // (`any_state`: as `process_count`)
-    any_state(|s| {
+    // (OMM4, M48: no `OBJ0`: each family under its own lock, the root job's object from its published copy, the ledger's own counters)
+    {
         // (the memory locks before the job ledger's: the lock order)
         let mut index = 0u64;
         crate::vmofam::each_family(|v| {
             index = index.saturating_add(v.index_bytes_of_job(JobId::ROOT))
         });
         // (JBO1: the root job's one object is the kernel's for good, charged to the root at boot: not a leak, so not counted)
-        let (root_objects, root_bytes) = if s.root_job.is_some() {
+        let (root_objects, root_bytes) = if root_job().is_some() {
             (1, ipc::OBJECT_BYTES)
         } else {
             (0, 0)
@@ -590,7 +609,7 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
                 .saturating_sub(index)
                 .saturating_sub(root_bytes),
         )
-    })
+    }
 }
 
 pub fn process_count() -> usize {
@@ -715,8 +734,9 @@ pub fn report_processes() {
 pub fn report_stall() {
     use core::fmt::Write as _;
     let mut lines: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    // (OMM1: the pagers' waits are read under each pager's `OBJ`, not under the state's)
+    lines.push(pagers::pager_describe());
     locked_state(|s| {
-        lines.push(s.pagers.describe());
         stall_waits(s, &mut lines);
         stall_threads(s, &mut lines);
     });
@@ -817,28 +837,27 @@ pub fn futex_sleepers() -> usize {
     futex_table().len()
 }
 
-/// Threads waiting for a pager and pager objects still holding the kernel's end of their request channel (for leak checks, PG1): what the check
-/// counted before OSP5 item 4 moved the ends from the state's map into the objects (an end is held until its object's destruction, so a leaked pager
-/// object, or one whose destruction never closed its end, is seen whether or not its pager has died). A walk of the live objects: a leak check's.
-/// Returned by part: `(threads waiting for a pager, live pager objects holding the kernel's end, pagers in the pager table)`. A failing leak check
-/// prints the three and the table's text, so a leftover names what it is (a wait not cancelled, an object not destroyed, or a table entry not removed).
+/// Threads waiting for a pager and pager objects still holding the kernel's end of their request channel (for leak checks, PG1): an end is held until its
+/// object's destruction, so a leaked pager object, or one whose destruction never closed its end, is seen whether or not its pager has died. A walk of the
+/// live objects: a leak check's. Returned by part: `(threads waiting for a pager, live pager objects holding the kernel's end, pagers listed under their
+/// jobs)` (OMM1: the jobs' lists replaced the pager table). A failing leak check prints the three and the pagers' waits as text, so a leftover names what it
+/// is (a wait not cancelled, an object not destroyed, or a pager not unlisted).
 pub fn pager_leftover_parts() -> ((usize, usize, usize), alloc::string::String) {
-    locked_state(|s| {
-        let ends = s
-            .objs()
+    let ends = locked_state(|s| {
+        s.objs()
             .live_ids()
             .iter()
             .filter(|&&o| ipc::pager_end(&s.objs(), o).is_some())
-            .count();
-        let parts = (s.pagers.waits(), ends, s.pagers.count());
-        // (the pager table as text, `thread:pager/vmo/page` with `err` or `ok` once a wait has its result: read in the same section, and only when something is left)
-        let text = if parts == (0, 0, 0) {
-            alloc::string::String::new()
-        } else {
-            s.pagers.describe()
-        };
-        (parts, text)
-    })
+            .count()
+    });
+    let (waits, listed) = pagers::pager_leftovers();
+    let parts = (waits, ends, listed);
+    let text = if parts == (0, 0, 0) {
+        alloc::string::String::new()
+    } else {
+        pagers::pager_describe()
+    };
+    (parts, text)
 }
 
 /// The leak oracle of the dying lists (ORG1, `debug_stat` 326 and 366): `(references owed, shells outstanding)` over every call's list. Both are 0 at rest.
@@ -882,6 +901,7 @@ mod htlocks;
 mod kobjects;
 mod lifecycle;
 mod loader;
+pub(crate) mod pagers;
 mod syslib;
 pub mod timers;
 mod trap;

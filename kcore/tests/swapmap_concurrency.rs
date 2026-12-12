@@ -89,3 +89,48 @@ fn shuttle_last_free_against_a_reader() {
     );
     shuttle::check_random(last_free_against_a_reader, 50000);
 }
+
+/// OMM1 (the re-review's finding 2): attaches and deaths are no longer serialised by a caller. Two attaches of one number race beside the death of
+/// another area: at most one succeeds, a place reserved and given back is vacant again, and the map stays whole (no two places of one number, the
+/// commit's share of the slots counted once).
+fn attaches_of_one_number_race() {
+    let m = Arc::new(SwapMap::new(Box::new(HostStore::default())));
+    assert_eq!(m.attach(2, 64, None), Attached::Ok);
+    let ts: Vec<_> = (0..2)
+        .map(|_| {
+            let m = m.clone();
+            thread::spawn(move || m.attach(1, 64, None))
+        })
+        .collect();
+    let k = {
+        let m = m.clone();
+        thread::spawn(move || m.kill(2))
+    };
+    let oks = ts
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .filter(|r| *r == Attached::Ok)
+        .count();
+    assert!(k.join().unwrap().is_some());
+    assert!(oks <= 1, "two attaches of one number both succeeded");
+    assert_eq!(m.is_area(1), oks == 1);
+    if oks == 1 {
+        assert!(m.kill(1).is_some());
+    }
+    assert!(m.kill(1).is_none(), "one place of the number, killed once");
+    m.audit().unwrap();
+    // (every place is vacant again: eight attaches of new numbers succeed)
+    for n in 10..18 {
+        assert_eq!(
+            m.attach(n, 64, None),
+            Attached::Ok,
+            "a place was left reserved"
+        );
+    }
+}
+
+#[test]
+fn shuttle_attaches_of_one_number_race() {
+    shuttle::check_random(attaches_of_one_number_race, 20000);
+    shuttle::check_pct(attaches_of_one_number_race, 20000, 3);
+}
