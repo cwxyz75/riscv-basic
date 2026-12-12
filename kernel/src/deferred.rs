@@ -427,7 +427,7 @@ fn worker_main(i: usize) {
         w.since.store(0, Ordering::Release);
         let mut batch = w.q.take_all();
         while batch.run_next().is_some() {
-            w.ran.fetch_add(1, Ordering::Relaxed);
+            w.ran.fetch_add(1, Ordering::Release);
             kick_owed();
             // (a batch left unfinished is waiting too: timed from here, so the bound sees a worker that a thread preempts in the middle of its work)
             if !w.q.is_empty() {
