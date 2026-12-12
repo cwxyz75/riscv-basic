@@ -94,6 +94,12 @@ def scan_readers():
     return md_readers(sources, [p for p in files if p.endswith(".md")])
 
 
+def push_paths(readers):
+    """The `paths` filter of ci.yml's push trigger (GitHub applies them in order, the last match wins): everything, less the
+    documentation of `md_candidate`, plus the Markdown that code reads."""
+    return ["**", "!docs/**/*.md", "!work/**/*.md", "!*.md", "!home/*.md"] + sorted(readers)
+
+
 def docs_only(paths, readers):
     """True when the (non-empty) list of changed paths is documentation only."""
     return bool(paths) and all(md_candidate(p) and p not in readers for p in paths)
