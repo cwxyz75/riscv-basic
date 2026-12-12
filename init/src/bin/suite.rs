@@ -1800,12 +1800,15 @@ fn the_process_backstop_is_exact_with_stock_on_other_harts() -> Outcome {
 
 /// OLF1 (P5): a `thread_spawn` into a process whose only thread is ending is refused BAD_STATE or the thread is counted and runs. The child's only thread waits for
 /// this thread's word, so every round first makes a spawn that must be counted (the child is alive), then lets the child go and spawns against its end until a
-/// refusal. No panic (a thread started for no process), and no thread left in a torn-down process (the job's thread count settles at 0).
+/// refusal. No panic (a thread started for no process), and no thread left in a torn-down process (the job's thread count settles at 0). Some spawns after the
+/// word must be counted too, or the child was always over first and nothing raced.
 fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
     const ROUNDS: u64 = 200;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    let (mut accepted, mut refused) = (0u64, 0u64);
+    // (a failure before a round's word leaves its child waiting for ever)
+    let _guard = KillOnDrop(j);
+    let (mut accepted, mut racing, mut refused) = (0u64, 0u64, 0u64);
     for round in 0..ROUNDS {
         let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 160, j)?;
         let rec = rt::SpawnArgs {
@@ -1831,7 +1834,7 @@ fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
         let mut over = false;
         for _ in 0..64 {
             match st(sys::thread_spawn(p, &rec)) {
-                Some(S::Ok) => accepted += 1,
+                Some(S::Ok) => racing += 1,
                 Some(S::BadState) => {
                     over = true;
                     break;
@@ -1852,7 +1855,15 @@ fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
                 nap(round % 3)?;
             }
         }
-        ensure!(over, "round {round}: no spawn was refused");
+        if !over {
+            // (each spawn met its predecessor's exit, 64 times over: once none is left, the next must be refused)
+            job_settled(j, R::Threads, 0)?;
+            ensure_eq!(
+                st(sys::thread_spawn(p, &rec)),
+                Some(S::BadState),
+                "round {round}: a spawn into a process with no thread left"
+            );
+        }
         refused += 1;
         wait_ended(p, 5000)?;
         sys::handle_close(m);
@@ -1865,7 +1876,11 @@ fn a_spawn_racing_the_last_thread_exit_is_refused_or_counted() -> Outcome {
             );
         }
     }
-    println!("a_spawn_racing_the_last_thread_exit_is_refused_or_counted: {accepted} spawns counted, {refused} rounds ended in a refusal");
+    println!("a_spawn_racing_the_last_thread_exit_is_refused_or_counted: {accepted} spawns counted before the word and {racing} after it, {refused} rounds ended in a refusal");
+    ensure!(
+        racing > 0,
+        "no spawn was counted after the word: nothing raced"
+    );
     job_settled(j, R::Threads, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
