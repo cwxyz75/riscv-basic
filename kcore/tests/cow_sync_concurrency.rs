@@ -157,7 +157,7 @@ mod real {
             }
             if sync == Sync::Own {
                 let f = &mut *w.fam.lock().unwrap();
-                f.vmos.copy_sync_end(&mut f.mm);
+                while f.vmos.copy_sync_end(&mut f.mm) {}
             }
         }
         check(w, page);

@@ -3,7 +3,7 @@
 //! space are noted (`FrameDb::note_mapping`), then each frame is asked whether they are all it has (`FrameDb::take_held`).
 mod common;
 use common::FakeMem;
-use kcore::aspace::{Access, AddressSpace, ChildMode, Vmos};
+use kcore::aspace::{Access, AddressSpace, ChildMode, Vmos, MERGED_HELD_SLICE};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs};
 use kcore::pagetable::{PageTable, Perms};
@@ -122,10 +122,51 @@ fn a_merge_keeps_a_frame_a_stale_mapping_still_names() {
     let _walk = vmos.copy_sync_begin(0).unwrap();
     assert_eq!(stale.unmap_vmo_pages(&mut mm, src, 0, 4), 1);
     assert_eq!(mm.db.refs(shared), Some(1), "the store's alone");
-    vmos.copy_sync_end(&mut mm);
+    assert!(!vmos.copy_sync_end(&mut mm), "nothing left");
     assert_eq!(mm.db.refs(shared), None, "freed when the walk ends");
     assert_eq!(vmos.totals().frames, 1);
     stale
+        .unmap_region(&mut mm, &mut vmos, &mut jobs, BASE)
+        .unwrap();
+    vmos.release(&mut mm, &mut jobs, src).unwrap();
+}
+
+/// What merges kept goes back a slice a call (KW1), the walk staying under way until none is left; a frame no mapping names any more is kept
+/// too while a copy is pending (it may not be flushed yet), and each is uncounted once.
+#[test]
+fn the_frames_a_merge_kept_go_back_in_slices() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 1000),
+        mem: FakeMem::default(),
+    };
+    let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
+    let n = MERGED_HELD_SLICE as u64 + 16;
+    let src = vmos.create(&mut jobs, n);
+    for p in 0..n {
+        vmos.write(&mut mm, &mut jobs, src, p * 4096, &[1]).unwrap();
+    }
+    vmos.reserve_n(2).unwrap();
+    let child = vmos
+        .child_prepare_as(&mut jobs, src, 0, n, JobId::ROOT, ChildMode::Snapshot, true)
+        .unwrap();
+    vmos.child_attach(&mut jobs, child, src, 0, n, ChildMode::Snapshot);
+    // (a mapper, so that the copies are logged; it maps nothing yet, so no frame has a reference but the node's)
+    let mut other = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    other.map_region(&mut vmos, BASE, n, src, 0, rw()).unwrap();
+    for p in 0..n {
+        vmos.write(&mut mm, &mut jobs, src, p * 4096, &[2]).unwrap();
+    }
+    vmos.release(&mut mm, &mut jobs, child).unwrap();
+    assert_eq!(vmos.totals().frames, 2 * n, "the source's and the kept");
+    while vmos.copy_log_len() > 1 {
+        vmos.take_copy_of(0).unwrap();
+    }
+    let _walk = vmos.copy_sync_begin(0).unwrap();
+    assert!(vmos.copy_sync_end(&mut mm), "a slice, and more to do");
+    assert_eq!(vmos.totals().frames, n + 16);
+    assert!(!vmos.copy_sync_end(&mut mm), "the rest");
+    assert_eq!(vmos.totals().frames, n);
+    other
         .unmap_region(&mut mm, &mut vmos, &mut jobs, BASE)
         .unwrap();
     vmos.release(&mut mm, &mut jobs, src).unwrap();

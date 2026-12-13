@@ -1472,6 +1472,9 @@ impl Noted {
     }
 }
 
+/// How many of the frames merges held back one `copy_sync_end` gives back (KW1).
+pub const MERGED_HELD_SLICE: usize = 64;
+
 /// What a store keeps that few families ever need, in one box so that the store's record holds one word (KT13): the stranger looks under way, a list
 /// that grows with the calls that are making a check (OD292), and the frames merges hold back. Nothing is held when both are empty.
 #[derive(Debug, Default)]
@@ -5042,7 +5045,7 @@ impl Vmos {
     ) -> bool {
         let q = pg.checked_sub(off_c).filter(|&q| q < c_inherit);
         let mut transferred = false;
-        let Some(hold) = self.merge_holds_back(mm, c, q, entry) else {
+        let Some(hold) = self.merge_holds_back(c, q, entry) else {
             return false;
         };
         match q {
@@ -5087,25 +5090,19 @@ impl Vmos {
         true
     }
 
-    /// Whether the frame a merge is about to drop (child `c` has its own at `q`, or cannot see the page) is to be held back (T349, TLB2): a mapping
-    /// still names it and the invalidation of a copy is pending, so freed now it would be the mapping's alone, and the walk that takes the mapping
-    /// away would free it before its shootdown. The room is made here, before anything changes; `None`: there is none.
+    /// Whether the frame a merge is about to drop (child `c` has its own at `q`, or cannot see the page) is to be held back (T349, TLB2): while the
+    /// invalidation of a copy is pending a mapping may still name it, or one just taken away may not be flushed yet, so it is not freed before every
+    /// copy walk has ended. The room is made here, before anything changes; `None`: there is none.
     #[inline(never)]
-    fn merge_holds_back<M: PhysMem>(
-        &mut self,
-        mm: &Mm<M>,
-        c: u64,
-        q: Option<u64>,
-        entry: Entry,
-    ) -> Option<bool> {
-        let Entry::Frame(pfn) = entry else {
+    fn merge_holds_back(&mut self, c: u64, q: Option<u64>, entry: Entry) -> Option<bool> {
+        let Entry::Frame(_) = entry else {
             return Some(false);
         };
         let dropped = q.is_none_or(|q| {
             self.vmo(c)
                 .is_some_and(|cv| cv.committed.entry(q) != Entry::None)
         });
-        let hold = dropped && self.copies_pending() && mm.db.refs(pfn).is_some_and(|n| n > 1);
+        let hold = dropped && self.copies_pending();
         (!hold || self.merged_held_room()).then_some(hold)
     }
 
@@ -5404,21 +5401,35 @@ impl Vmos {
     }
 
     /// The end of a walk `copy_sync_begin` began, its last visit done (`WalkEnd::Copy`'s last section): the family is no longer being synced by it.
-    /// With no copy pending any more, what the merges kept for one (`merged_held`) goes back: every mapping of an old page has been replaced and shot
-    /// down, but for a dying space's, whose teardown drops the last reference.
-    pub fn copy_sync_end<M: PhysMem>(&mut self, mm: &mut Mm<M>) {
+    /// The last walk with no copy left pending first gives back what the merges kept for one (`merged_held`), [`MERGED_HELD_SLICE`] frames a call
+    /// (KW1): **`true`: not done, call again** in a section of its own (the walk stays under way, so what a merge drops meanwhile is kept too).
+    pub fn copy_sync_end<M: PhysMem>(&mut self, mm: &mut Mm<M>) -> bool {
         debug_assert!(self.syncing() > 0, "a copy walk ends that began");
+        if self.copy_log.is_empty() && self.syncing() == 1 && self.merged_free_slice(mm) {
+            return true;
+        }
         if self.syncing() > 0 {
             self.copy_state = self.copy_state.saturating_sub(1 << SYNCING_SHIFT);
         }
-        if !self.copies_pending() {
-            if let Some(l) = self.stranger_looks.as_mut() {
-                let held = core::mem::take(&mut l.merged_held);
-                self.detached = self.detached.saturating_sub(held.len() as u64);
-                self.range_free(mm, &held);
-                self.drop_looks_if_empty();
-            }
+        false
+    }
+
+    /// Give back a slice of the frames the merges kept; `true` when some are left.
+    #[inline(never)]
+    fn merged_free_slice<M: PhysMem>(&mut self, mm: &mut Mm<M>) -> bool {
+        let Some(l) = self.stranger_looks.as_mut() else {
+            return false;
+        };
+        let mut held = core::mem::take(&mut l.merged_held);
+        let from = held.len().saturating_sub(MERGED_HELD_SLICE);
+        self.range_free(mm, held.get(from..).unwrap_or_default());
+        held.truncate(from);
+        let left = !held.is_empty();
+        if let Some(l) = self.stranger_looks.as_mut().filter(|_| left) {
+            l.merged_held = held;
         }
+        self.drop_looks_if_empty();
+        left
     }
 
     /// Is a copy invalidation pending in this family: an entry in the log, or one taken whose walk is under way (a space it has not reached may
@@ -8533,18 +8544,24 @@ impl<F: PageTableFormat> AddressSpace<F> {
         gone: &mut Gone,
     ) -> (bool, u64) {
         let budget = ptes;
+        // (the family of the region cleared last: its lock is the one the section holds)
+        let mut held: Option<(u64, u32)> = None;
         loop {
-            let Some(s) = self
+            let Some((s, fam)) = self
                 .regions
                 .range(start..end)
                 .find(|(_, r)| r.dying)
-                .map(|(&s, _)| s)
+                .map(|(&s, r)| (s, (r.fam, Vmos::tag_of(r.vmo))))
             else {
                 return (true, budget.saturating_sub(ptes));
             };
-            if ptes == 0 || scan == 0 || gone.is_full() {
+            // (TLB2: a step with translations to flush does not move on to another family, which would let the last one's lock go before the
+            // shootdown: under it nothing of that family, a merge or a copy walk's end, frees a frame a hart may still cache)
+            let moves = ptes != budget && held.is_some_and(|h| h != fam);
+            if ptes == 0 || scan == 0 || gone.is_full() || moves {
                 return (false, budget.saturating_sub(ptes));
             }
+            held = Some(fam);
             self.clear_front(mem, s, &mut ptes, &mut scan, gone);
         }
     }

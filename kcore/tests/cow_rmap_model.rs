@@ -2058,7 +2058,7 @@ impl L {
             }
             // (a walk `copy_sync_begin` began ends: Steal's walks of taken entries were never begun so)
             if !self.loggers[t as usize].stolen_walk {
-                self.w.vmos.copy_sync_end(&mut self.w.mm);
+                while self.w.vmos.copy_sync_end(&mut self.w.mm) {}
             }
             return Ok(());
         }
@@ -2308,7 +2308,7 @@ fn no_takeover_of_a_frame_while_the_copy_that_replaced_it_is_being_walked() {
             sp.a.unmap_vmo_pages(mm, v.node, first, count);
         }
     }
-    w.vmos.copy_sync_end(&mut w.mm);
+    while w.vmos.copy_sync_end(&mut w.mm) {}
     assert!(
         !w.vmos.has_copies_of(1),
         "thread 1 synced its own; thread 2's copy, if any, is its own to sync"
