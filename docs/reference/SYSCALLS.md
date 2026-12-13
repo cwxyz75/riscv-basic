@@ -722,7 +722,7 @@ Rights: SET_NAME (generic, bit 10; in the default rights of every kind it names)
 Blocks the calling thread until `signals(handle) & mask != 0` or the clock reaches
 `deadline` (absolute nanoseconds, as `clock_get` counts; `0` means "do not wait", `u64::MAX`
 "forever"). The result `observed` is the signal word when the call returned (also on
-TIMED_OUT). NO_MEMORY (nothing changed) when the kernel cannot make the thread's wait record (its admission as an observer: the room of the record and of an answer for it), which it needs before the thread can sleep; `port_wait`, `port_wait_many` and `channel_call` can report it for the same reason, before anything is sent.
+TIMED_OUT), but for a wait that a signal ended while the thread slept, which answers the word that ended it (below). NO_MEMORY (nothing changed) when the kernel cannot make the thread's wait record (its admission as an observer: the room of the record and of an answer for it), which it needs before the thread can sleep; `port_wait`, `port_wait_many` and `channel_call` can report it for the same reason, before anything is sent.
 Rights: WAIT on `handle`. Blocking: until a signal in `mask` is set, the deadline, or the
 process is killed.
 Effects: none (waiting changes no signal).
@@ -730,11 +730,18 @@ Errors, in order: BAD_HANDLE (also if the handle stops naming anything while wai
 ACCESS_DENIED (no WAIT right); INVALID_ARGS (`mask` is 0 or has
 a bit that is not a signal); TIMED_OUT (the deadline arrived first, or `deadline` was 0 and
 nothing in `mask` was set). A wait that a signal ended is OK, with the word that ended it as `observed`, even if another thread cleared the
-signal before this one returned (an `interrupt_ack` by a second waiter, say). A condition that already holds returns OK at once, even with
+signal before this one returned (an `interrupt_ack` by a second waiter, say, or an `event_signal` that raises a bit and clears it at once): the
+change that sets a signal in `mask` takes every thread then waiting for it off the object's list and records for each the word it saw, in one
+step. **Whatever takes a waiter off the list first decides**: a signal first, then the handle closed or replaced, the deadline passing or a
+`thread_interrupt` before the thread runs, is OK (the interrupt stays pending for the next blocking call); a handle removed first is BAD_HANDLE,
+and a signal raised after that is not this wait's. A wake of any other kind records nothing: the thread looks at the signal as it is then, and
+goes back to sleep if nothing in `mask` is set. A thread that `thread_suspend` stops during the wait may be off the list while it is stopped: a
+signal raised and cleared entirely within the stop may or may not end the wait. A condition that already holds returns OK at once, even with
 `deadline` 0. Only the signals in `mask` end a wait: to stop waiting for a message when the
 peer dies, include PEER_CLOSED (`READABLE | PEER_CLOSED`).
 Invariants: C3 (no lost wakeup: the check and the sleep are one atomic step), C3b (the wait is an observer on the object's list, registered in the section that checks; it is woken, by id, after the section that satisfies it, and only by it: a signal of another object, the close of another handle and a message for another caller do not wake it).
-Tests: `wait_*` in `init`, `closing_many_handles_wakes_no_bystander`, `closing_another_handle_wakes_nobody`.
+Tests: `wait_*` in `init`, `closing_many_handles_wakes_no_bystander`, `closing_another_handle_wakes_nobody`,
+`a_signal_that_woke_waiters_is_theirs_though_cleared`; host `kcore/tests/observer_model.rs`.
 
 ### channel_call(channel, args) -> status, nbytes, nhandles
 

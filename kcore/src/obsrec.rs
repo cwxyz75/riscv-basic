@@ -1,7 +1,10 @@
 //! The observer records (OSP4 phase 2, SCHED-SMP-SPEC amendment of 2026-12-04 (b)): one per admitted thread, in a table of **fixed capacity** that lives
 //! in a registry's [`crate::object::Shared`], so a call reaches them with a shared reference. Each field is an atomic: a record is read and written only by
 //! the holder of the lock of the object whose list it is on (or, for a record on no list, by its own thread's admission and registration, under the
-//! registry's owner), so the atomics need no ordering stronger than `Relaxed` of their own; the lock that is held orders them.
+//! registry's owner), so the atomics need no ordering stronger than `Relaxed` of their own; the lock that is held orders them. The one exception is a
+//! waiter's look at its own record after it was woken, with no lock (`View::forget` of a record that reads unregistered, then the matched word): `on`
+//! is stored with `Release`, and a look with no lock that reads a record unregistered makes an `Acquire` fence ([`RecArena::unlisted_fence`]), so it
+//! shows the word the match wrote before it unlinked the record (OLF5). The walks under a lock need no ordering of their own.
 //!
 //! The capacity is set when the table is made (the kernel: the thread backstop, at boot, before the table is shared; the host tests: a small default,
 //! grown while the registry is its only owner). A record is handed out at a thread's admission and given back at its retirement.
@@ -9,7 +12,10 @@
 use crate::object::ObjId;
 use crate::observe::{ObsKind, Tid, Via};
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    fence, AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 /// No record (the end of a list or a chain).
 pub const NIL: u32 = u32::MAX;
@@ -86,6 +92,9 @@ struct Cell {
     cnext: AtomicU32,
     /// A wake of this record found no room in a caller's answer (`Shared::take_owed`).
     owed: AtomicBool,
+    /// The signal word that matched the record's `Mask` and removed it (OLF5; 0: none). Written by the mutation that unlinks the record, under the
+    /// object's lock, before it unlinks it; cleared at registration; taken by the record's own thread when its wait ends.
+    matched: AtomicU32,
     /// The next free record while this one is on the free stack ([`RecArena::pop_free`]; meaningless otherwise).
     free_next: AtomicU32,
 }
@@ -105,6 +114,7 @@ impl Cell {
             prev: AtomicU32::new(NIL),
             cnext: AtomicU32::new(NIL),
             owed: AtomicBool::new(false),
+            matched: AtomicU32::new(0),
             free_next: AtomicU32::new(NIL),
         }
     }
@@ -323,7 +333,35 @@ impl RecArena {
             c.via_table.store(on.via.table, Relaxed);
             c.via_handle.store(on.via.handle, Relaxed);
         }
-        c.on.store(on.is_some(), Relaxed);
+        c.on.store(on.is_some(), Release);
+    }
+
+    /// A look with no lock read a record as unregistered: what the unlinker wrote before it unlinked it is visible after this (OLF5).
+    pub fn unlisted_fence() {
+        fence(Acquire);
+    }
+
+    /// Write the word record `i` was matched with (OLF5; `View::settle`'s evaluation, under the object's lock, before it unlinks the record). 0
+    /// clears it.
+    pub fn set_matched(&self, i: u32, word: u32) {
+        if let Some(c) = self.cell(i as usize) {
+            c.matched.store(word, Release);
+        }
+    }
+
+    /// The word record `i` was matched with and nobody has taken (0: none).
+    pub fn matched(&self, i: u32) -> u32 {
+        self.cell(i as usize).map_or(0, |c| c.matched.load(Acquire))
+    }
+
+    /// [`RecArena::matched`], taken: the record has none afterwards.
+    pub fn take_matched(&self, i: u32) -> u32 {
+        // (a look first: the usual wait has none, and pays no write)
+        let word = self.matched(i);
+        if word != 0 {
+            self.set_matched(i, 0);
+        }
+        word
     }
 
     /// The thread of record `i`.
@@ -382,6 +420,7 @@ impl RecArena {
             if self.is_owed(i) {
                 a.set_owed(i);
             }
+            a.set_matched(i, self.matched(i));
         }
         a.rebuild_free();
         a

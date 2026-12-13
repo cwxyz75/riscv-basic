@@ -22317,6 +22317,124 @@ fn closing_another_handle_wakes_nobody() -> Outcome {
     Ok(())
 }
 
+static PULSE_WAITING: AtomicU32 = AtomicU32::new(0);
+static PULSE_OK: AtomicU32 = AtomicU32::new(0);
+static PULSE_UP: AtomicU32 = AtomicU32::new(0);
+static PULSE_STOP: AtomicU32 = AtomicU32::new(0);
+/// The status and the signals of a waiter that did not return OK with the bit.
+static PULSE_BAD: AtomicU64 = AtomicU64::new(0);
+const PULSE_BIT: u32 = 1 << 24;
+
+/// `arg` is an event handle: wait for the bit and record what the wait said.
+extern "C" fn pulse_waiter(arg: usize) -> ! {
+    PULSE_WAITING.fetch_add(1, Ordering::SeqCst);
+    let r = sys::object_wait(arg as u64, PULSE_BIT, sys::clock_get() + 3000);
+    if r.status == 0 && r.a1 as u32 & PULSE_BIT != 0 {
+        PULSE_OK.fetch_add(1, Ordering::SeqCst);
+    } else {
+        PULSE_BAD.store(
+            (u64::from(r.status as u32) << 32) | u64::from(r.a1 as u32),
+            Ordering::SeqCst,
+        );
+    }
+    sys::thread_exit(0)
+}
+
+/// [`pulse_waiter`] after a first wait that times out: that wait admits the thread as an observer, so the measured one sleeps on the quiet path (a
+/// thread's first blocking wait runs on the full path).
+extern "C" fn pulse_waiter_again(arg: usize) -> ! {
+    let _ = sys::object_wait(arg as u64, PULSE_BIT << 1, sys::clock_get() + 1);
+    pulse_waiter(arg)
+}
+
+/// Holds a hart until told to stop (2 s at the most).
+extern "C" fn pulse_holder(_: usize) -> ! {
+    PULSE_UP.fetch_add(1, Ordering::SeqCst);
+    let until = sys::clock_ns() + 2_000_000_000;
+    while PULSE_STOP.load(Ordering::SeqCst) == 0 && sys::clock_ns() < until {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// OLF5 (SYSCALLS.md `object_wait`): a wait that a signal ended is OK with the word that ended it, though the signal was cleared before the waiter ran.
+/// Four threads wait on one event, two on the full path and two on the quiet one; it is signalled and at once cleared while they cannot run (they are
+/// below this thread and below a thread that holds each other hart), so every one of them finds a clear signal when it does run.
+fn a_signal_that_woke_waiters_is_theirs_though_cleared() -> Outcome {
+    const WAITERS: u32 = 4;
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let others = hart_count(res).saturating_sub(1) as usize;
+    let mine = ok(sys::thread_sched(0), "the THREAD topic")?.a1 as u32 & 0xff;
+    ensure!(
+        mine > 2,
+        "the suite runs above the two lowest priorities (it runs at {mine})"
+    );
+    for c in [&PULSE_WAITING, &PULSE_OK, &PULSE_UP, &PULSE_STOP] {
+        c.store(0, Ordering::SeqCst);
+    }
+    PULSE_BAD.store(0, Ordering::SeqCst);
+    let ev = event()?;
+    let spawn =
+        |entry: extern "C" fn(usize) -> !, priority: u32, arg: u64| -> Result<u64, Detail> {
+            let rec = rt::SpawnArgs {
+                entry: entry as *const () as usize as u64,
+                flags: rt::abi::spawn::CALLER_STACK,
+                sp: own_stack()?,
+                arg,
+                priority,
+                ..rt::SpawnArgs::default()
+            };
+            Ok(ok(sys::thread_spawn(me()?, &rec), "thread_spawn")?.a1 as u64)
+        };
+    let mut threads = Vec::new();
+    for i in 0..WAITERS {
+        let entry: extern "C" fn(usize) -> ! = if i % 2 == 0 {
+            pulse_waiter
+        } else {
+            pulse_waiter_again
+        };
+        threads.push(spawn(entry, mine - 2, ev)?);
+    }
+    let until = sys::clock_get() + 5_000;
+    while PULSE_WAITING.load(Ordering::SeqCst) < WAITERS && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    nap_ticks(5); // they block
+    for _ in 0..others {
+        threads.push(spawn(pulse_holder, mine - 1, 0)?);
+    }
+    // (this thread does not sleep from here to the clear: it keeps its hart)
+    let until = sys::clock_get() + 1_000;
+    while (PULSE_UP.load(Ordering::SeqCst) as usize) < others && sys::clock_get() < until {
+        core::hint::spin_loop();
+    }
+    let held = PULSE_UP.load(Ordering::SeqCst) as usize == others;
+    let set = st(sys::event_signal(ev, 0, PULSE_BIT));
+    let cleared = st(sys::event_signal(ev, PULSE_BIT, 0));
+    PULSE_STOP.store(1, Ordering::SeqCst);
+    for &t in &threads {
+        let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+        ensure_eq!(st(r), Some(S::Ok), "a thread of the test ended");
+        sys::handle_close(t);
+    }
+    sys::handle_close(ev);
+    ensure!(held, "a thread did not get each other hart");
+    ensure_eq!(
+        (set, cleared),
+        (Some(S::Ok), Some(S::Ok)),
+        "signal, then clear"
+    );
+    let bad = PULSE_BAD.load(Ordering::SeqCst);
+    ensure!(
+        PULSE_OK.load(Ordering::SeqCst) == WAITERS,
+        "{} of {WAITERS} waiters returned OK with the bit; one returned status {} observed {:#x}",
+        PULSE_OK.load(Ordering::SeqCst),
+        (bad >> 32) as u32 as i32,
+        bad as u32
+    );
+    Ok(())
+}
+
 const REPLY_CALLERS: usize = 16;
 static CALL_END: AtomicU64 = AtomicU64::new(0);
 static CALL_REPLIED: [AtomicU32; REPLY_CALLERS] = [const { AtomicU32::new(0) }; REPLY_CALLERS];
@@ -42344,12 +42462,9 @@ static MV_SPIN_STOP: AtomicU32 = AtomicU32::new(0);
 extern "C" fn mv_acker(_: usize) -> ! {
     let irq = MV_IRQ.load(Ordering::SeqCst);
     while MV_STOP.load(Ordering::SeqCst) == 0 {
-        let done = MV_DONE.load(Ordering::SeqCst);
+        // (a match is the waiter's to keep (OLF5), so an acknowledgement by another thread takes no wake away: a timeout is a loss)
         let r = sys::object_wait(irq, sig::INTERRUPT, sys::clock_get() + 3000);
         if st(r) != Some(S::Ok) {
-            if st(r) == Some(S::TimedOut) && MV_DONE.load(Ordering::SeqCst) != done {
-                continue;
-            }
             if MV_STOP.load(Ordering::SeqCst) == 0 {
                 MV_LOST.store(1, Ordering::SeqCst);
             }
@@ -51843,6 +51958,10 @@ pub fn app_main() -> i32 {
         (
             "closing_another_handle_wakes_nobody",
             closing_another_handle_wakes_nobody,
+        ),
+        (
+            "a_signal_that_woke_waiters_is_theirs_though_cleared",
+            a_signal_that_woke_waiters_is_theirs_though_cleared,
         ),
         (
             "a_reply_wakes_only_its_caller",

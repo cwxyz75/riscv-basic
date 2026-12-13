@@ -19,6 +19,9 @@ std-cells = []
 # kick is never made, the lift's reset is a plain store, a helper is refused while the worker runs an item
 # ORG2's negative controls (each must fail its test): the observer free stack's head without its tag (`observer_concurrency`, shuttle), ...
 fault-obs-stack-no-tag = []
+# OLF5's negative control: a mutation that matches a waiter's mask records no word, so a waiter whose signal was cleared before it ran looks, finds it
+# clear and sleeps again: `observer_model` must fail.
+fault-wait-no-latch = []
 # ... and the port bind's check of the key in a take of its own before the one that makes the binding (`port_concurrency`, shuttle).
 fault-bind-check-apart = []
 fault-deferred-look-first = []
