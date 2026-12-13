@@ -9,7 +9,7 @@
 //!   takes the whole queue, runs the items in the order they were queued, and puts an item that answers `More` back.
 //! * **A kick without loss.** A queue wakes the worker at once when no lock is held; when one is (the wake takes the scheduler's locks, which come after
 //!   every lock a queue can be made under), the kind's bit is set in this hart's `kicks` word, and [`kick_owed`] makes the wake at the next point where no lock
-//!   is held: the end of the outermost object-lock section (`bkl::unlock`), the end of an external interrupt's handling (`trap.rs`) and the worker's own windows.
+//!   is held: the end of an external interrupt's handling (`trap.rs`) and the worker's own windows.
 //!   The worker looks at its queue **after** it prepares to sleep (`thread::wait_prepared`), so a wake that arrives between the look and the sleep is not lost.
 //! * **A wait for the worker's completions** ([`Worker::wait_completion`]): the caller reads [`Worker::completions`] **before** it looks at what it waits for,
 //!   puts a node on the worker's list, and sleeps (prepare-first) until the count has moved or the node is woken. The caller lends the worker its priority

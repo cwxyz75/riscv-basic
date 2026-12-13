@@ -277,7 +277,7 @@ pub(crate) fn current_pid() -> Option<u64> {
 pub(crate) static USER_READY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// A safe point of the epoch domain (OSP3, OD319; OSP5): this hart holds the object lock and is inside no read section (a section is one lookup, and
+/// A safe point of the epoch domain (OSP3, OD319; OSP5): this hart is inside no read section (a section is one lookup, and
 /// ends in it). The slots and the blocks that are two epochs old are given back: a slot to this hart's cache of free slots (`kdomain`'s slot sink,
 /// [`slot_sink`]), so one slot is not handed out again while a reader that began before it was freed could still hold it. A destroyed object's slot
 /// was retired by its destruction (`SlotCells::retire_free`). Two loads when nothing waits.
@@ -519,7 +519,7 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
 }
 
 pub fn process_count() -> usize {
-    // (the shards' counts, with no lock; also read inside `wait_for_teardowns`'s condition, which runs with the big lock held, T308)
+    // (the shards' counts, with no lock; also read inside `wait_for_teardowns`'s condition, T308)
     shared().procs.len()
 }
 

@@ -272,7 +272,7 @@ pub struct PerHart {
     pub hot_ans: AnswerCell,
     /// The answer the external-interrupt path collects its wakes into (OSP5 item 4, `user::irq_fired`): made at boot with a fixed room (`user::fresh_state`)
     /// and never fitted again, so an interrupt allocates nothing (X8). Taken out for a fire and put back with what it collected; its wakes are made after the
-    /// interrupt's locks (`user::deliver_wakes` at the end of the object lock's section, or at once when none is held), which empty it.
+    /// interrupt's locks (`wake::deliver_irq_wakes`), which empty it.
     pub irq_ans: AnswerCell,
     /// The section a converted call collects its wakes, its removed-handle notes and its dying list in (ORG4: the calls that run with no `OBJ0`, `user::call`).
     /// The call takes it out at its start and puts it back at its end, on whatever hart it ends.

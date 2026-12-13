@@ -1147,11 +1147,7 @@ pub(super) fn suspended_now() -> bool {
         && with_own(|t| t.suspend().is_some_and(|s| s.active())).unwrap_or(false)
 }
 
-/// The takes of the object lock made inside `suspend_blocks` (`debug_stat` 357), which must be none (TTB3).
-pub(super) static SUSPEND_BLOCKS_OBJ0: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-
-/// The entries of `suspend_blocks` that found the thread's `stop_owed` flag set (`debug_stat` 359): the suite's positive control that the path counted by 357 ran.
+/// The entries of `suspend_blocks` that found the thread's `stop_owed` flag set (`debug_stat` 359): the suite's positive control that the raise path ran.
 pub(super) static SUSPEND_BLOCKS_FLAGGED: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 

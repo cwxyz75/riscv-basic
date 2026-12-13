@@ -1195,8 +1195,7 @@ fn map_finish(
 const MAP_ATTEMPTS: u32 = 8;
 
 /// `process_map_call`'s first part: the plan, and the arguments the final call is made with (an ANYWHERE mapping names its place). The handles resolved first
-/// (the target's space, or a clone's source and target, T335), with no lock (OMM3). (The negative control `fault-omm3-resolve-locked` runs this section under
-/// the object lock: `memory_calls_take_no_obj0` must then fail on `PROCESS_MAP`.)
+/// (the target's space, or a clone's source and target, T335), with no lock (OMM3).
 #[inline(never)]
 fn map_plan(
     cx: &mut super::call::CallCx,

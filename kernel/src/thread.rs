@@ -699,7 +699,7 @@ pub fn user_binding() -> Option<UserBinding> {
 /// The job accounting table.
 #[allow(clippy::expect_used)] // INVARIANT: set by `init` before any user thread exists
 pub fn job_sched() -> &'static kcore::jobsched::JobSchedTable {
-    // SAFETY: written once, by `init` (never again), so after that only shared references exist. The write is not before the other harts start: the other harts are already online and parked, but none of them calls `sched()` or `job_sched()` before it observes `SCHEDULER_READY` (stored with Release after both writes) or has entered the scheduler itself (`in_sched`): a parked hart's timer takes the light path, its IPI work uses only the lock, and every scheduler branch of the trap handler is gated on `scheduler_ready()`; no reader can see it
+    // SAFETY: written once, by `init` (never again), so after that only shared references exist. The write is not before the other harts start: the other harts are already online and parked, but none of them calls `sched()` or `job_sched()` before it observes `SCHEDULER_READY` (stored with Release after both writes) or has entered the scheduler itself (`in_sched`): a parked hart's timer takes the light path, its IPI handler touches no scheduler state, and every scheduler branch of the trap handler is gated on `scheduler_ready()`; no reader can see it
     // half-written (T242).
     unsafe {
         (*core::ptr::addr_of!(JOB_SCHED))
@@ -761,7 +761,7 @@ pub fn cpu_source() -> &'static dyn kcore::cpuclock::CpuSource {
 #[allow(clippy::expect_used)] // INVARIANT: SCHED is set by `init` before any other hart starts or any scheduler call is made
 fn sched() -> &'static KSched {
     // SAFETY: written once, by `init` (called once, from `kmain`), and never again; after that it is only read through a shared reference (`KSched` is internally locked). The
-    // write is not before the other harts start: the other harts are already online and parked, but none of them calls `sched()` or `job_sched()` before it observes `SCHEDULER_READY` (stored with Release after both writes) or has entered the scheduler itself (`in_sched`): a parked hart's timer takes the light path, its IPI work uses only the lock, and every scheduler branch of the trap handler is gated on `scheduler_ready()` (T242).
+    // write is not before the other harts start: the other harts are already online and parked, but none of them calls `sched()` or `job_sched()` before it observes `SCHEDULER_READY` (stored with Release after both writes) or has entered the scheduler itself (`in_sched`): a parked hart's timer takes the light path, its IPI handler touches no scheduler state, and every scheduler branch of the trap handler is gated on `scheduler_ready()` (T242).
     unsafe {
         (*core::ptr::addr_of!(SCHED))
             .as_ref()
@@ -2019,7 +2019,7 @@ fn reschedule() {
     // SAFETY: `old` and `new` point into boxed contexts that stay alive and in
     // place (threads are only reaped once exited and switched away from); the
     // switch saves this thread's state and resumes the other's, as `context_switch`
-    // documents. Interrupts are off, no lock is held (`switch_point` above checks it), and no
+    // documents. Interrupts are off, no lock is held (`switch_point` above checks it in debug builds), and no
     // reference to KERNEL is live.
     unsafe { crate::arch::switch(old, new) };
     // (LA1: the thread's path tag came back with it, onto whichever hart it runs on now, before anything takes a lock)
@@ -2107,7 +2107,7 @@ pub fn idle_interrupted() -> bool {
     sched().idle(hart()) == running_here()
 }
 
-/// Print what the scheduler knows (for `debug_stat` 132: `user::trap::debug_stat_call`, which also prints the user state its call holds).
+/// Print what the scheduler knows (for `debug_stat` 132: `user::trap::debug_stat_call`, which prints the user state too).
 /// Interrupts off (`sched()` requires it).
 #[cfg(debug_assertions)]
 pub(crate) fn dump_sched() {
@@ -3099,7 +3099,7 @@ pub fn wake_many_quiet(tids: &[Tid]) {
 
 /// `wake_many` by a thread that is about to block (a `channel_call` that queued its request, L24): each woken thread is placed on this hart with no IPI
 /// and runs here when the caller blocks. The section that queued the request set the hart's `wake_sync` flag, and the delivery that follows the section
-/// (`user::deliver_wakes`, after the object lock is let go, WOB2) calls this instead of `wake_many`; like it, it is made with the object lock **not** held (K4).
+/// (`user::call::wake_answer`, WOB2) calls this instead of `wake_many`; like it, it is made with no lock held (K4).
 pub fn wake_many_sync(tids: &[Tid]) {
     irq::off(|| {
         for &tid in tids {
@@ -3187,7 +3187,7 @@ pub fn wake_stat(which: u64) -> u64 {
         131 => crate::user::unknown_calls(),
         // (KT9: 1 when this kernel has the allocation-failure hooks, `debug_stat` 200 to 202)
         203 => u64::from(cfg!(feature = "fault-alloc")),
-        // (132, the T243 report, is answered by `user::trap::debug_stat_call` itself: it prints the user state its closure holds)
+        // (132, the T243 report, is answered by `user::trap::debug_stat_call` itself: it prints the user state too)
         // (T213 M2: sums over every hart of the counters a benchmark reads before and after: 209 reschedule IPIs received, 210 retentive suspends,
         // 211 `wfi` idles, 212 nanoseconds idle; 213 the idle policy a boot argument asked for: 0 normal, 1 `idle=nosuspend`, 2 `idle=spin`)
         209..=215 => idle_stat(which),

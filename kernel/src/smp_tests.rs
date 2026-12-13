@@ -1852,7 +1852,8 @@ fn teardown_with_threads_on_other_harts() -> Result<(), String> {
     Ok(())
 }
 
-/// L13 (and L12b of SCHED-SMP-SPEC): a hart running a user thread that does nothing but spin takes no periodic timer interrupt.
+/// L13 (and L12b of SCHED-SMP-SPEC): a hart running a user thread that does nothing but spin takes no periodic timer interrupt,
+/// and no thread's state goes the slow way meanwhile (`no_timer_ticks_for`).
 fn user_mode_ticks_take_no_timer_ticks() -> Result<(), String> {
     no_timer_ticks_for(15, "a spinning user thread")
 }
@@ -1916,9 +1917,18 @@ fn no_timer_ticks_for(program: u64, what: &str) -> Result<(), String> {
             )
         })?;
         thread::sleep_ns(20 * MS); // the start-up traps settle (the first tick's full path records the epoch)
+
+        // (the quiet paths: the entries that saved a thread's state the slow way and the returns that took it, machine-wide,
+        // `debug_stat` 343 and 344; this thread traps all the time and the test thread only sleeps)
+        let slow = || {
+            crate::fp::SLOW_SAVES.load(Ordering::Relaxed)
+                + user::SLOW_RETURNS.load(Ordering::Relaxed)
+        };
         let ticks0 = percpu::hart(h).timer_ticks.load(Ordering::Relaxed);
+        let slow0 = slow();
         thread::sleep_ns(80 * MS);
         let ticks = percpu::hart(h).timer_ticks.load(Ordering::Relaxed) - ticks0;
+        let slow = slow() - slow0;
         // (a thread that traps all the time is often between `user_mode_left` and `user_mode_entered`: `in_user` is no test of it)
         // (still on the hart it was measured on: a thread that moved away leaves the hart idle and the count proves nothing)
         if percpu::hart(h).running.load(Ordering::Relaxed) != tid {
@@ -1928,6 +1938,11 @@ fn no_timer_ticks_for(program: u64, what: &str) -> Result<(), String> {
         if ticks > 3 {
             return Err(format!(
                 "hart {h}, running {what} alone, took {ticks} timer interrupts in 80 ms"
+            ));
+        }
+        if slow > 8 {
+            return Err(format!(
+                "{what}: {slow} entries or returns went the slow way in 80 ms: a thread that only loops takes the quiet paths"
             ));
         }
         Ok(())

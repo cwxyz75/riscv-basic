@@ -264,7 +264,7 @@ pub fn init() {
     // step 4's registration (IOMMU-SPEC 2.4, 8.6): `aia::init` installed both kernel sources, or fault reporting would be dead
     for cause in [Cause::FaultQueue, Cause::CommandQueue] {
         let s = t.source(cause).map(|s| s.number);
-        // (the route table is under the object lock with interrupts off, as `aia::init` reaches it at the same point of boot)
+        // (the route table is read with interrupts off, as `aia::init` reaches it at the same point of boot)
         if s.and_then(crate::aia::route_of).is_none() {
             panic!("no IOMMU: its {cause:?} interrupt (source {s:?}) could not be registered with the interrupt controller");
         }
@@ -1124,7 +1124,7 @@ pub fn settle_moves() {
 }
 
 /// Where the vector of interrupt handle `h` (the caller's) sends its notices: (interrupt file << 16) | identity of the fenced entry's
-/// target, `None` for anything else (`debug_stat` 148). Under the object lock.
+/// target, `None` for anything else (`debug_stat` 148). The caller is inside an epoch pin.
 pub fn vector_route(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &dyn kcore::hview::Lookup,

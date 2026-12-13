@@ -367,6 +367,11 @@ pub fn switch_point(what: &'static str) {
     // record may not be read from a thread that can move)
     if !crate::irq::enabled() {
         percpu::this().held.with(|h| h.switch_point(what));
+        // (ODL1: nothing carries a lock over a switch any more, so a hart that reaches a switch point holds none)
+        debug_assert!(
+            percpu::this().held.with(|h| h.is_empty()),
+            "{what} reached with a lock held"
+        );
         // (MLK1: a frame operation or guard is no lock the held set sees: a switch inside it would leave this hart's slot marked for the next operation, so none is made;
         // `irq::window` reaches it through here)
         debug_assert!(

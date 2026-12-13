@@ -745,8 +745,6 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         354 => crate::heap::acct_takes(),
         // (LGS3, OD342) the takes of job `a2`'s own lock (class `JOB`, instance the job's index; the root job is 0) since boot
         355 => kmem::job_lock_takes(usize::try_from(a2).unwrap_or(usize::MAX)),
-        // (TTB3) the takes of the object lock made inside `suspend_blocks` since boot, over every hart (every build): 0
-        357 => suspend_blocks_obj0(),
         // (TTB3) the futex waits that slept on the quiet path since boot, over every hart (every build)
         358 => QUIET_FUTEX_SLEEPS.load(Ordering::Relaxed),
         // (IPF3) the `SHARED` futex waits that slept on the quiet path and the `SHARED` quiet wakes that woke someone, since boot, over every hart (every build)
@@ -791,11 +789,6 @@ fn drain_stat(which: u64) -> u64 {
         377 => crate::vmofam::drain_units(),
         _ => crate::deferred::memory_ran(),
     }
-}
-
-/// The takes of the object lock made inside `suspend_blocks` since boot (`debug_stat` 357): none, since it reads the thread's own flag and takes its own lock.
-fn suspend_blocks_obj0() -> u64 {
-    super::lifecycle::SUSPEND_BLOCKS_OBJ0.load(Ordering::Relaxed)
 }
 
 /// `debug_stat`'s counter (the handle was checked): the families' (`family_stat`), else the rest (`debug_stat_value`). A frame of its own (KT13).

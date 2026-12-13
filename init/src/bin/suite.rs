@@ -21692,25 +21692,11 @@ extern "C" fn sw_port_waiter(arg: usize) -> ! {
     }
 }
 
-/// A thread suspended while it is blocked in a wait and then woken stops where it is (SUSPENDED stays up) and takes no global lock to do it: the
-/// `suspend_blocks` at the head of the wait reads the thread's own flag and its own lock (`debug_stat` 357 counts the takes of the object lock made
-/// inside it). 200 rounds each of `object_wait` and `port_wait_many`: blocked, suspended, SUSPENDED observed (the thread raised it in `suspend_blocks`: the positive control), the wait's object signalled, resumed, the wait's end
-/// observed.
+/// A thread suspended while it is blocked in a wait and then woken stops where it is (SUSPENDED stays up): the `suspend_blocks` at the head of the wait
+/// reads the thread's own flag and its own lock. 200 rounds each of `object_wait` and `port_wait_many`: blocked, suspended, SUSPENDED observed (the thread
+/// raised it in `suspend_blocks`, `debug_stat` 359 rose), the wait's object signalled, resumed, the wait's end observed.
 fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
     const ROUNDS: u32 = 200;
-    fn takes() -> Result<u64, Detail> {
-        let r = rt::syscall(
-            rt::abi::syscall::DEBUG_STAT,
-            [rt::debug::handle() as usize, 357, 0, 0, 0, 0],
-        );
-        ensure_eq!(
-            r.status,
-            0,
-            "debug_stat 357 (the takes inside suspend_blocks)"
-        );
-        Ok(r.a1 as u64)
-    }
-    let start = takes()?;
     let mut flagged = 0u32;
     for kind in 0..2 {
         SW_ENTER.store(0, Ordering::SeqCst);
@@ -21818,12 +21804,6 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
         sys::handle_close(port);
         sys::handle_close(ev);
     }
-    ensure_eq!(
-        takes()?.wrapping_sub(start),
-        0,
-        "the takes of the object lock inside suspend_blocks"
-    );
-    // (the positive control is per round, above: the zero of 357 is of a path that ran in every round of both kinds)
     ensure_eq!(
         flagged,
         2 * ROUNDS,
