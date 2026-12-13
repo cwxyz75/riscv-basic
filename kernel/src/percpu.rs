@@ -98,8 +98,6 @@ impl<T: 'static> Table<T> {
 
 /// Why a hart was sent an IPI (bits of `PerHart::pending`).
 pub const IPI_RESCHED: u32 = 1;
-/// Run the hart's `work_kind` job in its IPI handler (tests of the lock).
-pub const IPI_WORK: u32 = 2;
 /// Open or retire interrupt identities in this hart's IMSIC file (IOMMU4, IOMMU-SPEC 8.1): the flag `aia::has_work` reads says what.
 pub const IPI_IRQ: u32 = 4;
 /// Stop here until the frame ledger's audit is done (MLK1, `quiesce`).
@@ -136,31 +134,6 @@ unsafe impl Sync for OwedCell {}
 impl OwedCell {
     const fn new() -> OwedCell {
         OwedCell(core::cell::UnsafeCell::new(kcore::cowsync::Owed::new()))
-    }
-}
-
-/// The wakes this hart owes: the answer its last section's end took from the registry (`kcore::observe::Notify`: the thread ids to wake), held here while they are
-/// made (after the object lock is let go) and until the next section on this hart gives its room back to the registry (WOB2: `user::wake`). Touched only by its
-/// own hart with interrupts off.
-pub struct WakeCell(core::cell::UnsafeCell<Option<kcore::observe::Notify>>);
-
-// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access.
-unsafe impl Sync for WakeCell {}
-
-impl WakeCell {
-    const fn new() -> WakeCell {
-        WakeCell(core::cell::UnsafeCell::new(None))
-    }
-
-    /// Run `f` on this hart's answer. Interrupts must be off (checked), and `f` takes no lock and does not switch.
-    #[track_caller]
-    pub fn with<R>(&self, f: impl FnOnce(&mut Option<kcore::observe::Notify>) -> R) -> R {
-        debug_assert!(
-            !crate::arch::irq::enabled(),
-            "a hart's wake record is used with interrupts on"
-        );
-        // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry (the closure takes no locks).
-        f(unsafe { &mut *self.0.get() })
     }
 }
 
@@ -264,9 +237,6 @@ pub struct PerHart {
     pub deadline: AtomicU64,
     /// The value of `tp` this hart saw when it bound itself (must equal this record's address).
     pub tp_seen: AtomicUsize,
-    /// The nesting depth of the big kernel lock held on this hart (the lock follows the thread:
-    /// `bkl::swap_depth`).
-    pub bkl_depth: kcore::ticket::Depth,
     /// What this hart holds (a stack of lock classes), for the lock-order checker.
     pub held: HeldCell,
     /// The order test is probing on this hart (`bkl::order_check`): a violation the checker finds here is counted in
@@ -276,11 +246,6 @@ pub struct PerHart {
     /// The device identities this hart claimed from its interrupt file and has not delivered yet (IOMMU4): here, not on the trap's stack
     /// (KT13). Only this hart touches it, in its trap path with interrupts off.
     pub claimed: kcore::msiid::IdSet,
-    /// Work for the hart's IPI handler (S5b tests): kind, argument, result and a done flag.
-    pub work_kind: AtomicU32,
-    pub work_arg: AtomicU64,
-    pub work_result: AtomicU64,
-    pub work_done: AtomicBool,
     /// The address-space token last installed for user mode on this hart (so a switch is made only when needed).
     pub active_aspace: AtomicU64,
     /// The process id of the user thread this hart is running (0: none), published at every return to user mode before the process's marks are read
@@ -307,7 +272,7 @@ pub struct PerHart {
     pub hot_ans: AnswerCell,
     /// The answer the external-interrupt path collects its wakes into (OSP5 item 4, `user::irq_fired`): made at boot with a fixed room (`user::fresh_state`)
     /// and never fitted again, so an interrupt allocates nothing (X8). Taken out for a fire and put back with what it collected; its wakes are made after the
-    /// interrupt's locks (`user::deliver_wakes` at the end of the object lock's section, or at once when none is held), which empty it.
+    /// interrupt's locks (`wake::deliver_irq_wakes`), which empty it.
     pub irq_ans: AnswerCell,
     /// The section a converted call collects its wakes, its removed-handle notes and its dying list in (ORG4: the calls that run with no `OBJ0`, `user::call`).
     /// The call takes it out at its start and puts it back at its end, on whatever hart it ends.
@@ -317,8 +282,6 @@ pub struct PerHart {
     pub obj_hold_max: AtomicU64,
     pub obj_hold_at: AtomicU64,
     pub obj_hold_depth: AtomicU32,
-    /// Times this hart took the big kernel lock from free (outermost takes): the measure of how often a hart needs it.
-    pub bkl_takes: AtomicU64,
     /// Takes of the memory locks on this hart (T304): `VMO`, the outermost entries of the job ledger's gate (LGS3: `JOBS`'s takes until then; a job's
     /// own lock, `JOB`, is not counted here) and `FRAME`, in that order (`debug_stat` 241 to 243). The locks' takes are counted by the lock's own
     /// acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen, and the gate's by `kmem::ledger_gate`
@@ -337,7 +300,7 @@ pub struct PerHart {
     pub refilling: AtomicU8,
     /// This hart's census table (`klock::census::Census`), null unless the kernel line has `census=on`: set once at boot, before the other harts start, and never freed.
     pub census: klock::census::Slot,
-    /// How deep this hart is in work of no thread that takes the object lock (`bkl::in_trap_uncharged`): its takes are not charged to the watched threads
+    /// How deep this hart is in work of no thread (a kernel-owned device's handler, an MSI vector's notice, an alarm): its takes are not charged to the watched threads
     /// (`debug_stat` 348, the OSP7 follow-up). Written by this hart only, interrupts off.
     pub uncharged: AtomicU32,
     /// The family whose section this hart has open in a memory session (`vmofam::Session`, T311): the address of its cell, 0 for none. A frame
@@ -407,12 +370,9 @@ pub struct PerHart {
     pub last_call_windows: AtomicU64,
     /// What the running thread owes before it runs on (`OwedCell`).
     pub owed: OwedCell,
-    /// The wakes this hart owes after the object lock is let go (`WakeCell`), and whether they are a direct hand-off to this hart (a `channel_call` that
-    /// queued its request and blocks next, L24): set under the lock by the section that decided it, read and cleared by the same hart at its end.
-    pub wakes: WakeCell,
+    /// Whether the wakes a call of this hart is about to make are a direct hand-off to this hart (a `channel_call` that queued its request and blocks next,
+    /// L24): set by the call that decided it, read and cleared where its wakes are made (`user::call::wake_answer`).
     pub wake_sync: AtomicBool,
-    /// The collector is to be woken after the lock is let go (the section saw the pressure level move to one that asks for a pass, SFU7).
-    pub wake_kick: AtomicBool,
     /// The slices of dying lists this hart's payers paid (`user::wake::pay_dying`, ORG1: a slice is at most `RELEASE_UNITS` references), and the part of them paid
     /// by the collector and the creating calls' rounds: plain words written by their own hart, summed at the read (`debug_stat` 333, 334).
     pub slices_paid: AtomicU64,
@@ -442,11 +402,6 @@ pub struct PerHart {
     pub vec_hart: crate::fp::HartCell,
     /// Spin iterations in the current wait for a lock (the deadlock detector's counter).
     pub spins: AtomicU64,
-    /// What the deadlock detector saw when the current wait began (T266, T212): the big lock's owner (hart + 1, 0 none), that hart's
-    /// `bkl_takes` and this hart's clock (ns), so the report can say whether the owner held the lock the whole time.
-    pub spin_owner: AtomicU64,
-    pub spin_owner_takes: AtomicU64,
-    pub spin_at: AtomicU64,
     /// The lock class this hart last asked for (diagnostics for the deadlock detector).
     pub last_class: AtomicU32,
     /// This hart's magazines of free slab objects, one per size class (MM4): touched only by this hart with interrupts off.
@@ -588,15 +543,10 @@ impl PerHart {
             pending: AtomicU32::new(0),
             deadline: AtomicU64::new(0),
             tp_seen: AtomicUsize::new(0),
-            bkl_depth: kcore::ticket::Depth::new(),
             held: HeldCell(core::cell::UnsafeCell::new(klock::Held::new())),
             order_probing: core::sync::atomic::AtomicBool::new(false),
             order_probe_hits: AtomicU32::new(0),
             claimed: kcore::msiid::IdSet::new(),
-            work_kind: AtomicU32::new(0),
-            work_arg: AtomicU64::new(0),
-            work_result: AtomicU64::new(0),
-            work_done: AtomicBool::new(false),
             active_aspace: AtomicU64::new(0),
             cur_pid: AtomicU64::new(0),
             cur_lib_start: AtomicU64::new(0),
@@ -610,7 +560,6 @@ impl PerHart {
             obj_hold_max: AtomicU64::new(0),
             obj_hold_at: AtomicU64::new(0),
             obj_hold_depth: AtomicU32::new(0),
-            bkl_takes: AtomicU64::new(0),
             mem_takes: [const { AtomicU64::new(0) }; 3],
             lock_stats: klock::stats::HartStats::new(),
             path: AtomicU16::new(crate::census::path::BOOT),
@@ -640,9 +589,7 @@ impl PerHart {
             call_windows: AtomicU64::new(0),
             last_call_windows: AtomicU64::new(0),
             owed: OwedCell::new(),
-            wakes: WakeCell::new(),
             wake_sync: AtomicBool::new(false),
-            wake_kick: AtomicBool::new(false),
             slices_paid: AtomicU64::new(0),
             slices_off_path: AtomicU64::new(0),
             attention_seen: AtomicU64::new(0),
@@ -658,9 +605,6 @@ impl PerHart {
             fp_hart: crate::fp::HartCell::new(),
             vec_hart: crate::fp::HartCell::new(),
             spins: AtomicU64::new(0),
-            spin_owner: AtomicU64::new(0),
-            spin_owner_takes: AtomicU64::new(0),
-            spin_at: AtomicU64::new(0),
             last_class: AtomicU32::new(0),
             magazines: Magazines::new(),
             asid_seen: AtomicU64::new(0),
@@ -711,12 +655,6 @@ pub fn count() -> usize {
 /// The record of hart `index`.
 pub fn hart(index: usize) -> &'static PerHart {
     HARTS.get(index)
-}
-
-/// The index of the hart whose record is at address `p` (a `tp` value kept for a report), if it is one of the records: a search of every record (a report's
-/// path, not a hot one; no pointer is dereferenced).
-pub fn index_of(p: usize) -> Option<usize> {
-    (0..count()).find(|&i| core::ptr::eq(hart(i), p as *const PerHart))
 }
 
 /// The calling hart's record, through `tp`.

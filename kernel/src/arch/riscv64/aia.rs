@@ -458,7 +458,7 @@ pub fn init() {
     }
     PRESENT.store(true, Ordering::SeqCst);
     // the kernel's own sources, on the boot hart (the only one running): moved when it goes offline, like any route
-    crate::bkl::section(|| {
+    crate::irq::off(|| {
         for s in kernel().map(|k| k.source) {
             if install_here(s, Route::Kernel(s)).is_ok() {
                 aim_and_unmask(s);

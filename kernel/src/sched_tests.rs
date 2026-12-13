@@ -608,10 +608,12 @@ fn a_wake_switches_at_the_end_of_the_outermost_section() -> Outcome {
         thread::DEFAULT_AFFINITY.store(before, SeqCst);
         let mut early = true;
         let mut after_inner = true;
-        crate::bkl::section(|| {
-            NR_GO.store(true, SeqCst);
-            wake_one(q);
-            early = NR_RAN.load(SeqCst);
+        crate::irq::off(|| {
+            crate::irq::off(|| {
+                NR_GO.store(true, SeqCst);
+                wake_one(q);
+                early = NR_RAN.load(SeqCst);
+            });
             after_inner = NR_RAN.load(SeqCst);
         });
         let late = NR_RAN.load(SeqCst);
@@ -623,8 +625,7 @@ fn a_wake_switches_at_the_end_of_the_outermost_section() -> Outcome {
         ensure(
             late,
             &format!(
-                "the woken thread had not run when the outermost section ended (depth {}, need {})",
-                crate::percpu::this().bkl_depth.get(),
+                "the woken thread had not run when the outermost section ended (need {})",
                 crate::percpu::this().need_resched.load(SeqCst)
             ),
         )
@@ -937,7 +938,7 @@ mod priority {
                 "h1",
                 20,
                 |_| {
-                    thread::wait_deadline_private(|| GO.load(SeqCst), u64::MAX);
+                    thread::wait_prepared(|| GO.load(SeqCst), || thread::Registered::Yes, u64::MAX);
                     if thread::is_blocked(H2.load(SeqCst)) {
                         SAW_H2_BLOCKED.store(true, SeqCst);
                     }
@@ -949,7 +950,7 @@ mod priority {
                 "h2",
                 20,
                 |_| {
-                    thread::wait_deadline_private(|| GO.load(SeqCst), u64::MAX);
+                    thread::wait_prepared(|| GO.load(SeqCst), || thread::Registered::Yes, u64::MAX);
                     RAN.fetch_add(1, SeqCst);
                 },
                 0,

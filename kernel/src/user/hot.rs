@@ -223,7 +223,7 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
     }
     // (T239: a hot call begins holding nothing: no lock of the order, no epoch section)
     debug_assert!(
-        !crate::bkl::holds() && !klock::kdomain::pinned(),
+        !klock::kdomain::pinned(),
         "a hot call entered holding a lock or a pin"
     );
     let Some(mut cx) = enter() else {

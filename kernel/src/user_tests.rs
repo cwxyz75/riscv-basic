@@ -18,13 +18,13 @@ use abi::arch::fault::{exit_code, ILLEGAL, PAGE_FAULT};
 /// Free frames, plus the device directory's (IOMMU6): the first domain of a device id grows the directory for good (its device stays
 /// quarantined after the domain goes), which is the kernel's structure, not a leak.
 fn free_frames() -> usize {
-    crate::bkl::section(kmem::free_frames_accounted) + crate::iommu::directory_frames()
+    crate::irq::off(kmem::free_frames_accounted) + crate::iommu::directory_frames()
 }
 
 /// The four terms of `free_frames_accounted`, for a leak report: (the leaf's free frames, per-hart caches, kernel stacks, heap); the first, second
 /// and fourth read under one take of the heap's lock (a slab's frame moves between a cache and the heap only under it, T271).
 fn frame_terms() -> (usize, usize, usize, usize) {
-    let (free, cached, heap) = crate::bkl::section(|| {
+    let (free, cached, heap) = crate::irq::off(|| {
         let mut f = kmem::frame_ops();
         crate::heap::locked(|h| (f.mm().db.free_count(), kmem::cached_frames(), h.frames_held))
     });
@@ -55,7 +55,7 @@ fn frame_extras() -> String {
 /// T227's walk oracle: `(walked, formula)` for the kernel-stack window, with interrupts off (`kstack::frames_walked`). (The heap had a window
 /// of its own until T271 PR B; its frames are slabs and runs now, counted by the heap.)
 pub fn windows_walked() -> (usize, usize) {
-    crate::bkl::section(crate::kstack::frames_walked)
+    crate::irq::off(crate::kstack::frames_walked)
 }
 
 /// The walk oracle as a check: the stack window holds exactly what its formula says (the leak oracle counts the formula, so a frame a path
@@ -151,58 +151,18 @@ fn helper_main(_: usize) {
     end.close();
 }
 
-/// While user code runs on the boot hart, and while it idles, another hart must be able to take
-/// the big kernel lock (the lock is released on every path that leaves kernel code). With one
-/// hart there is nobody to ask, and the check passes without observing anything.
-fn bkl_is_released() -> Outcome {
-    use crate::smp;
-    if smp::started() < 2 {
-        return Ok(());
-    }
-    let probe_cycles = crate::timer::cycles_from_ns(40_000_000); // 40 ms of the counter
-    let probe = |phase: &str| -> Outcome {
-        smp::start_work(1, smp::WORK_BKL_PROBE, probe_cycles);
-        thread::sleep_ns(60 * MS);
-        let r = smp::wait_work(1, 10 * crate::timer::timebase())
-            .ok_or_else(|| format!("{phase}: no answer"))?;
-        let (ok, fail) = (r & 0xffff_ffff, r >> 32);
-        // A lock held by user-mode execution would be found held almost always (ok near 0). Timer
-        // ticks and a host that preempts a vCPU inside a locked region (CI, a busy laptop) make
-        // "held" common without being a bug, so the bar is only that it is free at least as often
-        // as it is held.
-        if ok < 100 || ok < fail {
-            return Err(format!(
-                "{phase}: the other hart took the lock {ok} times and found it held {fail} times"
-            ));
-        }
-        Ok(())
-    };
-    // phase 1: a user thread spinning in U-mode on this hart
-    let (pid, tid) = user::start(user::CRASH_ELF, 15).map_err(|e| format!("{e:?}"))?;
-    let a = probe("user mode");
-    user::end_process(pid, -7);
-    user::finish(pid, tid);
-    a?;
-    // phase 2: this hart idle (every thread blocked)
-    probe("idle")
-}
-
-/// SCHED-SMP-SPEC task 12, acceptance: a hart whose only events are its timer ticks does not take the big kernel lock for
-/// them. Hart 1 is idle while this thread sleeps on hart 0 (the sleep takes the lock, on hart 0); hart 1's count of
-/// big-lock takes must hardly move over 80 ticks (it took one per tick when every trap took the lock).
-fn idle_harts_take_no_big_lock_for_their_ticks() -> Outcome {
+/// L13, acceptance: an idle hart takes no timer interrupt over a second: there is no tick, and nothing is armed on it. Hart 1 is idle while this thread sleeps
+/// on hart 0.
+fn idle_harts_take_no_timer_ticks() -> Outcome {
     use crate::smp;
     if smp::started() < 2 {
         return Ok(());
     }
     thread::sleep_ns(20 * MS); // let the previous test's work on hart 1 drain
-    let before = thread::wake_stat(17);
     let ticks0 = crate::percpu::hart(1)
         .timer_ticks
         .load(core::sync::atomic::Ordering::Relaxed);
-    // (L13, acceptance: an idle hart takes no timer interrupt over a second: there is no tick, and nothing is armed on it)
     thread::sleep_ns(1000 * MS);
-    let takes = thread::wake_stat(17) - before;
     let ticks = crate::percpu::hart(1)
         .timer_ticks
         .load(core::sync::atomic::Ordering::Relaxed)
@@ -210,11 +170,6 @@ fn idle_harts_take_no_big_lock_for_their_ticks() -> Outcome {
     if ticks > 2 {
         return Err(format!(
             "idle hart 1 took {ticks} timer interrupts in a second: it should take none"
-        ));
-    }
-    if takes > 4 {
-        return Err(format!(
-            "hart 1 took the big kernel lock {takes} times for {ticks} timer interrupts in a second of nothing"
         ));
     }
     Ok(())
@@ -238,17 +193,16 @@ pub fn run_all() -> Report {
         },
     );
 
-    push("bkl_is_released_on_user_entry_and_idle", bkl_is_released());
     push(
-        "idle_harts_take_no_big_lock_for_their_ticks",
-        idle_harts_take_no_big_lock_for_their_ticks(),
+        "idle_harts_take_no_timer_ticks",
+        idle_harts_take_no_timer_ticks(),
     );
 
     // The user-level suite, as a process.
     let frames = free_frames();
     let frames_terms = frame_terms();
     let frames_extras = frame_extras();
-    let vmos_before = crate::bkl::section(|| crate::vmofam::vmo_count() as usize);
+    let vmos_before = crate::irq::off(|| crate::vmofam::vmo_count() as usize);
     let threads_before = thread::thread_count();
     let tids_before = thread::tids();
     // (T278: whether a failing leak check below has printed the leak report already)
@@ -371,7 +325,7 @@ pub fn run_all() -> Report {
             && user::futex_sleepers() == 0
             && pager_parts == (0, 0, 0)
             && crate::fp::entry_count() == 0
-            && crate::bkl::section(|| crate::vmofam::vmo_count() as usize) == vmos_before
+            && crate::irq::off(|| crate::vmofam::vmo_count() as usize) == vmos_before
             && user::job_ledger() == (1, 0, 0, 0, 0, 0)
             // (IOMMU6) no device domain, no I/O-mapped page and no leaked mapping record is left
             && (159..=161).all(|w| crate::iommu::stat(w) == 0)
@@ -389,7 +343,7 @@ pub fn run_all() -> Report {
                 "{} processes and {} VMOs left (wanted 0 and {vmos_before}), {} futex sleepers, {} pager waiters or pagers (waiting threads, live pager objects, pager table entries: {:?}); (jobs, \
                  processes, threads) {:?}, wanted (1, 0, 0, 0, 0, 0); device domains, I/O-mapped pages, leaked holds {:?}; vectors live and leaked {:?}; (workers' items, device work, collector) owed when read {:?}",
                 user::process_count(),
-                crate::bkl::section(|| crate::vmofam::vmo_count() as usize),
+                crate::irq::off(|| crate::vmofam::vmo_count() as usize),
                 user::futex_sleepers(),
                 pager_parts.0 + pager_parts.1 + pager_parts.2,
                 (pager_parts, &pager_text),

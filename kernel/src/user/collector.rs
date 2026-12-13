@@ -556,8 +556,7 @@ fn main(_: usize) {
             );
         }
         // (ORG1: what the unit destroyed is on the collector's own dying list: its references paid in slices, the cleanups (the pages of a VMO, a process whose
-        // last handle was in a cycle) done with no lock held, the reaps of the peers it closed; the answer the observers gave is taken at the end of the section,
-        // `bkl::unlock`)
+        // last handle was in a cycle) done with no lock held, the reaps of the peers it closed; the answer the observers gave is taken at the end of the call)
         off_path(super::wake::pay_dying());
         notify();
         end_wait();
@@ -597,12 +596,14 @@ pub fn help() {
     kick();
 }
 
-/// Run a whole reachability sweep now (`debug_stat` 205), the section's registry, answer and dying list being the caller's (`OBJ0` held: its order is before the
-/// collector's lock).
+/// Run a whole reachability sweep now (`debug_stat` 205), over a section of its own (the collector's lock is taken in it, and no other is held).
 #[cfg(feature = "fault-alloc")]
-pub(super) fn sweep_whole(s: &mut UserState) {
-    let mut g = COLLECTOR.lock();
-    s.sweep_whole(&mut g.col, SLICE_BUDGET);
+pub(super) fn sweep_whole() {
+    let root = super::root_job();
+    super::call::with_section(|s| {
+        let mut g = COLLECTOR.lock();
+        s.sweep_whole(root, &mut g.col, SLICE_BUDGET);
+    });
 }
 
 /// A per-hart counter summed over every started hart (no lock: plain words written by their own hart).

@@ -4,8 +4,7 @@
 //! names: one, or a pair (T335 slice B). The pure code under them reaches a space through the holds (`ksys::Spaces`, handed to it in `PCtx`). The
 //! owners' cells are found in the process table's index with no lock (OSP5 item 3, INVARIANTS PT2).
 //!
-//! While the big lock is held nothing else needs a process's address space except a page fault on another hart (L17 part c), which takes the
-//! one lock and nothing else of the big lock's. A syscall never sleeps with these held: they are dropped (the value goes out of scope) before
+//! A page fault on another hart (L17 part c) takes the one lock of its own space. A syscall never sleeps with these held: they are dropped (the value goes out of scope) before
 //! any wait, as the memory locks are.
 
 /// Address spaces held until this is dropped (released last taken first, the order the checker and the saved interrupt state expect): a

@@ -264,8 +264,8 @@ pub fn init() {
     // step 4's registration (IOMMU-SPEC 2.4, 8.6): `aia::init` installed both kernel sources, or fault reporting would be dead
     for cause in [Cause::FaultQueue, Cause::CommandQueue] {
         let s = t.source(cause).map(|s| s.number);
-        // (the route table is under the object lock with interrupts off, as `aia::init` reaches it at the same point of boot)
-        if crate::bkl::section(|| s.and_then(crate::aia::route_of)).is_none() {
+        // (the route table is read with interrupts off, as `aia::init` reaches it at the same point of boot)
+        if s.and_then(crate::aia::route_of).is_none() {
             panic!("no IOMMU: its {cause:?} interrupt (source {s:?}) could not be registered with the interrupt controller");
         }
     }
@@ -751,11 +751,7 @@ impl ksys::iodomain::IoEnv for Kenv<'_> {
     }
     fn relax(&mut self) {
         // (no lock is held: interrupts are taken and a switch may happen, as between the slices of any long call)
-        if crate::bkl::holds() {
-            core::hint::spin_loop();
-        } else {
-            crate::irq::window();
-        }
+        crate::irq::window();
     }
     fn fence_timeout(&mut self, device: Option<u32>) {
         timed_out(device);
@@ -1124,14 +1120,11 @@ pub fn deliver_here_vector(v: kcore::ipc::VectorRef) -> Result<(), abi::status::
 /// Finish the vector moves a hart's evacuation began (`hart_set_online`, with no lock held): the entries rewritten and fenced, the old
 /// identities retired (IOMMU-SPEC 8.5, hart offline).
 pub fn settle_moves() {
-    if crate::bkl::holds() {
-        return;
-    }
     ksys::iodomain::settle_moves(&mut Kenv::none());
 }
 
 /// Where the vector of interrupt handle `h` (the caller's) sends its notices: (interrupt file << 16) | identity of the fenced entry's
-/// target, `None` for anything else (`debug_stat` 148). Under the object lock.
+/// target, `None` for anything else (`debug_stat` 148). The caller is inside an epoch pin.
 pub fn vector_route(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &dyn kcore::hview::Lookup,
@@ -1186,9 +1179,7 @@ pub fn device_outstanding() -> bool {
 /// a call again, which `device_teardown_is_off_other_calls` must catch).
 #[cfg(feature = "fault-deferred-on-tail")]
 pub fn device_unit_inline() {
-    if !crate::bkl::holds() {
-        let _ = ksys::iodomain::device_unit(&mut Kenv::none());
-    }
+    let _ = ksys::iodomain::device_unit(&mut Kenv::none());
 }
 
 /// Directory and table frames for the self-test: zeroed on the way in; on the way out kept off the free lists until the fence

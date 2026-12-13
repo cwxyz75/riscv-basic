@@ -1,5 +1,5 @@
 //! Interrupt masking (`sstatus.SIE`), the timer interrupt enable bit, and `off`, the kernel's
-//! critical section with no lock (the one with the object lock is `bkl::section`, `bkl.rs`).
+//! critical section with no lock.
 
 use core::arch::asm;
 
@@ -61,7 +61,7 @@ pub fn off<R>(f: impl FnOnce() -> R) -> R {
 
 /// T206: a window in a syscall's long loop. Interrupts are taken here (one nested trap at most: the handler only records `need_resched` and returns with
 /// interrupts off, `trap.rs` `window_trap`), then the switch a wake or a tick asked for happens at this depth, as at any preempt point. Called with
-/// **no lock held** (the big lock, and every lock of the hart's held set) between the `bkl::section`s of a sweep, a drain or a teardown.
+/// **no lock held** (none of the hart's held set) between the slices of a sweep, a drain or a teardown.
 /// Windows made since boot (T206: `debug_stat(215)`).
 pub static WINDOWS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -82,7 +82,6 @@ pub fn window() {
         let me = crate::percpu::this();
         crate::bkl::switch_point("irq::window");
         crate::percpu::check_switch_allowed("irq::window");
-        debug_assert!(!crate::bkl::holds(), "irq::window with the big lock held");
         debug_assert!(
             me.held.with(|h| h.is_empty()),
             "irq::window with a lock held"

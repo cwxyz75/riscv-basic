@@ -65,8 +65,8 @@ pub struct Stopped {
 pub fn stop_others() -> Stopped {
     // (a hart that waits for a lock with interrupts off never takes the stop: the caller holds none, or the audit would wait for that hart for ever)
     debug_assert!(
-        !crate::bkl::holds() && !crate::kmem::in_ledger(),
-        "the other harts are stopped by a hart that holds the object lock or the ledger's gate"
+        !crate::kmem::in_ledger(),
+        "the other harts are stopped by a hart that holds the ledger's gate"
     );
     let was = crate::irq::save_and_disable();
     debug_assert!(

@@ -201,9 +201,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     // S2: threads, the timer and the scheduler. The boot thread becomes a real-time
     // thread and interrupts come on.
     thread::init(MAIN_PRIO);
-    // From here the big kernel lock is real: entry points assert that it is held.
     user::install_hooks(); // (the address-space locks run on this machine's interrupt state and order checker)
-    bkl::enforce();
     user::init_state(); // (built here, on the boot stack, not by the first thread to touch it: KT13)
     if let Err(e) = user::retain_dtb() {
         // (T342: `resource_dtb` then answers NOT_SUPPORTED; the machine has no memory to run on, so the boot says so and goes on to fail visibly)

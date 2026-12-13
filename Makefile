@@ -107,11 +107,8 @@ OS_NOKILL_ELF  := target/os-fault-killipi/$(KERNEL_TARGET)/debug/kernel
 OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
 OS_NOCBZE_ELF := target/os-fault-cbze/$(KERNEL_TARGET)/debug/kernel
 OS_NOTHREADEND_ELF := target/os-fault-thread-end/$(KERNEL_TARGET)/debug/kernel
-OS_NOREGSECTION_ELF := target/os-fault-registry-section/$(KERNEL_TARGET)/debug/kernel
-OS_OMM3LOCKED_ELF := target/os-fault-omm3-resolve-locked/$(KERNEL_TARGET)/debug/kernel
 OS_OMM4NOHELP_ELF := target/os-fault-omm4-no-help/$(KERNEL_TARGET)/debug/kernel
 OS_OMM4POINT_ELF := target/os-fault-omm4-point-in-drop/$(KERNEL_TARGET)/debug/kernel
-OS_NOREGWAIT_ELF := target/os-fault-registry-wait-section/$(KERNEL_TARGET)/debug/kernel
 OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
 OS_LATESTART_ELF := target/os-fault-start-after-wake/$(KERNEL_TARGET)/debug/kernel
 OS_NODRAIN_ELF := target/os-fault-backstop-no-drain/$(KERNEL_TARGET)/debug/kernel
@@ -864,15 +861,9 @@ os-boot-test-smp-neg: kernel os-interactive
 	OS_SMP=4 python3 scripts/os_boot_test.py --neg $(OS_NOKILL_ELF) user_threads_run_in_parallel,kill_a_spinner_on_another_hart
 	cd kernel && cargo build --features fault-skip-fp-save --target-dir ../target/os-fault-fpsave
 	OS_SMP=2 python3 scripts/os_boot_test.py --neg $(OS_NOFPSAVE_ELF) user_threads_run_in_parallel,fp_state_is_private_to_each_thread_and_process
-	# ORG5: `leave` without its census path: the ends of the noise's processes are not on `thread_end`, whose takes of `OBJ0` fall below one per ended process
+	# ORG5: `leave` without its census path: the ends of the noise's processes are not entries of `thread_end`, which fall below one per ended process
 	cd kernel && cargo build --features fault-census-no-thread-end --target-dir ../target/os-fault-thread-end
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOTHREADEND_ELF) incidental_work_has_its_own_paths
-	# ORG4: one converted call (`object_signals`) routed back through the object lock's section: the takes of `OBJ0` on it rise above zero
-	cd kernel && cargo build --features fault-registry-section --target-dir ../target/os-fault-registry-section
-	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGSECTION_ELF) registry_calls_take_no_global_lock
-	# OMM3: `process_map`'s pinned resolve run under the object lock again: the takes of `OBJ0` on `PROCESS_MAP` rise above zero
-	cd kernel && cargo build --features fault-omm3-resolve-locked --target-dir ../target/os-fault-omm3-resolve-locked
-	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_OMM3LOCKED_ELF) memory_calls_take_no_obj0
 	# OMM4: a call refused for room does not help the drain: the create right after the close of a 32 MiB VMO at the job's quota answers QUOTA
 	cd kernel && cargo build --features fault-omm4-no-help --target-dir ../target/os-fault-omm4-no-help
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_OMM4NOHELP_ELF) refused_commit_helps_the_drain
@@ -881,9 +872,6 @@ os-boot-test-smp-neg: kernel os-interactive
 	# OMM4 (LA5 O2): a switch point inside a reclaim drop's stretch with interrupts off: the debug kernel panics in the reclaim suite
 	cd kernel && cargo build --features fault-omm4-point-in-drop --target-dir ../target/os-fault-omm4-point-in-drop
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "a switch point inside a reclaim drop's stretch" $(OS_OMM4POINT_ELF)
-	# ORG4 (review): the full path's sleeps (`sleep_on_object`, `port_block`) take the section again: the first waits of the suite's threads then take `OBJ0` on `OBJECT_WAIT` and `PORT_WAIT_MANY`
-	cd kernel && cargo build --features fault-registry-wait-section --target-dir ../target/os-fault-registry-wait-section
-	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGWAIT_ELF) registry_calls_take_no_global_lock
 	# OLF1: a thread's start written into its record after the thread is runnable: the kernel stops in the first run of a thread of `a_thread_runs_only_after_its_record_is_complete`
 	cd kernel && cargo build --features fault-start-after-wake --target-dir ../target/os-fault-start-after-wake
 	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "a thread start in the record" $(OS_LATESTART_ELF)

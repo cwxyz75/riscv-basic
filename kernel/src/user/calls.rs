@@ -801,11 +801,6 @@ fn enter_pass_path() -> u16 {
 /// comes between two steps (a system call's pass has a preemption point, a page fault's a switch point, the idle loop's nothing). Returns the pages
 /// dropped. Call with no lock held.
 pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
-    // (the passes take their own sections: a hart that holds the big lock here, a page fault's, would trip the lock's own assertion in the middle of a section; `bkl::released` releases it for them)
-    assert!(
-        !crate::bkl::holds(),
-        "reclaim_pass entered with the big lock held"
-    );
     let (mut dropped, mut steps) = (0u64, 0u64);
     kcore::reclaim::note_pass();
     let was = enter_pass_path();
@@ -905,10 +900,6 @@ fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
 /// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due.
 /// `between`: as `reclaim_pass`'s. Returns the pages queued. Call with no lock held.
 pub(crate) fn swap_pass(want: u64, max_steps: u64, between: Between) -> u64 {
-    assert!(
-        !crate::bkl::holds(),
-        "swap_pass entered with the big lock held"
-    );
     let (mut staged, mut steps) = (0u64, 0u64);
     let was = enter_pass_path();
     while staged < want && steps < max_steps {
@@ -934,10 +925,6 @@ pub(crate) const SWAP_RETRIES: u32 = 1 << 16;
 /// again: a write completed, or one was queued and had completed by the time the wait began. False when nothing can come of it: no swap, no page to write,
 /// nothing in flight, or the area died. Nothing is held.
 pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
-    assert!(
-        !crate::bkl::holds(),
-        "swap_make_room entered with the big lock held"
-    );
     if !kcore::swap::on() || super::lifecycle::killed_now().is_some() {
         return false;
     }
@@ -1208,8 +1195,7 @@ fn map_finish(
 const MAP_ATTEMPTS: u32 = 8;
 
 /// `process_map_call`'s first part: the plan, and the arguments the final call is made with (an ANYWHERE mapping names its place). The handles resolved first
-/// (the target's space, or a clone's source and target, T335), with no lock (OMM3). (The negative control `fault-omm3-resolve-locked` runs this section under
-/// the object lock: `memory_calls_take_no_obj0` must then fail on `PROCESS_MAP`.)
+/// (the target's space, or a clone's source and target, T335), with no lock (OMM3).
 #[inline(never)]
 fn map_plan(
     cx: &mut super::call::CallCx,
@@ -1222,9 +1208,6 @@ fn map_plan(
             Ok(ksys::tables_prepare(c, n, &mut a2)?.map(|p| (p, a2)))
         })
     };
-    #[cfg(feature = "fault-omm3-resolve-locked")]
-    return crate::bkl::section(|| plan(cx));
-    #[cfg(not(feature = "fault-omm3-resolve-locked"))]
     plan(cx)
 }
 
@@ -1452,7 +1435,7 @@ pub(crate) fn send_notice() -> bool {
 /// hart that ran the space (MM8), then, for each family it logged into (`kcore::cowsync::Owed`), each entry **it** logged is taken under the family's
 /// lock alone and walked over the node's mappings and every node's below it (`MapperWalk`, node-major, the bound read in the hold that took the entry),
 /// one space at a time: the owner's `AS` alone, then the family's, its translations of that node cleared and its harts shot down before the locks go
-/// (TLB2), with a point between sections (`copy_sync_point`: `between`'s, or with the big lock held the lock's release and a switch point). No other thread takes
+/// (TLB2), with a point between sections (`copy_sync_point`: `between`'s point). No other thread takes
 /// these entries, so when this returns nothing the thread logged is shown stale anywhere, and it may run on. Never more than one `AS` at a time; none is held by
 /// the caller. A frame of its own (KT13).
 #[inline(never)]
@@ -1522,32 +1505,11 @@ pub(super) fn look_abandon(vmo: u64, look: u64) {
 }
 
 /// The point between two sections of the copy sync (KW1, ASF1, OD290), its caller's (M37, M40, OMM3): in a call's tail a preemption point (`irq::window`); on a
-/// **page fault's path** a switch point with no lock held (`Between::Switch`: X7 keeps a window off it). Where the caller holds the big lock (the waits of
-/// `thread.rs` that sync before they look at their own state, `wait_deadline_registered`: LA6's), the lock is let go and a switch point is passed, then the lock
-/// is taken again. So no stretch of the sync under any lock is longer than one section, whatever the number of spaces that map what the thread copied.
+/// **page fault's path** a switch point with no lock held (`Between::Switch`: X7 keeps a window off it). So no stretch of the sync under any lock is longer than
+/// one section, whatever the number of spaces that map what the thread copied.
 #[inline(never)]
 fn copy_sync_point(between: Between) {
-    if crate::bkl::holds() {
-        // (the big lock is in the held stack itself: the check is made once it is let go)
-        crate::bkl::released(|| {
-            debug_assert!(
-                crate::percpu::this().held.with(|h| h.is_empty()),
-                "a copy sync's point with a lock held"
-            );
-            crate::bkl::section(|| {})
-        });
-    } else {
-        between.point();
-    }
-}
-
-/// The calling thread's process, with no lock (OSP5 item 3, `super::own_pid`): the hart's publication when it answers, the thread's own record
-/// otherwise; never the thread table. The state the caller holds is not read.
-pub(super) fn caller_pid(s: &UserState) -> Result<u64, Status> {
-    // (the hart's `cur_pid` with no lock; after a sleep the state already held answers, so the scheduler's thread table is not taken under `OBJ0`)
-    super::current_pid()
-        .or_else(|| s.pid_of(thread::current()))
-        .ok_or(Status::BadState)
+    between.point();
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)

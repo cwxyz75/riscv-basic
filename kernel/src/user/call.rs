@@ -292,6 +292,17 @@ pub(super) fn call_end(mut cx: CallCx) {
     };
     if let Some(reg) = registry() {
         settle(reg, &mut sec);
+        // (`wait-audit`: on a one-hart boot, at the end of every full call, no registered observer has a true predicate. Nothing
+        // keeps another hart from being half way through a change while the audit walks the registry, so it is not made then)
+        #[cfg(feature = "wait-audit")]
+        #[allow(clippy::panic)]
+        // INVARIANT: a debug feature (wait-audit): a wait with no observer is a defect
+        if crate::smp::started() == 1 {
+            let audit = crate::irq::off(|| ipc::Kobjs::new(reg, &mut sec).obs_audit_waiting());
+            if let Err(e) = audit {
+                panic!("wait-audit: {e}");
+            }
+        }
     }
     if crate::ledger::PRESSURE.moved() {
         super::collector::kick();

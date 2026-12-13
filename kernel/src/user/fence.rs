@@ -24,19 +24,9 @@ pub(crate) static FENCE_JOINS: AtomicU64 = AtomicU64::new(0);
 
 /// Sleep until the walk that fences the VMO the fence's need names has ended (`need.vmo` the fenced VMO, `need.page` the value of `WALKS_ENDED` when
 /// the access was refused), lending the walker this thread's priority, or until the thread is killed. An interrupt does not end it (the walk is
-/// bounded). Whether the walk ended (false: the thread was killed, and the caller gives up). A fault's full path holds `OBJ0` here: it is let go for the
-/// wait, which takes none.
-pub(super) fn wait(need: kcore::aspace::PagerNeed) -> bool {
-    if crate::bkl::holds() {
-        crate::bkl::released(|| wait_free(need))
-    } else {
-        wait_free(need)
-    }
-}
-
-/// `wait` with no lock held.
+/// bounded). Whether the walk ended (false: the thread was killed, and the caller gives up). The wait holds no lock.
 #[inline(never)]
-fn wait_free(need: kcore::aspace::PagerNeed) -> bool {
+pub(super) fn wait(need: kcore::aspace::PagerNeed) -> bool {
     let me = thread::current();
     let (vmo, seen) = (need.vmo, need.page);
     let aspace = own_pid().and_then(proc_space);
