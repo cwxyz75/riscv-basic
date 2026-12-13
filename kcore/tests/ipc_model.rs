@@ -1537,9 +1537,8 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                         calls_only,
                     };
                     let at = hot::once_end(&v, &t, end).unwrap();
-                    let table = (!calls_only).then_some(&mut t);
                     let mut read = hot::OnceRead::new();
-                    let got = hot::read_once(&mut v, table, at, &ask, &mut jobs, &mut read)
+                    let got = hot::read_once(&mut v, at, &ask, &mut jobs, &mut read)
                         .map(|()| read.take_held());
                     let Some((byte, with, call)) = front else {
                         assert!(
@@ -1550,21 +1549,18 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                     };
                     let pop = match got.unwrap_or_else(|e| panic!("{ctx}: {e:?}")) {
                         None => {
-                            assert!(!calls_only || (call && !with), "{ctx}: taken whole");
+                            // (never one with handles: they would be in the table with no lock held while the bytes are copied)
+                            assert!(!with && (!calls_only || call), "{ctx}: taken whole");
                             assert_eq!(read.data()[0], byte, "{ctx}: the oldest");
-                            assert_eq!(read.handles().len(), usize::from(with), "{ctx}");
                             if fail {
                                 restored += 1;
-                                let table = (!read.handles().is_empty()).then_some(&mut t);
-                                read.restore(&mut v, table, &mut jobs);
+                                read.restore(&mut v, &mut jobs);
                                 false
                             } else {
                                 taken += 1;
                                 let rx = read.done(&v, &mut jobs);
                                 assert_eq!(rx.lent.is_some(), call, "{ctx}: the caller");
-                                for h in rx.handles {
-                                    t.close(&mut own.cx(), h).unwrap();
-                                }
+                                assert!(rx.handles.is_empty(), "{ctx}");
                                 true
                             }
                         }

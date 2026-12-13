@@ -997,12 +997,8 @@ pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
 #[inline(never)]
 fn reply_wait_page() -> Result<(), Status> {
     let Some(need) = crate::vmofam::take_need() else {
-        // (a RETRY with no need noted: the preemption point, then look again, unless the process is being killed)
-        crate::irq::window();
-        return match super::lifecycle::killed_now() {
-            None => Ok(()),
-            Some(_) => Err(Status::Interrupted),
-        };
+        // (a RETRY with no need noted names nothing to wait for: it is the call's answer, as it is `port_wait_many`'s, never a spin)
+        return Err(Status::Retry);
     };
     if need.pager == kcore::aspace::LOOK_PAGER {
         crate::irq::window();

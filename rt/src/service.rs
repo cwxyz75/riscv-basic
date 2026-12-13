@@ -424,8 +424,9 @@ impl<C> Core<C> {
         self.write(p)
     }
 
-    /// Write the reply kept back, if there is one.
-    fn flush(&mut self) {
+    /// Write the reply kept back, if there is one. A `tick` or a handler about to wait for something else calls it first: the client of that reply
+    /// is not to wait for it too.
+    pub fn flush(&mut self) {
         if let Some(p) = self.pending.take() {
             self.write(p);
         }
@@ -777,7 +778,7 @@ pub const BATCH: usize = 4;
 const PACKETS: usize = 16;
 
 /// The loop: wait on the port, read and dispatch requests, send held replies when their client has room (WRITABLE), hand back ended connections.
-/// The last reply a batch produced goes with the next wait, in one call (`channel_reply_wait`). Returns 0 when every connection is gone (the root
+/// The reply to a batch's last packet goes with the next wait, in one call (`channel_reply_wait`). Returns 0 when every connection is gone (the root
 /// one included), 8 if the port itself fails.
 pub fn run<S: Service>(service: &mut S) -> i32 {
     let mut packets = [PortPacket::default(); PACKETS];
@@ -790,7 +791,11 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
         };
         match status {
             Some(Status::Ok) => {
-                for p in packets.iter().take(n) {
+                for (i, p) in packets.iter().take(n).enumerate() {
+                    // (only the last packet's last reply goes with the wait: no client waits through another's request)
+                    if i > 0 {
+                        service.core().flush();
+                    }
                     event(service, p.key, p.observed);
                     if service.core().exit.is_some() {
                         break;
@@ -804,6 +809,8 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
         service.core().retry_refused();
         service.core().expire_held();
         for c in service.core().drain_closed() {
+            // (`closed` may wait: for a driver's process to end, say)
+            service.core().flush();
             service.closed(c);
         }
         if let Some(code) = service.core().exit {

@@ -1423,7 +1423,8 @@ fn settle_slot_in<T: Object>(
     let (Some(s), Some(w)) = (s, w) else { return };
     let rose = w & !s.sig;
     // (IPF1: a binding is told when its object's word changed or a bit was asserted again, and not else: it has this word already, told under this
-    // object's lock, so the take of a `channel_call`'s reply, which changes nothing of the server's end, takes no `PORTQ` for it)
+    // object's lock (the stored word is what the state derives whenever that lock is free, which `obs_audit` checks, so a bind or a rearm that told the
+    // derived word told this one), so the take of a `channel_call`'s reply, which changes nothing of the server's end, takes no `PORTQ` for it)
     let news = w != s.sig || bits & w != 0;
     s.sig = w;
     let Slot {

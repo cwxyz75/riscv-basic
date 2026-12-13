@@ -714,17 +714,18 @@ fn read_commit(
 }
 
 /// A message taken out of its queue in one section of the pair (IPF1, OD326 (5)): a `channel_call`'s reply, or its request as the server reads it.
-/// Its handles are already in the reader's table (the take and the insert are the caller's one epoch section, SW1); its bytes are the caller's to copy.
-/// What is left is with no lock: [`OnceRead::done`] gives back the queued bytes' charge, or [`OnceRead::restore`] puts the message back (a copy that
-/// failed: a read takes nothing until the copy has succeeded). Until one of the two the charge stands, and the job is held by a use.
+/// **Only a message with no handles** is taken so: a handle in the reader's table while its `HT` is not held could be closed or sent on by another
+/// thread before a failed copy put it back, and one reference would then be owned twice. A message with handles is held where it is, and its handles
+/// move and are taken back in one `HT` section ([`HeldRead::move_in`]). The bytes are the caller's to copy. What is left is with no lock:
+/// [`OnceRead::done`] gives back the queued bytes' charge, or [`OnceRead::restore`] puts the message back (a copy that failed: a read takes nothing
+/// until the copy has succeeded). Until one of the two the charge stands, and the job is held by a use.
 /// The caller makes an empty one and [`read_once`] fills it: it is too large to be passed up through the take by value (KT13).
 pub struct OnceRead {
     me: ObjId,
     peer: Option<ObjId>,
     txid: Option<u32>,
-    /// The message as it was in the queue (its handle entries stay here, for the put back).
+    /// The message as it was in the queue (it carries no handles).
     msg: Message,
-    handles: Vec<Handle>,
     job: Option<JobId>,
     cost: usize,
     /// A message is in it: it ends with [`OnceRead::done`] or [`OnceRead::restore`].
@@ -751,7 +752,6 @@ impl core::fmt::Debug for OnceRead {
             .field("me", &self.me)
             .field("serial", &self.msg.serial)
             .field("bytes", &self.msg.data.len())
-            .field("handles", &self.handles.len())
             .finish()
     }
 }
@@ -785,49 +785,19 @@ pub struct OnceAsk {
 }
 
 /// `channel_read`'s take and commit in **one section** of the end's and its peer's locks (`(me, peer)` from [`once_end`]): the message picked as
-/// [`read_begin`] picks it (the same errors in the same order, nothing changed by one), taken out of the queue, its handle entries into the reader's
-/// table `table` (its `HT` held by the caller, with the epoch section; `None`: a message with handles is held instead). `Ok`: the message is in
-/// `read` (an empty [`OnceRead`]), or held, which [`OnceRead::take_held`] gives. `Full(Route)`: the end is not as the hint said, nothing changed, read it the held way.
-/// `Full` also for a table with no room made. A frame of its own (KT13).
+/// [`read_begin`] picks it (the same errors in the same order, nothing changed by one). A message with no handles is taken out of the queue into
+/// `read` (an empty [`OnceRead`]); one with handles, or (with `calls_only`) one that is no call request, is held where it is, which
+/// [`OnceRead::take_held`] gives. `Full(Route)`: the end is not as the hint said, nothing changed, read it the held way. A frame of its own (KT13).
 #[inline(never)]
 pub fn read_once(
     v: &mut View<'_, KObj>,
-    table: Option<&mut HandleTable>,
     (me, peer): (ObjId, Option<ObjId>),
     ask: &OnceAsk,
     jobs: &mut dyn JobsAt,
     read: &mut OnceRead,
 ) -> Result<(), HotError> {
     debug_assert!(!read.live && read.held.is_none(), "an empty OnceRead");
-    // (the table's room and the list of numbers are made before the take: nothing of them is allocated under the end's lock, K6)
-    let mut handles: Vec<Handle> = Vec::new();
-    let mut table = table;
-    let room = once_room(table.as_deref_mut(), ask.max.1, &mut handles)?;
-    once_take(v, (me, peer), ask, (room, table.is_some()), jobs, read)?;
-    if let (true, Some(t)) = (read.live, table) {
-        read.handles = handles;
-        insert_entries(v, t, &read.msg.handles, &mut read.handles);
-    }
-    Ok(())
-}
-
-/// The room the reader's table `t` has for a message's handles (with no table: any message's), made for the `max` the reader has a buffer for, and the
-/// list of their numbers. A frame of its own (KT13).
-#[inline(never)]
-fn once_room(
-    t: Option<&mut HandleTable>,
-    max: usize,
-    handles: &mut Vec<Handle>,
-) -> Result<usize, HotError> {
-    let Some(t) = t else {
-        return Ok(MAX_MSG_HANDLES);
-    };
-    let room = t.room();
-    let n = max.min(MAX_MSG_HANDLES).min(room);
-    if n > 0 && handle_room(t, n, handles).is_err() {
-        return Err(HotError::Full(Full::Refused));
-    }
-    Ok(room)
+    once_take(v, (me, peer), ask, jobs, read)
 }
 
 /// `read_once`'s section: what was taken or held is left in `read` (a frame of its own, and the body in another: KT13).
@@ -836,15 +806,14 @@ fn once_take(
     v: &mut View<'_, KObj>,
     (me, peer): (ObjId, Option<ObjId>),
     ask: &OnceAsk,
-    (room, have_table): (usize, bool),
     jobs: &mut dyn JobsAt,
     read: &mut OnceRead,
 ) -> Result<(), HotError> {
-    let r = v.with_pair_settled(me, peer, |cx, ms, _| {
-        let found = once_pick(ms, (me, peer), ask, (room, have_table), read);
+    let r = v.with_pair_settled(me, peer, |_, ms, _| {
+        let found = once_pick(ms, (me, peer), ask, read);
         let changed = read.live;
         if changed {
-            once_taken(cx.shared, read, jobs);
+            once_taken(read, jobs);
         }
         Settled {
             out: found,
@@ -863,7 +832,6 @@ fn once_pick(
     ms: &mut crate::object::Slot<KObj>,
     (me, peer): (ObjId, Option<ObjId>),
     ask: &OnceAsk,
-    (room, have_table): (usize, bool),
     read: &mut OnceRead,
 ) -> Result<(), HotError> {
     let job = ms.job();
@@ -873,10 +841,12 @@ fn once_pick(
     if c.peer != peer {
         return Err(HotError::Full(Full::Route));
     }
-    let i = read_pick(c, ask.txid, ask.max, room)?;
-    let whole = c.queue.get(i).is_some_and(|m| {
-        (!ask.calls_only || m.caller.is_some()) && (m.handles.is_empty() || have_table)
-    });
+    // (the reader's table is looked at when a held message's handles move: a full one then refuses, QUOTA)
+    let i = read_pick(c, ask.txid, ask.max, MAX_MSG_HANDLES)?;
+    let whole = c
+        .queue
+        .get(i)
+        .is_some_and(|m| (!ask.calls_only || m.caller.is_some()) && m.handles.is_empty());
     if !whole {
         return once_hold(c, i, (me, peer), &mut read.held);
     }
@@ -925,21 +895,11 @@ fn once_removed(c: &mut Channel, read: &mut OnceRead) {
 
 /// What the taking of a message does beside its queue, in the same section. A frame of its own (KT13).
 #[inline(never)]
-fn once_taken(shared: &crate::object::Shared<KObj>, read: &OnceRead, jobs: &mut dyn JobsAt) {
+fn once_taken(read: &OnceRead, jobs: &mut dyn JobsAt) {
     // (the charge stays until the copy has succeeded: the job is held so that it is there for the credit, or for the message put back, should the
     // end go meanwhile)
     if let Some(j) = read.job {
         jobs.at(|jl| jl.retain(j));
-    }
-    // (OSP6, IF1: each reference leaves flight in this step, the count lowered before the shade; SW1: the insert is in the same epoch section)
-    for e in &read.msg.handles {
-        shared.infl_out(e.obj);
-        if !cfg!(any(
-            feature = "fault-copy-no-barrier",
-            feature = "fault-takeout-no-shade"
-        )) {
-            shared.shade(e.obj);
-        }
     }
 }
 
@@ -951,7 +911,6 @@ impl OnceRead {
             peer: None,
             txid: None,
             msg: Message::empty(),
-            handles: Vec::new(),
             job: None,
             cost: 0,
             live: false,
@@ -975,11 +934,6 @@ impl OnceRead {
         &self.msg.data
     }
 
-    /// The numbers the message's handles have in the reader's table.
-    pub fn handles(&self) -> &[Handle] {
-        &self.handles
-    }
-
     /// The read's end, with no object lock: the queued bytes off the meter and the job's charge. What was read; a call request's caller is in `lent`,
     /// for the donation (DC1), which the caller of this makes now.
     pub fn done(&mut self, v: &View<'_, KObj>, jobs: &mut dyn JobsAt) -> Received {
@@ -993,31 +947,20 @@ impl OnceRead {
         }
         Received {
             data: core::mem::take(&mut self.msg.data),
-            handles: core::mem::take(&mut self.handles),
+            handles: Vec::new(),
             lent: self.msg.caller,
         }
     }
 
-    /// The copy failed: the handles out of the reader's table (`table`: its `HT` held, with an epoch section) and the message back in its queue at its
-    /// place, readable again (the settle and the wakes of [`HeldRead::abort`]). An end destroyed meanwhile has no queue to go back to: the references
-    /// are left to the full path to release (`Answer::release`) and the charge is given back here. A queue filled meanwhile grows under the lock (an
-    /// error path only, after a user's fault, never a call that succeeds).
-    pub fn restore(
-        &mut self,
-        v: &mut View<'_, KObj>,
-        table: Option<&mut HandleTable>,
-        jobs: &mut dyn JobsAt,
-    ) {
+    /// The copy failed: the message back in its queue at its place, readable again (the settle and the wakes of [`HeldRead::abort`]). An end
+    /// destroyed meanwhile has no queue to go back to: the charge is given back here. A queue filled meanwhile grows under the lock (an error path
+    /// only, after a user's fault, never a call that succeeds).
+    pub fn restore(&mut self, v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt) {
         self.live = false;
-        if let Some(t) = table {
-            for &h in &self.handles {
-                let _ = t.take_back(v, h);
-            }
-        }
         let mut msg = Some(core::mem::replace(&mut self.msg, Message::empty()));
         let txid = self.txid;
-        let _ = v.with_pair_settled(self.me, self.peer, |cx, ms, _| {
-            let back = once_put_back(cx.shared, ms, &mut msg);
+        let _ = v.with_pair_settled(self.me, self.peer, |_, ms, _| {
+            let back = once_put_back(ms, &mut msg);
             Settled {
                 out: (),
                 changed: back,
@@ -1026,8 +969,8 @@ impl OnceRead {
             }
         });
         // (not put back: the end went, or there is no memory for its place; the message is dropped)
-        if let Some(lost) = msg {
-            once_lost(v, &lost, (self.job, self.cost), jobs);
+        if msg.is_some() {
+            once_lost(v, (self.job, self.cost), jobs);
         }
         if let Some(j) = self.job {
             jobs.at(|jl| jl.release(j));
@@ -1038,11 +981,7 @@ impl OnceRead {
 /// The message back in its queue at its place, if its end is there and its queue has or can get room (it stays in `msg` else). A frame of its own
 /// (KT13).
 #[inline(never)]
-fn once_put_back(
-    shared: &crate::object::Shared<KObj>,
-    ms: &mut crate::object::Slot<KObj>,
-    msg: &mut Option<Message>,
-) -> bool {
+fn once_put_back(ms: &mut crate::object::Slot<KObj>, msg: &mut Option<Message>) -> bool {
     let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
         return false;
     };
@@ -1052,30 +991,18 @@ fn once_put_back(
     let Some(m) = msg.take() else {
         return false;
     };
-    for e in &m.handles {
-        shared.infl_in(e.obj);
-        shared.shade(e.obj);
-    }
     c.queued = c.queued.saturating_add(m.data.len());
     let at = c.queue.partition_point(|q| q.serial < m.serial);
     c.queue.insert(at, m);
     true
 }
 
-/// A message that could not be put back: its charge given back and its references left to the full path. A frame of its own (KT13).
+/// A message that could not be put back: its charge given back (it holds no references). A frame of its own (KT13).
 #[inline(never)]
-fn once_lost(
-    v: &mut View<'_, KObj>,
-    lost: &Message,
-    (job, cost): (Option<JobId>, usize),
-    jobs: &mut dyn JobsAt,
-) {
+fn once_lost(v: &View<'_, KObj>, (job, cost): (Option<JobId>, usize), jobs: &mut dyn JobsAt) {
     v.shared().meter_sub(cost);
     if let Some(j) = job {
         jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
-    }
-    for e in &lost.handles {
-        v.answer().push_release(e.obj);
     }
 }
 
