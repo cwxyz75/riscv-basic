@@ -650,7 +650,7 @@ os-ktest-small: kernel-main
 os-ktest-2: kernel-main
 	OS_BOOT_ARGS="ff=tid:0xfffffff0,koid:0xfffffff0,objgen:0xfffffff0,handlegen:0xfffffff0,fptoken:0xfffffff0" OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
 
-# four harts, every Kernel test
+# four harts, every Kernel test between this target and `os-ktest-4-swap`
 # (in two boots, as the 4 GiB one is: the one boot ran at the edge of its 10-minute job, red smoke 47617627701; TESTING.md, Budgets)
 os-ktest-4: kernel-main
 	OS_KPART=noswap OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_ELF)
@@ -1153,9 +1153,11 @@ soak-piece:
 # Each KT item that adds a long run adds its target here, and `overnight.yml` runs it as a job. Never required to merge.
 OVERNIGHT_TARGETS := overnight-repeat-smp os-boot-test-checked os-chaos os-mutants os-coverage os-fuzz-host os-allocfail
 # N (20) consecutive kernel-only boots at four harts: the intermittent-failure hunt of OD140 (a red run is a work item the same day). It
-# repeats `os-ktest-4`, the boot the epic gate runs (OD161, Q3 of T266); a piece of two hours is about N=20 on a hosted runner.
+# repeats `os-ktest-4` and `os-ktest-4-swap`, the two halves of the boot the epic gate runs (OD161, Q3 of T266; the second has the swap tests and, since
+# 2026-12-12, the lifecycle race tests); a piece of two hours is about N=12 on a hosted runner.
 overnight-repeat-smp:
 	$(MAKE) os-repeat TARGET=os-ktest-4 N=$(N)
+	$(MAKE) os-repeat TARGET=os-ktest-4-swap N=$(N)
 
 # One overnight target as a piece of at most two hours (STAB0, T283): `make overnight-piece PIECE=os-chaos CHAOS_SEEDS=1..10`,
 # `PIECE=overnight-repeat-smp N=10`, `PIECE=os-mutants PKG=kcore SHARD=3/8`. overnight.yml's `piece` job runs it when the owner

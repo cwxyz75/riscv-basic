@@ -208,7 +208,8 @@ raised, no test newly tagged `slow`, and no job added or renamed. The boots and 
 | `models (shuttle, runs)` | 559 | OSP3's published copy under shuttle (three commands) to `os-models-objects-ptab` | 310 to 480 |
 | `models (objects, process table)` | 387 | gets them | 370 to 470 |
 
-The expected times are sums of measured step times, not measurements of these jobs. Under the limit but within a fifth of it, and left
+The expected times are sums of measured step times, not measurements of these jobs. `LIFECYCLE_HEAVY` includes `lifecycle_calls_take_no_global_lock`
+and `process_calls_take_no_global_lock`, so `make os-ktest-4` (the census boot of rule 4) no longer runs them: `make os-ktest-4-swap` does. Under the limit but within a fifth of it, and left
 as they are: `kernel (ktest release)` (498), `models (host, controls)` (496), `models (loom, waits)` (481, once), `kernel (ktest 4 GiB,
 latency)` (474), `kernel (counts)` and `kernel (abi)` (464). The shell test has its own 20 minutes (682).
 

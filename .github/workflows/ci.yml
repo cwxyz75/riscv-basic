@@ -840,10 +840,10 @@ jobs:
           key: home
       - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
         uses: ./.github/actions/fetch-posixtest
-      - id: qemu
-        name: Install QEMU
+      - name: Install QEMU
         uses: ./.github/actions/install-qemu
-      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+      - id: qemu
+        name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
       - if: ${{ needs.changes.result != 'success' || needs.changes.outputs.home == 'true' }}
         run: make home-boot-test
