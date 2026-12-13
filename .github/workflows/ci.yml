@@ -17,6 +17,16 @@ env:
 on:
   push:
     branches: [main]
+    # A push that changes only documentation starts no run (the pull request that brought it ran `changes` and `docs`). The list is
+    # `push_paths` of scripts/ci_changes.py: the Markdown that code reads is put back, and the docs check refuses any other list.
+    paths:
+      - '**'
+      - '!docs/**/*.md'
+      - '!work/**/*.md'
+      - '!*.md'
+      - '!home/*.md'
+      - 'docs/reference/LOCK-ALLOW.md'
+      - 'docs/reference/SYSCALLS.md'
   pull_request:
   workflow_dispatch:
 

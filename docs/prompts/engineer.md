@@ -12,6 +12,7 @@ another agent's checkout. The job includes:
 
 * **An acceptance check first.** Write the runnable acceptance check the ticket calls for before the code, and watch it
   fail (a host test, or one targeted boot with `make kquick` when only the machine can show it). Then write the code.
+* Following `docs/reference/CONCURRENCY.md` for any lock, wait or retry you add or change (reviewers check against it).
 * Writing the code and the tests that verify it, in the places `TESTING.md` says (logic on the host, syscall behaviour in
   the suite, only what the machine shows in QEMU).
 * **A code review** by a separate agent on your own feature PR, before it merges (see "Reviews" below for which
