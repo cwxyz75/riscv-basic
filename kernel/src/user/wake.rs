@@ -47,10 +47,13 @@ pub(crate) fn drain_port_work(hooks: &kcore::portwait::PortHooks, hart: usize) {
 }
 
 /// IPF2: the effective priority of record `rec`'s thread changed; a waiter at a port is listed for a refile on `hart` (interrupts off, any lock held).
-pub(crate) fn port_priority_changed(hooks: &kcore::portwait::PortHooks, hart: usize, rec: u32) {
-    if let Some(shared) = obj_shared() {
-        shared.port_priority_changed(hooks, hart, rec);
-    }
+/// Whether it was listed.
+pub(crate) fn port_priority_changed(
+    hooks: &kcore::portwait::PortHooks,
+    hart: usize,
+    rec: u32,
+) -> bool {
+    obj_shared().is_some_and(|shared| shared.port_priority_changed(hooks, hart, rec))
 }
 
 /// `f` over a view of the object slots with this hart's interrupt answer, in an epoch read section, with no object lock (OSP7: the timer tick's raise, as

@@ -24328,9 +24328,11 @@ fn wt_post(port: u64) -> Outcome {
 /// after another: the packets go to the last to arrive, then the one before it. Then a waiter of a higher priority that arrived first is served before
 /// two that arrived after it.
 fn a_port_wakes_the_most_recent_waiter() -> Outcome {
-    for (lower, want) in [
-        ([0, 0, 0, 0], [3, 2, 1, 0]),
-        ([0, 0x100, 0x100, 0x100], [0, 3, 2, 1]),
+    // (the third: all start lowered, then this thread raises the oldest while it waits: it is refiled, and served first)
+    for (lower, raise, want) in [
+        ([0, 0, 0, 0], false, [3, 2, 1, 0]),
+        ([0, 0x100, 0x100, 0x100], false, [0, 3, 2, 1]),
+        ([0x100, 0x100, 0x100, 0x100], true, [0, 3, 2, 1]),
     ] {
         let port = port()?;
         WT_PORT.store(port, Ordering::SeqCst);
@@ -24338,6 +24340,14 @@ fn a_port_wakes_the_most_recent_waiter() -> Outcome {
         let mut threads = [0u64; 4];
         for (i, t) in threads.iter_mut().enumerate() {
             *t = wt_start(i | lower[i])?;
+        }
+        if raise {
+            let me = sys::thread_record(0).map_err(|r| detail_of("THREAD", r))?;
+            ok(
+                sys::thread_set_sched(threads[0], me.base_priority as u8, 0),
+                "raise a waiter",
+            )?;
+            nap_ticks(30);
         }
         for n in 0..4 {
             wt_post(port)?;
@@ -24449,9 +24459,79 @@ extern "C" fn pl_worker(port: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// The packets [`pl_drainer`] 0 and 1 took.
+static PL_BY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// Worker `arg >> 32` of the port in the low half: take packets until a [`PL_QUIT`], counting them.
+extern "C" fn pl_drainer(arg: usize) -> ! {
+    let mut pk = [rt::PortPacket::default(); 1];
+    loop {
+        let r = sys::port_wait_many(
+            arg as u64 & 0xffff_ffff,
+            &mut pk,
+            sys::clock_get() + SLOW_MS,
+        );
+        if r.status != 0 || pk[0].key == PL_QUIT {
+            break;
+        }
+        // (long enough that packets are still queued when this worker returns to wait)
+        let end = sys::clock_get() + 2;
+        while sys::clock_get() < end {
+            core::hint::spin_loop();
+        }
+        if let Some(n) = PL_BY.get(arg >> 32) {
+            n.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// IPF2: with a limit of one, the worker that returns to wait takes the next packet itself; a second worker is not woken in its place.
+fn pl_returning_worker() -> Outcome {
+    let port = ok(sys::port_create_limited(1), "port_create with a limit")?.a1 as u64;
+    for w in &PL_BY {
+        w.store(0, Ordering::SeqCst);
+    }
+    for _ in 0..20 {
+        ok(sys::port_queue(port, PL_TIMED, [0; 4]), "port_queue")?;
+    }
+    let first = new_thread(pl_drainer, port as usize)?;
+    pl_until_sum(20)?;
+    let second = new_thread(pl_drainer, port as usize | 1 << 32)?;
+    nap_ticks(30); // both are at the port, the first the earlier
+    for _ in 0..20 {
+        ok(sys::port_queue(port, PL_TIMED, [0; 4]), "port_queue")?;
+    }
+    pl_until_sum(40)?;
+    let by: [u32; 2] = core::array::from_fn(|i| PL_BY[i].load(Ordering::SeqCst));
+    // (the second is the most recent to wait: it is woken for the first packet, and then keeps its place)
+    ensure_eq!(
+        by,
+        [20, 20],
+        "the packets went back and forth between two workers at a limit of one"
+    );
+    for _ in 0..2 {
+        ok(sys::port_queue(port, PL_QUIT, [0; 4]), "port_queue")?;
+    }
+    wt_join(&[first, second])?;
+    sys::handle_close(port);
+    Ok(())
+}
+
+fn pl_until_sum(want: u32) -> Outcome {
+    let end = sys::clock_get() + 10_000;
+    let sum = || PL_BY.iter().map(|n| n.load(Ordering::SeqCst)).sum::<u32>();
+    while sum() != want && sys::clock_get() < end {
+        nap_ticks(1);
+    }
+    ensure_eq!(sum(), want, "the packets are all taken");
+    Ok(())
+}
+
 /// IPF2 (acceptance): a port with a limit of two, six workers. With twenty packets queued at most two run at a time. A worker that blocks on an event
 /// no longer counts, so a third takes a packet; when it wakes, three run until one goes back to wait, and no packet is taken until fewer than two do.
 fn a_port_limit_keeps_n_running() -> Outcome {
+    pl_returning_worker()?;
     let port = ok(sys::port_create_limited(2), "port_create with a limit")?.a1 as u64;
     let ev = event()?;
     PL_EVENT.store(ev, Ordering::SeqCst);

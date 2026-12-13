@@ -1553,8 +1553,6 @@ impl<T: Object> Shared<T> {
         self.restart_due.store(true, SeqCst);
     }
 
-    /// Open the state a new port keeps under its second lock, stamped as `id`'s (`Registry::q_open` with only `&Shared`, OSP5): false when `id` is not
-    /// live.
     /// The concurrency limit of port `id` (0: none), read with no lock; `None` when `id` is not live. For a port's id only.
     pub fn port_limit(&self, id: ObjId) -> Option<u32> {
         if self.cells.published(id.index) != Some(id.gen) {
@@ -1588,6 +1586,8 @@ impl<T: Object> Shared<T> {
         alloc::sync::Arc::new(CellGates(self.cells.clone()))
     }
 
+    /// Open the state a new port keeps under its second lock, stamped as `id`'s (`Registry::q_open` with only `&Shared`, OSP5): false when `id` is not
+    /// live.
     pub fn q_open(&self, id: ObjId, q: T::Q) -> bool {
         if self.cells.published(id.index) != Some(id.gen) {
             return false;

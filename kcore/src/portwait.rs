@@ -126,14 +126,17 @@ impl PortGate {
 
     /// One more, limit or no limit (a counted thread that was blocked runs again).
     pub fn add(&self, gen: u64) {
-        let _ = self.update(gen, |n| Some(n.saturating_add(1)));
+        // (the count's bits are full only with more threads than the machine can hold: it stops there)
+        let _ = self.update(gen, |n| (n < COUNT).then(|| n.saturating_add(1)));
     }
 
     /// The port's hints, stored (under `PORTQ`), then the fence before the running count is read.
     pub fn publish(&self, work: bool, waiting: bool) {
         self.work.store(u32::from(work), Ordering::Relaxed);
         self.waiting.store(u32::from(waiting), Ordering::Relaxed);
-        fence(Ordering::SeqCst);
+        if !cfg!(feature = "fault-port-publish-no-fence") {
+            fence(Ordering::SeqCst);
+        }
     }
 
     /// A counted thread of the port of generation `gen` blocks: the count goes down, and whether a waiter could now be woken and nobody has marked
@@ -247,12 +250,12 @@ impl PortHooks {
     /// The thread of `a` blocks on `hart` (its run-queue lock held): it is counted no more, and a port that can now wake a waiter is marked.
     #[inline(never)] // KT13: kept out of the scheduler's frames
     pub fn blocked(&self, hart: usize, a: &Assoc) {
-        if !a.counted() || !a.counted.swap(false, Ordering::Relaxed) {
-            return;
-        }
         let (Some(port), Some(head)) = (a.port(), self.marked.get(hart)) else {
             return;
         };
+        if !a.counted() || !a.counted.swap(false, Ordering::Relaxed) {
+            return;
+        }
         self.gates.with_gate(port.index(), &mut |g| {
             if g.block(port.gen()) {
                 g.link
@@ -296,13 +299,15 @@ impl PortHooks {
         if index == NIL {
             return None;
         }
+        let mut popped = false;
         self.gates.with_gate(index, &mut |g| {
             head.store(g.link.load(Ordering::Relaxed), Ordering::Relaxed);
+            // (a hook that finds the mark still set lowered its count before this store: the fence in the drain's `publish`, after it and before the
+            // count is read, orders that look, `kcore/tests/port_hook_concurrency.rs`)
             g.mark.store(0, Ordering::Release);
-            // (a hook that found the mark still set lowered its count before this fence: the drain's look, after the port's `publish`, sees it)
-            fence(Ordering::SeqCst);
+            popped = true;
         });
-        Some(index)
+        popped.then_some(index)
     }
 }
 

@@ -182,15 +182,24 @@ impl<T: Object> Shared<T> {
 
     /// The effective priority of record `rec`'s thread changed (the caller has published it; it may hold locks under which `PORTQ` may not be taken):
     /// if the record is filed at a port, it goes on `hart`'s list, to be refiled with no lock held ([`View::port_refile_next`]). Interrupts off.
-    pub fn port_priority_changed(&self, hooks: &crate::portwait::PortHooks, hart: usize, rec: u32) {
+    /// Whether it is filed: the caller brings its hart to a point where the list is drained.
+    pub fn port_priority_changed(
+        &self,
+        hooks: &crate::portwait::PortHooks,
+        hart: usize,
+        rec: u32,
+    ) -> bool {
         // (the other side of `port_waiter_register`'s fence)
-        crate::sync::fence(crate::sync::Ordering::SeqCst);
+        if !cfg!(feature = "fault-port-priority-no-fence") {
+            crate::sync::fence(crate::sync::Ordering::SeqCst);
+        }
         if !self.port_waiting(rec) {
-            return;
+            return false;
         }
         if let Some(head) = hooks.refile_head(hart) {
             self.recs.refile_push(rec, head);
         }
+        true
     }
 }
 
@@ -1109,7 +1118,9 @@ impl<'a, T: Object> View<'a, T> {
                 }),
             );
             obs.recs.set_q(rec, true);
-            crate::sync::fence(crate::sync::Ordering::SeqCst);
+            if !cfg!(feature = "fault-port-register-no-fence") {
+                crate::sync::fence(crate::sync::Ordering::SeqCst);
+            }
             let p = u32::from(priority()).min(GRANTED - 1);
             waiters.buckets.push(obs.recs, rec, p);
             obs.oc.registered.fetch_add(1, Relaxed);
@@ -1242,10 +1253,13 @@ impl<'a, T: Object> View<'a, T> {
         }
     }
 
-    /// The caller's association ends (it waits on that port again, "until its next wait on that port"): its unit goes back.
+    /// The caller's association ends because it waits on that port again ("until its next wait on that port"): its unit goes back, and **no rule
+    /// runs here**. The caller asks to take next ([`View::port_admit`]) and ends with [`View::port_finish`], which runs the rule: a returning
+    /// worker takes the next item itself, not a sleeper woken in its place (no lock).
     pub fn port_leave(&mut self, assoc: &crate::portwait::Assoc) {
         if let Some((port, true)) = assoc.take() {
-            self.port_unit_back(port);
+            let cells = self.cells();
+            cells.aux(port.index(), &mut |a| a.port.sub(port.gen()));
         }
     }
 
@@ -1695,6 +1709,8 @@ impl<'a, T: Object> View<'a, T> {
             drain_list(&mut obs, ol, sig, ListOf { index, q: false });
             // (a slot used again since holds another object's list: only the slot of `id`, emptied, is ours)
             if obj.is_none() && *gen == id.gen().saturating_add(1) {
+                // (IPF2: a dead port has no ready work and no waiter: a thread still associated with it marks nothing)
+                cells.aux(index, &mut |a| a.port.publish(false, false));
                 cascade_in(cells, &mut obs, binds.as_deref(), None, 0);
             }
         });

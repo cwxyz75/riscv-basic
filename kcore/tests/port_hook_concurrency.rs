@@ -6,8 +6,11 @@
 //! a store-then-load on each side, so each has a `SeqCst` fence between its two accesses. Whatever the schedule, once both are done (and the drain the
 //! hook asked for has run), the waiter has been woken: ready work with room, a waiter and nobody woken never happens.
 //!
+//! Two more: two blocks at once on two harts under one mark, and a filing racing a change of priority.
+//!
 //! Negative controls (each must fail it): `fault-port-hook-no-fence` (the hook reads the hints with no fence after its decrement; loom only, shuttle is
-//! sequentially consistent), `fault-port-hook-late-count` (the hook lowers the count after it has looked for room), and the harness's own
+//! sequentially consistent), `fault-port-publish-no-fence` (the port's side of that pair), `fault-port-priority-no-fence` and
+//! `fault-port-register-no-fence` (each side of the filing's pair), `fault-port-refile-unchecked`, `fault-port-hook-late-count` (the hook lowers the count after it has looked for room), and the harness's own
 //! `IPF2_WAKE_UNDER_RQ=1` (the hook makes the wake itself, under the run-queue lock, which the wake by id takes again: the checkers find the deadlock).
 //!
 //!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test port_hook_concurrency
@@ -166,6 +169,69 @@ fn racing_block_and_arrival() {
     );
 }
 
+/// Two counted threads of a port with a limit of two block at once, on two harts, with two items queued and two waiters: the first to mark the port
+/// is drained while the second finds it marked. Both waiters are woken.
+fn two_blocks_and_one_mark() {
+    let one = std::sync::Arc::new(One(PortGate::new()));
+    one.0.reset(GEN, 2);
+    let hooks = PortHooks::new(one.clone(), 2);
+    let assocs = [Assoc::new(), Assoc::new()];
+    for a in &assocs {
+        assert!(one.0.reserve(GEN));
+        a.join(ObjId::for_model(0, GEN));
+    }
+    let w = Arc::new(World {
+        one,
+        hooks,
+        portq: Mutex::new(PortState {
+            ready: 2,
+            inflight: 0,
+            waiting: 2,
+            woken: 0,
+        }),
+        rq: Mutex::new(()),
+        assoc: Assoc::new(),
+    });
+    {
+        let mut s = w.portq.lock().unwrap();
+        wake_rule(&w, &mut s);
+        assert_eq!(s.woken, 0, "the port is at its limit");
+    }
+    let blockers: Vec<_> = assocs
+        .into_iter()
+        .enumerate()
+        .map(|(hart, assoc)| {
+            let w = w.clone();
+            thread::spawn(move || {
+                w.hooks.blocked(hart, &assoc);
+                while w.hooks.take_marked(hart).is_some() {
+                    rule_then_wake(&w, |_| {});
+                }
+            })
+        })
+        .collect();
+    for b in blockers {
+        b.join().unwrap();
+    }
+    let s = w.portq.lock().unwrap();
+    assert_eq!(s.woken, 2, "a unit was given back and nobody woken for it");
+}
+
+#[cfg(loom)]
+#[test]
+fn a_second_block_under_one_mark_is_not_lost() {
+    // (two blockers, each with a drain of its own: bounded, as the other models of this size are)
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(3);
+    b.check(two_blocks_and_one_mark);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn a_second_block_under_one_mark_is_not_lost() {
+    shuttle::check_random(two_blocks_and_one_mark, 20_000);
+}
+
 #[cfg(loom)]
 #[test]
 fn a_block_racing_an_arrival_wakes_the_waiter() {
@@ -188,7 +254,18 @@ mod refile {
     use kcore::job::{JobId, Jobs, Limits, Payer};
     use kcore::object::Shared;
     use kcore::observe::{Answer, ObsKind, Via, View};
+    use kcore::portwait::PortHooks;
     use kcore::timer::TimerSet;
+    #[cfg(loom)]
+    use loom::sync::{
+        atomic::{AtomicU32 as Priority, Ordering},
+        Arc,
+    };
+    #[cfg(shuttle)]
+    use shuttle::sync::{
+        atomic::{AtomicU32 as Priority, Ordering},
+        Arc,
+    };
 
     /// `f` on a view of its own, as a hart's hot call has one.
     fn on<R>(shared: &Shared<KObj>, f: impl FnOnce(&mut View<'_, KObj>) -> R) -> R {
@@ -240,6 +317,78 @@ mod refile {
         refiler.join().unwrap();
         owner.join().unwrap();
         reg.reg.obs_audit().unwrap();
+    }
+
+    /// A thread files itself at a port while another hart changes its priority. Whatever the order, once both are done (and the refile that was
+    /// listed, if any, has run), it is filed under the new priority: it is woken before a waiter of a priority between the old and the new.
+    fn register_against_priority_change() {
+        let mut jobs = Jobs::new();
+        let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let mut reg = ipc::KOwned::new();
+        reg.cx().obs_enable().unwrap();
+        let mut table = HandleTable::new(16);
+        let port = {
+            let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(job));
+            ipc::port_create_in(&mut reg.cx(), &mut table, &mut q).unwrap()
+        };
+        let po = table.get(port).unwrap().obj;
+        let mut recs = [0; 2];
+        for (i, rec) in recs.iter_mut().enumerate() {
+            let tid = i as u64 + 1;
+            reg.cx().obs_admit(tid).unwrap();
+            *rec = reg.reg.obs_rec_of(tid).unwrap();
+        }
+        let shared = reg.reg.shared().clone();
+        let hooks = std::sync::Arc::new(PortHooks::new(reg.reg.port_gates(), 1));
+        assert!(on(&shared, |v| v
+            .port_waiter_register(recs[1], po, Via::NONE, || 15)
+            .unwrap()));
+        let priority = Arc::new(Priority::new(10));
+        let filer = {
+            let (shared, priority) = (shared.clone(), priority.clone());
+            let rec = recs[0];
+            thread::spawn(move || {
+                on(&shared, |v| {
+                    v.port_waiter_register(rec, po, Via::NONE, || {
+                        priority.load(Ordering::Relaxed) as u8
+                    })
+                    .unwrap()
+                })
+            })
+        };
+        let changer = {
+            let (shared, priority, hooks) = (shared.clone(), priority.clone(), hooks.clone());
+            let rec = recs[0];
+            thread::spawn(move || {
+                priority.store(20, Ordering::Relaxed);
+                if shared.port_priority_changed(&hooks, 0, rec) {
+                    on(&shared, |v| while v.port_refile_next(&hooks, 0, |_| 20) {});
+                }
+            })
+        };
+        filer.join().unwrap();
+        changer.join().unwrap();
+        ipc::port_queue_in(&mut reg.cx(), &table, port, 0, [0; 32], &mut jobs).unwrap();
+        let n = reg.cx().take_notify();
+        let woken: Vec<u64> = n.threads.slices().flatten().copied().collect();
+        reg.cx().recycle_notify(n);
+        assert_eq!(
+            woken,
+            [1],
+            "the raised thread was filed under its old priority"
+        );
+    }
+
+    #[cfg(loom)]
+    #[test]
+    fn a_filing_racing_a_priority_change_ends_under_the_new_one() {
+        loom::model(register_against_priority_change);
+    }
+
+    #[cfg(shuttle)]
+    #[test]
+    fn a_filing_racing_a_priority_change_ends_under_the_new_one() {
+        shuttle::check_random(register_against_priority_change, 5_000);
     }
 
     #[cfg(loom)]

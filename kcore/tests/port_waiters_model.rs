@@ -103,10 +103,10 @@ impl Reference {
         }
     }
 
+    /// The thread waits on its port again: its unit goes back, and the rule runs only after it has asked to take.
     fn leave(&mut self, t: u64) {
         if let Some(p) = self.threads[t as usize].assoc.take() {
             self.ports[p].running -= 1;
-            self.rule(p);
         }
     }
 }
@@ -115,6 +115,7 @@ struct World {
     reg: KOwned,
     table: HandleTable,
     jobs: Jobs,
+    job: JobId,
     ports: Vec<(Handle, ObjId)>,
     hooks: std::sync::Arc<PortHooks>,
     assoc: Vec<Assoc>,
@@ -177,6 +178,7 @@ impl World {
             reg,
             table,
             jobs,
+            job,
             ports,
             hooks,
             assoc,
@@ -352,7 +354,6 @@ impl World {
                     self.r.leave(t);
                     self.commit();
                 }
-                // (what the leave woke is the reference's too)
                 self.take(t, p, false);
             }
             (5, State::Free) => {
@@ -456,4 +457,191 @@ fn a_ports_waiters_and_running_count_are_the_references() {
             && total.over_limit > 0,
         "the walk did not reach every case: {total:?}"
     );
+}
+
+/// A worker that comes back to wait keeps its place (W-SPEC item 4: it gives its own unit up and takes the next item itself): with a limit of one, a
+/// second worker filed and packets queued, the leave wakes nobody, the first is admitted again and the second stays asleep.
+#[test]
+fn a_returning_worker_takes_the_next_item_itself() {
+    let mut w = World::new(1);
+    let limit_one = 1;
+    let (h, id) = w.ports[limit_one];
+    for n in 0..5 {
+        ipc::port_queue_in(&mut w.reg.cx(), &w.table, h, n, [0; 32], &mut w.jobs).unwrap();
+    }
+    let take = |w: &mut World| {
+        let mut cx = w.reg.cx();
+        let admitted = cx.view().port_admit(id, false);
+        let got = admitted
+            && ipc::port_poll_one_in(&mut cx, &w.table, h, &mut w.jobs, true)
+                .unwrap()
+                .is_some();
+        cx.view().port_finish(id, &w.assoc[1], false, admitted, got);
+        got
+    };
+    assert!(take(&mut w), "the first worker takes a packet");
+    let rec = w.recs[2];
+    assert!(w
+        .reg
+        .cx()
+        .view()
+        .port_waiter_register(rec, id, Via::NONE, || 1)
+        .unwrap());
+    w.commit();
+    assert!(w.woken.is_empty(), "the second is woken past the limit");
+    for n in 1..5 {
+        w.reg.cx().view().port_leave(&w.assoc[1]);
+        w.commit();
+        assert!(
+            w.woken.is_empty(),
+            "the leave before take {n} woke the other worker"
+        );
+        assert!(take(&mut w), "the returning worker is refused at take {n}");
+        w.commit();
+        assert!(w.woken.is_empty(), "take {n} woke the other worker");
+    }
+}
+
+impl World {
+    /// Thread `t` files itself at the port `id`, through handle `h` of the model's table.
+    fn file(&mut self, t: usize, h: Handle, id: ObjId) {
+        let via = Via {
+            table: kcore::hview::Lookup::id(&self.table),
+            handle: h.0,
+        };
+        let rec = self.recs[t];
+        assert!(self
+            .reg
+            .cx()
+            .view()
+            .port_waiter_register(rec, id, via, || 1)
+            .unwrap());
+        self.commit();
+    }
+
+    fn post(&mut self, h: Handle) {
+        ipc::port_queue_in(
+            &mut self.reg.cx(),
+            &self.table,
+            h,
+            1,
+            [0; 32],
+            &mut self.jobs,
+        )
+        .unwrap();
+        self.commit();
+    }
+
+    /// Thread `t` asks, takes one item of port `id` and finishes.
+    fn take_one(&mut self, t: usize, h: Handle, id: ObjId) {
+        let mut cx = self.reg.cx();
+        assert!(cx.view().port_admit(id, false), "admitted");
+        assert!(
+            ipc::port_poll_one_in(&mut cx, &self.table, h, &mut self.jobs, true)
+                .unwrap()
+                .is_some()
+        );
+        cx.view().port_finish(id, &self.assoc[t], false, true, true);
+        self.commit();
+    }
+
+    fn running(&self, id: ObjId) -> u32 {
+        self.reg.reg.port_running(id).unwrap()
+    }
+}
+
+/// A port destroyed with a thread still associated with it and another filed: the filed one is woken with no grant, and the association of the
+/// first changes nothing of whatever port is made next.
+#[test]
+fn a_dead_ports_association_changes_nothing() {
+    let mut w = World::new(1);
+    let (h, id) = w.ports[1];
+    w.post(h);
+    w.take_one(1, h, id);
+    w.file(2, h, id);
+    w.table.close(&mut w.reg.cx(), h).unwrap();
+    w.commit();
+    assert_eq!(w.woken, [2], "the filed waiter is woken by the close");
+    w.woken.clear();
+    let rec = w.recs[2];
+    assert!(
+        !w.reg.cx().view().port_waiter_leave(rec),
+        "a grant of a dead port"
+    );
+    assert_eq!(w.reg.reg.port_running(id), None);
+
+    let mut q = ipc::Quota::new(&mut w.jobs, Payer::unpoliced(w.job));
+    let h2 = ipc::port_create_limit_in(&mut w.reg.cx(), &mut w.table, &mut q, 1).unwrap();
+    let id2 = w.table.get(h2).unwrap().obj;
+    let slot = |id: ObjId| format!("{id:?}").split(", gen").next().unwrap().to_owned();
+    assert_eq!(slot(id2), slot(id), "the slot is used again");
+    w.post(h2);
+    w.take_one(3, h2, id2);
+    // (the stale association's block, wake, leave and exit)
+    w.hooks.blocked(0, &w.assoc[1]);
+    w.drain();
+    assert_eq!(w.running(id2), 1, "after the block");
+    w.hooks.woken(&w.assoc[1]);
+    assert_eq!(w.running(id2), 1, "after the wake");
+    w.reg.cx().view().port_leave(&w.assoc[1]);
+    w.hooks.exited(0, &w.assoc[1]);
+    w.commit();
+    assert_eq!(w.running(id2), 1, "after the leave and the exit");
+    w.reg.reg.obs_audit().unwrap();
+}
+
+/// A handle closed with a waiter filed through it: the waiter comes off, holds no grant, and a later packet wakes the one that is left.
+#[test]
+fn a_closed_handle_takes_its_waiter_off() {
+    let mut w = World::new(1);
+    let (h, id) = w.ports[1];
+    let dup = w
+        .table
+        .duplicate(&mut w.reg.cx(), h, abi::rights::Rights::WAIT)
+        .unwrap();
+    w.file(1, h, id);
+    w.file(2, dup, id);
+    w.table.close(&mut w.reg.cx(), dup).unwrap();
+    w.commit();
+    assert_eq!(w.woken, [2], "the waiter of the closed handle");
+    w.woken.clear();
+    let rec = w.recs[2];
+    assert!(
+        !w.reg.cx().view().port_waiter_leave(rec),
+        "a grant for a close"
+    );
+    assert_eq!(w.running(id), 0);
+    w.post(h);
+    assert_eq!(w.woken, [1], "the packet goes to the waiter that is left");
+    w.reg.reg.obs_audit().unwrap();
+}
+
+/// A poll under a limit whose copy fails: the packet goes back, the unit goes back, and the waiter the limit held off is woken for it.
+#[test]
+fn a_failed_copy_gives_its_unit_to_a_waiter() {
+    let mut w = World::new(1);
+    let (h, id) = w.ports[1];
+    w.post(h);
+    assert!(w.reg.cx().view().port_admit(id, false));
+    w.file(2, h, id);
+    assert!(w.woken.is_empty(), "woken past the limit");
+    let mut out = Vec::new();
+    let r = ipc::port_poll_with(
+        &mut w.reg.cx(),
+        &w.table,
+        h,
+        (1, true),
+        &mut out,
+        &mut w.jobs,
+        |_, _| Err(abi::status::Status::InvalidArgs),
+        |r| r,
+    );
+    assert!(r.is_err(), "the copy failed");
+    w.reg
+        .cx()
+        .view()
+        .port_finish(id, &w.assoc[1], false, true, false);
+    w.commit();
+    assert_eq!(w.woken, [2]);
+    assert_eq!(w.running(id), 1, "the woken waiter's unit alone");
 }

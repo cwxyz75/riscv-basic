@@ -442,8 +442,14 @@ impl Gen {
                 c.args = [pages * 4096, job, flags, 0, 0, 0];
             }
             // (AC4: every creating call names the job it charges: a job the process holds now and then, else its own)
-            nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::EVENT_CREATE | nr::PORT_CREATE => {
+            nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::EVENT_CREATE => {
                 c.args = [self.job(m), 0, 0, 0, 0, 0]
+            }
+            // (IPF2: one port in four has a small concurrency limit, now and then 0, which is refused)
+            nr::PORT_CREATE => {
+                let flags = u64::from(self.below(4) == 0);
+                let limit = if flags != 0 { self.below(4) } else { 0 };
+                c.args = [self.job(m), flags, limit, 0, 0, 0]
             }
             nr::RESOURCE_SWAP => c.args[1] = self.job(m),
             nr::CHANNEL_WRITE => {

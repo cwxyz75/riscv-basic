@@ -1502,11 +1502,9 @@ fn leave_port(cx: &Ctx, ans: &mut Answer, port: kcore::object::ObjId) {
     if assoc.port() != Some(port) {
         return;
     }
-    {
-        let _pin = klock::kdomain::pin();
-        View::new(cx.shared, cx.timers, ans).port_leave(assoc);
-    }
-    deliver(cx, ans, false);
+    // (no rule and so no wake: the caller asks to take next, `poll_admitted`)
+    let _pin = klock::kdomain::pin();
+    View::new(cx.shared, cx.timers, ans).port_leave(assoc);
 }
 
 /// One poll under the port's concurrency limit (IPF2): a unit of its count taken first (a `granted` caller, woken by the port, has one), the poll,

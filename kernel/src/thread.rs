@@ -2650,13 +2650,17 @@ fn pi_apply(g: &KGraph, c: kcore::donate::Change) {
             _ => break,
         }
     }
-    // (IPF2: a thread that waits at a port is filed by its priority: it is refiled with no lock held, `drain_port_work`)
-    if let Some(hooks) = port_hooks() {
-        if let Some(rec) = obs_rec(c.tid) {
-            crate::user::port_priority_changed(hooks, hart(), rec);
-        }
-    }
+    // (IPF2: a thread that waits at a port is filed by its priority: it is refiled with no lock held, `drain_port_work`, at this hart's next
+    // defined point, which `need_resched` brings: the return of the call that changed the priority, at the latest)
+    let refile = port_hooks().is_some_and(|hooks| {
+        obs_rec(c.tid).is_some_and(|rec| crate::user::port_priority_changed(hooks, hart(), rec))
+    });
     note_resched();
+    if refile {
+        crate::percpu::this()
+            .need_resched
+            .store(true, Ordering::Relaxed);
+    }
 }
 
 /// The priority a thread waiting at a port is filed under (IPF2): its effective priority as the donation graph has it (a load: it is read under

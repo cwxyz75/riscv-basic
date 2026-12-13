@@ -906,14 +906,23 @@ fn port_sleep(
     deadline: u64,
 ) -> thread::Waited {
     let filed = core::cell::Cell::new(false);
+    // (the thread could not be filed, `Registered::Poll`: the sleep in slices then ends when there is something to take. Never for a filed thread or
+    // one not yet filed: a port at its limit is readable, and the wait must sleep all the same)
+    let unfiled = core::cell::Cell::new(false);
     thread::wait_leaving(
         || {
             aspace.killed().is_some()
                 || interrupted_now()
                 || (filed.get() && rec.is_some_and(|r| !reg.shared().port_waiting(r)))
-                || ipc::signals_of(reg, handles, h).is_err()
+                // (the handle names nothing any more)
+                || ipc::signals_of(reg, handles, h)
+                    .map_or(true, |s| unfiled.get() && s & abi::signals::READABLE != 0)
         },
-        || register_port_wait(objs, handles, reg, (me, rec, h), &filed),
+        || {
+            let r = register_port_wait(objs, handles, reg, (me, rec, h), &filed);
+            unfiled.set(matches!(r, thread::Registered::Poll));
+            r
+        },
         deadline,
     )
 }
@@ -931,6 +940,11 @@ fn register_port_wait(
         debug_assert!(false, "a thread registers only after it is admitted");
         return thread::Registered::Poll;
     };
+    // (a wait that goes round while still filed stays where it is: filing again would make it the most recent)
+    if filed.get() && reg.shared().port_waiting(rec) {
+        objs.obs_idle();
+        return thread::Registered::Yes;
+    }
     let via = Via {
         table: kcore::hview::Lookup::id(handles),
         handle: h.0,
@@ -963,8 +977,8 @@ fn port_leave_named(cx: &mut super::call::CallCx, h: Handle) -> Option<kcore::ob
     let port = port_of(cx, reg, h)?;
     let assoc = thread::current_port_assoc();
     if assoc.port() == Some(port) {
+        // (no rule and so no wake: the caller asks to take next, `port_poll_admitted`)
         cx.objs().view().port_leave(assoc);
-        cx.wake_now();
     }
     Some(port)
 }

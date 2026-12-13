@@ -21,10 +21,14 @@ std-cells = []
 fault-obs-stack-no-tag = []
 # IPF2's negative controls (`port_hook_concurrency`; each must fail it): the hook reads a port's hints with no fence after it lowers the running count
 # (loom: shuttle is sequentially consistent) or lowers the count after it has looked for room, and a refile does not look again, under `PORTQ`, that the
-# record is still filed at the port
+# record is still filed at the port; and (loom) the other fences of the two-step pairs left out: the port's side of the hook's pair, and each side of a
+# filing against a change of priority
 fault-port-hook-no-fence = []
 fault-port-hook-late-count = []
 fault-port-refile-unchecked = []
+fault-port-publish-no-fence = []
+fault-port-priority-no-fence = []
+fault-port-register-no-fence = []
 # OLF5's negative control: a mutation that matches a waiter's mask records no word, so a waiter whose signal was cleared before it ran looks, finds it
 # clear and sleeps again: `observer_model` must fail.
 fault-wait-no-latch = []
