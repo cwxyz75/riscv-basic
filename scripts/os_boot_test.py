@@ -965,12 +965,17 @@ if SHARD not in ("", "a", "b", "c", "e", "k", "x"):
 # the System tests that use them do not apply).
 EXHAUST_TEST = "user_memory_is_refused_before_the_kernel_runs_dry"
 # The 4 GiB kernel-only boot (`make os-ktest-big`, `os-ktest-big-threads`) runs as two boots, so that neither outgrows its 300 s (TESTING.md, Budgets): `OS_KPART=rest` runs
-# every Kernel test but `BIG_THREADS_TEST` (the one that makes 33,000 threads: 98 s of guest time), `OS_KPART=threads` runs that one test alone (after the kernel's own).
+# every Kernel test but `BIG_SECOND_HALF`, `OS_KPART=threads` runs those alone (after the kernel's own): `BIG_THREADS_TEST` (the one that makes 33,000 threads: 98 s of
+# guest time) and, since the ipc-fast epic, five more of the slowest (45 to 75 s of guest time; TESTING.md, Budgets). The same list is in `init/src/bin/suite.rs`.
 KPART = os.environ.get("OS_KPART", "")
 BIG_THREADS_TEST = "more_threads_than_the_old_stack_window_held"
+BIG_SECOND_HALF = [
+    BIG_THREADS_TEST, "the_process_backstop_is_exact_with_stock_on_other_harts", "cost_does_not_grow_with_the_number_of_objects",
+    "many_processes_and_the_calls_that_once_locked_every_space", "channel_call_takes_two_sections",
+    "fenced_writers_wake_at_the_walks_end_on_four_harts"]
 # The four-hart debug boot (`make os-ktest-4`, `os-ktest-4-swap`) is two boots for the same reason: `OS_KPART=noswap` runs every Kernel test but `SWAP_HEAVY` (the three heavy
 # swap tests, 134 s of guest time, and OMM4's `passes_take_no_obj0`, which attaches a swap area too), `OS_KPART=swap` runs those (and `LIFECYCLE_HEAVY`) alone after the kernel's own.
-SWAP_PREREQ = "fetch_the_program_image"  # (the swap tests launch children from the image it fetches)
+SWAP_PREREQ = "fetch_the_program_image"  # (the swap tests, and some of `BIG_SECOND_HALF`, launch children from the image it fetches)
 SWAP_HEAVY = ["committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails_only_the_pages_on_swap", "a_fork_child_on_swap_sees_its_snapshot",
               "passes_take_no_obj0"]
 # The five heavy lifecycle tests (80 to 95 s of guest time on a slow runner; TESTING.md, Budgets): they run in the swap half of the four-hart boot, not the noswap half,
@@ -1102,11 +1107,11 @@ def shard_required(required):
     if SHARD == "b":
         return [n for n in names if is_shard_b_test(n)] + [n for n in LIFECYCLE_HEAVY if n not in names]  # (named: a moved test that does not run is reported)
     if SHARD == "k" and KPART == "threads":
-        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [BIG_THREADS_TEST]
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + BIG_SECOND_HALF
     if SHARD == "k" and KPART == "swap":
         return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + SWAP_HEAVY + LIFECYCLE_HEAVY
     if SHARD == "k":
-        return [n for n in names if not is_system_test(n) and not (KFAST and n in SLOW_TESTS) and not (KPART == "rest" and n == BIG_THREADS_TEST)
+        return [n for n in names if not is_system_test(n) and not (KFAST and n in SLOW_TESTS) and not (KPART == "rest" and n in BIG_SECOND_HALF)
                 and not (KPART == "noswap" and n in SWAP_HEAVY + LIFECYCLE_HEAVY)]
     return names
 
@@ -1612,10 +1617,10 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append("the end-of-range boot has no ff= on its kernel line: its counters start at zero")
     if SHARD != "e" and any(n in ("counters_refuse_at_their_end", "counters_stop_at_the_end") for n, _, _ in tests):
         found.append("the end-of-range tests ran outside the end-of-range boot")
-    if KPART == "rest" and any(n == BIG_THREADS_TEST for n, _, _ in tests):
-        found.append(f"the first half of the 4 GiB boot ran {BIG_THREADS_TEST}")
-    if KPART == "threads" and any(n in SUITE_TESTS and n != BIG_THREADS_TEST for n, _, _ in tests):
-        found.append(f"the thread-window half of the 4 GiB boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n != BIG_THREADS_TEST]}")
+    if KPART == "rest" and any(n in BIG_SECOND_HALF for n, _, _ in tests):
+        found.append(f"the first half of the 4 GiB boot ran a test of the second: {[n for n, _, _ in tests if n in BIG_SECOND_HALF]}")
+    if KPART == "threads" and any(n in SUITE_TESTS and n not in BIG_SECOND_HALF and n != SWAP_PREREQ for n, _, _ in tests):
+        found.append(f"the second half of the 4 GiB boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in BIG_SECOND_HALF and n != SWAP_PREREQ]}")
     if KPART == "noswap" and any(n in SWAP_HEAVY + LIFECYCLE_HEAVY for n, _, _ in tests):
         found.append(f"the first half of the four-hart boot ran a test of the second: {[n for n, _, _ in tests if n in SWAP_HEAVY + LIFECYCLE_HEAVY]}")
     if KPART == "swap" and any(n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY and n != SWAP_PREREQ for n, _, _ in tests):

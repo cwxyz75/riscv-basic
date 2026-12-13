@@ -54858,9 +54858,16 @@ pub fn app_main() -> i32 {
     const END_OF_RANGE: &str = "counters_refuse_at_their_end";
     // (the stress test that starts children needs the program image the first of these fetches: shard b runs that one too)
     const PREREQ_OF_B: &str = "fetch_the_program_image";
-    // The 4 GiB kernel-only boot runs as two boots (`kpart=rest`, 1: every Kernel test but this one; `kpart=threads`, 2: this one alone): it is 98 s of guest time
-    // by itself and the one boot outgrew its 300 s. Any other boot (`kpart` absent, 0) runs it with the rest.
-    const BIG_THREADS: &str = "more_threads_than_the_old_stack_window_held";
+    // The 4 GiB kernel-only boot runs as two boots (`kpart=rest`, 1: every Kernel test but `BIG_SECOND_HALF`; `kpart=threads`, 2: those alone): the thread test is 98 s
+    // of guest time by itself and the one boot outgrew its 300 s. Any other boot (`kpart` absent, 0) runs them with the rest. The list is in `scripts/os_boot_test.py` too.
+    const BIG_SECOND_HALF: [&str; 6] = [
+        "more_threads_than_the_old_stack_window_held",
+        "the_process_backstop_is_exact_with_stock_on_other_harts",
+        "cost_does_not_grow_with_the_number_of_objects",
+        "many_processes_and_the_calls_that_once_locked_every_space",
+        "channel_call_takes_two_sections",
+        "fenced_writers_wake_at_the_walks_end_on_four_harts",
+    ];
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_obj0` attaches a swap area too, and runs with them)
@@ -54927,7 +54934,8 @@ pub fn app_main() -> i32 {
         if (shard == 5) != (*name == EXHAUST) {
             continue;
         }
-        if (kpart == 1 && *name == BIG_THREADS) || (kpart == 2 && *name != BIG_THREADS) {
+        let in_big_second = BIG_SECOND_HALF.contains(name);
+        if (kpart == 1 && in_big_second) || (kpart == 2 && !in_big_second && *name != PREREQ_OF_B) {
             continue;
         }
         let in_swap_half = SWAP_HEAVY.contains(name) || LIFECYCLE_HEAVY.contains(name);

@@ -148,7 +148,7 @@ Measure before choosing (`TEST-TOOLS.md`, "Measuring"); do not guess. Raising a 
 
 Every other job keeps its own budget (20 for the tool-build job, and 20 for `kernel (shell test)`: it ran 7.8 to 8.2 minutes, then OF5's `ctest pshared` and `ctest pts pshared` steps took it past 10 and the job was cancelled, 2026-12-04; the owner's budget decision stands for the rest, and its wall time still sets the gate's).
 
-The 4 GiB kernel-only boot (`kernel (ktest 4 GiB, latency)`) was split the same way (2026-12-05): its 300 s ran out with the kernel-scans epic's added work, and `more_threads_than_the_old_stack_window_held` alone is 98 s of guest time. `OS_KPART=rest` (`make os-ktest-big`) runs every Kernel test but that one, `OS_KPART=threads` (`make os-ktest-big-threads`, the job `kernel (ktest 4 GiB, threads)`) runs it alone after the kernel's own tests; the rule is `kpart=` on the kernel line (`debug_stat` 340) in the suite and the harness.
+The 4 GiB kernel-only boot (`kernel (ktest 4 GiB, latency)`) was split the same way (2026-12-05): its 300 s ran out with the kernel-scans epic's added work, and `more_threads_than_the_old_stack_window_held` alone is 98 s of guest time. `OS_KPART=rest` (`make os-ktest-big`) runs every Kernel test but those of `BIG_SECOND_HALF` (that one, and since 2026-12-13 five more: below), `OS_KPART=threads` (`make os-ktest-big-threads`, the job `kernel (ktest 4 GiB, threads)`) runs them after the kernel's own tests; the rule is `kpart=` on the kernel line (`debug_stat` 340) in the suite and the harness.
 
 The four-hart debug kernel-only boot (`kernel (ktest 4 harts)`) was split the same way (2026-12-06): red smoke 47617627701 on the wake-observers epic ran it into its 10 minutes with no test output (no hang: the same commit passes the boot in about 6 minutes on a developer's machine, and the other jobs of that run were 30 to 45 percent slower than in the smoke before it). A good run is about 365 s of boot after a 2.5-minute build, so a slow runner leaves no margin. `OS_KPART=noswap` (`make os-ktest-4`) runs every Kernel test but the three heavy swap tests (`committed_memory_beyond_ram_survives_on_swap`, `swapd_death_fails_only_the_pages_on_swap`, `a_fork_child_on_swap_sees_its_snapshot`: 134 s of guest time between them), `OS_KPART=swap` (`make os-ktest-4-swap`, the job `kernel (ktest 4 harts, swap)`) runs those three alone after the kernel's own tests (and, since OMM4, `passes_take_no_obj0`, which attaches a swap area too); the rule is `kpart=` on the kernel line (`debug_stat` 340). The harness also prints a progress line every 30 s (host seconds, tests done, the last one), so a job cancelled at its limit says where it was.
 
@@ -224,6 +224,33 @@ longer runs that block).
 `models (loom, observers)` was cancelled at its 10 minutes on PR 1047 (run 49111980593; `observer_concurrency` alone took 325 s, 203 s on the run
 before). OSP3's shuttle block (`hview_concurrency` and its two controls, about 80 s), unchanged, now runs at the end of `models (loom, waits)`
 (`make os-models-loom-waits`, which ran 323 to 393 s: expected about 450 s).
+
+The 4 GiB kernel-only boot passed the harness's 300 s again on the ipc-fast epic's gate (run 49120817534, 2026-12-13): 559 tests done, the
+progress lines steady, no failure. The guest had not got slower: one boot each of `main` and the epic (`OS_PROFILE`, one machine) gave 144.8 s
+and 145.6 s of guest time over the 581 tests both have, and 6.3 s over the epic's 13 new tests. The boot had no room left: its suite guest
+time was 164 to 175 s on a fast runner and 264 to 267 s on a slow one, on `main` (49069244398, 49061779910) as on the epic (49115340300,
+49118886182), and the slow ones passed at 284 and 287 s. Five more of the slowest tests now run in the second half (`OS_KPART=threads`,
+`BIG_SECOND_HALF` in the harness and the suite), after the image fetch three of them launch children from:
+`the_process_backstop_is_exact_with_stock_on_other_harts`, `cost_does_not_grow_with_the_number_of_objects`,
+`many_processes_and_the_calls_that_once_locked_every_space`, `channel_call_takes_two_sections` and
+`fenced_writers_wake_at_the_walks_end_on_four_harts` (45 s of guest time on a fast runner, 74 s in the red run). All still run at 4 GiB and four
+harts with the same checks. On one machine the first half went from 164 to 128 s of boot and the second is 63 s; `kernel (ktest 4 GiB,
+threads)` ran 257 to 365 s before, so about 440 s at most is expected. No job was added.
+
+The same day three models jobs were at or near their 10 minutes (run 49120817534: `models (objects, slots)` 581 s, `models (loom, waits)` 544 s,
+`models (loom, observers)` 533 s). The runners vary by up to 1.9 times, so room was judged over 30 runs of each job, not one. Commands moved,
+unchanged, so `make os-models` and `make os-models-futex` together are the same set:
+
+| what | from | to | about (s, slow runner) |
+|---|---|---|---|
+| OF3's four host controls of the port and channel models | `os-models-objects-slots` | `os-models-host-controls-rest`, a step of `host (rest)` | 85 |
+| ODV4's two host controls | `os-models-loom-observers` | the same | 30 |
+| the port hook's loom run and its two controls | `os-models-loom-observers` | `os-models-futex-model` | 60 |
+| `cmdq_seen`, `iodomain_cells` and their two loom controls | `os-models-loom-waits` | `os-models-ledger` | 60 |
+
+The longest run in those 30 of `host (rest)` was 341 s, of `models (futex, attention and model)` 465 s and of `models (ledger)` 470 s. A first
+placement put 100 to 140 s into `models (machine)`, whose longest run had been 447 s: it was cancelled at its 10 minutes on the pull request's
+gate (run 49124613335), its own steps having taken 436 s there.
 
 **The one exception: the tool-build job** (2026-11-26). CI's QEMU is built from its release tarball and cached (`TEST-TOOLS.md`,
 "CI's QEMU"), because the distribution's QEMU is too old for the IOMMU. The `qemu` job of `ci.yml` looks the cache entry up and, only
