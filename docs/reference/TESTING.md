@@ -51,6 +51,10 @@ successful, non-empty diff of a pull request; an error, an empty list, a push or
 runs when `changes` did not succeed (a skipped job counts as passed, and so does one whose need failed, so a broken scan would otherwise
 let code merge unchecked). The docs check refuses a `ci.yml` in which a job lacks `needs: changes` or that condition, or the `docs` job
 skips, and an allow-list that admits any of the above.
+A **push to `main`** that changes only such documentation starts no run at all (owner 2026-12-12): the `paths` filter of the push trigger
+in `ci.yml` leaves it out and puts back the Markdown that code reads. The docs check holds the list to `push_paths` in
+`scripts/ci_changes.py`. So the docs check does not run again on `main` after such a merge: two documentation pull requests that clash
+(one decision number taken twice) are seen at the next run.
 
 ## Rules
 

@@ -40,6 +40,7 @@ Indices and policies that change in place with the code, in the same PR.
 |---|---|
 | `reference/SYSCALLS.md` | Every syscall: arguments, preconditions, rights, errors. |
 | `reference/INVARIANTS.md` | The invariants every change keeps: handles, rights, lock order, memory ownership. |
+| `reference/CONCURRENCY.md` | Design principles for locks and waiting: what a new or changed lock, wait or retry has to satisfy. |
 | `reference/TESTING.md` | The testing policy: branches, the gates and their budgets, what is not run, where a new test goes. |
 | `reference/TEST-TOOLS.md` | Every check: what it is, how to run it, how to replay a failure. |
 | `reference/REQUEST-IDS.md` | Every request of every protocol, and how it is made safe to repeat after a timeout (idempotent, or an id the server remembers); the table's bound and charge. |
