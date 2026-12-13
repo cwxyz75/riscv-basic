@@ -6,7 +6,8 @@
 //! a store-then-load on each side, so each has a `SeqCst` fence between its two accesses. Whatever the schedule, once both are done (and the drain the
 //! hook asked for has run), the waiter has been woken: ready work with room, a waiter and nobody woken never happens.
 //!
-//! Two more: two blocks at once on two harts under one mark, and a filing racing a change of priority.
+//! More: two blocks at once on two harts under one mark (with a limit, and the claimants of a port with none), and a filing racing a change of
+//! priority.
 //!
 //! Negative controls (each must fail it): `fault-port-hook-no-fence` (the hook reads the hints with no fence after its decrement; loom only, shuttle is
 //! sequentially consistent), `fault-port-publish-no-fence` (the port's side of that pair), `fault-port-priority-no-fence` and
@@ -85,7 +86,7 @@ fn wake_rule(w: &World, s: &mut PortState) {
         woken,
     } = s;
     portwait::wake_waiters(
-        Some((&w.one.0, GEN)),
+        (w.one.0.limit() != 0).then_some((&w.one.0, GEN)),
         *ready,
         inflight,
         &mut Waiters { waiting, woken },
@@ -215,6 +216,66 @@ fn two_blocks_and_one_mark() {
     }
     let s = w.portq.lock().unwrap();
     assert_eq!(s.woken, 2, "a unit was given back and nobody woken for it");
+}
+
+/// A port with no limit, two waiters woken for its two items and two more filed: each claimant gives its claim up under `PORTQ` as it runs (no rule),
+/// then blocks, on two harts, under one mark, with no fence anywhere but the lock's. Both other waiters are woken.
+fn two_claimants_block_under_one_mark() {
+    let one = std::sync::Arc::new(One(PortGate::new()));
+    one.0.reset(GEN, 0);
+    let hooks = PortHooks::new(one.clone(), 2);
+    let assocs = [Assoc::new(), Assoc::new()];
+    for a in &assocs {
+        a.hold(ObjId::for_model(0, GEN));
+    }
+    let w = Arc::new(World {
+        one,
+        hooks,
+        portq: Mutex::new(PortState {
+            ready: 2,
+            inflight: 2,
+            waiting: 2,
+            woken: 0,
+        }),
+        rq: Mutex::new(()),
+        assoc: Assoc::new(),
+    });
+    let blockers: Vec<_> = assocs
+        .into_iter()
+        .enumerate()
+        .map(|(hart, assoc)| {
+            let w = w.clone();
+            thread::spawn(move || {
+                w.portq.lock().unwrap().inflight -= 1;
+                w.hooks.blocked(hart, &assoc);
+                while w.hooks.take_marked(hart).is_some() {
+                    rule_then_wake(&w, |_| {});
+                }
+            })
+        })
+        .collect();
+    for b in blockers {
+        b.join().unwrap();
+    }
+    let s = w.portq.lock().unwrap();
+    assert_eq!(
+        s.woken, 2,
+        "a claimant blocked and nobody woken for its item"
+    );
+}
+
+#[cfg(loom)]
+#[test]
+fn claimants_with_no_limit_blocking_under_one_mark_are_not_lost() {
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(3);
+    b.check(two_claimants_block_under_one_mark);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn claimants_with_no_limit_blocking_under_one_mark_are_not_lost() {
+    shuttle::check_random(two_claimants_block_under_one_mark, 20_000);
 }
 
 #[cfg(loom)]
