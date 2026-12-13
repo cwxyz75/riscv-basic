@@ -447,6 +447,8 @@ os-models-shuttle-controls:
 # port and channel models' host controls (ten) moved on to `os-models-futex-requeue` on 2026-12-11: this job was cancelled at its 10 minutes on the obj0-devices smoke's second run
 # (48833193399), in its last control.
 os-models-host-controls:
+	# OLF5's negative control: a match that records no word for its waiter (`object_wait` would sleep again after a signal cleared at once)
+	@scripts/neg_control.sh 'fault-wait-no-latch was not caught by observer_model' cargo test -p kcore --features fault-wait-no-latch --test observer_model --target-dir target/neg-latch
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-credit was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle

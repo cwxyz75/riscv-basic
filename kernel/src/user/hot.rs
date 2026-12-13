@@ -1155,7 +1155,13 @@ fn object_wait_loop(
         }
         match register(cx, ans, h, rec, ObsKind::Mask(mask)) {
             Ok(true) => {
-                if sleep_registered(cx, ans, rec, deadline) {
+                let disturbed = sleep_registered(cx, ans, rec, deadline);
+                // (OLF5: off every list now, so a match that came at all has written its word; it decides, whatever else woke the thread too and
+                // whatever has become of the signal and the handle since)
+                if let Some(word) = cx.shared.obs_take_matched(rec) {
+                    return Out::Done(Ok((Some(u64::from(word)), None)));
+                }
+                if disturbed {
                     return Out::Fallback;
                 }
             }

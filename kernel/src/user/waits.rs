@@ -67,6 +67,14 @@ fn register_wait_kind(
         debug_assert!(false, "a thread registers only after it is admitted");
         return thread::Registered::Poll;
     };
+    if matches!(kind, ObsKind::Mask(_)) {
+        // (OLF5: a wait that goes round after a wake of another kind is still listed: it leaves the list first, and then a match that came since its
+        // look is there to see. The registration below would clear it. The next look takes it)
+        objs.obs_forget_rec(rec);
+        if objs.view().shared().obs_matched(rec).is_some() {
+            return thread::Registered::Met;
+        }
+    }
     let via = Via {
         table: kcore::hview::Lookup::id(handles),
         handle: h.0,
@@ -118,13 +126,17 @@ fn sleep_on_object(
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
     let aspace = caller.aspace;
+    let (shared, rec) = (reg.shared(), thread::obs_rec(me));
     // The signal word that ended the wait, read in the same step that decided it: another thread may clear the signal (an `interrupt_ack`, a read) once
     // the step is over, and a wait whose condition held must not then report TIMED_OUT before its deadline (SYSCALLS.md: TIMED_OUT only when the deadline
-    // arrived first).
+    // arrived first). A mutation that woke the waiter wrote that word into its record (OLF5): it is the answer, with no look at the signal.
     let mut met: Option<u32> = None;
     thread::wait_prepared(
         || {
-            met = None;
+            met = rec.and_then(|r| shared.obs_matched(r));
+            if met.is_some() {
+                return true;
+            }
             if aspace.killed().is_some() || interrupted_now() {
                 return true;
             }
@@ -141,6 +153,10 @@ fn sleep_on_object(
         deadline,
     );
     forget_wait(&mut objs, me);
+    // (off every list now: a match that came at all, the deadline passing or a kill notwithstanding, has written its word, and it decides)
+    if let Some(word) = rec.and_then(|r| shared.obs_take_matched(r)) {
+        met = Some(word);
+    }
     Ok(met)
 }
 
