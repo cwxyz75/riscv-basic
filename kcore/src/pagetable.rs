@@ -1230,6 +1230,35 @@ impl<F: PageTableFormat> PageTable<F> {
         out
     }
 
+    /// Call `f` with every frame a leaf of the lower (user) half names: one for a page, every frame of its span for a block. Reads the tables
+    /// as [`PageTable::table_frames`] does. The frame ledger's walk of the mappings (J6 L1).
+    pub fn for_each_user_frame<M: PhysMem>(&self, mem: &M, f: &mut dyn FnMut(Pfn)) {
+        #[allow(clippy::arithmetic_side_effects)] // INVARIANT: indices are below 512; level decreases only while it is above 0; a leaf's span lies in the physical address space
+        fn walk<F: PageTableFormat, M: PhysMem>(
+            mem: &M,
+            table: Pfn,
+            level: u32,
+            slots: u64,
+            f: &mut dyn FnMut(Pfn),
+        ) {
+            for i in 0..slots {
+                let pte = mem.read_u64((table << 12) + i * 8);
+                if !F::is_valid(pte) {
+                    continue;
+                }
+                if F::is_leaf(pte, level) {
+                    let first = F::pfn_of(pte);
+                    for k in 0..1u64 << (9 * level) {
+                        f(first + k);
+                    }
+                } else if level > 0 {
+                    walk::<F, M>(mem, F::pfn_of(pte), level - 1, 512, f);
+                }
+            }
+        }
+        walk::<F, M>(mem, self.root, F::LEVELS.saturating_sub(1), 256, f);
+    }
+
     /// The frames this table occupies: the root and every table below an entry that is valid and not a leaf, found by reading the
     /// tables as the hardware would (the caller says how it reads memory: a table being edited by another hart reads as one or the other state, never a fault). With `user_half_only` only the lower half of the root is followed (a process's table: the upper half is
     /// the kernel's, shared, and counted once with the kernel's own table). The frame-ledger audit's measure (T294).

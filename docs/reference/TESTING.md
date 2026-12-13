@@ -213,6 +213,18 @@ and `process_calls_take_no_global_lock`, so `make os-ktest-4` (the census boot o
 as they are: `kernel (ktest release)` (498), `models (host, controls)` (496), `models (loom, waits)` (481, once), `kernel (ktest 4 GiB,
 latency)` (474), `kernel (counts)` and `kernel (abi)` (464). The shell test has its own 20 minutes (682).
 
+`models (shuttle, runs)` met its 10 minutes again on IPF3's pull request gate (run 49098687238: 10 m 0 s, its make step 581 s; 2026-12-13): IPF2 had
+added the port hook's shuttle checks and their controls. That block (six commands, about 180 s), unchanged, is now in two jobs: its three shuttle
+commands at the end of `models (objects, process table)` (`make os-models-objects-ptab`, which ran 247 to 281 s without them: expected about 400 s) and
+its three host controls at the end of `models (futex, requeue)` (`make os-models-futex-requeue`, 319 to 390 s: expected about 420 s);
+`models (shuttle, runs)` without it ran 384 and 475 s on PR 1047. Each took the whole block first and was left too near the limit (551 s and 555 s: the
+runners vary by a third and more). Nothing dropped, no job added or renamed; `make os-models` is the union as before (`make os-models-shuttle` alone no
+longer runs that block).
+
+`models (loom, observers)` was cancelled at its 10 minutes on PR 1047 (run 49111980593; `observer_concurrency` alone took 325 s, 203 s on the run
+before). OSP3's shuttle block (`hview_concurrency` and its two controls, about 80 s), unchanged, now runs at the end of `models (loom, waits)`
+(`make os-models-loom-waits`, which ran 323 to 393 s: expected about 450 s).
+
 **The one exception: the tool-build job** (2026-11-26). CI's QEMU is built from its release tarball and cached (`TEST-TOOLS.md`,
 "CI's QEMU"), because the distribution's QEMU is too old for the IOMMU. The `qemu` job of `ci.yml` looks the cache entry up and, only
 when it is missing, builds it before the boots start. Its timeout is 20 minutes, not 7: a cold build does not fit the gate's budget,

@@ -25,7 +25,9 @@
 //! are taken (`ksys::iodomain::io_frames`), and the one move the locks do not cover, frames between the leaf and a hart's frame cache (a
 //! flush, a refill or a drain, whose cache length is mirrored after `PALLOC` is released), is waited out (`kmem::cache_flushes`):
 //!
-//! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`. `kstack` is the stack pages of the
+//! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + held + baseline`. `held` is the frames no owner holds
+//!   but the mapping of a process on its way out does (`read_held`): a VMO that lets go of a frame (a decommit, a shrink) while such a process still maps
+//!   it leaves the frame to that mapping until the teardown reaches it (T349). `kstack` is the stack pages of the
 //!   slots that hold frames (T303: a trimmed slot holds none; a trim keeps its frames in hand, counted, until it frees them under `KPT` and
 //!   `FRAME`, which this reading holds).
 //! * **L2, no frame without a payer**: `pages_used == charged + dma`.
@@ -54,6 +56,7 @@ use crate::kmem::{self, DirectMap};
 use crate::user;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use kcore::aspace::VmoTotals;
+use kcore::frame::FrameDb;
 use kcore::job::{JobId, Resource};
 use kcore::pagetable::PageTable;
 
@@ -68,6 +71,8 @@ pub struct Terms {
     pub kstack: u64,
     pub heap: u64,
     pub iommu: u64,
+    /// The frames dying processes' mappings alone hold (`read_held`).
+    pub held: u64,
     pub pages_used: u64,
     /// The pages the VMOs are charged for (`Vmos::charged_pages`).
     pub charged: u64,
@@ -112,6 +117,7 @@ impl Terms {
         kstack: 0,
         heap: 0,
         iommu: 0,
+        held: 0,
         pages_used: 0,
         charged: 0,
         table_charge: 0,
@@ -280,6 +286,39 @@ fn read_dying(t: &mut Terms) {
     }
 }
 
+/// The frames **no owner holds** (J6 L1): held by the mappings of processes on their way out, alone. A VMO that lets go of a frame (a decommit, a shrink)
+/// while such a process still maps it cannot take that mapping away (the process is out of the table, and its space is its teardown's), so the frame stays
+/// allocated, in no term above, until the teardown reaches the mapping. Each dying space's user half is walked, once to count each frame's mappings and once
+/// to see which have no other reference. **A live space is not walked**: a frame that only a live mapping holds is one with no owner. The memory locks are
+/// held and the other harts stopped.
+#[inline(never)]
+fn read_held(db: &FrameDb) -> u64 {
+    each_dying_frame(&mut |pfn| db.note_mapping(pfn));
+    let mut held = 0u64;
+    each_dying_frame(&mut |pfn| held = held.saturating_add(u64::from(db.take_held(pfn))));
+    HELD_SEEN.fetch_add(held, Ordering::Relaxed);
+    held
+}
+
+/// The frames the audits have found held by dying mappings alone since boot (`debug_stat` 383: a test sees that the case it makes was met).
+static HELD_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// [`HELD_SEEN`].
+pub fn held_seen() -> u64 {
+    HELD_SEEN.load(Ordering::Relaxed)
+}
+
+/// `f` with every frame a user mapping of a dying process names.
+#[inline(never)]
+fn each_dying_frame(f: &mut dyn FnMut(u64)) {
+    for i in 0..DYING {
+        let root = D_ROOT[i].load(Ordering::Acquire);
+        if D_PID[i].load(Ordering::Acquire) != 0 && root != 0 {
+            PageTable::from_root(root).for_each_user_frame(&DirectMap, f);
+        }
+    }
+}
+
 /// Read the frame database, the job books, the processes on their way out and the kernel's own table, stacks and heap, under the memory
 /// locks, the kernel table's lock and the heap's lock.
 #[inline(never)]
@@ -344,6 +383,10 @@ fn read_locked(t: &mut Terms, families: &dyn Fn() -> (VmoTotals, i64)) {
     t.in_use = total - free - cached;
     t.free = total - t.in_use;
     t.iommu = ksys::iodomain::io_frames();
+    // (the dying spaces' mappings are walked only when the terms above leave frames with no owner: the walk costs what those spaces still map)
+    if l1(t) > 0 {
+        t.held = read_held(&mm.db);
+    }
 }
 
 /// Read every term once, with the moves between the leaf and the harts' frame caches checked to have stood still across the reading
@@ -435,7 +478,7 @@ fn backed(t: &Terms) -> u64 {
 /// Frames the terms account for (everything but the baseline).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: sums of frame counts below 2^40
 fn owned(t: &Terms) -> i64 {
-    (t.vmo + t.dma + t.user_tables + t.kernel_tables + t.kstack + t.heap + t.iommu) as i64
+    (t.vmo + t.dma + t.user_tables + t.kernel_tables + t.kstack + t.heap + t.iommu + t.held) as i64
 }
 
 /// The identities of the module comment against one reading: `Ok`, or the number of the one that does not hold.
@@ -494,7 +537,8 @@ fn l7(t: &Terms) -> (i64, i64) {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts below 2^40 as i64
 fn l4(t: &Terms) -> i64 {
     // (T324: a page out on swap is committed and has no frame: its slot backs it, as a free frame backs a page not yet touched)
-    let unbacked = t.committed as i64 - backed(t) as i64 - t.swapped as i64;
+    // (a frame a dying mapping alone holds is free as soon as the teardown reaches it: what was committed against it is backed)
+    let unbacked = t.committed as i64 - backed(t) as i64 - t.held as i64 - t.swapped as i64;
     (unbacked - t.free as i64 - t.swap_free as i64 - t.swap_lost as i64)
         .max(t.vmo as i64 - t.charged as i64)
         .max(t.iommu as i64 - (t.io_frames + t.own_io) as i64)
@@ -531,8 +575,8 @@ fn report_l1(t: &Terms) {
     );
     let _ = writeln!(
         c,
-        "ledger:   kernel stacks {}, heap {}, IOMMU {}",
-        t.kstack, t.heap, t.iommu
+        "ledger:   kernel stacks {}, heap {}, IOMMU {}, held by dying mappings alone {}",
+        t.kstack, t.heap, t.iommu, t.held
     );
 }
 
