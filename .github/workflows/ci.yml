@@ -120,6 +120,8 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
+      - name: Host negative controls from the models jobs (OF3's port and channel models, ODV4's fence look)
+        run: make os-models-host-controls-rest
       - name: The kernel against the AArch64 stub (AR1)
         run: make os-aarch64-check
       - name: Check the demo pictures against the independent renderer
@@ -253,7 +255,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: OSP5's process table and IPF2's port hook under loom and shuttle, and their negative controls
+      - name: OSP5's process table under loom and its negative controls
         run: make os-models-objects-ptab
 
   models-objects-inflight:
@@ -267,7 +269,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: OSP6's in-flight collector and OMM2's fence sleepers under loom and shuttle, and their negative controls
+      - name: OSP6's in-flight collector under loom and shuttle, and its negative controls
         run: make os-models-objects-inflight
 
   # LGS1's ledger model (OD340): the model against today's ledger and the concurrency models under loom and shuttle, with their negative controls
@@ -283,7 +285,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: LGS1's job ledger model, under loom and shuttle, and its negative controls
+      - name: LGS1's job ledger model, under loom and shuttle, ODV4's fence look and store under loom, and their negative controls
         run: make os-models-ledger
 
   # LGS2's machine state (OD341): the commit counter, the heap's account and the swap maps against their references and under loom and shuttle,
@@ -299,7 +301,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: LGS2's machine state, MLK3's family table and ODV1's work queue, under loom and shuttle, and their negative controls
+      - name: LGS2's machine state, under loom and shuttle, and its negative controls
         run: make os-models-machine
 
   # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them), in two jobs
@@ -315,7 +317,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: The attention word under loom, and the attention, clock, collector, futex-model, pager and fence negative controls
+      - name: The attention word and IPF2's port hook under loom, and the attention, port hook, clock, collector, futex-model, pager and fence negative controls
         run: make os-models-futex-model
 
   models-futex-requeue:

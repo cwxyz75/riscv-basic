@@ -238,10 +238,19 @@ harts with the same checks. On one machine the first half went from 164 to 128 s
 threads)` ran 257 to 365 s before, so about 440 s at most is expected. No job was added.
 
 The same day three models jobs were at or near their 10 minutes (run 49120817534: `models (objects, slots)` 581 s, `models (loom, waits)` 544 s,
-`models (loom, observers)` 533 s). Commands moved, unchanged, so `make os-models` is the same set: the VMO store's families and the work queue
-(`famtab_concurrency`, `workq` and their controls, about 100 s) from `os-models-objects-slots` to `os-models-machine`; `fence_model` and its two
-controls (about 80 s) from `os-models-loom-waits` to `os-models-objects-inflight`; the port hook's loom run and its two controls (about 60 s)
-from `os-models-loom-observers` to `os-models-objects-ptab`. The three jobs that received them ran 311 to 410 s before.
+`models (loom, observers)` 533 s). The runners vary by up to 1.9 times, so room was judged over 30 runs of each job, not one. Commands moved,
+unchanged, so `make os-models` and `make os-models-futex` together are the same set:
+
+| what | from | to | about (s, slow runner) |
+|---|---|---|---|
+| OF3's four host controls of the port and channel models | `os-models-objects-slots` | `os-models-host-controls-rest`, a step of `host (rest)` | 85 |
+| ODV4's two host controls | `os-models-loom-observers` | the same | 30 |
+| the port hook's loom run and its two controls | `os-models-loom-observers` | `os-models-futex-model` | 60 |
+| `cmdq_seen`, `iodomain_cells` and their two loom controls | `os-models-loom-waits` | `os-models-ledger` | 60 |
+
+The longest run in those 30 of `host (rest)` was 341 s, of `models (futex, attention and model)` 465 s and of `models (ledger)` 470 s. A first
+placement put 100 to 140 s into `models (machine)`, whose longest run had been 447 s: it was cancelled at its 10 minutes on the pull request's
+gate (run 49124613335), its own steps having taken 436 s there.
 
 **The one exception: the tool-build job** (2026-11-26). CI's QEMU is built from its release tarball and cached (`TEST-TOOLS.md`,
 "CI's QEMU"), because the distribution's QEMU is too old for the IOMMU. The `qemu` job of `ci.yml` looks the cache entry up and, only
