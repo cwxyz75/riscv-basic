@@ -12,7 +12,15 @@ pub fn start(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadError> {
     let mut cx = CallCx::kernel().map_err(|_| LoadError::NoMemory)?;
     // Interrupts off for the whole construction (MLK1, K5): until the process is in the table its page tables are in no term of the frame ledger, and the
     // ledger's audit stops a hart at the first instant its interrupts are on.
+    #[cfg(not(feature = "fault-loader-irq-on"))]
     let started = crate::irq::off(|| build_and_start(&mut cx, image, arg));
+    // (the negative control, `make os-ktest-loader-neg`: interrupts on while the test audits, as before the fix)
+    #[cfg(feature = "fault-loader-irq-on")]
+    let started = if crate::user_tests::AUDITING.load(core::sync::atomic::Ordering::Acquire) {
+        build_and_start(&mut cx, image, arg)
+    } else {
+        crate::irq::off(|| build_and_start(&mut cx, image, arg))
+    };
     crate::irq::off(|| call_end(cx));
     // (a deferred-work worker kicked while the program was built has its wake owed until now, when no lock is held)
     crate::deferred::kick_owed();

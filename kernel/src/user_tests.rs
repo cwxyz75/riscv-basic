@@ -70,6 +70,9 @@ pub fn windows_hold_what_their_formulas_say() -> Outcome {
     }
 }
 
+/// Set while the auditor runs: the negative-control kernel (`fault-loader-irq-on`) loads with interrupts on only then, so that its boot reaches the test.
+#[cfg(feature = "fault-loader-irq-on")]
+pub(crate) static AUDITING: AtomicBool = AtomicBool::new(false);
 /// Stops the auditing thread of `audit_while_the_loader_builds`.
 static AUDIT_STOP: AtomicBool = AtomicBool::new(false);
 /// The audits that found an identity broken, and the audits made.
@@ -94,9 +97,12 @@ fn auditor(_: usize) {
 /// The books are exact at every moment an audit can stop the boot loader (MLK1: a reading stops a hart, and preempts its thread, only where its interrupts are
 /// on): a new process's page tables are no term of the books until the process is in the table, so the loader is never stopped between.
 fn audit_while_the_loader_builds() -> Outcome {
-    // (on another hart where there is one: its stop of this hart is taken at the first instant interrupts are on here, which is what the idle hart's audit does)
+    // (on another hart where there is one: its stop of this hart is taken at the first instant interrupts are on here, which is what the idle hart's audit
+    // does; above this thread's priority, so that at one hart it preempts the loader at such an instant too)
     let other = usize::from(crate::smp::started() > 1);
-    let auditor = thread::spawn_on("auditor", 25, auditor, 0, other);
+    #[cfg(feature = "fault-loader-irq-on")]
+    AUDITING.store(true, Ordering::Release);
+    let auditor = thread::spawn_on("auditor", crate::MAIN_PRIO + 1, auditor, 0, other);
     let ran = load_twenty_programs();
     AUDIT_STOP.store(true, Ordering::Release);
     thread::join(auditor);
