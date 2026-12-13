@@ -1554,6 +1554,8 @@ const SYNCING_SHIFT: u32 = 7;
 const F_ZERO_PINNED: u32 = 8;
 const F_RECLAIM_DUE: u32 = 16;
 const F_SWAP_DUE: u32 = 32;
+/// The fault of this section flushes what it replaces before the section ends (`AddressSpace::handle_fault_flushed_in`, which sets and clears it).
+const F_HOLDER_FLUSHES: u32 = 64;
 
 /// One entry of a family's copy log (T335 (5), OD285): pages `first .. first + count` of VMO `node` became visible or were replaced (MM8), so a
 /// translation of them in `node` or a node below it may show older contents; thread `tid` logged it and is the one that syncs it.
@@ -7352,6 +7354,7 @@ impl Vmos {
             Some(Hit::Frame(pfn, _)) => Some(pfn),
             _ => None,
         };
+        let holder_flushes = self.bit(F_HOLDER_FLUSHES);
         // (room for the log entry before anything is taken)
         self.copy_log
             .try_reserve(1)
@@ -7362,11 +7365,12 @@ impl Vmos {
         // single holder and no children.
         // (a page nobody had, in a VMO that inherits nothing, can have no translation of an older version: only what is below it can)
         // (a copy of another node's page in a VMO that is mapped, whatever the holders: the writer's own mapping may show it, and until that is flushed
-        // the invalidation is pending, so that no merge frees the node's frame under it, TLB2)
+        // the invalidation is pending, so that no merge frees the node's frame under it, TLB2. A fault that flushes it before this section ends needs no
+        // entry for that: a sole holder has no other mapping to sync)
         let stale_possible = if hit.is_none() && !inherits && !vmo.had_parent {
             !vmo.children.is_empty()
         } else {
-            (copy_from.is_some() && !vmo.maps.is_empty())
+            (copy_from.is_some() && !holder_flushes && !vmo.maps.is_empty())
                 || vmo.refs > 1
                 || !vmo.children.is_empty()
         };
@@ -9739,6 +9743,28 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let (vmo, key) = self.family_at(va & !(PAGE_SIZE - 1)).unwrap_or((0, 0));
         let s = mem.fam_keyed(vmo, key);
         self.handle_fault_mapped(s.mm, s.vmos, s.jobs, va, access)
+    }
+
+    /// `handle_fault_mapped_in` for a caller that can flush: what the fault replaced is handed to `flush` **while the family's section is still held**,
+    /// so no frame it named can be freed first (TLB2), and a copy in a VMO only this mapping holds logs nothing: no sync of its own takes the new
+    /// translation away again. A kernel copy, which flushes at the call's tail, uses the other forms, which log it.
+    pub fn handle_fault_flushed_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        va: u64,
+        access: Access,
+        flush: &mut dyn FnMut(&crate::unmapbatch::UnmapBatch),
+    ) -> Result<MappedPages, FaultError> {
+        let (vmo, key) = self.family_at(va & !(PAGE_SIZE - 1)).unwrap_or((0, 0));
+        let s = mem.fam_keyed(vmo, key);
+        s.vmos.set_bit(F_HOLDER_FLUSHES, true);
+        let r = self.handle_fault_mapped(s.mm, s.vmos, s.jobs, va, access);
+        s.vmos.set_bit(F_HOLDER_FLUSHES, false);
+        // (also after a fault that failed: what went before the map could not be made is owed its flush)
+        if self.take_replaced() > 0 {
+            flush(&self.take_batch());
+        }
+        r
     }
 
     /// The last two steps of `handle_fault_mapped`: the page for `plan` (`fault_fetch`), then mapped (`fault_map`). `None`: the region the plan

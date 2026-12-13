@@ -172,8 +172,8 @@ fn the_frames_a_merge_kept_go_back_in_slices() {
     vmos.release(&mut mm, &mut jobs, src).unwrap();
 }
 
-/// A copy-on-write fault of a VMO nothing else holds (its handle closed, one region, no child) is logged all the same: until the writer has flushed,
-/// its harts may cache the node's frame, and a merge must not free it (TLB2).
+/// A copy made of a VMO nothing else holds (its handle closed, one region, no child), by a caller that flushes later (a kernel copy), is logged all
+/// the same: until the writer has flushed, its harts may cache the node's frame, and a merge must not free it (TLB2).
 #[test]
 fn a_sole_holders_copy_keeps_a_merge_from_freeing_the_frame_it_replaced() {
     let mut mm = Mm {
@@ -213,6 +213,45 @@ fn a_sole_holders_copy_keeps_a_merge_from_freeing_the_frame_it_replaced() {
     assert!(!vmos.copy_sync_end(&mut mm));
     assert_eq!(mm.db.refs(shared), None);
     a.unmap_region(&mut mm, &mut vmos, &mut jobs, BASE).unwrap();
+}
+
+/// The same write by a page fault, which flushes before its family's section ends, costs that one flush and logs nothing: a sync of its own would
+/// take the fresh translation away and make the thread fault again.
+#[test]
+fn a_sole_holders_cow_fault_flushes_in_the_fault_and_logs_nothing() {
+    use kcore::vmofam::{Families, MemAccess};
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 300),
+        mem: FakeMem::default(),
+    };
+    let mut jobs = Jobs::new();
+    let mut fams = Families::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let mut acc = fams.access(&mut mm, &mut jobs);
+    let f = acc.fresh().unwrap();
+    f.vmos.reserve_n(3).unwrap();
+    let src = f.vmos.create(f.jobs, 4);
+    f.vmos.write(f.mm, f.jobs, src, 0, &[1]).unwrap();
+    let child = f
+        .vmos
+        .child_prepare_as(f.jobs, src, 0, 4, JobId::ROOT, ChildMode::Snapshot, true)
+        .unwrap();
+    f.vmos
+        .child_attach(f.jobs, child, src, 0, 4, ChildMode::Snapshot);
+    a.map_region(f.vmos, BASE, 4, child, 0, rw()).unwrap();
+    f.vmos.release(f.mm, f.jobs, child).unwrap();
+    let mut flushed = 0;
+    a.handle_fault_flushed_in(&mut acc, BASE, Access::Read, &mut |_| flushed += 1)
+        .unwrap();
+    assert_eq!(flushed, 0, "a read replaces nothing");
+    a.handle_fault_flushed_in(&mut acc, BASE, Access::Write, &mut |batch| {
+        assert!(!batch.is_empty());
+        flushed += 1;
+    })
+    .unwrap();
+    assert_eq!(flushed, 1, "the replaced translation, once");
+    assert_eq!(a.take_replaced(), 0, "nothing is left to flush");
+    assert_eq!(acc.fam(src).vmos.copy_log_len(), 0, "and nothing to sync");
 }
 
 #[test]

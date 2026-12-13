@@ -1458,14 +1458,13 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
             // (a local session: the pager-need slot is the kernel copies' of syscalls on other harts, and this fault leaves it as it found it; the
             // need it may meet is in its error, and the full path asks again)
             let mut mem = crate::vmofam::Session::fault();
-            space.handle_fault_mapped_in(&mut mem, fault.address, access)
+            // (MM8) translations this fault took away from the space (a write that replaced a shared page): every hart drops its TLB **before** the
+            // thread runs on, by this fault's own hart, and before the family's section ends (TLB2): the harts and ASIDs that ran this space, read
+            // now that its entries are gone, and the page that was replaced (OD158 (1), T312)
+            space.handle_fault_flushed_in(&mut mem, fault.address, access, &mut |batch| {
+                crate::smp::flush_space(cell, batch, true);
+            })
         };
-        // (MM8) translations this fault took away from the space (a write that replaced a shared page): every hart drops its TLB **before** the
-        // thread runs on, by this fault's own hart. The memory locks are let go first, as `copy_sync` does it.
-        if space.take_replaced() > 0 {
-            // (the harts and ASIDs that ran this space, read now that its entries are gone, and the page that was replaced: OD158 (1), T312)
-            crate::smp::flush_space(cell, &space.take_batch(), true);
-        }
         // (T317, OMM4: the notice a store to a clean page of a pager's VMO owes the pager is the memory worker's, queued by the section's end: nothing here)
         r
     };
@@ -1986,7 +1985,10 @@ fn fault_in_space(
     let mut mem = crate::vmofam::Session::fault();
     let r = aspace
         .held_mut()
-        .handle_fault_mapped_in(&mut mem, va, access);
+        .handle_fault_flushed_in(&mut mem, va, access, &mut |batch| {
+            // (MM8, TLB2: the replaced translations, before the family's section ends)
+            crate::smp::flush_space(aspace, batch, true);
+        });
     // (a fault a walk held off left its need, the fence's, in the session)
     let fence = mem
         .take_need()
