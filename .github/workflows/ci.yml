@@ -253,7 +253,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: OSP5's process table under loom and its negative controls
+      - name: OSP5's process table and IPF2's port hook under loom and shuttle, and their negative controls
         run: make os-models-objects-ptab
 
   models-objects-inflight:
@@ -267,7 +267,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: OSP6's in-flight collector under loom and shuttle, and its negative controls
+      - name: OSP6's in-flight collector and OMM2's fence sleepers under loom and shuttle, and their negative controls
         run: make os-models-objects-inflight
 
   # LGS1's ledger model (OD340): the model against today's ledger and the concurrency models under loom and shuttle, with their negative controls
@@ -299,7 +299,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: LGS2's machine state, under loom and shuttle, and its negative controls
+      - name: LGS2's machine state, MLK3's family table and ODV1's work queue, under loom and shuttle, and their negative controls
         run: make os-models-machine
 
   # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them), in two jobs
