@@ -599,6 +599,13 @@ pub mod futex_flags {
     pub const ALL: u64 = SHARED | BITSET;
 }
 
+/// `port_create(job, flags, limit)`'s flags (IPF2). Any other bit is INVALID_ARGS.
+pub mod port_create_flags {
+    /// The port has a concurrency limit, `limit` (1 to `limits::PORT_LIMIT_MAX`): it wakes a waiter only while fewer than that many of the threads
+    /// that last took from it are running. Without the flag `limit` is 0.
+    pub const LIMIT: u64 = 1;
+}
+
 pub mod port_flags {
     /// The binding disarms itself when `port_wait` reports it, until `port_rearm`.
     pub const ONESHOT: u64 = 1;
@@ -1117,6 +1124,8 @@ pub mod deny {
 
 /// Limits (SYSCALLS.md, "Limits").
 pub mod limits {
+    /// The largest concurrency limit a port may have (`port_create`, IPF2).
+    pub const PORT_LIMIT_MAX: u32 = 1 << 16;
     /// Most packets one `port_wait_many` returns (AB4).
     pub const PORT_PACKETS_MAX: usize = 64;
     /// Bytes in the first part of a `port_wait_many` record, the part every record size has: `key: u64`, `observed: u32`, `kind: u32` ([`crate::port_packet`]).

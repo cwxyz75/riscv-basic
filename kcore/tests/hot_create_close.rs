@@ -95,7 +95,7 @@ fn hot_event(w: &mut World) -> Result<Handle, HotError> {
 
 fn hot_port(w: &mut World) -> Result<Handle, HotError> {
     let p = payer(w, abi::deny::PORT);
-    let mut room = CreateRoom::port(w.reg.shared()).unwrap();
+    let mut room = CreateRoom::port(w.reg.shared(), 0).unwrap();
     let mut ans = Answer::new();
     let mut v = view(&w.reg.reg, &mut ans);
     hot::port_create(&mut v, &mut w.t, &mut room, p, &mut w.jobs)

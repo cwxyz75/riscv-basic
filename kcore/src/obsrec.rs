@@ -111,6 +111,12 @@ struct Cell {
     /// The signal word that matched the record's `Mask` and removed it (OLF5; 0: none). Written by the mutation that unlinks the record, under the
     /// object's lock, before it unlinks it; cleared at registration; taken by the record's own thread when its wait ends.
     matched: latch::Word,
+    /// The priority bucket of a port waiter's record, or the grant its port's rule left it (`observe::PortWaiters`, IPF2). Written under the port's
+    /// `PORTQ` and by the record's own thread.
+    bucket: AtomicU32,
+    /// The record's place on a hart's list of port waiters whose thread's priority changed (`portwait::PortHooks`), and whether it is on one.
+    refile_next: AtomicU32,
+    refile_queued: AtomicBool,
     /// The next free record while this one is on the free stack ([`RecArena::pop_free`]; meaningless otherwise).
     free_next: AtomicU32,
 }
@@ -131,6 +137,9 @@ impl Cell {
             cnext: AtomicU32::new(NIL),
             owed: AtomicBool::new(false),
             matched: latch::Word::new(0),
+            bucket: AtomicU32::new(0),
+            refile_next: AtomicU32::new(NIL),
+            refile_queued: AtomicBool::new(false),
             free_next: AtomicU32::new(NIL),
         }
     }
@@ -350,6 +359,47 @@ impl RecArena {
             c.via_handle.store(on.via.handle, Relaxed);
         }
         c.on.store(on.is_some(), latch::UNLINKED);
+    }
+
+    /// Record `i` goes on the list headed by `head` (one hart's, pushed and popped by it alone), unless it is on a list already.
+    pub(crate) fn refile_push(&self, i: u32, head: &crate::sync::AtomicU32) {
+        let Some(c) = self.cell(i as usize) else {
+            return;
+        };
+        if c.refile_queued.swap(true, crate::sync::Ordering::AcqRel) {
+            return;
+        }
+        c.refile_next
+            .store(head.load(crate::sync::Ordering::Relaxed), Relaxed);
+        head.store(i, crate::sync::Ordering::Relaxed);
+    }
+
+    /// The next record off the list headed by `head`, free to be queued again: a change of priority after this queues it once more.
+    pub(crate) fn refile_pop(&self, head: &crate::sync::AtomicU32) -> Option<u32> {
+        let i = head.load(crate::sync::Ordering::Relaxed);
+        let c = self.cell(i as usize)?;
+        head.store(c.refile_next.load(Relaxed), crate::sync::Ordering::Relaxed);
+        c.refile_queued.store(false, crate::sync::Ordering::Release);
+        crate::sync::fence(crate::sync::Ordering::SeqCst);
+        Some(i)
+    }
+
+    /// The object record `i` was last registered on (kept after it is unlisted: a port's grant names its port by it).
+    pub fn obj(&self, i: u32) -> ObjId {
+        self.cell(i as usize).map_or(ObjId::NONE, |c| {
+            ObjId::from_parts(c.obj_index.load(Relaxed), c.obj_gen.load(Relaxed))
+        })
+    }
+
+    /// Record `i`'s bucket word.
+    pub fn bucket(&self, i: u32) -> u32 {
+        self.cell(i as usize).map_or(0, |c| c.bucket.load(Relaxed))
+    }
+
+    pub fn set_bucket(&self, i: u32, v: u32) {
+        if let Some(c) = self.cell(i as usize) {
+            c.bucket.store(v, Relaxed);
+        }
     }
 
     /// A look with no lock read a record as unregistered: what the unlinker wrote before it unlinked it is visible after this (OLF5).

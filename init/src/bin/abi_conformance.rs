@@ -281,6 +281,7 @@ fn run(lib: &Lib, r: &mut Report) {
     channels(lib, r);
     ports(lib, r);
     edge_bindings(lib, r);
+    port_limits(lib, r);
     futexes(lib, r);
     events(lib, r);
     timers(lib, r);
@@ -612,6 +613,28 @@ fn ports(lib: &Lib, r: &mut Report) {
         );
         lib.call("sys_handle_close", [c.a1, 0, 0, 0, 0, 0]);
         lib.call("sys_handle_close", [c.a2, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// IPF2 (ABI 24.0): `port_create` takes flags and a concurrency limit. The limit is read only with `abi::port_create_flags::LIMIT`, is 1 to
+/// `abi::limits::PORT_LIMIT_MAX`, and a flag bit not defined, or a limit without the flag, is INVALID_ARGS.
+fn port_limits(lib: &Lib, r: &mut Report) {
+    const LIMIT: usize = abi::port_create_flags::LIMIT as usize;
+    let max = abi::limits::PORT_LIMIT_MAX as usize;
+    for (flags, limit, good) in [
+        (LIMIT, 1, true),
+        (LIMIT, max, true),
+        (LIMIT, 0, false),
+        (LIMIT, max + 1, false),
+        (0, 1, false),
+        (2, 0, false),
+    ] {
+        let p = lib.call("sys_port_create", [0, flags, limit, 0, 0, 0]);
+        let want = if good { 0 } else { Status::InvalidArgs.code() };
+        r.expect(lib, p.status == want, "port_create's flags and limit");
+        if p.status == 0 {
+            lib.call("sys_handle_close", [p.a1, 0, 0, 0, 0, 0]);
+        }
     }
 }
 

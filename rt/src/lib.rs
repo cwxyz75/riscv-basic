@@ -1392,6 +1392,20 @@ pub mod sys {
     pub fn port_create() -> Ret {
         syscall(PORT_CREATE, [0; 6])
     }
+    /// A port with a concurrency limit of `limit` (1 to `abi::limits::PORT_LIMIT_MAX`; IPF2).
+    pub fn port_create_limited(limit: u32) -> Ret {
+        syscall(
+            PORT_CREATE,
+            [
+                0,
+                abi::port_create_flags::LIMIT as usize,
+                limit as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
     pub fn port_bind(port: u64, object: u64, mask: u32, key: u64) -> Ret {
         syscall(
             PORT_BIND,

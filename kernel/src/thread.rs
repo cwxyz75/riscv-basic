@@ -378,6 +378,50 @@ static mut SCHED: Option<KSched> = None;
 /// What each job's threads have run (SCHED-SMP-SPEC 4.10): charged by the scheduler's run queues, read by `object_get_info`'s JOB topic. Set once, by `init`.
 static mut JOB_SCHED: Option<alloc::sync::Arc<kcore::jobsched::JobSchedTable>> = None;
 
+/// The hooks of the ports with a concurrency limit (IPF2), set once by [`set_port_hooks`] (null: no user state, so no port).
+static PORT_HOOKS: core::sync::atomic::AtomicPtr<kcore::portwait::PortHooks> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Tell `hooks` of every block, wake and exit (IPF2; boot, once, with the user state, before any user thread runs).
+pub fn set_port_hooks(hooks: Arc<kcore::portwait::PortHooks>) {
+    irq::off(|| sched().set_port_hooks(Arc::clone(&hooks)));
+    PORT_HOOKS.store(Arc::into_raw(hooks).cast_mut(), Ordering::Release);
+}
+
+fn port_hooks() -> Option<&'static kcore::portwait::PortHooks> {
+    // SAFETY: null, or one share of an `Arc` that `set_port_hooks` leaked, so the hooks are never freed.
+    unsafe { PORT_HOOKS.load(Ordering::Acquire).as_ref() }
+}
+
+/// The running thread's association with a port that has a concurrency limit (IPF2): its own, which only it changes.
+pub fn current_port_assoc() -> &'static kcore::portwait::Assoc {
+    let was = irq::save_and_disable();
+    let a = running_rec().home.port();
+    irq::restore(was);
+    a
+}
+
+/// What this hart's port hooks owe (IPF2): the ports the block hook marked, and the waiting threads whose priority changed. At a point where this hart
+/// holds no lock (after a switch, or a `preempt_point`); one load each when nothing is owed. Where a lock is held the work stays listed and a
+/// reschedule is asked for, whose switch point does it.
+fn drain_port_work() {
+    let Some(hooks) = port_hooks() else {
+        return;
+    };
+    let was = irq::save_and_disable();
+    let h = hart();
+    if hooks.has_marked(h) || hooks.has_refile(h) {
+        if crate::deferred::lock_free_here() {
+            crate::user::drain_port_work(hooks, h);
+        } else {
+            crate::percpu::this()
+                .need_resched
+                .store(true, Ordering::Relaxed);
+        }
+    }
+    irq::restore(was);
+}
+
 /// Record what the calling thread's return to user mode needs (the full path). **Only the thread itself writes its binding** (TTB1, TT1): its own record, found through
 /// the hart, no lock.
 pub fn bind_user(b: UserBinding) {
@@ -1733,6 +1777,8 @@ fn switch_done() {
     let was = crate::census::enter(crate::census::path::SWITCH_REAP);
     sched().switched(h);
     crate::census::set_path(was);
+    // (IPF2: the ports the block of the thread left behind marked are served now, no lock held, before the pokes its wakes owe are sent)
+    drain_port_work();
     send_pokes(h);
     program_timer();
     // (ODV1: the switch is a point where this hart holds no lock: a wake it owes a deferred-work worker is made here)
@@ -1862,6 +1908,8 @@ pub fn preempt_point() {
         // (the hart makes its own designation right, then switches: the settle a wake deferred)
         reschedule_this_hart();
     }
+    // (IPF2: a change of a waiting thread's priority made under a lock is refiled here, with none held)
+    drain_port_work();
 }
 
 /// The contexts to switch between, or `None` when the scheduler's choice is the thread already running. **No lock** (TTB1): the outgoing record is the running
@@ -2602,7 +2650,23 @@ fn pi_apply(g: &KGraph, c: kcore::donate::Change) {
             _ => break,
         }
     }
+    // (IPF2: a thread that waits at a port is filed by its priority: it is refiled with no lock held, `drain_port_work`, at this hart's next
+    // defined point, which `need_resched` brings: the return of the call that changed the priority, at the latest)
+    let refile = port_hooks().is_some_and(|hooks| {
+        obs_rec(c.tid).is_some_and(|rec| crate::user::port_priority_changed(hooks, hart(), rec))
+    });
     note_resched();
+    if refile {
+        crate::percpu::this()
+            .need_resched
+            .store(true, Ordering::Relaxed);
+    }
+}
+
+/// The priority a thread waiting at a port is filed under (IPF2): its effective priority as the donation graph has it (a load: it is read under
+/// `PORTQ`). Interrupts off.
+pub fn waiter_priority(tid: Tid) -> Prio {
+    kcore::donate::eff(&KGraph::new(), tid).unwrap_or(0)
 }
 
 /// Run `f` on the donation graph; `f` hands each priority change it makes to the sink, which applies it to the run queues once the changed thread's lock is let

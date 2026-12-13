@@ -1866,8 +1866,8 @@ pub fn wait_register(
     wait_register_at(v, table, h, rec, kind).map(|(r, _)| r)
 }
 
-/// [`wait_register`], with the object the registration was made on: what the handle named at the one look the registration made (a poller passes the
-/// port's baton by it, not by a second look that a close and a reuse of the handle could make name another port: OSP4 part 3, review n6).
+/// [`wait_register`], with the object the registration was made on: what the handle named at the one look the registration made (a second look could,
+/// after a close and a reuse of the handle, name another object: OSP4 part 3, review n6).
 pub fn wait_register_at(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
@@ -1895,6 +1895,31 @@ pub fn wait_register_at(
     Ok((r, entry.obj))
 }
 
+/// A `port_wait`'s registration (IPF2): record `rec` is filed at the port `h` names under the priority `priority` reads
+/// ([`View::port_waiter_register`]; the caller delivers the answer's wakes before it sleeps, the rule may have woken another waiter or `rec` itself).
+/// The right is checked at this look, as [`wait_register_at`]. `false`: `h` names no port.
+pub fn port_wait_register(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    rec: u32,
+    priority: impl FnOnce() -> u8,
+) -> Result<bool, HotError> {
+    if !v.observing() {
+        return Err(HotError::Full(Full::NotObserving));
+    }
+    let entry = table.get(h)?;
+    if !entry.rights.contains(Rights::WAIT) {
+        return Err(Status::AccessDenied.into());
+    }
+    let via = Via {
+        table: table.id(),
+        handle: h.0,
+    };
+    v.port_waiter_register(rec, entry.obj, via, priority)
+        .map_err(|_| HotError::Full(Full::NotObserving))
+}
+
 // --- OSP5: creation and the last close with no `OBJ0` ---
 
 /// What a hot creation makes **before any lock** (OSP5): the vacant slots of its objects (taken from the store, whose growth takes `SlotGrow` and
@@ -1904,7 +1929,7 @@ pub struct CreateRoom<'a> {
     cells: &'a dyn SlotCells<KObj>,
     slots: [Option<u32>; 2],
     queues: Option<(VecDeque<Message>, VecDeque<Message>)>,
-    port: Option<PortObj>,
+    port: Option<crate::fbox::FBox<PortObj>>,
 }
 
 impl<'a> CreateRoom<'a> {
@@ -1955,15 +1980,20 @@ impl<'a> CreateRoom<'a> {
         Ok(())
     }
 
-    /// The room of a port: a slot and its slab, with room for `PORT_FIRST` slots (a hot `port_queue` fills them with no allocation under `PORTQ`).
-    pub fn port(shared: &'a crate::object::Shared<KObj>) -> Result<Self, Status> {
-        Self::with_slots(shared, 1, Self::fill_port)
+    /// The room of a port with concurrency limit `limit` (0: none; [`super::port_limit_of`]): a slot and its slab, with room for `PORT_FIRST` slots
+    /// (a hot `port_queue` fills them with no allocation under `PORTQ`).
+    pub fn port(shared: &'a crate::object::Shared<KObj>, limit: u32) -> Result<Self, Status> {
+        let mut room = Self::with_slots(shared, 1, Self::fill_port)?;
+        if let Some(p) = room.port.as_mut() {
+            p.limit = limit;
+        }
+        Ok(room)
     }
 
     /// The port's slab into the room. A frame of its own (KT13).
     #[inline(never)]
     fn fill_port(&mut self) -> Result<(), Status> {
-        let mut port = PortObj::new();
+        let mut port = PortObj::try_new(0)?;
         port.slots
             .try_reserve(PORT_FIRST)
             .map_err(|_| Status::NoMemory)?;
@@ -2375,7 +2405,7 @@ fn finish_irq_made(
     }
 }
 
-/// `port_create(job)` with no `OBJ0` (OSP5; [`channel_create`]'s rules): the room's slab becomes the port's state under its second lock. The answers'
+/// `port_create(job, flags, limit)` with no `OBJ0` (OSP5; [`channel_create`]'s rules; the limit is in the room, [`CreateRoom::port`]): the room's slab becomes the port's state under its second lock. The answers'
 /// room to name it is counted first (`ObsCounters::port_made`: `Full(Refused)` when the registry's answers have none, which the full path makes).
 pub fn port_create(
     v: &mut View<'_, KObj>,
@@ -2395,7 +2425,7 @@ pub fn port_create(
         v,
         table,
         room,
-        (payer, abi::deny::PORT, 0),
+        (payer, abi::deny::PORT, port_record_bytes()),
         jobs,
         (
             |_| Some(KObj::Port(crate::name::DisplayName::EMPTY)),
@@ -2412,7 +2442,9 @@ pub fn port_create(
 /// A new port's state under its second lock, stamped as this port's (whatever the slot's last port left there is dropped, OSP4 review finding 3),
 /// with the room's slab. A frame of its own (KT13).
 #[inline(never)]
-fn open_port(v: &View<'_, KObj>, id: ObjId, port: &mut Option<PortObj>) {
+fn open_port(v: &View<'_, KObj>, id: ObjId, port: &mut Option<crate::fbox::FBox<PortObj>>) {
+    v.shared()
+        .port_gate_reset(id, port.as_ref().map_or(0, |p| p.limit));
     v.shared().q_open(
         id,
         PortQ {

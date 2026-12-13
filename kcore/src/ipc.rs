@@ -483,6 +483,10 @@ pub struct PortObj {
     packets: usize,
     /// The chain of bindings whose object is gone (`binding_signals` found it dead) and that `prune_port` has yet to remove.
     dead: u32,
+    /// The concurrency limit (IPF2; 0: none), fixed for the port's life. The hook's copy is in the slot's words (`portwait::PortGate`).
+    limit: u32,
+    /// The threads waiting to take from the port, by priority (IPF2).
+    waiters: crate::observe::PortWaiters,
 }
 
 /// What a port keeps under its second lock (`PORTQ`, OSP4 phase 2): its ready list and bindings (`port`, `None` in the cell of any other object), the
@@ -490,7 +494,8 @@ pub struct PortObj {
 /// waits and its bindings' cascade never take two slot locks.
 #[derive(Default)]
 pub struct PortQ {
-    pub(crate) port: Option<PortObj>,
+    /// (Boxed: every object's cell holds a `PortQ`, and only a port's needs the port's state.)
+    pub(crate) port: Option<crate::fbox::FBox<PortObj>>,
     ol: crate::obsrec::ObsList,
     sig: u32,
 }
@@ -508,8 +513,11 @@ impl PortQ {
 const PORT_FIRST: usize = 4;
 
 impl PortObj {
-    fn new() -> PortObj {
-        PortObj {
+    /// A port's state, with concurrency limit `limit` (0: none) (NO_MEMORY).
+    fn try_new(limit: u32) -> Result<crate::fbox::FBox<PortObj>, Status> {
+        crate::fbox::FBox::try_new_with(move || PortObj {
+            limit,
+            waiters: crate::observe::PortWaiters::new(),
             slots: crate::chunkvec::ChunkVec::new(),
             keys: None,
             free: NIL,
@@ -519,7 +527,8 @@ impl PortObj {
             bindings: 0,
             packets: 0,
             dead: NIL,
-        }
+        })
+        .map_err(|_| Status::NoMemory)
     }
 
     /// Room for one more slot (an R point: nothing has changed when it fails). A binding also needs room in the key index; a packet does not, so a
@@ -939,6 +948,15 @@ impl Object for KObj {
         }
     }
 
+    fn q_port(q: &mut PortQ) -> Option<crate::observe::PortRule<'_>> {
+        let p = q.port.as_mut()?;
+        Some(crate::observe::PortRule {
+            ready: p.listed,
+            limit: p.limit,
+            waiters: &mut p.waiters,
+        })
+    }
+
     fn q_binding_signals(q: &mut PortQ, slot: u32, signals: Option<u32>, asserted: u32) -> bool {
         let Some(p) = q.port.as_mut() else {
             return false;
@@ -1085,6 +1103,7 @@ impl Object for KObj {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
             KObj::Timer(_) => crate::timer::record_bytes(),
+            KObj::Port(_) => port_record_bytes(),
             KObj::Channel(c) => c.reserved,
             _ => 0,
         }
@@ -1149,7 +1168,7 @@ pub(crate) fn with_port<R>(
     id: ObjId,
     f: impl FnOnce(&mut PortObj) -> R,
 ) -> Option<R> {
-    reg.with_q(id, |q| q.port.as_mut().map(f)).flatten()
+    reg.with_q(id, |q| q.port.as_mut().map(|p| f(p))).flatten()
 }
 with_kind!(with_event, Event, Event);
 with_kind!(with_process, Process, ProcessObj);
@@ -1397,6 +1416,12 @@ pub fn interrupt_owns(reg: &Registry<KObj>, id: ObjId, irq: u32) -> bool {
 /// thread state and the rest are charged where they grow.
 pub const OBJECT_BYTES: u64 =
     crate::job::charged_bytes((core::mem::size_of::<KObj>() + crate::object::SLOT_OVERHEAD) as u64);
+
+/// The kernel memory a port's state holds beside its body (IPF2: its bindings and packets have their own charge, the 64 lists of its waiters are here), at
+/// the allocator's size for it: charged to the creating job's kernel bytes with the body and credited with it.
+pub fn port_record_bytes() -> u64 {
+    crate::job::charged_bytes(core::mem::size_of::<PortObj>() as u64)
+}
 
 /// The kind of an object no creating call makes and no policy bit covers (the root resource, the debug and swap resources, an exception object): any payer
 /// may pay for one.
@@ -3718,8 +3743,9 @@ fn port_of(
 
 /// The port object of a charged creation, with its state in place (its own function: `port_create_in`'s frame stays under the stack bound).
 #[inline(never)]
-fn make_port(reg: &mut Kobjs, q: &mut Quota, port: PortObj) -> ObjId {
+fn make_port(reg: &mut Kobjs, q: &mut Quota, port: crate::fbox::FBox<PortObj>) -> ObjId {
     let obj = q.make(reg, KObj::Port(crate::name::DisplayName::EMPTY));
+    reg.port_gate_reset(obj, port.limit);
     // (the port's state under its second lock, stamped as this port's: whatever the slot's last port left there is dropped, OSP4 review finding 3)
     reg.q_open(
         obj,
@@ -3731,22 +3757,43 @@ fn make_port(reg: &mut Kobjs, q: &mut Quota, port: PortObj) -> ObjId {
     obj
 }
 
-#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn port_create_in(
     reg: &mut Kobjs,
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
+    port_create_limit_in(reg, table, q, 0)
+}
+
+/// The concurrency limit `port_create(job, flags, limit)` asks for (0: none; IPF2). `INVALID_ARGS`: an unknown flag, a limit with no
+/// `port_create_flags::LIMIT`, or the flag with a limit of 0 or above `PORT_LIMIT_MAX`.
+pub fn port_limit_of(flags: u64, limit: u64) -> Result<u32, Status> {
+    let limit = u32::try_from(limit).map_err(|_| Status::InvalidArgs)?;
+    match (flags, limit) {
+        (0, 0) => Ok(0),
+        (abi::port_create_flags::LIMIT, 1..=abi::limits::PORT_LIMIT_MAX) => Ok(limit),
+        _ => Err(Status::InvalidArgs),
+    }
+}
+
+/// [`port_create_in`] with a concurrency limit (0: none), fixed for the port's life (IPF2).
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+pub fn port_create_limit_in(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+    limit: u32,
+) -> Result<Handle, Status> {
     // (the port's slab starts with room for `PORT_FIRST` slots, so a hot `port_queue` does not need the full path to grow it until it holds more:
     // OSP4 part 3, K6. Made first: a refusal changes nothing)
-    let mut port = PortObj::new();
+    let mut port = PortObj::try_new(limit)?;
     port.slots
         .try_reserve(PORT_FIRST)
         .map_err(|_| Status::NoMemory)?;
     create_room(reg, table, 1)?;
     // (WOB1) the answer of a section has room to name this port
     reg.obs_port_made().map_err(|_| Status::NoMemory)?;
-    q.objects(reg, 1, abi::deny::PORT)?;
+    q.objects_with(reg, 1, port_record_bytes(), abi::deny::PORT)?;
     let obj = make_port(reg, q, port);
     Ok(table
         .insert(reg, obj, Rights::PORT)
@@ -3804,7 +3851,7 @@ pub fn prune_port(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId
 
 /// `f` on the port `id` under its second lock, over a view (`None`: not a live port).
 fn with_port_v<R>(v: &View<'_, KObj>, id: ObjId, f: impl FnOnce(&mut PortObj) -> R) -> Option<R> {
-    v.with_q(id, |q| q.port.as_mut().map(f)).flatten()
+    v.with_q(id, |q| q.port.as_mut().map(|p| f(p))).flatten()
 }
 
 /// `credit_bytes` over a view.

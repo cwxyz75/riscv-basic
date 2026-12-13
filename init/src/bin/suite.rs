@@ -23833,7 +23833,15 @@ fn a_blocked_writer_wakes_when_space_appears() -> Outcome {
 }
 
 fn port_argument_checks() -> Outcome {
-    let p = port()?;
+    let p = ok(sys::port_create(), "port_create")?.a1 as u64;
+    // (IPF2: a limit of 0 or past the maximum is refused; the flags are `abi-conformance`'s)
+    for limit in [0, rt::abi::limits::PORT_LIMIT_MAX + 1] {
+        ensure_eq!(
+            st(sys::port_create_limited(limit)),
+            Some(S::InvalidArgs),
+            "a limit of {limit}"
+        );
+    }
     ensure_eq!(sys::object_signals(p).a1, 0, "a fresh port has no signals");
     let e = event()?;
     let (a, _b) = socket()?;
@@ -24256,6 +24264,329 @@ fn port_queue_is_charged_to_the_ports_job() -> Outcome {
     job_settled(j, R::Objects, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
+    Ok(())
+}
+
+/// IPF2: the port the waiters of the three tests below wait on, how many have been served, and which, in order.
+static WT_PORT: AtomicU64 = AtomicU64::new(0);
+static WT_SERVED: AtomicU32 = AtomicU32::new(0);
+static WT_ORDER: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// One wait on [`WT_PORT`] for one packet, then note waiter `arg & 0xff` as the next served. With bit 8 the thread lowers its priority by one first.
+extern "C" fn wt_waiter(arg: usize) -> ! {
+    if arg & 0x100 != 0 {
+        if let Ok(me) = sys::thread_record(0) {
+            sys::thread_set_sched(0, me.base_priority as u8 - 1, 0);
+        }
+    }
+    let mut pk = [rt::PortPacket::default(); 1];
+    let port = WT_PORT.load(Ordering::SeqCst);
+    let r = sys::port_wait_many(port, &mut pk, sys::clock_get() + SLOW_MS);
+    if r.status == 0 && r.a1 == 1 {
+        let n = WT_SERVED.fetch_add(1, Ordering::SeqCst) as usize;
+        if let Some(slot) = WT_ORDER.get(n) {
+            slot.store((arg & 0xff) as u32, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// Start one [`wt_waiter`] and give it time to block.
+fn wt_start(arg: usize) -> Result<u64, Detail> {
+    let t = new_thread(wt_waiter, arg)?;
+    nap_ticks(30);
+    Ok(t)
+}
+
+/// Wait until `what` holds `want` (ten seconds).
+fn wt_until(what: &AtomicU32, want: u32, label: &str) -> Outcome {
+    let end = sys::clock_get() + 10_000;
+    while what.load(Ordering::SeqCst) != want && sys::clock_get() < end {
+        nap_ticks(1);
+    }
+    ensure_eq!(what.load(Ordering::SeqCst), want, "{label}");
+    Ok(())
+}
+
+fn wt_join(threads: &[u64]) -> Outcome {
+    for &t in threads {
+        ok(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000),
+            "a waiter ends",
+        )?;
+        sys::handle_close(t);
+    }
+    Ok(())
+}
+
+fn wt_post(port: u64) -> Outcome {
+    ok(sys::port_queue(port, 1, [0; 4]), "port_queue")?;
+    Ok(())
+}
+
+/// IPF2 (acceptance; PQ1, PW): a port wakes its waiters by best effective priority, then the most recent first. Four waiters of one priority queue one
+/// after another: the packets go to the last to arrive, then the one before it. Then a waiter of a higher priority that arrived first is served before
+/// two that arrived after it.
+fn a_port_wakes_the_most_recent_waiter() -> Outcome {
+    // (the third: all start lowered, then this thread raises the oldest while it waits: it is refiled, and served first)
+    for (lower, raise, want) in [
+        ([0, 0, 0, 0], false, [3, 2, 1, 0]),
+        ([0, 0x100, 0x100, 0x100], false, [0, 3, 2, 1]),
+        ([0x100, 0x100, 0x100, 0x100], true, [0, 3, 2, 1]),
+    ] {
+        let port = port()?;
+        WT_PORT.store(port, Ordering::SeqCst);
+        WT_SERVED.store(0, Ordering::SeqCst);
+        let mut threads = [0u64; 4];
+        for (i, t) in threads.iter_mut().enumerate() {
+            *t = wt_start(i | lower[i])?;
+        }
+        if raise {
+            let me = sys::thread_record(0).map_err(|r| detail_of("THREAD", r))?;
+            ok(
+                sys::thread_set_sched(threads[0], me.base_priority as u8, 0),
+                "raise a waiter",
+            )?;
+            nap_ticks(30);
+        }
+        for n in 0..4 {
+            wt_post(port)?;
+            wt_until(&WT_SERVED, n as u32 + 1, "one waiter a packet")?;
+        }
+        let order: [u32; 4] = core::array::from_fn(|i| WT_ORDER[i].load(Ordering::SeqCst));
+        ensure_eq!(
+            order,
+            want,
+            "the waiters were not served best priority then most recent"
+        );
+        wt_join(&threads)?;
+        sys::handle_close(port);
+    }
+    Ok(())
+}
+
+/// IPF2 (acceptance): a port with no limit wakes one waiter for each item and no other.
+fn a_port_with_no_limit_wakes_one_per_item() -> Outcome {
+    let port = port()?;
+    WT_PORT.store(port, Ordering::SeqCst);
+    WT_SERVED.store(0, Ordering::SeqCst);
+    let mut threads = [0u64; 4];
+    for (i, t) in threads.iter_mut().enumerate() {
+        *t = wt_start(i)?;
+    }
+    for round in 1..=2u32 {
+        wt_post(port)?;
+        wt_post(port)?;
+        wt_until(&WT_SERVED, 2 * round, "a waiter for each item")?;
+        nap_ticks(30);
+        ensure_eq!(
+            WT_SERVED.load(Ordering::SeqCst),
+            2 * round,
+            "no other waiter"
+        );
+    }
+    wt_join(&threads)?;
+    sys::handle_close(port);
+    Ok(())
+}
+
+/// What a worker of [`a_port_limit_keeps_n_running`] is to do with a packet (its key).
+const PL_TIMED: u64 = 1;
+const PL_BLOCK: u64 = 2;
+const PL_HOLD: u64 = 3;
+const PL_QUIT: u64 = 4;
+/// The workers running (with [`PL_TIMED`]) or holding, and the most there were.
+static PL_IN: AtomicU32 = AtomicU32::new(0);
+static PL_MAX: AtomicU32 = AtomicU32::new(0);
+/// The timed packets finished; the held and blocking packets taken; the leaves to stop holding.
+static PL_DONE: AtomicU32 = AtomicU32::new(0);
+static PL_TAKEN: AtomicU32 = AtomicU32::new(0);
+static PL_PERMITS: AtomicU32 = AtomicU32::new(0);
+static PL_EVENT: AtomicU64 = AtomicU64::new(0);
+
+/// Run, without blocking, until a permit can be taken.
+fn pl_hold() {
+    PL_IN.fetch_add(1, Ordering::SeqCst);
+    let end = sys::clock_get() + SLOW_MS;
+    while sys::clock_get() < end {
+        let p = PL_PERMITS.load(Ordering::SeqCst);
+        if p != 0
+            && PL_PERMITS
+                .compare_exchange(p, p - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    PL_IN.fetch_sub(1, Ordering::SeqCst);
+}
+
+extern "C" fn pl_worker(port: usize) -> ! {
+    let mut pk = [rt::PortPacket::default(); 1];
+    loop {
+        let r = sys::port_wait_many(port as u64, &mut pk, sys::clock_get() + SLOW_MS);
+        if r.status != 0 {
+            break;
+        }
+        match pk[0].key {
+            PL_TIMED => {
+                let n = PL_IN.fetch_add(1, Ordering::SeqCst) + 1;
+                PL_MAX.fetch_max(n, Ordering::SeqCst);
+                let end = sys::clock_get() + 10;
+                while sys::clock_get() < end {
+                    core::hint::spin_loop();
+                }
+                PL_IN.fetch_sub(1, Ordering::SeqCst);
+                PL_DONE.fetch_add(1, Ordering::SeqCst);
+            }
+            PL_BLOCK => {
+                PL_TAKEN.fetch_add(1, Ordering::SeqCst);
+                sys::object_wait(
+                    PL_EVENT.load(Ordering::SeqCst),
+                    1 << 24,
+                    sys::clock_get() + SLOW_MS,
+                );
+                pl_hold();
+            }
+            PL_HOLD => {
+                PL_TAKEN.fetch_add(1, Ordering::SeqCst);
+                pl_hold();
+            }
+            _ => break,
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// The packets [`pl_drainer`] 0 and 1 took.
+static PL_BY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// Worker `arg >> 32` of the port in the low half: take packets until a [`PL_QUIT`], counting them.
+extern "C" fn pl_drainer(arg: usize) -> ! {
+    let mut pk = [rt::PortPacket::default(); 1];
+    loop {
+        let r = sys::port_wait_many(
+            arg as u64 & 0xffff_ffff,
+            &mut pk,
+            sys::clock_get() + SLOW_MS,
+        );
+        if r.status != 0 || pk[0].key == PL_QUIT {
+            break;
+        }
+        // (long enough that packets are still queued when this worker returns to wait)
+        let end = sys::clock_get() + 2;
+        while sys::clock_get() < end {
+            core::hint::spin_loop();
+        }
+        if let Some(n) = PL_BY.get(arg >> 32) {
+            n.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// IPF2: with a limit of one, the worker that returns to wait takes the next packet itself; a second worker is not woken in its place.
+fn pl_returning_worker() -> Outcome {
+    let port = ok(sys::port_create_limited(1), "port_create with a limit")?.a1 as u64;
+    for w in &PL_BY {
+        w.store(0, Ordering::SeqCst);
+    }
+    for _ in 0..20 {
+        ok(sys::port_queue(port, PL_TIMED, [0; 4]), "port_queue")?;
+    }
+    let first = new_thread(pl_drainer, port as usize)?;
+    pl_until_sum(20)?;
+    let second = new_thread(pl_drainer, port as usize | 1 << 32)?;
+    nap_ticks(30); // both are at the port, the first the earlier
+    for _ in 0..20 {
+        ok(sys::port_queue(port, PL_TIMED, [0; 4]), "port_queue")?;
+    }
+    pl_until_sum(40)?;
+    let by: [u32; 2] = core::array::from_fn(|i| PL_BY[i].load(Ordering::SeqCst));
+    // (the second is the most recent to wait: it is woken for the first packet, and then keeps its place)
+    ensure_eq!(
+        by,
+        [20, 20],
+        "the packets went back and forth between two workers at a limit of one"
+    );
+    for _ in 0..2 {
+        ok(sys::port_queue(port, PL_QUIT, [0; 4]), "port_queue")?;
+    }
+    wt_join(&[first, second])?;
+    sys::handle_close(port);
+    Ok(())
+}
+
+fn pl_until_sum(want: u32) -> Outcome {
+    let end = sys::clock_get() + 10_000;
+    let sum = || PL_BY.iter().map(|n| n.load(Ordering::SeqCst)).sum::<u32>();
+    while sum() != want && sys::clock_get() < end {
+        nap_ticks(1);
+    }
+    ensure_eq!(sum(), want, "the packets are all taken");
+    Ok(())
+}
+
+/// IPF2 (acceptance): a port with a limit of two, six workers. With twenty packets queued at most two run at a time. A worker that blocks on an event
+/// no longer counts, so a third takes a packet; when it wakes, three run until one goes back to wait, and no packet is taken until fewer than two do.
+fn a_port_limit_keeps_n_running() -> Outcome {
+    pl_returning_worker()?;
+    let port = ok(sys::port_create_limited(2), "port_create with a limit")?.a1 as u64;
+    let ev = event()?;
+    PL_EVENT.store(ev, Ordering::SeqCst);
+    for w in [&PL_IN, &PL_MAX, &PL_DONE, &PL_TAKEN, &PL_PERMITS] {
+        w.store(0, Ordering::SeqCst);
+    }
+    let post = |key: u64| ok(sys::port_queue(port, key, [0; 4]), "port_queue").map(drop);
+    for _ in 0..20 {
+        post(PL_TIMED)?;
+    }
+    let mut workers = [0u64; 6];
+    for t in workers.iter_mut() {
+        *t = new_thread(pl_worker, port as usize)?;
+    }
+    wt_until(&PL_DONE, 20, "the timed packets are all served")?;
+    let harts = rt::library::page().map_or(1, |p| p.harts_online);
+    let most = PL_MAX.load(Ordering::SeqCst);
+    ensure!(most <= 2, "{most} workers ran at once past a limit of two");
+    ensure!(
+        harts < 2 || most == 2,
+        "{most} workers ran at once on {harts} harts"
+    );
+    nap_ticks(30); // the workers are back at the port
+                   // (one packet's worker blocks: the two after it run at once)
+    post(PL_BLOCK)?;
+    post(PL_HOLD)?;
+    post(PL_HOLD)?;
+    wt_until(&PL_IN, 2, "a blocked worker lets a third run")?;
+    wt_until(&PL_TAKEN, 3, "three packets taken")?;
+    post(PL_HOLD)?;
+    nap_ticks(30);
+    ensure_eq!(
+        PL_TAKEN.load(Ordering::SeqCst),
+        3,
+        "a packet taken at the limit"
+    );
+    ok(sys::event_signal(ev, 0, 1 << 24), "signal")?;
+    wt_until(&PL_IN, 3, "the woken worker runs beside the two")?;
+    PL_PERMITS.store(1, Ordering::SeqCst);
+    wt_until(&PL_IN, 2, "one goes back to wait")?;
+    nap_ticks(30);
+    ensure_eq!(
+        PL_TAKEN.load(Ordering::SeqCst),
+        3,
+        "a packet taken while two run"
+    );
+    PL_PERMITS.store(1, Ordering::SeqCst);
+    wt_until(&PL_TAKEN, 4, "with one running the next packet is taken")?;
+    PL_PERMITS.store(100, Ordering::SeqCst);
+    for _ in 0..workers.len() {
+        post(PL_QUIT)?;
+    }
+    wt_join(&workers)?;
+    sys::handle_close(ev);
+    sys::handle_close(port);
     Ok(())
 }
 
@@ -52915,6 +53246,15 @@ pub fn app_main() -> i32 {
             dead_port_bindings_vanish_at_once,
         ),
         ("port_argument_checks", port_argument_checks),
+        (
+            "a_port_wakes_the_most_recent_waiter",
+            a_port_wakes_the_most_recent_waiter,
+        ),
+        (
+            "a_port_with_no_limit_wakes_one_per_item",
+            a_port_with_no_limit_wakes_one_per_item,
+        ),
+        ("a_port_limit_keeps_n_running", a_port_limit_keeps_n_running),
         (
             "port_wait_many_takes_a_batch_in_order",
             port_wait_many_takes_a_batch_in_order,
