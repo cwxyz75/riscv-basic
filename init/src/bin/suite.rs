@@ -12670,53 +12670,68 @@ fn kill_a_spinning_child() -> Outcome {
 
 /// What a copy-on-write write costs in the sole holder of a snapshot child (mapped, its handle closed: a fork child's anonymous memory): the one fault,
 /// which flushes the one page it replaced. A sync of its own after it would take the fresh translation away again (a second fault) and flush the page
-/// twice (`debug_stat` 278: the pages the flushes of this space named, per ASID, 279).
+/// twice. The flushes of this space name their pages once per ASID (`debug_stat` 278 and 279); a round in which the set of ASIDs changed, or a flush
+/// took the whole TLB (277, which names no page), is made again.
 fn a_sole_holders_cow_write_costs_one_shootdown() -> Outcome {
-    const PAGES: u64 = 16;
-    let src = ok(sys::vmo_create(PAGES), "the VMO")?.a1 as u64;
+    for _ in 0..5 {
+        let before = (sys::debug_stat(279), sys::debug_stat(277));
+        let named = sole_holders_cow_writes()?;
+        if (sys::debug_stat(279), sys::debug_stat(277)) != before {
+            continue;
+        }
+        ensure!(
+            named == COW_PAGES * before.0,
+            "{COW_PAGES} copy-on-write writes named {named} pages in their flushes ({} ASIDs): one each is what they replaced",
+            before.0
+        );
+        return Ok(());
+    }
+    ensure!(false, "the space's ASIDs changed in each of five rounds");
+    Ok(())
+}
+
+const COW_PAGES: u64 = 16;
+
+/// One round of [`a_sole_holders_cow_write_costs_one_shootdown`]: the pages the flushes named while the child wrote every page.
+fn sole_holders_cow_writes() -> Result<u64, Detail> {
+    let src = ok(sys::vmo_create(COW_PAGES), "the VMO")?.a1 as u64;
     let byte = [1u8];
-    for i in 0..PAGES {
+    for i in 0..COW_PAGES {
         ensure_eq!(
             st(sys::vmo_write(src, i * 4096, byte.as_ptr(), 1)),
             Some(S::Ok),
             "write a page"
         );
     }
-    let child = snapshot_child(src, PAGES)?;
+    let child = snapshot_child(src, COW_PAGES)?;
     let me = ok(sys::process_self(), "PROCESS_SELF")?.a1 as u64;
-    let at = map_anywhere(me, child, PAGES * 4096, PF_R | PF_W, "the child")? as usize;
+    let at = map_anywhere(me, child, COW_PAGES * 4096, PF_R | PF_W, "the child")? as usize;
     sys::handle_close(child);
     let page = |i: u64| (at + (i * 4096) as usize) as *mut u8;
-    for i in 0..PAGES {
-        // SAFETY: inside the mapping just made, `PAGES` pages long, readable.
+    for i in 0..COW_PAGES {
+        // SAFETY: inside the mapping just made, `COW_PAGES` pages long, readable.
         let got = unsafe { core::ptr::read_volatile(page(i)) };
         ensure_eq!(got, 1, "the child reads the source's page");
     }
-    let asids = sys::debug_stat(279);
     let named = sys::debug_stat(278);
-    for i in 0..PAGES {
+    for i in 0..COW_PAGES {
         // SAFETY: as above, and writable.
         unsafe { core::ptr::write_volatile(page(i), 2) };
     }
     let named = sys::debug_stat(278) - named;
-    let asids = asids.max(sys::debug_stat(279));
-    for i in 0..PAGES {
+    for i in 0..COW_PAGES {
         // SAFETY: as above.
         let got = unsafe { core::ptr::read_volatile(page(i)) };
         ensure_eq!(got, 2, "the child reads its own page");
     }
-    ensure!(
-        named >= PAGES && named <= PAGES * asids,
-        "{PAGES} copy-on-write writes named {named} pages in their flushes ({asids} ASIDs): one each is what they replaced"
-    );
     ensure_eq!(
-        st(sys::process_unmap_range(me, at as u64, PAGES * 4096)),
+        st(sys::process_unmap_range(me, at as u64, COW_PAGES * 4096)),
         Some(S::Ok),
         "unmap"
     );
     sys::handle_close(me);
     sys::handle_close(src);
-    Ok(())
+    Ok(named)
 }
 
 /// T349, J6 L1: a VMO lets go of frames that a process on its way out still maps (the process is out of the table, so the decommit's walk leaves
