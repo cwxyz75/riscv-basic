@@ -53554,6 +53554,15 @@ pub fn app_main() -> i32 {
         "a_fork_child_on_swap_sees_its_snapshot",
         "passes_take_no_obj0",
     ];
+    // The five heavy lifecycle tests run with the swap half (`kpart=swap`), not the other, and in shard `b`, not `a` (TESTING.md, Budgets). The list is in
+    // `scripts/os_boot_test.py` too.
+    const LIFECYCLE_HEAVY: [&str; 5] = [
+        "lifecycle_calls_take_no_global_lock",
+        "a_thread_runs_only_after_its_record_is_complete",
+        "process_calls_take_no_global_lock",
+        "a_spawn_racing_the_last_thread_exit_is_refused_or_counted",
+        "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked",
+    ];
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
     // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine. The list is in `scripts/os_boot_test.py` too.
@@ -53587,6 +53596,7 @@ pub fn app_main() -> i32 {
                 "a_fork_child_on_swap_sees_its_snapshot",
             ]
             .contains(&n)
+            || LIFECYCLE_HEAVY.contains(&n)
     };
     for (name, test) in tests {
         if lossy && !LOSSY_TESTS.contains(name) {
@@ -53604,9 +53614,8 @@ pub fn app_main() -> i32 {
         if (kpart == 1 && *name == BIG_THREADS) || (kpart == 2 && *name != BIG_THREADS) {
             continue;
         }
-        if (kpart == 3 && SWAP_HEAVY.contains(name))
-            || (kpart == 4 && !SWAP_HEAVY.contains(name) && *name != PREREQ_OF_B)
-        {
+        let in_swap_half = SWAP_HEAVY.contains(name) || LIFECYCLE_HEAVY.contains(name);
+        if (kpart == 3 && in_swap_half) || (kpart == 4 && !in_swap_half && *name != PREREQ_OF_B) {
             continue;
         }
         // the end-of-range counter boot (`shard=e`, 6; T261 A5): its one test and the image fetch it launches children from; no other boot runs it
