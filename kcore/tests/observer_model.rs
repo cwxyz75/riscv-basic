@@ -287,8 +287,8 @@ fn run(seed: u64, cov: &mut Cov) {
     let mut nw = World::new(true);
     let mut njobs = Jobs::new();
     let mut blocked: BTreeMap<u64, Waiting> = BTreeMap::new();
-    // the threads that have been woken and have yet to poll (a woken poller polls: the baton passes at the next commit)
-    let mut polls: Vec<ObjId> = Vec::new();
+    // the pollers that have been woken and have yet to poll (a woken poller polls, at the next commit: it uses or gives back the port's grant)
+    let mut polls: Vec<(u64, ObjId)> = Vec::new();
     // (OLF5) the threads a match woke and that have not run yet: the word each was matched with, which nothing that happens later may change
     let mut matched: BTreeMap<u64, u32> = BTreeMap::new();
     let mut pairs: Vec<(usize, Handle, Handle)> = Vec::new();
@@ -357,7 +357,11 @@ fn run(seed: u64, cov: &mut Cov) {
             18 | 29 | 30 => {
                 // a call: a thread writes a request numbered `txid` on one end of a pair and waits for the reply on that end
                 let free: Vec<u64> = (1..=6u64)
-                    .filter(|t| !blocked.contains_key(t) && !matched.contains_key(t))
+                    .filter(|t| {
+                        !blocked.contains_key(t)
+                            && !matched.contains_key(t)
+                            && !polls.iter().any(|(p, _)| p == t)
+                    })
                     .collect();
                 if pairs.is_empty() || free.is_empty() {
                     None
@@ -460,9 +464,16 @@ fn run(seed: u64, cov: &mut Cov) {
                 blocked.insert(t, w);
             }
         }
-        // --- the commit of the section: a woken poller's poll settles its port again (the baton passes)
-        for obj in polls.drain(..) {
-            nw.reg.cx().settle_port(obj);
+        // --- the commit of the section: the woken pollers poll. (This model takes nothing: each gives its grant back, and the port wakes the next.)
+        for (t, obj) in polls.drain(..) {
+            let rec = nw.reg.reg.obs_rec_of(t).unwrap();
+            if nw.reg.cx().view().port_waiter_leave(rec) {
+                let none = kcore::portwait::Assoc::new();
+                nw.reg
+                    .cx()
+                    .view()
+                    .port_finish(obj, &none, true, true, false);
+            }
         }
         // --- the bindings made through the handles a section removed end (the kernel's commit does it), then the answer
         let gone = nw.reg.cx().take_gone();
@@ -499,9 +510,9 @@ fn run(seed: u64, cov: &mut Cov) {
                     "{op:?}: thread {t} ({w:?}) was woken with a false predicate and its handle in place"
                 ))
             );
-            // a woken poller polls: the port is noted again at the next commit (the baton, L21b)
+            // a woken poller polls at the next commit (L21b)
             if matches!(w.kind, Kind::Poller(_)) && nw.reg.cx().is_alive(w.obj) {
-                polls.push(w.obj);
+                polls.push((*t, w.obj));
             }
             assert!(nw.reg.cx().obs_registration(*t).is_none());
             // (OLF5) a wake that a match made left the word; no other wake left one
@@ -583,10 +594,13 @@ fn run(seed: u64, cov: &mut Cov) {
                 ctx(&format!("thread {t} is asleep and has a word"))
             );
             let p = predicate(&nw.reg.reg, w);
-            // (a poller may sleep with a true predicate only behind the baton: a poller of its port was woken in this step and has yet to poll)
-            let behind_baton = matches!(w.kind, Kind::Poller(_)) && polls.contains(&w.obj);
+            // (a poller may sleep with a true predicate only while as many of its port's pollers as it has ready items are woken and yet to poll)
+            let woken = polls.iter().filter(|(_, o)| *o == w.obj).count();
+            let behind_woken = matches!(w.kind, Kind::Poller(_))
+                && woken > 0
+                && woken >= port_ready_list(&nw.reg.reg, w.obj).len();
             assert!(
-                !p || behind_baton,
+                !p || behind_woken,
                 "{}",
                 ctx(&format!(
                     "{op:?}: thread {t} ({w:?}) sleeps with a true predicate"
@@ -642,7 +656,12 @@ fn run(seed: u64, cov: &mut Cov) {
         }
         // --- some threads start to wait (only when their predicate is false, as the kernel does); some give up
         for t in 1..=6u64 {
-            if !blocked.contains_key(&t) && !matched.contains_key(&t) && rng.chance(30) {
+            // (a woken poller waits again only after it has used its grant, as the kernel's does)
+            if !blocked.contains_key(&t)
+                && !matched.contains_key(&t)
+                && !polls.iter().any(|(p, _)| *p == t)
+                && rng.chance(30)
+            {
                 let Some(h) = pick(&mut rng, &nw.tables[ti]) else {
                     continue;
                 };

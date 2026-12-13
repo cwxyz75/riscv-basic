@@ -131,6 +131,12 @@ impl ObjId {
         ObjId { index, gen }
     }
 
+    /// The host models' own ids (a port that is in no registry).
+    #[cfg(feature = "std-cells")]
+    pub fn for_model(index: u32, gen: u64) -> ObjId {
+        ObjId { index, gen }
+    }
+
     pub(crate) fn index(self) -> u32 {
         self.index
     }
@@ -156,6 +162,15 @@ impl ObjId {
             index: u32::try_from(w[0]).ok()?,
             gen: w[1],
         })
+    }
+}
+
+/// The slot cells as the gates of their ports.
+struct CellGates<T: Object>(alloc::sync::Arc<dyn SlotCells<T>>);
+
+impl<T: Object> crate::portwait::PortGates for CellGates<T> {
+    fn with_gate(&self, index: u32, f: &mut dyn FnMut(&crate::portwait::PortGate)) {
+        self.0.aux(index, &mut |a| f(&a.port));
     }
 }
 
@@ -226,6 +241,10 @@ pub trait Object: Send + 'static {
     /// What the object keeps under its second lock (a port's ready list, OSP4): its waiters and their stored word, when it keeps them there (`None`:
     /// they are in the slot). A registry asks only of an object that `is_port`.
     fn q_list(_q: &mut Self::Q) -> Option<(&mut crate::obsrec::ObsList, &mut u32)> {
+        None
+    }
+    /// What the port rule reads of what `Q` keeps (a port's ready items, limit and waiters, IPF2), when the object is a port.
+    fn q_port(_q: &mut Self::Q) -> Option<crate::observe::PortRule<'_>> {
         None
     }
     /// The signal word what `Q` keeps shows (a port's READABLE), when it is the object's (`None`: the word is `signal_word`'s).
@@ -461,6 +480,7 @@ impl<Q: Default> QCell<Q> {
 /// * `peer`: a **hint**, the slot index of a channel end's peer, set when the pair is made (IPF1: a call or a write finds the two locks to take with
 ///   no take of the end's own first). A hint and nothing more: whoever uses it checks under the pair's locks that the two name each other, so a stale
 ///   one (a slot used again) is refused, never believed.
+/// * `port`: the running count and hints of a port with a concurrency limit (IPF2), tagged with the port's generation.
 /// * `lent`: how many messages of this channel end's queue are **out with a read that may put them back** (IPF1: `ipc::hot::OnceRead`), a bit saying
 ///   that a message with handles was ever queued ([`Shared::carries`]), and the low bits of the object's generation above them, so that a slot used
 ///   again starts at none. Raised under the end's lock, lowered under it (a put
@@ -476,6 +496,8 @@ pub struct Aux {
     pub(crate) dlink: crate::sync::AtomicU32,
     pub(crate) peer: crate::sync::AtomicU32,
     pub(crate) lent: crate::sync::AtomicU64,
+    /// IPF2: the words of the port in the slot that the scheduler's hook reads and changes with no lock ([`crate::portwait::PortGate`]).
+    pub(crate) port: crate::portwait::PortGate,
 }
 
 impl Aux {
@@ -489,6 +511,7 @@ impl Aux {
             dlink: crate::sync::AtomicU32::new(NIL),
             peer: crate::sync::AtomicU32::new(NIL),
             lent: crate::sync::AtomicU64::new(0),
+            port: crate::portwait::PortGate::new(),
         }
     }
 }
@@ -1532,6 +1555,39 @@ impl<T: Object> Shared<T> {
 
     /// Open the state a new port keeps under its second lock, stamped as `id`'s (`Registry::q_open` with only `&Shared`, OSP5): false when `id` is not
     /// live.
+    /// The concurrency limit of port `id` (0: none), read with no lock; `None` when `id` is not live. For a port's id only.
+    pub fn port_limit(&self, id: ObjId) -> Option<u32> {
+        if self.cells.published(id.index) != Some(id.gen) {
+            return None;
+        }
+        let mut limit = 0;
+        self.cells
+            .aux(id.index, &mut |a| limit = a.port.limit_of(id.gen));
+        Some(limit)
+    }
+
+    /// The threads counted against port `id` (IPF2); `None` when it is not live.
+    pub fn port_running(&self, id: ObjId) -> Option<u32> {
+        if self.cells.published(id.index) != Some(id.gen) {
+            return None;
+        }
+        let mut running = 0;
+        self.cells
+            .aux(id.index, &mut |a| running = a.port.running());
+        Some(running)
+    }
+
+    /// A port with limit `limit` was made as `id` (before any handle names it).
+    pub(crate) fn port_gate_reset(&self, id: ObjId, limit: u32) {
+        self.cells
+            .aux(id.index, &mut |a| a.port.reset(id.gen, limit));
+    }
+
+    /// The gates of the ports in these slots, for the scheduler's hook ([`crate::portwait::PortHooks`]).
+    pub fn port_gates(&self) -> alloc::sync::Arc<dyn crate::portwait::PortGates> {
+        alloc::sync::Arc::new(CellGates(self.cells.clone()))
+    }
+
     pub fn q_open(&self, id: ObjId, q: T::Q) -> bool {
         if self.cells.published(id.index) != Some(id.gen) {
             return false;
@@ -2277,6 +2333,22 @@ impl<T: Object> Registry<T> {
     /// names `id` ([`QCell`]), in one take. False if `id` is not live.
     pub fn q_open(&self, id: ObjId, q: T::Q) -> bool {
         self.shared.q_open(id, q)
+    }
+
+    pub fn port_limit(&self, id: ObjId) -> Option<u32> {
+        self.shared.port_limit(id)
+    }
+
+    pub fn port_running(&self, id: ObjId) -> Option<u32> {
+        self.shared.port_running(id)
+    }
+
+    pub fn port_gates(&self) -> alloc::sync::Arc<dyn crate::portwait::PortGates> {
+        self.shared.port_gates()
+    }
+
+    pub(crate) fn port_gate_reset(&self, id: ObjId, limit: u32) {
+        self.shared.port_gate_reset(id, limit);
     }
 
     /// The bytes live object `id` holds of its job's queued-data budget: its body's and, for a port, what its second lock keeps (an audit's sum).

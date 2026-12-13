@@ -90,6 +90,8 @@ fn consumer(d: Arc<Mutex<Dom>>, id: u64, polls: usize) {
                 continue;
             }
             done += 1;
+            // (woken by the port: its grant is used by this poll, and given up once the poll is made)
+            let granted = g.owes[id as usize - 1];
             g.owes[id as usize - 1] = false;
             let Dom {
                 reg,
@@ -116,6 +118,15 @@ fn consumer(d: Arc<Mutex<Dom>>, id: u64, polls: usize) {
                         .obs_register(id, po, ObsKind::Poller(signals::READABLE), Via::NONE)
                         .unwrap();
                     g.parked[id as usize - 1] = true;
+                }
+            }
+            if granted {
+                let po = g.table.get(g.port).unwrap().obj;
+                let rec = g.reg.reg.obs_rec_of(id).unwrap();
+                // (a record filed again just above returned the grant when it was filed: `forget`)
+                if !g.parked[id as usize - 1] && g.reg.cx().view().port_waiter_leave(rec) {
+                    let none = kcore::portwait::Assoc::new();
+                    g.reg.cx().view().port_finish(po, &none, true, true, false);
                 }
             }
             g.commit();

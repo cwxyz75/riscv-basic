@@ -66,14 +66,22 @@ pub struct SchedAttr {
 /// Which hart holds a thread's record: an atomic that travels in the record, so that a hart that moves the record (a pull, a
 /// migrating wake) updates it under the run-queue locks it holds, and a waker that holds no run-queue lock can read it (and
 /// re-check it under the lock, L11 design note section 3.1). The thread table (`sched_smp`) maps each thread to its `Home`.
-pub struct Home(crate::sync::AtomicU32);
+pub struct Home(crate::sync::AtomicU32, crate::portwait::Assoc);
 
 impl Home {
     pub fn new(hart: usize) -> Home {
-        Home(crate::sync::AtomicU32::new(hart as u32))
+        Home(
+            crate::sync::AtomicU32::new(hart as u32),
+            crate::portwait::Assoc::new(),
+        )
     }
     pub fn get(&self) -> usize {
         self.0.load(crate::sync::Ordering::Acquire) as usize
+    }
+    /// The thread's association with a port that has a concurrency limit (IPF2): here because the thread's table record and its run-queue record
+    /// share this.
+    pub fn port(&self) -> &crate::portwait::Assoc {
+        &self.1
     }
     pub fn set(&self, hart: usize) {
         self.0
@@ -947,6 +955,8 @@ pub struct HartRq<N: Class> {
     clocks: Option<alloc::sync::Arc<crate::cpuclock::ClockTable>>,
     /// The harts a process's threads can run on at once (the online count, set by the scheduler): a process's alarm is armed for the earliest it can be reached.
     parallel: Time,
+    /// The hooks of the ports with a concurrency limit (IPF2): told when a thread blocks, is made runnable or exits.
+    port_hooks: Option<alloc::sync::Arc<crate::portwait::PortHooks>>,
 }
 
 impl<N: Class> HartRq<N> {
@@ -971,7 +981,13 @@ impl<N: Class> HartRq<N> {
             cpu_hit: crate::cpuclock::CpuHits::NONE,
             clocks: None,
             parallel: 1,
+            port_hooks: None,
         }
+    }
+
+    /// Tell `hooks` of every block, wake and exit from now on (IPF2).
+    pub fn set_port_hooks(&mut self, hooks: alloc::sync::Arc<crate::portwait::PortHooks>) {
+        self.port_hooks = Some(hooks);
     }
 
     /// Charge every thread's CPU time to its job in `table` from now on.
@@ -1374,6 +1390,9 @@ impl<N: Class> HartRq<N> {
                 t.park = crate::park::ParkState::Idle;
                 t.state = State::Runnable;
                 t.runnable_since = self.now;
+                if let Some(h) = self.port_hooks.as_ref() {
+                    h.woken(t.home.port());
+                }
                 self.class_enqueue(tid, Enq::Wake { slept });
                 self.reschedule();
             }
@@ -1424,6 +1443,10 @@ impl<N: Class> HartRq<N> {
         }
         t.park = crate::park::ParkState::Prepared;
         t.state = State::Blocked;
+        // (IPF2: an associated thread stops being counted against its port's limit, and a port that may now wake a waiter is marked for after the switch)
+        if let Some(h) = self.port_hooks.as_ref() {
+            h.blocked(t.home.get(), t.home.port());
+        }
         self.cur = None;
         self.pick();
         Ok(true)
@@ -1480,6 +1503,9 @@ impl<N: Class> HartRq<N> {
         let t = self.threads.get_mut(&c).expect("current exists");
         t.state = State::Exited;
         t.park = crate::park::ParkState::Idle;
+        if let Some(h) = self.port_hooks.as_ref() {
+            h.exited(t.home.get(), t.home.port());
+        }
         self.cur = None;
         self.pick();
         Ok(())
@@ -1746,6 +1772,9 @@ impl<N: Class> HartRq<N> {
                     t.park = crate::park::ParkState::Idle;
                     t.state = State::Runnable;
                     t.runnable_since = self.now;
+                    if let Some(h) = self.port_hooks.as_ref() {
+                        h.woken(t.home.port());
+                    }
                     self.class_enqueue(tid, Enq::Wake { slept: 0 });
                 }
             }
@@ -2065,6 +2094,14 @@ impl<N: Class> HartRq<N> {
         Ok((self.threads.remove(&tid).expect("exists"), slept))
     }
 
+    /// The block hooks are told that `tid`'s record is runnable again (IPF2).
+    #[inline(never)] // KT13: kept out of the callers' frames
+    pub(crate) fn port_woken(&self, rec: &ThreadSched) {
+        if let Some(h) = self.port_hooks.as_ref() {
+            h.woken(rec.home.port());
+        }
+    }
+
     /// The records homed here that can move away now (PM1): queued runnable threads and blocked ones, but not the idle thread, the running thread and the threads
     /// `skip` names (a thread in transit, whose switch is not done).
     pub(crate) fn movable(&self, skip: &dyn Fn(Tid) -> bool) -> Vec<(Tid, State)> {
@@ -2165,6 +2202,9 @@ impl<N: Class> HartRq<N> {
                 t.park = crate::park::ParkState::Idle;
                 t.state = State::Runnable;
                 t.runnable_since = self.now;
+                if let Some(h) = self.port_hooks.as_ref() {
+                    h.woken(t.home.port());
+                }
                 self.class_enqueue(tid, Enq::Wake { slept });
                 Ok(true)
             }

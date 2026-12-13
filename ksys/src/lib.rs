@@ -443,6 +443,14 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         // (not reached: `ledger_call_of` decodes only these as `Create`)
         _ => return fail(Status::BadSyscall),
     };
+    // (IPF2: `port_create`'s flags and limit, refused before anything else is looked at)
+    let limit = match n {
+        nr::PORT_CREATE => match ipc::port_limit_of(a[1], a[2]) {
+            Ok(l) => l,
+            Err(e) => return fail(e),
+        },
+        _ => 0,
+    };
     let payer = match payer_admit(&c.o.objs, &c.o.handles, c.o.job, c.jobs, (a[0], kind)) {
         Ok(j) => j,
         Err(e) => return fail(e),
@@ -457,9 +465,8 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
                 .map(|(x, y)| (Some(x.0), Some(y.0))),
             nr::SOCKET_CREATE => ipc::socket_create_in(objs, handles, &mut quota)
                 .map(|(x, y)| (Some(x.0), Some(y.0))),
-            nr::PORT_CREATE => {
-                ipc::port_create_in(objs, handles, &mut quota).map(|p| (Some(p.0), None))
-            }
+            nr::PORT_CREATE => ipc::port_create_limit_in(objs, handles, &mut quota, limit)
+                .map(|p| (Some(p.0), None)),
             _ => ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None)),
         };
     status_reply(r)

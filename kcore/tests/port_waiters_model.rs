@@ -1,0 +1,459 @@
+//! IPF2: a port's waiters (best priority, then most recent first), its wake rule and its concurrency limit, against a reference written from the W-SPEC
+//! amendment of 2026-12-04, item 4, over random schedules.
+//!
+//! The reference keeps, per port, the packets queued, the waiters as (priority, order of filing) and the set of threads that are counted: the ones
+//! associated with it and not blocked, and the ones woken and yet to take. The real side is `kcore::ipc` ports and `kcore::portwait`'s hooks, driven as
+//! the kernel drives them: a call leaves its own association, asks to take, takes, and files itself when there is nothing for it; a thread blocks and
+//! is woken (the scheduler's hooks, then the drain of what they marked); waiters give up, woken threads leave without taking, priorities change
+//! (refile), threads exit. After **every** step the threads woken, and every port's running count, are the reference's.
+//!
+//! Negative control (must fail): `IPF2_MODEL_FIFO=1` makes the reference wake the oldest waiter of the best priority.
+
+use abi::Handle;
+use kcore::handle::HandleTable;
+use kcore::ipc::{self, KOwned};
+use kcore::job::{JobId, Jobs, Limits, Payer};
+use kcore::object::ObjId;
+use kcore::observe::Via;
+use kcore::portwait::{Assoc, PortHooks};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const THREADS: u64 = 7;
+const LIMITS: [u32; 4] = [0, 1, 2, 3];
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+#[derive(Default)]
+struct RefPort {
+    limit: u32,
+    ready: usize,
+    inflight: u32,
+    /// Waiter: (priority, filing order) to thread.
+    waiters: BTreeMap<(u8, u64), u64>,
+    running: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Running user code, not blocked.
+    Free,
+    /// Blocked on something that is no port.
+    Blocked,
+    /// Filed on a port's waiters, asleep.
+    Waiting(usize),
+}
+
+struct RefThread {
+    state: State,
+    prio: u8,
+    assoc: Option<usize>,
+}
+
+struct Reference {
+    ports: Vec<RefPort>,
+    threads: Vec<RefThread>,
+    seq: u64,
+    woken: VecDeque<(u64, usize)>,
+    fifo: bool,
+}
+
+impl Reference {
+    fn rule(&mut self, p: usize) {
+        loop {
+            let q = &mut self.ports[p];
+            if q.ready <= q.inflight as usize || q.waiters.is_empty() {
+                return;
+            }
+            if q.limit != 0 && q.running >= q.limit {
+                return;
+            }
+            let best = q.waiters.keys().next_back().unwrap().0;
+            let key = if self.fifo {
+                *q.waiters.range((best, 0)..).next().unwrap().0
+            } else {
+                *q.waiters.keys().next_back().unwrap()
+            };
+            let t = q.waiters.remove(&key).unwrap();
+            q.inflight += 1;
+            if q.limit != 0 {
+                q.running += 1;
+            }
+            self.woken.push_back((t, p));
+        }
+    }
+
+    fn uncount(&mut self, t: u64) {
+        if let Some(p) = self.threads[t as usize].assoc {
+            self.ports[p].running -= 1;
+            self.rule(p);
+        }
+    }
+
+    fn count(&mut self, t: u64) {
+        if let Some(p) = self.threads[t as usize].assoc {
+            self.ports[p].running += 1;
+        }
+    }
+
+    fn leave(&mut self, t: u64) {
+        if let Some(p) = self.threads[t as usize].assoc.take() {
+            self.ports[p].running -= 1;
+            self.rule(p);
+        }
+    }
+}
+
+struct World {
+    reg: KOwned,
+    table: HandleTable,
+    jobs: Jobs,
+    ports: Vec<(Handle, ObjId)>,
+    hooks: std::sync::Arc<PortHooks>,
+    assoc: Vec<Assoc>,
+    recs: Vec<u32>,
+    /// Threads the registry's answers named, in order.
+    woken: VecDeque<u64>,
+    r: Reference,
+    cov: Coverage,
+}
+
+#[derive(Default, Debug)]
+struct Coverage {
+    wakes: u64,
+    at_limit: u64,
+    refiles: u64,
+    gave_back: u64,
+    hook_wakes: u64,
+    over_limit: u64,
+}
+
+impl World {
+    fn new(seed: u64) -> World {
+        let mut jobs = Jobs::new();
+        let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let mut reg = KOwned::new();
+        reg.cx().obs_enable().unwrap();
+        let mut table = HandleTable::new(64);
+        let mut ports = Vec::new();
+        let mut ref_ports = Vec::new();
+        for (i, &limit) in LIMITS.iter().enumerate() {
+            let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(job));
+            let h = ipc::port_create_limit_in(&mut reg.cx(), &mut table, &mut q, limit).unwrap();
+            let id = table.get(h).unwrap().obj;
+            assert_eq!(reg.reg.port_limit(id), Some(limit), "port {i}");
+            ports.push((h, id));
+            ref_ports.push(RefPort {
+                limit,
+                ..RefPort::default()
+            });
+        }
+        let hooks = std::sync::Arc::new(PortHooks::new(reg.reg.port_gates(), 1));
+        let mut recs = vec![0];
+        let mut assoc = vec![Assoc::new()];
+        let mut threads = vec![RefThread {
+            state: State::Free,
+            prio: 0,
+            assoc: None,
+        }];
+        for t in 1..=THREADS {
+            reg.cx().obs_admit(t).unwrap();
+            recs.push(reg.reg.obs_rec_of(t).unwrap());
+            assoc.push(Assoc::new());
+            threads.push(RefThread {
+                state: State::Free,
+                prio: 1 + (seed + t) as u8 % 3,
+                assoc: None,
+            });
+        }
+        World {
+            reg,
+            table,
+            jobs,
+            ports,
+            hooks,
+            assoc,
+            recs,
+            woken: VecDeque::new(),
+            r: Reference {
+                ports: ref_ports,
+                threads,
+                seq: 0,
+                woken: VecDeque::new(),
+                fifo: std::env::var_os("IPF2_MODEL_FIFO").is_some(),
+            },
+            cov: Coverage::default(),
+        }
+    }
+
+    /// The end of a section: the answer's wakes.
+    fn commit(&mut self) {
+        let n = self.reg.cx().take_notify();
+        for sl in n.threads.slices() {
+            self.woken.extend(sl.iter().copied());
+        }
+        self.reg.cx().recycle_notify(n);
+    }
+
+    /// What the scheduler's hooks marked is drained (after the switch, no lock held).
+    fn drain(&mut self) {
+        while let Some(index) = self.hooks.take_marked(0) {
+            self.reg.cx().view().port_drain(index);
+            self.cov.hook_wakes += 1;
+            self.commit();
+        }
+    }
+
+    fn block(&mut self, t: u64) {
+        self.hooks.blocked(0, &self.assoc[t as usize]);
+        self.r.uncount(t);
+        self.drain();
+    }
+
+    fn unblock(&mut self, t: u64) {
+        self.hooks.woken(&self.assoc[t as usize]);
+        self.r.count(t);
+    }
+
+    /// Thread `t` asks port `p` for one item, as `port_wait` does after its own association is left: it takes one and goes on, or files itself
+    /// and sleeps.
+    fn take(&mut self, t: u64, p: usize, granted: bool) {
+        let (h, id) = self.ports[p];
+        let limit = self.r.ports[p].limit;
+        let admitted = self.reg.cx().view().port_admit(id, granted);
+        let room = limit == 0 || granted || self.r.ports[p].running < limit;
+        assert_eq!(admitted, room, "thread {t} admitted at port {p}");
+        if !room {
+            self.cov.at_limit += 1;
+        }
+        let got = admitted
+            && ipc::port_poll_one_in(&mut self.reg.cx(), &self.table, h, &mut self.jobs, true)
+                .unwrap()
+                .is_some();
+        let had = room && self.r.ports[p].ready > 0;
+        assert_eq!(got, had, "thread {t} takes from port {p}");
+        self.reg
+            .cx()
+            .view()
+            .port_finish(id, &self.assoc[t as usize], granted, admitted, got);
+        // (the reference's one step)
+        if granted {
+            self.r.ports[p].inflight -= 1;
+        }
+        if got {
+            self.r.ports[p].ready -= 1;
+            if limit != 0 {
+                if !granted {
+                    self.r.ports[p].running += 1;
+                }
+                let old = self.r.threads[t as usize].assoc.replace(p);
+                if let Some(q) = old {
+                    self.r.ports[q].running -= 1;
+                    self.r.rule(q);
+                }
+            }
+        } else if limit != 0 && granted {
+            self.r.ports[p].running -= 1;
+        }
+        self.r.rule(p);
+        self.commit();
+        if got {
+            self.r.threads[t as usize].state = State::Free;
+            return;
+        }
+        let prio = self.r.threads[t as usize].prio;
+        let rec = self.recs[t as usize];
+        assert!(self
+            .reg
+            .cx()
+            .view()
+            .port_waiter_register(rec, id, Via::NONE, || prio)
+            .unwrap());
+        self.r.seq += 1;
+        self.r.ports[p].waiters.insert((prio, self.r.seq), t);
+        self.r.threads[t as usize].state = State::Waiting(p);
+        self.r.rule(p);
+        self.commit();
+        self.block(t);
+    }
+
+    /// The registry's wakes are the reference's, and each woken thread runs: it takes (or, sometimes, gives its wake back).
+    fn run_woken(&mut self, rng: &mut Rng, what: &str) {
+        loop {
+            let real: BTreeSet<u64> = self.woken.iter().copied().collect();
+            let model: BTreeSet<u64> = self.r.woken.iter().map(|w| w.0).collect();
+            assert_eq!(real, model, "{what}: the threads woken");
+            assert_eq!(real.len(), self.woken.len(), "{what}: woken twice");
+            let Some((t, p)) = self.r.woken.pop_front() else {
+                return;
+            };
+            self.woken.retain(|&w| w != t);
+            self.cov.wakes += 1;
+            self.r.threads[t as usize].state = State::Free;
+            self.unblock(t);
+            let rec = self.recs[t as usize];
+            let (_, id) = self.ports[p];
+            assert!(
+                self.reg.cx().view().port_waiter_leave(rec),
+                "{what}: thread {t} was woken by the port, so it holds its grant"
+            );
+            if rng.below(8) == 0 {
+                // (a timeout or a kill that raced the wake: the grant goes back, the port wakes another)
+                self.cov.gave_back += 1;
+                self.reg
+                    .cx()
+                    .view()
+                    .port_finish(id, &self.assoc[t as usize], true, true, false);
+                self.r.ports[p].inflight -= 1;
+                if self.r.ports[p].limit != 0 {
+                    self.r.ports[p].running -= 1;
+                }
+                self.r.rule(p);
+                self.commit();
+            } else {
+                self.take(t, p, true);
+            }
+        }
+    }
+
+    fn step(&mut self, rng: &mut Rng) -> String {
+        let t = 1 + rng.below(THREADS);
+        let p = rng.below(LIMITS.len() as u64) as usize;
+        let state = self.r.threads[t as usize].state;
+        let what;
+        match (rng.below(10), state) {
+            (0 | 1, _) => {
+                let (h, _) = self.ports[p];
+                ipc::port_queue_in(
+                    &mut self.reg.cx(),
+                    &self.table,
+                    h,
+                    t,
+                    [0; 32],
+                    &mut self.jobs,
+                )
+                .unwrap();
+                self.r.ports[p].ready += 1;
+                self.r.rule(p);
+                self.commit();
+                what = format!("queue on port {p}");
+            }
+            (2..=4, State::Free) => {
+                what = format!("thread {t} waits on port {p}");
+                if self.r.threads[t as usize].assoc == Some(p) {
+                    self.reg.cx().view().port_leave(&self.assoc[t as usize]);
+                    self.r.leave(t);
+                    self.commit();
+                }
+                // (what the leave woke is the reference's too)
+                self.take(t, p, false);
+            }
+            (5, State::Free) => {
+                what = format!("thread {t} blocks");
+                self.r.threads[t as usize].state = State::Blocked;
+                self.block(t);
+            }
+            (5 | 6, State::Blocked) => {
+                what = format!("thread {t} runs again");
+                self.r.threads[t as usize].state = State::Free;
+                self.unblock(t);
+            }
+            (6, State::Waiting(q)) => {
+                what = format!("thread {t} gives up its wait on port {q}");
+                let rec = self.recs[t as usize];
+                assert!(!self.reg.cx().view().port_waiter_leave(rec), "{what}");
+                self.r.ports[q].waiters.retain(|_, &mut w| w != t);
+                self.r.threads[t as usize].state = State::Free;
+                self.unblock(t);
+            }
+            (7, _) => {
+                let prio = 1 + rng.below(3) as u8;
+                what = format!("thread {t} takes priority {prio}");
+                let old = std::mem::replace(&mut self.r.threads[t as usize].prio, prio);
+                let rec = self.recs[t as usize];
+                self.reg.cx().view().port_refile(rec, || prio);
+                if let State::Waiting(q) = state {
+                    if old != prio {
+                        self.cov.refiles += 1;
+                        self.r.ports[q].waiters.retain(|_, &mut w| w != t);
+                        self.r.seq += 1;
+                        self.r.ports[q].waiters.insert((prio, self.r.seq), t);
+                    }
+                }
+                self.commit();
+            }
+            (8, State::Free | State::Blocked) if rng.below(4) == 0 => {
+                what = format!("thread {t} exits (and another takes its place)");
+                self.hooks.exited(0, &self.assoc[t as usize]);
+                if state == State::Free {
+                    self.r.uncount(t);
+                }
+                self.r.threads[t as usize].assoc = None;
+                self.r.threads[t as usize].state = State::Free;
+                self.drain();
+            }
+            _ => what = String::new(),
+        }
+        self.run_woken(rng, &what);
+        for (i, &(_, id)) in self.ports.iter().enumerate() {
+            let real = self.reg.reg.port_running(id).unwrap();
+            assert_eq!(
+                real, self.r.ports[i].running,
+                "{what}: port {i}'s running count"
+            );
+            if self.r.ports[i].limit != 0 && real > self.r.ports[i].limit {
+                self.cov.over_limit += 1;
+            }
+        }
+        self.reg
+            .reg
+            .obs_audit()
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        what
+    }
+}
+
+#[test]
+fn a_ports_waiters_and_running_count_are_the_references() {
+    let mut total = Coverage::default();
+    for seed in 1..=300u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut w = World::new(seed);
+        let mut log = Vec::new();
+        for _ in 0..400 {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.step(&mut rng)));
+            match r {
+                Ok(s) => log.push(s),
+                Err(e) => {
+                    for l in log.iter().rev().take(20).rev() {
+                        eprintln!("  {l}");
+                    }
+                    eprintln!("seed {seed}");
+                    std::panic::resume_unwind(e);
+                }
+            }
+        }
+        total.wakes += w.cov.wakes;
+        total.at_limit += w.cov.at_limit;
+        total.refiles += w.cov.refiles;
+        total.gave_back += w.cov.gave_back;
+        total.hook_wakes += w.cov.hook_wakes;
+        total.over_limit += w.cov.over_limit;
+    }
+    assert!(
+        total.wakes > 1000
+            && total.at_limit > 100
+            && total.refiles > 100
+            && total.gave_back > 100
+            && total.hook_wakes > 100
+            && total.over_limit > 0,
+        "the walk did not reach every case: {total:?}"
+    );
+}

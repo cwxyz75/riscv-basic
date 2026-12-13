@@ -108,6 +108,7 @@ BOOT = {
     ("kcore/src/ipc.rs", "port_audit"),
     ("kcore/src/ipc.rs", "timers_audit"),
     ("kcore/src/observe.rs", "obs_audit"),
+    ("kcore/src/observe.rs", "audit_buckets"),
     ("kcore/src/observe.rs", "audit_list"),
     ("kcore/src/observe.rs", "obs_audit_waiting"),
     ("kcore/src/donate.rs", "audit"),

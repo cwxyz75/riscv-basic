@@ -35,6 +35,24 @@ pub fn irq_fired(irq: u32) -> bool {
     fired
 }
 
+/// IPF2: what this hart's port hooks owe (`kcore::portwait::PortHooks`), done with no lock held (the caller's duty; interrupts off): each marked
+/// port's rule under its `PORTQ`, each waiting thread whose priority changed refiled, then the wakes.
+pub(crate) fn drain_port_work(hooks: &kcore::portwait::PortHooks, hart: usize) {
+    let _ = with_irq_view(|v| {
+        while let Some(index) = hooks.take_marked(hart) {
+            v.port_drain(index);
+        }
+        while v.port_refile_next(hooks, hart, thread::waiter_priority) {}
+    });
+}
+
+/// IPF2: the effective priority of record `rec`'s thread changed; a waiter at a port is listed for a refile on `hart` (interrupts off, any lock held).
+pub(crate) fn port_priority_changed(hooks: &kcore::portwait::PortHooks, hart: usize, rec: u32) {
+    if let Some(shared) = obj_shared() {
+        shared.port_priority_changed(hooks, hart, rec);
+    }
+}
+
 /// `f` over a view of the object slots with this hart's interrupt answer, in an epoch read section, with no object lock (OSP7: the timer tick's raise, as
 /// `irq_fired`'s claim). Interrupts off (a trap's context: nothing re-enters while the answer is out). The wakes `f` collected are made after it, at once
 /// when the caller holds no object lock, else at the end of its section. `None` (and `f` not run) before the user state exists.

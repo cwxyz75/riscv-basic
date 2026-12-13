@@ -836,7 +836,7 @@ fn port_may_wait(aspace: &klock::aslock::AsCell, deadline: u64) -> bool {
     deadline != 0 && thread::now_ns() < deadline && aspace.killed().is_none() && !interrupted_now()
 }
 
-/// The port object a handle names in the caller's table, if it names one (a frame of its own: KT13).
+/// The port a handle names, when the caller may wait on it (the limit and the association are by the port's identity; a frame of its own: KT13).
 #[inline(never)]
 fn port_of(
     cx: &super::call::CallCx,
@@ -849,60 +849,149 @@ fn port_of(
         &handles,
         h,
         Some(abi::info::kind::PORT),
-        abi::rights::Rights::NONE,
+        abi::rights::Rights::WAIT,
     )
     .ok()
     .map(|r| r.id)
 }
 
-/// One sleep of `port_wait_many` on port `h`, until it is ready, the thread is killed or interrupted, or the deadline.
+/// One sleep of `port_wait_many` on port `h`, until the port wakes it, the thread is killed or interrupted, or the deadline. Whether the port woke it
+/// (a grant, which the next poll uses; given back here if the thread will not poll).
 #[inline(never)]
-fn port_block(cx: &mut super::call::CallCx, h: Handle, deadline: u64) -> Result<(), ReplyErr> {
+fn port_block(
+    cx: &mut super::call::CallCx,
+    h: Handle,
+    port: kcore::object::ObjId,
+    deadline: u64,
+) -> Result<bool, ReplyErr> {
     admit_caller(cx)?;
     // (the negative control, as `sleep_on_object`'s)
     #[cfg(feature = "fault-registry-wait-section")]
     let _ = super::backstops(); // (any look at the state takes the object lock)
     let reg = super::registry().ok_or((Status::BadState, None, None))?;
     let me = thread::current();
-    let port = port_of(cx, reg, h);
-    // Ready, killed, or the handle stopped naming a port (the poll then says so). The thread is registered as a poller of the port, an observer of its stored
-    // word (which follows its bindings, kept by every binding's settle: L21a); the check and the registration are one step, so a binding made ready after the
-    // poll wakes it.
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
     let aspace = caller.aspace;
-    let waited = thread::wait_leaving(
-        || {
-            aspace.killed().is_some()
-                || interrupted_now()
-                || ipc::signals_of(reg, &handles, h)
-                    .map_or(true, |s| s & abi::signals::READABLE != 0)
-        },
-        || {
-            register_wait_kind(
-                &mut objs,
-                &handles,
-                me,
-                h,
-                ObsKind::Poller(abi::signals::READABLE),
-            )
-        },
-        deadline,
-    );
-    forget_wait(&mut objs, me);
-    if let Some(port) = port {
-        // (the wake may have been the baton: it is passed on whatever the poll does, and whatever became of the handle: by the port's identity, not through a
-        // handle, which may be gone by now)
-        if ipc::is_kind(&objs, port, abi::info::kind::PORT) {
-            objs.settle_port(port);
-        }
+    let rec = thread::obs_rec(me);
+    let waited = port_sleep(&mut objs, &handles, reg, aspace, (me, rec, h), deadline);
+    // (awake: the room for the wakes the rest of the call may make, which the sleep gave back)
+    awake(&mut objs);
+    let mut granted = rec.is_some_and(|r| objs.view().port_waiter_leave(r));
+    let gone = aspace.killed().is_some() || interrupted_now();
+    if granted && (gone || waited == thread::Waited::Stop) {
+        objs.view()
+            .port_finish(port, thread::current_port_assoc(), true, true, false);
+        granted = false;
     }
+    cx.wake_now();
     if waited == thread::Waited::Stop {
-        // (a suspended poller stops here, its registration gone and the baton handed on above, so the port's other waiters are served while it is
+        // (a suspended waiter stops here, its registration gone and its grant given back above, so the port's other waiters are served while it is
         // stopped; the caller polls again when it is resumed)
         super::lifecycle::suspend_blocks();
     }
-    Ok(())
+    Ok(granted)
+}
+
+/// [`port_block`]'s sleep, a frame of its own (KT13): woken, killed, interrupted, or the handle stopped naming anything (the poll then says so). The
+/// thread is filed as one of the port's waiters; the filing and the check of what there is to take are one step, under the port's lock, so what
+/// becomes ready after the poll wakes it.
+#[inline(never)]
+fn port_sleep(
+    objs: &mut ipc::Kobjs,
+    handles: &ksys::Handles<'_>,
+    reg: &kcore::object::Registry<ipc::KObj>,
+    aspace: &klock::aslock::AsCell,
+    (me, rec, h): (Tid, Option<u32>, Handle),
+    deadline: u64,
+) -> thread::Waited {
+    let filed = core::cell::Cell::new(false);
+    thread::wait_leaving(
+        || {
+            aspace.killed().is_some()
+                || interrupted_now()
+                || (filed.get() && rec.is_some_and(|r| !reg.shared().port_waiting(r)))
+                || ipc::signals_of(reg, handles, h).is_err()
+        },
+        || register_port_wait(objs, handles, reg, (me, rec, h), &filed),
+        deadline,
+    )
+}
+
+/// [`port_block`]'s registration: thread `me` (record `rec`) filed at the port `h` names, under its effective priority, and the wakes the port's
+/// rule made delivered before it sleeps (the rule may have woken another waiter, or this one: then it does not sleep).
+fn register_port_wait(
+    objs: &mut ipc::Kobjs,
+    handles: &ksys::Handles<'_>,
+    reg: &kcore::object::Registry<ipc::KObj>,
+    (me, rec, h): (Tid, Option<u32>, Handle),
+    filed: &core::cell::Cell<bool>,
+) -> thread::Registered {
+    let Some(rec) = rec else {
+        debug_assert!(false, "a thread registers only after it is admitted");
+        return thread::Registered::Poll;
+    };
+    let via = Via {
+        table: kcore::hview::Lookup::id(handles),
+        handle: h.0,
+    };
+    let Ok(obj) = ipc::resolve(objs, handles, h, None, abi::rights::Rights::NONE).map(|r| r.id)
+    else {
+        return thread::Registered::Met;
+    };
+    let priority = || thread::effective_priority_of(me).unwrap_or(0);
+    match objs.view().port_waiter_register(rec, obj, via, priority) {
+        Ok(true) => {
+            filed.set(true);
+            super::call::wake_answer(reg, objs.answer());
+            if reg.shared().port_waiting(rec) {
+                objs.obs_idle();
+                thread::Registered::Yes
+            } else {
+                thread::Registered::Met
+            }
+        }
+        Ok(false) => thread::Registered::Met,
+        Err(_) => thread::Registered::Poll,
+    }
+}
+
+/// The port `h` names, and the caller's association with it ended (IPF2: "associated until its next wait on that port").
+#[inline(never)]
+fn port_leave_named(cx: &mut super::call::CallCx, h: Handle) -> Option<kcore::object::ObjId> {
+    let reg = super::registry()?;
+    let port = port_of(cx, reg, h)?;
+    let assoc = thread::current_port_assoc();
+    if assoc.port() == Some(port) {
+        cx.objs().view().port_leave(assoc);
+        cx.wake_now();
+    }
+    Some(port)
+}
+
+/// One poll under the port's concurrency limit (as `hot::poll_admitted`): how many records it wrote (none at the limit).
+#[inline(never)]
+fn port_poll_admitted(
+    cx: &mut super::call::CallCx,
+    h: Handle,
+    shape: (u64, usize, usize),
+    (port, granted): (Option<kcore::object::ObjId>, bool),
+) -> Result<usize, ReplyErr> {
+    let Some(port) = port else {
+        return port_poll_free(cx, h, shape);
+    };
+    let admitted = cx.objs().view().port_admit(port, granted);
+    let r = if admitted {
+        port_poll_free(cx, h, shape)
+    } else {
+        Ok(0)
+    };
+    let took = matches!(r, Ok(n) if n > 0);
+    cx.objs()
+        .view()
+        .port_finish(port, thread::current_port_assoc(), granted, admitted, took);
+    cx.wake_now();
+    r
 }
 
 /// `port_wait_many(port, buffer, capacity, deadline, record_size)` (AB4, OF3): wait until something is ready (the port's READABLE signal: a binding or a user packet), then return up to
@@ -938,10 +1027,15 @@ fn port_wait_many_until(
     shape: (u64, usize, usize),
     deadline: u64,
 ) -> Result<usize, ReplyErr> {
-    let mut got = port_poll_free(cx, h, shape)?;
+    let port = port_leave_named(cx, h);
+    let mut got = port_poll_admitted(cx, h, shape, (port, false))?;
     while got == 0 && port_may_wait(cx.aspace(), deadline) {
-        port_block(cx, h, deadline)?;
-        got = port_poll_free(cx, h, shape)?;
+        // (a handle that names no port was reported by the poll)
+        let Some(p) = port else {
+            break;
+        };
+        let granted = port_block(cx, h, p, deadline)?;
+        got = port_poll_admitted(cx, h, shape, (port, granted))?;
     }
     Ok(got)
 }

@@ -89,6 +89,7 @@ pub mod palloc;
 pub mod park;
 pub mod pause;
 pub mod pifutex;
+pub mod portwait;
 pub mod powerseq;
 pub mod pressure;
 pub mod procstate;

@@ -1174,6 +1174,14 @@ fn timer_record(cx: &mut Ctx, ptr: u64, size: u64) -> Option<kcore::timer::Spec>
 /// the deadline, or a mark of the process or an interrupt; then its registration is forgotten. True when the wait ended for a mark or an interrupt (the
 /// caller's fallback).
 fn sleep_registered(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) -> bool {
+    sleep_unlisted(cx, ans, rec, deadline);
+    let mut v = View::new(cx.shared, cx.timers, ans);
+    v.forget(rec);
+    cx.disturbed()
+}
+
+/// [`sleep_registered`]'s sleep alone: the registration is the caller's to end.
+fn sleep_unlisted(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) {
     cx.moved = true;
     {
         let v = View::new(cx.shared, cx.timers, ans);
@@ -1181,9 +1189,6 @@ fn sleep_registered(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) -> 
         // (the look takes no lock, IPF1: the thread prepared to block first, so whoever unlinks the record after the look finds it prepared)
         thread::wait_deadline_futex_quiet(|| c.disturbed() || !v.listed_now(rec), deadline);
     }
-    let mut v = View::new(cx.shared, cx.timers, ans);
-    v.forget(rec);
-    cx.disturbed()
 }
 
 /// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
@@ -1482,21 +1487,76 @@ fn poll_once(
     (got, copy_failed)
 }
 
-/// After a poller's sleep: the baton passed on to the next poller if the port still has work (L21b), and the wakes made.
+/// The port `h` names, when the caller may wait on it (IPF2: its concurrency limit and the caller's association are by the port's identity).
 #[inline(never)]
-fn pass_baton(cx: &Ctx, ans: &mut Answer, port: kcore::object::ObjId) {
+fn port_named(cx: &Ctx, h: Handle) -> Option<kcore::object::ObjId> {
+    let _pin = klock::kdomain::pin();
+    let e = cx.ht.get(h).ok()?;
+    e.rights.contains(Rights::WAIT).then_some(e.obj)
+}
+
+/// "Associated until its next wait on that port" (IPF2): a thread that waits on the port it is associated with leaves it first.
+#[inline(never)]
+fn leave_port(cx: &Ctx, ans: &mut Answer, port: kcore::object::ObjId) {
+    let assoc = thread::current_port_assoc();
+    if assoc.port() != Some(port) {
+        return;
+    }
     {
         let _pin = klock::kdomain::pin();
-        let mut v = View::new(cx.shared, cx.timers, ans);
-        if v.is_alive(port) {
-            v.settle_port(port);
-        }
+        View::new(cx.shared, cx.timers, ans).port_leave(assoc);
     }
     deliver(cx, ans, false);
 }
 
+/// One poll under the port's concurrency limit (IPF2): a unit of its count taken first (a `granted` caller, woken by the port, has one), the poll,
+/// then the unit kept with the association or given back, and the port's rule. At the limit nothing is polled.
+#[inline(never)]
+fn poll_admitted(
+    cx: &Ctx,
+    ans: &mut Answer,
+    (port, granted): (Option<kcore::object::ObjId>, bool),
+    to: (Handle, u64),
+    shape: (usize, usize, bool),
+    out: &mut Vec<ipc::PortItem>,
+) -> (Result<usize, HotError>, bool) {
+    let Some(port) = port else {
+        return poll_once(cx, ans, to, shape, out);
+    };
+    let admitted = {
+        let _pin = klock::kdomain::pin();
+        View::new(cx.shared, cx.timers, ans).port_admit(port, granted)
+    };
+    let r = if admitted {
+        poll_once(cx, ans, to, shape, out)
+    } else {
+        (Ok(0), false)
+    };
+    let took = matches!(r.0, Ok(n) if n > 0);
+    finish_port(cx, ans, port, (granted, admitted, took));
+    r
+}
+
+/// The end of a take, or of a grant that will not be used (`View::port_finish`).
+#[inline(never)]
+fn finish_port(
+    cx: &Ctx,
+    ans: &mut Answer,
+    port: kcore::object::ObjId,
+    (granted, admitted, took): (bool, bool, bool),
+) {
+    let _pin = klock::kdomain::pin();
+    View::new(cx.shared, cx.timers, ans).port_finish(
+        port,
+        thread::current_port_assoc(),
+        granted,
+        admitted,
+        took,
+    );
+}
+
 /// `port_wait_many(port, buf, capacity, deadline, record_size)`: the checks, the buffer verified, then polls (taken under `PORTQ`, copied after it, put
-/// back on a failed copy) and, while nothing is ready, sleeps as a poller of the port (the baton passed on after each, L21b).
+/// back on a failed copy) and, while nothing is ready or the port's limit leaves no room, sleeps as one of the port's waiters (PW).
 #[inline(never)]
 fn port_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     let (h, buf, cap, deadline, rec_size) = match ksys::port_wait_many_check(a) {
@@ -1518,8 +1578,21 @@ fn port_wait_loop(
 ) -> Out {
     let user_ok = rec_size >= abi::limits::PORT_PACKET_BYTES;
     let mut out: Vec<ipc::PortItem> = Vec::new();
+    let port = port_named(cx, h);
+    if let Some(p) = port {
+        leave_port(cx, ans, p);
+    }
+    // (woken by the port: its rule reserved a unit and counts the caller among the woken until it polls)
+    let mut granted = false;
     loop {
-        let (got, copy_failed) = poll_once(cx, ans, (h, buf), (cap, rec_size, user_ok), &mut out);
+        let (got, copy_failed) = poll_admitted(
+            cx,
+            ans,
+            (port, core::mem::take(&mut granted)),
+            (h, buf),
+            (cap, rec_size, user_ok),
+            &mut out,
+        );
         deliver(cx, ans, false);
         match got {
             Ok(0) => {}
@@ -1537,37 +1610,52 @@ fn port_wait_loop(
         let Some(rec) = thread::obs_rec(thread::current()) else {
             return Out::Fallback;
         };
-        if !poller_sleep(cx, ans, h, rec, deadline) {
-            return Out::Fallback;
+        match poller_sleep(cx, ans, (h, port), rec, deadline) {
+            Some(g) => granted = g,
+            None => return Out::Fallback,
         }
     }
 }
 
-/// One sleep of a poller of the port `h` names: registered under the port's lock (PK1), asleep with no lock, then the baton passed on (the wake may have
-/// been the baton: it is passed on whatever the next poll does, and whatever became of the handle, L21b). False: the full path (the registration found
-/// no room or the handle gone, or the sleep ended for a mark or an interrupt; nothing is left registered).
+/// One sleep of a waiter of the port `h` names: filed under the port's lock (PK1) by the thread's effective priority, the wakes the port's rule made
+/// delivered, asleep with no lock. Whether the port woke it (a grant, which the next poll uses). `None`: the full path (the registration found no
+/// room or the handle gone, or the sleep ended for a mark or an interrupt; nothing is left registered and a grant was given back).
 #[inline(never)]
-fn poller_sleep(cx: &mut Ctx, ans: &mut Answer, h: Handle, rec: u32, deadline: u64) -> bool {
-    // (the baton is passed on the port the registration was made on: one look at the handle, OSP4 part 3 review n6)
+fn poller_sleep(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    (h, port): (Handle, Option<kcore::object::ObjId>),
+    rec: u32,
+    deadline: u64,
+) -> Option<bool> {
+    let me = thread::current();
     let reg = {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(cx.shared, cx.timers, ans);
-        hot::wait_register_at(
-            &mut v,
-            cx.ht,
-            h,
-            rec,
-            ObsKind::Poller(abi::signals::READABLE),
-        )
+        hot::port_wait_register(&mut v, cx.ht, h, rec, || {
+            thread::effective_priority_of(me).unwrap_or(0)
+        })
     };
     match reg {
-        Ok((true, port)) => {
-            let disturbed = sleep_registered(cx, ans, rec, deadline);
-            pass_baton(cx, ans, port);
-            !disturbed
+        Ok(true) => {
+            // (before the sleep: the rule that ran with the filing may have woken another waiter, or this one)
+            deliver(cx, ans, false);
+            sleep_unlisted(cx, ans, rec, deadline);
+            let granted = {
+                let _pin = klock::kdomain::pin();
+                View::new(cx.shared, cx.timers, ans).port_waiter_leave(rec)
+            };
+            if cx.disturbed() {
+                if let (true, Some(p)) = (granted, port) {
+                    finish_port(cx, ans, p, (true, true, false));
+                    deliver(cx, ans, false);
+                }
+                return None;
+            }
+            Some(granted)
         }
-        Ok((false, _)) => true,
-        Err(_) => false,
+        Ok(false) => Some(false),
+        Err(_) => None,
     }
 }
 
@@ -1882,6 +1970,11 @@ fn create_hot(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
     if !hot::pressure_allows(crate::ledger::PRESSURE.level()) {
         return Out::Fallback;
     }
+    if n == nr::PORT_CREATE {
+        if let Err(e) = ipc::port_limit_of(a[1], a[2]) {
+            return Out::Done(fail(e));
+        }
+    }
     let (value, kind) = match n {
         nr::CHANNEL_CREATE => (a[0], abi::deny::CHANNEL),
         nr::EVENT_CREATE => (a[0], abi::deny::EVENT),
@@ -1916,7 +2009,7 @@ fn create_made(
     a: &[u64; 6],
     payer: kcore::job::Payer,
 ) -> Option<NewHandles> {
-    let mut room = room_for(cx, n)?;
+    let mut room = room_for(cx, n, a)?;
     // (the room's unused slots go back as it goes)
     create_in(cx, ans, (n, a), payer, &mut room)
 }
@@ -1943,10 +2036,13 @@ type NewHandles = Result<(Option<u64>, Option<u64>), HotError>;
 
 /// The room of a creation of syscall `n`'s kind (`None`: the store could not grow, or a queue or slab not made).
 #[inline(never)]
-fn room_for(cx: &Ctx, n: usize) -> Option<hot::CreateRoom<'static>> {
+fn room_for(cx: &Ctx, n: usize, a: &[u64; 6]) -> Option<hot::CreateRoom<'static>> {
     match n {
         nr::CHANNEL_CREATE => hot::CreateRoom::channel(cx.shared),
-        nr::PORT_CREATE => hot::CreateRoom::port(cx.shared),
+        // (the arguments were checked by `create_hot`)
+        nr::PORT_CREATE => {
+            hot::CreateRoom::port(cx.shared, ipc::port_limit_of(a[1], a[2]).unwrap_or(0))
+        }
         _ => hot::CreateRoom::one(cx.shared),
     }
     .ok()
