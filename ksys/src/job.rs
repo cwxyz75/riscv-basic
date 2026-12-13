@@ -128,7 +128,7 @@ fn job_make<M: PhysMem>(
         .at(|j| j.create(payer.job(), limits))
         .map_err(job_status)?;
     c.job_sched.reset(id.index()); // (the slot may have been used before)
-    c.mem.ledger().at(|j| c.job_sched.sync_budgets(j));
+    c.mem.ledger().at(|j| c.job_sched.sync_budget(j, id));
     match ipc::job_object_create(
         &mut c.objs,
         c.handles.table(),
