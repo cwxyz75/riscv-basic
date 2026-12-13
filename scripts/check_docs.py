@@ -478,7 +478,7 @@ CI_IFS = {
     f"${{{{ !cancelled() && ({_FC} || {_O}os == 'true') }}}}",
     f"${{{{ !cancelled() && ({_FC} || ({_O}smoke == 'true' && ({_O}os == 'true' || {_O}home == 'true'))) }}}}",
     f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && {_O}os == 'true')) }}}}",
-    f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && {_O}home == 'true')) }}}}",
+    f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && ({_O}os == 'true' || {_O}home == 'true'))) }}}}",
     f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && {_O}os == 'true' && github.event_name == 'pull_request')) }}}}",
 }
 

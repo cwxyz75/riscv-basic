@@ -53534,7 +53534,7 @@ pub fn app_main() -> i32 {
         "net_tcp_echo_for_the_host",
     ];
     // The smoke tier runs the suite as three parallel boots (`shard=a`, `shard=b`, `shard=c`; TESTING.md, OD121, Budgets): shard b is the network tests
-    // (`net_*` and the C sockets test), the three heaviest stress tests and the two swap tests (about a minute each: they fill the machine). `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
+    // (`net_*` and the C sockets test), the three heaviest stress tests, the two swap tests (about a minute each: they fill the machine) and `LIFECYCLE_HEAVY`. `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
     let shard = sys::debug_stat(13);
     // The exhaustion boot (`shard=x`, 5; T255): one test, which fills the machine's commit, alone after the kernel's own; no other boot runs it.
     const EXHAUST: &str = "user_memory_is_refused_before_the_kernel_runs_dry";
@@ -53545,14 +53545,23 @@ pub fn app_main() -> i32 {
     // The 4 GiB kernel-only boot runs as two boots (`kpart=rest`, 1: every Kernel test but this one; `kpart=threads`, 2: this one alone): it is 98 s of guest time
     // by itself and the one boot outgrew its 300 s. Any other boot (`kpart` absent, 0) runs it with the rest.
     const BIG_THREADS: &str = "more_threads_than_the_old_stack_window_held";
-    // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the three heavy swap tests; `kpart=swap`, 4:
-    // those three alone, 134 s of guest time between them): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
+    // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
+    // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_obj0` attaches a swap area too, and runs with them)
     const SWAP_HEAVY: [&str; 4] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
         "passes_take_no_obj0",
+    ];
+    // The five heavy lifecycle tests run with the swap half (`kpart=swap`), not the other, and in shard `b`, not `a` (TESTING.md, Budgets). The list is in
+    // `scripts/os_boot_test.py` too.
+    const LIFECYCLE_HEAVY: [&str; 5] = [
+        "lifecycle_calls_take_no_global_lock",
+        "a_thread_runs_only_after_its_record_is_complete",
+        "process_calls_take_no_global_lock",
+        "a_spawn_racing_the_last_thread_exit_is_refused_or_counted",
+        "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked",
     ];
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
@@ -53587,6 +53596,7 @@ pub fn app_main() -> i32 {
                 "a_fork_child_on_swap_sees_its_snapshot",
             ]
             .contains(&n)
+            || LIFECYCLE_HEAVY.contains(&n)
     };
     for (name, test) in tests {
         if lossy && !LOSSY_TESTS.contains(name) {
@@ -53604,9 +53614,8 @@ pub fn app_main() -> i32 {
         if (kpart == 1 && *name == BIG_THREADS) || (kpart == 2 && *name != BIG_THREADS) {
             continue;
         }
-        if (kpart == 3 && SWAP_HEAVY.contains(name))
-            || (kpart == 4 && !SWAP_HEAVY.contains(name) && *name != PREREQ_OF_B)
-        {
+        let in_swap_half = SWAP_HEAVY.contains(name) || LIFECYCLE_HEAVY.contains(name);
+        if (kpart == 3 && in_swap_half) || (kpart == 4 && !in_swap_half && *name != PREREQ_OF_B) {
             continue;
         }
         // the end-of-range counter boot (`shard=e`, 6; T261 A5): its one test and the image fetch it launches children from; no other boot runs it

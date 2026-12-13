@@ -187,6 +187,32 @@ The host tests were split the same way (2026-12-01): one `host` job outgrew its 
 
 The release-content job (`kernel (ktest release content)`) gave up its second step the same way (2026-12-12): on the obj0-lifecycle epic's checkpoint smoke (49003932294) it was cancelled at its 10 minutes in `make os-ktest-window-neg`, which takes about 2 minutes; on `main` the job had taken 9 minutes 18 seconds (48937637314). The control is unchanged and now runs as the second step of `kernel (ktest 4 GiB, threads)` (3 minutes 27 to 29 seconds before; it runs when the threads boot failed too). No job was added. The same smoke's other time failures (the two-hart boot and the 4 GiB boot) were the epic's new suite tests, and were cut at the source: the spawn race (15 to 37 s a boot) does 200 rounds that each race instead of 1,000 that mostly did not; `process_calls_take_no_global_lock` (up to 30 s) does 50 rounds of its take count instead of 200; and the backstop test leaves its thread half out where the backstop is above 16,384 threads (65,536 on the 4 GiB machine, 80 s on a runner).
 
+Jobs near the limit were given room on the obj0-lifecycle epic's second gate (2026-12-12). `kernel (ktest 4 harts, swap)` was cancelled
+at its 10 minutes in its second boot (run 49063501978: 612 s; the same code took 402 s on 49061779910), as it had been on the first gate
+(49050913462). The rule used: a job whose worst time on the current tests was 500 s or more gets room. Nothing was dropped, no budget was
+raised, no test newly tagged `slow`, and no job added or renamed. The boots and the lock census of each are unchanged.
+
+| job | worst before (s) | change | expected, fast to slow runner (s) |
+|---|---|---|---|
+| `kernel (ktest 4 harts, swap)` | 616 | `os-ktest-2` leaves; `LIFECYCLE_HEAVY` (five lifecycle tests, 80 to 95 s of guest time on a slow runner) arrives | 270 to 420 |
+| `kernel (home computer)` | 78 | runs `os-ktest-2` too, when the OS changed (a cold build of the kernel and the boot) | 300 to 470 |
+| `kernel (ktest 4 harts)` | 513 | `LIFECYCLE_HEAVY` leaves (`OS_KPART=noswap`) | 340 to 420 |
+| `kernel (smoke a)` | 545 | `LIFECYCLE_HEAVY` moves to shard `b` | 390 to 460 |
+| `kernel (smoke b)` | 415 | gets them | 370 to 510 |
+| `models` | 584 | ODV3's loom block to `os-models-ledger` | 310 to 480 |
+| `models (ledger)` | 372 | gets it | 370 to 480 |
+| `models (shuttle, controls)` | 551 | its last four controls to `os-models-shuttle-runs-hot` | 340 to 450 |
+| `models (shuttle, runs, hot)` | 344 | gets them | 320 to 450 |
+| `models (futex, requeue)` | 549 | OF3's four host controls to `os-models-objects-slots` | 350 to 470 |
+| `models (objects, slots)` | 403 | gets them | 370 to 480 |
+| `models (shuttle, runs)` | 559 | OSP3's published copy under shuttle (three commands) to `os-models-loom-observers` | 310 to 480 |
+| `models (loom, observers)` | 402 | gets them | 300 to 490 |
+
+The expected times are sums of measured step times, not measurements of these jobs. `LIFECYCLE_HEAVY` includes `lifecycle_calls_take_no_global_lock`
+and `process_calls_take_no_global_lock`, so `make os-ktest-4` (the census boot of rule 4) no longer runs them: `make os-ktest-4-swap` does. Under the limit but within a fifth of it, and left
+as they are: `kernel (ktest release)` (498), `models (host, controls)` (496), `models (loom, waits)` (481, once), `kernel (ktest 4 GiB,
+latency)` (474), `kernel (counts)` and `kernel (abi)` (464). The shell test has its own 20 minutes (682).
+
 **The one exception: the tool-build job** (2026-11-26). CI's QEMU is built from its release tarball and cached (`TEST-TOOLS.md`,
 "CI's QEMU"), because the distribution's QEMU is too old for the IOMMU. The `qemu` job of `ci.yml` looks the cache entry up and, only
 when it is missing, builds it before the boots start. Its timeout is 20 minutes, not 7: a cold build does not fit the gate's budget,
