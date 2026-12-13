@@ -1103,6 +1103,7 @@ impl Object for KObj {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
             KObj::Timer(_) => crate::timer::record_bytes(),
+            KObj::Port(_) => port_record_bytes(),
             KObj::Channel(c) => c.reserved,
             _ => 0,
         }
@@ -1415,6 +1416,12 @@ pub fn interrupt_owns(reg: &Registry<KObj>, id: ObjId, irq: u32) -> bool {
 /// thread state and the rest are charged where they grow.
 pub const OBJECT_BYTES: u64 =
     crate::job::charged_bytes((core::mem::size_of::<KObj>() + crate::object::SLOT_OVERHEAD) as u64);
+
+/// The kernel memory a port's state holds beside its body (IPF2: its bindings and packets have their own charge, the 64 lists of its waiters are here), at
+/// the allocator's size for it: charged to the creating job's kernel bytes with the body and credited with it.
+pub fn port_record_bytes() -> u64 {
+    crate::job::charged_bytes(core::mem::size_of::<PortObj>() as u64)
+}
 
 /// The kind of an object no creating call makes and no policy bit covers (the root resource, the debug and swap resources, an exception object): any payer
 /// may pay for one.
@@ -3786,7 +3793,7 @@ pub fn port_create_limit_in(
     create_room(reg, table, 1)?;
     // (WOB1) the answer of a section has room to name this port
     reg.obs_port_made().map_err(|_| Status::NoMemory)?;
-    q.objects(reg, 1, abi::deny::PORT)?;
+    q.objects_with(reg, 1, port_record_bytes(), abi::deny::PORT)?;
     let obj = make_port(reg, q, port);
     Ok(table
         .insert(reg, obj, Rights::PORT)

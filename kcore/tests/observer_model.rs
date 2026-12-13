@@ -467,8 +467,8 @@ fn run(seed: u64, cov: &mut Cov) {
         // --- the commit of the section: the woken pollers poll. (This model takes nothing: each gives its grant back, and the port wakes the next.)
         for (t, obj) in polls.drain(..) {
             let rec = nw.reg.reg.obs_rec_of(t).unwrap();
-            if nw.reg.cx().view().port_waiter_leave(rec) {
-                let none = kcore::portwait::Assoc::new();
+            let none = kcore::portwait::Assoc::new();
+            if nw.reg.cx().view().port_waiter_leave(rec, &none) {
                 nw.reg
                     .cx()
                     .view()

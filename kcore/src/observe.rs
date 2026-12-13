@@ -1021,12 +1021,25 @@ impl<'a, T: Object> View<'a, T> {
         let cells = self.cells();
         let mut obs = self.obs();
         let done = crate::object::with_q_in(cells, port, |q| {
-            let Some(PortRule { waiters, .. }) = T::q_port(q) else {
+            let Some(PortRule {
+                ready,
+                limit,
+                waiters,
+            }) = T::q_port(q)
+            else {
                 return (false, false);
             };
             let p = obs.recs.bucket(rec);
             if p == GRANTED {
                 obs.recs.set_bucket(rec, 0);
+                // (the thread runs: it is no longer one of the woken that have not, so a thread that blocks claims no item. The hints follow, for
+                // the scheduler's hook; the rule does not run, the caller goes on to take)
+                waiters.inflight = waiters.inflight.saturating_sub(1);
+                let (work, waiting) =
+                    (ready > waiters.inflight as usize, waiters.buckets.mask != 0);
+                if limit != 0 {
+                    cells.aux(port.index(), &mut |a| a.port.publish(work, waiting));
+                }
                 return (false, true);
             }
             let of = ListOf {
@@ -1049,7 +1062,7 @@ impl<'a, T: Object> View<'a, T> {
         })
     }
 
-    /// A grant of `port`'s that will not be used: the woken waiter's place among the woken and, with a limit, its unit go back, and the rule runs.
+    /// A grant of `port`'s that its waiter never ran to hold: with a limit, its unit goes back, and the rule runs.
     fn port_grant_return(&mut self, port: ObjId) {
         let limit = self.shared.port_limit(port).unwrap_or(0);
         let cells = self.cells();
@@ -1057,9 +1070,6 @@ impl<'a, T: Object> View<'a, T> {
         crate::object::with_q_in(cells, port, |q| {
             if limit != 0 {
                 cells.aux(port.index(), &mut |a| a.port.sub(port.gen()));
-            }
-            if let Some(PortRule { waiters, .. }) = T::q_port(q) {
-                waiters.inflight = waiters.inflight.saturating_sub(1);
             }
             port_rule::<T>(cells, &mut obs, q, port);
         });
@@ -1130,9 +1140,10 @@ impl<'a, T: Object> View<'a, T> {
         Ok(filed.unwrap_or(false))
     }
 
-    /// Record `rec`'s thread has stopped waiting at a port: whether the port's rule woke it (it holds a grant, which the caller must use or give back
-    /// with [`View::port_finish`]). A record still filed is taken off.
-    pub fn port_waiter_leave(&mut self, rec: u32) -> bool {
+    /// Record `rec`'s thread (`assoc`: its own) has stopped waiting at a port: whether the port's rule woke it (it holds a grant, which the caller
+    /// must use or give back with [`View::port_finish`]; with a limit, the unit reserved for it is held by the thread from here, so that a block gives
+    /// it up). A record still filed is taken off. The caller has not blocked since the wake.
+    pub fn port_waiter_leave(&mut self, rec: u32, assoc: &crate::portwait::Assoc) -> bool {
         let filed = self
             .shared
             .recs
@@ -1145,7 +1156,12 @@ impl<'a, T: Object> View<'a, T> {
                 return false;
             }
         }
-        self.port_unfile(rec).1
+        let port = self.shared.recs.obj(rec);
+        let granted = self.port_unfile(rec).1;
+        if granted && self.shared.port_limit(port).is_some_and(|l| l != 0) {
+            assoc.hold(port);
+        }
+        granted
     }
 
     /// The effective priority of record `rec`'s thread changed: if it is filed at a port, it moves to the head of the new priority's list (it counts as
@@ -1193,7 +1209,12 @@ impl<'a, T: Object> View<'a, T> {
 
     /// May the caller take from `port` now? With a limit, a unit of the port's count is reserved for it (a `granted` caller has one already). True
     /// for a port that is gone (the take reports it). No lock.
-    pub fn port_admit(&mut self, port: ObjId, granted: bool) -> bool {
+    pub fn port_admit(
+        &mut self,
+        port: ObjId,
+        granted: bool,
+        assoc: &crate::portwait::Assoc,
+    ) -> bool {
         if granted {
             return true;
         }
@@ -1203,6 +1224,9 @@ impl<'a, T: Object> View<'a, T> {
                 let mut ok = false;
                 self.cells()
                     .aux(port.index(), &mut |a| ok = a.port.reserve(port.gen()));
+                if ok {
+                    assoc.hold(port);
+                }
                 ok
             }
         }
@@ -1220,6 +1244,8 @@ impl<'a, T: Object> View<'a, T> {
         admitted: bool,
         took: bool,
     ) {
+        // (the unit held for this take is the association's now, or goes back below)
+        let _ = assoc.release();
         let limit = self.shared.port_limit(port).unwrap_or(0);
         if !granted && limit == 0 {
             return;
@@ -1240,11 +1266,6 @@ impl<'a, T: Object> View<'a, T> {
         crate::object::with_q_in(cells, port, |q| {
             if limit != 0 && admitted && !took {
                 cells.aux(port.index(), &mut |a| a.port.sub(port.gen()));
-            }
-            if granted {
-                if let Some(PortRule { waiters, .. }) = T::q_port(q) {
-                    waiters.inflight = waiters.inflight.saturating_sub(1);
-                }
             }
             port_rule::<T>(cells, &mut obs, q, port);
         });

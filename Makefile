@@ -501,6 +501,7 @@ os-models-shuttle-runs:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'a wake under the run-queue lock was not caught by port_hook_concurrency' env IPF2_WAKE_UNDER_RQ=1 cargo test -p kcore --release --test port_hook_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-refile-unchecked was not caught by port_hook_concurrency' cargo test -p kcore --release --features fault-port-refile-unchecked --test port_hook_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'first come first served was not caught by port_waiters_model' env IPF2_MODEL_FIFO=1 cargo test -p kcore --release --test port_waiters_model --target-dir target/neg-ipf2
+	@scripts/neg_control.sh 'fault-port-grant-not-held was not caught by port_waiters_model' cargo test -p kcore --release --features fault-port-grant-not-held --test port_waiters_model --target-dir target/neg-ipf2
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
 	@scripts/neg_control.sh 'fault-iommu-msi-basic was not caught by iodomain_vectors_model' cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test spin_concurrency --test epoch_concurrency --target-dir target/shuttle

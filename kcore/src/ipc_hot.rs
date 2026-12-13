@@ -2425,7 +2425,7 @@ pub fn port_create(
         v,
         table,
         room,
-        (payer, abi::deny::PORT, 0),
+        (payer, abi::deny::PORT, port_record_bytes()),
         jobs,
         (
             |_| Some(KObj::Port(crate::name::DisplayName::EMPTY)),

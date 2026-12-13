@@ -55,6 +55,8 @@ struct RefThread {
     state: State,
     prio: u8,
     assoc: Option<usize>,
+    /// The port whose unit is held for a take in progress.
+    held: Option<usize>,
 }
 
 struct Reference {
@@ -90,15 +92,21 @@ impl Reference {
         }
     }
 
+    /// The thread blocks: every unit it has goes back, and each port's rule runs.
     fn uncount(&mut self, t: u64) {
-        if let Some(p) = self.threads[t as usize].assoc {
+        let th = &self.threads[t as usize];
+        let ports = [th.assoc, th.held];
+        for p in ports.into_iter().flatten() {
             self.ports[p].running -= 1;
+        }
+        for p in ports.into_iter().flatten() {
             self.rule(p);
         }
     }
 
     fn count(&mut self, t: u64) {
-        if let Some(p) = self.threads[t as usize].assoc {
+        let th = &self.threads[t as usize];
+        for p in [th.assoc, th.held].into_iter().flatten() {
             self.ports[p].running += 1;
         }
     }
@@ -134,6 +142,7 @@ struct Coverage {
     gave_back: u64,
     hook_wakes: u64,
     over_limit: u64,
+    blocked_holding: u64,
 }
 
 impl World {
@@ -163,6 +172,7 @@ impl World {
             state: State::Free,
             prio: 0,
             assoc: None,
+            held: None,
         }];
         for t in 1..=THREADS {
             reg.cx().obs_admit(t).unwrap();
@@ -172,6 +182,7 @@ impl World {
                 state: State::Free,
                 prio: 1 + (seed + t) as u8 % 3,
                 assoc: None,
+                held: None,
             });
         }
         World {
@@ -226,14 +237,29 @@ impl World {
 
     /// Thread `t` asks port `p` for one item, as `port_wait` does after its own association is left: it takes one and goes on, or files itself
     /// and sleeps.
-    fn take(&mut self, t: u64, p: usize, granted: bool) {
+    fn take(&mut self, rng: &mut Rng, t: u64, p: usize, granted: bool) {
         let (h, id) = self.ports[p];
         let limit = self.r.ports[p].limit;
-        let admitted = self.reg.cx().view().port_admit(id, granted);
+        let admitted = self
+            .reg
+            .cx()
+            .view()
+            .port_admit(id, granted, &self.assoc[t as usize]);
         let room = limit == 0 || granted || self.r.ports[p].running < limit;
         assert_eq!(admitted, room, "thread {t} admitted at port {p}");
         if !room {
             self.cov.at_limit += 1;
+        } else if limit != 0 {
+            if !granted {
+                self.r.ports[p].running += 1;
+                self.r.threads[t as usize].held = Some(p);
+            }
+            // (the take, or its copy, blocks: a page the pager brings)
+            if rng.below(8) == 0 {
+                self.cov.blocked_holding += 1;
+                self.block(t);
+                self.unblock(t);
+            }
         }
         let got = admitted
             && ipc::port_poll_one_in(&mut self.reg.cx(), &self.table, h, &mut self.jobs, true)
@@ -246,22 +272,18 @@ impl World {
             .view()
             .port_finish(id, &self.assoc[t as usize], granted, admitted, got);
         // (the reference's one step)
-        if granted {
-            self.r.ports[p].inflight -= 1;
-        }
+        let held = self.r.threads[t as usize].held.take();
         if got {
             self.r.ports[p].ready -= 1;
             if limit != 0 {
-                if !granted {
-                    self.r.ports[p].running += 1;
-                }
+                assert_eq!(held, Some(p));
                 let old = self.r.threads[t as usize].assoc.replace(p);
                 if let Some(q) = old {
                     self.r.ports[q].running -= 1;
                     self.r.rule(q);
                 }
             }
-        } else if limit != 0 && granted {
+        } else if held.is_some() {
             self.r.ports[p].running -= 1;
         }
         self.r.rule(p);
@@ -303,9 +325,23 @@ impl World {
             let rec = self.recs[t as usize];
             let (_, id) = self.ports[p];
             assert!(
-                self.reg.cx().view().port_waiter_leave(rec),
+                self.reg
+                    .cx()
+                    .view()
+                    .port_waiter_leave(rec, &self.assoc[t as usize]),
                 "{what}: thread {t} was woken by the port, so it holds its grant"
             );
+            // (it runs: it claims no item; with a limit its unit is held)
+            self.r.ports[p].inflight -= 1;
+            if self.r.ports[p].limit != 0 {
+                self.r.threads[t as usize].held = Some(p);
+            }
+            if rng.below(8) == 0 {
+                // (it blocks before it polls: a wait for memory)
+                self.cov.blocked_holding += 1;
+                self.block(t);
+                self.unblock(t);
+            }
             if rng.below(8) == 0 {
                 // (a timeout or a kill that raced the wake: the grant goes back, the port wakes another)
                 self.cov.gave_back += 1;
@@ -313,14 +349,13 @@ impl World {
                     .cx()
                     .view()
                     .port_finish(id, &self.assoc[t as usize], true, true, false);
-                self.r.ports[p].inflight -= 1;
-                if self.r.ports[p].limit != 0 {
+                if self.r.threads[t as usize].held.take().is_some() {
                     self.r.ports[p].running -= 1;
                 }
                 self.r.rule(p);
                 self.commit();
             } else {
-                self.take(t, p, true);
+                self.take(rng, t, p, true);
             }
         }
     }
@@ -354,7 +389,7 @@ impl World {
                     self.r.leave(t);
                     self.commit();
                 }
-                self.take(t, p, false);
+                self.take(rng, t, p, false);
             }
             (5, State::Free) => {
                 what = format!("thread {t} blocks");
@@ -369,7 +404,14 @@ impl World {
             (6, State::Waiting(q)) => {
                 what = format!("thread {t} gives up its wait on port {q}");
                 let rec = self.recs[t as usize];
-                assert!(!self.reg.cx().view().port_waiter_leave(rec), "{what}");
+                assert!(
+                    !self
+                        .reg
+                        .cx()
+                        .view()
+                        .port_waiter_leave(rec, &self.assoc[t as usize]),
+                    "{what}"
+                );
                 self.r.ports[q].waiters.retain(|_, &mut w| w != t);
                 self.r.threads[t as usize].state = State::Free;
                 self.unblock(t);
@@ -447,6 +489,7 @@ fn a_ports_waiters_and_running_count_are_the_references() {
         total.gave_back += w.cov.gave_back;
         total.hook_wakes += w.cov.hook_wakes;
         total.over_limit += w.cov.over_limit;
+        total.blocked_holding += w.cov.blocked_holding;
     }
     assert!(
         total.wakes > 1000
@@ -454,7 +497,8 @@ fn a_ports_waiters_and_running_count_are_the_references() {
             && total.refiles > 100
             && total.gave_back > 100
             && total.hook_wakes > 100
-            && total.over_limit > 0,
+            && total.over_limit > 0
+            && total.blocked_holding > 100,
         "the walk did not reach every case: {total:?}"
     );
 }
@@ -471,7 +515,7 @@ fn a_returning_worker_takes_the_next_item_itself() {
     }
     let take = |w: &mut World| {
         let mut cx = w.reg.cx();
-        let admitted = cx.view().port_admit(id, false);
+        let admitted = cx.view().port_admit(id, false, &w.assoc[1]);
         let got = admitted
             && ipc::port_poll_one_in(&mut cx, &w.table, h, &mut w.jobs, true)
                 .unwrap()
@@ -535,7 +579,7 @@ impl World {
     /// Thread `t` asks, takes one item of port `id` and finishes.
     fn take_one(&mut self, t: usize, h: Handle, id: ObjId) {
         let mut cx = self.reg.cx();
-        assert!(cx.view().port_admit(id, false), "admitted");
+        assert!(cx.view().port_admit(id, false, &self.assoc[t]), "admitted");
         assert!(
             ipc::port_poll_one_in(&mut cx, &self.table, h, &mut self.jobs, true)
                 .unwrap()
@@ -565,7 +609,7 @@ fn a_dead_ports_association_changes_nothing() {
     w.woken.clear();
     let rec = w.recs[2];
     assert!(
-        !w.reg.cx().view().port_waiter_leave(rec),
+        !w.reg.cx().view().port_waiter_leave(rec, &w.assoc[2]),
         "a grant of a dead port"
     );
     assert_eq!(w.reg.reg.port_running(id), None);
@@ -607,7 +651,7 @@ fn a_closed_handle_takes_its_waiter_off() {
     w.woken.clear();
     let rec = w.recs[2];
     assert!(
-        !w.reg.cx().view().port_waiter_leave(rec),
+        !w.reg.cx().view().port_waiter_leave(rec, &w.assoc[2]),
         "a grant for a close"
     );
     assert_eq!(w.running(id), 0);
@@ -622,7 +666,7 @@ fn a_failed_copy_gives_its_unit_to_a_waiter() {
     let mut w = World::new(1);
     let (h, id) = w.ports[1];
     w.post(h);
-    assert!(w.reg.cx().view().port_admit(id, false));
+    assert!(w.reg.cx().view().port_admit(id, false, &w.assoc[1]));
     w.file(2, h, id);
     assert!(w.woken.is_empty(), "woken past the limit");
     let mut out = Vec::new();
@@ -644,4 +688,79 @@ fn a_failed_copy_gives_its_unit_to_a_waiter() {
     w.commit();
     assert_eq!(w.woken, [2]);
     assert_eq!(w.running(id), 1, "the woken waiter's unit alone");
+}
+
+/// A woken waiter that blocks before it polls (the wait for memory, a pager's page) holds no running unit and claims no item: with a limit of one, the
+/// next waiter is woken for the one packet, and may take it; the blocked one is counted again as it wakes, and its take ends with nothing.
+#[test]
+fn a_woken_waiter_that_blocks_gives_its_unit_up() {
+    let mut w = World::new(1);
+    let (h, id) = w.ports[1];
+    w.file(1, h, id);
+    w.file(2, h, id);
+    w.post(h);
+    assert_eq!(w.woken, [2], "the most recent");
+    w.woken.clear();
+    let rec = w.recs[2];
+    assert!(w.reg.cx().view().port_waiter_leave(rec, &w.assoc[2]));
+    assert_eq!(w.running(id), 1, "the woken waiter's unit");
+    w.hooks.blocked(0, &w.assoc[2]);
+    w.drain();
+    assert_eq!(w.woken, [1], "the port wakes another");
+    w.woken.clear();
+    let rec = w.recs[1];
+    assert!(w.reg.cx().view().port_waiter_leave(rec, &w.assoc[1]));
+    assert!(w.reg.cx().view().port_admit(id, true, &w.assoc[1]));
+    let mut cx = w.reg.cx();
+    assert!(
+        ipc::port_poll_one_in(&mut cx, &w.table, h, &mut w.jobs, true)
+            .unwrap()
+            .is_some()
+    );
+    cx.view().port_finish(id, &w.assoc[1], true, true, true);
+    w.commit();
+    w.hooks.woken(&w.assoc[2]);
+    assert_eq!(
+        w.running(id),
+        2,
+        "a blocked thread that wakes is counted again"
+    );
+    assert!(w.reg.cx().view().port_admit(id, true, &w.assoc[2]));
+    w.reg
+        .cx()
+        .view()
+        .port_finish(id, &w.assoc[2], true, true, false);
+    w.commit();
+    assert_eq!(w.running(id), 1);
+    assert!(w.woken.is_empty());
+}
+
+/// A thread admitted to a take that blocks in it (a fault in the copy) gives the unit up the same way, and the port serves the next item.
+#[test]
+fn a_take_that_blocks_holds_no_unit() {
+    let mut w = World::new(1);
+    let (h, id) = w.ports[1];
+    w.post(h);
+    w.post(h);
+    assert!(w.reg.cx().view().port_admit(id, false, &w.assoc[1]));
+    w.file(2, h, id);
+    assert!(w.woken.is_empty(), "woken past the limit");
+    w.hooks.blocked(0, &w.assoc[1]);
+    w.drain();
+    assert_eq!(w.woken, [2]);
+    assert_eq!(w.running(id), 1, "the woken waiter's alone");
+}
+
+/// The same for a thread that exits in its take.
+#[test]
+fn a_thread_that_exits_in_its_take_gives_the_unit_back() {
+    let mut w = World::new(1);
+    let (h, id) = w.ports[1];
+    w.post(h);
+    assert!(w.reg.cx().view().port_admit(id, false, &w.assoc[1]));
+    w.file(2, h, id);
+    w.hooks.exited(0, &w.assoc[1]);
+    w.drain();
+    assert_eq!(w.woken, [2]);
+    assert_eq!(w.running(id), 1);
 }

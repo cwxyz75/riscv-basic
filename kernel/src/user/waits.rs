@@ -875,9 +875,13 @@ fn port_block(
     let aspace = caller.aspace;
     let rec = thread::obs_rec(me);
     let waited = port_sleep(&mut objs, &handles, reg, aspace, (me, rec, h), deadline);
+    // (first, before anything that can block: the woken waiter gives its claim on an item up, and holds its unit where a block gives it up)
+    let mut granted = rec.is_some_and(|r| {
+        objs.view()
+            .port_waiter_leave(r, thread::current_port_assoc())
+    });
     // (awake: the room for the wakes the rest of the call may make, which the sleep gave back)
     awake(&mut objs);
-    let mut granted = rec.is_some_and(|r| objs.view().port_waiter_leave(r));
     let gone = aspace.killed().is_some() || interrupted_now();
     if granted && (gone || waited == thread::Waited::Stop) {
         objs.view()
@@ -994,7 +998,10 @@ fn port_poll_admitted(
     let Some(port) = port else {
         return port_poll_free(cx, h, shape);
     };
-    let admitted = cx.objs().view().port_admit(port, granted);
+    let admitted = cx
+        .objs()
+        .view()
+        .port_admit(port, granted, thread::current_port_assoc());
     let r = if admitted {
         port_poll_free(cx, h, shape)
     } else {

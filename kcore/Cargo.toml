@@ -29,6 +29,7 @@ fault-port-refile-unchecked = []
 fault-port-publish-no-fence = []
 fault-port-priority-no-fence = []
 fault-port-register-no-fence = []
+fault-port-grant-not-held = []
 # OLF5's negative control: a mutation that matches a waiter's mask records no word, so a waiter whose signal was cleared before it ran looks, finds it
 # clear and sleeps again: `observer_model` must fail.
 fault-wait-no-latch = []

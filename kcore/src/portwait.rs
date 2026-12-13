@@ -6,9 +6,10 @@
 //! changes nothing, and nothing has to keep a port alive for its sake. Only a port **with a limit** has associations; one without has no running count,
 //! and the hook never runs for it.
 //!
-//! **The running count** of a port is the threads counted against it: the ones associated with it ([`Assoc`]: they last took items from it) and not
-//! blocked, and the ones its rule woke that have not taken yet (their unit is reserved as they are woken, or the rule would wake every waiter before
-//! one of them had run). It may pass the limit (a blocked thread that wakes is counted again); it is never below zero.
+//! **The running count** of a port is the threads counted against it and not blocked: the ones associated with it ([`Assoc`]: they last took items from
+//! it), the ones its rule woke that have not taken yet (their unit is reserved as they are woken, or the rule would wake every waiter before one of them
+//! had run) and the ones admitted to a take that is not over. A thread that blocks gives its unit up wherever it is, and has it back when it wakes, so
+//! the count may pass the limit; it is never below zero.
 //!
 //! **The two store-then-load pairs.** An arrival (or a waiter filing itself), under `PORTQ`, stores the port's hints and then reads the running count;
 //! the hook, under a run-queue lock and no port lock, lowers the running count and then reads the hints. Each side has a `SeqCst` fence between its two
@@ -173,46 +174,84 @@ pub trait PortGates: Send + Sync {
     fn with_gate(&self, index: u32, f: &mut dyn FnMut(&PortGate));
 }
 
-/// A thread's association with a port that has a limit: the port it last took items from, and whether it is counted against it now. The port is changed
-/// only by the thread itself, while it runs; `counted` also by the scheduler's hooks, under the run-queue lock that holds the thread, while it does not.
-pub struct Assoc {
+/// A port and whether a unit of its count is held for the thread now.
+struct Slot {
     index: AtomicU32,
     gen: AtomicU64,
     counted: AtomicBool,
 }
 
-#[allow(clippy::new_without_default)] // (made with a thread's record)
-impl Assoc {
-    pub fn new() -> Assoc {
-        Assoc {
+impl Slot {
+    fn new() -> Slot {
+        Slot {
             index: AtomicU32::new(NIL),
             gen: AtomicU64::new(0),
             counted: AtomicBool::new(false),
         }
     }
 
-    /// The port the thread is associated with.
-    pub fn port(&self) -> Option<ObjId> {
+    fn port(&self) -> Option<ObjId> {
         let index = self.index.load(Ordering::Relaxed);
         (index != NIL).then(|| ObjId::from_parts(index, self.gen.load(Ordering::Relaxed)))
     }
 
-    pub fn counted(&self) -> bool {
-        self.counted.load(Ordering::Relaxed)
-    }
-
-    /// The thread took items from `port` and holds a unit of its count.
-    pub fn join(&self, port: ObjId) {
+    fn set(&self, port: ObjId) {
         self.gen.store(port.gen(), Ordering::Relaxed);
         self.index.store(port.index(), Ordering::Relaxed);
         self.counted.store(true, Ordering::Relaxed);
     }
 
-    /// The association ends: the port there was, and whether a unit of its count is the caller's to give back.
-    pub fn take(&self) -> Option<(ObjId, bool)> {
+    fn take(&self) -> Option<(ObjId, bool)> {
         let port = self.port()?;
         self.index.store(NIL, Ordering::Relaxed);
         Some((port, self.counted.swap(false, Ordering::Relaxed)))
+    }
+}
+
+/// What a thread holds of the ports that have a limit: its **association** (the port it last took items from) and, from a wake or an admission until the
+/// take ends, the unit **held** for a take in progress (which may be of another port than the association's, and ends in it or not at all). The ports are
+/// changed only by the thread itself, while it runs; whether each unit is counted also by the scheduler's hooks, under the run-queue lock that holds the
+/// thread, while it does not: **a blocked thread holds no unit**, wherever it blocked.
+pub struct Assoc {
+    taken: Slot,
+    held: Slot,
+}
+
+#[allow(clippy::new_without_default)] // (made with a thread's record)
+impl Assoc {
+    pub fn new() -> Assoc {
+        Assoc {
+            taken: Slot::new(),
+            held: Slot::new(),
+        }
+    }
+
+    /// The port the thread is associated with.
+    pub fn port(&self) -> Option<ObjId> {
+        self.taken.port()
+    }
+
+    /// The thread took items from `port`: the unit it holds is the association's now.
+    pub fn join(&self, port: ObjId) {
+        self.taken.set(port);
+    }
+
+    /// The association ends: the port there was, and whether a unit of its count is the caller's to give back.
+    pub fn take(&self) -> Option<(ObjId, bool)> {
+        self.taken.take()
+    }
+
+    /// A unit of `port`'s count, reserved, is the thread's for the take it goes on to.
+    pub fn hold(&self, port: ObjId) {
+        debug_assert!(self.held.port().is_none(), "one take at a time");
+        if !cfg!(feature = "fault-port-grant-not-held") {
+            self.held.set(port);
+        }
+    }
+
+    /// The take is over: the port whose unit was held, and whether it is still counted.
+    pub fn release(&self) -> Option<(ObjId, bool)> {
+        self.held.take()
     }
 }
 
@@ -250,30 +289,35 @@ impl PortHooks {
     /// The thread of `a` blocks on `hart` (its run-queue lock held): it is counted no more, and a port that can now wake a waiter is marked.
     #[inline(never)] // KT13: kept out of the scheduler's frames
     pub fn blocked(&self, hart: usize, a: &Assoc) {
-        let (Some(port), Some(head)) = (a.port(), self.marked.get(hart)) else {
-            return;
-        };
-        if !a.counted() || !a.counted.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        self.gates.with_gate(port.index(), &mut |g| {
-            if g.block(port.gen()) {
-                g.link
-                    .store(head.load(Ordering::Relaxed), Ordering::Relaxed);
-                head.store(port.index(), Ordering::Relaxed);
+        for slot in [&a.taken, &a.held] {
+            let (Some(port), Some(head)) = (slot.port(), self.marked.get(hart)) else {
+                continue;
+            };
+            if !slot.counted.load(Ordering::Relaxed) || !slot.counted.swap(false, Ordering::Relaxed)
+            {
+                continue;
             }
-        });
+            self.gates.with_gate(port.index(), &mut |g| {
+                if g.block(port.gen()) {
+                    g.link
+                        .store(head.load(Ordering::Relaxed), Ordering::Relaxed);
+                    head.store(port.index(), Ordering::Relaxed);
+                }
+            });
+        }
     }
 
     /// The blocked thread of `a` is made runnable (its run-queue lock held): it is counted again.
     #[inline(never)] // KT13: kept out of the scheduler's frames
     pub fn woken(&self, a: &Assoc) {
-        let Some(port) = a.port() else {
-            return;
-        };
-        if !a.counted.swap(true, Ordering::Relaxed) {
-            self.gates
-                .with_gate(port.index(), &mut |g| g.add(port.gen()));
+        for slot in [&a.taken, &a.held] {
+            let Some(port) = slot.port() else {
+                continue;
+            };
+            if !slot.counted.swap(true, Ordering::Relaxed) {
+                self.gates
+                    .with_gate(port.index(), &mut |g| g.add(port.gen()));
+            }
         }
     }
 
@@ -281,7 +325,7 @@ impl PortHooks {
     #[inline(never)] // KT13: kept out of the scheduler's frames
     pub fn exited(&self, hart: usize, a: &Assoc) {
         self.blocked(hart, a);
-        let _ = a.take();
+        let _ = (a.take(), a.release());
     }
 
     /// Is a port marked on `hart`? (one load)

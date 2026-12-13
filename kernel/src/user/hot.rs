@@ -1523,7 +1523,7 @@ fn poll_admitted(
     };
     let admitted = {
         let _pin = klock::kdomain::pin();
-        View::new(cx.shared, cx.timers, ans).port_admit(port, granted)
+        View::new(cx.shared, cx.timers, ans).port_admit(port, granted, thread::current_port_assoc())
     };
     let r = if admitted {
         poll_once(cx, ans, to, shape, out)
@@ -1641,7 +1641,8 @@ fn poller_sleep(
             sleep_unlisted(cx, ans, rec, deadline);
             let granted = {
                 let _pin = klock::kdomain::pin();
-                View::new(cx.shared, cx.timers, ans).port_waiter_leave(rec)
+                View::new(cx.shared, cx.timers, ans)
+                    .port_waiter_leave(rec, thread::current_port_assoc())
             };
             if cx.disturbed() {
                 if let (true, Some(p)) = (granted, port) {
