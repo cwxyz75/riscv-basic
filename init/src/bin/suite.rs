@@ -1432,6 +1432,230 @@ fn private_futex_calls_take_no_global_lock() -> Outcome {
     )
 }
 
+/// The classes with one instance or a fixed handful (`docs/reference/LOCK-ALLOW.md`): no call on a hot path takes one outside a per-hart cache's refill.
+const ONE_INSTANCE: [(&str, usize); 14] = [
+    ("OBJ0", lock_class::OBJ0),
+    ("COLLECTOR", lock_class::COLLECTOR),
+    ("AIA", lock_class::AIA),
+    ("VMOSTORE", lock_class::VMOSTORE),
+    ("TT", lock_class::TT),
+    ("KSTACK", lock_class::KSTACK),
+    ("IOMMU", lock_class::IOMMU),
+    ("SLOTGROW", lock_class::SLOTGROW),
+    ("FRAME", lock_class::FRAME),
+    ("HEAP", lock_class::HEAP),
+    ("PALLOC", lock_class::PALLOC),
+    ("ENTROPY", lock_class::ENTROPY),
+    ("UART", lock_class::UART),
+    ("SLOTLIST", lock_class::SLOTLIST),
+];
+
+static IPF3_STOP: AtomicU32 = AtomicU32::new(0);
+static IPF3_ERR: AtomicU32 = AtomicU32::new(0);
+/// The word of the sleeper of this process: its address in the shared page.
+static IPF3_WORD: AtomicU64 = AtomicU64::new(0);
+const IPF3_ROUNDS: u32 = 32;
+
+/// A thread of this process that blocks in a shared `futex_wait` again and again, on the word `IPF3_WORD` names, until told to stop.
+extern "C" fn ipf3_sleeper(_: usize) -> ! {
+    let w = IPF3_WORD.load(Ordering::SeqCst) as *const u32;
+    while IPF3_STOP.load(Ordering::SeqCst) == 0 {
+        let r = sys::futex_wait_ext(w, 0, sys::clock_get() + 30_000, FUTEX_SHARED, 0);
+        if st(r) != Some(S::Ok) {
+            IPF3_ERR.store(1, Ordering::SeqCst);
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// Retry `f` (a wake or a requeue that must find one sleeper) until it has found exactly one, for 30 s.
+fn ipf3_find_one(mut f: impl FnMut() -> Result<u64, Detail>, what: &'static str) -> Outcome {
+    let until = sys::clock_get() + 30_000;
+    loop {
+        match f()? {
+            0 if sys::clock_get() < until => nap(1)?,
+            1 => return Ok(()),
+            _ => return Err(detail(what)),
+        }
+    }
+}
+
+/// One wake of one shared sleeper of the word at `w`, made by this thread.
+fn ipf3_wake(w: *const u32) -> Result<u64, Detail> {
+    let r = sys::futex_wake_ext(w, 1, FUTEX_SHARED, 0);
+    ensure_eq!(r.status, 0, "a shared wake");
+    Ok(r.a1 as u64)
+}
+
+/// Every shared futex call with a sleeper or a contender: `futex_wait` that blocks and is woken by another process (this thread's process's sleeper,
+/// suspended and resumed as it goes, so that waits also go the full way), `futex_wake` with a waiter in another process, `futex_requeue`, and the PI calls
+/// with contention both ways. `v` is mapped at `base` here and in `peer`.
+fn ipf3_rounds(base: u64, peer: &FPeer) -> Outcome {
+    let at = |off: u32| (base + u64::from(off)) as *const u32;
+    let (own, theirs, from, to) = (64u32, 128u32, 192u32, 256u32);
+    IPF3_STOP.store(0, Ordering::SeqCst);
+    IPF3_WORD.store(base + u64::from(own), Ordering::SeqCst);
+    let sleeper = new_thread(ipf3_sleeper, 0)?;
+    for i in 1..=IPF3_ROUNDS {
+        // a shared wait here that blocks, woken by the other process
+        if i % 8 == 0 {
+            ensure_eq!(st(sys::thread_suspend(sleeper)), Some(S::Ok), "suspend");
+            ensure_eq!(st(sys::thread_resume(sleeper)), Some(S::Ok), "resume");
+        }
+        ipf3_find_one(
+            || {
+                let (status, woken, _) = peer.call(b'K', FUTEX_SHARED, [own, 0, 1, 0, 0])?;
+                ensure_eq!(status, 0, "the peer's wake");
+                Ok(u64::from(woken))
+            },
+            "the peer woke the sleeper",
+        )?;
+        // a shared wake here with a waiter in the other process
+        peer.send(b'W', FUTEX_SHARED, [theirs, 0, 0, 30_000, 0])?;
+        ipf3_find_one(|| ipf3_wake(at(theirs)), "the wake found the sleeper")?;
+        ensure_eq!(peer.reply(5000)?.0, 0, "the peer's sleeper was woken");
+    }
+    IPF3_STOP.store(1, Ordering::SeqCst);
+    let until = sys::clock_get() + 30_000;
+    while sys::object_signals(sleeper).a1 as u32 & sig::TERMINATED == 0 {
+        ensure!(sys::clock_get() < until, "the sleeper did not end");
+        ipf3_wake(at(own))?;
+        nap(1)?;
+    }
+    sys::handle_close(sleeper);
+    // requeue: the other process's sleeper is moved, then woken where it went
+    for _ in 0..4 {
+        peer.send(b'W', FUTEX_SHARED, [from, 0, 0, 30_000, 0])?;
+        ipf3_find_one(
+            || {
+                let r = sys::futex_requeue(at(from), at(to), 0, 1, 0, FUTEX_SHARED);
+                ensure_eq!(r.status, 0, "a shared requeue");
+                Ok(r.a2 as u64)
+            },
+            "the sleeper moved",
+        )?;
+        ipf3_find_one(|| ipf3_wake(at(to)), "the wake found the moved sleeper")?;
+        ensure_eq!(peer.reply(5000)?.0, 0, "the moved sleeper was woken");
+    }
+    // PI: this thread waits for the other process's lock and is handed it, then the other way
+    let pi = (base + 512) as *const u64;
+    for _ in 0..4 {
+        ensure_eq!(
+            peer.call(b'L', FUTEX_SHARED, [512, 0, 0, 0, 0])?.0,
+            0,
+            "the peer takes the lock"
+        );
+        peer.send(b'D', FUTEX_SHARED, [512, 0, u32::from(b'U'), 100, 0])?;
+        ensure_eq!(
+            st(sys::futex_lock_pi_flags(
+                pi,
+                sys::clock_get() + 30_000,
+                FUTEX_SHARED
+            )),
+            Some(S::Ok),
+            "a contended shared lock"
+        );
+        ensure_eq!(peer.reply(5000)?.0, 0, "the peer's unlock");
+        peer.send(b'L', FUTEX_SHARED, [512, 0, 0, 30_000, 0])?;
+        nap(20)?; // (the peer reads the command and queues)
+        ensure_eq!(
+            st(sys::futex_unlock_pi_flags(pi, FUTEX_SHARED)),
+            Some(S::Ok),
+            "a shared unlock"
+        );
+        ensure_eq!(peer.reply(5000)?.0, 0, "the peer was handed the lock");
+        ensure_eq!(
+            peer.call(b'U', FUTEX_SHARED, [512, 0, 0, 0, 0])?.0,
+            0,
+            "the peer unlocks"
+        );
+    }
+    ensure!(
+        IPF3_ERR.load(Ordering::SeqCst) == 0,
+        "a shared wait did not end with a wake"
+    );
+    Ok(())
+}
+
+/// IPF3 (acceptance, OD278): the **shared** futex calls take no lock of one instance: `futex_wait` that blocks and `futex_wake` with a waiter (both on the quiet
+/// path too: a shared wait sleeps with no full call, `debug_stat` 358), `futex_requeue`, and `futex_lock_pi` and `futex_unlock_pi` with contention, between
+/// two processes. Fails before IPF3 with takes of `OBJ0` on all five paths (the key's resolution) and no quiet sleep. Skipped, with a line, on a kernel whose
+/// census is off.
+fn shared_futex_takes_no_global_lock() -> Outcome {
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::FUTEX_WAIT, 0) == u64::MAX {
+        println!("shared_futex_takes_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    const WINDOWS: u32 = 3;
+    let paths = [
+        ("futex_wait", nr::FUTEX_WAIT),
+        ("futex_wake", nr::FUTEX_WAKE),
+        ("futex_lock_pi", nr::FUTEX_LOCK_PI),
+        ("futex_unlock_pi", nr::FUTEX_UNLOCK_PI),
+        ("futex_requeue", nr::FUTEX_REQUEUE),
+    ];
+    IPF3_ERR.store(0, Ordering::SeqCst);
+    let (v, base) = shared_page()?;
+    let peer = start_fpeer(v, 3)?;
+    let takes = |p: usize| ONE_INSTANCE.map(|(_, class)| census_cell(351, p, class));
+    let mut least = [[u64::MAX; ONE_INSTANCE.len()]; 5];
+    let mut quiet = 0;
+    for window in 1..=WINDOWS {
+        let before = paths.map(|(_, p)| takes(p));
+        let entries0 = paths.map(|(_, p)| census_cell(353, p, 0));
+        // (the quiet sleeps are counted with no noise: the noise's own private waits would hide a shared wait that only ever goes the full way)
+        let sleeps0 = sys::debug_stat(358);
+        ipf3_rounds(base, &peer)?;
+        quiet = quiet.max(sys::debug_stat(358) - sleeps0);
+        let noise = census_noise()?;
+        let result = ipf3_rounds(base, &peer);
+        let rounds = noise.finished()?;
+        result?;
+        for (i, &(name, p)) in paths.iter().enumerate() {
+            ensure!(
+                census_cell(353, p, 0) > entries0[i],
+                "the test never entered census path {}",
+                name
+            );
+            for (c, (was, now)) in before[i].iter().zip(takes(p)).enumerate() {
+                let r = now.wrapping_sub(*was);
+                if r != 0 {
+                    println!(
+                        "shared_futex_takes_no_global_lock: window {window} ({rounds} noise rounds): {name} took {} {r} times",
+                        ONE_INSTANCE[c].0
+                    );
+                }
+                least[i][c] = least[i][c].min(r);
+            }
+        }
+        if least.iter().flatten().all(|&r| r == 0) {
+            break;
+        }
+    }
+    peer.end();
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    for (i, &(name, _)) in paths.iter().enumerate() {
+        for (c, &r) in least[i].iter().enumerate() {
+            ensure_eq!(
+                r,
+                0,
+                "takes of {} on {} (the least of {WINDOWS} windows): a shared futex call takes a lock of one instance",
+                ONE_INSTANCE[c].0,
+                name
+            );
+        }
+    }
+    // (IPF3_ROUNDS shared waits of this process's sleeper and as many of the peer's, each a quiet sleep unless its return was not quiet)
+    ensure!(
+        quiet >= u64::from(IPF3_ROUNDS),
+        "only {quiet} quiet futex sleeps: a shared wait does not take the quiet path"
+    );
+    Ok(())
+}
+
 /// OLF2 (acceptance): the slow return and the full traps from user mode take **no `OBJ0`**: returns forced slow (a child is suspended and resumed, which moves
 /// its process's attention word, over and over), first uses of the FP and vector units by threads that yield between harts, a breakpoint and a page fault that an
 /// exception channel answers, and faults with no handler. Fails before OLF2 on `return_tail`, `fp_trap`, `fp_slow`, `other_exception` and `page_fault_full`.
@@ -54062,6 +54286,10 @@ pub fn app_main() -> i32 {
         (
             "private_futex_calls_take_no_global_lock",
             private_futex_calls_take_no_global_lock,
+        ),
+        (
+            "shared_futex_takes_no_global_lock",
+            shared_futex_takes_no_global_lock,
         ),
         (
             "slow_returns_and_traps_take_no_global_lock",

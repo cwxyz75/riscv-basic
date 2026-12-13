@@ -1662,8 +1662,8 @@ pub fn call_from_library_of_thread(pc: u64) -> bool {
 
 /// `futex_wake` from user mode with **no big kernel lock** (L14): the trap handler's quiet path calls this with the frame past the call
 /// instruction. The process is the one `activate_current` recorded for this hart's running thread; the rest takes only the key's bucket lock
-/// and the scheduler's own locks. A wake that outranks this thread leaves `need_resched` set: the caller takes the lock for the switch.
-pub fn futex_wake_quiet(frame: &mut crate::trap::TrapFrame) {
+/// and the scheduler's own locks (a `SHARED` wake: that process's `AS` lock first, to read the word's mapping; false: nothing was done, the full path does the call). A wake that outranks this thread leaves `need_resched` set: the caller takes the lock for the switch.
+pub fn futex_wake_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     let a = [
         frame.arg(10),
         frame.arg(11),
@@ -1672,8 +1672,21 @@ pub fn futex_wake_quiet(frame: &mut crate::trap::TrapFrame) {
         frame.arg(14),
         frame.arg(15),
     ];
-    let pid = crate::percpu::this().cur_pid.load(Ordering::Relaxed);
-    reply(frame, futex_wake(pid, a));
+    let me = crate::percpu::this();
+    let pid = me.cur_pid.load(Ordering::Relaxed);
+    if a[2] & abi::futex_flags::SHARED == 0 {
+        reply(frame, futex_wake(pid, a));
+        return true;
+    }
+    // (IPF3: a `SHARED` wake reads the word's mapping under the running process's `AS` lock, as `futex_wait_quiet` does)
+    let cell = me.cur_as.load(Ordering::Acquire);
+    if pid == 0 || cell.is_null() {
+        return false;
+    }
+    // SAFETY: the hart runs a thread of the process the cell belongs to (`activate_current` recorded it), so its `Arc` is alive for the whole call.
+    let cell = unsafe { &*cell };
+    reply(frame, super::waits::futex_wake_in_cell(cell, pid, a));
+    true
 }
 
 /// Has nothing happened since this hart last returned to user mode that could end or stop the thread it is about to resume? (No lock needed: the

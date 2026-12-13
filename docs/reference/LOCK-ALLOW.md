@@ -112,6 +112,10 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   (exception 2: the takes moved from `call_tail_drain`). The entry point `reclaim_section` leaves the Sites table, and the `OBJ0` Sites row went from 158 to
   146 (`reclaim_section` and its nine calls in `reclaim_step`, `swap_step` and `swap_out_page`, `reclaim_drop`'s `locked_state`, `ledger::read`'s and
   `job_ledger`'s `any_state`, less the entry point itself).
+- **Shared futexes since IPF3** (ipc-fast, OD367): the SHARED key is resolved under the caller's `AS` lock and the VMO family's `VMO` lock alone, so the
+  five rows `OBJ0` on `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI` and `FUTEX_REQUEUE` (`to go: IPF3`) are gone; the section
+  (`waits::resolving`) and `futex_wake_full`'s `locked_state` went with them, and the `OBJ0` Sites row fell from 85 to 83. A SHARED `futex_wait` and
+  `futex_wake` also take the quiet path.
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
   tests at one, two and four harts) after LA1; its census artifacts, summed with `merge`, gave the pairs below.
 - **The stall report takes no `OBJ0`** (obj0-lifecycle's epic gate, run 49050913462: `OBJ0` on `idle`, 4 takes, two reports of two sections each, in every job whose boot was silent for 30 s): `user::report_stall` and `user::report_processes` read the registry and the process table inside an epoch read section (`report_read`). No row changes; the `OBJ0` Sites row fell from 87 to 85.
@@ -121,11 +125,6 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | Class | Path | Allowed by |
 |---|---|---|
 | OBJ0 | `DEBUG_STAT` | to go: ODL1 |
-| OBJ0 | `FUTEX_LOCK_PI` | to go: IPF3 |
-| OBJ0 | `FUTEX_REQUEUE` | to go: IPF3 |
-| OBJ0 | `FUTEX_UNLOCK_PI` | to go: IPF3 |
-| OBJ0 | `FUTEX_WAIT` | to go: IPF3 |
-| OBJ0 | `FUTEX_WAKE` | to go: IPF3 |
 | OBJ0 | `boot` | to go: OD326 |
 | OBJ0 | `other_kernel_thread` | to go: OD326 |
 | OBJ0 | `timer_interrupt` | to go: ODL1 |
@@ -247,7 +246,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 
 | Class | Entry points | Sites |
 |---|---|---|
-| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 85 |
+| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 83 |
 | COLLECTOR | `COLLECTOR.lock@kernel/src/user/collector.rs` | 6 |
 | AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 15 |
 | VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 7 |

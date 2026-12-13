@@ -299,27 +299,15 @@ fn caller() -> Result<u64, Status> {
 }
 
 /// The region of a futex call (OLF2): interrupts off and an epoch read section (the process's and the threads' records). Under it the call resolves its
-/// word under its address space's `AS` lock (`resolving`) and then makes its step under the bucket's lock; no `OBJ0` is held for the step.
+/// word under its address space's `AS` lock and the word's family's `VMO` lock, and then makes its step under the bucket's lock. **No `OBJ0`, for a
+/// private or a `SHARED` key** (IPF3): the mapping's VMO, `Vmos::futex_stable` and the writable check are address-space and family state, the VMO's id
+/// is never used again (CNT1), and the `AS` lock, held from the resolution to the end of the step, keeps the word's frame the one the mapping shows
+/// (every change of a translation takes it, a copy-on-write's sync among them).
 fn futex_region<R>(f: impl FnOnce() -> R) -> R {
     irq::off(|| {
         let _pin = klock::kdomain::pin();
         f()
     })
-}
-
-/// Run `resolve`, which translates a futex word and takes the `AS` lock or locks of the call's space set at its first reach (interrupts off:
-/// `futex_region`). A `SHARED` key's resolution is one critical section of the object lock (IPF3 of the plan removes it): `OBJ0` is taken before
-/// those `AS` locks (the order) and let go when the resolution ends, **with them still held** by the caller's `AsLocks`, so the word's frame stays for the
-/// step. The release is the quiet one: a resolution changes no object, so the section has collected nothing, and the end of a section that looks
-/// takes `OBJ` and the ledger, which come before `AS`. A private key takes no `OBJ0`.
-fn resolving<R>(flags: u64, resolve: impl FnOnce() -> R) -> R {
-    if flags & abi::futex_flags::SHARED == 0 {
-        return resolve();
-    }
-    crate::bkl::lock();
-    let r = resolve();
-    crate::bkl::unlock_quiet();
-    r
 }
 
 /// `futex_wait(addr, expected, deadline, flags, bitset)` (S7b, SYSCALLS.md): sleep on the 32-bit word at `addr`
@@ -356,10 +344,10 @@ fn futex_wait_queue(a: [u64; 6], who: u64) -> Result<ksys::FutexCheck, Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
-    let w = resolving(a[3], || {
+    let w = {
         let mut mem = crate::vmofam::Session::call();
         ksys::futex_wait_resolve(s, &mut own, &mut mem, me, (a, futex_table().bucket_count()))
-    })?; // (the memory locks are let go: `FUTEX` is before them in the order)
+    }?; // (the memory locks are let go: `FUTEX` is before them in the order)
     Ok(ksys::futex_wait_enqueue(
         &futex_table(),
         &kmem::DirectMap,
@@ -536,7 +524,7 @@ fn pi_lock_pair(
 #[inline(never)]
 fn pi_owner_now(s: &ksys::Shared, me: u64, a: [u64; 6]) -> Result<Option<u64>, Status> {
     let mut own = AsLocks::one(s, me);
-    let w = resolving(a[2], || pi_resolve((s, &mut own), me, a[0], a[2], true))?;
+    let w = pi_resolve((s, &mut own), me, a[0], a[2], true)?;
     let v = kcore::pifutex::Word::load(&kmem::PhysWord(w.pa));
     Ok(match v & kcore::pifutex::OWNER_MASK {
         0 => None,
@@ -552,7 +540,7 @@ fn pi_lock_held(
     a: [u64; 6],
     who: Tid,
 ) -> Result<(Key, PiStep), Status> {
-    let w = resolving(a[2], || pi_resolve((s, &mut *held), me, a[0], a[2], true))?;
+    let w = pi_resolve((s, held), me, a[0], a[2], true)?;
     let outcome = pi_lock_step((s, &*held), me, &w, who, a[1])?;
     Ok((w.key, outcome))
 }
@@ -632,7 +620,7 @@ fn pi_unlock(a: [u64; 6], who: Tid) -> Result<(), Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
-    let w = resolving(a[1], || pi_resolve((s, &mut own), me, a[0], a[1], false))?;
+    let w = pi_resolve((s, &mut own), me, a[0], a[1], false)?;
     pi_unlock_step(&w, who)
 }
 
@@ -713,7 +701,7 @@ pub(super) fn pi_thread_gone(s: &ksys::Shared, tid: Tid, pid: u64) {
 
 /// `futex_wake(addr, count, flags, bitset)` of a private futex for the thread of process `pid`: wake up to `count` sleepers on `addr` that answer to the
 /// bitset, oldest first, the wakes issued with the bucket lock held. Needs no big kernel lock (L14); interrupts off. The quiet path takes it for a private
-/// wake (a bitset is read from the registers as the full path reads it; a SHARED wake, which needs the address space, takes the full path).
+/// wake (a bitset is read from the registers as the full path reads it; a `SHARED` wake reads the word's mapping first: `futex_wake_in_cell`).
 pub fn futex_wake(pid: u64, a: [u64; 6]) -> Reply {
     if pid == 0 {
         return fail(Status::BadState);
@@ -724,26 +712,56 @@ pub fn futex_wake(pid: u64, a: [u64; 6]) -> Reply {
     }
 }
 
-/// The first half of `futex_wake` of either kind: the arguments and the futex they name (the big lock held, the caller's `AS` lock taken at the lookup's
-/// reach; the memory locks of the lookup and the space are let go on return: `FUTEX` is before them). Its own frame: the space's record is not the caller's.
+/// The first half of a `futex_wake` of either kind that looks at the space: the arguments and the futex they name (the space's `AS` lock held by the
+/// caller; a shared word's mapping alone says its key, and a wake needs no look at the VMO's family). Its own frame.
 #[inline(never)]
-fn wake_resolve(s: &UserState, me: u64, a: [u64; 6]) -> Result<(Key, ksys::WakeArgs), Status> {
+fn wake_resolve(
+    space: &kcore::aspace::AddressSpace,
+    me: u64,
+    a: [u64; 6],
+) -> Result<(Key, ksys::WakeArgs), Status> {
+    let mut mem = crate::vmofam::Session::local();
+    ksys::futex_wake_resolve(space, &mut mem, me, a)
+}
+
+/// The second half: the sleepers of `key` woken, under its bucket's lock alone.
+fn wake_keyed(key: Key, w: &ksys::WakeArgs) -> Reply {
+    let n = ksys::futex_wake_keyed(&futex_table(), key, w, thread::wake_many_quiet);
+    Ok((Some(n as u64), None))
+}
+
+/// `futex_wake` of either kind for a thread of process `pid`, whose space's cell is `cell`: the quiet path's way for a `SHARED` wake (IPF3). The key is
+/// resolved under the space's `AS` lock, which is let go before the bucket's lock is taken: a key names its VMO for ever (an id is never used again).
+/// Interrupts off.
+pub(super) fn futex_wake_in_cell(cell: &klock::aslock::AsCell, pid: u64, a: [u64; 6]) -> Reply {
+    let found = {
+        let _as = cell.lock();
+        wake_resolve(cell.held_mut(), pid, a)
+    };
+    match found {
+        Ok((key, w)) => wake_keyed(key, &w),
+        Err(e) => fail(e),
+    }
+}
+
+/// `futex_wake` of a `SHARED` word on the full path (a return that was not quiet): as `futex_wake_in_cell`, the space found by the process's id.
+pub(super) fn futex_wake_full(a: [u64; 6]) -> Reply {
+    futex_region(|| {
+        let s = super::shared();
+        let found = shared_wake_resolve(s, a).map_err(|e| (e, None, None))?;
+        wake_keyed(found.0, &found.1)
+    })
+}
+
+/// `futex_wake_full`'s resolution (a frame of its own: KT13): the `AS` lock is let go on return.
+#[inline(never)]
+fn shared_wake_resolve(s: &ksys::Shared, a: [u64; 6]) -> Result<(Key, ksys::WakeArgs), Status> {
+    let me = caller()?;
     if !s.procs.contains_key(&me) {
         return Err(Status::BadState);
     }
     let own = AsLocks::one(s, me);
-    let mut mem = crate::vmofam::Session::call();
-    ksys::futex_wake_resolve(own.get(me), &mut mem, me, a)
-}
-
-/// `futex_wake` of either kind, in the full path: a SHARED wake finds the word's mapping in the caller's address space (which must be writable: OD151).
-pub(super) fn futex_wake_full(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (key, w) = wake_resolve(s, me, a).map_err(|e| (e, None, None))?;
-        let n = ksys::futex_wake_keyed(&futex_table(), key, &w, thread::wake_many_quiet);
-        Ok((Some(n as u64), None))
-    })
+    wake_resolve(own.get(me), me, a)
 }
 
 /// The first half of `futex_requeue`: the arguments, the two futexes and the first word's frame.
@@ -777,7 +795,7 @@ fn requeue_step(
     me: u64,
     a: [u64; 6],
 ) -> Result<(usize, usize), Status> {
-    let w = resolving(a[5], || requeue_resolve((s, &mut *own), me, a))?;
+    let w = requeue_resolve((s, own), me, a)?;
     ksys::futex_requeue(
         &futex_table(),
         &kmem::DirectMap,
