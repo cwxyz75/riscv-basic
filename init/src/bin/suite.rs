@@ -13307,9 +13307,13 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     if sys::debug_stat(102) * 4096 < 3 << 30 {
         return Ok(());
     }
-    let _watch = PauseWatch::start(60_000);
     let mut covered = 0;
-    while two_gib_vmo_run()? {
+    // (each run keeps the heartbeat for its own length)
+    loop {
+        let _watch = PauseWatch::start(60_000);
+        if !two_gib_vmo_run()? {
+            break;
+        }
         covered += 1;
         ensure!(
             covered < 3,

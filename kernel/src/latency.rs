@@ -9,7 +9,8 @@
 //! Interrupts-off spans are measured wherever interrupts go from on to off: at a trap's entry and at `irq::save_and_disable` (a lock's, `irq::off`'s, a
 //! kernel thread's chunk), until they are turned on again, a switch, or the idle hart's halt. A window in a long call (`irq::window`) ends one and begins
 //! the next, so a span is the longest stretch with no preemption point. The site is the `Location` where the span ended (`irq::off`: where it was
-//! entered). The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
+//! entered; a lock's section names the lock hook's release in `bkl.rs`, as a guard's drop has no caller to name).
+//! The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
 
 #![allow(dead_code)]
 
