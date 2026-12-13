@@ -19,12 +19,7 @@ pub(super) fn process_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::C
     if let Some(cx) = cx {
         return mem_process_call(cx, n, a);
     }
-    match n {
-        nr::JOB_SET_SCHED => job_set_sched(a),
-        nr::THREAD_SET_SCHED => thread_set_sched(a),
-        nr::JOB_KILL => job_kill(a),
-        _ => process_call_more(n, a),
-    }
+    process_call_more(n, a)
 }
 
 /// The memory calls of `process_call` (OMM3: they run with **no `OBJ0`**, over the call's context `cx`, which `trap::dispatch_call` passes them: `trap::mem_route`
@@ -69,13 +64,10 @@ fn process_call_more(n: usize, a: [u64; 6]) -> Reply {
     }
 }
 
-/// `process_call`'s exception, pager and thread-state calls.
+/// `process_call`'s thread-state calls.
 #[inline(never)]
 fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
     match n {
-        nr::PROCESS_EXCEPTION_CHANNEL => exception_channel_call(a, false),
-        nr::JOB_EXCEPTION_CHANNEL => exception_channel_call(a, true),
-        nr::EXCEPTION_RESUME => exception_resume_call(a),
         nr::THREAD_READ_STATE => thread_state_call(a, false),
         nr::THREAD_WRITE_STATE => thread_state_call(a, true),
         _ => bad(Status::BadSyscall),
@@ -1765,24 +1757,6 @@ pub(super) fn swap_done_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply
     Ok((None, None))
 }
 
-/// `process_exception_channel(process) -> channel` and `job_exception_channel(job) -> channel` (EX2): the user end of the channel the kernel writes
-/// the exceptions of that process's threads (or of the processes below that job) on.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn exception_channel_call(a: [u64; 6], job: bool) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let _ht = super::htlocks::TableLocks::one(s, me); // (before the ledger's gate)
-        let target = if job {
-            ksys::exception::Target::Job(a[0])
-        } else {
-            ksys::exception::Target::Process(a[0])
-        };
-        let h = ksys::exception::exception_channel(s, &mut kmem::lazy_jobs(), me, target)
-            .map_err(|e| (e, None, None))?;
-        Ok((Some(h), None))
-    })
-}
-
 /// Do what a decision about an exception comes to: wake a retried thread, end a process.
 pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
     use ksys::exception::Resolved;
@@ -1795,18 +1769,6 @@ pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
         Some(Resolved::Kill { pid, code }) => request_kill(pid, code),
         Some(Resolved::Passed) | None => {}
     }
-}
-
-/// `exception_resume(exception, how)` (EX2): RETRY, NEXT or KILL.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
-    let r = locked_state(|s| -> Result<ksys::exception::Resolved, ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::exception::exception_resume(s, &mut kmem::lazy_jobs(), me, a[0], a[1])
-            .map_err(|e| (e, None, None))
-    })?;
-    act_on_resolution(Some(r));
-    Ok((None, None))
 }
 
 /// The user registers of a stopped thread, in the GENERAL layout, into `out`: its starting image if it has not run, else its saved frame. False when
@@ -1833,8 +1795,8 @@ fn general_into(tid: Tid, frame: Option<*mut crate::trap::TrapFrame>, out: &mut 
             }
             // SAFETY: the thread is stopped in the kernel after a trap from user mode (checked above, under its lock), so the frame at the top of its kernel stack
             // is its saved registers, and it is mapped for the whole hold: `with_thread` answers only for a thread that has not ended, and a thread ends (under
-            // this lock) before its stack is freed. The hold keeps the thread in its stop: a resume takes the same lock. A thread whose wait just ended writes
-            // its reply before it parks, so a read in that window can see old and new register values mixed (T241, part 2: not corruption).
+            // this lock) before its stack is freed. The hold keeps the thread in its stop: a resume takes the same lock. A stopped thread writes nothing to
+            // the frame: it raised SUSPENDED itself, parked at its return with its reply written, or held at a wait's head with none written yet.
             *out = unsafe { (*frame).general() };
             true
         })
@@ -2130,134 +2092,6 @@ pub(super) fn creator_prio(s: &ksys::Shared) -> u8 {
     } else {
         10
     }
-}
-
-/// `thread_set_sched(thread, priority, flags)`: set a thread's base priority (1 to 63) and flags (bit 0: round robin
-/// within its level). Needs MANAGE on the handle (none for 0, the caller), and the priority may not exceed the
-/// thread's job's `max_prio`.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (tid, prio, flags) = ksys::thread_set_sched_target(
-            &s.shared.reg,
-            &s.shared.procs,
-            &mut kmem::lazy_jobs(),
-            me,
-            s.parts,
-            thread::current(),
-            a,
-        )
-        .map_err(|e| (e, None, None))?;
-        // (an atomic of the thread's own part: no lock)
-        s.with_part(tid, |p| {
-            p.sched_flags
-                .store(flags, core::sync::atomic::Ordering::Relaxed)
-        });
-        thread::set_priority(tid, prio);
-        Ok((None, None))
-    })
-}
-
-/// `job_set_sched(job, max_prio, rt_budget_ns, cpu_weight)`: needs SET_LIMITS. No value may exceed the parent job's;
-/// lowering `max_prio` lowers the base priority of every thread in the job and below that is above it.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn job_set_sched(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        match job_set_limits_in(s, me, a) {
-            Ok(job) => {
-                cap_priorities(s, job);
-                Ok((None, None))
-            }
-            Err(e) => bad(e),
-        }
-    })
-}
-
-/// `job_set_sched`'s change to the ledger, and the scheduler's mirror of every job's RT budget. (The job's lock is held only while the ledger is read:
-/// `thread::priority_of` takes the big kernel lock, which comes before it.)
-#[inline(never)]
-fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::JobId, Status> {
-    // (the handle before the ledger: OBJ comes before the ledger's gate, so the call enters the ledger's gate for its change alone)
-    let job = ksys::job_set_sched(
-        &s.shared.reg,
-        &s.shared.procs,
-        &mut kmem::lazy_jobs(),
-        me,
-        a,
-    )?;
-    let mut jobs_g = kmem::jobs();
-    thread::job_sched().sync_budgets(jobs_g.parts().jobs);
-    Ok(job)
-}
-
-/// PR1: the threads of `job` and everything below it are held to the maximum their own job now allows. One thread at a time, in the caller's
-/// critical section: nothing is collected, so the call cannot fail for want of memory (T248).
-#[inline(never)]
-fn cap_priorities(s: &UserState, job: kcore::job::JobId) {
-    // (a walk of the thread table's shards under a pin, TTB3: a thread's pid is immutable, so no thread lock is taken)
-    s.parts.each(&mut |tid, p| {
-        let max = {
-            let mut jobs_g = kmem::jobs();
-            let jobs = jobs_g.parts();
-            let Some(pj) = s.procs.get(&p.pid()).map(|p| p.job) else {
-                return;
-            };
-            match jobs.jobs.sched(pj) {
-                Some(l) if jobs.jobs.is_within(pj, job) => l.max_prio,
-                _ => return,
-            }
-        };
-        if thread::priority_of(tid).is_some_and(|now| now > max) {
-            thread::set_priorities(&[(tid, max)]);
-        }
-    });
-}
-
-/// `job_kill(job, code)`: end every process in the job and its descendants with exit code
-/// `code` and forbid new processes and threads there (their limits become 0). Needs KILL. A
-/// caller inside the job ends too, last.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn job_kill(a: [u64; 6]) -> Reply {
-    let code = a[1] as i32;
-    let (mut walk, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (walk, me_inside) = ksys::job_kill_begin(
-            &s.shared.reg,
-            &s.shared.procs,
-            &mut kmem::lazy_jobs(),
-            me,
-            Handle(a[0]),
-        )
-        .map_err(|e| (e, None, None))?;
-        // (OLF1: `process_create` runs beside this walk: one that charged before the limits went to 0 sees this mark when its process is in the job)
-        kmem::job_heads().note_kill(walk.target(), code);
-        Ok((walk, me_inside, me))
-    })?;
-    // (a cursor on the job and the process id, one victim per step (LGS3): no list is made, so nothing here can be refused for want of memory,
-    // and a step costs the same however many other processes exist. The handle is looked at again at every step: a victim's teardown can let go
-    // of the big lock, the caller's other threads can close the handle, and a job id is reused once its job is gone. The loop runs to the walk's
-    // end, which gives back the use of the job the walk stands on)
-    while let Some(pid) = locked_state(|s| {
-        ksys::job_kill_next(
-            &s.shared.reg,
-            &s.shared.procs,
-            &mut kmem::lazy_jobs(),
-            me,
-            Handle(a[0]),
-            &mut walk,
-        )
-    }) {
-        // (each kill allocates nothing: T257)
-        request_kill(pid, code);
-        // (KW1, AC7: a preemption point between two victims; a kill is a mark set once and wakes, so a victim seen twice is killed once, J1, J2)
-        irq::window();
-    }
-    if me_inside {
-        exit_process(code);
-    }
-    Ok((None, None))
 }
 
 /// Where a new process's `thread_spawn` stacks start looking for a gap (HD2): a random page in the lower half of the stack arena (first fit from its

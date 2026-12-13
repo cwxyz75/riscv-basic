@@ -1,5 +1,6 @@
 //! A user thread's life: its first code, ending a process, the kernel's own probes of kill, stop and interrupt.
 
+use super::proccalls::pinned;
 use super::*;
 use kcore::sched2::MS;
 
@@ -64,20 +65,27 @@ fn take_start() -> (ksys::ThreadStart, Option<i32>) {
     // (its CPU time is charged to its process's job from its first slice on: SCHED-SMP-SPEC 4.10)
     thread::set_job(tid, thread::job_sched().tag(job.index()));
     // A spawner that read the job's maximum before it was lowered, and published the thread after `cap_priorities` walked, has not been clamped:
-    // clamp it now (PR1; review of task 8). No `OBJ0`: the maximum only falls, so the clamp is made again until the maximum it used still stands.
-    let max_of = || kmem::jobs().jobs().sched(job).map_or(63, |j| j.max_prio);
-    let mut max = max_of();
+    // clamp it now (PR1; review of task 8; P28)
+    cap_new_thread(tid, job);
+    (ts, killed)
+}
+
+/// A new thread held to its job's maximum: capped against (maximum, generation) read under the job's lock, and looked at again if the generation
+/// moved while it was (P28). A frame of its own (KT13).
+#[inline(never)]
+fn cap_new_thread(tid: Tid, job: kcore::job::JobId) {
+    let read = || kmem::jobs().jobs().max_prio_gen(job).unwrap_or((63, 0));
+    let (mut max, mut gen) = read();
     loop {
         if thread::priority_of(tid).is_some_and(|now| now > max) {
             thread::set_priority(tid, max);
         }
-        let now = max_of();
-        if now == max {
+        let (now_max, now_gen) = read();
+        if now_gen == gen {
             break;
         }
-        max = now;
+        (max, gen) = (now_max, now_gen);
     }
-    (ts, killed)
 }
 
 /// The address-space token the thread enters user mode with, its process's library range published for this hart's lock-free paths (the space and the
@@ -469,29 +477,30 @@ pub(super) fn teardown_objects(process: &Process) {
 /// A hart that is going offline (PM1) has flushed its whole TLB and runs no user space: take its bit out of every address space's `ran_on` (KERNEL-V1-SPEC
 /// 5.3: it starts with an empty TLB when it comes back, and `ran_on` is written again by each space it installs then). The one clear of a `ran_on` bit,
 /// made by the hart whose bit it is, after its flush and before its `online` flag drops. A space that is being torn down is not in the table: its
-/// teardown took its set before, and a hart missing from `online` is not asked. Takes the object lock (the idle loop holds nothing).
+/// teardown took its set before, and a hart missing from `online` is not asked. Takes no lock (OLF4, C5): the process table is walked under a pin, and the
+/// bits are atomics.
 pub fn forget_hart(hart: usize) {
     if !USER_READY.load(Ordering::Acquire) {
         return; // (no process has ever been made)
     }
-    // (T335 F, KW1: at most `FORGET_SLICE` spaces in a section, a cursor by process id between them, which survives the table changing and is a switch point;
-    // a process made after the cursor passed has an empty `ran_on`, and nothing runs a user space on this hart now)
-    let mut after = 0u64;
-    while let Some(last) = locked_state(|s| {
-        for (n, (pid, p)) in s.procs.range_from(after.saturating_add(1)).enumerate() {
-            p.aspace.ran_on().forget(hart);
-            if n.saturating_add(1) >= FORGET_SLICE {
-                return Some(pid);
+    // (T335 F, KW1: at most `FORGET_SLICE` spaces under one pin, a cursor by process id between them, which survives the table changing and is a preemption
+    // point; a process made after the cursor passed has an empty `ran_on`, and nothing runs a user space on this hart now)
+    let mut from = Some(0u64);
+    while let Some(next) = from {
+        from = pinned(|| {
+            for (n, (pid, p)) in shared().procs.range_from(next).enumerate() {
+                p.aspace.ran_on().forget(hart);
+                if n.saturating_add(1) >= FORGET_SLICE {
+                    return pid.checked_add(1);
+                }
             }
-        }
-        None
-    }) {
-        after = last;
+            None
+        });
         irq::window();
     }
 }
 
-/// The spaces `forget_hart` clears in one section.
+/// The spaces `forget_hart` clears under one pin.
 const FORGET_SLICE: usize = 128;
 
 /// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: 64 pages).
@@ -1075,7 +1084,7 @@ pub(super) fn park_while_stopped() {
             at_return_own();
         }
         set_parked(true);
-        thread::wait_prepared(
+        thread::wait_unstopping(
             || {
                 killed_now().is_some()
                 || (!stopped_now() && !suspended_now())
@@ -1138,16 +1147,20 @@ fn set_parked(on: bool) {
 }
 
 /// Is the calling thread suspended with SUSPENDED not up (a resume and a new suspend came before it ran: `ksys::thread_stop_pending` on its own part)?
+/// Not while it has an exception pending: it is then on its way to the park its fault ends in, and stops nowhere else.
 fn stop_pending_own() -> bool {
     thread::stop_owed_own()
-        && with_own(|t| t.suspend().is_some_and(|s| s.active() && !s.stopped())).unwrap_or(false)
+        && with_own(|t| t.suspend().is_some_and(|s| s.may_block() && !s.stopped())).unwrap_or(false)
 }
 
 /// A thread that has prepared to block and finds this true was suspended after its look at the flag in `suspend_blocks` and has not recorded its stop: it must not
 /// sleep, but cancel its preparation and go round (the head of its wait raises SUSPENDED). The suspender's wake is lost on a thread that has not prepared yet, so this
 /// look, made after the preparation, is what closes the window (TTB3: the lock-free suspend has no big lock to make its sample and the target's sleep one step).
+///
+/// A killed thread owes no stop: `suspend_blocks` records none for it, and a wait that went round for one would never look at its condition, which is
+/// where it sees the kill.
 pub(crate) fn suspend_unrecorded() -> bool {
-    stop_pending_own()
+    stop_pending_own() && killed_now().is_none()
 }
 
 /// Is the calling thread suspended (`thread_suspend`: its count is above 0)? Its own flag first: one load when nothing is, no lock.
@@ -1164,35 +1177,86 @@ pub(super) static SUSPEND_BLOCKS_OBJ0: core::sync::atomic::AtomicU64 =
 pub(super) static SUSPEND_BLOCKS_FLAGGED: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// Called before a thread blocks in a call: a thread that was suspended after it entered the call has stopped where it is (SUSPENDED rises). **No object
-/// lock** (TTB3, re-review major 1: it is step 1 of every wait): it reads its own `stop_owed` flag; only when that is set it takes its own `THREAD` to record
+/// The head of a blocking call's wait loop (`thread::wait_prepared`): a thread that was suspended **stops here** (OLF4: SUSPENDED rises, raised by the
+/// thread itself) and sleeps until it is resumed or killed; its call then goes on, so every wait looks at its condition only after. **No object lock**
+/// (TTB3, re-review major 1: it is step 1 of every wait): it reads its own `stop_owed` flag; only when that is set it takes its own `THREAD` to record
 /// "stopped in its call" and, inside that same hold, raises SUSPENDED in one take of the object's lock through the interrupt view (`THREAD` before `OBJ`:
-/// legal), so the word and the state change as one.
+/// legal), so the word and the state change as one. Nothing is held across the sleep.
 pub(crate) fn suspend_blocks() {
-    let Some(p) = thread::own_part() else {
-        return;
-    };
-    if !p.stop_owed() {
-        return;
+    loop {
+        let Some(p) = thread::own_part() else {
+            return;
+        };
+        if !p.stop_owed() {
+            return;
+        }
+        if killed_now().is_some() {
+            leave_held(p);
+            return;
+        }
+        debug_assert!(
+            !crate::bkl::holds(),
+            "a thread stops holding the object lock"
+        );
+        SUSPEND_BLOCKS_FLAGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if !stop_in_call(p) {
+            return;
+        }
+        thread::wait_unstopping(
+            || {
+                killed_now().is_some()
+                    || !suspended_now()
+                    // (resumed and suspended again before this thread ran: it stops afresh, which raises SUSPENDED)
+                    || stop_pending_own()
+            },
+            || thread::Registered::Yes,
+            u64::MAX,
+        );
     }
-    SUSPEND_BLOCKS_FLAGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// A killed thread goes on from its wait to its end and writes its call's reply on the way: one that was held there is stopped no longer, and SUSPENDED
+/// falls first, in its own hold, so that no `thread_read_state` reads a frame being written.
+#[inline(never)]
+fn leave_held(p: &ksys::part::UserPart) {
+    irq::off(|| {
+        let mut g = p.lock();
+        let obj = g.obj;
+        if g.suspend_mut().is_some_and(|s| s.abandon_held()) {
+            if let Some(obj) = obj {
+                let _ =
+                    super::wake::with_irq_view(|v| ipc::hot::thread_set_suspended(v, obj, false));
+            }
+        }
+    });
+}
+
+/// The thread records its stop inside its call and raises SUSPENDED, in one hold of its own `THREAD`. False: it does not stop here (it goes on).
+#[inline(never)]
+fn stop_in_call(p: &ksys::part::UserPart) -> bool {
     irq::off(|| {
         // (with interrupts off the thread is neither switched nor moved: the hart's count of object-lock takes is this code's alone)
         let takes0 = crate::percpu::this()
             .bkl_takes
             .load(core::sync::atomic::Ordering::Relaxed);
-        {
+        let held = {
             // (SUSPENDED rises inside the thread's own hold, as `ksys::part_suspend`'s does: the word and the state change as one)
             let mut g = p.lock();
             let obj = g.obj;
-            if g.suspend_mut().is_some_and(|s| s.blocks()) {
-                if let Some(obj) = obj {
-                    let _ = super::wake::with_irq_view(|v| {
-                        ipc::hot::thread_set_suspended(v, obj, true)
-                    });
+            match g.suspend_mut() {
+                Some(s) => {
+                    if s.blocks() {
+                        if let Some(obj) = obj {
+                            let _ = super::wake::with_irq_view(|v| {
+                                ipc::hot::thread_set_suspended(v, obj, true)
+                            });
+                        }
+                    }
+                    s.may_block()
                 }
+                None => false,
             }
-        }
+        };
         SUSPEND_BLOCKS_OBJ0.fetch_add(
             crate::percpu::this()
                 .bkl_takes
@@ -1200,7 +1264,8 @@ pub(crate) fn suspend_blocks() {
                 .saturating_sub(takes0),
             core::sync::atomic::Ordering::Relaxed,
         );
-    });
+        held
+    })
 }
 
 /// Is the calling thread's process stopped (`process_suspend`)?

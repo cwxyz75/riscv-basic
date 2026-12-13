@@ -846,7 +846,7 @@ fn port_block(cx: &mut super::call::CallCx, h: Handle, deadline: u64) -> Result<
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
     let aspace = caller.aspace;
-    thread::wait_prepared(
+    let waited = thread::wait_leaving(
         || {
             aspace.killed().is_some()
                 || interrupted_now()
@@ -871,6 +871,11 @@ fn port_block(cx: &mut super::call::CallCx, h: Handle, deadline: u64) -> Result<
         if ipc::is_kind(&objs, port, abi::info::kind::PORT) {
             objs.settle_port(port);
         }
+    }
+    if waited == thread::Waited::Stop {
+        // (a suspended poller stops here, its registration gone and the baton handed on above, so the port's other waiters are served while it is
+        // stopped; the caller polls again when it is resumed)
+        super::lifecycle::suspend_blocks();
     }
     Ok(())
 }

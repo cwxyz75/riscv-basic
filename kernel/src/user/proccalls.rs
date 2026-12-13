@@ -7,6 +7,7 @@
 //! `Dead` (the teardown takes `PROC` before it takes the record out).
 
 use super::call::CallCx;
+use super::jobcalls;
 use super::*;
 use abi::status::Status;
 use abi::Handle;
@@ -15,7 +16,7 @@ use kcore::sched::Tid;
 use ksys::ProcCx;
 
 /// `f` in an epoch read section with interrupts off (`ksys::ProcTable::get`'s rule for a caller with no `OBJ0`). `f` reaches no switch point.
-fn pinned<R>(f: impl FnOnce() -> R) -> R {
+pub(super) fn pinned<R>(f: impl FnOnce() -> R) -> R {
     let was = irq::save_and_disable();
     let r = {
         let _pin = klock::kdomain::pin();
@@ -42,8 +43,123 @@ pub(super) fn route(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
             table_call(cx, n, a)
         }
         nr::OBJECT_SET_NAME if trap::names_a_process(a[0]) => table_call(cx, n, a),
+        _ => return route_admin(cx, n, a),
+    })
+}
+
+/// `route`'s calls on exceptions, scheduling limits, jobs and harts (OLF4; a frame of its own: KT13).
+#[inline(never)]
+fn route_admin(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
+    Some(match n {
+        nr::PROCESS_EXCEPTION_CHANNEL => {
+            exception_channel(cx, ksys::exception::Target::Process(a[0]))
+        }
+        nr::JOB_EXCEPTION_CHANNEL => exception_channel(cx, ksys::exception::Target::Job(a[0])),
+        nr::EXCEPTION_RESUME => exception_resume(cx, a),
+        nr::THREAD_SET_SCHED => jobcalls::thread_set_sched(cx, a),
+        nr::JOB_SET_SCHED => jobcalls::job_set_sched(cx, a),
+        nr::JOB_KILL => jobcalls::job_kill(cx, a),
+        nr::HART_SET_ONLINE | nr::HART_INFO | nr::SYSTEM_SUSPEND => jobcalls::hart_call(cx, n, a),
         _ => return None,
     })
+}
+
+// ---- the exception channels (OLF4) ----
+
+/// `process_exception_channel(process) -> channel` and `job_exception_channel(job) -> channel` (EX2): the user end of the channel the kernel writes the
+/// exceptions of that process's threads (or of the processes below that job) on. A job's install covers the subtree **a process at a time**, each its own
+/// pinned step with a preemption point after it (KW1); a refused one is undone the same way.
+#[inline(never)]
+fn exception_channel(cx: &mut CallCx, target: ksys::exception::Target) -> Reply {
+    let me = cx.pid;
+    let mut install = pinned(|| {
+        let shared = shared();
+        let mut us = ProcCx {
+            shared,
+            sec: cx.sec(),
+        };
+        let _ht = htlocks::TableLocks::one(shared, me); // (the caller's table takes the handle; `HT` before the ledger's gate)
+        ksys::exception::install_begin(&mut us, &mut kmem::lazy_jobs(), me, target)
+    })
+    .map_err(|e| (e, None, None))?;
+    let covered = cover(cx, &mut install);
+    let made = covered.and_then(|()| {
+        pinned(|| {
+            let mut us = ProcCx {
+                shared: shared(),
+                sec: cx.sec(),
+            };
+            ksys::exception::install_commit(&mut us, &mut kmem::lazy_jobs(), &mut install)
+        })
+    });
+    match made {
+        Ok(h) => Ok((Some(h), None)),
+        Err(e) => {
+            refuse_install(cx, &mut install);
+            Err((e, None, None))
+        }
+    }
+}
+
+/// Every process of an install covered, a round at a time with a preemption point after each (a frame of its own: KT13).
+#[inline(never)]
+fn cover(cx: &mut CallCx, install: &mut ksys::exception::Install) -> Result<(), Status> {
+    loop {
+        match pinned(|| install_step(cx, install)) {
+            // (a caller that was killed stops between two rounds: a target that keeps making threads must not hold its end off)
+            Ok(true) if super::lifecycle::killed_now().is_some() => return Err(Status::BadState),
+            Ok(true) => irq::window(),
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// One round of an install (a frame of its own: KT13).
+#[inline(never)]
+fn install_step(cx: &mut CallCx, install: &mut ksys::exception::Install) -> Result<bool, Status> {
+    let mut us = ProcCx {
+        shared: shared(),
+        sec: cx.sec(),
+    };
+    ksys::exception::install_step(&mut us, &mut kmem::lazy_jobs(), install)
+}
+
+/// A refused install undone, a process at a time (a frame of its own: KT13).
+#[inline(never)]
+fn refuse_install(cx: &mut CallCx, install: &mut ksys::exception::Install) {
+    pinned(|| {
+        let mut us = ProcCx {
+            shared: shared(),
+            sec: cx.sec(),
+        };
+        ksys::exception::install_refuse(&mut us, &mut kmem::lazy_jobs(), install);
+    });
+    while pinned(|| {
+        let mut us = ProcCx {
+            shared: shared(),
+            sec: cx.sec(),
+        };
+        ksys::exception::uncover_step(&mut us, &mut kmem::lazy_jobs(), install)
+    }) {
+        irq::window();
+    }
+}
+
+/// `exception_resume(exception, how)` (EX2): RETRY, NEXT or KILL.
+#[inline(never)]
+fn exception_resume(cx: &mut CallCx, a: [u64; 6]) -> Reply {
+    let me = cx.pid;
+    let r = pinned(|| {
+        let mut us = ProcCx {
+            shared: shared(),
+            sec: cx.sec(),
+        };
+        ksys::exception::exception_resume(&mut us, &mut kmem::lazy_jobs(), me, a[0], a[1])
+    })
+    .map_err(|e| (e, None, None))?;
+    calls::act_on_resolution(Some(r));
+    Ok((None, None))
 }
 
 // ---- process_create ----
@@ -192,7 +308,7 @@ fn start_pinned(
     // (the caller's and the target's tables: the bootstrap handle moves between them; the kernel's, for the first thread's exception room)
     let target = ksys::start_target(&shared.reg, &shared.procs, me, a[0]).unwrap_or(me);
     let _ht = htlocks::TableLocks::of_call(shared, me, nr::PROCESS_START, &a);
-    let _kt = htlocks::KernelHold::if_covered(shared, target);
+    let mut kt = htlocks::KernelHold::if_covered(shared, target);
     let mut us = ProcCx {
         shared,
         sec: cx.sec(),
@@ -202,7 +318,7 @@ fn start_pinned(
     if let Some(p) = shared.procs.get(&rec.target()) {
         ksys::process_start_reserve(p)?;
     }
-    start_and_spawn(&mut us, me, &rec, prepared, pin)
+    start_and_spawn(&mut us, me, &rec, &mut kt, prepared, pin)
 }
 
 /// The start under the target's `AS`, then the commit and the spawn under its `PROC` (the call's `Spawn` lives in this frame only: KT13).
@@ -211,34 +327,87 @@ fn start_and_spawn(
     us: &mut ProcCx<'_>,
     me: u64,
     rec: &ksys::StartRecord,
+    kt: &mut htlocks::KernelHold,
     prepared: thread::PreparedThread,
     pin: Option<usize>,
 ) -> Result<(), Refused> {
     let shared = us.shared;
+    let tpid = rec.target();
     let mut spawn = match start_in(us, me, rec) {
         Ok(s) => s,
-        Err(status) => {
-            return Err(Refused {
-                status,
-                teardown: owed(shared, rec.target()),
-            })
-        }
+        Err(e) => return Err(refused(shared, tpid, e)),
     };
-    let tpid = spawn.pid;
     #[allow(clippy::expect_used)] // INVARIANT: a `Starting` process is torn down by its start alone
     let p = shared.procs.get(&tpid).expect("a starting process stays");
-    let mut g = p.lock();
-    if let Err(status) =
-        ksys::process_start_commit(us, &mut kmem::lazy_jobs(), (me, rec), p, &mut spawn)
-    {
-        drop(g);
-        return Err(Refused {
-            status,
-            teardown: owed(shared, tpid),
-        });
-    }
+    let mut g = match commit_with_room(us, (me, rec), p, kt, &mut spawn) {
+        Ok(g) => g,
+        Err(e) => return Err(refused(shared, tpid, e)),
+    };
     spawn_registered(us, prepared, &mut spawn, pin, (p, &mut g));
     Ok(())
+}
+
+/// The start committed under the process's `PROC`, which is returned held, taken when the first thread's exception room covers it (OLF4, P25: a
+/// channel installed since the room was made: let go, make it again, look again). The kernel's table is `HT`, taken before the process's lock, never
+/// under it. On a refusal of the room the start is abandoned.
+#[inline(never)]
+fn commit_with_room<'p>(
+    us: &mut ProcCx<'_>,
+    call: (u64, &ksys::StartRecord),
+    p: &'p ksys::Process,
+    kt: &mut htlocks::KernelHold,
+    spawn: &mut ksys::Spawn,
+) -> Result<ksys::ProcGuard<'p>, Status> {
+    let shared = us.shared;
+    let mut g = p.lock();
+    while ksys::process_start_room_off(shared, spawn) {
+        drop(g);
+        remake_room(us, kt, spawn)?;
+        g = p.lock();
+    }
+    ksys::process_start_commit(us, &mut kmem::lazy_jobs(), call, p, spawn)?;
+    Ok(g)
+}
+
+/// The first thread's room made to fit (no `PROC` held); on a refusal the start is abandoned.
+#[inline(never)]
+fn remake_room(
+    us: &mut ProcCx<'_>,
+    kt: &mut htlocks::KernelHold,
+    spawn: &mut ksys::Spawn,
+) -> Result<(), Status> {
+    let shared = us.shared;
+    if !shared.ktable.held() {
+        *kt = htlocks::KernelHold::if_covered(shared, spawn.pid);
+    }
+    ksys::process_start_room_fit(us, &mut kmem::lazy_jobs(), spawn)
+        .inspect_err(|_| abandon_start(us, spawn))
+}
+
+/// A start given up after its first section: the library comes out of the target again (under its space, while it is still `Starting`), then the rest
+/// goes back. A frame of its own (KT13).
+#[inline(never)]
+fn abandon_start(us: &mut ProcCx<'_>, spawn: &mut ksys::Spawn) {
+    {
+        let mut held = AsLocks::one(us.shared, spawn.pid);
+        let mut mem = crate::vmofam::Session::call();
+        ksys::process_start_unmap(
+            us.shared,
+            &mut held,
+            &mut mem,
+            &mut syslib::KernelLib,
+            spawn,
+        );
+    }
+    ksys::process_start_abandoned(us, &mut kmem::lazy_jobs(), spawn);
+}
+
+/// A start refused with `status`, with the teardown it owes.
+fn refused(shared: &ksys::Shared, pid: u64, status: Status) -> Refused {
+    Refused {
+        status,
+        teardown: owed(shared, pid),
+    }
 }
 
 /// The process whose teardown a failed start owes: `pid`, if a kill landed while it was `Starting`.

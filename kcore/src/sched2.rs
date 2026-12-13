@@ -924,6 +924,8 @@ pub struct HartRq<N: Class> {
     cur: Option<Tid>,
     /// The hart is offline (PM1): it runs only its idle thread, nothing queued here would run here, and what is homed here is moved away.
     offline: bool,
+    /// The hart is reserved to go offline (OLF4, P34: `Sched2::offline_reserve`): no thread pinned to it is made.
+    leaving: bool,
     threads: BTreeMap<Tid, ThreadSched>,
     now: Time,
     timers: BTreeSet<(Time, Tid)>,
@@ -955,6 +957,7 @@ impl<N: Class> HartRq<N> {
             idle: None,
             cur: None,
             offline: false,
+            leaving: false,
             threads: BTreeMap::new(),
             now: 0,
             timers: BTreeSet::new(),
@@ -2111,6 +2114,15 @@ impl<N: Class> HartRq<N> {
 
     pub(crate) fn set_offline(&mut self, offline: bool) {
         self.offline = offline;
+    }
+
+    /// Is this hart reserved to go offline (OLF4)? Read under the run-queue lock by a creation that pins a thread.
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.leaving
+    }
+
+    pub(crate) fn set_leaving(&mut self, leaving: bool) {
+        self.leaving = leaving;
     }
 
     /// How many records are homed here besides the idle thread's (PM1: an offline hart is empty when this is zero).

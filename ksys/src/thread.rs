@@ -479,7 +479,7 @@ impl Spawn {
         t.start = Some(start);
         if self.suspended {
             let mut s = Suspend::new();
-            let _ = s.suspend(true);
+            let _ = s.suspend();
             let _ = s.return_to_user();
             t.set_initial_suspend(s); // ([`UserPart::new`] sets `stop_owed` from it)
         }
@@ -1064,6 +1064,67 @@ pub fn process_start_reserve(target: &Process) -> Result<(), Status> {
     target.lock().reserve_thread()
 }
 
+/// OLF4: is the room made for the start's first thread of another depth than what covers its process now: short (a channel installed since it was
+/// made) or deep (an install counted then was refused)? Read under the target's `PROC`, in the hold that commits and registers: an install after that
+/// hold finds the thread.
+pub fn process_start_room_off(us: &Shared, spawn: &Spawn) -> bool {
+    spawn.first.is_some() && crate::exception::room_off(us, spawn.pid, spawn.exc_room.as_deref())
+}
+
+/// The first thread's room made to fit what covers its process now (no `PROC` held; the caller holds the kernel's table): a deeper one gives its levels
+/// back, a shallower one is let go and made again. QUOTA or NO_MEMORY with no room made: the caller then abandons the start
+/// ([`process_start_abandoned`]).
+pub fn process_start_room_fit(
+    us: &mut impl AsProcCx,
+    jobs: &mut dyn JobsAt,
+    spawn: &mut Spawn,
+) -> Result<(), Status> {
+    let us = &mut us.proc_cx();
+    if crate::exception::room_trim(us, jobs, spawn.pid, spawn.exc_room.as_deref_mut()) {
+        return Ok(());
+    }
+    room_back(us, jobs, spawn.exc_room.take());
+    spawn.exc_room = spawn_room(us, jobs, spawn.pid, true)?;
+    Ok(())
+}
+
+/// The system library a start mapped, taken out of the target again: a start abandoned after [`process_start`] succeeded leaves nothing mapped. The
+/// caller holds the target's space (`spaces`) and calls this before [`process_start_abandoned`], while the process is still `Starting`.
+pub fn process_start_unmap<M: PhysMem>(
+    us: &Shared,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
+    spawn: &Spawn,
+) {
+    let Some(job) = us.procs.get(&spawn.pid).map(|p| p.job) else {
+        return;
+    };
+    if spawn.first.is_none() {
+        return;
+    }
+    // (the base is the first thread's `a2`: AB7)
+    let range = crate::LibRange {
+        base: spawn.word(11),
+        ..Default::default()
+    };
+    let span = map.span();
+    map.unmap(spaces.get_mut(spawn.pid), mem, job, range, span);
+    mem.end();
+    spaces.release();
+}
+
+/// A start that fails before its commit, after [`process_start`] succeeded: what it charged is given back and the process is `Created` again (`Dead`, with
+/// its teardown owed, if a kill landed meanwhile).
+pub fn process_start_abandoned(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt, spawn: &mut Spawn) {
+    let us = &mut us.proc_cx();
+    let shared = us.shared;
+    if let Some(target) = shared.procs.get(&spawn.pid) {
+        process_start_abandon(us, jobs, target, spawn);
+        target.aspace.life().start_undo();
+    }
+}
+
 /// The commit of a `process_start` (OLF1), under the target's `PROC` lock, which the caller holds over the spawn and the registration of the first thread
 /// that follow: the entry, argument and library are written and the process is `Running`. A process killed while it was being started is `Dead`
 /// instead: BAD_STATE, what the call made is given back, and the caller owes the teardown (the thread is not to be spawned).
@@ -1447,35 +1508,33 @@ fn start_register(
 
 use kcore::suspend::{AtReturn, Resumed, Suspend};
 
-/// `thread_suspend(thread)`: MANAGE; the thread's suspend count goes up. `blocked` says whether the thread is blocked in a call right now (it has
-/// stopped where it is). Returns the thread and whether SUSPENDED rose; the caller makes the thread stop at its next return to user mode (a
-/// reschedule interrupt for one running user code on another hart) and commits the signal.
+/// `thread_suspend(thread)`: MANAGE; the thread's suspend count goes up. SUSPENDED rises here only for a thread that is parked already (OLF4:
+/// strict); any other raises it itself at its stop point. Returns the thread and whether it was parked: if not, the caller makes it reach its stop
+/// point (a reschedule interrupt for one running user code on another hart, a wake by id for one blocked in a call).
 pub fn thread_suspend(
     us: &mut UserState,
     me: u64,
     current: kcore::sched::Tid,
     h: u64,
-    blocked: impl FnOnce(kcore::sched::Tid) -> bool,
 ) -> Result<(kcore::sched::Tid, bool), Status> {
     let (tid, pid) =
         crate::thread_target(&us.reg, &us.procs, us.parts, me, current, h, Rights::MANAGE)?;
-    let blocked = blocked(tid);
     let parts = us.parts;
     let objs = &mut us.objs();
-    let raise = part_suspend(parts, tid, pid, blocked, &mut |o, on| {
+    let parked = part_suspend(parts, tid, pid, &mut |o, on| {
         ipc::thread_set_suspended(objs, o, on)
     })?;
-    Ok((tid, raise))
+    Ok((tid, parked))
 }
 
-/// `thread_suspend`'s change of the target's own part, under its `THREAD` lock (so the kernel's lock-free call makes it too): the stop count goes up, and if
-/// SUSPENDED is to rise `set(object, true)` raises it **inside the same hold** (`THREAD` before the thread's own `OBJ`: legal), so that the word and the
-/// state change as one against a racing resume or the thread's own stop (INVARIANTS: SUSPENDED is up exactly while the thread has stopped). Whether it rose.
+/// `thread_suspend`'s change of the target's own part, under its `THREAD` lock (so the kernel's lock-free call makes it too): the stop count goes up, and
+/// a **parked** target is stopped already, so `set(object, true)` raises SUSPENDED **inside the same hold** (`THREAD` before the thread's own `OBJ`:
+/// legal), and the word and the state change as one against a racing resume or the thread's own stop (INVARIANTS: SUSPENDED is up only while the thread
+/// is parked or stopped in `suspend_blocks`). A target that is not parked is not raised for: it raises the signal itself. Whether it was parked.
 pub fn part_suspend(
     dir: &dyn PartDir,
     tid: kcore::sched::Tid,
     pid: u64,
-    blocked: bool,
     set: &mut dyn FnMut(ObjId, bool),
 ) -> Result<bool, Status> {
     let r = crate::part::with_thread(dir, tid, |t| {
@@ -1485,18 +1544,17 @@ pub fn part_suspend(
         let obj = t.obj.ok_or(Status::BadState)?;
         let parked = t.parked;
         let entry = t.suspend_entry();
-        let mut raise = entry.suspend(blocked).ok_or(Status::NoMemory)?;
+        if !entry.suspend() {
+            return Err(Status::NoMemory);
+        }
         if parked {
-            // asleep in the park at the return to user mode (a stopped process, or a thread that was resumed and has not run yet to leave it): it is
-            // parked, not blocked in a call, and SUSPENDED rises now if it was not up
-            if let AtReturn::Park { raise: r } = entry.return_to_user() {
-                raise |= r;
+            // asleep in the park at the return to user mode (a stopped process, or a thread that was resumed and has not run yet to leave it): it has
+            // stopped, and SUSPENDED rises now if it was not up
+            if entry.return_to_user() == (AtReturn::Park { raise: true }) {
+                set(obj, true);
             }
         }
-        if raise {
-            set(obj, true);
-        }
-        Ok(raise)
+        Ok(parked)
     });
     r.ok_or(Status::BadState)?
 }
@@ -1551,7 +1609,7 @@ pub fn part_resume(
     r.ok_or(Status::BadState)?
 }
 
-/// The thread is about to block in a call with a suspend pending and SUSPENDED not yet up: it has stopped where it is.
+/// The thread is at the head of a wait's loop with a stop pending: it stops there, and SUSPENDED rises (the host tests' side of `suspend_blocks`).
 pub fn thread_blocks(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> bool {
     let parts = us.parts;
     let objs = &mut us.objs();
@@ -1586,7 +1644,7 @@ pub fn thread_unparked(us: &mut UserState, tid: kcore::sched::Tid) {
 }
 
 /// What `thread_read_state` and `thread_write_state` may act on: the thread (MANAGE) that has stopped: suspended and parked at the return to
-/// user mode, or (for a read) blocked in a call where it was suspended. BAD_STATE otherwise, and for a write while the thread is blocked.
+/// user mode, or (for a read) stopped inside a blocking call. BAD_STATE otherwise, and for a write while the thread is inside its call.
 pub fn thread_state_target(
     us: &crate::Shared,
     me: u64,

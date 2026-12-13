@@ -278,7 +278,10 @@ pub(super) fn reap_dead_peers() {
 #[inline(never)]
 fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
     if shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) != 0 {
-        any_state(|s| ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs()));
+        super::call::with_section(|s| {
+            let _pin = klock::kdomain::pin();
+            ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
+        });
     }
     // (the reaps close kernel ends: what they freed is on this thread's list)
     pay_dying();
@@ -375,7 +378,7 @@ fn destroyed_other(obj: ipc::KObj) {
         // (ODV3: an interrupt's destruction takes no `OBJ0`: a vector's revoke begins under `AIA` and `IOMMU`, and a wired source's word and route are atomics and `AIA`)
         ipc::KObj::Interrupt(ref i) => interrupt_destroyed(i),
         ipc::KObj::Job(ref j) => job_destroyed(j),
-        o @ ipc::KObj::Exception(_) => act_on_resolution(destroyed_in_state(o)),
+        ipc::KObj::Exception(ref e) => act_on_resolution(exception_gone(e)),
         _ => {}
     }
 }
@@ -418,15 +421,13 @@ fn job_destroyed(j: &ipc::JobObj) {
 }
 
 /// The last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the thread's room,
-/// OD155 (4)); its room is made whole again best effort (T257). In a section of the object lock (OLF4's to remove); the resolution is acted on by the
+/// OD155 (4)); its room is made whole again best effort (T257). A section of its own with no `OBJ0` (OLF4); the resolution is acted on by the
 /// caller, after it. A frame of its own (KT13).
 #[inline(never)]
-fn destroyed_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
-    locked_state(|s| match obj {
-        ipc::KObj::Exception(ref e) => {
-            ksys::exception::exception_gone(s, &mut kmem::lazy_jobs(), e)
-        }
-        _ => None,
+fn exception_gone(e: &ipc::ExceptionObj) -> Option<ksys::exception::Resolved> {
+    super::call::with_section(|s| {
+        let _pin = klock::kdomain::pin();
+        ksys::exception::exception_gone(s, &mut kmem::lazy_jobs(), e)
     })
 }
 

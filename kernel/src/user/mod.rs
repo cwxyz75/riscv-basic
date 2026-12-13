@@ -789,17 +789,16 @@ pub fn report_processes() {
 
 /// The user half of the stall report (`stalldiag`): the pager table (the waits, the requests not written, the wakes not yet issued), every thread registered
 /// on an object's signals with the object's kind and **current signals** (a thread that waits for READABLE on an object that shows it is a lost wake), the
-/// user threads' flags, and the futex sleepers. Built under the lock, printed after it.
+/// user threads' flags, and the futex sleepers. Built first, printed after. The object waits are read under the state; the threads are walked with no lock
+/// (H2, OLF4).
 #[inline(never)]
 pub fn report_stall() {
     use core::fmt::Write as _;
     let mut lines: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     // (OMM1: the pagers' waits are read under each pager's `OBJ`, not under the state's)
     lines.push(pagers::pager_describe());
-    locked_state(|s| {
-        stall_waits(s, &mut lines);
-        stall_threads(s, &mut lines);
-    });
+    locked_state(|s| stall_waits(s, &mut lines));
+    stall_threads(&mut lines);
     let mut out = crate::console::Console;
     for l in lines {
         let _ = writeln!(out, "stalldiag: {l}");
@@ -849,37 +848,80 @@ pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
     irq::restore(was);
     name
 }
-/// `report_stall`'s lines for the user threads that are parked, suspended, interrupted or stopped for an exception (a frame of its own, KT13).
-#[inline(never)]
-fn stall_threads(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
-    // (H2: a diagnostic: a thread whose lock is busy is skipped, never waited for)
-    s.parts.each(&mut |tid, p| stall_line(s, tid, p, v));
+/// What `stall_threads` reads of one user thread: its process and, when its lock was free, `(parked, suspended, interrupted, stopped for exception)`.
+struct StalledThread {
+    tid: kcore::sched::Tid,
+    pid: u64,
+    state: Option<(bool, bool, bool, Option<u64>)>,
 }
 
-/// One thread's line of `stall_threads` (a frame of its own, KT13).
+/// `report_stall`'s lines for the user threads that are parked, suspended, interrupted or stopped for an exception (H2, OLF4: the thread table walked
+/// under a pin, a shard at a time, and each record's lock only tried: a thread whose lock is held is printed as busy, and nothing here waits for it).
+/// The names are read after the walk (a frame of its own, KT13).
 #[inline(never)]
-fn stall_line(
-    s: &UserState,
+fn stall_threads(v: &mut alloc::vec::Vec<alloc::string::String>) {
+    let mut found = alloc::vec::Vec::new();
+    for shard in 0..thread::shards() {
+        thread::each_user_part_in(shard, |tid, p| stall_read(tid, p, &mut found));
+    }
+    for t in found {
+        v.push(stall_line(t));
+    }
+}
+
+#[inline(never)]
+fn stall_read(
     tid: kcore::sched::Tid,
     p: &ksys::UserPart,
-    v: &mut alloc::vec::Vec<alloc::string::String>,
+    found: &mut alloc::vec::Vec<StalledThread>,
 ) {
-    let Some(t) = p.try_lock() else {
-        return;
+    let state = match p.try_lock() {
+        None => None,
+        Some(t) => {
+            let interrupt = p.interrupt_pending();
+            if !(t.parked || t.suspend().is_some() || interrupt || t.exc_pending.is_some()) {
+                return;
+            }
+            Some((t.parked, t.suspend().is_some(), interrupt, t.exc_pending))
+        }
     };
-    let interrupt = p.interrupt_pending();
-    if t.parked || t.suspend().is_some() || interrupt || t.exc_pending.is_some() {
-        v.push(alloc::format!(
-            "thread {tid} named {:?} of process {} named {:?}: parked {} suspended {} interrupt {} exc_pending {:?}",
-            thread::user_name(tid).unwrap_or_default(),
-            p.pid(),
-            process_name(s, p.pid()),
-            t.parked,
-            t.suspend().is_some(),
-            interrupt,
-            t.exc_pending
-        ));
-    }
+    found.push(StalledThread {
+        tid,
+        pid: p.pid(),
+        state,
+    });
+}
+
+/// One thread's line of `stall_threads` (frames of their own: KT13).
+#[inline(never)]
+fn stall_line(t: StalledThread) -> alloc::string::String {
+    let mut line = stall_who(t.tid, t.pid);
+    stall_what(&mut line, t.state);
+    line
+}
+
+#[inline(never)]
+fn stall_who(tid: kcore::sched::Tid, pid: u64) -> alloc::string::String {
+    let name = alloc::format!("{:?}", thread::user_name(tid).unwrap_or_default());
+    let process = stall_process(pid);
+    alloc::format!("thread {tid} named {name} of process {pid} named {process}: ")
+}
+
+#[inline(never)]
+fn stall_process(pid: u64) -> alloc::string::String {
+    alloc::format!("{:?}", try_process_name(pid).unwrap_or_default())
+}
+
+#[inline(never)]
+fn stall_what(line: &mut alloc::string::String, state: Option<(bool, bool, bool, Option<u64>)>) {
+    use core::fmt::Write as _;
+    let _ = match state {
+        None => write!(line, "busy"),
+        Some((parked, suspended, interrupt, exc)) => write!(
+            line,
+            "parked {parked} suspended {suspended} interrupt {interrupt} exc_pending {exc:?}"
+        ),
+    };
 }
 
 /// Threads sleeping on a futex (for leak checks).
@@ -948,6 +990,7 @@ pub(crate) mod dying;
 mod fence;
 pub(crate) mod hot;
 mod htlocks;
+mod jobcalls;
 mod kobjects;
 mod lifecycle;
 mod loader;
@@ -1004,26 +1047,44 @@ fn dump_state_header(s: &UserState) {
     use core::fmt::Write;
     let _ = writeln!(
         crate::console::Console,
-        "##SCHED user: job exception channels {:?}, suspends {:?}, parked {:?}",
+        "##SCHED user: job exception channels {:?}, suspends {:?}, parked {:?}, busy {:?}",
         // (JBO2: the jobs whose head has a channel, each end read through its object, a job at a time)
         ksys::exception::job_channels(s, &mut kmem::lazy_jobs())
             .into_iter()
             .map(|(j, _)| j)
             .collect::<alloc::vec::Vec<_>>(),
-        dump_threads(s, |t| t.suspend().is_some()),
-        dump_threads(s, |t| t.parked)
+        dump_threads(|t| t.suspend().is_some()),
+        dump_threads(|t| t.parked),
+        dump_busy()
     );
 }
 
-/// The user threads whose guarded fields `f` says yes to, for `dump_state` (a diagnostic: a thread whose lock is busy is skipped).
+/// The user threads whose guarded fields `f` says yes to, for `dump_state` (H2: the walk takes no lock; a thread whose lock is held is not looked at, and
+/// `dump_busy` names it).
 #[cfg(debug_assertions)]
-fn dump_threads(s: &UserState, f: impl Fn(&ksys::UThread) -> bool) -> alloc::vec::Vec<Tid> {
+fn dump_threads(f: impl Fn(&ksys::UThread) -> bool) -> alloc::vec::Vec<Tid> {
     let mut out = alloc::vec::Vec::new();
-    s.parts.each(&mut |tid, p| {
-        if p.try_lock().is_some_and(|t| f(&t)) {
-            out.push(tid);
-        }
-    });
+    for shard in 0..thread::shards() {
+        thread::each_user_part_in(shard, |tid, p| {
+            if p.try_lock().is_some_and(|t| f(&t)) {
+                out.push(tid);
+            }
+        });
+    }
+    out
+}
+
+/// The user threads whose lock is held as `dump_state` looks.
+#[cfg(debug_assertions)]
+fn dump_busy() -> alloc::vec::Vec<Tid> {
+    let mut out = alloc::vec::Vec::new();
+    for shard in 0..thread::shards() {
+        thread::each_user_part_in(shard, |tid, p| {
+            if p.try_lock().is_none() {
+                out.push(tid);
+            }
+        });
+    }
     out
 }
 

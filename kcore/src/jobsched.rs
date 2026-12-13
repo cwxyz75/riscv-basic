@@ -119,10 +119,9 @@ impl JobSchedTable {
 
     /// Mirror every live job's RT budget from its limits (after a job is made, and after `job_set_sched`, which clamps the jobs below).
     pub fn sync_budgets(&self, jobs: &crate::job::Jobs) {
+        // (OLF4: each job's budget is read and mirrored in one hold of its lock, so of two calls that sync at once neither leaves an older value)
         jobs.for_each_live(|id| {
-            if let Some(s) = jobs.sched(id) {
-                self.set_budget(id.index(), s.rt_budget);
-            }
+            let _ = jobs.with_sched_locked(id, |s, _| self.set_budget(id.index(), s.rt_budget));
         });
     }
 

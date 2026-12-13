@@ -288,6 +288,27 @@ impl<V, M: Machine, R: Retire> Table<V, M, R> {
         }
     }
 
+    /// `for_each` of one shard (`shard` below [`Table::shards`]; none past it): a walk of the whole table with a preemption point between shards.
+    pub fn for_each_in<'a, S: Section>(
+        &'a self,
+        shard: usize,
+        _s: &'a S,
+        mut f: impl FnMut(u64, &'a V),
+    ) {
+        let Some(shard) = self.shards.get(shard) else {
+            return;
+        };
+        for b in shard.buckets.iter() {
+            let mut p = b.load(Ordering::Acquire);
+            while p != 0 {
+                // SAFETY: as in `get`: a published record lives until the section ends.
+                let r = unsafe { &*(p as *const Node<V>) };
+                f(r.tid, &r.v);
+                p = r.next.load(Ordering::Acquire);
+            }
+        }
+    }
+
     /// Visit every record, one shard at a time **under that shard's lock** (a diagnostic that reads what only a remover changes under it, a thread's kernel
     /// stack: boot and the self-tests). Nothing that takes a lock before `Tt` may be taken in `f`.
     pub fn for_each_locked(&self, mut f: impl FnMut(u64, &V)) {

@@ -750,7 +750,7 @@ fn thread_resume_does_not_release_a_thread_stopped_for_an_exception() {
     );
     assert!(ksys::thread_is_suspended(&w.us, 5));
     // a `thread_suspend` on top, then RETRY: still stopped until the suspend is resumed
-    ksys::thread_suspend(&mut w.us, 1, 7, h[0].0, |_| false).unwrap();
+    ksys::thread_suspend(&mut w.us, 1, 7, h[0].0).unwrap();
     assert_eq!(
         exception::exception_resume(&mut w.us, &mut w.jobs, 1, h[1].0, abi::exception::RETRY),
         Ok(Resolved::Retry {
@@ -1182,4 +1182,91 @@ fn a_thread_that_is_leaving_takes_no_register_write_from_before_its_copies_are_c
     });
     assert!(found);
     assert_eq!(steps, 1);
+}
+
+#[test]
+fn a_second_job_install_while_one_runs_is_bad_state_and_a_refused_one_leaves_no_mark() {
+    let mut w = world();
+    let mut first = exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    assert!(matches!(
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)),
+        Err(Status::BadState)
+    ));
+    exception::install_refuse(&mut w.us, &mut w.jobs, &mut first);
+    // (while it is being undone the serial is still held)
+    assert!(matches!(
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)),
+        Err(Status::BadState)
+    ));
+    while exception::uncover_step(&mut w.us, &mut w.jobs, &mut first) {}
+    let ch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    assert!(ch != 0);
+}
+
+/// OLF4 (P25): a process channel's install whose target's threads come and go between its rounds still ends, with a room for every live thread: each
+/// round serves what it listed, and what was built for a thread that has ended goes back.
+#[test]
+fn a_process_install_ends_while_the_targets_threads_come_and_go() {
+    let mut w = world();
+    for tid in [6, 7, 8] {
+        w.us.add_thread(tid, 2, None).unwrap();
+    }
+    let mut install =
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Process(w.ph)).unwrap();
+    // (the first round builds for the four)
+    assert_eq!(
+        exception::install_step(&mut w.us, &mut w.jobs, &mut install),
+        Ok(true)
+    );
+    // (one ends and another starts: the count is what it was)
+    w.us.unregister_thread(5, &mut w.jobs).unwrap();
+    w.us.add_thread(9, 2, None).unwrap();
+    let mut rounds = 0;
+    while exception::install_step(&mut w.us, &mut w.jobs, &mut install).unwrap() {
+        rounds += 1;
+        assert!(rounds < 8, "the install does not end");
+    }
+    exception::install_commit(&mut w.us, &mut w.jobs, &mut install).unwrap();
+    for tid in [6, 7, 8, 9] {
+        assert_eq!(
+            w.us.shared.with_thread(tid, |t| t.exc_room.is_some()),
+            Some(true),
+            "thread {tid} has a room"
+        );
+    }
+}
+
+/// OLF4: a job channel install that replaces a closed one is not refused because the reap took the closed end out while it ran.
+#[test]
+fn a_job_install_that_replaces_a_closed_channel_survives_the_reap() {
+    let mut w = world();
+    let old = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    w.close(old);
+    let mut install =
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    while exception::install_step(&mut w.us, &mut w.jobs, &mut install).unwrap() {}
+    exception::install_commit(&mut w.us, &mut w.jobs, &mut install).unwrap();
+    assert!(w.jobs.heads().has_channel(w.child));
+}
+
+/// OLF4: a process's channel is stored by the install's last round, and that round says so (false): no step follows it at which a caller could give the
+/// install up with the channel already in place.
+#[test]
+fn a_process_install_stores_its_channel_in_its_last_step() {
+    let mut w = world();
+    let mut install =
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Process(w.ph)).unwrap();
+    loop {
+        let more = exception::install_step(&mut w.us, &mut w.jobs, &mut install).unwrap();
+        let stored = w.us.shared.procs.get(&2).unwrap().has_exc_channel();
+        assert_eq!(
+            stored, !more,
+            "stored exactly by the step that says it is the last"
+        );
+        if !more {
+            break;
+        }
+    }
+    exception::install_commit(&mut w.us, &mut w.jobs, &mut install).unwrap();
 }

@@ -86,26 +86,6 @@ impl TableLocks {
     pub(super) fn of_call(s: &ksys::Shared, me: u64, n: usize, a: &[u64; 6]) -> TableLocks {
         TableLocks::need(s, ksys::call_tables(&s.reg, &s.procs, me, n, a))
     }
-
-    /// `of_call` for the dispatcher, which looks the caller's record up next: when the call needs the caller's table alone (nearly every call that
-    /// changes one), nothing is taken here and the answer is `Mine`, for the dispatcher to take through that record ([`TableLocks::of_cell`]) without
-    /// a second look in the process table. A frame of its own (KT13: the dispatcher's is near its limit).
-    #[track_caller]
-    #[inline(never)]
-    pub(super) fn of_call_or_mine(s: &ksys::Shared, me: u64, n: usize, a: &[u64; 6]) -> CallTables {
-        match ksys::call_tables(&s.reg, &s.procs, me, n, a) {
-            ksys::TableNeed::One(q) if q == me => CallTables::Mine,
-            ksys::TableNeed::Pair(x, y) if x == me && y == me => CallTables::Mine,
-            need => CallTables::Held(TableLocks::need(s, need)),
-        }
-    }
-}
-
-/// What [`TableLocks::of_call_or_mine`] decided: the tables it took, or the caller's alone, still to take (`Mine` holds nothing).
-pub(super) enum CallTables {
-    /// Held to the end of the call (only its drop is used).
-    Held(#[allow(dead_code)] TableLocks),
-    Mine,
 }
 
 /// The kernel's own handle table, held beside the tables of a [`TableLocks`] (taken after them: its instance is the last) by a call that makes an exception room

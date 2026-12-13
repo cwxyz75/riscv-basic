@@ -58,7 +58,7 @@ pub mod exception;
 pub use job::{job_call, job_ledger_call, job_object_destroyed, job_status, process_left_job};
 pub use lifecycle::{
     job_kill_begin, job_kill_next, job_set_sched, kill_target, stop_target,
-    thread_set_sched_target, thread_target,
+    thread_set_sched_target, thread_target, SchedTarget,
 };
 #[cfg(feature = "host")]
 pub use part::HostParts;
@@ -84,7 +84,8 @@ pub use state::{
 pub use thread::process_start_sections;
 pub use thread::{
     charge_thread, clamp_prio, credit_thread, initial_general, part_resume, part_suspend,
-    process_start, process_start_commit, process_start_record, process_start_reserve,
+    process_start, process_start_abandoned, process_start_commit, process_start_record,
+    process_start_reserve, process_start_room_fit, process_start_room_off, process_start_unmap,
     thread_blocks, thread_is_suspended, thread_registered_by_spawner, thread_registered_locked,
     thread_resume, thread_spawn, thread_spawn_locked, thread_spawn_record, thread_spawn_sections,
     thread_state_target, thread_stop_pending, thread_suspend, thread_suspend_forget,

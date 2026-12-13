@@ -81,8 +81,15 @@ pub mod aia {
     pub fn release(irq: u32) {
         unimplemented!()
     }
-    pub fn evacuate(v: usize) -> Result<(), abi::status::Status> {
+    /// The route table held by a call that takes a hart offline (OLF4): a stub, as the rest.
+    pub struct Routes<'a>(core::marker::PhantomData<&'a ()>);
+    pub fn with_routes_held<R>(f: impl FnOnce(&mut Routes<'_>) -> R) -> R {
         unimplemented!()
+    }
+    impl Routes<'_> {
+        pub fn evacuate(&mut self, v: usize) -> Result<(), abi::status::Status> {
+            unimplemented!()
+        }
     }
     pub fn handle(fired: impl FnMut(u32) -> bool) -> bool {
         unimplemented!()
