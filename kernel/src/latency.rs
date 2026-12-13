@@ -1,14 +1,15 @@
 //! The latency trace (slice B, SCHED-SMP-SPEC 3.12 and 6.1, task 2): with the `latency-trace` feature the kernel
-//! records, per hart, the **longest interrupts-off span and where it began**, and, per syscall number, the calls and their time. Without the feature
+//! records, per hart, the **longest interrupts-off span and where it ended**, and, per syscall number, the calls and their time. Without the feature
 //! every function here is empty and inlined away, so the hot paths cost nothing.
 //!
 //! Per syscall the trace also keeps the **total time** from the call's entry to its return (`SYS_TOTAL`, KSC1, T252's M1), measured inside `syscall()`
 //! (the trap's entry section and its exit tail are outside it). A call that blocks counts the time it slept. The accounting itself is
 //! `kcore::latrace`, tested on the host.
 //!
-//! Interrupts-off spans are measured at `irq::off` (the kernel's critical section) and
-//! around every trap, and a window in a long call (`irq::window`) ends one and begins the next, so a span is the longest stretch with no preemption
-//! point; the site is the caller's `Location`. The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
+//! Interrupts-off spans are measured wherever interrupts go from on to off: at a trap's entry and at `irq::save_and_disable` (a lock's, `irq::off`'s, a
+//! kernel thread's chunk), until they are turned on again, a switch, or the idle hart's halt. A window in a long call (`irq::window`) ends one and begins
+//! the next, so a span is the longest stretch with no preemption point. The site is the `Location` where the span ended (`irq::off`: where it was
+//! entered). The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
 
 #![allow(dead_code)]
 

@@ -397,9 +397,10 @@ times off, and one build's instruction counts under another QEMU 70% above `benc
 real-time probe's lateness, printed by the kernel's scheduler test.
 
 **The latency trace.** `make os-latency` (soak) builds the kernel with the `latency-trace` feature, runs the suite at
-four harts and prints the longest interrupts-off span of any hart with where it began, and the calls with the most time in all. The 4 GiB
+four harts and prints the longest interrupts-off span of any hart with where it ended, and the calls with the most time in all. The 4 GiB
 kernel-only boot (`make os-ktest-big`) uses the same feature: `a_two_gib_vmo_committed_whole_stays_within_the_latency_bound` fails when an interrupts-off
-span passes 20 ms during one of its chunked operations (`debug_stat` 14), and the harness fails a boot whose windows were not printed. The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported. The run also
+span of any hart passes 20 ms during one of its operations (`debug_stat` 14; a span a pause of the host covered makes it run again, T284), the kernel
+threads' teardown and drain chunks included, and the harness fails a boot whose windows were not printed. The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported. The run also
 prints `##BENCH irq_off_max` and compares it with `bench/latency.tsv` (`bench_compare.py`).
 `make lint-target` (the `build` job) lints this feature's code (`cargo clippy --features latency-trace`) on every pull request.
 

@@ -1169,12 +1169,15 @@ fn idle_main(_: usize) {
             }
         }
         crate::stalldiag::before_halt(hart(), idle_from, ev);
+        // (the latency trace: the span ends before the halt, which an interrupt ends at once, and another begins after it)
+        crate::latency::interrupts_on();
         if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
             me.idle_suspend.fetch_add(1, Ordering::Relaxed);
         } else {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
             crate::arch::cpu_idle();
         }
+        crate::latency::switch_in();
         crate::stalldiag::after_halt(hart(), now_ns(), || sched().idle_has_work(hart()));
         me.idle_ns
             .fetch_add(now_ns().saturating_sub(idle_from), Ordering::Relaxed);

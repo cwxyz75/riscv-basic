@@ -13300,26 +13300,56 @@ fn vmo_closed_while_mapped_keeps_its_pages() -> Outcome {
 /// T207 PR 4 (B1): at 4 GiB of RAM, a 2 GiB VMO is committed whole (in slices), mapped and touched, unmapped, decommitted,
 /// committed again, and last held by a process that is killed. Each operation is chunked, so no interrupts-off span grows past 20 ms
 /// (SCHED-SMP-SPEC 3.12, B1's smoke bound): a call's trap runs with interrupts off, and only a switch or a window between two chunks
-/// (`irq::window`) ends a span. A kernel built with `latency-trace` reports it (`debug_stat` 14, in 100 ns, and starts its window again; 0 on any
-/// other kernel). Without 3 GiB of RAM it does nothing (the machine cannot hold the VMO).
+/// (`irq::window`) ends a span; a kernel thread's chunk (the killed process's teardown and the drain of its VMO) is a section of its own. A kernel built with `latency-trace` reports it (`debug_stat` 14, in 100 ns, and starts its window again; 0 on any
+/// other kernel). A span over the bound in a stretch a pause of the host covered (T284) says nothing: the sequence is run again, and three such runs in a
+/// row fail. Without 3 GiB of RAM it does nothing (the machine cannot hold the VMO).
 fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
+    if sys::debug_stat(102) * 4096 < 3 << 30 {
+        return Ok(());
+    }
+    let _watch = PauseWatch::start(60_000);
+    let mut covered = 0;
+    while two_gib_vmo_run()? {
+        covered += 1;
+        ensure!(
+            covered < 3,
+            "a pause of the host covered a span over the bound in three runs in a row"
+        );
+    }
+    Ok(())
+}
+
+/// One run of the sequence of `a_two_gib_vmo_committed_whole_stays_within_the_latency_bound`: whether a span over the bound was one a pause of the host
+/// covered (a span over the bound with no pause fails here).
+fn two_gib_vmo_run() -> Result<bool, Detail> {
     const GIB2: u64 = 2 << 30;
     // (slices of 64 pages, not `MAX_COMMIT_PAGES`: a commit of 1024 pages is the milliseconds B1 names as its known worst case; this test is about
     // what T207 chunked)
     const SLICE: u64 = 64 * 4096;
-    if sys::debug_stat(102) * 4096 < 3 << 30 {
-        return Ok(());
-    }
     let bound_ns = 20_000_000u64;
     let at_start = sys::debug_stat(14); // (the boot's own figures are not this test's: the window starts again here)
-    let check = |what: &str| -> Outcome {
-        let at = sys::debug_stat(14); // (the window ends here: the log says where its longest span began)
-        ensure!(
-            at == 0 || at * 100 <= bound_ns,
-            "the longest interrupts-off span after {what} is {} us (the boot's span was {} us)",
-            at / 10,
-            at_start / 10
-        );
+    let mut since = sys::clock_ns();
+    let mut covered = false;
+    let mut check = |what: &str| -> Outcome {
+        let at = sys::debug_stat(14); // (the window ends here: the log says where its longest span ended)
+        if at * 100 > bound_ns {
+            if let Some((hart, us)) = host_pause_since(since, bound_ns / 1000) {
+                pause_line(
+                    "a_two_gib_vmo_committed_whole_stays_within_the_latency_bound",
+                    hart,
+                    us,
+                );
+                covered = true;
+            } else {
+                ensure!(
+                    false,
+                    "the longest interrupts-off span after {what} is {} us (the boot's span was {} us)",
+                    at / 10,
+                    at_start / 10
+                );
+            }
+        }
+        since = sys::clock_ns();
         Ok(())
     };
     let me = me()?;
@@ -13379,7 +13409,8 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     wait_ended(child, 20_000)?;
     sys::handle_close(child);
     usage_settles(root, R::Pages, base, 20_000)?;
-    check("the kill")
+    check("the kill")?;
+    Ok(covered)
 }
 
 // ---- AC6 (KW1): one test per sliced work class. Each drives a call with a large argument and reads `debug_stat` 300, the `irq::window()` passes

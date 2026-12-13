@@ -6,16 +6,20 @@ use core::arch::asm;
 const SIE_BIT: usize = 1 << 1;
 const STIE_BIT: usize = 1 << 5;
 
-/// Disable interrupts, returning whether they were enabled.
+/// Disable interrupts, returning whether they were enabled. (Where they were, a span of the latency trace begins: it ends where `enable` turns them on
+/// again, so every section of the kernel is measured, a lock's and a kernel thread's chunk too: SCHED-SMP-SPEC 3.12.)
 pub fn save_and_disable() -> bool {
     let old: usize;
     // SAFETY: atomically clears sstatus.SIE and returns the old sstatus; changes
     // only the interrupt-enable bit.
     unsafe { asm!("csrrci {}, sstatus, 2", out(reg) old) };
-    old & SIE_BIT != 0
+    let was = old & SIE_BIT != 0;
+    let _ = crate::latency::off_begin(was);
+    was
 }
 
 /// Re-enable interrupts if `was_enabled`.
+#[track_caller]
 pub fn restore(was_enabled: bool) {
     if was_enabled {
         enable();
@@ -49,7 +53,7 @@ pub fn enable_timer_interrupt() {
 pub fn off<R>(f: impl FnOnce() -> R) -> R {
     let site = core::panic::Location::caller();
     let was = save_and_disable();
-    let started = crate::latency::off_begin(was);
+    let started = u64::from(was); // (the span `save_and_disable` began; it ends here, at this call's site)
     let r = f();
     if was {
         crate::thread::preempt_point();
