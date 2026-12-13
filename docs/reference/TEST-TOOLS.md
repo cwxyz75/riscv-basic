@@ -209,7 +209,7 @@ and returns what it cost per class, so a test asserts "this call takes `OBJ` n t
 hart's, so a bracket on two or more harts also holds the takes of any thread that ran on that hart inside it (they only add: a test keeps the least
 over attempts); a zero that must hold of the calling thread alone ("and no `AS`") is read from the takes charged to it (`debug_stat` 347 and 350),
 as `lock_takes_are_counted_per_class` does since the red epic gate 47895947248. With
-`--features latency-trace` the `latency:` report line also prints each syscall's call count and total time beside its big-lock wait and hold.
+`--features latency-trace` the `latency:` report line also prints each syscall's call count and total time in all.
 
 **The lock census (LA1, OD326).** With `census=on` on the kernel line (`scripts/os_boot_test.py` puts it on every boot that runs user code, except the instruction-count boot, `OS_BENCH_FULL`, and any run with `OS_CENSUS=0`; the release smoke has its own harness and does not) the kernel counts **every** lock take by class and by **path**, the path being what the hart was doing:
 a system call (its number), the timer interrupt, a device interrupt, a page fault on the quiet or the full way, an FP or vector trap, any other exception, the return to user mode's tail, boot, the idle loop, or a kernel
@@ -397,8 +397,10 @@ times off, and one build's instruction counts under another QEMU 70% above `benc
 real-time probe's lateness, printed by the kernel's scheduler test.
 
 **The latency trace.** `make os-latency` (soak) builds the kernel with the `latency-trace` feature, runs the suite at
-four harts and prints the longest interrupts-off span of any hart with where it began, and per syscall the calls and their total time (its columns for the big
-kernel lock's hold and wait read 0: no path takes it since ODL1). The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported. The run also
+four harts and prints the longest interrupts-off span of any hart with where it ended, and the calls with the most time in all. The 4 GiB
+kernel-only boot (`make os-ktest-big`) uses the same feature: `a_two_gib_vmo_committed_whole_stays_within_the_latency_bound` fails when an interrupts-off
+span of any hart passes 20 ms during one of its operations (`debug_stat` 14; a span a pause of the host covered makes it run again, T284), the kernel
+threads' teardown and drain chunks included, and the harness fails a boot whose windows were not printed. The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported. The run also
 prints `##BENCH irq_off_max` and compares it with `bench/latency.tsv` (`bench_compare.py`).
 `make lint-target` (the `build` job) lints this feature's code (`cargo clippy --features latency-trace`) on every pull request.
 

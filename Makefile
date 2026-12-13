@@ -686,7 +686,7 @@ os-ktest-4-swap: kernel-main
 	OS_KPART=swap OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_ELF)
 
 # The kernel-only boot at 4 GiB of RAM (T207 PR 4, B1): the Kernel tests at four harts on a kernel built with `latency-trace`; the first test commits a
-# 2 GiB VMO whole, unmaps, decommits and kills its last holder, and fails when the longest big-lock hold (debug_stat 14) is over B1's smoke bound (20 ms). The test covers the holds of the calls; the teardown chunks and the drain run under the memory locks without it.
+# 2 GiB VMO whole, unmaps, decommits and kills its last holder, and fails when an interrupts-off span (debug_stat 14) is over B1's smoke bound (20 ms): a call whose chunks no longer have a window between them.
 OS_KBIG_ELF := target/os-kbig/$(KERNEL_TARGET)/debug/kernel
 os-ktest-big: os-user
 	cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig
@@ -964,10 +964,10 @@ os-boot-test-lossy: kernel-main
 	done; done
 
 # The latency trace (slice B task 2; soak tier): a kernel built with `latency-trace` runs the suite at four harts and
-# prints the longest interrupts-off span (with its site) and the big-lock holds and waits per syscall; the test
+# prints the longest interrupts-off span (with its site) and the calls with the most time; the test
 # `the_latency_trace_can_see_a_long_section` proves the instrumentation sees a 5 ms section within 20%.
 OS_LATENCY_ELF := target/os-latency/$(KERNEL_TARGET)/debug/kernel
-# (also the benchmarks of SCHED-SMP-SPEC 6.1 that need the trace: `irq_off_max`, `bkl_profile` and the `rt_latency` probe, as `##BENCH`
+# (also the benchmarks of SCHED-SMP-SPEC 6.1 that need the trace: `irq_off_max` and the `rt_latency` probe, as `##BENCH`
 # lines at one and four harts, and the suite's `pair_scaling`, compared with `bench/latency.tsv`; the numbers are the machine's, so the
 # threshold is generous like `os-bench`'s)
 os-latency: kernel-main

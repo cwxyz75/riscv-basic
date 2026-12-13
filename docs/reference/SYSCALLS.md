@@ -562,7 +562,7 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
   its timer handler looks the same, and a pause of the emulator stops every vCPU at once. A hart that is late **now** counts too (T287):
   an online hart other than the caller's whose armed interrupt fell due more than `a3` ago and has not been taken (the window ends now,
   so its span meets it), since a hart the host still has stopped when the window is judged has taken nothing that would record it. Like a
-  late sample, an overdue hart may instead be one running with interrupts off (a big-lock holder and a hart spinning for it): two such
+  late sample, an overdue hart may instead be one running with interrupts off (a lock holder and a hart spinning for it): two such
   harts are counted as a pause, the blind spot of the two-hart rule, which only the three-in-a-row rule catches.
 - 217: `a2` as for 216; how long the harts were not taking their timer interrupts inside the window, summed over the harts, counting
   only samples at least 2 ms late (microseconds).

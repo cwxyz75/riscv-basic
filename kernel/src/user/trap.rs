@@ -2111,7 +2111,7 @@ fn end_cx(
 /// A system call from user mode: the arguments, then the call's own path (each group a frame of its own, so that the largest of them, not
 /// their sum, is on the stack: KT13, T289), then the charge for what it added to the caller's handle table.
 pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: bool) {
-    let began = crate::latency::syscall_begin(frame.arg(17) as usize);
+    let began = crate::latency::syscall_begin();
     let n = frame.arg(17) as usize;
     // (KSC4: the record of this process's table, not of every table: a table that grew elsewhere costs this call nothing. A `futex_wait` may have begun on the
     // quiet path and slept, and `cur_as` is then another thread's (arch trap.rs): it asks for no record, and it inserts no handle, so it settles nothing. A hot

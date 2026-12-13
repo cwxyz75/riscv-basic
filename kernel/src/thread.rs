@@ -1169,12 +1169,15 @@ fn idle_main(_: usize) {
             }
         }
         crate::stalldiag::before_halt(hart(), idle_from, ev);
+        // (the latency trace: the span ends before the halt, which an interrupt ends at once, and another begins after it)
+        crate::latency::interrupts_on();
         if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
             me.idle_suspend.fetch_add(1, Ordering::Relaxed);
         } else {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
             crate::arch::cpu_idle();
         }
+        crate::latency::switch_in();
         crate::stalldiag::after_halt(hart(), now_ns(), || sched().idle_has_work(hart()));
         me.idle_ns
             .fetch_add(now_ns().saturating_sub(idle_from), Ordering::Relaxed);
@@ -2002,8 +2005,6 @@ fn reschedule() {
     crate::latency::switch_out();
     // The thread it leaves is in transit (`Sched2::displaced`: any state) until the incoming thread's `switch_done`, so no other hart can wake-and-run it, pull
     // it or reap it before its context is saved.
-    // (SFU2: the call this thread serves goes with it)
-    let call = crate::latency::park_call();
     // (AC6: the window counts of this thread's call stay with the thread, on its stack; the hart starts the next thread at 0)
     let windows = {
         let me = crate::percpu::this();
@@ -2026,7 +2027,6 @@ fn reschedule() {
     crate::census::set_path(path);
     // (resumed: on whichever hart now runs this thread, the switch that brought it here has finished saving the one before)
     switch_done();
-    crate::latency::resume_call(call);
     {
         let me = crate::percpu::this();
         me.call_windows.store(windows.0, Ordering::Relaxed);
@@ -3203,7 +3203,7 @@ pub fn wake_stat(which: u64) -> u64 {
         // 8: the longest interrupts-off span seen (cycles; 0 unless built with `latency-trace`)
         8 => crate::latency::irq_off_max().0,
         7 => u64::from(crate::dtb::boot_arg_present("bench=full")),
-        // 14: the longest big-lock hold so far (in the units of 8), and the trace starts again from zero (the log says both figures) (T207 PR 4: a test measures what it does alone; 0 unless built with `latency-trace`)
+        // 14: the longest interrupts-off span since the last reading (in the units of 8), and the trace starts again from zero (the log says where the span ended) (T207 PR 4: a test measures what it does; 0 unless built with `latency-trace`)
         14 => crate::latency::take_window(),
         // 9: 1 if the kernel command line has `net=lossy` (the harness runs the guest behind the lossy relay, S9-SPEC Q30)
         9 => u64::from(crate::dtb::boot_arg_present("net=lossy")),

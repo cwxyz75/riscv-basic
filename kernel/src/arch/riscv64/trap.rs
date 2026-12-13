@@ -525,7 +525,8 @@ fn enter_trap_path(frame: &TrapFrame) -> u16 {
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
     // (a trap runs with interrupts off from entry to return, except where a thread sleeps inside it: the latency
     // trace closes the span at every context switch, so only the stretches really spent with interrupts off count)
-    let span = crate::latency::off_begin(true);
+    // (a fault taken where interrupts were off already (SPIE clear) begins none: the span under way goes on)
+    let span = crate::latency::off_begin(frame.sstatus & (1 << 5) != 0);
     // (LA1: the trap's id in the lock census, set first, before anything takes a lock: a system call's is its number, read from the frame; the tag of the
     // code the trap interrupted is put back before the return, so an interrupt over kernel code counts as the interrupt and leaves that path's tag as it was)
     let interrupted = enter_trap_path(frame);
