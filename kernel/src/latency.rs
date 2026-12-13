@@ -1,15 +1,14 @@
 //! The latency trace (slice B, SCHED-SMP-SPEC 3.12 and 6.1, task 2): with the `latency-trace` feature the kernel
 //! records, per hart, the **longest interrupts-off span and where it began**, and, per syscall number, the calls and their time. Without the feature
-//! every function here is empty and inlined away, so the hot paths cost nothing. (The big kernel lock's holds and waits, which it also recorded,
-//! have been none since ODL1; its columns read 0.)
+//! every function here is empty and inlined away, so the hot paths cost nothing.
 //!
 //! Per syscall the trace also keeps the **total time** from the call's entry to its return (`SYS_TOTAL`, KSC1, T252's M1), measured inside `syscall()`
-//! (the trap's entry section and its exit tail are outside it, and outside the attribution). A call that blocks counts the time it slept. The call
-//! number goes with the thread when it is switched out (`park_call`) and is restored when it is switched back in, on whichever hart that is
-//! (`resume_call`, SFU2). The accounting itself is `kcore::latrace`, tested on the host.
+//! (the trap's entry section and its exit tail are outside it). A call that blocks counts the time it slept. The accounting itself is
+//! `kcore::latrace`, tested on the host.
 //!
 //! Interrupts-off spans are measured at `irq::off` (the kernel's critical section) and
-//! around every trap; the site is the caller's `Location`. The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
+//! around every trap, and a window in a long call (`irq::window`) ends one and begins the next, so a span is the longest stretch with no preemption
+//! point; the site is the caller's `Location`. The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
 
 #![allow(dead_code)]
 
@@ -19,7 +18,7 @@ use core::panic::Location;
 mod on {
     use super::*;
     use crate::percpu::Table;
-    use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
 
     pub const SYSCALLS: usize = 128;
 
@@ -32,22 +31,15 @@ mod on {
         Table::new(AtomicPtr::new(core::ptr::null_mut()), || {
             AtomicPtr::new(core::ptr::null_mut())
         });
-    /// The syscall the hart is serving (0: none).
-    static CURRENT: Table<AtomicU32> = Table::new(AtomicU32::new(0), || AtomicU32::new(0));
 
     /// Size the per-hart tables (OD279).
     pub fn size_for(harts: usize) {
         OFF_MAX.init(harts);
         OFF_START.init(harts);
         OFF_SITE.init(harts);
-        CURRENT.init(harts);
     }
-    /// The per-syscall tables: holds and waits of the big lock, calls that returned and the time they took from entry to return (KSC1); `kcore::latrace`.
+    /// The per-syscall tables: calls that returned and the time they took from entry to return (KSC1); `kcore::latrace`.
     static TRACE: kcore::latrace::SyscallTrace<SYSCALLS> = kcore::latrace::SyscallTrace::new();
-
-    fn current() -> &'static AtomicU32 {
-        CURRENT.get(hart())
-    }
 
     fn hart() -> usize {
         crate::percpu::this().index.load(Relaxed)
@@ -92,17 +84,6 @@ mod on {
         record(h, OFF_START.get(h).swap(0, Relaxed), Location::caller());
     }
 
-    /// The thread is switched out (after the big lock is let go, so the section that ended in the switch is the call's): the call it serves goes with it (0:
-    /// none), and this hart serves none until the next thread says. SFU2.
-    pub fn park_call() -> u32 {
-        kcore::latrace::park(current())
-    }
-
-    /// The thread is switched back in, on this hart (before it takes the lock again: the wait is the call's): it serves the call it parked.
-    pub fn resume_call(parked: u32) {
-        kcore::latrace::resume(current(), parked);
-    }
-
     /// Interrupts are about to be turned on by something other than the end of a critical section (the idle loop,
     /// the return to user mode): the open span ends here.
     #[track_caller]
@@ -116,26 +97,17 @@ mod on {
         OFF_START.get(hart()).store(crate::timer::now(), Relaxed);
     }
 
-    pub fn set_syscall(n: usize) {
-        TRACE.begin(current(), n);
-    }
-
-    pub fn clear_syscall() {
-        CURRENT.get(hart()).store(0, Relaxed);
-    }
-
-    /// A syscall `n` begins: the attribution on this hart and the time to hand back to `syscall_end` (kept by the call itself, on its own stack, so a
-    /// thread moved to another hart meanwhile still reports its own time).
+    /// A syscall begins: the time to hand back to `syscall_end` (kept by the call itself, on its own stack, so a thread moved to another hart meanwhile
+    /// still reports its own time).
     #[inline(always)]
-    pub fn syscall_begin(n: usize) -> u64 {
-        set_syscall(n);
+    pub fn syscall_begin() -> u64 {
         crate::timer::now()
     }
 
-    /// The syscall `n` that began at `began` returns: its total time is recorded, and the attribution ends.
+    /// The syscall `n` that began at `began` returns: its total time is recorded.
     #[inline(always)]
     pub fn syscall_end(n: usize, began: u64) {
-        TRACE.end(current(), n, began, crate::timer::now());
+        TRACE.end(n, began, crate::timer::now());
     }
 
     /// The longest interrupts-off span of any hart since the last `reset`: cycles and where it began.
@@ -163,29 +135,20 @@ mod on {
         hart()
     }
 
-    /// The window of a test: say the longest big-lock hold and the longest interrupts-off span so far (with where the span ended: a trap
-    /// runs with interrupts off from entry to return unless a switch splits it, so it is the whole call when nothing else wants the hart; the
-    /// hold is what the chunking of T207 bounds, X4), return the hold, and start again.
+    /// The window of a test: say the longest interrupts-off span since the last one (with where the span ended), return it, and start again. A trap
+    /// runs with interrupts off from entry to return unless a switch or a window splits it, so this is what the chunking of a long call bounds
+    /// (SCHED-SMP-SPEC 3.12 B1, X4).
     pub fn take_window() -> u64 {
         use core::fmt::Write;
         let (m, site) = irq_off_max();
-        let hold = (0..SYSCALLS)
-            .map(|n| TRACE.take_hold_max(n))
-            .max()
-            .unwrap_or(0);
         let _ = writeln!(
             crate::console::Console,
-            "latency: window: big-lock hold max {} ns; interrupts-off max {} ns ending at {}",
-            hold * 100,
+            "latency: window: interrupts-off max {} ns ending at {}",
             m * 100,
-            site.map_or(alloc::string::String::from("?"), |s| alloc::format!(
-                "{}:{}",
-                s.file(),
-                s.line()
-            ))
+            site_text(site)
         );
         reset();
-        hold
+        m
     }
 
     pub fn reset() {
@@ -220,18 +183,13 @@ mod on {
         let f = TRACE.figures(n);
         let _ = writeln!(
             crate::console::Console,
-            "latency: bkl hold syscall {n}: max {} ns, {} holds, total {} us; wait max {} ns, total {} us; {} calls, {} us in all",
-            f.hold_max * 100,
-            f.holds,
-            f.hold_total / 10,
-            f.wait_max * 100,
-            f.wait_total / 10,
+            "latency: syscall {n}: {} calls, {} us in all",
             f.calls,
             f.sys_total / 10
         );
     }
 
-    /// Print the summary (the end of a run): the interrupts-off maximum, and the busiest and longest BKL holds.
+    /// Print the summary (the end of a run): the interrupts-off maximum, and the calls with the most time.
     pub fn report() {
         use core::fmt::Write;
         let (m, site) = irq_off_max();
@@ -241,13 +199,13 @@ mod on {
             m * 100,
             site_text(site)
         );
-        let mut worst: alloc::vec::Vec<(u64, usize)> = (0..SYSCALLS)
-            .map(|n| (TRACE.figures(n).hold_max, n))
+        let mut most: alloc::vec::Vec<(u64, usize)> = (0..SYSCALLS)
+            .map(|n| (TRACE.figures(n).sys_total, n))
             .filter(|(v, _)| *v > 0)
             .collect();
-        worst.sort_unstable_by(|a, b| b.cmp(a));
+        most.sort_unstable_by(|a, b| b.cmp(a));
         bench_lines(m);
-        for (_, n) in worst.into_iter().take(10) {
+        for (_, n) in most.into_iter().take(10) {
             syscall_line(n);
         }
     }
@@ -270,19 +228,9 @@ mod off {
     #[inline(always)]
     pub fn switch_in() {}
     #[inline(always)]
-    pub fn park_call() -> u32 {
-        0
-    }
-    #[inline(always)]
-    pub fn resume_call(_parked: u32) {}
-    #[inline(always)]
     pub fn interrupts_on() {}
     #[inline(always)]
-    pub fn set_syscall(_n: usize) {}
-    #[inline(always)]
-    pub fn clear_syscall() {}
-    #[inline(always)]
-    pub fn syscall_begin(_n: usize) -> u64 {
+    pub fn syscall_begin() -> u64 {
         0
     }
     #[inline(always)]

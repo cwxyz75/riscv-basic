@@ -1512,7 +1512,7 @@ def run_with(kernel, extra, fixtures):
         GUEST_MONITOR[0] = None
     text = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
     # (the kernel's `##` lines, and `devmgr`'s, which reach the console behind the kernel's `user: ` prefix: DEVMGR_PCI)
-    return [l for l in text.split("\n") if l.startswith("##") or l.startswith("user: ## devmgr: ")], status, timed_out, text
+    return [l for l in text.split("\n") if l.startswith("##") or l.startswith("user: ## devmgr: ") or l.startswith("latency: window:")], status, timed_out, text
 
 
 def parse(lines):
@@ -1551,6 +1551,8 @@ def parse(lines):
             pass  # (T243: the scheduler report a failing test asks for with `debug_stat(132)`; it stays in the serial log)
         elif SLOW.match(line):
             pass  # (T287: printed as a note when the boot passes, below; it stays in the serial log)
+        elif line.startswith("latency: window:"):
+            pass  # (counted by `problems`)
         else:
             bad.append(line)
     return boot, tests, done, panics, bad
@@ -1619,6 +1621,12 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append("the end-of-range tests ran outside the end-of-range boot")
     if KPART == "rest" and any(n in BIG_SECOND_HALF for n, _, _ in tests):
         found.append(f"the first half of the 4 GiB boot ran a test of the second: {[n for n, _, _ in tests if n in BIG_SECOND_HALF]}")
+    # (the 4 GiB latency test asserts on a figure only the `latency-trace` kernel has: it must have printed its window at the start and after each of its
+    # four operations, or the bound was checked against 0)
+    latency_test = "a_two_gib_vmo_committed_whole_stays_within_the_latency_bound"
+    if (KPART == "rest" and os.environ.get("OS_RAM") == "4G" and any(n == latency_test and ok for n, ok, _ in tests)
+            and sum(l.startswith("latency: window:") for l in lines) < 5):
+        found.append("the 4 GiB boot printed fewer than 5 `latency: window:` lines: the latency bound was not measured")
     if KPART == "threads" and any(n in SUITE_TESTS and n not in BIG_SECOND_HALF and n != SWAP_PREREQ for n, _, _ in tests):
         found.append(f"the second half of the 4 GiB boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in BIG_SECOND_HALF and n != SWAP_PREREQ]}")
     if KPART == "noswap" and any(n in SWAP_HEAVY + LIFECYCLE_HEAVY for n, _, _ in tests):

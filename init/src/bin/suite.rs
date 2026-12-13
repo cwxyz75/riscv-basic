@@ -13298,13 +13298,14 @@ fn vmo_closed_while_mapped_keeps_its_pages() -> Outcome {
 }
 
 /// T207 PR 4 (B1): at 4 GiB of RAM, a 2 GiB VMO is committed whole (in slices), mapped and touched, unmapped, decommitted,
-/// committed again, and last held by a process that is killed. Each operation is chunked, so no big-lock hold grows past 20 ms (B1's smoke
-/// bound, applied to the hold), which a kernel built with `latency-trace` reports (`debug_stat` 14, in 100 ns, and starts its window
-/// again; interrupts stay off through a call that nothing else wants the hart for, so the hold is what chunking bounds). Without 3 GiB of RAM it does nothing (the machine cannot hold the VMO).
+/// committed again, and last held by a process that is killed. Each operation is chunked, so no interrupts-off span grows past 20 ms
+/// (SCHED-SMP-SPEC 3.12, B1's smoke bound): a call's trap runs with interrupts off, and only a switch or a window between two chunks
+/// (`irq::window`) ends a span. A kernel built with `latency-trace` reports it (`debug_stat` 14, in 100 ns, and starts its window again; 0 on any
+/// other kernel). Without 3 GiB of RAM it does nothing (the machine cannot hold the VMO).
 fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     const GIB2: u64 = 2 << 30;
-    // (slices of 64 pages, not `MAX_COMMIT_PAGES`: a commit zeroes its pages with the big lock held, and 1024 of them is the milliseconds B1 names as its
-    // known worst case; this test is about what T207 chunked)
+    // (slices of 64 pages, not `MAX_COMMIT_PAGES`: a commit of 1024 pages is the milliseconds B1 names as its known worst case; this test is about
+    // what T207 chunked)
     const SLICE: u64 = 64 * 4096;
     if sys::debug_stat(102) * 4096 < 3 << 30 {
         return Ok(());
@@ -13315,7 +13316,7 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
         let at = sys::debug_stat(14); // (the window ends here: the log says where its longest span began)
         ensure!(
             at == 0 || at * 100 <= bound_ns,
-            "the longest big-lock hold after {what} is {} us (the boot's span was {} us)",
+            "the longest interrupts-off span after {what} is {} us (the boot's span was {} us)",
             at / 10,
             at_start / 10
         );
