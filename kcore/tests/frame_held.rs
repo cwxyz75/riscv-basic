@@ -1,11 +1,11 @@
-//! J6 L1 (T349): the frames no owner holds but a mapping or a pin does. A VMO that lets go of a frame while a space that maps it is not unmapped (a
+//! J6 L1 (T349): the frames no owner holds but a mapping does. A VMO that lets go of a frame while a space that maps it is not unmapped (a
 //! process on its way out: its space is its teardown's) leaves the frame to that mapping, and the frame ledger counts it as such: the mappings of every
 //! space are noted (`FrameDb::note_mapping`), then each frame is asked whether they are all it has (`FrameDb::take_held`).
 mod common;
 use common::FakeMem;
-use kcore::aspace::{Access, AddressSpace, Vmos};
+use kcore::aspace::{Access, AddressSpace, ChildMode, Vmos};
 use kcore::frame::FrameDb;
-use kcore::job::Jobs;
+use kcore::job::{JobId, Jobs};
 use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
 
@@ -72,17 +72,57 @@ fn a_frame_its_vmo_let_go_of_is_held_by_the_mappings_that_remain() {
         0,
         "a frame another space maps too is not this one's alone, and a's own third page is the leak's"
     );
-    assert_eq!(mm.db.held_by_pins(), 0);
 
-    // a pin keeps a frame its mappings have let go of
+    // a pin beside the mappings
     mm.db.pin(frames[0]).unwrap();
     assert_eq!(held(&mm, &[&a, &b]), 2, "a pin beside the mappings");
     let _ = a.destroy_user_chunk(&mut mm, &mut vmos, &mut jobs, 16);
     let _ = b.destroy_user_chunk(&mut mm, &mut vmos, &mut jobs, 16);
     assert_eq!(held(&mm, &[&a, &b]), 0);
-    assert_eq!(mm.db.held_by_pins(), 1, "the pinned frame, and no other");
     mm.db.unpin(frames[0]).unwrap();
-    assert_eq!(mm.db.held_by_pins(), 0);
+}
+
+/// A merge of a hidden node, while a copy's invalidation is pending, leaves the node the frame a stale mapping still names: freed under it, the frame
+/// would be the mapping's alone, and the walk that takes the mapping away would free it before its shootdown (T349, TLB2).
+#[test]
+fn a_merge_keeps_a_frame_a_stale_mapping_still_names() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 300),
+        mem: FakeMem::default(),
+    };
+    let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
+    let mut stale = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let src = vmos.create(&mut jobs, 4);
+    vmos.write(&mut mm, &mut jobs, src, 0, &[1]).unwrap();
+    vmos.reserve_n(2).unwrap();
+    let child = vmos
+        .child_prepare_as(&mut jobs, src, 0, 4, JobId::ROOT, ChildMode::Snapshot, true)
+        .unwrap();
+    vmos.child_attach(&mut jobs, child, src, 0, 4, ChildMode::Snapshot);
+    stale.map_region(&mut vmos, BASE, 4, src, 0, rw()).unwrap();
+    stale
+        .handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read)
+        .unwrap();
+    let shared = stale.table().translate(&mm, BASE).unwrap().pfn;
+    // the write copies the page for `src`; `stale` is not synced
+    vmos.write(&mut mm, &mut jobs, src, 0, &[2]).unwrap();
+    assert!(
+        vmos.copy_log_len() > 0,
+        "the copy's invalidation is pending"
+    );
+    vmos.release(&mut mm, &mut jobs, child).unwrap();
+    assert_eq!(
+        mm.db.refs(shared),
+        Some(2),
+        "the node keeps the frame the stale mapping names"
+    );
+    assert_eq!(stale.unmap_vmo_pages(&mut mm, src, 0, 4), 1);
+    assert_eq!(mm.db.refs(shared), Some(1), "the node's alone");
+    stale
+        .unmap_region(&mut mm, &mut vmos, &mut jobs, BASE)
+        .unwrap();
+    vmos.release(&mut mm, &mut jobs, src).unwrap();
+    assert_eq!(mm.db.refs(shared), None, "the node goes with its child");
 }
 
 #[test]

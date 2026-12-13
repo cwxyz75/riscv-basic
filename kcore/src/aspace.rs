@@ -5037,6 +5037,18 @@ impl Vmos {
     ) -> bool {
         let q = pg.checked_sub(off_c).filter(|&q| q < c_inherit);
         let mut transferred = false;
+        // (T349, TLB2: a frame that would go back while a mapping still names it, a copy of the page whose invalidation is pending, stays the node's: the
+        // mapping would be all it had, and the walk that takes the mapping away would free it before its shootdown. The merge stops; the node goes with
+        // its child)
+        if let Entry::Frame(pfn) = entry {
+            let dropped = q.is_none_or(|q| {
+                self.vmo(c)
+                    .is_some_and(|cv| cv.committed.entry(q) != Entry::None)
+            });
+            if dropped && self.copies_pending() && mm.db.refs(pfn).is_some_and(|n| n > 1) {
+                return false;
+            }
+        }
         // (a frame the child cannot see goes back; the charge stays where it was: nobody was charged for the hidden node's pages but their owners. A swap slot
         // that goes the same way goes back to its area (T324))
         let drop_frame = |mm: &mut Mm<M>, jobs: &mut dyn JobsAt| match entry {

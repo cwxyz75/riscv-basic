@@ -12671,8 +12671,26 @@ fn kill_a_spinning_child() -> Outcome {
 /// T349, J6 L1: a VMO lets go of frames that a process on its way out still maps (the process is out of the table, so the decommit's walk leaves
 /// its space to its teardown), and the frame ledger finds them held by those mappings, not without an owner. The child maps a large VMO and writes
 /// every page; once it is killed its top pages are decommitted one at a time with the ledger audited after each, while the teardown, which unmaps
-/// from the lowest address up, is still at the pages below.
+/// from the lowest address up, is still at the pages below. Whether a decommit meets the teardown is the machine's timing, so the round is made again
+/// until an audit has found such a frame (`debug_stat` 383); with one hart it may never, and the test says so.
 fn a_decommit_under_a_dying_mapper_keeps_the_books() -> Outcome {
+    let seen = sys::debug_stat(383);
+    for _ in 0..10 {
+        decommit_under_a_dying_mapper()?;
+        if sys::debug_stat(383) != seen {
+            return Ok(());
+        }
+    }
+    ensure!(
+        job_use(root_job()?, R::Processors)?.0 == 1,
+        "ten rounds never met a teardown with a decommitted page still mapped: the test shows nothing"
+    );
+    println!("dying mapper: not met on one hart");
+    Ok(())
+}
+
+/// One round of [`a_decommit_under_a_dying_mapper_keeps_the_books`].
+fn decommit_under_a_dying_mapper() -> Outcome {
     const PAGES: u64 = 8192;
     const TOP: u64 = 128;
     let v = ok(sys::vmo_create(PAGES), "the VMO")?.a1 as u64;

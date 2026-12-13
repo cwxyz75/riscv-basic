@@ -858,6 +858,8 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         358 => QUIET_FUTEX_SLEEPS.load(Ordering::Relaxed),
         // (IPF3) the `SHARED` futex waits that slept on the quiet path and the `SHARED` quiet wakes that woke someone, since boot, over every hart (every build)
         381 | 382 => quiet_shared(which == 382),
+        // (T349) the frames the ledger's audits have found held by dying mappings alone since boot (every build)
+        383 => crate::ledger::held_seen(),
         // (TTB3) the entries of `suspend_blocks` that found the thread's stop flag set (the positive control of 357)
         359 => super::lifecycle::SUSPEND_BLOCKS_FLAGGED.load(Ordering::Relaxed),
         // (ODV1) the device worker: 360 items newly queued, 361 items run, 362 completion waits made by `iodomain_create`, 363 one while its queue is not empty or an item runs

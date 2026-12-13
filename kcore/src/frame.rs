@@ -148,8 +148,9 @@ impl Record {
             .is_ok()
     }
 
-    /// One mapping of the frame seen by the frame ledger's audit (saturating: a saturated count is below the references of any frame that has an
-    /// owner besides that many mappings, so such a frame is never taken for one with none).
+    /// One mapping of the frame seen by the frame ledger's audit. Saturating at 32,767: a saturated count is below the references of a frame that has an
+    /// owner besides its mappings, so such a frame is never taken for one with none; a frame with none and more mappings than that is not counted, and the
+    /// audit reports it as a frame with no owner.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: not saturated, so one more note fits
     fn note_mapping(&self) {
         let w = self.run.load(Ordering::Relaxed);
@@ -812,16 +813,6 @@ impl FrameDb {
     /// references than mappings and pins, and is not one.
     pub fn take_held(&self, pfn: Pfn) -> bool {
         self.record(pfn).is_ok_and(Record::take_mappings)
-    }
-
-    /// The frames **pins alone** hold (every reference is a pin's: a copy under way on a page its VMO has since let go of). A walk of every record.
-    /// A frame a mapping also holds is [`FrameDb::take_held`]'s.
-    pub fn held_by_pins(&self) -> u64 {
-        self.records
-            .get()
-            .iter()
-            .filter(|r| r.pins() != 0 && r.refs() == r.pins())
-            .count() as u64
     }
 
     /// The reference count of an allocated frame (`None` if free or unmanaged).
