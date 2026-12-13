@@ -1187,7 +1187,11 @@ pub(crate) fn suspend_blocks() {
         let Some(p) = thread::own_part() else {
             return;
         };
-        if !p.stop_owed() || killed_now().is_some() {
+        if !p.stop_owed() {
+            return;
+        }
+        if killed_now().is_some() {
+            leave_held(p);
             return;
         }
         debug_assert!(
@@ -1209,6 +1213,22 @@ pub(crate) fn suspend_blocks() {
             u64::MAX,
         );
     }
+}
+
+/// A killed thread goes on from its wait to its end and writes its call's reply on the way: one that was held there is stopped no longer, and SUSPENDED
+/// falls first, in its own hold, so that no `thread_read_state` reads a frame being written.
+#[inline(never)]
+fn leave_held(p: &ksys::part::UserPart) {
+    irq::off(|| {
+        let mut g = p.lock();
+        let obj = g.obj;
+        if g.suspend_mut().is_some_and(|s| s.abandon_held()) {
+            if let Some(obj) = obj {
+                let _ =
+                    super::wake::with_irq_view(|v| ipc::hot::thread_set_suspended(v, obj, false));
+            }
+        }
+    });
 }
 
 /// The thread records its stop inside its call and raises SUSPENDED, in one hold of its own `THREAD`. False: it does not stop here (it goes on).

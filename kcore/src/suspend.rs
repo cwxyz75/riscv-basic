@@ -126,6 +126,16 @@ impl Suspend {
         raise
     }
 
+    /// A thread held in its call was killed: it goes on to its end, writing its call's reply on the way, so it is stopped no longer. Returns whether
+    /// SUSPENDED falls.
+    pub fn abandon_held(&mut self) -> bool {
+        if !self.held {
+            return false;
+        }
+        self.held = false;
+        core::mem::take(&mut self.stopped)
+    }
+
     /// The thread reached the return to user mode.
     pub fn return_to_user(&mut self) -> AtReturn {
         if !self.active() {

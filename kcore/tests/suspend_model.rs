@@ -215,6 +215,18 @@ fn run(seed: u64, rule: Rule) -> Result<(), String> {
             6 => {
                 // killed where it is: it leaves without a resume
                 if rng.below(16) == 0 {
+                    // (held in its call it lowers SUSPENDED before it goes on, writing its reply)
+                    if m.at == Where::Held {
+                        if m.s.abandon_held() {
+                            m.signal = false;
+                        }
+                        m.at = Where::InCall;
+                        if m.signal || m.s.stopped() {
+                            return Err(format!(
+                                "{ctx}: a killed thread runs on with SUSPENDED up"
+                            ));
+                        }
+                    }
                     m.killed = true;
                 }
             }

@@ -1439,7 +1439,8 @@ fn install_mark(
 }
 
 /// One round of covering the install's processes, the next one when the last is done (a process's channel is stored in the hold of its `PROC` that puts
-/// the last rooms on). False when there is none left. On `Err` the caller undoes the install ([`install_refuse`]).
+/// the last rooms on). False when there is none left: for a process's channel that is the round that stored it, after which nothing may refuse the
+/// install. On `Err` the caller undoes the install ([`install_refuse`]).
 pub fn install_step(
     us: &mut impl AsProcCx,
     jobs: &mut dyn JobsAt,
@@ -1489,7 +1490,8 @@ pub fn install_step(
         settle_pieces(us, jobs, pid, &mut install.rounds.pieces);
         install.rounds.at = None;
     }
-    Ok(true)
+    // (a process's channel is stored by its last round: the install is made and nothing is left that may refuse it, so this is the last step)
+    Ok(!(done && install.serves.is_ok()))
 }
 
 /// Every process is covered: a job's channel is stored in its object and the mark cleared. The caller's handle. On `Err` the caller undoes the install.

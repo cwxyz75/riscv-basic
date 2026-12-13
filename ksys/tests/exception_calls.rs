@@ -1249,3 +1249,24 @@ fn a_job_install_that_replaces_a_closed_channel_survives_the_reap() {
     exception::install_commit(&mut w.us, &mut w.jobs, &mut install).unwrap();
     assert!(w.jobs.heads().has_channel(w.child));
 }
+
+/// OLF4: a process's channel is stored by the install's last round, and that round says so (false): no step follows it at which a caller could give the
+/// install up with the channel already in place.
+#[test]
+fn a_process_install_stores_its_channel_in_its_last_step() {
+    let mut w = world();
+    let mut install =
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Process(w.ph)).unwrap();
+    loop {
+        let more = exception::install_step(&mut w.us, &mut w.jobs, &mut install).unwrap();
+        let stored = w.us.shared.procs.get(&2).unwrap().has_exc_channel();
+        assert_eq!(
+            stored, !more,
+            "stored exactly by the step that says it is the last"
+        );
+        if !more {
+            break;
+        }
+    }
+    exception::install_commit(&mut w.us, &mut w.jobs, &mut install).unwrap();
+}
