@@ -531,13 +531,14 @@ fn noise_pager() -> Outcome {
     Ok(())
 }
 
+/// The device id of the noise's domain: a bus with no device on it (a domain and its vector need none; past [`SHORT_DID`]'s). **Never a device of
+/// the machine:** a destroyed domain leaves its id quarantined for the rest of the boot, its refused accesses unreported (IOMMU-SPEC 6.3), and
+/// a test that runs later may need a function no domain has had (`iommu_is_on_and_denies_by_default`).
+const NOISE_DID: u64 = 0xa00;
+
 /// (e) A device domain and a granted vector are closed (IOMMU-SPEC 6.3 step 1 on the destroyer's path).
 fn noise_device(res: u64) -> Outcome {
-    let sup = ok(
-        sys::iodomain_create(res, IOMMU_TEST_DID, 0),
-        "iodomain_create",
-    )?
-    .a1 as u64;
+    let sup = ok(sys::iodomain_create(res, NOISE_DID, 0), "iodomain_create")?.a1 as u64;
     let gv = sys::iodomain_grant_vector(sup, 0);
     if gv.status == 0 {
         sys::handle_close(gv.a1 as u64);
@@ -648,17 +649,11 @@ fn noise_rounds(device: Option<u64>) {
 }
 
 extern "C" fn noise_main(_arg: usize) -> ! {
-    match pci_disks_present() {
-        Ok(true) => {
-            let _ = with_test_function(|res, _, _| {
-                noise_rounds(Some(res));
-                Ok(())
-            });
-        }
-        _ => {
-            println!("census_noise: no device-domain test function on this machine: its device noise is skipped");
-            noise_rounds(None);
-        }
+    let res = rt::roots::resource();
+    let res = (st(res) == Some(S::Ok)).then_some(res.a1 as u64);
+    noise_rounds(res);
+    if let Some(res) = res {
+        sys::handle_close(res);
     }
     sys::thread_exit(0)
 }
@@ -666,7 +661,7 @@ extern "C" fn noise_main(_arg: usize) -> ! {
 /// ORG5 section 3: the shared noise of the "takes no global lock" tests. A thread of this process makes rounds of the work that lands on whichever call is current:
 /// (a) the kill of a process whose thread loops `thread_yield`; (b) a register write to a suspended thread, then its resume; (c) first uses of the FP and vector units in
 /// processes that migrate between harts; (d) the close of a pager and its channel under a thread waiting for one of its pages; (e) the close of a device domain and a granted
-/// vector (only where the machine has the test function); (f) a thread suspended while it blocks in `object_wait`, `port_wait_many` and `channel_call`, its wait signalled, then
+/// vector (of a device id with no device, [`NOISE_DID`]); (f) a thread suspended while it blocks in `object_wait`, `port_wait_many` and `channel_call`, its wait signalled, then
 /// resumed; (g) copies into a buffer mapped in two processes. A test starts it inside its measured window and drops it (or calls `finished`) after; at most
 /// [`NOISE_MAX_ROUNDS`] rounds. It does nothing in the measuring thread.
 struct Noise {
@@ -12670,6 +12665,49 @@ fn kill_a_spinning_child() -> Outcome {
         Some(S::BadState),
         "kill it again"
     );
+    Ok(())
+}
+
+/// T349, J6 L1: a VMO lets go of frames that a process on its way out still maps (the process is out of the table, so the decommit's walk leaves
+/// its space to its teardown), and the frame ledger finds them held by those mappings, not without an owner. The child maps a large VMO and writes
+/// every page; once it is killed its top pages are decommitted one at a time with the ledger audited after each, while the teardown, which unmaps
+/// from the lowest address up, is still at the pages below.
+fn a_decommit_under_a_dying_mapper_keeps_the_books() -> Outcome {
+    const PAGES: u64 = 8192;
+    const TOP: u64 = 128;
+    let v = ok(sys::vmo_create(PAGES), "the VMO")?.a1 as u64;
+    let (p, ch) = launch(170)?;
+    let d = ok(
+        sys::handle_duplicate(v, Rights::SAME.0),
+        "duplicate the VMO",
+    )?
+    .a1 as u64;
+    let size = PAGES.to_le_bytes();
+    ensure_eq!(
+        st(sys::channel_write(ch, size.as_ptr(), 8, &d, 1)),
+        Some(S::Ok),
+        "send the child its VMO"
+    );
+    ok(
+        sys::object_wait(ch, sig::READABLE, sys::clock_get() + SLOW_MS),
+        "the child has mapped and written every page",
+    )?;
+    ensure_eq!(st(sys::process_kill(p, 9)), Some(S::Ok), "kill it");
+    for i in 0..TOP {
+        let at = (PAGES - TOP + i) * 4096;
+        ensure_eq!(
+            st(sys::vmo_decommit(v, at, 4096)),
+            Some(S::Ok),
+            "decommit a page of the dying child's"
+        );
+        let a = sys::debug_stat(230);
+        ensure_eq!(a, 0, "the frame ledger while the child is torn down");
+    }
+    wait_ended(p, SLOW_MS)?;
+    for h in [p, ch, v] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(sys::debug_stat(230), 0, "the frame ledger at rest");
     Ok(())
 }
 
@@ -24693,15 +24731,15 @@ extern "C" fn pl_worker(port: usize) -> ! {
 /// The packets [`pl_drainer`] 0 and 1 took.
 static PL_BY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
-/// Worker `arg >> 32` of the port in the low half: take packets until a [`PL_QUIT`], counting them.
-extern "C" fn pl_drainer(arg: usize) -> ! {
+/// The port of [`pl_drainer`]'s workers. (A handle is 64 bits, so no thread argument holds one and a worker's number.)
+static PL_PORT: AtomicU64 = AtomicU64::new(0);
+
+/// Worker `w` of the port [`PL_PORT`]: take packets until a [`PL_QUIT`], counting them.
+extern "C" fn pl_drainer(w: usize) -> ! {
+    let port = PL_PORT.load(Ordering::SeqCst);
     let mut pk = [rt::PortPacket::default(); 1];
     loop {
-        let r = sys::port_wait_many(
-            arg as u64 & 0xffff_ffff,
-            &mut pk,
-            sys::clock_get() + SLOW_MS,
-        );
+        let r = sys::port_wait_many(port, &mut pk, sys::clock_get() + SLOW_MS);
         if r.status != 0 || pk[0].key == PL_QUIT {
             break;
         }
@@ -24710,7 +24748,7 @@ extern "C" fn pl_drainer(arg: usize) -> ! {
         while sys::clock_get() < end {
             core::hint::spin_loop();
         }
-        if let Some(n) = PL_BY.get(arg >> 32) {
+        if let Some(n) = PL_BY.get(w) {
             n.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -24726,9 +24764,10 @@ fn pl_returning_worker() -> Outcome {
     for _ in 0..20 {
         ok(sys::port_queue(port, PL_TIMED, [0; 4]), "port_queue")?;
     }
-    let first = new_thread(pl_drainer, port as usize)?;
+    PL_PORT.store(port, Ordering::SeqCst);
+    let first = new_thread(pl_drainer, 0)?;
     pl_until_sum(20)?;
-    let second = new_thread(pl_drainer, port as usize | 1 << 32)?;
+    let second = new_thread(pl_drainer, 1)?;
     nap_ticks(30); // both are at the port, the first the earlier
     for _ in 0..20 {
         ok(sys::port_queue(port, PL_TIMED, [0; 4]), "port_queue")?;
@@ -53033,6 +53072,10 @@ pub fn app_main() -> i32 {
         ("child_faults_are_contained", child_faults_are_contained),
         ("parent_and_child_talk", parent_and_child_talk),
         ("kill_a_spinning_child", kill_a_spinning_child),
+        (
+            "a_decommit_under_a_dying_mapper_keeps_the_books",
+            a_decommit_under_a_dying_mapper_keeps_the_books,
+        ),
         (
             "unrelated_families_do_not_contend",
             unrelated_families_do_not_contend,

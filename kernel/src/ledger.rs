@@ -25,7 +25,9 @@
 //! are taken (`ksys::iodomain::io_frames`), and the one move the locks do not cover, frames between the leaf and a hart's frame cache (a
 //! flush, a refill or a drain, whose cache length is mirrored after `PALLOC` is released), is waited out (`kmem::cache_flushes`):
 //!
-//! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`. `kstack` is the stack pages of the
+//! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + held + baseline`. `held` is
+//!   the frames no owner holds but a mapping or a pin does (`read_held`): a VMO that lets go of a frame (a decommit, a shrink, its last reference) while
+//!   a process on its way out still maps it leaves the frame to that mapping until the teardown reaches it (T349). `kstack` is the stack pages of the
 //!   slots that hold frames (T303: a trimmed slot holds none; a trim keeps its frames in hand, counted, until it frees them under `KPT` and
 //!   `FRAME`, which this reading holds).
 //! * **L2, no frame without a payer**: `pages_used == charged + dma`.
@@ -54,6 +56,7 @@ use crate::kmem::{self, DirectMap};
 use crate::user;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use kcore::aspace::VmoTotals;
+use kcore::frame::FrameDb;
 use kcore::job::{JobId, Resource};
 use kcore::pagetable::PageTable;
 
@@ -68,6 +71,8 @@ pub struct Terms {
     pub kstack: u64,
     pub heap: u64,
     pub iommu: u64,
+    /// The frames mappings or pins alone hold (`read_held`).
+    pub held: u64,
     pub pages_used: u64,
     /// The pages the VMOs are charged for (`Vmos::charged_pages`).
     pub charged: u64,
@@ -112,6 +117,7 @@ impl Terms {
         kstack: 0,
         heap: 0,
         iommu: 0,
+        held: 0,
         pages_used: 0,
         charged: 0,
         table_charge: 0,
@@ -280,6 +286,48 @@ fn read_dying(t: &mut Terms) {
     }
 }
 
+/// The frames **no owner holds** (J6 L1): held by the mappings of a space, or by pins, alone. A VMO that lets go of a frame (a decommit, a shrink,
+/// its last reference) while a process on its way out still maps it cannot take that mapping away (the process is out of the table, and its space is
+/// its teardown's), so the frame stays allocated, in no term above, until the teardown reaches the mapping. Every space's user half is walked (the
+/// live processes' and the dying ones'), once to count each frame's mappings and once to see which have no other reference. The memory locks are
+/// held and the other harts stopped.
+#[inline(never)]
+fn read_held(db: &FrameDb) -> u64 {
+    each_user_frame(&mut |pfn| db.note_mapping(pfn));
+    let mut held = 0u64;
+    each_user_frame(&mut |pfn| held = held.saturating_add(u64::from(db.take_held(pfn))));
+    held
+}
+
+/// `f` with every frame a user mapping names, in the live processes' spaces and the dying ones'.
+#[inline(never)]
+fn each_user_frame(f: &mut dyn FnMut(u64)) {
+    let user = |root: u64, f: &mut dyn FnMut(u64)| {
+        PageTable::from_root(root).for_each_user_frame(&DirectMap, f);
+    };
+    if let Some(procs) = user::proc_index() {
+        let pin = klock::kdomain::pin();
+        let mut next = 0u64;
+        while let Some(h) = procs.next_at_or_after(next, &pin) {
+            let last = h.pid() == u64::MAX;
+            next = h.pid().saturating_add(1);
+            // SAFETY: as in `read_processes`: found by this open epoch read section, and the other harts are stopped.
+            let cell = unsafe { h.aspace_arc() };
+            user(cell.root(), f);
+            drop(cell);
+            if last {
+                break;
+            }
+        }
+    }
+    for i in 0..DYING {
+        let root = D_ROOT[i].load(Ordering::Acquire);
+        if D_PID[i].load(Ordering::Acquire) != 0 && root != 0 {
+            user(root, f);
+        }
+    }
+}
+
 /// Read the frame database, the job books, the processes on their way out and the kernel's own table, stacks and heap, under the memory
 /// locks, the kernel table's lock and the heap's lock.
 #[inline(never)]
@@ -344,6 +392,11 @@ fn read_locked(t: &mut Terms, families: &dyn Fn() -> (VmoTotals, i64)) {
     t.in_use = total - free - cached;
     t.free = total - t.in_use;
     t.iommu = ksys::iodomain::io_frames();
+    t.held = read_held(&mm.db);
+    // (the pins alone, a walk of every frame record, only when the books still show frames with no owner)
+    if l1(t) > 0 {
+        t.held = t.held.saturating_add(mm.db.held_by_pins());
+    }
 }
 
 /// Read every term once, with the moves between the leaf and the harts' frame caches checked to have stood still across the reading
@@ -435,7 +488,7 @@ fn backed(t: &Terms) -> u64 {
 /// Frames the terms account for (everything but the baseline).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: sums of frame counts below 2^40
 fn owned(t: &Terms) -> i64 {
-    (t.vmo + t.dma + t.user_tables + t.kernel_tables + t.kstack + t.heap + t.iommu) as i64
+    (t.vmo + t.dma + t.user_tables + t.kernel_tables + t.kstack + t.heap + t.iommu + t.held) as i64
 }
 
 /// The identities of the module comment against one reading: `Ok`, or the number of the one that does not hold.
@@ -531,8 +584,8 @@ fn report_l1(t: &Terms) {
     );
     let _ = writeln!(
         c,
-        "ledger:   kernel stacks {}, heap {}, IOMMU {}",
-        t.kstack, t.heap, t.iommu
+        "ledger:   kernel stacks {}, heap {}, IOMMU {}, held by mappings or pins alone {}",
+        t.kstack, t.heap, t.iommu, t.held
     );
 }
 

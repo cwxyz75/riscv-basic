@@ -882,6 +882,7 @@ pub fn app_main() -> i32 {
         155 => return full_path_rounds(),
         // IPF1: a server that writes `r` and waits in `channel_reply_wait` until it is killed (the suite's `reply_and_wait_of_a_killed_server_stops_waiting`)
         169 => return reply_and_wait_for_ever(),
+        170 => return map_all_and_wait_for_ever(),
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
         // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
         147 => return cloned_signaller(),
@@ -3525,5 +3526,32 @@ fn full_path_rounds() -> i32 {
     rt::sys::channel_write(rt::BOOTSTRAP, b"d".as_ptr(), 1, core::ptr::null(), 0);
     loop {
         rt::sys::object_wait(rt::BOOTSTRAP, 1 << 24, u64::MAX);
+    }
+}
+
+/// Mode 170 (the suite's `a_decommit_under_a_dying_mapper_keeps_the_books`, T349): it is sent a VMO on the bootstrap channel with its size in
+/// pages, maps all of it, writes into every page, says `up`, and waits to be killed. Exits 1 without its VMO and 2 when the map is refused.
+fn map_all_and_wait_for_ever() -> i32 {
+    if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
+        return 1;
+    }
+    let (mut b, mut got) = ([0u8; 8], [0u64; 1]);
+    let r = rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 8, got.as_mut_ptr(), 1);
+    if r.status != 0 || r.a2 != 1 {
+        return 1;
+    }
+    let pages = u64::from_le_bytes(b);
+    let me = rt::sys::process_self().a1 as u64;
+    let m = rt::sys::process_map_anywhere(me, got[0], 0, pages * 4096, 3);
+    if m.status != 0 {
+        return 2;
+    }
+    for p in 0..pages {
+        // SAFETY: the page is inside the read-write mapping of the VMO just made, which this process never unmaps.
+        unsafe { core::ptr::write_volatile((m.a1 as u64 + p * 4096) as *mut u8, 1) };
+    }
+    rt::sys::channel_write(rt::BOOTSTRAP, b"up".as_ptr(), 2, core::ptr::null(), 0);
+    loop {
+        rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::PEER_CLOSED, u64::MAX);
     }
 }

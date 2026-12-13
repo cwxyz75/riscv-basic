@@ -357,6 +357,15 @@ os-models-objects-ptab:
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test ttab_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-publish-relaxed was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-publish-relaxed --test ttab_concurrency --target-dir target/neg-loom
+	# (from `os-models-shuttle-runs`, which met its 10 minutes on IPF3's gate, 10 m 0 s: this job had 6 to spare; TESTING.md, Budgets)
+	# IPF2: the port hook's checks under shuttle; its controls: a wake made under the run-queue lock, a refile that does not look again under PORTQ, and (on the
+	# host) waiters served first come first served
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_hook_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'a wake under the run-queue lock was not caught by port_hook_concurrency' env IPF2_WAKE_UNDER_RQ=1 cargo test -p kcore --release --test port_hook_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-refile-unchecked was not caught by port_hook_concurrency' cargo test -p kcore --release --features fault-port-refile-unchecked --test port_hook_concurrency --target-dir target/neg-shuttle
+	@scripts/neg_control.sh 'first come first served was not caught by port_waiters_model' env IPF2_MODEL_FIFO=1 cargo test -p kcore --release --test port_waiters_model --target-dir target/neg-ipf2
+	@scripts/neg_control.sh 'fault-port-grant-not-held was not caught by port_waiters_model' cargo test -p kcore --release --features fault-port-grant-not-held --test port_waiters_model --target-dir target/neg-ipf2
+	@scripts/neg_control.sh 'fault-port-claim-unmarked was not caught by port_waiters_model' cargo test -p kcore --release --features fault-port-claim-unmarked --test port_waiters_model --target-dir target/neg-ipf2
 
 os-models-objects-inflight:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test inflight_concurrency --target-dir target/loom
@@ -495,14 +504,6 @@ os-models-host-controls:
 
 # The first part of the shuttle runs, with the controls of IOMMU7, OSP2's epoch scheme, OSP5's slot pool and process table and OSP3's handle table (about 4 minutes on CI)
 os-models-shuttle-runs:
-	# IPF2: the port hook's checks under shuttle; its controls: a wake made under the run-queue lock, a refile that does not look again under PORTQ, and (on the
-	# host) waiters served first come first served
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_hook_concurrency --target-dir target/shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'a wake under the run-queue lock was not caught by port_hook_concurrency' env IPF2_WAKE_UNDER_RQ=1 cargo test -p kcore --release --test port_hook_concurrency --target-dir target/shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-refile-unchecked was not caught by port_hook_concurrency' cargo test -p kcore --release --features fault-port-refile-unchecked --test port_hook_concurrency --target-dir target/neg-shuttle
-	@scripts/neg_control.sh 'first come first served was not caught by port_waiters_model' env IPF2_MODEL_FIFO=1 cargo test -p kcore --release --test port_waiters_model --target-dir target/neg-ipf2
-	@scripts/neg_control.sh 'fault-port-grant-not-held was not caught by port_waiters_model' cargo test -p kcore --release --features fault-port-grant-not-held --test port_waiters_model --target-dir target/neg-ipf2
-	@scripts/neg_control.sh 'fault-port-claim-unmarked was not caught by port_waiters_model' cargo test -p kcore --release --features fault-port-claim-unmarked --test port_waiters_model --target-dir target/neg-ipf2
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
 	@scripts/neg_control.sh 'fault-iommu-msi-basic was not caught by iodomain_vectors_model' cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test spin_concurrency --test epoch_concurrency --target-dir target/shuttle

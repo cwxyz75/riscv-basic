@@ -1,0 +1,107 @@
+//! J6 L1 (T349): the frames no owner holds but a mapping or a pin does. A VMO that lets go of a frame while a space that maps it is not unmapped (a
+//! process on its way out: its space is its teardown's) leaves the frame to that mapping, and the frame ledger counts it as such: the mappings of every
+//! space are noted (`FrameDb::note_mapping`), then each frame is asked whether they are all it has (`FrameDb::take_held`).
+mod common;
+use common::FakeMem;
+use kcore::aspace::{Access, AddressSpace, Vmos};
+use kcore::frame::FrameDb;
+use kcore::job::Jobs;
+use kcore::pagetable::{PageTable, Perms};
+use kcore::Mm;
+
+const BASE: u64 = 0x4000_0000;
+
+fn rw() -> Perms {
+    Perms {
+        read: true,
+        write: true,
+        exec: false,
+        user: true,
+    }
+}
+
+/// The ledger's reading over `spaces`: the frames their user mappings and no one else hold.
+fn held(mm: &Mm<FakeMem>, spaces: &[&AddressSpace]) -> u64 {
+    for a in spaces {
+        a.table()
+            .for_each_user_frame(&mm.mem, &mut |p| mm.db.note_mapping(p));
+    }
+    let mut n = 0;
+    for a in spaces {
+        a.table()
+            .for_each_user_frame(&mm.mem, &mut |p| n += u64::from(mm.db.take_held(p)));
+    }
+    n
+}
+
+#[test]
+fn a_frame_its_vmo_let_go_of_is_held_by_the_mappings_that_remain() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 300),
+        mem: FakeMem::default(),
+    };
+    let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let mut b = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let id = vmos.create(&mut jobs, 4);
+    let mut frames = [0; 3];
+    for (space, pages) in [(&mut a, 3u64), (&mut b, 2)] {
+        space.map_region(&mut vmos, BASE, 4, id, 0, rw()).unwrap();
+        for p in 0..pages {
+            let va = BASE + p * 4096;
+            space
+                .handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, va, Access::Write)
+                .unwrap();
+            frames[p as usize] = space.table().translate(&mm, va).unwrap().pfn;
+        }
+    }
+    assert_eq!(held(&mm, &[&a, &b]), 0, "the VMO holds every frame");
+
+    // a reference that nothing shows (a leak) is not explained by the mappings, with the VMO's or without it
+    mm.db.inc(frames[2]).unwrap();
+    // the VMO lets go of the three pages with neither space unmapped
+    vmos.decommit(&mut mm, &mut jobs, id, 0, 4).unwrap();
+    assert_eq!(
+        held(&mm, &[&a, &b]),
+        2,
+        "two frames are the mappings' alone (one mapped twice, counted once); the leaked one is not"
+    );
+    assert_eq!(held(&mm, &[&a, &b]), 2, "a reading leaves no mark behind");
+    assert_eq!(
+        held(&mm, &[&a]),
+        0,
+        "a frame another space maps too is not this one's alone, and a's own third page is the leak's"
+    );
+    assert_eq!(mm.db.held_by_pins(), 0);
+
+    // a pin keeps a frame its mappings have let go of
+    mm.db.pin(frames[0]).unwrap();
+    assert_eq!(held(&mm, &[&a, &b]), 2, "a pin beside the mappings");
+    let _ = a.destroy_user_chunk(&mut mm, &mut vmos, &mut jobs, 16);
+    let _ = b.destroy_user_chunk(&mut mm, &mut vmos, &mut jobs, 16);
+    assert_eq!(held(&mm, &[&a, &b]), 0);
+    assert_eq!(mm.db.held_by_pins(), 1, "the pinned frame, and no other");
+    mm.db.unpin(frames[0]).unwrap();
+    assert_eq!(mm.db.held_by_pins(), 0);
+}
+
+#[test]
+fn every_frame_of_a_user_mapping_is_named_and_no_table_and_no_kernel_half() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 2000),
+        mem: FakeMem::default(),
+    };
+    let mut t = PageTable::new(&mut mm).unwrap();
+    t.map(&mut mm, BASE, 5000, rw()).unwrap();
+    t.map_large(&mut mm, BASE + (1 << 21), 8192, 1, rw())
+        .unwrap();
+    let kernel = Perms {
+        user: false,
+        ..rw()
+    };
+    t.map(&mut mm, 0xffff_ffd0_0000_0000, 5001, kernel).unwrap();
+    let mut seen = Vec::new();
+    t.for_each_user_frame(&mm.mem, &mut |p| seen.push(p));
+    let want: Vec<u64> = std::iter::once(5000).chain(8192..8192 + 512).collect();
+    assert_eq!(seen, want);
+}
