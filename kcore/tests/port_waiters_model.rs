@@ -97,7 +97,10 @@ impl Reference {
         let th = &self.threads[t as usize];
         let ports = [th.assoc, th.held];
         for p in ports.into_iter().flatten() {
-            self.ports[p].running -= 1;
+            // (a port with no limit counts nothing: a claimant that blocks only has its rule run)
+            if self.ports[p].limit != 0 {
+                self.ports[p].running -= 1;
+            }
         }
         for p in ports.into_iter().flatten() {
             self.rule(p);
@@ -107,7 +110,9 @@ impl Reference {
     fn count(&mut self, t: u64) {
         let th = &self.threads[t as usize];
         for p in [th.assoc, th.held].into_iter().flatten() {
-            self.ports[p].running += 1;
+            if self.ports[p].limit != 0 {
+                self.ports[p].running += 1;
+            }
         }
     }
 
@@ -249,7 +254,7 @@ impl World {
         assert_eq!(admitted, room, "thread {t} admitted at port {p}");
         if !room {
             self.cov.at_limit += 1;
-        } else if limit != 0 {
+        } else if limit != 0 || granted {
             if !granted {
                 self.r.ports[p].running += 1;
                 self.r.threads[t as usize].held = Some(p);
@@ -283,7 +288,7 @@ impl World {
                     self.r.rule(q);
                 }
             }
-        } else if held.is_some() {
+        } else if held.is_some() && limit != 0 {
             self.r.ports[p].running -= 1;
         }
         self.r.rule(p);
@@ -333,9 +338,7 @@ impl World {
             );
             // (it runs: it claims no item; with a limit its unit is held)
             self.r.ports[p].inflight -= 1;
-            if self.r.ports[p].limit != 0 {
-                self.r.threads[t as usize].held = Some(p);
-            }
+            self.r.threads[t as usize].held = Some(p);
             if rng.below(8) == 0 {
                 // (it blocks before it polls: a wait for memory)
                 self.cov.blocked_holding += 1;
@@ -349,7 +352,7 @@ impl World {
                     .cx()
                     .view()
                     .port_finish(id, &self.assoc[t as usize], true, true, false);
-                if self.r.threads[t as usize].held.take().is_some() {
+                if self.r.threads[t as usize].held.take().is_some() && self.r.ports[p].limit != 0 {
                     self.r.ports[p].running -= 1;
                 }
                 self.r.rule(p);
@@ -763,4 +766,55 @@ fn a_thread_that_exits_in_its_take_gives_the_unit_back() {
     w.drain();
     assert_eq!(w.woken, [2]);
     assert_eq!(w.running(id), 1);
+}
+
+/// A port with no limit: a waiter woken for an item that blocks before it takes has another waiter woken for it (one item, one waiter left idle:
+/// the port wakes min(ready items, waiters) of the threads that can run); a thread that holds nothing marks no port when it blocks.
+#[test]
+fn a_claimant_on_a_port_with_no_limit_that_blocks_has_another_woken() {
+    let mut w = World::new(1);
+    let (h, id) = w.ports[0];
+    w.file(1, h, id);
+    w.file(2, h, id);
+    // (a thread with no claim: nothing is marked)
+    w.hooks.blocked(0, &w.assoc[3]);
+    w.hooks.blocked(0, &w.assoc[1]);
+    assert!(
+        !w.hooks.has_marked(0),
+        "a block with no claim marked a port"
+    );
+    w.post(h);
+    assert_eq!(w.woken, [2], "one item, one waiter");
+    w.woken.clear();
+    let rec = w.recs[2];
+    assert!(w.reg.cx().view().port_waiter_leave(rec, &w.assoc[2]));
+    assert!(w.woken.is_empty(), "the leave woke a second waiter");
+    w.hooks.blocked(0, &w.assoc[2]);
+    w.drain();
+    assert_eq!(w.woken, [1], "the item's other waiter");
+    w.woken.clear();
+    let rec = w.recs[1];
+    assert!(w.reg.cx().view().port_waiter_leave(rec, &w.assoc[1]));
+    assert!(w.reg.cx().view().port_admit(id, true, &w.assoc[1]));
+    let mut cx = w.reg.cx();
+    assert!(
+        ipc::port_poll_one_in(&mut cx, &w.table, h, &mut w.jobs, true)
+            .unwrap()
+            .is_some()
+    );
+    cx.view().port_finish(id, &w.assoc[1], true, true, true);
+    w.commit();
+    // (the first claimant runs again, finds nothing, and its take ends)
+    w.hooks.woken(&w.assoc[2]);
+    assert!(w.reg.cx().view().port_admit(id, true, &w.assoc[2]));
+    w.reg
+        .cx()
+        .view()
+        .port_finish(id, &w.assoc[2], true, true, false);
+    w.commit();
+    // (its take over, it holds nothing: a block marks nothing)
+    w.hooks.blocked(0, &w.assoc[2]);
+    assert!(!w.hooks.has_marked(0));
+    assert_eq!(w.running(id), 0);
+    assert!(w.woken.is_empty());
 }

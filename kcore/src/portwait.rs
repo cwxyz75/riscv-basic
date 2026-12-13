@@ -3,8 +3,9 @@
 //!
 //! **No new lock.** A port's ready items and waiters are under its `PORTQ`. What the scheduler's hook needs is atomics in the slot's words
 //! ([`PortGate`], in `object::Aux`: static storage, never freed), tagged with the object's generation, so an association with a port that is gone
-//! changes nothing, and nothing has to keep a port alive for its sake. Only a port **with a limit** has associations; one without has no running count,
-//! and the hook never runs for it.
+//! changes nothing, and nothing has to keep a port alive for its sake. Only a port **with a limit** has associations and a running count. The hook also
+//! runs for a waiter woken by a port without one, from the wake to the end of its take ([`Assoc`], held): a block there marks the port, so that another
+//! waiter is woken for the item.
 //!
 //! **The running count** of a port is the threads counted against it and not blocked: the ones associated with it ([`Assoc`]: they last took items from
 //! it), the ones its rule woke that have not taken yet (their unit is reserved as they are woken, or the rule would wake every waiter before one of them
@@ -91,6 +92,11 @@ impl PortGate {
         (self.running.load(Ordering::Acquire) & COUNT) as u32
     }
 
+    /// Are the words here the port's of generation `gen`?
+    fn is_of(&self, gen: u64) -> bool {
+        self.running.load(Ordering::Acquire) & !COUNT == (gen & GEN) << COUNT_BITS
+    }
+
     /// `f` on the count of the port of generation `gen`: the new count, or `None` to leave it. Whether it changed (false too when the port is gone).
     fn update(&self, gen: u64, f: impl Fn(u64) -> Option<u64>) -> bool {
         let tag = (gen & GEN) << COUNT_BITS;
@@ -125,8 +131,11 @@ impl PortGate {
         let _ = self.update(gen, |n| n.checked_sub(1));
     }
 
-    /// One more, limit or no limit (a counted thread that was blocked runs again).
+    /// One more, limit or no limit (a counted thread that was blocked runs again; a port with no limit counts nothing).
     pub fn add(&self, gen: u64) {
+        if self.limit() == 0 {
+            return;
+        }
         // (the count's bits are full only with more threads than the machine can hold: it stops there)
         let _ = self.update(gen, |n| (n < COUNT).then(|| n.saturating_add(1)));
     }
@@ -140,9 +149,16 @@ impl PortGate {
         }
     }
 
-    /// A counted thread of the port of generation `gen` blocks: the count goes down, and whether a waiter could now be woken and nobody has marked
-    /// the port yet (the caller puts it on its hart's list).
+    /// A thread that holds a unit, or a claim, of the port of generation `gen` blocks: whether a waiter could now be woken and nobody has marked the
+    /// port yet (the caller puts it on its hart's list). With a limit the count goes down first.
+    ///
+    /// Without a limit there is no count: the thread ran to take what it was woken for (`View::port_waiter_leave`, which gave its claim up and ran no
+    /// rule) and blocks before the take ended, so the rule must run now; the port is marked, the rule's take of `PORTQ` looks. No fence: the leave's
+    /// section of `PORTQ` and the drain's are ordered by the lock, so a mark found set here is one whose drain looks after the leave.
     pub fn block(&self, gen: u64) -> bool {
+        if self.limit() == 0 {
+            return self.is_of(gen) && !cfg!(feature = "fault-port-claim-unmarked") && self.claim();
+        }
         if cfg!(feature = "fault-port-hook-late-count") {
             // (negative control: the room is looked for before the count goes down)
             let wake = self.wakeable();
@@ -208,8 +224,9 @@ impl Slot {
     }
 }
 
-/// What a thread holds of the ports that have a limit: its **association** (the port it last took items from) and, from a wake or an admission until the
-/// take ends, the unit **held** for a take in progress (which may be of another port than the association's, and ends in it or not at all). The ports are
+/// What a thread holds of ports: its **association** (the port with a limit it last took items from) and, from a wake or an admission until the take
+/// ends, what is **held** for a take in progress: a unit of a limited port's count (which may be of another port than the association's, and ends in it
+/// or not at all), or, for a waiter woken by a port with no limit, its claim (nothing counted: a block only marks the port). The ports are
 /// changed only by the thread itself, while it runs; whether each unit is counted also by the scheduler's hooks, under the run-queue lock that holds the
 /// thread, while it does not: **a blocked thread holds no unit**, wherever it blocked.
 pub struct Assoc {

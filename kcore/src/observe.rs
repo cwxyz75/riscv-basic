@@ -1141,8 +1141,9 @@ impl<'a, T: Object> View<'a, T> {
     }
 
     /// Record `rec`'s thread (`assoc`: its own) has stopped waiting at a port: whether the port's rule woke it (it holds a grant, which the caller
-    /// must use or give back with [`View::port_finish`]; with a limit, the unit reserved for it is held by the thread from here, so that a block gives
-    /// it up). A record still filed is taken off. The caller has not blocked since the wake.
+    /// must use or give back with [`View::port_finish`]). The thread holds it from here until that: a block gives up the unit reserved for it (with a
+    /// limit) and has the port look for another waiter to wake (with or without). A record still filed is taken off. The caller has not blocked since
+    /// the wake.
     pub fn port_waiter_leave(&mut self, rec: u32, assoc: &crate::portwait::Assoc) -> bool {
         let filed = self
             .shared
@@ -1158,7 +1159,7 @@ impl<'a, T: Object> View<'a, T> {
         }
         let port = self.shared.recs.obj(rec);
         let granted = self.port_unfile(rec).1;
-        if granted && self.shared.port_limit(port).is_some_and(|l| l != 0) {
+        if granted && self.shared.port_limit(port).is_some() {
             assoc.hold(port);
         }
         granted
@@ -1244,7 +1245,7 @@ impl<'a, T: Object> View<'a, T> {
         admitted: bool,
         took: bool,
     ) {
-        // (the unit held for this take is the association's now, or goes back below)
+        // (what was held for this take: a unit is the association's now, or goes back below; a claim on a port with no limit ends)
         let _ = assoc.release();
         let limit = self.shared.port_limit(port).unwrap_or(0);
         if !granted && limit == 0 {
