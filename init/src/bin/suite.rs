@@ -42455,14 +42455,11 @@ static MV_LOST: AtomicU32 = AtomicU32::new(0);
 static MV_SPIN_STOP: AtomicU32 = AtomicU32::new(0);
 
 /// One of the acknowledging threads: wait for the interrupt and acknowledge it (whichever thread is first; the others find it
-/// acknowledged already, BAD_STATE, and wait again). A wait that times out **with no acknowledgement by anyone meanwhile** is a request that
-/// never completed: the object did not fire within 3 s although the line stays high. (One that times out while the others went on
-/// acknowledging lost the race every time: a woken waiter looks at the signal again, and another may have cleared it. A lost request
-/// stops the one source, so nobody acknowledges after it.)
+/// acknowledged already, BAD_STATE, and wait again). A wait that times out is a request that never completed: the object did not fire within
+/// 3 s although the line stays high (a match is the waiter's to keep, OLF5, so another thread's acknowledgement takes no wake away).
 extern "C" fn mv_acker(_: usize) -> ! {
     let irq = MV_IRQ.load(Ordering::SeqCst);
     while MV_STOP.load(Ordering::SeqCst) == 0 {
-        // (a match is the waiter's to keep (OLF5), so an acknowledgement by another thread takes no wake away: a timeout is a loss)
         let r = sys::object_wait(irq, sig::INTERRUPT, sys::clock_get() + 3000);
         if st(r) != Some(S::Ok) {
             if MV_STOP.load(Ordering::SeqCst) == 0 {

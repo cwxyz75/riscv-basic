@@ -4,7 +4,8 @@
 //! registry's owner), so the atomics need no ordering stronger than `Relaxed` of their own; the lock that is held orders them. The one exception is a
 //! waiter's look at its own record after it was woken, with no lock (`View::forget` of a record that reads unregistered, then the matched word): `on`
 //! is stored with `Release`, and a look with no lock that reads a record unregistered makes an `Acquire` fence ([`RecArena::unlisted_fence`]), so it
-//! shows the word the match wrote before it unlinked the record (OLF5). The walks under a lock need no ordering of their own.
+//! shows the word the match wrote before it unlinked the record (OLF5). The walks under a lock need no ordering of their own. That pair (`on`, the
+//! matched word and the fence) is loom's under `--cfg loom` (`latch`); `hot_concurrency`'s latch model checks it.
 //!
 //! The capacity is set when the table is made (the kernel: the thread backstop, at boot, before the table is shared; the host tests: a small default,
 //! grown while the registry is its only owner). A record is handed out at a thread's admission and given back at its retirement.
@@ -12,10 +13,24 @@
 use crate::object::ObjId;
 use crate::observe::{ObsKind, Tid, Via};
 use alloc::boxed::Box;
-use core::sync::atomic::{
-    fence, AtomicBool, AtomicU32, AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
-};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+/// The atomics of the latch (OLF5): the `on` flag, the matched word, and the fence of a look with no lock. Loom's under `--cfg loom`, so that the model
+/// checks their orderings; `core`'s otherwise, shuttle included ([`crate::sync`] is not used: shuttle is sequentially consistent and could check no
+/// ordering here, and more scheduling points would move the seeded schedules of the models that use these records).
+mod latch {
+    #[cfg(not(loom))]
+    pub use core::sync::atomic::{fence, AtomicBool as Flag, AtomicU32 as Word, Ordering};
+    #[cfg(loom)]
+    pub use loom::sync::atomic::{fence, AtomicBool as Flag, AtomicU32 as Word, Ordering};
+
+    /// The store of `on`: what the writer of a matched word unlinks with.
+    #[cfg(not(feature = "fault-latch-on-relaxed"))]
+    pub const UNLINKED: Ordering = Ordering::Release;
+    /// Negative control (`fault-latch-on-relaxed`): the unlink publishes nothing, so a look that reads it may still read the word of before the match.
+    #[cfg(feature = "fault-latch-on-relaxed")]
+    pub const UNLINKED: Ordering = Ordering::Relaxed;
+}
 
 /// No record (the end of a list or a chain).
 pub const NIL: u32 = u32::MAX;
@@ -79,7 +94,7 @@ impl Rec {
 /// One record's cell.
 struct Cell {
     thread: AtomicU64,
-    on: AtomicBool,
+    on: latch::Flag,
     q: AtomicBool,
     obj_index: AtomicU32,
     obj_gen: AtomicU64,
@@ -94,7 +109,7 @@ struct Cell {
     owed: AtomicBool,
     /// The signal word that matched the record's `Mask` and removed it (OLF5; 0: none). Written by the mutation that unlinks the record, under the
     /// object's lock, before it unlinks it; cleared at registration; taken by the record's own thread when its wait ends.
-    matched: AtomicU32,
+    matched: latch::Word,
     /// The next free record while this one is on the free stack ([`RecArena::pop_free`]; meaningless otherwise).
     free_next: AtomicU32,
 }
@@ -103,7 +118,7 @@ impl Cell {
     fn new() -> Cell {
         Cell {
             thread: AtomicU64::new(u64::MAX),
-            on: AtomicBool::new(false),
+            on: latch::Flag::new(false),
             q: AtomicBool::new(false),
             obj_index: AtomicU32::new(0),
             obj_gen: AtomicU64::new(0),
@@ -114,7 +129,7 @@ impl Cell {
             prev: AtomicU32::new(NIL),
             cnext: AtomicU32::new(NIL),
             owed: AtomicBool::new(false),
-            matched: AtomicU32::new(0),
+            matched: latch::Word::new(0),
             free_next: AtomicU32::new(NIL),
         }
     }
@@ -283,7 +298,7 @@ impl RecArena {
     /// A copy of record `i` (None past the capacity).
     pub fn get(&self, i: u32) -> Option<Rec> {
         let c = self.cell(i as usize)?;
-        let on = c.on.load(Relaxed).then(|| On {
+        let on = c.on.load(latch::Ordering::Relaxed).then(|| On {
             obj: ObjId::from_parts(c.obj_index.load(Relaxed), c.obj_gen.load(Relaxed)),
             kind: kind_of(c.kind.load(Relaxed)),
             via: Via {
@@ -333,25 +348,29 @@ impl RecArena {
             c.via_table.store(on.via.table, Relaxed);
             c.via_handle.store(on.via.handle, Relaxed);
         }
-        c.on.store(on.is_some(), Release);
+        c.on.store(on.is_some(), latch::UNLINKED);
     }
 
     /// A look with no lock read a record as unregistered: what the unlinker wrote before it unlinked it is visible after this (OLF5).
     pub fn unlisted_fence() {
-        fence(Acquire);
+        // (the negative control `fault-latch-no-fence`: the look orders nothing, so it may read the word of before the match)
+        if !cfg!(feature = "fault-latch-no-fence") {
+            latch::fence(latch::Ordering::Acquire);
+        }
     }
 
     /// Write the word record `i` was matched with (OLF5; `View::settle`'s evaluation, under the object's lock, before it unlinks the record). 0
     /// clears it.
     pub fn set_matched(&self, i: u32, word: u32) {
         if let Some(c) = self.cell(i as usize) {
-            c.matched.store(word, Release);
+            c.matched.store(word, latch::Ordering::Release);
         }
     }
 
     /// The word record `i` was matched with and nobody has taken (0: none).
     pub fn matched(&self, i: u32) -> u32 {
-        self.cell(i as usize).map_or(0, |c| c.matched.load(Acquire))
+        self.cell(i as usize)
+            .map_or(0, |c| c.matched.load(latch::Ordering::Acquire))
     }
 
     /// [`RecArena::matched`], taken: the record has none afterwards.

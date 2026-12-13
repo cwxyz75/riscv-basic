@@ -13,6 +13,12 @@
 //! controls: the waiter prepares its park word after it registered (a wake between the two is lost), and the writer decides whom to wake after its
 //! section from what the lists still hold (the section has already taken the waiter off).
 //!
+//! **A waiter that reads itself unlisted has its word (OLF5).** A waiter registered on an event looks at its record with no lock
+//! (`View::still_registered`, or `View::forget`) while a signaller sets the bit and clears it through `hot::event_signal`. A waiter that finds itself
+//! off the list, with or without the object's lock, then takes the matched word with none, and must get it. Under loom this checks the ordering (the
+//! unlink's release store, the look's acquire fence): negative controls `fault-latch-on-relaxed` and `fault-latch-no-fence`. Loom only: the question
+//! is one of orderings, and shuttle is sequentially consistent.
+//!
 //!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test hot_concurrency
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hot_concurrency
 #![cfg(any(loom, shuttle))]
@@ -1348,4 +1354,132 @@ fn a_poll_sees_a_put_back_oldest_first() {
 #[test]
 fn control_putback_per_entry() {
     control(put_back_order_model, ORDER_SEEDS, "a put-back out of order");
+}
+
+// --- a waiter that reads itself unlisted has its word (OLF5) ---
+
+/// How the waiter looks at its record.
+#[cfg(loom)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Look {
+    /// `View::still_registered` (what `sleep_registered` asks).
+    StillRegistered,
+    /// `View::forget` (what ends a wait).
+    Forget,
+}
+
+/// What the explored schedules reached, over them all (the host's atomics, outside the model).
+#[cfg(loom)]
+#[derive(Default)]
+struct Reached {
+    /// The waiter read itself unlisted and never took the object's lock: nothing but the record's own words ordered it after the match.
+    unlocked: std::sync::atomic::AtomicU32,
+    /// The waiter found itself on the list (the match came after its look).
+    listed: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(loom)]
+const BIT: u32 = 1 << 24; // the first of the user bits (`signals::USER_MASK`)
+
+/// A waiter for `BIT` on an event, registered before either thread starts. A signaller sets the bit and clears it again, two takes of the event's lock.
+/// The waiter looks once, with no lock of its own and nothing else between it and the signaller (no park word, no run-queue lock: the kernel's waiter
+/// has those on some of its ways here and not on all), and takes the word.
+#[cfg(loom)]
+fn latch_model(look: Look, reached: Arc<Reached>) {
+    const WAITER_THREAD: u32 = 2;
+    let cells = Arc::new(RecCells::new(false));
+    let mut reg = kcore::ipc::KOwned::with(kcore::object::Registry::with_cells(cells.clone()));
+    reg.cx().obs_enable().unwrap();
+    let mut table = HandleTable::new(8);
+    let ev = kcore::ipc::event_create(&mut reg.cx(), &mut table).unwrap();
+    let slot = slot_of(table.get(ev).unwrap().obj);
+    reg.cx().obs_admit(WAITER).unwrap();
+    let rec = reg.obs_rec_of(WAITER).unwrap();
+    let shared = reg.shared().clone();
+    let registered = hot_run(&shared, |v, _| {
+        hot::wait_register(v, &table, ev, rec, ObsKind::Mask(BIT)).unwrap()
+    });
+    assert!(registered);
+    cells.forget_setup();
+
+    let signaller = {
+        let shared = shared.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(1));
+            for (clear, set) in [(0, BIT), (BIT, 0)] {
+                hot_run(&shared, |v, _| {
+                    hot::event_signal(v, &table, ev, clear, set).unwrap()
+                });
+            }
+        })
+    };
+    let waiter = {
+        let (shared, cells) = (shared.clone(), cells.clone());
+        thread::spawn(move || {
+            ME.with(|m| m.set(WAITER_THREAD));
+            // (whether it is off the list by the match; `forget` that took it off itself answers that it had one)
+            let matched = hot_run(&shared, |v, _| match look {
+                Look::StillRegistered => !v.still_registered(rec),
+                Look::Forget => !v.forget(rec),
+            });
+            if !matched {
+                reached
+                    .listed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
+            if cells.takers(slot) & (1 << WAITER_THREAD) == 0 {
+                reached
+                    .unlocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let word = shared.obs_take_matched(rec);
+            assert_eq!(
+                word,
+                Some(BIT),
+                "OLF5: the waiter read itself unlisted and not the word it was matched with"
+            );
+            word
+        })
+    };
+    signaller.join().unwrap();
+    let taken = waiter.join().unwrap();
+    // (after both: a waiter that found itself listed was either matched afterwards, or had taken itself off first and was matched with nothing)
+    if taken.is_none() {
+        let left = shared.obs_take_matched(rec);
+        match look {
+            Look::StillRegistered => assert_eq!(left, Some(BIT), "OLF5: the match left no word"),
+            Look::Forget => assert_eq!(left, None, "a word for a wait that had left its list"),
+        }
+    }
+    assert_eq!(shared.obs_take_matched(rec), None, "a word is taken once");
+    drop(reg);
+}
+
+#[cfg(loom)]
+fn latch(look: Look) {
+    let reached = Arc::new(Reached::default());
+    let seen = reached.clone();
+    explore(move || latch_model(look, seen.clone()));
+    let n = |a: &std::sync::atomic::AtomicU32| a.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        n(&reached.unlocked) > 0,
+        "no schedule had the waiter read itself unlisted with no lock: the model shows nothing"
+    );
+    assert!(
+        n(&reached.listed) > 0,
+        "no schedule had the waiter look first"
+    );
+}
+
+#[cfg(loom)]
+#[test]
+fn a_waiter_that_reads_itself_unlisted_has_its_word() {
+    latch(Look::StillRegistered);
+}
+
+#[cfg(loom)]
+#[test]
+fn a_waiter_that_reads_itself_unlisted_at_the_end_of_its_wait_has_its_word() {
+    latch(Look::Forget);
 }
