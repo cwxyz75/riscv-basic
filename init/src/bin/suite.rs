@@ -1579,7 +1579,7 @@ fn ipf3_rounds(base: u64, peer: &FPeer) -> Outcome {
 }
 
 /// IPF3 (acceptance, OD278): the **shared** futex calls take no lock of one instance: `futex_wait` that blocks and `futex_wake` with a waiter (both on the quiet
-/// path too: a shared wait sleeps with no full call, `debug_stat` 358), `futex_requeue`, and `futex_lock_pi` and `futex_unlock_pi` with contention, between
+/// path too, `debug_stat` 381 and 382), `futex_requeue`, and `futex_lock_pi` and `futex_unlock_pi` with contention, between
 /// two processes. Fails before IPF3 with takes of `OBJ0` on all five paths (the key's resolution) and no quiet sleep. Skipped, with a line, on a kernel whose
 /// census is off.
 fn shared_futex_takes_no_global_lock() -> Outcome {
@@ -1601,14 +1601,17 @@ fn shared_futex_takes_no_global_lock() -> Outcome {
     let peer = start_fpeer(v, 3)?;
     let takes = |p: usize| ONE_INSTANCE.map(|(_, class)| census_cell(351, p, class));
     let mut least = [[u64::MAX; ONE_INSTANCE.len()]; 5];
-    let mut quiet = 0;
+    let mut quiet = (0, 0);
     for window in 1..=WINDOWS {
         let before = paths.map(|(_, p)| takes(p));
         let entries0 = paths.map(|(_, p)| census_cell(353, p, 0));
-        // (the quiet sleeps are counted with no noise: the noise's own private waits would hide a shared wait that only ever goes the full way)
-        let sleeps0 = sys::debug_stat(358);
+        // (the SHARED sleeps and wakes that went the quiet way, counted apart from the private ones)
+        let (sleeps0, wakes0) = (sys::debug_stat(381), sys::debug_stat(382));
         ipf3_rounds(base, &peer)?;
-        quiet = quiet.max(sys::debug_stat(358) - sleeps0);
+        quiet = (
+            quiet.0.max(sys::debug_stat(381) - sleeps0),
+            quiet.1.max(sys::debug_stat(382) - wakes0),
+        );
         let noise = census_noise()?;
         let result = ipf3_rounds(base, &peer);
         let rounds = noise.finished()?;
@@ -1648,10 +1651,14 @@ fn shared_futex_takes_no_global_lock() -> Outcome {
             );
         }
     }
-    // (IPF3_ROUNDS shared waits of this process's sleeper and as many of the peer's, each a quiet sleep unless its return was not quiet)
+    // (IPF3_ROUNDS shared waits of this process's sleeper and as many of the peer's, each woken from the other side: a sleep or a wake that goes the quiet way
+    // on one side alone falls short of one and a half times as many. A few calls after a suspend go the full way)
+    let both = u64::from(IPF3_ROUNDS + IPF3_ROUNDS / 2);
     ensure!(
-        quiet >= u64::from(IPF3_ROUNDS),
-        "only {quiet} quiet futex sleeps: a shared wait does not take the quiet path"
+        quiet.0 >= both && quiet.1 >= both,
+        "only {} quiet shared sleeps and {} quiet shared wakes of {both}: a shared wait or wake does not take the quiet path",
+        quiet.0,
+        quiet.1
     );
     Ok(())
 }

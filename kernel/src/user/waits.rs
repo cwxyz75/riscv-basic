@@ -302,7 +302,8 @@ fn caller() -> Result<u64, Status> {
 /// word under its address space's `AS` lock and the word's family's `VMO` lock, and then makes its step under the bucket's lock. **No `OBJ0`, for a
 /// private or a `SHARED` key** (IPF3): the mapping's VMO, `Vmos::futex_stable` and the writable check are address-space and family state, the VMO's id
 /// is never used again (CNT1), and the `AS` lock, held from the resolution to the end of the step, keeps the word's frame the one the mapping shows
-/// (every change of a translation takes it, a copy-on-write's sync among them).
+/// (every change of a translation takes it). A SNAPSHOT made meanwhile fences the source's writes until its walk has been through this `AS`, so no store
+/// goes through a new frame before the step is done.
 fn futex_region<R>(f: impl FnOnce() -> R) -> R {
     irq::off(|| {
         let _pin = klock::kdomain::pin();

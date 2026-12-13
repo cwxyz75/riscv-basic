@@ -1,9 +1,11 @@
 //! IPF3: a shared futex's key and word are resolved with no global lock, under the caller's `AS` lock and the family's `VMO` lock, and the `AS` lock is
-//! held to the enqueue. What races it here: another process makes a child of the VMO (a snapshot, which needs no `AS`), then writes the word through a
-//! frame the copy-on-write gave it. The writer's store comes after its fault's sync has moved every mapping's translation under that space's `AS` lock,
-//! and its wake names the futex by (VMO, offset), not by a frame. So a sleeper compared the word the writer stored to, or is on its queue when the wake
-//! comes. The negative control releases `AS` between the resolution and the enqueue: the sleeper compares a frame nobody writes any more, and sleeps for
-//! ever. Run with
+//! held to the enqueue. What races it here: another process makes a child of the VMO (a snapshot, which needs no `AS`) and then writes the word through a
+//! frame the copy-on-write gives it. The snapshot fences the source's writes to the pages it took until its walk has write-protected every mapping, each
+//! under its space's `AS`: the store comes after the walk has had the waiter's `AS`, though maybe before the fault's sync has moved the waiter's
+//! translation (a sibling thread of the writer stores as soon as the new frame is mapped). The wake names the futex by (VMO, offset), not by a frame. So a
+//! sleeper either compared before the walk, and is queued when the wake comes, or finds the VMO has a child and is refused. The negative control releases
+//! `AS` between the resolution and the enqueue: the walk and the store pass in between, the sleeper compares a frame nobody writes any more, and sleeps for
+//! ever. A model of the protocol over the real bucket (the lock scope it checks is in the kernel crate). Run with
 //!   RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_shared_concurrency
 //! (`make os-models-loom-waits` does). Without the cfg this file is empty.
 #![cfg(loom)]
@@ -43,14 +45,14 @@ fn wait(w: &World, key: Key, as_held: bool) -> bool {
     sleeps
 }
 
-/// Another process: a child of the VMO is made, a write faults and the word goes to a new frame, the fault's sync moves the waiter's translation, the
-/// user stores 1 and wakes. How many it woke.
+/// Another process: a child of the VMO is made (the fence is up), the walk takes the waiter's `AS` (the fence comes down), a write faults and the word goes
+/// to a new frame, the user stores 1 through it and wakes; the fault's sync moves the waiter's translation last (the worst case). How many it woke.
 fn write_and_wake(w: &World, key: Key) -> usize {
     *w.has_child.lock().unwrap() = true;
-    // (the copy: the new frame holds what the old one held, 0)
-    *w.space.lock().unwrap() = 1;
-    w.frames[1].store(1, Ordering::SeqCst);
+    drop(w.space.lock().unwrap()); // the walk's write protect: no store can pass the fence before it
+    w.frames[1].store(1, Ordering::SeqCst); // the new frame: a copy of the old one, then the user's store
     let woken = w.bucket.lock().unwrap().wake(key, 1).unwrap();
+    *w.space.lock().unwrap() = 1;
     woken.len()
 }
 
