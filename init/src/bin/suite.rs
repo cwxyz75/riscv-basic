@@ -5840,6 +5840,322 @@ fn echo_call(ch: u64, n: u32) -> Outcome {
     Ok(())
 }
 
+/// The server of `channel_call_takes_two_sections` (IPF1): on the channel end in [`ACT_B`], each request is echoed by `channel_reply_wait`, so the server
+/// is blocked in that call, on a port bound to its end, while the client calls. Ends when the client's end closes.
+extern "C" fn reply_wait_server(_: usize) -> ! {
+    let b = ACT_B.load(Ordering::SeqCst);
+    let port = sys::port_create().a1 as u64;
+    sys::port_bind(port, b, sig::READABLE | sig::PEER_CLOSED, 1);
+    let mut packets = [rt::PortPacket::default(); 4];
+    let mut request = [0u8; 8];
+    let mut reply = false;
+    loop {
+        let r = if reply {
+            sys::channel_reply_wait(b, &request, &[], port, &mut packets, u64::MAX)
+        } else {
+            sys::port_wait_many(port, &mut packets, u64::MAX)
+        };
+        if r.status != 0 {
+            break;
+        }
+        let read = sys::channel_read(b, request.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        reply = read.status == 0;
+        if !reply && st(read) != Some(S::ShouldWait) {
+            break;
+        }
+    }
+    sys::handle_close(port);
+    sys::thread_exit(0)
+}
+
+/// IPF1 (acceptance; OD326 (5)): a `channel_call` whose server is blocked in `channel_reply_wait` takes its channel's `OBJ` in **two sections** (the
+/// request queued and the wait registered; the reply taken), each the locks of the two ends, so at most four takes a call on its census path, and
+/// `PORTQ` at most once (the server's binding, in the first); and no class with one instance, with `census_noise()` running beside the calls (the
+/// least of up to 64 windows of 25 calls: the noise makes `channel_call`s of its own and marks this process now and then, so the windows are short and
+/// some meet neither). The positive control: at least the two takes of the send. Before IPF1 the hot call took six. Skipped, with a line, on a kernel
+/// whose census is off.
+fn channel_call_takes_two_sections() -> Outcome {
+    const CALLS: u32 = 25;
+    const WINDOWS: u32 = 64;
+    const SINGLE: [usize; 14] = [
+        lock_class::OBJ0,
+        lock_class::COLLECTOR,
+        lock_class::AIA,
+        lock_class::VMOSTORE,
+        lock_class::TT,
+        lock_class::KSTACK,
+        lock_class::IOMMU,
+        lock_class::SLOTGROW,
+        lock_class::FRAME,
+        lock_class::HEAP,
+        lock_class::PALLOC,
+        lock_class::ENTROPY,
+        lock_class::UART,
+        lock_class::SLOTLIST,
+    ];
+    let path = rt::abi::syscall::CHANNEL_CALL;
+    if census_takes(path, lock_class::OBJ) == u64::MAX {
+        println!("channel_call_takes_two_sections: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let (a, b) = channel()?;
+    ACT_B.store(b, Ordering::SeqCst);
+    let server = new_thread(reply_wait_server, 0)?;
+    // (calls outside the count: the server reaches its wait, the tables and caches grow once)
+    for n in 0..8 {
+        echo_call(a, n)?;
+    }
+    let single = || SINGLE.iter().map(|&c| census_takes(path, c)).sum::<u64>();
+    let (mut obj, mut portq, mut one) = (u64::MAX, u64::MAX, u64::MAX);
+    let r = (|| -> Outcome {
+        let noise = census_noise()?;
+        for _ in 0..WINDOWS {
+            let before = (
+                census_takes(path, lock_class::OBJ),
+                census_takes(path, lock_class::PORTQ),
+                single(),
+            );
+            for n in 0..CALLS {
+                echo_call(a, n)?;
+            }
+            obj = obj.min(census_takes(path, lock_class::OBJ).wrapping_sub(before.0));
+            portq = portq.min(census_takes(path, lock_class::PORTQ).wrapping_sub(before.1));
+            one = one.min(single().wrapping_sub(before.2));
+        }
+        noise.finished()?;
+        Ok(())
+    })();
+    sys::handle_close(a);
+    let ended = sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 20_000);
+    sys::handle_close(server);
+    sys::handle_close(b);
+    r?;
+    ensure_eq!(ended.status, 0, "the server ended when its client left");
+    println!("channel_call_takes_two_sections: {CALLS} calls: {obj} takes of OBJ, {portq} of PORTQ, {one} of the classes with one instance");
+    let calls = u64::from(CALLS);
+    ensure!(
+        obj <= 4 * calls + calls / 5,
+        "{obj} takes of OBJ for {calls} calls: more than two sections of the pair a call"
+    );
+    ensure!(
+        obj >= 2 * calls,
+        "{obj} takes of OBJ for {calls} calls: fewer than the request's own, the census does not count the path"
+    );
+    ensure!(portq <= calls, "{portq} takes of PORTQ for {calls} calls");
+    ensure_eq!(one, 0, "takes of the classes with one instance");
+    Ok(())
+}
+
+/// A port with channel end `h` bound for READABLE under key 7.
+fn port_on(h: u64) -> Result<u64, Detail> {
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ok(sys::port_bind(port, h, sig::READABLE, 7), "port_bind")?;
+    Ok(port)
+}
+
+/// The next message of `h`, which is `want`.
+fn reads(h: u64, want: &[u8], what: &str) -> Outcome {
+    let mut buf = [0u8; 16];
+    let r = sys::channel_read(h, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!((r.status, r.a1), (0, want.len()), "{what}");
+    ensure!(buf.starts_with(want), "{what}: other bytes");
+    Ok(())
+}
+
+/// IPF1 (acceptance): one `channel_reply_wait` delivers the reply (with a handle) and takes the next request's packet; and with nothing queued it
+/// sleeps and is woken by the request a second thread's `channel_call` sends.
+fn reply_and_wait_delivers_the_reply_and_takes_the_next_request() -> Outcome {
+    let (client, server) = channel()?;
+    let port = port_on(server)?;
+    ok(
+        sys::channel_write(client, b"req2".as_ptr(), 4, core::ptr::null(), 0),
+        "the next request",
+    )?;
+    let e = event()?;
+    let mut packets = [rt::PortPacket::default(); 4];
+    let r = sys::channel_reply_wait(server, b"rep1", &[e], port, &mut packets, u64::MAX);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 1, 1),
+        "reply and wait (status, packets, sent)"
+    );
+    ensure_eq!(packets[0].key, 7, "the packet of the next request");
+    let mut buf = [0u8; 16];
+    let mut got = [0u64; 1];
+    let rd = sys::channel_read(client, buf.as_mut_ptr(), buf.len(), got.as_mut_ptr(), 1);
+    ensure_eq!(
+        (rd.status, rd.a1, rd.a2),
+        (0, 4, 1),
+        "the reply and its handle"
+    );
+    ensure!(buf.starts_with(b"rep1"), "the reply's bytes");
+    ensure_eq!(
+        st(sys::handle_close(e)),
+        Some(S::BadHandle),
+        "the handle moved"
+    );
+    sys::handle_close(got[0]);
+    reads(server, b"req2", "the next request")?;
+    sys::handle_close(port);
+    // (the wait that sleeps: the server of `channel_call_takes_two_sections`, three calls)
+    ACT_B.store(server, Ordering::SeqCst);
+    let t = new_thread(reply_wait_server, 0)?;
+    for n in 0..3 {
+        echo_call(client, n)?;
+    }
+    sys::handle_close(client);
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000).status,
+        0,
+        "the server ended"
+    );
+    sys::handle_close(t);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// IPF1 (acceptance): the write's errors come first and nothing is waited for (`a2` 0); the wait's errors come after the message was sent (`a2` 1).
+fn reply_and_wait_write_errors_come_before_the_wait() -> Outcome {
+    let (client, server) = channel()?;
+    let port = port_on(server)?;
+    let mut packets = [rt::PortPacket::default(); 4];
+    let never = u64::MAX;
+    let t0 = sys::clock_get();
+    let r = sys::channel_reply_wait(0xdead_beef, b"r", &[], port, &mut packets, never);
+    ensure_eq!((st(r), r.a2), (Some(S::BadHandle), 0), "no channel");
+    let r = sys::channel_reply_wait(port, b"r", &[], port, &mut packets, never);
+    ensure_eq!((st(r), r.a2), (Some(S::WrongType), 0), "not a channel");
+    let r = sys::channel_reply_wait(server, b"r", &[0xdead_beef], port, &mut packets, never);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::BadHandle), 0),
+        "no such handle to send"
+    );
+    let deaf = ok(
+        sys::handle_duplicate(server, Rights::READ.0),
+        "a handle with no WRITE",
+    )?
+    .a1 as u64;
+    let r = sys::channel_reply_wait(deaf, b"r", &[], port, &mut packets, never);
+    ensure_eq!((st(r), r.a2), (Some(S::AccessDenied), 0), "no WRITE");
+    sys::handle_close(deaf);
+    let (lonely, gone) = channel()?;
+    sys::handle_close(gone);
+    let r = sys::channel_reply_wait(lonely, b"r", &[], port, &mut packets, never);
+    ensure_eq!((st(r), r.a2), (Some(S::PeerClosed), 0), "no peer");
+    sys::handle_close(lonely);
+    ensure!(
+        within(sys::clock_get() - t0, 0, 1000),
+        "none of them waited"
+    );
+    let r = sys::channel_reply_wait(server, b"one", &[], 0xdead_beef, &mut packets, never);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::BadHandle), 1),
+        "no port: the message was sent"
+    );
+    reads(client, b"one", "sent before the port was looked at")?;
+    let r = sys::channel_reply_wait(server, b"two", &[], port, &mut packets[..0], never);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::InvalidArgs), 1),
+        "no capacity: the message was sent"
+    );
+    reads(client, b"two", "sent before the capacity was looked at")?;
+    // (the record itself: too short, and a tail that is not zero)
+    let mut record = [0u64; rt::abi::reply_wait::WORDS + 1];
+    record[rt::abi::reply_wait::WORDS] = 1;
+    let raw = |size: usize| {
+        rt::syscall(
+            rt::abi::syscall::CHANNEL_REPLY_WAIT,
+            [record.as_ptr() as usize, size, 0, 0, 0, 0],
+        )
+    };
+    let r = raw(rt::abi::reply_wait::BYTES_V1 - 8);
+    ensure_eq!((st(r), r.a2), (Some(S::InvalidArgs), 0), "a short record");
+    let r = raw(rt::abi::reply_wait::BYTES_V1 + 8);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::NotSupported), 0),
+        "a tail that is not zero"
+    );
+    sys::handle_close(port);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// IPF1 (acceptance): a deadline with no request answers TIMED_OUT, the reply delivered; and `thread_interrupt` ends the wait, INTERRUPTED, the reply
+/// delivered.
+fn reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent() -> Outcome {
+    let (client, server) = channel()?;
+    let port = port_on(server)?;
+    let mut packets = [rt::PortPacket::default(); 4];
+    let t0 = sys::clock_get();
+    let r = sys::channel_reply_wait(server, b"late", &[], port, &mut packets, t0 + 20);
+    ensure_eq!(
+        (st(r), r.a1, r.a2),
+        (Some(S::TimedOut), 0, 1),
+        "the deadline"
+    );
+    ensure!(sys::clock_get() >= t0 + 20, "it waited for the deadline");
+    reads(client, b"late", "the reply was delivered")?;
+    extern "C" fn waits_for_ever(_: usize) -> ! {
+        let server = ACT_B.load(Ordering::SeqCst);
+        let port = INTR_H.load(Ordering::SeqCst);
+        let mut packets = [rt::PortPacket::default(); 4];
+        let r = sys::channel_reply_wait(server, b"stop", &[], port, &mut packets, u64::MAX);
+        INTR_R1.store(r.status as u32, Ordering::SeqCst);
+        INTR_R2.store(r.a2 as u32, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    ACT_B.store(server, Ordering::SeqCst);
+    INTR_H.store(port, Ordering::SeqCst);
+    let t = new_thread(waits_for_ever, 0)?;
+    ensure!(
+        reports_arrive(client, 2000),
+        "the reply arrives while the thread waits"
+    );
+    reads(client, b"stop", "the reply was delivered")?;
+    nap_ticks(15);
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 2000).status,
+        0,
+        "the interrupt woke it"
+    );
+    ensure_eq!(
+        (
+            INTR_R1.load(Ordering::SeqCst),
+            INTR_R2.load(Ordering::SeqCst)
+        ),
+        (S::Interrupted.code() as u32, 1),
+        "INTERRUPTED, the message sent"
+    );
+    sys::handle_close(t);
+    sys::handle_close(port);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// IPF1 (acceptance): a process killed while its thread waits in `channel_reply_wait` (`crash` mode 169) ends; the reply it wrote is delivered.
+fn reply_and_wait_of_a_killed_server_stops_waiting() -> Outcome {
+    let (p, mine) = launch(169)?;
+    ensure!(reports_arrive(mine, 2000), "the child's reply arrives");
+    reads(mine, b"r", "the reply was delivered")?;
+    nap_ticks(15);
+    ok(sys::process_kill(p, 9), "kill the waiting server")?;
+    wait_ended(p, 500)?;
+    sys::handle_close(mine);
+    sys::handle_close(p);
+    Ok(())
+}
+
 /// OSP4 part 3 (SCHED-SMP-SPEC amendment 2026-12-04 (b)): two `channel_call` pairs on different harts share no lock. Pair A is this thread and a server
 /// child (`crash` mode 153); pair B a client child (mode 154) and another server child, each process with its own table, space and channel. While pair B
 /// calls without pause, this thread makes calls of its own, and KSC1's counters say: (1) the calls of pair A take **no `OBJ0`** on this hart (the
@@ -51821,6 +52137,26 @@ pub fn app_main() -> i32 {
         (
             "child_exit_code_and_terminated_signal",
             child_exit_code_and_terminated_signal,
+        ),
+        (
+            "channel_call_takes_two_sections",
+            channel_call_takes_two_sections,
+        ),
+        (
+            "reply_and_wait_delivers_the_reply_and_takes_the_next_request",
+            reply_and_wait_delivers_the_reply_and_takes_the_next_request,
+        ),
+        (
+            "reply_and_wait_write_errors_come_before_the_wait",
+            reply_and_wait_write_errors_come_before_the_wait,
+        ),
+        (
+            "reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent",
+            reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent,
+        ),
+        (
+            "reply_and_wait_of_a_killed_server_stops_waiting",
+            reply_and_wait_of_a_killed_server_stops_waiting,
         ),
         (
             "pairs_on_different_harts_share_no_lock",

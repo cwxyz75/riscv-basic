@@ -860,7 +860,10 @@ pub fn donate_for_call<G: Graph>(
     to: Tid,
     sink: &mut dyn FnMut(Change),
 ) -> Result<(), DonateError> {
-    publish(g, (from, to), Kind::Call, Some(call), sink)?.run(g, sink)
+    // (the negative control `fault-donate-no-callcheck`: the lend made without looking at the call record; a read that lends after the caller's call ended
+    // then leaves an edge no call owns)
+    let call = (!cfg!(feature = "fault-donate-no-callcheck")).then_some(call);
+    publish(g, (from, to), Kind::Call, call, sink)?.run(g, sink)
 }
 
 /// End `from`'s out-edge if `want` says it is the one to end (its target and kind): both locks, ascending, the edge looked at again under them (it may have ended

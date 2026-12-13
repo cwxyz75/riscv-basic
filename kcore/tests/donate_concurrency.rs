@@ -107,6 +107,40 @@ fn a_thread_leaves_while_edges_are_made() {
     );
 }
 
+/// IPF1 (DC1): the server lends **after** its read's section, with no object lock, so the lend races the end of the caller's call (the reply taken, or the
+/// deadline passed): no edge survives the call's end, whichever comes first.
+fn a_lend_races_the_end_of_the_call() {
+    let g = Arc::new(graph(&[10, 20]));
+    donate::call_begin(&*g, 1, 7);
+    let (g1, g2) = (g.clone(), g.clone());
+    let reader = thread::spawn(move || {
+        let _ = donate::donate_for_call(&*g1, (1, 7), 2, &mut |_| {});
+    });
+    let caller = thread::spawn(move || donate::call_end(&*g2, 1, &mut |_| {}));
+    reader.join().unwrap();
+    caller.join().unwrap();
+    assert_eq!(donate::target(&*g, 1), None, "an edge outlives its call");
+    g.audit().unwrap();
+}
+
+/// The same against a caller that is killed in its call: its end of the call, then the thread's own leaving.
+fn a_lend_races_the_callers_kill() {
+    let g = Arc::new(graph(&[10, 20]));
+    donate::call_begin(&*g, 1, 7);
+    let (g1, g2) = (g.clone(), g.clone());
+    let reader = thread::spawn(move || {
+        let _ = donate::donate_for_call(&*g1, (1, 7), 2, &mut |_| {});
+    });
+    let killed = thread::spawn(move || {
+        donate::call_end(&*g2, 1, &mut |_| {});
+        donate::gone(&*g2, 1, &mut |_| {});
+    });
+    reader.join().unwrap();
+    killed.join().unwrap();
+    assert_eq!(donate::target(&*g, 1), None, "an edge outlives its thread");
+    g.audit().unwrap();
+}
+
 #[cfg(loom)]
 fn model(f: fn()) {
     let mut b = loom::model::Builder::new();
@@ -114,6 +148,16 @@ fn model(f: fn()) {
     b.check(f);
 }
 
+#[cfg(loom)]
+#[test]
+fn loom_a_lend_races_the_end_of_the_call() {
+    model(a_lend_races_the_end_of_the_call);
+}
+#[cfg(loom)]
+#[test]
+fn loom_a_lend_races_the_callers_kill() {
+    model(a_lend_races_the_callers_kill);
+}
 #[cfg(loom)]
 #[test]
 fn loom_ring_makers() {
@@ -153,6 +197,16 @@ fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
     }
 }
 
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_lend_races_the_end_of_the_call() {
+    shuttle::check_random(a_lend_races_the_end_of_the_call, 5000);
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_lend_races_the_callers_kill() {
+    shuttle::check_random(a_lend_races_the_callers_kill, 5000);
+}
 #[cfg(shuttle)]
 #[test]
 fn shuttle_ring_makers() {

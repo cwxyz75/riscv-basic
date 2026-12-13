@@ -435,6 +435,8 @@ impl Service for Server {
         self.report_to_memd(false);
         if let Some(t) = self.dirty_since {
             if sys::clock_get() >= t + COMMIT_INTERVAL {
+                // (a commit waits for the disk: a reply kept back goes first)
+                self.core.flush();
                 self.sync();
             }
         }
