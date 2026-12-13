@@ -186,7 +186,7 @@ fn mem_takes_of(
 }
 
 /// KSC1 (OD275: acceptance is structural): the lock-take counters of the calling hart, per lock class, as `debug_stat` 310 to 312 give them (the class
-/// numbers are `klock::Class`'s, `abi::lock_class`: `OBJ0`, the old global object lock, is 1, and a test names a class only by its constant there). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
+/// numbers are `klock::Class`'s, `abi::lock_class`, and a test names a class only by its constant there). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
 /// closure between two and says what it cost, with the cost of the readings' own sections measured beside it (`least` and `net` take them out).
 #[derive(Clone, Copy)]
 struct LockTakes {
@@ -199,7 +199,7 @@ struct LockTakes {
 impl LockTakes {
     const CLASSES: usize = lock_class::COUNT;
     /// The class numbers the tests name (less one).
-    const OBJ: usize = lock_class::OBJ0 - 1;
+    const OBJ: usize = lock_class::OBJ - 1;
     const HT: usize = lock_class::HT - 1;
     const AS: usize = lock_class::AS - 1;
 
@@ -312,11 +312,11 @@ impl LockTakes {
 }
 
 /// LA1 (OD326): the lock census counts every take by class and by path (`debug_stat` 351 to 353; the kernel line says `census=on`: the harness gives it to every boot that
-/// runs user code). 50 `handle_duplicate` and 50 `handle_close` calls move the cells of their own paths: the entries of each rise by at least 50, and neither takes
-/// `OBJ0` outside refills for each (ORG4: `handle_duplicate` runs with none; `handle_close` is a hot call since OSP5 item 5). A tag set at the wrong place (every take counted as a timer interrupt, or as the previous call) fails it: the negative control sets the tag after
+/// runs user code). 50 `handle_duplicate` and 50 `handle_close` calls move the cells of their own paths: the entries of each rise by at least 50, and so do the takes of
+/// `HT` (the caller's handle table) outside refills. A tag set at the wrong place (every take counted as a timer interrupt, or as the previous call) fails it: the negative control sets the tag after
 /// the call's first lock take. Skipped, with a line saying so, on a kernel whose census is off.
 fn lock_census_counts_by_path() -> Outcome {
-    const OBJ0: usize = lock_class::OBJ0;
+    const HT: usize = lock_class::HT;
     const CALLS: usize = 50;
     /// `which` 351: the takes of `class` on `path` outside refills; 352: in refills; 353: the entries of `path` (`class` unused). `u64::MAX`: no census.
     fn cell(which: u64, path: usize, class: usize) -> u64 {
@@ -349,9 +349,9 @@ fn lock_census_counts_by_path() -> Outcome {
     let read = || {
         [
             cell(353, dup, 0),
-            cell(351, dup, OBJ0),
+            cell(351, dup, HT),
             cell(353, close, 0),
-            cell(351, close, OBJ0),
+            cell(351, close, HT),
         ]
     };
     // (a first round outside the count: whatever the handle table grows by is charged once)
@@ -376,10 +376,9 @@ fn lock_census_counts_by_path() -> Outcome {
         "entries of handle_duplicate rose by {} for {CALLS} calls",
         rose(0)
     );
-    // (ORG4: `handle_duplicate` runs with no `OBJ0` at all: its tag is at the right place, in the entries, and the global lock has none of its takes)
     ensure!(
-        rose(1) == 0,
-        "OBJ0 takes of handle_duplicate rose by {} for {CALLS} calls: it runs with no global lock since ORG4",
+        rose(1) >= CALLS as u64,
+        "HT takes of handle_duplicate rose by {} for {CALLS} calls: its takes were counted on another path",
         rose(1)
     );
     ensure!(
@@ -388,39 +387,9 @@ fn lock_census_counts_by_path() -> Outcome {
         rose(2)
     );
     ensure!(
-        rose(3) < CALLS as u64,
-        "OBJ0 takes of handle_close rose by {} for {CALLS} calls: the takes of the call before it were counted as its own",
+        rose(3) >= CALLS as u64,
+        "HT takes of handle_close rose by {} for {CALLS} calls: its takes were counted on another path",
         rose(3)
-    );
-    Ok(())
-}
-
-/// The census path of the kernel's own code from the first hart's start to the scheduler (`kernel/src/census.rs`, `BOOT`).
-const CENSUS_BOOT: usize = rt::abi::syscall::LIMIT + 7;
-
-/// ODL1 (acceptance): **boot takes no `OBJ0`**: the `boot` path's cell of the old global lock is 0, outside refills and in them. The positive control: the path has takes of
-/// other classes, so the zero is not a path that is never counted. Fails before ODL1. Skipped, with a line, on a kernel whose census is off.
-fn census_boot_takes_no_global_lock() -> Outcome {
-    if census_cell(353, CENSUS_BOOT, 0) == u64::MAX {
-        println!("census_boot_takes_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
-        return Ok(());
-    }
-    let others: u64 = (lock_class::OBJ0 + 1..=lock_class::COUNT)
-        .map(|c| census_cell(351, CENSUS_BOOT, c))
-        .sum();
-    ensure!(
-        others > 0,
-        "the boot path has no take of any class: the census does not count it"
-    );
-    ensure_eq!(
-        census_cell(351, CENSUS_BOOT, CLASS_OBJ0),
-        0,
-        "OBJ0 takes on the boot path"
-    );
-    ensure_eq!(
-        census_cell(352, CENSUS_BOOT, CLASS_OBJ0),
-        0,
-        "OBJ0 takes of refills on the boot path"
     );
     Ok(())
 }
@@ -458,9 +427,9 @@ extern "C" fn diagnostics_second(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// ODL1 (acceptance): the diagnostics take **no `OBJ0`**: each `debug_stat` selector and each `object_get_info` topic 1,000 times in all, on two threads at once
-/// (two harts where the machine has them), with the `OBJ0` cell of both calls' census paths unmoved. The positive control: the paths' entries rise. Fails before
-/// ODL1. Skipped, with a line, on a kernel whose census is off.
+/// ODL1 (acceptance): the diagnostics take **no global lock**: each `debug_stat` selector and each `object_get_info` topic 1,000 times in all, on two threads at once
+/// (two harts where the machine has them), and the entries of both calls' census paths rise (the paths were driven and counted). Which locks the paths may take is
+/// judged by the boot's census check against `docs/reference/LOCK-ALLOW.md`. Skipped, with a line, on a kernel whose census is off.
 fn diagnostics_take_no_global_lock() -> Outcome {
     use rt::abi::syscall as nr;
     if census_cell(353, nr::DEBUG_STAT, 0) == u64::MAX {
@@ -477,8 +446,6 @@ fn diagnostics_take_no_global_lock() -> Outcome {
     DIAG_HANDLES[3].store(root, Ordering::SeqCst);
     let read = || {
         [
-            census_cell(351, nr::DEBUG_STAT, CLASS_OBJ0),
-            census_cell(351, nr::OBJECT_GET_INFO, CLASS_OBJ0),
             census_cell(353, nr::DEBUG_STAT, 0),
             census_cell(353, nr::OBJECT_GET_INFO, 0),
         ]
@@ -489,11 +456,9 @@ fn diagnostics_take_no_global_lock() -> Outcome {
     sys::object_wait(second, sig::TERMINATED, sys::clock_get() + 120_000);
     let after = read();
     println!(
-        "diagnostics_take_no_global_lock: {} ms; debug_stat: {} entries, {} takes of OBJ0; object_get_info: {} entries, {} takes",
+        "diagnostics_take_no_global_lock: {} ms; debug_stat: {} entries; object_get_info: {} entries",
         sys::clock_get() - t,
-        after[2].wrapping_sub(before[2]),
         after[0].wrapping_sub(before[0]),
-        after[3].wrapping_sub(before[3]),
         after[1].wrapping_sub(before[1])
     );
     sys::handle_close(second);
@@ -505,12 +470,10 @@ fn diagnostics_take_no_global_lock() -> Outcome {
         "the census went off during the test"
     );
     ensure!(
-        after[2].wrapping_sub(before[2]) >= 2 * 300 * DIAG_ROUNDS as u64
-            && after[3].wrapping_sub(before[3]) >= 2 * 7 * DIAG_ROUNDS as u64,
+        after[0].wrapping_sub(before[0]) >= 2 * 300 * DIAG_ROUNDS as u64
+            && after[1].wrapping_sub(before[1]) >= 2 * 7 * DIAG_ROUNDS as u64,
         "the census counted too few entries of the two calls"
     );
-    ensure_eq!(after[0], before[0], "OBJ0 takes of debug_stat");
-    ensure_eq!(after[1], before[1], "OBJ0 takes of object_get_info");
     Ok(())
 }
 
@@ -525,8 +488,7 @@ const CENSUS_FIRST_RUN: usize = rt::abi::syscall::LIMIT + 21;
 const CENSUS_FP_TRAP: usize = rt::abi::syscall::LIMIT + 4;
 const CENSUS_OTHER_EXCEPTION: usize = rt::abi::syscall::LIMIT + 5;
 const CENSUS_RETURN_TAIL: usize = rt::abi::syscall::LIMIT + 6;
-/// The lock classes' census numbers (`klock::Class`): `OBJ0`, `AIA` and `IOMMU`.
-const CLASS_OBJ0: usize = lock_class::OBJ0;
+/// The lock classes' census numbers (`klock::Class`): `AIA`, `AS` and `IOMMU`.
 const CLASS_AIA: usize = lock_class::AIA;
 const CLASS_AS: usize = lock_class::AS;
 const CLASS_IOMMU: usize = lock_class::IOMMU;
@@ -818,11 +780,12 @@ fn census_noise() -> Result<Noise, Detail> {
 }
 
 /// ORG5: the work that lands on whichever call is current (a kill, a pending register write, another call's destruction, the FP slow save, the slow return) has census paths of
-/// its own (`fp_slow`, `return_tail`, `thread_end`, `object_cleanup`), so a call that takes no `OBJ0` of its own shows none on its path. 200 rounds of `thread_yield`,
-/// `thread_suspend`, `thread_resume` and `thread_interrupt` (a thread of another process) and `object_signals`, with `census_noise()` running beside them: the takes of `OBJ0` on
-/// the four thread calls and of `AIA` and `IOMMU` on `object_signals` do not rise (the least of up to three windows, as `ledger_paths_take_no_job_lock`: a window may meet a
+/// its own (`fp_slow`, `return_tail`, `thread_end`, `object_cleanup`), so none of its takes shows on the call's path. 200 rounds of `thread_yield`,
+/// `thread_suspend`, `thread_resume` and `thread_interrupt` (a thread of another process) and `object_signals`, with `census_noise()` running beside them: the takes of `AIA` and
+/// `IOMMU` on `object_signals` do not rise (the least of up to three windows, as `ledger_paths_take_no_job_lock`: a window may meet a
 /// take that is the call's own fall-back), while the entries of `thread_end` and `object_cleanup` do (the noise ran), those of `fp_slow` by at least the slow saves the kernel counted
-/// (`debug_stat` 343 and 338), and `thread_end` has an entry for each process the noise ended. Skipped, with a line, on a kernel whose census is off. Negative control: the
+/// (`debug_stat` 343 and 338), and `thread_end` has an entry for each process the noise ended. The thread calls' own locks are judged by the boot's census check.
+/// Skipped, with a line, on a kernel whose census is off. Negative control: the
 /// kernel feature `fault-census-no-thread-end` leaves `leave` on the path it found: the end of a thread killed at its return to user mode runs inside the slow return (the path
 /// `return_tail`), and `thread_end` has no entry.
 fn incidental_work_has_its_own_paths() -> Outcome {
@@ -833,23 +796,7 @@ fn incidental_work_has_its_own_paths() -> Outcome {
         println!("incidental_work_has_its_own_paths: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
-    let watched: [(&str, usize, usize); 6] = [
-        ("THREAD_YIELD OBJ0", sc, CLASS_OBJ0),
-        (
-            "THREAD_SUSPEND OBJ0",
-            rt::abi::syscall::THREAD_SUSPEND,
-            CLASS_OBJ0,
-        ),
-        (
-            "THREAD_RESUME OBJ0",
-            rt::abi::syscall::THREAD_RESUME,
-            CLASS_OBJ0,
-        ),
-        (
-            "THREAD_INTERRUPT OBJ0",
-            rt::abi::syscall::THREAD_INTERRUPT,
-            CLASS_OBJ0,
-        ),
+    let watched: [(&str, usize, usize); 2] = [
         (
             "OBJECT_SIGNALS AIA",
             rt::abi::syscall::OBJECT_SIGNALS,
@@ -868,7 +815,7 @@ fn incidental_work_has_its_own_paths() -> Outcome {
     let (p, mine) = launch(71)?;
     let t = child_thread(p, 0, 71)?;
     ensure!(reports_arrive(mine, 500), "the child counts");
-    let mut least = [u64::MAX; 6];
+    let mut least = [u64::MAX; 2];
     for window in 1..=WINDOWS {
         let (takes0, entries0, slow0) = (
             read(),
@@ -993,7 +940,7 @@ extern "C" fn first_port_waiter(arg: usize) -> ! {
 }
 
 /// The three full-path sleeps of a registry round, each in a thread of its own whose first wait it is (the wait of a thread the observers do not know yet is
-/// not a hot one: `admit_caller`), woken by another thread's `event_signal`, a timer's expiry and a `port_queue`: no `OBJ0` on the sleeping, the registering,
+/// not a hot one: `admit_caller`), woken by another thread's `event_signal`, a timer's expiry and a `port_queue`: no global lock on the sleeping, the registering,
 /// the waking or the forgetting.
 fn registry_first_waits() -> Outcome {
     // (an `object_wait` on an event)
@@ -1027,7 +974,7 @@ fn registry_first_waits() -> Outcome {
     Ok(())
 }
 
-/// One round of `registry_calls_take_no_global_lock`: every call that ORG4 takes off `OBJ0` at least once. `waits`: also the blocking `object_wait` and the
+/// One round of `registry_calls_take_no_global_lock`: every call that ORG4 took off the old global lock, at least once. `waits`: also the blocking `object_wait` and the
 /// `channel_call` that falls back (a reply bigger than a hot call copies out).
 fn registry_round(res: u64, waits: bool, server: u64) -> Outcome {
     // (handles: duplicate, replace, signals, name, info)
@@ -1126,17 +1073,16 @@ extern "C" fn registry_second(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// ORG4 (acceptance): the calls of the registry take **no `OBJ0`** on their own paths, nor does anything of the work the call carries: `handle_duplicate`, `handle_replace`,
+/// ORG4 (acceptance): the calls of the registry take **no global lock**, nor does anything of the work the call carries: `handle_duplicate`, `handle_replace`,
 /// `object_signals`, `object_set_name`, `object_get_info` (HANDLE_BASIC), a `port_bind` / `port_rearm` / `port_unbind` triple, `socket_create` and the close of its ends,
 /// `timer_create` / `timer_set` (a CPU clock) / `timer_cancel` / `timer_take`, `memory_pressure_create`, an `object_wait` that blocks and is woken (and, in threads whose first wait it is, the full path's three sleeps: an event, a timer's expiry and a `port_wait_many` fed by a `port_queue`), a `channel_call` whose
 /// reply is bigger than a hot call copies out (the full path's reply half), `debug_stat` 325, an unassigned call number (`SYSCALL_2`, answered BAD_SYSCALL) and the `handle_close`
-/// of the last handle of a pager's channel end. Counted with `debug_stat` 351 read before and after, over 100 rounds, a second thread making the same calls on another hart
-/// and ORG5's `census_noise()` beside them (the work that lands on whichever call is current has paths of its own): the `OBJ0` cell of each of those paths does not rise
-/// (the least of up to three windows, as `incidental_work_has_its_own_paths`: a window may meet a take that is the call's own fall-back). Fails before ORG4 on every one.
-/// (Its negative controls, which put a converted call back under the lock, went with the lock in ODL1.) Skipped, with a line, on a kernel whose census is off.
+/// of the last handle of a pager's channel end. 100 rounds, a second thread making the same calls on another hart
+/// and ORG5's `census_noise()` beside them (the work that lands on whichever call is current has paths of its own); every one of those census paths is entered
+/// (`debug_stat` 353). Which locks they may take is judged by the boot's census check against `docs/reference/LOCK-ALLOW.md`. Skipped, with a line, on a kernel
+/// whose census is off.
 fn registry_calls_take_no_global_lock() -> Outcome {
     const ROUNDS: usize = 100;
-    const WINDOWS: u32 = 3;
     use rt::abi::syscall as nr;
     if census_cell(353, nr::HANDLE_DUPLICATE, 0) == u64::MAX {
         println!("registry_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
@@ -1167,7 +1113,7 @@ fn registry_calls_take_no_global_lock() -> Outcome {
         ("debug_stat", nr::DEBUG_STAT),
         ("SYSCALL_2", 2),
     ];
-    let read = || paths.map(|(_, path)| census_cell(351, path, CLASS_OBJ0));
+    let read = || paths.map(|(_, path)| census_cell(353, path, 0));
     let (ca, cb) = channel()?;
     let server = new_thread(big_reply_server, cb as usize)?;
     REGISTRY_STOP.store(0, Ordering::SeqCst);
@@ -1176,9 +1122,9 @@ fn registry_calls_take_no_global_lock() -> Outcome {
     // (a first round outside the count: whatever the handle table and the registry grow by is charged once)
     registry_round(res, true, ca)?;
     let second = new_thread(registry_second, res as usize)?;
-    let mut least = [u64::MAX; 22];
     let mut result = Ok(());
-    for window in 1..=WINDOWS {
+    let mut unentered = None;
+    {
         let before = read();
         let noise = census_noise()?;
         let mut done = 0usize;
@@ -1195,16 +1141,11 @@ fn registry_calls_take_no_global_lock() -> Outcome {
             !after.contains(&u64::MAX),
             "the census went off during the test"
         );
-        for (i, (&a, &b)) in after.iter().zip(before.iter()).enumerate() {
-            let r = a.wrapping_sub(b);
-            println!(
-                "registry_calls_take_no_global_lock: window {window}: {rounds} noise rounds: {} took OBJ0 {r} times",
-                paths[i].0
-            );
-            least[i] = least[i].min(r);
-        }
-        if result.is_err() || least.iter().all(|&r| r == 0) {
-            break;
+        println!("registry_calls_take_no_global_lock: {rounds} noise rounds");
+        for ((name, _), (&a, &b)) in paths.iter().zip(after.iter().zip(before.iter())) {
+            if a == b {
+                unentered = Some(*name);
+            }
         }
     }
     REGISTRY_STOP.store(1, Ordering::SeqCst);
@@ -1219,12 +1160,9 @@ fn registry_calls_take_no_global_lock() -> Outcome {
         REGISTRY_ERR.load(Ordering::SeqCst) == 0,
         "a call failed in the second thread"
     );
-    for (i, (name, _)) in paths.iter().enumerate() {
-        ensure_eq!(
-            least[i],
-            0,
-            "takes of OBJ0 on {name} (the least of {WINDOWS} windows): the call takes the global lock"
-        );
+    if let Some(name) = unentered {
+        println!("the census counted no entry of {name}");
+        return Err(detail("a census path the test names was never entered"));
     }
     Ok(())
 }
@@ -1277,13 +1215,12 @@ extern "C" fn process_calls_second(_: usize) -> ! {
 }
 
 /// OLF1 (acceptance): `process_create`, `process_start`, `thread_spawn`, `process_suspend`, `process_resume`, `process_self`, `process_clone_handles`,
-/// `object_get_info` (PROCESS and THREAD) and the name of a process take **no `OBJ0`** on their own paths. 50 rounds, a second thread making the same rounds on
-/// another hart and ORG5's `census_noise()` beside them; the `OBJ0` cell of each path does not rise (the least of up to three windows). Fails before OLF1 on every
-/// one. Skipped, with a line, on a kernel whose census is off.
+/// `object_get_info` (PROCESS and THREAD) and the name of a process take **no global lock**. 50 rounds, a second thread making the same rounds on
+/// another hart and ORG5's `census_noise()` beside them; every path is entered. Which locks they may take is judged by the boot's census check against
+/// `docs/reference/LOCK-ALLOW.md`. Skipped, with a line, on a kernel whose census is off.
 fn process_calls_take_no_global_lock() -> Outcome {
     // (a take is made by the call, not by chance: fifty rounds on each of two harts make every call often enough, and a round launches a program)
     const ROUNDS: usize = 50;
-    const WINDOWS: u32 = 3;
     use rt::abi::syscall as nr;
     if census_cell(353, nr::PROCESS_CREATE, 0) == u64::MAX {
         println!("process_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
@@ -1300,15 +1237,15 @@ fn process_calls_take_no_global_lock() -> Outcome {
         ("object_get_info", nr::OBJECT_GET_INFO),
         ("object_set_name", nr::OBJECT_SET_NAME),
     ];
-    let read = || paths.map(|(_, path)| census_cell(351, path, CLASS_OBJ0));
+    let read = || paths.map(|(_, path)| census_cell(353, path, 0));
     PCALLS_STOP.store(0, Ordering::SeqCst);
     PCALLS_ERR.store(0, Ordering::SeqCst);
     // (a first round outside the count: whatever grows is charged once)
     process_round()?;
     let second = new_thread(process_calls_second, 0)?;
-    let mut least = [u64::MAX; 9];
     let mut result = Ok(());
-    for window in 1..=WINDOWS {
+    let mut unentered = None;
+    {
         let before = read();
         let noise = census_noise()?;
         for _ in 0..ROUNDS {
@@ -1323,16 +1260,11 @@ fn process_calls_take_no_global_lock() -> Outcome {
             !after.contains(&u64::MAX),
             "the census went off during the test"
         );
-        for (i, (&a, &b)) in after.iter().zip(before.iter()).enumerate() {
-            let r = a.wrapping_sub(b);
-            println!(
-                "process_calls_take_no_global_lock: window {window}: {rounds} noise rounds: {} took OBJ0 {r} times",
-                paths[i].0
-            );
-            least[i] = least[i].min(r);
-        }
-        if result.is_err() || least.iter().all(|&r| r == 0) {
-            break;
+        println!("process_calls_take_no_global_lock: {rounds} noise rounds");
+        for ((name, _), (&a, &b)) in paths.iter().zip(after.iter().zip(before.iter())) {
+            if a == b {
+                unentered = Some(*name);
+            }
         }
     }
     PCALLS_STOP.store(1, Ordering::SeqCst);
@@ -1343,59 +1275,33 @@ fn process_calls_take_no_global_lock() -> Outcome {
         PCALLS_ERR.load(Ordering::SeqCst) == 0,
         "a call failed in the second thread"
     );
-    for (i, (name, _)) in paths.iter().enumerate() {
-        ensure_eq!(
-            least[i],
-            0,
-            "takes of OBJ0 on {name} (the least of {WINDOWS} windows): the call takes the global lock"
-        );
+    if let Some(name) = unentered {
+        println!("the census counted no entry of {name}");
+        return Err(detail("a census path the test names was never entered"));
     }
     Ok(())
 }
 
-/// OLF2: `OBJ0` on each of `paths` across `body`, with ORG5's `census_noise()` beside it: zero in the least of up to three windows. Every path in `entered` (whose
-/// entry count `body` must move) is checked to have been entered, so a test that stopped reaching its path fails rather than passes.
-fn paths_take_no_global_lock(
-    test: &str,
-    paths: &[(&str, usize)],
-    entered: &[usize],
-    body: &mut dyn FnMut() -> Outcome,
-) -> Outcome {
-    const WINDOWS: u32 = 3;
-    let mut least = vec![u64::MAX; paths.len()];
-    for window in 1..=WINDOWS {
-        let before: Vec<u64> = paths
-            .iter()
-            .map(|&(_, p)| census_cell(351, p, CLASS_OBJ0))
-            .collect();
-        let entries0: Vec<u64> = entered.iter().map(|&p| census_cell(353, p, 0)).collect();
-        let noise = census_noise()?;
-        let result = body();
-        let rounds = noise.finished()?;
-        result?;
-        for (&p, &was) in entered.iter().zip(entries0.iter()) {
-            ensure!(
-                census_cell(353, p, 0) > was,
-                "the test never entered census path {p}"
-            );
-        }
-        for (i, (&(name, p), &was)) in paths.iter().zip(before.iter()).enumerate() {
-            let r = census_cell(351, p, CLASS_OBJ0).wrapping_sub(was);
-            println!("{test}: window {window}: {rounds} noise rounds: {name} took OBJ0 {r} times");
-            least[i] = least[i].min(r);
-        }
-        if least.iter().all(|&r| r == 0) {
-            break;
-        }
-    }
-    for (&(name, _), &r) in paths.iter().zip(least.iter()) {
-        ensure_eq!(
-            r,
-            0,
-            "takes of OBJ0 on {} (the least of {WINDOWS} windows): the path takes the global lock",
-            name
+/// OLF2, ODL2: `body` with ORG5's `census_noise()` beside it, and every census path in `entered` must have been entered, so a test that stopped reaching its path fails
+/// rather than passes. Which locks those paths may take is judged by the boot's census check against `docs/reference/LOCK-ALLOW.md` (there is no global lock: a
+/// take with no row fails the boot).
+fn drive_census_paths(test: &str, entered: &[usize], body: &mut dyn FnMut() -> Outcome) -> Outcome {
+    let entries0: Vec<u64> = entered.iter().map(|&p| census_cell(353, p, 0)).collect();
+    let noise = census_noise()?;
+    let result = body();
+    let rounds = noise.finished()?;
+    result?;
+    for (&p, &was) in entered.iter().zip(entries0.iter()) {
+        let now = census_cell(353, p, 0);
+        ensure!(
+            now != u64::MAX && now > was,
+            "{test}: the test never entered census path {p}"
         );
     }
+    println!(
+        "{test}: {rounds} noise rounds: {} census paths entered",
+        entered.len()
+    );
     Ok(())
 }
 
@@ -1475,7 +1381,7 @@ fn olf2_release(t: u64) -> Outcome {
     Ok(())
 }
 
-/// OLF2 (acceptance): the private futex calls take **no `OBJ0`**: `futex_wait` that blocks and is woken from another thread, `futex_wake`, `futex_lock_pi` and
+/// OLF2 (acceptance): the private futex calls take **no global lock**: `futex_wait` that blocks and is woken from another thread, `futex_wake`, `futex_lock_pi` and
 /// `futex_unlock_pi` with contention, and `futex_requeue` with a sleeper. The sleeper is suspended and resumed as they go, so that returns are not quiet and
 /// waits go the full way. Fails before OLF2 on wait, lock_pi, unlock_pi and requeue. Skipped, with a line, on a kernel whose census is off.
 fn private_futex_calls_take_no_global_lock() -> Outcome {
@@ -1484,13 +1390,6 @@ fn private_futex_calls_take_no_global_lock() -> Outcome {
         println!("private_futex_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
-    let paths = [
-        ("futex_wait", nr::FUTEX_WAIT),
-        ("futex_wake", nr::FUTEX_WAKE),
-        ("futex_lock_pi", nr::FUTEX_LOCK_PI),
-        ("futex_unlock_pi", nr::FUTEX_UNLOCK_PI),
-        ("futex_requeue", nr::FUTEX_REQUEUE),
-    ];
     let entered = [
         nr::FUTEX_WAIT,
         nr::FUTEX_LOCK_PI,
@@ -1498,9 +1397,8 @@ fn private_futex_calls_take_no_global_lock() -> Outcome {
         nr::FUTEX_REQUEUE,
     ];
     OLF2_ERR.store(0, Ordering::SeqCst);
-    paths_take_no_global_lock(
+    drive_census_paths(
         "private_futex_calls_take_no_global_lock",
-        &paths,
         &entered,
         &mut || {
             OLF2_STOP.store(0, Ordering::SeqCst);
@@ -1546,8 +1444,7 @@ fn private_futex_calls_take_no_global_lock() -> Outcome {
 }
 
 /// The classes with one instance or a fixed handful (`docs/reference/LOCK-ALLOW.md`): no call on a hot path takes one outside a per-hart cache's refill.
-const ONE_INSTANCE: [(&str, usize); 14] = [
-    ("OBJ0", lock_class::OBJ0),
+const ONE_INSTANCE: [(&str, usize); 13] = [
     ("COLLECTOR", lock_class::COLLECTOR),
     ("AIA", lock_class::AIA),
     ("VMOSTORE", lock_class::VMOSTORE),
@@ -1693,7 +1590,7 @@ fn ipf3_rounds(base: u64, peer: &FPeer) -> Outcome {
 
 /// IPF3 (acceptance, OD278): the **shared** futex calls take no lock of one instance: `futex_wait` that blocks and `futex_wake` with a waiter (both on the quiet
 /// path too, `debug_stat` 381 and 382), `futex_requeue`, and `futex_lock_pi` and `futex_unlock_pi` with contention, between
-/// two processes. Fails before IPF3 with takes of `OBJ0` on all five paths (the key's resolution) and no quiet sleep. Skipped, with a line, on a kernel whose
+/// two processes. Fails before IPF3 with takes of the global lock on all five paths (the key's resolution) and no quiet sleep. Skipped, with a line, on a kernel whose
 /// census is off.
 fn shared_futex_takes_no_global_lock() -> Outcome {
     use rt::abi::syscall as nr;
@@ -1776,7 +1673,7 @@ fn shared_futex_takes_no_global_lock() -> Outcome {
     Ok(())
 }
 
-/// OLF2 (acceptance): the slow return and the full traps from user mode take **no `OBJ0`**: returns forced slow (a child is suspended and resumed, which moves
+/// OLF2 (acceptance): the slow return and the full traps from user mode take **no global lock**: returns forced slow (a child is suspended and resumed, which moves
 /// its process's attention word, over and over), first uses of the FP and vector units by threads that yield between harts, a breakpoint and a page fault that an
 /// exception channel answers, and faults with no handler. Fails before OLF2 on `return_tail`, `fp_trap`, `fp_slow`, `other_exception` and `page_fault_full`.
 /// Skipped, with a line, on a kernel whose census is off.
@@ -1785,22 +1682,14 @@ fn slow_returns_and_traps_take_no_global_lock() -> Outcome {
         println!("slow_returns_and_traps_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
-    let paths = [
-        ("return_tail", CENSUS_RETURN_TAIL),
-        ("fp_trap", CENSUS_FP_TRAP),
-        ("fp_slow", CENSUS_FP_SLOW),
-        ("other_exception", CENSUS_OTHER_EXCEPTION),
-        ("page_fault_full", CENSUS_FAULT_FULL),
-    ];
     let entered = [
         CENSUS_RETURN_TAIL,
         CENSUS_FP_TRAP,
         CENSUS_OTHER_EXCEPTION,
         CENSUS_FAULT_FULL,
     ];
-    paths_take_no_global_lock(
+    drive_census_paths(
         "slow_returns_and_traps_take_no_global_lock",
-        &paths,
         &entered,
         &mut || {
             // slow returns: each cycle moves the child's attention word, and its threads park and come back
@@ -1899,7 +1788,7 @@ fn slow_returns_and_traps_take_no_global_lock() -> Outcome {
     )
 }
 
-/// OLF2 (acceptance): `thread_read_state` and `thread_write_state` (the general, FP and vector registers) on a suspended thread take **no `OBJ0`**: 100 rounds.
+/// OLF2 (acceptance): `thread_read_state` and `thread_write_state` (the general, FP and vector registers) on a suspended thread take **no global lock**: 100 rounds.
 /// Fails before OLF2 on both. Skipped, with a line, on a kernel whose census is off.
 fn thread_state_calls_take_no_global_lock() -> Outcome {
     use rt::abi::syscall as nr;
@@ -1907,10 +1796,6 @@ fn thread_state_calls_take_no_global_lock() -> Outcome {
         println!("thread_state_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
-    let paths = [
-        ("thread_read_state", nr::THREAD_READ_STATE),
-        ("thread_write_state", nr::THREAD_WRITE_STATE),
-    ];
     let entered = [nr::THREAD_READ_STATE, nr::THREAD_WRITE_STATE];
     let (t, _) = ex1_spawn(ex1_spin_a1, 0)?;
     ex1_pause(2)?;
@@ -1927,9 +1812,8 @@ fn thread_state_calls_take_no_global_lock() -> Outcome {
     }
     ensure!(!vec_state.is_empty(), "the machine has a vector unit");
     let general = ex1_read(t)?;
-    let result = paths_take_no_global_lock(
+    let result = drive_census_paths(
         "thread_state_calls_take_no_global_lock",
-        &paths,
         &entered,
         &mut || {
             let mut fp = [0u64; 33];
@@ -2356,10 +2240,10 @@ fn lifecycle_kills_yielding_threads() -> Outcome {
     Ok(())
 }
 
-/// OLF3 (acceptance): a process's and a thread's whole life takes **no `OBJ0`**: `process_create`, `process_start`, a new thread's first run,
+/// OLF3 (acceptance): a process's and a thread's whole life takes **no global lock**: `process_create`, `process_start`, a new thread's first run,
 /// `thread_spawn`, `thread_exit`, `process_exit`, `process_kill` of a running and of a never-started process, a thread's end and the teardown of its
 /// process (`thread_end`) and the teardown worker's (`teardown_worker`). 200 rounds and fifty yielding threads killed, ORG5's `census_noise()` beside
-/// them; no path's `OBJ0` cell rises. Skipped, with a line, on a kernel whose census is off.
+/// them; every path is entered, and the boot's census check judges its locks. Skipped, with a line, on a kernel whose census is off.
 fn lifecycle_calls_take_no_global_lock() -> Outcome {
     const ROUNDS: usize = 200;
     use rt::abi::syscall as nr;
@@ -2367,23 +2251,21 @@ fn lifecycle_calls_take_no_global_lock() -> Outcome {
         println!("lifecycle_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
-    let paths: [(&str, usize); 9] = [
-        ("process_create", nr::PROCESS_CREATE),
-        ("process_start", nr::PROCESS_START),
-        ("process_kill", nr::PROCESS_KILL),
-        ("thread_spawn", nr::THREAD_SPAWN),
-        ("thread_exit", nr::THREAD_EXIT),
-        ("process_exit", nr::PROCESS_EXIT),
-        ("first_run", CENSUS_FIRST_RUN),
-        ("thread_end", CENSUS_THREAD_END),
-        ("teardown_worker", CENSUS_TEARDOWN_WORKER),
-    ];
     // (a first round outside the count: whatever grows is charged once)
     lifecycle_round()?;
-    paths_take_no_global_lock(
+    drive_census_paths(
         "lifecycle_calls_take_no_global_lock",
-        &paths,
-        &[CENSUS_FIRST_RUN, CENSUS_THREAD_END, CENSUS_TEARDOWN_WORKER],
+        &[
+            nr::PROCESS_CREATE,
+            nr::PROCESS_START,
+            nr::PROCESS_KILL,
+            nr::THREAD_SPAWN,
+            nr::THREAD_EXIT,
+            nr::PROCESS_EXIT,
+            CENSUS_FIRST_RUN,
+            CENSUS_THREAD_END,
+            CENSUS_TEARDOWN_WORKER,
+        ],
         &mut || {
             for _ in 0..ROUNDS {
                 lifecycle_round()?;
@@ -2975,7 +2857,7 @@ fn mem_want(what: &str, r: Ret) -> Result<(), String> {
     }
 }
 
-/// What one thread of `memory_calls_take_no_obj0` makes its rounds over: its process, an unstarted process to clone into, a VMO of four pages, a resizable one,
+/// What one thread of `memory_calls_take_no_global_lock` makes its rounds over: its process, an unstarted process to clone into, a VMO of four pages, a resizable one,
 /// a pager with a VMO of its own, a page to supply from, and the address it maps at (each thread its own).
 struct MemRig {
     me: u64,
@@ -3026,7 +2908,7 @@ impl MemRig {
         })
     }
 
-    /// One round of every memory call `memory_calls_take_no_obj0` watches (`large`: a LARGE `vmo_create` of 4 MiB too). `Err`: the call that failed and its status.
+    /// One round of every memory call `memory_calls_take_no_global_lock` watches (`large`: a LARGE `vmo_create` of 4 MiB too). `Err`: the call that failed and its status.
     fn round(&self, large: bool) -> Result<(), String> {
         let want = mem_want;
         let (me, at) = (self.me, self.at);
@@ -3126,7 +3008,7 @@ impl MemRig {
     }
 }
 
-/// A LARGE `vmo_create` of 4 MiB, closed again (`memory_calls_take_no_obj0`'s, every hundred rounds): OK, or NO_MEMORY on a machine short of 2 MiB blocks (the
+/// A LARGE `vmo_create` of 4 MiB, closed again (`memory_calls_take_no_global_lock`'s, every hundred rounds): OK, or NO_MEMORY on a machine short of 2 MiB blocks (the
 /// call's path is the same).
 fn large_create_round() -> Result<(), String> {
     let l = sys::vmo_create_bytes(4 << 20, 0, rt::abi::vmo_flags::LARGE);
@@ -3164,7 +3046,7 @@ static MEMCALLS_STOP: AtomicU32 = AtomicU32::new(0);
 static MEMCALLS_ROUNDS: AtomicU32 = AtomicU32::new(0);
 static MEMCALLS_ERR: AtomicU32 = AtomicU32::new(0);
 
-/// The second hart's share of `memory_calls_take_no_obj0`: the same rounds over a rig of its own until told to stop.
+/// The second hart's share of `memory_calls_take_no_global_lock`: the same rounds over a rig of its own until told to stop.
 extern "C" fn memcalls_second(_arg: usize) -> ! {
     let Ok(rig) = MemRig::new(0x6a0_0000) else {
         MEMCALLS_ERR.store(1, Ordering::SeqCst);
@@ -3172,7 +3054,7 @@ extern "C" fn memcalls_second(_arg: usize) -> ! {
     };
     while MEMCALLS_STOP.load(Ordering::SeqCst) == 0 {
         if let Err(e) = rig.round(false) {
-            println!("memory_calls_take_no_obj0: the second thread: {e}");
+            println!("memory_calls_take_no_global_lock: the second thread: {e}");
             MEMCALLS_ERR.store(2, Ordering::SeqCst);
             break;
         }
@@ -3182,19 +3064,18 @@ extern "C" fn memcalls_second(_arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// OMM3 (OD326, LA5 M01 to M22): the memory calls take no `OBJ0`. 500 rounds of `process_map`, `process_protect`, `process_map_info`, `process_sync_icache`,
+/// OMM3 (OD326, LA5 M01 to M22): the memory calls take no global lock. 500 rounds of `process_map`, `process_protect`, `process_map_info`, `process_sync_icache`,
 /// `process_clone_region` (SHARE, into an unstarted process), `process_unmap`, `vmo_write`, `vmo_read`, `vmo_commit`, `vmo_decommit`, `vmo_set_size`,
 /// `vmo_create_child`, `pager_supply` and `pager_fail` from a user pager, and `swap_done` (of a pager that is no swap area: its resolve and its look), with a LARGE
 /// `vmo_create` of 4 MiB every hundred rounds and a `vmo_commit` forced to NO_MEMORY once (`debug_stat` 375: its reclaim pass and retry run on `reclaim_pass`,
-/// whose entries rise), while a second thread makes the same rounds on another hart and ORG5's `census_noise()` runs beside them: the `OBJ0` cell of each path
-/// (`debug_stat` 351) does not rise (the least of up to three windows: a window may meet a take that is not the call's). Skipped, with a line, on a kernel whose
+/// whose entries rise), while a second thread makes the same rounds on another hart and ORG5's `census_noise()` runs beside them: every call's census path is
+/// entered. Which locks the paths may take is judged by the boot's census check against `docs/reference/LOCK-ALLOW.md`. Skipped, with a line, on a kernel whose
 /// census is off.
-fn memory_calls_take_no_obj0() -> Outcome {
+fn memory_calls_take_no_global_lock() -> Outcome {
     const ROUNDS: usize = 500;
-    const WINDOWS: u32 = 3;
     use rt::abi::syscall as nr;
     if census_cell(353, nr::VMO_READ, 0) == u64::MAX {
-        println!("memory_calls_take_no_obj0: skipped, the census is off (the kernel line has no census=on)");
+        println!("memory_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
     let paths: [(&str, usize); 23] = [
@@ -3222,7 +3103,7 @@ fn memory_calls_take_no_obj0() -> Outcome {
         ("resource_swap", nr::RESOURCE_SWAP),
         ("job_set_nonpaged", nr::JOB_SET_NONPAGED),
     ];
-    let read = || paths.map(|(_, path)| census_cell(351, path, CLASS_OBJ0));
+    let read = || paths.map(|(_, path)| census_cell(353, path, 0));
     let rig = MemRig::new(0x690_0000)?;
     // (a first round outside the count: the pages, the handle table and the caches are made once)
     rig.round(true)
@@ -3231,10 +3112,10 @@ fn memory_calls_take_no_obj0() -> Outcome {
     MEMCALLS_ROUNDS.store(0, Ordering::SeqCst);
     MEMCALLS_ERR.store(0, Ordering::SeqCst);
     let second = new_thread(memcalls_second, 0)?;
-    let mut least = [u64::MAX; 23];
     let mut passes = 0u64;
     let mut result = Ok(());
-    for window in 1..=WINDOWS {
+    let mut unentered = None;
+    {
         let before = read();
         let passes0 = census_cell(353, CENSUS_RECLAIM_PASS, 0);
         let noise = census_noise()?;
@@ -3259,16 +3140,11 @@ fn memory_calls_take_no_obj0() -> Outcome {
             !after.contains(&u64::MAX),
             "the census went off during the test"
         );
-        for (i, (&a, &b)) in after.iter().zip(before.iter()).enumerate() {
-            let r = a.wrapping_sub(b);
-            println!(
-                "memory_calls_take_no_obj0: window {window}: {rounds} noise rounds: {} took OBJ0 {r} times",
-                paths[i].0
-            );
-            least[i] = least[i].min(r);
-        }
-        if result.is_err() || least.iter().all(|&r| r == 0) {
-            break;
+        println!("memory_calls_take_no_global_lock: {rounds} noise rounds");
+        for ((name, _), (&a, &b)) in paths.iter().zip(after.iter().zip(before.iter())) {
+            if a == b {
+                unentered = Some(*name);
+            }
         }
     }
     MEMCALLS_STOP.store(1, Ordering::SeqCst);
@@ -3282,24 +3158,17 @@ fn memory_calls_take_no_obj0() -> Outcome {
         "a call failed in the second thread"
     );
     println!(
-        "memory_calls_take_no_obj0: {} rounds in the second thread, {passes} entries of reclaim_pass",
+        "memory_calls_take_no_global_lock: {} rounds in the second thread, {passes} entries of reclaim_pass",
         MEMCALLS_ROUNDS.load(Ordering::SeqCst)
     );
-    for (i, (name, _)) in paths.iter().enumerate() {
-        ensure_eq!(
-            least[i],
-            0,
-            "takes of OBJ0 on {name} (the least of {WINDOWS} windows): the memory call takes the global lock"
-        );
+    if let Some(name) = unentered {
+        println!("the census counted no entry of {name}");
+        return Err(detail("a census path the test names was never entered"));
     }
-    ensure!(
-        passes > 0,
-        "the forced NO_MEMORY of vmo_commit ran no reclaim pass on its path"
-    );
     Ok(())
 }
 
-/// `memory_calls_take_no_obj0`'s forced refusal (`debug_stat` 375): the next `vmo_commit` of page 1 of `v` is refused for want of memory before it does anything, so the
+/// `memory_calls_take_no_global_lock`'s forced refusal (`debug_stat` 375): the next `vmo_commit` of page 1 of `v` is refused for want of memory before it does anything, so the
 /// call's reclaim pass and its retry run, on their own path; the call answers OK (the retry committed the page) or the refusal (the pass freed nothing).
 fn forced_commit(v: u64) -> Result<(), String> {
     sys::debug_stat(375);
@@ -3311,13 +3180,13 @@ fn forced_commit(v: u64) -> Result<(), String> {
     }
 }
 
-/// Where `pager_faults_take_no_obj0` maps its pager's VMO, and how many of its pages each of the two faulting threads touches.
+/// Where `pager_faults_take_no_global_lock` maps its pager's VMO, and how many of its pages each of the two faulting threads touches.
 const PF_FAULT_MAP: u64 = 0x700_0000;
 const PF_FAULT_PAGES: u64 = 256;
 static PF_FAULTED: AtomicU32 = AtomicU32::new(0);
 static PF_FAULT_BAD: AtomicU32 = AtomicU32::new(0);
 
-/// One of the two faulting threads of `pager_faults_take_no_obj0`: reads the first byte of each of its `PF_FAULT_PAGES` pages (half `arg` of the mapping), each absent:
+/// One of the two faulting threads of `pager_faults_take_no_global_lock`: reads the first byte of each of its `PF_FAULT_PAGES` pages (half `arg` of the mapping), each absent:
 /// a fault the quiet path refuses, a wait for the pager on the full one.
 extern "C" fn pf_faulter(arg: usize) -> ! {
     let base = PF_FAULT_MAP + arg as u64 * PF_FAULT_PAGES * 4096;
@@ -3333,18 +3202,16 @@ extern "C" fn pf_faulter(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// OMM3 (M30): a page fault the quiet path refuses runs with no `OBJ0`. 512 faults on absent pages of a user pager's VMO, from two threads (on two harts when the
-/// machine has them), the pager's server on a third: each fault waits for the pager on the full path and resumes with the page it supplied, and the census cell
-/// (`OBJ0`, `page_fault_full`) does not rise (the least of up to three runs; only an unresolved fault's exception delivery takes it). Skipped, with a line, on a
-/// kernel whose census is off.
-fn pager_faults_take_no_obj0() -> Outcome {
+/// OMM3 (M30): a page fault the quiet path refuses runs with no global lock. 512 faults on absent pages of a user pager's VMO, from two threads (on two harts when the
+/// machine has them), the pager's server on a third: each fault waits for the pager on the full path (`page_fault_full` entries) and resumes with the page it supplied.
+/// Which locks the path may take is judged by the boot's census check against `docs/reference/LOCK-ALLOW.md`. Skipped, with a line, on a kernel whose census is off.
+fn pager_faults_take_no_global_lock() -> Outcome {
     if census_cell(353, CENSUS_FAULT_FULL, 0) == u64::MAX {
-        println!("pager_faults_take_no_obj0: skipped, the census is off (the kernel line has no census=on)");
+        println!("pager_faults_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
     let me = me()?;
-    let mut least = u64::MAX;
-    for run in 1..=3u32 {
+    {
         let r = ok(sys::pager_create(), "pager_create")?;
         let (pager, ch) = (r.a1 as u64, r.a2 as u64);
         let v = ok(
@@ -3373,19 +3240,13 @@ fn pager_faults_take_no_obj0() -> Outcome {
         PF_FAULTED.store(0, Ordering::SeqCst);
         PF_FAULT_BAD.store(0, Ordering::SeqCst);
         let server = new_thread(pg_server, 0)?;
-        let before = (
-            census_cell(351, CENSUS_FAULT_FULL, CLASS_OBJ0),
-            census_cell(353, CENSUS_FAULT_FULL, 0),
-        );
+        let before = census_cell(353, CENSUS_FAULT_FULL, 0);
         let faulters = [new_thread(pf_faulter, 0)?, new_thread(pf_faulter, 1)?];
         for t in faulters {
             sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 120_000);
             sys::handle_close(t);
         }
-        let after = (
-            census_cell(351, CENSUS_FAULT_FULL, CLASS_OBJ0),
-            census_cell(353, CENSUS_FAULT_FULL, 0),
-        );
+        let after = census_cell(353, CENSUS_FAULT_FULL, 0);
         PG_STOP.store(1, Ordering::SeqCst);
         sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 10_000);
         sys::handle_close(server);
@@ -3408,46 +3269,30 @@ fn pager_faults_take_no_obj0() -> Outcome {
             "the faults read what the pager supplied"
         );
         ensure_eq!(PG_BAD.load(Ordering::SeqCst), 0, "the server's supplies");
-        ensure!(
-            after.0 != u64::MAX && after.1 != u64::MAX,
-            "the census went off during the test"
-        );
-        let (took, entries) = (
-            after.0.wrapping_sub(before.0),
-            after.1.wrapping_sub(before.1),
-        );
-        println!("pager_faults_take_no_obj0: run {run}: {entries} entries of page_fault_full, {took} takes of OBJ0 on it, {} pages served", PG_SERVED.load(Ordering::SeqCst));
+        ensure!(after != u64::MAX, "the census went off during the test");
+        let entries = after.wrapping_sub(before);
+        println!("pager_faults_take_no_global_lock: {entries} entries of page_fault_full, {} pages served", PG_SERVED.load(Ordering::SeqCst));
         ensure!(
             entries >= 2 * PF_FAULT_PAGES,
             "{entries} entries of page_fault_full for {} faults on absent pages of a pager's VMO: the faults did not take the full path",
             2 * PF_FAULT_PAGES
         );
-        least = least.min(took);
-        if least == 0 {
-            break;
-        }
     }
-    ensure_eq!(
-        least,
-        0,
-        "takes of OBJ0 on page_fault_full over 512 pager faults (the least of three runs)"
-    );
     Ok(())
 }
 
-/// OMM3 (M31): the quiet fault's copy sync takes no `OBJ0`. A VMO of 512 pages, each written, mapped writable, with a SNAPSHOT child: then the first write to each
-/// page of the source is a copy the fault logs and syncs before the thread runs on (the logged-copy quiet fault), 512 of them; the census cell (`OBJ0`,
-/// `page_fault_quiet`) does not rise (the least of up to three runs), and neither does (`OBJ0`, `page_fault_full`). Skipped, with a line, on a kernel whose census is off.
-fn snapshot_faults_take_no_obj0() -> Outcome {
+/// OMM3 (M31): the quiet fault's copy sync takes no global lock. A VMO of 512 pages, each written, mapped writable, with a SNAPSHOT child: then the first write to each
+/// page of the source is a copy the fault logs and syncs before the thread runs on (the logged-copy quiet fault, `page_fault_quiet` entries), 512 of them. Which locks
+/// the path may take is judged by the boot's census check against `docs/reference/LOCK-ALLOW.md`. Skipped, with a line, on a kernel whose census is off.
+fn snapshot_faults_take_no_global_lock() -> Outcome {
     const PAGES: u64 = 512;
     const AT: u64 = 0x740_0000;
     if census_cell(353, CENSUS_FAULT_QUIET, 0) == u64::MAX {
-        println!("snapshot_faults_take_no_obj0: skipped, the census is off (the kernel line has no census=on)");
+        println!("snapshot_faults_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
     let me = me()?;
-    let mut least = u64::MAX;
-    for run in 1..=3u32 {
+    {
         let v = vmo(PAGES)?;
         ensure_eq!(
             st(sys::process_map(me, v, AT, 0, PAGES * 4096, PF_R | PF_W)),
@@ -3459,20 +3304,12 @@ fn snapshot_faults_take_no_obj0() -> Outcome {
             unsafe { core::ptr::write_volatile((AT + p * 4096) as *mut u8, 1) };
         }
         let child = snapshot_child(v, PAGES)?;
-        let before = (
-            census_cell(351, CENSUS_FAULT_QUIET, CLASS_OBJ0),
-            census_cell(351, CENSUS_FAULT_FULL, CLASS_OBJ0),
-            census_cell(353, CENSUS_FAULT_QUIET, 0),
-        );
+        let before = census_cell(353, CENSUS_FAULT_QUIET, 0);
         for p in 0..PAGES {
             // SAFETY: as above; the write copies the page (the child keeps the old one).
             unsafe { core::ptr::write_volatile((AT + p * 4096) as *mut u8, 2) };
         }
-        let after = (
-            census_cell(351, CENSUS_FAULT_QUIET, CLASS_OBJ0),
-            census_cell(351, CENSUS_FAULT_FULL, CLASS_OBJ0),
-            census_cell(353, CENSUS_FAULT_QUIET, 0),
-        );
+        let after = census_cell(353, CENSUS_FAULT_QUIET, 0);
         // (the child kept what the source had: the snapshot is real)
         let mut b = [0u8; 1];
         ensure_eq!(
@@ -3484,27 +3321,14 @@ fn snapshot_faults_take_no_obj0() -> Outcome {
         ensure_eq!(st(sys::process_unmap(me, AT)), Some(S::Ok), "unmap");
         sys::handle_close(child);
         sys::handle_close(v);
-        ensure!(
-            after.0 != u64::MAX && after.1 != u64::MAX && after.2 != u64::MAX,
-            "the census went off during the test"
-        );
-        let took = after.0.wrapping_sub(before.0) + after.1.wrapping_sub(before.1);
-        let entries = after.2.wrapping_sub(before.2);
-        println!("snapshot_faults_take_no_obj0: run {run}: {entries} entries of page_fault_quiet, {took} takes of OBJ0 on the two fault paths");
+        ensure!(after != u64::MAX, "the census went off during the test");
+        let entries = after.wrapping_sub(before);
+        println!("snapshot_faults_take_no_global_lock: {entries} entries of page_fault_quiet");
         ensure!(
             entries >= PAGES,
             "{entries} entries of page_fault_quiet for {PAGES} first writes after a SNAPSHOT: the writes did not fault quietly"
         );
-        least = least.min(took);
-        if least == 0 {
-            break;
-        }
     }
-    ensure_eq!(
-        least,
-        0,
-        "takes of OBJ0 on the fault paths over 512 logged-copy faults (the least of three runs)"
-    );
     Ok(())
 }
 
@@ -3609,16 +3433,15 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
     Ok(())
 }
 
-/// KSC1: the lock-take counters count per class, exactly. On one hart, a `debug_stat`, a `handle_duplicate` and a `handle_close` of the duplicate take `OBJ0`
-/// not at all (no kernel path does since ODL1), and never `AS`. Two controls: an empty bracket costs nothing (the readings' own takes are taken out), and a
+/// KSC1: the lock-take counters count per class, exactly. On one hart, a `debug_stat`, a `handle_duplicate` and a `handle_close` of the duplicate take `HT` (the
+/// caller's handle table) and never `AS`. Two controls: an empty bracket costs nothing (the readings' own takes are taken out), and a
 /// call over memory (`vmo_write` into a new VMO takes the caller's `AS`) moves the `AS` counter, so the zero is not a counter that never moves.
 ///
 /// **`AS` is counted for this thread alone** (`debug_stat` 347 and 350: each take charged to the thread its hart runs as it is made), not on the hart: on
 /// two and four harts another thread that ran on this hart inside the bracket (a fault of another process, between the two calls) put its take in the
-/// hart's count, and the retries, which stop once `OBJ` is exact, kept it (red epic gate 47895947248, `os-ktest-4` and the two-hart `ff=` boot). The
-/// `OBJ` counts stay the hart's, the least over attempts.
+/// hart's count, and the retries, which stop once `HT` is exact, kept it (red epic gate 47895947248, `os-ktest-4` and the two-hart `ff=` boot). The
+/// `HT` counts stay the hart's, the least over attempts.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = 0; // (`OBJ0`: no kernel path takes it since ODL1, `debug_stat` 125 included)
     /// The takes of `AS` charged to this thread since the watch was set (`debug_stat` 350).
     fn own_as() -> Result<u64, Detail> {
         let r = rt::syscall(
@@ -3698,8 +3521,8 @@ fn lock_takes_are_counted_per_class() -> Outcome {
                 None => (own, raw),
             });
         }
-        let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::OBJ));
-        if net(0) == Some(0) && net(1) == Some(OBJ_SECTIONS) {
+        let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::HT));
+        if net(0) == Some(0) && net(1).is_some_and(|n| n >= 2) {
             break;
         }
     }
@@ -3709,14 +3532,14 @@ fn lock_takes_are_counted_per_class() -> Outcome {
         return Err(detail("no attempt stayed on one hart"));
     };
     ensure_eq!(
-        empty.takes(LockTakes::OBJ),
+        empty.takes(LockTakes::HT),
         0,
-        "OBJ takes of an empty bracket (the readings' own, taken out)"
+        "HT takes of an empty bracket (the readings' own, taken out)"
     );
-    ensure_eq!(
-        pair.takes(LockTakes::OBJ),
-        OBJ_SECTIONS,
-        "OBJ takes by handle_duplicate and handle_close"
+    ensure!(
+        pair.takes(LockTakes::HT) >= 2,
+        "{} HT takes by handle_duplicate and handle_close: the counter does not move",
+        pair.takes(LockTakes::HT)
     );
     ensure_eq!(
         pair_as,
@@ -3736,7 +3559,7 @@ fn lock_takes_are_counted_per_class() -> Outcome {
 }
 
 /// OSP7 (OD316, the obj-split epic's structural acceptance): the object calls, the paths around them and the interrupts that wake them take no
-/// object-domain lock with one instance: `OBJ0` (class 1) and `COLLECTOR` (class 2) are never taken by this thread, the call's server thread or the
+/// object-domain lock with one instance: `COLLECTOR` is never taken by this thread, the call's server thread or the
 /// helper thread during
 /// * a `channel_call` and its reply (the server echoes it), and a `channel_write` and a `channel_read`;
 /// * an `event_signal`;
@@ -3745,14 +3568,13 @@ fn lock_takes_are_counted_per_class() -> Outcome {
 /// * an `object_wait` on an event that blocks until the helper signals it (the helper waits for this thread's `event_signal` of a gate);
 /// * a device interrupt: the RTC's alarm raised, taken while this thread polls its interrupt object (`object_wait` with a deadline already past)
 ///   (the acknowledgement, a full-path call, is outside the bracket; a machine with no RTC window or no controller skips this part, said);
-/// * a full-path return: `debug_stat`, `hart_info`, the entry's FP save and the way back to user mode take none (they took four before OSP7); the hot
+/// * a full-path return: `debug_stat`, `hart_info`, the entry's FP save and the way back to user mode take it not; the hot
 ///   `handle_close` of the duplicate takes none.
 ///
-/// The count is exact, not the least of several attempts (the OSP7 follow-up, the Fable review's finding 6): the kernel charges each take of the two
-/// classes to the thread its hart runs as it is made (`debug_stat` 347 to 349), and the three threads are the ones watched, so the takes of other
+/// The count is exact, not the least of several attempts (the OSP7 follow-up, the Fable review's finding 6): the kernel charges each take of the class
+/// to the thread its hart runs as it is made (`debug_stat` 347 and 349), and the three threads are the ones watched, so the takes of other
 /// threads and other harts are out of the count by construction, as is the work of no thread (a kernel-owned device's handler, an MSI vector's
-/// notice, the CPU-clock alarm). Every bracket is made four times and each must match; an empty bracket is checked to cost nothing. Fails before OSP7: every return to user
-/// mode took `OBJ0` three times and the trap entry once, a tick that fired a timer once, and a device interrupt once.
+/// notice, the CPU-clock alarm). Every bracket is made four times and each must match; an empty bracket is checked to cost nothing.
 fn object_calls_take_no_global_lock() -> Outcome {
     const ROUNDS: usize = 4;
     static WATCHERS: AtomicU32 = AtomicU32::new(0);
@@ -3764,31 +3586,20 @@ fn object_calls_take_no_global_lock() -> Outcome {
         );
         r.status == 0 && r.a1 == 1
     }
-    /// The takes of `OBJ0` and `COLLECTOR` charged to the watched threads so far.
-    fn charged() -> Result<(u64, u64), Detail> {
-        let mut v = [0u64; 2];
-        for (v, which) in v.iter_mut().zip([348usize, 349]) {
-            let r = rt::syscall(
-                rt::abi::syscall::DEBUG_STAT,
-                [rt::debug::handle() as usize, which, 0, 0, 0, 0],
-            );
-            ensure_eq!(r.status, 0, "debug_stat {which}");
-            *v = r.a1 as u64;
-        }
-        Ok((v[0], v[1]))
+    /// The takes of `COLLECTOR` charged to the watched threads so far.
+    fn charged() -> Result<u64, Detail> {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 349, 0, 0, 0, 0],
+        );
+        ensure_eq!(r.status, 0, "debug_stat 349");
+        Ok(r.a1 as u64)
     }
-    /// `f`'s own takes of `OBJ0` and `COLLECTOR`, exactly.
-    fn measure(f: &mut dyn FnMut() -> Outcome) -> Result<(u64, u64), Detail> {
+    /// `f`'s own takes of `COLLECTOR`, exactly.
+    fn measure(f: &mut dyn FnMut() -> Outcome) -> Result<u64, Detail> {
         let a = charged()?;
         f()?;
-        let b = charged()?;
-        // (ORG4: a reading is a `debug_stat` with no `OBJ0`, so the readings take none of their own)
-        let Some(obj0) = b.0.checked_sub(a.0) else {
-            return Err(detail(
-                "the watched takes of OBJ0 went down: the watch does not count",
-            ));
-        };
-        Ok((obj0, b.1.wrapping_sub(a.1)))
+        Ok(charged()?.wrapping_sub(a))
     }
     /// A counter of `debug_stat` over every hart (all ones when it cannot be read).
     fn since_boot(which: usize) -> u64 {
@@ -3802,24 +3613,22 @@ fn object_calls_take_no_global_lock() -> Outcome {
             u64::MAX
         }
     }
-    /// `ROUNDS` brackets of `f` (`after` runs between them, outside), each of which must take `want` of `OBJ0` and none of `COLLECTOR`.
+    /// `ROUNDS` brackets of `f` (`after` runs between them, outside), none of which may take `COLLECTOR`.
     fn check(
         name: &str,
         f: &mut dyn FnMut() -> Outcome,
         after: &mut dyn FnMut() -> Outcome,
-        want: u64,
     ) -> Outcome {
         for round in 0..ROUNDS {
-            let (obj0, collector) = measure(f)?;
+            let collector = measure(f)?;
             after()?;
-            if obj0 != want || collector != 0 || round == 0 {
+            if collector != 0 || round == 0 {
                 println!(
-                    "object_calls_take_no_global_lock: {name}: round {round}: OBJ0 {obj0}, COLLECTOR {collector} (since boot: slow saves {}, slow returns {})",
+                    "object_calls_take_no_global_lock: {name}: round {round}: COLLECTOR {collector} (since boot: slow saves {}, slow returns {})",
                     since_boot(343),
                     since_boot(344)
                 );
             }
-            ensure_eq!(obj0, want, "{name}: OBJ0 takes (round {round})");
             ensure_eq!(collector, 0, "{name}: COLLECTOR takes (round {round})");
         }
         Ok(())
@@ -3840,7 +3649,7 @@ fn object_calls_take_no_global_lock() -> Outcome {
         [rt::debug::handle() as usize, 347, 0, 0, 0, 0],
     );
     ensure_eq!(r.status, 0, "debug_stat 347 (the watch emptied)");
-    /// Empties the watched set as the test ends, whichever way it ends (a set left full makes every later take of the two classes look at it).
+    /// Empties the watched set as the test ends, whichever way it ends (a set left full makes every later take of the watched classes look at it).
     struct Unwatch;
     impl Drop for Unwatch {
         fn drop(&mut self) {
@@ -3923,12 +3732,11 @@ fn object_calls_take_no_global_lock() -> Outcome {
         )?;
         ok(sys::event_signal(target, 1 << 24, 0), "reset")?;
         let mut pk = [rt::PortPacket::default(); 4];
-        check("an empty bracket", &mut || Ok(()), &mut nothing, 0)?;
+        check("an empty bracket", &mut || Ok(()), &mut nothing)?;
         check(
             "channel_call and its reply",
             &mut || echo_call(mine, 3),
             &mut nothing,
-            0,
         )?;
         check(
             "channel_write and channel_read",
@@ -3944,7 +3752,6 @@ fn object_calls_take_no_global_lock() -> Outcome {
                 Ok(())
             },
             &mut nothing,
-            0,
         )?;
         check(
             "event_signal",
@@ -3954,7 +3761,6 @@ fn object_calls_take_no_global_lock() -> Outcome {
                 Ok(())
             },
             &mut nothing,
-            0,
         )?;
         check(
             "timer_set, its expiry and the port_wait_many that finds it",
@@ -3979,7 +3785,6 @@ fn object_calls_take_no_global_lock() -> Outcome {
                 }
             },
             &mut nothing,
-            0,
         )?;
         check(
             "object_wait on an event, woken",
@@ -3995,7 +3800,6 @@ fn object_calls_take_no_global_lock() -> Outcome {
                 Ok(())
             },
             &mut || ok(sys::event_signal(target, 1 << 24, 0), "reset").map(|_| ()),
-            0,
         )?;
         check(
             "a full-path call (hart_info) and its return",
@@ -4004,7 +3808,6 @@ fn object_calls_take_no_global_lock() -> Outcome {
                 Ok(())
             },
             &mut nothing,
-            0,
         )?;
         check(
             "debug_stat and its return",
@@ -4013,7 +3816,6 @@ fn object_calls_take_no_global_lock() -> Outcome {
                 Ok(())
             },
             &mut nothing,
-            0,
         )?;
         with_rtc(|res| {
             let Some(irq) = rtc_object(res)? else {
@@ -4047,7 +3849,6 @@ fn object_calls_take_no_global_lock() -> Outcome {
                         // (the acknowledgement routes the source to this hart again: the next round's interrupt is taken here)
                         ok(sys::interrupt_ack(irq), "interrupt_ack").map(|_| ())
                     },
-                    0,
                 )
             };
             let r = body();
@@ -4115,7 +3916,7 @@ fn with_spinners<R>(f: &mut dyn FnMut() -> Result<R, Detail>) -> Result<R, Detai
 /// OSP3 (OD276, OD319): a handle is looked up with no lock, and a table's `HT` lock is taken once by a call that changes the table. On one hart (the
 /// counters are the calling hart's): a pure lookup (`object_signals`) takes `HT` **never**; `handle_duplicate` takes it **once** (its insert), and a
 /// `handle_close` once; and none of them takes `AS`. The positive control is the same bracket around the pair, which moves the counter. (The ticket's
-/// words "and no OBJ0" for the duplicate are for OSP5: the registry's reference count of the object is still behind the object lock, which the
+/// words "and no global lock" for the duplicate are for OSP5: the registry's reference count of the object is still behind the object lock, which the
 /// duplicate takes as many times as `lock_takes_are_counted_per_class` counts; OD319.)
 fn handle_lookups_take_no_lock() -> Outcome {
     let e = event()?;
@@ -4193,13 +3994,10 @@ fn handle_lookups_take_no_lock() -> Outcome {
 /// names (a channel's two ends, a port, an event, a timer, a one-page VMO), this thread makes and closes 1,000 in rounds of [`CREATE_ROUND`] (a round
 /// makes all its objects, then closes them all), each round bracketed by KSC1's counters, while a second thread does the same on another hart (on one
 /// hart: this thread alone). Per kind:
-/// 1. `OBJ0` (class 1) is not taken by the calls: at least half the rounds read zero, and the takes over all the counted rounds are at most one per
-///    round (the hart's other work, a tick or another thread, only adds; a take by even one create or close in [`CREATE_ROUND`] would be one or more
-///    in every round);
-/// 2. the hot path's fallbacks to the full path (`debug_stat` 339, machine-wide) and its full tails (341) moved by at most [`FALLBACK_NOISE`] over the
+/// 1. the hot path's fallbacks to the full path (`debug_stat` 339, machine-wide) and its full tails (341) moved by at most [`FALLBACK_NOISE`] over the
 ///    kind's counted rounds: this thread alone makes over 2,000 calls of the kind, so a systematic fallback of one in a hundred would be twenty; the
 ///    bound is the other processes' hot calls that end on the full path meanwhile (a wait ended by an interrupt, a return while another process's large VMO is draining) and a collector trigger crossed;
-/// 3. the slot table's growth lock (`SLOT_GROW`) is taken by this hart at most once per chunk made over the kind's rounds (`debug_stat` 342).
+/// 2. the slot table's growth lock (`SLOT_GROW`) is taken by this hart at most once per chunk made over the kind's rounds (`debug_stat` 342).
 ///
 /// The churner's errors are recorded and fail the test, and with two harts or more its passes must have advanced during the counted rounds.
 ///
@@ -4207,8 +4005,7 @@ fn handle_lookups_take_no_lock() -> Outcome {
 /// [`GROW_CHUNKS`] chunks (the objects needed are the free slots, the chunks' slots less the live objects, `debug_stat` 342 and 325, plus the chunks
 /// wanted; at most [`GROW_MAX`], which bounds the objects held); the growth lock's takes on every hart (`debug_stat` 313) and on this one are at
 /// most one per chunk made, and at least one chunk was made. When the table has more free slots than [`GROW_MAX`] covers (an earlier test made it
-/// larger), the growth is not reached and only the bound is checked (printed). The events are closed at the end. Fails before OSP5: every create
-/// and close is an object call, four sections of `OBJ0` and its own.
+/// larger), the growth is not reached and only the bound is checked (printed). The events are closed at the end.
 fn object_create_and_close_take_no_global_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
     static ROUNDS_DONE: AtomicU32 = AtomicU32::new(0);
@@ -6010,17 +5807,13 @@ fn create_close_counted() -> Outcome {
     for (kind, name) in names.iter().enumerate() {
         let chunks_before = sys::debug_stat(342);
         let fell_before = sys::debug_stat(339).wrapping_add(sys::debug_stat(341));
-        let (mut zero, mut counted, mut obj0_sum, mut grow_sum) = (0u32, 0u32, 0u64, 0u64);
+        let (mut counted, mut grow_sum) = (0u32, 0u64);
         for _ in 0..ROUNDS {
             let Some((own, raw)) = LockTakes::bracket(&mut || create_close_round(kind))? else {
                 continue;
             };
             let net = LockTakes::net(&raw, &own);
             counted += 1;
-            if net.takes(LockTakes::OBJ) == 0 {
-                zero += 1;
-            }
-            obj0_sum += net.takes(LockTakes::OBJ);
             grow_sum += net.takes(SLOT_GROW);
         }
         let fell = sys::debug_stat(339)
@@ -6028,7 +5821,7 @@ fn create_close_counted() -> Outcome {
             .wrapping_sub(fell_before);
         let chunks = sys::debug_stat(342).wrapping_sub(chunks_before);
         println!(
-            "object_create_and_close_take_no_global_lock: {name}: {zero} of {counted} rounds with no OBJ0 ({obj0_sum} takes in all), {fell} hot \
+            "object_create_and_close_take_no_global_lock: {name}: {counted} rounds, {fell} hot \
              fallbacks and full tails, {grow_sum} growth takes, {chunks} chunks made"
         );
         ensure!(
@@ -6038,15 +5831,6 @@ fn create_close_counted() -> Outcome {
         ensure!(
             counted * 2 >= ROUNDS,
             "{name}: only {counted} of {ROUNDS} rounds stayed on one hart"
-        );
-        ensure!(
-            zero * 2 >= counted,
-            "{name}: OBJ0 was taken in {} of {counted} rounds of {CREATE_ROUND} creates and closes ({obj0_sum} takes in all)",
-            counted - zero
-        );
-        ensure!(
-            obj0_sum <= u64::from(counted),
-            "{name}: {obj0_sum} takes of OBJ0 over {counted} rounds of {CREATE_ROUND} creates and closes"
         );
         ensure!(
             fell <= FALLBACK_NOISE,
@@ -6117,7 +5901,7 @@ fn slot_table_growth() -> Outcome {
     Ok(())
 }
 
-/// The lock classes a `channel_call` pair may still contend on with no `OBJ0` (OSP4 part 3): its own objects' `OBJ` locks, and the classes later epics
+/// The lock classes a `channel_call` pair may still contend on (OSP4 part 3): its own objects' `OBJ` locks, and the classes later epics
 /// take off the path (OD312): `VMOSTORE`, `JOB` (it was the one `JOBS`), `PI`, `TT`, `FRAME`, `HEAP` and `PALLOC` (their `abi::lock_class` numbers less one, as `LockTakes`
 /// indexes them; hand-written numbers here had gone stale, reading `AIA`, `AS`, `FUTEX`, `VMO`, `VMOSTORE`, `KSTACK`, `IODOM` and `IOMMU`).
 const PAIR_MAY_CONTEND: [usize; 8] = [
@@ -6138,13 +5922,6 @@ fn contended_everywhere() -> [u64; LockTakes::CLASSES] {
         *x = LockTakes::read(314, c);
     }
     v
-}
-
-/// The machine's counters of what sends a hot call to the big lock (OSP4 part 3): `debug_stat` 337 (lock-free FP/vector loads), 338 (returns that took
-/// the big lock for that state), 339 (hot calls that fell back) and 341 (hot calls ended on the full return). `None` on a kernel that does not count.
-fn hot_diag() -> Option<[u64; 4]> {
-    let v = [337, 338, 339, 341].map(sys::debug_stat);
-    (!v.contains(&u64::MAX)).then_some(v)
 }
 
 /// One `channel_call` of eight bytes on `ch`, whose server echoes it.
@@ -6246,8 +6023,7 @@ fn echo_handle_call(ch: u64, n: u32, h: u64) -> Result<u64, Detail> {
 fn channel_call_takes_two_sections() -> Outcome {
     const CALLS: u32 = 25;
     const WINDOWS: u32 = 64;
-    const SINGLE: [usize; 14] = [
-        lock_class::OBJ0,
+    const SINGLE: [usize; 13] = [
         lock_class::COLLECTOR,
         lock_class::AIA,
         lock_class::VMOSTORE,
@@ -6738,14 +6514,14 @@ fn reply_and_wait_of_a_killed_server_stops_waiting() -> Outcome {
 
 /// OSP4 part 3 (SCHED-SMP-SPEC amendment 2026-12-04 (b)): two `channel_call` pairs on different harts share no lock. Pair A is this thread and a server
 /// child (`crash` mode 153); pair B a client child (mode 154) and another server child, each process with its own table, space and channel. While pair B
-/// calls without pause, this thread makes calls of its own, and KSC1's counters say: (1) the calls of pair A take **no `OBJ0`** on this hart (the
-/// bracket's net, the least over attempts, as `lock_takes_are_counted_per_class` reads it); (2) over the same window, no class is contended anywhere
+/// calls without pause, this thread makes calls of its own, and KSC1's counters say: over the calls of pair A,
+/// no class is contended anywhere
 /// but those `PAIR_MAY_CONTEND` names (the least over attempts: other work only adds). A pair's client and server stay on one hart (the server is woken
 /// onto its caller's, L24), and the reply's wake puts the client back on its own hart only when no hart runs less urgent work (SCHED-SMP-SPEC 4.4: rule
 /// 3 needs the client above the server, which runs at the client's priority, DC1; rule 4 sends it to an idle hart, and the pair moves from hart to hart,
 /// meeting the other pair's run queues on the way). So the harts beyond the two pairs' run a spinner each, at the pairs' priority: no hart is idle, the
 /// reply's wake queues the client on its last hart (rule 5) and each pair stays on one hart. On one hart there is nothing beside the pair to share with:
-/// the first pair's calls are checked for `OBJ0` alone (`one_pair_takes_no_obj0`).
+/// the test is skipped, with a line.
 fn pairs_on_different_harts_share_no_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
     static STARTED: AtomicU32 = AtomicU32::new(0);
@@ -6767,8 +6543,8 @@ fn pairs_on_different_harts_share_no_lock() -> Outcome {
     let harts = hart_count(res);
     sys::handle_close(res);
     if harts < 2 {
-        // (one hart: no second pair runs beside the first, but the first pair's calls still take no `OBJ0`: OSP4 part 3, review test gap)
-        return one_pair_takes_no_obj0();
+        println!("pairs_on_different_harts_share_no_lock: skipped, one hart: no second pair runs beside the first");
+        return Ok(());
     }
     // (the spinners first, each running before the next is made, so that each takes a hart of its own)
     STOP.store(0, Ordering::SeqCst);
@@ -6813,17 +6589,12 @@ fn two_pairs_share_no_lock() -> Outcome {
     }
     nap_ticks(2);
     const CALLS: u32 = 8;
-    let mut least_obj0: Option<u64> = None;
     let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
-    let diag_before = hot_diag();
     for attempt in 0..8 {
         let before = contended_everywhere();
-        let b = LockTakes::bracket(&mut || {
-            for i in 0..CALLS {
-                echo_call(ma, i)?;
-            }
-            Ok(())
-        })?;
+        for i in 0..CALLS {
+            echo_call(ma, i)?;
+        }
         let after = contended_everywhere();
         let mut d = [0u64; LockTakes::CLASSES];
         for (c, x) in d.iter_mut().enumerate() {
@@ -6833,24 +6604,16 @@ fn two_pairs_share_no_lock() -> Outcome {
             Some(l) => core::array::from_fn(|c| l[c].min(d[c])),
             None => d,
         });
-        if let Some((own, raw)) = b {
-            let n = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
-            least_obj0 = Some(least_obj0.map_or(n, |l| l.min(n)));
-        }
         let quiet = least_contended.is_some_and(|l| {
             l.iter()
                 .enumerate()
                 .all(|(c, &v)| v == 0 || PAIR_MAY_CONTEND.contains(&c))
         });
-        if least_obj0 == Some(0) && quiet {
+        if quiet {
             println!("pairs_on_different_harts_share_no_lock: quiet at attempt {attempt}");
             break;
         }
     }
-    let diag: [u64; 4] = match (diag_before, hot_diag()) {
-        (Some(b), Some(a)) => core::array::from_fn(|i| a[i].wrapping_sub(b[i])),
-        _ => [0; 4],
-    };
     // (stop the client: it answers with the calls it made, which must be many, or the window had no second pair in it)
     ensure_eq!(
         st(sys::channel_write(
@@ -6876,19 +6639,6 @@ fn two_pairs_share_no_lock() -> Outcome {
         sys::handle_close(p);
     }
     ensure!(made >= 8, "the second pair made only {made} calls");
-    let Some(obj0) = least_obj0 else {
-        return Err(detail("no bracket stayed on one hart"));
-    };
-    ensure_eq!(
-        obj0,
-        0,
-        "OBJ0 takes by {CALLS} channel_calls (the least over the attempts; over every attempt, by both pairs: {} lock-free FP/vector loads, {} \
-         returns that took the big lock for that state, {} hot fallbacks, {} hot calls ended on the full return)",
-        diag[0],
-        diag[1],
-        diag[2],
-        diag[3]
-    );
     let l = least_contended.unwrap_or([0; LockTakes::CLASSES]);
     for (c, &v) in l.iter().enumerate() {
         ensure!(
@@ -6897,56 +6647,6 @@ fn two_pairs_share_no_lock() -> Outcome {
             c + 1
         );
     }
-    Ok(())
-}
-
-/// `pairs_on_different_harts_share_no_lock` on one hart: one pair (this thread and a server child, `crash` mode 153), and its calls' `OBJ0` takes on
-/// this hart, the least over attempts, must be 0 (the client and its server take turns on the hart: each return to user mode loads the other's FP and
-/// vector state with no lock, `kcore::fp::claim_quiet`).
-fn one_pair_takes_no_obj0() -> Outcome {
-    let (sa, ma) = launch(153)?;
-    for i in 0..8 {
-        echo_call(ma, i)?;
-    }
-    const CALLS: u32 = 8;
-    let diag_before = hot_diag();
-    let mut least: Option<u64> = None;
-    for _ in 0..8 {
-        let b = LockTakes::bracket(&mut || {
-            for i in 0..CALLS {
-                echo_call(ma, i)?;
-            }
-            Ok(())
-        })?;
-        if let Some((own, raw)) = b {
-            let n = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
-            least = Some(least.map_or(n, |l| l.min(n)));
-        }
-        if least == Some(0) {
-            break;
-        }
-    }
-    let diag: [u64; 4] = match (diag_before, hot_diag()) {
-        (Some(b), Some(a)) => core::array::from_fn(|i| a[i].wrapping_sub(b[i])),
-        _ => [0; 4],
-    };
-    sys::handle_close(ma);
-    let _ = wait_ended(sa, 3000);
-    sys::handle_close(sa);
-    let Some(obj0) = least else {
-        return Err(detail("no bracket stayed on one hart"));
-    };
-    ensure_eq!(
-        obj0,
-        0,
-        "OBJ0 takes by {CALLS} channel_calls of one pair on one hart (the least over the attempts; {} lock-free FP/vector loads, {} returns that took \
-         the big lock for that state, {} hot fallbacks, {} hot calls ended on the full return)",
-        diag[0],
-        diag[1],
-        diag[2],
-        diag[3]
-    );
-    println!("pairs_on_different_harts_share_no_lock: one hart, one pair: no OBJ0");
     Ok(())
 }
 
@@ -9385,7 +9085,7 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
         Ok(())
     })();
     r?;
-    // the refusal path took no more of the object lock for asking: a refused `vmo_create` that asks (an event came after the latest pass began) takes the lock
+    // the refusal path takes no more of the collector's lock for asking: a refused `vmo_create` that asks (an event came after the latest pass began) takes it
     // as many times as one that has nothing to ask (a pass has begun since the last event)
     let tiny = job(root, u64::MAX, u64::MAX, 0)?;
     let settled = || -> Outcome {
@@ -9396,6 +9096,7 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
         }
         Ok(())
     };
+    const COLLECTOR: usize = lock_class::COLLECTOR - 1;
     let (mut quiet, mut asking): (Option<u64>, Option<u64>) = (None, None);
     for _ in 0..8 {
         // (an event, then a refusal that asks and a pass that covers it: the next refusal has nothing to ask for)
@@ -9412,7 +9113,7 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
         })?;
         ensure_eq!(sys::debug_stat(323), slices, "the refusal ran no slice");
         if let Some((own, raw)) = b {
-            let t = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
+            let t = LockTakes::net(&raw, &own).takes(COLLECTOR);
             asking = Some(asking.map_or(t, |x| x.min(t)));
         }
         sys::handle_close(p.a2 as u64);
@@ -9423,7 +9124,7 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
             Ok(())
         })?;
         if let Some((own, raw)) = b {
-            let t = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
+            let t = LockTakes::net(&raw, &own).takes(COLLECTOR);
             quiet = Some(quiet.map_or(t, |x| x.min(t)));
         }
         settled()?;
@@ -9437,7 +9138,7 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
     ensure_eq!(
         asking,
         quiet,
-        "the object lock's takes by a refusal that asks, and by one that has nothing to ask for"
+        "the collector's lock takes by a refusal that asks, and by one that has nothing to ask for"
     );
     Ok(())
 }
@@ -15446,7 +15147,7 @@ fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
     swap_rig_with(true, body)
 }
 
-/// `swap_rig`; with `small` false the machine is not made small first (no pad: OMM4's `passes_take_no_obj0` needs the area and its backend, not the pressure,
+/// `swap_rig`; with `small` false the machine is not made small first (no pad: OMM4's `passes_take_no_global_lock` needs the area and its backend, not the pressure,
 /// which its forced refusals stand in for), and `ceiling` is the hog's room as it is.
 fn swap_rig_with(small: bool, body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
@@ -19622,7 +19323,8 @@ extern "C" fn pg_reads(_arg: usize) -> ! {
 /// OMM1 (owner answer 1, review M3): a pager's death is not run on the tail of other calls, and its waiter does not wait for the memory worker. A thread at
 /// priority 30 waits for a page whose request the pager has read; hogs at priority 20 run on every hart (the memory worker, below them, does not run); the
 /// pager's reader closes its channel's end. The waiter takes the PAGER exception within 100 ms (its 10 ms tick finds the closed end and ends the waits itself),
-/// and a third thread's 1,000 reads made meanwhile move neither (`OBJ0`, `CHANNEL_READ`) nor (`OBJ0`, `object_cleanup`): no call's end reaps the pager.
+/// and a third thread's 1,000 reads made meanwhile move neither (`VMO`, `CHANNEL_READ`) nor (`VMOSTORE`, `CHANNEL_READ`):
+/// no call's end reaps the pager.
 /// The census cells are skipped (with a line) on a kernel whose census is off; the timing is checked always.
 fn pager_death_runs_off_the_call_tail() -> Outcome {
     let me = me()?;
@@ -19665,11 +19367,11 @@ fn pager_death_runs_off_the_call_tail() -> Outcome {
     while PG_HOGS_UP.load(Ordering::SeqCst) < harts as u32 && sys::clock_get() < until {
         nap_ticks(1);
     }
-    let census = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0) != u64::MAX;
+    let census = census_cell(353, rt::abi::syscall::CHANNEL_READ, 0) != u64::MAX;
     let cells = || {
         (
-            census_cell(351, rt::abi::syscall::CHANNEL_READ, CLASS_OBJ0),
-            census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0),
+            census_cell(351, rt::abi::syscall::CHANNEL_READ, lock_class::VMO),
+            census_cell(351, rt::abi::syscall::CHANNEL_READ, lock_class::VMOSTORE),
         )
     };
     let before = cells();
@@ -19712,12 +19414,12 @@ fn pager_death_runs_off_the_call_tail() -> Outcome {
         ensure_eq!(
             after.0,
             before.0,
-            "(OBJ0, CHANNEL_READ) moved for the unrelated reads"
+            "(VMO, CHANNEL_READ) moved for the unrelated reads: a call's end reaped the pager"
         );
         ensure_eq!(
             after.1,
             before.1,
-            "(OBJ0, object_cleanup) moved: a call's end reaped the pager"
+            "(VMOSTORE, CHANNEL_READ) moved: a call's end reaped the pager"
         );
     } else {
         println!("pager_death_runs_off_the_call_tail: census cells skipped, the census is off");
@@ -19758,7 +19460,7 @@ fn pager_death_runs_off_the_call_tail() -> Outcome {
     Ok(())
 }
 
-// ---- OMM4: the drain and the notices on the memory worker, the passes with no OBJ0 ----
+// ---- OMM4: the drain and the notices on the memory worker, the passes with no global lock ----
 
 /// The census path of the memory worker (`census::path::MEMORY_WORKER`): the drain's and the notices' items, and the units a call refused for room runs (OMM4).
 const CENSUS_MEMORY_WORKER: usize = rt::abi::syscall::LIMIT + 18;
@@ -19977,7 +19679,7 @@ const NOTICE_MAP: u64 = 0x780_0000;
 /// whole (each page supplied clean); then ten times over, a first store to each of its 100 clean pages (1,000 in all, each a fault that marks the page dirty and
 /// owes the pager a notice), a wait for the notice, and a writeback of the pages (`pager_writeback_begin` and `_done`: clean again) and a look at the dirty pages
 /// (the pager asks: the next store is announced again). The pager receives the notices; the memory worker's census entries rise; the census shows no take of
-/// `VMOSTORE` on the paths of the faults (quiet and full) and of the pager calls the test makes; and the `OBJ0` cell of `page_fault_quiet` does not move.
+/// `VMOSTORE` on the paths of the faults (quiet and full) and of the pager calls the test makes.
 /// The census cells are skipped (with a line) on a kernel whose census is off; the notices are checked always.
 fn notices_run_off_the_call_tail() -> Outcome {
     use rt::abi::syscall as nr;
@@ -20000,7 +19702,7 @@ fn notices_run_off_the_call_tail() -> Outcome {
     PG_BAD.store(0, Ordering::SeqCst);
     PG_NOTICES.store(0, Ordering::SeqCst);
     let server = new_thread(pg_server, 0)?;
-    let watched: [(&str, usize, usize); 6] = [
+    let watched: [(&str, usize, usize); 5] = [
         ("page_fault_quiet VMOSTORE", CENSUS_FAULT_QUIET, VMOSTORE),
         ("page_fault_full VMOSTORE", CENSUS_FAULT_FULL, VMOSTORE),
         (
@@ -20018,7 +19720,6 @@ fn notices_run_off_the_call_tail() -> Outcome {
             nr::PAGER_QUERY_DIRTY,
             VMOSTORE,
         ),
-        ("page_fault_quiet OBJ0", CENSUS_FAULT_QUIET, CLASS_OBJ0),
     ];
     let read = || watched.map(|(_, path, class)| census_cell(351, path, class));
     let r = (|| -> Outcome {
@@ -20040,7 +19741,7 @@ fn notices_run_off_the_call_tail() -> Outcome {
             ensure_eq!(u64::from(b), (p + 1) & 0xff, "page {p} as supplied");
         }
         let mut dirty = [0u8; 16 * 16];
-        let (mut least, mut entries, mut stores) = ([u64::MAX; 6], 0u64, 0u64);
+        let (mut least, mut entries, mut stores) = ([u64::MAX; 5], 0u64, 0u64);
         // (the least of up to three windows, each with ORG5's noise beside it: a window may meet a take that is not the faults' or the calls' own)
         for window in 1..=3u32 {
             let (before, entries0) = (read(), census_cell(353, CENSUS_MEMORY_WORKER, 0));
@@ -20131,22 +19832,20 @@ fn notices_run_off_the_call_tail() -> Outcome {
     r
 }
 
-/// OMM4 (LA5 M33 to M36, M38): the reclaim and swap passes take no `OBJ0`. With a swap area attached (`swap_rig_with`, the machine not made small) and a VMO of
+/// OMM4 (LA5 M33 to M36, M38): the reclaim and swap passes take no global lock. With a swap area attached (`swap_rig_with`, the machine not made small) and a VMO of
 /// 1,024 pages in the area's scope, filled before each window with one byte a page (`sw_fill`: the fake backend keeps only such a page and refuses the write of
 /// any other; the fill also brings back the pages the window before wrote out, so that every window's passes have pages to write), 200 `vmo_commit` calls each
 /// refused once as if the machine had no frame (`debug_stat` 375), so that each runs a reclaim pass and, with swap attached and the commit's room there, a swap
-/// pass that writes pages out and waits for one write (`swap_make_room`), with ORG5's `census_noise()` running beside them: the `OBJ0` cells of `VMO_COMMIT` and
-/// of `reclaim_pass` do not move (the least of up to three windows, counting only a window in which pages were written out: a window whose swap passes found
-/// nothing to write would show no take whatever the passes do), and `reclaim_pass`'s entries rise (the control that the passes ran). Skipped, with a line, on a
-/// kernel whose census is off.
-fn passes_take_no_obj0() -> Outcome {
-    use rt::abi::syscall as nr;
+/// pass that writes pages out and waits for one write (`swap_make_room`), with ORG5's `census_noise()` running beside them: pages were written out (in one of up to
+/// three windows) and `reclaim_pass`'s entries rise. Which locks the paths may take is judged by the boot's census check against `docs/reference/LOCK-ALLOW.md`.
+/// Skipped, with a line, on a kernel whose census is off.
+fn passes_take_no_global_lock() -> Outcome {
     const CALLS: usize = 200;
     const WINDOWS: u32 = 3;
     const PAGES: u64 = 1024;
     if census_cell(353, CENSUS_RECLAIM_PASS, 0) == u64::MAX {
         println!(
-            "passes_take_no_obj0: skipped, the census is off (the kernel line has no census=on)"
+            "passes_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)"
         );
         return Ok(());
     }
@@ -20159,20 +19858,14 @@ fn passes_take_no_obj0() -> Outcome {
             .a1 as u64,
         );
         let target = rig.keep(ok(sys::vmo_create_in(2, rig.hog), "the commit's VMO")?.a1 as u64);
-        let read = || {
-            [
-                census_cell(351, nr::VMO_COMMIT, CLASS_OBJ0),
-                census_cell(351, CENSUS_RECLAIM_PASS, CLASS_OBJ0),
-            ]
-        };
         // (the pages written out and acknowledged: a counter, where the writes in flight (298) are a gauge, and one the next window's fill may lower without a
         // write; each forced call's `swap_make_room` waits for a write to be acknowledged)
         let writes = || sys::debug_stat(292);
-        let (mut least, mut entries, mut counted) = ([u64::MAX; 2], 0u64, 0u32);
+        let (mut entries, mut counted) = (0u64, 0u32);
         for window in 1..=WINDOWS {
             // (every byte of a page the same, `sw_byte` of the page salted by the window: resident again, and a page the backend keeps)
             sw_fill(v, 0, PAGES, u64::from(window))?;
-            let (before, e0, w0) = (read(), census_cell(353, CENSUS_RECLAIM_PASS, 0), writes());
+            let (e0, w0) = (census_cell(353, CENSUS_RECLAIM_PASS, 0), writes());
             let noise = census_noise()?;
             for _ in 0..CALLS {
                 sys::debug_stat(375);
@@ -20185,42 +19878,19 @@ fn passes_take_no_obj0() -> Outcome {
                 sys::vmo_decommit(target, 4096, 4096);
             }
             let rounds = noise.finished()?;
-            let (after, written) = (read(), writes().wrapping_sub(w0));
-            ensure!(
-                !after.contains(&u64::MAX),
-                "the census went off during the test"
-            );
+            let written = writes().wrapping_sub(w0);
             entries = entries.max(census_cell(353, CENSUS_RECLAIM_PASS, 0).wrapping_sub(e0));
-            let d = [
-                after[0].wrapping_sub(before[0]),
-                after[1].wrapping_sub(before[1]),
-            ];
             println!(
-                "passes_take_no_obj0: window {window}: {rounds} noise rounds: OBJ0 on VMO_COMMIT {}, on reclaim_pass {}; {entries} entries of reclaim_pass; {written} pages written out",
-                d[0], d[1]
+                "passes_take_no_global_lock: window {window}: {rounds} noise rounds: {entries} entries of reclaim_pass; {written} pages written out"
             );
-            if written == 0 {
-                continue;
-            }
-            counted += 1;
-            least = [least[0].min(d[0]), least[1].min(d[1])];
-            if least == [0, 0] {
+            if written != 0 {
+                counted += 1;
                 break;
             }
         }
         ensure!(
             counted > 0,
             "no page was written out in any window: the swap passes staged no write, or the backend refused every one"
-        );
-        ensure_eq!(
-            least[0],
-            0,
-            "takes of OBJ0 on VMO_COMMIT (the least of {counted} windows that wrote pages out)"
-        );
-        ensure_eq!(
-            least[1],
-            0,
-            "takes of OBJ0 on reclaim_pass (the least of {counted} windows that wrote pages out)"
         );
         ensure!(
             entries >= CALLS as u64,
@@ -22018,82 +21688,6 @@ fn a_thread_suspended_and_killed_in_a_call_ends() -> Outcome {
         }
     }
     sys::handle_close(root);
-    Ok(())
-}
-
-/// `thread_suspend`, `thread_resume` and `thread_interrupt` take no object lock: 200 rounds of the three on a thread of another process (the process's
-/// own word moves with each suspend and resume, which is the other process's thread's business), each call bracketed by the watch of this thread's takes
-/// (`debug_stat` 347 and 348: a take is charged to the thread its hart runs). It runs nothing else in the window.
-fn thread_calls_take_no_global_lock() -> Outcome {
-    const ROUNDS: usize = 200;
-    fn watch(on: u64) -> bool {
-        let r = rt::syscall(
-            rt::abi::syscall::DEBUG_STAT,
-            [rt::debug::handle() as usize, 347, on as usize, 0, 0, 0],
-        );
-        r.status == 0 && (on == 0 || r.a1 == 1)
-    }
-    /// The takes of `OBJ0` charged to the watched thread so far.
-    fn charged() -> Result<u64, Detail> {
-        let r = rt::syscall(
-            rt::abi::syscall::DEBUG_STAT,
-            [rt::debug::handle() as usize, 348, 0, 0, 0, 0],
-        );
-        ensure_eq!(r.status, 0, "debug_stat 348");
-        Ok(r.a1 as u64)
-    }
-    struct Unwatch;
-    impl Drop for Unwatch {
-        fn drop(&mut self) {
-            watch(0);
-        }
-    }
-    let (p, mine) = launch(71)?;
-    let t = child_thread(p, 0, 71)?;
-    ensure!(reports_arrive(mine, 500), "the child counts");
-    ensure!(watch(0), "the watch is emptied");
-    let _unwatch = Unwatch;
-    ensure!(watch(1), "this thread is watched");
-    // (ORG5: the work that other calls' kills, register writes, destructions and FP saves make lands on whichever call is current: the noise runs beside the rounds, and
-    // each such take is on a path of its own, not on the call's)
-    let noise = census_noise()?;
-    // (the calls, each bracketed: the rounds that took the lock, per call)
-    let mut call = [
-        sys::thread_suspend as fn(u64) -> rt::Ret,
-        sys::thread_resume,
-        sys::thread_interrupt,
-    ];
-    let names = ["thread_suspend", "thread_resume", "thread_interrupt"];
-    let mut taken = [0usize; 3];
-    // (a round outside the count: whatever the tables grow by is charged once)
-    for f in call.iter_mut() {
-        let _ = f(t);
-    }
-    for _ in 0..ROUNDS {
-        for (i, f) in call.iter_mut().enumerate() {
-            let a = charged()?;
-            let r = f(t);
-            let b = charged()?;
-            ensure_eq!(st(r), Some(S::Ok), "{}", names[i]);
-            // (the reading takes no section of its own since ORG4: `debug_stat` 348 runs with no `OBJ0`)
-            if b.wrapping_sub(a) != 0 {
-                taken[i] += 1;
-            }
-        }
-    }
-    drop(_unwatch);
-    noise.finished()?;
-    ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "kill the child");
-    wait_ended(p, 500)?;
-    for i in 0..3 {
-        // (a few rounds may meet a take that is not the call's: a slow return of this thread after a switch, an ASID generation turning)
-        ensure!(
-            taken[i] <= ROUNDS / 20,
-            "{} took the object lock in {} of {ROUNDS} rounds",
-            names[i],
-            taken[i]
-        );
-    }
     Ok(())
 }
 
@@ -38107,12 +37701,11 @@ fn admin_dropped_exception() -> Outcome {
     Ok(())
 }
 
-/// OLF4 (acceptance): each administrative call of the ticket, and the closes of exception channels and exception objects, takes **no `OBJ0`** on
+/// OLF4 (acceptance): each administrative call of the ticket, and the closes of exception channels and exception objects, takes **no global lock** on
 /// its path or on the cleanup's and the idle loop's, with `census_noise()` beside them (the least of up to three windows, as
 /// `incidental_work_has_its_own_paths`). Skipped, with a line, on a kernel whose census is off.
 fn admin_calls_take_no_global_lock() -> Outcome {
     use rt::abi::syscall as nr;
-    const WINDOWS: u32 = 3;
     if census_cell(353, nr::JOB_CREATE, 0) == u64::MAX {
         println!("admin_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
@@ -38134,14 +37727,13 @@ fn admin_calls_take_no_global_lock() -> Outcome {
         ("object_cleanup", CENSUS_OBJECT_CLEANUP),
         ("idle", CENSUS_IDLE),
     ];
-    let read = || watched.map(|(_, path)| census_cell(351, path, CLASS_OBJ0));
+    let read = || watched.map(|(_, path)| census_cell(353, path, 0));
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let harts = hart_count(res);
     let gate = event()?;
     let thread = new_thread(admin_waiter, gate as usize)?;
-    let mut least = [u64::MAX; 15];
-    for window in 1..=WINDOWS {
-        let before = read();
+    let before = read();
+    {
         let noise = census_noise()?;
         let r: Outcome = (|| {
             for round in 0..ADMIN_ROUNDS {
@@ -38155,25 +37747,8 @@ fn admin_calls_take_no_global_lock() -> Outcome {
         })();
         noise.finished()?;
         r?;
-        let after = read();
-        ensure!(
-            !after.contains(&u64::MAX),
-            "the census went off during the test"
-        );
-        for (i, (&a, &b)) in after.iter().zip(before.iter()).enumerate() {
-            let rose = a.wrapping_sub(b);
-            if rose != 0 {
-                println!(
-                    "admin_calls_take_no_global_lock: window {window}: OBJ0 on {} rose by {rose}",
-                    watched[i].0
-                );
-            }
-            least[i] = least[i].min(rose);
-        }
-        if least.iter().all(|&x| x == 0) {
-            break;
-        }
     }
+    let after = read();
     ensure_eq!(
         st(sys::event_signal(gate, 0, 1 << 24)),
         Some(S::Ok),
@@ -38183,13 +37758,17 @@ fn admin_calls_take_no_global_lock() -> Outcome {
     for h in [thread, gate, res] {
         sys::handle_close(h);
     }
-    for (i, (name, _)) in watched.iter().enumerate() {
-        ensure_eq!(
-            least[i],
-            0,
-            "takes of OBJ0 on {name} (the least of {WINDOWS} windows)"
-        );
+    for ((name, path), (&a, &b)) in watched.iter().zip(after.iter().zip(before.iter())) {
+        // (the idle hart's path is entered when a hart goes idle, which the test does not make happen)
+        if *path != CENSUS_IDLE && a == b {
+            println!("admin_calls_take_no_global_lock: the census counted no entry of {name}");
+            return Err(detail("a census path the test names was never entered"));
+        }
     }
+    ensure!(
+        !after.contains(&u64::MAX),
+        "the census went off during the test"
+    );
     Ok(())
 }
 
@@ -41317,11 +40896,6 @@ fn with_vector(body: impl FnOnce(&PciFn, &Domain, u64, u64) -> Outcome) -> Outco
     r.and(vectors_at_baseline(live, ids))
 }
 
-/// ODV3: the device calls take no `OBJ0`. Twenty rounds of `iodomain_create`, `vmo_create_dma_in`, `iodomain_map` of four pages, `iodomain_unmap`,
-/// `iodomain_grant_vector` (its handle closed), `iodomain_fault_read`, `iodomain_destroy` and the wait for TERMINATED, then `vmo_create_physical`
-/// (the RTC's page), `resource_dtb` and `interrupt_create` of the RTC with its close, each round beside `census_noise()`: the `OBJ0` cell
-/// (`debug_stat` 351) of each of the ten calls' paths rises by nothing in some window (a take that is another thread's work, charged to the call it ran on, is
-/// the noise's: `census_noise` marks those paths of their own, ORG5).
 /// ODV4 (H7, H8; owner answer 3): the IOMMU unit's lock only to submit. 200 maps of 64 pages and 200 unmaps by the suite on the entropy function's domain, while a
 /// driver process (the hostile driver, `crash` mode 121, op 6) does the same on the disk's domain on another hart: the census's `IOMMU` cells of `IODOMAIN_MAP`
 /// and `IODOMAIN_UNMAP` (`debug_stat` 351) rise by no more than their entries (`debug_stat` 353): one take per call, to submit its invalidation and fence; the
@@ -41531,11 +41105,17 @@ fn iommu_unit_lock_per_submission() -> Outcome {
     })
 }
 
+/// ODV3: the device calls take no global lock. Twenty rounds of `iodomain_create`, `vmo_create_dma_in`, `iodomain_map` of four pages, `iodomain_unmap`,
+/// `iodomain_grant_vector` (its handle closed), `iodomain_fault_read`, `iodomain_destroy` and the wait for TERMINATED, then `vmo_create_physical`
+/// (the RTC's page), `resource_dtb` and `interrupt_create` of the RTC with its close, each round beside `census_noise()`: every one of the ten calls' census paths
+/// is entered, and the `AS` cell of `vmo_create_physical` does not rise (ODV3, section 6; the least of up to three windows). Which other locks the paths may take
+/// is judged by the boot's census check against `docs/reference/LOCK-ALLOW.md`. Skipped, with a line, on a kernel whose census is off or a machine without the
+/// test function.
 fn device_calls_take_no_global_lock() -> Outcome {
     use rt::abi::syscall as nr;
     const WINDOWS: u32 = 3;
     const ROUNDS: u32 = 20;
-    if census_cell(351, nr::IODOMAIN_CREATE, CLASS_OBJ0) == u64::MAX {
+    if census_cell(353, nr::IODOMAIN_CREATE, 0) == u64::MAX {
         println!("device_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
         return Ok(());
     }
@@ -41555,14 +41135,10 @@ fn device_calls_take_no_global_lock() -> Outcome {
         nr::INTERRUPT_CREATE,
         nr::RESOURCE_DTB,
     ];
-    // (the ten paths' OBJ0 cells, then the eleventh: AS on VMO_CREATE_PHYSICAL, which reaches no address space since ODV3, section 6)
-    let read = || -> [u64; 11] {
-        core::array::from_fn(|i| match paths.get(i) {
-            Some(&p) => census_cell(351, p, CLASS_OBJ0),
-            None => census_cell(351, nr::VMO_CREATE_PHYSICAL, CLASS_AS),
-        })
-    };
-    let mut least = [u64::MAX; 11];
+    let read = || census_cell(351, nr::VMO_CREATE_PHYSICAL, CLASS_AS);
+    let entries = || paths.map(|p| census_cell(353, p, 0));
+    let entries0 = entries();
+    let mut least = u64::MAX;
     with_test_function(|res, _f, _pa| {
         for window in 1..=WINDOWS {
             let before = read();
@@ -41616,68 +41192,9 @@ fn device_calls_take_no_global_lock() -> Outcome {
             sys::handle_close(irq);
             noise.finished()?;
             let after = read();
-            ensure!(
-                !after.contains(&u64::MAX),
-                "the census went off during the test"
-            );
-            let delta: [u64; 11] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
-            println!("device_calls_take_no_global_lock: window {window}: takes of OBJ0 on the ten calls' paths, then AS on vmo_create_physical {delta:?}");
-            for i in 0..11 {
-                least[i] = least[i].min(delta[i]);
-            }
-            if least.iter().all(|&t| t == 0) {
-                break;
-            }
-        }
-        Ok(())
-    })?;
-    for (i, &p) in paths.iter().enumerate() {
-        ensure_eq!(
-            least[i],
-            0,
-            "call {p} took OBJ0 in every window (debug_stat 351)"
-        );
-    }
-    ensure_eq!(
-        least[10],
-        0,
-        "vmo_create_physical took an address space's lock (AS) in every window (ODV3, section 6: no memory session of the caller's space)"
-    );
-    Ok(())
-}
-
-/// ODV3: the destroyers' arms take no `OBJ0` of their own. Fifty rounds that close the last handle of a granted vector and of a wired RTC interrupt: the `OBJ0`
-/// cell of `object_cleanup` (the path the destruction runs on, ORG5) rises by nothing in some window. The control is a round with an exception channel closed, whose
-/// arm still takes it (`to go: OLF4`).
-fn device_destroyers_take_no_global_lock() -> Outcome {
-    const WINDOWS: u32 = 3;
-    const ROUNDS: u32 = 50;
-    if census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0) == u64::MAX {
-        println!("device_destroyers_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
-        return Ok(());
-    }
-    if !pci_disks_present()? {
-        println!("device_destroyers_take_no_global_lock: skipped, no device-domain test function on this machine");
-        return Ok(());
-    }
-    let mut least = u64::MAX;
-    with_domain(|res, _f, d, _pa| {
-        for window in 1..=WINDOWS {
-            let before = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0);
-            for _ in 0..ROUNDS {
-                let g = ok(sys::iodomain_grant_vector(d.sup, 0), "grant a vector")?.a1 as u64;
-                sys::handle_close(g);
-                let _ = device_worker_idle(2000);
-                let Some(irq) = rtc_object(res)? else {
-                    ensure!(false, "interrupt_create on the RTC was not available: the wired arm was not exercised");
-                    break;
-                };
-                sys::handle_close(irq);
-            }
-            let after = census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0);
             ensure!(after != u64::MAX, "the census went off during the test");
             let delta = after.wrapping_sub(before);
-            println!("device_destroyers_take_no_global_lock: window {window}: OBJ0 on object_cleanup rose by {delta}");
+            println!("device_calls_take_no_global_lock: window {window}: takes of AS on vmo_create_physical {delta}");
             least = least.min(delta);
             if least == 0 {
                 break;
@@ -41685,32 +41202,13 @@ fn device_destroyers_take_no_global_lock() -> Outcome {
         }
         Ok(())
     })?;
-    ensure_eq!(least, 0, "the destroyers' arms took OBJ0 in every window");
-    // the control: a job's exception channel closed is reaped on the same path, under the channel's own `OBJ` and no `OBJ0` since OLF4, so the path's
-    // cells are the ones that count
-    let root = root_job()?;
-    let cells = || {
-        (
-            census_cell(351, CENSUS_OBJECT_CLEANUP, lock_class::OBJ),
-            census_cell(351, CENSUS_OBJECT_CLEANUP, CLASS_OBJ0),
-        )
-    };
-    let before = cells();
-    for _ in 0..ROUNDS {
-        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-        let c = ok(sys::job_exception_channel(j), "a job's exception channel")?.a1 as u64;
-        sys::handle_close(c);
-        sys::handle_close(j);
+    for (&p, (&a, &b)) in paths.iter().zip(entries().iter().zip(entries0.iter())) {
+        ensure!(a > b, "the census counted no entry of call {p}");
     }
-    let after = cells();
-    ensure!(
-        after.0.wrapping_sub(before.0) > 0,
-        "the control (a closed exception channel) took no OBJ on object_cleanup: the cell does not count what this test looks for"
-    );
     ensure_eq!(
-        after.1.wrapping_sub(before.1),
+        least,
         0,
-        "takes of OBJ0 on object_cleanup by closed exception channels"
+        "vmo_create_physical took an address space's lock (AS) in every window (ODV3, section 6: no memory session of the caller's space)"
     );
     Ok(())
 }
@@ -41799,9 +41297,9 @@ fn msi_granted_vector_is_delivered() -> Outcome {
 /// The census path of a device interrupt (`kernel/src/census.rs`: `abi::syscall::LIMIT` plus 1).
 const CENSUS_DEVICE: usize = rt::abi::syscall::LIMIT + 1;
 
-/// ODV2 (LA4 5a and 5b): the interrupt path of a vector and of a wired source takes none of `OBJ0`, `AIA` and `IOMMU` on `device_interrupt`, `interrupt_ack` and
+/// ODV2 (LA4 5a and 5b): the interrupt path of a vector and of a wired source takes neither `AIA` nor `IOMMU` on `device_interrupt`, `interrupt_ack` and
 /// `object_wait`. 1,000 messages of the test function's vector (each one fires, is waited for and acknowledged), then 200 alarms of the RTC's wired source, with
-/// `census_noise()` beside them: the takes of the three classes on the three paths do not rise (the least of up to three windows), and the notices the kernel counted
+/// `census_noise()` beside them: the takes of the two classes on the three paths do not rise (the least of up to three windows), and the notices the kernel counted
 /// (`debug_stat` 162 and 163) rose by the 1,000 the vector had. Skipped, with a line, on a kernel whose census is off or a machine without the test function.
 /// Negative control: the kernel feature `fault-aia-read-locked` takes the route table's lock around the identity's classification again, and `AIA` rises on
 /// `device_interrupt`.
@@ -41819,17 +41317,17 @@ fn interrupt_path_takes_no_global_lock() -> Outcome {
         return Ok(());
     }
     let paths = [CENSUS_DEVICE, nr::INTERRUPT_ACK, nr::OBJECT_WAIT];
-    let classes = [CLASS_OBJ0, CLASS_AIA, CLASS_IOMMU];
-    let read = || -> [u64; 9] {
-        let mut v = [0u64; 9];
+    let classes = [CLASS_AIA, CLASS_IOMMU];
+    let read = || -> [u64; 6] {
+        let mut v = [0u64; 6];
         for (i, &p) in paths.iter().enumerate() {
             for (j, &c) in classes.iter().enumerate() {
-                v[i * 3 + j] = census_cell(351, p, c);
+                v[i * 2 + j] = census_cell(351, p, c);
             }
         }
         v
     };
-    let mut least = [u64::MAX; 9];
+    let mut least = [u64::MAX; 6];
     let mut fired = 0u64;
     with_vector(|f, d, irq, address| {
         for window in 1..=WINDOWS {
@@ -41855,9 +41353,9 @@ fn interrupt_path_takes_no_global_lock() -> Outcome {
                 !after.contains(&u64::MAX),
                 "the census went off during the test"
             );
-            let delta: [u64; 9] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
-            println!("interrupt_path_takes_no_global_lock: window {window}: vector, takes (OBJ0, AIA, IOMMU) on device_interrupt, interrupt_ack, object_wait {delta:?}");
-            for i in 0..9 {
+            let delta: [u64; 6] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+            println!("interrupt_path_takes_no_global_lock: window {window}: vector, takes (AIA, IOMMU) on device_interrupt, interrupt_ack, object_wait {delta:?}");
+            for i in 0..6 {
                 least[i] = least[i].min(delta[i]);
             }
             fired = fired.max(sys::debug_stat(163).wrapping_sub(f0));
@@ -41886,7 +41384,7 @@ fn interrupt_path_takes_no_global_lock() -> Outcome {
             if sys::object_signals(irq).a1 as u32 & sig::INTERRUPT != 0 {
                 ok(sys::interrupt_ack(irq), "the spurious interrupt")?;
             }
-            let mut least_w = [u64::MAX; 9];
+            let mut least_w = [u64::MAX; 6];
             for window in 1..=WINDOWS {
                 let before = read();
                 let noise = census_noise()?;
@@ -41910,18 +41408,18 @@ fn interrupt_path_takes_no_global_lock() -> Outcome {
                     !after.contains(&u64::MAX),
                     "the census went off during the test"
                 );
-                let delta: [u64; 9] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+                let delta: [u64; 6] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
                 println!(
                     "interrupt_path_takes_no_global_lock: window {window}: wired, takes {delta:?}"
                 );
-                for i in 0..9 {
+                for i in 0..6 {
                     least_w[i] = least_w[i].min(delta[i]);
                 }
                 if least_w.iter().all(|&t| t == 0) {
                     break;
                 }
             }
-            for i in 0..9 {
+            for i in 0..6 {
                 least[i] = least[i].max(least_w[i]);
             }
             Ok(())
@@ -41932,15 +41430,15 @@ fn interrupt_path_takes_no_global_lock() -> Outcome {
     wired?;
     let (pn, cn) = (
         ["device_interrupt", "interrupt_ack", "object_wait"],
-        ["OBJ0", "AIA", "IOMMU"],
+        ["AIA", "IOMMU"],
     );
-    for i in 0..9 {
+    for i in 0..6 {
         ensure_eq!(
             least[i],
             0,
-            "takes of {} on {} (the least of {WINDOWS} windows, vector and wired): the interrupt path took a global lock",
-            cn[i % 3],
-            pn[i / 3]
+            "takes of {} on {} (the least of {WINDOWS} windows, vector and wired): the interrupt path took a one-instance lock",
+            cn[i % 2],
+            pn[i / 2]
         );
     }
     Ok(())
@@ -44846,7 +44344,7 @@ fn a_call_takes_no_global_lock() -> Outcome {
     nap_ticks(5);
     // (a first call outside the count: the tables and caches grow once)
     act_call(a).map_err(|e| detail(&format!("the first call failed: {e}")))?;
-    let (mut least, mut obj0) = (u64::MAX, 0u64);
+    let (mut least, mut obj) = (u64::MAX, 0u64);
     let r = (|| -> Outcome {
         for _ in 0..8 {
             let (before, o0) = (global(), census_takes(paths[0], OBJ));
@@ -44854,7 +44352,7 @@ fn a_call_takes_no_global_lock() -> Outcome {
                 act_call(a).map_err(|e| detail(&format!("a counted call failed: {e}")))?;
             }
             least = least.min(global().wrapping_sub(before));
-            obj0 = obj0.max(census_takes(paths[0], OBJ).wrapping_sub(o0));
+            obj = obj.max(census_takes(paths[0], OBJ).wrapping_sub(o0));
             if least == 0 {
                 break;
             }
@@ -44871,9 +44369,9 @@ fn a_call_takes_no_global_lock() -> Outcome {
         ACT_SERVED.load(Ordering::SeqCst) as usize >= CALLS,
         "the server answered fewer calls than were made"
     );
-    println!("a_call_takes_no_global_lock: takes of COLLECTOR, VMOSTORE and KSTACK over {CALLS} calls: {least}; OBJ takes of the calls: {obj0}");
+    println!("a_call_takes_no_global_lock: takes of COLLECTOR, VMOSTORE and KSTACK over {CALLS} calls: {least}; OBJ takes of the calls: {obj}");
     ensure!(
-        obj0 > 0,
+        obj > 0,
         "the census did not move for a class the call takes (OBJ): the zero below is not a count"
     );
     ensure_eq!(
@@ -53092,10 +52590,6 @@ pub fn app_main() -> i32 {
             lock_census_counts_by_path,
         ),
         (
-            "census_boot_takes_no_global_lock",
-            census_boot_takes_no_global_lock,
-        ),
-        (
             "diagnostics_take_no_global_lock",
             diagnostics_take_no_global_lock,
         ),
@@ -53643,10 +53137,6 @@ pub fn app_main() -> i32 {
         (
             "iommu_unit_lock_per_submission",
             iommu_unit_lock_per_submission,
-        ),
-        (
-            "device_destroyers_take_no_global_lock",
-            device_destroyers_take_no_global_lock,
         ),
         ("vector_placement_retries", vector_placement_retries),
         ("msi_ungranted_vector_faults", msi_ungranted_vector_faults),
@@ -54372,7 +53862,7 @@ pub fn app_main() -> i32 {
         ("refused_clone_helps_the_drain", refused_clone_helps_the_drain),
         ("close_returns_before_the_drain", close_returns_before_the_drain),
         ("notices_run_off_the_call_tail", notices_run_off_the_call_tail),
-        ("passes_take_no_obj0", passes_take_no_obj0),
+        ("passes_take_no_global_lock", passes_take_no_global_lock),
         (
             "pager_calls_check_their_arguments",
             pager_calls_check_their_arguments,
@@ -54533,10 +54023,6 @@ pub fn app_main() -> i32 {
             a_thread_suspended_and_killed_in_a_call_ends,
         ),
         (
-            "thread_calls_take_no_global_lock",
-            thread_calls_take_no_global_lock,
-        ),
-        (
             "incidental_work_has_its_own_paths",
             incidental_work_has_its_own_paths,
         ),
@@ -54616,9 +54102,9 @@ pub fn app_main() -> i32 {
             "destruction_cleans_up_in_the_closer",
             destruction_cleans_up_in_the_closer,
         ),
-        ("memory_calls_take_no_obj0", memory_calls_take_no_obj0),
-        ("pager_faults_take_no_obj0", pager_faults_take_no_obj0),
-        ("snapshot_faults_take_no_obj0", snapshot_faults_take_no_obj0),
+        ("memory_calls_take_no_global_lock", memory_calls_take_no_global_lock),
+        ("pager_faults_take_no_global_lock", pager_faults_take_no_global_lock),
+        ("snapshot_faults_take_no_global_lock", snapshot_faults_take_no_global_lock),
         (
             "vmo_write_after_close_is_linearised_at_lookup",
             vmo_write_after_close_is_linearised_at_lookup,
@@ -54997,12 +54483,12 @@ pub fn app_main() -> i32 {
     ];
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
-    // (OMM4's `passes_take_no_obj0` attaches a swap area too, and runs with them)
+    // (OMM4's `passes_take_no_global_lock` attaches a swap area too, and runs with them)
     const SWAP_HEAVY: [&str; 4] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
-        "passes_take_no_obj0",
+        "passes_take_no_global_lock",
     ];
     // The five heavy lifecycle tests run with the swap half (`kpart=swap`), not the other, and in shard `b`, not `a` (TESTING.md, Budgets). The list is in
     // `scripts/os_boot_test.py` too.

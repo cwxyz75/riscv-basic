@@ -53,7 +53,7 @@ impl HtCell {
         )
     }
 
-    /// Take the `HT` lock: the table, to change, until the guard is dropped. The order checker sees it (after `OBJ0`, before `OBJ` and `AS`).
+    /// Take the `HT` lock: the table, to change, until the guard is dropped. The order checker sees it (before `OBJ` and `AS`).
     #[track_caller]
     pub fn lock(&self) -> HtGuard<'_> {
         self.lock.lock()
@@ -79,7 +79,7 @@ impl HtCell {
     ///
     /// # Safety
     /// The cell must stay where it is, and alive, until the hold is dropped: a process's record is removed from the process table only after its
-    /// threads have ended, and the call that holds its table is one of them or holds the object lock throughout, so no call removes it.
+    /// threads have ended, and the call that holds its table is one of them or pins the epoch throughout, so no call removes it.
     #[track_caller]
     pub unsafe fn hold(&self) -> HtHold {
         let guard = self.lock.lock();
@@ -120,7 +120,7 @@ impl HtCell {
     }
 
     /// Change the table with its lock: the one this hart already holds, or one taken for the stretch (the end of a call's settling of the table's growth, which
-    /// the call may or may not have locked). The closure must not take a lock that comes before `HT` in the order (`OBJ0` is the only one).
+    /// the call may or may not have locked). The closure must not take a lock that comes before `HT` in the order (`COLLECTOR` is the only one).
     #[track_caller]
     pub fn with_table_mut<R>(&self, f: impl FnOnce(&mut HandleTable) -> R) -> R {
         if self.held() {

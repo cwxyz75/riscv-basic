@@ -62,8 +62,8 @@ fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -
 }
 
 /// The kernel's store of object slots (OSP4): each slot in a cell of its own behind its own lock (`klock::objcells`), seen by the order checker
-/// (`crate::bkl::Machine`): a slot is taken before `AS`, the memory locks, `JOB` and `IOMMU`, never under them (OSP4 part 2).
-pub(crate) type ObjCells = klock::objcells::SpinCells<kcore::ipc::KObj, crate::bkl::Machine>;
+/// (`crate::lockcheck::Machine`): a slot is taken before `AS`, the memory locks, `JOB` and `IOMMU`, never under them (OSP4 part 2).
+pub(crate) type ObjCells = klock::objcells::SpinCells<kcore::ipc::KObj, crate::lockcheck::Machine>;
 
 // (who pays for a chunk of cells, KERNEL-V1-SPEC 4.7 and the amendment of 2026-11-30 (3): a cell that holds an object is the object's body, charged to its
 // job with it at its size class, `OBJECT_BYTES`, so the charge covers the whole cell; a free cell is the heap's room, the kernel's own charge, `Own::Heap`)
@@ -73,7 +73,7 @@ const _: () = assert!(ObjCells::cell_bytes() as u64 <= kcore::ipc::OBJECT_BYTES)
 static OBJ_SHARED: core::sync::atomic::AtomicPtr<kcore::object::Shared<kcore::ipc::KObj>> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
-/// The registry's shared part, once the user state is made: what a call that does not take `OBJ0` reaches (the slot cells, the meter, `Shared::shade`,
+/// The registry's shared part, once the user state is made: what a call that needs no `&mut` reaches (the slot cells, the meter, `Shared::shade`,
 /// the observer records: the hot calls, `hot.rs`).
 pub(crate) fn obj_shared() -> Option<&'static kcore::object::Shared<kcore::ipc::KObj>> {
     let p = OBJ_SHARED.load(core::sync::atomic::Ordering::Acquire);
@@ -555,7 +555,7 @@ const KIND_NAMES: [&str; 18] = [
 const KIND_GONE: usize = 17;
 
 /// Run `f` over the registry and the process table with **no `OBJ0`**, interrupts off and inside an epoch read section (the rule on
-/// `ksys::ProcTable`): what the two diagnostic reports read. The stall report runs on a hart's idle loop, which takes `OBJ0` for nothing
+/// `ksys::ProcTable`): what the two diagnostic reports read. The stall report runs on a hart's idle loop, which takes no lock of the kernel's state for them
 /// (OLF4). `f` reaches no switch point. `None` before the user state exists.
 fn report_read<R>(
     f: impl FnOnce(&kcore::object::Registry<kcore::ipc::KObj>, &ksys::ProcTable) -> R,

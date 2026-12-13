@@ -586,7 +586,7 @@ pub fn room_install(
                 stray = room.as_mut().and_then(|r| r.th.take());
             }
         }
-        // (a second room can be there: the thread's own delivery makes one when it has none, beside a cover under `OBJ0`. The deeper one stays)
+        // (a second room can be there: the thread's own delivery makes one when it has none, beside a cover on the full path. The deeper one stays)
         match (
             t.exc_room.as_deref().map(|r| r.depth),
             room.as_deref().map(|r| r.depth),

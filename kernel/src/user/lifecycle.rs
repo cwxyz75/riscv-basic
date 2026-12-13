@@ -584,7 +584,7 @@ const WALKERS_GIVE_UP_NS: u64 = 60_000 * MS;
 
 /// Wait until no walker holds a share of process `pid`'s cell (OSP5 item 3, INVARIANTS PT2, `klock::ptab::wait_walkers`): a grace period of the epoch
 /// (every section that could have read the removed header has ended), then the cell's count back to the record's own. Holds no lock (the caller let the
-/// big lock go): a walker it waits for needs only its own space's and family's locks. Between looks a switch point. Allocates nothing. A wait past its
+/// big lock is gone): a walker it waits for needs only its own space's and family's locks. Between looks a switch point. Allocates nothing. A wait past its
 /// patience is said on the console (pid, grace, shares out, looks) and waited again; past `WALKERS_GIVE_UP_NS` it panics with the same.
 #[inline(never)]
 #[allow(clippy::panic)] // INVARIANT: a walker's share lasts one visit; one held for a minute is a kernel bug, which the panic names (as `vacate`'s did)

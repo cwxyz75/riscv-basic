@@ -249,7 +249,7 @@ pub(crate) fn pager_describe() -> alloc::string::String {
 
 /// `swap_flush_all` with no `OBJ0` (the swap pass's step that queued writes), with interrupts off for the whole step: the pass is run by an idle hart
 /// with them on (`thread::idle_main`); the channel write's epoch read section asserts them off, and `ksys::pager::flush_once` ends the family section it
-/// opened under a pager's `OBJ` after that take is let go, whose guard would turn them back on with the family's lock held (the big lock's section had
+/// opened under a pager's `OBJ` after that take is let go, whose guard would turn them back on with the family's lock held (the old global lock's section had
 /// them off before OMM1: the panic of smoke 48891454581). A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn swap_flush_all() {

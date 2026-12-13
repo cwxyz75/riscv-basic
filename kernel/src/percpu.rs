@@ -239,7 +239,7 @@ pub struct PerHart {
     pub tp_seen: AtomicUsize,
     /// What this hart holds (a stack of lock classes), for the lock-order checker.
     pub held: HeldCell,
-    /// The order test is probing on this hart (`bkl::order_check`): a violation the checker finds here is counted in
+    /// The order test is probing on this hart (`lockcheck::order_check`): a violation the checker finds here is counted in
     /// `order_probe_hits` instead of panicking. Per hart, so a real violation on another hart still panics meanwhile.
     pub order_probing: core::sync::atomic::AtomicBool,
     pub order_probe_hits: AtomicU32,
@@ -250,13 +250,13 @@ pub struct PerHart {
     pub active_aspace: AtomicU64,
     /// The process id of the user thread this hart is running (0: none), published at every return to user mode before the process's marks are read
     /// (`kcore::attention::enter`, KSC2: a kill, stop or suspend kicks the harts that publish its process) and so true for every return to user mode:
-    /// the calls that run without the big kernel lock (`futex_wake`, L14) read it instead of the thread-to-process map.
+    /// `futex_wake` (L14) reads it instead of the thread-to-process map.
     pub cur_pid: AtomicU64,
     /// The text range of that process's system library (AB8: zero when it has none): an `ecall` from user mode is allowed only from inside it.
     /// Written beside `cur_pid`.
     pub cur_lib_start: AtomicU64,
     pub cur_lib_end: AtomicU64,
-    /// The address-space lock of that process (null: none): the page-fault path without the big lock reaches the space through it (L17 part c).
+    /// The address-space lock of that process (null: none): the page-fault path reaches the space through it (L17 part c).
     /// Valid while this hart runs a thread of the process, which keeps the process (and its `Arc`) alive.
     pub cur_as: core::sync::atomic::AtomicPtr<klock::aslock::AsCell>,
     /// The handle-table cell of that process (null: none; OSP4 part 3): the hot calls with no `OBJ0` (`user::hot`) take the caller's `HT` through it.
@@ -284,8 +284,8 @@ pub struct PerHart {
     pub obj_hold_depth: AtomicU32,
     /// Takes of the memory locks on this hart (T304): `VMO`, the outermost entries of the job ledger's gate (LGS3: `JOBS`'s takes until then; a job's
     /// own lock, `JOB`, is not counted here) and `FRAME`, in that order (`debug_stat` 241 to 243). The locks' takes are counted by the lock's own
-    /// acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen, and the gate's by `kmem::ledger_gate`
-    /// (`bkl::count_ledger_entry`); a release kernel without the suite counts nothing.
+    /// acquire hook (`lockcheck::Machine::acquired`), so a path that reaches a memory lock any way at all is seen, and the gate's by `kmem::ledger_gate`
+    /// (`lockcheck::count_ledger_entry`); a release kernel without the suite counts nothing.
     pub mem_takes: [AtomicU64; 3],
     /// The lock-take counters of this hart, per class (KSC1: takes, contended takes and the time they waited; `debug_stat` 310 to 315). Written
     /// by this hart only, in every build.
@@ -300,9 +300,6 @@ pub struct PerHart {
     pub refilling: AtomicU8,
     /// This hart's census table (`klock::census::Census`), null unless the kernel line has `census=on`: set once at boot, before the other harts start, and never freed.
     pub census: klock::census::Slot,
-    /// How deep this hart is in work of no thread (a kernel-owned device's handler, an MSI vector's notice, an alarm): its takes are not charged to the watched threads
-    /// (`debug_stat` 348, the OSP7 follow-up). Written by this hart only, interrupts off.
-    pub uncharged: AtomicU32,
     /// The family whose section this hart has open in a memory session (`vmofam::Session`, T311): the address of its cell, 0 for none. A frame
     /// operation a section's view of the frame database makes for itself (`kmem::SectionLeaf`) publishes what it moved to this family's frames,
     /// with `FRAME` held. Written and read by this hart only.
@@ -337,7 +334,7 @@ pub struct PerHart {
     /// How deep this hart is inside `heap::transient` (OD227 point 7: a run above the stated order is allowed there only; a debug kernel checks
     /// it). Touched with interrupts off.
     pub transient_depth: AtomicU32,
-    /// The thread this hart is running (its context's id). Written only by this hart; read by it without the big lock.
+    /// The thread this hart is running (its context's id). Written only by this hart; read by it with no lock.
     pub running: AtomicU64,
     /// The record of the thread this hart is running (`thread::ThreadRec`, as an address; 0 before the hart runs a thread): written by the switch beside `running` (TTB1;
     /// `thread::pick_next`, interrupts off), so the running thread finds its own record (its binding, its observer record, its stack) with no lookup and no lock. It is valid
@@ -365,7 +362,7 @@ pub struct PerHart {
     pub syscall_window: AtomicBool,
     /// AC6 (KW1): the `irq::window()` passes of the system call the running thread is in (reset as the call enters, `user::trap::user_syscall`),
     /// and of the last call it finished (`debug_stat` 300). Both are the running thread's: `thread::reschedule` carries them on the thread's
-    /// stack across a switch, as it does the big lock's depth, so a thread that moves to another hart takes them along. Touched with interrupts off.
+    /// stack across a switch, as it does the rest of its state, so a thread that moves to another hart takes them along. Touched with interrupts off.
     pub call_windows: AtomicU64,
     pub last_call_windows: AtomicU64,
     /// What the running thread owes before it runs on (`OwedCell`).
@@ -566,7 +563,6 @@ impl PerHart {
             kicks: kcore::deferred::KickWord::new(),
             refilling: AtomicU8::new(0),
             census: klock::census::Slot::new(),
-            uncharged: AtomicU32::new(0),
             mem_open: AtomicUsize::new(0),
             mem_fault: AtomicBool::new(false),
             promise_build: AtomicU32::new(0),

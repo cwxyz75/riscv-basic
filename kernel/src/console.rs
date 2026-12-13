@@ -100,7 +100,7 @@ fn with_uart<R>(f: impl FnOnce() -> R) -> R {
         let me = crate::percpu::this().index.load(Ordering::Relaxed) + 1;
         let outer = UART_OWNER.load(Ordering::Relaxed) != me;
         if outer {
-            crate::bkl::lock_taken(crate::bkl::Class::Uart);
+            crate::lockcheck::lock_taken(crate::lockcheck::Class::Uart);
             let mut first_wait = 0u64;
             while UART_OWNER
                 .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
@@ -111,8 +111,8 @@ fn with_uart<R>(f: impl FnOnce() -> R) -> R {
                 }
                 core::hint::spin_loop();
             }
-            crate::bkl::lock_counted(
-                crate::bkl::Class::Uart,
+            crate::lockcheck::lock_counted(
+                crate::lockcheck::Class::Uart,
                 first_wait != 0,
                 if first_wait == 0 {
                     0
@@ -125,7 +125,7 @@ fn with_uart<R>(f: impl FnOnce() -> R) -> R {
         let r = f();
         if outer {
             UART_OWNER.store(0, Ordering::Release);
-            crate::bkl::lock_released(crate::bkl::Class::Uart);
+            crate::lockcheck::lock_released(crate::lockcheck::Class::Uart);
         }
         r
     };

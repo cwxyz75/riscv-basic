@@ -1,5 +1,5 @@
-//! The lock-order checker (K5) and what the kernel's locks report to it. The big kernel lock that lived here (`OBJ0`) is gone (ODL1): no kernel path takes
-//! it; its class stays in the order until the class is removed.
+//! The lock-order checker (K5) and what the kernel's locks report to it: the order check of every take, the take counters, the census and the
+//! deadlock detector. No lock of its own.
 
 use crate::percpu;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -154,46 +154,39 @@ fn count_take(class: Class, contended: bool, waited: u64) {
     if let Some(census) = me.census.mine() {
         crate::census::note_take(me, census, class);
     }
-    // (the class first: at a call site with a constant class the test folds away, and only `OBJ0`, `COLLECTOR` and `AS` pay the load)
-    if matches!(class, Class::Obj0 | Class::Collector | Class::As)
-        && WATCHING.load(Ordering::Relaxed)
-    {
+    // (the class first: at a call site with a constant class the test folds away, and only `COLLECTOR` and `AS` pay the load)
+    if matches!(class, Class::Collector | Class::As) && WATCHING.load(Ordering::Relaxed) {
         charge_watched(me, class);
     }
 }
 
-/// The threads whose own takes of `OBJ0`, `COLLECTOR` and `AS` are counted (`debug_stat` 347 to 350, the OSP7 follow-up; `AS` since the red epic
+/// The threads whose own takes of `COLLECTOR` and `AS` are counted (`debug_stat` 347, 349 and 350, the OSP7 follow-up; `AS` since the red epic
 /// gate 47895947248, where `lock_takes_are_counted_per_class` read the hart's counter and so counted another thread's take): up to four kernel thread ids, 0 for
 /// a free place. A take is charged to the thread the hart runs as it is made, wherever that is, so the takes of other threads and other harts are not
-/// in the count by construction; the work of no thread is left out too (`uncharged`: a kernel-owned device's handler, an MSI vector's notice, the
-/// CPU-clock alarm), and nothing else.
+/// in the count by construction.
 static WATCHED: [core::sync::atomic::AtomicU64; 4] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 /// Some thread is watched (the one load every take pays when none is).
 static WATCHING: AtomicBool = AtomicBool::new(false);
-/// The takes charged to the watched threads since the watch was set: `OBJ0`, `COLLECTOR`, `AS` (in `Watched`'s order).
-static WATCHED_TAKES: [core::sync::atomic::AtomicU64; 3] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+/// The takes charged to the watched threads since the watch was set: `COLLECTOR`, `AS` (in `Watched`'s order).
+static WATCHED_TAKES: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The classes whose takes are charged to the watched threads (`debug_stat` 348, 349 and 350).
+/// The classes whose takes are charged to the watched threads (`debug_stat` 349 and 350).
 #[derive(Clone, Copy)]
 pub enum Watched {
-    Obj0 = 0,
-    Collector = 1,
-    As = 2,
+    Collector = 0,
+    As = 1,
 }
 
 #[inline(never)]
 fn charge_watched(me: &percpu::PerHart, class: Class) {
-    if me.uncharged.load(Ordering::Relaxed) != 0 {
-        return;
-    }
     let tid = me.running.load(Ordering::Relaxed);
     if tid != 0 && WATCHED.iter().any(|w| w.load(Ordering::Relaxed) == tid) {
-        let i = match class {
-            Class::Collector => Watched::Collector,
-            Class::As => Watched::As,
-            _ => Watched::Obj0,
+        let i = if class == Class::As {
+            Watched::As
+        } else {
+            Watched::Collector
         } as usize;
         if let Some(c) = WATCHED_TAKES.get(i) {
             c.fetch_add(1, Ordering::Relaxed);
@@ -224,7 +217,7 @@ pub fn watch(add: bool, tid: u64) -> bool {
     placed
 }
 
-/// `debug_stat` 348, 349 and 350: the takes of `OBJ0` (348), `COLLECTOR` (349) and `AS` (350) charged to the watched threads since the watch was set.
+/// `debug_stat` 349 and 350: the takes of `COLLECTOR` (349) and `AS` (350) charged to the watched threads since the watch was set.
 pub fn watched_takes(class: Watched) -> u64 {
     WATCHED_TAKES
         .get(class as usize)
@@ -315,7 +308,7 @@ impl klock::Machine for Machine {
         // (LGS3, OD342: the job ledger's gate stands where `JOBS` stood in the order, so nothing before it is taken inside it: the frame ledger's
         // audit holds `VMOSTORE` while it waits for the gate to empty)
         #[cfg(debug_assertions)]
-        if class < Class::Job && class != Class::Obj0 && crate::kmem::in_ledger() {
+        if class < Class::Job && crate::kmem::in_ledger() {
             panic!("{class:?} {instance} taken inside the job ledger's gate (it stands where JOBS stood: after VMOSTORE)");
         }
         if class == Class::Obj {

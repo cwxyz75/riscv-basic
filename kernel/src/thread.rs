@@ -48,15 +48,15 @@ type KSched = Sched2<Class, KRqs>;
 /// no lock, written under a lock per shard of class `TT` by the code that inserts a thread (`register_kthread_inner`, `init`, `join_scheduler`) or removes one
 /// (`reap_thread`). `Sched2` takes at most two `RQ` locks, in ascending hart order, and never a table lock: a switch, a wake and a lookup take none.
 struct KRqs {
-    rq: Vec<klock::Spin<HartRq<Class>, crate::bkl::Machine>>,
+    rq: Vec<klock::Spin<HartRq<Class>, crate::lockcheck::Machine>>,
     tab: &'static ThreadTable,
 }
 
 /// The kernel's thread table (class `TT`, one instance per shard).
-type ThreadTable = Table<ThreadRec, crate::bkl::Machine, KernelRetire>;
+type ThreadTable = Table<ThreadRec, crate::lockcheck::Machine, KernelRetire>;
 
 impl Rqs<Class> for KRqs {
-    type Guard<'a> = klock::Guard<'a, HartRq<Class>, crate::bkl::Machine>;
+    type Guard<'a> = klock::Guard<'a, HartRq<Class>, crate::lockcheck::Machine>;
     fn len(&self) -> usize {
         self.rq.len()
     }
@@ -133,7 +133,7 @@ fn word(stack: &[u64], i: usize) -> u64 {
 
 /// What a user thread's return to user mode needs, kept in the thread's own record so that the common return reads it with no big lock (L19):
 /// the process, its address-space tag and token, and its address-space cell (as an address: it lives as long as the process, which is torn down
-/// only when its last thread has gone). Set under the big lock whenever the full path installs the thread's space.
+/// only when its last thread has gone). Set whenever the full path installs the thread's space.
 #[derive(Clone, Copy)]
 pub struct UserBinding {
     pub pid: u64,
@@ -205,7 +205,8 @@ pub struct ThreadRec {
 }
 
 /// A thread's slot in the donation graph.
-type PiSlot = kcore::donate::Slot<klock::Spin<kcore::donate::DonateNode, crate::bkl::Machine>>;
+type PiSlot =
+    kcore::donate::Slot<klock::Spin<kcore::donate::DonateNode, crate::lockcheck::Machine>>;
 
 /// A slot for a thread at base priority `base` whose id is `tid`, made **in place** on the heap, a part at a time (the slot is 416 bytes: built whole by value it
 /// would be on the stack three times over, and a thread record is made on the spawn paths, KT13).
@@ -733,7 +734,7 @@ pub fn charge_running() {
     irq::restore(was);
 }
 
-/// The user thread `tid` belongs to job `job` from now on: its CPU time is charged there (needs interrupts off and the big lock, like the rest).
+/// The user thread `tid` belongs to job `job` from now on: its CPU time is charged there (needs interrupts off, like the rest).
 pub fn set_job(tid: Tid, job: u32) {
     let _ = sched().set_job(tid, job);
 }
@@ -1027,7 +1028,7 @@ fn idle_main(_: usize) {
         // (ODV1: a wake this hart owes a deferred-work worker, made where no lock is held: idle entry is one of the points, and before the looks below, so the worker it wakes is seen)
         crate::deferred::kick_owed();
         // (a switch that a tick or a reschedule IPI over this thread found owed and left to this loop, `idle_interrupted`: made here, with no lock;
-        // the interrupt's handler made it itself before, under the big lock, OD322)
+        // the interrupt's handler makes it itself, OD322)
         if sched().current_on(hart()) != running_here() {
             irq::restore(was);
             irq::off(reschedule);
@@ -1348,7 +1349,7 @@ pub fn hart_state_of(v: u64) -> Option<u64> {
 extern "C" fn thread_bootstrap(entry: usize, arg: usize, path: usize) -> ! {
     // (LA1: the thread's id in the lock census, before anything takes a lock: it was carried here in a saved register of its first context)
     let _ = crate::census::enter(path as u16);
-    // A new thread starts inside a context switch, with interrupts off and the object lock released by the thread that switched here (G4); its first
+    // A new thread starts inside a context switch, with interrupts off and no lock held by the thread that switched here (G4); its first
     // run takes no object lock (OSP7): the switch's finish and the reap of the thread before it take the scheduler's and the thread table's own locks.
     crate::latency::switch_in();
     switch_done();
@@ -1773,7 +1774,7 @@ fn finish_switch() {
 }
 
 /// The switch on this hart is complete: the thread it left is available to every hart, and the pokes that owes are sent. Needs no
-/// lock but the scheduler's own (interrupts off), so the resumed thread runs it before it waits for the big kernel lock.
+/// lock but the scheduler's own (interrupts off), so the resumed thread runs it before anything else.
 fn switch_done() {
     let h = hart();
     // (LA1: the switch's own take of the thread table, `home_of`, is the switch's, not the resumed thread's call's)
@@ -1796,7 +1797,7 @@ fn switch_done() {
 
 /// The thread this hart replaced, if it has exited and nobody will join it, is dead now: its context is saved, so its stack is in
 /// nobody's use (SCHED-SMP-SPEC 3.6: `Dead`, then reap by the hart; the reaper thread this replaced needed a wake and a switch for
-/// every thread that ended). Called after the switch, with the object lock held or not (the depth the thread had is taken again first, and may be 0); the thread table is
+/// every thread that ended). Called after the switch, the thread table is
 /// locked inside, and what the reap frees is dropped after it is let go.
 #[inline(never)]
 fn reap_prev() {
@@ -1810,7 +1811,7 @@ fn reap_prev() {
     }
 }
 
-/// Free `tid` if it is an exited detached thread (a joined one is freed by its joiner). The caller has completed the switch away from it; the object lock is
+/// Free `tid` if it is an exited detached thread (a joined one is freed by its joiner). The caller has completed the switch away from it; no lock is
 /// held or not. **The look is lock-free** (TTB1: an epoch read of the record, the scheduler's state): every switch asks it of the thread it replaced, and only a
 /// dead detached thread goes on to take its shard's lock (`reap_thread`).
 #[inline(never)]
@@ -1966,16 +1967,10 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
 /// Interrupts must be off.
 #[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the thread table holds (every scheduler thread has a record: the same insert)
 fn reschedule() {
-    crate::bkl::switch_point("schedule");
+    crate::lockcheck::switch_point("schedule");
     debug_assert!(
         !crate::percpu::this().stopping.load(Ordering::Relaxed),
         "a switch while this hart holds the others stopped"
-    );
-    // (the work of no thread never switches: its mark is the hart's, and would follow it to the next thread)
-    debug_assert_eq!(
-        crate::percpu::this().uncharged.load(Ordering::Relaxed),
-        0,
-        "a switch inside work of no thread"
     );
     // (a class-N scope, `heap::nofail`, never switches: its count is the hart's, and would follow it to the next thread, smoke 4)
     debug_assert_eq!(
@@ -2081,7 +2076,7 @@ pub fn reschedule_this_hart() {
 
 /// The reschedule IPI's scheduler work **without the big kernel lock** (SCHED-SMP-SPEC task 12): the hart makes its own
 /// designation right under the scheduler lock and sends the pokes that owes. Returns whether it must now switch threads
-/// (the caller then takes the big lock and calls `reschedule`); most of the time it need not.
+/// (the caller then calls `reschedule`); most of the time it need not.
 pub fn reschedule_fast() -> bool {
     let h = hart();
     let switch = {
@@ -2380,7 +2375,7 @@ pub fn program_timer() -> Option<u64> {
 
 /// The timer interrupt's scheduler work **without the big kernel lock** (SCHED-SMP-SPEC task 12, 13): read the clock, expire the due
 /// timers, account the running thread's slice, make the designation right, arm the next event. Returns whether the hart must now switch
-/// threads (a rotation, a timer wake that outranks the running thread, a mark served): the caller then takes the big lock and calls
+/// threads (a rotation, a timer wake that outranks the running thread, a mark served): the caller then calls
 /// `reschedule`. An interrupt that changes nothing needs no lock but the scheduler's own.
 pub fn timer_interrupt() -> bool {
     let h = hart();
@@ -2388,7 +2383,7 @@ pub fn timer_interrupt() -> bool {
     #[cfg(debug_assertions)]
     starvation_watchdog(h, now);
     // (OF1) expire the kernel timer objects due on this hart first: their waiters are woken before the designation below is made. One look at the hint, and
-    // the object lock only when something is due.
+    // more only when something is due.
     if crate::user::timers::due(h, now) {
         crate::user::timers::tick(h, now);
     }
@@ -2397,7 +2392,7 @@ pub fn timer_interrupt() -> bool {
     crate::deferred::kick_owed();
     let _ = crate::deferred::tick();
     // (OF2) a CPU clock at its alarm: `cpu_poll` charges the running thread up to now, and if that, or a switch since the last interrupt, found a thread's or a process's
-    // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one take of its
+    // clock at its alarm, the CPU timers are expired the same way (in one batch). A thread with no CPU timer costs this one take of its
     // own hart's queue lock and a flag test.
     let hits = sched().cpu_poll(h);
     if hits.any() {
@@ -2474,7 +2469,7 @@ pub fn yield_now() {
 }
 
 /// `yield_now` for a trap from user mode without the big lock (L12b/L12c): the scheduler's own locks make the designation; the
-/// big lock is needed only to switch. Returns whether the hart must now switch (the caller then takes the lock and calls
+/// big lock is needed only to switch. Returns whether the hart must now switch (the caller then calls
 /// `switch_if_designated`). Interrupts off.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn yield_fast() -> bool {
@@ -2609,7 +2604,7 @@ impl KGraph {
 }
 
 impl kcore::donate::Graph for KGraph {
-    type M = klock::Spin<kcore::donate::DonateNode, crate::bkl::Machine>;
+    type M = klock::Spin<kcore::donate::DonateNode, crate::lockcheck::Machine>;
     fn slot(&self, tid: Tid) -> Option<&PiSlot> {
         tab().get(tid, &self.pin).map(|r| &*r.pi)
     }
@@ -2647,7 +2642,7 @@ pub fn waiter_priority(tid: Tid) -> Prio {
 }
 
 /// Run `f` on the donation graph; `f` hands each priority change it makes to the sink, which applies it to the run queues once the changed thread's lock is let
-/// go. Interrupts must be off, and the big lock need not be held (the PI futex calls this with a futex bucket's lock held: `FUTEX` is before `PI`). Nothing is
+/// go. Interrupts must be off, and no other lock is needed (the PI futex calls this with a futex bucket's lock held: `FUTEX` is before `PI`). Nothing is
 /// collected and nothing allocated.
 pub fn pi_op<R>(f: impl FnOnce(&KGraph, &mut dyn FnMut(kcore::donate::Change)) -> R) -> R {
     let g = KGraph::new();
@@ -2945,7 +2940,7 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
 /// registers (`register`, as `wait_deadline_registered`'s: `Met` looks again, `Poll` sleeps a millisecond at most), then sleeps until woken or `deadline`. A wake that
 /// dequeues the thread after the look finds it prepared and is not lost. A thread that leaves cancels the preparation.
 ///
-/// `ready` and `register` run with interrupts off and **no lock held by this function** (not the object lock: the point of it). A user thread first syncs what it owes
+/// `ready` and `register` run with interrupts off and **no lock held by this function**. A user thread first syncs what it owes
 /// (the copies' translations: `cow_sync`; and a `thread_suspend`: `suspend_blocks`, where it **stops and sleeps until resumed**, OLF4; with interrupts on,
 /// before it prepares: they can block it); a kernel thread has none to sync. Returns whether `ready` held.
 pub fn wait_prepared(
@@ -3134,9 +3129,9 @@ fn count_sleep(slept: &mut bool) {
 }
 
 /// `debug_stat` 337 to 339 and 341 (OSP4 part 3): the lock-free returns that loaded a thread's FP or vector copy, the returns from a lock-free path that
-/// took the big lock for that state, the hot calls that fell back to the full path, and those that ended on the full return; 342 (OSP5): the chunks of
+/// went the slow way for that state, the hot calls that fell back to the full path, and those that ended on the full return; 342 (OSP5): the chunks of
 /// the object slot table made since boot (each one take of `SLOTGROW`); 343 and 344 (OSP7): the trap entries whose FP or vector state could not be saved with
-/// no lock (`fp::entry_save`), and the returns to user mode that took the object lock (`user::activate_current`'s slow way); 356 (MLK follow-up): the calls the
+/// no lock (`fp::entry_save`), and the returns to user mode that went `user::activate_current`'s slow way; 356 (MLK follow-up): the calls the
 /// full path made again after a hot call slept and fell back.
 #[inline(never)]
 fn lock_path_stat(which: u64) -> u64 {
@@ -3165,8 +3160,8 @@ pub fn wake_stat(which: u64) -> u64 {
         // 335 and 336: the registrations of waits that found the predicate already true, and the runs of them that fell back to a poll (OSP4)
         335 => WAIT_MET.load(Relaxed),
         336 => WAIT_MET_POLLS.load(Relaxed),
-        // 337 to 339 and 341: what sends a quiet path to the big lock (OSP4 part 3; a frame of its own, KT13); 342: the slot table's chunks (OSP5)
-        // 343 and 344: the trap entries and the returns that took the object lock; 345: the calls' notifies that took none; 346: the timers the tick
+        // 337 to 339 and 341: what sends a quiet path the slow way (OSP4 part 3; a frame of its own, KT13); 342: the slot table's chunks (OSP5)
+        // 343 and 344: the trap entries and the returns that went the slow way; 345: the calls' notifies that needed none; 346: the timers the tick
         // raised with no object lock (OSP7)
         337..=339 | 341..=346 | 356 => lock_path_stat(which),
         // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages

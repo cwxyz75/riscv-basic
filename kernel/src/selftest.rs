@@ -505,7 +505,7 @@ fn lazy_commit_on_read() -> Outcome {
 
 /// MLK4 (census G3): a page fault taken from supervisor mode keeps the path of the code it interrupted and counts no entry of a fault path. This thread reads a lazy
 /// kernel page under its own tag (a kernel thread's: `other_kernel_thread`, whose rows the allow-list has for the classes the fault takes; a stand-in tag such as 200 would
-/// need rows of its own for the fault's `OBJ0` and `KSTACK` takes, which the census gate would list): the fault's work is on that tag, the tag is the same after, and
+/// need rows of its own for the fault's `KSTACK` takes, which the census gate would list): the fault's work is on that tag, the tag is the same after, and
 /// neither fault path has an entry.
 fn kernel_fault_keeps_its_path() -> Outcome {
     if !crate::census::on() {

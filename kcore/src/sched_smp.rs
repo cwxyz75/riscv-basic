@@ -877,7 +877,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                         && aff.is_none_or(|a| a as usize == x)
                         && self.view_cur(x) == 0
                         // (a hart in the middle of a switch (a thread in transit on it) is on its way to look at its queue, not an idle
-                        // hart nobody told; with thousands of threads queued behind two busy harts and the big lock contended it is
+                        // hart nobody told; with thousands of threads queued behind two busy harts and the locks contended it is
                         // routinely so. A hart that is only *marked* is the lost-poke case and is still reported)
                         && self.transit.get(x).is_none_or(|t| t.load(Ordering::Acquire) == 0)
                 })
@@ -946,7 +946,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     }
 
     /// Give thread `tid` the CPU time at which a timer on its clock waits (`NEVER`: none) and make its hart look at its alarm again (marked: one poke is owed).
-    /// The record's home is looked at again under the lock (a pull or a migrating wake runs without the object lock and moves it).
+    /// The record's home is looked at again under the lock (a pull or a migrating wake moves it).
     pub fn set_cpu_alarm(&self, tid: Tid, at: Time) -> Result<(), Error> {
         loop {
             let h = self.home_of(tid).ok_or(Error::NoSuchThread)?;

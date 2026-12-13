@@ -48,7 +48,7 @@ pub fn enable_timer_interrupt() {
 
 /// Run `f` with interrupts disabled and **no lock**, restoring the previous state after (L20): for the scheduler's and the thread table's own calls, which take the
 /// locks they need (`RQ`, `TT`, `PI`) and touch none of the object domain. The end of the outermost one (interrupts were on) is a defined point for a switch a
-/// wake asked for (SCHED-SMP-SPEC X7), as the end of a critical section under the object lock is.
+/// wake asked for (SCHED-SMP-SPEC X7), as the end of any critical section is.
 #[track_caller]
 pub fn off<R>(f: impl FnOnce() -> R) -> R {
     let site = core::panic::Location::caller();
@@ -84,7 +84,7 @@ pub fn window() {
     };
     {
         let me = crate::percpu::this();
-        crate::bkl::switch_point("irq::window");
+        crate::lockcheck::switch_point("irq::window");
         crate::percpu::check_switch_allowed("irq::window");
         debug_assert!(
             me.held.with(|h| h.is_empty()),

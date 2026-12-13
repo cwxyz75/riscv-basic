@@ -56,7 +56,7 @@ pub mod path {
     /// the thread was in (ORG5, (j)).
     pub const THREAD_END: u16 = SYSCALLS + 15;
     /// The payment of a call's own destructions (`wake::pay_dying`: the references of the objects it destroyed, in slices, and the owners' cleanups, run with no lock held) and the reaps
-    /// of the deaths of watched peers (`wake::reap_dead_peers`: the pagers and job exception channels), the object lock's acquisition for them included (ORG5, (j); ORG1: a call does
+    /// of the deaths of watched peers (`wake::reap_dead_peers`: the pagers and job exception channels), their locks' takes included (ORG5, (j); ORG1: a call does
     /// no cleanup another call left, so this is the call's own work, kept off the path of the call proper; OD337's quarantine rows `AIA` and `IOMMU` are on it).
     pub const OBJECT_CLEANUP: u16 = SYSCALLS + 16;
     /// The device worker (ODV1, `deferred::DEVICE`): the destructions of device domains, the revokes and moves of vectors and the charges of freed vectors, other calls' work
@@ -153,7 +153,7 @@ pub fn refill_end() {
     );
 }
 
-/// Count one take of `class` by this hart (`bkl::count_take`, when the hart's table exists).
+/// Count one take of `class` by this hart (`lockcheck::count_take`, when the hart's table exists).
 #[inline(never)]
 pub fn note_take(me: &percpu::PerHart, census: &klock::census::Census, class: klock::Class) {
     census.take(

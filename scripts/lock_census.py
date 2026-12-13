@@ -26,14 +26,27 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ALLOW = os.path.join("docs", "reference", "LOCK-ALLOW.md")
 SOURCE_DIRS = ("kernel", "ksys", "klock", "kcore")
 
-# The classes the list covers: OBJ0 and every class with one instance or a fixed handful (the census prints the Rust names; case is ignored).
-COVERED = ("OBJ0", "COLLECTOR", "AIA", "VMOSTORE", "TT", "KSTACK", "IOMMU", "SLOTGROW", "FRAME", "HEAP", "PALLOC", "ENTROPY", "UART", "SLOTLIST")
+# The classes the list covers: every class with one instance or a fixed handful (the census prints the Rust names; case is ignored).
+COVERED = ("COLLECTOR", "AIA", "VMOSTORE", "TT", "KSTACK", "IOMMU", "SLOTGROW", "FRAME", "HEAP", "PALLOC", "ENTROPY", "UART", "SLOTLIST")
 
 ALLOWED_BY = re.compile(r"^(?:(?:exception [1234]|OD\d+)(?:, (?:exception [1234]|OD\d+))*|to go: \S.*)$")
 
 
+# Classes that no longer exist (ODL2: the old global object lock). A census line, an Allowed row or a Sites row that names one is refused.
+RETIRED = ("OBJ0",)
+
+# The old lock's module and accessors (ODL2): no source under these directories names them, comments included (`sites` checks it).
+GONE_DIRS = ("kernel", "ksys", "kcore")
+GONE = re.compile(r"bkl::|with_state|any_state|locked_state")
+
+
 class Fail(Exception):
     pass
+
+
+def refuse_retired(cls, where):
+    if cls in RETIRED:
+        raise Fail(f"{where}: class {cls} was deleted (ODL2): nothing may name it")
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -64,6 +77,7 @@ def parse_log(text, name):
         count += 1
         m = CELL.match(line)
         if m:
+            refuse_retired(m[2].upper(), f"{name}: {line}")
             key = (m[2].upper(), m[1])
             t, r = cells.get(key, (0, 0))
             cells[key] = (t + int(m[3]), r + int(m[4]))
@@ -117,6 +131,7 @@ def load_allowed(text):
         if len(r) != 3 or not all(r):
             raise Fail(f"{ALLOW}: Allowed row {n} has an empty cell: {r}")
         cls, path, by = r[0].strip("`").upper(), r[1].strip("`"), r[2].strip("`")
+        refuse_retired(cls, f"{ALLOW}: Allowed row {n}")
         if cls not in COVERED:
             raise Fail(f"{ALLOW}: Allowed row {n}: class {cls} is not a covered class")
         if not ALLOWED_BY.match(by):
@@ -137,6 +152,7 @@ def load_sites(text):
         if len(r) != 3 or not all(r):
             raise Fail(f"{ALLOW}: Sites row {n} has an empty cell: {r}")
         cls = r[0].strip("`").upper()
+        refuse_retired(cls, f"{ALLOW}: Sites row {n}")
         if cls not in COVERED:
             raise Fail(f"{ALLOW}: Sites row {n}: class {cls} is not a covered class")
         if cls in out:
@@ -281,8 +297,8 @@ def strip_comments(text):
     return "\n".join(re.sub(r"//.*", "", line) for line in text.split("\n"))
 
 
-def source_files(root):
-    for d in SOURCE_DIRS:
+def source_files(root, dirs=SOURCE_DIRS):
+    for d in dirs:
         for dp, dns, fns in os.walk(os.path.join(root, d)):
             dns[:] = sorted(x for x in dns if x not in ("target", ".git"))
             for fn in sorted(fns):
@@ -316,6 +332,15 @@ def find_sites(root, eps):
     return out
 
 
+def find_gone(root):
+    """Every line under `GONE_DIRS` that names the deleted lock's module or accessors: a list of `file:line: text`."""
+    out = []
+    for rel, p in source_files(root, GONE_DIRS):
+        with open(p, errors="replace") as f:
+            out += [f"{rel}:{i}: {line.strip()}" for i, line in enumerate(f.read().split("\n"), 1) if GONE.search(line)]
+    return out
+
+
 def sites(root, allow_text, listing):
     table = load_sites(allow_text)
     if listing:
@@ -329,6 +354,12 @@ def sites(root, allow_text, listing):
         got = len(find_sites(root, eps))
         if got != want:
             bad.append((cls, want, got))
+    gone = find_gone(root)
+    if gone:
+        print("lock_census sites: FAIL: the deleted lock's module or accessors are named (ODL2):")
+        for line in gone:
+            print("  " + line)
+        return 1
     if bad:
         print("lock_census sites: FAIL (docs/reference/LOCK-ALLOW.md, Sites table):")
         for cls, want, got in bad:
@@ -346,9 +377,8 @@ def sites(root, allow_text, listing):
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 ST_ENTRIES = {
-    "OBJ0": "`bkl::section`, `with_state`",
     "COLLECTOR": "`PASS.lock@pass.rs`",
-    "AIA": "`TABLE.lock@zz.rs`",
+    "AIA": "`tbl::section`, `with_tbl`",
     "VMOSTORE": "`STORE.lock@zz.rs`",
     "TT": "`KERNEL.lock@zz.rs`",
     "KSTACK": "`SLOTS.lock`, `slots_lock`",
@@ -361,20 +391,20 @@ ST_ENTRIES = {
     "UART": "`with_uart@zz.rs`",
     "SLOTLIST": "`self.list.lock@zz.rs`",
 }
-ST_COUNTS = {"OBJ0": 4, "COLLECTOR": 1, "KSTACK": 2}  # what the fake tree below has
+ST_COUNTS = {"AIA": 4, "COLLECTOR": 1, "KSTACK": 2}  # what the fake tree below has
 
 
 def st_allow(counts=None):
     c = dict(ST_COUNTS)
     c.update(counts or {})
     return (
-        "# fixture\n\n| Class | Path | Allowed by |\n|---|---|---|\n| OBJ0 | `DEBUG_WRITE` | OD326 |\n| KSTACK | `boot` | to go: MLK4 |\n| TT | `idle` | exception 2 |\n\n"
+        "# fixture\n\n| Class | Path | Allowed by |\n|---|---|---|\n| AIA | `DEBUG_WRITE` | OD326 |\n| KSTACK | `boot` | to go: MLK4 |\n| TT | `idle` | exception 2 |\n\n"
         "| Class | Entry points | Sites |\n|---|---|---|\n" + "".join(f"| {k} | {v} | {c.get(k, 0)} |\n" for k, v in ST_ENTRIES.items())
     )
 
 
 ST_GOOD = """# boot: x
-LOCKCENSUS path=DEBUG_WRITE class=Obj0 takes=4 refill=0
+LOCKCENSUS path=DEBUG_WRITE class=Aia takes=4 refill=0
 LOCKCENSUS path=DEBUG_WRITE class=Obj takes=9 refill=0
 LOCKCENSUS path=DEBUG_WRITE entries=3
 LOCKCENSUS path=boot class=Kstack takes=0 refill=5
@@ -411,57 +441,70 @@ def self_test():
         allow = st_allow()
         good = write("good.log", ST_GOOD)
         expect("a listed pair, a refill-only take and an uncovered class pass", run(check, [good], allow)[0] == 0)
-        r, out = run(check, [write("unlisted.log", ST_GOOD.replace("DEBUG_WRITE class=Obj0", "event_signal class=Obj0"))], allow)
-        expect("an unlisted covered pair fails and is named with its takes", r == 1 and "OBJ0" in out and "event_signal" in out and "takes=4" in out)
-        extra = ST_GOOD.replace("LOCKCENSUS end", "LOCKCENSUS path=event_signal class=Obj0 takes=1 refill=0\nLOCKCENSUS end").replace("lines=5", "lines=6")
-        r, out = run(check, [write("unlisted2.log", ST_GOOD.replace("DEBUG_WRITE class=Obj0", "event_signal class=Obj0"))], allow, d)
-        expect("a failure names class, path, count, the row to add, the rule and the sites (the fake tree is not written yet: none found)", r == 1 and "class OBJ0, path event_signal: takes=4" in out and "| OBJ0 | `event_signal` | to go: <ticket> |" in out and "exception N" in out and "goes back to the change that made it" in out and "OD326 (3)" in out)
+        r, out = run(check, [write("unlisted.log", ST_GOOD.replace("DEBUG_WRITE class=Aia", "event_signal class=Aia"))], allow)
+        expect("an unlisted covered pair fails and is named with its takes", r == 1 and "AIA" in out and "event_signal" in out and "takes=4" in out)
+        extra = ST_GOOD.replace("LOCKCENSUS end", "LOCKCENSUS path=event_signal class=Aia takes=1 refill=0\nLOCKCENSUS end").replace("lines=5", "lines=6")
+        r, out = run(check, [write("unlisted2.log", ST_GOOD.replace("DEBUG_WRITE class=Aia", "event_signal class=Aia"))], allow, d)
+        expect("a failure names class, path, count, the row to add, the rule and the sites (the fake tree is not written yet: none found)", r == 1 and "class AIA, path event_signal: takes=4" in out and "| AIA | `event_signal` | to go: <ticket> |" in out and "exception N" in out and "goes back to the change that made it" in out and "OD326 (3)" in out)
         expect("a failure is one block per offending row, with no log noise", out.count("\n- class ") == 1 and "LOCKCENSUS" not in out and "DEBUG_WRITE" not in out)
-        expect("one extra Obj0 line on a good log fails (negative control 2)", run(check, [write("extra.log", extra)], allow)[0] == 1)
+        expect("one extra Aia line on a good log fails (negative control 2)", run(check, [write("extra.log", extra)], allow)[0] == 1)
         r, _ = run(check, [write("cut.log", ST_GOOD.replace("LOCKCENSUS end lines=5\n", ""))], allow)
         expect("a census with no end line fails", isinstance(r, str) and "cut off" in r)
         expect("an end line that counts wrong fails", isinstance(run(check, [write("short.log", ST_GOOD.replace("lines=5", "lines=9"))], allow)[0], str))
         r, out = run(check, [write("none.log", "boot ok\nPASS\n")], allow)
         expect("a log with no census lines passes and says so", r == 0 and "no census lines" in out)
-        two = ST_GOOD + ST_GOOD.replace("DEBUG_WRITE class=Obj0", "zz class=Obj0")
+        two = ST_GOOD + ST_GOOD.replace("DEBUG_WRITE class=Aia", "zz class=Aia")
         expect("a second boot in the same log is checked too", run(check, [write("two.log", two)], allow)[0] == 1)
         expect("an empty Allowed by fails", isinstance(run(check, [good], allow.replace("exception 2", ""))[0], str))
         expect("a malformed Allowed by fails", isinstance(run(check, [good], allow.replace("exception 2", "because"))[0], str))
         expect("an uncovered class in the table fails", isinstance(run(check, [good], allow.replace("| TT |", "| RQ |", 1))[0], str))
-        expect("a duplicate row fails", isinstance(run(check, [good], allow.replace("| TT | `idle` | exception 2 |", "| OBJ0 | `DEBUG_WRITE` | OD326 |"))[0], str))
+        expect("a duplicate row fails", isinstance(run(check, [good], allow.replace("| TT | `idle` | exception 2 |", "| AIA | `DEBUG_WRITE` | OD326 |"))[0], str))
 
         r, out = run(check, [write("newclass.log", ST_GOOD.replace("class=Obj takes", "class=Brandnew takes"))], allow)
         expect("a class the script does not know fails", r == 1 and "does not know" in out)
         r, out = run(merge, [good, good])
-        expect("merge sums takes, refill and entries", r == 0 and "OBJ0\tDEBUG_WRITE\t8\t0\t6" in out and "KSTACK\tboot\t0\t10\t0" in out)
+        expect("merge sums takes, refill and entries", r == 0 and "AIA\tDEBUG_WRITE\t8\t0\t6" in out and "KSTACK\tboot\t0\t10\t0" in out)
 
-        # the fake tree: OBJ0 has four sites (one, two twice, c), KSTACK two, COLLECTOR one
-        write("kernel/src/a.rs", "fn one() { bkl::section(|| 1); }\nfn two() { crate::bkl::section(|| with_state(|s| s)); }\n// bkl::section(|| 3) in a comment\nfn with_state() {}\n/* bkl::section(\n) */\n")
+        # the fake tree: AIA has four sites (one, two twice, c), KSTACK two, COLLECTOR one
+        write("kernel/src/a.rs", "fn one() { tbl::section(|| 1); }\nfn two() { crate::tbl::section(|| with_tbl(|s| s)); }\n// tbl::section(|| 3) in a comment\nfn with_tbl() {}\n/* tbl::section(\n) */\n")
         write("klock/src/b.rs", "fn lock_them() { let _ = SLOTS.lock(); slots_lock(false); }\n")
         write("kcore/src/pass.rs", "fn p() { PASS.lock(); }\n")
         write("ksys/src/other.rs", "fn q() { PASS.lock(); }\n")  # the entry names pass.rs alone
-        write("kcore/src/target/skipped.rs", "fn z() { bkl::section(|| 0); }\n")
-        write("kernel/target/skipped.rs", "fn z() { bkl::section(|| 0); }\n")
-        write("kernel/src/c.rs", "fn s(){ bkl::section::<u8>(|| 0); }\n")
+        write("kcore/src/target/skipped.rs", "fn z() { tbl::section(|| 0); }\n")
+        write("kernel/target/skipped.rs", "fn z() { tbl::section(|| 0); }\n")
+        write("kernel/src/c.rs", "fn s(){ tbl::section::<u8>(|| 0); }\n")
         r, out = run(sites, d, st_allow(), False)
         expect("equal counts pass (comments, definitions, target dirs and other files do not count)", r == 0)
-        r, out = run(sites, d, st_allow({"OBJ0": 3}), False)
-        expect("a count higher than the table fails and says a new site is not allowed", r == 1 and "OBJ0: 4 take sites, the table says 3" in out and "new take site" in out)
-        r, out = run(sites, d, st_allow({"OBJ0": 5}), False)
+        r, out = run(sites, d, st_allow({"AIA": 3}), False)
+        expect("a count higher than the table fails and says a new site is not allowed", r == 1 and "AIA: 4 take sites, the table says 3" in out and "new take site" in out)
+        r, out = run(sites, d, st_allow({"AIA": 5}), False)
         expect("a count lower than the table fails and says to lower the table", r == 1 and "lower the number" in out)
-        r, out = run(check, [write("unlisted3.log", ST_GOOD.replace("DEBUG_WRITE class=Obj0", "event_signal class=Obj0"))], allow, d)
+        r, out = run(check, [write("unlisted3.log", ST_GOOD.replace("DEBUG_WRITE class=Aia", "event_signal class=Aia"))], allow, d)
         expect("a failure lists the file:function sites of the class", "kernel/src/a.rs:one" in out and "kernel/src/a.rs:two" in out and "kernel/src/c.rs:s" in out)
         r, out = run(check, [write("unlisted4.log", ST_GOOD.replace("path=idle class=Tt", "path=zzz class=Kstack").replace("takes=2 refill=0", "takes=7 refill=0"))], allow, d)
         expect("a second class names its own sites and row", r == 1 and "class KSTACK, path zzz: takes=7" in out and "klock/src/b.rs:lock_them" in out and "| KSTACK | `zzz` |" in out)
         r, out = run(sites, d, st_allow(), True)
-        expect("--list names file:function", "OBJ0\tkernel/src/a.rs:one\t" in out and "KSTACK\tklock/src/b.rs:lock_them\t" in out)
-        write("kernel/src/c.rs", "fn s(){ bkl::section::<u8>(|| 0); bkl::section(|| 1); }\n")
+        expect("--list names file:function", "AIA\tkernel/src/a.rs:one\t" in out and "KSTACK\tklock/src/b.rs:lock_them\t" in out)
+        write("kernel/src/c.rs", "fn s(){ tbl::section::<u8>(|| 0); tbl::section(|| 1); }\n")
         r, out = run(sites, d, st_allow(), False)
-        expect("a site added fails", r == 1 and "OBJ0: 5" in out)
+        expect("a site added fails", r == 1 and "AIA: 5" in out)
         write("kernel/src/c.rs", "fn s(){}\n")
         r, out = run(sites, d, st_allow(), False)
-        expect("a site removed fails until the table is lowered", r == 1 and "OBJ0: 3 take sites" in out)
-        expect("a site removed passes once the table is lowered", run(sites, d, st_allow({"OBJ0": 3}), False)[0] == 0)
+        expect("a site removed fails until the table is lowered", r == 1 and "AIA: 3 take sites" in out)
+        expect("a site removed passes once the table is lowered", run(sites, d, st_allow({"AIA": 3}), False)[0] == 0)
+        # ODL2: the deleted class and the deleted lock's names are refused
+        r, _ = run(check, [write("obj0.log", ST_GOOD.replace("class=Aia", "class=Obj0"))], allow, d)
+        expect("a census line with class OBJ0 fails check", isinstance(r, str) and "OBJ0 was deleted" in r)
+        r, _ = run(check, [good], allow.replace("| TT | `idle` | exception 2 |", "| OBJ0 | `idle` | exception 2 |"))
+        expect("an Allowed row that names OBJ0 fails", isinstance(r, str) and "OBJ0 was deleted" in r)
+        r, _ = run(sites, d, allow + "| OBJ0 | `tbl::section` | 0 |\n", False)
+        expect("a Sites row that names OBJ0 fails", isinstance(r, str) and "OBJ0 was deleted" in r)
+        for name in ("bkl::lock();", "// see locked_state", "with_state(f);", "any_state();"):
+            write("kcore/src/gone.rs", f"fn g() {{}}\n{name}\n")
+            r, out = run(sites, d, st_allow(), False)
+            expect(f"a source that names a deleted accessor fails sites ({name})", r == 1 and "kcore/src/gone.rs:2" in out)
+        write("kcore/src/gone.rs", "fn g() {}\n")
+
     print("lock_census self-test:", "ok" if ok else "FAILED")
     return 0 if ok else 1
 

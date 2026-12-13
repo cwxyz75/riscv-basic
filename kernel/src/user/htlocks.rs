@@ -1,5 +1,5 @@
 //! The `HT` locks a call takes (OSP3, OD276, OD319): the handle tables it changes, locked in ascending process order **before** the address spaces
-//! (`aslocks`) and the memory locks, because `HT` comes first in the order (after the object lock, which is still the one big lock until OSP5, and
+//! (`aslocks`) and the memory locks, because `HT` comes first in the order (before the objects' locks, and
 //! before `AS`, `JOB` and the rest). The call's pure code reaches a table it holds through `ksys::Handles` and `HtCell::held_mut`, which panic if this
 //! hart does not hold it, so a call that is classified wrong fails at its first run.
 //!
@@ -80,7 +80,7 @@ impl TableLocks {
         }
     }
 
-    /// The tables of call `n` (arguments `a`, caller `me`): `ksys::call_tables`, resolved now (under the object lock or an epoch pin).
+    /// The tables of call `n` (arguments `a`, caller `me`): `ksys::call_tables`, resolved now (under an epoch pin).
     #[track_caller]
     pub(super) fn of_call(s: &ksys::Shared, me: u64, n: usize, a: &[u64; 6]) -> TableLocks {
         TableLocks::need(s, ksys::call_tables(&s.reg, &s.procs, me, n, a))

@@ -216,7 +216,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         self.queued.0.load(Ordering::Relaxed) != 0
     }
 
-    /// Does the calling hart's bag hold an item? Exact when the hart cannot move (interrupts off, as at the kernel's safe points, which hold the object lock);
+    /// Does the calling hart's bag hold an item? Exact when the hart cannot move (interrupts off, as at the kernel's safe points);
     /// otherwise a hint, which only decides whether a reclaim is tried now. No section is entered and no interrupt state is changed.
     pub fn pending_here(&self) -> bool {
         let hart = M::hart();

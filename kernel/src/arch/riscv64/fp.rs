@@ -6,7 +6,7 @@
 //! instruction traps as an illegal instruction and `first_use` enables the right unit (told apart by the instruction `stval` holds, or tried in
 //! turn when it does not). A thread's saved state and what it was charged are fields of its own record's user part (`ksys::UThread`), under its `THREAD`
 //! lock (OLF2); a hart's bookkeeping is in its `PerHart`, written by that hart alone with interrupts off; the token counters are atomics. No path here
-//! takes the big kernel lock, and none holds two `THREAD` locks. A thread whose state is already in this hart's registers (the hart's *claim*, T166)
+//! takes a lock over all harts, and none holds two `THREAD` locks. A thread whose state is already in this hart's registers (the hart's *claim*, T166)
 //! returns to user mode with no lock at all, and `light_save` saves dirty state on the lock-free trap paths.
 
 use crate::trap::TrapFrame;
@@ -374,7 +374,7 @@ fn lazy_of(bits: u64, clean: u64, dirty: u64) -> kcore::fp::Lazy {
     }
 }
 
-/// Save what the user left dirty in the FP and vector units without the big lock, when this hart's claim names the running thread (so its
+/// Save what the user left dirty in the FP and vector units with no lock, when this hart's claim names the running thread (so its
 /// registers are in the unit and its saved copy is at a known address): the trap paths that take no lock (L12b, L12c) use it so that a thread
 /// whose compiled code touches vector registers (the whole user build is RVA23U64) still gets the quiet path. Returns false if state is
 /// dirty that it could not save: the caller takes the full path, whose `entry_save` saves under the thread's lock.
@@ -480,7 +480,7 @@ fn save_unit<U: StateUnit>(
     unit: &mut U,
 ) -> bool {
     debug_assert!(
-        crate::bkl::thread_held(tid),
+        crate::lockcheck::thread_held(tid),
         "a save without the thread's lock"
     );
     let Some(t) = t else {
@@ -520,7 +520,7 @@ fn return_unit<U: StateUnit>(
     unit: &mut U,
 ) -> Fs {
     debug_assert!(
-        crate::bkl::thread_held(tid),
+        crate::lockcheck::thread_held(tid),
         "a load without the thread's lock"
     );
     let Some(t) = t else {
@@ -602,7 +602,7 @@ fn return_to_user_with(frame: &mut TrapFrame) {
     }
     // A thread with no FP or vector state has `FS` and `VS` Off in its frame (a thread that has state always returns
     // with Clean or Dirty, and `first_use` sets Initial), so the common case takes no lock at all:
-    // taking the big lock on every return to user mode made syscalls with many live processes at four
+    // taking a lock on every return to user mode made syscalls with many live processes at four
     // harts several times slower (found by `syscalls_stay_fast_with_many_live_processes` in CI).
     let (fsb, vsb) = (frame.sstatus & FS_MASK, frame.sstatus & VS_MASK);
     if fsb | vsb == 0 {
@@ -877,7 +877,7 @@ pub const FP_STATE_LEN: usize = 33 * 8;
 /// has not run gets it at its first entry, `mark_present`). False when the job cannot be charged or there is no memory for the record.
 pub fn write_fp(t: &mut UThread, tid: u64, job: Option<JobId>, w: &[u64; 33]) -> bool {
     debug_assert!(
-        crate::bkl::thread_held(tid),
+        crate::lockcheck::thread_held(tid),
         "a write without the thread's lock"
     );
     let rec = match t.fp {
@@ -949,7 +949,7 @@ pub fn vec_regs(bytes: &[u8]) -> Option<VecRegs> {
 /// Write the thread's vector state. As `write_fp`.
 pub fn write_vec(t: &mut UThread, tid: u64, job: Option<JobId>, regs: VecRegs) -> bool {
     debug_assert!(
-        crate::bkl::thread_held(tid),
+        crate::lockcheck::thread_held(tid),
         "a write without the thread's lock"
     );
     let rec = match t.vec {

@@ -80,7 +80,7 @@ pub fn stop_others() -> Stopped {
         &|i| ACKS.get(i),
         &|i| percpu::hart(i).online.load(Ordering::SeqCst),
         &|i| crate::smp::send_ipi(i, percpu::IPI_PAUSE),
-        &|spins, what| crate::bkl::gate_watchdog(spins, what),
+        &|spins, what| crate::lockcheck::gate_watchdog(spins, what),
     );
     percpu::this().stopping.store(true, Ordering::Relaxed);
     Stopped { was }

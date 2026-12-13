@@ -1149,7 +1149,7 @@ pub mod limits {
     /// Pages in all DMA VMOs together before the boot sets the backstop from RAM (RAM / 16, at least this; KERNEL-V1-SPEC 2.5). There is
     /// no per-object limit since the contiguous kind went (IOMMU12, IOMMU-SPEC 4.7).
     pub const MAX_DMA_TOTAL_PAGES: u64 = 1024;
-    /// Most pages one `vmo_commit` call may commit (the kernel zeroes them with the big lock held).
+    /// Most pages one `vmo_commit` call may commit (the kernel zeroes them inside the one call).
     pub const MAX_COMMIT_PAGES: u64 = 1024;
     /// Live processes at once on a machine with little memory: the floor of the process backstop, which is RAM / 1 MiB, at most 2^20 (`kcore::limits::Backstops`).
     pub const MAX_PROCESSES: usize = 64;
@@ -1243,38 +1243,37 @@ pub mod time {
 /// constant per `klock::Class`, which is numbered from these (`klock` asserts at compile time that every class's number is the one here, so a class put
 /// into the order moves these and every program that names a class by its constant). Debugging only: no call but `debug_stat` takes them.
 pub mod lock_class {
-    pub const OBJ0: usize = 1;
-    pub const COLLECTOR: usize = 2;
-    pub const HT: usize = 3;
-    pub const PROC: usize = 4;
-    pub const THREAD: usize = 5;
-    pub const AIA: usize = 6;
-    pub const IRQSRC: usize = 7;
-    pub const OBJ: usize = 8;
-    pub const PORTQ: usize = 9;
-    pub const TIMERQ: usize = 10;
-    pub const CPUTIMERS: usize = 11;
-    pub const AS: usize = 12;
-    pub const PROCS: usize = 13;
-    pub const FUTEX: usize = 14;
-    pub const VMO: usize = 15;
-    pub const VMOSTORE: usize = 16;
-    pub const JOB: usize = 17;
-    pub const PI: usize = 18;
-    pub const TT: usize = 19;
-    pub const RQ: usize = 20;
-    pub const KSTACK: usize = 21;
-    pub const IODOM: usize = 22;
-    pub const IOMMU: usize = 23;
-    pub const SLOTGROW: usize = 24;
-    pub const FRAME: usize = 25;
-    pub const HEAP: usize = 26;
-    pub const PALLOC: usize = 27;
-    pub const ENTROPY: usize = 28;
-    pub const UART: usize = 29;
-    pub const SLOTLIST: usize = 30;
+    pub const COLLECTOR: usize = 1;
+    pub const HT: usize = 2;
+    pub const PROC: usize = 3;
+    pub const THREAD: usize = 4;
+    pub const AIA: usize = 5;
+    pub const IRQSRC: usize = 6;
+    pub const OBJ: usize = 7;
+    pub const PORTQ: usize = 8;
+    pub const TIMERQ: usize = 9;
+    pub const CPUTIMERS: usize = 10;
+    pub const AS: usize = 11;
+    pub const PROCS: usize = 12;
+    pub const FUTEX: usize = 13;
+    pub const VMO: usize = 14;
+    pub const VMOSTORE: usize = 15;
+    pub const JOB: usize = 16;
+    pub const PI: usize = 17;
+    pub const TT: usize = 18;
+    pub const RQ: usize = 19;
+    pub const KSTACK: usize = 20;
+    pub const IODOM: usize = 21;
+    pub const IOMMU: usize = 22;
+    pub const SLOTGROW: usize = 23;
+    pub const FRAME: usize = 24;
+    pub const HEAP: usize = 25;
+    pub const PALLOC: usize = 26;
+    pub const ENTROPY: usize = 27;
+    pub const UART: usize = 28;
+    pub const SLOTLIST: usize = 29;
     /// How many classes there are (the last one's number).
-    pub const COUNT: usize = 30;
+    pub const COUNT: usize = 29;
 }
 
 /// Syscall numbers (SYSCALLS.md, "Syscall numbers and registers"). One table (AB7): it makes the constants and `TABLE`, which `libsys` turns into one

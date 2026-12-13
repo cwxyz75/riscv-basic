@@ -3,7 +3,7 @@
 //!
 //! **Where a pager's state is** (OMM1, SCHED-SMP-SPEC amendment 2026-12-06 (e)): in its object's body (`ipc::PagerObj`), all of it under the object's
 //! own `OBJ`: whether it is alive, the head of its waiters (nodes on the waiters' own stacks, `klock::waitlist`; the rules are `kcore::pager`'s), the
-//! object of its request channel's kernel end, and its swap area if it is one. Nothing here is under `OBJ0`: the calls still resolve their handles in a
+//! object of its request channel's kernel end, and its swap area if it is one. Nothing here is under a global lock: the calls still resolve their handles in a
 //! section of it (until OMM3), and do everything that touches a pager's state after it, through an [`Env`].
 //!
 //! * **The lost wake-up (P7).** A waiter holds the pager's `OBJ` across `alive`, the page's presence in its family (the family's `VMO`, which comes
@@ -210,7 +210,7 @@ fn pager_make_in(
 }
 
 /// The new pager listed under its job, which it holds a use of until its destruction unlists it: the use taken, and the room made and the entry inserted **in one
-/// hold of the job's lock** (OMM3: two creations in one job are not serialised by anything else since `OBJ0` left them; `pager_room` made room early, so this
+/// hold of the job's lock** (OMM3: two creations in one job are not serialised by anything else since the global lock left them; `pager_room` made room early, so this
 /// is not refused in practice). `Err`: no memory for the entry (the use is taken all the same, and the pager's destruction gives it back). A frame of its own
 /// (KT13).
 #[inline(never)]

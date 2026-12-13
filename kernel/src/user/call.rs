@@ -310,7 +310,7 @@ pub(super) fn call_end(mut cx: CallCx) {
     let _ = pay(&mut sec, false);
     give_section(sec);
     // (the reaps of the deaths of watched peers and the teardowns kills left: no call does the work another call left, WOB2; and the heap's safe point. Not on a
-    // page fault's path (OMM3, X7: a pager wait's tick that closed a dead pager's end): that work takes windows and the object lock, and is left to the next call's
+    // page fault's path (OMM3, X7: a pager wait's tick that closed a dead pager's end): that work takes windows and locks, and is left to the next call's
     // tail)
     if !super::calls::on_fault_path() {
         notify();

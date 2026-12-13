@@ -539,7 +539,7 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     crate::latency::off_end(span, core::panic::Location::caller());
 }
 
-/// `thread_yield` (L12c), `futex_wake` (L14) and `futex_wait` (L19) from user mode without the big kernel lock (`clock_get` makes no kernel entry:
+/// `thread_yield` (L12c), `futex_wake` (L14) and `futex_wait` (L19) from user mode with no lock over the kernel's state (`clock_get` makes no kernel entry:
 /// the system library computes it, and the kernel answers its old number BAD_SYSCALL, OD158 (3)). False: not one of those, or the return is not
 /// quiet (a kill or stop to look for) or dirty FP or vector registers could not be saved without the lock (`fp::light_save`): the full path.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: sepc + 4 steps past an ecall
@@ -600,7 +600,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // SAFETY: clears sstatus.FS and sstatus.VS (bits 14:13 and 10:9) only, turning the FP and vector units off for the kernel; the user's values stay in the frame.
         unsafe { core::arch::asm!("csrc sstatus, {}", in(reg) (3usize << 13) | (3usize << 9)) };
     }
-    // No trap from user mode takes the object lock (OSP7, OLF2; INVARIANTS K6), and since ODL1 no trap from kernel mode
+    // No trap takes a lock over all harts (OSP7, OLF2, ODL1; INVARIANTS K6), from user mode or from kernel mode
     // does either: there is no object lock. Interrupts are off (the trap cleared SIE).
     //
     let cause = frame.scause;
@@ -639,7 +639,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         // (T284: how late this hart took its timer, measured before any lock is waited for)
         crate::pause::timer_taken();
-        // L12b: a tick that interrupted user mode takes the big lock only when something needs it: the user's FP registers are dirty
+        // L12b: a tick that interrupted user mode does more only when something needs it: the user's FP registers are dirty
         // (saving them touches the FP tables), the hart must switch threads, a kill or stop was recorded since this hart last
         // returned to user mode, or the heap is low. Otherwise the thread resumes with no lock at all.
         if from_user && crate::fp::light_save(frame) {

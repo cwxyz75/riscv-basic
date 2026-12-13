@@ -184,7 +184,7 @@ pub struct PressureCell {
     /// Bumped by every change of an input, after its store: a settle that finds it moved while it worked starts again (so a settle that read old inputs
     /// can never leave a stale level behind).
     seq: AtomicU64,
-    /// The level the pressure objects show (the kernel's wake commit, under the object lock, brings them to the level and sets this): an object made
+    /// The level the pressure objects show (the kernel's wake commit brings them to the level and sets this): an object made
     /// between two commits starts at this level, so the next commit's comparison with `level` is exact.
     shown: AtomicU8,
 }

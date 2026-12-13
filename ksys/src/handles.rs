@@ -48,7 +48,7 @@ impl<'a> Handles<'a> {
 
     /// Change the table in a stretch of its own: its `HT` lock is taken for `f` alone (or is the one this hart holds already, for a call the kernel locked before it ran), so a
     /// call that looks handles up and takes no table until it makes a handle (the device calls, ODV3) holds `HT` over no more than `f`. `f` must take no lock that comes before
-    /// `HT` in the order (`OBJ0`), and none of the interrupt table's or the IOMMU's (they come after it, and a call keeps them out of the table's stretch).
+    /// `HT` in the order (`COLLECTOR`), and none of the interrupt table's or the IOMMU's (they come after it, and a call keeps them out of the table's stretch).
     #[inline]
     #[track_caller]
     pub fn with_table_mut<R>(&mut self, f: impl FnOnce(&mut HandleTable) -> R) -> R {
@@ -116,7 +116,7 @@ pub fn reads_handles_only(n: usize) -> bool {
     )
 }
 
-/// The tables the call `n` (arguments `a`, caller `me`) reaches, resolved before any lock of the call is taken (the object lock is held; the handle
+/// The tables the call `n` (arguments `a`, caller `me`) reaches, resolved before any lock of the call is taken (the handle
 /// tables and the process table are only read, which takes no lock): a call that names a process to put handles into (`process_start`) holds that
 /// process's table and the caller's, `process_clone_handles` the source's and the target's (the caller's is only looked up in), every other call the
 /// caller's. A handle that does not resolve holds the caller's alone: the call refuses it with the same lookup.
