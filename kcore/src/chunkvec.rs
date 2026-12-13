@@ -1,4 +1,4 @@
-//! A vector in blocks of at most [`BLOCK_BYTES`] (T271 PR B, OD227 point 7, INVARIANTS K6): the long-lived kernel tables (the object
+//! A vector in blocks of at most [`BLOCK_BYTES`] (T271 PR B, OD227 point 7, INVARIANTS HP1): the long-lived kernel tables (the object
 //! registry's, the handle tables, the wait table, the pagers', the jobs', the VMO families', the kernel-stack slots', the PI futexes' queues,
 //! a port's bindings, a VMO's children, the outer lists of `FMap` and of the VMO slot table) are this, not one `Vec`, so that none of them
 //! asks the heap for a block above the stated order ([`BLOCK_ORDER`]) however large it grows. A `Vec` that doubles past it needs a run of
@@ -21,7 +21,7 @@ use crate::fbox::FBox;
 use crate::fmap::NoMem;
 use alloc::vec::Vec;
 
-/// The stated order (OD227 point 7, INVARIANTS K6): no long-lived kernel table grows as one block of more than 2^`BLOCK_ORDER` frames. A
+/// The stated order (OD227 point 7, INVARIANTS HP1): no long-lived kernel table grows as one block of more than 2^`BLOCK_ORDER` frames. A
 /// debug kernel's allocator panics at a run above it outside `heap::transient` (`kernel/src/heap.rs`).
 pub const BLOCK_ORDER: usize = 4;
 

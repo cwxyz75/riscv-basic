@@ -5,13 +5,13 @@
 
 use super::*;
 
-/// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart), seen by the order checker (`crate::bkl::Machine`): after a timer's `OBJ`,
+/// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart), seen by the order checker (`crate::lockcheck::Machine`): after a timer's `OBJ`,
 /// before the ledger's gate (a timer's room in the queues is reserved before its charge, and its object taken after it: OSP4 part 2).
-type KQueue = klock::Spin<kcore::timer::HartQueue, crate::bkl::Machine>;
+type KQueue = klock::Spin<kcore::timer::HartQueue, crate::lockcheck::Machine>;
 
 /// One bucket of the CPU-clock timer list under its `CPUTIMERS` (class `Cputimers`, instance = bucket; K19): after a timer's `OBJ` and its hart's `TIMERQ`,
 /// before `AS`; under it the scheduler's alarm (`TT`, `RQ`) is written. Never two held.
-type KCpuBucket = klock::Spin<kcore::timer::CpuBucket, crate::bkl::Machine>;
+type KCpuBucket = klock::Spin<kcore::timer::CpuBucket, crate::lockcheck::Machine>;
 
 /// The CPU list's buckets (K19), each reserved at boot for the cap spread over them.
 struct KCpuLocks(alloc::boxed::Box<[KCpuBucket]>);
@@ -119,7 +119,7 @@ pub fn tick(hart: usize, now: u64) {
     // `need_resched`: this runs inside the timer interrupt, which must reach its own scheduler step on this hart and, in a window's nested trap, never
     // switches.)
     let popped = popped.get(..k).unwrap_or(&[]);
-    // (no view: the hart's interrupt answer missing, a defect `with_irq_view` asserts in a debug build: F1, the fallback that raised under `OBJ0` is gone)
+    // (no view: the hart's interrupt answer missing, a defect `with_irq_view` asserts in a debug build: F1, there is no fallback)
     let n = super::wake::with_irq_view(|v| ipc::timers_raise_in(v, popped, now)).unwrap_or(0);
     if n > 0 {
         TICK_RAISES.fetch_add(n as u64, Ordering::Relaxed);

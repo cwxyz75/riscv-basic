@@ -41,8 +41,8 @@ use klock::famtab::{
     idle_look, lower_and_look, note_dead, Epoch, Fam, Famtab, Hdr, Private, Queue, QUEUES,
 };
 
-type Lock<T> = klock::Spin<T, crate::bkl::Machine>;
-type Guard<T> = klock::Guard<'static, T, crate::bkl::Machine>;
+type Lock<T> = klock::Spin<T, crate::lockcheck::Machine>;
+type Guard<T> = klock::Guard<'static, T, crate::lockcheck::Machine>;
 
 /// One family: its store under its own lock, what its last section published for the audit, and the header the table keeps (its tag, its pins and its
 /// places on the queues: `klock::famtab`).
@@ -158,7 +158,7 @@ static STORE: Lock<Option<Store>> = klock::Spin::new(klock::Class::VmoStore, 0, 
 /// The queues' producer sides: a lock-free push each (`klock::famtab::Queue`), drained by the consumers under `STORE`.
 static QUEUE: [Queue; QUEUES] = [Queue::new(), Queue::new(), Queue::new(), Queue::new()];
 /// The families' table (made by `init`, kept for good).
-static TABLE: AtomicPtr<Famtab<crate::bkl::Machine>> = AtomicPtr::new(core::ptr::null_mut());
+static TABLE: AtomicPtr<Famtab<crate::lockcheck::Machine>> = AtomicPtr::new(core::ptr::null_mut());
 /// The zero frame every family shows (`u64::MAX`: none), set once by `init`.
 static ZERO: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The kernel's own family (the self-tests' lazy regions in its address space), pinned for ever: its cell's address, set once by `init`.
@@ -169,7 +169,7 @@ static FAMILIES: AtomicU64 = AtomicU64::new(0);
 static NEEDS_HELD: AtomicU64 = AtomicU64::new(0);
 
 /// The table.
-fn table() -> &'static Famtab<crate::bkl::Machine> {
+fn table() -> &'static Famtab<crate::lockcheck::Machine> {
     let p = TABLE.load(Ordering::Acquire);
     // SAFETY: null before `init`, else the address of the leaked table `init` made, which is never freed.
     let t = unsafe { p.as_ref() };
@@ -295,7 +295,9 @@ pub fn frames_moved(delta: i64) {
 static CELLS: AtomicU64 = AtomicU64::new(0);
 
 #[allow(clippy::expect_used)] // INVARIANT: `init` fills the store at boot, before any session
-fn store<'a>(g: &'a mut klock::Guard<'_, Option<Store>, crate::bkl::Machine>) -> &'a mut Store {
+fn store<'a>(
+    g: &'a mut klock::Guard<'_, Option<Store>, crate::lockcheck::Machine>,
+) -> &'a mut Store {
     g.as_mut().expect("vmofam::init was not called")
 }
 

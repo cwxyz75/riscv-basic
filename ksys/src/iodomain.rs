@@ -79,7 +79,7 @@ pub trait IoEnv {
     /// and inserts its handle; `OBJ` and the ledger's gate are taken inside, as the order allows. When `hot` answers [`HotError::Full`] (a full table, the cap,
     /// the lists' room, a collector trigger, a room that could not be made), `full` makes it over the call's registry and charge (ORG4's room path: it settles what
     /// is owed and answers in the full path's order, QUOTA or NO_MEMORY for want of room, which the kernel's `room_decide` waits a pass for and the call is made
-    /// again), never in a section under `OBJ0`. No `AIA`, `IOMMU` or memory-family lock is held while it runs. `None` when there is no caller.
+    /// again), never in a section on the full path. No `AIA`, `IOMMU` or memory-family lock is held while it runs. `None` when there is no caller.
     fn create<R>(
         &mut self,
         payer: Payer,

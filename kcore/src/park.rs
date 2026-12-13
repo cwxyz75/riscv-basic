@@ -16,7 +16,7 @@
 //! wait" first, so there is nothing to remember. The word is an atomic because the waker's step c runs without the
 //! run-queue lock.
 //!
-//! The kernel still runs this under the big kernel lock (task 10); the loom and shuttle models in
+//! The loom and shuttle models in
 //! `tests/park_concurrency.rs` explore the protocol without it, with the three ways it can go wrong as negative
 //! controls.
 

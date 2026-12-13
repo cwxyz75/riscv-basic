@@ -17,7 +17,7 @@
 //!
 //! **Locks** (OMM1, F5): an area is in its pager object's body (`ipc::PagerObj::area`), under that object's `OBJ`, and the areas' table is
 //! `kcore::swap`'s, read with no lock. A family's `VMO` is taken under an area's `OBJ` (the stage, a read's begin and answer: SCHED-SMP-SPEC amendment
-//! 2026-12-08 (l)); nothing here is under `OBJ0`.
+//! 2026-12-08 (l)); nothing here is under a global lock.
 
 use crate::pager::{pager_flush, Caller, Env, PagerRef};
 use crate::proc::{visit_owner, Machine, PCtx, Shoot};

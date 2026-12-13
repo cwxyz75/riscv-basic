@@ -155,7 +155,7 @@ pub fn read_user_u32_in<M: PhysMem>(
 
 /// The physical address of the 32-bit word at user address `va` (4-aligned, readable), with its page made resident (a lazily backed page is
 /// committed). `futex_wait` (L14) reads the word again under its bucket lock with `PhysMem::read_u64` on the address this returns, so that the
-/// compare and the enqueue are one step without a memory lock held; the caller keeps the page from going (the big kernel lock) until then.
+/// compare and the enqueue are one step without a memory lock held; the caller keeps the page from going (its own lock) until then.
 pub fn resolve_user_word<M: PhysMem>(
     aspace: &mut AddressSpace,
     mm: &mut Mm<M>,

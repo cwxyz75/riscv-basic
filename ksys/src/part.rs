@@ -1,10 +1,10 @@
 //! The user part of a thread's record (TTB3, OD335): what the syscall layer keeps about one user thread, **in the thread's own record** in the kernel's thread
-//! table (`ThreadRec`), not in a map of the user state under `OBJ0`. The syscall layer is host-testable and takes `&mut UserState`, so it reaches the parts
+//! table (`ThreadRec`), not in a map of the user state on the full path. The syscall layer is host-testable and takes `&mut UserState`, so it reaches the parts
 //! through a [`PartDir`]: the kernel's finds the record by the epoch lookup of the thread table; the host tests' is a map of their own.
 //!
 //! One lock per thread, class [`Class::Thread`] (the thread id is the instance), guards the fields that more than one thread touches; the rest are atomics.
 //! The lock is never taken twice at once, and the code that holds it takes only what the lock order allows after it (the thread object's `OBJ`, the job
-//! ledger, `RQ`, `HEAP`): nothing here calls out to a hook that takes an earlier class (`HT`, the collector, `OBJ0`'s own sections are entered **before** it).
+//! ledger, `RQ`, `HEAP`): nothing here calls out to a hook that takes an earlier class (`HT`, the collector, the full path's sections are entered **before** it).
 //!
 //! Three lock-free flags are read by the thread itself on its way to user mode and into its waits, each written with `Release` by whoever changes the
 //! field it mirrors, under the lock: `stop_owed` (`suspend.is_some()`), `regs_owed` (`pending_regs.is_some()`), and `interrupt` (the pending `thread_interrupt`,

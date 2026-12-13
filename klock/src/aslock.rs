@@ -144,10 +144,10 @@ pub struct AsCell {
     /// with an empty set (`arm` makes a new cell) and the quiet fault and the install paths reach it with no lock.
     ran_on: kcore::ranon::RanOn,
     /// The ASIDs the space may be cached under (`kcore::asid::AsidSet`, T312, T205 item 3): its current one and the old ones a hart may still run under after
-    /// the tag was refreshed. Written by the install paths before their `satp` write (under the object lock, where the tag changes), read by the unmapper after
+    /// the tag was refreshed. Written by the install paths before their `satp` write (where the tag changes), read by the unmapper after
     /// it changed the table, like `ran_on`; it belongs to the cell, so a pooled cell starts every process with an empty set.
     asids: kcore::asid::AsidSet,
-    /// The process's attention word (KSC2, K6: `kcore::attention`): moved under the object lock after a kill, a stop or a suspend of one of its threads is
+    /// The process's attention word (KSC2, K6: `kcore::attention`): moved after a kill, a stop or a suspend of one of its threads is
     /// marked, read with no lock by the harts that run its threads. It belongs to the cell, which lives while one of the process's threads does, so the
     /// quiet paths reach it through the hart's `cur_as`.
     attention: kcore::attention::Word,

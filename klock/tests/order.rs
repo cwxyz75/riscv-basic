@@ -24,7 +24,7 @@ fn every_pair_of_classes_follows_the_hierarchy() {
     }
 }
 
-/// The classes of SCHED-SMP-SPEC 3.3 that may be held twice (ascending instance), and the two that are reentrant, written out here
+/// The classes of SCHED-SMP-SPEC 3.3 that may be held twice (ascending instance), and the one that is reentrant, written out here
 /// rather than read from `Class`: the table below is the oracle the checker is held to.
 const TWO: [Class; 7] = [
     Class::Ht,
@@ -35,11 +35,10 @@ const TWO: [Class; 7] = [
     Class::Futex,
     Class::Pi,
 ];
-const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
-/// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
+const REENTRANT: [Class; 1] = [Class::Uart];
+/// The order of SCHED-SMP-SPEC 3.3 as amended (the old global lock removed, ODL2; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 30] = [
-    Class::Obj0,
+const ORDER: [Class; 29] = [
     Class::Collector,
     Class::Ht,
     Class::Proc,
@@ -123,7 +122,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 30 * 30 * 9);
+    assert_eq!(pairs, 29 * 29 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -208,7 +207,7 @@ fn a_release_of_an_unheld_lock_panics_for_every_class_but_the_console() {
         }
     }
     // the lenient one leaves the stack as it was
-    let mut h = held_with(&[(Class::Obj0, 0), (Class::Heap, 0)]);
+    let mut h = held_with(&[(Class::Collector, 0), (Class::Heap, 0)]);
     h.pop(Class::Uart, 0);
     assert_eq!(h.len(), 2);
 }
@@ -245,15 +244,15 @@ fn two_run_queues_means_two() {
 #[should_panic(expected = "does not hold")]
 fn releasing_a_lock_that_is_not_held_is_a_bug() {
     let mut h = Held::new();
-    h.pop(Class::Obj0, 0);
+    h.pop(Class::Collector, 0);
 }
 
 #[test]
 fn a_chain_is_checked_against_everything_held() {
-    // the nestings of 3.3: LEGACY, OBJ, JOB, RQ, HEAP, UART
+    // the nestings of 3.3: COLLECTOR, AS, JOB, RQ, HEAP, UART
     let mut h = Held::new();
     for &c in &[
-        Class::Obj0,
+        Class::Collector,
         Class::As,
         Class::Job,
         Class::Rq,
@@ -274,19 +273,20 @@ fn a_chain_is_checked_against_everything_held() {
         h.check(Class::Uart, 0).is_ok(),
         "the console line is reentrant (a panic prints under it)"
     );
-    // a recursive take of the legacy lock under a later one is the wrong order (HEAP then BKL)
-    assert!(h.check(Class::Obj0, 0).is_err());
 }
 
 #[test]
 fn releases_make_room_again() {
-    let mut h = held_with(&[(Class::Obj0, 0), (Class::Futex, 3)]);
+    let mut h = held_with(&[(Class::Collector, 0), (Class::Futex, 3)]);
     assert!(h.check(Class::As, 0).is_err(), "AS after FUTEX");
     h.pop(Class::Futex, 3);
-    assert!(h.check(Class::As, 0).is_ok(), "AS after only OBJ");
-    h.pop(Class::Obj0, 0);
+    assert!(
+        h.check(Class::As, 0).is_ok(),
+        "AS after only the collector's"
+    );
+    h.pop(Class::Collector, 0);
     assert!(h.is_empty());
-    assert!(h.check(Class::Obj0, 0).is_ok());
+    assert!(h.check(Class::Collector, 0).is_ok());
 }
 
 #[test]
@@ -297,7 +297,7 @@ fn a_lock_can_be_released_out_of_order() {
     assert!(h.holds(Class::As) && h.holds(Class::Heap) && !h.holds(Class::Futex));
     // (`holds_either` is the two `holds` in one pass)
     assert!(h.holds_either(Class::Futex, Class::Heap) && h.holds_either(Class::As, Class::Futex));
-    assert!(!h.holds_either(Class::Futex, Class::Obj0));
+    assert!(!h.holds_either(Class::Futex, Class::Collector));
     assert!(
         h.check(Class::Futex, 0).is_err(),
         "FUTEX under HEAP is still wrong"
@@ -316,7 +316,8 @@ fn more_than_eight_locks_is_a_bug() {
 
 #[test]
 fn the_class_numbers_are_the_documented_ones() {
-    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 24 (OSP5: `SlotList` 24, the leaf after every other; OSP2, 2026-12-06: the old global `OBJ` is `Obj0`, class 1; `Collector`, `Ht`, the per-object `Obj`, `Portq`, `Timerq` and `SlotGrow` are new), since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before the ledger's gate: T305 B) and its allocator-leaf amendment (PALLOC after HEAP, before ENTROPY: T271); the kernel's masks and the INVARIANTS table rely on it
+    // SCHED-SMP-SPEC 3.3 numbers them in order, from 1 (ODL2 removed the old global object lock, so the collector's is class 1); the kernel's masks, the
+    // ABI (`abi::lock_class`) and the INVARIANTS table rely on it
     for (i, &c) in Class::ALL.iter().enumerate() {
         assert_eq!(c as usize, i + 1, "{c:?}");
     }
@@ -361,7 +362,7 @@ fn address_spaces_may_be_taken_ascending_two_at_a_time() {
 fn the_iommu_lock_sits_between_the_kernel_stacks_and_the_frames() {
     // IOMMU-SPEC 11.1: the fault interrupt holds OBJ and takes IOMMU; a map takes table frames (FRAME, HEAP) under it; nothing
     // under it takes VMO, JOB, an AS lock or OBJ; never two
-    let h = held_with(&[(Class::Obj0, 0), (Class::Iommu, 0)]);
+    let h = held_with(&[(Class::Collector, 0), (Class::Iommu, 0)]);
     for c in [Class::Frame, Class::Heap, Class::Entropy, Class::Uart] {
         assert!(h.check(c, 0).is_ok(), "{c:?} under IOMMU");
     }
@@ -464,35 +465,6 @@ fn a_third_address_space_is_refused() {
     );
 }
 
-// ---- OSP2: the classes of SCHED-SMP-SPEC's amendment of 2026-12-04 (b), as OD316 revised them (no `OBJ0` class is built: the old global
-// `OBJ` stays as instance 0, first in the order, `Class::Obj0`, until OSP5 and OSP7 remove it) ----
-
-#[test]
-fn the_old_global_object_lock_is_first_and_the_new_classes_follow_it() {
-    // OD316: `Obj0` is first in the order (it is held when a creating call needs a slot, and the new classes are taken under it), reentrant
-    // as before, never two
-    assert!(Class::Obj0 < Class::Collector && Class::Collector < Class::Ht);
-    assert!(Class::Obj0.reentrant() && !Class::Obj0.allows_two());
-    for c in [
-        Class::Collector,
-        Class::Ht,
-        Class::Obj,
-        Class::Portq,
-        Class::Timerq,
-        Class::SlotGrow,
-    ] {
-        assert!(!c.reentrant(), "{c:?} is not reentrant");
-        assert!(
-            held_with(&[(Class::Obj0, 0)]).check(c, 1).is_ok(),
-            "{c:?} under OBJ0"
-        );
-        assert!(
-            held_with(&[(c, 1)]).check(Class::Obj0, 0).is_err(),
-            "OBJ0 under {c:?}"
-        );
-    }
-}
-
 #[test]
 fn two_handle_tables_are_held_ascending_by_process_id() {
     // a call that moves handles between two tables (a process_start's, a channel's transfer into another process): the lower process id first
@@ -588,8 +560,8 @@ fn a_port_queue_and_a_timer_queue_sit_under_an_object_and_before_the_address_spa
 
 #[test]
 fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
-    // the collector's lock is taken by the collector thread and by a creating call short of room, from outside every lock but the old
-    // global one; the collector's pass takes the tables and the objects under it. The slot table's growth lock is taken by a refill of
+    // the collector's lock is taken by the collector thread and by a creating call short of room, from outside every lock; the
+    // collector's pass takes the tables and the objects under it. The slot table's growth lock is taken by a refill of
     // a per-hart cache from anywhere a creating call may stand (under any object or table lock), and under it only the memory leaves
     let h = held_with(&[(Class::Collector, 0)]);
     for c in [Class::Ht, Class::Obj, Class::Portq, Class::As, Class::Job] {
@@ -603,7 +575,6 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
         );
     }
     let h = held_with(&[
-        (Class::Obj0, 0),
         (Class::Ht, 2),
         (Class::Obj, 3),
         (Class::Portq, 1),
@@ -631,7 +602,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
 #[test]
 fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
     // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
-    assert_eq!(Class::SlotList as usize, 30);
+    assert_eq!(Class::SlotList as usize, 29);
     assert_eq!(
         *Class::ALL.last().unwrap(),
         Class::SlotList,
@@ -702,7 +673,7 @@ fn a_switch_point_inside_a_pin_is_refused() {
 #[test]
 #[should_panic(expected = "epoch read section")]
 fn a_switch_point_inside_a_pin_panics_in_every_build() {
-    // `irq::window()`, `schedule()` and `bkl::release_all` call this; it is not a `debug_assert`
+    // `irq::window()` and `schedule()` call this; it is not a `debug_assert`
     let mut h = Held::new();
     h.pin();
     h.switch_point("irq::window");
@@ -710,7 +681,7 @@ fn a_switch_point_inside_a_pin_panics_in_every_build() {
 
 #[test]
 fn a_switch_point_outside_a_pin_is_quiet() {
-    let h = held_with(&[(Class::Obj0, 0), (Class::Heap, 0)]);
+    let h = held_with(&[(Class::Collector, 0), (Class::Heap, 0)]);
     h.switch_point("schedule");
 }
 
@@ -721,12 +692,12 @@ fn an_unpin_without_a_pin_is_a_bug() {
     h.unpin();
 }
 
-/// OSP7 (OD325): the interrupt controller's route table is a lock per hardware unit. A device-domain call takes it under the caller's handle table
-/// (and the old global lock, where its section still is); under it, the objects a vector's grant or notice reaches, the ledger, the IOMMU and the memory
+/// OSP7 (OD325): the interrupt controller's route table is a lock per hardware unit. A device-domain call takes it under the caller's handle table;
+/// under it, the objects a vector's grant or notice reaches, the ledger, the IOMMU and the memory
 /// leaves. A device interrupt takes it alone, and lets it go before the interrupt object's lock: so it is never taken under an object.
 #[test]
 fn the_route_table_lock_is_after_the_tables_and_before_the_objects() {
-    let h = held_with(&[(Class::Obj0, 0), (Class::Ht, 3)]);
+    let h = held_with(&[(Class::Ht, 3)]);
     assert!(
         h.check(Class::Aia, 0).is_ok(),
         "the route table under a handle table"
@@ -757,7 +728,7 @@ fn the_route_table_lock_is_after_the_tables_and_before_the_objects() {
 fn the_source_lock_is_after_the_route_table_and_before_the_objects() {
     assert!(Class::Aia < Class::IrqSrc && Class::IrqSrc < Class::Obj);
     assert!(!Class::IrqSrc.allows_two() && !Class::IrqSrc.reentrant());
-    let r = held_with(&[(Class::Obj0, 0), (Class::Ht, 3), (Class::Aia, 0)]);
+    let r = held_with(&[(Class::Ht, 3), (Class::Aia, 0)]);
     assert!(
         r.check(Class::IrqSrc, 4).is_ok(),
         "a source under the route table"
@@ -800,7 +771,7 @@ fn the_thread_lock_sits_between_the_handle_tables_and_the_interrupt_routes() {
     assert!(Class::Ht < Class::Thread && Class::Thread < Class::Aia && Class::Thread < Class::Obj);
     assert!(!Class::Thread.allows_two() && !Class::Thread.reentrant());
     // under THREAD: the thread object's OBJ (SUSPENDED), the ledger's job lock, RQ (`is_blocked`), the heap (a freed `FBox`)
-    let h = held_with(&[(Class::Obj0, 0), (Class::Ht, 3), (Class::Thread, 7)]);
+    let h = held_with(&[(Class::Ht, 3), (Class::Thread, 7)]);
     for c in [
         Class::Aia,
         Class::Obj,

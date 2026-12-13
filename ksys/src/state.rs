@@ -73,10 +73,10 @@ pub struct Shared {
     pub parts: &'static dyn PartDir,
 }
 
-/// Everything the syscall layer keeps about user mode: what every hart reaches ([`Shared`]), and what is the one holder's of `OBJ0`.
+/// Everything the syscall layer keeps about user mode: what every hart reaches ([`Shared`]), and what is its one holder's.
 pub struct UserState {
     pub shared: alloc::sync::Arc<Shared>,
-    /// The answer the sections under `OBJ0` collect in (ORG1, LA3 K22): one for the one holder of the lock, never the registry's. Reached with the registry as
+    /// The answer the full path's sections collect in (ORG1, LA3 K22): one for the state's one holder, never the registry's. Reached with the registry as
     /// `objs()`, an `ObjsCx` whose methods keep the registry's names; a converted call (ORG4) brings its own answer.
     pub sec: kcore::observe::Section,
     /// The root job's one object (JBO1, OD336 (1)): made once at boot (`crate::roots::make_root_job`), its creating reference the kernel's for good, and
@@ -480,7 +480,7 @@ impl Shared {
     }
 
     /// Run `f` on the live user thread `tid` with its `THREAD` lock held. Nothing before `THREAD` in the order may be taken inside `f` (`HT`, the collector,
-    /// another thread's lock); the caller may hold `OBJ0`.
+    /// another thread's lock); whatever else the caller holds.
     pub fn with_thread<R>(
         &self,
         tid: Tid,
@@ -729,7 +729,7 @@ pub enum Unit {
     Idle,
     /// A pass began.
     Began,
-    /// The sweep's roots reached the kernel's own table, which the caller must bring under `OBJ0` (`collect::unit` with no kernel roots).
+    /// The sweep's roots reached the kernel's own table, which the caller must bring on the full path (`collect::unit` with no kernel roots).
     NeedKernel,
     /// A slice of the running pass was run.
     Slice(kcore::object::SweepStep),

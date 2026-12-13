@@ -1037,7 +1037,7 @@ pub fn process_start<M: PhysMem>(
 ) -> Result<Spawn, Status> {
     let us = &mut us.proc_cx();
     let a = &rec.a;
-    // (resolved again: under the same object lock it cannot differ, and a caller that let the lock go between the sections finds out here)
+    // (resolved again: a caller whose state changed between the sections finds out here)
     let tpid = start_process(us, me, a[0])?;
     if tpid != rec.tpid {
         return Err(Status::BadState);

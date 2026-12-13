@@ -1,6 +1,6 @@
 //! The `AS` locks a syscall takes (L17, SCHED-SMP-SPEC 3.3 and its amendment of 2026-12-04 (a), KERNEL-V1-SPEC 4.5): the address spaces it
 //! touches, locked in ascending process order **before** the memory locks (`vmofam::Session`), because `AS` comes first in the order. A call that
-//! names a process resolves its handle(s) first (`ksys::call_spaces`, under the object lock and before any `AS`) and locks only the spaces that
+//! names a process resolves its handle(s) first (`ksys::call_spaces`, before any `AS`) and locks only the spaces that
 //! names: one, or a pair (T335 slice B). The pure code under them reaches a space through the holds (`ksys::Spaces`, handed to it in `PCtx`). The
 //! owners' cells are found in the process table's index with no lock (OSP5 item 3, INVARIANTS PT2).
 //!
@@ -26,7 +26,7 @@ impl core::ops::DerefMut for AsLocks {
 
 impl AsLocks {
     /// The address space of process `pid` (nothing when it is absent): found with **no lock** (OSP5 item 3, PT2: `super::proc_space`, a walker's share of
-    /// the cell, which the process's teardown waits for). The state is not read: a caller that holds the big lock finds what the table holds (the index
+    /// the cell, which the process's teardown waits for). The state is not read: a caller finds what the table holds (the index
     /// and the records change together under it). Allocates nothing.
     pub(super) fn one(_s: &ksys::Shared, pid: u64) -> AsLocks {
         AsLocks::of(pid)
@@ -66,7 +66,7 @@ impl AsLocks {
         }
     }
 
-    /// The spaces the section of call `n` that resolves its handles holds (`ksys::call_spaces`, resolved now: the big lock is held and no `AS`).
+    /// The spaces the section of call `n` that resolves its handles holds (`ksys::call_spaces`, resolved now, with no `AS` held).
     pub(super) fn of_call(s: &ksys::Shared, me: u64, n: usize, a: &[u64; 6]) -> AsLocks {
         // (the negative control of T335 check 6: `process_map` takes every space, as before the lift; the checker allows two)
         #[cfg(feature = "fault-as-take-all")]
@@ -122,20 +122,20 @@ impl AsLocks {
 pub fn install_hooks() {
     use klock::Machine as _;
     fn acquired(c: klock::Class, i: u32) {
-        crate::bkl::Machine::acquired(c, i)
+        crate::lockcheck::Machine::acquired(c, i)
     }
     static HOOKS: klock::aslock::Hooks = klock::aslock::Hooks {
-        irq_save: crate::bkl::Machine::irq_save,
-        irq_restore: crate::bkl::Machine::irq_restore,
-        hart: crate::bkl::Machine::hart,
-        relax: crate::bkl::Machine::relax,
+        irq_save: crate::lockcheck::Machine::irq_save,
+        irq_restore: crate::lockcheck::Machine::irq_restore,
+        hart: crate::lockcheck::Machine::hart,
+        relax: crate::lockcheck::Machine::relax,
         acquired,
-        released: crate::bkl::Machine::released,
-        cycles: crate::bkl::Machine::cycles,
-        counted: crate::bkl::Machine::counted,
-        preemption_disabled: crate::bkl::Machine::preemption_disabled,
-        pinned: crate::bkl::Machine::pinned,
-        unpinned: crate::bkl::Machine::unpinned,
+        released: crate::lockcheck::Machine::released,
+        cycles: crate::lockcheck::Machine::cycles,
+        counted: crate::lockcheck::Machine::counted,
+        preemption_disabled: crate::lockcheck::Machine::preemption_disabled,
+        pinned: crate::lockcheck::Machine::pinned,
+        unpinned: crate::lockcheck::Machine::unpinned,
         preemption_disabled_masks_irqs: true,
     };
     klock::aslock::install(&HOOKS);

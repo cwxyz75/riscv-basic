@@ -599,7 +599,7 @@ impl ProcHead {
     ///
     /// # Safety
     /// The process is alive (not torn down) for as long as the reference is used: the caller is one of its threads (a process is torn down only after
-    /// its last thread has ended), or holds what keeps the record in the table (the object lock, today, on the full path).
+    /// its last thread has ended), or holds what keeps the record in the table (an epoch pin, on the full path).
     pub unsafe fn aspace(&self) -> &crate::aslock::AsCell {
         // SAFETY: the caller's contract: the `Arc` the address was taken from is the process's, alive while the process is.
         unsafe { &*self.aspace }

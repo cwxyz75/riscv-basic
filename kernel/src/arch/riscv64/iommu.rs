@@ -18,8 +18,8 @@
 //!   directory, to allocate, for a fault record and by an administrative read. `IODOM` (one per domain slot, `klock::iodir`) is a domain's records. A fence is
 //!   waited for with **no lock**: `PUSHED` (`IoShared`), stored as the unit's lock is let go after a submit, then `cqh` (`fence_seen`).
 //! * **Device domains** (IOMMU6; IOMMU-SPEC 4, 6, 7.4): the calls are `ksys::iodomain`'s, run over this machine (`Kenv`): the caller's
-//!   handles under the object lock, each domain under its `IODOM` and the unit under `IOMMU` (ODV4), the frames through the hart's frame guard (no lock), the waits with no lock held. A destruction begun
-//!   by a handle close or a teardown (`closed`, under the object lock) is completed by `drain` with no lock held, at the tail of the
+//!   handles with no lock of its own, each domain under its `IODOM` and the unit under `IOMMU` (ODV4), the frames through the hart's frame guard (no lock), the waits with no lock held. A destruction begun
+//!   by a handle close or a teardown (`closed`) is completed by `drain` with no lock held, at the tail of the
 //!   call or fault that began it and at the end of a teardown.
 
 use alloc::vec::Vec;
@@ -188,11 +188,11 @@ struct State {
     lines: [Option<FaultRecord>; driver::LINES_PER_SECOND as usize],
 }
 
-static STATE: klock::Spin<Option<State>, crate::bkl::Machine> =
+static STATE: klock::Spin<Option<State>, crate::lockcheck::Machine> =
     klock::Spin::new(klock::Class::Iommu, 0, None);
 
 /// The domains' cells (`IODOM`, one lock per slot).
-type KDir = klock::iodir::Dir<crate::bkl::Machine>;
+type KDir = klock::iodir::Dir<crate::lockcheck::Machine>;
 
 /// What the unit and the domains share with no lock (ODV4: `PUSHED`, the counters, the dying slots) and the domains' cells: made once at boot by `init`,
 /// before a second hart or a call exists, and only read after.
@@ -486,7 +486,7 @@ fn fault_one() -> Option<(Option<(kcore::object::ObjId, u64)>, bool)> {
     Some((tag, more))
 }
 
-/// The fault-queue interrupt (IOMMU-SPEC 7.1, 7.2), under the object lock with interrupts off: drain at most 64 records, one at a time under
+/// The fault-queue interrupt (IOMMU-SPEC 7.1, 7.2), with interrupts off: drain at most 64 records, one at a time under
 /// `IOMMU`, count them, raise DEVICE_FAULT on the object of each record's domain once `IOMMU` is let go (OSP4 part 2: the object locks come before
 /// it), and print the lines the rate limit admits once the lock is released. Returns whether records were left.
 fn fault_interrupt(_source: u32) -> bool {
@@ -843,7 +843,7 @@ fn raise_terminated(tag: [u64; 2]) {
 }
 
 /// The device worker's environment (ODV1, `device_unit`): the same machine as [`Kenv`] with **no caller and no object lock**: its `irq` sections take the interrupt
-/// table, the ledger's gate and `IOMMU`, never `OBJ0`, and its memory session is a local one (no pager slot: a kernel thread has no call). The two calls' sections
+/// table, the ledger's gate and `IOMMU`, and its memory session is a local one (no pager slot: a kernel thread has no call). The two calls' sections
 /// that read objects (`obj`, `obj_iommu`) are never asked of it: they answer `None`.
 struct WorkEnv;
 
@@ -973,7 +973,7 @@ impl ksys::iodomain::IoEnv for WorkEnv {
 /// `PUSHED` is published, if a submit moved it: the stores are ordered by the lock) or when the step's section ends.
 struct LazyUnit {
     held: Option<(
-        klock::Guard<'static, Option<State>, crate::bkl::Machine>,
+        klock::Guard<'static, Option<State>, crate::lockcheck::Machine>,
         Mmio,
     )>,
 }
@@ -1136,7 +1136,7 @@ pub fn vector_route(
     crate::aia::vector_route_of(v?)
 }
 
-/// The last handle of a device domain went (the object's cleanup, under the object lock): 6.3 step 1, which allocates nothing and does
+/// The last handle of a device domain went (the object's cleanup): 6.3 step 1, which allocates nothing and does
 /// not wait; `drain` completes it.
 pub fn closed(domain: u64) {
     // (the domain's `IODOM`, `IOMMU` inside it once: ODV4)

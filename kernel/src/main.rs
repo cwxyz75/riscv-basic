@@ -16,7 +16,6 @@ extern crate alloc;
 use arch::{aia, finisher, fp, iommu, irq, timer, trap};
 
 mod arch;
-mod bkl;
 mod census;
 mod chaos;
 mod console;
@@ -30,6 +29,7 @@ mod kmem;
 mod kstack;
 mod latency;
 mod ledger;
+mod lockcheck;
 mod pause;
 mod percpu;
 mod quiesce;

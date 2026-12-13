@@ -17,7 +17,7 @@
 //! thread pays for (`Jobs::stack_own`: free slots and kernel threads' stacks). The machine commits no more than its commit limit (RAM less the
 //! kernel's reserve, `init`, `kcore::limits::kernel_reserve_frames`), all of these together, so every page charged can be backed.
 //!
-//! Six identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks, the kernel
+//! Six identities, each exact (no retry of readings until some agree): a reading is taken under the memory locks, the kernel
 //! table's lock and the heap's lock (inside which the leaf's free count and the caches are read: a slab's frame moves between a cache and the
 //! heap only under `HEAP`, T271), with every other hart stopped (MLK1: `quiesce`; the frame operations and the families' published totals change with interrupts off and
 //! take no lock, so a hart stopped where it takes an interrupt is between them), a process on its way out (out of the process table, its tables and charges still on the books) is a term of

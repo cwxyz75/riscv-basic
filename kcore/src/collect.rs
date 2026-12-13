@@ -26,7 +26,7 @@
 //!
 //! **Locks.** The pass takes one object's lock at a time (its own, to read its count, its references or its queue, or to doom it) and never two
 //! nested; the rest is atomics in the cells. Its state is [`Collector`] (this struct and the whole-graph sweep's), which the kernel keeps under its own
-//! lock (class `Collector`, exception 2: after `OBJ0`, before `HT`), taken by the collector thread and by a creating call short of room, never by any other
+//! lock (class `Collector`, exception 2: before `HT`), taken by the collector thread and by a creating call short of room, never by any other
 //! call. The pass takes **no registry owner** (ORG3): it runs over a [`Cx`] of shared references (the cells, the meter, the barrier, the timers, the
 //! ledger), a dying list and an answer of its own, so it needs no `OBJ0`. What calls read of the protocol (the threshold, the asked-for flag, the pass
 //! numbers, the lift's asks) is [`Words`], atomics in the registry's shared part.

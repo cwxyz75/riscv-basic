@@ -22,7 +22,7 @@
 //! refuses; a wait that ended for an interrupt or
 //! a move of the attention word (the registration is forgotten first). Each is cold. A `channel_call` whose request was queued cannot be made again:
 //! its fallbacks after the send (an interrupt, a kill, a stop, a reply whose copy failed, a re-registration with no room) end on the full path's reply
-//! half (`waits::call_reply`, under `OBJ0`), which reports as the full call always has.
+//! half (`waits::call_reply`, on the full path), which reports as the full call always has.
 //!
 //! **Creation and the last close (OSP5 item 5).** A create resolves its payer (the caller's job, or the one a `JOB` handle names) under `HT` and
 //! keeps a use of the job until the call ends (`payer_take`, `payer_give`: a job's ledger slot is reused once its record is freed), makes its slots
@@ -31,7 +31,7 @@
 //! simple (`hot_ok`: a kind the hot path destroys, no handles queued in it, no close watch, not tracked, not a CPU-clock timer), destroys it in the same
 //! pin, its observers drained and its bindings told in place (`View::destroyed`); the credit back to
 //! the job (the ledger, no lock), a VMO's store and the body's drop come after every lock. A close the hot path finds not simple pushes the release into the
-//! answer, which ends on the full path's bounded release (`finish_full`, under `OBJ0`): the handle is already gone, so the close is never made twice.
+//! answer, which ends on the full path's bounded release (`finish_full`): the handle is already gone, so the close is never made twice.
 //!
 //! **Staging (K6).** A write's bytes and handle words are copied in before any lock. A read holds its message (`hot::HeldRead`: its bytes moved out
 //! under the end's lock, every other read skips it), copies the bytes with **no lock held** (in `COPY_CHUNK` pieces with a window between), and only
@@ -195,7 +195,7 @@ enum Out {
 
 /// The hot calls that fell back to the full path (nothing changed), since boot: `debug_stat` 339 (OSP4 part 3).
 pub static FALLBACKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// The hot calls that ended on the full return (`full_tail`, which takes the big lock), since boot: `debug_stat` 341.
+/// The hot calls that ended on the full return (`full_tail`, the full path's), since boot: `debug_stat` 341.
 pub static FULL_TAILS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The quiet path's entry for the calls [`is_hot`] names (the frame is past the call instruction). True: the call is complete and its reply is in the
@@ -1240,7 +1240,7 @@ fn thread_named(cx: &Ctx, ans: &mut Answer, h: u64) -> Result<(Tid, u64), Status
 /// SUSPENDED raised or lowered on the thread's object, in one take of its lock, its observers' wakes made after (the full path's `ipc::thread_set_suspended`).
 #[inline(never)]
 fn set_suspended_hot(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId, on: bool) {
-    // (made inside the target's `THREAD` hold: nothing that needs the full path (`OBJ0`) may be in the answer, which a signal change adds none of)
+    // (made inside the target's `THREAD` hold: nothing that needs the full path may be in the answer, which a signal change adds none of)
     debug_assert!(!ans.needs_full_after(), "a full-path answer under THREAD");
     {
         let _pin = klock::kdomain::pin();

@@ -709,20 +709,15 @@ fn device_worker_census() -> Result<(), String> {
 
 /// ORG5: the wrapper of the census path for the shared work every call can run, `object_cleanup`'s around `pay_dying`, counts its entry and puts the tag
 /// back. This thread takes the tag 200 (a call's stand-in) and runs it with nothing to do: after it the hart's tag is 200 again and the path has one entry
-/// more. (The payment takes no `OBJ0` since OLF3, which the path's cell must say too. `fp_slow`'s and the slow return's wrappers run only at a trap's
-/// entry and return from user mode, and `thread_end`'s runs to the thread's end and puts nothing back: the suite's `incidental_work_has_its_own_paths`
-/// reaches those.)
+/// more. (`fp_slow`'s and the slow return's wrappers run only at a trap's entry and return from user mode, and `thread_end`'s runs to the thread's end
+/// and puts nothing back: the suite's `incidental_work_has_its_own_paths` reaches those.)
 fn census_paths_restore_the_tag() -> Result<(), String> {
     if !crate::census::on() {
         return Ok(());
     }
-    let obj0 = klock::Class::Obj0 as usize;
     let p = usize::from(crate::census::path::OBJECT_CLEANUP);
     let before = crate::irq::off(crate::census::path_now);
-    let (e0, t0) = (
-        crate::census::entries(p),
-        crate::census::takes(p, obj0, false),
-    );
+    let e0 = crate::census::entries(p);
     crate::irq::off(|| crate::census::set_path(200));
     crate::user::pay_dying_for_test();
     let after = crate::irq::off(crate::census::path_now);
@@ -734,10 +729,6 @@ fn census_paths_restore_the_tag() -> Result<(), String> {
     }
     if crate::census::entries(p) == e0 {
         return Err(String::from("object_cleanup counted no entry of its path"));
-    }
-    let took = crate::census::takes(p, obj0, false).wrapping_sub(t0);
-    if took != 0 {
-        return Err(format!("object_cleanup took OBJ0 {took} times"));
     }
     Ok(())
 }
@@ -841,11 +832,13 @@ pub const TESTS: &[Test] = &[
 /// A thread pinned to the hart whose timer it arms: the timer (the handle in `arg`) is homed on this hart and is due in a millisecond.
 fn timer_arm_here(arg: usize) {
     let t = abi::Handle(arg as u64);
-    let _ = crate::user::timers::probe::arm(t, thread::now_ns() + MS);
+    // (not 1 ms: a `timer_set` whose deadline has passed by the time it reads the clock fires in the call, on no hart's tick, and an emulated hart can
+    // be held by the host for longer than that between the two readings)
+    let _ = crate::user::timers::probe::arm(t, thread::now_ns() + 20 * MS);
 }
 
 /// OF1 (INVARIANTS TM1, TM2): a kernel timer object fires on the hart it was armed on, and a timer whose hart goes offline fires all the same, on the hart
-/// that took it. Round one: for each hart, a thread pinned to it arms a timer due in 1 ms; the timer is homed on that hart, becomes signalled, and the
+/// that took it. Round one: for each hart, a thread pinned to it arms a timer due in 20 ms; the timer is homed on that hart, becomes signalled, and the
 /// hart's count of timer-object expiries (`timer_fired`) moved by one and no other hart's did. Round two (two or more harts): a timer is armed on the
 /// last hart for 100 ms ahead and the hart goes offline; it is signalled, the offline hart's count did not move and an online hart's did.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
@@ -872,7 +865,7 @@ fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> 
         }
         if !fired_in_time {
             return Err(format!(
-                "the 1 ms timer armed on hart {h} did not fire in 100 ms"
+                "the 20 ms timer armed on hart {h} did not fire in 100 ms"
             ));
         }
         for i in 0..n {
@@ -1379,8 +1372,8 @@ fn ipi_reaches_every_hart() -> Result<(), String> {
 #[cold]
 #[inline(never)]
 fn order_mismatch(
-    held: crate::bkl::Class,
-    probe: crate::bkl::Class,
+    held: crate::lockcheck::Class,
+    probe: crate::lockcheck::Class,
     instance: u32,
     legal: bool,
 ) -> String {
@@ -1403,11 +1396,11 @@ fn order_count(probes: u32, classes: u32, flagged: u32) {
 /// Every ordered pair of the classes (SCHED-SMP-SPEC 3.3, T85 (3)), generated from `Class::ALL`: holding one at instance 0, taking
 /// another at instance 0, and for a class held two at a time a second instance above the first. The expected answer is the table
 /// (a later class, a reentrant class again, a greater instance of a class that allows two); the take goes through the kernel's own
-/// path for OBJ0, HEAP and UART and through the checker for the rest (the same pairs are proved on the host, `klock/tests/order.rs`).
+/// path for HEAP and UART and through the checker for the rest (the same pairs are proved on the host, `klock/tests/order.rs`).
 /// Returns how many were probed and how many the checker flagged. (A frame of its own: KT13.)
 #[inline(never)]
 fn probe_every_pair() -> Result<(u32, u32), String> {
-    use crate::bkl::{order_check, Class};
+    use crate::lockcheck::{order_check, Class};
     let mut probes = 0u32;
     let mut flagged = 0u32;
     for &held in &Class::ALL {
@@ -1434,7 +1427,7 @@ fn probe_every_pair() -> Result<(u32, u32), String> {
 }
 
 fn lock_order_violations_are_detected() -> Result<(), String> {
-    use crate::bkl::Class;
+    use crate::lockcheck::Class;
     let (probes, flagged) = probe_every_pair()?;
     let n = Class::ALL.len() as u32;
     let two = Class::ALL.iter().filter(|c| c.allows_two()).count() as u32;
@@ -1445,7 +1438,7 @@ fn lock_order_violations_are_detected() -> Result<(), String> {
     if probes != n * n + two || flagged != want {
         return Err(order_short(probes, flagged, want));
     }
-    let real = crate::bkl::VIOLATIONS.load(Ordering::SeqCst);
+    let real = crate::lockcheck::VIOLATIONS.load(Ordering::SeqCst);
     if real != 0 {
         return Err(order_real(real));
     }
@@ -2210,7 +2203,7 @@ fn smp_churn_stress() -> Result<(), String> {
     if frames_after != frames_before {
         return Err(format!("frames {frames_before} -> {frames_after}"));
     }
-    if crate::bkl::VIOLATIONS.load(Ordering::SeqCst) != 0 {
+    if crate::lockcheck::VIOLATIONS.load(Ordering::SeqCst) != 0 {
         return Err(String::from("lock-order violations during the stress"));
     }
     Ok(())

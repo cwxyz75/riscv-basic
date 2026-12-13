@@ -9,7 +9,7 @@ pub const MAX_SPINS: u32 = 2000;
 /// One hook point in this many delays, at the rare points (the IPI, the switch, the return to user mode).
 pub const ONE_IN: u64 = 8;
 /// ... and at the lock points, which are hit a hundred times as often: a long critical section has many lock operations in it, and a delay at
-/// one in eight of them stretches it past the big lock's 30 million spin watchdog and the harness's stall window (measured, KT7).
+/// one in eight of them stretches it past the spin locks' 30 million spin watchdog and the harness's stall window (measured, KT7).
 pub const ONE_IN_LOCKS: u64 = 64;
 
 /// One hart's generator.

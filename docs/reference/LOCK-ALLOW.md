@@ -33,13 +33,13 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   (which refills), or by a hart that has no cache yet (boot). The census counts the growth's takes and the boot's in `takes`, not in `refill`, because
   `klock::slotpool` raises the refill flag around the cache's own refill and drain alone, so these rows say what they are rather than hide in the unchecked column.
 - **`OD328` rows** are the takes of the boot path (one hart, before any user code, not a path a program's steady-state work reaches), of the self-tests' own
-  kernel threads (`other_kernel_thread`) and of the kernel test's `path_200` and `path_201`. `OBJ0` is deleted, not narrowed: since ODL1
-  it has no row at all, and its Sites row is 0.
-- **The classes covered**: `OBJ0`, `COLLECTOR`, `AIA`, `VMOSTORE`, `TT` (one instance per shard of the thread table since TTB1), `KSTACK`, `IOMMU`, `SLOTGROW`, `FRAME`, `HEAP`,
+  kernel threads (`other_kernel_thread`) and of the kernel test's `path_200` and `path_201`. The old global lock `OBJ0` is deleted, not narrowed (ODL1),
+  and so is its class (ODL2): a census line, a row or a Sites row that names it is refused.
+- **The classes covered**: `COLLECTOR`, `AIA`, `VMOSTORE`, `TT` (one instance per shard of the thread table since TTB1), `KSTACK`, `IOMMU`, `SLOTGROW`, `FRAME`, `HEAP`,
   `PALLOC`, `ENTROPY`, `UART`, `SLOTLIST`. The per-instance classes (`HT`, `THREAD` (per thread, TTB3), `PI` (per thread, TTB2, OD352: a node and a lock in the thread's record, an edge under two of them, ascending), `OBJ`, `PORTQ`, `TIMERQ`, `AS`, `FUTEX`, `VMO`, `RQ`, and `JOB`, one per job record since LGS3, OD342) are in the
   census and not here. `JOBS`, the one ledger lock, was deleted by LGS3 (OD342) with its 92 rows and its Sites row: a charge or credit is the ledger's
   atomics (LGS1), and a job's own record is under its own `JOB`.
-- **Entry points** (the Sites table) are written in backticks. A name is a call (`bkl::section` matches `bkl::section(`, a turbofish allowed); a text with a
+- **Entry points** (the Sites table) are written in backticks. A name is a call (`STATE.lock` matches `STATE.lock(`, a turbofish allowed); a text with a
   parenthesis in it is taken literally; `@suffix` limits it to the files whose path ends with the suffix (a name that is common elsewhere, a lock static of
   one file). They are the lock statics' own `.lock(` and `.try_lock(`, and every function that returns a guard or runs a closure under the lock. A function
   that is handed on as a value (`get_or_insert_with(jobs)`) is its own entry.
@@ -122,7 +122,8 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **No path takes `OBJ0` since ODL1** (obj0-delete): the last takers (boot's loader and `init_state`, the kernel threads' object calls, the kernel-mode trap, the
   reschedule's release and reacquire, `debug_stat`'s legacy selectors, the test builds' timer probes, the two fault controls that put a call back under it) are
   gone with the lock itself. The rows `OBJ0` on `DEBUG_STAT`, `boot`, `other_kernel_thread` and `timer_interrupt` are removed and the Sites row went from 83 to 0.
-  The class stays in the order until ODL2.
+  ODL2 removed the class from `klock::Class` and the lock's file (the order checker is `kernel/src/lockcheck.rs`): the bullets above are the record of how the
+  rows went, and `OBJ0` in them names a class that no longer exists.
 
 ## Allowed takes
 
@@ -246,7 +247,6 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 
 | Class | Entry points | Sites |
 |---|---|---|
-| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 0 |
 | COLLECTOR | `COLLECTOR.lock@kernel/src/user/collector.rs` | 6 |
 | AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 15 |
 | VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 7 |

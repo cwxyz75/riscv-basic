@@ -209,7 +209,7 @@ pub struct Ctx<'a, M: PhysMem> {
     pub job_sched: &'a kcore::jobsched::JobSchedTable,
     /// The device windows a physical VMO may name (page-aligned `(start, end)` byte ranges, built from the device tree at boot: PL5).
     pub windows: &'a [(u64, u64)],
-    /// Set when the caller copies a big `channel_read` or `socket_read` message out after it let the object lock go (T215): the call leaves the message in
+    /// Set when the caller copies a big `channel_read` or `socket_read` message out with no object's lock held (T215): the call leaves the message in
     /// `deferred` instead of copying it.
     pub defer_out: bool,
     pub deferred: Option<Deferred>,
@@ -225,8 +225,8 @@ pub struct Staged {
 }
 
 /// A big read that a call took or claimed and left for its caller to finish (T215, OD161): the destinations were checked against what it will take,
-/// the bytes are here, and nothing has been taken yet. The caller copies them out with the object lock let go (`deferred_copy`), then takes the
-/// object lock again and commits (`deferred_commit`), or ends it with nothing taken (`deferred_abort`: a copy that failed, a caller killed meanwhile).
+/// the bytes are here, and nothing has been taken yet. The caller copies them out with no object's lock held (`deferred_copy`), then takes the
+/// object's lock again and commits (`deferred_commit`), or ends it with nothing taken (`deferred_abort`: a copy that failed, a caller killed meanwhile).
 pub struct Deferred {
     pub bytes_at: u64,
     pub handles_at: u64,
@@ -266,7 +266,7 @@ impl Deferred {
     }
 }
 
-/// Messages and stream writes of at least this many bytes are copied outside the object lock (T215): below it the extra lock round trip costs more than the copy.
+/// Messages and stream writes of at least this many bytes are copied outside any object's lock (T215): below it the extra lock round trip costs more than the copy.
 pub const OUTSIDE_COPY_MIN: usize = 1024;
 
 pub(crate) fn fail(s: Status) -> Reply {
@@ -327,7 +327,7 @@ pub enum LedgerCall {
     Create(usize),
     /// `port_bind`, `port_rearm`, `port_unbind`, `port_queue` (the syscall number): a binding or a packet charged or credited, dead bindings pruned and credited.
     Port(usize),
-    /// A `channel_write` (`channel`) or `socket_write` whose bytes the caller copied in before it took the object lock (T215).
+    /// A `channel_write` (`channel`) or `socket_write` whose bytes the caller copied in before it took any object's lock (T215).
     StagedWrite { channel: bool, st: Staged },
     /// `job_set_nonpaged` (the syscall number): the ledger set, no user memory.
     Job(usize),
@@ -599,7 +599,7 @@ fn ipc_socket_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     };
     match commit_socket(&mut c.objs, &c.handles, c.mem.ledger(), h(a, 0), &claim, n) {
         Committed::Done(r) => r,
-        // (not reached: the object lock was held from the claim to here)
+        // (not reached: the claim holds from there to here)
         Committed::Moved => fail(Status::BadState),
     }
 }
@@ -641,7 +641,7 @@ fn socket_copy_out<M: PhysMem>(
     .unwrap_or(Ok(()))
 }
 
-/// A big socket read left for the caller to copy out with the object lock let go (T215): the claimed bytes copied into `deferred`.
+/// A big socket read left for the caller to copy out with no object's lock held (T215): the claimed bytes copied into `deferred`.
 #[inline(never)]
 fn defer_socket_read(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
@@ -828,7 +828,7 @@ pub enum Committed {
 /// A channel read (OD161: take, copy, commit), and `channel_call`'s reply. The message is taken out of every other read's reach (held: its bytes
 /// out, `ipc::channel_take`), then the destinations are checked against the *actual* message (not the declared capacity), so BUFFER_TOO_SMALL and
 /// SHOULD_WAIT win over a bad pointer and a generous `max_bytes` needs no generous mapping. A small message is copied out and taken here, under the
-/// caller's locks; a big one with `defer_out` is left in `deferred`, held, for the caller to copy out with the object lock let go and then commit
+/// caller's locks; a big one with `defer_out` is left in `deferred`, held, for the caller to copy out with no object's lock held and then commit
 /// (`deferred_commit`). A check or a copy that fails takes nothing: the message stays queued, first.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_message<M: PhysMem>(
@@ -887,7 +887,7 @@ fn abort_read(objs: &mut Kobjs, held: ipc::hot::HeldRead, e: Status) -> Reply {
     fail(e)
 }
 
-/// A big read left, held, for the caller to copy with the object lock let go (T215): the reply its commit will give (NO_MEMORY, nothing taken, when
+/// A big read left, held, for the caller to copy with no object's lock held (T215): the reply its commit will give (NO_MEMORY, nothing taken, when
 /// there is no room to keep it). A frame of its own (KT13).
 #[inline(never)]
 fn defer_read(
@@ -1021,7 +1021,7 @@ fn commit_socket(
 }
 
 /// Copy `len` bytes of a deferred read's bytes, from offset `at`, to the caller's buffer (OD161, the copy of take, copy, commit): the caller holds
-/// the address-space lock and the memory locks, not the object lock, and copies a big message in pieces. A failure takes nothing: the caller ends the
+/// the address-space lock and the memory locks, no object's lock, and copies a big message in pieces. A failure takes nothing: the caller ends the
 /// read with `deferred_abort` and reports the copy's status.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at + len <= d.data().len() (the slice's own bound), and bytes_at + at stays in the range verify_writable checked
 pub fn deferred_copy<M: PhysMem>(
@@ -1038,7 +1038,7 @@ pub fn deferred_copy<M: PhysMem>(
     copy_to_user_in(aspace, mem, d.bytes_at + at as u64, part)
 }
 
-/// The commit of a deferred read (OD161), with the object lock taken again after the copy: the held message is taken (its handles put in the
+/// The commit of a deferred read (OD161), with the object's lock taken again after the copy: the held message is taken (its handles put in the
 /// table and their numbers written out first; a failure there takes nothing), or the claimed bytes removed. `Moved`: another read took a socket's
 /// bytes in between, and the caller makes the read again from the start (its buffer then holds whatever that read delivers).
 #[allow(clippy::too_many_arguments)]

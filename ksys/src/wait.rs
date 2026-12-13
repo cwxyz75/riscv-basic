@@ -994,7 +994,7 @@ pub fn channel_call_send<M: PhysMem>(
     )
 }
 
-/// `channel_call_send` with the request's bytes and handle words already copied in by the caller before it took the object lock (T215): `staged` is used in place
+/// `channel_call_send` with the request's bytes and handle words already copied in by the caller before it took any object's lock (T215): `staged` is used in place
 /// of the two copies (the record is read here as always, so every check and its order are unchanged).
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: as `channel_call_send`
 pub fn channel_call_send_staged<M: PhysMem>(
@@ -1272,7 +1272,7 @@ pub fn channel_call_reply<M: PhysMem>(
 }
 
 /// `channel_call_reply` that, when `defer_out` is set and the reply is `OUTSIDE_COPY_MIN` bytes or more, leaves the reply claimed in `deferred`
-/// for the caller to copy out after it let the object lock go and then commit (T215, OD161): the destinations were checked and the bytes
+/// for the caller to copy out with no object's lock held and then commit (T215, OD161): the destinations were checked and the bytes
 /// copied, nothing is taken yet.
 #[allow(clippy::too_many_arguments)]
 pub fn channel_call_reply_deferred<M: PhysMem>(

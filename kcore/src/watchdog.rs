@@ -1,6 +1,6 @@
-//! The debug detectors' rules (T266): when the starvation watchdog may blame the scheduler, and what the big-lock spin report says
+//! The debug detectors' rules (T266): when the starvation watchdog may blame the scheduler, and what the lock spin report says
 //! about the owner. Both are pure, so the rules are tested on the host (`kcore/tests/sched_watchdog.rs`, `kcore/tests/spin_report.rs`);
-//! the kernel only feeds them its counters (`kernel/src/thread.rs`, `kernel/src/bkl.rs`).
+//! the kernel only feeds them its counters (`kernel/src/thread.rs`, `kernel/src/lockcheck.rs`).
 //!
 //! **The starvation watchdog** (SCHED-SMP-SPEC 3.9) reports a thread queued for more than 500 ms on one hart while a hart that may
 //! run it idles ([`crate::sched_smp::Sched2::starved`]). Read alone, that finding cannot tell a scheduler that forgot the thread from
@@ -17,7 +17,7 @@
 //! cannot pull the thread) while the thread's own hart ticks still counts; an idle hart takes no interrupt at all, so its progress
 //! cannot tell a pause from the lost poke the watchdog exists to catch (T266's record of T197).
 //!
-//! **The spin report** (T212): a hart that spins 30 million times for the big lock panics and names the owner and where the owner
+//! **The spin report** (T212): a hart that spins 30 million times for one lock panics and names the owner and where the owner
 //! took the lock. The lock is a ticket lock (`crate::ticket`): FIFO, so once this hart has its ticket nobody queued behind it is served
 //! first. [`spin_verdict`] compares the owner at the first spin with the owner now: the **same owner with no outermost take since**
 //! held the lock the whole wait (one long section at the site named, or an owner hart the host did not run: the owner holds the lock
@@ -124,7 +124,7 @@ impl Watchdog {
     }
 }
 
-/// What the waiter saw of the big lock's owner when it began to spin: who owned it (`owner`: hart + 1, 0 none), how many outermost
+/// What the waiter saw of the lock's owner when it began to spin: who owned it (`owner`: hart + 1, 0 none), how many outermost
 /// takes the owner's hart had made, and the waiter's clock (ns).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpinStart {

@@ -104,7 +104,7 @@ fn running_word() -> Option<(&'static kcore::attention::Word, u64)> {
     Some((cell.attention(), me.attention_seen.load(Ordering::SeqCst)))
 }
 
-/// Does call `n` settle the calling process's handle table when it ends? The calls that make no handle have none of their own to settle: a settle by one would take `OBJ0`
+/// Does call `n` settle the calling process's handle table when it ends? The calls that make no handle have none of their own to settle: a settle by one would take a lock
 /// and `HT` for another thread's unsettled insert, which that thread's own call settles when it ends. Used by the full path and the hot path alike.
 pub(super) fn call_settles(n: usize) -> bool {
     !matches!(
@@ -372,11 +372,11 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     true
 }
 
-/// The allocator's generation, for a return to user mode that does not hold the big lock (L19): set once at boot, when the user state is made.
+/// The allocator's generation, for a return to user mode that holds no lock (L19): set once at boot, when the user state is made.
 static ASID_GEN: core::sync::atomic::AtomicPtr<AtomicU64> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
-/// Publish the allocator's generation cell (once, at boot, under the big lock; the cell lives for ever).
+/// Publish the allocator's generation cell (once, at boot; the cell lives for ever).
 pub(super) fn publish_asid_generation(cell: alloc::sync::Arc<AtomicU64>) {
     ASID_GEN.store(
         alloc::sync::Arc::into_raw(cell).cast_mut(),
@@ -469,7 +469,7 @@ pub(super) fn copy_in_chunked(
     Some(out)
 }
 
-/// The copy-in of a big `channel_write` or `socket_write`, before the object lock is taken (T215): the bytes come under the caller's address-space lock and the
+/// The copy-in of a big `channel_write` or `socket_write`, before any object's lock is taken (T215): the bytes come under the caller's address-space lock and the
 /// memory locks only. Any failure (a bad pointer, no memory, a page a pager owes) returns `None`, and the call then does its own copy under the lock, in
 /// the order SYSCALLS.md gives its errors, and reports the same error it always did.
 #[inline(never)]
@@ -592,7 +592,7 @@ fn put_need_back(pager: Option<kcore::aspace::PagerNeed>) {
 }
 
 /// The thread (its id plus one, 0: none) whose next `vmo_commit` answers NO_MEMORY before it does anything (`debug_stat` 375, test kernels: the suite's
-/// `memory_calls_take_no_obj0` sees the call's reclaim pass and retry land on the census path `reclaim_pass`).
+/// `memory_calls_take_no_global_lock` sees the call's reclaim pass and retry land on the census path `reclaim_pass`).
 static COMMIT_NO_MEMORY: AtomicU64 = AtomicU64::new(0);
 /// The thread (plus one) whose `vmo_commit` the forced refusal of `debug_stat` 375 refused last: its refusal does not help the drain (`help_after_refusal`).
 static FORCED_REFUSAL: AtomicU64 = AtomicU64::new(0);
@@ -679,7 +679,7 @@ fn collector_stat_of(reg: &kcore::object::Registry<ipc::KObj>, a: [u64; 6]) -> O
 /// builds and those of them paid as such.
 /// 264 to 269 (T311): the entries of the ledger's gate by page faults' sections since boot (264) and the charges they made (265: none, OD224 Q2(a)); the waits
 /// at the ledger's gate by the memory sections and `kmem::jobs` (266) and those in faults' sections (267); the waits for `FRAME` by the memory sections'
-/// frame operations and holds (268) and those in faults' sections (269). A frame of its own (KT13). Memory locks after the object lock, as every
+/// frame operations and holds (268) and those in faults' sections (269). A frame of its own (KT13). Memory locks after the objects' locks, as every
 /// call takes them.
 #[inline(never)]
 fn commit_stat(which: u64, a2: u64) -> Option<u64> {
@@ -845,7 +845,7 @@ fn process_stat(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Option<u64> {
 
 /// `debug_stat` 247 to 249 (T305 B, the VMO families): 247 the times a hart found a family's lock taken since boot, over every family; 248 the
 /// same for the family of the caller's VMO handle `a2` alone since it was made (all ones for a handle that is not a VMO's, or a family gone);
-/// 249 the families alive. `None` for any other selector. A frame of its own (KT13). `VMOSTORE` after the object lock.
+/// 249 the families alive. `None` for any other selector. A frame of its own (KT13). `VMOSTORE` after the objects' locks.
 #[inline(never)]
 fn family_stat(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Option<u64> {
     Some(match a[1] {
@@ -863,7 +863,7 @@ fn family_stat(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Option<u64> {
 /// `debug_stat` 220, 221 and 244 to 246 (T160, T303; test kernels and the release-suite kernel; a release kernel answers 0): 220 and 221 as above;
 /// 244 the frames the kernel-stack window holds (`kstack::frames_held`: the mapped slots' pages and the tables of every slot made); 245 the slots trimmed since boot; 246 the
 /// stack window's walk oracle (T227's, with holes since T303: 0 when the frames the kernel's table holds under the window are what the formula says, else 1, with both
-/// printed). `None` for any other selector. A frame of its own (KT13). The slot lock, `KPT` and the hart's frame guard (no lock) after the object lock, as the memory
+/// printed). `None` for any other selector. A frame of its own (KT13). The slot lock, `KPT` and the hart's frame guard (no lock) after the objects' locks, as the memory
 /// locks are taken after it.
 #[inline(never)]
 fn kstack_stat(which: u64) -> Option<u64> {
@@ -896,22 +896,22 @@ fn kstack_stat(which: u64) -> Option<u64> {
     Some(0)
 }
 
-/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 24: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `AIA` 4, `OBJ` 5, `PORTQ` 6, `TIMERQ` 7, `AS` 8, ..., `SLOTGROW` 18, ..., `UART` 23, `SLOTLIST` 24; all ones
+/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, `abi::lock_class`, 1 to 29; all ones
 /// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 ///
-/// The counters `debug_stat` 310 to 318 and 348 to 353 read, all with no lock (351 to 353, LA1: one cell of the lock census: `a2` a path id, `a3` a class number
+/// The counters `debug_stat` 310 to 318 and 349 to 353 read, all with no lock (351 to 353, LA1: one cell of the lock census: `a2` a path id, `a3` a class number
 /// (351: the takes outside refills, 352: in refills, summed over the harts; 353: the entries of path `a2`); `u64::MAX` when the kernel line did not say `census=on`,
 /// or for a path or class that is out of range).
 #[inline(never)]
 fn lock_stat_value(a: [u64; 6]) -> u64 {
     if matches!(a[1], 351..=353) {
         census_stat(a[1], a[2], a[3])
-    } else if matches!(a[1], 348..=350) {
-        crate::bkl::watched_takes(match a[1] {
-            348 => crate::bkl::Watched::Obj0,
-            349 => crate::bkl::Watched::Collector,
-            _ => crate::bkl::Watched::As,
+    } else if matches!(a[1], 349..=350) {
+        crate::lockcheck::watched_takes(if a[1] == 349 {
+            crate::lockcheck::Watched::Collector
+        } else {
+            crate::lockcheck::Watched::As
         })
     } else if a[1] == 318 {
         obj_hold_stat()
@@ -939,9 +939,9 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         300 => crate::percpu::this()
             .last_call_windows
             .load(Ordering::Relaxed),
-        // (347: `a[2]` 1 puts the calling thread in the set whose own takes of `OBJ0`, `COLLECTOR` and `AS` are counted (348, 349, 350), 0 empties the set and
+        // (347: `a[2]` 1 puts the calling thread in the set whose own takes of `COLLECTOR` and `AS` are counted (349, 350), 0 empties the set and
         // starts the counts from 0; 1 when done, 0 when the set (four threads) is full)
-        347 => u64::from(crate::bkl::watch(a[2] == 1, thread::current() as u64)),
+        347 => u64::from(crate::lockcheck::watch(a[2] == 1, thread::current() as u64)),
         332 => crate::ledger::PRESSURE.commit_available(),
         // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
         #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
@@ -970,7 +970,7 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
 #[inline(never)]
 fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
     match a[1] {
-        310..=318 | 348..=353 => Some(lock_stat_value(a)),
+        310..=318 | 349..=353 => Some(lock_stat_value(a)),
         // (OMM4) 376: 1 while a drain of dying VMOs is pending (`DRAIN_PENDING`), 377 the units of the drain begun since boot (by the memory worker, a helper or an idle
         // hart's scrub), 378 the items the memory worker has run since boot
         376..=378 => Some(drain_stat(a[1])),
@@ -1297,7 +1297,7 @@ pub fn unknown_calls() -> u64 {
 /// A user page fault resolved with **no big kernel lock** (L17 part c, KERNEL-V1-SPEC 4.5): the faulting hart takes its process's `AS` lock,
 /// then the memory locks (`VMO`, the ledger's gate) and a frame operation (no lock), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
 /// False: nothing was changed that the full path would not do again (a bad address, a region that is not there, a page a pager has not
-/// supplied, no memory), and the trap takes the full path, which finds the same answer under the big lock and acts on it (a kill, a pager wait).
+/// supplied, no memory), and the trap takes the full path, which finds the same answer and acts on it (a kill, a pager wait).
 ///
 /// The process is the one `activate_current` (or the thread's first entry) recorded for this hart: the faulting thread belongs to it, and a
 /// process is torn down only when its last thread has gone, so the cell outlives this call. The lock is what keeps the space from changing under
@@ -1338,7 +1338,7 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     // one load when nothing is owed. The quiet return makes no other point where it would be)
     crate::deferred::kick_owed();
     // (T335 slice E, OD285) what this thread owes before it runs on is its own, read after `AS` is let go: its space's flush is done just above, and a
-    // copy this fault logged is synced by this thread alone, on the full return (the walk takes the big lock and can switch threads). No global flag,
+    // copy this fault logged is synced by this thread alone, on the full return (the walk takes locks and can switch threads). No global flag,
     // and nothing another hart does can add to it.
     let log_pending = crate::percpu::owed(|_, o| {
         o.take_own();
@@ -2117,8 +2117,8 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     // quiet path and slept, and `cur_as` is then another thread's (arch trap.rs): it asks for no record, and it inserts no handle, so it settles nothing. A hot
     // call that slept and fell back (`after_quiet_sleep`: an `object_wait` or a `port_wait_many` ended by an interrupt or a mark, say) leaves `cur_as` the same way,
     // possibly a freed process's, and the call made again here reads no record either: its settle looks under the lock, as for a hart with no process)
-    // (the calls that make no handle have none of their own to settle: a `thread_yield` (or a thread call the quiet path declined) that settled took `OBJ0` for another
-    // thread's unsettled insert, which that thread's own call settles when it ends; the obj0-registry epic's hand-started smoke, run 48481987450: `OBJ0` and `HT` taken on
+    // (the calls that make no handle have none of their own to settle: a `thread_yield` (or a thread call the quiet path declined) that settled took a lock for another
+    // thread's unsettled insert, which that thread's own call settles when it ends; the obj0-registry epic's hand-started smoke, run 48481987450: the old global lock and `HT` taken on
     // `THREAD_YIELD`, from here)
     // (a number the kernel does not know is refused BAD_SYSCALL, exactly as SYSCALLS.md says, whatever the caller's state: nothing of the registry is read, so no
     // context is made for it and no lock is taken; ORG4)
@@ -2466,7 +2466,7 @@ fn direct_call_legacy(n: usize, a: [u64; 6]) -> Option<Reply> {
         nr::FUTEX_REQUEUE => futex_requeue(a),
         nr::FUTEX_WAKE if a[2] & abi::futex_flags::SHARED != 0 => futex_wake_full(a),
         nr::FUTEX_WAKE => {
-            // (the quiet path of the trap handler takes this call without the big lock when it can; this is the same code with it held)
+            // (the quiet path of the trap handler takes this call when it can; this is the same code on the full path)
             // (OSP5 item 3: the caller's process with no lock: the hart's publication, or the thread's own record)
             let pid = super::own_pid().unwrap_or(0);
             futex_wake(pid, a)
@@ -3026,7 +3026,7 @@ pub(super) fn status_of(r: &Reply) -> Option<Status> {
 }
 
 /// What a call over the caller's objects needs of the caller (ORG4): its handle table, the job its new objects are charged to and its address space. The legacy
-/// path takes them from the process record under `OBJ0`; a converted call from the process's header, with no lock (`call::CallCx`).
+/// path takes them from the process record; a converted call from the process's header, with no lock (`call::CallCx`).
 pub(super) struct Caller<'a> {
     pub handles: &'a klock::htcell::HtCell,
     pub job: JobId,
@@ -3056,7 +3056,7 @@ fn obj_section(objs: &mut ipc::Kobjs, p: &Caller<'_>, n: usize, a: [u64; 6]) -> 
     )
 }
 
-/// The ledger's calls (T304): inside the ledger's gate alone, after the object lock (the order: `OBJ` before the ledger's gate), with no address space and neither
+/// The ledger's calls (T304): inside the ledger's gate alone, after the objects' locks (the order: `OBJ` before the ledger's gate), with no address space and neither
 /// `VMO` nor `FRAME`.
 #[inline(never)]
 fn ledger_section(
@@ -3092,7 +3092,7 @@ fn ksys_section(
     a: [u64; 6],
     out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Option<Reply> {
-    // (the caller's address space, taken at each reach of its memory and let go after it: after the object locks, before the memory locks, OSP4 part 2)
+    // (the caller's address space, taken at each reach of its memory and let go after it: after the objects' locks, before the memory locks, OSP4 part 2)
     let mut space = ksys::Spaces::of_cell(p.aspace);
     ksys_section_in(objs, p, &mut space, (n, a), out)
 }
@@ -3197,7 +3197,7 @@ fn info_call_in(
 }
 
 /// `timer_set(timer, ptr, size)` (OF1, OF2) in two sections: the record is read over the caller's memory and the memory locks (`ksys::timer_set_read`), which are let go; then
-/// the timer is armed with only the object lock (`ksys::timer_set_apply`): a timer on a CPU clock reads the scheduler's accounts and sets an alarm in it, which takes
+/// the timer is armed under its own locks (`ksys::timer_set_apply`): a timer on a CPU clock reads the scheduler's accounts and sets an alarm in it, which takes
 /// run-queue locks, and those come before the memory locks in the order (SCHED-SMP-SPEC 3.3).
 #[inline(never)]
 fn timer_set_call(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
@@ -3615,7 +3615,7 @@ fn show_debug_line(text: &str, pass: &mut u32, fail: &mut u32) {
 }
 
 /// The bytes of a `debug_write`, copied under the address-space lock and the memory locks (no big lock). The pager need is the calling thread's (one slot each, `vmofam::put_need`), so the copy leaves it as it found it; a failed copy hands the need it may have met (boxed: it is large) to its caller, which puts it back under the
-/// big lock for `pager_after_call`. A frame of its own for the stack budget.
+/// call's end for `pager_after_call`. A frame of its own for the stack budget.
 #[inline(never)]
 fn copy_debug_bytes(
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,

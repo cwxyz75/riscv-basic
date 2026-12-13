@@ -264,7 +264,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         charged,
         "boot: the commit has no room for the first process's root table and kernel stack"
     );
-    // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
+    // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the objects' locks come before them)
     drop(mem);
     // (the root job's index of its processes, which `put_process` below puts in the table, under the root job's lock with no memory lock held
     // (LGS3: `JOB` comes before `FRAME`): boot, so no room is a failure to start, T335 F)

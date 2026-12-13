@@ -253,7 +253,7 @@ impl Default for DropRun {
 
 /// One hold of the kernel's drop of a step's run (the module's part 3): from where `run` is to the end of the run (`true`), or to a `NotYet` of the walk
 /// of part B or `max_visits` visits of it (`false`: the caller passes its point and runs the next hold). The run is **one hold**, in the kernel a stretch
-/// with interrupts off and no lock between its sections (OMM4, O2; it was a hold of the object lock), where the walk fits one budget (so that no switch point
+/// with interrupts off and no lock between its sections (OMM4, O2; it was a hold of the old global lock), where the walk fits one budget (so that no switch point
 /// parks the thread with the VMO busy and its frames detached: a pager's supply and a mapping of the VMO would answer RETRY until it ran again; the run is at
 /// most one batch of 64 pages); a bigger walk ends the hold (ASF1, KW1, OD290). A frame of its own (KT13).
 #[inline(never)]

@@ -505,7 +505,7 @@ fn lazy_commit_on_read() -> Outcome {
 
 /// MLK4 (census G3): a page fault taken from supervisor mode keeps the path of the code it interrupted and counts no entry of a fault path. This thread reads a lazy
 /// kernel page under its own tag (a kernel thread's: `other_kernel_thread`, whose rows the allow-list has for the classes the fault takes; a stand-in tag such as 200 would
-/// need rows of its own for the fault's `OBJ0` and `KSTACK` takes, which the census gate would list): the fault's work is on that tag, the tag is the same after, and
+/// need rows of its own for the fault's `KSTACK` takes, which the census gate would list): the fault's work is on that tag, the tag is the same after, and
 /// neither fault path has an entry.
 fn kernel_fault_keeps_its_path() -> Outcome {
     if !crate::census::on() {
@@ -1066,7 +1066,7 @@ fn a_heap_run_takes_zeroed_frames() -> Outcome {
     )
 }
 
-/// T271 PR B (OD227 point 7, INVARIANTS K6): a long-lived table that grows to megabytes asks the heap for no run above the stated order: a
+/// T271 PR B (OD227 point 7, INVARIANTS HP1): a long-lived table that grows to megabytes asks the heap for no run above the stated order: a
 /// `ChunkVec` of 16 MiB of words (two million) and a registry-sized reservation of slots of a third of a KiB take only runs of at most
 /// `chunkvec::BLOCK_ORDER` (the run counts above it stand still), where one `Vec` would have doubled to a run of 2048 frames. The debug
 /// kernel's allocator would panic at such a run outside `heap::transient`; this shows the tables need none.

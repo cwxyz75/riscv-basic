@@ -1,7 +1,7 @@
 //! Secondary harts (S5a, spec section 3): discovery through the SBI hart-state-management
 //! extension, the entry code they start in, and the IPI. In S5a the secondaries only idle: each
 //! takes its own timer interrupts and inter-hart interrupts and counts them; the scheduler and every
-//! piece of shared kernel state stay on the boot hart (the big kernel lock arrives in S5b).
+//! piece of shared kernel state stay on the boot hart.
 
 use crate::arch::sbi::*;
 use crate::console::Console;
@@ -468,7 +468,7 @@ pub fn kick_others() {
     }
 }
 
-/// KSC2 (K6): raise the attention of process `pid`, whose word is `word`: run `mark` (the kill, stop or suspend marks, under the object lock), bump the
+/// KSC2 (K6): raise the attention of process `pid`, whose word is `word`: run `mark` (the kill, stop or suspend marks, under their own locks), bump the
 /// word, and tell the harts that run a thread of the process (`cur_pid`, published at every return to user mode) to look at their run state. No other hart
 /// is sent anything, and no other process's word moves (`kcore::attention::raise` has the protocol). `kick` false is the fault build's kill without its
 /// IPI (`fault-skip-kill-ipi`): the word moves and nobody is told.

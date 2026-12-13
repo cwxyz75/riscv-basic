@@ -260,7 +260,7 @@ pub fn reclaim(mut slot: impl FnMut(u32)) -> usize {
 }
 
 /// Does this hart's bag hold anything? The safe point's quick look, on every state section: one load when no bag holds an item, and the hart's own
-/// copy of its bag's length otherwise (no section entered, no interrupt state changed: the caller holds the object lock with interrupts off).
+/// copy of its bag's length otherwise (no section entered, no interrupt state changed: the caller has interrupts off).
 #[inline]
 pub fn pending() -> bool {
     domain().is_some_and(|d| d.pending_anywhere() && d.pending_here())

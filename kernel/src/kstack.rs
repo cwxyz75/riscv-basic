@@ -97,7 +97,7 @@ pub const POISON: u64 = 0xf4ee_d57a_c4f4_ee00;
 const POISON_MARGIN: u64 = 1024;
 
 /// The slot allocator, under its own lock (class `KSTACK`, instance 0; the kernel page table's lock, `kmem::KPT`, is instance 1 and comes after it).
-static SLOTS: klock::Spin<Slots, crate::bkl::Machine> = klock::Spin::new(
+static SLOTS: klock::Spin<Slots, crate::lockcheck::Machine> = klock::Spin::new(
     klock::Class::Kstack,
     0,
     Slots {
@@ -109,7 +109,7 @@ static SLOTS: klock::Spin<Slots, crate::bkl::Machine> = klock::Spin::new(
 );
 
 /// The slot state.
-fn slots() -> klock::Guard<'static, Slots, crate::bkl::Machine> {
+fn slots() -> klock::Guard<'static, Slots, crate::lockcheck::Machine> {
     SLOTS.lock()
 }
 

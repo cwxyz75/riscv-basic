@@ -87,7 +87,8 @@ static mut TABLE: Option<Table> = None;
 static mut AT: alloc::vec::Vec<AtomicU64> = alloc::vec::Vec::new();
 /// The source locks (`IRQSRC`, ODV2): one per source (up to the highest in use), taken after `AIA` and never two. They make the look at `AT[s]`, the aim and the unmask one
 /// section against `release`, a move's aim and `install_here`'s end of an old route (P8).
-static mut IRQSRC: alloc::vec::Vec<klock::Spin<(), crate::bkl::Machine>> = alloc::vec::Vec::new();
+static mut IRQSRC: alloc::vec::Vec<klock::Spin<(), crate::lockcheck::Machine>> =
+    alloc::vec::Vec::new();
 /// Per source: the file the last acknowledgement came from (the one a source move asked for), and the sources whose move is asked (the device worker takes them).
 static mut SRC_WANTS: Option<kcore::deferred::Wants> = None;
 /// Per file: the identities to open or retire (`MsiIds::work`, ODV2), taken by the file's hart in `deliver`.
@@ -116,7 +117,7 @@ fn at_set(s: u32, p: Option<Place>) {
 }
 
 /// The lock of source `s` (`None` for a source beyond the highest in use).
-fn src_lock(s: u32) -> Option<&'static klock::Spin<(), crate::bkl::Machine>> {
+fn src_lock(s: u32) -> Option<&'static klock::Spin<(), crate::lockcheck::Machine>> {
     // SAFETY: sized once by `discover` at boot; the locks are only locked afterwards.
     unsafe { (&*core::ptr::addr_of!(IRQSRC)).get(s as usize) }
 }
@@ -172,8 +173,8 @@ pub fn size_for(harts: usize) {
 }
 
 /// The route table's lock (OSP7, OD325; class `AIA`): a lock per hardware unit, the interrupt controller's (SCHED-SMP-SPEC amendment of 2026-12-06 (e),
-/// exception 3). Before OSP7 the object lock covered the table.
-static TABLE_LOCK: klock::Spin<(), crate::bkl::Machine> =
+/// exception 3). Before OSP7 the old global lock covered the table.
+static TABLE_LOCK: klock::Spin<(), crate::lockcheck::Machine> =
     klock::Spin::new(klock::Class::Aia, 0, ());
 
 /// Run `f` on the route table under its lock (`TABLE_LOCK`, taken here with interrupts off). `None` without a controller. Never nested: a second take
@@ -1153,7 +1154,7 @@ fn deliver_one(p: Place, fired: &mut impl FnMut(u32) -> bool) -> bool {
 /// open and aim their sources; close, drain and free the ones it was asked to retire). Each device source is masked at the APLIC and
 /// handed to `fired` (whether an interrupt object took it). Called with **no lock** (OSP7): each look at the table is a section of its own lock, let go
 /// before a wired source's `fired` (which takes its interrupt object's `OBJ` alone, `user::irq_fired`); a kernel-owned source's handler and a vector's
-/// notice take the object lock for themselves. Returns whether any object was signalled.
+/// notice take their own locks. Returns whether any object was signalled.
 pub fn deliver(mut fired: impl FnMut(u32) -> bool) -> bool {
     let claimed = &crate::percpu::this().claimed;
     let Some((file, hart)) = this_file().and_then(|f| Some((f, u16::try_from(f).ok()?))) else {
