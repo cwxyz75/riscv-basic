@@ -205,8 +205,8 @@ raised, no test newly tagged `slow`, and no job added or renamed. The boots and 
 | `models (shuttle, runs, hot)` | 344 | gets them | 320 to 450 |
 | `models (futex, requeue)` | 549 | OF3's four host controls to `os-models-objects-slots` | 350 to 470 |
 | `models (objects, slots)` | 403 | gets them | 370 to 480 |
-| `models (shuttle, runs)` | 559 | OSP3's published copy under shuttle (three commands) to `os-models-objects-ptab` | 310 to 480 |
-| `models (objects, process table)` | 387 | gets them | 370 to 470 |
+| `models (shuttle, runs)` | 559 | OSP3's published copy under shuttle (three commands) to `os-models-loom-observers` | 310 to 480 |
+| `models (loom, observers)` | 402 | gets them | 300 to 490 |
 
 The expected times are sums of measured step times, not measurements of these jobs. `LIFECYCLE_HEAVY` includes `lifecycle_calls_take_no_global_lock`
 and `process_calls_take_no_global_lock`, so `make os-ktest-4` (the census boot of rule 4) no longer runs them: `make os-ktest-4-swap` does. Under the limit but within a fifth of it, and left
