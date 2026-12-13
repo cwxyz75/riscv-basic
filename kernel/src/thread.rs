@@ -2472,8 +2472,6 @@ pub fn park_state(tid: Tid) -> Option<kcore::park::ParkState> {
 /// the wake had already arrived (a test reads it, `wake_before_block_is_not_lost`: a fact about the call, not about the clock).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn block() -> bool {
-    // (EX1) a thread that was suspended after it entered the call has stopped where it is
-    crate::user::suspend_blocks();
     // (MM8) a page the call made visible or replaced may be shown stale through other mappings until the call ends; a thread that sleeps
     // inside it would leave them so for as long as it sleeps
     crate::user::cow_sync();
@@ -2925,21 +2923,16 @@ pub fn wait_deadline_registered_held(
     let mut met_run = 0u32;
     loop {
         let result = crate::bkl::ensure(|| {
-            // (EX1, MM8) a thread that was suspended after it entered the call has stopped where it is, and the translations a copy made stale
-            // are dropped before it sleeps (both are one load when nothing is pending). **Before the look at `ready`**: the sync's points let go of the
-            // big lock between its sections (ASF1, OD290), and what the look found must still hold when the thread registers and sleeps
-            crate::user::suspend_blocks();
+            // (MM8) the translations a copy made stale are dropped before it sleeps (one load when nothing is pending). **Before the look at
+            // `ready`**: the sync's points let go of the big lock between its sections (ASF1, OD290), and what the look found must still hold when the
+            // thread registers and sleeps. (No stop for a suspended thread here: only kernel threads wait this way, and a user thread stops at
+            // `wait_prepared`'s head.)
             crate::user::cow_sync();
             // (**prepared before the look**, the order of SCHED-SMP-SPEC 3.7: the big lock does not hold off a waker that takes none (`thread_resume`'s hot path, a
             // `thread_interrupt`, a kill's kick), and a wake is never remembered: one that comes between the look and the preparation finds the thread running and
             // unprepared, and is lost. Smoke 4: the first park of a thread made suspended, resumed by its creator on another hart in that window, slept for good,
             // with its whole chain of joiners behind it)
             let _ = sched().prepare_block_on(hart());
-            if crate::user::suspend_unrecorded() {
-                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
-                let _ = sched().cancel_block_on(hart());
-                return None;
-            }
             if ready() {
                 let _ = sched().cancel_block_on(hart()); // (a wake that came after the look is spent: nothing stays prepared)
                 return Some(true);

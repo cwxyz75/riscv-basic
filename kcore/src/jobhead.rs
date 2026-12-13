@@ -226,7 +226,10 @@ impl JobHeads {
             h.obj_index.store(0, Ordering::Release);
             h.parent.store(0, Ordering::Release);
             h.direct.store(0, Ordering::Release);
-            h.exc_state.store(0, Ordering::Release);
+            // (an install still under way on a job that goes: it is counted no more, and its own end finds another number or none)
+            if h.exc_state.swap(0, Ordering::AcqRel) >> EXC_SERIAL != 0 {
+                self.installing.fetch_sub(1, Ordering::AcqRel);
+            }
             h.np_shown.store(true, Ordering::SeqCst);
             h.killed_at.store(0, Ordering::SeqCst);
         }
@@ -324,18 +327,32 @@ impl JobHeads {
         true
     }
 
-    /// OLF4: the install under way on `id` is being undone (spawns stop counting it).
-    pub(crate) fn refuse_install(&self, id: JobId) {
-        if let Some(h) = self.head(id) {
-            h.exc_state.fetch_or(EXC_UNDOING, Ordering::AcqRel);
+    /// Change install number `serial`'s word on `id` by `f`, and only that install's: false when the head carries another number or none.
+    fn update_install(&self, id: JobId, serial: u64, f: impl Fn(u64) -> u64) -> bool {
+        let Some(h) = self.head(id) else {
+            return false;
+        };
+        let mut w = h.exc_state.load(Ordering::Acquire);
+        while w >> EXC_SERIAL == serial {
+            match h
+                .exc_state
+                .compare_exchange(w, f(w), Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(now) => w = now,
+            }
         }
+        false
     }
 
-    /// OLF4: the install on `id` is over.
-    pub(crate) fn end_install(&self, id: JobId) {
-        let Some(h) = self.head(id) else { return };
-        let was = h.exc_state.fetch_and(EXC_CHANNEL, Ordering::AcqRel);
-        if was >> EXC_SERIAL != 0 {
+    /// OLF4: install number `serial` on `id` is being undone (spawns stop counting it).
+    pub(crate) fn refuse_install(&self, id: JobId, serial: u64) {
+        let _ = self.update_install(id, serial, |w| w | EXC_UNDOING);
+    }
+
+    /// OLF4: install number `serial` on `id` is over.
+    pub(crate) fn end_install(&self, id: JobId, serial: u64) {
+        if self.update_install(id, serial, |w| w & EXC_CHANNEL) {
             self.installing.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -480,5 +497,28 @@ impl JobHeads {
                 Err(now) => d = now,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// OLF4: a job that goes while an install is under way on it is counted no more, and that install's late end touches nothing of the next
+    /// job's in its slot.
+    #[test]
+    fn an_install_on_a_job_that_goes_is_counted_no_more() {
+        let heads = JobHeads::with_slots(4);
+        let id = JobId::from_index(2);
+        assert!(heads.begin_install(id, 1));
+        heads.reset(id);
+        assert!(!heads.any_cover());
+        assert!(heads.begin_install(id, 2));
+        heads.refuse_install(id, 1);
+        heads.end_install(id, 1);
+        assert!(heads.covers(id), "the later install stands");
+        heads.end_install(id, 2);
+        assert!(!heads.covers(id));
+        assert!(!heads.any_cover());
     }
 }

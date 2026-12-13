@@ -82,13 +82,7 @@ fn exception_channel(cx: &mut CallCx, target: ksys::exception::Target) -> Reply 
         ksys::exception::install_begin(&mut us, &mut kmem::lazy_jobs(), me, target)
     })
     .map_err(|e| (e, None, None))?;
-    let covered = loop {
-        match pinned(|| install_step(cx, &mut install)) {
-            Ok(true) => irq::window(),
-            Ok(false) => break Ok(()),
-            Err(e) => break Err(e),
-        }
-    };
+    let covered = cover(cx, &mut install);
     let made = covered.and_then(|()| {
         pinned(|| {
             let mut us = ProcCx {
@@ -107,7 +101,21 @@ fn exception_channel(cx: &mut CallCx, target: ksys::exception::Target) -> Reply 
     }
 }
 
-/// One process of an install covered (a frame of its own: KT13).
+/// Every process of an install covered, a round at a time with a preemption point after each (a frame of its own: KT13).
+#[inline(never)]
+fn cover(cx: &mut CallCx, install: &mut ksys::exception::Install) -> Result<(), Status> {
+    loop {
+        match pinned(|| install_step(cx, install)) {
+            // (a caller that was killed stops between two rounds: a target that keeps making threads must not hold its end off)
+            Ok(true) if super::lifecycle::killed_now().is_some() => return Err(Status::BadState),
+            Ok(true) => irq::window(),
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// One round of an install (a frame of its own: KT13).
 #[inline(never)]
 fn install_step(cx: &mut CallCx, install: &mut ksys::exception::Install) -> Result<bool, Status> {
     let mut us = ProcCx {
@@ -352,7 +360,7 @@ fn commit_with_room<'p>(
 ) -> Result<ksys::ProcGuard<'p>, Status> {
     let shared = us.shared;
     let mut g = p.lock();
-    while ksys::process_start_room_short(shared, spawn) {
+    while ksys::process_start_room_off(shared, spawn) {
         drop(g);
         remake_room(us, kt, spawn)?;
         g = p.lock();
@@ -361,7 +369,7 @@ fn commit_with_room<'p>(
     Ok(g)
 }
 
-/// The first thread's room made again (no `PROC` held); on a refusal the start is abandoned.
+/// The first thread's room made to fit (no `PROC` held); on a refusal the start is abandoned.
 #[inline(never)]
 fn remake_room(
     us: &mut ProcCx<'_>,
@@ -372,8 +380,26 @@ fn remake_room(
     if !shared.ktable.held() {
         *kt = htlocks::KernelHold::if_covered(shared, spawn.pid);
     }
-    ksys::process_start_room_remake(us, &mut kmem::lazy_jobs(), spawn)
-        .inspect_err(|_| ksys::process_start_abandoned(us, &mut kmem::lazy_jobs(), spawn))
+    ksys::process_start_room_fit(us, &mut kmem::lazy_jobs(), spawn)
+        .inspect_err(|_| abandon_start(us, spawn))
+}
+
+/// A start given up after its first section: the library comes out of the target again (under its space, while it is still `Starting`), then the rest
+/// goes back. A frame of its own (KT13).
+#[inline(never)]
+fn abandon_start(us: &mut ProcCx<'_>, spawn: &mut ksys::Spawn) {
+    {
+        let mut held = AsLocks::one(us.shared, spawn.pid);
+        let mut mem = crate::vmofam::Session::call();
+        ksys::process_start_unmap(
+            us.shared,
+            &mut held,
+            &mut mem,
+            &mut syslib::KernelLib,
+            spawn,
+        );
+    }
+    ksys::process_start_abandoned(us, &mut kmem::lazy_jobs(), spawn);
 }
 
 /// A start refused with `status`, with the teardown it owes.

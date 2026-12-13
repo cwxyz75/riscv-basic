@@ -5090,8 +5090,9 @@ pub fn job_exc_of(
 
 /// Store `new` as job object `obj`'s exception channel end in place of `expected` (the end the caller tested: its user end closed, or none) and return
 /// it, in one take of its `OBJ`, with the head's mirror bit and count (JBO2; the channel call's install, administrative): a compare-and-set, so an end
-/// another call installed since the test is never replaced unseen. The caller closes the old end after this take, never under it (the channel's `OBJ`
-/// is another object's lock). BAD_STATE when `obj` is no live job object or its end is no longer `expected` (nothing changed).
+/// another call installed since the test is never replaced unseen. An end the reaper took out since the test (its user end closed) is as `expected`:
+/// the job has none, and there is nothing to close. The caller closes the old end after this take, never under it (the channel's `OBJ`
+/// is another object's lock). BAD_STATE when `obj` is no live job object or it holds another end than `expected` (nothing changed).
 #[inline(never)]
 pub fn job_set_exc(
     reg: &Registry<KObj>,
@@ -5100,7 +5101,7 @@ pub fn job_set_exc(
     (expected, new): (Option<Handle>, Option<Handle>),
 ) -> Result<Option<Handle>, Status> {
     reg.with_obj(obj, |o| match o {
-        KObj::Job(j) if j.exc == expected => {
+        KObj::Job(j) if j.exc == expected || j.exc.is_none() => {
             let old = core::mem::replace(&mut j.exc, new);
             heads.set_channel(j.id, new.is_some());
             Ok(old)
@@ -5125,27 +5126,34 @@ pub fn job_begin_install(
     .unwrap_or(Err(Status::BadState))
 }
 
-/// The install on job `job` (object `obj`) is being undone: spawns stop counting it, and no second one starts until [`job_end_install`].
+/// Install number `serial` on job `job` (object `obj`) is being undone: spawns stop counting it, and no second one starts until [`job_end_install`].
+/// Nothing when the job's head no longer carries that number (the job went, and its slot may be another's).
 pub fn job_refuse_install(
     reg: &Registry<KObj>,
     heads: &crate::jobhead::JobHeads,
     obj: ObjId,
-    job: JobId,
+    (job, serial): (JobId, u64),
 ) {
-    if reg.with_obj(obj, |_| heads.refuse_install(job)).is_none() {
-        heads.refuse_install(job); // (the object went: nothing else writes the word)
+    if reg
+        .with_obj(obj, |_| heads.refuse_install(job, serial))
+        .is_none()
+    {
+        heads.refuse_install(job, serial); // (the object went)
     }
 }
 
-/// The install on job `job` is over.
+/// Install number `serial` on job `job` is over (nothing when the head no longer carries that number).
 pub fn job_end_install(
     reg: &Registry<KObj>,
     heads: &crate::jobhead::JobHeads,
     obj: ObjId,
-    job: JobId,
+    (job, serial): (JobId, u64),
 ) {
-    if reg.with_obj(obj, |_| heads.end_install(job)).is_none() {
-        heads.end_install(job);
+    if reg
+        .with_obj(obj, |_| heads.end_install(job, serial))
+        .is_none()
+    {
+        heads.end_install(job, serial);
     }
 }
 

@@ -357,9 +357,27 @@ pub fn covered(us: &Shared, pid: u64) -> bool {
     levels(us, pid, None) > 0
 }
 
-/// Does a thread of process `pid` with `room` have fewer levels than cover it now? (The caller holds the process's `PROC`.)
-pub(crate) fn room_short(us: &Shared, pid: u64, room: Option<&ExcRoom>) -> bool {
-    levels(us, pid, None) > room.map_or(0, |r| r.depth)
+/// Is `room` of another depth than what covers a thread of process `pid` now? (The caller holds the process's `PROC`.)
+pub(crate) fn room_off(us: &Shared, pid: u64, room: Option<&ExcRoom>) -> bool {
+    levels(us, pid, None) != room.map_or(0, |r| r.depth)
+}
+
+/// A room that no thread has yet, deeper than what covers process `pid` now, gives the extra levels back (nothing can fail). False, with nothing done,
+/// when it is short of the levels or none is needed at all: the caller makes it again. No `PROC` is held.
+pub(crate) fn room_trim(
+    us: &mut ProcCx<'_>,
+    jobs: &mut dyn JobsAt,
+    pid: u64,
+    room: Option<&mut ExcRoom>,
+) -> bool {
+    let want = levels(us.shared, pid, None);
+    match room {
+        Some(r) if want > 0 && r.depth >= want => {
+            room_shrink(&mut us.objs(), jobs, r, want);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// How many levels cover a thread of process `pid`: its process's channel, its job's and each ancestor's, counting a job's install under way (OLF4: a
@@ -897,52 +915,71 @@ fn release_levels(objs: &mut ipc::Kobjs, jobs: &mut dyn JobsAt, mut more: FBox<E
     room_shrink(objs, jobs, &mut more, 0);
 }
 
-/// Cover every live thread of process `pid` for the channel `adding` names (the process itself, or a job above it), then, in the same hold of `PROC`, run
-/// `finish` (the store of a process's channel; nothing for a job's). Rooms are built with no `PROC` held: the threads that need one are listed under
-/// it, built, and put on in a later hold; threads that started meanwhile are listed again, until a hold finds every live thread served, and then all
-/// are put on with `finish`. A spawn holds `PROC` from its count of the levels to its thread joining the set, so a thread is either listed here or
-/// counts this channel. QUOTA or NO_MEMORY with nothing changed; BAD_STATE when the process has gone (a process channel), and `Ok(None)` for a
-/// member of a job that has.
-fn cover_process(
-    us: &mut ProcCx<'_>,
-    jobs: &mut dyn JobsAt,
-    pid: u64,
-    adding: Result<u64, JobId>,
-    finish: &mut dyn FnMut(&Process, &mut crate::ProcInner) -> Result<(), Status>,
-) -> Result<(), Status> {
-    let mut pieces: ChunkVec<Piece> = ChunkVec::new();
-    let mut short: ChunkVec<Short> = ChunkVec::new();
-    let r = cover_rounds(us, jobs, (pid, adding), (&mut pieces, &mut short), finish);
-    // (what was not put on: every piece after a refusal; after success the rooms a delivery or another maker had made meanwhile)
-    drop_pieces(us, jobs, &mut pieces);
-    r
-}
+/// The most threads one round of [`cover_round`] builds for.
+const COVER_SLICE: usize = 64;
 
-fn cover_rounds(
+/// One round of covering every live thread of process `pid` for the channel `adding` names (the process itself, or a job above it). Rooms are built with
+/// no `PROC` held: a round lists under it the threads that no piece is enough for and builds for them; the round that finds every live thread served
+/// runs `finish` (the store of a process's channel; nothing for a job's) and puts the pieces on in that hold (true). A spawn holds `PROC` from its count
+/// of the levels to its thread joining the set, so a thread is either listed here or counts this channel. **A round is bounded** and the caller opens
+/// its window between two: a target whose threads come and go keeps the install going only while it makes new ones, and each round serves what it
+/// listed. QUOTA or NO_MEMORY with nothing visible changed (the caller drops the pieces); BAD_STATE when the process has gone (a process channel), and
+/// `Ok(true)` for a member of a job that has.
+fn cover_round(
     us: &mut ProcCx<'_>,
     jobs: &mut dyn JobsAt,
     (pid, adding): (u64, Result<u64, JobId>),
-    (pieces, short): (&mut ChunkVec<Piece>, &mut ChunkVec<Short>),
+    pieces: &mut ChunkVec<Piece>,
     finish: Finish<'_>,
-) -> Result<(), Status> {
-    loop {
-        let Some(n) = us.procs.get(&pid).map(Process::threads_alive) else {
-            return gone(adding);
+) -> Result<bool, Status> {
+    drop_ended(us, jobs, pieces);
+    let Some(n) = us.procs.get(&pid).map(Process::threads_alive) else {
+        return gone(adding).map(|()| true);
+    };
+    let mut short: ChunkVec<Short> = ChunkVec::new();
+    short
+        .try_reserve(n.min(COVER_SLICE))
+        .map_err(|_| Status::NoMemory)?;
+    if list_or_place(us, (pid, adding), (pieces, &mut short), finish)? {
+        return Ok(true);
+    }
+    for i in 0..short.len() {
+        let Some(&s) = short.get(i) else {
+            break;
         };
-        short.clear();
-        short.try_reserve(n).map_err(|_| Status::NoMemory)?;
-        pieces
-            .try_reserve(n.saturating_sub(pieces.len()))
-            .map_err(|_| Status::NoMemory)?;
-        if list_or_place(us, (pid, adding), (pieces, short), finish)? {
-            return Ok(());
+        // (room for the piece first, so that keeping it cannot fail: a piece that replaces one needs none, and asks for none that matters)
+        pieces.try_reserve(1).map_err(|_| Status::NoMemory)?;
+        build_piece(us, jobs, pid, s, pieces)?;
+    }
+    Ok(false)
+}
+
+/// The pieces built for threads that have ended since go back (a process whose threads come and go would otherwise keep one for each it ever had).
+#[inline(never)]
+fn drop_ended(us: &mut ProcCx<'_>, jobs: &mut dyn JobsAt, pieces: &mut ChunkVec<Piece>) {
+    let mut i = 0;
+    while let Some(tid) = pieces.get(i).map(|p| p.tid) {
+        if room_depth(us.shared, tid).is_some() {
+            i = i.saturating_add(1);
+        } else if let Some(p) = pieces.remove(i) {
+            release_piece(us, jobs, p);
         }
-        for i in 0..short.len() {
-            let Some(&s) = short.get(i) else {
-                break;
-            };
-            build_piece(us, jobs, pid, s, pieces)?;
-        }
+    }
+}
+
+/// A process is covered: what no thread took goes back, and a room that ended deeper than what covers its thread (another install of this process or of
+/// a job above it was counted when it was built, and was refused) gives the levels back.
+#[inline(never)]
+fn settle_pieces(
+    us: &mut ProcCx<'_>,
+    jobs: &mut dyn JobsAt,
+    pid: u64,
+    pieces: &mut ChunkVec<Piece>,
+) {
+    while let Some(p) = pieces.pop() {
+        let tid = p.tid;
+        release_piece(us, jobs, p);
+        shrink_to_cover(us, jobs, pid, tid);
     }
 }
 
@@ -986,7 +1023,7 @@ fn list_or_place(
 }
 
 /// The threads of the process (its `PROC` held) with fewer levels than `want` that nothing was built for, into `short`; true when there is any. More
-/// than the lists hold (threads started since the count) is also true: the next round's lists are longer.
+/// than the list holds is also true: the next round lists the rest.
 #[inline(never)]
 fn list_short(
     us: &Shared,
@@ -1003,7 +1040,7 @@ fn list_short(
         if have >= want || served(pieces, tid, have, want) {
             continue;
         }
-        if short.len() < short.capacity() && pieces.len() < pieces.capacity() {
+        if short.len() < short.capacity() {
             short.push(Short { tid, have, want });
         } else {
             over = true;
@@ -1299,6 +1336,17 @@ pub struct Install {
     handle: Handle,
     me: u64,
     walk: Reach,
+    /// What it has under way, out of line (KT13: the calls that pass an `Install` keep it on their stacks).
+    rounds: FBox<Rounds>,
+}
+
+/// The part of an [`Install`] that moves between its steps.
+struct Rounds {
+    /// The process being covered, a round at a time ([`cover_round`]), and what has been built for its threads.
+    at: Option<u64>,
+    pieces: ChunkVec<Piece>,
+    /// A job's install: its number in the job's head.
+    serial: u64,
 }
 
 /// The channel and its kernel end made (the caller holds the `HT` of its own table), with nothing of the target held: the kernel's end in its table, the user
@@ -1315,6 +1363,17 @@ pub fn install_begin(
     Ok(install)
 }
 
+/// An install's moving part, out of line (a frame of its own: KT13).
+#[inline(never)]
+fn new_rounds() -> Result<FBox<Rounds>, Status> {
+    FBox::try_new(Rounds {
+        at: None,
+        pieces: ChunkVec::new(),
+        serial: 0,
+    })
+    .map_err(|_| Status::NoMemory)
+}
+
 /// [`install_begin`]'s channel and ends (a frame of its own: KT13).
 #[inline(never)]
 fn install_make(
@@ -1323,13 +1382,9 @@ fn install_make(
     me: u64,
     target: Target,
 ) -> Result<Install, Status> {
-    let (existing, job, serves) = exc_target(us, me, target)?;
-    // (AC4: the channel's job may forbid channels: ACCESS_DENIED before any room is charged, so nothing is charged and undone; the channel is charged to the
-    // payer it gives, T329)
-    let payer = jobs
-        .at(|j| j.admit(job, abi::deny::CHANNEL))
-        .map_err(crate::job_status)?;
-    let (kernel_end, handle) = exc_make(us, jobs, me, (payer, serves))?;
+    // (first, so that a refusal of it leaves nothing to undo)
+    let rounds = new_rounds()?;
+    let (serves, existing, (kernel_end, handle)) = install_ends(us, jobs, me, target)?;
     Ok(Install {
         serves,
         existing,
@@ -1337,7 +1392,28 @@ fn install_make(
         handle,
         me,
         walk: Reach::One(None),
+        rounds,
     })
+}
+
+/// What [`install_ends`] made: what the channel serves, the end the target had, and the new (kernel's end, caller's handle).
+type Ends = (Serves, Option<Handle>, (Handle, Handle));
+
+/// The target, the channel it has and the new channel's two ends (a frame of its own: KT13).
+#[inline(never)]
+fn install_ends(
+    us: &mut ProcCx<'_>,
+    jobs: &mut dyn JobsAt,
+    me: u64,
+    target: Target,
+) -> Result<Ends, Status> {
+    let (existing, job, serves) = exc_target(us, me, target)?;
+    // (AC4: the channel's job may forbid channels: ACCESS_DENIED before any room is charged, so nothing is charged and undone; the channel is charged to the
+    // payer it gives, T329)
+    let payer = jobs
+        .at(|j| j.admit(job, abi::deny::CHANNEL))
+        .map_err(crate::job_status)?;
+    Ok((serves, existing, exc_make(us, jobs, me, (payer, serves))?))
 }
 
 /// A job's install marked in its head, and the walk over what the install covers begun. The ends go on a refusal.
@@ -1356,34 +1432,42 @@ fn install_mark(
                 return Err(e);
             }
             install.walk = Reach::new(jobs, Err(j));
+            install.rounds.serial = serial;
         }
     }
     Ok(())
 }
 
-/// Cover the next process of the install (a process's channel is stored in the same hold of its `PROC`). False when there is none left. On `Err` the
-/// caller undoes the install ([`install_refuse`]).
+/// One round of covering the install's processes, the next one when the last is done (a process's channel is stored in the hold of its `PROC` that puts
+/// the last rooms on). False when there is none left. On `Err` the caller undoes the install ([`install_refuse`]).
 pub fn install_step(
     us: &mut impl AsProcCx,
     jobs: &mut dyn JobsAt,
     install: &mut Install,
 ) -> Result<bool, Status> {
     let us = &mut us.proc_cx();
-    let Some(pid) = install.walk.next(jobs) else {
+    let Some(pid) = install.rounds.at.or_else(|| install.walk.next(jobs)) else {
         return Ok(false);
     };
-    match install.serves {
+    install.rounds.at = Some(pid);
+    let done = match install.serves {
         Ok(tpid) => {
             let (existing, end) = (install.existing, install.kernel_end);
             let mut old = None;
-            cover_process(us, jobs, pid, Ok(tpid), &mut |p, g| {
-                // (another call installed one since the test: BAD_STATE, never replaced unseen)
-                if g.exc_channel != existing {
-                    return Err(Status::BadState);
-                }
-                old = p.set_exc_channel(g, Some(end));
-                Ok(())
-            })?;
+            let done = cover_round(
+                us,
+                jobs,
+                (pid, Ok(tpid)),
+                &mut install.rounds.pieces,
+                &mut |p, g| {
+                    // (another call installed one since the test: BAD_STATE, never replaced unseen)
+                    if g.exc_channel != existing {
+                        return Err(Status::BadState);
+                    }
+                    old = p.set_exc_channel(g, Some(end));
+                    Ok(())
+                },
+            )?;
             // (the old channel's kernel end goes now that the new one is in place, after the target's lock is let go)
             if let Some(old) = old {
                 let _ = us
@@ -1391,8 +1475,19 @@ pub fn install_step(
                     .ktable
                     .with_table_mut(|t| t.close(&mut us.objs(), old));
             }
+            done
         }
-        Err((j, _)) => cover_process(us, jobs, pid, Err(j), &mut |_, _| Ok(()))?,
+        Err((j, _)) => cover_round(
+            us,
+            jobs,
+            (pid, Err(j)),
+            &mut install.rounds.pieces,
+            &mut |_, _| Ok(()),
+        )?,
+    };
+    if done {
+        settle_pieces(us, jobs, pid, &mut install.rounds.pieces);
+        install.rounds.at = None;
     }
     Ok(true)
 }
@@ -1411,7 +1506,12 @@ pub fn install_commit(
             obj,
             (install.existing, Some(install.kernel_end)),
         )?;
-        ipc::job_end_install(&us.shared.reg, jobs.heads(), obj, j);
+        ipc::job_end_install(
+            &us.shared.reg,
+            jobs.heads(),
+            obj,
+            (j, install.rounds.serial),
+        );
         if let Some(old) = old {
             let _ = us
                 .shared
@@ -1440,10 +1540,17 @@ fn drop_ends(us: &mut ProcCx<'_>, install: &Install) {
 /// The caller then runs [`uncover_step`] until it is false.
 pub fn install_refuse(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt, install: &mut Install) {
     let us = &mut us.proc_cx();
+    drop_pieces(us, jobs, &mut install.rounds.pieces);
+    install.rounds.at = None;
     install.walk.end(jobs);
     drop_ends(us, install);
     if let Err((j, obj)) = install.serves {
-        ipc::job_refuse_install(&us.shared.reg, jobs.heads(), obj, j);
+        ipc::job_refuse_install(
+            &us.shared.reg,
+            jobs.heads(),
+            obj,
+            (j, install.rounds.serial),
+        );
         install.walk = Reach::new(jobs, Err(j));
     }
 }
@@ -1456,7 +1563,12 @@ pub fn uncover_step(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt, install: &mut
         return false;
     };
     let Some(pid) = install.walk.next(jobs) else {
-        ipc::job_end_install(&us.shared.reg, jobs.heads(), obj, j);
+        ipc::job_end_install(
+            &us.shared.reg,
+            jobs.heads(),
+            obj,
+            (j, install.rounds.serial),
+        );
         return false;
     };
     uncover_process(us, jobs, pid);

@@ -721,6 +721,10 @@ pub trait StartMap<M: PhysMem> {
         range: LibRange,
         span: u64,
     );
+    /// The bytes of address space one mapping spans, for a start given up after `map` (its `unmap`'s `span`).
+    fn span(&self) -> u64 {
+        0
+    }
 }
 
 /// One loadable segment of the system library, as the mapper sees it: a VMO, placed `first` pages after the library's base.

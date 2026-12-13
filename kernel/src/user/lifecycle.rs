@@ -1147,16 +1147,20 @@ fn set_parked(on: bool) {
 }
 
 /// Is the calling thread suspended with SUSPENDED not up (a resume and a new suspend came before it ran: `ksys::thread_stop_pending` on its own part)?
+/// Not while it has an exception pending: it is then on its way to the park its fault ends in, and stops nowhere else.
 fn stop_pending_own() -> bool {
     thread::stop_owed_own()
-        && with_own(|t| t.suspend().is_some_and(|s| s.active() && !s.stopped())).unwrap_or(false)
+        && with_own(|t| t.suspend().is_some_and(|s| s.may_block() && !s.stopped())).unwrap_or(false)
 }
 
 /// A thread that has prepared to block and finds this true was suspended after its look at the flag in `suspend_blocks` and has not recorded its stop: it must not
 /// sleep, but cancel its preparation and go round (the head of its wait raises SUSPENDED). The suspender's wake is lost on a thread that has not prepared yet, so this
 /// look, made after the preparation, is what closes the window (TTB3: the lock-free suspend has no big lock to make its sample and the target's sleep one step).
+///
+/// A killed thread owes no stop: `suspend_blocks` records none for it, and a wait that went round for one would never look at its condition, which is
+/// where it sees the kill.
 pub(crate) fn suspend_unrecorded() -> bool {
-    stop_pending_own()
+    stop_pending_own() && killed_now().is_none()
 }
 
 /// Is the calling thread suspended (`thread_suspend`: its count is above 0)? Its own flag first: one load when nothing is, no lock.
@@ -1207,7 +1211,7 @@ pub(crate) fn suspend_blocks() {
     }
 }
 
-/// The thread records its stop inside its call and raises SUSPENDED, in one hold of its own `THREAD`. False: nothing is pending (it goes on).
+/// The thread records its stop inside its call and raises SUSPENDED, in one hold of its own `THREAD`. False: it does not stop here (it goes on).
 #[inline(never)]
 fn stop_in_call(p: &ksys::part::UserPart) -> bool {
     irq::off(|| {
@@ -1215,7 +1219,7 @@ fn stop_in_call(p: &ksys::part::UserPart) -> bool {
         let takes0 = crate::percpu::this()
             .bkl_takes
             .load(core::sync::atomic::Ordering::Relaxed);
-        let active = {
+        let held = {
             // (SUSPENDED rises inside the thread's own hold, as `ksys::part_suspend`'s does: the word and the state change as one)
             let mut g = p.lock();
             let obj = g.obj;
@@ -1228,7 +1232,7 @@ fn stop_in_call(p: &ksys::part::UserPart) -> bool {
                             });
                         }
                     }
-                    s.active()
+                    s.may_block()
                 }
                 None => false,
             }
@@ -1240,7 +1244,7 @@ fn stop_in_call(p: &ksys::part::UserPart) -> bool {
                 .saturating_sub(takes0),
             core::sync::atomic::Ordering::Relaxed,
         );
-        active
+        held
     })
 }
 

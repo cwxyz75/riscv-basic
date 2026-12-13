@@ -120,7 +120,7 @@ impl Machine {
             Where::InCall => {
                 if rng.below(3) == 0 {
                     self.at_return(ctx)?;
-                } else if self.s.active() {
+                } else if self.s.may_block() {
                     if self.s.blocks() {
                         self.raise(ctx)?;
                     }
@@ -169,6 +169,9 @@ impl Machine {
         if self.s.stopped() != self.signal {
             return Err(format!("{ctx}: the state and the signal differ"));
         }
+        if self.at == Where::Held && self.s.has_exception() {
+            return Err(format!("{ctx}: a faulting thread is stopped in a call"));
+        }
         if self.at == Where::Held && !self.s.active() {
             return Err(format!("{ctx}: a thread with count 0 is held: a lost wake"));
         }
@@ -194,9 +197,14 @@ fn run(seed: u64, rule: Rule) -> Result<(), String> {
                 // an exception stops a thread that is running user code: it stops itself, then parks and raises
                 if !m.s.has_exception() && m.at == Where::User {
                     m.s.stop_for_exception();
-                    m.at_return(&ctx)?;
-                    if m.at != Where::Parked {
-                        return Err(format!("{ctx}: an exception must park"));
+                    if rng.below(2) == 0 {
+                        // (the delivery waits on its way to the park: it must not stop there)
+                        m.at = Where::InCall;
+                    } else {
+                        m.at_return(&ctx)?;
+                        if m.at != Where::Parked {
+                            return Err(format!("{ctx}: an exception must park"));
+                        }
                     }
                 }
             }

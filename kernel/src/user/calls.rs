@@ -1795,8 +1795,8 @@ fn general_into(tid: Tid, frame: Option<*mut crate::trap::TrapFrame>, out: &mut 
             }
             // SAFETY: the thread is stopped in the kernel after a trap from user mode (checked above, under its lock), so the frame at the top of its kernel stack
             // is its saved registers, and it is mapped for the whole hold: `with_thread` answers only for a thread that has not ended, and a thread ends (under
-            // this lock) before its stack is freed. The hold keeps the thread in its stop: a resume takes the same lock. A thread whose wait just ended writes
-            // its reply before it parks, so a read in that window can see old and new register values mixed (T241, part 2: not corruption).
+            // this lock) before its stack is freed. The hold keeps the thread in its stop: a resume takes the same lock. A stopped thread writes nothing to
+            // the frame: it raised SUSPENDED itself, parked at its return with its reply written, or held at a wait's head with none written yet.
             *out = unsafe { (*frame).general() };
             true
         })

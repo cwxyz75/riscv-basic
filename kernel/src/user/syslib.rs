@@ -183,6 +183,9 @@ pub(super) fn map_into(
 pub(super) struct KernelLib;
 
 impl ksys::StartMap<kmem::DirectMap> for KernelLib {
+    fn span(&self) -> u64 {
+        lib().map_or(0, |l| l.span)
+    }
     fn map(
         &mut self,
         aspace: &mut AddressSpace,

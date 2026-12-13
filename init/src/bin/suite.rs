@@ -20947,6 +20947,39 @@ fn strict_round(t: u64, round: u32, end: u64) -> Outcome {
     Ok(())
 }
 
+/// OLF4: a thread blocked in a call, suspended and killed before it has run to its stop: its process ends. A killed thread records no stop, so its
+/// wait must look at its condition, where it sees the kill, and not go round for a stop it still owes.
+fn a_thread_suspended_and_killed_in_a_call_ends() -> Outcome {
+    const ROUNDS: u32 = 20;
+    static NOTHING: AtomicU32 = AtomicU32::new(0);
+    let root = root_job()?;
+    for round in 0..ROUNDS {
+        let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, root)?;
+        child_ready(p, mine)?;
+        covered_prepare(p)?;
+        let stack = COVER_STACKS[0].load(Ordering::SeqCst);
+        let th = ok(
+            sys::thread_on_stack(p, child_entry(p)?, stack, 144),
+            "a thread that blocks",
+        )?
+        .a1 as u64;
+        // (long enough for it to be in its call)
+        let _ = sys::futex_wait(NOTHING.as_ptr(), 0, sys::clock_get() + 2);
+        ensure_eq!(
+            st(sys::thread_suspend(th)),
+            Some(S::Ok),
+            "suspend (round {round})"
+        );
+        sys::process_kill(p, 3);
+        wait_ended(p, 5000)?;
+        for h in [th, mine, p] {
+            sys::handle_close(h);
+        }
+    }
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// `thread_suspend`, `thread_resume` and `thread_interrupt` take no object lock: 200 rounds of the three on a thread of another process (the process's
 /// own word moves with each suspend and resume, which is the other process's thread's business), each call bracketed by the watch of this thread's takes
 /// (`debug_stat` 347 and 348: a take is charged to the thread its hart runs). It runs nothing else in the window.
@@ -52914,6 +52947,10 @@ pub fn app_main() -> i32 {
         (
             "suspended_rises_only_when_the_thread_has_stopped",
             suspended_rises_only_when_the_thread_has_stopped,
+        ),
+        (
+            "a_thread_suspended_and_killed_in_a_call_ends",
+            a_thread_suspended_and_killed_in_a_call_ends,
         ),
         (
             "thread_calls_take_no_global_lock",

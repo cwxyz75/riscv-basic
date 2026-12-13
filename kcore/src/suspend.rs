@@ -108,10 +108,16 @@ impl Suspend {
         Resumed::Running { clear, wake }
     }
 
-    /// The thread, inside a blocking call with a stop pending, is at the head of its wait's loop: it stops there. Returns whether SUSPENDED rises
-    /// now. With nothing pending it goes on (false, and [`Suspend::active`] is false).
+    /// Does a thread at the head of a wait's loop stop there: its count is above 0 and it has no exception pending? (One that faulted is on its way to
+    /// the park its fault ends in, where its handler may write its registers; stopped in a call it could not.)
+    pub fn may_block(&self) -> bool {
+        self.count > 0 && !self.exc
+    }
+
+    /// The thread, inside a blocking call, is at the head of its wait's loop: it stops there if [`Suspend::may_block`]. Returns whether SUSPENDED
+    /// rises now.
     pub fn blocks(&mut self) -> bool {
-        if !self.active() {
+        if !self.may_block() {
             return false;
         }
         self.held = true;

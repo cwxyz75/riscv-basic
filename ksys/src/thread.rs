@@ -1064,23 +1064,54 @@ pub fn process_start_reserve(target: &Process) -> Result<(), Status> {
     target.lock().reserve_thread()
 }
 
-/// OLF4: is the room made for the start's first thread short of what covers its process now (a channel installed since it was made)? Read under the
-/// target's `PROC`, in the hold that commits and registers: an install after that hold finds the thread.
-pub fn process_start_room_short(us: &Shared, spawn: &Spawn) -> bool {
-    spawn.first.is_some() && crate::exception::room_short(us, spawn.pid, spawn.exc_room.as_deref())
+/// OLF4: is the room made for the start's first thread of another depth than what covers its process now: short (a channel installed since it was
+/// made) or deep (an install counted then was refused)? Read under the target's `PROC`, in the hold that commits and registers: an install after that
+/// hold finds the thread.
+pub fn process_start_room_off(us: &Shared, spawn: &Spawn) -> bool {
+    spawn.first.is_some() && crate::exception::room_off(us, spawn.pid, spawn.exc_room.as_deref())
 }
 
-/// The first thread's room let go and made again for the levels that cover its process now (no `PROC` held; the caller holds the kernel's table). QUOTA or
-/// NO_MEMORY with no room made: the caller then abandons the start ([`process_start_abandoned`]).
-pub fn process_start_room_remake(
+/// The first thread's room made to fit what covers its process now (no `PROC` held; the caller holds the kernel's table): a deeper one gives its levels
+/// back, a shallower one is let go and made again. QUOTA or NO_MEMORY with no room made: the caller then abandons the start
+/// ([`process_start_abandoned`]).
+pub fn process_start_room_fit(
     us: &mut impl AsProcCx,
     jobs: &mut dyn JobsAt,
     spawn: &mut Spawn,
 ) -> Result<(), Status> {
     let us = &mut us.proc_cx();
+    if crate::exception::room_trim(us, jobs, spawn.pid, spawn.exc_room.as_deref_mut()) {
+        return Ok(());
+    }
     room_back(us, jobs, spawn.exc_room.take());
     spawn.exc_room = spawn_room(us, jobs, spawn.pid, true)?;
     Ok(())
+}
+
+/// The system library a start mapped, taken out of the target again: a start abandoned after [`process_start`] succeeded leaves nothing mapped. The
+/// caller holds the target's space (`spaces`) and calls this before [`process_start_abandoned`], while the process is still `Starting`.
+pub fn process_start_unmap<M: PhysMem>(
+    us: &Shared,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
+    spawn: &Spawn,
+) {
+    let Some(job) = us.procs.get(&spawn.pid).map(|p| p.job) else {
+        return;
+    };
+    if spawn.first.is_none() {
+        return;
+    }
+    // (the base is the first thread's `a2`: AB7)
+    let range = crate::LibRange {
+        base: spawn.word(11),
+        ..Default::default()
+    };
+    let span = map.span();
+    map.unmap(spaces.get_mut(spawn.pid), mem, job, range, span);
+    mem.end();
+    spaces.release();
 }
 
 /// A start that fails before its commit, after [`process_start`] succeeded: what it charged is given back and the process is `Created` again (`Dead`, with
