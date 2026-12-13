@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: H
 epic: obj0-delete
-blocked_by: [IPF0]
+blocked_by: []
 refs: [ODL0, ORG0, ORG4, OLF0, OLF2, OLF3, MLK4, LA3, LA6, OD326, OD330, OD337, docs/records/notes/2026-12-08-obj0-inventory-registry.md, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md]
 ---
 
