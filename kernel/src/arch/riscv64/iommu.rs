@@ -265,7 +265,7 @@ pub fn init() {
     for cause in [Cause::FaultQueue, Cause::CommandQueue] {
         let s = t.source(cause).map(|s| s.number);
         // (the route table is under the object lock with interrupts off, as `aia::init` reaches it at the same point of boot)
-        if crate::bkl::section(|| s.and_then(crate::aia::route_of)).is_none() {
+        if s.and_then(crate::aia::route_of).is_none() {
             panic!("no IOMMU: its {cause:?} interrupt (source {s:?}) could not be registered with the interrupt controller");
         }
     }
@@ -751,11 +751,7 @@ impl ksys::iodomain::IoEnv for Kenv<'_> {
     }
     fn relax(&mut self) {
         // (no lock is held: interrupts are taken and a switch may happen, as between the slices of any long call)
-        if crate::bkl::holds() {
-            core::hint::spin_loop();
-        } else {
-            crate::irq::window();
-        }
+        crate::irq::window();
     }
     fn fence_timeout(&mut self, device: Option<u32>) {
         timed_out(device);
@@ -1124,9 +1120,6 @@ pub fn deliver_here_vector(v: kcore::ipc::VectorRef) -> Result<(), abi::status::
 /// Finish the vector moves a hart's evacuation began (`hart_set_online`, with no lock held): the entries rewritten and fenced, the old
 /// identities retired (IOMMU-SPEC 8.5, hart offline).
 pub fn settle_moves() {
-    if crate::bkl::holds() {
-        return;
-    }
     ksys::iodomain::settle_moves(&mut Kenv::none());
 }
 
@@ -1186,9 +1179,7 @@ pub fn device_outstanding() -> bool {
 /// a call again, which `device_teardown_is_off_other_calls` must catch).
 #[cfg(feature = "fault-deferred-on-tail")]
 pub fn device_unit_inline() {
-    if !crate::bkl::holds() {
-        let _ = ksys::iodomain::device_unit(&mut Kenv::none());
-    }
+    let _ = ksys::iodomain::device_unit(&mut Kenv::none());
 }
 
 /// Directory and table frames for the self-test: zeroed on the way in; on the way out kept off the free lists until the fence

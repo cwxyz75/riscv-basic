@@ -114,6 +114,30 @@ impl core::ops::Deref for ProcCx<'_> {
 }
 
 impl ProcCx<'_> {
+    /// [`UserState::sweep_whole`] over a section of the caller's own, the root job's object named by the caller.
+    pub fn sweep_whole(
+        &mut self,
+        root_job: Option<kcore::object::ObjId>,
+        col: &mut kcore::collect::Collector,
+        budget: usize,
+    ) {
+        let Shared {
+            reg,
+            procs,
+            ktable,
+            job_heads,
+            ..
+        } = self.shared;
+        let k = crate::collect::KernelRoots {
+            ktable,
+            root_job,
+            job_heads,
+        };
+        let shared = procs.shared().clone();
+        kcore::ipc::Kobjs::new(reg, self.sec)
+            .collecting(|cx| crate::collect::sweep_whole(col, cx, &shared, &k, budget));
+    }
+
     /// The registry with the call's section.
     pub fn objs(&mut self) -> Kobjs<'_> {
         Kobjs::new(&self.shared.reg, self.sec)
@@ -289,21 +313,7 @@ impl UserState {
             root_job,
             ..
         } = self;
-        let Shared {
-            reg,
-            procs,
-            ktable,
-            job_heads,
-            ..
-        } = &**shared;
-        let k = crate::collect::KernelRoots {
-            ktable,
-            root_job: *root_job,
-            job_heads,
-        };
-        let shared = procs.shared().clone();
-        kcore::ipc::Kobjs::new(reg, sec)
-            .collecting(|cx| crate::collect::sweep_whole(col, cx, &shared, &k, budget));
+        ProcCx { shared, sec }.sweep_whole(*root_job, col, budget);
     }
 
     /// Every object something outside the registry can still reach: all processes' handles

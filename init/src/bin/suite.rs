@@ -395,6 +395,125 @@ fn lock_census_counts_by_path() -> Outcome {
     Ok(())
 }
 
+/// The census path of the kernel's own code from the first hart's start to the scheduler (`kernel/src/census.rs`, `BOOT`).
+const CENSUS_BOOT: usize = rt::abi::syscall::LIMIT + 7;
+
+/// ODL1 (acceptance): **boot takes no `OBJ0`**: the `boot` path's cell of the old global lock is 0, outside refills and in them. The positive control: the path has takes of
+/// other classes, so the zero is not a path that is never counted. Fails before ODL1. Skipped, with a line, on a kernel whose census is off.
+fn census_boot_takes_no_global_lock() -> Outcome {
+    if census_cell(353, CENSUS_BOOT, 0) == u64::MAX {
+        println!("census_boot_takes_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let others: u64 = (lock_class::OBJ0 + 1..=lock_class::COUNT)
+        .map(|c| census_cell(351, CENSUS_BOOT, c))
+        .sum();
+    ensure!(
+        others > 0,
+        "the boot path has no take of any class: the census does not count it"
+    );
+    ensure_eq!(
+        census_cell(351, CENSUS_BOOT, CLASS_OBJ0),
+        0,
+        "OBJ0 takes on the boot path"
+    );
+    ensure_eq!(
+        census_cell(352, CENSUS_BOOT, CLASS_OBJ0),
+        0,
+        "OBJ0 takes of refills on the boot path"
+    );
+    Ok(())
+}
+
+/// The calls of `diagnostics_take_no_global_lock` of each selector and topic, on each of its two threads.
+const DIAG_ROUNDS: usize = 500;
+/// The handles the topics of `object_get_info` are asked of.
+static DIAG_HANDLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// One thread's share of `diagnostics_take_no_global_lock`: every `debug_stat` selector that has no effect on the machine, and every topic of `object_get_info` on
+/// each of the handles. The status of a call is not judged (most selectors do not exist, and a topic is `WRONG_TYPE` on most handles).
+fn diagnostics_round() {
+    for which in 0..=383u64 {
+        // (left out, each with an effect: 14 restarts the latency window, 132 prints the scheduler's state, 200 to 202 and 204 to 208 arm the allocation-failure kernel's
+        // hooks or sweep, 218 and 219 arm the pause watch and a pin, 347 changes the watched set, 369 the watchdog tick, 375 makes a commit fail, 380 makes a thread)
+        if matches!(which, 14 | 132 | 200..=202 | 204..=208 | 218 | 219 | 347 | 369 | 375 | 380) {
+            continue;
+        }
+        for _ in 0..DIAG_ROUNDS {
+            let _ = sys::debug_stat(which);
+        }
+    }
+    let mut buf = [0u8; 256];
+    for topic in 0..=rt::abi::info::TOPICS {
+        for h in &DIAG_HANDLES {
+            for _ in 0..DIAG_ROUNDS {
+                let _ = sys::object_get_info(h.load(Ordering::SeqCst), topic, &mut buf);
+            }
+        }
+    }
+}
+
+extern "C" fn diagnostics_second(_: usize) -> ! {
+    diagnostics_round();
+    sys::thread_exit(0)
+}
+
+/// ODL1 (acceptance): the diagnostics take **no `OBJ0`**: each `debug_stat` selector and each `object_get_info` topic 1,000 times in all, on two threads at once
+/// (two harts where the machine has them), with the `OBJ0` cell of both calls' census paths unmoved. The positive control: the paths' entries rise. Fails before
+/// ODL1. Skipped, with a line, on a kernel whose census is off.
+fn diagnostics_take_no_global_lock() -> Outcome {
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::DEBUG_STAT, 0) == u64::MAX {
+        println!("diagnostics_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let ev = event()?;
+    let v = vmo(1)?;
+    let root = root_job()?;
+    let t = sys::clock_get();
+    DIAG_HANDLES[0].store(0, Ordering::SeqCst); // (the calling thread, for the THREAD topic)
+    DIAG_HANDLES[1].store(ev, Ordering::SeqCst);
+    DIAG_HANDLES[2].store(v, Ordering::SeqCst);
+    DIAG_HANDLES[3].store(root, Ordering::SeqCst);
+    let read = || {
+        [
+            census_cell(351, nr::DEBUG_STAT, CLASS_OBJ0),
+            census_cell(351, nr::OBJECT_GET_INFO, CLASS_OBJ0),
+            census_cell(353, nr::DEBUG_STAT, 0),
+            census_cell(353, nr::OBJECT_GET_INFO, 0),
+        ]
+    };
+    let before = read();
+    let second = new_thread(diagnostics_second, 0)?;
+    diagnostics_round();
+    sys::object_wait(second, sig::TERMINATED, sys::clock_get() + 120_000);
+    let after = read();
+    println!(
+        "diagnostics_take_no_global_lock: {} ms; debug_stat: {} entries, {} takes of OBJ0; object_get_info: {} entries, {} takes",
+        sys::clock_get() - t,
+        after[2].wrapping_sub(before[2]),
+        after[0].wrapping_sub(before[0]),
+        after[3].wrapping_sub(before[3]),
+        after[1].wrapping_sub(before[1])
+    );
+    sys::handle_close(second);
+    sys::handle_close(root);
+    sys::handle_close(v);
+    sys::handle_close(ev);
+    ensure!(
+        !after.contains(&u64::MAX),
+        "the census went off during the test"
+    );
+    ensure!(
+        after[2].wrapping_sub(before[2]) >= 2 * 300 * DIAG_ROUNDS as u64
+            && after[3].wrapping_sub(before[3]) >= 2 * 7 * DIAG_ROUNDS as u64,
+        "the census counted too few entries of the two calls"
+    );
+    ensure_eq!(after[0], before[0], "OBJ0 takes of debug_stat");
+    ensure_eq!(after[1], before[1], "OBJ0 takes of object_get_info");
+    Ok(())
+}
+
 // --- ORG5: the census paths of the shared work every call can run, and the noise that exercises them -----------------------------------------------------
 
 /// The census paths ORG5 added (`kernel/src/census.rs`: `abi::syscall::LIMIT` plus 14, 15, 16).
@@ -1014,8 +1133,7 @@ extern "C" fn registry_second(arg: usize) -> ! {
 /// of the last handle of a pager's channel end. Counted with `debug_stat` 351 read before and after, over 100 rounds, a second thread making the same calls on another hart
 /// and ORG5's `census_noise()` beside them (the work that lands on whichever call is current has paths of its own): the `OBJ0` cell of each of those paths does not rise
 /// (the least of up to three windows, as `incidental_work_has_its_own_paths`: a window may meet a take that is the call's own fall-back). Fails before ORG4 on every one.
-/// Negative control: one converted call made to take the object lock again (the kernel feature `fault-registry-section`) fails it. Skipped, with a line, on a
-/// kernel whose census is off.
+/// (Its negative controls, which put a converted call back under the lock, went with the lock in ODL1.) Skipped, with a line, on a kernel whose census is off.
 fn registry_calls_take_no_global_lock() -> Outcome {
     const ROUNDS: usize = 100;
     const WINDOWS: u32 = 3;
@@ -3070,7 +3188,7 @@ extern "C" fn memcalls_second(_arg: usize) -> ! {
 /// `vmo_create` of 4 MiB every hundred rounds and a `vmo_commit` forced to NO_MEMORY once (`debug_stat` 375: its reclaim pass and retry run on `reclaim_pass`,
 /// whose entries rise), while a second thread makes the same rounds on another hart and ORG5's `census_noise()` runs beside them: the `OBJ0` cell of each path
 /// (`debug_stat` 351) does not rise (the least of up to three windows: a window may meet a take that is not the call's). Skipped, with a line, on a kernel whose
-/// census is off. Negative control: `fault-omm3-resolve-locked` (the pinned resolve of `process_map`'s plan under `OBJ0`) must fail it on `PROCESS_MAP`.
+/// census is off.
 fn memory_calls_take_no_obj0() -> Outcome {
     const ROUNDS: usize = 500;
     const WINDOWS: u32 = 3;
@@ -3491,30 +3609,16 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
     Ok(())
 }
 
-/// KSC1: the lock-take counters count per class, exactly. On one hart, a `hart_info` and a `handle_close` of a duplicate take `OBJ0` exactly as
-/// many times as the code makes sections, and never `AS`.
-///
-/// The sections, read from `kernel/src/arch/riscv64/trap.rs` and `kernel/src/user/trap.rs`. Since OSP7 a call costs nothing outside its own sections:
-/// the trap entry's FP save takes no lock (`fp::entry_save`: the hart's claim names the thread) and the way back to user mode none either
-/// (`user::return_tail`: `activate_current`'s quick way reads the thread's binding and the hart's attention word; `park_while_stopped` and
-/// `apply_pending_regs` run only when a mark or a register write is pending, which can only add, hence the least of several attempts). Before OSP7
-/// these were four sections (the entry, and three on the way back). Then:
-/// * `hart_info` with no resource handle (`hart_call`): the one section that checks the handle and refuses (`process_self` was this call until OLF1 took it
-///   off the lock): 1.
-/// * `handle_close`: a hot call since OSP5 item 5 (`kernel/src/user/hot.rs`, `close_hot`): the close of a duplicate takes the table's `HT` and the
-///   object's slot, and no `OBJ0` at all (a hot call returns on the quiet path of `lock_free_syscall`): 0. (Before OSP5 it was the call's section and
-///   one section for the rest, OD322, 2 in all; 3 before OD322.)
-///
-/// So 1 + 0 = 1 in all (5 before OSP7, 11 before OSP5, 13 before OD322). Two controls: an empty bracket costs nothing (the readings' own sections are
-/// taken out), and a call over memory (`vmo_write` into a new VMO takes the caller's `AS`) moves the `AS` counter, so the zero below is not a counter
-/// that never moves.
+/// KSC1: the lock-take counters count per class, exactly. On one hart, a `debug_stat`, a `handle_duplicate` and a `handle_close` of the duplicate take `OBJ0`
+/// not at all (no kernel path does since ODL1), and never `AS`. Two controls: an empty bracket costs nothing (the readings' own takes are taken out), and a
+/// call over memory (`vmo_write` into a new VMO takes the caller's `AS`) moves the `AS` counter, so the zero is not a counter that never moves.
 ///
 /// **`AS` is counted for this thread alone** (`debug_stat` 347 and 350: each take charged to the thread its hart runs as it is made), not on the hart: on
 /// two and four harts another thread that ran on this hart inside the bracket (a fault of another process, between the two calls) put its take in the
 /// hart's count, and the retries, which stop once `OBJ` is exact, kept it (red epic gate 47895947248, `os-ktest-4` and the two-hart `ff=` boot). The
 /// `OBJ` counts stay the hart's, the least over attempts.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = 1; // (`debug_stat` 125's own section: the hot close adds none, the entry and the return none since OSP7, and `hart_info` none since OLF4)
+    const OBJ_SECTIONS: u64 = 0; // (`OBJ0`: no kernel path takes it since ODL1, `debug_stat` 125 included)
     /// The takes of `AS` charged to this thread since the watch was set (`debug_stat` 350).
     fn own_as() -> Result<u64, Detail> {
         let r = rt::syscall(
@@ -3562,7 +3666,7 @@ fn lock_takes_are_counted_per_class() -> Outcome {
     let mut least: [Option<(LockTakes, LockTakes)>; 3] = [None, None, None];
     let byte = [1u8];
     let mut pair_of = || -> Outcome {
-        let _ = sys::debug_stat(125); // (the one full-path take of `OBJ0` in the pair)
+        let _ = sys::debug_stat(125); // (a full-path call in the pair)
         let d = ok(sys::handle_duplicate(e, Rights::WAIT.0), "duplicate")?.a1 as u64;
         ok(sys::handle_close(d), "close")?;
         Ok(())
@@ -3641,14 +3745,13 @@ fn lock_takes_are_counted_per_class() -> Outcome {
 /// * an `object_wait` on an event that blocks until the helper signals it (the helper waits for this thread's `event_signal` of a gate);
 /// * a device interrupt: the RTC's alarm raised, taken while this thread polls its interrupt object (`object_wait` with a deadline already past)
 ///   (the acknowledgement, a full-path call, is outside the bracket; a machine with no RTC window or no controller skips this part, said);
-/// * a full-path return: `debug_stat` takes `OBJ0` exactly once, for its own section, `hart_info` none (OLF4), and the entry's FP save and the
-///   way back to user mode none (they took four before OSP7); the hot `handle_close` of the duplicate takes none.
+/// * a full-path return: `debug_stat`, `hart_info`, the entry's FP save and the way back to user mode take none (they took four before OSP7); the hot
+///   `handle_close` of the duplicate takes none.
 ///
 /// The count is exact, not the least of several attempts (the OSP7 follow-up, the Fable review's finding 6): the kernel charges each take of the two
 /// classes to the thread its hart runs as it is made (`debug_stat` 347 to 349), and the three threads are the ones watched, so the takes of other
 /// threads and other harts are out of the count by construction, as is the work of no thread (a kernel-owned device's handler, an MSI vector's
-/// notice, the CPU-clock alarm). Every bracket is made four times and each must match; the readings' own sections are counted exactly (two:
-/// each reading's handle check, after it reads) and an empty bracket is checked to cost nothing beyond them. Fails before OSP7: every return to user
+/// notice, the CPU-clock alarm). Every bracket is made four times and each must match; an empty bracket is checked to cost nothing. Fails before OSP7: every return to user
 /// mode took `OBJ0` three times and the trap entry once, a tick that fired a timer once, and a device interrupt once.
 fn object_calls_take_no_global_lock() -> Outcome {
     const ROUNDS: usize = 4;
@@ -3661,8 +3764,7 @@ fn object_calls_take_no_global_lock() -> Outcome {
         );
         r.status == 0 && r.a1 == 1
     }
-    /// The takes of `OBJ0` and `COLLECTOR` charged to the watched threads so far. Each reading is made before its call's handle check, which takes one
-    /// section of `OBJ0` in this thread: two between this and the next reading.
+    /// The takes of `OBJ0` and `COLLECTOR` charged to the watched threads so far.
     fn charged() -> Result<(u64, u64), Detail> {
         let mut v = [0u64; 2];
         for (v, which) in v.iter_mut().zip([348usize, 349]) {
@@ -3675,7 +3777,7 @@ fn object_calls_take_no_global_lock() -> Outcome {
         }
         Ok((v[0], v[1]))
     }
-    /// `f`'s own takes of `OBJ0` and `COLLECTOR`, exactly: the readings' two sections taken out.
+    /// `f`'s own takes of `OBJ0` and `COLLECTOR`, exactly.
     fn measure(f: &mut dyn FnMut() -> Outcome) -> Result<(u64, u64), Detail> {
         let a = charged()?;
         f()?;
@@ -3760,7 +3862,7 @@ fn object_calls_take_no_global_lock() -> Outcome {
     let target = event()?;
     static GATES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     static END: AtomicU32 = AtomicU32::new(0);
-    // (the helper makes hot calls only, so that what it takes is the paths' own: a full-path one, `object_signals`, takes `OBJ0`)
+    // (the helper makes hot calls only, so that what it takes is the paths' own)
     extern "C" fn signaller(_arg: usize) -> ! {
         if watch_me() {
             WATCHERS.fetch_add(1, Ordering::SeqCst);
@@ -3905,13 +4007,13 @@ fn object_calls_take_no_global_lock() -> Outcome {
             0,
         )?;
         check(
-            "debug_stat, whose counters are read in a section of OBJ0, and its return",
+            "debug_stat and its return",
             &mut || {
                 let _ = sys::debug_stat(125);
                 Ok(())
             },
             &mut nothing,
-            1,
+            0,
         )?;
         with_rtc(|res| {
             let Some(irq) = rtc_object(res)? else {
@@ -4699,10 +4801,9 @@ fn census_takes(path: usize, class: usize) -> u64 {
 /// TTB1 (OD315 (8), LA6 G2): a call of the full path takes **no thread-table lock**: the binding it reads on the way back to user mode is the calling thread's own
 /// record, found through the hart (`PerHart::running_rec`). 1,000 calls each of `object_signals` (a hot call), `hart_info` (a full-path call, whose return read the
 /// binding four times: 4.00 `TT` takes per call before) and `SYSCALL_2` (an unassigned number: it fails on the full path) take zero `TT` on their own census paths (the
-/// least of up to eight attempts: another thread's reap only adds). The positive control: the census moves for a class this path does take (`OBJ0` on
-/// `hart_info`), so the zero is not a counter that never moves. Skipped, with a line saying so, on a kernel whose census is off.
+/// least of up to eight attempts: another thread's reap only adds). The positive control: the census moves for a class a call of the loop does take (`HT` on
+/// `handle_duplicate`), so the zero is not a counter that never moves. Skipped, with a line saying so, on a kernel whose census is off.
 fn full_path_calls_take_no_thread_table_lock() -> Outcome {
-    const OBJ0: usize = lock_class::OBJ0;
     const CALLS: usize = 1000;
     let full = rt::abi::syscall::HART_INFO;
     let sig = rt::abi::syscall::OBJECT_SIGNALS;
@@ -4713,7 +4814,7 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
     }
     let e = event()?;
     let mut least = [u64::MAX; 3];
-    let mut obj = 0u64;
+    let mut counted = 0u64;
     for _ in 0..8 {
         let before = [
             census_takes(sig, TT_CLASS),
@@ -4728,12 +4829,14 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
             ensure!(sys::hart_info(0, 0).status != 0, "hart_info of no resource");
         }
         let after_full = census_takes(full, TT_CLASS);
-        // (the control that the census counts: a call that still has a section of `OBJ0`)
-        let obj_before = census_takes(rt::abi::syscall::DEBUG_STAT, OBJ0);
+        // (the control that the census counts: a call that takes its handle table's lock)
+        let dup = rt::abi::syscall::HANDLE_DUPLICATE;
+        let counted_before = census_takes(dup, lock_class::HT);
         for _ in 0..CALLS {
-            let _ = sys::debug_stat(125);
+            let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+            ok(sys::handle_close(d), "close")?;
         }
-        obj = census_takes(rt::abi::syscall::DEBUG_STAT, OBJ0).wrapping_sub(obj_before);
+        counted = census_takes(dup, lock_class::HT).wrapping_sub(counted_before);
         let un_before = census_takes(unassigned, TT_CLASS);
         for _ in 0..CALLS {
             let _ = rt::syscall(unassigned, [0; 6]);
@@ -4753,12 +4856,12 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
         }
     }
     println!(
-        "full_path_calls_take_no_thread_table_lock: TT takes over {CALLS} calls: object_signals {}, hart_info {}, SYSCALL_2 {}; OBJ0 takes of the debug_stat calls {obj}",
+        "full_path_calls_take_no_thread_table_lock: TT takes over {CALLS} calls: object_signals {}, hart_info {}, SYSCALL_2 {}; HT takes of the handle_duplicate calls {counted}",
         least[0], least[1], least[2]
     );
     ensure!(
-        obj >= CALLS as u64,
-        "OBJ0 takes of {CALLS} debug_stat calls: {obj}; the census does not count"
+        counted >= CALLS as u64,
+        "HT takes of {CALLS} handle_duplicate calls: {counted}; the census does not count"
     );
     ensure_eq!(least[0], 0, "TT takes of {CALLS} object_signals calls");
     ensure_eq!(least[1], 0, "TT takes of {CALLS} hart_info calls");
@@ -21914,7 +22017,7 @@ fn thread_calls_take_no_global_lock() -> Outcome {
         );
         r.status == 0 && (on == 0 || r.a1 == 1)
     }
-    /// The takes of `OBJ0` charged to the watched thread so far; the reading's own call takes one section of `OBJ0` after it is made.
+    /// The takes of `OBJ0` charged to the watched thread so far.
     fn charged() -> Result<u64, Detail> {
         let r = rt::syscall(
             rt::abi::syscall::DEBUG_STAT,
@@ -52971,6 +53074,14 @@ pub fn app_main() -> i32 {
         (
             "lock_census_counts_by_path",
             lock_census_counts_by_path,
+        ),
+        (
+            "census_boot_takes_no_global_lock",
+            census_boot_takes_no_global_lock,
+        ),
+        (
+            "diagnostics_take_no_global_lock",
+            diagnostics_take_no_global_lock,
         ),
         (
             "object_calls_take_no_global_lock",

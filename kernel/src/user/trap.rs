@@ -165,7 +165,7 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
 /// The return to user mode of a trap that holds no lock (OD316, OSP7: a syscall's full tail, a tick, an inter-hart or device interrupt, a hot call's full
 /// return): the switch a wake or a tick asked for, made with no lock (the thread may come back on another hart: the return is that hart's), then the
 /// thread's space (`activate_current`, with no lock in the steady state) and the heap's safe point (`heap::service`, its own locks). Interrupts off. The
-/// wakes a section made were made as it ended (`bkl::unlock`), so none is owed here.
+/// wakes a call made were made as it ended (`call::call_end`), so none is owed here.
 pub fn return_tail(frame: &mut crate::trap::TrapFrame) {
     return_tail_after(frame, || {});
 }
@@ -174,10 +174,6 @@ pub fn return_tail(frame: &mut crate::trap::TrapFrame) {
 /// full tail): what the hart published for the thread is read before `switch` runs, so that the return after it is the quick one too (OSP7 review
 /// finding 5).
 pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce()) {
-    debug_assert!(
-        !crate::bkl::holds(),
-        "a lock-free return entered holding the object lock"
-    );
     // (what this hart published for the thread before a switch: a switch clears `cur_pid`, and the thread, back on this hart or another, still returns
     // with no lock when its process's word has not moved since this value, as a quiet sleep's return does. A failed quiet return withdraws the
     // publication, `activate_current_quiet`, so a published `cur_pid` always goes with a value of its process read after it)
@@ -640,62 +636,10 @@ fn vmo_commit_locked(
     (r, mem.take_need())
 }
 
-/// `debug_stat` 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages; `None` for any other index.
+/// `debug_stat` 380: the pinned probe thread (a frame of its own, KT13; `debug_stat_view` has checked the handle). A release kernel answers 0 and does
+/// nothing.
 #[inline(never)]
-fn backstop_stat(s: &UserState, which: u64) -> Option<u64> {
-    let b = &s.backstops;
-    match which {
-        120 => Some(b.objects as u64),
-        121 => Some(b.ipc_bytes as u64),
-        122 => Some(b.processes as u64),
-        123 => Some(b.user_threads as u64),
-        124 => Some(b.dma_total_pages),
-        _ => None,
-    }
-}
-
-/// `debug_stat(debug, which)` (HD4): a counter of the kernel, for a program that holds a debug resource with INSPECT.
-fn debug_stat_call(a: [u64; 6]) -> Reply {
-    if a[1] == 164 {
-        return debug_phys_of(a);
-    }
-    // 300 (AC6, KW1): the `irq::window()` passes of the calling thread's last system call before this one (the suite's check that a sliced call takes its
-    // preemption points: one test per sliced work class). The quiet `futex_wait`, `futex_wake` and `thread_yield` leave it as it was (they make none).
-    // The handle is checked under the object lock as for every selector; the count is the thread's own (this call sets it only as it ends).
-    if a[1] == 300 {
-        return last_windows_call(a[0]);
-    }
-    // 310 to 315 (KSC1): the lock-take counters. Read before the handle is checked, so the reading does not count its own check's take of the object
-    // lock (the suite's `LockTakes` says how many sections its own readings make).
-    // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way; 318, OSP4 part 3: the longest object-lock hold of this hart)
-    // (347 to 350, the OSP7 follow-up: the watched threads' takes, `lock_stat_call`)
-    // (351 to 353, LA1: one cell of the lock census, `lock_stat_call`)
-    if (310..=318).contains(&a[1]) || (347..=353).contains(&a[1]) {
-        return lock_stat_call(a);
-    }
-    // 380 (OLF4; test kernels): `a2` names a hart and `a3` is 1 to make a kernel thread pinned to it (1: made; 0: refused, the hart is offline or going)
-    // or 0 to end that thread. Run with no lock held: the thread's end is waited for.
-    if a[1] == 380 {
-        return pin_probe_call(a);
-    }
-    // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
-    if a[1] == 230 {
-        locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
-        return Ok((Some(crate::ledger::stat()), None));
-    }
-    locked_state(|s| debug_stat_locked(s, a))
-}
-
-/// `debug_stat` 380: the pinned probe thread (a frame of its own, KT13). A release kernel answers 0 and does nothing.
-#[inline(never)]
-fn pin_probe_call(a: [u64; 6]) -> Reply {
-    let me = super::current_pid().ok_or((Status::BadState, None, None))?;
-    super::proccalls::pinned(|| -> Result<(), Status> {
-        let shared = super::shared();
-        let p = shared.procs.get(&me).ok_or(Status::BadState)?;
-        ipc::debug_of(&shared.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
-    })
-    .map_err(|e| (e, None, None))?;
+fn pin_probe(a: [u64; 6]) -> u64 {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     let done = match (usize::try_from(a[2]), a[3]) {
         (Ok(h), 1) => thread::start_pin_probe(h),
@@ -703,67 +647,16 @@ fn pin_probe_call(a: [u64; 6]) -> Reply {
         _ => false,
     };
     #[cfg(all(feature = "release", not(feature = "release-suite")))]
-    let done = false;
-    Ok((Some(u64::from(done)), None))
+    let done = {
+        let _ = a;
+        false
+    };
+    u64::from(done)
 }
 
-/// `debug_stat` 300: the window passes of the calling thread's last call (a frame of its own, KT13).
-#[inline(never)]
-fn last_windows_call(handle: u64) -> Reply {
-    let last = crate::percpu::this()
-        .last_call_windows
-        .load(Ordering::Relaxed);
-    locked_state(|s| debug_stat_locked(s, [handle, 0, 0, 0, 0, 0]))?;
-    Ok((Some(last), None))
-}
-
-/// `debug_stat` 347: the watched threads (a frame of its own, KT13).
-#[inline(never)]
-fn watch_call(handle: u64, add: bool) -> Reply {
-    locked_state(|s| debug_stat_locked(s, [handle, 0, 0, 0, 0, 0]))?;
-    let done = crate::bkl::watch(add, thread::current() as u64);
-    Ok((Some(u64::from(done)), None))
-}
-
-/// The calling process, once `h` is checked to name a debug resource with INSPECT in its table (a frame of its own: KT13).
-#[inline(never)]
-fn debug_caller(s: &UserState, h: Handle) -> Result<u64, ReplyErr> {
-    let me = caller_pid(s).map_err(|e| (e, None, None))?;
-    let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-    ipc::debug_of(&s.shared.reg, &p.handles, h, Rights::INSPECT).map_err(|e| (e, None, None))?;
-    Ok(me)
-}
-
-/// `debug_stat` under the object lock: the handle, then the counter.
-#[inline(never)]
-fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
-    let me = debug_caller(s, Handle(a[0]))?;
-    #[cfg(feature = "fault-alloc")]
-    if let Some(v) = fault_alloc_stat(s, a) {
-        return Ok((Some(v), None));
-    }
-    // 320 to 326 and 328 (KSC6): the collector's counters (the passes begun and the instructions retired by the thread and by creating calls short of room, the passes
-    // ended, the live objects, the references the dying lists owe: 326; 366 and 367, ORG1: the shells outstanding, whether a pass runs or is asked for); 327 (test kernels, above): the object cap, set to `a2` unless that is below what is live and
-    // promised, and the cap it replaced answered (the cap is RAM / 4096), so a row can take a creating call to the cap with few objects
-    Ok((Some(stat_or_collector(s, me, a)), None))
-}
-
-/// `debug_stat` 320 to 328, 366 and 367 (KSC6, ORG1), in a frame of their own: the collector's counters (`collector::stat`), and 327, which on test kernels and the release-suite kernel
-/// sets the object cap to `a[2]` unless that is below the live and promised objects and answers the cap it replaced (`a[2]` = 0 reads it). `None` for any other selector.
-#[inline(never)]
-fn stat_or_collector(s: &mut UserState, me: u64, a: [u64; 6]) -> u64 {
-    match collector_stat(s, a) {
-        Some(v) => v,
-        None => stat_value(s, me, a),
-    }
-}
-
-#[inline(never)]
-fn collector_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
-    collector_stat_of(&s.shared.reg, a)
-}
-
-/// `collector_stat` over the registry alone (ORG4: the selectors are atomics, read with no lock, and 327 is a compare-and-swap loop on the cap, P26).
+/// `debug_stat` 320 to 328, 366 and 367 (KSC6, ORG1), in a frame of their own: the collector's counters (`collector::stat`), over the registry alone (ORG4: the
+/// selectors are atomics, read with no lock), and 327, which on test kernels and the release-suite kernel sets the object cap to `a[2]` unless that is below the
+/// live and promised objects and answers the cap it replaced (`a[2]` = 0 reads it; a compare-and-swap loop on the cap, P26). `None` for any other selector.
 #[inline(never)]
 fn collector_stat_of(reg: &kcore::object::Registry<ipc::KObj>, a: [u64; 6]) -> Option<u64> {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
@@ -907,21 +800,16 @@ fn suspend_blocks_obj0() -> u64 {
 
 /// `debug_stat`'s counter (the handle was checked): the families' (`family_stat`), else the rest (`debug_stat_value`). A frame of its own (KT13).
 #[inline(never)]
-fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
+fn stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
     // (T324: 298 the swap writes in flight, 299 J6's swap identity, both read from the object state)
     match a[1] {
         298 => return kcore::swap::writes_all(),
         299 => return crate::ledger::swap_balance(),
         _ => {}
     }
-    match s
-        .procs
-        .get(&me)
-        .and_then(|p| family_stat(s, p, a).or_else(|| process_stat(s, p, a)))
-    {
-        Some(v) => v,
-        None => debug_stat_value(s, me, a),
-    }
+    family_stat(objs, p, a)
+        .or_else(|| process_stat(objs, p, a))
+        .unwrap_or_else(|| debug_stat_value(objs, p, a))
 }
 
 /// `debug_stat` 271 to 274: see the match below. `debug_stat` 270 (T261 PR 2, OD158 (5)): the process id the kernel keeps the process behind the caller's process handle `a2` under: the key of the
@@ -929,7 +817,7 @@ fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
 /// or whose record names another object). The suite compares it with HANDLE_BASIC's koid of the handle: a process id is the process object's koid
 /// (KERNEL-V1-SPEC 3.3). `None` for any other selector. A frame of its own (KT13).
 #[inline(never)]
-fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
+fn process_stat(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Option<u64> {
     // 271 to 274 (T261 PR 3, OD158 (1), TLB2: `ran_on`): the harts that have run the caller's own address space (a bit per hart index), the harts fenced in all
     // by the shootdowns made for it, the harts the last of them reached (a bit per index) and the harts that are online now. A test reads them around
     // one call to see that a shootdown reaches the harts the space ran on and not the others. A set is a word per 64 harts (OD279): `a[2]` is the word wanted
@@ -953,9 +841,11 @@ fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
         return None;
     }
     Some(
-        ipc::process_of(&s.shared.reg, &p.handles, Handle(a[2]), Rights::NONE)
+        ipc::process_of(objs, p.handles, Handle(a[2]), Rights::NONE)
             .ok()
-            .filter(|&(obj, pid, _, _)| s.procs.get(&pid).is_some_and(|q| q.obj() == Some(obj)))
+            .filter(|&(obj, pid, _, _)| {
+                super::with_process(pid, |q| q.obj() == Some(obj)) == Some(true)
+            })
             .map_or(u64::MAX, |(_, pid, _, _)| pid),
     )
 }
@@ -964,10 +854,10 @@ fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
 /// same for the family of the caller's VMO handle `a2` alone since it was made (all ones for a handle that is not a VMO's, or a family gone);
 /// 249 the families alive. `None` for any other selector. A frame of its own (KT13). `VMOSTORE` after the object lock.
 #[inline(never)]
-fn family_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
+fn family_stat(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Option<u64> {
     Some(match a[1] {
         247 => crate::vmofam::family_spins(),
-        248 => ipc::vmo_of(&s.shared.reg, &p.handles, Handle(a[2]), Rights::NONE)
+        248 => ipc::vmo_of(objs, p.handles, Handle(a[2]), Rights::NONE)
             .ok()
             .and_then(crate::vmofam::spins_of)
             .unwrap_or(u64::MAX),
@@ -1016,18 +906,7 @@ fn kstack_stat(which: u64) -> Option<u64> {
 /// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 24: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `AIA` 4, `OBJ` 5, `PORTQ` 6, `TIMERQ` 7, `AS` 8, ..., `SLOTGROW` 18, ..., `UART` 23, `SLOTLIST` 24; all ones
 /// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
-#[inline(never)]
-fn lock_stat_call(a: [u64; 6]) -> Reply {
-    // (347: `a2` 1 puts the calling thread in the set whose own takes of `OBJ0`, `COLLECTOR` and `AS` are counted (348, 349, 350), 0 empties the set and starts
-    // the counts from 0; 1 when done, 0 when the set (four threads) is full. The handle is checked first, under the object lock)
-    if a[1] == 347 {
-        return watch_call(a[0], a[2] == 1);
-    }
-    let v = lock_stat_value(a);
-    locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
-    Ok((Some(v), None))
-}
-
+///
 /// The counters `debug_stat` 310 to 318 and 348 to 353 read, all with no lock (351 to 353, LA1: one cell of the lock census: `a2` a path id, `a3` a class number
 /// (351: the takes outside refills, 352: in refills, summed over the harts; 353: the entries of path `a2`); `u64::MAX` when the kernel line did not say `census=on`,
 /// or for a path or class that is out of range).
@@ -1050,16 +929,25 @@ fn lock_stat_value(a: [u64; 6]) -> u64 {
     }
 }
 
-/// `debug_stat` with no `OBJ0` (ORG4): the handle (a debug resource with INSPECT) found through the caller's table, then a selector that reads atomics: the last call's
-/// windows (300), the host-pause detector (216 to 218), the lock counters (310 to 318, 347 to 353), the registry's and the collector's (320 to 334, 366, 367). A frame of its own (KT13).
+/// `debug_stat(debug, which)` (HD4): a counter of the kernel, for a program that holds a debug resource with INSPECT. **No `OBJ0`** (ORG4, ODL1): the handle
+/// found through the caller's table, then the selector, which reads atomics or takes the locks of what it looks at. A frame of its own (KT13).
+///
+/// 300 (AC6, KW1): the `irq::window()` passes of the calling thread's last system call before this one (the suite's check that a sliced call takes its
+/// preemption points: one test per sliced work class). The quiet `futex_wait`, `futex_wake` and `thread_yield` leave it as it was (they make none).
 #[inline(never)]
 fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
     let handles = ksys::Handles::new(p.handles);
     ipc::debug_of(objs, &handles, Handle(a[0]), Rights::INSPECT).map_err(|e| (e, None, None))?;
+    #[cfg(feature = "fault-alloc")]
+    if let Some(v) = fault_alloc_stat(objs, a) {
+        return Ok((Some(v), None));
+    }
     let v = match a[1] {
         300 => crate::percpu::this()
             .last_call_windows
             .load(Ordering::Relaxed),
+        // (347: `a[2]` 1 puts the calling thread in the set whose own takes of `OBJ0`, `COLLECTOR` and `AS` are counted (348, 349, 350), 0 empties the set and
+        // starts the counts from 0; 1 when done, 0 when the set (four threads) is full)
         347 => u64::from(crate::bkl::watch(a[2] == 1, thread::current() as u64)),
         332 => crate::ledger::PRESSURE.commit_available(),
         // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
@@ -1075,7 +963,12 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         164 => phys_in(p.aspace, a),
         // (the host-pause detector's readings and its heartbeat: atomics, no state)
         216..=218 => pause_stat(a),
-        _ => view_counter(objs, a).ok_or((Status::InvalidArgs, None, None))?,
+        // (T294: audit the frame ledger: it stops the other harts and takes what it reads under its own locks)
+        230 => crate::ledger::stat(),
+        // (OLF4; test kernels: `a[2]` names a hart and `a[3]` is 1 to make a kernel thread pinned to it (1: made; 0: refused, the hart is offline or going) or 0
+        // to end that thread. No lock held: the thread's end is waited for)
+        380 => pin_probe(a),
+        _ => view_counter(objs, a).unwrap_or_else(|| stat_value(objs, p, a)),
     };
     Ok((Some(v), None))
 }
@@ -1176,7 +1069,7 @@ fn obj_hold_stat() -> u64 {
     v
 }
 
-/// `debug_stat` 316 and 317 (KSC2, K6), answered through `lock_stat_call`: of the hart whose index is `a[2]` (`u64::MAX` for a hart that was not started), since boot, in every build: 316 the attention kicks
+/// `debug_stat` 316 and 317 (KSC2, K6): of the hart whose index is `a[2]` (`u64::MAX` for a hart that was not started), since boot, in every build: 316 the attention kicks
 /// sent to it (a kill, stop or suspend of the process it was running), 317 the traps from user mode on it that found the running process's attention word moved since
 /// its last return to user mode, so took the full path (a thread's first entry, which has seen nothing, is not one). The suite's
 /// `killing_one_process_leaves_other_harts_quiet` reads both.
@@ -1249,12 +1142,9 @@ fn pause_stat(a: [u64; 6]) -> u64 {
 
 /// `debug_stat`'s counters (the handle was checked).
 #[inline(never)]
-fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
-    let Some(p) = s.procs.get(&me) else {
-        return 0;
-    };
+fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
     // 145: where wired source `a2` is delivered, as (interrupt file << 16) | identity, or all ones without a Live route (IOMMU5: the
-    // suite aims a device's message at an identity the kernel gave an object, to see that it is refused). Read under this lock.
+    // suite aims a device's message at an identity the kernel gave an object, to see that it is refused). The route table's own lock.
     if a[1] == 145 {
         let at = u32::try_from(a[2]).ok().and_then(crate::aia::route_of);
         return at.unwrap_or(u64::MAX);
@@ -1262,7 +1152,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // 148 (IOMMU7): where the vector of the caller's interrupt handle `a2` sends its notices (the fenced entry's target), as
     // (interrupt file << 16) | identity, or all ones for anything else
     if a[1] == 148 {
-        let at = crate::iommu::vector_route(&s.shared.reg, &*p.handles, a[2]);
+        let at = crate::iommu::vector_route(objs, p.handles, a[2]);
         return at.unwrap_or(u64::MAX);
     }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
@@ -1297,7 +1187,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // (`ObjectTable::sweep_epoch`), so a test can say how many sweeps a stretch of teardowns ran
     if a[1] == 231 {
         #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
-        return s.reg.sweep_epoch();
+        return objs.sweep_epoch();
         #[cfg(all(feature = "release", not(feature = "release-suite")))]
         return 0;
     }
@@ -1305,8 +1195,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
         return v;
     }
     // 232 (T254): the frames of kernel stacks and page tables the jobs pay for in kernel bytes (`Jobs::kernel_frames`, the ledger's L6), so a
-    // test that weighs the kernel heap against what a job was charged in kernel bytes can take out what is frames, not heap. Memory locks after
-    // the object lock, as every call takes them.
+    // test that weighs the kernel heap against what a job was charged in kernel bytes can take out what is frames, not heap.
     if a[1] == 232 {
         return kmem::jobs().jobs().kernel_frames();
     }
@@ -1320,18 +1209,14 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
         _ => {}
     }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
-    // finished, for a test that failed; the user state is the one this closure holds (`dump_state` opening it again would be two live `&mut`, T239)
+    // finished, for a test that failed
     if a[1] == 132 {
         #[cfg(debug_assertions)]
         {
             thread::dump_sched();
-            super::dump_state(s);
+            super::dump_state();
         }
         return 0;
-    }
-    // 120 to 124: the backstops (PL8), read from the state this closure holds (`wake_stat` would open it again: two live `&mut UserState`, KT14)
-    if let Some(v) = backstop_stat(s, a[1]) {
-        return v;
     }
     thread::wake_stat(a[1])
 }
@@ -1339,7 +1224,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
 /// `debug_stat` 200 to 208 (KT9, the allocation-failure kernel): `None` for any other selector.
 #[cfg(feature = "fault-alloc")]
 #[inline(never)]
-fn fault_alloc_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
+fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
     match a[1] {
         // KT9 (guest half): 200 arms the calling thread (`a2` = N), 201 disarms and says whether the failure was injected, 202 counts
         200 => {
@@ -1362,11 +1247,11 @@ fn fault_alloc_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
         205 => {
             // (a pass already running began before what the caller just dropped: it is finished first, then a whole-graph sweep runs from every root, T265;
             // OSP6: the in-flight collector does not reclaim a leaked reference, which only a sweep from the roots sees)
-            super::collector::sweep_whole(s);
+            super::collector::sweep_whole();
             return Some(0);
         }
         // 206: the registry's live objects
-        206 => return Some(s.objs().live() as u64),
+        206 => return Some(objs.live() as u64),
         // 204: the VMOs that exist, so a sweep can check a scenario leaves none behind
         204 => return Some(crate::vmofam::vmo_count()),
         _ => {}
@@ -1374,22 +1259,10 @@ fn fault_alloc_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
     None
 }
 
-/// `debug_stat` 164 (IOMMU12, test builds only): the physical address of the page the caller has mapped at user address `a2`, or all ones.
-/// The suite needs it to aim a device or a pattern check at a frame now that no call tells a physical address (IOMMU-SPEC 4.8); it is
-/// behind the debug resource with INSPECT like 100 and 104, which already say where RAM and the kernel are, and a release kernel answers
-/// all ones. The space is read under its own lock, outside the big lock, as the fault path does (AS1).
-fn debug_phys_of(a: [u64; 6]) -> Reply {
-    let aspace = locked_state(|s| -> Result<_, ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        ipc::debug_of(&s.shared.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
-            .map_err(|e| (e, None, None))?;
-        Ok(p.aspace.clone())
-    })?;
-    Ok((Some(phys_in(&aspace, a)), None))
-}
-
-/// `debug_stat` 164 over the caller's own space (the view path's, ORG4: no lock but the space's own; a frame of its own, KT13).
+/// `debug_stat` 164 (IOMMU12, test builds only): the physical address of the page the caller has mapped at user address `a[2]`, or all ones. The suite needs it
+/// to aim a device or a pattern check at a frame now that no call tells a physical address (IOMMU-SPEC 4.8); it is behind the debug resource with INSPECT like
+/// 100 and 104, which already say where RAM and the kernel are, and a release kernel answers all ones. No lock but the space's own, as the fault path (AS1;
+/// ORG4). A frame of its own (KT13).
 #[inline(never)]
 fn phys_in(aspace: &alloc::sync::Arc<klock::aslock::AsCell>, a: [u64; 6]) -> u64 {
     // (a release kernel has no translate path here at all: the code below is not compiled into it, so the answer cannot depend on a
@@ -2594,7 +2467,6 @@ fn direct_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::CallCx>) -> O
 #[inline(never)]
 fn direct_call_legacy(n: usize, a: [u64; 6]) -> Option<Reply> {
     let r: Reply = match n {
-        nr::DEBUG_STAT => debug_stat_call(a),
         nr::FUTEX_WAIT => futex_wait(a),
         nr::FUTEX_LOCK_PI => futex_lock_pi(a),
         nr::FUTEX_UNLOCK_PI => futex_unlock_pi(a),
@@ -2774,11 +2646,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         nr::THREAD_SET_SCHED | nr::JOB_SET_SCHED | nr::JOB_KILL => true,
         // (OLF4: the exception channels and the decision about an exception)
         nr::PROCESS_EXCEPTION_CHANNEL | nr::JOB_EXCEPTION_CHANNEL | nr::EXCEPTION_RESUME => true,
-        // (`debug_stat`: the handle check and the selectors that are atomics, the registry's, the collector's, the lock census's; the others keep their owners'
-        // sections)
-        nr::DEBUG_STAT => {
-            matches!(a[1], 164 | 216..=218 | 300 | 310..=318 | 320..=334 | 347..=353 | 366 | 367 | 375..=379)
-        }
+        // (ODL1: `debug_stat`, every selector: each reads atomics or takes the locks of what it looks at)
+        nr::DEBUG_STAT => true,
         // (a LARGE VMO is `syscall_special`'s, over the call's context: `mem_route`, OMM3)
         nr::VMO_CREATE => a[2] & abi::vmo_flags::LARGE == 0,
         // (OMM3, X2: the two memory calls that take the object calls' route)
@@ -2925,11 +2794,6 @@ pub(super) fn dispatch_free(
     a: [u64; 6],
     lent: &mut Option<(u64, u64)>,
 ) -> Reply {
-    // (the negative control of `registry_calls_take_no_global_lock`: one converted call takes the object lock again)
-    #[cfg(feature = "fault-registry-section")]
-    if n == nr::OBJECT_SIGNALS {
-        crate::bkl::section(|| ());
-    }
     let mut staged = stage_in(n, a);
     loop {
         let mut deferred = None;

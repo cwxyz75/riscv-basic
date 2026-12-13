@@ -1471,7 +1471,7 @@ pub fn top_up_headroom() {
 /// The frame allocator and the job ledger exist (`kmem::init`): the heap's first headroom is charged and from here every allocation is a slab
 /// object or a run; the early-boot arena serves no more.
 pub fn init_frames() {
-    crate::bkl::section(|| {
+    crate::irq::off(|| {
         rebalance(true); // (the slabs' first frames are paid for)
         READY.store(true, Ordering::Release);
     });

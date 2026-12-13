@@ -70,8 +70,8 @@ pub struct PhysWord(pub u64);
 impl kcore::pifutex::Word for PhysWord {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: crate::kmem::direct_base() + pa: pa is a physical address inside RAM, which the direct map covers
     fn load(&self) -> u64 {
-        // SAFETY: `self.0` is the physical address of a resident, 8-aligned user word that the caller keeps from going (the big kernel lock and
-        // the address-space lock were held when it was resolved, and the caller holds the big lock still); the direct map covers it.
+        // SAFETY: `self.0` is the physical address of a resident, 8-aligned user word that the caller keeps from going (it holds the address-space lock
+        // of the space the word was resolved in, or an equal hold of the page, for as long as this value lives); the direct map covers it.
         unsafe {
             core::sync::atomic::AtomicU64::from_ptr(
                 (crate::kmem::direct_base() + self.0) as *mut u64,

@@ -24,7 +24,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   change itself made goes back to the change.
 - `Allowed by` is one of `exception 1` to `exception 4` (SCHED-SMP-SPEC (e): 1 a per-hart cache's refill or drain from a shared pool, 2 a background thread's
   own state, 3 a lock per hardware unit, 4 an administrative call), an OD number, or `to go: <item>` for a take that a planned ticket removes. Every
-  row has one; an empty cell fails the check. The `to go` rows are the work: `OBJ0` (`to go: OD326`, until the fix plan names its tickets),
+  row has one; an empty cell fails the check. The `to go` rows are the work:
   `VMOSTORE` (`OMM4`), `HEAP`, `PALLOC` (the heap's takes only), `KSTACK` and `ENTROPY` (`MLK4`); `TT` is kept only for the paths that insert or remove a thread's record (`OD315 (8)`, TTB1); `AIA` and
   `IOMMU` on paths that are not a route change or an I/O domain's own call are `to go: OD326`, as the fix plan names them (LA4's record).
 - The rows' class and path are the census's: a class in upper case, a path as the kernel prints it (`DEBUG_WRITE`, `timer_interrupt`, `SYSCALL_n` for a
@@ -33,8 +33,8 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   (which refills), or by a hart that has no cache yet (boot). The census counts the growth's takes and the boot's in `takes`, not in `refill`, because
   `klock::slotpool` raises the refill flag around the cache's own refill and drain alone, so these rows say what they are rather than hide in the unchecked column.
 - **`OD328` rows** are the takes of the boot path (one hart, before any user code, not a path a program's steady-state work reaches), of the self-tests' own
-  kernel threads (`other_kernel_thread`) and of the kernel test's `path_200` and `path_201`. `OBJ0` is deleted, not narrowed, so even its boot
-  takes are `to go`.
+  kernel threads (`other_kernel_thread`) and of the kernel test's `path_200` and `path_201`. `OBJ0` is deleted, not narrowed: since ODL1
+  it has no row at all, and its Sites row is 0.
 - **The classes covered**: `OBJ0`, `COLLECTOR`, `AIA`, `VMOSTORE`, `TT` (one instance per shard of the thread table since TTB1), `KSTACK`, `IOMMU`, `SLOTGROW`, `FRAME`, `HEAP`,
   `PALLOC`, `ENTROPY`, `UART`, `SLOTLIST`. The per-instance classes (`HT`, `THREAD` (per thread, TTB3), `PI` (per thread, TTB2, OD352: a node and a lock in the thread's record, an edge under two of them, ascending), `OBJ`, `PORTQ`, `TIMERQ`, `AS`, `FUTEX`, `VMO`, `RQ`, and `JOB`, one per job record since LGS3, OD342) are in the
   census and not here. `JOBS`, the one ledger lock, was deleted by LGS3 (OD342) with its 92 rows and its Sites row: a charge or credit is the ledger's
@@ -119,15 +119,15 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
   tests at one, two and four harts) after LA1; its census artifacts, summed with `merge`, gave the pairs below.
 - **The stall report takes no `OBJ0`** (obj0-lifecycle's epic gate, run 49050913462: `OBJ0` on `idle`, 4 takes, two reports of two sections each, in every job whose boot was silent for 30 s): `user::report_stall` and `user::report_processes` read the registry and the process table inside an epoch read section (`report_read`). No row changes; the `OBJ0` Sites row fell from 87 to 85.
+- **No path takes `OBJ0` since ODL1** (obj0-delete): the last takers (boot's loader and `init_state`, the kernel threads' object calls, the kernel-mode trap, the
+  reschedule's release and reacquire, `debug_stat`'s legacy selectors, the test builds' timer probes, the two fault controls that put a call back under it) are
+  gone with the lock itself. The rows `OBJ0` on `DEBUG_STAT`, `boot`, `other_kernel_thread` and `timer_interrupt` are removed and the Sites row went from 83 to 0.
+  The class stays in the order until ODL2.
 
 ## Allowed takes
 
 | Class | Path | Allowed by |
 |---|---|---|
-| OBJ0 | `DEBUG_STAT` | to go: ODL1 |
-| OBJ0 | `boot` | to go: OD326 |
-| OBJ0 | `other_kernel_thread` | to go: OD326 |
-| OBJ0 | `timer_interrupt` | to go: ODL1 |
 | COLLECTOR | `CHANNEL_CREATE` | exception 2 |
 | COLLECTOR | `EVENT_CREATE` | exception 2 |
 | COLLECTOR | `INTERRUPT_CREATE` | exception 2 |
@@ -246,7 +246,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 
 | Class | Entry points | Sites |
 |---|---|---|
-| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 83 |
+| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `in_process`, `in_process_mem`, `in_process_mem_no_table` | 0 |
 | COLLECTOR | `COLLECTOR.lock@kernel/src/user/collector.rs` | 6 |
 | AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 15 |
 | VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 7 |

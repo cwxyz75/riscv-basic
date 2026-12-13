@@ -181,10 +181,6 @@ pub fn finish(pid: u64, tid: Tid) -> i32 {
 /// last thread, by `finish`, or by the teardown worker (a process that never ran); it first switches to the kernel page table, whose upper half
 /// every process shares.
 pub(crate) fn teardown(pid: u64) -> i32 {
-    debug_assert!(
-        !crate::bkl::holds(),
-        "a teardown takes no object lock and is not entered with it"
-    );
     // Back to the kernel's own page table before the process's root is freed.
     kmem::use_kernel_table();
     let Some(process) = teardown_take(pid) else {
@@ -848,11 +844,6 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
     // (T335 slice E, OD285: a thread that ends, killed or not, syncs the copies it logged on its way out, so that no other space keeps a translation
     // of what it replaced: nobody else can take its entries. COW1's second clause)
     super::calls::cow_sync();
-    // (OLF3: the thread's end takes no `OBJ0` and is entered with none: a path that left a section open would end the thread inside it)
-    debug_assert!(
-        !crate::bkl::holds(),
-        "a thread ends with no object lock held"
-    );
     let me = super::call::with_section(|s| leave_record(s, code, whole));
     match me {
         Some((pid, _, alive, first)) if alive > 0 => {
@@ -1036,17 +1027,10 @@ pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
 
 /// The exit code the calling thread's process was told to die with (`process_kill`), if any.
 ///
-/// Read with **no lock** (ORG4): the end word of the process's address-space cell, which the kill sets before it raises the attention word. A caller with
-/// the object lock open sees the same figure as `killed_in`.
+/// Read with **no lock** (ORG4): the end word of the process's address-space cell, which the kill sets before it raises the attention word.
 pub(super) fn killed_now() -> Option<i32> {
-    let Some(pid) = own_pid() else {
-        // (a thread that has not been back to user mode has no binding to read: one that holds the object lock asks the thread table, as before)
-        return if !irq::enabled() && crate::bkl::held() {
-            with_state(|s| killed_in(s))
-        } else {
-            None
-        };
-    };
+    // (a thread that has not been back to user mode has no binding to read: it has no kill to see)
+    let pid = own_pid()?;
     let was = irq::save_and_disable();
     let code = {
         let pin = klock::kdomain::pin();
@@ -1055,12 +1039,6 @@ pub(super) fn killed_now() -> Option<i32> {
     };
     irq::restore(was);
     code
-}
-
-/// `killed_now` for a caller that has the state open already.
-pub(super) fn killed_in(s: &UserState) -> Option<i32> {
-    let pid = s.pid_of(thread::current())?;
-    s.procs.get(&pid)?.killed()
 }
 
 /// Where a stopped process stops, a suspended thread stops (`thread_suspend`, EX1) and a killed one dies: the calling thread's return to user
@@ -1194,10 +1172,6 @@ pub(crate) fn suspend_blocks() {
             leave_held(p);
             return;
         }
-        debug_assert!(
-            !crate::bkl::holds(),
-            "a thread stops holding the object lock"
-        );
         SUSPEND_BLOCKS_FLAGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if !stop_in_call(p) {
             return;
@@ -1235,36 +1209,22 @@ fn leave_held(p: &ksys::part::UserPart) {
 #[inline(never)]
 fn stop_in_call(p: &ksys::part::UserPart) -> bool {
     irq::off(|| {
-        // (with interrupts off the thread is neither switched nor moved: the hart's count of object-lock takes is this code's alone)
-        let takes0 = crate::percpu::this()
-            .bkl_takes
-            .load(core::sync::atomic::Ordering::Relaxed);
-        let held = {
-            // (SUSPENDED rises inside the thread's own hold, as `ksys::part_suspend`'s does: the word and the state change as one)
-            let mut g = p.lock();
-            let obj = g.obj;
-            match g.suspend_mut() {
-                Some(s) => {
-                    if s.blocks() {
-                        if let Some(obj) = obj {
-                            let _ = super::wake::with_irq_view(|v| {
-                                ipc::hot::thread_set_suspended(v, obj, true)
-                            });
-                        }
+        // (SUSPENDED rises inside the thread's own hold, as `ksys::part_suspend`'s does: the word and the state change as one)
+        let mut g = p.lock();
+        let obj = g.obj;
+        match g.suspend_mut() {
+            Some(s) => {
+                if s.blocks() {
+                    if let Some(obj) = obj {
+                        let _ = super::wake::with_irq_view(|v| {
+                            ipc::hot::thread_set_suspended(v, obj, true)
+                        });
                     }
-                    s.may_block()
                 }
-                None => false,
+                s.may_block()
             }
-        };
-        SUSPEND_BLOCKS_OBJ0.fetch_add(
-            crate::percpu::this()
-                .bkl_takes
-                .load(core::sync::atomic::Ordering::Relaxed)
-                .saturating_sub(takes0),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        held
+            None => false,
+        }
     })
 }
 

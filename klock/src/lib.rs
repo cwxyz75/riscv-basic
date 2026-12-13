@@ -389,6 +389,11 @@ impl Held {
             .any(|&(c, _)| c == a || c == b)
     }
 
+    /// Would taking `class` (instance 0) now break the order (a held class has a higher number, or it is held already)?
+    pub fn violates(&self, class: Class) -> bool {
+        self.check(class, 0).is_err()
+    }
+
     /// Would taking `(class, instance)` now be legal? Legal when nothing is held, or the new class is greater than
     /// the top's, or the classes are equal and the table allows two and the instance is greater, or the class is
     /// reentrant and the hart already holds it (a recursive take: it is not pushed again).

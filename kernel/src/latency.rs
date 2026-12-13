@@ -1,17 +1,14 @@
 //! The latency trace (slice B, SCHED-SMP-SPEC 3.12 and 6.1, task 2): with the `latency-trace` feature the kernel
-//! records, per hart, the **longest interrupts-off span and where it began**, and, per syscall number, how long the
-//! big kernel lock was held and how long a take waited for it. Without the feature every function here is empty and
-//! inlined away, so the hot paths (`bkl::section`, `bkl::lock`) cost nothing.
+//! records, per hart, the **longest interrupts-off span and where it began**, and, per syscall number, the calls and their time. Without the feature
+//! every function here is empty and inlined away, so the hot paths cost nothing. (The big kernel lock's holds and waits, which it also recorded,
+//! have been none since ODL1; its columns read 0.)
 //!
 //! Per syscall the trace also keeps the **total time** from the call's entry to its return (`SYS_TOTAL`, KSC1, T252's M1), measured inside `syscall()`
-//! (the trap's entry section and its exit tail are outside it, and outside the attribution). A call that blocks counts the time it slept. The big-lock
-//! wait and hold of the sections the call makes are attributed to it up to the call's end, **including the sections after a switch**: the call number goes
-//! with the thread when it is switched out (`park_call`, after the section that ends in the switch is booked) and is restored when it is switched back in, on
-//! whichever hart that is (`resume_call`), so for a call that blocks `(WAIT_TOTAL + HOLD_TOTAL) / SYS_TOTAL` is exact (SFU2; before it, nothing restored the
-//! attribution and the sections after the wake went to slot 0, so the share was a lower bound, which T70's trigger was read against). The sections that are no
-//! call's (a trap that is not a syscall, a kernel thread's) are booked to slot 0. The accounting itself is `kcore::latrace`, tested on the host.
+//! (the trap's entry section and its exit tail are outside it, and outside the attribution). A call that blocks counts the time it slept. The call
+//! number goes with the thread when it is switched out (`park_call`) and is restored when it is switched back in, on whichever hart that is
+//! (`resume_call`, SFU2). The accounting itself is `kcore::latrace`, tested on the host.
 //!
-//! Interrupts-off spans are measured at `bkl::section` (the kernel's critical section, by far the common way) and
+//! Interrupts-off spans are measured at `irq::off` (the kernel's critical section) and
 //! around every trap; the site is the caller's `Location`. The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
 
 #![allow(dead_code)]
@@ -35,8 +32,7 @@ mod on {
         Table::new(AtomicPtr::new(core::ptr::null_mut()), || {
             AtomicPtr::new(core::ptr::null_mut())
         });
-    /// When the hart's current BKL hold began (0: not holding), and the syscall it is serving (0: none).
-    static ACQUIRED: Table<AtomicU64> = Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+    /// The syscall the hart is serving (0: none).
     static CURRENT: Table<AtomicU32> = Table::new(AtomicU32::new(0), || AtomicU32::new(0));
 
     /// Size the per-hart tables (OD279).
@@ -44,7 +40,6 @@ mod on {
         OFF_MAX.init(harts);
         OFF_START.init(harts);
         OFF_SITE.init(harts);
-        ACQUIRED.init(harts);
         CURRENT.init(harts);
     }
     /// The per-syscall tables: holds and waits of the big lock, calls that returned and the time they took from entry to return (KSC1); `kcore::latrace`.
@@ -143,23 +138,6 @@ mod on {
         TRACE.end(current(), n, began, crate::timer::now());
     }
 
-    /// A take of the big lock finished: it waited `waited` cycles; the hold begins now.
-    pub fn bkl_acquired(waited: u64) {
-        TRACE.acquired(current(), waited);
-        ACQUIRED.get(hart()).store(crate::timer::now(), Relaxed);
-    }
-
-    /// The outermost release: record the hold against the syscall being served.
-    pub fn bkl_released() {
-        let t0 = ACQUIRED.get(hart()).swap(0, Relaxed);
-        if t0 == 0 {
-            return;
-        }
-        let held = crate::timer::now().saturating_sub(t0);
-        TRACE.released(current(), held);
-        // (the attribution stays until `syscall_end`: the sections after this one are the call's too)
-    }
-
     /// The longest interrupts-off span of any hart since the last `reset`: cycles and where it began.
     pub fn irq_off_max() -> (u64, Option<&'static Location<'static>>) {
         let mut best = (0, None);
@@ -216,31 +194,14 @@ mod on {
         }
     }
 
-    /// The same figures as `##BENCH` lines for the benchmark harness (SCHED-SMP-SPEC 6.1: `irq_off_max`, `bkl_profile`): the
-    /// interrupts-off maximum, the longest BKL hold of any syscall, and the maximum hold and wait of the ten worst.
+    /// The interrupts-off maximum as a `##BENCH` line for the benchmark harness (SCHED-SMP-SPEC 6.1: `irq_off_max`).
     #[inline(never)]
-    fn bench_lines(irq_off: u64, worst: &[(u64, usize)]) {
+    fn bench_lines(irq_off: u64) {
         use core::fmt::Write;
-        let mut out = crate::console::Console;
-        let _ = writeln!(out, "##BENCH irq_off_max {} ns", irq_off * 100);
-        if let Some((v, _)) = worst.first() {
-            let _ = writeln!(out, "##BENCH bkl_hold_max {} ns", v * 100);
-        }
-        for (v, n) in worst.iter().take(10) {
-            bench_sys_lines(*v, *n);
-        }
-    }
-
-    /// One syscall's two `##BENCH` lines (a frame of its own: KT13).
-    #[inline(never)]
-    fn bench_sys_lines(hold_max: u64, n: usize) {
-        use core::fmt::Write;
-        let mut out = crate::console::Console;
-        let _ = writeln!(out, "##BENCH bkl_hold_max_sys{n} {} ns", hold_max * 100);
         let _ = writeln!(
-            out,
-            "##BENCH bkl_wait_max_sys{n} {} ns",
-            TRACE.figures(n).wait_max * 100
+            crate::console::Console,
+            "##BENCH irq_off_max {} ns",
+            irq_off * 100
         );
     }
 
@@ -285,7 +246,7 @@ mod on {
             .filter(|(v, _)| *v > 0)
             .collect();
         worst.sort_unstable_by(|a, b| b.cmp(a));
-        bench_lines(m, &worst);
+        bench_lines(m);
         for (_, n) in worst.into_iter().take(10) {
             syscall_line(n);
         }
@@ -326,10 +287,6 @@ mod off {
     }
     #[inline(always)]
     pub fn syscall_end(_n: usize, _began: u64) {}
-    #[inline(always)]
-    pub fn bkl_acquired(_waited: u64) {}
-    #[inline(always)]
-    pub fn bkl_released() {}
     pub fn irq_off_max() -> (u64, Option<&'static Location<'static>>) {
         (0, None)
     }
@@ -349,9 +306,9 @@ pub use off::*;
 pub fn the_latency_trace_can_see_a_long_section() -> Result<(), alloc::string::String> {
     let len = crate::timer::cycles_from_ns(5_000_000); // 5 ms of the counter
     reset();
-    // (this hart's maximum: another hart waiting for the big lock with interrupts off can record a longer span of its
+    // (this hart's maximum: another hart waiting for a lock with interrupts off can record a longer span of its
     // own between the reset and the read, which says nothing about this section)
-    let h = crate::bkl::section(|| {
+    let h = crate::irq::off(|| {
         let start = crate::timer::now();
         while crate::timer::now() < start + len {
             core::hint::spin_loop();

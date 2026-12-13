@@ -64,7 +64,9 @@ BOOT = {
     ("kernel/src/user/waits.rs", "init_futex_buckets"),
     ("kernel/src/user/mod.rs", "report_processes"),
     ("kernel/src/user/dying.rs", "report"),
-    ("kernel/src/user/loader.rs", "start_locked"),
+    ("kernel/src/user/loader.rs", "build_and_start"),
+    ("kernel/src/user/loader.rs", "bootstrap_channel"),
+    ("kernel/src/user/loader.rs", "spawn_first"),
     ("kernel/src/user/syslib.rs", "build_lib"),
     # the user state: built once at boot by `kernel::user::fresh_state` (and by the host tests)
     ("ksys/src/state.rs", "with_irq_slots"),
@@ -75,7 +77,7 @@ BOOT = {
     ("ksys/src/state.rs", "default"),
     # OLF1: `process_start` whole in one call, built only with ksys's `host` feature (the host tests; the kernel runs the sections itself)
     ("ksys/src/thread.rs", "process_start_sections"),
-    # a process record put in the table by the boot loader (`kernel::user::loader::start_locked`) and by the host tests
+    # a process record put in the table by the boot loader (`kernel::user::loader::spawn_first`) and by the host tests
     ("ksys/src/proc.rs", "put_process"),
     # kcore: the device tree, the ELF images and the IOMMU tables are read by boot code only; the audits are the tests' invariant checks
     ("kcore/src/aiatree.rs", "discover_with"),
@@ -96,7 +98,7 @@ BOOT = {
     ("kcore/src/frame.rs", "with_ranges"),
     ("kcore/src/elf.rs", "parse"),
     ("kcore/src/elf.rs", "check_relocations"),
-    # the ABI note (AC1b): read by the loader's `start_locked` (boot) and by user code's `rt::spawn`, never on a thread's or an interrupt's kernel stack
+    # the ABI note (AC1b): read by the loader's `build_and_start` (boot) and by user code's `rt::spawn`, never on a thread's or an interrupt's kernel stack
     ("kcore/src/elf.rs", "phdr_table"),
     ("kcore/src/elf.rs", "one_note"),
     ("kcore/src/iodomain.rs", "new"),

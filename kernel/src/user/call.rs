@@ -292,6 +292,13 @@ pub(super) fn call_end(mut cx: CallCx) {
     };
     if let Some(reg) = registry() {
         settle(reg, &mut sec);
+        // (`wait-audit`: at the end of every call, no registered observer has a true predicate)
+        #[cfg(feature = "wait-audit")]
+        #[allow(clippy::panic)]
+        // INVARIANT: a debug feature (wait-audit): a wait with no observer is a defect
+        if let Err(e) = ipc::Kobjs::new(reg, &mut sec).obs_audit_waiting() {
+            panic!("wait-audit: {e}");
+        }
     }
     if crate::ledger::PRESSURE.moved() {
         super::collector::kick();

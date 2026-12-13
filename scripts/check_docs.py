@@ -791,7 +791,7 @@ NOFAIL = {
     "kernel/src/user/collector.rs": (1, "the scheduler's: the wakes a unit's answer collected, made after the collector's lock is let go (a wake cannot be refused, as `wake.rs`'s)"),
     "kernel/src/user/hot.rs": (2, "the scheduler's: the wakes a hot call's answer collected and the owed records' wakes, made after its locks (a wake cannot be refused, as `wake.rs`'s), and the same wakes of `finish_without_cx` (a call that could get no section while its process is killed: the destructions it begins wake what observes them)"),
     "kernel/src/thread.rs": (2, "the scheduler's spawn tail and the kernel thread registration"),
-    "kernel/src/user/wake.rs": (5, "the scheduler's: the wakes of an interrupt's answer (OSP5 item 4: made on the next way out of bkl, a wake cannot be refused), the wakes of a section's answer and of a kill (a wake cannot be refused), the end of the port bindings made through a removed handle, (ORG4: the top-up of the answer a hart gives back is gone: a section's answer holds its own room); and the owed records of the section's own answer, woken at its end"),
+    "kernel/src/user/wake.rs": (2, "the scheduler's: the wakes of a list of threads (a wake cannot be refused), and the owed records of a section's own answer, woken at its end"),
 }
 
 

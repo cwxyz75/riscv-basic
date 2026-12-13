@@ -397,13 +397,10 @@ times off, and one build's instruction counts under another QEMU 70% above `benc
 real-time probe's lateness, printed by the kernel's scheduler test.
 
 **The latency trace.** `make os-latency` (soak) builds the kernel with the `latency-trace` feature, runs the suite at
-four harts and prints the longest interrupts-off span of any hart with where it began, and per syscall the big kernel
-lock's hold and wait. The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported. The run also
-prints them as `##BENCH irq_off_max`, `bkl_hold_max` and, for the ten worst syscalls, `bkl_hold_max_sys<N>` and
-`bkl_wait_max_sys<N>`, and compares the first two with `bench/latency.tsv` (`bench_compare.py`). Per syscall the `latency:` line's wait and hold of
-the big lock are booked to the call, **sections after a switch included** (the call number goes with the thread when it is switched out and comes back when it is
-switched in, SFU2; `kcore::latrace`, with a host test), so `(wait total + hold total) / total time` of a call that blocks is exact, not the lower bound it was
-(KSC1). `make lint-target` (the `build` job) lints this feature's code (`cargo clippy --features latency-trace`) on every pull request.
+four harts and prints the longest interrupts-off span of any hart with where it began, and per syscall the calls and their total time (its columns for the big
+kernel lock's hold and wait read 0: no path takes it since ODL1). The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported. The run also
+prints `##BENCH irq_off_max` and compares it with `bench/latency.tsv` (`bench_compare.py`).
+`make lint-target` (the `build` job) lints this feature's code (`cargo clippy --features latency-trace`) on every pull request.
 
 **Schedule perturbation.** `make os-chaos` (overnight) boots the kernel-only shard on the `chaos` kernel, one boot per
 seed in `CHAOS_SEEDS` and per hart count, with delays at lock, IPI, switch and user-return points. A failing seed is

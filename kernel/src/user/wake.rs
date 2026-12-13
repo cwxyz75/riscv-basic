@@ -6,8 +6,7 @@ use super::*;
 /// 2026-12-06 (e)): **no `OBJ0` and no user state**. The owner is read from the source's word with no lock (`kcore::irqown`), and the claim, the flag and
 /// the settle are one take of the interrupt object's own `OBJ` (its bindings' ports under their `PORTQ`), through a view over the registry's shared part in
 /// an epoch read section, collecting into this hart's interrupt answer (made at boot with a fixed room: nothing is allocated, X8). The wakes are made
-/// after the locks: at once when the caller holds no object lock, else at the end of its section (`deliver_wakes`, K4). (The trap paths call it with no
-/// object lock: `aia::deliver` looks at its route table under the table's own lock, OSP7.)
+/// after the locks, here (K4; `aia::deliver` looks at its route table under the table's own lock, OSP7).
 pub fn irq_fired(irq: u32) -> bool {
     let (Some(owners), Some(shared), Some(timers)) =
         (irq_owners(), obj_shared(), super::hot::hot_timers())
@@ -29,9 +28,7 @@ pub fn irq_fired(irq: u32) -> bool {
         ipc::interrupt_fire_owner(&mut v, owners, irq)
     };
     drop(me.irq_ans.put(ans));
-    if !crate::bkl::holds() {
-        deliver_irq_wakes();
-    }
+    deliver_irq_wakes();
     fired
 }
 
@@ -57,8 +54,7 @@ pub(crate) fn port_priority_changed(
 }
 
 /// `f` over a view of the object slots with this hart's interrupt answer, in an epoch read section, with no object lock (OSP7: the timer tick's raise, as
-/// `irq_fired`'s claim). Interrupts off (a trap's context: nothing re-enters while the answer is out). The wakes `f` collected are made after it, at once
-/// when the caller holds no object lock, else at the end of its section. `None` (and `f` not run) before the user state exists.
+/// `irq_fired`'s claim). Interrupts off (a trap's context: nothing re-enters while the answer is out). The wakes `f` collected are made after it. `None` (and `f` not run) before the user state exists.
 pub(crate) fn with_irq_view<R>(
     f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>) -> R,
 ) -> Option<R> {
@@ -76,23 +72,8 @@ pub(crate) fn with_irq_view<R>(
         f(&mut v)
     };
     drop(me.irq_ans.put(ans));
-    if !crate::bkl::holds() {
-        deliver_irq_wakes();
-    }
+    deliver_irq_wakes();
     Some(r)
-}
-
-/// Has this hart's interrupt answer wakes to make (interrupts off)?
-fn irq_wakes_pending() -> bool {
-    let me = crate::percpu::this();
-    match me.irq_ans.take() {
-        Some(a) => {
-            let pending = !a.is_empty();
-            drop(me.irq_ans.put(a));
-            pending
-        }
-        None => false,
-    }
 }
 
 /// Make the wakes this hart's interrupt answer collected (interrupts off, no object lock held, K4), and empty it: the threads as one batch, then the
@@ -116,143 +97,21 @@ fn deliver_irq_wakes() {
     drop(me.irq_ans.put(ans));
 }
 
-/// The end of the outermost critical section (called by `bkl::unlock` with the object lock still held; W-SPEC amendment of 2026-12-04, items 2 and 5; WOB2):
-/// what the section's mutations left for the waiters is **taken**, to be woken after the lock is let go (`deliver_wakes`).
-/// * the room of the answer this hart's last section took goes back to the registry;
-/// * a memory-pressure level that moved wakes the collector, which brings the pressure objects to it (T320, ORG3: the collector's unit, not this section);
-/// * the bindings made through the handles the section removed end (L21c: each port that lost one is settled);
-/// * the registry's answer (the thread ids whose observers' predicate a mutation made true, in the section that did it) is taken into this hart's cell.
-///
-/// Returns whether threads are to be woken. Interrupts are off; allocates nothing (KT9). No wake is decided here and none is looked for: the log that was
-/// committed at this point is gone.
-pub(crate) fn call_end() -> bool {
-    if !super::USER_READY.load(Ordering::Acquire) {
-        return false;
-    }
-    let me = crate::percpu::this();
-    let mut owed = false;
-    let mut kick = false;
-    with_state(|s| {
-        let UserState { shared, sec, .. } = s;
-        let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, sec);
-        if let Some(spent) = me.wakes.with(|c| c.take()) {
-            // (the answer a hart held while threads were admitted elsewhere is short of their room: its top-up is an ordinary allocation (class R: more than a
-            // frame at a thousand threads, which class N may not ask for) and may be refused, in which case the spare is kept short and the audit counts it)
-            objs.recycle_notify(spent);
-        }
-        // (T320, ORG3) the pressure objects follow the level in the collector's own unit: a call's end that sees the level move only kicks it. No lock of the
-        // ledger or the frames is taken: the level is one atomic word.
-        let cell = &crate::ledger::PRESSURE;
-        if cell.level() != cell.shown() {
-            kick = true;
-        }
-        // bindings made through a handle that was just removed end (L21c); the ports they leave are settled, so their pollers are in the answer
-        if objs.gone_pending() {
-            let gone = objs.take_gone();
-            // (the ledger lazily: the bindings' objects are taken between their credits, and OBJ comes before the ledger's gate)
-            let mut jobs = kmem::lazy_jobs();
-            crate::heap::nofail(|| ipc::end_bindings_made_through(objs, &mut jobs, &gone));
-            objs.put_gone(gone);
-        }
-        if objs.notify_pending() {
-            let n = objs.take_notify();
-            if n.threads.is_empty() {
-                objs.recycle_notify(n);
-            } else {
-                me.wakes.with(|c| *c = Some(n));
-                owed = true;
-            }
-        }
-        // (a wake that found no room in this section's answer flagged its record owed: taken here, so that no waiter is left asleep)
-        if objs.answer().owed() {
-            objs.answer().clear_owed();
-            if let Some(shared) = obj_shared() {
-                crate::heap::nofail(|| shared.take_owed(&mut |t| thread::wake_many(&[t])));
-            }
-        }
-        #[cfg(feature = "wait-audit")]
-        #[allow(clippy::panic)]
-        // INVARIANT: a debug feature (wait-audit): a wait with no observer is a defect
-        if let Err(e) = objs.obs_audit_waiting() {
-            panic!("wait-audit: {e}");
-        }
-    });
-    if kick {
-        me.wake_kick.store(true, Ordering::Relaxed);
-    }
-    if !owed {
-        me.wake_sync.store(false, Ordering::Relaxed); // (a hand-off asked for by a section that woke nobody)
-    }
-    // (OSP5 item 4: what this hart's external interrupts fired inside the section, collected into its interrupt answer, is woken with the rest)
-    owed || kick || irq_wakes_pending()
-}
-
-/// Are wakes owed by the section this hart is in (`bkl::flush_wakes`)? Called with the lock held.
-pub(crate) fn wakes_owed() -> bool {
-    if !super::USER_READY.load(Ordering::Acquire) {
-        return false;
-    }
-    with_state(|s| s.objs().notify_pending() || s.objs().gone_pending())
-        || pressure_moved()
-        || irq_wakes_pending()
-}
-
-/// Has the machine's memory-pressure level moved since the objects were last brought up to date (two loads, no lock)? (T320)
-fn pressure_moved() -> bool {
-    crate::ledger::PRESSURE.moved()
-}
-
-/// Make the wakes `call_end` took, with the object lock let go (interrupts still off): the ids are woken as one batch (every woken thread is runnable before
-/// any of them runs, T62), then the reschedule the wakes asked for is the caller's next preemption point. A `channel_call` that queued its request and blocks next
-/// asked for a direct hand-off (L24): the threads are placed on this hart.
-pub(crate) fn deliver_wakes() {
-    let me = crate::percpu::this();
-    let sync = me.wake_sync.swap(false, Ordering::Relaxed);
-    // (the answer is out of the cell while it is acted on: nothing a wake does can reach it)
-    if let Some(n) = me.wakes.with(|c| c.take()) {
-        // (the scheduler's queues: class N, a wake cannot be refused)
-        crate::heap::nofail(|| {
-            if sync {
-                n.threads.slices().for_each(thread::wake_many_sync);
-            } else {
-                n.threads.slices().for_each(thread::wake_many);
-            }
-        });
-        me.wakes.with(|c| *c = Some(n)); // (its room goes back to the registry at this hart's next section)
-    }
-    if me.wake_kick.swap(false, Ordering::Relaxed) {
-        super::collector::kick();
-    }
-    deliver_irq_wakes();
-}
-
-/// The next wake made at the end of this hart's section is a direct hand-off to this hart (L24: a `channel_call` that queued its request and blocks next).
-/// Set under the lock by the section that decided it.
+/// The next wakes this hart's section makes are a direct hand-off to this hart (L24: a `channel_call` that queued its request and blocks next). Set by the
+/// call that decided it, read and cleared where its wakes are made (`call::wake_answer`).
 pub(super) fn ask_sync_wake() {
     crate::percpu::this()
         .wake_sync
         .store(true, Ordering::Relaxed);
 }
 
-/// Wake the threads `tids`, with no object lock held: a caller that holds it (a page fault's handling) lets it go for the wakes and takes it again
-/// (`bkl::released`; its sections' ends made their own wakes already). One batch, then the reschedule the wakes asked for, made after the class-N scope of the wakes
-/// (T324: a woken thread that preempts this one does so after the wakes, not inside them).
+/// Wake the threads `tids`, with no lock held. One batch, then the reschedule the wakes asked for, made after the class-N scope of the wakes (T324: a woken
+/// thread that preempts this one does so after the wakes, not inside them).
 pub(super) fn wake_ids(tids: &[Tid]) {
-    let wake = || {
-        debug_assert!(
-            !crate::bkl::holds(),
-            "a thread was woken with the object lock held (K4)"
-        );
-        irq::off(|| crate::heap::nofail(|| thread::wake_many_quiet(tids)))
-    };
-    if crate::bkl::holds() {
-        crate::bkl::released(wake);
-    } else {
-        wake();
-    }
+    irq::off(|| crate::heap::nofail(|| thread::wake_many_quiet(tids)))
 }
 
-/// `thread::wake(tid)` with no object lock held (see `wake_ids`).
+/// `thread::wake(tid)` with no lock held (see `wake_ids`).
 pub(super) fn wake_id(tid: Tid) {
     wake_ids(&[tid]);
 }
@@ -260,30 +119,14 @@ pub(super) fn wake_id(tid: Tid) {
 /// The end of a call (ORG1): pay what the call's own sections left on its **dying list** (the references of the objects it destroyed, the cleanups those
 /// objects need, `pay_dying`), then the reaps of the deaths of watched peers (a counter each, one load when none died), then the heap's safe point. No call does cleanup another call left (WOB2: the wakes of a section are made at its end).
 pub fn notify() {
-    notify_with();
-}
-
-fn notify_with() {
     // (nearly every call destroyed nothing that needs cleaning: the loads below are this thread's own list and a counter)
-    if !crate::bkl::holds() {
-        pay_dying();
-        reap_dead_peers();
-        crate::heap::service();
-        return;
-    }
-    // (a caller that holds the lock at the trap's depth (a call that goes on in the kernel): the lock is let go for the payment, as for the wakes
-    // (`wake_ids`), and taken again. Nothing here holds a borrow of the state)
-    if !thread::dying_get().is_empty() {
-        crate::bkl::released(|| {
-            pay_dying();
-            reap_dead_peers();
-        });
-    }
+    pay_dying();
+    reap_dead_peers();
     crate::heap::service();
 }
 
 /// Reap what the deaths of watched peers asked for: a job's exception channel whose user end closed (JBO2). One load of the counter when none died
-/// (`Shared::dead_peers_pending`); the swap and the look at what the owner keeps are the reaper's, under the object lock. (A pager whose request channel
+/// (`Shared::dead_peers_pending`); the swap and the look at what the owner keeps are the reaper's. (A pager whose request channel
 /// lost its reader is not reaped here since OMM1: the payer that destroyed the reader queues the memory worker's `PAGER_DEATHS`, and nothing runs on another
 /// call's tail.)
 pub(super) fn reap_dead_peers() {
@@ -333,10 +176,6 @@ pub(crate) fn publish_slice() {
 
 /// The slices paid (each a section of its own), counted on this hart (`PerHart::slices_paid`).
 fn pay_dying_in(force: bool) -> u64 {
-    debug_assert!(
-        !crate::bkl::holds(),
-        "a dying list is paid with no object lock held (ORG1)"
-    );
     // (OMM1: the deaths of watched peers the list's destructions told, reported even when nothing is left to pay: see `call::pay`)
     let mut d = thread::dying_get();
     let dead = d.take_dead_peers();
@@ -495,10 +334,9 @@ pub fn end_process(pid: u64, code: i32) {
 pub(super) fn wake_threads_of(pid: u64) {
     // (the process's own set of live threads: not a walk of every thread in the system, T191). Sixteen at a time into an array, from the thread
     // after the last one woken (found by a search of the set, not a walk from its start: KW1): no list is made, so a kill cannot be refused for want of
-    // memory (T248); what is left in class N is the wake. A caller that holds no lock has each batch in a section of its own, with a preemption point
+    // memory (T248); what is left in class N is the wake. Each batch is a section of its own, with a preemption point
     // between them (KW1, AC7: a kill of a process of thousands of threads is not one hold); a thread made meanwhile sees the kill's mark, set before.
     const BATCH: usize = 16;
-    let sliced = !crate::bkl::holds();
     let mut after = 0;
     loop {
         // (OLF1: the record found with no lock, the set read under its `PROC`; a batch copied out, and nothing is woken with a lock held)
@@ -520,8 +358,8 @@ pub(super) fn wake_threads_of(pid: u64) {
         }
         let woken: &[Tid] = batch.get(..n).unwrap_or(&[]);
         after = woken.last().copied().unwrap_or(after);
-        wake_ids(woken); // (after the section: no thread is woken with the object lock held)
-        if sliced && n == BATCH {
+        wake_ids(woken); // (after the section: no thread is woken with a lock held)
+        if n == BATCH {
             irq::window();
         }
     }
@@ -529,7 +367,7 @@ pub(super) fn wake_threads_of(pid: u64) {
 
 /// End process `pid` with `code`: the mark, and for a process that never ran its teardown, pushed to the teardown worker (OLF3: the caller does not
 /// run it, so a kill nests no teardown and costs what the mark costs); a running process's threads are woken, after every lock is let go and sliced
-/// when the caller holds none (KW1). No `OBJ0`.
+/// (KW1).
 pub(super) fn request_kill(pid: u64, code: i32) {
     if mark_killed(pid, code) {
         wake_threads_of(pid);

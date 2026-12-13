@@ -405,14 +405,11 @@ simple object (the last reference, no handles queued in it, no close watch, no o
 other last release to the full path in the same call. Since OSP7 `timer_set` on the monotonic clock is hot too (its record copied in before any lock;
 a record the full path would refuse, a CPU clock, a subject, or a timer on a CPU clock now, is the full path's, with its errors in its order).
 
-**The way in and out of every call (OSP7, OD325, INVARIANTS K6).** No call, hot or full, takes the object lock (`OBJ0`) to enter or to leave the
-kernel in the steady state: the trap entry saves the user's FP and vector state in place, and the return to user mode switches if a wake asked for
-it and reinstalls the thread's space from its own record, comparing its process's attention word, all with no object lock. A full-path call takes
-`OBJ0` for its own sections only (`bkl::section(dispatch)`, one for most calls), and its `notify` takes it only when a section left something to
-clean (a destroyed object that needs cleanup, a pager's channel destroyed or a pager waiter to wake). The object lock is taken
-on the way out only by the rare cases: a kill, stop or suspend of the caller's process (`park_while_stopped`), a register write pending for one of
-its threads, a thread's first FP or vector save, an older ASID generation. Timer expiries and device interrupts wake their waiters with no object
-lock either (the timer's or the interrupt object's own `OBJ`).
+**The way in and out of every call (OSP7, OD325, INVARIANTS K6).** No call, hot or full, takes a lock to enter or to leave the kernel in the steady
+state: the trap entry saves the user's FP and vector state in place, and the return to user mode switches if a wake asked for it and reinstalls the
+thread's space from its own record, comparing its process's attention word. No path takes the object lock (`OBJ0`), which is gone (ODL1): each call
+takes the locks of the structures it touches. Timer expiries and device interrupts wake their waiters under the timer's or the interrupt object's own
+`OBJ`.
 
 **KW1 (INVARIANTS, AC6, OD261): every call does a bounded amount of work between two preemption points, bounded by a kernel constant, not by an
 argument.** A kernel constant is a fixed limit (an `abi::limits` constant or a kernel one, such as `MAX_MSG_BYTES`, `RANGE_STEP` or `TABLE_CHUNK_PAGES`)
@@ -449,8 +446,7 @@ release paid), as in a lock-free retry; neither returns RETRY, since nothing abo
 SNAPSHOT of `vmo_create_child` or `process_clone_region`, `pager_supply`, `pager_writeback_begin`; the kernel's reclaim and swap-out) makes the change in
 one section and then visits the spaces that map the pages **one at a time**, found by the VMO's list of mappings (`kcore::mapwalk`): each step finds
 the next space under the family's lock alone (**at most `mapwalk::WALK_BUDGET` units of work**, 128: a slot passed, a link climbed, an entry looked at; a step
-that spends it answers `NotYet` with its cursor kept, and the caller lets go and passes a preemption point, or in a page fault's tail the big lock's release and
-a switch point, before it asks again: ASF1, OD290), then changes that space's mappings holding its `AS` lock alone
+that spends it answers `NotYet` with its cursor kept, and the caller lets go and passes a preemption point, or in a page fault's tail a switch point, before it asks again: ASF1, OD290), then changes that space's mappings holding its `AS` lock alone
 and shoots its harts down (bounded by its regions), with a preemption point between two spaces: `sliced(mappings, 1)`. Meanwhile the VMO is marked:
 another call that would change its pages, its family or its writeback state, and for a SNAPSHOT a write that would copy a page of the source or the
 child (a user store faults, a kernel copy is refused), waits for the walk's last section (the thread sleeps, and the store or the call is made again), lending the walker its effective priority meanwhile (OD284: the donation graph, as a PI futex's waiter; a walker of low priority is not kept off its hart by a busier thread while it holds off a better one), which
@@ -1534,10 +1530,8 @@ that was killed before it ever ran never runs user code.
 
 End the calling thread (see above). Its thread object is TERMINATED with exit code `code`.
 
-Since L20 a syscall does not hold the big lock (the object lock, class OBJ) across the call: it runs with interrupts off and takes
-interrupts only at its `irq::window()` points (T206), takes the object lock (`bkl::section`) for each section that touches shared
-state, and the other locks it needs in the order of INVARIANTS K5; syscalls on different harts serialise only on the locks they share
-(T11, closed by L20).
+A syscall holds no lock across the call: it runs with interrupts off, takes interrupts only at its `irq::window()` points (T206), and takes the
+locks it needs in the order of INVARIANTS K5; syscalls on different harts serialise only on the locks they share (T11, closed by L20).
 
 ## Sockets and ports (S3c-3)
 

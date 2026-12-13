@@ -181,7 +181,6 @@ fn hart_line(h: usize, now: u64) {
     put("resched ipis", p.resched_ipis.load(o));
     put("idle halts", p.idle_wfi.load(o));
     put("idle suspend", p.idle_suspend.load(o));
-    put("bkl takes", p.bkl_takes.load(o));
     put("\n", 0);
 }
 

@@ -329,9 +329,9 @@ impl Worker {
     }
 }
 
-/// No lock is held here (the big lock, and every lock of the hart's held set): a wake may be made. Interrupts must be off.
+/// No lock is held here (none of the hart's held set): a wake may be made. Interrupts must be off.
 pub(crate) fn lock_free_here() -> bool {
-    !crate::bkl::holds() && crate::percpu::this().held.with(|h| h.is_empty())
+    crate::percpu::this().held.with(|h| h.is_empty())
 }
 
 /// Make the wakes this hart owes (a queue made with a lock held): at a point where no lock is held, and a no-op anywhere else. One load when nothing is owed.

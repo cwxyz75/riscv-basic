@@ -22,7 +22,6 @@ use abi::Handle;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::aspace::{Access, AddressSpace};
 use kcore::elf;
@@ -61,8 +60,6 @@ fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -
     let mut jobs = kmem::lazy_jobs();
     f(&mut ipc::Quota::new(&mut jobs, payer))
 }
-
-static mut USER: Option<UserState> = None;
 
 /// The kernel's store of object slots (OSP4): each slot in a cell of its own behind its own lock (`klock::objcells`), seen by the order checker
 /// (`crate::bkl::Machine`): a slot is taken before `AS`, the memory locks, `JOB` and `IOMMU`, never under them (OSP4 part 2).
@@ -276,50 +273,9 @@ pub(crate) fn current_pid() -> Option<u64> {
     (pid != 0).then_some(pid)
 }
 
-/// Set once the user state exists (`state()` made it): the commit-on-drop of `bkl::section` looks at it before touching the state (L20).
+/// Set once the user state exists (`init_state` made it): what a reader that may run before it looks at.
 pub(crate) static USER_READY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-
-/// Run `f` on the user state with the object lock held (L20): the only way in. The lock is the outermost-aware critical section of `bkl::section` (reentrant:
-/// a helper may take it again), and ending the outermost one commits what `f` touched to the waiters (W1'). The reference does not outlive the closure.
-#[track_caller]
-pub(crate) fn with_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
-    // (T239, debug builds: the object lock makes this one flag, and a closure that opens `with_state` again would alias the `&mut`)
-    #[cfg(debug_assertions)]
-    let _one = StateOpen::enter();
-    let s = state();
-    install_dying(s);
-    let r = in_read_section(s, f);
-    remove_dying(s);
-    epoch_safe_point();
-    r
-}
-
-/// The closure of an object-lock section, inside an epoch read section (OLF3): a process leaves the table with no object lock (its teardown), so a
-/// section that reads a process's header or body is one of the readers the reclaim waits for. Its closure reaches no switch point (which the pin
-/// would refuse): it holds the state for itself.
-#[inline]
-fn in_read_section<R>(s: &mut UserState, f: impl FnOnce(&mut UserState) -> R) -> R {
-    let _pin = klock::kdomain::pin();
-    f(s)
-}
-
-/// The section opens: the running thread's own list of destructions (`kcore::dying`, ORG1) goes into the registry for the section, so the references the
-/// section releases are the thread's to pay and no other call's (`Registry::install_dying`).
-#[inline]
-fn install_dying(s: &mut UserState) {
-    let prev = s.objs().install_dying(thread::dying_get());
-    debug_assert!(
-        prev.is_empty(),
-        "a section opened with a list of destructions installed: another call's was left in the registry"
-    );
-}
-
-/// The section ends: the list goes back to the thread (the registry holds the empty one between sections).
-#[inline]
-fn remove_dying(s: &mut UserState) {
-    thread::dying_put(s.objs().install_dying(kcore::dying::Dying::new()));
-}
 
 /// A safe point of the epoch domain (OSP3, OD319; OSP5): this hart holds the object lock and is inside no read section (a section is one lookup, and
 /// ends in it). The slots and the blocks that are two epochs old are given back: a slot to this hart's cache of free slots (`kdomain`'s slot sink,
@@ -346,130 +302,24 @@ fn slot_sink(i: u32) {
     }
 }
 
-/// Debug builds: a `with_state` closure is open (the flag is the object lock's, so one for the machine).
-#[cfg(debug_assertions)]
-static STATE_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// The line of the open section and its hart (T309: a second open names both, so that the trace can tell a nested open on one hart from a lock let go
-/// with a section open). The hart is kept as its record's address (`tp`, one register read on every open) and turned into a number only for the report.
-#[cfg(debug_assertions)]
-static STATE_SITE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-#[cfg(debug_assertions)]
-static STATE_HART: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(debug_assertions)]
-struct StateOpen;
-
-#[cfg(debug_assertions)]
-impl StateOpen {
-    #[track_caller]
-    #[inline]
-    fn enter() -> StateOpen {
-        // (T239 for the domains of OSP4 part 3: an epoch read section is a hot call's, over the shared part and a handle table under its own lock;
-        // `&mut UserState` opened inside one would be the registry's whole state reached around the domain the section reads, and its safe point
-        // (`epoch_safe_point`) would reclaim under a reader's own pin)
-        if klock::kdomain::pinned() {
-            Self::in_pin(core::panic::Location::caller());
-        }
-        if STATE_OPEN.swap(true, Ordering::Relaxed) {
-            Self::nested(core::panic::Location::caller());
-        }
-        STATE_SITE.store(core::panic::Location::caller().line(), Ordering::Relaxed);
-        STATE_HART.store(crate::arch::thread_pointer(), Ordering::Relaxed);
-        StateOpen
-    }
-
-    /// The report of an open inside an epoch read section (T239, OSP4 part 3).
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::panic)]
-    // INVARIANT: only a kernel bug reaches it: the hot calls (`hot.rs`) take `with_state` only after their sections end, and the check exists only in debug builds
-    fn in_pin(at: &'static core::panic::Location<'static>) -> ! {
-        panic!("with_state opened at {at} inside an epoch read section (T239, OSP4 part 3)");
-    }
-
-    /// The report of a second open (a frame of its own, off the path of every open).
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::panic)]
-    // INVARIANT: only a kernel bug reaches it: `with_state` is called by kernel paths alone, none of which calls it again inside its closure whatever a program passes, and the check exists only in debug builds
-    fn nested(at: &'static core::panic::Location<'static>) -> ! {
-        let outer_line = STATE_SITE.load(Ordering::Relaxed);
-        let outer = STATE_HART.load(Ordering::Relaxed);
-        // (the outer open's hart: the record whose address it kept, when it is one; `tp` points at a `PerHart` in kernel code, `percpu::bind`)
-        let outer_hart = crate::percpu::index_of(outer);
-        panic!(
-            "with_state opened at {at} on hart {} inside the one opened at line {outer_line} of the same file or another on hart {outer_hart:?}: two live `&mut UserState` (T239, T309)",
-            crate::percpu::this().index.load(Ordering::Relaxed)
-        );
-    }
-}
-
-#[cfg(debug_assertions)]
-impl Drop for StateOpen {
-    fn drop(&mut self) {
-        STATE_OPEN.store(false, Ordering::Relaxed);
-    }
-}
-
-/// `with_state` for a helper that is reached both with the object lock held and without it (see `bkl::ensure`).
-#[track_caller]
-pub(crate) fn any_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
-    if crate::bkl::holds() {
-        with_state(f)
-    } else {
-        locked_state(f)
-    }
-}
-
-/// `with_state` for the code that does not hold the object lock yet (a kernel thread, a boot-time check): it takes the lock for the closure.
-#[track_caller]
-pub(crate) fn locked_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
-    crate::bkl::section(|| {
-        // (KT14: the debug guard of `with_state` covers this entry too, so a closure of either kind that opens the other is caught)
-        #[cfg(debug_assertions)]
-        let _one = StateOpen::enter();
-        let s = state();
-        install_dying(s);
-        let r = in_read_section(s, f);
-        remove_dying(s);
-        epoch_safe_point();
-        r
-    })
-}
-
-#[track_caller]
-fn state() -> &'static mut UserState {
-    debug_assert!(
-        !irq::enabled() && crate::bkl::held(),
-        "user state touched without the big kernel lock"
-    );
-    let slot = addr_of_mut!(USER);
-    // SAFETY: the object lock is held (checked above in the debug and the release-checked builds: `debug_assert!` is on in both, KT12, T285), so no other hart has the state; every caller drops the reference before any context switch, and
-    // `with_state` and `locked_state` never nest (a debug guard panics on a second open of either while one is live: T239, KT14), so no two live `&mut` alias.
-    // The two uses of the slot are one after the other: the first reference has ended when the second is made.
-    unsafe {
-        if let Some(s) = (*slot).as_mut() {
-            return s;
-        }
-        fresh_state(&mut *slot)
-    }
-}
-
-/// Make the user state now (boot, from `kmain`, before the first user thread: its first touch would make it, and it is made where nothing else
-/// is on the stack).
+/// Make the user state now (boot, from `kmain`, before the first user thread, where nothing else is on the stack). **No lock** (ODL1): the boot hart builds
+/// it alone, the other harts have no thread that reaches it yet, and each part is published by a `Release` store when it is whole. A second call does
+/// nothing.
 pub fn init_state() {
-    locked_state(|_| {});
+    if !USER_READY.load(Ordering::Acquire) {
+        fresh_state();
+    }
 }
 
-/// The user state as the machine makes it, made in its slot: the backstops derived from the RAM it has, the address-space pool, the ASID field, the counters
-/// `ff=` moves. Built once, by the first touch of the state, which is `init_state` in `kmain` (or a boot self-test before it).
+/// The user state as the machine makes it: the backstops derived from the RAM it has, the address-space pool, the ASID field, the counters
+/// `ff=` moves. Built once, by `init_state`; the shares of its parts that are kept for good are what everything reaches it through.
 #[allow(clippy::large_stack_frames)]
 // KT13: boot or test only, on a stack nothing else is under (the state is built on the boot stack, once)
 #[allow(clippy::panic)]
 // INVARIANT: no memory for the observer records at boot is a failure to start, before any program runs
 #[cold]
 #[inline(never)]
-fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
+fn fresh_state() {
     // (KSC3, OD298: the futex buckets, sized by the harts started, before any thread can wait)
     waits::init_futex_buckets(crate::smp::started());
     // (OSP4) the registry's slots in the kernel's store (the registry's shared part holds them; its share kept for good below, `obj_shared`, keeps
@@ -610,14 +460,12 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.shared)).cast_mut(),
         core::sync::atomic::Ordering::Release,
     );
-    let st = slot.insert(s);
     USER_READY.store(true, Ordering::Release);
-    st
 }
 
 /// The backstops in force (a test hook: `debug_stat` 120 to 124).
 pub fn backstops() -> kcore::limits::Backstops {
-    any_state(|s| s.backstops)
+    shared().backstops
 }
 
 /// The `##TEST` results user programs have reported so far (pass, fail).
@@ -678,7 +526,7 @@ pub fn process_count() -> usize {
 /// The number of the last reachability sweep begun (a leak report's count of the sweeps a teardown storm ran, T265).
 #[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests`)
 pub fn sweep_epoch() -> u64 {
-    locked_state(|s| s.objs().sweep_epoch())
+    registry().map_or(0, |reg| reg.sweep_epoch())
 }
 
 /// The kinds of kernel object a leak report counts, by [`kind_index`] (the last: a handle whose object is gone).
@@ -964,13 +812,13 @@ pub fn futex_sleepers() -> usize {
 /// jobs)` (OMM1: the jobs' lists replaced the pager table). A failing leak check prints the three and the pagers' waits as text, so a leftover names what it
 /// is (a wait not cancelled, an object not destroyed, or a pager not unlisted).
 pub fn pager_leftover_parts() -> ((usize, usize, usize), alloc::string::String) {
-    let ends = locked_state(|s| {
-        s.objs()
-            .live_ids()
+    let ends = report_read(|reg, _| {
+        reg.live_ids()
             .iter()
-            .filter(|&&o| ipc::pager_end(&s.objs(), o).is_some())
+            .filter(|&&o| ipc::pager_end(reg, o).is_some())
             .count()
-    });
+    })
+    .unwrap_or(0);
     let (waits, listed) = pagers::pager_leftovers();
     let parts = (waits, ends, listed);
     let text = if parts == (0, 0, 0) {
@@ -990,10 +838,8 @@ pub fn dying_owed() -> (u64, u64) {
 /// The number of live kernel objects (for leak checks), less the root job's one object, which is the kernel's for good (JBO1: not a leak, as
 /// `job_ledger` leaves out its charge).
 pub fn live_objects() -> usize {
-    locked_state(|s| {
-        s.objs()
-            .live()
-            .saturating_sub(usize::from(s.root_job.is_some()))
+    registry().map_or(0, |reg| {
+        reg.live().saturating_sub(usize::from(root_job().is_some()))
     })
 }
 
@@ -1056,23 +902,25 @@ pub fn size_for(harts: usize) {
 #[allow(unused_imports)]
 pub use wake::*;
 
-/// Debug builds: what the user state says about the processes that are not finished (for `debug_stat` 132, which holds the state already:
-/// `with_state` is not opened again, T239).
+/// Debug builds: what the user state says about the processes that are not finished (for `debug_stat` 132). No `OBJ0` ([`report_read`]): each process is read
+/// under its own lock, so what is printed is not one instant's picture.
 #[cfg(debug_assertions)]
-pub(crate) fn dump_state(s: &UserState) {
-    dump_state_header(s);
-    for (pid, p) in s.procs.iter() {
-        if p.threads_alive() == 0 && !p.stopped() && p.killed().is_none() {
-            continue;
+pub(crate) fn dump_state() {
+    dump_state_header(shared());
+    let _ = report_read(|_, procs| {
+        for (pid, p) in procs.iter() {
+            if p.threads_alive() == 0 && !p.stopped() && p.killed().is_none() {
+                continue;
+            }
+            dump_process(pid, p);
         }
-        dump_process(pid, p);
-    }
+    });
 }
 
 /// `dump_state`'s first line: the job exception channels, the suspended threads and the parked ones (each line a frame of its own: KT13).
 #[cfg(debug_assertions)]
 #[inline(never)]
-fn dump_state_header(s: &UserState) {
+fn dump_state_header(s: &ksys::Shared) {
     use core::fmt::Write;
     let _ = writeln!(
         crate::console::Console,

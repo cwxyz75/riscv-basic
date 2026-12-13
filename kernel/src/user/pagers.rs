@@ -82,7 +82,6 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
         ipc::hot::kernel_write(&mut v, end, data, &mut kmem::lazy_jobs())
     };
     if !ans.is_empty() {
-        // (`wake_ids`: a caller that holds the object lock, a quiet fault's tail sending notices under `bkl::in_trap`, lets it go for the wakes)
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);
             if ans.owed() {
@@ -128,18 +127,9 @@ const TICK_NS: u64 = 10_000_000;
 /// Wait for a page of a pager's VMO (MM9, KERNEL-V1-SPEC 4.5, PG1): link a node on this stack into the pager's list (the request goes to the pager once per
 /// page), flush, and sleep until the pager supplies the page, fails it, dies, or this thread is killed or interrupted. `Ok` when the page was supplied
 /// (the caller tries again) or the wait was cut short by a kill or an interrupt (the return to user mode ends the process, or the access is tried again);
-/// `Err` with the pager's status when the page cannot be had. **No `OBJ0`**: a page fault, which holds it, lets it go for the wait.
-pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
-    if crate::bkl::holds() {
-        crate::bkl::released(|| pager_wait_free(need, in_call))
-    } else {
-        pager_wait_free(need, in_call)
-    }
-}
-
-/// `pager_wait_page` with no lock held.
+/// `Err` with the pager's status when the page cannot be had. The wait holds no lock.
 #[inline(never)]
-fn pager_wait_free(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
+pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {
         return Err(Status::BadState);
     };

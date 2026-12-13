@@ -690,7 +690,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::deferred::kick_owed();
         // The tail takes the lock only when there is something to do under it: a switch a wake asked for, the heap below its mark, or a return that is
         // not quiet (a kill, a stop or a suspend recorded, the thread's space not installed on this hart). What the call touched was committed to the
-        // waiters at the end of its own critical sections (`bkl::section`, W1'), so there is nothing to commit here.
+        // waiters at the end of the call (`call::call_end`), so there is nothing to commit here.
         if crate::thread::need_resched_pending()
             || crate::heap::needs_service()
             || !crate::user::return_to_user_is_quiet(entry_epoch)
@@ -726,11 +726,9 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::deferred::kick_owed();
         crate::user::return_tail(frame);
     } else {
-        // (a trap from kernel mode: the pair until ODL1)
-        crate::bkl::lock();
+        // (a trap from kernel mode, ODL1: no lock; the `AS` fault of the kernel's own space takes its own, and anything else is a panic)
         trap_body(frame);
         crate::heap::service(); // (a safe point: headroom for the next allocations, see heap.rs)
-        crate::bkl::unlock();
     }
     // (the trap exit returns to user mode if this frame came from it)
     if from_user {
@@ -910,7 +908,10 @@ fn trap_body(frame: &mut TrapFrame) {
         return;
     }
     // (a fault taken while a lock of class VMO or later is held cannot be handled: the handler would take them again. Say what it was.)
-    if crate::bkl::violates(crate::bkl::Class::Vmo) {
+    if crate::percpu::this()
+        .held
+        .with(|h| h.violates(klock::Class::Vmo))
+    {
         fatal(
             frame,
             format_args!("kernel page fault with a memory lock held"),
