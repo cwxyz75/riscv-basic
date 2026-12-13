@@ -299,27 +299,16 @@ fn caller() -> Result<u64, Status> {
 }
 
 /// The region of a futex call (OLF2): interrupts off and an epoch read section (the process's and the threads' records). Under it the call resolves its
-/// word under its address space's `AS` lock (`resolving`) and then makes its step under the bucket's lock; no `OBJ0` is held for the step.
+/// word under its address space's `AS` lock and the word's family's `VMO` lock, and then makes its step under the bucket's lock. **No `OBJ0`, for a
+/// private or a `SHARED` key** (IPF3): the mapping's VMO, `Vmos::futex_stable` and the writable check are address-space and family state, the VMO's id
+/// is never used again (CNT1), and the `AS` lock, held from the resolution to the end of the step, keeps the word's frame the one the mapping shows
+/// (every change of a translation takes it). A SNAPSHOT made meanwhile fences the source's writes until its walk has been through this `AS`, so no store
+/// goes through a new frame before the step is done.
 fn futex_region<R>(f: impl FnOnce() -> R) -> R {
     irq::off(|| {
         let _pin = klock::kdomain::pin();
         f()
     })
-}
-
-/// Run `resolve`, which translates a futex word and takes the `AS` lock or locks of the call's space set at its first reach (interrupts off:
-/// `futex_region`). A `SHARED` key's resolution is one critical section of the object lock (IPF3 of the plan removes it): `OBJ0` is taken before
-/// those `AS` locks (the order) and let go when the resolution ends, **with them still held** by the caller's `AsLocks`, so the word's frame stays for the
-/// step. The release is the quiet one: a resolution changes no object, so the section has collected nothing, and the end of a section that looks
-/// takes `OBJ` and the ledger, which come before `AS`. A private key takes no `OBJ0`.
-fn resolving<R>(flags: u64, resolve: impl FnOnce() -> R) -> R {
-    if flags & abi::futex_flags::SHARED == 0 {
-        return resolve();
-    }
-    crate::bkl::lock();
-    let r = resolve();
-    crate::bkl::unlock_quiet();
-    r
 }
 
 /// `futex_wait(addr, expected, deadline, flags, bitset)` (S7b, SYSCALLS.md): sleep on the 32-bit word at `addr`
@@ -356,10 +345,10 @@ fn futex_wait_queue(a: [u64; 6], who: u64) -> Result<ksys::FutexCheck, Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
-    let w = resolving(a[3], || {
+    let w = {
         let mut mem = crate::vmofam::Session::call();
         ksys::futex_wait_resolve(s, &mut own, &mut mem, me, (a, futex_table().bucket_count()))
-    })?; // (the memory locks are let go: `FUTEX` is before them in the order)
+    }?; // (the memory locks are let go: `FUTEX` is before them in the order)
     Ok(ksys::futex_wait_enqueue(
         &futex_table(),
         &kmem::DirectMap,
@@ -536,7 +525,7 @@ fn pi_lock_pair(
 #[inline(never)]
 fn pi_owner_now(s: &ksys::Shared, me: u64, a: [u64; 6]) -> Result<Option<u64>, Status> {
     let mut own = AsLocks::one(s, me);
-    let w = resolving(a[2], || pi_resolve((s, &mut own), me, a[0], a[2], true))?;
+    let w = pi_resolve((s, &mut own), me, a[0], a[2], true)?;
     let v = kcore::pifutex::Word::load(&kmem::PhysWord(w.pa));
     Ok(match v & kcore::pifutex::OWNER_MASK {
         0 => None,
@@ -552,7 +541,7 @@ fn pi_lock_held(
     a: [u64; 6],
     who: Tid,
 ) -> Result<(Key, PiStep), Status> {
-    let w = resolving(a[2], || pi_resolve((s, &mut *held), me, a[0], a[2], true))?;
+    let w = pi_resolve((s, held), me, a[0], a[2], true)?;
     let outcome = pi_lock_step((s, &*held), me, &w, who, a[1])?;
     Ok((w.key, outcome))
 }
@@ -632,7 +621,7 @@ fn pi_unlock(a: [u64; 6], who: Tid) -> Result<(), Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
-    let w = resolving(a[1], || pi_resolve((s, &mut own), me, a[0], a[1], false))?;
+    let w = pi_resolve((s, &mut own), me, a[0], a[1], false)?;
     pi_unlock_step(&w, who)
 }
 
@@ -713,7 +702,7 @@ pub(super) fn pi_thread_gone(s: &ksys::Shared, tid: Tid, pid: u64) {
 
 /// `futex_wake(addr, count, flags, bitset)` of a private futex for the thread of process `pid`: wake up to `count` sleepers on `addr` that answer to the
 /// bitset, oldest first, the wakes issued with the bucket lock held. Needs no big kernel lock (L14); interrupts off. The quiet path takes it for a private
-/// wake (a bitset is read from the registers as the full path reads it; a SHARED wake, which needs the address space, takes the full path).
+/// wake (a bitset is read from the registers as the full path reads it; a `SHARED` wake reads the word's mapping first: `futex_wake_in_cell`).
 pub fn futex_wake(pid: u64, a: [u64; 6]) -> Reply {
     if pid == 0 {
         return fail(Status::BadState);
@@ -724,26 +713,56 @@ pub fn futex_wake(pid: u64, a: [u64; 6]) -> Reply {
     }
 }
 
-/// The first half of `futex_wake` of either kind: the arguments and the futex they name (the big lock held, the caller's `AS` lock taken at the lookup's
-/// reach; the memory locks of the lookup and the space are let go on return: `FUTEX` is before them). Its own frame: the space's record is not the caller's.
+/// The first half of a `futex_wake` of either kind that looks at the space: the arguments and the futex they name (the space's `AS` lock held by the
+/// caller; a shared word's mapping alone says its key, and a wake needs no look at the VMO's family). Its own frame.
 #[inline(never)]
-fn wake_resolve(s: &UserState, me: u64, a: [u64; 6]) -> Result<(Key, ksys::WakeArgs), Status> {
+fn wake_resolve(
+    space: &kcore::aspace::AddressSpace,
+    me: u64,
+    a: [u64; 6],
+) -> Result<(Key, ksys::WakeArgs), Status> {
+    let mut mem = crate::vmofam::Session::local();
+    ksys::futex_wake_resolve(space, &mut mem, me, a)
+}
+
+/// The second half: the sleepers of `key` woken, under its bucket's lock alone.
+fn wake_keyed(key: Key, w: &ksys::WakeArgs) -> Reply {
+    let n = ksys::futex_wake_keyed(&futex_table(), key, w, thread::wake_many_quiet);
+    Ok((Some(n as u64), None))
+}
+
+/// `futex_wake` of either kind for a thread of process `pid`, whose space's cell is `cell`: the quiet path's way for a `SHARED` wake (IPF3). The key is
+/// resolved under the space's `AS` lock, which is let go before the bucket's lock is taken: a key names its VMO for ever (an id is never used again).
+/// Interrupts off.
+pub(super) fn futex_wake_in_cell(cell: &klock::aslock::AsCell, pid: u64, a: [u64; 6]) -> Reply {
+    let found = {
+        let _as = cell.lock();
+        wake_resolve(cell.held_mut(), pid, a)
+    };
+    match found {
+        Ok((key, w)) => wake_keyed(key, &w),
+        Err(e) => fail(e),
+    }
+}
+
+/// `futex_wake` of a `SHARED` word on the full path (a return that was not quiet): as `futex_wake_in_cell`, the space found by the process's id.
+pub(super) fn futex_wake_full(a: [u64; 6]) -> Reply {
+    futex_region(|| {
+        let s = super::shared();
+        let found = shared_wake_resolve(s, a).map_err(|e| (e, None, None))?;
+        wake_keyed(found.0, &found.1)
+    })
+}
+
+/// `futex_wake_full`'s resolution (a frame of its own: KT13): the `AS` lock is let go on return.
+#[inline(never)]
+fn shared_wake_resolve(s: &ksys::Shared, a: [u64; 6]) -> Result<(Key, ksys::WakeArgs), Status> {
+    let me = caller()?;
     if !s.procs.contains_key(&me) {
         return Err(Status::BadState);
     }
     let own = AsLocks::one(s, me);
-    let mut mem = crate::vmofam::Session::call();
-    ksys::futex_wake_resolve(own.get(me), &mut mem, me, a)
-}
-
-/// `futex_wake` of either kind, in the full path: a SHARED wake finds the word's mapping in the caller's address space (which must be writable: OD151).
-pub(super) fn futex_wake_full(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (key, w) = wake_resolve(s, me, a).map_err(|e| (e, None, None))?;
-        let n = ksys::futex_wake_keyed(&futex_table(), key, &w, thread::wake_many_quiet);
-        Ok((Some(n as u64), None))
-    })
+    wake_resolve(own.get(me), me, a)
 }
 
 /// The first half of `futex_requeue`: the arguments, the two futexes and the first word's frame.
@@ -777,7 +796,7 @@ fn requeue_step(
     me: u64,
     a: [u64; 6],
 ) -> Result<(usize, usize), Status> {
-    let w = resolving(a[5], || requeue_resolve((s, &mut *own), me, a))?;
+    let w = requeue_resolve((s, own), me, a)?;
     ksys::futex_requeue(
         &futex_table(),
         &kmem::DirectMap,
@@ -836,7 +855,7 @@ fn port_may_wait(aspace: &klock::aslock::AsCell, deadline: u64) -> bool {
     deadline != 0 && thread::now_ns() < deadline && aspace.killed().is_none() && !interrupted_now()
 }
 
-/// The port object a handle names in the caller's table, if it names one (a frame of its own: KT13).
+/// The port a handle names, when the caller may wait on it (the limit and the association are by the port's identity; a frame of its own: KT13).
 #[inline(never)]
 fn port_of(
     cx: &super::call::CallCx,
@@ -849,60 +868,170 @@ fn port_of(
         &handles,
         h,
         Some(abi::info::kind::PORT),
-        abi::rights::Rights::NONE,
+        abi::rights::Rights::WAIT,
     )
     .ok()
     .map(|r| r.id)
 }
 
-/// One sleep of `port_wait_many` on port `h`, until it is ready, the thread is killed or interrupted, or the deadline.
+/// One sleep of `port_wait_many` on port `h`, until the port wakes it, the thread is killed or interrupted, or the deadline. Whether the port woke it
+/// (a grant, which the next poll uses; given back here if the thread will not poll).
 #[inline(never)]
-fn port_block(cx: &mut super::call::CallCx, h: Handle, deadline: u64) -> Result<(), ReplyErr> {
+fn port_block(
+    cx: &mut super::call::CallCx,
+    h: Handle,
+    port: kcore::object::ObjId,
+    deadline: u64,
+) -> Result<bool, ReplyErr> {
     admit_caller(cx)?;
     // (the negative control, as `sleep_on_object`'s)
     #[cfg(feature = "fault-registry-wait-section")]
     let _ = super::backstops(); // (any look at the state takes the object lock)
     let reg = super::registry().ok_or((Status::BadState, None, None))?;
     let me = thread::current();
-    let port = port_of(cx, reg, h);
-    // Ready, killed, or the handle stopped naming a port (the poll then says so). The thread is registered as a poller of the port, an observer of its stored
-    // word (which follows its bindings, kept by every binding's settle: L21a); the check and the registration are one step, so a binding made ready after the
-    // poll wakes it.
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
     let aspace = caller.aspace;
-    let waited = thread::wait_leaving(
-        || {
-            aspace.killed().is_some()
-                || interrupted_now()
-                || ipc::signals_of(reg, &handles, h)
-                    .map_or(true, |s| s & abi::signals::READABLE != 0)
-        },
-        || {
-            register_wait_kind(
-                &mut objs,
-                &handles,
-                me,
-                h,
-                ObsKind::Poller(abi::signals::READABLE),
-            )
-        },
-        deadline,
-    );
-    forget_wait(&mut objs, me);
-    if let Some(port) = port {
-        // (the wake may have been the baton: it is passed on whatever the poll does, and whatever became of the handle: by the port's identity, not through a
-        // handle, which may be gone by now)
-        if ipc::is_kind(&objs, port, abi::info::kind::PORT) {
-            objs.settle_port(port);
-        }
+    let rec = thread::obs_rec(me);
+    let waited = port_sleep(&mut objs, &handles, reg, aspace, (me, rec, h), deadline);
+    // (first, before anything that can block: the woken waiter gives its claim on an item up, and holds its unit where a block gives it up)
+    let mut granted = rec.is_some_and(|r| {
+        objs.view()
+            .port_waiter_leave(r, thread::current_port_assoc())
+    });
+    // (awake: the room for the wakes the rest of the call may make, which the sleep gave back)
+    awake(&mut objs);
+    let gone = aspace.killed().is_some() || interrupted_now();
+    if granted && (gone || waited == thread::Waited::Stop) {
+        objs.view()
+            .port_finish(port, thread::current_port_assoc(), true, true, false);
+        granted = false;
     }
+    cx.wake_now();
     if waited == thread::Waited::Stop {
-        // (a suspended poller stops here, its registration gone and the baton handed on above, so the port's other waiters are served while it is
+        // (a suspended waiter stops here, its registration gone and its grant given back above, so the port's other waiters are served while it is
         // stopped; the caller polls again when it is resumed)
         super::lifecycle::suspend_blocks();
     }
-    Ok(())
+    Ok(granted)
+}
+
+/// [`port_block`]'s sleep, a frame of its own (KT13): woken, killed, interrupted, or the handle stopped naming anything (the poll then says so). The
+/// thread is filed as one of the port's waiters; the filing and the check of what there is to take are one step, under the port's lock, so what
+/// becomes ready after the poll wakes it.
+#[inline(never)]
+fn port_sleep(
+    objs: &mut ipc::Kobjs,
+    handles: &ksys::Handles<'_>,
+    reg: &kcore::object::Registry<ipc::KObj>,
+    aspace: &klock::aslock::AsCell,
+    (me, rec, h): (Tid, Option<u32>, Handle),
+    deadline: u64,
+) -> thread::Waited {
+    let filed = core::cell::Cell::new(false);
+    // (the thread could not be filed, `Registered::Poll`: the sleep in slices then ends when there is something to take. Never for a filed thread or
+    // one not yet filed: a port at its limit is readable, and the wait must sleep all the same)
+    let unfiled = core::cell::Cell::new(false);
+    thread::wait_leaving(
+        || {
+            aspace.killed().is_some()
+                || interrupted_now()
+                || (filed.get() && rec.is_some_and(|r| !reg.shared().port_waiting(r)))
+                // (the handle names nothing any more)
+                || ipc::signals_of(reg, handles, h)
+                    .map_or(true, |s| unfiled.get() && s & abi::signals::READABLE != 0)
+        },
+        || {
+            let r = register_port_wait(objs, handles, reg, (me, rec, h), &filed);
+            unfiled.set(matches!(r, thread::Registered::Poll));
+            r
+        },
+        deadline,
+    )
+}
+
+/// [`port_block`]'s registration: thread `me` (record `rec`) filed at the port `h` names, under its effective priority, and the wakes the port's
+/// rule made delivered before it sleeps (the rule may have woken another waiter, or this one: then it does not sleep).
+fn register_port_wait(
+    objs: &mut ipc::Kobjs,
+    handles: &ksys::Handles<'_>,
+    reg: &kcore::object::Registry<ipc::KObj>,
+    (me, rec, h): (Tid, Option<u32>, Handle),
+    filed: &core::cell::Cell<bool>,
+) -> thread::Registered {
+    let Some(rec) = rec else {
+        debug_assert!(false, "a thread registers only after it is admitted");
+        return thread::Registered::Poll;
+    };
+    // (a wait that goes round while still filed stays where it is: filing again would make it the most recent)
+    if filed.get() && reg.shared().port_waiting(rec) {
+        objs.obs_idle();
+        return thread::Registered::Yes;
+    }
+    let via = Via {
+        table: kcore::hview::Lookup::id(handles),
+        handle: h.0,
+    };
+    let Ok(obj) = ipc::resolve(objs, handles, h, None, abi::rights::Rights::NONE).map(|r| r.id)
+    else {
+        return thread::Registered::Met;
+    };
+    let priority = || thread::effective_priority_of(me).unwrap_or(0);
+    match objs.view().port_waiter_register(rec, obj, via, priority) {
+        Ok(true) => {
+            filed.set(true);
+            super::call::wake_answer(reg, objs.answer());
+            if reg.shared().port_waiting(rec) {
+                objs.obs_idle();
+                thread::Registered::Yes
+            } else {
+                thread::Registered::Met
+            }
+        }
+        Ok(false) => thread::Registered::Met,
+        Err(_) => thread::Registered::Poll,
+    }
+}
+
+/// The port `h` names, and the caller's association with it ended (IPF2: "associated until its next wait on that port").
+#[inline(never)]
+fn port_leave_named(cx: &mut super::call::CallCx, h: Handle) -> Option<kcore::object::ObjId> {
+    let reg = super::registry()?;
+    let port = port_of(cx, reg, h)?;
+    let assoc = thread::current_port_assoc();
+    if assoc.port() == Some(port) {
+        // (no rule and so no wake: the caller asks to take next, `port_poll_admitted`)
+        cx.objs().view().port_leave(assoc);
+    }
+    Some(port)
+}
+
+/// One poll under the port's concurrency limit (as `hot::poll_admitted`): how many records it wrote (none at the limit).
+#[inline(never)]
+fn port_poll_admitted(
+    cx: &mut super::call::CallCx,
+    h: Handle,
+    shape: (u64, usize, usize),
+    (port, granted): (Option<kcore::object::ObjId>, bool),
+) -> Result<usize, ReplyErr> {
+    let Some(port) = port else {
+        return port_poll_free(cx, h, shape);
+    };
+    let admitted = cx
+        .objs()
+        .view()
+        .port_admit(port, granted, thread::current_port_assoc());
+    let r = if admitted {
+        port_poll_free(cx, h, shape)
+    } else {
+        Ok(0)
+    };
+    let took = matches!(r, Ok(n) if n > 0);
+    cx.objs()
+        .view()
+        .port_finish(port, thread::current_port_assoc(), granted, admitted, took);
+    cx.wake_now();
+    r
 }
 
 /// `port_wait_many(port, buffer, capacity, deadline, record_size)` (AB4, OF3): wait until something is ready (the port's READABLE signal: a binding or a user packet), then return up to
@@ -938,12 +1067,89 @@ fn port_wait_many_until(
     shape: (u64, usize, usize),
     deadline: u64,
 ) -> Result<usize, ReplyErr> {
-    let mut got = port_poll_free(cx, h, shape)?;
+    let port = port_leave_named(cx, h);
+    let mut got = port_poll_admitted(cx, h, shape, (port, false))?;
     while got == 0 && port_may_wait(cx.aspace(), deadline) {
-        port_block(cx, h, deadline)?;
-        got = port_poll_free(cx, h, shape)?;
+        // (a handle that names no port was reported by the poll)
+        let Some(p) = port else {
+            break;
+        };
+        let granted = port_block(cx, h, p, deadline)?;
+        got = port_poll_admitted(cx, h, shape, (port, granted))?;
     }
     Ok(got)
+}
+
+/// `channel_reply_wait(record, size)` on the full path (IPF1, OD364): the record read, the message written as `channel_write` writes it, then the wait
+/// of `port_wait_many` ([`reply_wait_wait`]). The write's errors come first and nothing is waited for; `a2` says whether the message was sent.
+pub(super) fn channel_reply_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let rw = match reply_wait_read(cx, a) {
+        Ok(rw) => rw,
+        Err(e) => return Err((e, Some(0), Some(0))),
+    };
+    let mut lent = None;
+    if let Err((e, _, _)) = super::trap::dispatch_free(cx, nr::CHANNEL_WRITE, rw.write, &mut lent) {
+        return Err((e, Some(0), Some(0)));
+    }
+    // (the message is queued and this thread waits next: whoever it woke runs on this hart, L24)
+    super::wake::ask_sync_wake();
+    cx.wake_now();
+    reply_wait_wait(cx, rw.wait)
+}
+
+/// The record of `channel_reply_wait` (a frame of its own: KT13).
+#[inline(never)]
+fn reply_wait_read(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<ksys::ReplyWait, Status> {
+    let (_objs, caller) = cx.split();
+    let mut space = ksys::Spaces::of_cell(caller.aspace);
+    let mut mem = crate::vmofam::Session::call();
+    ksys::reply_wait_record(&mut space, &mut mem, a[0], a[1])
+}
+
+/// The wait half of a `channel_reply_wait` whose message **was sent**: `port_wait_many`, its answer with `a2` 1. Nothing past this point may answer
+/// RETRY (the call would be made again and the message sent twice): a page of the packet buffer that a pager has not supplied, or that a walk holds off,
+/// is waited for **here** and the wait made again.
+pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let r = loop {
+        let r = port_wait_many(cx, a);
+        if !matches!(&r, Err((Status::Retry, _, _))) {
+            break r;
+        }
+        match reply_wait_page() {
+            Ok(()) => {}
+            Err(e) => break Err((e, None, None)),
+        }
+    };
+    thread::push_owed();
+    match r {
+        Ok((n, _)) => Ok((n, Some(1))),
+        Err((e, _, _)) => Err((e, Some(0), Some(1))),
+    }
+}
+
+/// The page a RETRY of the wait half asked for, waited for as the trap's own retries wait (`trap::fence_restart`, `pager_after_call`). `Ok`: look again.
+#[inline(never)]
+fn reply_wait_page() -> Result<(), Status> {
+    let Some(need) = crate::vmofam::take_need() else {
+        // (a RETRY with no need noted names nothing to wait for: it is the call's answer, as it is `port_wait_many`'s, never a spin)
+        return Err(Status::Retry);
+    };
+    if need.pager == kcore::aspace::LOOK_PAGER {
+        crate::irq::window();
+        if super::lifecycle::killed_now().is_some() {
+            super::calls::look_abandon(need.vmo, need.page);
+            return Err(Status::Interrupted);
+        }
+        Ok(())
+    } else if need.pager == kcore::aspace::FENCE_PAGER {
+        if super::fence::wait(need) {
+            Ok(())
+        } else {
+            Err(Status::Interrupted)
+        }
+    } else {
+        pager_wait(need, true)
+    }
 }
 
 /// `channel_call(channel, record)` with no `OBJ0` (ORG4): the request sent, the reply waited for and taken.

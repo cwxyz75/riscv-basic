@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-delete
-blocked_by: [IPF0]
+blocked_by: []
 refs: [OD326, OD329, OD330, OSP7, IPF4, ORG0, ODV0, OMM0, TTB0, OLF0, LA3, LA7, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/lock-audit.md, docs/prompts/sync-scale.md]
 ---
 

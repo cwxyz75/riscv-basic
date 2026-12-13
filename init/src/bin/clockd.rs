@@ -149,6 +149,7 @@ impl Service for Clockd {
 
     fn tick(&mut self) {
         if sys::clock_get() >= self.next_sync {
+            self.core.flush();
             self.resync();
         }
     }

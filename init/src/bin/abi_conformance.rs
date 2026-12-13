@@ -281,6 +281,7 @@ fn run(lib: &Lib, r: &mut Report) {
     channels(lib, r);
     ports(lib, r);
     edge_bindings(lib, r);
+    port_limits(lib, r);
     futexes(lib, r);
     events(lib, r);
     timers(lib, r);
@@ -445,6 +446,57 @@ fn channels(lib: &Lib, r: &mut Report) {
     lib.call("sys_handle_close", [b, 0, 0, 0, 0, 0]);
 }
 
+/// IPF1 (ABI 23.1): `channel_reply_wait` through the library: the message is written and the packets that are ready are taken, `a2` saying the message was
+/// sent; a record shorter than its first version is INVALID_ARGS with nothing sent.
+fn reply_wait(lib: &Lib, r: &mut Report, port: usize) {
+    let ch = lib.call("sys_channel_create", [0; 6]);
+    r.expect(lib, ch.status == 0, "channel_create");
+    let (a, b) = (ch.a1, ch.a2);
+    let queued = lib.call("sys_port_queue", [port, 9, 0, 0, 0, 0]);
+    r.expect(lib, queued.status == 0, "port_queue");
+    let msg = *b"hi";
+    let mut packet = [0u64; abi::limits::PORT_PACKET_BYTES / 8];
+    let mut record = [0u64; abi::reply_wait::WORDS];
+    record[abi::reply_wait::CHANNEL] = a as u64;
+    record[abi::reply_wait::BYTES] = msg.as_ptr() as u64;
+    record[abi::reply_wait::NBYTES] = msg.len() as u64;
+    record[abi::reply_wait::PORT] = port as u64;
+    record[abi::reply_wait::BUFFER] = packet.as_mut_ptr() as u64;
+    record[abi::reply_wait::CAPACITY] = 1;
+    record[abi::reply_wait::RECORD_SIZE] = abi::limits::PORT_PACKET_BYTES as u64;
+    let at = record.as_ptr() as usize;
+    let short = lib.call(
+        "sys_channel_reply_wait",
+        [at, abi::reply_wait::BYTES_V1 - 8, 0, 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        short.status == Status::InvalidArgs.code() && short.a2 == 0,
+        "channel_reply_wait: a short record is INVALID_ARGS, nothing sent",
+    );
+    let both = lib.call(
+        "sys_channel_reply_wait",
+        [at, abi::reply_wait::BYTES_V1, 0, 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        both.status == 0 && both.a1 == 1 && both.a2 == 1 && packet[0] == 9,
+        "channel_reply_wait writes the message and takes the packet",
+    );
+    let mut got = [0u8; 8];
+    let rd = lib.call(
+        "sys_channel_read",
+        [b, got.as_mut_ptr() as usize, got.len(), 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        rd.status == 0 && rd.a1 == 2 && got.starts_with(b"hi"),
+        "the message of channel_reply_wait arrives",
+    );
+    lib.call("sys_handle_close", [a, 0, 0, 0, 0, 0]);
+    lib.call("sys_handle_close", [b, 0, 0, 0, 0, 0]);
+}
+
 /// OF3: user packets and the versioned wait record through the library (ABI 19): `port_queue` posts a key and four words, `port_wait_many` takes 48-byte records
 /// (`abi::port_packet`: key, observed, kind, payload), a record shorter than that leaves the packet queued (the library's 16-byte `sys_port_wait` among them),
 /// the record size is checked, and the right to queue is WRITE. A channel end is WRITABLE while its peer's queue has room for a maximum-size message.
@@ -502,6 +554,7 @@ fn ports(lib: &Lib, r: &mut Report) {
         again.status == Status::TimedOut.code(),
         "a packet is delivered once",
     );
+    reply_wait(lib, r, port);
     // WRITE is the right to queue
     let ro = lib.call(
         "sys_handle_duplicate",
@@ -560,6 +613,28 @@ fn ports(lib: &Lib, r: &mut Report) {
         );
         lib.call("sys_handle_close", [c.a1, 0, 0, 0, 0, 0]);
         lib.call("sys_handle_close", [c.a2, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// IPF2 (ABI 24.0): `port_create` takes flags and a concurrency limit. The limit is read only with `abi::port_create_flags::LIMIT`, is 1 to
+/// `abi::limits::PORT_LIMIT_MAX`, and a flag bit not defined, or a limit without the flag, is INVALID_ARGS.
+fn port_limits(lib: &Lib, r: &mut Report) {
+    const LIMIT: usize = abi::port_create_flags::LIMIT as usize;
+    let max = abi::limits::PORT_LIMIT_MAX as usize;
+    for (flags, limit, good) in [
+        (LIMIT, 1, true),
+        (LIMIT, max, true),
+        (LIMIT, 0, false),
+        (LIMIT, max + 1, false),
+        (0, 1, false),
+        (2, 0, false),
+    ] {
+        let p = lib.call("sys_port_create", [0, flags, limit, 0, 0, 0]);
+        let want = if good { 0 } else { Status::InvalidArgs.code() };
+        r.expect(lib, p.status == want, "port_create's flags and limit");
+        if p.status == 0 {
+            lib.call("sys_handle_close", [p.a1, 0, 0, 0, 0, 0]);
+        }
     }
 }
 

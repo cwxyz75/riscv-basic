@@ -1392,6 +1392,20 @@ pub mod sys {
     pub fn port_create() -> Ret {
         syscall(PORT_CREATE, [0; 6])
     }
+    /// A port with a concurrency limit of `limit` (1 to `abi::limits::PORT_LIMIT_MAX`; IPF2).
+    pub fn port_create_limited(limit: u32) -> Ret {
+        syscall(
+            PORT_CREATE,
+            [
+                0,
+                abi::port_create_flags::LIMIT as usize,
+                limit as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
     pub fn port_bind(port: u64, object: u64, mask: u32, key: u64) -> Ret {
         syscall(
             PORT_BIND,
@@ -1440,6 +1454,50 @@ pub mod sys {
                 buf.len(),
                 deadline_ns(deadline) as usize,
                 core::mem::size_of::<super::PortPacket>(),
+                0,
+            ],
+        )
+    }
+    /// `channel_reply_wait` (IPF1): write `bytes` and `handles` to channel `ch`, then wait on `port` for up to `buf.len()` packets as
+    /// `port_wait_many` does (`deadline` as for it). The write's errors come first and nothing is waited for. `a1` is how many packets were written,
+    /// `a2` 1 when the message was sent (the status is then the wait's) and 0 when it was not.
+    pub fn channel_reply_wait(
+        ch: u64,
+        bytes: &[u8],
+        handles: &[u64],
+        port: u64,
+        buf: &mut [super::PortPacket],
+        deadline: u64,
+    ) -> Ret {
+        use abi::reply_wait as w;
+        let mut record = [0u64; w::WORDS];
+        for (at, v) in [
+            (w::CHANNEL, ch),
+            (w::BYTES, bytes.as_ptr() as u64),
+            (w::NBYTES, bytes.len() as u64),
+            (w::HANDLES, handles.as_ptr() as u64),
+            (w::NHANDLES, handles.len() as u64),
+            (w::PORT, port),
+            (w::BUFFER, buf.as_mut_ptr() as u64),
+            (w::CAPACITY, buf.len() as u64),
+            (w::DEADLINE, deadline_ns(deadline)),
+            (
+                w::RECORD_SIZE,
+                core::mem::size_of::<super::PortPacket>() as u64,
+            ),
+        ] {
+            if let Some(word) = record.get_mut(at) {
+                *word = v;
+            }
+        }
+        syscall(
+            CHANNEL_REPLY_WAIT,
+            [
+                record.as_ptr() as usize,
+                core::mem::size_of_val(&record),
+                0,
+                0,
+                0,
                 0,
             ],
         )

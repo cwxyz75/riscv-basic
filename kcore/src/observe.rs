@@ -56,11 +56,202 @@ const SPARES: usize = 8; // (at least; one more than the harts the machine was s
 pub enum ObsKind {
     /// Any of these signals on the object.
     Mask(u32),
-    /// A `port_wait`: a thread that will poll the port when it wakes, so a port wakes one such waiter at a time and relies on the poll to pass the
-    /// wake on (L21b; PW). Today's wake-one baton: the order and the limit are `ipc-fast`'s.
+    /// A `port_wait`: a thread that will take from the port when it wakes. It is filed in the port's buckets ([`PortWaiters`], IPF2), not on a list
+    /// of observers, and woken by the port's rule ([`crate::portwait::wake_waiters`]; PW).
     Poller(u32),
     /// The reply with this transaction id on a channel end (a `channel_call`), or the peer going.
     Call(u32),
+}
+
+/// The priorities a port's waiters are filed under (0 to 63).
+pub const PRIO_BUCKETS: usize = 64;
+
+/// A record's bucket once its port's rule has woken it: it holds a **grant** (the unit reserved for it and its place among the port's woken), which
+/// its thread uses by taking from the port or gives back ([`View::port_finish`]).
+const GRANTED: u32 = PRIO_BUCKETS as u32;
+
+/// A port's waiters (`port_wait`), under its `PORTQ`: one list per priority, **the last to file first**, a mask of the lists that hold any, and how
+/// many of the ones woken have not taken yet. The records are the observers' own (fixed per thread, never freed), so filing allocates nothing.
+pub struct PortWaiters {
+    buckets: Buckets,
+    inflight: u32,
+}
+
+/// The buckets hold a head only: a waiter is filed at the head and taken by its links, so no tail is ever needed.
+struct Buckets {
+    mask: u64,
+    heads: [u32; PRIO_BUCKETS],
+}
+
+impl PortWaiters {
+    pub(crate) fn new() -> PortWaiters {
+        PortWaiters {
+            buckets: Buckets {
+                mask: 0,
+                heads: [NIL; PRIO_BUCKETS],
+            },
+            inflight: 0,
+        }
+    }
+}
+
+/// What the registry's rule reads of a port (`Object::q_port`): its ready items, its concurrency limit (0: none) and its waiters.
+pub struct PortRule<'a> {
+    pub(crate) ready: usize,
+    pub(crate) limit: u32,
+    pub(crate) waiters: &'a mut PortWaiters,
+}
+
+impl Buckets {
+    /// `rec` at the head of priority `p`'s list: it is now the most recent of that priority. The caller holds `PORTQ`.
+    #[allow(clippy::indexing_slicing)] // INVARIANT: p < PRIO_BUCKETS (clamped by every caller)
+    fn push(&mut self, recs: &RecArena, rec: u32, p: u32) {
+        let head = self.heads[p as usize];
+        recs.set_prev(rec, NIL);
+        recs.set_next(rec, head);
+        if head != NIL {
+            recs.set_prev(head, rec);
+        }
+        self.heads[p as usize] = rec;
+        recs.set_bucket(rec, p);
+        self.mask |= 1u64 << p;
+    }
+
+    /// `f` on bucket `p`'s list as an observer list (its tail unused), the head and the mask brought up to date after. Nothing for a `p` that is no
+    /// bucket.
+    fn with<R>(&mut self, p: u32, f: impl FnOnce(&mut ObsList) -> R) -> Option<R> {
+        let head = self.heads.get_mut(p as usize)?;
+        let mut list = ObsList {
+            head: *head,
+            tail: NIL,
+        };
+        let r = f(&mut list);
+        *head = list.head;
+        if list.head == NIL {
+            self.mask &= !(1u64 << p);
+        }
+        Some(r)
+    }
+
+    /// `rec` (whose links are `prev` and `next`) out of bucket `p`'s list, **still registered** (a refile moves it: its thread must not read it as
+    /// woken meanwhile).
+    fn remove(&mut self, recs: &RecArena, p: u32, prev: u32, next: u32) {
+        self.with(p, |list| {
+            if prev != NIL {
+                recs.set_next(prev, next);
+            } else {
+                list.head = next;
+            }
+            if next != NIL {
+                recs.set_prev(next, prev);
+            }
+        });
+    }
+
+    /// `f` on each list that holds any record.
+    fn each(&mut self, mut f: impl FnMut(&mut ObsList)) {
+        let mut mask = self.mask;
+        while mask != 0 {
+            let p = mask.trailing_zeros();
+            mask &= mask.wrapping_sub(1);
+            self.with(p, &mut f);
+        }
+    }
+}
+
+/// The waiters as the rule sees them: the best is the head of the highest non-empty bucket.
+struct Woken<'a, 'o> {
+    obs: &'a mut Obs<'o>,
+    buckets: &'a mut Buckets,
+    of: ListOf,
+}
+
+impl<T: Object> Shared<T> {
+    /// Is record `rec` filed at a port now? No lock (as [`View::listed_now`]).
+    pub fn port_waiting(&self, rec: u32) -> bool {
+        let waiting = self
+            .recs
+            .get(rec)
+            .and_then(|r| r.on)
+            .is_some_and(|on| matches!(on.kind, ObsKind::Poller(_)));
+        if !waiting {
+            RecArena::unlisted_fence();
+        }
+        waiting
+    }
+
+    /// The effective priority of record `rec`'s thread changed (the caller has published it; it may hold locks under which `PORTQ` may not be taken):
+    /// if the record is filed at a port, it goes on `hart`'s list, to be refiled with no lock held ([`View::port_refile_next`]). Interrupts off.
+    /// Whether it is filed: the caller brings its hart to a point where the list is drained.
+    pub fn port_priority_changed(
+        &self,
+        hooks: &crate::portwait::PortHooks,
+        hart: usize,
+        rec: u32,
+    ) -> bool {
+        // (the other side of `port_waiter_register`'s fence)
+        if !cfg!(feature = "fault-port-priority-no-fence") {
+            crate::sync::fence(crate::sync::Ordering::SeqCst);
+        }
+        if !self.port_waiting(rec) {
+            return false;
+        }
+        if let Some(head) = hooks.refile_head(hart) {
+            self.recs.refile_push(rec, head);
+        }
+        true
+    }
+}
+
+impl crate::portwait::WaiterSet for Woken<'_, '_> {
+    fn is_empty(&self) -> bool {
+        self.buckets.mask == 0
+    }
+
+    fn wake_best(&mut self) -> bool {
+        let Some(p) = 63u32.checked_sub(self.buckets.mask.leading_zeros()) else {
+            return false;
+        };
+        let (obs, of) = (&mut *self.obs, self.of);
+        let woken = self.buckets.with(p, |list| {
+            let head = list.head;
+            // (granted before it is unlinked: the unlink's store is what the waiter's look with no lock pairs with)
+            obs.recs.set_bucket(head, GRANTED);
+            let thread = obs.recs.thread(head)?;
+            obs.unregister_in(list, None, head, of)?;
+            obs.collect(head, thread);
+            Some(())
+        });
+        woken.flatten().is_some()
+    }
+}
+
+/// The port's rule, its `PORTQ` held: wake the best waiters for the work and the room there is.
+fn port_rule<T: Object>(cells: &dyn SlotCells<T>, obs: &mut Obs<'_>, q: &mut T::Q, port: ObjId) {
+    let Some(PortRule {
+        ready,
+        limit,
+        waiters,
+    }) = T::q_port(q)
+    else {
+        return;
+    };
+    let PortWaiters { buckets, inflight } = waiters;
+    let mut set = Woken {
+        obs,
+        buckets,
+        of: ListOf {
+            index: port.index(),
+            q: true,
+        },
+    };
+    if limit == 0 {
+        crate::portwait::wake_waiters(None, ready, inflight, &mut set);
+    } else {
+        cells.aux(port.index(), &mut |a| {
+            crate::portwait::wake_waiters(Some((&a.port, port.gen())), ready, inflight, &mut set)
+        });
+    }
 }
 
 /// The handle an observer waits through: the identity of the table and the handle's value (`HandleTable::id`, `Handle.0`).
@@ -244,13 +435,11 @@ impl ObsCounters {
     }
 }
 
-/// The answer a section collects into: the threads to wake and the ports that changed ([`Notify`]), the ports that have given their baton in it (a
-/// port wakes one poller per answer), and the handles removed from tables whose bindings must end (`gone`: ended later on the full path by
+/// The answer a section collects into: the threads to wake and the ports that changed ([`Notify`]), and the handles removed from tables whose bindings must end (`gone`: ended later on the full path by
 /// `ipc::end_bindings_made_through`). The registry keeps one (`own`: its paths are the cold ones, under `OBJ0`); a hot call brings its own, fitted
 /// before any lock ([`Answer::fit`]).
 pub struct Answer {
     pub(crate) notify: Notify,
-    baton: ChunkVec<ObjId>,
     gone: ChunkVec<(ObjId, u64, u64)>,
     /// The registry's own answer: a `Call` entry may be reserved under the lock, and a wake with no room is flagged owed, whoever's answer it is.
     own: bool,
@@ -280,7 +469,6 @@ impl Answer {
     pub fn new() -> Answer {
         Answer {
             notify: Notify::default(),
-            baton: ChunkVec::new(),
             gone: ChunkVec::new(),
             own: false,
             owed: false,
@@ -291,13 +479,12 @@ impl Answer {
         }
     }
 
-    /// An answer with a fixed room, made once and never fitted again: `threads` wakes, and `ports` ports named and batons given (the external-interrupt
+    /// An answer with a fixed room, made once and never fitted again: `threads` wakes, and `ports` ports named (the external-interrupt
     /// path's, one per hart, made at boot: OSP5 item 4). A wake past the room flags its observer's record owed (`Shared::take_owed`), so none is lost
     /// and nothing is allocated where an interrupt runs (X8). No room for removed handles or releases: a fire removes no handle.
     pub fn with_room(threads: usize, ports: usize) -> Result<Answer, NoMem> {
         let mut a = Answer::new();
         fit(&mut a.notify, threads, ports)?;
-        a.baton.try_reserve(ports)?;
         Ok(a)
     }
 
@@ -309,12 +496,11 @@ impl Answer {
     }
 
     /// Room for every wake a call can collect (an R point, **before any lock**: it allocates only to grow): a thread id for every admitted thread, a
-    /// port for every live port and its baton, and `MAX_MSG_HANDLES` removed handles. See the module comment for what happens when the counts move
+    /// port for every live port, and `MAX_MSG_HANDLES` removed handles. See the module comment for what happens when the counts move
     /// meanwhile.
     pub fn fit<T: Object>(&mut self, shared: &Shared<T>) -> Result<(), NoMem> {
         let (t, p) = shared.obs_counters().room();
         fit(&mut self.notify, t, p)?;
-        self.baton.try_reserve(p.saturating_sub(self.baton.len()))?;
         self.gone
             .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.gone.len()))?;
         self.release
@@ -407,9 +593,8 @@ impl Answer {
     /// Give the room that scales with the threads and ports back (a call about to sleep holds none: with a thousand threads asleep in calls each holding room
     /// for a thousand, the room would be a million entries). Only an answer with nothing collected gives it up.
     pub fn shrink_room(&mut self) {
-        if self.notify.is_empty() && self.baton.is_empty() {
+        if self.notify.is_empty() {
             self.notify = Notify::default();
-            self.baton = ChunkVec::default();
         }
         // (the room for removed-handle notes and references owed, which a section's call refits when it wakes (`Section::fit_call`): a sleeper holds only the section itself)
         if self.gone.is_empty() {
@@ -424,7 +609,6 @@ impl Answer {
     pub fn clear(&mut self) {
         self.notify.threads.clear();
         self.notify.ports.clear();
-        self.baton.clear();
         self.gone.clear();
         self.release.clear();
         self.owed = false;
@@ -469,7 +653,6 @@ impl Section {
     #[inline(never)]
     fn fill_spares(&mut self, want: usize, t: usize, p: usize) -> Result<(), NoMem> {
         fit(&mut self.ans.notify, t, p)?;
-        self.ans.baton.try_reserve(t.max(p))?;
         self.fit_gone()?;
         while self.spares.len() < want {
             let mut n = Notify::default();
@@ -756,6 +939,9 @@ impl<'a, T: Object> View<'a, T> {
         if !self.observing() {
             return Err(Refused::NoMem);
         }
+        if let ObsKind::Poller(_) = kind {
+            return self.port_waiter_register(rec, obj, via, || 0);
+        }
         if !self.is_alive(obj) {
             return Ok(false);
         }
@@ -799,8 +985,22 @@ impl<'a, T: Object> View<'a, T> {
         let Some(r) = self.shared.recs.get(rec) else {
             return false;
         };
+        let port = match r.on {
+            Some(on) => matches!(on.kind, ObsKind::Poller(_)),
+            None => {
+                RecArena::unlisted_fence();
+                false
+            }
+        };
+        // (a port's waiter: taken off its bucket under `PORTQ`; a grant nobody used, of this registration or an earlier one, goes back)
+        if port || self.shared.recs.bucket(rec) == GRANTED {
+            let (listed, granted) = self.port_unfile(rec);
+            if granted {
+                self.port_grant_return(self.shared.recs.obj(rec));
+            }
+            return listed;
+        }
         let Some(on) = r.on else {
-            RecArena::unlisted_fence();
             return false;
         };
         let mut out = None;
@@ -812,6 +1012,301 @@ impl<'a, T: Object> View<'a, T> {
             out = obs.unregister_in(ol, map, rec, of);
         });
         out.is_some()
+    }
+
+    /// Record `rec` is at a port no longer: taken off its bucket if it is filed, or else its grant taken from it. (Listed, granted.) One take of the
+    /// port's `PORTQ`, so a rule that grants it meanwhile is seen.
+    fn port_unfile(&mut self, rec: u32) -> (bool, bool) {
+        let port = self.shared.recs.obj(rec);
+        let cells = self.cells();
+        let mut obs = self.obs();
+        let done = crate::object::with_q_in(cells, port, |q| {
+            let Some(PortRule {
+                ready,
+                limit,
+                waiters,
+            }) = T::q_port(q)
+            else {
+                return (false, false);
+            };
+            let p = obs.recs.bucket(rec);
+            if p == GRANTED {
+                obs.recs.set_bucket(rec, 0);
+                // (the thread runs: it is no longer one of the woken that have not, so a thread that blocks claims no item. The hints follow, for
+                // the scheduler's hook; the rule does not run, the caller goes on to take)
+                waiters.inflight = waiters.inflight.saturating_sub(1);
+                let (work, waiting) =
+                    (ready > waiters.inflight as usize, waiters.buckets.mask != 0);
+                if limit != 0 {
+                    cells.aux(port.index(), &mut |a| a.port.publish(work, waiting));
+                }
+                return (false, true);
+            }
+            let of = ListOf {
+                index: port.index(),
+                q: true,
+            };
+            let mut listed = false;
+            if obs.recs.get(rec).and_then(|r| r.on).is_some() {
+                listed = waiters
+                    .buckets
+                    .with(p, |list| obs.unregister_in(list, None, rec, of).is_some())
+                    == Some(true);
+            }
+            (listed, false)
+        });
+        // (a port that is gone woke its waiters and took its grants with it)
+        done.unwrap_or_else(|| {
+            self.shared.recs.set_bucket(rec, 0);
+            (false, false)
+        })
+    }
+
+    /// A grant of `port`'s that its waiter never ran to hold: with a limit, its unit goes back, and the rule runs.
+    fn port_grant_return(&mut self, port: ObjId) {
+        let limit = self.shared.port_limit(port).unwrap_or(0);
+        let cells = self.cells();
+        let mut obs = self.obs();
+        crate::object::with_q_in(cells, port, |q| {
+            if limit != 0 {
+                cells.aux(port.index(), &mut |a| a.port.sub(port.gen()));
+            }
+            port_rule::<T>(cells, &mut obs, q, port);
+        });
+    }
+
+    // --- a port's waiters and its limit (IPF2) ---
+
+    /// Refile the next waiter on `hart`'s list ([`Shared::port_priority_changed`]) under the priority `priority` reads for its thread. False: the list
+    /// is empty. The caller holds no lock.
+    pub fn port_refile_next(
+        &mut self,
+        hooks: &crate::portwait::PortHooks,
+        hart: usize,
+        priority: impl FnOnce(Tid) -> u8,
+    ) -> bool {
+        let Some(head) = hooks.refile_head(hart) else {
+            return false;
+        };
+        let Some(rec) = self.shared.recs.refile_pop(head) else {
+            return false;
+        };
+        if let Some(thread) = self.shared.recs.thread(rec) {
+            self.port_refile(rec, || priority(thread));
+        }
+        true
+    }
+
+    /// Record `rec` files itself to take from port `port`, through `via`, under the priority `priority` reads (the thread's effective priority),
+    /// replacing any earlier registration of its own; then the port's rule runs (in the same take of `PORTQ`), which may wake `rec` itself. The record is
+    /// marked registered before the priority is read, with a `SeqCst` fence between: a change of priority either is read here or finds the record
+    /// registered and refiles it ([`View::port_refile`]). `Ok(false)`: `port` is no live port.
+    pub fn port_waiter_register(
+        &mut self,
+        rec: u32,
+        port: ObjId,
+        via: Via,
+        priority: impl FnOnce() -> u8,
+    ) -> Result<bool, Refused> {
+        if !self.observing() {
+            return Err(Refused::NoMem);
+        }
+        self.forget(rec);
+        self.shared.recs.set_matched(rec, 0);
+        let cells = self.cells();
+        let mut obs = self.obs();
+        let filed = crate::object::with_q_in(cells, port, |q| {
+            let Some(PortRule { waiters, .. }) = T::q_port(q) else {
+                return false;
+            };
+            obs.recs.set_on(
+                rec,
+                Some(On {
+                    obj: port,
+                    kind: ObsKind::Poller(abi::signals::READABLE),
+                    via,
+                }),
+            );
+            obs.recs.set_q(rec, true);
+            if !cfg!(feature = "fault-port-register-no-fence") {
+                crate::sync::fence(crate::sync::Ordering::SeqCst);
+            }
+            let p = u32::from(priority()).min(GRANTED - 1);
+            waiters.buckets.push(obs.recs, rec, p);
+            obs.oc.registered.fetch_add(1, Relaxed);
+            port_rule::<T>(cells, &mut obs, q, port);
+            true
+        });
+        Ok(filed.unwrap_or(false))
+    }
+
+    /// Record `rec`'s thread (`assoc`: its own) has stopped waiting at a port: whether the port's rule woke it (it holds a grant, which the caller
+    /// must use or give back with [`View::port_finish`]). The thread holds it from here until that: a block gives up the unit reserved for it (with a
+    /// limit) and has the port look for another waiter to wake (with or without). A record still filed is taken off. The caller has not blocked since
+    /// the wake.
+    pub fn port_waiter_leave(&mut self, rec: u32, assoc: &crate::portwait::Assoc) -> bool {
+        let filed = self
+            .shared
+            .recs
+            .get(rec)
+            .and_then(|r| r.on)
+            .is_some_and(|on| matches!(on.kind, ObsKind::Poller(_)));
+        if !filed {
+            RecArena::unlisted_fence();
+            if self.shared.recs.bucket(rec) != GRANTED {
+                return false;
+            }
+        }
+        let port = self.shared.recs.obj(rec);
+        let granted = self.port_unfile(rec).1;
+        if granted && self.shared.port_limit(port).is_some() {
+            assoc.hold(port);
+        }
+        granted
+    }
+
+    /// The effective priority of record `rec`'s thread changed: if it is filed at a port, it moves to the head of the new priority's list (it counts as
+    /// the most recent of it). `priority` is read under `PORTQ`, after the caller's change is published; a record its owner unfiled meanwhile is not
+    /// touched.
+    pub fn port_refile(&mut self, rec: u32, priority: impl FnOnce() -> u8) {
+        // (the other side of `port_waiter_register`'s fence: the new priority is published before the record is looked at)
+        crate::sync::fence(crate::sync::Ordering::SeqCst);
+        let Some(on) = self.shared.recs.get(rec).and_then(|r| r.on) else {
+            return;
+        };
+        if !matches!(on.kind, ObsKind::Poller(_)) {
+            return;
+        }
+        let cells = self.cells();
+        let obs = self.obs();
+        crate::object::with_q_in(cells, on.obj, |q| {
+            // (under `PORTQ`: the owner unfiles under it, so a record still filed here stays so for the take)
+            let still = obs
+                .recs
+                .get(rec)
+                .and_then(|r| r.on)
+                .is_some_and(|now| now.obj == on.obj && matches!(now.kind, ObsKind::Poller(_)));
+            if !still && !cfg!(feature = "fault-port-refile-unchecked") {
+                return;
+            }
+            let Some(PortRule { waiters, .. }) = T::q_port(q) else {
+                return;
+            };
+            let p = u32::from(priority()).min(GRANTED - 1);
+            let old = obs.recs.bucket(rec);
+            if p == old {
+                return;
+            }
+            let Some(r) = obs.recs.get(rec) else {
+                return;
+            };
+            if old >= GRANTED {
+                return;
+            }
+            waiters.buckets.remove(obs.recs, old, r.prev, r.next);
+            waiters.buckets.push(obs.recs, rec, p);
+        });
+    }
+
+    /// May the caller take from `port` now? With a limit, a unit of the port's count is reserved for it (a `granted` caller has one already). True
+    /// for a port that is gone (the take reports it). No lock.
+    pub fn port_admit(
+        &mut self,
+        port: ObjId,
+        granted: bool,
+        assoc: &crate::portwait::Assoc,
+    ) -> bool {
+        if granted {
+            return true;
+        }
+        match self.shared.port_limit(port) {
+            None | Some(0) => true,
+            Some(_) => {
+                let mut ok = false;
+                self.cells()
+                    .aux(port.index(), &mut |a| ok = a.port.reserve(port.gen()));
+                if ok {
+                    assoc.hold(port);
+                }
+                ok
+            }
+        }
+    }
+
+    /// The caller's take from `port` is over (`took`: it got an item; `granted`: it was woken by the port's rule; `admitted`: [`View::port_admit`]'s
+    /// answer). A grant is used up; with a limit, a take that got something makes the caller associated with the port (leaving any other), one that
+    /// got nothing gives the unit back; then the port's rule runs. Also how a woken waiter that will not take gives its grant back
+    /// (`granted`, `admitted`, not `took`).
+    pub fn port_finish(
+        &mut self,
+        port: ObjId,
+        assoc: &crate::portwait::Assoc,
+        granted: bool,
+        admitted: bool,
+        took: bool,
+    ) {
+        // (what was held for this take: a unit is the association's now, or goes back below; a claim on a port with no limit ends)
+        let _ = assoc.release();
+        let limit = self.shared.port_limit(port).unwrap_or(0);
+        if !granted && limit == 0 {
+            return;
+        }
+        let cells = self.cells();
+        let mut old = None;
+        if limit != 0 && admitted && took {
+            match assoc.take() {
+                Some((q, true)) if q != port => old = Some(q),
+                Some((q, true)) => {
+                    cells.aux(q.index(), &mut |a| a.port.sub(q.gen()));
+                }
+                _ => {}
+            }
+            assoc.join(port);
+        }
+        let mut obs = self.obs();
+        crate::object::with_q_in(cells, port, |q| {
+            if limit != 0 && admitted && !took {
+                cells.aux(port.index(), &mut |a| a.port.sub(port.gen()));
+            }
+            port_rule::<T>(cells, &mut obs, q, port);
+        });
+        if let Some(q) = old {
+            self.port_unit_back(q);
+        }
+    }
+
+    /// The caller's association ends because it waits on that port again ("until its next wait on that port"): its unit goes back, and **no rule
+    /// runs here**. The caller asks to take next ([`View::port_admit`]) and ends with [`View::port_finish`], which runs the rule: a returning
+    /// worker takes the next item itself, not a sleeper woken in its place (no lock).
+    pub fn port_leave(&mut self, assoc: &crate::portwait::Assoc) {
+        if let Some((port, true)) = assoc.take() {
+            let cells = self.cells();
+            cells.aux(port.index(), &mut |a| a.port.sub(port.gen()));
+        }
+    }
+
+    /// One unit of `port`'s count back, and its rule, under its `PORTQ` (nothing for a port that is gone).
+    fn port_unit_back(&mut self, port: ObjId) {
+        let cells = self.cells();
+        let mut obs = self.obs();
+        crate::object::with_q_in(cells, port, |q| {
+            cells.aux(port.index(), &mut |a| a.port.sub(port.gen()));
+            port_rule::<T>(cells, &mut obs, q, port);
+        });
+    }
+
+    /// The rule of the port in slot `index`, which the scheduler's hook marked ([`crate::portwait::PortHooks`]): a port destroyed since (and whatever
+    /// is in the slot now) is looked at as it is now.
+    pub fn port_drain(&mut self, index: u32) {
+        let cells = self.cells();
+        let Some(gen) = cells.published(index) else {
+            return;
+        };
+        let port = ObjId::from_parts(index, gen);
+        let mut obs = self.obs();
+        crate::object::with_q_in(cells, port, |q| {
+            port_rule::<T>(cells, &mut obs, q, port);
+        });
     }
 
     /// Is record `rec` still registered (on an object's list)? Read under the lock of the list it is on, so a mutation that woke it (and unlinked it
@@ -837,6 +1332,18 @@ impl<'a, T: Object> View<'a, T> {
             });
         }
         still
+    }
+
+    /// Is record `rec` still registered? **No lock** (IPF1: a `channel_call`'s sleep, whose wake is this: the record unlinked by the reply, the peer's
+    /// end or the handle's). The unlink's store of `on` is `Release` and a look that reads it unlinked fences `Acquire` ([`RecArena::unlisted_fence`]);
+    /// one that still reads it linked is right to sleep, because the waiter prepared to block before this look (PK1) and whoever unlinks the record
+    /// wakes its thread after, which finds it prepared.
+    pub fn listed_now(&self, rec: u32) -> bool {
+        let listed = self.shared.recs.get(rec).is_some_and(|r| r.on.is_some());
+        if !listed {
+            RecArena::unlisted_fence();
+        }
+        listed
     }
 
     /// The stored signal word of live object `id` (a port's is with its ready list), read under its lock (`None`: not live). What a hot wait's predicate
@@ -972,7 +1479,7 @@ impl<'a, T: Object> View<'a, T> {
                     then(q);
                 }
                 if enabled {
-                    settle_q_in::<T>(&mut obs, q, port);
+                    settle_q_in::<T>(cells, &mut obs, q, port);
                 }
             });
             if join && live && told.ran {
@@ -1083,7 +1590,7 @@ impl<'a, T: Object> View<'a, T> {
             let Some(f) = f.take() else { return };
             out = Some(f(q));
             if enabled {
-                settle_q_in::<T>(&mut obs, q, port);
+                settle_q_in::<T>(cells, &mut obs, q, port);
             }
         });
         if enabled && out.is_some() {
@@ -1099,7 +1606,7 @@ impl<'a, T: Object> View<'a, T> {
             return;
         }
         let mut obs = self.obs();
-        cells.with_q_of(port, &mut |q| settle_q_in::<T>(&mut obs, q, port));
+        cells.with_q_of(port, &mut |q| settle_q_in::<T>(cells, &mut obs, q, port));
     }
 
     /// A message whose first four bytes are `txid` was queued at channel end `end`, with `serial`: the calls waiting for that reply, if any, are woken
@@ -1169,14 +1676,17 @@ impl<'a, T: Object> View<'a, T> {
         };
         if observing && port {
             // (a port's waiters are under its second lock, `PORTQ`)
-            self.with_list(obj, true, &mut |obs, ol, _, map| {
-                wake_through(
-                    obs,
-                    ol,
-                    map,
-                    ListOf { index, q: true },
-                    (gen, table, handle),
-                );
+            let mut obs = self.obs();
+            crate::object::with_q_in(cells, obj, |q| {
+                let of = ListOf { index, q: true };
+                if let Some((ol, _)) = T::q_list(q) {
+                    wake_through(&mut obs, ol, None, of, (gen, table, handle));
+                }
+                if let Some(PortRule { waiters, .. }) = T::q_port(q) {
+                    waiters
+                        .buckets
+                        .each(|l| wake_through(&mut obs, l, None, of, (gen, table, handle)));
+                }
             });
         }
         watchers
@@ -1221,12 +1731,22 @@ impl<'a, T: Object> View<'a, T> {
             drain_list(&mut obs, ol, sig, ListOf { index, q: false });
             // (a slot used again since holds another object's list: only the slot of `id`, emptied, is ours)
             if obj.is_none() && *gen == id.gen().saturating_add(1) {
+                // (IPF2: a dead port has no ready work and no waiter: a thread still associated with it marks nothing)
+                cells.aux(index, &mut |a| a.port.publish(false, false));
                 cascade_in(cells, &mut obs, binds.as_deref(), None, 0);
             }
         });
         // (a port's waiters were with its ready list, taken out with it)
-        if let Some((ol, sig)) = q.and_then(|q| T::q_list(q)) {
-            drain_list(&mut obs, ol, sig, ListOf { index, q: true });
+        if let Some(q) = q {
+            let of = ListOf { index, q: true };
+            if let Some((ol, sig)) = T::q_list(q) {
+                drain_list(&mut obs, ol, sig, of);
+            }
+            if let Some(PortRule { waiters, .. }) = T::q_port(q) {
+                waiters
+                    .buckets
+                    .each(|l| drain_list(&mut obs, l, &mut 0, of));
+            }
         }
         // (a port that is gone has no waiters to consider: it leaves the answer, whose room is for the live ports)
         self.ans.notify.ports.retain(|p| *p != id);
@@ -1410,6 +1930,10 @@ fn settle_slot_in<T: Object>(
 ) {
     let (Some(s), Some(w)) = (s, w) else { return };
     let rose = w & !s.sig;
+    // (IPF1: a binding is told when its object's word changed or a bit was asserted again, and not else: it has this word already, told under this
+    // object's lock (the stored word is what the state derives whenever that lock is free, which `obs_audit` checks, so a bind or a rearm that told the
+    // derived word told this one), so the take of a `channel_call`'s reply, which changes nothing of the server's end, takes no `PORTQ` for it)
+    let news = w != s.sig || bits & w != 0;
     s.sig = w;
     let Slot {
         ol,
@@ -1419,13 +1943,13 @@ fn settle_slot_in<T: Object>(
         ..
     } = s;
     obs.eval_in(ol, obj.as_mut().and_then(|o| o.call_map()), oid, false, w);
-    if *watchers > 0 {
+    if *watchers > 0 && news {
         cascade_in(cells, obs, binds.as_deref(), Some(w), (bits & w) | rose);
     }
 }
 
 /// A port's word stored and its waiters notified, its `PORTQ` held.
-fn settle_q_in<T: Object>(obs: &mut Obs<'_>, q: &mut T::Q, port: ObjId) {
+fn settle_q_in<T: Object>(cells: &dyn SlotCells<T>, obs: &mut Obs<'_>, q: &mut T::Q, port: ObjId) {
     let Some(word) = T::q_word(q) else {
         return;
     };
@@ -1433,6 +1957,7 @@ fn settle_q_in<T: Object>(obs: &mut Obs<'_>, q: &mut T::Q, port: ObjId) {
         *sig = word;
         obs.eval_in(ol, None, port, true, word);
     }
+    port_rule::<T>(cells, obs, q, port);
 }
 
 /// The bindings `binds` of an object (its lock held) are told its signals (`None`: it is gone): each port's bindings of it, its list and its waiters in
@@ -1490,7 +2015,7 @@ fn port_told<T: Object>(
         if cfg!(feature = "fault-port-no-binder-wake") {
             return;
         }
-        settle_q_in::<T>(obs, q, port);
+        settle_q_in::<T>(cells, obs, q, port);
     });
     changed
 }
@@ -1684,6 +2209,9 @@ impl<T: Object> Registry<T> {
             for (_, ol, q) in lists {
                 listed = listed.saturating_add(self.audit_list(i, ol, q)?);
             }
+            if port {
+                listed = listed.saturating_add(self.audit_buckets(i)?);
+            }
         }
         if listed != self.obs_len() {
             return Err("the lists and the count disagree".into());
@@ -1746,6 +2274,45 @@ impl<T: Object> Registry<T> {
             return Err("the call map and the registrations disagree".into());
         }
         Ok(())
+    }
+
+    /// The buckets of the port in slot `i`: the mask names the lists that hold a record, and every record on one is filed there. How many they hold.
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
+    #[allow(clippy::indexing_slicing)] // INVARIANT: p < PRIO_BUCKETS
+    fn audit_buckets(&self, i: usize) -> Result<usize, alloc::string::String> {
+        let Some((mask, heads)) = self
+            .live_at(i)
+            .and_then(|id| {
+                self.with_q(id, |q| {
+                    T::q_port(q).map(|r| (r.waiters.buckets.mask, r.waiters.buckets.heads))
+                })
+            })
+            .flatten()
+        else {
+            return Ok(0);
+        };
+        let mut listed = 0usize;
+        for (p, &head) in heads.iter().enumerate() {
+            if (head != NIL) != (mask & (1u64 << p) != 0) {
+                return Err(alloc::format!("port {i}: the mask and bucket {p} disagree"));
+            }
+            let (mut cur, mut tail, mut steps) = (head, NIL, 0usize);
+            while cur != NIL {
+                if self.shared.recs.bucket(cur) as usize != p {
+                    return Err(alloc::format!(
+                        "port {i}: a record in bucket {p} names another"
+                    ));
+                }
+                steps = steps.saturating_add(1);
+                if steps > self.shared.recs.capacity() {
+                    return Err("a bucket loops".into());
+                }
+                tail = cur;
+                cur = self.shared.recs.next(cur);
+            }
+            listed = listed.saturating_add(self.audit_list(i, ObsList { head, tail }, true)?);
+        }
+        Ok(listed)
     }
 
     /// One list of slot `i` (`q`: kept under its second lock): every record on it is registered on that object, linked both ways, and the tail is right. How
@@ -1996,7 +2563,8 @@ impl Obs<'_> {
             let Some(on) = r.on else { continue };
             let hit = match on.kind {
                 ObsKind::Mask(m) => word & m != 0,
-                ObsKind::Poller(m) => word & m != 0 && self.baton(id),
+                // (never on a list: a port's waiters are in its buckets)
+                ObsKind::Poller(_) => false,
                 ObsKind::Call(_) => word & abi::signals::PEER_CLOSED != 0,
             };
             if hit {
@@ -2008,20 +2576,6 @@ impl Obs<'_> {
                 self.unregister_in(list, map.as_deref_mut(), at, of);
                 self.collect(at, r.thread);
             }
-        }
-    }
-
-    /// May port `id` wake a poller in this answer (its baton, PW)? The first time, yes (and it is remembered); no room to remember it: yes again (the
-    /// polls pass it on).
-    fn baton(&mut self, id: ObjId) -> bool {
-        let b = &mut self.ans.baton;
-        if b.contains(&id) {
-            false
-        } else {
-            if b.len() < b.capacity() {
-                b.push(id);
-            }
-            true
         }
     }
 
@@ -2234,10 +2788,6 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
             let ports = self.reg.shared.obs_counters().ports.load(Relaxed);
             self.sec.refit(admitted, ports)?;
         }
-        let sec = &mut self.sec;
-        sec.ans
-            .baton
-            .try_reserve(admitted.saturating_sub(sec.ans.baton.len()))?;
         self.reg.shared.obs_admit(thread)
     }
 
@@ -2354,7 +2904,6 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
     /// so a section that starts before this one's wakes are made loses none. Give it back with `recycle_notify` once acted on. At most `SPARES` answers
     /// may be outstanding.
     pub fn take_notify(&mut self) -> Notify {
-        self.sec.ans.baton.clear();
         let next = match self.sec.spares.pop() {
             Some(n) => n,
             None => {

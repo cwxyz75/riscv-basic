@@ -64,6 +64,14 @@ impl World {
 
     /// The kernel heap's safe point (OD228): the grants the calls charged for their promised index leaves are the heap's, and what it does not
     /// need (here: all of it, the model builds leaves on the host heap) is credited back to the commit.
+    /// Every call ends with its thread's copy syncs, as in the kernel: a store holds the frames merges kept only until the last of them (the model
+    /// maps nothing, so a walk has nothing to visit).
+    fn sync_copies(&mut self) {
+        while self.vmos.copy_sync_begin(0).is_some() {
+            while self.vmos.copy_sync_end(&mut self.mm) {}
+        }
+    }
+
     fn heap_safe_point(&mut self) {
         let g = self.jobs.take_heap_grant();
         self.jobs.credit_own(Own::Heap, g);
@@ -316,6 +324,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                 }
                 _ => {}
             }
+            w.sync_copies();
             // (a close may have taken the VMOs a child kept alive: only members that still exist are touched)
             w.vmos.drain_all(&mut w.mm, &mut w.jobs);
             w.heap_safe_point();
@@ -329,6 +338,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
         for m in std::mem::take(&mut w.members) {
             let _ = w.vmos.release(&mut w.mm, &mut w.jobs, m.id);
         }
+        w.sync_copies();
         w.vmos.drain_all(&mut w.mm, &mut w.jobs);
         w.heap_safe_point();
         assert_eq!(w.vmos.count(), 0, "seed {seed}: a VMO was left");

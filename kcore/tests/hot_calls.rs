@@ -428,6 +428,201 @@ fn a_read_of_a_closed_peers_end_while_another_holds_its_message_should_wait() {
     reg.cx().obs_audit().unwrap();
 }
 
+/// What a one-section read of `end` (a buffer of four handles) takes, with the reader's table `t`.
+fn once_read(
+    reg: &kcore::object::Registry<KObj>,
+    ans: &mut Answer,
+    t: &mut HandleTable,
+    end: Handle,
+    jobs: &mut Jobs,
+    read: &mut hot::OnceRead,
+) -> Result<(), HotError> {
+    let ask = hot::OnceAsk {
+        txid: None,
+        max: (64, 4),
+        calls_only: false,
+    };
+    let mut v = view(reg, ans);
+    let at = hot::once_end(&v, t, end)?;
+    let table = hot::once_wants_table(&v, at, ask.max.1).then_some(t);
+    hot::read_once(&mut v, table, at, &ask, jobs, read)
+}
+
+/// IPF1: while a one-section read has the last message of a closed peer's end out, a second read is not told PEER_CLOSED; its handles are named by no
+/// value, so no other thread can close one; a failed copy puts the message back, readable, with every handle. Mutation:
+/// `fault-lent-peer-closed` fails the second read's assert.
+#[test]
+fn a_message_out_with_a_one_section_read_is_not_the_end_of_the_stream() {
+    let (mut reg, mut t, mut jobs) = world();
+    reg.cx().obs_enable().unwrap();
+    let (a, b) =
+        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let ev_obj = t.get(ev).unwrap().obj;
+    let mut ans = Answer::new();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[ev], &mut jobs, None).unwrap();
+    }
+    t.close(&mut reg.cx(), a).unwrap();
+    let mut read = hot::OnceRead::new();
+    once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut read).unwrap();
+    assert!(read.take_held().is_none(), "taken whole, with its handle");
+    let hidden = read.handles()[0];
+    assert_eq!(t.close(&mut reg.cx(), hidden), Err(Status::BadHandle));
+    let mut second = hot::OnceRead::new();
+    assert_eq!(
+        once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut second),
+        Err(HotError::Status(Status::ShouldWait)),
+        "a read was told PEER_CLOSED while the end's last message may still come back"
+    );
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        read.restore(&mut v, Some(&mut t), &mut jobs);
+    }
+    let end = t.get(b).unwrap().obj;
+    assert_ne!(
+        reg.cx().stored_signals(end).unwrap_or(0) & abi::signals::READABLE,
+        0,
+        "the end is READABLE again"
+    );
+    let got = channel_read_in(&mut reg.cx(), &mut t, b, 64, 4, &mut jobs).unwrap();
+    assert_eq!(got.data, b"last");
+    assert_eq!(t.get(got.handles[0]).unwrap().obj, ev_obj);
+    assert_eq!(
+        channel_read_in(&mut reg.cx(), &mut t, b, 64, 0, &mut jobs).err(),
+        Some(ReadError::Status(Status::PeerClosed))
+    );
+    assert!(ans.is_empty(), "nothing was left for the full path");
+    reg.cx().obs_audit().unwrap();
+}
+
+/// IPF1 (review L1): a reader turned away for a lent message is told of the end of the stream when that read succeeds: an EDGE binding of
+/// PEER_CLOSED fires again.
+#[test]
+fn a_reader_turned_away_is_told_the_stream_ended_when_the_copy_succeeds() {
+    let (mut reg, mut t, mut jobs) = world();
+    reg.cx().obs_enable().unwrap();
+    let (a, b) =
+        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let port = port_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    port_bind_flags_in(
+        &mut reg.cx(),
+        &t,
+        port,
+        b,
+        u64::from(abi::signals::READABLE | abi::signals::PEER_CLOSED),
+        1,
+        abi::port_flags::EDGE,
+        &mut jobs,
+    )
+    .unwrap();
+    let mut ans = Answer::new();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[], &mut jobs, None).unwrap();
+    }
+    t.close(&mut reg.cx(), a).unwrap();
+    let mut read = hot::OnceRead::new();
+    once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut read).unwrap();
+    // (the packets of the write and the close are taken: the binding is quiet)
+    while port_poll_in(&mut reg.cx(), &t, port, &mut jobs)
+        .unwrap()
+        .is_some()
+    {}
+    let mut second = hot::OnceRead::new();
+    assert_eq!(
+        once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut second),
+        Err(HotError::Status(Status::ShouldWait))
+    );
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        read.done(&mut v, None, &mut jobs);
+    }
+    assert!(
+        port_poll_in(&mut reg.cx(), &t, port, &mut jobs)
+            .unwrap()
+            .is_some(),
+        "the binding did not fire again for the end of the stream"
+    );
+    assert_eq!(
+        channel_read_in(&mut reg.cx(), &mut t, b, 64, 0, &mut jobs).err(),
+        Some(ReadError::Status(Status::PeerClosed))
+    );
+}
+
+/// IPF1: the place of a message out with a one-section read is kept. A queue at its capacity refuses a hot write meanwhile (the full path makes room
+/// for both), and the put back allocates nothing and loses nothing, in order. Mutation: `fault-lent-no-room` fails the hot write's assert.
+#[test]
+fn a_message_out_with_a_one_section_read_keeps_its_place_in_the_queue() {
+    let (mut reg, mut t, mut jobs) = world();
+    let (a, b) =
+        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let mut ans = Answer::new();
+    channel_write_in(&mut reg.cx(), &mut t, a, &[0], &[], &mut jobs).unwrap();
+    let mut n = 1u8;
+    loop {
+        let mut v = view(&reg.reg, &mut ans);
+        match hot::channel_write(&mut v, &mut t, a, vec![n], &[], &mut jobs, None) {
+            Ok(()) => n += 1,
+            Err(e) => {
+                assert_eq!(e, HotError::Full(Full::QueueRoom));
+                break;
+            }
+        }
+    }
+    let mut read = hot::OnceRead::new();
+    once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut read).unwrap();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        assert_eq!(
+            hot::channel_write(&mut v, &mut t, a, vec![n], &[], &mut jobs, None),
+            Err(HotError::Full(Full::QueueRoom)),
+            "a write took the place of the message out with a read"
+        );
+    }
+    channel_write_in(&mut reg.cx(), &mut t, a, &[n], &[], &mut jobs).unwrap();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        read.restore(&mut v, None, &mut jobs);
+    }
+    for want in 0..=n {
+        let got = channel_read_in(&mut reg.cx(), &mut t, b, 64, 0, &mut jobs).unwrap();
+        assert_eq!(got.data, [want]);
+    }
+    assert_eq!(reg.cx().meter(), 0);
+}
+
+/// IPF1: the end closed while its message is out: the put back gives the charge back and leaves the message's references to the full path.
+#[test]
+fn a_message_whose_end_closed_while_it_was_out_goes_with_it() {
+    let (mut reg, mut t, mut jobs) = world();
+    let (a, b) =
+        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let live = reg.cx().live();
+    let mut ans = Answer::new();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        hot::channel_write(&mut v, &mut t, a, b"gone".to_vec(), &[ev], &mut jobs, None).unwrap();
+    }
+    let mut read = hot::OnceRead::new();
+    once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut read).unwrap();
+    t.close(&mut reg.cx(), b).unwrap();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        read.restore(&mut v, Some(&mut t), &mut jobs);
+    }
+    let left: Vec<_> = ans.release().iter().copied().collect();
+    for obj in left {
+        reg.cx().release(obj);
+    }
+    assert_eq!(t.len(), 1, "the writer's end only");
+    assert_eq!(reg.cx().live(), live - 2, "the end and the event went");
+    assert_eq!(reg.cx().meter(), 0);
+    reg.cx().obs_audit().unwrap();
+}
+
 /// A poll (`hot::port_poll`) of `port` whose copy runs `during` on the registry (another thread's calls while the poll copies with no lock held) and
 /// then fails.
 fn poll_failing_after(

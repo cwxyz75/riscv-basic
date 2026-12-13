@@ -50,6 +50,19 @@ const BINDING_COST: usize = 32;
 pub const PACKET_COST: usize = 64;
 
 impl Message {
+    /// What is left of a message moved out whole (`hot::OnceRead::restore`): nothing, and no allocation.
+    fn empty() -> Message {
+        Message {
+            data: Vec::new(),
+            handles: Vec::new(),
+            caller: None,
+            serial: 0,
+            out: 0,
+            taken: 0,
+            held: false,
+        }
+    }
+
     /// Its data bytes, those a hot read holds out included.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most MAX_MSG_BYTES
     fn len(&self) -> usize {
@@ -470,6 +483,10 @@ pub struct PortObj {
     packets: usize,
     /// The chain of bindings whose object is gone (`binding_signals` found it dead) and that `prune_port` has yet to remove.
     dead: u32,
+    /// The concurrency limit (IPF2; 0: none), fixed for the port's life. The hook's copy is in the slot's words (`portwait::PortGate`).
+    limit: u32,
+    /// The threads waiting to take from the port, by priority (IPF2).
+    waiters: crate::observe::PortWaiters,
 }
 
 /// What a port keeps under its second lock (`PORTQ`, OSP4 phase 2): its ready list and bindings (`port`, `None` in the cell of any other object), the
@@ -477,7 +494,8 @@ pub struct PortObj {
 /// waits and its bindings' cascade never take two slot locks.
 #[derive(Default)]
 pub struct PortQ {
-    pub(crate) port: Option<PortObj>,
+    /// (Boxed: every object's cell holds a `PortQ`, and only a port's needs the port's state.)
+    pub(crate) port: Option<crate::fbox::FBox<PortObj>>,
     ol: crate::obsrec::ObsList,
     sig: u32,
 }
@@ -495,8 +513,11 @@ impl PortQ {
 const PORT_FIRST: usize = 4;
 
 impl PortObj {
-    fn new() -> PortObj {
-        PortObj {
+    /// A port's state, with concurrency limit `limit` (0: none) (NO_MEMORY).
+    fn try_new(limit: u32) -> Result<crate::fbox::FBox<PortObj>, Status> {
+        crate::fbox::FBox::try_new_with(move || PortObj {
+            limit,
+            waiters: crate::observe::PortWaiters::new(),
             slots: crate::chunkvec::ChunkVec::new(),
             keys: None,
             free: NIL,
@@ -506,7 +527,8 @@ impl PortObj {
             bindings: 0,
             packets: 0,
             dead: NIL,
-        }
+        })
+        .map_err(|_| Status::NoMemory)
     }
 
     /// Room for one more slot (an R point: nothing has changed when it fails). A binding also needs room in the key index; a packet does not, so a
@@ -926,6 +948,15 @@ impl Object for KObj {
         }
     }
 
+    fn q_port(q: &mut PortQ) -> Option<crate::observe::PortRule<'_>> {
+        let p = q.port.as_mut()?;
+        Some(crate::observe::PortRule {
+            ready: p.listed,
+            limit: p.limit,
+            waiters: &mut p.waiters,
+        })
+    }
+
     fn q_binding_signals(q: &mut PortQ, slot: u32, signals: Option<u32>, asserted: u32) -> bool {
         let Some(p) = q.port.as_mut() else {
             return false;
@@ -1072,6 +1103,7 @@ impl Object for KObj {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
             KObj::Timer(_) => crate::timer::record_bytes(),
+            KObj::Port(_) => port_record_bytes(),
             KObj::Channel(c) => c.reserved,
             _ => 0,
         }
@@ -1136,7 +1168,7 @@ pub(crate) fn with_port<R>(
     id: ObjId,
     f: impl FnOnce(&mut PortObj) -> R,
 ) -> Option<R> {
-    reg.with_q(id, |q| q.port.as_mut().map(f)).flatten()
+    reg.with_q(id, |q| q.port.as_mut().map(|p| f(p))).flatten()
 }
 with_kind!(with_event, Event, Event);
 with_kind!(with_process, Process, ProcessObj);
@@ -1384,6 +1416,12 @@ pub fn interrupt_owns(reg: &Registry<KObj>, id: ObjId, irq: u32) -> bool {
 /// thread state and the rest are charged where they grow.
 pub const OBJECT_BYTES: u64 =
     crate::job::charged_bytes((core::mem::size_of::<KObj>() + crate::object::SLOT_OVERHEAD) as u64);
+
+/// The kernel memory a port's state holds beside its body (IPF2: its bindings and packets have their own charge, the 64 lists of its waiters are here), at
+/// the allocator's size for it: charged to the creating job's kernel bytes with the body and credited with it.
+pub fn port_record_bytes() -> u64 {
+    crate::job::charged_bytes(core::mem::size_of::<PortObj>() as u64)
+}
 
 /// The kind of an object no creating call makes and no policy bit covers (the root resource, the debug and swap resources, an exception object): any payer
 /// may pay for one.
@@ -1658,11 +1696,14 @@ pub fn channel_reserve_queue(
     }
     // (the look at `reserved` is made again in the take that keeps the room: a keeper that came between the first look and this one has kept it, and
     // this charge goes back; OSP4 review finding 5)
+    let lent = reg.shared().lent(me) as usize;
     let kept = with_channel(reg, me, |c| {
         if c.reserved != 0 {
             return Some(false);
         }
-        let more = MAX_QUEUED_MSGS.saturating_sub(c.queue.len());
+        let more = MAX_QUEUED_MSGS
+            .saturating_sub(c.queue.len())
+            .max(c.held.saturating_add(lent));
         if c.queue.try_reserve_exact(more).is_err() {
             return None;
         }
@@ -1756,7 +1797,8 @@ fn exception_hold(
         let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
             return refused(Err(Status::PeerClosed));
         };
-        if p.queue.len().saturating_add(p.held) >= p.queue.capacity() || !p.has_room_for(len) {
+        let kept = p.held.saturating_add(lent_places(cx.shared, route.to()));
+        if p.queue.len().saturating_add(kept) >= p.queue.capacity() || !p.has_room_for(len) {
             return refused(Err(Status::ShouldWait));
         }
         // (the system's budget: taken atomically, so two writers under different locks cannot both find room for one: OSP4 re-review finding 3)
@@ -1837,6 +1879,7 @@ fn exception_queue(
         for e in &mm.handles {
             cx.shared.infl_in(e.obj);
         }
+        cx.shared.set_carries(route.to());
         p.queue.push_back(mm); // (room kept: `channel_reserve_queue`, and the place held)
         Settled {
             out: true,
@@ -1913,6 +1956,9 @@ pub enum Full {
     NotObserving,
     /// A channel end's queue is full to its capacity: growing it is an allocation under the end's lock.
     QueueRoom,
+    /// A write routed by the peer hint ([`Shared::peer_hint`], IPF1) found under the lock that the hint does not hold: the full path reads the end
+    /// under its lock and answers.
+    Route,
     /// A channel end's call map has no room made for a `channel_call`'s entry.
     CallRoom,
     /// A socket end's buffer holds bytes and has no capacity left for the write's.
@@ -2036,7 +2082,8 @@ pub fn channel_create_in(
     let a = new_channel_end(reg, q, qa);
     let b = new_channel_end(reg, q, qb);
     // (the two ends joined and their words settled in one take)
-    reg.with_pair_settled(a, Some(b), |_, x, y| {
+    reg.with_pair_settled(a, Some(b), |cx, x, y| {
+        cx.shared.set_peer_hints(a, b);
         if let (Some(KObj::Channel(x)), Some(KObj::Channel(y))) =
             (x.obj.as_mut(), y.and_then(|y| y.obj.as_mut()))
         {
@@ -2337,10 +2384,17 @@ fn enqueue_message(
     let cost = msg.as_ref().map_or(0, Message::cost);
     // (a `channel_call`'s wait for the reply is registered on the sender's end in this take: room in its map first, before anything changes)
     let call = reg.answer().call.is_some();
-    let r = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, me| {
-        enqueue_take(cx, (ps, me), msg, (jobs, call, cost))
+    let hint = route.from_hint().then_some(route.to());
+    let to = route.to();
+    let r = reg.with_pair_settled(to, Some(route.from()), |cx, ps, me| {
+        enqueue_take(cx, (ps, me), msg, (jobs, call, cost), (to, hint.is_some()))
     });
-    r.unwrap_or(Err(Status::PeerClosed.into()))
+    match r {
+        Some(r) => r,
+        // (the hinted object is gone: nothing changed, the full path says what is so)
+        None if hint.is_some() => Err(HotError::Full(Full::Route)),
+        None => Err(Status::PeerClosed.into()),
+    }
 }
 
 /// `enqueue_message`'s take, both ends locked (a frame of its own: KT13).
@@ -2353,7 +2407,15 @@ fn enqueue_take(
     ),
     msg: &mut Option<Message>,
     (jobs, call, cost): (&mut dyn JobsAt, bool, usize),
+    (to, hinted): (ObjId, bool),
 ) -> Settled<Result<(), HotError>> {
+    // (a route by the peer hint holds only if the sender's end, live and locked, names that peer; OBJ_ID equality covers the generation)
+    if hinted {
+        let names = me.as_deref().and_then(|s| s.obj.as_ref());
+        if !matches!(names, Some(KObj::Channel(c)) if c.peer == Some(to)) {
+            return refused(Err(HotError::Full(Full::Route)));
+        }
+    }
     let job = ps.job();
     let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
         return refused(Err(Status::PeerClosed.into()));
@@ -2367,7 +2429,12 @@ fn enqueue_take(
             return refused(Err(e));
         }
     }
-    admit_put(cx, p, msg, (job, jobs), (len, cost))
+    let lent = lent_places(cx.shared, to);
+    // (IPF1: a read of this end takes its reader's `HT` from now on, `Shared::carries`; set even if the put is then refused)
+    if msg.as_ref().is_some_and(|m| !m.handles.is_empty()) {
+        cx.shared.set_carries(to);
+    }
+    admit_put(cx, p, msg, (job, jobs), (len, cost, lent))
 }
 
 /// `enqueue_take`'s admission and put (a frame of its own: KT13).
@@ -2377,9 +2444,9 @@ fn admit_put(
     p: &mut Channel,
     msg: &mut Option<Message>,
     (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    (len, cost): (usize, usize),
+    (len, cost, lent): (usize, usize, usize),
 ) -> Settled<Result<(), HotError>> {
-    if let Err(e) = admit_message(cx, p, (job, jobs), len, cost) {
+    if let Err(e) = admit_message(cx, p, (job, jobs), (len, lent), cost) {
         return refused(Err(e));
     }
     let Some(m) = msg.take() else {
@@ -2443,7 +2510,7 @@ fn admit_message(
     cx: &crate::observe::SettleCx<'_, KObj>,
     p: &mut Channel,
     (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    len: usize,
+    (len, lent): (usize, usize),
     cost: usize,
 ) -> Result<(), HotError> {
     let shared = cx.shared;
@@ -2452,7 +2519,9 @@ fn admit_message(
     }
     // (the queue's place: grown under the lock only on the registry's own path; a hot write whose queue is full to its capacity goes to the full path,
     // before anything is taken. K6)
-    if !cx.may_grow && p.queue.len() >= p.queue.capacity() {
+    // (the places kept are not a write's to use: an exception's, and a lent message's, which goes back with no allocation, IPF1)
+    let kept = p.held.saturating_add(lent);
+    if !cx.may_grow && p.queue.len().saturating_add(kept) >= p.queue.capacity() {
         return Err(HotError::Full(Full::QueueRoom));
     }
     // (the system-wide budget for queued data: a user must not be able to exhaust kernel memory; taken atomically, OSP4 re-review finding 3)
@@ -2466,7 +2535,7 @@ fn admit_message(
             return Err(quota_or_full(cx, e.status()));
         }
     }
-    if cx.may_grow && p.queue.try_reserve(1).is_err() {
+    if cx.may_grow && p.queue.try_reserve(kept.saturating_add(1)).is_err() {
         unadmit_message(shared, (job, jobs), cost);
         return Err(Status::NoMemory.into());
     }
@@ -2476,6 +2545,16 @@ fn admit_message(
 /// A job's refusal of a charge on a hot path: its own (LGS3: no credit is ever owed, so the full path would answer the same).
 fn quota_or_full(_cx: &crate::observe::SettleCx<'_, KObj>, st: Status) -> HotError {
     HotError::Status(st)
+}
+
+/// The places of end `end`'s queue kept for messages out with a read (IPF1, `Shared::lent`; the end's lock held). The negative control
+/// `fault-lent-no-room` keeps none: a write then takes the place, and the put back finds the queue full.
+fn lent_places(shared: &crate::object::Shared<KObj>, end: ObjId) -> usize {
+    if cfg!(feature = "fault-lent-no-room") {
+        0
+    } else {
+        shared.lent(end) as usize
+    }
 }
 
 /// What `admit_message` took, given back.
@@ -2651,8 +2730,13 @@ pub fn channel_peek(
 ) -> Result<(usize, usize), ReadError> {
     let me = channel_of(reg, table, ch, Rights::READ)?;
     with_channel(reg, me, |c| {
-        let i =
-            hot::read_pick(c, txid, (max_bytes, max_handles), table.room()).map_err(read_error)?;
+        let i = hot::read_pick(
+            c,
+            txid,
+            (max_bytes, max_handles),
+            (table.room(), &|| reg.shared().lent_wanted(me)),
+        )
+        .map_err(read_error)?;
         let m = c.queue.get(i).ok_or(ReadError::Status(Status::BadState))?;
         Ok((m.data.len(), m.handles.len()))
     })
@@ -3659,8 +3743,9 @@ fn port_of(
 
 /// The port object of a charged creation, with its state in place (its own function: `port_create_in`'s frame stays under the stack bound).
 #[inline(never)]
-fn make_port(reg: &mut Kobjs, q: &mut Quota, port: PortObj) -> ObjId {
+fn make_port(reg: &mut Kobjs, q: &mut Quota, port: crate::fbox::FBox<PortObj>) -> ObjId {
     let obj = q.make(reg, KObj::Port(crate::name::DisplayName::EMPTY));
+    reg.port_gate_reset(obj, port.limit);
     // (the port's state under its second lock, stamped as this port's: whatever the slot's last port left there is dropped, OSP4 review finding 3)
     reg.q_open(
         obj,
@@ -3672,22 +3757,43 @@ fn make_port(reg: &mut Kobjs, q: &mut Quota, port: PortObj) -> ObjId {
     obj
 }
 
-#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn port_create_in(
     reg: &mut Kobjs,
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
+    port_create_limit_in(reg, table, q, 0)
+}
+
+/// The concurrency limit `port_create(job, flags, limit)` asks for (0: none; IPF2). `INVALID_ARGS`: an unknown flag, a limit with no
+/// `port_create_flags::LIMIT`, or the flag with a limit of 0 or above `PORT_LIMIT_MAX`.
+pub fn port_limit_of(flags: u64, limit: u64) -> Result<u32, Status> {
+    let limit = u32::try_from(limit).map_err(|_| Status::InvalidArgs)?;
+    match (flags, limit) {
+        (0, 0) => Ok(0),
+        (abi::port_create_flags::LIMIT, 1..=abi::limits::PORT_LIMIT_MAX) => Ok(limit),
+        _ => Err(Status::InvalidArgs),
+    }
+}
+
+/// [`port_create_in`] with a concurrency limit (0: none), fixed for the port's life (IPF2).
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+pub fn port_create_limit_in(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+    limit: u32,
+) -> Result<Handle, Status> {
     // (the port's slab starts with room for `PORT_FIRST` slots, so a hot `port_queue` does not need the full path to grow it until it holds more:
     // OSP4 part 3, K6. Made first: a refusal changes nothing)
-    let mut port = PortObj::new();
+    let mut port = PortObj::try_new(limit)?;
     port.slots
         .try_reserve(PORT_FIRST)
         .map_err(|_| Status::NoMemory)?;
     create_room(reg, table, 1)?;
     // (WOB1) the answer of a section has room to name this port
     reg.obs_port_made().map_err(|_| Status::NoMemory)?;
-    q.objects(reg, 1, abi::deny::PORT)?;
+    q.objects_with(reg, 1, port_record_bytes(), abi::deny::PORT)?;
     let obj = make_port(reg, q, port);
     Ok(table
         .insert(reg, obj, Rights::PORT)
@@ -3745,7 +3851,7 @@ pub fn prune_port(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId
 
 /// `f` on the port `id` under its second lock, over a view (`None`: not a live port).
 fn with_port_v<R>(v: &View<'_, KObj>, id: ObjId, f: impl FnOnce(&mut PortObj) -> R) -> Option<R> {
-    v.with_q(id, |q| q.port.as_mut().map(f)).flatten()
+    v.with_q(id, |q| q.port.as_mut().map(|p| f(p))).flatten()
 }
 
 /// `credit_bytes` over a view.

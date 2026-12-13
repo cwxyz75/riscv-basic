@@ -599,6 +599,13 @@ pub mod futex_flags {
     pub const ALL: u64 = SHARED | BITSET;
 }
 
+/// `port_create(job, flags, limit)`'s flags (IPF2). Any other bit is INVALID_ARGS.
+pub mod port_create_flags {
+    /// The port has a concurrency limit, `limit` (1 to `limits::PORT_LIMIT_MAX`): it wakes a waiter only while fewer than that many of the threads
+    /// that last took from it are running. Without the flag `limit` is 0.
+    pub const LIMIT: u64 = 1;
+}
+
 pub mod port_flags {
     /// The binding disarms itself when `port_wait` reports it, until `port_rearm`.
     pub const ONESHOT: u64 = 1;
@@ -1010,6 +1017,34 @@ pub const BOOTSTRAP_HANDLE: Handle = Handle(1);
 /// Size of the `channel_call` argument record (SYSCALLS.md).
 pub const CHANNEL_CALL_ARGS_BYTES: usize = 56;
 
+/// The argument record of `channel_reply_wait` (IPF1, OD364, SYSCALLS.md): a versioned `(ptr, size)` record of little-endian `u64` words.
+pub mod reply_wait {
+    /// The channel end the message is written to.
+    pub const CHANNEL: usize = 0;
+    /// The message's bytes.
+    pub const BYTES: usize = 1;
+    /// The message's byte count.
+    pub const NBYTES: usize = 2;
+    /// The message's handle numbers (eight bytes each).
+    pub const HANDLES: usize = 3;
+    /// How many handles.
+    pub const NHANDLES: usize = 4;
+    /// The port waited on.
+    pub const PORT: usize = 5;
+    /// Where the packet records are written.
+    pub const BUFFER: usize = 6;
+    /// The most records.
+    pub const CAPACITY: usize = 7;
+    /// The absolute deadline in nanoseconds (0: poll, `u64::MAX`: none).
+    pub const DEADLINE: usize = 8;
+    /// The size of each packet record (`port_wait_many`'s `record_size`).
+    pub const RECORD_SIZE: usize = 9;
+    /// The words of the first version of the record.
+    pub const WORDS: usize = 10;
+    /// Its size in bytes: the smallest, and today the only, size a caller may pass.
+    pub const BYTES_V1: usize = WORDS * 8;
+}
+
 /// The limits record `job_create` and `job_set_limits` read (AC3, SYSCALLS.md "Versioned records"): a versioned `(ptr, size)` record of little-endian `u64` words.
 /// Words 0 to 7 are its first version (the minimum size): processes, threads, pages, jobs, objects, ipc bytes, (OD213 (8), ABI version 2) kernel bytes, where 0
 /// means the default (an eighth of the page limit, in bytes) and `u64::MAX` none, and (T318, ABI version 8) the pages of LARGE VMOs the job may hold, where 0
@@ -1089,6 +1124,8 @@ pub mod deny {
 
 /// Limits (SYSCALLS.md, "Limits").
 pub mod limits {
+    /// The largest concurrency limit a port may have (`port_create`, IPF2).
+    pub const PORT_LIMIT_MAX: u32 = 1 << 16;
     /// Most packets one `port_wait_many` returns (AB4).
     pub const PORT_PACKETS_MAX: usize = 64;
     /// Bytes in the first part of a `port_wait_many` record, the part every record size has: `key: u64`, `observed: u32`, `kind: u32` ([`crate::port_packet`]).
@@ -1295,6 +1332,9 @@ pub mod syscall {
         CHANNEL_READ = 22,
         CHANNEL_READ_TXID = 23,
         CHANNEL_CALL = 24,
+        /// `channel_reply_wait(args, size) -> (status, count, sent)` (IPF1, OD364): write one message to a channel, then wait on a port for up to
+        /// `capacity` packets, as `port_wait_many` does (seL4's ReplyRecv, QNX's reply-then-receive). `args` is a versioned record ([`reply_wait`]).
+        CHANNEL_REPLY_WAIT = 25,
         EVENT_CREATE = 30,
         EVENT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,

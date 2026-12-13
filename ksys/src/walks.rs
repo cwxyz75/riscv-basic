@@ -160,15 +160,17 @@ pub fn walk_visit<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
 }
 
 /// The walk's last section (holding no `AS` lock): the mark goes. A supply's is `pager::pager_supply_finish`, which moves the frames first.
-pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) {
+/// `true` (a copy's only): not done, call again in a section of its own (`Vmos::copy_sync_end`, KW1).
+pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) -> bool {
     let f = mem.fam(w.vmo());
     match w.end {
         WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(source, child),
         WalkEnd::Writeback => f.vmos.protect_end(w.vmo()),
         // (a copy's: its family no longer waits for this walk before a takeover, OD285 (10))
-        WalkEnd::Copy => f.vmos.copy_sync_end(),
+        WalkEnd::Copy => return f.vmos.copy_sync_end(f.mm),
         WalkEnd::Supply => {}
     }
+    false
 }
 
 /// The whole walk in one section that holds every space it may visit (the host tests' one-go form; the kernel runs `walk_next` and `walk_visit` as
@@ -273,8 +275,8 @@ pub fn walk_visit_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &VmoWalk
 }
 
 /// `walk_end` in a call's context (a section that holds no `AS`).
-pub fn walk_end_in<M: PhysMem>(c: &mut impl WithMem<M>, w: &VmoWalk) {
-    walk_end(c.mem_mut(), w);
+pub fn walk_end_in<M: PhysMem>(c: &mut impl WithMem<M>, w: &VmoWalk) -> bool {
+    walk_end(c.mem_mut(), w)
 }
 
 /// The copy-on-write sync's section that begins a walk (T335 slice E, OD285): under the family's lock alone (the family of VMO id `fam`), take the next
@@ -325,7 +327,7 @@ pub fn copy_sync_all<M: PhysMem, X: Machine>(
             cleared =
                 cleared.saturating_add(walk_visit((procs, &mut *spaces), mem, machine, &w, v));
         }
-        walk_end(mem, &w);
+        while walk_end(mem, &w) {}
     }
     cleared
 }

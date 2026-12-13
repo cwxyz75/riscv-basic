@@ -1178,6 +1178,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "port_rearm"
         | "port_queue"
         | "port_wait_many"
+        | "channel_reply_wait"
         | "job_set_limits"
         | "job_set_sched"
         | "job_kill"

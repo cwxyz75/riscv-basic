@@ -138,7 +138,7 @@ pub(crate) fn irq_owners() -> Option<&'static kcore::irqown::IrqOwners> {
 /// interrupt object is waited on by its driver's thread or bound to one port, so a fire wakes one or two threads; past this room a wake flags its record
 /// owed and is made all the same (`Shared::take_owed`), so the bound costs only speed.
 const IRQ_WAKES: usize = 32;
-/// The ports one external interrupt's fires may name (a hint) and give their baton.
+/// The ports one external interrupt's fires may name (a hint).
 const IRQ_PORTS: usize = 8;
 
 /// The process table's shared index (OSP5 item 3), kept for good once `fresh_state` made the table: what a path that holds no `UserState` reads a process's
@@ -514,6 +514,11 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         alloc::sync::Arc::into_raw(shared).cast_mut(),
         core::sync::atomic::Ordering::Release,
     );
+    // (IPF2) the scheduler's hook for the ports with a concurrency limit, over the slots' own words, before any user thread runs
+    thread::set_port_hooks(alloc::sync::Arc::new(kcore::portwait::PortHooks::new(
+        s.objs().shared().port_gates(),
+        crate::percpu::count(),
+    )));
     // (OSP5 item 4) the interrupt sources' owners, one share kept for good for the external-interrupt path, and each hart's interrupt answer, made once
     // here so that an interrupt allocates nothing (X8)
     IRQ_OWNERS.store(
@@ -1039,7 +1044,7 @@ pub use lifecycle::*;
 pub use loader::*;
 pub use syslib::publish_harts_online;
 pub use trap::*;
-pub(crate) use wake::with_irq_view;
+pub(crate) use wake::{drain_port_work, port_priority_changed, with_irq_view};
 
 #[allow(unused_imports)]
 pub use waits::*;

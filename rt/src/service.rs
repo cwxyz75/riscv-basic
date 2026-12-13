@@ -11,6 +11,7 @@
 use crate::abi::signals;
 use crate::abi::status::Status;
 use crate::sys;
+use crate::PortPacket;
 extern crate alloc;
 
 use alloc::collections::BTreeSet;
@@ -102,6 +103,18 @@ pub struct Core<C> {
     refused: BTreeSet<u64>,
     /// The tick at which `retry_refused` next tries them (set when the first one is refused, and after each try).
     next_retry: u64,
+    /// The reply `run` keeps back to send with its next wait (`channel_reply_wait`, IPF1): the last one a request produced.
+    pending: Option<Pending>,
+    /// Set by `run` around a request: `send` keeps its reply in `pending`.
+    defer: bool,
+}
+
+/// A reply not yet written: the connection, its channel, the bytes and the handle that goes with them.
+struct Pending {
+    key: u64,
+    ch: u64,
+    bytes: Vec<u8>,
+    handle: Option<u64>,
 }
 
 /// What a connection is bound for.
@@ -138,6 +151,8 @@ impl<C> Core<C> {
             exit: None,
             refused: BTreeSet::new(),
             next_retry: 0,
+            pending: None,
+            defer: false,
         }
     }
 
@@ -197,6 +212,31 @@ impl<C> Core<C> {
             return false;
         }
         true
+    }
+
+    /// The wait of `run`: with a reply kept back, `channel_reply_wait` writes it and waits; else `port_wait_many`. The wait's status and how many
+    /// packets it wrote (`Ok` with none: the reply could not be written and nothing was waited for, which `written` has dealt with). `None`: the
+    /// port fails.
+    fn wait(
+        &mut self,
+        port: u64,
+        packets: &mut [PortPacket],
+        deadline: u64,
+    ) -> Option<(Option<Status>, usize)> {
+        let Some(p) = self.pending.take() else {
+            let r = sys::port_wait_many(port, packets, deadline);
+            return Some((r.status(), r.a1));
+        };
+        let hs = [p.handle.unwrap_or(0)];
+        let n = usize::from(p.handle.is_some());
+        let r = sys::channel_reply_wait(p.ch, &p.bytes, &hs[..n], port, packets, deadline);
+        if r.a2 != 0 {
+            return Some((r.status(), r.a1));
+        }
+        // (not sent: the write's error, and nothing was waited for)
+        let status = r.status();
+        self.written(p, status);
+        Some((Some(Status::Ok), 0))
     }
 
     /// End the service after the current request (a server whose device stopped answering, say): `run`
@@ -302,6 +342,10 @@ impl<C> Core<C> {
     /// End a connection: unwatch and close its channel, drop a held reply (and the handle it carried), and
     /// queue its state for `drain_closed`.
     pub fn close_conn(&mut self, key: u64) {
+        // (a reply sent before the close reaches the client before the end of the channel does)
+        if self.keeps_reply_for(key) {
+            self.flush();
+        }
         if let Some(h) = self.conns.take_held(&mut self.accounts, key) {
             if let Some(handle) = h.handle {
                 sys::handle_close(handle);
@@ -347,12 +391,18 @@ impl<C> Core<C> {
     /// Send `bytes` (and `handle`, which the runtime now owns) on a connection. If the client has no room
     /// the reply is held and the connection is not read again until it drains; if the account cannot hold
     /// it, the connection ends.
+    ///
+    /// Inside a request `run` handles, the reply is kept back and written with `run`'s next wait (one call, `channel_reply_wait`), or before
+    /// anything else the runtime writes, whichever comes first; the answer here is then `Sent`, and a write that fails later is handled as this one
+    /// would have been (held, or the connection ended).
     pub fn send(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
         let close_handle = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);
             }
         };
+        // (in the order sent)
+        self.flush();
         if self.conns.get(key).is_none() || !self.note_reply(key, &bytes) {
             close_handle(handle);
             return Sent::Closed;
@@ -361,11 +411,49 @@ impl<C> Core<C> {
             close_handle(handle);
             return Sent::Closed;
         };
-        let ch = slot.ch;
-        let hs = [handle.unwrap_or(0)];
-        let n = usize::from(handle.is_some());
-        let r = sys::channel_write(ch, bytes.as_ptr(), bytes.len(), hs.as_ptr(), n);
-        match r.status() {
+        let p = Pending {
+            key,
+            ch: slot.ch,
+            bytes,
+            handle,
+        };
+        if self.defer && !self.conns.is_held(key) {
+            self.pending = Some(p);
+            return Sent::Sent;
+        }
+        self.write(p)
+    }
+
+    /// Write the reply kept back, if there is one. A `tick` or a handler about to wait for something else calls it first: the client of that reply
+    /// is not to wait for it too.
+    pub fn flush(&mut self) {
+        if let Some(p) = self.pending.take() {
+            self.write(p);
+        }
+    }
+
+    /// The channel write of a reply, and what its result means.
+    fn write(&mut self, p: Pending) -> Sent {
+        let hs = [p.handle.unwrap_or(0)];
+        let n = usize::from(p.handle.is_some());
+        let r = sys::channel_write(p.ch, p.bytes.as_ptr(), p.bytes.len(), hs.as_ptr(), n);
+        self.written(p, r.status())
+    }
+
+    /// The write of `p` answered `status`: sent, held for the client's room, or the connection ended.
+    fn written(&mut self, p: Pending, status: Option<Status>) -> Sent {
+        let close_handle = |h: Option<u64>| {
+            if let Some(h) = h {
+                sys::handle_close(h);
+            }
+        };
+        let Pending {
+            key,
+            ch,
+            bytes,
+            handle,
+        } = p;
+        match status {
             Some(Status::Ok) => Sent::Sent,
             Some(Status::ShouldWait)
             | Some(Status::Retry)
@@ -376,7 +464,7 @@ impl<C> Core<C> {
                     .hold(&mut self.accounts, key, bytes, handle, sys::clock_get())
                 {
                     Ok(()) => {
-                        self.watch_held(key, ch, r.status());
+                        self.watch_held(key, ch, status);
                         Sent::Held
                     }
                     Err(_) => {
@@ -396,10 +484,33 @@ impl<C> Core<C> {
         }
     }
 
+    /// A reply to `key` is kept back.
+    fn keeps_reply_for(&self, key: u64) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.key == key)
+    }
+
+    /// Has the client of `key` sent more, or left? (A read into no room: it takes nothing but an empty message, which is no request and ends the
+    /// connection as a violation.)
+    fn more_queued(&mut self, key: u64) -> bool {
+        let Some(slot) = self.conns.get(key) else {
+            return false;
+        };
+        let r = sys::channel_read(slot.ch, core::ptr::null_mut(), 0, core::ptr::null_mut(), 0);
+        match r.status() {
+            Some(Status::ShouldWait) => false,
+            Some(Status::Ok) => {
+                self.violation(key);
+                false
+            }
+            _ => true,
+        }
+    }
+
     /// Send a datagram without holding it: if the client has no room (or no memory) the message is **dropped** and
     /// `Sent::Held` says so (nothing is kept). A server that must not wait for a slow client (the network stack's
     /// endpoints, NET-SPEC 7.3) uses this instead of `send`. A client that is gone ends the connection.
     pub fn send_datagram(&mut self, key: u64, bytes: &[u8]) -> Sent {
+        self.flush();
         let Some(slot) = self.conns.get(key) else {
             return Sent::Closed;
         };
@@ -420,6 +531,7 @@ impl<C> Core<C> {
     /// Send one reply that carries several handles (a device claim). No hold: if the client has no room or is gone, the
     /// handles are closed and the connection ends (a claim reply is only ever the answer to a request just read).
     pub fn send_handles(&mut self, key: u64, bytes: Vec<u8>, handles: Vec<u64>) -> Sent {
+        self.flush();
         if self.conns.get(key).is_none() || !self.note_reply(key, &bytes) {
             for h in handles {
                 sys::handle_close(h);
@@ -662,38 +774,32 @@ pub fn dispatch<S: Service>(service: &mut S, key: u64, mut msg: Vec<u8>, handles
 /// Requests handled per wake-up of one connection (the port rotates, so none starves).
 pub const BATCH: usize = 4;
 
+/// The most packets one wait takes.
+const PACKETS: usize = 16;
+
 /// The loop: wait on the port, read and dispatch requests, send held replies when their client has room (WRITABLE), hand back ended connections.
-/// Returns 0 when every connection is gone (the root one included), 8 if the port itself fails.
+/// The reply to a batch's last packet goes with the next wait, in one call (`channel_reply_wait`). Returns 0 when every connection is gone (the root
+/// one included), 8 if the port itself fails.
 pub fn run<S: Service>(service: &mut S) -> i32 {
+    let mut packets = [PortPacket::default(); PACKETS];
     loop {
         let held = service.core().next_hold_deadline().unwrap_or(u64::MAX);
         let deadline = held.min(service.next_deadline().unwrap_or(u64::MAX));
         let port = service.core().port;
-        let r = sys::port_wait(port, deadline);
-        match r.status() {
+        let Some((status, n)) = service.core().wait(port, &mut packets, deadline) else {
+            return 8;
+        };
+        match status {
             Some(Status::Ok) => {
-                let (key, observed) = (r.a1 as u64, r.a2 as u32);
-                if !service.core().has_conn(key) {
-                    service.other_event(key, observed);
-                } else if service.core().conns.is_held(key) {
-                    // a reply is held: the connection waits for the client's room (WRITABLE) or for the client to leave
-                    if observed & signals::PEER_CLOSED != 0 {
-                        service.core().close_conn(key);
-                    } else if observed & signals::WRITABLE != 0 {
-                        service.core().room_for(key);
+                for (i, p) in packets.iter().take(n).enumerate() {
+                    // (only the last packet's last reply goes with the wait: no client waits through another's request)
+                    if i > 0 {
+                        service.core().flush();
                     }
-                } else if observed & signals::READABLE != 0 {
-                    for _ in 0..BATCH {
-                        match service.core().read(key) {
-                            Read::Msg(msg, handles) => dispatch(service, key, msg, &handles),
-                            Read::Nothing | Read::Ended => break,
-                        }
-                        if service.core().exit.is_some() {
-                            break;
-                        }
+                    event(service, p.key, p.observed);
+                    if service.core().exit.is_some() {
+                        break;
                     }
-                } else if observed & signals::PEER_CLOSED != 0 {
-                    service.core().close_conn(key);
                 }
             }
             Some(Status::TimedOut) => {}
@@ -703,13 +809,54 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
         service.core().retry_refused();
         service.core().expire_held();
         for c in service.core().drain_closed() {
+            // (`closed` may wait: for a driver's process to end, say)
+            service.core().flush();
             service.closed(c);
         }
         if let Some(code) = service.core().exit {
+            service.core().flush();
             return code;
         }
         if service.core().is_empty() {
             return 0;
         }
+    }
+}
+
+/// One packet of the port.
+fn event<S: Service>(service: &mut S, key: u64, observed: u32) {
+    if !service.core().has_conn(key) {
+        service.other_event(key, observed);
+    } else if service.core().conns.is_held(key) {
+        // a reply is held: the connection waits for the client's room (WRITABLE) or for the client to leave
+        if observed & signals::PEER_CLOSED != 0 {
+            service.core().close_conn(key);
+        } else if observed & signals::WRITABLE != 0 {
+            service.core().room_for(key);
+        }
+    } else if observed & signals::READABLE != 0 {
+        for _ in 0..BATCH {
+            // (the reply kept back stays so unless its client has sent more; if it has, the reply is written first, and if it could only be
+            // held, the read below says there is nothing)
+            if service.core().keeps_reply_for(key) {
+                if !service.core().more_queued(key) {
+                    break;
+                }
+                service.core().flush();
+            }
+            match service.core().read(key) {
+                Read::Msg(msg, handles) => {
+                    service.core().defer = true;
+                    dispatch(service, key, msg, &handles);
+                    service.core().defer = false;
+                }
+                Read::Nothing | Read::Ended => break,
+            }
+            if service.core().exit.is_some() {
+                break;
+            }
+        }
+    } else if observed & signals::PEER_CLOSED != 0 {
+        service.core().close_conn(key);
     }
 }

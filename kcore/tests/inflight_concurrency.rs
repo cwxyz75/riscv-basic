@@ -254,6 +254,11 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
                 17435449998814111017,
                 5700340170579905917,
                 625873269971715154,
+                // (IPF2: a slot's port words moved the schedules again: more of `fault-takeout-no-shade`'s)
+                5910708684916241967,
+                9805228974619065136,
+                10019285440807187592,
+                11415700541997776837,
             ],
         );
         shuttle::check_random(move || f(), 1000);

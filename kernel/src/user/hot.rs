@@ -94,6 +94,7 @@ pub fn is_hot(n: usize) -> bool {
             | nr::CHANNEL_READ
             | nr::CHANNEL_READ_TXID
             | nr::CHANNEL_CALL
+            | nr::CHANNEL_REPLY_WAIT
             | nr::SOCKET_WRITE
             | nr::SOCKET_READ
             | nr::SOCKET_SHUTDOWN
@@ -188,6 +189,8 @@ enum Out {
     Done(Reply),
     /// A `channel_call` whose request was queued and whose end is the full path's (`waits::call_reply`).
     CallCold(ksys::Call),
+    /// A `channel_reply_wait` whose message was sent and whose wait is the full path's (`waits::reply_wait_wait`, its arguments).
+    WaitCold([u64; 6]),
 }
 
 /// The hot calls that fell back to the full path (nothing changed), since boot: `debug_stat` 339 (OSP4 part 3).
@@ -249,9 +252,9 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
             return false;
         }
         Out::Done(r) => r,
-        Out::CallCold(call) => {
+        cold => {
             give_answer(ans);
-            cold_end(frame, &call, growth);
+            cold_ends(frame, &cold, growth);
             return true;
         }
     };
@@ -263,6 +266,20 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
     true
 }
 
+/// The ends of the calls whose rest is the full path's (a frame of its own: KT13).
+#[inline(never)]
+fn cold_ends(
+    frame: &mut crate::trap::TrapFrame,
+    out: &Out,
+    growth: Option<&kcore::handle::Growth>,
+) {
+    match out {
+        Out::CallCold(call) => cold_end(frame, call, growth),
+        Out::WaitCold(wait) => wait_cold_end(frame, *wait, growth),
+        Out::Fallback | Out::Done(_) => debug_assert!(false, "not a cold end"),
+    }
+}
+
 /// The end of a call that ran cold (`Out::CallCold`): its reply, the settle, the full path's tail (its own frame: `hot_syscall_inner`'s is near the lint's bound).
 #[inline(never)]
 fn cold_end(
@@ -271,6 +288,32 @@ fn cold_end(
     growth: Option<&kcore::handle::Growth>,
 ) {
     let r = call_cold(call);
+    reply(frame, r);
+    settle_handle_table(growth);
+    full_tail(frame);
+    windows_end();
+}
+
+/// The end of a `channel_reply_wait` whose wait is the full path's (`Out::WaitCold`): as `cold_end` (a frame of its own).
+#[inline(never)]
+fn wait_cold_end(
+    frame: &mut crate::trap::TrapFrame,
+    wait: [u64; 6],
+    growth: Option<&kcore::handle::Growth>,
+) {
+    let r = match super::call::CallCx::new_patient() {
+        Ok(mut cx) => {
+            let r = super::waits::reply_wait_wait(&mut cx, wait);
+            super::call::call_end(cx);
+            r
+        }
+        // (the process is being killed while the heap has no room for the call's section: the message is sent; the call ends with the status)
+        Err(e) => {
+            notify();
+            thread::push_owed();
+            Err((e, Some(0), Some(1)))
+        }
+    };
     reply(frame, r);
     settle_handle_table(growth);
     full_tail(frame);
@@ -290,10 +333,11 @@ fn windows_end() {
 #[inline(never)]
 fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
     match n {
-        nr::CHANNEL_WRITE => channel_write_hot(cx, ans, a),
+        nr::CHANNEL_WRITE => channel_write_hot(cx, ans, a, false),
         nr::CHANNEL_READ => channel_read_hot(cx, ans, a, None),
         nr::CHANNEL_READ_TXID => channel_read_hot(cx, ans, a, Some(a[1] as u32)),
         nr::CHANNEL_CALL => channel_call_hot(cx, ans, a),
+        nr::CHANNEL_REPLY_WAIT => reply_wait_hot(cx, ans, a),
         nr::SOCKET_WRITE => socket_write_hot(cx, ans, a),
         nr::SOCKET_READ => socket_read_hot(cx, ans, a),
         nr::SOCKET_SHUTDOWN => simple_hot(cx, ans, |v, t| {
@@ -571,7 +615,7 @@ fn copy_handles_out(cx: &Ctx, handles_at: u64, handles: &[Handle]) -> Result<(),
 }
 /// `channel_write(ch, bytes, nbytes, handles, nhandles)`: the bytes and handle numbers staged, then the write under the caller's `HT` in one pin.
 #[inline(never)]
-fn channel_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+fn channel_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], sync: bool) -> Out {
     let (nbytes, nhandles) = (a[2] as usize, a[4] as usize);
     if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES {
         return Out::Fallback;
@@ -601,13 +645,54 @@ fn channel_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
             None,
         )
     };
-    deliver(cx, ans, false);
+    // (`sync`: a `channel_reply_wait`, whose caller waits next: the woken thread runs on this hart, L24)
+    deliver(cx, ans, sync && r.is_ok());
     reply_of(r.map(|()| (None, None)))
 }
 
-/// `channel_read(ch, bytes, max_bytes, handles, max_handles)` and `channel_read_txid(ch, txid, ...)`: the hot read (the message held, its bytes copied
-/// with no lock, its handles moved under the caller's `HT`); a call request read lends its caller's priority to this thread under the channel's lock
-/// (DC1). A copy that failed put everything back: the full path makes the read again and reports the error.
+/// `channel_reply_wait(record, size)` with no `OBJ0` (IPF1, OD364): the record staged, the write as `channel_write_hot` makes it (one section of the
+/// pair), then `port_wait_many` as `port_wait_hot` makes it. Before the message is queued every failure of the machinery is a fallback; after it the
+/// call never falls back (the message would be sent twice): the wait's cold end is the full path's wait alone ([`Out::WaitCold`]).
+#[inline(never)]
+fn reply_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+    let Some(rw) = reply_wait_staged(cx, a) else {
+        return Out::Fallback;
+    };
+    match channel_write_hot(cx, ans, rw.write, true) {
+        Out::Done(Ok(_)) => reply_wait_then(cx, ans, rw.wait),
+        Out::Done(Err((s, _, _))) => Out::Done(Err((s, Some(0), Some(0)))),
+        other => other,
+    }
+}
+
+/// `channel_reply_wait`'s wait, its message sent. A frame of its own (KT13).
+#[inline(never)]
+fn reply_wait_then(cx: &mut Ctx, ans: &mut Answer, wait: [u64; 6]) -> Out {
+    match port_wait_hot(cx, ans, wait) {
+        Out::Done(r) => {
+            // (the thread the message woke was placed here for a hand-off: if this call did not block, the other harts are offered it, L24)
+            thread::push_owed();
+            Out::Done(match r {
+                Ok((n, _)) => Ok((n, Some(1))),
+                Err((s, _, _)) => Err((s, Some(0), Some(1))),
+            })
+        }
+        _ => Out::WaitCold(wait),
+    }
+}
+
+/// `channel_reply_wait`'s record copied in (`None`: the full path reads it and reports). A frame of its own (KT13).
+#[inline(never)]
+fn reply_wait_staged(cx: &mut Ctx, a: [u64; 6]) -> Option<ksys::ReplyWait> {
+    let len = kcore::usercopy::versioned_fit(a[1], abi::reply_wait::BYTES_V1).ok()?;
+    let raw = stage(cx, a[0], len)?;
+    let raw = kcore::usercopy::versioned_finish(raw, abi::reply_wait::BYTES_V1).ok()?;
+    Some(ksys::reply_wait_args(&raw))
+}
+
+/// `channel_read(ch, bytes, max_bytes, handles, max_handles)` and `channel_read_txid(ch, txid, ...)`: the hot read ([`read_message`]); a call request
+/// read lends its caller's priority to this thread after the read's section, with no object lock (DC1). A copy that failed put everything back: the
+/// full path makes the read again and reports the error.
 #[inline(never)]
 fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], txid: Option<u32>) -> Out {
     let (bytes_at, max_bytes, handles_at, max_handles) = if txid.is_none() {
@@ -624,7 +709,9 @@ fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], txid: Option<u3
         (bytes_at, handles_at),
         (max_bytes, max_handles),
         &mut fallback,
-        &mut |(caller, call)| thread::pi_donate_for_call(caller as Tid, call, me),
+        (true, &mut |(caller, call)| {
+            thread::pi_donate_for_call(caller as Tid, call, me)
+        }),
     );
     deliver(cx, ans, false);
     if fallback {
@@ -633,8 +720,10 @@ fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], txid: Option<u3
     reply_of(r)
 }
 
-/// A hot channel read (of a request, a message, or a call's reply), in three steps (OSP4 part 3, OD321): the take, in one pin with no `HT` (the
-/// message held, its bytes out: `hot::read_begin`); the copy of the bytes with **no lock held** (in pieces, with a window between: the thread may
+/// A hot channel read (of a request, a message, or a call's reply). **A call's reply and a call's request are taken in one section** of the pair
+/// (IPF1, OD326 (5): `hot::read_once`), their handles into the table hidden in it and published after the copy, their bytes copied with no lock.
+/// Any other message is read in three steps (OSP4 part 3, OD321): the take (the
+/// message held, its bytes out); the copy of the bytes with **no lock held** (in pieces, with a window between: the thread may
 /// move); then, for a message with handles, the caller's `HT` and one pin from their take-out of the message to their insert (SW1), their numbers
 /// written with `HT` alone held (at most `MAX_MSG_HANDLES` words); then the commit in a pin of its own. `fallback` says the call must go to the full
 /// path with nothing taken (a copy failed, or the caller was marked during it: the message was put back, first).
@@ -646,17 +735,172 @@ fn read_message(
     (bytes_at, handles_at): (u64, u64),
     (max_bytes, max_handles): (usize, usize),
     fallback: &mut bool,
-    donate: &mut dyn FnMut((u64, u64)),
+    (calls_only, donate): (bool, &mut dyn FnMut((u64, u64))),
 ) -> Result<(Option<u64>, Option<u64>), HotError> {
     let max = (
         max_bytes.min(MAX_MSG_BYTES),
         max_handles.min(MAX_MSG_HANDLES),
     );
-    // (a match, not `?`: the frame keeps one copy of the held read, KT13)
-    match read_take(cx, ans, (ch, txid), max) {
-        Ok(held) => read_held(cx, ans, held, (bytes_at, handles_at), fallback, donate),
+    let mut held = None;
+    let whole = read_one_section(
+        cx,
+        ans,
+        (ch, txid, max, calls_only),
+        (bytes_at, handles_at),
+        fallback,
+        (&mut *donate, &mut held),
+    );
+    match whole {
+        Ok(Some(counts)) => Ok(counts),
+        Ok(None) => read_held_on(cx, ans, &mut held, (bytes_at, handles_at), fallback, donate),
+        // (the end is not as its hint said, or the table had no room made: read it the held way, which takes the end's lock first)
+        Err(HotError::Full(_)) => read_held_way(
+            cx,
+            ans,
+            (ch, txid, max),
+            (bytes_at, handles_at),
+            fallback,
+            donate,
+        ),
         Err(e) => Err(e),
     }
+}
+
+/// The rest of a read whose one section held the message. A frame of its own (KT13).
+#[inline(never)]
+fn read_held_on(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    held: &mut Option<hot::HeldRead>,
+    at: (u64, u64),
+    fallback: &mut bool,
+    donate: &mut Lend<'_>,
+) -> Result<Counts, HotError> {
+    match held.take() {
+        Some(h) => read_held(cx, ans, h, at, fallback, donate),
+        None => Err(Status::BadState.into()),
+    }
+}
+
+/// A read the held way from the start. A frame of its own (KT13).
+#[inline(never)]
+fn read_held_way(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    (ch, txid, max): (Handle, Option<u32>, (usize, usize)),
+    at: (u64, u64),
+    fallback: &mut bool,
+    donate: &mut Lend<'_>,
+) -> Result<Counts, HotError> {
+    // (a match, not `?`: the frame keeps one copy of the held read, KT13)
+    match read_take(cx, ans, (ch, txid), max) {
+        Ok(held) => read_held(cx, ans, held, at, fallback, donate),
+        Err(e) => Err(e),
+    }
+}
+
+/// What lends a call request's caller to the reader (DC1).
+type Lend<'a> = dyn FnMut((u64, u64)) + 'a;
+
+/// A read's two counts (bytes, handles).
+type Counts = (Option<u64>, Option<u64>);
+
+/// The read by one section of the pair (`hot::read_once`): the message taken whole and ended (its counts), or held by that section (`None`, the held
+/// read in `held`, for [`read_held`]). `Full`: nothing changed, read it the held way. A frame of its own (KT13).
+#[inline(never)]
+fn read_one_section(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    (ch, txid, max, calls_only): (Handle, Option<u32>, (usize, usize), bool),
+    (bytes_at, handles_at): (u64, u64),
+    fallback: &mut bool,
+    (donate, held): (&mut Lend<'_>, &mut Option<hot::HeldRead>),
+) -> Result<Option<Counts>, HotError> {
+    let ask = hot::OnceAsk {
+        txid,
+        max,
+        calls_only,
+    };
+    let mut read = hot::OnceRead::new();
+    take_once(cx, ans, ch, &ask, &mut read)?;
+    if read.held_into(held) {
+        return Ok(None);
+    }
+    once_finish(cx, ans, &mut read, (bytes_at, handles_at), fallback, donate).map(Some)
+}
+
+/// The one section of a hot read (`hot::read_once`), in a pin; for a read that may get handles (`hot::once_wants_table`), under the caller's `HT` as
+/// well (they go into the table hidden in the take's epoch section, SW1). A frame of its own (KT13).
+#[inline(never)]
+fn take_once(
+    cx: &Ctx,
+    ans: &mut Answer,
+    ch: Handle,
+    ask: &hot::OnceAsk,
+    read: &mut hot::OnceRead,
+) -> Result<(), HotError> {
+    let (end, handles) = {
+        let _pin = klock::kdomain::pin();
+        let v = View::new(cx.shared, cx.timers, ans);
+        let end = hot::once_end(&v, cx.ht, ch)?;
+        (end, hot::once_wants_table(&v, end, ask.max.1))
+    };
+    let mut table = handles.then(|| cx.ht.lock());
+    let _pin = klock::kdomain::pin();
+    let mut v = View::new(cx.shared, cx.timers, ans);
+    hot::read_once(
+        &mut v,
+        table.as_deref_mut(),
+        end,
+        ask,
+        &mut kmem::lazy_jobs(),
+        read,
+    )
+}
+
+/// A message taken whole: its bytes and its handles' numbers copied out with no lock but the caller's space, then the handles published, the charge
+/// given back and, for a call request, the caller's priority lent (DC1: after the section, no object lock held). A copy that failed puts the message
+/// back and sends the call to the full path (`fallback`). The message is taken: a mark or an interrupt that arrived meanwhile does not undo it. A
+/// frame of its own (KT13).
+#[inline(never)]
+fn once_finish(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    read: &mut hot::OnceRead,
+    (bytes_at, handles_at): (u64, u64),
+    fallback: &mut bool,
+    donate: &mut Lend<'_>,
+) -> Result<Counts, HotError> {
+    if copy_out_chunked(cx, bytes_at, read.data()).is_err()
+        || copy_handles_out(cx, handles_at, read.handles()).is_err()
+    {
+        *fallback = true;
+        once_restore(cx, ans, read);
+        return Err(Status::BadState.into());
+    }
+    let rx = once_done(cx, ans, read);
+    if let Some(lent) = rx.lent {
+        donate(lent);
+    }
+    Ok((Some(rx.data.len() as u64), Some(rx.handles.len() as u64)))
+}
+
+/// `OnceRead::done`, under `HT` if it has handles to publish. A frame of its own (KT13).
+#[inline(never)]
+fn once_done(cx: &Ctx, ans: &mut Answer, read: &mut hot::OnceRead) -> kcore::ipc::Received {
+    let mut table = (!read.handles().is_empty()).then(|| cx.ht.lock());
+    let _pin = klock::kdomain::pin();
+    let mut v = View::new(cx.shared, cx.timers, ans);
+    read.done(&mut v, table.as_deref_mut(), &mut kmem::lazy_jobs())
+}
+
+/// A message taken whole put back (`OnceRead::restore`), under `HT` if it has handles. A frame of its own (KT13).
+#[inline(never)]
+fn once_restore(cx: &Ctx, ans: &mut Answer, read: &mut hot::OnceRead) {
+    let mut table = (!read.handles().is_empty()).then(|| cx.ht.lock());
+    let _pin = klock::kdomain::pin();
+    let mut v = View::new(cx.shared, cx.timers, ans);
+    read.restore(&mut v, table.as_deref_mut(), &mut kmem::lazy_jobs());
 }
 
 /// The take of a hot read, in one pin with no `HT` (the table's room is looked at under its `HT` when the handles move: a full table then puts the
@@ -930,15 +1174,21 @@ fn timer_record(cx: &mut Ctx, ptr: u64, size: u64) -> Option<kcore::timer::Spec>
 /// the deadline, or a mark of the process or an interrupt; then its registration is forgotten. True when the wait ended for a mark or an interrupt (the
 /// caller's fallback).
 fn sleep_registered(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) -> bool {
+    sleep_unlisted(cx, ans, rec, deadline);
+    let mut v = View::new(cx.shared, cx.timers, ans);
+    v.forget(rec);
+    cx.disturbed()
+}
+
+/// [`sleep_registered`]'s sleep alone: the registration is the caller's to end.
+fn sleep_unlisted(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) {
     cx.moved = true;
     {
         let v = View::new(cx.shared, cx.timers, ans);
         let c: &Ctx = cx;
-        thread::wait_deadline_futex_quiet(|| c.disturbed() || !v.still_registered(rec), deadline);
+        // (the look takes no lock, IPF1: the thread prepared to block first, so whoever unlinks the record after the look finds it prepared)
+        thread::wait_deadline_futex_quiet(|| c.disturbed() || !v.listed_now(rec), deadline);
     }
-    let mut v = View::new(cx.shared, cx.timers, ans);
-    v.forget(rec);
-    cx.disturbed()
 }
 
 /// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
@@ -1237,21 +1487,74 @@ fn poll_once(
     (got, copy_failed)
 }
 
-/// After a poller's sleep: the baton passed on to the next poller if the port still has work (L21b), and the wakes made.
+/// The port `h` names, when the caller may wait on it (IPF2: its concurrency limit and the caller's association are by the port's identity).
 #[inline(never)]
-fn pass_baton(cx: &Ctx, ans: &mut Answer, port: kcore::object::ObjId) {
-    {
-        let _pin = klock::kdomain::pin();
-        let mut v = View::new(cx.shared, cx.timers, ans);
-        if v.is_alive(port) {
-            v.settle_port(port);
-        }
+fn port_named(cx: &Ctx, h: Handle) -> Option<kcore::object::ObjId> {
+    let _pin = klock::kdomain::pin();
+    let e = cx.ht.get(h).ok()?;
+    e.rights.contains(Rights::WAIT).then_some(e.obj)
+}
+
+/// "Associated until its next wait on that port" (IPF2): a thread that waits on the port it is associated with leaves it first.
+#[inline(never)]
+fn leave_port(cx: &Ctx, ans: &mut Answer, port: kcore::object::ObjId) {
+    let assoc = thread::current_port_assoc();
+    if assoc.port() != Some(port) {
+        return;
     }
-    deliver(cx, ans, false);
+    // (no rule and so no wake: the caller asks to take next, `poll_admitted`)
+    let _pin = klock::kdomain::pin();
+    View::new(cx.shared, cx.timers, ans).port_leave(assoc);
+}
+
+/// One poll under the port's concurrency limit (IPF2): a unit of its count taken first (a `granted` caller, woken by the port, has one), the poll,
+/// then the unit kept with the association or given back, and the port's rule. At the limit nothing is polled.
+#[inline(never)]
+fn poll_admitted(
+    cx: &Ctx,
+    ans: &mut Answer,
+    (port, granted): (Option<kcore::object::ObjId>, bool),
+    to: (Handle, u64),
+    shape: (usize, usize, bool),
+    out: &mut Vec<ipc::PortItem>,
+) -> (Result<usize, HotError>, bool) {
+    let Some(port) = port else {
+        return poll_once(cx, ans, to, shape, out);
+    };
+    let admitted = {
+        let _pin = klock::kdomain::pin();
+        View::new(cx.shared, cx.timers, ans).port_admit(port, granted, thread::current_port_assoc())
+    };
+    let r = if admitted {
+        poll_once(cx, ans, to, shape, out)
+    } else {
+        (Ok(0), false)
+    };
+    let took = matches!(r.0, Ok(n) if n > 0);
+    finish_port(cx, ans, port, (granted, admitted, took));
+    r
+}
+
+/// The end of a take, or of a grant that will not be used (`View::port_finish`).
+#[inline(never)]
+fn finish_port(
+    cx: &Ctx,
+    ans: &mut Answer,
+    port: kcore::object::ObjId,
+    (granted, admitted, took): (bool, bool, bool),
+) {
+    let _pin = klock::kdomain::pin();
+    View::new(cx.shared, cx.timers, ans).port_finish(
+        port,
+        thread::current_port_assoc(),
+        granted,
+        admitted,
+        took,
+    );
 }
 
 /// `port_wait_many(port, buf, capacity, deadline, record_size)`: the checks, the buffer verified, then polls (taken under `PORTQ`, copied after it, put
-/// back on a failed copy) and, while nothing is ready, sleeps as a poller of the port (the baton passed on after each, L21b).
+/// back on a failed copy) and, while nothing is ready or the port's limit leaves no room, sleeps as one of the port's waiters (PW).
 #[inline(never)]
 fn port_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     let (h, buf, cap, deadline, rec_size) = match ksys::port_wait_many_check(a) {
@@ -1273,8 +1576,21 @@ fn port_wait_loop(
 ) -> Out {
     let user_ok = rec_size >= abi::limits::PORT_PACKET_BYTES;
     let mut out: Vec<ipc::PortItem> = Vec::new();
+    let port = port_named(cx, h);
+    if let Some(p) = port {
+        leave_port(cx, ans, p);
+    }
+    // (woken by the port: its rule reserved a unit and counts the caller among the woken until it polls)
+    let mut granted = false;
     loop {
-        let (got, copy_failed) = poll_once(cx, ans, (h, buf), (cap, rec_size, user_ok), &mut out);
+        let (got, copy_failed) = poll_admitted(
+            cx,
+            ans,
+            (port, core::mem::take(&mut granted)),
+            (h, buf),
+            (cap, rec_size, user_ok),
+            &mut out,
+        );
         deliver(cx, ans, false);
         match got {
             Ok(0) => {}
@@ -1292,37 +1608,53 @@ fn port_wait_loop(
         let Some(rec) = thread::obs_rec(thread::current()) else {
             return Out::Fallback;
         };
-        if !poller_sleep(cx, ans, h, rec, deadline) {
-            return Out::Fallback;
+        match poller_sleep(cx, ans, (h, port), rec, deadline) {
+            Some(g) => granted = g,
+            None => return Out::Fallback,
         }
     }
 }
 
-/// One sleep of a poller of the port `h` names: registered under the port's lock (PK1), asleep with no lock, then the baton passed on (the wake may have
-/// been the baton: it is passed on whatever the next poll does, and whatever became of the handle, L21b). False: the full path (the registration found
-/// no room or the handle gone, or the sleep ended for a mark or an interrupt; nothing is left registered).
+/// One sleep of a waiter of the port `h` names: filed under the port's lock (PK1) by the thread's effective priority, the wakes the port's rule made
+/// delivered, asleep with no lock. Whether the port woke it (a grant, which the next poll uses). `None`: the full path (the registration found no
+/// room or the handle gone, or the sleep ended for a mark or an interrupt; nothing is left registered and a grant was given back).
 #[inline(never)]
-fn poller_sleep(cx: &mut Ctx, ans: &mut Answer, h: Handle, rec: u32, deadline: u64) -> bool {
-    // (the baton is passed on the port the registration was made on: one look at the handle, OSP4 part 3 review n6)
+fn poller_sleep(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    (h, port): (Handle, Option<kcore::object::ObjId>),
+    rec: u32,
+    deadline: u64,
+) -> Option<bool> {
+    let me = thread::current();
     let reg = {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(cx.shared, cx.timers, ans);
-        hot::wait_register_at(
-            &mut v,
-            cx.ht,
-            h,
-            rec,
-            ObsKind::Poller(abi::signals::READABLE),
-        )
+        hot::port_wait_register(&mut v, cx.ht, h, rec, || {
+            thread::effective_priority_of(me).unwrap_or(0)
+        })
     };
     match reg {
-        Ok((true, port)) => {
-            let disturbed = sleep_registered(cx, ans, rec, deadline);
-            pass_baton(cx, ans, port);
-            !disturbed
+        Ok(true) => {
+            // (before the sleep: the rule that ran with the filing may have woken another waiter, or this one)
+            deliver(cx, ans, false);
+            sleep_unlisted(cx, ans, rec, deadline);
+            let granted = {
+                let _pin = klock::kdomain::pin();
+                View::new(cx.shared, cx.timers, ans)
+                    .port_waiter_leave(rec, thread::current_port_assoc())
+            };
+            if cx.disturbed() {
+                if let (true, Some(p)) = (granted, port) {
+                    finish_port(cx, ans, p, (true, true, false));
+                    deliver(cx, ans, false);
+                }
+                return None;
+            }
+            Some(granted)
         }
-        Ok((false, _)) => true,
-        Err(_) => false,
+        Ok(false) => Some(false),
+        Err(_) => None,
     }
 }
 
@@ -1515,7 +1847,7 @@ fn call_wait_reply(
             (call.rd_max_bytes, call.rd_max_handles),
             &mut fallback,
             // (a reply is read here, not a request: it lends nothing, L22)
-            &mut |_| {},
+            (false, &mut |_| {}),
         );
         deliver(cx, ans, false);
         // (the registration said the reply was there (or the peer gone) and the read found nothing to take: another read holds the only reply while the
@@ -1637,6 +1969,11 @@ fn create_hot(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
     if !hot::pressure_allows(crate::ledger::PRESSURE.level()) {
         return Out::Fallback;
     }
+    if n == nr::PORT_CREATE {
+        if let Err(e) = ipc::port_limit_of(a[1], a[2]) {
+            return Out::Done(fail(e));
+        }
+    }
     let (value, kind) = match n {
         nr::CHANNEL_CREATE => (a[0], abi::deny::CHANNEL),
         nr::EVENT_CREATE => (a[0], abi::deny::EVENT),
@@ -1671,7 +2008,7 @@ fn create_made(
     a: &[u64; 6],
     payer: kcore::job::Payer,
 ) -> Option<NewHandles> {
-    let mut room = room_for(cx, n)?;
+    let mut room = room_for(cx, n, a)?;
     // (the room's unused slots go back as it goes)
     create_in(cx, ans, (n, a), payer, &mut room)
 }
@@ -1698,10 +2035,13 @@ type NewHandles = Result<(Option<u64>, Option<u64>), HotError>;
 
 /// The room of a creation of syscall `n`'s kind (`None`: the store could not grow, or a queue or slab not made).
 #[inline(never)]
-fn room_for(cx: &Ctx, n: usize) -> Option<hot::CreateRoom<'static>> {
+fn room_for(cx: &Ctx, n: usize, a: &[u64; 6]) -> Option<hot::CreateRoom<'static>> {
     match n {
         nr::CHANNEL_CREATE => hot::CreateRoom::channel(cx.shared),
-        nr::PORT_CREATE => hot::CreateRoom::port(cx.shared),
+        // (the arguments were checked by `create_hot`)
+        nr::PORT_CREATE => {
+            hot::CreateRoom::port(cx.shared, ipc::port_limit_of(a[1], a[2]).unwrap_or(0))
+        }
         _ => hot::CreateRoom::one(cx.shared),
     }
     .ok()

@@ -997,6 +997,13 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         }
     }
 
+    /// Tell `hooks` of every block, wake and exit (IPF2: a port's concurrency limit). Call once, before threads run.
+    pub fn set_port_hooks(&self, hooks: Arc<crate::portwait::PortHooks>) {
+        for h in 0..self.harts() {
+            self.lq(h).set_port_hooks(hooks.clone());
+        }
+    }
+
     /// The job a thread's time is charged to (default 0: the root's, which is where kernel threads stay).
     pub fn set_job(&self, tid: Tid, job: u32) -> Result<(), Error> {
         let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
@@ -1793,6 +1800,8 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             Some(dst) if dst.is_offline() => Placed::Retry, // (it went offline since `select_hart` looked)
             Some(dst) => match src.detach_woken(tid) {
                 Ok((rec, slept)) => {
+                    // (IPF2: it is runnable again, whichever hart it goes to)
+                    src.port_woken(&rec);
                     dst.attach(rec, Enq::Wake { slept }, target as u16);
                     Placed::Queued(counts)
                 }

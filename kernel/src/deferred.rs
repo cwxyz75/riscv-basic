@@ -330,7 +330,7 @@ impl Worker {
 }
 
 /// No lock is held here (the big lock, and every lock of the hart's held set): a wake may be made. Interrupts must be off.
-fn lock_free_here() -> bool {
+pub(crate) fn lock_free_here() -> bool {
     !crate::bkl::holds() && crate::percpu::this().held.with(|h| h.is_empty())
 }
 

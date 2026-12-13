@@ -1398,3 +1398,233 @@ fn a_calls_request_names_its_caller_to_whoever_reads_it() {
         assert_eq!(got.lent, Some((44, 200 + i)));
     }
 }
+
+/// IPF1: the reference of `channel_reply_wait` and of the one-section read (`hot::read_once`). A server end with a port bound to it for READABLE, and its
+/// client end. The reference is two queues. The server's operation is the call's: the reply written (as the hot write routes it, by the peer hint),
+/// then the port polled, which reports the end exactly while the reference has a request queued. The client takes replies whole in one section and the
+/// server takes call requests so (an ordinary request is held, then committed); a copy that fails puts the message back where it was.
+#[test]
+fn random_reply_and_wait_agrees_with_the_reference() {
+    use kcore::ipc::hot;
+    use kcore::observe::{Answer, View};
+    struct Ref {
+        /// The message's first byte, whether it carries a handle, and whether it is a call request.
+        to_server: VecDeque<(u8, bool, bool)>,
+        to_client: VecDeque<(u8, bool)>,
+    }
+    let (mut restored, mut taken, mut refused) = (0u32, 0u32, 0u32);
+    for seed in 0..SEEDS {
+        let mut rng = Rng::new(seed);
+        let mut own = kcore::ipc::KOwned::new();
+        let mut jobs = kcore::job::Jobs::new();
+        let mut t = HandleTable::new(kcore::handle::MAX_SLOTS);
+        let (server, client) = channel_create(&mut own.cx(), &mut t).unwrap();
+        let port = port_create_in(&mut own.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+        port_bind_in(
+            &mut own.cx(),
+            &t,
+            port,
+            server,
+            u64::from(signals::READABLE),
+            7,
+            &mut jobs,
+        )
+        .unwrap();
+        // (the binding's own charge on the meter)
+        let base = own.cx().meter();
+        let mut ans = Answer::new();
+        let mut m = Ref {
+            to_server: VecDeque::new(),
+            to_client: VecDeque::new(),
+        };
+        let mut next = 0u8;
+        for step in 0..STEPS {
+            let ctx = format!("seed {seed} step {step}");
+            next = next.wrapping_add(1);
+            let data = vec![next, 0, 0, 0, 9];
+            match rng.below(4) {
+                // the client's request
+                0 => {
+                    let call = rng.chance(50);
+                    let with = rng.chance(20);
+                    let hs = if with {
+                        vec![event_create(&mut own.cx(), &mut t).unwrap()]
+                    } else {
+                        Vec::new()
+                    };
+                    let r = channel_write_from(
+                        &mut own.cx(),
+                        &mut t,
+                        client,
+                        &data,
+                        &hs,
+                        &mut jobs,
+                        call.then_some((1, u64::from(next) + 1)),
+                    );
+                    if m.to_server.len() < MAX_QUEUED_MSGS {
+                        r.unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+                        m.to_server.push_back((next, with, call));
+                    } else {
+                        assert_eq!(r, Err(Status::ShouldWait), "{ctx}");
+                        hs.iter().for_each(|&h| {
+                            t.close(&mut own.cx(), h).unwrap();
+                        });
+                    }
+                }
+                // the server replies and waits: the write, then the poll
+                1 => {
+                    let full = m.to_client.len() >= MAX_QUEUED_MSGS;
+                    ans.fit(own.reg.shared()).unwrap();
+                    let hot_write = {
+                        let mut v = View::new(own.reg.shared(), &own.reg.timers, &mut ans);
+                        hot::channel_write(
+                            &mut v,
+                            &mut t,
+                            server,
+                            data.clone(),
+                            &[],
+                            &mut jobs,
+                            None,
+                        )
+                    };
+                    match hot_write {
+                        Ok(()) => {
+                            assert!(!full, "{ctx}");
+                            m.to_client.push_back((next, false));
+                        }
+                        Err(HotError::Full(Full::QueueRoom)) => {
+                            refused += 1;
+                            let r = channel_write(&mut own.cx(), &mut t, server, &data, &[]);
+                            if full {
+                                assert_eq!(r, Err(Status::ShouldWait), "{ctx}");
+                            } else {
+                                r.unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+                                m.to_client.push_back((next, false));
+                            }
+                        }
+                        Err(e) => {
+                            assert!(
+                                full && e == HotError::Status(Status::ShouldWait),
+                                "{ctx}: {e:?}"
+                            );
+                        }
+                    }
+                    let got = port_poll_in(&mut own.cx(), &t, port, &mut jobs).unwrap();
+                    assert_eq!(
+                        got.is_some(),
+                        !m.to_server.is_empty(),
+                        "{ctx}: the port reports a request exactly while one is queued"
+                    );
+                }
+                // one side reads
+                side => {
+                    let (end, calls_only) = if side == 2 {
+                        (client, false)
+                    } else {
+                        (server, true)
+                    };
+                    let front = if side == 2 {
+                        m.to_client.front().map(|&(b, h)| (b, h, false))
+                    } else {
+                        m.to_server.front().copied()
+                    };
+                    let fail = rng.chance(25);
+                    ans.fit(own.reg.shared()).unwrap();
+                    let mut v = View::new(own.reg.shared(), &own.reg.timers, &mut ans);
+                    let ask = hot::OnceAsk {
+                        txid: None,
+                        max: (16, 4),
+                        calls_only,
+                    };
+                    let at = hot::once_end(&v, &t, end).unwrap();
+                    // (with the table or without: with none, a message with handles is held)
+                    let give = rng.chance(70);
+                    let mut read = hot::OnceRead::new();
+                    let got = hot::read_once(
+                        &mut v,
+                        give.then_some(&mut t),
+                        at,
+                        &ask,
+                        &mut jobs,
+                        &mut read,
+                    )
+                    .map(|()| read.take_held());
+                    let Some((byte, with, call)) = front else {
+                        assert!(
+                            matches!(got, Err(HotError::Status(Status::ShouldWait))),
+                            "{ctx}"
+                        );
+                        continue;
+                    };
+                    let pop = match got.unwrap_or_else(|e| panic!("{ctx}: {e:?}")) {
+                        None => {
+                            assert!(
+                                (!with || give) && (!calls_only || call),
+                                "{ctx}: taken whole"
+                            );
+                            assert_eq!(read.data()[0], byte, "{ctx}: the oldest");
+                            // (no value names a handle of a message out with its read)
+                            assert_eq!(read.handles().len(), usize::from(with), "{ctx}");
+                            for &h in read.handles() {
+                                assert_eq!(t.get(h).err(), Some(Status::BadHandle));
+                            }
+                            if fail {
+                                restored += 1;
+                                read.restore(&mut v, Some(&mut t), &mut jobs);
+                                false
+                            } else {
+                                taken += 1;
+                                let rx = read.done(&mut v, Some(&mut t), &mut jobs);
+                                assert_eq!(rx.lent.is_some(), call, "{ctx}: the caller");
+                                assert_eq!(rx.handles.len(), usize::from(with), "{ctx}");
+                                for h in rx.handles {
+                                    t.close(&mut own.cx(), h).unwrap();
+                                }
+                                true
+                            }
+                        }
+                        Some(held) => {
+                            assert!((calls_only && !call) || (with && !give), "{ctx}: held");
+                            assert_eq!(held.data()[0], byte, "{ctx}: the oldest");
+                            held.abort(&mut v);
+                            false
+                        }
+                    };
+                    if pop {
+                        if side == 2 {
+                            m.to_client.pop_front();
+                        } else {
+                            m.to_server.pop_front();
+                        }
+                    } else if !fail && front.is_some_and(|(_, with, call)| !call || (with && !give))
+                    {
+                        // (a held message is read the ordinary way)
+                        if side == 3 {
+                            let rx =
+                                channel_read_in(&mut own.cx(), &mut t, server, 16, 4, &mut jobs)
+                                    .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+                            assert_eq!(rx.data[0], byte, "{ctx}");
+                            for h in rx.handles {
+                                t.close(&mut own.cx(), h).unwrap();
+                            }
+                            m.to_server.pop_front();
+                        }
+                    }
+                }
+            }
+            assert!(
+                ans.release().is_empty(),
+                "{ctx}: nothing left for the full path"
+            );
+        }
+        // every message read gives its charge back
+        while channel_read_in(&mut own.cx(), &mut t, server, 16, 4, &mut jobs).is_ok() {}
+        while channel_read_in(&mut own.cx(), &mut t, client, 16, 4, &mut jobs).is_ok() {}
+        assert_eq!(own.cx().meter(), base, "seed {seed}: the meter");
+        own.cx().obs_audit().unwrap();
+    }
+    assert!(
+        restored > 0 && taken > 0,
+        "the run took and put back ({taken}, {restored}, {refused})"
+    );
+}

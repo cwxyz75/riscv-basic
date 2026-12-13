@@ -90,3 +90,36 @@ fn an_ancestors_limit_refuses_the_object_and_a_job_record_outlives_its_credit() 
     assert!(!jobs.exists(child), "the last credit released the job");
     assert_eq!(used(&jobs, parent), 0);
 }
+
+/// IPF2: a port's state (the 64 lists of its waiters) is heap memory of its own: it is charged to the creating job with the body, refused with QUOTA when
+/// the job has room for the body alone, and credited with it.
+#[test]
+fn a_ports_state_is_charged_with_it_refused_and_credited_back() {
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
+    let mut table = HandleTable::new(64);
+    let mut jobs = Jobs::new();
+    let state = ipc::port_record_bytes();
+    assert!(state > 0);
+    let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let h = {
+        let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(j));
+        ipc::port_create_in(&mut reg, &mut table, &mut q).unwrap()
+    };
+    assert_eq!(used(&jobs, j), OBJECT_BYTES + state);
+    table.close(&mut reg, h).unwrap();
+    assert_eq!(used(&jobs, j), 0, "the credit is the charge");
+
+    // room for the body and not for the state
+    let mut l = Limits::UNLIMITED;
+    l.pages = OBJECT_BYTES.div_ceil(512);
+    assert!(l.pages * 512 < OBJECT_BYTES + state);
+    let small = jobs.create(JobId::ROOT, l).unwrap();
+    let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(small));
+    assert_eq!(
+        ipc::port_create_in(&mut reg, &mut table, &mut q),
+        Err(Status::Quota)
+    );
+    assert_eq!(used(&jobs, small), 0);
+    assert_eq!(jobs.usage(small).unwrap().get(Resource::Objects), 0);
+}

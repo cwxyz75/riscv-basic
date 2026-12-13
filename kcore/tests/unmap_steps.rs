@@ -3,7 +3,7 @@
 //! and the whole is what the one-shot unmap does.
 mod common;
 use common::FakeMem;
-use kcore::aspace::{Access, AddressSpace, FaultError, RegionError, Vmos};
+use kcore::aspace::{Access, AddressSpace, FaultError, Gone, RegionError, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
 use kcore::mapwalk::MapperWalk;
@@ -400,4 +400,35 @@ fn a_step_holds_the_references_of_regions_that_went_until_the_caller_releases_th
     assert!(done);
     gone.release(&mut Single::new(&mut mm, &mut vmos, &mut jobs));
     assert_eq!(vmos.count(), live - n as usize);
+}
+
+/// A step with translations to flush ends before it moves to another family: the family's lock, which the section holds through the shootdown, is
+/// what keeps a merge or a copy walk's end from freeing one of its frames while a hart may still cache it (TLB2).
+#[test]
+fn a_step_with_translations_to_flush_stays_in_one_family() {
+    use kcore::vmofam::{Families, MemAccess};
+    let (mut mm, _, mut jobs, mut a, job) = world();
+    let mut fams = Families::new();
+    let mut acc = fams.access(&mut mm, &mut jobs);
+    for i in 0..2u64 {
+        let f = acc.fresh().unwrap();
+        f.vmos.reserve_one().unwrap();
+        let id = f.vmos.create_in(f.jobs, 4, job).unwrap();
+        a.map_region(f.vmos, BASE + i * 8 * PAGE, 4, id, 0, Perms::RW)
+            .unwrap();
+        a.handle_fault(f.mm, f.vmos, f.jobs, BASE + i * 8 * PAGE, Access::Write)
+            .unwrap();
+    }
+    a.unmap_begin_in(&mut acc, BASE, 16 * PAGE).unwrap();
+    let mut gone = Gone::new();
+    let step = a.unmap_step_in(&mut acc, BASE, BASE + 16 * PAGE, 64, u64::MAX, &mut gone);
+    assert_eq!(
+        step,
+        (false, 1),
+        "the first family's region, and no further"
+    );
+    gone.release(&mut acc);
+    let step = a.unmap_step_in(&mut acc, BASE, BASE + 16 * PAGE, 64, u64::MAX, &mut gone);
+    assert_eq!(step, (true, 1));
+    gone.release(&mut acc);
 }

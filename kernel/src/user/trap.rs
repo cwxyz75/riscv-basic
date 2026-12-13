@@ -856,6 +856,10 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         357 => suspend_blocks_obj0(),
         // (TTB3) the futex waits that slept on the quiet path since boot, over every hart (every build)
         358 => QUIET_FUTEX_SLEEPS.load(Ordering::Relaxed),
+        // (IPF3) the `SHARED` futex waits that slept on the quiet path and the `SHARED` quiet wakes that woke someone, since boot, over every hart (every build)
+        381 | 382 => quiet_shared(which == 382),
+        // (T349) the frames the ledger's audits have found held by dying mappings alone since boot (every build)
+        383 => crate::ledger::held_seen(),
         // (TTB3) the entries of `suspend_blocks` that found the thread's stop flag set (the positive control of 357)
         359 => super::lifecycle::SUSPEND_BLOCKS_FLAGGED.load(Ordering::Relaxed),
         // (ODV1) the device worker: 360 items newly queued, 361 items run, 362 completion waits made by `iodomain_create`, 363 one while its queue is not empty or an item runs
@@ -868,6 +872,22 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         369 => crate::thread::set_watchdog_tick_off(a2 != 0),
         _ => return None,
     })
+}
+
+/// `debug_stat` 381 (`wakes` false) and 382 (IPF3). A frame of its own (KT13).
+#[inline(never)]
+fn quiet_shared(wakes: bool) -> u64 {
+    (0..crate::percpu::count())
+        .map(|i| {
+            let h = crate::percpu::hart(i);
+            let n = if wakes {
+                &h.quiet_shared_wakes
+            } else {
+                &h.quiet_shared_sleeps
+            };
+            n.load(Ordering::Relaxed)
+        })
+        .sum()
 }
 
 /// `debug_stat` 376 to 378 (OMM4): the drain pending, its units begun, the memory worker's items run. A frame of its own (KT13).
@@ -1438,14 +1458,13 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
             // (a local session: the pager-need slot is the kernel copies' of syscalls on other harts, and this fault leaves it as it found it; the
             // need it may meet is in its error, and the full path asks again)
             let mut mem = crate::vmofam::Session::fault();
-            space.handle_fault_mapped_in(&mut mem, fault.address, access)
+            // (MM8) translations this fault took away from the space (a write that replaced a shared page): every hart drops its TLB **before** the
+            // thread runs on, by this fault's own hart, and before the family's section ends (TLB2): the harts and ASIDs that ran this space, read
+            // now that its entries are gone, and the page that was replaced (OD158 (1), T312)
+            space.handle_fault_flushed_in(&mut mem, fault.address, access, &mut |batch| {
+                crate::smp::flush_space(cell, batch, true);
+            })
         };
-        // (MM8) translations this fault took away from the space (a write that replaced a shared page): every hart drops its TLB **before** the
-        // thread runs on, by this fault's own hart. The memory locks are let go first, as `copy_sync` does it.
-        if space.take_replaced() > 0 {
-            // (the harts and ASIDs that ran this space, read now that its entries are gone, and the page that was replaced: OD158 (1), T312)
-            crate::smp::flush_space(cell, &space.take_batch(), true);
-        }
         // (T317, OMM4: the notice a store to a clean page of a pager's VMO owes the pager is the memory worker's, queued by the section's end: nothing here)
         r
     };
@@ -1615,6 +1634,9 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         QuietEnter::Sleep(key, mark, deadline) => (key, mark, deadline),
     };
     QUIET_FUTEX_SLEEPS.fetch_add(1, Ordering::Relaxed);
+    if a[3] & abi::futex_flags::SHARED != 0 {
+        me.quiet_shared_sleeps.fetch_add(1, Ordering::Relaxed);
+    }
     let Some(status) = quiet_sleep(w, cell.attention(), seen, who) else {
         return false;
     };
@@ -1662,8 +1684,8 @@ pub fn call_from_library_of_thread(pc: u64) -> bool {
 
 /// `futex_wake` from user mode with **no big kernel lock** (L14): the trap handler's quiet path calls this with the frame past the call
 /// instruction. The process is the one `activate_current` recorded for this hart's running thread; the rest takes only the key's bucket lock
-/// and the scheduler's own locks. A wake that outranks this thread leaves `need_resched` set: the caller takes the lock for the switch.
-pub fn futex_wake_quiet(frame: &mut crate::trap::TrapFrame) {
+/// and the scheduler's own locks (a `SHARED` wake: that process's `AS` lock first, to read the word's mapping; false: nothing was done, the full path does the call). A wake that outranks this thread leaves `need_resched` set: the caller takes the lock for the switch.
+pub fn futex_wake_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     let a = [
         frame.arg(10),
         frame.arg(11),
@@ -1672,8 +1694,25 @@ pub fn futex_wake_quiet(frame: &mut crate::trap::TrapFrame) {
         frame.arg(14),
         frame.arg(15),
     ];
-    let pid = crate::percpu::this().cur_pid.load(Ordering::Relaxed);
-    reply(frame, futex_wake(pid, a));
+    let me = crate::percpu::this();
+    let pid = me.cur_pid.load(Ordering::Relaxed);
+    if a[2] & abi::futex_flags::SHARED == 0 {
+        reply(frame, futex_wake(pid, a));
+        return true;
+    }
+    // (IPF3: a `SHARED` wake reads the word's mapping under the running process's `AS` lock, as `futex_wait_quiet` does)
+    let cell = me.cur_as.load(Ordering::Acquire);
+    if pid == 0 || cell.is_null() {
+        return false;
+    }
+    // SAFETY: the hart runs a thread of the process the cell belongs to (`activate_current` recorded it), so its `Arc` is alive for the whole call.
+    let cell = unsafe { &*cell };
+    let r = super::waits::futex_wake_in_cell(cell, pid, a);
+    if matches!(r, Ok((Some(n), _)) if n > 0) {
+        me.quiet_shared_wakes.fetch_add(1, Ordering::Relaxed);
+    }
+    reply(frame, r);
+    true
 }
 
 /// Has nothing happened since this hart last returned to user mode that could end or stop the thread it is about to resume? (No lock needed: the
@@ -1946,7 +1985,10 @@ fn fault_in_space(
     let mut mem = crate::vmofam::Session::fault();
     let r = aspace
         .held_mut()
-        .handle_fault_mapped_in(&mut mem, va, access);
+        .handle_fault_flushed_in(&mut mem, va, access, &mut |batch| {
+            // (MM8, TLB2: the replaced translations, before the family's section ends)
+            crate::smp::flush_space(aspace, batch, true);
+        });
     // (a fault a walk held off left its need, the fence's, in the session)
     let fence = mem
         .take_need()
@@ -2695,6 +2737,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::OBJECT_WAIT
         | nr::PORT_WAIT_MANY
         | nr::CHANNEL_CALL
+        | nr::CHANNEL_REPLY_WAIT
         | nr::THREAD_SUSPEND
         | nr::THREAD_RESUME
         | nr::THREAD_INTERRUPT
@@ -2866,6 +2909,7 @@ fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<
         nr::OBJECT_WAIT => Some(super::waits::object_wait(cx, a)),
         nr::PORT_WAIT_MANY => Some(super::waits::port_wait_many(cx, a)),
         nr::CHANNEL_CALL => Some(super::waits::channel_call(cx, a)),
+        nr::CHANNEL_REPLY_WAIT => Some(super::waits::channel_reply_wait(cx, a)),
         nr::THREAD_SUSPEND | nr::THREAD_RESUME | nr::THREAD_INTERRUPT => {
             Some(thread_call_free(cx, n, a))
         }
@@ -2875,7 +2919,7 @@ fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<
 
 /// The call over the caller's context, and the copy and commit of a big read (OD161) that follow it, repeated until the commit answers (a frame of its own: KT13).
 #[inline(never)]
-fn dispatch_free(
+pub(super) fn dispatch_free(
     cx: &mut super::call::CallCx,
     n: usize,
     a: [u64; 6],

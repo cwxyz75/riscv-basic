@@ -531,13 +531,14 @@ fn noise_pager() -> Outcome {
     Ok(())
 }
 
+/// The device id of the noise's domain: a bus with no device on it (a domain and its vector need none; past [`SHORT_DID`]'s). **Never a device of
+/// the machine:** a destroyed domain leaves its id quarantined for the rest of the boot, its refused accesses unreported (IOMMU-SPEC 6.3), and
+/// a test that runs later may need a function no domain has had (`iommu_is_on_and_denies_by_default`).
+const NOISE_DID: u64 = 0xa00;
+
 /// (e) A device domain and a granted vector are closed (IOMMU-SPEC 6.3 step 1 on the destroyer's path).
 fn noise_device(res: u64) -> Outcome {
-    let sup = ok(
-        sys::iodomain_create(res, IOMMU_TEST_DID, 0),
-        "iodomain_create",
-    )?
-    .a1 as u64;
+    let sup = ok(sys::iodomain_create(res, NOISE_DID, 0), "iodomain_create")?.a1 as u64;
     let gv = sys::iodomain_grant_vector(sup, 0);
     if gv.status == 0 {
         sys::handle_close(gv.a1 as u64);
@@ -648,17 +649,11 @@ fn noise_rounds(device: Option<u64>) {
 }
 
 extern "C" fn noise_main(_arg: usize) -> ! {
-    match pci_disks_present() {
-        Ok(true) => {
-            let _ = with_test_function(|res, _, _| {
-                noise_rounds(Some(res));
-                Ok(())
-            });
-        }
-        _ => {
-            println!("census_noise: no device-domain test function on this machine: its device noise is skipped");
-            noise_rounds(None);
-        }
+    let res = rt::roots::resource();
+    let res = (st(res) == Some(S::Ok)).then_some(res.a1 as u64);
+    noise_rounds(res);
+    if let Some(res) = res {
+        sys::handle_close(res);
     }
     sys::thread_exit(0)
 }
@@ -666,7 +661,7 @@ extern "C" fn noise_main(_arg: usize) -> ! {
 /// ORG5 section 3: the shared noise of the "takes no global lock" tests. A thread of this process makes rounds of the work that lands on whichever call is current:
 /// (a) the kill of a process whose thread loops `thread_yield`; (b) a register write to a suspended thread, then its resume; (c) first uses of the FP and vector units in
 /// processes that migrate between harts; (d) the close of a pager and its channel under a thread waiting for one of its pages; (e) the close of a device domain and a granted
-/// vector (only where the machine has the test function); (f) a thread suspended while it blocks in `object_wait`, `port_wait_many` and `channel_call`, its wait signalled, then
+/// vector (of a device id with no device, [`NOISE_DID`]); (f) a thread suspended while it blocks in `object_wait`, `port_wait_many` and `channel_call`, its wait signalled, then
 /// resumed; (g) copies into a buffer mapped in two processes. A test starts it inside its measured window and drops it (or calls `finished`) after; at most
 /// [`NOISE_MAX_ROUNDS`] rounds. It does nothing in the measuring thread.
 struct Noise {
@@ -1430,6 +1425,237 @@ fn private_futex_calls_take_no_global_lock() -> Outcome {
             Ok(())
         },
     )
+}
+
+/// The classes with one instance or a fixed handful (`docs/reference/LOCK-ALLOW.md`): no call on a hot path takes one outside a per-hart cache's refill.
+const ONE_INSTANCE: [(&str, usize); 14] = [
+    ("OBJ0", lock_class::OBJ0),
+    ("COLLECTOR", lock_class::COLLECTOR),
+    ("AIA", lock_class::AIA),
+    ("VMOSTORE", lock_class::VMOSTORE),
+    ("TT", lock_class::TT),
+    ("KSTACK", lock_class::KSTACK),
+    ("IOMMU", lock_class::IOMMU),
+    ("SLOTGROW", lock_class::SLOTGROW),
+    ("FRAME", lock_class::FRAME),
+    ("HEAP", lock_class::HEAP),
+    ("PALLOC", lock_class::PALLOC),
+    ("ENTROPY", lock_class::ENTROPY),
+    ("UART", lock_class::UART),
+    ("SLOTLIST", lock_class::SLOTLIST),
+];
+
+static IPF3_STOP: AtomicU32 = AtomicU32::new(0);
+static IPF3_ERR: AtomicU32 = AtomicU32::new(0);
+/// The word of the sleeper of this process: its address in the shared page.
+static IPF3_WORD: AtomicU64 = AtomicU64::new(0);
+const IPF3_ROUNDS: u32 = 32;
+
+/// A thread of this process that blocks in a shared `futex_wait` again and again, on the word `IPF3_WORD` names, until told to stop.
+extern "C" fn ipf3_sleeper(_: usize) -> ! {
+    let w = IPF3_WORD.load(Ordering::SeqCst) as *const u32;
+    while IPF3_STOP.load(Ordering::SeqCst) == 0 {
+        let r = sys::futex_wait_ext(w, 0, sys::clock_get() + 30_000, FUTEX_SHARED, 0);
+        if st(r) != Some(S::Ok) {
+            IPF3_ERR.store(1, Ordering::SeqCst);
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// Retry `f` (a wake or a requeue that must find one sleeper) until it has found exactly one, for 30 s.
+fn ipf3_find_one(mut f: impl FnMut() -> Result<u64, Detail>, what: &'static str) -> Outcome {
+    let until = sys::clock_get() + 30_000;
+    loop {
+        match f()? {
+            0 if sys::clock_get() < until => nap(1)?,
+            1 => return Ok(()),
+            _ => return Err(detail(what)),
+        }
+    }
+}
+
+/// One wake of one shared sleeper of the word at `w`, made by this thread.
+fn ipf3_wake(w: *const u32) -> Result<u64, Detail> {
+    let r = sys::futex_wake_ext(w, 1, FUTEX_SHARED, 0);
+    ensure_eq!(r.status, 0, "a shared wake");
+    Ok(r.a1 as u64)
+}
+
+/// Every shared futex call with a sleeper or a contender: `futex_wait` that blocks and is woken by another process (this thread's process's sleeper,
+/// suspended and resumed as it goes, so that waits also go the full way), `futex_wake` with a waiter in another process, `futex_requeue`, and the PI calls
+/// with contention both ways. `v` is mapped at `base` here and in `peer`.
+fn ipf3_rounds(base: u64, peer: &FPeer) -> Outcome {
+    let at = |off: u32| (base + u64::from(off)) as *const u32;
+    let (own, theirs, from, to) = (64u32, 128u32, 192u32, 256u32);
+    IPF3_STOP.store(0, Ordering::SeqCst);
+    IPF3_WORD.store(base + u64::from(own), Ordering::SeqCst);
+    let sleeper = new_thread(ipf3_sleeper, 0)?;
+    for i in 1..=IPF3_ROUNDS {
+        // a shared wait here that blocks, woken by the other process
+        if i % 8 == 0 {
+            ensure_eq!(st(sys::thread_suspend(sleeper)), Some(S::Ok), "suspend");
+            ensure_eq!(st(sys::thread_resume(sleeper)), Some(S::Ok), "resume");
+        }
+        ipf3_find_one(
+            || {
+                let (status, woken, _) = peer.call(b'K', FUTEX_SHARED, [own, 0, 1, 0, 0])?;
+                ensure_eq!(status, 0, "the peer's wake");
+                Ok(u64::from(woken))
+            },
+            "the peer woke the sleeper",
+        )?;
+        // a shared wake here with a waiter in the other process
+        peer.send(b'W', FUTEX_SHARED, [theirs, 0, 0, 30_000, 0])?;
+        ipf3_find_one(|| ipf3_wake(at(theirs)), "the wake found the sleeper")?;
+        ensure_eq!(peer.reply(5000)?.0, 0, "the peer's sleeper was woken");
+    }
+    IPF3_STOP.store(1, Ordering::SeqCst);
+    let until = sys::clock_get() + 30_000;
+    while sys::object_signals(sleeper).a1 as u32 & sig::TERMINATED == 0 {
+        ensure!(sys::clock_get() < until, "the sleeper did not end");
+        ipf3_wake(at(own))?;
+        nap(1)?;
+    }
+    sys::handle_close(sleeper);
+    // requeue: the other process's sleeper is moved, then woken where it went
+    for _ in 0..4 {
+        peer.send(b'W', FUTEX_SHARED, [from, 0, 0, 30_000, 0])?;
+        ipf3_find_one(
+            || {
+                let r = sys::futex_requeue(at(from), at(to), 0, 1, 0, FUTEX_SHARED);
+                ensure_eq!(r.status, 0, "a shared requeue");
+                Ok(r.a2 as u64)
+            },
+            "the sleeper moved",
+        )?;
+        ipf3_find_one(|| ipf3_wake(at(to)), "the wake found the moved sleeper")?;
+        ensure_eq!(peer.reply(5000)?.0, 0, "the moved sleeper was woken");
+    }
+    // PI: this thread waits for the other process's lock and is handed it, then the other way
+    let pi = (base + 512) as *const u64;
+    for _ in 0..4 {
+        ensure_eq!(
+            peer.call(b'L', FUTEX_SHARED, [512, 0, 0, 0, 0])?.0,
+            0,
+            "the peer takes the lock"
+        );
+        peer.send(b'D', FUTEX_SHARED, [512, 0, u32::from(b'U'), 100, 0])?;
+        ensure_eq!(
+            st(sys::futex_lock_pi_flags(
+                pi,
+                sys::clock_get() + 30_000,
+                FUTEX_SHARED
+            )),
+            Some(S::Ok),
+            "a contended shared lock"
+        );
+        ensure_eq!(peer.reply(5000)?.0, 0, "the peer's unlock");
+        peer.send(b'L', FUTEX_SHARED, [512, 0, 0, 30_000, 0])?;
+        nap(20)?; // (the peer reads the command and queues)
+        ensure_eq!(
+            st(sys::futex_unlock_pi_flags(pi, FUTEX_SHARED)),
+            Some(S::Ok),
+            "a shared unlock"
+        );
+        ensure_eq!(peer.reply(5000)?.0, 0, "the peer was handed the lock");
+        ensure_eq!(
+            peer.call(b'U', FUTEX_SHARED, [512, 0, 0, 0, 0])?.0,
+            0,
+            "the peer unlocks"
+        );
+    }
+    ensure!(
+        IPF3_ERR.load(Ordering::SeqCst) == 0,
+        "a shared wait did not end with a wake"
+    );
+    Ok(())
+}
+
+/// IPF3 (acceptance, OD278): the **shared** futex calls take no lock of one instance: `futex_wait` that blocks and `futex_wake` with a waiter (both on the quiet
+/// path too, `debug_stat` 381 and 382), `futex_requeue`, and `futex_lock_pi` and `futex_unlock_pi` with contention, between
+/// two processes. Fails before IPF3 with takes of `OBJ0` on all five paths (the key's resolution) and no quiet sleep. Skipped, with a line, on a kernel whose
+/// census is off.
+fn shared_futex_takes_no_global_lock() -> Outcome {
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::FUTEX_WAIT, 0) == u64::MAX {
+        println!("shared_futex_takes_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    const WINDOWS: u32 = 3;
+    let paths = [
+        ("futex_wait", nr::FUTEX_WAIT),
+        ("futex_wake", nr::FUTEX_WAKE),
+        ("futex_lock_pi", nr::FUTEX_LOCK_PI),
+        ("futex_unlock_pi", nr::FUTEX_UNLOCK_PI),
+        ("futex_requeue", nr::FUTEX_REQUEUE),
+    ];
+    IPF3_ERR.store(0, Ordering::SeqCst);
+    let (v, base) = shared_page()?;
+    let peer = start_fpeer(v, 3)?;
+    let takes = |p: usize| ONE_INSTANCE.map(|(_, class)| census_cell(351, p, class));
+    let mut least = [[u64::MAX; ONE_INSTANCE.len()]; 5];
+    let mut quiet = (0, 0);
+    for window in 1..=WINDOWS {
+        let before = paths.map(|(_, p)| takes(p));
+        let entries0 = paths.map(|(_, p)| census_cell(353, p, 0));
+        // (the SHARED sleeps and wakes that went the quiet way, counted apart from the private ones)
+        let (sleeps0, wakes0) = (sys::debug_stat(381), sys::debug_stat(382));
+        ipf3_rounds(base, &peer)?;
+        quiet = (
+            quiet.0.max(sys::debug_stat(381) - sleeps0),
+            quiet.1.max(sys::debug_stat(382) - wakes0),
+        );
+        let noise = census_noise()?;
+        let result = ipf3_rounds(base, &peer);
+        let rounds = noise.finished()?;
+        result?;
+        for (i, &(name, p)) in paths.iter().enumerate() {
+            ensure!(
+                census_cell(353, p, 0) > entries0[i],
+                "the test never entered census path {}",
+                name
+            );
+            for (c, (was, now)) in before[i].iter().zip(takes(p)).enumerate() {
+                let r = now.wrapping_sub(*was);
+                if r != 0 {
+                    println!(
+                        "shared_futex_takes_no_global_lock: window {window} ({rounds} noise rounds): {name} took {} {r} times",
+                        ONE_INSTANCE[c].0
+                    );
+                }
+                least[i][c] = least[i][c].min(r);
+            }
+        }
+        if least.iter().flatten().all(|&r| r == 0) {
+            break;
+        }
+    }
+    peer.end();
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    for (i, &(name, _)) in paths.iter().enumerate() {
+        for (c, &r) in least[i].iter().enumerate() {
+            ensure_eq!(
+                r,
+                0,
+                "takes of {} on {} (the least of {WINDOWS} windows): a shared futex call takes a lock of one instance",
+                ONE_INSTANCE[c].0,
+                name
+            );
+        }
+    }
+    // (IPF3_ROUNDS shared waits of this process's sleeper and as many of the peer's, each woken from the other side: a sleep or a wake that goes the quiet way
+    // on one side alone falls short of one and a half times as many. A few calls after a suspend go the full way)
+    let both = u64::from(IPF3_ROUNDS + IPF3_ROUNDS / 2);
+    ensure!(
+        quiet.0 >= both && quiet.1 >= both,
+        "only {} quiet shared sleeps and {} quiet shared wakes of {both}: a shared wait or wake does not take the quiet path",
+        quiet.0,
+        quiet.1
+    );
+    Ok(())
 }
 
 /// OLF2 (acceptance): the slow return and the full traps from user mode take **no `OBJ0`**: returns forced slow (a child is suspended and resumed, which moves
@@ -5837,6 +6063,573 @@ fn echo_call(ch: u64, n: u32) -> Outcome {
     let r = sys::channel_call(ch, &args);
     ensure_eq!((r.status, r.a1), (0, 8), "a call (status, nbytes)");
     ensure!(reply == req, "the reply is the echo");
+    Ok(())
+}
+
+/// The server of `channel_call_takes_two_sections` (IPF1): on the channel end in [`ACT_B`], each request is echoed by `channel_reply_wait`, its handle
+/// (if it has one) with it, so the server is blocked in that call, on a port bound to its end, while the client calls. Ends when the client's end
+/// closes.
+extern "C" fn reply_wait_server(_: usize) -> ! {
+    let b = ACT_B.load(Ordering::SeqCst);
+    let port = sys::port_create().a1 as u64;
+    sys::port_bind(port, b, sig::READABLE | sig::PEER_CLOSED, 1);
+    let mut packets = [rt::PortPacket::default(); 4];
+    let mut request = [0u8; 8];
+    let mut handle = [0u64; 1];
+    let mut handles = 0;
+    let mut reply = false;
+    loop {
+        let r = if reply {
+            sys::channel_reply_wait(
+                b,
+                &request,
+                &handle[..handles],
+                port,
+                &mut packets,
+                u64::MAX,
+            )
+        } else {
+            sys::port_wait_many(port, &mut packets, u64::MAX)
+        };
+        if r.status != 0 {
+            break;
+        }
+        let read = sys::channel_read(b, request.as_mut_ptr(), 8, handle.as_mut_ptr(), 1);
+        reply = read.status == 0;
+        handles = read.a2;
+        if !reply && st(read) != Some(S::ShouldWait) {
+            break;
+        }
+    }
+    sys::handle_close(port);
+    sys::thread_exit(0)
+}
+
+/// [`echo_call`] carrying handle `h`, which the server sends back: the handle that came with the reply.
+fn echo_handle_call(ch: u64, n: u32, h: u64) -> Result<u64, Detail> {
+    let mut req = [0u8; 8];
+    req[..4].copy_from_slice(&(n | 1).to_le_bytes());
+    let mut reply = [0u8; 8];
+    let send = [h];
+    let mut got = [0u64; 1];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: send.as_ptr() as u64,
+        req_nbytes: 8,
+        req_nhandles: 1,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 5000,
+    };
+    let r = sys::channel_call(ch, &args);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 8, 1),
+        "a call with a handle (status, nbytes, nhandles)"
+    );
+    ensure!(reply == req, "the reply is the echo");
+    Ok(got[0])
+}
+
+/// IPF1 (acceptance; OD326 (5)): a `channel_call` whose server is blocked in `channel_reply_wait` takes its channel's `OBJ` in **two sections** (the
+/// request queued and the wait registered; the reply taken), each the locks of the two ends, so at most four takes a call on its census path, and
+/// `PORTQ` at most once (the server's binding, in the first); and no class with one instance, with `census_noise()` running beside the calls (the
+/// least of up to 64 windows of 25 calls: the noise makes `channel_call`s of its own and marks this process now and then, so the windows are short and
+/// some meet neither). The positive control: at least the two takes of the send. Before IPF1 the hot call took six. A call whose request and reply
+/// carry a handle keeps the two sections of the pair; its path takes one `OBJ` more, the sent object's own (`handle_gone` looks for waits made through
+/// the handle that left the table, as for any `channel_write`), so at most five a call. Skipped, with a line, on a kernel whose census is off.
+fn channel_call_takes_two_sections() -> Outcome {
+    const CALLS: u32 = 25;
+    const WINDOWS: u32 = 64;
+    const SINGLE: [usize; 14] = [
+        lock_class::OBJ0,
+        lock_class::COLLECTOR,
+        lock_class::AIA,
+        lock_class::VMOSTORE,
+        lock_class::TT,
+        lock_class::KSTACK,
+        lock_class::IOMMU,
+        lock_class::SLOTGROW,
+        lock_class::FRAME,
+        lock_class::HEAP,
+        lock_class::PALLOC,
+        lock_class::ENTROPY,
+        lock_class::UART,
+        lock_class::SLOTLIST,
+    ];
+    let path = rt::abi::syscall::CHANNEL_CALL;
+    if census_takes(path, lock_class::OBJ) == u64::MAX {
+        println!("channel_call_takes_two_sections: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let (a, b) = channel()?;
+    ACT_B.store(b, Ordering::SeqCst);
+    let server = new_thread(reply_wait_server, 0)?;
+    // (calls outside the count: the server reaches its wait, the tables and caches grow once)
+    for n in 0..8 {
+        echo_call(a, n)?;
+    }
+    let single = || SINGLE.iter().map(|&c| census_takes(path, c)).sum::<u64>();
+    let (mut obj, mut portq, mut one) = (u64::MAX, u64::MAX, u64::MAX);
+    let mut carrying = u64::MAX;
+    let mut h = event()?;
+    let r = (|| -> Outcome {
+        let noise = census_noise()?;
+        for _ in 0..WINDOWS {
+            let before = (
+                census_takes(path, lock_class::OBJ),
+                census_takes(path, lock_class::PORTQ),
+                single(),
+            );
+            for n in 0..CALLS {
+                echo_call(a, n)?;
+            }
+            obj = obj.min(census_takes(path, lock_class::OBJ).wrapping_sub(before.0));
+            portq = portq.min(census_takes(path, lock_class::PORTQ).wrapping_sub(before.1));
+            one = one.min(single().wrapping_sub(before.2));
+        }
+        // (from the first of these on, the ends have carried a handle: their reads take the reader's table as well)
+        for _ in 0..WINDOWS {
+            let before = census_takes(path, lock_class::OBJ);
+            for n in 0..CALLS {
+                h = echo_handle_call(a, n, h)?;
+            }
+            carrying = carrying.min(census_takes(path, lock_class::OBJ).wrapping_sub(before));
+        }
+        noise.finished()?;
+        Ok(())
+    })();
+    sys::handle_close(h);
+    sys::handle_close(a);
+    let ended = sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 20_000);
+    sys::handle_close(server);
+    sys::handle_close(b);
+    r?;
+    ensure_eq!(ended.status, 0, "the server ended when its client left");
+    println!("channel_call_takes_two_sections: {CALLS} calls: {obj} takes of OBJ ({carrying} with a handle), {portq} of PORTQ, {one} of the classes with one instance");
+    let calls = u64::from(CALLS);
+    for (obj, a_call, what) in [(obj, 4, "calls"), (carrying, 5, "calls with a handle")] {
+        ensure!(
+            obj <= a_call * calls + calls / 5,
+            "{obj} takes of OBJ for {calls} {what}: more than two sections of the pair a call"
+        );
+        ensure!(
+            obj >= 2 * calls,
+            "{obj} takes of OBJ for {calls} {what}: fewer than the request's own, the census does not count the path"
+        );
+    }
+    ensure!(portq <= calls, "{portq} takes of PORTQ for {calls} calls");
+    ensure_eq!(one, 0, "takes of the classes with one instance");
+    Ok(())
+}
+
+/// A port with channel end `h` bound for READABLE under key 7.
+fn port_on(h: u64) -> Result<u64, Detail> {
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ok(sys::port_bind(port, h, sig::READABLE, 7), "port_bind")?;
+    Ok(port)
+}
+
+/// The next message of `h`, which is `want`.
+fn reads(h: u64, want: &[u8], what: &str) -> Outcome {
+    let mut buf = [0u8; 16];
+    let r = sys::channel_read(h, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!((r.status, r.a1), (0, want.len()), "{what}");
+    ensure!(buf.starts_with(want), "{what}: other bytes");
+    Ok(())
+}
+
+/// IPF1 (acceptance): one `channel_reply_wait` delivers the reply (with a handle) and takes the next request's packet; and with nothing queued it
+/// sleeps and is woken by the request a second thread's `channel_call` sends.
+fn reply_and_wait_delivers_the_reply_and_takes_the_next_request() -> Outcome {
+    let (client, server) = channel()?;
+    let port = port_on(server)?;
+    ok(
+        sys::channel_write(client, b"req2".as_ptr(), 4, core::ptr::null(), 0),
+        "the next request",
+    )?;
+    let e = event()?;
+    let mut packets = [rt::PortPacket::default(); 4];
+    let r = sys::channel_reply_wait(server, b"rep1", &[e], port, &mut packets, u64::MAX);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 1, 1),
+        "reply and wait (status, packets, sent)"
+    );
+    ensure_eq!(packets[0].key, 7, "the packet of the next request");
+    let mut buf = [0u8; 16];
+    let mut got = [0u64; 1];
+    let rd = sys::channel_read(client, buf.as_mut_ptr(), buf.len(), got.as_mut_ptr(), 1);
+    ensure_eq!(
+        (rd.status, rd.a1, rd.a2),
+        (0, 4, 1),
+        "the reply and its handle"
+    );
+    ensure!(buf.starts_with(b"rep1"), "the reply's bytes");
+    ensure_eq!(
+        st(sys::handle_close(e)),
+        Some(S::BadHandle),
+        "the handle moved"
+    );
+    sys::handle_close(got[0]);
+    reads(server, b"req2", "the next request")?;
+    sys::handle_close(port);
+    // (the wait that sleeps: the server of `channel_call_takes_two_sections`, three calls)
+    ACT_B.store(server, Ordering::SeqCst);
+    let t = new_thread(reply_wait_server, 0)?;
+    for n in 0..3 {
+        echo_call(client, n)?;
+    }
+    sys::handle_close(client);
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000).status,
+        0,
+        "the server ended"
+    );
+    sys::handle_close(t);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// IPF1 (acceptance): the write's errors come first and nothing is waited for (`a2` 0); the wait's errors come after the message was sent (`a2` 1).
+fn reply_and_wait_write_errors_come_before_the_wait() -> Outcome {
+    let (client, server) = channel()?;
+    let port = port_on(server)?;
+    let mut packets = [rt::PortPacket::default(); 4];
+    let never = u64::MAX;
+    let t0 = sys::clock_get();
+    let r = sys::channel_reply_wait(0xdead_beef, b"r", &[], port, &mut packets, never);
+    ensure_eq!((st(r), r.a2), (Some(S::BadHandle), 0), "no channel");
+    let r = sys::channel_reply_wait(port, b"r", &[], port, &mut packets, never);
+    ensure_eq!((st(r), r.a2), (Some(S::WrongType), 0), "not a channel");
+    let r = sys::channel_reply_wait(server, b"r", &[0xdead_beef], port, &mut packets, never);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::BadHandle), 0),
+        "no such handle to send"
+    );
+    let deaf = ok(
+        sys::handle_duplicate(server, Rights::READ.0),
+        "a handle with no WRITE",
+    )?
+    .a1 as u64;
+    let r = sys::channel_reply_wait(deaf, b"r", &[], port, &mut packets, never);
+    ensure_eq!((st(r), r.a2), (Some(S::AccessDenied), 0), "no WRITE");
+    sys::handle_close(deaf);
+    let (lonely, gone) = channel()?;
+    sys::handle_close(gone);
+    let r = sys::channel_reply_wait(lonely, b"r", &[], port, &mut packets, never);
+    ensure_eq!((st(r), r.a2), (Some(S::PeerClosed), 0), "no peer");
+    sys::handle_close(lonely);
+    ensure!(
+        within(sys::clock_get() - t0, 0, 1000),
+        "none of them waited"
+    );
+    let r = sys::channel_reply_wait(server, b"one", &[], 0xdead_beef, &mut packets, never);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::BadHandle), 1),
+        "no port: the message was sent"
+    );
+    reads(client, b"one", "sent before the port was looked at")?;
+    let r = sys::channel_reply_wait(server, b"two", &[], port, &mut packets[..0], never);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::InvalidArgs), 1),
+        "no capacity: the message was sent"
+    );
+    reads(client, b"two", "sent before the capacity was looked at")?;
+    // (the record itself: too short, and a tail that is not zero)
+    let mut record = [0u64; rt::abi::reply_wait::WORDS + 1];
+    record[rt::abi::reply_wait::WORDS] = 1;
+    let raw = |size: usize| {
+        rt::syscall(
+            rt::abi::syscall::CHANNEL_REPLY_WAIT,
+            [record.as_ptr() as usize, size, 0, 0, 0, 0],
+        )
+    };
+    let r = raw(rt::abi::reply_wait::BYTES_V1 - 8);
+    ensure_eq!((st(r), r.a2), (Some(S::InvalidArgs), 0), "a short record");
+    let r = raw(rt::abi::reply_wait::BYTES_V1 + 8);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::NotSupported), 0),
+        "a tail that is not zero"
+    );
+    sys::handle_close(port);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// IPF1: the write's limits are answered before the wait (`a2` 0), and a packet buffer too small for what is queued after the send (`a2` 1).
+fn reply_and_wait_write_limits() -> Outcome {
+    let (client, server) = channel()?;
+    let port = port_on(server)?;
+    let mut packets = [rt::PortPacket::default(); 4];
+    let big = alloc::vec![0u8; 65537];
+    let r = sys::channel_reply_wait(server, &big, &[], port, &mut packets, 0);
+    ensure_eq!((st(r), r.a2), (Some(S::TooBig), 0), "an oversized message");
+    let mut queued = 0;
+    while sys::channel_write(server, b"full".as_ptr(), 4, core::ptr::null(), 0).status == 0 {
+        queued += 1;
+        ensure!(queued <= 128, "no end to the queue");
+    }
+    let r = sys::channel_reply_wait(server, b"more", &[], port, &mut packets, 0);
+    ensure_eq!((st(r), r.a2), (Some(S::ShouldWait), 0), "a full queue");
+    for _ in 0..queued {
+        reads(client, b"full", "a queued message")?;
+    }
+    // (a user packet, and a record of 16 bytes: no room for its payload)
+    ok(sys::port_queue(port, 9, [1, 2, 3, 4]), "port_queue")?;
+    use rt::abi::reply_wait as w;
+    let mut small = [0u8; 16];
+    let mut record = [0u64; w::WORDS];
+    record[w::CHANNEL] = server;
+    record[w::BYTES] = b"sent".as_ptr() as u64;
+    record[w::NBYTES] = 4;
+    record[w::PORT] = port;
+    record[w::BUFFER] = small.as_mut_ptr() as u64;
+    record[w::CAPACITY] = 1;
+    record[w::RECORD_SIZE] = 16;
+    let r = rt::syscall(
+        rt::abi::syscall::CHANNEL_REPLY_WAIT,
+        [record.as_ptr() as usize, w::BYTES_V1, 0, 0, 0, 0],
+    );
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::BufferTooSmall), 1),
+        "a record too short for the packet: the message was sent"
+    );
+    reads(client, b"sent", "sent before the port was looked at")?;
+    sys::handle_close(port);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    // (the receiving end's job has one byte of queued messages)
+    let (root, j) = ipc_limited_job(1)?;
+    let r = ok(sys::channel_create_in(j), "a channel in the job")?;
+    let (c, d) = (r.a1 as u64, r.a2 as u64);
+    let port = port_on(c)?;
+    let r = sys::channel_reply_wait(c, b"over", &[], port, &mut packets, 0);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::Quota), 0),
+        "the job's IPC-byte limit"
+    );
+    for h in [port, c, d, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The server of `a_failed_copy_of_a_reply_puts_it_back_with_its_handles`: on the channel end in [`ACT_B`], each request's transaction id is answered
+/// with the event in [`INTR_H`] duplicated.
+extern "C" fn handle_reply_server(_: usize) -> ! {
+    let b = ACT_B.load(Ordering::SeqCst);
+    let event = INTR_H.load(Ordering::SeqCst);
+    let mut request = [0u8; 8];
+    loop {
+        sys::object_wait(b, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let read = sys::channel_read(b, request.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        if read.status != 0 {
+            break;
+        }
+        let h = [sys::handle_duplicate(event, Rights::SAME.0).a1 as u64];
+        sys::channel_write(b, request.as_ptr(), read.a1, h.as_ptr(), 1);
+    }
+    sys::thread_exit(0)
+}
+
+/// IPF1 (acceptance): a read takes nothing until its copy has succeeded, also when the message was taken whole with its handles. A `channel_call`
+/// whose reply buffer for the bytes or for the handles is not writable answers INVALID_ARGS, and the reply is still there, with its handle; the same
+/// for a server's `channel_read` of a call request.
+fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
+    let (client, server) = channel()?;
+    let e = event()?;
+    ACT_B.store(server, Ordering::SeqCst);
+    INTR_H.store(e, Ordering::SeqCst);
+    let t = new_thread(handle_reply_server, 0)?;
+    let req = 7u32.to_le_bytes();
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    let args = |rep: u64, handles: u64| CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: rep,
+        rep_handles: handles,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 5000,
+    };
+    let good = (reply.as_mut_ptr() as u64, got.as_mut_ptr() as u64);
+    // (bad bytes, then bad handle numbers with good bytes; with and without a handle buffer to fill)
+    for (bytes, handles) in [(0x10, good.1), (good.0, 0x10)] {
+        let r = sys::channel_call(client, &args(bytes, handles));
+        ensure_eq!(
+            st(r),
+            Some(S::InvalidArgs),
+            "a reply buffer that is not there"
+        );
+        let mut buf = [0u8; 8];
+        let mut h = [0u64; 1];
+        let r = sys::channel_read_txid(client, 7, buf.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
+        ensure_eq!(
+            (r.status, r.a1, r.a2),
+            (0, 4, 1),
+            "the reply survived the refused call, with its handle"
+        );
+        ensure_eq!(
+            st(sys::event_signal(h[0], 0, 1 << 24)),
+            Some(S::Ok),
+            "the handle is the event"
+        );
+        ensure_eq!(st(sys::handle_close(h[0])), Some(S::Ok), "and closes");
+    }
+    sys::handle_close(client);
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the server ended"
+    );
+    sys::handle_close(t);
+    sys::handle_close(server);
+    // (a request with a handle, read by its server with a bad buffer: the caller waits on a thread of its own)
+    extern "C" fn calls_with_a_handle(_: usize) -> ! {
+        let client = ACT_B.load(Ordering::SeqCst);
+        let send = [INTR_H.load(Ordering::SeqCst)];
+        let req = 9u32.to_le_bytes();
+        let mut reply = [0u8; 8];
+        let args = CallArgs {
+            req_bytes: req.as_ptr() as u64,
+            req_handles: send.as_ptr() as u64,
+            req_nbytes: 4,
+            req_nhandles: 1,
+            rep_bytes: reply.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: 8,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 5000,
+        };
+        let r = sys::channel_call(client, &args);
+        INTR_R1.store(r.status as u32, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    let (client, server) = channel()?;
+    ACT_B.store(client, Ordering::SeqCst);
+    let t = new_thread(calls_with_a_handle, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 8];
+    let mut h = [0u64; 1];
+    for (bytes, handles) in [
+        (0x10 as *mut u8, h.as_mut_ptr()),
+        (buf.as_mut_ptr(), 0x10 as *mut u64),
+    ] {
+        let r = sys::channel_read(server, bytes, 8, handles, 1);
+        ensure_eq!(
+            st(r),
+            Some(S::InvalidArgs),
+            "a read buffer that is not there"
+        );
+    }
+    let r = sys::channel_read(server, buf.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 4, 1),
+        "the request survived both, with its handle"
+    );
+    ensure_eq!(
+        st(sys::event_signal(h[0], 0, 1 << 24)),
+        Some(S::Ok),
+        "the handle is the event"
+    );
+    ok(
+        sys::channel_write(server, buf.as_ptr(), 4, core::ptr::null(), 0),
+        "the reply",
+    )?;
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the caller ended"
+    );
+    ensure_eq!(INTR_R1.load(Ordering::SeqCst), 0, "its call succeeded");
+    for x in [t, h[0], client, server] {
+        sys::handle_close(x);
+    }
+    Ok(())
+}
+
+/// IPF1 (acceptance): a deadline with no request answers TIMED_OUT, the reply delivered; and `thread_interrupt` ends the wait, INTERRUPTED, the reply
+/// delivered.
+fn reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent() -> Outcome {
+    let (client, server) = channel()?;
+    let port = port_on(server)?;
+    let mut packets = [rt::PortPacket::default(); 4];
+    let t0 = sys::clock_get();
+    let r = sys::channel_reply_wait(server, b"late", &[], port, &mut packets, t0 + 20);
+    ensure_eq!(
+        (st(r), r.a1, r.a2),
+        (Some(S::TimedOut), 0, 1),
+        "the deadline"
+    );
+    ensure!(sys::clock_get() >= t0 + 20, "it waited for the deadline");
+    reads(client, b"late", "the reply was delivered")?;
+    extern "C" fn waits_for_ever(_: usize) -> ! {
+        let server = ACT_B.load(Ordering::SeqCst);
+        let port = INTR_H.load(Ordering::SeqCst);
+        let mut packets = [rt::PortPacket::default(); 4];
+        let r = sys::channel_reply_wait(server, b"stop", &[], port, &mut packets, u64::MAX);
+        INTR_R1.store(r.status as u32, Ordering::SeqCst);
+        INTR_R2.store(r.a2 as u32, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    ACT_B.store(server, Ordering::SeqCst);
+    INTR_H.store(port, Ordering::SeqCst);
+    let t = new_thread(waits_for_ever, 0)?;
+    ensure!(
+        reports_arrive(client, 2000),
+        "the reply arrives while the thread waits"
+    );
+    reads(client, b"stop", "the reply was delivered")?;
+    nap_ticks(15);
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 2000).status,
+        0,
+        "the interrupt woke it"
+    );
+    ensure_eq!(
+        (
+            INTR_R1.load(Ordering::SeqCst),
+            INTR_R2.load(Ordering::SeqCst)
+        ),
+        (S::Interrupted.code() as u32, 1),
+        "INTERRUPTED, the message sent"
+    );
+    sys::handle_close(t);
+    sys::handle_close(port);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// IPF1 (acceptance): a process killed while its thread waits in `channel_reply_wait` (`crash` mode 169) ends; the reply it wrote is delivered.
+fn reply_and_wait_of_a_killed_server_stops_waiting() -> Outcome {
+    let (p, mine) = launch(169)?;
+    ensure!(reports_arrive(mine, 2000), "the child's reply arrives");
+    reads(mine, b"r", "the reply was delivered")?;
+    nap_ticks(15);
+    ok(sys::process_kill(p, 9), "kill the waiting server")?;
+    wait_ended(p, 500)?;
+    sys::handle_close(mine);
+    sys::handle_close(p);
     Ok(())
 }
 
@@ -11872,6 +12665,133 @@ fn kill_a_spinning_child() -> Outcome {
         Some(S::BadState),
         "kill it again"
     );
+    Ok(())
+}
+
+/// What a copy-on-write write costs in the sole holder of a snapshot child (mapped, its handle closed: a fork child's anonymous memory): the one fault,
+/// which flushes the one page it replaced. A sync of its own after it would take the fresh translation away again (a second fault) and flush the page
+/// twice. The flushes of this space name their pages once per ASID (`debug_stat` 278 and 279); a round in which the set of ASIDs changed, or a flush
+/// took the whole TLB (277, which names no page), is made again.
+fn a_sole_holders_cow_write_costs_one_shootdown() -> Outcome {
+    for _ in 0..5 {
+        let before = (sys::debug_stat(279), sys::debug_stat(277));
+        let named = sole_holders_cow_writes()?;
+        if (sys::debug_stat(279), sys::debug_stat(277)) != before {
+            continue;
+        }
+        ensure!(
+            named == COW_PAGES * before.0,
+            "{COW_PAGES} copy-on-write writes named {named} pages in their flushes ({} ASIDs): one each is what they replaced",
+            before.0
+        );
+        return Ok(());
+    }
+    ensure!(false, "the space's ASIDs changed in each of five rounds");
+    Ok(())
+}
+
+const COW_PAGES: u64 = 16;
+
+/// One round of [`a_sole_holders_cow_write_costs_one_shootdown`]: the pages the flushes named while the child wrote every page.
+fn sole_holders_cow_writes() -> Result<u64, Detail> {
+    let src = ok(sys::vmo_create(COW_PAGES), "the VMO")?.a1 as u64;
+    let byte = [1u8];
+    for i in 0..COW_PAGES {
+        ensure_eq!(
+            st(sys::vmo_write(src, i * 4096, byte.as_ptr(), 1)),
+            Some(S::Ok),
+            "write a page"
+        );
+    }
+    let child = snapshot_child(src, COW_PAGES)?;
+    let me = ok(sys::process_self(), "PROCESS_SELF")?.a1 as u64;
+    let at = map_anywhere(me, child, COW_PAGES * 4096, PF_R | PF_W, "the child")? as usize;
+    sys::handle_close(child);
+    let page = |i: u64| (at + (i * 4096) as usize) as *mut u8;
+    for i in 0..COW_PAGES {
+        // SAFETY: inside the mapping just made, `COW_PAGES` pages long, readable.
+        let got = unsafe { core::ptr::read_volatile(page(i)) };
+        ensure_eq!(got, 1, "the child reads the source's page");
+    }
+    let named = sys::debug_stat(278);
+    for i in 0..COW_PAGES {
+        // SAFETY: as above, and writable.
+        unsafe { core::ptr::write_volatile(page(i), 2) };
+    }
+    let named = sys::debug_stat(278) - named;
+    for i in 0..COW_PAGES {
+        // SAFETY: as above.
+        let got = unsafe { core::ptr::read_volatile(page(i)) };
+        ensure_eq!(got, 2, "the child reads its own page");
+    }
+    ensure_eq!(
+        st(sys::process_unmap_range(me, at as u64, COW_PAGES * 4096)),
+        Some(S::Ok),
+        "unmap"
+    );
+    sys::handle_close(me);
+    sys::handle_close(src);
+    Ok(named)
+}
+
+/// T349, J6 L1: a VMO lets go of frames that a process on its way out still maps (the process is out of the table, so the decommit's walk leaves
+/// its space to its teardown), and the frame ledger finds them held by those mappings, not without an owner. The child maps a large VMO and writes
+/// every page; once it is killed its top pages are decommitted one at a time with the ledger audited after each, while the teardown, which unmaps
+/// from the lowest address up, is still at the pages below. Whether a decommit meets the teardown is the machine's timing, so the round is made again
+/// until an audit has found such a frame (`debug_stat` 383); with one hart it may never, and the test says so.
+fn a_decommit_under_a_dying_mapper_keeps_the_books() -> Outcome {
+    let seen = sys::debug_stat(383);
+    for _ in 0..10 {
+        decommit_under_a_dying_mapper()?;
+        if sys::debug_stat(383) != seen {
+            return Ok(());
+        }
+    }
+    ensure!(
+        job_use(root_job()?, R::Processors)?.0 == 1,
+        "ten rounds never met a teardown with a decommitted page still mapped: the test shows nothing"
+    );
+    println!("dying mapper: not met on one hart");
+    Ok(())
+}
+
+/// One round of [`a_decommit_under_a_dying_mapper_keeps_the_books`].
+fn decommit_under_a_dying_mapper() -> Outcome {
+    const PAGES: u64 = 8192;
+    const TOP: u64 = 128;
+    let v = ok(sys::vmo_create(PAGES), "the VMO")?.a1 as u64;
+    let (p, ch) = launch(170)?;
+    let d = ok(
+        sys::handle_duplicate(v, Rights::SAME.0),
+        "duplicate the VMO",
+    )?
+    .a1 as u64;
+    let size = PAGES.to_le_bytes();
+    ensure_eq!(
+        st(sys::channel_write(ch, size.as_ptr(), 8, &d, 1)),
+        Some(S::Ok),
+        "send the child its VMO"
+    );
+    ok(
+        sys::object_wait(ch, sig::READABLE, sys::clock_get() + SLOW_MS),
+        "the child has mapped and written every page",
+    )?;
+    ensure_eq!(st(sys::process_kill(p, 9)), Some(S::Ok), "kill it");
+    for i in 0..TOP {
+        let at = (PAGES - TOP + i) * 4096;
+        ensure_eq!(
+            st(sys::vmo_decommit(v, at, 4096)),
+            Some(S::Ok),
+            "decommit a page of the dying child's"
+        );
+        let a = sys::debug_stat(230);
+        ensure_eq!(a, 0, "the frame ledger while the child is torn down");
+    }
+    wait_ended(p, SLOW_MS)?;
+    for h in [p, ch, v] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(sys::debug_stat(230), 0, "the frame ledger at rest");
     Ok(())
 }
 
@@ -23266,7 +24186,15 @@ fn a_blocked_writer_wakes_when_space_appears() -> Outcome {
 }
 
 fn port_argument_checks() -> Outcome {
-    let p = port()?;
+    let p = ok(sys::port_create(), "port_create")?.a1 as u64;
+    // (IPF2: a limit of 0 or past the maximum is refused; the flags are `abi-conformance`'s)
+    for limit in [0, rt::abi::limits::PORT_LIMIT_MAX + 1] {
+        ensure_eq!(
+            st(sys::port_create_limited(limit)),
+            Some(S::InvalidArgs),
+            "a limit of {limit}"
+        );
+    }
     ensure_eq!(sys::object_signals(p).a1, 0, "a fresh port has no signals");
     let e = event()?;
     let (a, _b) = socket()?;
@@ -23689,6 +24617,330 @@ fn port_queue_is_charged_to_the_ports_job() -> Outcome {
     job_settled(j, R::Objects, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
+    Ok(())
+}
+
+/// IPF2: the port the waiters of the three tests below wait on, how many have been served, and which, in order.
+static WT_PORT: AtomicU64 = AtomicU64::new(0);
+static WT_SERVED: AtomicU32 = AtomicU32::new(0);
+static WT_ORDER: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// One wait on [`WT_PORT`] for one packet, then note waiter `arg & 0xff` as the next served. With bit 8 the thread lowers its priority by one first.
+extern "C" fn wt_waiter(arg: usize) -> ! {
+    if arg & 0x100 != 0 {
+        if let Ok(me) = sys::thread_record(0) {
+            sys::thread_set_sched(0, me.base_priority as u8 - 1, 0);
+        }
+    }
+    let mut pk = [rt::PortPacket::default(); 1];
+    let port = WT_PORT.load(Ordering::SeqCst);
+    let r = sys::port_wait_many(port, &mut pk, sys::clock_get() + SLOW_MS);
+    if r.status == 0 && r.a1 == 1 {
+        let n = WT_SERVED.fetch_add(1, Ordering::SeqCst) as usize;
+        if let Some(slot) = WT_ORDER.get(n) {
+            slot.store((arg & 0xff) as u32, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// Start one [`wt_waiter`] and give it time to block.
+fn wt_start(arg: usize) -> Result<u64, Detail> {
+    let t = new_thread(wt_waiter, arg)?;
+    nap_ticks(30);
+    Ok(t)
+}
+
+/// Wait until `what` holds `want` (ten seconds).
+fn wt_until(what: &AtomicU32, want: u32, label: &str) -> Outcome {
+    let end = sys::clock_get() + 10_000;
+    while what.load(Ordering::SeqCst) != want && sys::clock_get() < end {
+        nap_ticks(1);
+    }
+    ensure_eq!(what.load(Ordering::SeqCst), want, "{label}");
+    Ok(())
+}
+
+fn wt_join(threads: &[u64]) -> Outcome {
+    for &t in threads {
+        ok(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000),
+            "a waiter ends",
+        )?;
+        sys::handle_close(t);
+    }
+    Ok(())
+}
+
+fn wt_post(port: u64) -> Outcome {
+    ok(sys::port_queue(port, 1, [0; 4]), "port_queue")?;
+    Ok(())
+}
+
+/// IPF2 (acceptance; PQ1, PW): a port wakes its waiters by best effective priority, then the most recent first. Four waiters of one priority queue one
+/// after another: the packets go to the last to arrive, then the one before it. Then a waiter of a higher priority that arrived first is served before
+/// two that arrived after it.
+fn a_port_wakes_the_most_recent_waiter() -> Outcome {
+    // (the third: all start lowered, then this thread raises the oldest while it waits: it is refiled, and served first)
+    for (lower, raise, want) in [
+        ([0, 0, 0, 0], false, [3, 2, 1, 0]),
+        ([0, 0x100, 0x100, 0x100], false, [0, 3, 2, 1]),
+        ([0x100, 0x100, 0x100, 0x100], true, [0, 3, 2, 1]),
+    ] {
+        let port = port()?;
+        WT_PORT.store(port, Ordering::SeqCst);
+        WT_SERVED.store(0, Ordering::SeqCst);
+        let mut threads = [0u64; 4];
+        for (i, t) in threads.iter_mut().enumerate() {
+            *t = wt_start(i | lower[i])?;
+        }
+        if raise {
+            let me = sys::thread_record(0).map_err(|r| detail_of("THREAD", r))?;
+            ok(
+                sys::thread_set_sched(threads[0], me.base_priority as u8, 0),
+                "raise a waiter",
+            )?;
+            nap_ticks(30);
+        }
+        for n in 0..4 {
+            wt_post(port)?;
+            wt_until(&WT_SERVED, n as u32 + 1, "one waiter a packet")?;
+        }
+        let order: [u32; 4] = core::array::from_fn(|i| WT_ORDER[i].load(Ordering::SeqCst));
+        ensure_eq!(
+            order,
+            want,
+            "the waiters were not served best priority then most recent"
+        );
+        wt_join(&threads)?;
+        sys::handle_close(port);
+    }
+    Ok(())
+}
+
+/// IPF2 (acceptance): a port with no limit wakes one waiter for each item and no other.
+fn a_port_with_no_limit_wakes_one_per_item() -> Outcome {
+    let port = port()?;
+    WT_PORT.store(port, Ordering::SeqCst);
+    WT_SERVED.store(0, Ordering::SeqCst);
+    let mut threads = [0u64; 4];
+    for (i, t) in threads.iter_mut().enumerate() {
+        *t = wt_start(i)?;
+    }
+    for round in 1..=2u32 {
+        wt_post(port)?;
+        wt_post(port)?;
+        wt_until(&WT_SERVED, 2 * round, "a waiter for each item")?;
+        nap_ticks(30);
+        ensure_eq!(
+            WT_SERVED.load(Ordering::SeqCst),
+            2 * round,
+            "no other waiter"
+        );
+    }
+    wt_join(&threads)?;
+    sys::handle_close(port);
+    Ok(())
+}
+
+/// What a worker of [`a_port_limit_keeps_n_running`] is to do with a packet (its key).
+const PL_TIMED: u64 = 1;
+const PL_BLOCK: u64 = 2;
+const PL_HOLD: u64 = 3;
+const PL_QUIT: u64 = 4;
+/// The workers running (with [`PL_TIMED`]) or holding, and the most there were.
+static PL_IN: AtomicU32 = AtomicU32::new(0);
+static PL_MAX: AtomicU32 = AtomicU32::new(0);
+/// The timed packets finished; the held and blocking packets taken; the leaves to stop holding.
+static PL_DONE: AtomicU32 = AtomicU32::new(0);
+static PL_TAKEN: AtomicU32 = AtomicU32::new(0);
+static PL_PERMITS: AtomicU32 = AtomicU32::new(0);
+static PL_EVENT: AtomicU64 = AtomicU64::new(0);
+
+/// Run, without blocking, until a permit can be taken.
+fn pl_hold() {
+    PL_IN.fetch_add(1, Ordering::SeqCst);
+    let end = sys::clock_get() + SLOW_MS;
+    while sys::clock_get() < end {
+        let p = PL_PERMITS.load(Ordering::SeqCst);
+        if p != 0
+            && PL_PERMITS
+                .compare_exchange(p, p - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    PL_IN.fetch_sub(1, Ordering::SeqCst);
+}
+
+extern "C" fn pl_worker(port: usize) -> ! {
+    let mut pk = [rt::PortPacket::default(); 1];
+    loop {
+        let r = sys::port_wait_many(port as u64, &mut pk, sys::clock_get() + SLOW_MS);
+        if r.status != 0 {
+            break;
+        }
+        match pk[0].key {
+            PL_TIMED => {
+                let n = PL_IN.fetch_add(1, Ordering::SeqCst) + 1;
+                PL_MAX.fetch_max(n, Ordering::SeqCst);
+                let end = sys::clock_get() + 10;
+                while sys::clock_get() < end {
+                    core::hint::spin_loop();
+                }
+                PL_IN.fetch_sub(1, Ordering::SeqCst);
+                PL_DONE.fetch_add(1, Ordering::SeqCst);
+            }
+            PL_BLOCK => {
+                PL_TAKEN.fetch_add(1, Ordering::SeqCst);
+                sys::object_wait(
+                    PL_EVENT.load(Ordering::SeqCst),
+                    1 << 24,
+                    sys::clock_get() + SLOW_MS,
+                );
+                pl_hold();
+            }
+            PL_HOLD => {
+                PL_TAKEN.fetch_add(1, Ordering::SeqCst);
+                pl_hold();
+            }
+            _ => break,
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// The packets [`pl_drainer`] 0 and 1 took.
+static PL_BY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// The port of [`pl_drainer`]'s workers. (A handle is 64 bits, so no thread argument holds one and a worker's number.)
+static PL_PORT: AtomicU64 = AtomicU64::new(0);
+
+/// Worker `w` of the port [`PL_PORT`]: take packets until a [`PL_QUIT`], counting them.
+extern "C" fn pl_drainer(w: usize) -> ! {
+    let port = PL_PORT.load(Ordering::SeqCst);
+    let mut pk = [rt::PortPacket::default(); 1];
+    loop {
+        let r = sys::port_wait_many(port, &mut pk, sys::clock_get() + SLOW_MS);
+        if r.status != 0 || pk[0].key == PL_QUIT {
+            break;
+        }
+        // (long enough that packets are still queued when this worker returns to wait)
+        let end = sys::clock_get() + 2;
+        while sys::clock_get() < end {
+            core::hint::spin_loop();
+        }
+        if let Some(n) = PL_BY.get(w) {
+            n.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// IPF2: with a limit of one, the worker that returns to wait takes the next packet itself; a second worker is not woken in its place.
+fn pl_returning_worker() -> Outcome {
+    let port = ok(sys::port_create_limited(1), "port_create with a limit")?.a1 as u64;
+    for w in &PL_BY {
+        w.store(0, Ordering::SeqCst);
+    }
+    for _ in 0..20 {
+        ok(sys::port_queue(port, PL_TIMED, [0; 4]), "port_queue")?;
+    }
+    PL_PORT.store(port, Ordering::SeqCst);
+    let first = new_thread(pl_drainer, 0)?;
+    pl_until_sum(20)?;
+    let second = new_thread(pl_drainer, 1)?;
+    nap_ticks(30); // both are at the port, the first the earlier
+    for _ in 0..20 {
+        ok(sys::port_queue(port, PL_TIMED, [0; 4]), "port_queue")?;
+    }
+    pl_until_sum(40)?;
+    let by: [u32; 2] = core::array::from_fn(|i| PL_BY[i].load(Ordering::SeqCst));
+    // (the second is the most recent to wait: it is woken for the first packet, and then keeps its place)
+    ensure_eq!(
+        by,
+        [20, 20],
+        "the packets went back and forth between two workers at a limit of one"
+    );
+    for _ in 0..2 {
+        ok(sys::port_queue(port, PL_QUIT, [0; 4]), "port_queue")?;
+    }
+    wt_join(&[first, second])?;
+    sys::handle_close(port);
+    Ok(())
+}
+
+fn pl_until_sum(want: u32) -> Outcome {
+    let end = sys::clock_get() + 10_000;
+    let sum = || PL_BY.iter().map(|n| n.load(Ordering::SeqCst)).sum::<u32>();
+    while sum() != want && sys::clock_get() < end {
+        nap_ticks(1);
+    }
+    ensure_eq!(sum(), want, "the packets are all taken");
+    Ok(())
+}
+
+/// IPF2 (acceptance): a port with a limit of two, six workers. With twenty packets queued at most two run at a time. A worker that blocks on an event
+/// no longer counts, so a third takes a packet; when it wakes, three run until one goes back to wait, and no packet is taken until fewer than two do.
+fn a_port_limit_keeps_n_running() -> Outcome {
+    pl_returning_worker()?;
+    let port = ok(sys::port_create_limited(2), "port_create with a limit")?.a1 as u64;
+    let ev = event()?;
+    PL_EVENT.store(ev, Ordering::SeqCst);
+    for w in [&PL_IN, &PL_MAX, &PL_DONE, &PL_TAKEN, &PL_PERMITS] {
+        w.store(0, Ordering::SeqCst);
+    }
+    let post = |key: u64| ok(sys::port_queue(port, key, [0; 4]), "port_queue").map(drop);
+    for _ in 0..20 {
+        post(PL_TIMED)?;
+    }
+    let mut workers = [0u64; 6];
+    for t in workers.iter_mut() {
+        *t = new_thread(pl_worker, port as usize)?;
+    }
+    wt_until(&PL_DONE, 20, "the timed packets are all served")?;
+    let harts = rt::library::page().map_or(1, |p| p.harts_online);
+    let most = PL_MAX.load(Ordering::SeqCst);
+    ensure!(most <= 2, "{most} workers ran at once past a limit of two");
+    ensure!(
+        harts < 2 || most == 2,
+        "{most} workers ran at once on {harts} harts"
+    );
+    nap_ticks(30); // the workers are back at the port
+                   // (one packet's worker blocks: the two after it run at once)
+    post(PL_BLOCK)?;
+    post(PL_HOLD)?;
+    post(PL_HOLD)?;
+    wt_until(&PL_IN, 2, "a blocked worker lets a third run")?;
+    wt_until(&PL_TAKEN, 3, "three packets taken")?;
+    post(PL_HOLD)?;
+    nap_ticks(30);
+    ensure_eq!(
+        PL_TAKEN.load(Ordering::SeqCst),
+        3,
+        "a packet taken at the limit"
+    );
+    ok(sys::event_signal(ev, 0, 1 << 24), "signal")?;
+    wt_until(&PL_IN, 3, "the woken worker runs beside the two")?;
+    PL_PERMITS.store(1, Ordering::SeqCst);
+    wt_until(&PL_IN, 2, "one goes back to wait")?;
+    nap_ticks(30);
+    ensure_eq!(
+        PL_TAKEN.load(Ordering::SeqCst),
+        3,
+        "a packet taken while two run"
+    );
+    PL_PERMITS.store(1, Ordering::SeqCst);
+    wt_until(&PL_TAKEN, 4, "with one running the next packet is taken")?;
+    PL_PERMITS.store(100, Ordering::SeqCst);
+    for _ in 0..workers.len() {
+        post(PL_QUIT)?;
+    }
+    wt_join(&workers)?;
+    sys::handle_close(ev);
+    sys::handle_close(port);
     Ok(())
 }
 
@@ -24566,6 +25818,7 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
     let scale = (sys::debug_stat(121) as usize / (2 << 20)).max(1);
     let mut chans = vec![0u64; 40 * scale];
     let mut nch = 0;
+    let mut full = None;
     'outer: for pair in 0..20 * scale {
         if scale > 1 && pair % 8 == 0 {
             // (with a big RAM the budget is big and this takes minutes: the boot test judges progress by output)
@@ -24589,6 +25842,7 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
                 let w = sys::channel_write(side, core::ptr::null(), 0, hs.as_ptr(), 64);
                 if w.status != 0 {
                     refused = st(w);
+                    full = Some((side, hs));
                     break 'outer;
                 }
                 sent += 1;
@@ -24606,6 +25860,22 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
         (sent as usize) < 4000 * scale,
         "{sent} messages of 64 handles were accepted"
     );
+    // (the same write from `channel_reply_wait` is refused the same way, with nothing sent and nothing waited for)
+    if let Some((side, hs)) = full {
+        let port = port()?;
+        let mut packets = [rt::PortPacket::default(); 1];
+        let r = sys::channel_reply_wait(side, &[], &hs, port, &mut packets, 0);
+        ensure!(
+            matches!(
+                st(r),
+                Some(S::NoMemory) | Some(S::Quota) | Some(S::ShouldWait)
+            ) && r.a2 == 0,
+            "channel_reply_wait at the budget: {:?}, sent {}",
+            st(r),
+            r.a2
+        );
+        sys::handle_close(port);
+    }
     for &c in &chans[..nch] {
         sys::handle_close(c);
     }
@@ -51823,6 +53093,31 @@ pub fn app_main() -> i32 {
             child_exit_code_and_terminated_signal,
         ),
         (
+            "channel_call_takes_two_sections",
+            channel_call_takes_two_sections,
+        ),
+        (
+            "reply_and_wait_delivers_the_reply_and_takes_the_next_request",
+            reply_and_wait_delivers_the_reply_and_takes_the_next_request,
+        ),
+        (
+            "reply_and_wait_write_errors_come_before_the_wait",
+            reply_and_wait_write_errors_come_before_the_wait,
+        ),
+        ("reply_and_wait_write_limits", reply_and_wait_write_limits),
+        (
+            "a_failed_copy_of_a_reply_puts_it_back_with_its_handles",
+            a_failed_copy_of_a_reply_puts_it_back_with_its_handles,
+        ),
+        (
+            "reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent",
+            reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent,
+        ),
+        (
+            "reply_and_wait_of_a_killed_server_stops_waiting",
+            reply_and_wait_of_a_killed_server_stops_waiting,
+        ),
+        (
             "pairs_on_different_harts_share_no_lock",
             pairs_on_different_harts_share_no_lock,
         ),
@@ -51861,6 +53156,14 @@ pub fn app_main() -> i32 {
         ("child_faults_are_contained", child_faults_are_contained),
         ("parent_and_child_talk", parent_and_child_talk),
         ("kill_a_spinning_child", kill_a_spinning_child),
+        (
+            "a_sole_holders_cow_write_costs_one_shootdown",
+            a_sole_holders_cow_write_costs_one_shootdown,
+        ),
+        (
+            "a_decommit_under_a_dying_mapper_keeps_the_books",
+            a_decommit_under_a_dying_mapper_keeps_the_books,
+        ),
         (
             "unrelated_families_do_not_contend",
             unrelated_families_do_not_contend,
@@ -52305,6 +53608,15 @@ pub fn app_main() -> i32 {
             dead_port_bindings_vanish_at_once,
         ),
         ("port_argument_checks", port_argument_checks),
+        (
+            "a_port_wakes_the_most_recent_waiter",
+            a_port_wakes_the_most_recent_waiter,
+        ),
+        (
+            "a_port_with_no_limit_wakes_one_per_item",
+            a_port_with_no_limit_wakes_one_per_item,
+        ),
+        ("a_port_limit_keeps_n_running", a_port_limit_keeps_n_running),
         (
             "port_wait_many_takes_a_batch_in_order",
             port_wait_many_takes_a_batch_in_order,
@@ -53114,6 +54426,10 @@ pub fn app_main() -> i32 {
             private_futex_calls_take_no_global_lock,
         ),
         (
+            "shared_futex_takes_no_global_lock",
+            shared_futex_takes_no_global_lock,
+        ),
+        (
             "slow_returns_and_traps_take_no_global_lock",
             slow_returns_and_traps_take_no_global_lock,
         ),
@@ -53542,9 +54858,16 @@ pub fn app_main() -> i32 {
     const END_OF_RANGE: &str = "counters_refuse_at_their_end";
     // (the stress test that starts children needs the program image the first of these fetches: shard b runs that one too)
     const PREREQ_OF_B: &str = "fetch_the_program_image";
-    // The 4 GiB kernel-only boot runs as two boots (`kpart=rest`, 1: every Kernel test but this one; `kpart=threads`, 2: this one alone): it is 98 s of guest time
-    // by itself and the one boot outgrew its 300 s. Any other boot (`kpart` absent, 0) runs it with the rest.
-    const BIG_THREADS: &str = "more_threads_than_the_old_stack_window_held";
+    // The 4 GiB kernel-only boot runs as two boots (`kpart=rest`, 1: every Kernel test but `BIG_SECOND_HALF`; `kpart=threads`, 2: those alone): the thread test is 98 s
+    // of guest time by itself and the one boot outgrew its 300 s. Any other boot (`kpart` absent, 0) runs them with the rest. The list is in `scripts/os_boot_test.py` too.
+    const BIG_SECOND_HALF: [&str; 6] = [
+        "more_threads_than_the_old_stack_window_held",
+        "the_process_backstop_is_exact_with_stock_on_other_harts",
+        "cost_does_not_grow_with_the_number_of_objects",
+        "many_processes_and_the_calls_that_once_locked_every_space",
+        "channel_call_takes_two_sections",
+        "fenced_writers_wake_at_the_walks_end_on_four_harts",
+    ];
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_obj0` attaches a swap area too, and runs with them)
@@ -53611,7 +54934,8 @@ pub fn app_main() -> i32 {
         if (shard == 5) != (*name == EXHAUST) {
             continue;
         }
-        if (kpart == 1 && *name == BIG_THREADS) || (kpart == 2 && *name != BIG_THREADS) {
+        let in_big_second = BIG_SECOND_HALF.contains(name);
+        if (kpart == 1 && in_big_second) || (kpart == 2 && !in_big_second && *name != PREREQ_OF_B) {
             continue;
         }
         let in_swap_half = SWAP_HEAVY.contains(name) || LIFECYCLE_HEAVY.contains(name);

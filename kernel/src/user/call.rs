@@ -308,7 +308,10 @@ pub(super) fn call_end(mut cx: CallCx) {
 }
 
 /// The wakes the answer collected, made with no object lock held (interrupts on or off, as the caller's context).
-fn wake_answer(reg: &kcore::object::Registry<ipc::KObj>, ans: &mut kcore::observe::Answer) {
+pub(super) fn wake_answer(
+    reg: &kcore::object::Registry<ipc::KObj>,
+    ans: &mut kcore::observe::Answer,
+) {
     let sync = irq::off(|| {
         crate::percpu::this()
             .wake_sync

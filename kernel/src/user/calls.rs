@@ -1507,7 +1507,9 @@ fn copy_sync(between: Between) {
                 copy_sync_point(between);
             }
             // (the walk's end: its family no longer holds takeovers off for it, OD285 (10))
-            mem_section(true, |m| ksys::walks::walk_end_in(m, &w));
+            while mem_section(true, |m| ksys::walks::walk_end_in(m, &w)) {
+                copy_sync_point(between);
+            }
         }
     }
 }

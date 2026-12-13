@@ -1024,11 +1024,16 @@ impl Service for DevMgr {
         let i = (key & !DRIVER_KEY) as usize;
         let res = self.res;
         if let Some(pci) = self.pci.as_mut() {
+            // (the packet may be older than the claim: one wait takes several packets, and a claim made while handling an earlier one of them
+            // binds the same key for a new driver. So the process of the claim that is there now is asked)
             if pci
                 .devs
                 .get(i)
                 .and_then(|d| d.claim.as_ref())
-                .is_some_and(|c| matches!(c.owner, Owner::Driver { .. }))
+                .is_some_and(|c| {
+                    matches!(c.owner, Owner::Driver { process, .. }
+                        if sys::process_exit_code(process).status == 0)
+                })
             {
                 pci.release(i, res);
             }

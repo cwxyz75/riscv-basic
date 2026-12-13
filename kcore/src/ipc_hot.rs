@@ -94,7 +94,7 @@ pub fn channel_write(
     jobs: &mut dyn JobsAt,
     caller: Option<(u64, u64)>,
 ) -> Result<(), HotError> {
-    let route = channel_write_checks(v.cells(), &*table, ch, &data, handles)?;
+    let route = route_of(v, &*table, ch, &data, handles)?;
     match stage_handles(data, handles.len()) {
         Ok(staged) => enqueue_staged(v, table, &route, staged, handles, jobs, caller),
         Err(st) => Err(st.into()),
@@ -113,11 +113,71 @@ pub fn channel_write_with(
     jobs: &mut dyn JobsAt,
     caller: Option<(u64, u64)>,
 ) -> Result<(), HotError> {
-    let route = channel_write_checks(v.cells(), &*table, ch, &data, handles)?;
+    let route = route_of(v, &*table, ch, &data, handles)?;
     match room.staged(data, handles.len()) {
         Ok(staged) => enqueue_staged(v, table, &route, staged, handles, jobs, caller),
         Err(st) => Err(st.into()),
     }
+}
+
+/// The two ends a write of a hot call goes between (IPF1, OD326 (5)): by the **peer hint** when every check that needs no lock passes, so that the
+/// write is one section of the pair and no take of the sender's end comes before it; the take then checks what the hint said (the end a channel whose
+/// peer is the hinted one, `enqueue_take`) and answers `Full(Route)` when it did not hold. Anything the hint cannot settle (no hint, a check that
+/// fails) goes to `channel_write_checks`, which reads the end under its lock and gives the errors in their order. A frame of its own (KT13).
+#[inline(never)]
+fn route_of(
+    v: &View<'_, KObj>,
+    table: &dyn Lookup,
+    ch: Handle,
+    data: &[u8],
+    handles: &[Handle],
+) -> Result<PairTo, Status> {
+    match hinted_route(v, table, ch, data, handles) {
+        Some(route) => Ok(route),
+        None => channel_write_checks(v.cells(), table, ch, data, handles),
+    }
+}
+
+/// `route_of`'s checks with no lock: the sizes, the handles, WRITE and the transfers (`None`: one failed, or there is no hint).
+fn hinted_route(
+    v: &View<'_, KObj>,
+    table: &dyn Lookup,
+    ch: Handle,
+    data: &[u8],
+    handles: &[Handle],
+) -> Option<PairTo> {
+    if data.len() > MAX_MSG_BYTES || handles.len() > MAX_MSG_HANDLES {
+        return None;
+    }
+    let end = table.get(ch).ok()?;
+    handles_resolve(table, handles).ok()?;
+    if !end.rights.contains(Rights::WRITE) {
+        return None;
+    }
+    handles_transferable(table, handles).ok()?;
+    hinted_pair(v, table, end.obj, handles)
+}
+
+/// The route by `me`'s peer hint, if it names another object and no handle names either end (an end of this channel among the handles is
+/// NOT_SUPPORTED: the checks under the lock say so). A frame of its own (KT13).
+#[inline(never)]
+fn hinted_pair(
+    v: &View<'_, KObj>,
+    table: &dyn Lookup,
+    me: ObjId,
+    handles: &[Handle],
+) -> Option<PairTo> {
+    let peer = v.shared().peer_hint(me)?;
+    if peer == me {
+        return None;
+    }
+    for &h in handles {
+        let o = table.get(h).ok()?.obj;
+        if o == me || o == peer {
+            return None;
+        }
+    }
+    Some(PairTo::hinted(me, peer))
 }
 
 /// The kernel's own write on a channel end it keeps (OMM1, F11: a pager's request, a swap request, a dirty notice): `data` (staged by the caller, before
@@ -174,7 +234,7 @@ pub fn channel_call(
     if !v.observing() {
         return Err(HotError::Full(Full::NotObserving));
     }
-    let route = channel_write_checks(v.cells(), &*table, ch, &data, handles)?;
+    let route = route_of(v, &*table, ch, &data, handles)?;
     call_stage(
         v,
         table,
@@ -307,11 +367,12 @@ fn read_take(
     max: (usize, usize),
     room: usize,
 ) -> Result<HeldRead, HotError> {
+    let shared = v.shared();
     v.with_obj(me, |o| {
         let KObj::Channel(c) = o else {
             return Err(Status::WrongType.into());
         };
-        let i = read_pick(c, txid, max, room)?;
+        let i = read_pick(c, txid, max, (room, &|| shared.lent_wanted(me)))?;
         let peer = c.peer;
         let m = c.queue.get_mut(i).ok_or(Status::BadState)?;
         Ok(hold(me, peer, m))
@@ -325,14 +386,15 @@ pub(crate) fn read_pick(
     c: &Channel,
     txid: Option<u32>,
     (max_bytes, max_handles): (usize, usize),
-    room: usize,
+    (room, lent): (usize, &dyn Fn() -> bool),
 ) -> Result<usize, HotError> {
     // (the serial a call's entry kept, read under the same lock: OSP4)
     let serial = txid.and_then(|t| crate::observe::call_serial_in(Some(&c.calls), t));
     let Some(i) = pick_at(serial, &c.queue, txid) else {
         // (nothing to deliver; if the peer is gone nothing more can ever arrive, so say so, even when other, non-matching messages remain queued. A
         // message another read holds may come back (its copy fails: `HeldRead::abort`), so while one is queued the answer is SHOULD_WAIT: a reader told
-        // PEER_CLOSED might close its end and destroy a message it could still have read; OSP4 part 3, review M5)
+        // PEER_CLOSED might close its end and destroy a message it could still have read; OSP4 part 3, review M5. The same for one taken out of the
+        // queue by a one-section read, `lent`: `Shared::lent`, IPF1. The negative control `fault-lent-peer-closed` does not look)
         // (looked for only on a closed peer's end, and for a read by number whose reply's number the call's entry kept, only that message: re-review C1)
         let held = || match serial {
             Some(s) => {
@@ -343,7 +405,9 @@ pub(crate) fn read_pick(
             }
             None => c.queue.iter().any(|m| m.is_held()),
         };
-        return Err(if c.peer_closed && !held() {
+        // (a read by number whose reply is queued looks only at that message, as above: a lent one is no longer noted by the call's entry)
+        let out = || serial.is_none() && !cfg!(feature = "fault-lent-peer-closed") && lent();
+        return Err(if c.peer_closed && !held() && !out() {
             Status::PeerClosed
         } else {
             Status::ShouldWait
@@ -493,8 +557,8 @@ impl HeldRead {
 
     /// The read's commit, in one take of the end's and its peer's locks: the held message leaves the queue (its vectors are empty: nothing is freed
     /// under the lock), its bytes off the end's count, the meter and its job's charge, a call's entry for it complete, the pair settled, and a call
-    /// request's donation made (`donate`, DC1: the kernel makes the edge there, `PI` after `OBJ`). An end destroyed since the take has nothing to
-    /// remove (its destruction credited the message). What was read.
+    /// request's donation asked for (`donate`, DC1: the kernel makes the edge there, **after** the section, with no object lock held: IPF1, OD326
+    /// (5)). An end destroyed since the take has nothing to remove (its destruction credited the message). What was read.
     pub fn commit(
         mut self,
         v: &mut View<'_, KObj>,
@@ -618,37 +682,471 @@ fn read_commit(
     jobs: &mut dyn JobsAt,
     donate: &mut dyn FnMut((u64, u64)),
 ) -> Option<(u64, u64)> {
-    v.with_pair_settled(me, peer, |cx, ms, _| {
-        let job = ms.job();
-        let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
-            return refused(None);
-        };
-        let Some(i) = c.queue.iter().position(|m| m.serial == serial && m.held) else {
-            return refused(None);
-        };
-        let Some(m) = c.queue.remove(i) else {
-            return refused(None);
-        };
-        c.queued = c.queued.saturating_sub(m.len());
-        if let Some(t) = txid {
-            crate::observe::call_taken_in(&mut c.calls, t, m.serial);
-        }
-        let cost = m.cost();
-        cx.shared.meter_sub(cost);
-        if let Some(j) = job {
-            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
-        }
-        if let Some(lent) = m.caller {
-            donate(lent);
+    let lent = v
+        .with_pair_settled(me, peer, |cx, ms, _| {
+            let job = ms.job();
+            let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
+                return refused(None);
+            };
+            let Some(i) = c.queue.iter().position(|m| m.serial == serial && m.held) else {
+                return refused(None);
+            };
+            let Some(m) = c.queue.remove(i) else {
+                return refused(None);
+            };
+            c.queued = c.queued.saturating_sub(m.len());
+            if let Some(t) = txid {
+                crate::observe::call_taken_in(&mut c.calls, t, m.serial);
+            }
+            let cost = m.cost();
+            cx.shared.meter_sub(cost);
+            if let Some(j) = job {
+                jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
+            }
+            Settled {
+                out: m.caller,
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            }
+        })
+        .flatten();
+    if let Some(lent) = lent {
+        donate(lent);
+    }
+    lent
+}
+
+/// A message taken out of its queue in one section of the pair (IPF1, OD326 (5)): a `channel_call`'s reply, or its request as the server reads it.
+/// Its handles are in the reader's table **hidden** ([`HandleTable::insert_hidden`]): no value names them until [`OnceRead::done`] publishes them, so
+/// no other thread of the reader can close or send one while the bytes are copied, and a put back finds every one. The bytes are the caller's to copy.
+/// What is left needs no object lock to succeed: [`OnceRead::done`] publishes the handles and gives back the queued bytes' charge, or
+/// [`OnceRead::restore`] puts the message back (a copy that failed: a read takes nothing until the copy has succeeded). Until one of the two the
+/// message is **lent** ([`Shared::lent`](crate::object::Shared::lent)): its place in the queue is kept, so the put back allocates nothing and cannot
+/// fail, a reader of a closed peer's end is not told PEER_CLOSED, its charge stands and its job is held by a use. Only the end's own destruction
+/// meanwhile drops it (with its references), as it drops every queued message.
+/// The caller makes an empty one and [`read_once`] fills it: it is too large to be passed up through the take by value (KT13).
+pub struct OnceRead {
+    me: ObjId,
+    peer: Option<ObjId>,
+    txid: Option<u32>,
+    /// The message as it was in the queue (its handle entries stay here, for the put back).
+    msg: Message,
+    /// The hidden handles of its entries in the reader's table, in order.
+    handles: Vec<Handle>,
+    job: Option<JobId>,
+    cost: usize,
+    /// A message is in it: it ends with [`OnceRead::done`] or [`OnceRead::restore`].
+    live: bool,
+    /// The message was held where it is instead ([`OnceRead::take_held`]).
+    held: Option<HeldRead>,
+}
+
+impl Default for OnceRead {
+    fn default() -> OnceRead {
+        OnceRead::new()
+    }
+}
+
+impl Drop for OnceRead {
+    fn drop(&mut self) {
+        debug_assert!(!self.live, "a OnceRead ends with done or restore");
+    }
+}
+
+impl core::fmt::Debug for OnceRead {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OnceRead")
+            .field("me", &self.me)
+            .field("serial", &self.msg.serial)
+            .field("bytes", &self.msg.data.len())
+            .field("handles", &self.handles.len())
+            .finish()
+    }
+}
+
+/// The end `ch` names for a one-section read, and its peer by the hint: **by the table alone** (the kind and the peer are looked at under the take,
+/// `read_once`). A handle that lacks READ goes through `read_end`, which gives the errors in their order.
+pub fn once_end(
+    v: &View<'_, KObj>,
+    table: &dyn Lookup,
+    ch: Handle,
+) -> Result<(ObjId, Option<ObjId>), HotError> {
+    let e = table.get(ch)?;
+    if !e.rights.contains(Rights::READ) {
+        return Err(match read_end(v, table, ch) {
+            Err(x) => x,
+            Ok(_) => Status::AccessDenied.into(),
+        });
+    }
+    let peer = v.shared().peer_hint(e.obj).filter(|&p| p != e.obj);
+    Ok((e.obj, peer))
+}
+
+/// What a one-section read asks of the take.
+pub struct OnceAsk {
+    /// Read by transaction id (`channel_call`'s reply).
+    pub txid: Option<u32>,
+    /// The reader's buffers: bytes and handles.
+    pub max: (usize, usize),
+    /// Take whole only a `channel_call` request (a server's `channel_read`); anything else is held. False: the reply of a call, taken whole.
+    pub calls_only: bool,
+}
+
+/// Whether a one-section read of `end` should hold the reader's `HT` and give [`read_once`] the table: the reader has a handle buffer (`max_handles`)
+/// and a message with handles was queued on the end at some time (`Shared::carries`).
+pub fn once_wants_table(
+    v: &View<'_, KObj>,
+    (me, _): (ObjId, Option<ObjId>),
+    max_handles: usize,
+) -> bool {
+    max_handles > 0 && v.shared().carries(me)
+}
+
+/// `channel_read`'s take and commit in **one section** of the end's and its peer's locks (`(me, peer)` from [`once_end`]): the message picked as
+/// [`read_begin`] picks it (the same errors in the same order, nothing changed by one) and taken out of the queue into `read` (an empty
+/// [`OnceRead`]), its handles hidden into the reader's table `table` (its `HT` held by the caller, with the epoch section; `None`: the reader has no
+/// handle buffer, and a message with handles is refused by its sizes). With `calls_only` a message that is no call request is held where it is
+/// instead, which [`OnceRead::take_held`] gives. `Full(Route)`: the end is not as the hint said, nothing changed, read it the held way. `Full` also
+/// for a table with no room made. A frame of its own (KT13).
+#[inline(never)]
+pub fn read_once(
+    v: &mut View<'_, KObj>,
+    mut table: Option<&mut HandleTable>,
+    (me, peer): (ObjId, Option<ObjId>),
+    ask: &OnceAsk,
+    jobs: &mut dyn JobsAt,
+    read: &mut OnceRead,
+) -> Result<(), HotError> {
+    debug_assert!(!read.live && read.held.is_none(), "an empty OnceRead");
+    // (the table's room and the list of numbers are made before the take: nothing of them is allocated under the end's lock, K6)
+    let room = once_room(table.as_deref_mut(), ask.max.1, &mut read.handles)?;
+    once_take(v, (me, peer), ask, (room, table.is_some()), jobs, read)?;
+    if let (true, Some(t)) = (read.live, table) {
+        once_hide(v, t, read);
+    }
+    Ok(())
+}
+
+/// The room the reader's table `t` has for a message's handles (with no table: any message's), made for the `max` the reader has a buffer for, and the
+/// list of their numbers. A frame of its own (KT13).
+#[inline(never)]
+fn once_room(
+    t: Option<&mut HandleTable>,
+    max: usize,
+    handles: &mut Vec<Handle>,
+) -> Result<usize, HotError> {
+    let Some(t) = t else {
+        return Ok(MAX_MSG_HANDLES);
+    };
+    let room = t.room();
+    let n = max.min(MAX_MSG_HANDLES).min(room);
+    if n > 0 && handle_room(t, n, handles).is_err() {
+        return Err(HotError::Full(Full::Refused));
+    }
+    Ok(room)
+}
+
+/// The taken message's entries into the reader's table, hidden (the room was made; the take's epoch section holds, SW1). A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: the table's room for them was made under its `HT`, which the caller holds (`once_room`)
+fn once_hide(v: &mut View<'_, KObj>, t: &mut HandleTable, read: &mut OnceRead) {
+    for e in &read.msg.handles {
+        read.handles
+            .push(t.insert_hidden(v, e.obj, e.rights).expect("room was made"));
+    }
+}
+
+/// `read_once`'s section: what was taken or held is left in `read` (a frame of its own, and the body in another: KT13).
+#[inline(never)]
+fn once_take(
+    v: &mut View<'_, KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    ask: &OnceAsk,
+    (room, have_table): (usize, bool),
+    jobs: &mut dyn JobsAt,
+    read: &mut OnceRead,
+) -> Result<(), HotError> {
+    let r = v.with_pair_settled(me, peer, |cx, ms, _| {
+        let found = once_pick(
+            ms,
+            (me, peer),
+            ask,
+            (room, have_table, &|| cx.shared.lent_wanted(me)),
+            read,
+        );
+        let changed = read.live;
+        if changed {
+            once_taken(cx.shared, read, jobs);
         }
         Settled {
-            out: m.caller,
-            changed: true,
+            out: found,
+            changed,
             asserted: 0,
             arrived: None,
         }
-    })
-    .flatten()
+    });
+    r.unwrap_or(Err(Status::BadHandle.into()))
+}
+
+/// The message of the take, under the end's lock: held where it is, or out of the queue into `read` (nothing changed by an error). A frame of its own
+/// (KT13).
+#[inline(never)]
+fn once_pick(
+    ms: &mut crate::object::Slot<KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    ask: &OnceAsk,
+    (room, have_table, lent): (usize, bool, &dyn Fn() -> bool),
+    read: &mut OnceRead,
+) -> Result<(), HotError> {
+    let job = ms.job();
+    let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
+        return Err(Status::WrongType.into());
+    };
+    if c.peer != peer {
+        return Err(HotError::Full(Full::Route));
+    }
+    let i = read_pick(c, ask.txid, ask.max, (room, lent))?;
+    let whole = c.queue.get(i).is_some_and(|m| {
+        (!ask.calls_only || m.caller.is_some()) && (m.handles.is_empty() || have_table)
+    });
+    if !whole {
+        return once_hold(c, i, (me, peer), &mut read.held);
+    }
+    once_remove(c, i, (me, peer), job, read)
+}
+
+/// The message at `i` held in its queue ([`hold`]). A frame of its own (KT13).
+#[inline(never)]
+fn once_hold(
+    c: &mut Channel,
+    i: usize,
+    (me, peer): (ObjId, Option<ObjId>),
+    held: &mut Option<HeldRead>,
+) -> Result<(), HotError> {
+    let m = c.queue.get_mut(i).ok_or(Status::BadState)?;
+    *held = Some(hold(me, peer, m));
+    Ok(())
+}
+
+/// The message at `i` out of its queue, its bytes and its call's entry with it, into `read`. A frame of its own (KT13).
+#[inline(never)]
+fn once_remove(
+    c: &mut Channel,
+    i: usize,
+    (me, peer): (ObjId, Option<ObjId>),
+    job: Option<JobId>,
+    read: &mut OnceRead,
+) -> Result<(), HotError> {
+    read.msg = c.queue.remove(i).ok_or(Status::BadState)?;
+    (read.me, read.peer, read.job) = (me, peer, job);
+    once_removed(c, read);
+    Ok(())
+}
+
+/// The queue's and the call map's side of [`once_remove`]. A frame of its own (KT13).
+#[inline(never)]
+fn once_removed(c: &mut Channel, read: &mut OnceRead) {
+    c.queued = c.queued.saturating_sub(read.msg.len());
+    read.txid = txid_of(&read.msg.data);
+    if let Some(t) = read.txid {
+        crate::observe::call_taken_in(&mut c.calls, t, read.msg.serial);
+    }
+    read.cost = read.msg.cost();
+    read.live = true;
+}
+
+/// What the taking of a message does beside its queue, in the same section. A frame of its own (KT13).
+#[inline(never)]
+fn once_taken(shared: &crate::object::Shared<KObj>, read: &OnceRead, jobs: &mut dyn JobsAt) {
+    // (its place in the queue is kept until the read ends, and no reader is told its peer's end of stream meanwhile)
+    shared.lend(read.me);
+    // (the charge stays until the copy has succeeded: the job is held so that it is there for the credit, or for the message put back, should the
+    // end go meanwhile)
+    if let Some(j) = read.job {
+        jobs.at(|jl| jl.retain(j));
+    }
+    // (OSP6, IF1: each reference leaves flight in this step, the count lowered before the shade; SW1: the insert is in the same epoch section)
+    for e in &read.msg.handles {
+        shared.infl_out(e.obj);
+        if !cfg!(any(
+            feature = "fault-copy-no-barrier",
+            feature = "fault-takeout-no-shade"
+        )) {
+            shared.shade(e.obj);
+        }
+    }
+}
+
+impl OnceRead {
+    /// An empty one, for [`read_once`] to fill (no allocation).
+    pub fn new() -> OnceRead {
+        OnceRead {
+            me: ObjId::NONE,
+            peer: None,
+            txid: None,
+            msg: Message::empty(),
+            handles: Vec::new(),
+            job: None,
+            cost: 0,
+            live: false,
+            held: None,
+        }
+    }
+
+    /// Whether [`read_once`] held the message: if so the held read is left in `out` (by a swap: no copy of it on the caller's stack, KT13).
+    pub fn held_into(&mut self, out: &mut Option<HeldRead>) -> bool {
+        core::mem::swap(&mut self.held, out);
+        out.is_some()
+    }
+
+    /// The held read, if [`read_once`] held the message instead of taking it.
+    pub fn take_held(&mut self) -> Option<HeldRead> {
+        self.held.take()
+    }
+
+    /// The message's bytes, for the caller's copy (with no lock held).
+    pub fn data(&self) -> &[u8] {
+        &self.msg.data
+    }
+
+    /// The numbers the message's handles will have ([`OnceRead::done`] makes them name it), for the caller's copy.
+    pub fn handles(&self) -> &[Handle] {
+        &self.handles
+    }
+
+    /// The read's end, with no object lock: the handles published in the reader's table (`table`: its `HT` held; `None` only for a message with no
+    /// handles), the queued bytes off the meter and the job's charge. What was read; a call request's caller is in `lent`, for the donation (DC1),
+    /// which the caller of this makes now.
+    pub fn done(
+        &mut self,
+        v: &mut View<'_, KObj>,
+        table: Option<&mut HandleTable>,
+        jobs: &mut dyn JobsAt,
+    ) -> Received {
+        self.live = false;
+        debug_assert!(self.handles.is_empty() || table.is_some(), "the table");
+        if let Some(t) = table {
+            for &h in &self.handles {
+                t.publish(h);
+            }
+        }
+        if v.shared().unlend(self.me) {
+            end_of_stream(v, (self.me, self.peer));
+        }
+        v.shared().meter_sub(self.cost);
+        if let Some(j) = self.job {
+            jobs.at(|jl| {
+                jl.credit(j, Resource::IpcBytes, self.cost as u64);
+                jl.release(j);
+            });
+        }
+        Received {
+            data: core::mem::take(&mut self.msg.data),
+            handles: core::mem::take(&mut self.handles),
+            lent: self.msg.caller,
+        }
+    }
+
+    /// The copy failed: the hidden handles out of the reader's table (`table`: its `HT` held, with an epoch section) and the message back in its
+    /// queue at the place kept for it, readable again (the settle and the wakes of [`HeldRead::abort`]). Nothing is allocated and nothing can fail; an
+    /// end destroyed meanwhile has no queue to go back to, and the message goes as its queued ones did: the charge given back here, the references
+    /// left to the full path (`Answer::release`).
+    pub fn restore(
+        &mut self,
+        v: &mut View<'_, KObj>,
+        table: Option<&mut HandleTable>,
+        jobs: &mut dyn JobsAt,
+    ) {
+        self.live = false;
+        debug_assert!(self.handles.is_empty() || table.is_some(), "the table");
+        if let Some(t) = table {
+            for &h in &self.handles {
+                let _ = t.take_hidden(v, h);
+            }
+        }
+        self.handles.clear();
+        let mut msg = Some(core::mem::replace(&mut self.msg, Message::empty()));
+        let txid = self.txid;
+        let me = self.me;
+        let _ = v.with_pair_settled(me, self.peer, |cx, ms, _| {
+            let back = once_put_back(cx.shared, ms, &mut msg);
+            if back {
+                // (the put back asserts READABLE: a reader turned away is told by it)
+                let _ = cx.shared.unlend(me);
+            }
+            Settled {
+                out: (),
+                changed: back,
+                asserted: if back { abi::signals::READABLE } else { 0 },
+                arrived: txid.filter(|_| back).map(|t| (t, crate::observe::REWAKE)),
+            }
+        });
+        // (not put back: the end went)
+        if let Some(lost) = &msg {
+            once_lost(v, lost, (self.job, self.cost), jobs);
+        }
+        if let Some(j) = self.job {
+            jobs.at(|jl| jl.release(j));
+        }
+    }
+}
+
+/// The last message out of a closed peer's end was read, after a read was told SHOULD_WAIT for it: PEER_CLOSED is asserted again, so that the end's
+/// waiters and EDGE bindings look once more and are told the stream ended. A frame of its own (KT13).
+#[inline(never)]
+fn end_of_stream(v: &mut View<'_, KObj>, (me, peer): (ObjId, Option<ObjId>)) {
+    let _ = v.with_pair_settled(me, peer, |_, ms, _| {
+        let closed = matches!(ms.obj.as_ref(), Some(KObj::Channel(c)) if c.peer_closed);
+        Settled {
+            out: (),
+            changed: closed,
+            asserted: if closed { abi::signals::PEER_CLOSED } else { 0 },
+            arrived: None,
+        }
+    });
+}
+
+/// The message back in its queue at its place, if its end is there (it stays in `msg` else). Its place was kept (every push leaves room for the lent,
+/// `ipc::admit_message`): nothing is allocated. A frame of its own (KT13).
+#[inline(never)]
+fn once_put_back(
+    shared: &crate::object::Shared<KObj>,
+    ms: &mut crate::object::Slot<KObj>,
+    msg: &mut Option<Message>,
+) -> bool {
+    let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
+        return false;
+    };
+    let Some(m) = msg.take() else {
+        return false;
+    };
+    debug_assert!(c.queue.len() < c.queue.capacity(), "the place was kept");
+    for e in &m.handles {
+        shared.infl_in(e.obj);
+        shared.shade(e.obj);
+    }
+    c.queued = c.queued.saturating_add(m.data.len());
+    let at = c.queue.partition_point(|q| q.serial < m.serial);
+    c.queue.insert(at, m);
+    true
+}
+
+/// A message whose end went while it was out: its charge given back and its references left to the full path. A frame of its own (KT13).
+#[inline(never)]
+fn once_lost(
+    v: &mut View<'_, KObj>,
+    lost: &Message,
+    (job, cost): (Option<JobId>, usize),
+    jobs: &mut dyn JobsAt,
+) {
+    v.shared().meter_sub(cost);
+    if let Some(j) = job {
+        jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
+    }
+    for e in &lost.handles {
+        v.answer().push_release(e.obj);
+    }
 }
 
 /// `channel_read` / `channel_read_txid` in one go, for a caller that holds the reader's table (`HT`) across it: the take, `copy` (the caller's copy of
@@ -1368,8 +1866,8 @@ pub fn wait_register(
     wait_register_at(v, table, h, rec, kind).map(|(r, _)| r)
 }
 
-/// [`wait_register`], with the object the registration was made on: what the handle named at the one look the registration made (a poller passes the
-/// port's baton by it, not by a second look that a close and a reuse of the handle could make name another port: OSP4 part 3, review n6).
+/// [`wait_register`], with the object the registration was made on: what the handle named at the one look the registration made (a second look could,
+/// after a close and a reuse of the handle, name another object: OSP4 part 3, review n6).
 pub fn wait_register_at(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
@@ -1397,6 +1895,31 @@ pub fn wait_register_at(
     Ok((r, entry.obj))
 }
 
+/// A `port_wait`'s registration (IPF2): record `rec` is filed at the port `h` names under the priority `priority` reads
+/// ([`View::port_waiter_register`]; the caller delivers the answer's wakes before it sleeps, the rule may have woken another waiter or `rec` itself).
+/// The right is checked at this look, as [`wait_register_at`]. `false`: `h` names no port.
+pub fn port_wait_register(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    rec: u32,
+    priority: impl FnOnce() -> u8,
+) -> Result<bool, HotError> {
+    if !v.observing() {
+        return Err(HotError::Full(Full::NotObserving));
+    }
+    let entry = table.get(h)?;
+    if !entry.rights.contains(Rights::WAIT) {
+        return Err(Status::AccessDenied.into());
+    }
+    let via = Via {
+        table: table.id(),
+        handle: h.0,
+    };
+    v.port_waiter_register(rec, entry.obj, via, priority)
+        .map_err(|_| HotError::Full(Full::NotObserving))
+}
+
 // --- OSP5: creation and the last close with no `OBJ0` ---
 
 /// What a hot creation makes **before any lock** (OSP5): the vacant slots of its objects (taken from the store, whose growth takes `SlotGrow` and
@@ -1406,7 +1929,7 @@ pub struct CreateRoom<'a> {
     cells: &'a dyn SlotCells<KObj>,
     slots: [Option<u32>; 2],
     queues: Option<(VecDeque<Message>, VecDeque<Message>)>,
-    port: Option<PortObj>,
+    port: Option<crate::fbox::FBox<PortObj>>,
 }
 
 impl<'a> CreateRoom<'a> {
@@ -1457,15 +1980,20 @@ impl<'a> CreateRoom<'a> {
         Ok(())
     }
 
-    /// The room of a port: a slot and its slab, with room for `PORT_FIRST` slots (a hot `port_queue` fills them with no allocation under `PORTQ`).
-    pub fn port(shared: &'a crate::object::Shared<KObj>) -> Result<Self, Status> {
-        Self::with_slots(shared, 1, Self::fill_port)
+    /// The room of a port with concurrency limit `limit` (0: none; [`super::port_limit_of`]): a slot and its slab, with room for `PORT_FIRST` slots
+    /// (a hot `port_queue` fills them with no allocation under `PORTQ`).
+    pub fn port(shared: &'a crate::object::Shared<KObj>, limit: u32) -> Result<Self, Status> {
+        let mut room = Self::with_slots(shared, 1, Self::fill_port)?;
+        if let Some(p) = room.port.as_mut() {
+            p.limit = limit;
+        }
+        Ok(room)
     }
 
     /// The port's slab into the room. A frame of its own (KT13).
     #[inline(never)]
     fn fill_port(&mut self) -> Result<(), Status> {
-        let mut port = PortObj::new();
+        let mut port = PortObj::try_new(0)?;
         port.slots
             .try_reserve(PORT_FIRST)
             .map_err(|_| Status::NoMemory)?;
@@ -1615,6 +2143,7 @@ pub fn channel_create(
     let b = place_made(v.shared(), room, job, koid.saturating_add(1), |r| {
         r.queues.take().map(|(_, q)| channel_body(q))
     });
+    v.shared().set_peer_hints(a, b);
     // (the two ends joined and their words settled in one take)
     v.with_pair_settled(a, Some(b), |_, x, y| {
         if let (Some(KObj::Channel(x)), Some(KObj::Channel(y))) =
@@ -1876,7 +2405,7 @@ fn finish_irq_made(
     }
 }
 
-/// `port_create(job)` with no `OBJ0` (OSP5; [`channel_create`]'s rules): the room's slab becomes the port's state under its second lock. The answers'
+/// `port_create(job, flags, limit)` with no `OBJ0` (OSP5; [`channel_create`]'s rules; the limit is in the room, [`CreateRoom::port`]): the room's slab becomes the port's state under its second lock. The answers'
 /// room to name it is counted first (`ObsCounters::port_made`: `Full(Refused)` when the registry's answers have none, which the full path makes).
 pub fn port_create(
     v: &mut View<'_, KObj>,
@@ -1896,7 +2425,7 @@ pub fn port_create(
         v,
         table,
         room,
-        (payer, abi::deny::PORT, 0),
+        (payer, abi::deny::PORT, port_record_bytes()),
         jobs,
         (
             |_| Some(KObj::Port(crate::name::DisplayName::EMPTY)),
@@ -1913,7 +2442,9 @@ pub fn port_create(
 /// A new port's state under its second lock, stamped as this port's (whatever the slot's last port left there is dropped, OSP4 review finding 3),
 /// with the room's slab. A frame of its own (KT13).
 #[inline(never)]
-fn open_port(v: &View<'_, KObj>, id: ObjId, port: &mut Option<PortObj>) {
+fn open_port(v: &View<'_, KObj>, id: ObjId, port: &mut Option<crate::fbox::FBox<PortObj>>) {
+    v.shared()
+        .port_gate_reset(id, port.as_ref().map_or(0, |p| p.limit));
     v.shared().q_open(
         id,
         PortQ {

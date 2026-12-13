@@ -76,6 +76,8 @@ impl ObjPair {
 pub struct PairTo {
     pair: ObjPair,
     to: ObjId,
+    /// The two were paired by the peer hint ([`Shared::peer_hint`]), not read under a lock: the take that uses them checks that they name each other.
+    hinted: bool,
 }
 
 impl PairTo {
@@ -84,7 +86,21 @@ impl PairTo {
         PairTo {
             pair: ObjPair::new(from, to),
             to,
+            hinted: false,
         }
+    }
+
+    /// The operation from `from` to the object its peer hint names.
+    pub fn hinted(from: ObjId, to: ObjId) -> PairTo {
+        PairTo {
+            hinted: true,
+            ..PairTo::new(from, to)
+        }
+    }
+
+    /// Was the pair made from the hint?
+    pub fn from_hint(&self) -> bool {
+        self.hinted
     }
 
     /// The two objects, in `ObjId` order.
@@ -115,6 +131,12 @@ impl ObjId {
         ObjId { index, gen }
     }
 
+    /// The host models' own ids (a port that is in no registry).
+    #[cfg(feature = "std-cells")]
+    pub fn for_model(index: u32, gen: u64) -> ObjId {
+        ObjId { index, gen }
+    }
+
     pub(crate) fn index(self) -> u32 {
         self.index
     }
@@ -140,6 +162,15 @@ impl ObjId {
             index: u32::try_from(w[0]).ok()?,
             gen: w[1],
         })
+    }
+}
+
+/// The slot cells as the gates of their ports.
+struct CellGates<T: Object>(alloc::sync::Arc<dyn SlotCells<T>>);
+
+impl<T: Object> crate::portwait::PortGates for CellGates<T> {
+    fn with_gate(&self, index: u32, f: &mut dyn FnMut(&crate::portwait::PortGate)) {
+        self.0.aux(index, &mut |a| f(&a.port));
     }
 }
 
@@ -210,6 +241,10 @@ pub trait Object: Send + 'static {
     /// What the object keeps under its second lock (a port's ready list, OSP4): its waiters and their stored word, when it keeps them there (`None`:
     /// they are in the slot). A registry asks only of an object that `is_port`.
     fn q_list(_q: &mut Self::Q) -> Option<(&mut crate::obsrec::ObsList, &mut u32)> {
+        None
+    }
+    /// What the port rule reads of what `Q` keeps (a port's ready items, limit and waiters, IPF2), when the object is a port.
+    fn q_port(_q: &mut Self::Q) -> Option<crate::observe::PortRule<'_>> {
         None
     }
     /// The signal word what `Q` keeps shows (a port's READABLE), when it is the object's (`None`: the word is `signal_word`'s).
@@ -441,7 +476,16 @@ impl<Q: Default> QCell<Q> {
 ///   collector's (the shared one, `Shared::ihead`, or the collector's own, `collect::Pass`), so a count that rises from zero pushes it at most once;
 /// * `ilink`: the next cell on that list (the list's owner alone writes it: a writer that set `LISTED`, or the collector);
 /// * `glink`: the next cell on the stack of objects the barrier or the collector made live during a pass (`Shared::ghead`);
-/// * `gc`: the pass's count of a candidate's references not yet seen to come from another candidate (trial deletion's).
+/// * `gc`: the pass's count of a candidate's references not yet seen to come from another candidate (trial deletion's);
+/// * `peer`: a **hint**, the slot index of a channel end's peer, set when the pair is made (IPF1: a call or a write finds the two locks to take with
+///   no take of the end's own first). A hint and nothing more: whoever uses it checks under the pair's locks that the two name each other, so a stale
+///   one (a slot used again) is refused, never believed.
+/// * `port`: the running count and hints of a port with a concurrency limit (IPF2), tagged with the port's generation.
+/// * `lent`: how many messages of this channel end's queue are **out with a read that may put them back** (IPF1: `ipc::hot::OnceRead`), a bit saying
+///   that a message with handles was ever queued ([`Shared::carries`]), and the low bits of the object's generation above them, so that a slot used
+///   again starts at none. Raised under the end's lock, lowered under it (a put
+///   back) or with no lock (the read's end). Every push into the queue leaves room for this many, and a read of a closed peer's end that finds nothing
+///   answers SHOULD_WAIT, not PEER_CLOSED, while it is not zero.
 pub struct Aux {
     pub(crate) infl: crate::sync::AtomicU32,
     pub(crate) ilink: crate::sync::AtomicU32,
@@ -450,6 +494,10 @@ pub struct Aux {
     /// `dlink`: the next slot on a call's dying list ([`crate::dying::Dying`], ORG1): written and read only by the call that owns the list, while the slot's
     /// object is dying (the slot is on no free list then).
     pub(crate) dlink: crate::sync::AtomicU32,
+    pub(crate) peer: crate::sync::AtomicU32,
+    pub(crate) lent: crate::sync::AtomicU64,
+    /// IPF2: the words of the port in the slot that the scheduler's hook reads and changes with no lock ([`crate::portwait::PortGate`]).
+    pub(crate) port: crate::portwait::PortGate,
 }
 
 impl Aux {
@@ -461,6 +509,9 @@ impl Aux {
             glink: crate::sync::AtomicU32::new(NIL),
             gc: crate::sync::AtomicU32::new(0),
             dlink: crate::sync::AtomicU32::new(NIL),
+            peer: crate::sync::AtomicU32::new(NIL),
+            lent: crate::sync::AtomicU64::new(0),
+            port: crate::portwait::PortGate::new(),
         }
     }
 }
@@ -470,6 +521,14 @@ impl Default for Aux {
         Aux::new()
     }
 }
+
+/// `Aux::lent`: the count's bits, the `carries` bit, and the generation's above them.
+const LENT_BITS: u32 = 24;
+const LENT_CARRIES: u64 = 1 << (LENT_BITS - 1);
+/// A read was told SHOULD_WAIT on a closed peer's end only because of the lent ([`Shared::lent_wanted`]).
+const LENT_WANTED: u64 = 1 << (LENT_BITS - 2);
+const LENT_COUNT: u64 = LENT_WANTED - 1;
+const LENT_GEN: u64 = (1 << (64 - LENT_BITS)) - 1;
 
 /// Which of a cell's links ([`Aux`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1211,6 +1270,127 @@ impl<T: Object> Shared<T> {
         self.inflight.load(SeqCst)
     }
 
+    /// `id`'s peer as its hint names it (IPF1, [`Aux`]): the object in that slot now, read with no lock. `None`: no hint, or the slot is empty.
+    pub fn peer_hint(&self, id: ObjId) -> Option<ObjId> {
+        let i = aux_do(&*self.cells, id.index, |a| {
+            a.peer.load(crate::sync::Ordering::Relaxed)
+        })?;
+        if i == NIL {
+            return None;
+        }
+        self.cells.published(i).map(|gen| ObjId::from_parts(i, gen))
+    }
+
+    /// The two ends of a new channel: each one's hint names the other (IPF1; made before either handle is published).
+    pub fn set_peer_hints(&self, a: ObjId, b: ObjId) {
+        for (x, y) in [(a, b), (b, a)] {
+            aux_do(&*self.cells, x.index, |aux| {
+                aux.peer.store(y.index, crate::sync::Ordering::Relaxed)
+            });
+        }
+    }
+
+    /// Channel end `id`'s messages out with a read ([`Aux`]). Under the end's lock the value is never below the true one: it rises only there.
+    pub fn lent(&self, id: ObjId) -> u32 {
+        aux_do(&*self.cells, id.index, |a| {
+            let w = a.lent.load(crate::sync::Ordering::Acquire);
+            if w >> LENT_BITS == id.gen & LENT_GEN {
+                (w & LENT_COUNT) as u32
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+    }
+
+    /// Whether a message with handles was ever put into `id`'s queue ([`Aux`]): a one-section read of an end that never had one takes no `HT`. A hint:
+    /// a read that guessed wrong holds the message and reads it the held way.
+    pub fn carries(&self, id: ObjId) -> bool {
+        aux_do(&*self.cells, id.index, |a| {
+            let w = a.lent.load(crate::sync::Ordering::Acquire);
+            w >> LENT_BITS == id.gen & LENT_GEN && w & LENT_CARRIES != 0
+        })
+        .unwrap_or(false)
+    }
+
+    /// A message with handles goes into `id`'s queue (the end's lock held).
+    pub fn set_carries(&self, id: ObjId) {
+        self.lent_update(id, |w| w | LENT_CARRIES);
+    }
+
+    /// `f` of `id`'s `lent` word, one of another generation's (or a fresh one) starting at nothing. The end's lock held.
+    fn lent_update(&self, id: ObjId, f: impl Fn(u64) -> u64) {
+        aux_do(&*self.cells, id.index, |a| {
+            // (the only writer of a generation holds the end's lock; a lowerer with no lock changes the count between the load and the exchange)
+            let mut w = a.lent.load(crate::sync::Ordering::Acquire);
+            loop {
+                let mine = if w >> LENT_BITS == id.gen & LENT_GEN {
+                    w
+                } else {
+                    (id.gen & LENT_GEN) << LENT_BITS
+                };
+                match a.lent.compare_exchange(
+                    w,
+                    f(mine),
+                    crate::sync::Ordering::AcqRel,
+                    crate::sync::Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(now) => w = now,
+                }
+            }
+        });
+    }
+
+    /// One more message of `id`'s queue is out with a read (the end's lock held).
+    pub fn lend(&self, id: ObjId) {
+        self.lent_update(id, |w| w.wrapping_add(1));
+    }
+
+    /// Whether a message of `id`'s queue is out with a read, noting that a read of the end is about to be told SHOULD_WAIT for it: the last read that
+    /// ends then tells the end's waiters again ([`Shared::unlend`]). One step with that read's lowering of the count. The end's lock held.
+    pub fn lent_wanted(&self, id: ObjId) -> bool {
+        aux_do(&*self.cells, id.index, |a| {
+            let mut w = a.lent.load(crate::sync::Ordering::Acquire);
+            while w >> LENT_BITS == id.gen & LENT_GEN && w & LENT_COUNT != 0 {
+                match a.lent.compare_exchange(
+                    w,
+                    w | LENT_WANTED,
+                    crate::sync::Ordering::AcqRel,
+                    crate::sync::Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(now) => w = now,
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
+    }
+
+    /// A read with one of `id`'s messages ended: nothing for an end that is gone and whose slot another object lent from since. True when it was the
+    /// last one and a read was turned away meanwhile ([`Shared::lent_wanted`]): the caller settles the end.
+    pub fn unlend(&self, id: ObjId) -> bool {
+        aux_do(&*self.cells, id.index, |a| {
+            let mut w = a.lent.load(crate::sync::Ordering::Acquire);
+            while w >> LENT_BITS == id.gen & LENT_GEN && w & LENT_COUNT != 0 {
+                let last = w & LENT_COUNT == 1;
+                let next = w.wrapping_sub(1) & if last { !LENT_WANTED } else { u64::MAX };
+                match a.lent.compare_exchange(
+                    w,
+                    next,
+                    crate::sync::Ordering::AcqRel,
+                    crate::sync::Ordering::Acquire,
+                ) {
+                    Ok(_) => return last && w & LENT_WANTED != 0,
+                    Err(now) => w = now,
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
+    }
+
     /// Object `id`'s references in queued messages (OSP6; 0 for a slot not made).
     pub fn infl(&self, id: ObjId) -> u32 {
         aux_do(&*self.cells, id.index, |a| a.infl.load(SeqCst) & INFL_COUNT).unwrap_or(0)
@@ -1371,6 +1551,39 @@ impl<T: Object> Shared<T> {
         self.note_event();
         #[cfg(feature = "fault-collect-restart")]
         self.restart_due.store(true, SeqCst);
+    }
+
+    /// The concurrency limit of port `id` (0: none), read with no lock; `None` when `id` is not live. For a port's id only.
+    pub fn port_limit(&self, id: ObjId) -> Option<u32> {
+        if self.cells.published(id.index) != Some(id.gen) {
+            return None;
+        }
+        let mut limit = 0;
+        self.cells
+            .aux(id.index, &mut |a| limit = a.port.limit_of(id.gen));
+        Some(limit)
+    }
+
+    /// The threads counted against port `id` (IPF2); `None` when it is not live.
+    pub fn port_running(&self, id: ObjId) -> Option<u32> {
+        if self.cells.published(id.index) != Some(id.gen) {
+            return None;
+        }
+        let mut running = 0;
+        self.cells
+            .aux(id.index, &mut |a| running = a.port.running());
+        Some(running)
+    }
+
+    /// A port with limit `limit` was made as `id` (before any handle names it).
+    pub(crate) fn port_gate_reset(&self, id: ObjId, limit: u32) {
+        self.cells
+            .aux(id.index, &mut |a| a.port.reset(id.gen, limit));
+    }
+
+    /// The gates of the ports in these slots, for the scheduler's hook ([`crate::portwait::PortHooks`]).
+    pub fn port_gates(&self) -> alloc::sync::Arc<dyn crate::portwait::PortGates> {
+        alloc::sync::Arc::new(CellGates(self.cells.clone()))
     }
 
     /// Open the state a new port keeps under its second lock, stamped as `id`'s (`Registry::q_open` with only `&Shared`, OSP5): false when `id` is not
@@ -2120,6 +2333,22 @@ impl<T: Object> Registry<T> {
     /// names `id` ([`QCell`]), in one take. False if `id` is not live.
     pub fn q_open(&self, id: ObjId, q: T::Q) -> bool {
         self.shared.q_open(id, q)
+    }
+
+    pub fn port_limit(&self, id: ObjId) -> Option<u32> {
+        self.shared.port_limit(id)
+    }
+
+    pub fn port_running(&self, id: ObjId) -> Option<u32> {
+        self.shared.port_running(id)
+    }
+
+    pub fn port_gates(&self) -> alloc::sync::Arc<dyn crate::portwait::PortGates> {
+        self.shared.port_gates()
+    }
+
+    pub(crate) fn port_gate_reset(&self, id: ObjId, limit: u32) {
+        self.shared.port_gate_reset(id, limit);
     }
 
     /// The bytes live object `id` holds of its job's queued-data budget: its body's and, for a port, what its second lock keeps (an audit's sum).

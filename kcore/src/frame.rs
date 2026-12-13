@@ -67,12 +67,17 @@ pub struct Record {
     io: AtomicU32,
     /// The kernel heap's run that starts at this frame (T271 PR B, KERNEL-V1-SPEC 4.2: a request above the slabs' largest class is a
     /// whole block of frames): its order plus one, 0 for any other frame. Written under `PALLOC` as the run leaves and enters the free
-    /// lists (`crate::palloc::RunLeaf`), so the heap's free of a run is checked against what was handed out.
+    /// lists (`crate::palloc::RunLeaf`), so the heap's free of a run is checked against what was handed out. Above the cached bit: the frame
+    /// ledger's count of the mappings that name the frame (`Record::note_mapping`), non-zero only inside one audit, with every other hart stopped.
     run: AtomicU32,
 }
 
 /// The bit of a record's run mark that says the run is in a hart's cache (`Record::cache_run`, MLK4); the order plus one is below it.
 const RUN_CACHED: u32 = 1 << 16;
+
+/// The frame ledger's mapping count in a record's run word: one mapping, and the bits that hold the count (those above [`RUN_CACHED`]).
+const NOTE: u32 = RUN_CACHED << 1;
+const NOTES: u32 = !(NOTE - 1);
 
 /// Bytes of a record per frame (the boot carve-out reads it).
 pub const RECORD_BYTES: usize = core::mem::size_of::<Record>();
@@ -96,7 +101,7 @@ impl Record {
     /// The order of the heap run that starts at this frame, if one does (cached or not).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a non-zero mark (below the cached bit) is an order plus one
     pub fn run_order(&self) -> Option<usize> {
-        match self.run.load(Ordering::Acquire) & !RUN_CACHED {
+        match self.run.load(Ordering::Acquire) & (RUN_CACHED - 1) {
             0 => None,
             k => Some(k as usize - 1),
         }
@@ -141,6 +146,25 @@ impl Record {
         self.run
             .compare_exchange(order as u32 + 1, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    /// One mapping of the frame seen by the frame ledger's audit. Saturating at 32,767: a saturated count is below the references of a frame that has an
+    /// owner besides its mappings, so such a frame is never taken for one with none; a frame with none and more mappings than that is not counted, and the
+    /// audit reports it as a frame with no owner.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: not saturated, so one more note fits
+    fn note_mapping(&self) {
+        let w = self.run.load(Ordering::Relaxed);
+        if w & NOTES != NOTES {
+            self.run.store(w + NOTE, Ordering::Relaxed);
+        }
+    }
+
+    /// Take the mappings noted (the count goes back to 0): were there any, and are they, with the pins, all the references the frame has?
+    fn take_mappings(&self) -> bool {
+        let w = self.run.load(Ordering::Relaxed);
+        self.run.store(w & !NOTES, Ordering::Relaxed);
+        let notes = u64::from((w & NOTES) / NOTE);
+        notes != 0 && u64::from(self.refs()) == notes.saturating_add(u64::from(self.pins()))
     }
 
     /// The reference count (0: free).
@@ -773,6 +797,22 @@ impl FrameDb {
     /// Is the frame pinned (T323)? False for a free or unmanaged frame. What reclaim asks before it takes a page.
     pub fn is_pinned(&self, pfn: Pfn) -> bool {
         self.record(pfn).is_ok_and(|r| r.pins() != 0)
+    }
+
+    /// The frame ledger's walk of the mappings (J6 L1), first pass: a mapping names `pfn` (nothing for a frame not managed here: device memory). The
+    /// caller is the audit, with every other hart stopped, and takes what it noted with [`FrameDb::take_held`] before it lets them go.
+    pub fn note_mapping(&self, pfn: Pfn) {
+        if let Ok(r) = self.record(pfn) {
+            r.note_mapping();
+        }
+    }
+
+    /// The second pass, over the same mappings: true the first time `pfn` is asked about if the mappings noted and its pins are **all** its
+    /// references. No owner (no VMO's index, no table, nothing else that counts it) holds such a frame: its mappings do, until they go. A VMO that
+    /// let go of a frame a dying process still maps leaves exactly such a frame. A frame with a reference that nothing shows (a leak) has more
+    /// references than mappings and pins, and is not one.
+    pub fn take_held(&self, pfn: Pfn) -> bool {
+        self.record(pfn).is_ok_and(Record::take_mappings)
     }
 
     /// The reference count of an allocated frame (`None` if free or unmanaged).
