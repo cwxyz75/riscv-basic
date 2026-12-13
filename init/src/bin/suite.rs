@@ -5911,8 +5911,9 @@ fn echo_handle_call(ch: u64, n: u32, h: u64) -> Result<u64, Detail> {
 /// request queued and the wait registered; the reply taken), each the locks of the two ends, so at most four takes a call on its census path, and
 /// `PORTQ` at most once (the server's binding, in the first); and no class with one instance, with `census_noise()` running beside the calls (the
 /// least of up to 64 windows of 25 calls: the noise makes `channel_call`s of its own and marks this process now and then, so the windows are short and
-/// some meet neither). The positive control: at least the two takes of the send. Before IPF1 the hot call took six. The same bound holds for calls
-/// whose request and reply carry a handle. Skipped, with a line, on a kernel whose census is off.
+/// some meet neither). The positive control: at least the two takes of the send. Before IPF1 the hot call took six. A call whose request and reply
+/// carry a handle keeps the two sections of the pair; its path takes one `OBJ` more, the sent object's own (`handle_gone` looks for waits made through
+/// the handle that left the table, as for any `channel_write`), so at most five a call. Skipped, with a line, on a kernel whose census is off.
 fn channel_call_takes_two_sections() -> Outcome {
     const CALLS: u32 = 25;
     const WINDOWS: u32 = 64;
@@ -5983,9 +5984,9 @@ fn channel_call_takes_two_sections() -> Outcome {
     ensure_eq!(ended.status, 0, "the server ended when its client left");
     println!("channel_call_takes_two_sections: {CALLS} calls: {obj} takes of OBJ ({carrying} with a handle), {portq} of PORTQ, {one} of the classes with one instance");
     let calls = u64::from(CALLS);
-    for (obj, what) in [(obj, "calls"), (carrying, "calls with a handle")] {
+    for (obj, a_call, what) in [(obj, 4, "calls"), (carrying, 5, "calls with a handle")] {
         ensure!(
-            obj <= 4 * calls + calls / 5,
+            obj <= a_call * calls + calls / 5,
             "{obj} takes of OBJ for {calls} {what}: more than two sections of the pair a call"
         );
         ensure!(

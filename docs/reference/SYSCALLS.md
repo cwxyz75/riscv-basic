@@ -784,7 +784,8 @@ for the reply, once to take the reply, which leaves the queue in that section an
 message back at its place and the full path reads it again and reports. Handles that came with it are in the reader's table meanwhile, but **no value
 names them until the copy has succeeded**: no other thread can close, duplicate or send one, so a failed copy puts the message back with all of them.
 The message keeps its place in the queue while it is out (a write meanwhile cannot take it), and a reader of the same end that finds nothing else
-there is told SHOULD_WAIT, not PEER_CLOSED, even if the peer has closed. The same holds for a `channel_read` of a `channel_call` request.
+there is told SHOULD_WAIT, not PEER_CLOSED, even if the peer has closed. The same holds for a `channel_read` of a `channel_call` request. (Each
+handle sent also takes its own object's lock once, to end the waits made through the value that left the sender's table, as for `channel_write`.)
 The server that read the request runs at the caller's effective priority while the caller is in the call (DC1).
 Tests: `channel_call_*` in `init`.
 
