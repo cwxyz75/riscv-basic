@@ -172,6 +172,15 @@ ruleset needs it). `models (shuttle, runs)` ran 7 minutes 43 seconds in that run
 
 The one- and two-hart kernel-only boot (`kernel (ktest)`, `make os-ktest-small`) was split the same way (2026-12-11): on the obj0-memory epic's smokes it ran 9 minutes 50 seconds (48900714316) and was then cancelled at its 10 minutes twice (48918287557, and the epic gate 48924104648, in its second boot). On the last, the job's set-up took about 0.5 minutes, the build 2, the one-hart boot 4 minutes 40 seconds (3 minutes 51 seconds on 48900714316, so the runner was about 1.2 times slower) and the two-hart boot was still running at the limit (3 minutes 12 seconds on 48900714316). The one-hart boot's suite guest time was 214 s over 446 tests on 48900714316 and 259 s over 449 on 48924104648 (the epic's slowest there: `killed_fence_sleeper_leaves_the_family_list` 12.5 s, `fenced_writers_wake_at_the_walks_end_on_four_harts` 10.2 s). The two-hart boot with the counters near 2^32 (AB3) is now `make os-ktest-2`, unchanged, run as the second step of `kernel (ktest 4 harts, swap)` (its own step runs when the swap half failed too), which took 3 minutes 55 seconds to 4 minutes 44 seconds on the epic's runs (1.75 minutes of boot). Expected on a runner 1.2 times slower than 48900714316's: `kernel (ktest)` about 7.3 minutes (0.5 of set-up, 2 of build, 4.7 of boot), and the swap job its 3:55 to 4:44 plus the two-hart boot's 3:12 times 1.2, about 3:50: 7.7 to 8.6 minutes. `make os-ktest` is the union of the four targets; no job was added, so no required-check ruleset changes.
 
+Three jobs were cancelled at their 10 minutes on the obj0-lifecycle epic's gate (run 49050913462, 2026-12-12), and the 4 GiB boot passed
+the harness's 300 s: the epic's lifecycle tests added 45 to 90 s of guest time to each full boot. Five of them are tagged `slow` in
+`init/ktests.txt` (`lifecycle_calls_take_no_global_lock`, `a_thread_runs_only_after_its_record_is_complete`,
+`process_calls_take_no_global_lock`, `a_spawn_racing_the_last_thread_exit_is_refused_or_counted`,
+`a_thread_made_suspended_and_resumed_at_once_is_never_left_parked`): they are counting and race tests that the boots at four harts and the
+shuffled boot still run, and the `OS_KFAST` boots (one hart, two harts, 4 GiB, fail-demo) skip. The fail-demo target builds only the
+fail-demo kernel (`make kernel-fail`), not the two others, and `make os-ktest-entry-neg` moved from `kernel (abi)` to `kernel (smoke c)`.
+No job was added.
+
 The host tests were split the same way (2026-12-01): one `host` job outgrew its then budget of 7 minutes (kcore's tests about 127 s, every other crate's about
 96 s, each with its build), so `host` runs kcore's and `host (rest)` the others', side by side.
 

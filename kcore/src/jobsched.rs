@@ -117,12 +117,15 @@ impl JobSchedTable {
         }
     }
 
-    /// Mirror every live job's RT budget from its limits (after a job is made, and after `job_set_sched`, which clamps the jobs below).
+    /// Mirror job `id`'s RT budget from its limits (after the job is made). Read and mirrored in one hold of the job's lock (OLF4), so of two
+    /// calls that sync at once neither leaves an older value. One job's lock: a job's creation costs nothing of the other jobs.
+    pub fn sync_budget(&self, jobs: &crate::job::Jobs, id: crate::job::JobId) {
+        let _ = jobs.with_sched_locked(id, |s, _| self.set_budget(id.index(), s.rt_budget));
+    }
+
+    /// Mirror every live job's RT budget from its limits (after `job_set_sched`, which clamps the jobs below).
     pub fn sync_budgets(&self, jobs: &crate::job::Jobs) {
-        // (OLF4: each job's budget is read and mirrored in one hold of its lock, so of two calls that sync at once neither leaves an older value)
-        jobs.for_each_live(|id| {
-            let _ = jobs.with_sched_locked(id, |s, _| self.set_budget(id.index(), s.rt_budget));
-        });
+        jobs.for_each_live(|id| self.sync_budget(jobs, id));
     }
 
     /// Has the job a thread of tag `tag` belongs to used its RT budget in the window `now` is in? (A tag of a gone job: no.)

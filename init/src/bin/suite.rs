@@ -6702,6 +6702,7 @@ fn unrelated_families_do_not_contend() -> Outcome {
             sys::debug_stat(250),
             sys::debug_stat(249)
         );
+        wake_every_hart()?;
         nap(10)?;
     }
     Ok(())
@@ -19752,7 +19753,8 @@ fn a_closed_pager_vmo_leaves_no_family_behind() -> Outcome {
         let _ = memory_worker_idle(5000);
         let until = sys::clock_get() + 500;
         while sys::debug_stat(250) > want && sys::clock_get() < until {
-            rt::io::nap(2);
+            let _ = wake_every_hart();
+            rt::io::nap(10);
         }
         sys::debug_stat(250)
     };
@@ -36821,6 +36823,21 @@ fn pin_probe(hart: u64, make: u64) -> Result<bool, Detail> {
     Ok(r.a1 == 1)
 }
 
+/// Make every hart pass a safe point of the epoch domain: a thread is pinned to each, run and ended. A dead family's cell is retired into the bag of
+/// the hart that let it go and is freed when that hart next passes a safe point; a hart that goes idle while another's read section holds the epoch
+/// halts with its bag (`thread::idle_main`), so a count of the cells that wants them back wakes the harts.
+fn wake_every_hart() -> Outcome {
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    for h in 0..harts {
+        if pin_probe(h, 1)? {
+            ensure!(pin_probe(h, 0)?, "the pinned thread ends");
+        }
+    }
+    Ok(())
+}
+
 /// The routes of `handles`' vectors (`debug_stat` 148).
 fn routes_of(handles: &[u64]) -> Vec<u64> {
     handles.iter().map(|&h| vector_route(h)).collect()
@@ -48117,6 +48134,14 @@ fn versioned_records_accept_short_and_refuse_unknown_tails() -> Outcome {
         );
         Ok(())
     })();
+    // (p never started: the teardown worker takes it apart, v1's page with it, so wait for its end here; closed only, the page would leave the root
+    // job during some later test, under a reading that test took as its base)
+    ensure_eq!(
+        st(sys::process_kill(p, -1)),
+        Some(S::Ok),
+        "kill the unstarted process"
+    );
+    wait_ended(p, 2000)?;
     for h in [p, v1, v2, q, z] {
         sys::handle_close(h);
     }

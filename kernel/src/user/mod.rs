@@ -701,24 +701,44 @@ const KIND_NAMES: [&str; 18] = [
 /// [`KIND_NAMES`]'s index for a handle whose object is gone.
 const KIND_GONE: usize = 17;
 
+/// Run `f` over the registry and the process table with **no `OBJ0`**, interrupts off and inside an epoch read section (the rule on
+/// `ksys::ProcTable`): what the two diagnostic reports read. The stall report runs on a hart's idle loop, which takes `OBJ0` for nothing
+/// (OLF4). `f` reaches no switch point. `None` before the user state exists.
+fn report_read<R>(
+    f: impl FnOnce(&kcore::object::Registry<kcore::ipc::KObj>, &ksys::ProcTable) -> R,
+) -> Option<R> {
+    if !USER_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let reg = registry()?;
+    let was = irq::save_and_disable();
+    let r = {
+        let _pin = klock::kdomain::pin();
+        f(reg, &shared().procs)
+    };
+    irq::restore(was);
+    Some(r)
+}
+
 /// Print every process that exists (a leak test's failure report, T278): what it is waiting for to be torn down. The report is built
-/// under the lock and printed after it.
+/// first and printed after it. No `OBJ0` ([`report_read`]): each object and process is read under its own lock, so what is printed is
+/// not one instant's picture.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a leak test's report, on the boot thread after init has ended, and the harness-only stall report)
 pub fn report_processes() {
     use core::fmt::Write as _;
-    let lines: alloc::vec::Vec<alloc::string::String> = locked_state(|s| {
+    let lines: Option<alloc::vec::Vec<alloc::string::String>> = report_read(|reg, procs| {
         // (every live kernel object by kind, and each process object with the process it names and whether it ended: which process
         // handle is what keeps a process alive)
         let mut live = [0usize; KIND_NAMES.len()];
         let mut process_objs = alloc::vec::Vec::new();
-        for o in s.objs().live_ids() {
-            let Some(k) = ipc::kind_index_of(&s.objs(), o) else {
+        for o in reg.live_ids() {
+            let Some(k) = ipc::kind_index_of(reg, o) else {
                 continue;
             };
             if let Some(c) = live.get_mut(k) {
                 *c = c.saturating_add(1);
             }
-            if let Some((pid, ended)) = ipc::process_object_state(&s.objs(), o) {
+            if let Some((pid, ended)) = ipc::process_object_state(reg, o) {
                 process_objs.push((o, pid, ended));
             }
         }
@@ -732,17 +752,17 @@ pub fn report_processes() {
             "leak: live objects {live:?}; process objects (object, pid, ended) {process_objs:?}"
         );
         // (T278: every process on its way out, in the table or not: how long it has been ending and where its teardown is)
-        let dying = dying::report(|pid| s.procs.contains_key(&pid));
+        let dying = dying::report(|pid| procs.contains_key(&pid));
         core::iter::once(summary)
             .chain(dying)
-            .chain(s.procs.iter()
+            .chain(procs.iter()
             .map(|(pid, p)| {
                 // (what its handles name, by kind: a fingerprint of which program it is, since a process has no name)
                 // (counted under the table's lock, with no list of them: a table of thousands of handles would be one block past the heap's order)
                 let kinds = p.handles.with_table(|t| {
                     let mut kinds = [0usize; KIND_NAMES.len()];
                     for o in t.objects() {
-                        let k = ipc::kind_index_of(&s.shared.reg, o).unwrap_or(KIND_GONE);
+                        let k = ipc::kind_index_of(reg, o).unwrap_or(KIND_GONE);
                         if let Some(c) = kinds.get_mut(k) {
                             *c = c.saturating_add(1);
                         }
@@ -756,7 +776,7 @@ pub fn report_processes() {
                     .map(|(&k, n)| (k, n))
                     .collect();
                 // (OF6: the name the program gave it, if any; display only)
-                let name = process_name(s, pid);
+                let name = process_name(reg, p);
                 // (the table's length is read before `PROC`: `HT` comes first)
                 let named = p.handles.with_table(|t| t.len());
                 let g = p.lock();
@@ -782,22 +802,22 @@ pub fn report_processes() {
             .collect()
     });
     let mut out = crate::console::Console;
-    for l in lines {
+    for l in lines.into_iter().flatten() {
         let _ = writeln!(out, "{l}");
     }
 }
 
 /// The user half of the stall report (`stalldiag`): the pager table (the waits, the requests not written, the wakes not yet issued), every thread registered
 /// on an object's signals with the object's kind and **current signals** (a thread that waits for READABLE on an object that shows it is a lost wake), the
-/// user threads' flags, and the futex sleepers. Built first, printed after. The object waits are read under the state; the threads are walked with no lock
-/// (H2, OLF4).
+/// user threads' flags, and the futex sleepers. Built first, printed after. No `OBJ0`: the observer records are read from their own
+/// atomics, and the threads are walked under a pin (H2, OLF4).
 #[inline(never)]
 pub fn report_stall() {
     use core::fmt::Write as _;
     let mut lines: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     // (OMM1: the pagers' waits are read under each pager's `OBJ`, not under the state's)
     lines.push(pagers::pager_describe());
-    locked_state(|s| stall_waits(s, &mut lines));
+    report_read(|reg, _| stall_waits(reg, &mut lines));
     stall_threads(&mut lines);
     let mut out = crate::console::Console;
     for l in lines {
@@ -808,23 +828,27 @@ pub fn report_stall() {
 
 /// `report_stall`'s lines for the threads registered on an object (a frame of its own, KT13).
 #[inline(never)]
-fn stall_waits(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
-    for (t, o, k, via) in s.reg.obs_registrations() {
-        let kind = ipc::kind_index_of(&s.shared.reg, o)
+fn stall_waits(
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
+    v: &mut alloc::vec::Vec<alloc::string::String>,
+) {
+    for (t, o, k, via) in reg.obs_registrations() {
+        let kind = ipc::kind_index_of(reg, o)
             .map_or("gone", |k| KIND_NAMES.get(k).copied().unwrap_or("?"));
-        let sig = ipc::signals_of_object(&s.shared.reg, o);
+        let sig = ipc::signals_of_object(reg, o);
         v.push(alloc::format!(
             "waiter thread {t} on {kind} {o:?}: {k:?} through {via:?} (the object's signals now {sig:?})"
         ));
     }
 }
 
-/// The display name of process `pid`, from its own object (empty when it has none or none was set). For the dumps; **display only (NM1)**.
-fn process_name(s: &UserState, pid: u64) -> kcore::name::DisplayName {
-    s.procs
-        .get(&pid)
-        .and_then(|p| p.obj())
-        .and_then(|o| ipc::display_name_of(&s.shared.reg, o))
+/// The display name of process `p`, from its own object (empty when it has none or none was set). For the dumps; **display only (NM1)**.
+fn process_name(
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
+    p: &ksys::Process,
+) -> kcore::name::DisplayName {
+    p.obj()
+        .and_then(|o| ipc::display_name_of(reg, o))
         .unwrap_or_default()
 }
 

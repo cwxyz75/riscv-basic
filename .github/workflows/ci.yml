@@ -461,7 +461,12 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
-      - run: make os-boot-test-smoke-c
+      - id: smoke
+        run: make os-boot-test-smoke-c
+      # (AB8's negative control of the entry check: moved here from `kernel (abi)`, which met its 10 minutes on the obj0-lifecycle epic's gate;
+      # TESTING.md, Budgets. It runs when the shard failed too, but not when the set-up before it failed)
+      - if: ${{ !cancelled() && steps.smoke.conclusion != 'skipped' }}
+        run: make os-ktest-entry-neg
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -678,7 +683,7 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
-  # AB8: the negative control of the entry check, and the suite at shuffled syscall numbers (ABI_SHUFFLE_SEED).
+  # AB8: the suite at shuffled syscall numbers (ABI_SHUFFLE_SEED). Its negative control, of the entry check, runs in `kernel (smoke c)`.
   kernel-only-abi:
     name: kernel (abi)
     needs: [changes, qemu]
@@ -698,7 +703,6 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
-      - run: make os-ktest-entry-neg
       - run: make os-ktest-shuffle
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
