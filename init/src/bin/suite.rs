@@ -22340,6 +22340,13 @@ extern "C" fn pulse_waiter(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// [`pulse_waiter`] after a first wait that times out: that wait admits the thread as an observer, so the measured one sleeps on the quiet path (a
+/// thread's first blocking wait runs on the full path).
+extern "C" fn pulse_waiter_again(arg: usize) -> ! {
+    let _ = sys::object_wait(arg as u64, PULSE_BIT << 1, sys::clock_get() + 1);
+    pulse_waiter(arg)
+}
+
 /// Holds a hart until told to stop (2 s at the most).
 extern "C" fn pulse_holder(_: usize) -> ! {
     PULSE_UP.fetch_add(1, Ordering::SeqCst);
@@ -22351,8 +22358,8 @@ extern "C" fn pulse_holder(_: usize) -> ! {
 }
 
 /// OLF5 (SYSCALLS.md `object_wait`): a wait that a signal ended is OK with the word that ended it, though the signal was cleared before the waiter ran.
-/// Four threads wait on one event; it is signalled and at once cleared while they cannot run (they are below this thread and below a thread that holds
-/// each other hart), so every one of them looks at a clear signal when it does run.
+/// Four threads wait on one event, two on the full path and two on the quiet one; it is signalled and at once cleared while they cannot run (they are
+/// below this thread and below a thread that holds each other hart), so every one of them finds a clear signal when it does run.
 fn a_signal_that_woke_waiters_is_theirs_though_cleared() -> Outcome {
     const WAITERS: u32 = 4;
     let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
@@ -22380,8 +22387,13 @@ fn a_signal_that_woke_waiters_is_theirs_though_cleared() -> Outcome {
             Ok(ok(sys::thread_spawn(me()?, &rec), "thread_spawn")?.a1 as u64)
         };
     let mut threads = Vec::new();
-    for _ in 0..WAITERS {
-        threads.push(spawn(pulse_waiter, mine - 2, ev)?);
+    for i in 0..WAITERS {
+        let entry: extern "C" fn(usize) -> ! = if i % 2 == 0 {
+            pulse_waiter
+        } else {
+            pulse_waiter_again
+        };
+        threads.push(spawn(entry, mine - 2, ev)?);
     }
     let until = sys::clock_get() + 5_000;
     while PULSE_WAITING.load(Ordering::SeqCst) < WAITERS && sys::clock_get() < until {

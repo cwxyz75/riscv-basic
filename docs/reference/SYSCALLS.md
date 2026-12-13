@@ -735,7 +735,8 @@ change that sets a signal in `mask` takes every thread then waiting for it off t
 step. **Whatever takes a waiter off the list first decides**: a signal first, then the handle closed or replaced, the deadline passing or a
 `thread_interrupt` before the thread runs, is OK (the interrupt stays pending for the next blocking call); a handle removed first is BAD_HANDLE,
 and a signal raised after that is not this wait's. A wake of any other kind records nothing: the thread looks at the signal as it is then, and
-goes back to sleep if nothing in `mask` is set. A condition that already holds returns OK at once, even with
+goes back to sleep if nothing in `mask` is set. A thread that `thread_suspend` stops during the wait may be off the list while it is stopped: a
+signal raised and cleared entirely within the stop may or may not end the wait. A condition that already holds returns OK at once, even with
 `deadline` 0. Only the signals in `mask` end a wait: to stop waiting for a message when the
 peer dies, include PEER_CLOSED (`READABLE | PEER_CLOSED`).
 Invariants: C3 (no lost wakeup: the check and the sleep are one atomic step), C3b (the wait is an observer on the object's list, registered in the section that checks; it is woken, by id, after the section that satisfies it, and only by it: a signal of another object, the close of another handle and a message for another caller do not wake it).

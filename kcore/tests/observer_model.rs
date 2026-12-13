@@ -769,8 +769,13 @@ fn a_matched_waiter_keeps_the_word_it_was_matched_with() {
     assert_eq!(word(reg, a), Some(B));
     assert_eq!(word(reg, b), Some(B));
     assert_eq!(word(reg, c), None);
-    // (a waiter that goes round after a wake of another kind unlinks itself first and then looks: the word is still there)
-    assert!(!reg.cx().obs_forget_rec(a), "the match unlinked it");
+    // (a waiter that goes round after a wake of another kind asks whether it is still listed, and then looks at its word)
+    assert!(
+        !reg.cx().view().still_registered(a),
+        "the match unlinked it"
+    );
+    assert!(reg.cx().view().still_registered(c), "nothing matched it");
+    assert!(!reg.cx().obs_forget_rec(a));
     assert_eq!(word(reg, a), Some(B));
     // the match first, the handle closed before the waiter runs: the word stays
     t.close(&mut reg.cx(), h).unwrap();

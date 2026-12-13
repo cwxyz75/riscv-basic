@@ -68,9 +68,13 @@ fn register_wait_kind(
         return thread::Registered::Poll;
     };
     if matches!(kind, ObsKind::Mask(_)) {
-        // (OLF5: a wait that goes round after a wake of another kind is still listed: it leaves the list first, and then a match that came since its
-        // look is there to see. The registration below would clear it. The next look takes it)
-        objs.obs_forget_rec(rec);
+        // (OLF5: a wait that goes round after a wake of another kind may still be listed: it stays listed, so no signal can fall between leaving and
+        // joining again. The registration is still right: a match, a handle's removal and a destroyed object all unlink it)
+        if objs.view().still_registered(rec) {
+            objs.obs_idle();
+            return thread::Registered::Yes;
+        }
+        // (unlinked: by a match since the look, whose word the registration below would clear? The next look takes it)
         if objs.view().shared().obs_matched(rec).is_some() {
             return thread::Registered::Met;
         }
@@ -127,6 +131,8 @@ fn sleep_on_object(
     let handles = ksys::Handles::new(caller.handles);
     let aspace = caller.aspace;
     let (shared, rec) = (reg.shared(), thread::obs_rec(me));
+    // (every wait takes its word as it ends: one left here would answer this wait)
+    debug_assert!(rec.and_then(|r| shared.obs_matched(r)).is_none());
     // The signal word that ended the wait, read in the same step that decided it: another thread may clear the signal (an `interrupt_ack`, a read) once
     // the step is over, and a wait whose condition held must not then report TIMED_OUT before its deadline (SYSCALLS.md: TIMED_OUT only when the deadline
     // arrived first). A mutation that woke the waiter wrote that word into its record (OLF5): it is the answer, with no look at the signal.

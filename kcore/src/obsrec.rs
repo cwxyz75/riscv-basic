@@ -3,7 +3,8 @@
 //! the holder of the lock of the object whose list it is on (or, for a record on no list, by its own thread's admission and registration, under the
 //! registry's owner), so the atomics need no ordering stronger than `Relaxed` of their own; the lock that is held orders them. The one exception is a
 //! waiter's look at its own record after it was woken, with no lock (`View::forget` of a record that reads unregistered, then the matched word): `on`
-//! is stored with `Release` and read with `Acquire`, so a record read unregistered shows the word the match wrote before it unlinked it (OLF5).
+//! is stored with `Release`, and a look with no lock that reads a record unregistered makes an `Acquire` fence ([`RecArena::unlisted_fence`]), so it
+//! shows the word the match wrote before it unlinked the record (OLF5). The walks under a lock need no ordering of their own.
 //!
 //! The capacity is set when the table is made (the kernel: the thread backstop, at boot, before the table is shared; the host tests: a small default,
 //! grown while the registry is its only owner). A record is handed out at a thread's admission and given back at its retirement.
@@ -12,7 +13,7 @@ use crate::object::ObjId;
 use crate::observe::{ObsKind, Tid, Via};
 use alloc::boxed::Box;
 use core::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64,
+    fence, AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -282,7 +283,7 @@ impl RecArena {
     /// A copy of record `i` (None past the capacity).
     pub fn get(&self, i: u32) -> Option<Rec> {
         let c = self.cell(i as usize)?;
-        let on = c.on.load(Acquire).then(|| On {
+        let on = c.on.load(Relaxed).then(|| On {
             obj: ObjId::from_parts(c.obj_index.load(Relaxed), c.obj_gen.load(Relaxed)),
             kind: kind_of(c.kind.load(Relaxed)),
             via: Via {
@@ -333,6 +334,11 @@ impl RecArena {
             c.via_handle.store(on.via.handle, Relaxed);
         }
         c.on.store(on.is_some(), Release);
+    }
+
+    /// A look with no lock read a record as unregistered: what the unlinker wrote before it unlinked it is visible after this (OLF5).
+    pub fn unlisted_fence() {
+        fence(Acquire);
     }
 
     /// Write the word record `i` was matched with (OLF5; `View::settle`'s evaluation, under the object's lock, before it unlinks the record). 0

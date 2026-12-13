@@ -800,6 +800,7 @@ impl<'a, T: Object> View<'a, T> {
             return false;
         };
         let Some(on) = r.on else {
+            RecArena::unlisted_fence();
             return false;
         };
         let mut out = None;
@@ -821,6 +822,7 @@ impl<'a, T: Object> View<'a, T> {
             return false;
         };
         let Some(on) = r.on else {
+            RecArena::unlisted_fence();
             return false;
         };
         let recs = &self.shared.recs;
