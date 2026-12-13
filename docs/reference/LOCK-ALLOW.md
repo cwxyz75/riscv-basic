@@ -10,7 +10,8 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   (`keep_census`; not the `--neg` and expect-panic boots: kernels built with a mechanism off or to fail, whose census means nothing), so every smoke job that boots user code runs it, the epic gate's and `make epic-bisect`'s included, and it can also be run by hand on a
   census artifact (`scripts/lock_census.py check census.txt`). A (class, path) pair of a covered class with `takes > 0` that the Allowed table does not name
   fails the boot, and the failure names the pair, its takes and the path's entries. The failure is one block per pair: class, path, takes, the `file:function` sites of the class's entry points, the row to add and the rule (a new take goes back to the change that made it). A change that touches kernel locking runs this check on its own boot before its PR is opened (`TESTING.md` rule 4). A census with no `LOCKCENSUS end` line fails too. Takes in the census's
-  `refill` column (exception 1: a per-hart cache's refill or drain) are not checked.
+  `refill` column (exception 1: a per-hart cache's refill or drain) are not checked. **The harness checks with `--strict`** (ODL3, the epic gate's form; by hand:
+  `scripts/lock_census.py check --strict census.txt`): a list with a row labelled `to go:` fails, whatever the census shows.
 - **`scripts/lock_census.py sites`** runs in `make docs-check` (so in the feature gate and in the commit hook): it counts, for each covered class, the call
   sites in `kernel/`, `ksys/`, `klock/` and `kcore/` (tests included) of the entry points in the Sites table, with comments and `fn` definitions left out, and
   **fails unless the count equals the table's**. A higher count is a new take site, which is not allowed (OD326 (3)); a lower one passes only once the PR lowers
@@ -23,17 +24,16 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - A row is added only for a take the code **already made** and a run had not yet reached, with the run and the site in the PR (SCHED-SMP-SPEC (g)). A take the
   change itself made goes back to the change.
 - `Allowed by` is one of `exception 1` to `exception 4` (SCHED-SMP-SPEC (e): 1 a per-hart cache's refill or drain from a shared pool, 2 a background thread's
-  own state, 3 a lock per hardware unit, 4 an administrative call), an OD number, or `to go: <item>` for a take that a planned ticket removes. Every
-  row has one; an empty cell fails the check. The `to go` rows are the work:
-  `VMOSTORE` (`OMM4`), `HEAP`, `PALLOC` (the heap's takes only), `KSTACK` and `ENTROPY` (`MLK4`); `TT` is kept only for the paths that insert or remove a thread's record (`OD315 (8)`, TTB1); `AIA` and
-  `IOMMU` on paths that are not a route change or an I/O domain's own call are `to go: OD326`, as the fix plan names them (LA4's record).
+  own state, 3 a lock per hardware unit, 4 an administrative call) or an OD number. Every row has one; an empty cell fails the check. **No row is `to go:`**
+  (ODL3): the program that removed the takes a ticket was to remove has ended (OD326 (7)), the script still parses the label and `--strict`, which the gate
+  uses, refuses it. `TT` is kept only for the paths that insert or remove a thread's record (`OD315 (8)`, TTB1).
 - The rows' class and path are the census's: a class in upper case, a path as the kernel prints it (`DEBUG_WRITE`, `timer_interrupt`, `SYSCALL_n` for a
-  call number with no name, `path_200` and `path_201` for the kernel test `census_path_survives_a_switch`, which `census_reap_has_its_own_path` uses too).
+  call number with no name, `path_200` and `path_201` for the kernel test `census_path_survives_a_switch`, which `census_reap_has_its_own_path` uses too; no row names them).
 - **`exception 1` on `SLOTGROW` and `SLOTLIST`**: the shared slot list is taken only to refill or drain a hart's cache of slots, to grow the table by a chunk
   (which refills), or by a hart that has no cache yet (boot). The census counts the growth's takes and the boot's in `takes`, not in `refill`, because
   `klock::slotpool` raises the refill flag around the cache's own refill and drain alone, so these rows say what they are rather than hide in the unchecked column.
-- **`OD328` rows** are the takes of the boot path (one hart, before any user code, not a path a program's steady-state work reaches), of the self-tests' own
-  kernel threads (`other_kernel_thread`) and of the kernel test's `path_200` and `path_201`. The old global lock `OBJ0` is deleted, not narrowed (ODL1),
+- **`OD328` rows** are the takes of the boot path (one hart, before any user code, not a path a program's steady-state work reaches) and of the self-tests' own
+  kernel threads (`other_kernel_thread`; the rows of the kernel test's `path_200` and `path_201` went with ODL3: nothing on them takes a lock). The old global lock `OBJ0` is deleted, not narrowed (ODL1),
   and so is its class (ODL2): a census line, a row or a Sites row that names it is refused.
 - **The classes covered**: `COLLECTOR`, `AIA`, `VMOSTORE`, `TT` (one instance per shard of the thread table since TTB1), `KSTACK`, `IOMMU`, `SLOTGROW`, `FRAME`, `HEAP`,
   `PALLOC`, `ENTROPY`, `UART`, `SLOTLIST`. The per-instance classes (`HT`, `THREAD` (per thread, TTB3), `PI` (per thread, TTB2, OD352: a node and a lock in the thread's record, an edge under two of them, ascending), `OBJ`, `PORTQ`, `TIMERQ`, `AS`, `FUTEX`, `VMO`, `RQ`, and `JOB`, one per job record since LGS3, OD342) are in the
@@ -57,7 +57,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **`IOMMU` on `PROCESS_UNMAP`: row removed (ORG1 follow-up).** The take was `cleanup_dead`'s `bury` of a device domain at the tail of the call (`iommu::closed`, 6.3 step 1), booked to the call. Since ODV1 (OD330 (1), #961) the device work is off the call tails and since ORG5 (OD337) the tail's destructions run in `object_cleanup` (`wake.rs`, `destroyed`: `iommu::closed` and `vector_closed` are called there), whose `IOMMU` row is `exception 3, OD337`: the census books those takes to that path, not to the call that ran it, so `PROCESS_UNMAP` has no `IOMMU` take left to allow. A take of `IOMMU` on `PROCESS_UNMAP` is a defect again.
 - **`THREAD_INTERRUPT`, `THREAD_RESUME` and `THREAD_SUSPEND` since TTB3** (OD351): the three calls are hot calls (`kernel/src/user/hot.rs`: `thread_suspend_hot`, `thread_resume_hot`, `thread_interrupt_hot`) and take no `OBJ0`; the full-path versions (`calls.rs`) remain for the fall-back and still take it, so their three rows are relabelled `to go: ORG5` and **not removed**: until ORG5 the slow return, the FP slow save and a killed thread's end still run on whatever call is current and a gate boot with a kill or a pending register write can show them. The Sites row of `OBJ0` fell from 323 to 312: `thread_interrupt`'s and the suspend and resume calls' sections, `quiet_sleep`'s `bkl::lock`, `apply_pending_regs`'s `any_state`, and the `with_state` of `take_interrupt`, `interrupted_now`, `suspended_now` and `suspend_blocks`. `THREAD` is the thread's own lock (`klock::Class::Thread`, instance the thread id): one per thread, so it is in the census's per-instance group. **Since ORG5 (OD337) the work that landed on these calls' paths has paths of its own (the next bullet), but the fall-backs' own takes are not that work, and the three rows came back, `to go: ORG4`** (the obj0-registry epic's hand-started smoke, run 48481987450, every boot with the census: `OBJ0` on `THREAD_RESUME` 1 to 2 takes in about 850 to 2,800 entries, `THREAD_SUSPEND` 2 to 3, `THREAD_INTERRUPT` 1 to 2 where the suite makes the call). **The sites** (found by a boot that printed the stack of each take): the full path a hot call takes when the trap handler's quiet path declines it (`lock_free_syscall`, `kernel/src/arch/riscv64/trap.rs`: the process's attention word moved since the thread's last return, which every suspend and resume of a thread of the same process does, or dirty FP state): `thread_suspend_call`, `thread_resume_call` and `thread_interrupt` in `kernel/src/user/calls.rs`, each one `locked_state`. ORG4 deletes them (its title: the hot calls' fall-backs without `OBJ0`). **`THREAD_YIELD` has no row**: its takes in the same runs (1 to 3 in 16,000 to 387,000 entries, `HT` taken as often) were `settle_handle_table` (`kernel/src/user/lifecycle.rs`) at the tail of the full path, which took `OBJ0` for another thread's unsettled handle-table growth; a call that makes no handle has none to settle, so `trap::syscall` no longer runs it for `thread_yield` or the three thread calls (`THREAD_YIELD` is not a take ORG4 has to remove).
 - **The registry's calls since ORG4** (obj0-registry, OD326 (7)): 18 rows and the 51 `SYSCALL_n` rows of `OBJ0` are gone (`HANDLE_DUPLICATE`, `HANDLE_REPLACE`, `HANDLE_CLOSE`, `OBJECT_SIGNALS`, `TIMER_CREATE`, `TIMER_SET`, `TIMER_CANCEL`, `TIMER_TAKE`, `SOCKET_CREATE`, `SOCKET_SHUTDOWN`, `CHANNEL_CREATE`, `EVENT_CREATE`, `EVENT_SIGNAL`, `PORT_CREATE`, `PORT_BIND`, `PORT_UNBIND`, `PORT_REARM`, `MEMORY_PRESSURE_CREATE`, and the three thread calls' `to go: ORG4` rows): those calls run over a `CallCx` (`kernel/src/user/call.rs`: the registry shared, a section of the call's own, the caller's table by its header) with no `OBJ0`, and the fall-backs of the hot calls take none either. The copying calls (`CHANNEL_WRITE`, `CHANNEL_READ`, `CHANNEL_READ_TXID`, `CHANNEL_CALL`, `SOCKET_WRITE`, `SOCKET_READ`, `PORT_QUEUE`, `PORT_WAIT_MANY`, `DEBUG_WRITE`, `OBJECT_SET_NAME`) keep their row as `to go: OMM2` (their own wait for a page a pager has not supplied or a walk's fence holds), `VMO_CREATE` `to go: OMM3`, `OBJECT_GET_INFO` `to go: OLF1`, `OBJECT_WAIT` `to go: ODV2` (the first wait on a vector's placement, `iommu::first_wait`: that ticket's), `DEBUG_STAT` `to go: ODL1` (the handle check and the selectors that read atomics or the caller's own space take none: 164, 216 to 218, 300, 310 to 318, 320 to 334, 347 to 353, 366, 367), `FUTEX_WAKE` `to go: IPF3`; every other call that still has a section is relabelled with the epic that takes it out. The kernel's own handle table is an `HtCell` (the last instance of `HT`, kept for good through its own share): every writer takes its `HT` (the kernel's ends, the pager's, the exception's, the loader's), the two calls that make an exception room inside an address-space section, `thread_spawn` and `process_start`, hold it from their start (`TableLocks::with_kernel`: the class allows it beside two process tables, `klock::KERNEL_HT_INSTANCE`), the collector's root step reads it under `COLLECTOR` and its `HT` with no `OBJ0` (so the `collector` row is gone), and a kernel thread's wait on an end reads it with no lock. An unassigned call number is refused BAD_SYSCALL at the top of `trap::syscall`, before any context. The Sites row of `OBJ0` fell from 254 to 239, and in ODV2 to 237 (the fault-queue interrupt and a vector's notice reach the objects through a view, `with_objs` is gone).
-- **`FRAME` since MLK1** (OD315 (1)): a frame record is changed by compare-and-swap and a frame operation is a stretch with interrupts off, so no call, fault, wake, switch or interrupt takes `FRAME`: the 68 rows of the calls and tails are gone, and the Sites row went from 41 to 6 (the lock's own `lock` and `try_lock` in `kmem.rs`, boot's `init` and `size_for`, and the audit's `kmem::audit_frames`). **What is kept**: `DEBUG_STAT` (exception 4: the frame ledger's audit, `debug_stat` 230, stops the other harts (`quiesce`) and takes `FRAME` once; the leak oracle (`kmem::free_frames_accounted`) takes none, its terms being under the slot lock and `HEAP`), `idle` (exception 2: the debug build's audit that the idle loop runs when every sixteenth teardown asks, `ledger::debug_audit_if_asked`, `thread.rs`; the gate's boots are debug builds, so the take is real), `collector` (exception 2: a background thread's sweep may end in a frame operation under the audit's wait; ODL3 prunes it if the gate never shows it), and `boot` and `other_kernel_thread` (OD328). A take of `FRAME` on any other path is a defect of MLK1.
+- **`FRAME` since MLK1** (OD315 (1)): a frame record is changed by compare-and-swap and a frame operation is a stretch with interrupts off, so no call, fault, wake, switch or interrupt takes `FRAME`: the 68 rows of the calls and tails are gone, and the Sites row went from 41 to 6 (the lock's own `lock` and `try_lock` in `kmem.rs`, boot's `init` and `size_for`, and the audit's `kmem::audit_frames`). **What is kept**: `DEBUG_STAT` (exception 4: the frame ledger's audit, `debug_stat` 230, stops the other harts (`quiesce`) and takes `FRAME` once; the leak oracle (`kmem::free_frames_accounted`) takes none, its terms being under the slot lock and `HEAP`), `idle` (exception 2: the debug build's audit that the idle loop runs when every sixteenth teardown asks, `ledger::debug_audit_if_asked`, `thread.rs`; the gate's boots are debug builds, so the take is real), `collector` (removed by ODL3: the gate never showed it and the code cannot reach it), and `boot` and `other_kernel_thread` (OD328). A take of `FRAME` on any other path is a defect of MLK1.
 - **`VMOSTORE` since MLK3** (OD315 (4), OD347): the families are in a table read under the epoch, a tag comes from the hart's cache (its refill takes `SLOTLIST`), a pin is an atomic count, and a section's end queues a family for the drain, the notices, the reclaim or the swap sweep by a lock-free push; the 60 rows of calls, faults and tails are gone, and the Sites row went from 22 to 7. **What is kept**: `memory_worker` (exception 2, since OMM4: the drain's and the notices' pops under `STORE`, which were on `call_tail_drain` until then), `reclaim_pass` (exception 2: `calls::reclaim_pass` and `swap_pass` of a thread that met memory pressure (`retry_after_reclaim`, a fault's retry, `swap_make_room`, the swap wait), a path of their own, `census::path::RECLAIM_PASS`, so that other VMOs' work is not charged to the call; its `OBJ0` takes went in OMM4), `idle` and `collector` (exception 2: the idle loop's passes and the collector's sweeps pop the queues), `DEBUG_STAT` (exception 4: the audit and `each_family` are administrative), and `boot` and `other_kernel_thread` (OD328). Since OMM4 a teardown drains nothing on its own path (its VMOs' pages are the memory worker's). A take of `VMOSTORE` on any other path is a defect of MLK3.
 - **`PALLOC` since MLK2** (OD315 (2), OD346): user pages, page-table frames, the I/O page tables' frames and a DMA VMO's frames (the frame database's order-0 path, `kmem::KernelLeaf`) go through the hart's frame cache, so the leaf's lock is taken only to refill or drain it, which is the refill column; the rows of the user-memory calls, faults and tails that took it per frame are gone; the rows that stayed `to go: MLK4` were the heap's takes, which went with MLK4 (the bullet below). **What is kept**: `IODOMAIN_CREATE` (exception 4: a domain's second-stage root is one `alloc_contiguous(4)`, `ksys/src/iodomain.rs`, a driver's DMA setup, owner answer 8), `DEBUG_STAT` (exception 4: `debug_stat` is administrative, OD330 (2)), `idle` and `collector` (exception 2: the idle loop's passes, trims and debug audit, and the collector's sweep; ODL3 prunes either if the gate never shows it), and `boot` and `other_kernel_thread` (OD328). A LARGE VMO's 2 MiB block (`kmem::KernelLeaf::alloc_contiguous` of 512 frames, bracketed by `census::refill_begin` and `refill_end`) is a batch under exception 1 (SCHED-SMP-SPEC (k)), so `VMO_CREATE` keeps no row. A heap run above order 4 and the class-N floor's settings (`kmem::run_take`, `run_give`, `set_heap_drawn`) are the heap's (`MLK4`): the kernel allocations over 2 KiB that ran under `HEAP` on a path take `PALLOC` on the same path, so every call, fault and tail path with a `HEAP` row has a `PALLOC` row `to go: MLK4`, put back by the red smoke of run 48254978816 (MLK2 had removed them with the per-frame rows, and the heap's runs were not yet gone). MLK4 removed them with the `HEAP` rows (the heap's runs of orders 0 to 4 come from the hart's cache, and a run above order 4 is a batch of one in the refill column). While frames are tight (T255) the frames go straight to or from the leaf, the cache emptied first: the cache's refill at its smallest, a batch of one, so those takes are in the refill column (exception 1; `kmem::SharedFrames`, as the heap's runs and the slots' are), and not tight frames alone make a take on a call's own path (smoke run 48283487358 showed 36,866 takes on `SWAP_DONE` and 37,258 on `VMO_WRITE` in the swap tests, which run with frames tight, on paths whose `PALLOC` rows MLK4 had removed). A hart that halts for a long idle gives its frame cache back only while frames are tight, as it does its runs and slots (it gave it back every time, so a child thread running on a sleeping hart took `PALLOC` twice: smoke run 48283487358, `large_messages_and_spawns_take_pools_only_per_batch`, 332 to 397 takes over 500 threads).
 - **`HEAP` on `device_interrupt` and `timer_interrupt`**: the trap's tail runs `heap::service` (`trap.rs`: `external_trap`, `ipi_trap`, the timer's kernel-code branch), which calls `heap::rebalance_headroom` (`kernel/src/heap.rs`) when the headroom wants it: it took `JOBS` once (`kmem::jobs`; the class is gone since LGS3, OD342) and `HEAP` twice (`at_jobs` inside it and `with_heaps`). Run 47968164690 saw it on `device_interrupt` (`JOBS` 1, `HEAP` 2); `timer_interrupt` is the same call. Since LGS2 (OD341) the rebalance takes neither (the account and the commit are the machine's atomics; only `PALLOC`, for the leaf's floor). The `HEAP` rows went with `MLK4`.
@@ -125,6 +125,18 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   ODL2 removed the class from `klock::Class` and the lock's file (the order checker is `kernel/src/lockcheck.rs`): the bullets above are the record of how the
   rows went, and `OBJ0` in them names a class that no longer exists.
 
+- **The audit of ODL3** (obj0-delete, the last of the program): eleven rows that no gate run ever showed outside refills, and that the code cannot reach, are
+  removed. The runs: the epic gates 48936303288 (obj0-memory), 49069244398 (obj0-lifecycle) and 49127563301 (ipc-fast), main's push run 49132408055 and this
+  epic's smoke 49144755154 (red: some boots ended early, so it shows only what a row may be seen by). `VMOSTORE`, `FRAME`, `HEAP`, `PALLOC`, `KSTACK` on
+  `collector`: the collector's thread takes none of these outside a heap or stack-cache refill (`STORE` is the memory worker's, the passes', the audits';
+  `FRAMES` is `init`'s and the audit's; a run or a slab of the heap is a batch in the refill column). `TT` on `path_200` and `path_201`: the census tests'
+  tagged threads sleep and yield and never insert or remove a record (TTB1 made the lookups lock-free). `IOMMU` on `DEBUG_STAT` and `IODOMAIN_FAULT_READ`:
+  every selector reads the shared counters and `iodomain_fault_read` one `IODOM` (ODV4). `ENTROPY` on `boot` and `other_kernel_thread`: `entropy::init` runs
+  before the census starts, and `pool_key`, the only other take, is in the refill column. **Kept though not shown**: `VMOSTORE`, `FRAME`, `HEAP` and `PALLOC` on
+  `other_kernel_thread` (the auditor thread of `the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program`, added after the last of those runs, reads
+  the books under all of them), `UART` on `other_kernel_thread` (the pause report, when a host stall covers a probe's window: run 48346991268) and the creating
+  calls' `SLOTGROW`, `SLOTLIST` and `COLLECTOR` rows (by design, OD328).
+
 ## Allowed takes
 
 | Class | Path | Allowed by |
@@ -149,7 +161,6 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | AIA | `route_work` | exception 3 |
 | VMOSTORE | `DEBUG_STAT` | exception 4 |
 | VMOSTORE | `boot` | OD328 |
-| VMOSTORE | `collector` | exception 2 |
 | VMOSTORE | `idle` | exception 2 |
 | VMOSTORE | `memory_worker` | exception 2 |
 | VMOSTORE | `other_kernel_thread` | OD328 |
@@ -159,20 +170,15 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | TT | `THREAD_SPAWN` | OD315 |
 | TT | `boot` | OD315 |
 | TT | `other_kernel_thread` | OD315 |
-| TT | `path_200` | OD315 |
-| TT | `path_201` | OD315 |
 | TT | `switch_reap` | OD315 |
 | KSTACK | `DEBUG_STAT` | exception 4 |
 | KSTACK | `boot` | OD328 |
-| KSTACK | `collector` | exception 2 |
 | KSTACK | `idle` | exception 2 |
 | KSTACK | `other_kernel_thread` | OD328 |
-| IOMMU | `DEBUG_STAT` | exception 4 |
 | IOMMU | `HART_SET_ONLINE` | exception 4 |
 | IOMMU | `INTERRUPT_DELIVER_HERE` | exception 4 |
 | IOMMU | `IODOMAIN_CREATE` | exception 3 |
 | IOMMU | `IODOMAIN_DESTROY` | exception 3 |
-| IOMMU | `IODOMAIN_FAULT_READ` | exception 3 |
 | IOMMU | `IODOMAIN_GRANT_VECTOR` | exception 3 |
 | IOMMU | `IODOMAIN_MAP` | exception 3 |
 | IOMMU | `IODOMAIN_UNMAP` | exception 3 |
@@ -201,22 +207,17 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | SLOTGROW | `boot` | exception 1 |
 | FRAME | `DEBUG_STAT` | exception 4 |
 | FRAME | `boot` | OD328 |
-| FRAME | `collector` | exception 2 |
 | FRAME | `idle` | exception 2 |
 | FRAME | `other_kernel_thread` | OD328 |
 | HEAP | `DEBUG_STAT` | exception 4 |
 | HEAP | `boot` | OD328 |
-| HEAP | `collector` | exception 2 |
 | HEAP | `idle` | exception 2 |
 | HEAP | `other_kernel_thread` | OD328 |
 | PALLOC | `DEBUG_STAT` | exception 4 |
 | PALLOC | `IODOMAIN_CREATE` | exception 4 |
 | PALLOC | `boot` | OD328 |
-| PALLOC | `collector` | exception 2 |
 | PALLOC | `idle` | exception 2 |
 | PALLOC | `other_kernel_thread` | OD328 |
-| ENTROPY | `boot` | OD328 |
-| ENTROPY | `other_kernel_thread` | OD328 |
 | UART | `DEBUG_STAT` | exception 3 |
 | UART | `DEBUG_WRITE` | exception 3 |
 | UART | `boot` | exception 3 |

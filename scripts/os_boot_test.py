@@ -1801,6 +1801,11 @@ def main() -> int:
             for l in text.split("\n"):
                 if l.startswith(os.environ["OS_SHOW"]):
                     print(l)
+        # (ODL3: the pair scaling figures of the suite's `benchmarks_run_and_report` in the job's log, so the epic gate's numbers can be recorded in
+        # `bench/scaling.tsv`; printed, never judged)
+        for name, value, unit in LAST_BENCH:
+            if name.startswith("pair_scaling_"):
+                print(f"scaling: smp{os.environ.get('OS_SMP', '1')} {name} {value} {unit}")
         if os.environ.get("OS_BENCH") and not found:
             bench_label = f"smp{os.environ.get('OS_SMP', '1')}"
             with open(os.environ["OS_BENCH"], "a") as f:
