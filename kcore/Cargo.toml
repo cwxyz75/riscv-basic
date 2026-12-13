@@ -244,6 +244,10 @@ fault-donate-check-first = []
 fault-donate-pair-unordered = []
 # IPF1: the lend of a call without the check of the caller's call record under its node lock (`donate_concurrency`'s lend against the call's end must fail).
 fault-donate-no-callcheck = []
+# IPF1: a one-section read's lent message (`hot_calls`'s cases must fail each): a write that does not keep its place in the queue, and a read that does
+# not look and says PEER_CLOSED while it is out.
+fault-lent-no-room = []
+fault-lent-peer-closed = []
 
 # ORG1's negative controls. `dying_list_concurrency` (shuttle) must fail with `fault-dying-shared`: the registry keeps **one** list of destructions all calls share, a
 # section's end leaves what it holds there and the next section puts its own copy back over it (a take-out and a put-back: a reference another call pushed

@@ -5840,26 +5840,37 @@ fn echo_call(ch: u64, n: u32) -> Outcome {
     Ok(())
 }
 
-/// The server of `channel_call_takes_two_sections` (IPF1): on the channel end in [`ACT_B`], each request is echoed by `channel_reply_wait`, so the server
-/// is blocked in that call, on a port bound to its end, while the client calls. Ends when the client's end closes.
+/// The server of `channel_call_takes_two_sections` (IPF1): on the channel end in [`ACT_B`], each request is echoed by `channel_reply_wait`, its handle
+/// (if it has one) with it, so the server is blocked in that call, on a port bound to its end, while the client calls. Ends when the client's end
+/// closes.
 extern "C" fn reply_wait_server(_: usize) -> ! {
     let b = ACT_B.load(Ordering::SeqCst);
     let port = sys::port_create().a1 as u64;
     sys::port_bind(port, b, sig::READABLE | sig::PEER_CLOSED, 1);
     let mut packets = [rt::PortPacket::default(); 4];
     let mut request = [0u8; 8];
+    let mut handle = [0u64; 1];
+    let mut handles = 0;
     let mut reply = false;
     loop {
         let r = if reply {
-            sys::channel_reply_wait(b, &request, &[], port, &mut packets, u64::MAX)
+            sys::channel_reply_wait(
+                b,
+                &request,
+                &handle[..handles],
+                port,
+                &mut packets,
+                u64::MAX,
+            )
         } else {
             sys::port_wait_many(port, &mut packets, u64::MAX)
         };
         if r.status != 0 {
             break;
         }
-        let read = sys::channel_read(b, request.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        let read = sys::channel_read(b, request.as_mut_ptr(), 8, handle.as_mut_ptr(), 1);
         reply = read.status == 0;
+        handles = read.a2;
         if !reply && st(read) != Some(S::ShouldWait) {
             break;
         }
@@ -5868,12 +5879,41 @@ extern "C" fn reply_wait_server(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// [`echo_call`] carrying handle `h`, which the server sends back: the handle that came with the reply.
+fn echo_handle_call(ch: u64, n: u32, h: u64) -> Result<u64, Detail> {
+    let mut req = [0u8; 8];
+    req[..4].copy_from_slice(&(n | 1).to_le_bytes());
+    let mut reply = [0u8; 8];
+    let send = [h];
+    let mut got = [0u64; 1];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: send.as_ptr() as u64,
+        req_nbytes: 8,
+        req_nhandles: 1,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 5000,
+    };
+    let r = sys::channel_call(ch, &args);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 8, 1),
+        "a call with a handle (status, nbytes, nhandles)"
+    );
+    ensure!(reply == req, "the reply is the echo");
+    Ok(got[0])
+}
+
 /// IPF1 (acceptance; OD326 (5)): a `channel_call` whose server is blocked in `channel_reply_wait` takes its channel's `OBJ` in **two sections** (the
 /// request queued and the wait registered; the reply taken), each the locks of the two ends, so at most four takes a call on its census path, and
 /// `PORTQ` at most once (the server's binding, in the first); and no class with one instance, with `census_noise()` running beside the calls (the
 /// least of up to 64 windows of 25 calls: the noise makes `channel_call`s of its own and marks this process now and then, so the windows are short and
-/// some meet neither). The positive control: at least the two takes of the send. Before IPF1 the hot call took six. Skipped, with a line, on a kernel
-/// whose census is off.
+/// some meet neither). The positive control: at least the two takes of the send. Before IPF1 the hot call took six. A call whose request and reply
+/// carry a handle keeps the two sections of the pair; its path takes one `OBJ` more, the sent object's own (`handle_gone` looks for waits made through
+/// the handle that left the table, as for any `channel_write`), so at most five a call. Skipped, with a line, on a kernel whose census is off.
 fn channel_call_takes_two_sections() -> Outcome {
     const CALLS: u32 = 25;
     const WINDOWS: u32 = 64;
@@ -5907,6 +5947,8 @@ fn channel_call_takes_two_sections() -> Outcome {
     }
     let single = || SINGLE.iter().map(|&c| census_takes(path, c)).sum::<u64>();
     let (mut obj, mut portq, mut one) = (u64::MAX, u64::MAX, u64::MAX);
+    let mut carrying = u64::MAX;
+    let mut h = event()?;
     let r = (|| -> Outcome {
         let noise = census_noise()?;
         for _ in 0..WINDOWS {
@@ -5922,25 +5964,36 @@ fn channel_call_takes_two_sections() -> Outcome {
             portq = portq.min(census_takes(path, lock_class::PORTQ).wrapping_sub(before.1));
             one = one.min(single().wrapping_sub(before.2));
         }
+        // (from the first of these on, the ends have carried a handle: their reads take the reader's table as well)
+        for _ in 0..WINDOWS {
+            let before = census_takes(path, lock_class::OBJ);
+            for n in 0..CALLS {
+                h = echo_handle_call(a, n, h)?;
+            }
+            carrying = carrying.min(census_takes(path, lock_class::OBJ).wrapping_sub(before));
+        }
         noise.finished()?;
         Ok(())
     })();
+    sys::handle_close(h);
     sys::handle_close(a);
     let ended = sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 20_000);
     sys::handle_close(server);
     sys::handle_close(b);
     r?;
     ensure_eq!(ended.status, 0, "the server ended when its client left");
-    println!("channel_call_takes_two_sections: {CALLS} calls: {obj} takes of OBJ, {portq} of PORTQ, {one} of the classes with one instance");
+    println!("channel_call_takes_two_sections: {CALLS} calls: {obj} takes of OBJ ({carrying} with a handle), {portq} of PORTQ, {one} of the classes with one instance");
     let calls = u64::from(CALLS);
-    ensure!(
-        obj <= 4 * calls + calls / 5,
-        "{obj} takes of OBJ for {calls} calls: more than two sections of the pair a call"
-    );
-    ensure!(
-        obj >= 2 * calls,
-        "{obj} takes of OBJ for {calls} calls: fewer than the request's own, the census does not count the path"
-    );
+    for (obj, a_call, what) in [(obj, 4, "calls"), (carrying, 5, "calls with a handle")] {
+        ensure!(
+            obj <= a_call * calls + calls / 5,
+            "{obj} takes of OBJ for {calls} {what}: more than two sections of the pair a call"
+        );
+        ensure!(
+            obj >= 2 * calls,
+            "{obj} takes of OBJ for {calls} {what}: fewer than the request's own, the census does not count the path"
+        );
+    }
     ensure!(portq <= calls, "{portq} takes of PORTQ for {calls} calls");
     ensure_eq!(one, 0, "takes of the classes with one instance");
     Ok(())
@@ -6082,6 +6135,204 @@ fn reply_and_wait_write_errors_come_before_the_wait() -> Outcome {
     sys::handle_close(port);
     sys::handle_close(client);
     sys::handle_close(server);
+    Ok(())
+}
+
+/// IPF1: the write's limits are answered before the wait (`a2` 0), and a packet buffer too small for what is queued after the send (`a2` 1).
+fn reply_and_wait_write_limits() -> Outcome {
+    let (client, server) = channel()?;
+    let port = port_on(server)?;
+    let mut packets = [rt::PortPacket::default(); 4];
+    let big = alloc::vec![0u8; 65537];
+    let r = sys::channel_reply_wait(server, &big, &[], port, &mut packets, 0);
+    ensure_eq!((st(r), r.a2), (Some(S::TooBig), 0), "an oversized message");
+    let mut queued = 0;
+    while sys::channel_write(server, b"full".as_ptr(), 4, core::ptr::null(), 0).status == 0 {
+        queued += 1;
+        ensure!(queued <= 128, "no end to the queue");
+    }
+    let r = sys::channel_reply_wait(server, b"more", &[], port, &mut packets, 0);
+    ensure_eq!((st(r), r.a2), (Some(S::ShouldWait), 0), "a full queue");
+    for _ in 0..queued {
+        reads(client, b"full", "a queued message")?;
+    }
+    // (a user packet, and a record of 16 bytes: no room for its payload)
+    ok(sys::port_queue(port, 9, [1, 2, 3, 4]), "port_queue")?;
+    use rt::abi::reply_wait as w;
+    let mut small = [0u8; 16];
+    let mut record = [0u64; w::WORDS];
+    record[w::CHANNEL] = server;
+    record[w::BYTES] = b"sent".as_ptr() as u64;
+    record[w::NBYTES] = 4;
+    record[w::PORT] = port;
+    record[w::BUFFER] = small.as_mut_ptr() as u64;
+    record[w::CAPACITY] = 1;
+    record[w::RECORD_SIZE] = 16;
+    let r = rt::syscall(
+        rt::abi::syscall::CHANNEL_REPLY_WAIT,
+        [record.as_ptr() as usize, w::BYTES_V1, 0, 0, 0, 0],
+    );
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::BufferTooSmall), 1),
+        "a record too short for the packet: the message was sent"
+    );
+    reads(client, b"sent", "sent before the port was looked at")?;
+    sys::handle_close(port);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    // (the receiving end's job has one byte of queued messages)
+    let (root, j) = ipc_limited_job(1)?;
+    let r = ok(sys::channel_create_in(j), "a channel in the job")?;
+    let (c, d) = (r.a1 as u64, r.a2 as u64);
+    let port = port_on(c)?;
+    let r = sys::channel_reply_wait(c, b"over", &[], port, &mut packets, 0);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::Quota), 0),
+        "the job's IPC-byte limit"
+    );
+    for h in [port, c, d, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The server of `a_failed_copy_of_a_reply_puts_it_back_with_its_handles`: on the channel end in [`ACT_B`], each request's transaction id is answered
+/// with the event in [`INTR_H`] duplicated.
+extern "C" fn handle_reply_server(_: usize) -> ! {
+    let b = ACT_B.load(Ordering::SeqCst);
+    let event = INTR_H.load(Ordering::SeqCst);
+    let mut request = [0u8; 8];
+    loop {
+        sys::object_wait(b, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let read = sys::channel_read(b, request.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        if read.status != 0 {
+            break;
+        }
+        let h = [sys::handle_duplicate(event, Rights::SAME.0).a1 as u64];
+        sys::channel_write(b, request.as_ptr(), read.a1, h.as_ptr(), 1);
+    }
+    sys::thread_exit(0)
+}
+
+/// IPF1 (acceptance): a read takes nothing until its copy has succeeded, also when the message was taken whole with its handles. A `channel_call`
+/// whose reply buffer for the bytes or for the handles is not writable answers INVALID_ARGS, and the reply is still there, with its handle; the same
+/// for a server's `channel_read` of a call request.
+fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
+    let (client, server) = channel()?;
+    let e = event()?;
+    ACT_B.store(server, Ordering::SeqCst);
+    INTR_H.store(e, Ordering::SeqCst);
+    let t = new_thread(handle_reply_server, 0)?;
+    let req = 7u32.to_le_bytes();
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    let args = |rep: u64, handles: u64| CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: rep,
+        rep_handles: handles,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 5000,
+    };
+    let good = (reply.as_mut_ptr() as u64, got.as_mut_ptr() as u64);
+    // (bad bytes, then bad handle numbers with good bytes; with and without a handle buffer to fill)
+    for (bytes, handles) in [(0x10, good.1), (good.0, 0x10)] {
+        let r = sys::channel_call(client, &args(bytes, handles));
+        ensure_eq!(
+            st(r),
+            Some(S::InvalidArgs),
+            "a reply buffer that is not there"
+        );
+        let mut buf = [0u8; 8];
+        let mut h = [0u64; 1];
+        let r = sys::channel_read_txid(client, 7, buf.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
+        ensure_eq!(
+            (r.status, r.a1, r.a2),
+            (0, 4, 1),
+            "the reply survived the refused call, with its handle"
+        );
+        ensure_eq!(
+            st(sys::event_signal(h[0], 0, 1 << 24)),
+            Some(S::Ok),
+            "the handle is the event"
+        );
+        ensure_eq!(st(sys::handle_close(h[0])), Some(S::Ok), "and closes");
+    }
+    sys::handle_close(client);
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the server ended"
+    );
+    sys::handle_close(t);
+    sys::handle_close(server);
+    // (a request with a handle, read by its server with a bad buffer: the caller waits on a thread of its own)
+    extern "C" fn calls_with_a_handle(_: usize) -> ! {
+        let client = ACT_B.load(Ordering::SeqCst);
+        let send = [INTR_H.load(Ordering::SeqCst)];
+        let req = 9u32.to_le_bytes();
+        let mut reply = [0u8; 8];
+        let args = CallArgs {
+            req_bytes: req.as_ptr() as u64,
+            req_handles: send.as_ptr() as u64,
+            req_nbytes: 4,
+            req_nhandles: 1,
+            rep_bytes: reply.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: 8,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 5000,
+        };
+        let r = sys::channel_call(client, &args);
+        INTR_R1.store(r.status as u32, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    let (client, server) = channel()?;
+    ACT_B.store(client, Ordering::SeqCst);
+    let t = new_thread(calls_with_a_handle, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 8];
+    let mut h = [0u64; 1];
+    for (bytes, handles) in [
+        (0x10 as *mut u8, h.as_mut_ptr()),
+        (buf.as_mut_ptr(), 0x10 as *mut u64),
+    ] {
+        let r = sys::channel_read(server, bytes, 8, handles, 1);
+        ensure_eq!(
+            st(r),
+            Some(S::InvalidArgs),
+            "a read buffer that is not there"
+        );
+    }
+    let r = sys::channel_read(server, buf.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 4, 1),
+        "the request survived both, with its handle"
+    );
+    ensure_eq!(
+        st(sys::event_signal(h[0], 0, 1 << 24)),
+        Some(S::Ok),
+        "the handle is the event"
+    );
+    ok(
+        sys::channel_write(server, buf.as_ptr(), 4, core::ptr::null(), 0),
+        "the reply",
+    )?;
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the caller ended"
+    );
+    ensure_eq!(INTR_R1.load(Ordering::SeqCst), 0, "its call succeeded");
+    for x in [t, h[0], client, server] {
+        sys::handle_close(x);
+    }
     Ok(())
 }
 
@@ -24882,6 +25133,7 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
     let scale = (sys::debug_stat(121) as usize / (2 << 20)).max(1);
     let mut chans = vec![0u64; 40 * scale];
     let mut nch = 0;
+    let mut full = None;
     'outer: for pair in 0..20 * scale {
         if scale > 1 && pair % 8 == 0 {
             // (with a big RAM the budget is big and this takes minutes: the boot test judges progress by output)
@@ -24905,6 +25157,7 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
                 let w = sys::channel_write(side, core::ptr::null(), 0, hs.as_ptr(), 64);
                 if w.status != 0 {
                     refused = st(w);
+                    full = Some((side, hs));
                     break 'outer;
                 }
                 sent += 1;
@@ -24922,6 +25175,22 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
         (sent as usize) < 4000 * scale,
         "{sent} messages of 64 handles were accepted"
     );
+    // (the same write from `channel_reply_wait` is refused the same way, with nothing sent and nothing waited for)
+    if let Some((side, hs)) = full {
+        let port = port()?;
+        let mut packets = [rt::PortPacket::default(); 1];
+        let r = sys::channel_reply_wait(side, &[], &hs, port, &mut packets, 0);
+        ensure!(
+            matches!(
+                st(r),
+                Some(S::NoMemory) | Some(S::Quota) | Some(S::ShouldWait)
+            ) && r.a2 == 0,
+            "channel_reply_wait at the budget: {:?}, sent {}",
+            st(r),
+            r.a2
+        );
+        sys::handle_close(port);
+    }
     for &c in &chans[..nch] {
         sys::handle_close(c);
     }
@@ -52149,6 +52418,11 @@ pub fn app_main() -> i32 {
         (
             "reply_and_wait_write_errors_come_before_the_wait",
             reply_and_wait_write_errors_come_before_the_wait,
+        ),
+        ("reply_and_wait_write_limits", reply_and_wait_write_limits),
+        (
+            "a_failed_copy_of_a_reply_puts_it_back_with_its_handles",
+            a_failed_copy_of_a_reply_puts_it_back_with_its_handles,
         ),
         (
             "reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent",

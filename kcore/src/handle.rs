@@ -33,6 +33,10 @@ pub(crate) const GENERATIONS: u64 = 1 << (64 - SLOT_BITS);
 /// The most handles a table can name.
 pub const MAX_SLOTS: usize = SLOT_MASK as usize;
 
+/// The bit of a slot's generation word that marks a **hidden** entry ([`HandleTable::insert_hidden`], IPF1): no handle value has it (a generation is 40
+/// bits), so no lookup, close, duplicate or transfer of any value finds the slot, whoever asks.
+const HIDDEN: u64 = 1 << 63;
+
 struct Slot {
     gen: u64,
     entry: Option<Entry>,
@@ -323,8 +327,21 @@ impl HandleTable {
     /// Add a handle that takes over the caller's reference to `obj`. The registry is a parameter so that the sweep's write barrier cannot be
     /// forgotten (MM10): while a sweep runs, a new handle shades its object, or a handle moved out of a queued message could hide the
     /// object from the marker.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: s is a free slot index or the new last slot; live is at most the table's limit
     pub fn insert<B: Barrier + ?Sized>(
+        &mut self,
+        reg: &mut B,
+        obj: ObjId,
+        rights: Rights,
+    ) -> Result<Handle, Status> {
+        let h = self.insert_unpublished(reg, obj, rights)?;
+        let gen = h.0 >> SLOT_BITS;
+        self.publish_set(Self::slot_of(h), gen, Entry { obj, rights });
+        Ok(h)
+    }
+
+    /// [`insert`](Self::insert) without the readers' cell.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: s is a free slot index or the new last slot; live is at most the table's limit
+    fn insert_unpublished<B: Barrier + ?Sized>(
         &mut self,
         reg: &mut B,
         obj: ObjId,
@@ -367,9 +384,63 @@ impl HandleTable {
             }
         };
         self.live += 1;
-        let gen = self.slots[slot].gen;
-        self.publish_set(slot, gen, Entry { obj, rights });
-        Ok(Self::encode(slot, gen))
+        Ok(Self::encode(slot, self.slots[slot].gen))
+    }
+
+    /// [`insert`](Self::insert) of a handle that **nothing can name until [`publish`](Self::publish)**: the entry holds its reference and is a root of
+    /// the collector's scan like any other (`objects`), and it counts against the limit, but no value finds it (`get`, `close`, `duplicate`, a transfer
+    /// and the readers' cells answer as for a free slot), a clone does not copy it, and only [`take_hidden`](Self::take_hidden) gives it back. A read
+    /// that has a message's handles to hand over while it copies the message's bytes with no lock (IPF1, OD326 (5)) puts them in so: a failed copy puts
+    /// the message back with every one of them, whatever other threads of the process did meanwhile. The value returned is the one `publish` makes live.
+    pub fn insert_hidden<B: Barrier + ?Sized>(
+        &mut self,
+        reg: &mut B,
+        obj: ObjId,
+        rights: Rights,
+    ) -> Result<Handle, Status> {
+        let h = self.insert_unpublished(reg, obj, rights)?;
+        if let Some(s) = self.slots.get_mut(Self::slot_of(h)) {
+            s.gen |= HIDDEN;
+        }
+        Ok(h)
+    }
+
+    /// Make a hidden handle live: its value now names it (the readers' cell included).
+    pub fn publish(&mut self, h: Handle) {
+        let slot = Self::slot_of(h);
+        let Some(s) = self.slots.get_mut(slot) else {
+            return;
+        };
+        if s.gen != (h.0 >> SLOT_BITS) | HIDDEN {
+            debug_assert!(false, "a hidden handle");
+            return;
+        }
+        s.gen &= !HIDDEN;
+        let (gen, entry) = (s.gen, s.entry);
+        if let Some(e) = entry {
+            self.publish_set(slot, gen, e);
+        }
+    }
+
+    /// Undo an [`insert_hidden`](Self::insert_hidden): the slot is freed (its generation moves on: the value was written for the caller and must never
+    /// name anything) and the reference moves back to the caller. The object is shaded as it leaves (SW1's deletion barrier). Nothing was registered
+    /// through a handle nothing could name, so no `handle_gone`.
+    pub fn take_hidden<B: Barrier + ?Sized>(&mut self, reg: &mut B, h: Handle) -> Option<Entry> {
+        let slot = Self::slot_of(h);
+        let s = self.slots.get_mut(slot)?;
+        if s.gen != (h.0 >> SLOT_BITS) | HIDDEN || s.entry.is_none() {
+            debug_assert!(false, "a hidden handle");
+            return None;
+        }
+        s.gen &= !HIDDEN;
+        let entry = self.remove(slot);
+        reg.shade(entry.obj);
+        Some(entry)
+    }
+
+    /// The slot a handle value of this table's making names.
+    fn slot_of(h: Handle) -> usize {
+        ((h.0 & SLOT_MASK) as usize).saturating_sub(1)
     }
 
     /// The cell of `slot` holds `entry` at `gen` (the readers' copy, OSP3).
@@ -498,14 +569,15 @@ impl HandleTable {
             .map_err(|_| Status::NoMemory)?;
         let mut copied = 0usize;
         for s in self.slots.iter() {
-            let keep = s
-                .entry
-                .filter(|e| e.rights.contains(Rights::DUPLICATE) && Some(e.obj) != skip);
+            // (a hidden entry is not a handle yet: it is not copied, and its value is spent in the clone as a handle left behind is)
+            let keep = s.entry.filter(|e| {
+                s.gen & HIDDEN == 0 && e.rights.contains(Rights::DUPLICATE) && Some(e.obj) != skip
+            });
             copied = copied.saturating_add(usize::from(keep.is_some()));
             slots.push(Slot {
                 // (a handle that stays behind: its value is spent in the clone, as if it had been closed there)
                 gen: if s.entry.is_some() && keep.is_none() {
-                    s.gen.saturating_add(1).min(GENERATIONS)
+                    (s.gen & !HIDDEN).saturating_add(1).min(GENERATIONS)
                 } else {
                     s.gen
                 },
@@ -525,7 +597,10 @@ impl HandleTable {
             .try_reserve(extra)
             .map_err(|_| Status::NoMemory)?;
         for i in 0..len {
-            let mine = self.slots.get(i).map_or(self.first_gen, |s| s.gen);
+            let mine = self
+                .slots
+                .get(i)
+                .map_or(self.first_gen, |s| s.gen & !HIDDEN);
             if i >= plan.slots.len() {
                 plan.slots.push(Slot {
                     gen: mine,
@@ -805,7 +880,7 @@ impl HandleTable {
         self.slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.entry.is_some())
+            .filter(|(_, s)| s.entry.is_some() && s.gen & HIDDEN == 0)
             .map(|(i, s)| Self::encode(i, s.gen))
     }
 
@@ -837,6 +912,7 @@ impl HandleTable {
             self.drain_next += 1;
             looked += 1;
             if self.slots[slot].entry.is_some() {
+                self.slots[slot].gen &= !HIDDEN;
                 let gone = Self::encode(slot, self.slots[slot].gen);
                 let entry = self.remove(slot);
                 reg.handle_gone(entry.obj, self.id, gone.0);
@@ -903,6 +979,43 @@ mod tests {
         let live_before = reg.live();
         let _ = t.duplicate(&mut reg, h, Rights::SAME);
         assert_eq!(reg.live(), live_before, "no object leaked");
+        t.drain(&mut reg);
+    }
+
+    /// IPF1: a hidden handle has a value that names nothing until it is published; it is in the collector's roots and counts against the table; a
+    /// clone does not copy it; taken back, its value is spent.
+    #[test]
+    fn a_hidden_handle_names_nothing_until_it_is_published() {
+        let mut own_reg = crate::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
+        let mut t = HandleTable::new(64);
+        let e = event_create(&mut reg, &mut t).unwrap();
+        let obj = t.get(e).unwrap().obj;
+        let h = t.insert_hidden(&mut reg, obj, Rights::EVENT).unwrap();
+        assert_eq!(t.get(h), Err(Status::BadHandle));
+        assert_eq!(t.close(&mut reg, h), Err(Status::BadHandle));
+        assert_eq!(
+            t.duplicate(&mut reg, h, Rights::SAME),
+            Err(Status::BadHandle)
+        );
+        assert_eq!(t.len(), 2, "it counts");
+        assert_eq!(t.objects().count(), 2, "it is a root");
+        assert!(t.handle_values().eq([e]), "it is not a handle yet");
+        t.publish(h);
+        assert_eq!(t.get(h).unwrap().obj, obj);
+        let gone = t.insert_hidden(&mut reg, obj, Rights::EVENT).unwrap();
+        assert_eq!(t.take_hidden(&mut reg, gone).unwrap().obj, obj);
+        assert_eq!((t.len(), t.get(gone)), (2, Err(Status::BadHandle)));
+        let next = t.insert(&mut reg, obj, Rights::EVENT).unwrap();
+        assert_ne!(next, gone, "the value is spent");
+        // (a clone does not copy a hidden handle, and its value is spent there; a drain gives its reference back)
+        let held = t.insert_hidden(&mut reg, obj, Rights::EVENT).unwrap();
+        let plan = t.clone_plan(None).unwrap();
+        assert_eq!(plan.copied(), 3);
+        let mut dst = HandleTable::new(64);
+        dst.install_clone(&mut reg, plan, |_| Ok(())).unwrap();
+        assert_eq!(dst.get(held), Err(Status::BadHandle));
+        dst.drain(&mut reg);
         t.drain(&mut reg);
     }
 }
