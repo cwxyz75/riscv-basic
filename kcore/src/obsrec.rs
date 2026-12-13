@@ -24,10 +24,11 @@ mod latch {
     #[cfg(loom)]
     pub use loom::sync::atomic::{fence, AtomicBool as Flag, AtomicU32 as Word, Ordering};
 
-    /// The store of `on`: what the writer of a matched word unlinks with.
+    /// The ordering of every store of `on`; the one that matters is the unlink's, after the writer of a matched word.
     #[cfg(not(feature = "fault-latch-on-relaxed"))]
     pub const UNLINKED: Ordering = Ordering::Release;
     /// Negative control (`fault-latch-on-relaxed`): the unlink publishes nothing, so a look that reads it may still read the word of before the match.
+    /// (The registration's store is relaxed with it, which the model does not see: it is made before the threads start.)
     #[cfg(feature = "fault-latch-on-relaxed")]
     pub const UNLINKED: Ordering = Ordering::Relaxed;
 }
