@@ -221,6 +221,10 @@ its three host controls at the end of `models (futex, requeue)` (`make os-models
 runners vary by a third and more). Nothing dropped, no job added or renamed; `make os-models` is the union as before (`make os-models-shuttle` alone no
 longer runs that block).
 
+`models (loom, observers)` was cancelled at its 10 minutes on PR 1047 (run 49111980593; `observer_concurrency` alone took 325 s, 203 s on the run
+before). OSP3's shuttle block (`hview_concurrency` and its two controls, about 80 s), unchanged, now runs at the end of `models (loom, waits)`
+(`make os-models-loom-waits`, which ran 323 to 393 s: expected about 450 s).
+
 **The one exception: the tool-build job** (2026-11-26). CI's QEMU is built from its release tarball and cached (`TEST-TOOLS.md`,
 "CI's QEMU"), because the distribution's QEMU is too old for the IOMMU. The `qemu` job of `ci.yml` looks the cache entry up and, only
 when it is missing, builds it before the boots start. Its timeout is 20 minutes, not 7: a cold build does not fit the gate's budget,
