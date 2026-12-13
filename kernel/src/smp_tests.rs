@@ -1852,8 +1852,7 @@ fn teardown_with_threads_on_other_harts() -> Result<(), String> {
     Ok(())
 }
 
-/// L13 (and L12b of SCHED-SMP-SPEC): a hart running a user thread that does nothing but spin takes no periodic timer interrupt,
-/// and no thread's state goes the slow way meanwhile (`no_timer_ticks_for`).
+/// L13 (and L12b of SCHED-SMP-SPEC): a hart running a user thread that does nothing but spin takes no periodic timer interrupt.
 fn user_mode_ticks_take_no_timer_ticks() -> Result<(), String> {
     no_timer_ticks_for(15, "a spinning user thread")
 }
@@ -1919,7 +1918,8 @@ fn no_timer_ticks_for(program: u64, what: &str) -> Result<(), String> {
         thread::sleep_ns(20 * MS); // the start-up traps settle (the first tick's full path records the epoch)
 
         // (the quiet paths: the entries that saved a thread's state the slow way and the returns that took it, machine-wide,
-        // `debug_stat` 343 and 344; this thread traps all the time and the test thread only sleeps)
+        // `debug_stat` 343 and 344. It is a check for the programs that trap all the time, 81 and 82; 15 and 80 never enter the kernel. The test thread
+        // only sleeps)
         let slow = || {
             crate::fp::SLOW_SAVES.load(Ordering::Relaxed)
                 + user::SLOW_RETURNS.load(Ordering::Relaxed)

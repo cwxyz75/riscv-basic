@@ -727,11 +727,9 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::user::return_tail(frame);
     } else {
         // (a trap from kernel mode, ODL1: no lock; the `AS` fault of the kernel's own space takes its own, and anything else is a panic)
+        // (and no safe point: a fault is met at any instruction, inside a per-hart cache's or a frame operation's own stretch too (`stale_entry`), where
+        // `heap::service` would open the same cache again)
         trap_body(frame);
-        // (a safe point: headroom for the next allocations, see heap.rs; not when the trap was a stale entry met with a lock held, `stale_entry`)
-        if crate::percpu::this().held.with(|h| h.is_empty()) {
-            crate::heap::service();
-        }
     }
     // (the trap exit returns to user mode if this frame came from it)
     if from_user {

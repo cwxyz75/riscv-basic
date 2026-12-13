@@ -751,7 +751,7 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         381 | 382 => quiet_shared(which == 382),
         // (T349) the frames the ledger's audits have found held by dying mappings alone since boot (every build)
         383 => crate::ledger::held_seen(),
-        // (TTB3) the entries of `suspend_blocks` that found the thread's stop flag set (the positive control of 357)
+        // (TTB3) the entries of `suspend_blocks` that found the thread's stop flag set
         359 => super::lifecycle::SUSPEND_BLOCKS_FLAGGED.load(Ordering::Relaxed),
         // (ODV1) the device worker: 360 items newly queued, 361 items run, 362 completion waits made by `iodomain_create`, 363 one while its queue is not empty or an item runs
         360..=365 => crate::deferred::stat(which)?,

@@ -2040,7 +2040,7 @@ fn reschedule() {
     crate::latency::switch_in();
 }
 
-/// Switch threads if the scheduler core has designated another one for this hart (the object lock held or not: a trap's tail holds none, OSP7).
+/// Switch threads if the scheduler core has designated another one for this hart (no lock held, OSP7).
 pub fn switch_if_designated() {
     reschedule();
 }
@@ -2072,8 +2072,7 @@ fn send_pokes(me: usize) {
 }
 
 /// The reschedule IPI (or any other reason to look again): this hart makes its own designation
-/// right, then switches if needed. Interrupts off; the object lock is held or not, as for `preempt_point` (`reschedule` owes the wakes of a held section and
-/// lets the lock go for the switch).
+/// right, then switches if needed. Interrupts off and no lock held.
 pub fn reschedule_this_hart() {
     let h = hart();
     sched().reschedule_on(h);
