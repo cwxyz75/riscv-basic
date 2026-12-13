@@ -1,16 +1,15 @@
 //! The process table's lock-free index (OSP5 item 3, OD316, SCHED-SMP-SPEC amendment of 2026-12-06 (e)): read under an epoch, written under
 //! by the owner alone.
 //!
-//! **Two halves.** A [`ProcTab`] owns the records' bodies (`V`, the process records) in an ordered map that only its owner reaches (`&self` and
-//! `&mut self`: the full path, which the kernel still runs under `OBJ0`), and shares with every reader a [`Shared`] index of the records' **headers**
-//! (`H`: what never changes while the process is in the table, set when it is put in). A reader that has only the shared part (a hart with no
-//! `UserState`) finds a header by process id with no lock, inside an epoch read section ([`Shared::head`]); it can never reach a body, so a
-//! lock-free reader never aliases the `&mut` the owner hands out.
+//! **The records.** A [`ProcTab`] shares with every reader a [`Shared`] index of the records (`H`: the process's record, header and body; OLF1). A
+//! reader finds a record by process id with no lock, inside an epoch read section ([`Shared::head`]), and may only read it: whatever in it changes
+//! is behind its own locks and atomics. A remove hands the record back as a [`Removed`], whose owner takes it by value once a grace period has
+//! passed, or lets it go to the epoch.
 //!
 //! **Sharding.** `shards` shards (a power of two; the kernel's rule is four per hart, rounded up), process `pid` in shard `pid & (shards - 1)`
-//! (process ids are koids, handed out in order: consecutive processes go to consecutive shards). Each shard has [`BUCKETS`] lists of header records, a
-//! bucket chosen by the next bits of the id, and a count of its records. A shard's lists are written only through `&mut ProcTab` (the owner's, which
-//! the kernel reaches under `OBJ0`: one writer at a time by the borrow, so the table has no lock of its own, LA1, OD326) and read with no lock.
+//! (process ids are koids, handed out in order: consecutive processes go to consecutive shards). Each shard has [`BUCKETS`] lists of records, a
+//! bucket chosen by the next bits of the id, a count of its records and a **writer's lock** (class `PROCS`, the shard's index; never two;
+//! nothing is taken or allocated under it: the room for a record is made first). Readers take none.
 //!
 //! **Publication and reclamation.** A record is made whole, then linked at the head of its bucket with a `Release` store; a reader loads with
 //! `Acquire` at every link. A remove unlinks the record (its predecessor's link gets the record's successor, `Release`), leaving the record's own link
@@ -21,12 +20,12 @@
 //! A header's lifetime is the reader's section ([`Shared::head`] ties it to the section's borrow), never longer: what a header points at (an address
 //! space's cell, a handle table's cell) is the reader's to keep alive by other means (see the kernel's `ProcHead`).
 
-use crate::Machine;
+use crate::{Class, Machine, Spin};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use kcore::fbox::{FBox, Room};
-use kcore::fmap::{FMap, NoMem, MAX_RESERVE};
+use kcore::fmap::NoMem;
 use kcore::sync::{AtomicUsize, Ordering};
 
 /// Bucket lists per shard: a lookup walks one, of about `processes / (shards * BUCKETS)` records.
@@ -180,6 +179,11 @@ unsafe impl Section for crate::kdomain::Section {}
 // SAFETY: a `Pin` is a section of its domain for its whole life (the model checks' tables retire into it).
 unsafe impl<M: Machine, T: Copy + Send> Section for crate::epoch::Pin<'_, M, T> {}
 
+/// The section of [`Shared::head_held`]'s callers.
+struct Held;
+// SAFETY: used by `head_held` and `next_at_or_after_held` alone, whose callers keep their documented rule.
+unsafe impl Section for Held {}
+
 /// A header record: the process id, the link to the next record of the bucket, and the header.
 struct Rec<H> {
     pid: u64,
@@ -205,15 +209,16 @@ pub unsafe fn retired_head<H>(e: &Erased) -> &H {
     unsafe { &(*(e.ptr as *const Rec<H>)).head }
 }
 
-/// One shard: the count of its records (written by the owner alone, read by anyone) and its buckets.
-struct Shard {
+/// One shard: its writers' lock, the count of its records (written under the lock, read by anyone) and its buckets.
+struct Shard<M: Machine> {
+    writers: Spin<(), M>,
     count: AtomicUsize,
     buckets: alloc::boxed::Box<[AtomicUsize]>,
 }
 
 /// What every reader shares: the shards' lists (see the module comment).
 pub struct Shared<H, M: Machine> {
-    shards: alloc::boxed::Box<[Shard]>,
+    shards: alloc::boxed::Box<[Shard<M>]>,
     /// `shards.len() - 1` (a power of two less one), and its bit count.
     mask: u64,
     bits: u32,
@@ -242,7 +247,7 @@ impl<H, M: Machine> Shared<H, M> {
     }
 
     #[allow(clippy::indexing_slicing)] // INVARIANT: `place` masks the shard below the shard count and the bucket below BUCKETS, each shard's length
-    fn bucket(&self, pid: u64) -> (&Shard, &AtomicUsize) {
+    fn bucket(&self, pid: u64) -> (&Shard<M>, &AtomicUsize) {
         let (s, b) = self.place(pid);
         let shard = &self.shards[s];
         (shard, &shard.buckets[b])
@@ -267,6 +272,34 @@ impl<H, M: Machine> Shared<H, M> {
             p = r.next.load(Ordering::Acquire);
         }
         None
+    }
+
+    /// The record of `pid`, by the exclusive owner of the whole index.
+    fn head_mut(&mut self, pid: u64) -> Option<&mut H> {
+        let (_, b) = self.bucket(pid);
+        let mut p = b.load(Ordering::Acquire);
+        while p != 0 {
+            // SAFETY: `&mut self` is the only holder of the index, so no reader has a reference into any record and no writer changes a list; the
+            // record was published by an insert and not retired (it is still linked).
+            let r = unsafe { &mut *(p as *mut Rec<H>) };
+            if r.pid == pid {
+                return Some(&mut r.head);
+            }
+            p = r.next.load(Ordering::Acquire);
+        }
+        None
+    }
+
+    /// [`Shared::head`] for a caller whose section the types do not carry: the owner's own lookups (`ksys::ProcTable::get`). The caller is inside an
+    /// epoch read section of the domain the table retires through, or holds what every remove of the table holds, for as long as it uses the
+    /// reference; on the host, with no domain, it is the one thread of control.
+    pub fn head_held(&self, pid: u64) -> Option<&H> {
+        self.head(pid, &Held)
+    }
+
+    /// [`Shared::next_at_or_after`] under the rule of [`Shared::head_held`].
+    pub fn next_at_or_after_held(&self, pid: u64) -> Option<&H> {
+        self.next_at_or_after(pid, &Held)
     }
 
     /// The header with the lowest pid at or above `pid`, over every shard and bucket (ORG3: the plan's one ordered walk of the process table; the roots'
@@ -303,31 +336,29 @@ impl<H, M: Machine> Shared<H, M> {
     }
 }
 
-/// The table (see the module comment): the bodies in pid order for the owner, the headers in the shared index for everyone.
-pub struct ProcTab<H, V, M: Machine, R: Retire> {
-    index: FMap<u64, V>,
+/// The room for one record, made before the insert (which allocates nothing: it runs under a shard's lock).
+pub struct PRoom<H>(Room<Rec<H>>);
+
+/// The table (see the module comment).
+pub struct ProcTab<H, M: Machine, R: Retire + Clone> {
     shared: Arc<Shared<H, M>>,
-    /// Rooms for header records that `reserve` made, so that `insert_reserved` allocates nothing.
-    rooms: Vec<Room<Rec<H>>>,
     retire: R,
-    /// Inserts that found no room reserved (a caller's bug: read by the audits, as `FMap::short_inserts`).
-    short: u32,
 }
 
-impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
+impl<H: Send + Sync, M: Machine, R: Retire + Clone> ProcTab<H, M, R> {
     /// An empty table of `shards` shards (rounded up to a power of two, at least one), giving back what it removes through `retire`. Allocates the
     /// shards' buckets (boot, and the host tests' worlds: an allocation failure there is a failure to start).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `n` is a power of two at least 1: `n - 1` cannot wrap
+    #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // INVARIANT: `n` is a power of two at least 1 and far below 2^32: `n - 1` cannot wrap, an index fits
     pub fn new(shards: usize, retire: R) -> Self {
         let n = shards.max(1).next_power_of_two();
-        let shards: Vec<Shard> = (0..n)
-            .map(|_| Shard {
+        let shards: Vec<Shard<M>> = (0..n)
+            .map(|i| Shard {
+                writers: Spin::new(Class::Procs, i as u32, ()),
                 count: AtomicUsize::new(0),
                 buckets: (0..BUCKETS).map(|_| AtomicUsize::new(0)).collect(),
             })
             .collect();
         ProcTab {
-            index: FMap::new(),
             shared: Arc::new(Shared {
                 shards: shards.into_boxed_slice(),
                 mask: (n - 1) as u64,
@@ -335,134 +366,86 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
                 _h: PhantomData,
                 _m: PhantomData,
             }),
-            rooms: Vec::new(),
             retire,
-            short: 0,
         }
     }
 
     /// The shared index (a reader's share: `Arc::clone` it to keep it).
+    /// The record of `pid`, to change, while the table is the only holder of its index (boot, and tests that build a world by hand): `None` when
+    /// there is no such record, or something holds a share of the index.
+    pub fn get_mut(&mut self, pid: u64) -> Option<&mut H> {
+        Arc::get_mut(&mut self.shared)?.head_mut(pid)
+    }
+
     pub fn shared(&self) -> &Arc<Shared<H, M>> {
         &self.shared
     }
 
-    /// The bodies, in pid order (the owner's read path).
-    pub fn index(&self) -> &FMap<u64, V> {
-        &self.index
+    /// Room for one record.
+    pub fn room() -> Result<PRoom<H>, NoMem> {
+        FBox::room().map(PRoom).ok_or(NoMem)
     }
 
-    /// Room for `n` inserts (at most `kcore::fmap::MAX_RESERVE`): in the ordered map and for `n` header records.
-    pub fn reserve(&mut self, n: usize) -> Result<(), NoMem> {
-        self.index.reserve(n)?;
-        let n = n.min(MAX_RESERVE);
-        if self.rooms.capacity() < MAX_RESERVE {
-            self.rooms
-                .try_reserve_exact(MAX_RESERVE.saturating_sub(self.rooms.len()))
-                .map_err(|_| NoMem)?;
-        }
-        while self.rooms.len() < n {
-            self.rooms.push(FBox::room().ok_or(NoMem)?);
-        }
-        Ok(())
-    }
-
-    /// A header record for `pid`, made whole (not yet published): from a reserved room, or (a caller that did not reserve) a fresh box.
-    #[allow(clippy::expect_used)] // INVARIANT: a caller that did not reserve is a bug counted in `short`; the allocation it then makes may fail as `Box::new` does
-    fn make_rec(&mut self, pid: u64, head: H) -> usize {
-        let make = move || Rec {
+    /// Put the record `head` of process `pid` in the table, in the room made for it: published in its shard under the shard's lock. Allocates
+    /// nothing. A process id is a koid, issued once: no record of `pid` is there (a second one would be shadowed by the first, and is a bug).
+    pub fn insert(&self, pid: u64, head: H, room: PRoom<H>) {
+        let b = room.0.fill_with(move || Rec {
             pid,
             next: AtomicUsize::new(0),
             head,
-        };
-        let b = match self.rooms.pop() {
-            Some(room) => room.fill_with(make),
-            None => {
-                self.short = self.short.saturating_add(1);
-                FBox::try_new_with(make)
-                    .ok()
-                    .expect("memory for a process table record")
-            }
-        };
-        alloc::boxed::Box::into_raw(b.into_box()) as usize
-    }
-
-    /// Put process `pid` in the table: the body in the ordered map, the header published in its shard. A process that was there
-    /// already is replaced and its old body returned (its old header is retired). Allocates nothing when `reserve` made room.
-    pub fn insert_reserved(&mut self, pid: u64, head: H, v: V) -> Option<V> {
-        let old = self.remove(pid);
-        let rec = self.make_rec(pid, head);
-        let (shard, b) = self.shared.bucket(pid);
-        {
-            // (ORG3: every bucket list is kept sorted by pid, so `next_at_or_after` can stop at the first record at or above a pid. The record goes in before the
-            // first one that is above it, found from the head: a process made later has a larger id, so it is the tail's neighbour and the walk is the
-            // bucket's length. The writer is the owner alone, so no link changes under it; a reader that is standing on a record before the place goes on to the
-            // new one or to the old successor, and either way meets every record above its place in order)
-            let mut link: &AtomicUsize = b;
-            loop {
-                // (the negative control: the head, as before the walk was ordered; the model check of the walk must catch it)
-                #[cfg(feature = "fault-ptab-insert-head")]
+        });
+        let rec = alloc::boxed::Box::into_raw(b.into_box()) as usize;
+        let (shard, bucket) = self.shared.bucket(pid);
+        let _lock = shard.writers.lock();
+        // (ORG3: every bucket list is kept sorted by pid, so `next_at_or_after` can stop at the first record at or above a pid. The record goes in before the
+        // first one that is above it, found from the head: a process made later has a larger id, so it is the tail's neighbour and the walk is the
+        // bucket's length. The shard's lock is the only writer's, so no link changes under it; a reader that is standing on a record before the place
+        // goes on to the new one or to the old successor, and either way meets every record above its place in order)
+        let mut link: &AtomicUsize = bucket;
+        loop {
+            // (the negative control: the head, as before the walk was ordered; the model check of the walk must catch it)
+            #[cfg(feature = "fault-ptab-insert-head")]
+            break;
+            #[allow(unreachable_code)]
+            let p = link.load(Ordering::Relaxed);
+            if p == 0 {
                 break;
-                #[allow(unreachable_code)]
-                let p = link.load(Ordering::Relaxed);
-                if p == 0 {
-                    break;
-                }
-                // SAFETY: `p` is a record linked in this bucket, which only the owner (this `&mut`) unlinks: it lives.
-                let r = unsafe { &*(p as *const Rec<H>) };
-                if r.pid > pid {
-                    break;
-                }
-                link = &r.next;
             }
-            let first = link.load(Ordering::Relaxed);
-            // SAFETY: `rec` was made just above and is not published: this is its only reference.
-            unsafe { &*(rec as *const Rec<H>) }
-                .next
-                .store(first, Ordering::Relaxed);
-            // (the record is whole before its address is: a reader's `Acquire` of the link sees every write above. The negative control publishes it
-            // `Relaxed`, which the model check must catch)
-            #[cfg(not(feature = "fault-ptab-publish-relaxed"))]
-            link.store(rec, Ordering::Release);
-            #[cfg(feature = "fault-ptab-publish-relaxed")]
-            link.store(rec, Ordering::Relaxed);
-            shard.count.store(
-                shard.count.load(Ordering::Relaxed).saturating_add(1),
-                Ordering::Relaxed,
-            );
+            // SAFETY: `p` is a record linked in this bucket, which only the holder of the shard's lock (this call) unlinks: it lives.
+            let r = unsafe { &*(p as *const Rec<H>) };
+            if r.pid > pid {
+                break;
+            }
+            link = &r.next;
         }
-        let _ = self.index.insert_reserved(pid, v);
-        old
+        let first = link.load(Ordering::Relaxed);
+        // SAFETY: `rec` was made just above and is not published: this is its only reference.
+        unsafe { &*(rec as *const Rec<H>) }
+            .next
+            .store(first, Ordering::Relaxed);
+        // (the record is whole before its address is: a reader's `Acquire` of the link sees every write above. The negative control publishes it
+        // `Relaxed`, which the model check must catch)
+        #[cfg(not(feature = "fault-ptab-publish-relaxed"))]
+        link.store(rec, Ordering::Release);
+        #[cfg(feature = "fault-ptab-publish-relaxed")]
+        link.store(rec, Ordering::Relaxed);
+        shard.count.store(
+            shard.count.load(Ordering::Relaxed).saturating_add(1),
+            Ordering::Relaxed,
+        );
     }
 
-    /// `reserve(1)` then `insert_reserved`.
-    pub fn try_insert(&mut self, pid: u64, head: H, v: V) -> Result<Option<V>, NoMem> {
-        self.reserve(1)?;
-        Ok(self.insert_reserved(pid, head, v))
-    }
-
-    /// Take process `pid` out: its header unlinked and retired through the epoch, its body returned. Allocates nothing.
-    pub fn remove(&mut self, pid: u64) -> Option<V> {
-        let v = self.index.remove(&pid)?;
-        if let Some(rec) = self.unlink(pid) {
-            #[cfg(not(feature = "fault-ptab-free-early"))]
-            self.retire.retire(rec);
-            // (the negative control: the record given back at once, while a reader may stand on it; the model check must catch it)
-            #[cfg(feature = "fault-ptab-free-early")]
-            self.retire.free_now(rec);
-        }
-        Some(v)
-    }
-
-    /// Unlink the header of `pid` from its bucket (the owner's `&mut`: no other writer): the record, to retire.
-    fn unlink(&mut self, pid: u64) -> Option<Erased> {
-        let (shard, b) = self.shared.bucket(pid);
-        let mut link: &AtomicUsize = b;
+    /// Take process `pid` out: its record unlinked (under the shard's lock) and handed to the caller. Allocates nothing.
+    pub fn remove(&self, pid: u64) -> Option<Removed<H, R>> {
+        let (shard, bucket) = self.shared.bucket(pid);
+        let _lock = shard.writers.lock();
+        let mut link: &AtomicUsize = bucket;
         loop {
             let p = link.load(Ordering::Relaxed);
             if p == 0 {
                 return None;
             }
-            // SAFETY: `p` is a record linked in this bucket, which only the owner (this `&mut`) unlinks: it lives.
+            // SAFETY: `p` is a record linked in this bucket, which only the holder of the shard's lock (this call) unlinks: it lives.
             let r = unsafe { &*(p as *const Rec<H>) };
             if r.pid == pid {
                 // (the record's own link stays: a reader standing on it goes on to its successor; `Release`, so a reader that reads the new link sees
@@ -472,39 +455,68 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
                     shard.count.load(Ordering::Relaxed).saturating_sub(1),
                     Ordering::Relaxed,
                 );
-                return Some(Erased {
+                return Some(Removed {
                     ptr: p,
-                    drop: drop_rec::<H>,
+                    retire: self.retire.clone(),
+                    _h: PhantomData,
                 });
             }
             link = &r.next;
         }
     }
+}
 
-    /// The body of process `pid`, to change (the owner's: `&mut self`).
-    pub fn get_mut(&mut self, pid: &u64) -> Option<&mut V> {
-        self.index.get_mut(pid)
-    }
+/// A record out of every list: readers that found it before may still be reading it. Its holder takes it by value after a grace period
+/// ([`Removed::reclaim`]); dropped, it is retired through the epoch.
+pub struct Removed<H, R: Retire + Clone> {
+    ptr: usize,
+    retire: R,
+    _h: PhantomData<H>,
+}
 
-    /// Every body, to change, in pid order.
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.index.values_mut()
-    }
-
-    /// Every entry, the bodies to change, in pid order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&u64, &mut V)> {
-        self.index.iter_mut()
-    }
-
-    /// Inserts that found no room reserved.
-    pub fn short_inserts(&self) -> u32 {
-        self.short.saturating_add(self.index.short_inserts())
+impl<H, R: Retire + Clone> core::ops::Deref for Removed<H, R> {
+    type Target = H;
+    fn deref(&self) -> &H {
+        // SAFETY: the record is this holder's: it is neither freed nor retired until the holder gives it up.
+        unsafe { &(*(self.ptr as *const Rec<H>)).head }
     }
 }
 
-impl<H, V, M: Machine, R: Retire> Drop for ProcTab<H, V, M, R> {
+impl<H, R: Retire + Clone> Removed<H, R> {
+    /// Wait for a grace period (every epoch read section that began before this call has ended, so no reader can hold the record) and take the
+    /// record by value. Holds no lock while it waits; gives up after `bound` looks, handing the record back.
+    pub fn reclaim<Q: Quiesce>(self, q: &mut Q, bound: u64) -> Result<H, (Self, Stuck)> {
+        if let Err(e) = wait_walkers(q, || 0, bound) {
+            return Err((self, e));
+        }
+        let me = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `ptr` came from `Box::into_raw` of a `Box<[Rec<H>; 1]>` (`ProcTab::insert`); it is unlinked, and after the grace period no
+        // reader holds it; `me` is not dropped, so it is freed here once.
+        let b = unsafe { alloc::boxed::Box::from_raw(me.ptr as *mut [Rec<H>; 1]) };
+        let [rec] = *b;
+        // SAFETY: `me.retire` is read out exactly once and `me` is never dropped.
+        drop(unsafe { core::ptr::read(&me.retire) });
+        Ok(rec.head)
+    }
+}
+
+impl<H, R: Retire + Clone> Drop for Removed<H, R> {
     fn drop(&mut self) {
-        // (every header goes: through the epoch while a reader may still hold a share of the index, at once when this was the last)
+        let e = Erased {
+            ptr: self.ptr,
+            drop: drop_rec::<H>,
+        };
+        #[cfg(not(feature = "fault-ptab-free-early"))]
+        self.retire.retire(e);
+        // (the negative control: the record given back at once, while a reader may stand on it; the model check must catch it)
+        #[cfg(feature = "fault-ptab-free-early")]
+        self.retire.free_now(e);
+    }
+}
+
+impl<H, M: Machine, R: Retire + Clone> Drop for ProcTab<H, M, R> {
+    fn drop(&mut self) {
+        // (every record goes: through the epoch while a reader may still hold a share of the index, at once when this was the last)
         let alone = Arc::strong_count(&self.shared) == 1;
         for shard in self.shared.shards.iter() {
             for b in shard.buckets.iter() {

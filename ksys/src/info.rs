@@ -54,7 +54,7 @@ pub(crate) fn object_get_info<M: PhysMem, X: Machine>(
         &mut InfoCtx {
             objs: c.objs.reborrow(),
             handles: &caller.handles,
-            procs: Some(&*c.procs),
+            procs: Some(c.procs),
             mem: &mut *c.mem,
             machine: &*c.machine,
         },
@@ -237,7 +237,14 @@ fn process<M: PhysMem, X: Machine>(p: &ipc::ProcessObj, c: &InfoCtx<'_, M, X>, w
         info::state::ENDED
     } else if p.stopped {
         info::state::SUSPENDED
-    } else if rec.is_some_and(|r| matches!(r.state, crate::ProcState::Created)) {
+    } else if p.never_ran
+        || rec.is_some_and(|r| {
+            matches!(
+                r.state(),
+                crate::ProcState::Created | crate::ProcState::Starting
+            ) || (r.state() == crate::ProcState::Dead && r.entry() == 0)
+        })
+    {
         info::state::NEW
     } else {
         info::state::RUNNING
@@ -250,11 +257,7 @@ fn process<M: PhysMem, X: Machine>(p: &ipc::ProcessObj, c: &InfoCtx<'_, M, X>, w
     let live = if p.terminated {
         0
     } else {
-        rec.map_or(0, |r| {
-            r.live_tids
-                .iter()
-                .fold(0u64, |s, &t| s.saturating_add(c.machine.thread_cpu_ns(t)))
-        })
+        rec.map_or(0, |r| c.machine.live_cpu_ns(r))
     };
     // (a process with a CPU clock reports the clock's total, the figure a timer on it counts, OF2: the sum below is what the object and the live threads add up
     // to, which leaves out the time of a thread that ended before the process had an object)
@@ -275,7 +278,7 @@ fn thread<M: PhysMem, X: Machine>(t: &ipc::ThreadObj, c: &InfoCtx<'_, M, X>, w: 
         !t.terminated
             && c.procs
                 .and_then(|table| table.get(&t.pid))
-                .is_some_and(|p| p.live_tids.contains(tid))
+                .is_some_and(|p| c.machine.thread_is_live(p, *tid))
     });
     w.push(if t.terminated {
         info::state::ENDED
@@ -483,7 +486,7 @@ fn name_target<X: Machine>(
         Seen::Process(pid) => Named::Obj(
             procs
                 .and_then(|t| t.get(&pid))
-                .and_then(|r| r.obj)
+                .and_then(|r| r.obj())
                 .filter(|&o| ipc::is_kind(objs, o, abi::info::kind::PROCESS))
                 .unwrap_or(entry.id),
         ),
@@ -534,7 +537,7 @@ pub(crate) fn object_set_name<M: PhysMem, X: Machine>(
         &mut NameCtx {
             objs: c.objs.reborrow(),
             handles: &caller.handles,
-            procs: Some(&*c.procs),
+            procs: Some(c.procs),
             mem: &mut *c.mem,
             machine: &mut *c.machine,
         },

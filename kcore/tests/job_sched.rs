@@ -147,3 +147,31 @@ fn a_maximum_of_zero_is_refused_and_changes_nothing() {
     assert_eq!(jobs.set_sched(a, one), Ok(()));
     assert_eq!(jobs.sched(b).unwrap().max_prio, 1);
 }
+
+/// OLF4 (P28): every change of a job's scheduling limits moves its generation, and a lowering's walk moves each job's below it, so a priority set
+/// against an older maximum is seen to be stale; a refused call moves nothing.
+#[test]
+fn every_job_a_change_writes_moves_its_generation() {
+    let jobs = Jobs::new();
+    let a = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let b = jobs.create(a, Limits::UNLIMITED).unwrap();
+    let other = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let gen = |j| jobs.max_prio_gen(j).unwrap().1;
+    let before = (gen(a), gen(b), gen(other));
+    let want = SchedLimits {
+        max_prio: 20,
+        rt_budget: 0,
+        cpu_weight: 1024,
+    };
+    jobs.set_sched(a, want).unwrap();
+    assert_eq!(jobs.max_prio_gen(b).unwrap().0, 20);
+    assert!(gen(a) != before.0 && gen(b) != before.1);
+    assert_eq!(gen(other), before.2);
+    let after = (gen(a), gen(b));
+    let above = SchedLimits {
+        max_prio: 30,
+        ..want
+    };
+    assert_eq!(jobs.set_sched(b, above), Err(SchedError::AboveParent));
+    assert_eq!((gen(a), gen(b)), after);
+}

@@ -205,6 +205,12 @@ pub fn app_main() -> i32 {
                 99
             })
         }
+        160 => {
+            // OLF1 (P5): the only thread waits for its parent's word, then ends, as the parent spawns into the process
+            rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
+            rt::sys::thread_exit(0);
+        }
+        168 => rt::sys::thread_exit(0),
         16 => {
             // block forever in a wait (only a kill ends this)
             rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::USER_MASK, u64::MAX);
@@ -1005,6 +1011,16 @@ pub fn app_main() -> i32 {
                 }
                 core::hint::spin_loop();
             }
+        }
+        156 => {
+            // OLF2: a breakpoint, for a parent's exception channel
+            // SAFETY: `ebreak` traps to the kernel and touches no memory.
+            unsafe { asm!("ebreak") };
+        }
+        157 => {
+            // OLF2: a load from a page nothing maps yet: the parent's exception handler maps a zero page there and retries
+            // SAFETY: the load faults until the parent has mapped the page, and then reads it.
+            return unsafe { core::ptr::read_volatile(0x700_0000 as *const u32) } as i32;
         }
         72 => {
             // SIG2: stop the whole process (this thread included), and say so once resumed, then exit 4
@@ -1984,7 +2000,7 @@ fn churn(seed: u64) -> i32 {
             6 => {
                 // T265 (T40's process and job churn): a job of its own with one to three processes that never start, each holding a
                 // mapping of committed pages, ended one of three ways: a kill, the close of the last handle (kill on close), or a kill
-                // of the whole job. A never-started process is torn down by the caller, on this hart, while the others churn.
+                // of the whole job. A never-started process is torn down by the kernel's teardown thread (OLF3) while the others churn.
                 let code = job_churn(rnd(3), rnd(3), buf.as_ptr());
                 if code != 0 {
                     return code;

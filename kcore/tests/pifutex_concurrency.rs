@@ -117,7 +117,7 @@ fn death_races_timeout() {
         let mut woken = 0;
         pi.drain_wake_into(|w| woken += w.len());
         if poison {
-            PiFutexes::poison(&word);
+            PiFutexes::poison(&word, 1);
         }
         woken
     });

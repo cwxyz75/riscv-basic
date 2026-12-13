@@ -426,14 +426,17 @@ pub struct PerHart {
     pub idle_wfi: AtomicU64,
     pub idle_suspend: AtomicU64,
     pub idle_ns: AtomicU64,
-    /// The thread whose latest FP (resp. vector) state this hart's register file holds, 0 for none (PL3, T166): written under the big lock by the
-    /// load and save paths of `arch::fp`, read by this hart alone on its way back to user mode, so a thread that has used a unit and is
-    /// alone on its hart returns without taking the lock. A claim is cleared when another hart saves or loads the thread's state.
+    /// The thread whose latest FP (resp. vector) state this hart's register file holds, 0 for none (PL3, T166): set by the load and save paths of
+    /// `arch::fp` (this hart's own), read by this hart alone on its way back to user mode, so a thread that has used a unit and is
+    /// alone on its hart returns without taking a lock. A claim is cleared when another hart saves or loads the thread's state.
     pub fs_claim: AtomicU64,
     pub vs_claim: AtomicU64,
     /// Where the claimed thread's saved registers are (the address of its box), so the trap paths that take no lock can save into it.
     pub fs_buf: AtomicUsize,
     pub vs_buf: AtomicUsize,
+    /// This hart's bookkeeping of the FP and vector units (`kcore::fp::FpHart`, OLF2): written and read by this hart alone, interrupts off.
+    pub fp_hart: crate::fp::HartCell,
+    pub vec_hart: crate::fp::HartCell,
     /// Spin iterations in the current wait for a lock (the deadlock detector's counter).
     pub spins: AtomicU64,
     /// What the deadlock detector saw when the current wait began (T266, T212): the big lock's owner (hart + 1, 0 none), that hart's
@@ -647,6 +650,8 @@ impl PerHart {
             vs_claim: AtomicU64::new(0),
             fs_buf: AtomicUsize::new(0),
             vs_buf: AtomicUsize::new(0),
+            fp_hart: crate::fp::HartCell::new(),
+            vec_hart: crate::fp::HartCell::new(),
             spins: AtomicU64::new(0),
             spin_owner: AtomicU64::new(0),
             spin_owner_takes: AtomicU64::new(0),

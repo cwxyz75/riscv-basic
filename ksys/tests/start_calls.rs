@@ -19,36 +19,28 @@ const CODE: u64 = 0x40_0000;
 const REC: u64 = BASE + 0x30_000;
 
 fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
-            1,
-            AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
-        )),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
+                1,
+                AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
+            )),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }
 
 struct W {
@@ -68,21 +60,23 @@ fn world() -> W {
     };
     let kernel = PageTable::new(&mut mm).unwrap();
     let mut us = UserState::new();
-    ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
-    ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, JobId::ROOT));
+    ksys::put_process(&us.shared.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
+    ksys::put_process(&us.shared.procs, 2, process(&mut mm, &kernel, JobId::ROOT));
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let code = vmos.create(&mut jobs, 1);
-    us.procs
-        .get_mut(&2)
+    us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .aspace
         .held_mut()
         .map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
         .unwrap();
     let data = vmos.create(&mut jobs, 1);
-    us.procs
-        .get_mut(&2)
+    us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .aspace
         .held_mut()
@@ -90,40 +84,49 @@ fn world() -> W {
         .unwrap();
     // the caller's page for the record, committed now so that no test's measurements see it
     let recv = vmos.create(&mut jobs, 1);
-    us.procs
-        .get_mut(&1)
+    us.shared
+        .procs
+        .get(&1)
         .unwrap()
         .aspace
         .held_mut()
         .map_region(&mut vmos, REC, 1, recv, 0, Perms::RW.user())
         .unwrap();
     kcore::usercopy::copy_to_user_in(
-        us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+        us.shared.procs.get(&1).unwrap().aspace.held_mut(),
         &mut kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs),
         REC,
         &[0u8; 64],
     )
     .unwrap();
-    let p = us.procs.get_mut(&1).unwrap();
+    let p = us.shared.procs.get(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
-        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,
         &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap();
-    us.procs.get_mut(&2).unwrap().state = ProcState::Created;
+    us.shared
+        .procs
+        .get(&2)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::CREATED, None, None);
     // (process 2's region records are charged to its job from now on, as a real process's are: T297)
-    us.procs
-        .get_mut(&2)
+    us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .aspace
         .held_mut()
         .set_meter(JobId::ROOT);
     // (and the two regions already there are paid for, so the tests below see only their own charges)
-    us.procs
-        .get_mut(&2)
+    us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .aspace
         .held_mut()
@@ -141,9 +144,9 @@ fn world() -> W {
 impl W {
     /// A bootstrap channel end in process 1 (both ends are its own), with the rights a creator holds.
     fn channel(&mut self) -> u64 {
-        let p = self.us.procs.get_mut(&1).unwrap();
+        let p = self.us.shared.procs.get(&1).unwrap();
         let (a, _b) = ipc::channel_create_in(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
@@ -154,7 +157,7 @@ impl W {
     fn args(&mut self, ph: u64, rec: [u64; 5]) -> [u64; 6] {
         let bytes: Vec<u8> = rec.iter().flat_map(|v| v.to_le_bytes()).collect();
         kcore::usercopy::copy_to_user_in(
-            self.us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+            self.us.shared.procs.get(&1).unwrap().aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             REC,
             &bytes,
@@ -169,7 +172,7 @@ impl W {
         sp: u64,
         bh: u64,
         arg: u64,
-    ) -> Result<(usize, u8), Status> {
+    ) -> Result<(ksys::ThreadStart, u8), Status> {
         self.start_with(ph, entry, sp, bh, arg, 0)
     }
     fn start_with(
@@ -180,7 +183,7 @@ impl W {
         bh: u64,
         arg: u64,
         features: u64,
-    ) -> Result<(usize, u8), Status> {
+    ) -> Result<(ksys::ThreadStart, u8), Status> {
         let a = self.args(ph, [entry, sp, bh, arg, features]);
         let mut s = ksys::process_start_sections(
             &mut self.us,
@@ -191,14 +194,16 @@ impl W {
         )?;
         // (the kernel's spawner gives the first thread its tid and registers it in the same section: that puts it in the process's set and its count)
         let tid = 1000 + self.us.parts.count() as u64;
+        // (the start is read from the register image, which the registration moves into the thread's record)
+        let start = s.start();
         ksys::thread_registered_by_spawner(&mut self.us, tid, &mut s);
-        Ok((s.token, s.prio))
+        Ok((start, s.prio))
     }
     /// A handle in process 2 (the target), as `process_clone_handles` would leave one.
     fn target_handle(&mut self) -> abi::Handle {
-        let t = self.us.procs.get_mut(&2).unwrap();
+        let t = self.us.shared.procs.get(&2).unwrap();
         ipc::event_create(
-            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             t.handles.held_mut(),
         )
         .unwrap()
@@ -216,10 +221,10 @@ fn the_channel_end_moves_in_as_handle_one_and_the_process_runs() {
     let bh = w.channel();
     let (token, prio) = w.start(w.ph, CODE, SP, bh, 99).unwrap();
     assert_eq!(prio, 10);
-    let t = &w.us.procs[&2];
+    let t = &w.us.shared.procs[&2];
     assert_eq!(
-        (t.state, t.threads_alive(), t.entry, t.arg, t.start_sp),
-        (ProcState::Running, 1, CODE, 99, SP)
+        (t.state(), t.threads_alive(), t.entry(), t.arg()),
+        (ProcState::Running, 1, CODE, 99)
     );
     assert!(
         t.handles.held_ref().get(abi::BOOTSTRAP_HANDLE).is_ok(),
@@ -233,11 +238,8 @@ fn the_channel_end_moves_in_as_handle_one_and_the_process_runs() {
             .is_err(),
         "the caller no longer holds the end"
     );
-    let st = &w.us.starts[&token];
-    assert_eq!(
-        (st.pid, st.entry, st.sp, st.arg, st.obj),
-        (2, CODE, SP, 99, None)
-    );
+    let st = &token;
+    assert_eq!((st.pid, st.entry, st.sp, st.arg), (2, CODE, SP, 99));
     assert_eq!(w.threads(JobId::ROOT), 1);
     // a process is started once
     let bh2 = w.channel();
@@ -255,13 +257,14 @@ fn the_error_rows_in_order() {
     assert_eq!(w.start(w.ph, CODE, SP, w.ph, 0), Err(Status::WrongType));
     // rights: MANAGE on the process, TRANSFER on the channel end
     let weak_p =
-        w.us.procs
-            .get_mut(&1)
+        w.us.shared
+            .procs
+            .get(&1)
             .unwrap()
             .handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 abi::Handle(w.ph),
                 Rights::INSPECT,
             )
@@ -271,13 +274,14 @@ fn the_error_rows_in_order() {
         Err(Status::AccessDenied)
     );
     let weak_c =
-        w.us.procs
-            .get_mut(&1)
+        w.us.shared
+            .procs
+            .get(&1)
             .unwrap()
             .handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 abi::Handle(bh),
                 Rights::READ,
             )
@@ -303,7 +307,7 @@ fn the_error_rows_in_order() {
         "sp above the range"
     );
     // a process that has been started, ended or killed
-    w.us.procs.get_mut(&2).unwrap().killed = Some(1);
+    w.us.shared.procs.get(&2).unwrap().aspace.set_killed(1);
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
 }
 
@@ -314,15 +318,15 @@ fn a_process_whose_table_holds_handles_is_not_started() {
     let mut w = world();
     let bh = w.channel();
     let held = {
-        let t = w.us.procs.get_mut(&2).unwrap();
+        let t = w.us.shared.procs.get(&2).unwrap();
         ipc::event_create(
-            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
             t.handles.held_mut(),
         )
         .unwrap()
     };
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
-    assert_eq!(w.us.procs[&2].state, ProcState::Created);
+    assert_eq!(w.us.procs[&2].state(), ProcState::Created);
     assert!(
         w.us.procs[&1]
             .handles
@@ -333,12 +337,16 @@ fn a_process_whose_table_holds_handles_is_not_started() {
     );
     assert_eq!(w.threads(JobId::ROOT), 0);
     // closing the handle again does not help: the slot has been used, and the next handle in it would not be value 1 (a kernel assertion once)
-    w.us.procs
-        .get_mut(&2)
+    w.us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .handles
         .held_mut()
-        .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), held)
+        .close(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            held,
+        )
         .unwrap();
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
 }
@@ -353,12 +361,16 @@ fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing()
     let held = w.target_handle();
     // a slot that was used and is free again counts too (the table "has held a handle")
     let used = w.target_handle();
-    w.us.procs
-        .get_mut(&2)
+    w.us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .handles
         .held_mut()
-        .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), used)
+        .close(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            used,
+        )
         .unwrap();
     let bh = w.channel();
     let (before_len, caller_len) = (
@@ -374,10 +386,10 @@ fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing()
         "no room was reserved for a bootstrap handle"
     );
     assert_eq!(prio, 10);
-    let t = &w.us.procs[&2];
+    let t = &w.us.shared.procs[&2];
     assert_eq!(
-        (t.state, t.threads_alive(), t.entry, t.arg, t.start_sp),
-        (ProcState::Running, 1, CODE, 77, SP)
+        (t.state(), t.threads_alive(), t.entry(), t.arg()),
+        (ProcState::Running, 1, CODE, 77)
     );
     assert_eq!(
         t.handles.held_mut().len(),
@@ -393,7 +405,7 @@ fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing()
         caller_len,
         "nothing left the caller"
     );
-    let st = &w.us.starts[&token];
+    let st = &token;
     assert_eq!((st.pid, st.entry, st.sp, st.arg), (2, CODE, SP, 77));
     assert_eq!(w.threads(JobId::ROOT), 1);
     // a process is started once, with the bit or without
@@ -410,26 +422,30 @@ fn no_bootstrap_does_not_reset_the_first_generation() {
     let mut w = world();
     let held = w.target_handle();
     let want = w.target_handle(); // the next value the table hands out, learned by making and closing one
-    w.us.procs
-        .get_mut(&2)
+    w.us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .handles
         .held_mut()
-        .close(&mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), want)
+        .close(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            want,
+        )
         .unwrap();
     w.us.first_handle_gen = 12345;
     w.start_with(w.ph, CODE, SP, 0, 0, NB).unwrap();
-    let t = w.us.procs.get_mut(&2).unwrap();
+    let t = w.us.shared.procs.get(&2).unwrap();
     assert!(t.handles.held_ref().get(held).is_ok());
     let next = ipc::event_create(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         t.handles.held_mut(),
     )
     .unwrap();
     assert_ne!(next, want, "a closed slot's old value is never reused (H2)");
     // (the closed slot is reused first; the next handle needs a slot never used, which is where the hook's generation would show)
     let fresh = ipc::event_create(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         t.handles.held_mut(),
     )
     .unwrap();
@@ -445,9 +461,9 @@ fn no_bootstrap_does_not_reset_the_first_generation() {
 fn no_bootstrap_for_an_empty_table_leaves_it_empty() {
     let mut w = world();
     w.start_with(w.ph, CODE, SP, 0, 5, NB).unwrap();
-    let t = &w.us.procs[&2];
+    let t = &w.us.shared.procs[&2];
     assert_eq!(
-        (t.state, t.handles.held_mut().len()),
+        (t.state(), t.handles.held_mut().len()),
         (ProcState::Running, 0)
     );
     assert_eq!(
@@ -489,13 +505,14 @@ fn no_bootstrap_refuses_a_bootstrap_argument_and_keeps_the_other_rows() {
     );
     assert_eq!(w.start_with(bh, CODE, SP, 0, 0, NB), Err(Status::WrongType));
     let weak_p =
-        w.us.procs
-            .get_mut(&1)
+        w.us.shared
+            .procs
+            .get(&1)
             .unwrap()
             .handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 abi::Handle(w.ph),
                 Rights::INSPECT,
             )
@@ -542,13 +559,19 @@ fn no_bootstrap_refuses_a_bootstrap_argument_and_keeps_the_other_rows() {
         w.start_with(w.ph, CODE, SP + 8, 0, 0, NB),
         Err(Status::InvalidArgs)
     );
-    w.us.procs.get_mut(&2).unwrap().killed = Some(1);
+    w.us.shared.procs.get(&2).unwrap().aspace.set_killed(1);
     assert_eq!(
         w.start_with(w.ph, CODE, SP, 0, 0, NB),
         Err(Status::BadState)
     );
-    w.us.procs.get_mut(&2).unwrap().killed = None;
-    assert_eq!(w.us.procs[&2].state, ProcState::Created);
+    w.us.shared
+        .procs
+        .get(&2)
+        .unwrap()
+        .aspace
+        .life()
+        .force(kcore::procstate::CREATED, None, None);
+    assert_eq!(w.us.procs[&2].state(), ProcState::Created);
     assert_eq!(w.threads(JobId::ROOT), 0);
     // and none of the refusals spent anything: the start still works
     w.start_with(w.ph, CODE, SP, 0, 0, NB).unwrap();
@@ -572,7 +595,7 @@ fn a_refused_no_bootstrap_start_changes_nothing() {
     w.us.procs.get_mut(&2).unwrap().job = tight;
     assert_eq!(w.start_with(w.ph, CODE, SP, 0, 0, NB), Err(Status::Quota));
     assert_eq!(w.threads(tight), 0);
-    assert_eq!(w.us.procs[&2].state, ProcState::Created);
+    assert_eq!(w.us.procs[&2].state(), ProcState::Created);
     assert!(w.us.procs[&2].handles.held_ref().get(held).is_ok());
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     w.start_with(w.ph, CODE, SP, 0, 0, NB).unwrap();
@@ -587,8 +610,7 @@ fn every_refusal_changes_nothing() {
             w.threads(JobId::ROOT),
             w.us.procs[&1].handles.held_mut().len(),
             w.us.procs[&2].handles.held_mut().len(),
-            w.us.procs[&2].state,
-            w.us.starts.len(),
+            w.us.procs[&2].state(),
         )
     };
     let before = snapshot(&w);
@@ -648,13 +670,12 @@ fn a_job_that_denies_threads_refuses_the_start_and_changes_nothing() {
         let held = w.us.procs[&1].handles.held_mut().len();
         assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::AccessDenied));
         assert_eq!(w.threads(j), 0, "no thread was charged");
-        assert_eq!(w.us.procs[&2].state, ProcState::Created);
+        assert_eq!(w.us.procs[&2].state(), ProcState::Created);
         assert_eq!(
             w.us.procs[&1].handles.held_mut().len(),
             held,
             "the end stayed"
         );
-        assert!(w.us.starts.is_empty());
     }
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     w.start(w.ph, CODE, SP, bh, 0).unwrap();
@@ -768,13 +789,13 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
         a,
     )
     .unwrap()
-    .token;
+    .start();
     assert_eq!((lib.maps, lib.unmaps), (1, 0));
-    let t = &w.us.procs[&2];
-    assert_eq!(t.libsys.base, 0x4_0000_0000);
-    assert_eq!(t.libsys.text_end, 0x4_0000_3000);
+    let t = &w.us.shared.procs[&2];
+    assert_eq!(t.libsys().base, 0x4_0000_0000);
+    assert_eq!(t.libsys().text_end, 0x4_0000_3000);
     assert_eq!(
-        w.us.starts[&token].a2, 0x4_0000_0000,
+        token.a2, 0x4_0000_0000,
         "the first thread gets the base in a2"
     );
     // two regions, and the tables of two walks: the text's and the data page's (a leaf, a middle and the top-level slot's table each, the root's being
@@ -824,7 +845,7 @@ fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
         a,
     );
     assert_eq!(r.err(), Some(Status::NoMemory));
-    assert_eq!(w.us.procs[&2].state, ProcState::Created);
+    assert_eq!(w.us.procs[&2].state(), ProcState::Created);
     assert!(
         w.us.procs[&1]
             .handles
@@ -862,8 +883,9 @@ fn a_library_whose_second_segment_is_refused_gives_everything_back() {
         )
         .unwrap();
     w.us.procs.get_mut(&2).unwrap().job = tight;
-    w.us.procs
-        .get_mut(&2)
+    w.us.shared
+        .procs
+        .get(&2)
         .unwrap()
         .aspace
         .held_mut()
@@ -886,7 +908,7 @@ fn a_library_whose_second_segment_is_refused_gives_everything_back() {
         before,
         "no record, table or frame is left charged or built, and no region is left"
     );
-    assert_eq!(w.us.procs[&2].state, ProcState::Created);
+    assert_eq!(w.us.procs[&2].state(), ProcState::Created);
     assert!(w.us.procs[&1]
         .handles
         .held_ref()
@@ -902,7 +924,7 @@ fn an_unmapped_library_gives_back_its_tables_records_and_frames() {
     let mut w = world();
     let segs = lib_segs(&mut w.vmos, &mut w.jobs);
     let before = w.held(JobId::ROOT);
-    let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+    let aspace = w.us.shared.procs.get(&2).unwrap().aspace.held_mut();
     ksys::lib_map(
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         JobId::ROOT,
@@ -911,7 +933,7 @@ fn an_unmapped_library_gives_back_its_tables_records_and_frames() {
     )
     .unwrap();
     assert_ne!(w.held(JobId::ROOT), before);
-    let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+    let aspace = w.us.shared.procs.get(&2).unwrap().aspace.held_mut();
     ksys::lib_unmap(
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         JobId::ROOT,
@@ -929,7 +951,7 @@ fn a_library_whose_first_segment_overlaps_something_gives_everything_back() {
     let bh = w.channel();
     let segs = lib_segs(&mut w.vmos, &mut w.jobs);
     let squat = w.vmos.create(&mut w.jobs, 1);
-    let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+    let aspace = w.us.shared.procs.get(&2).unwrap().aspace.held_mut();
     aspace.reserve_regions(&mut w.jobs, 1).unwrap();
     aspace
         .map_region(&mut w.vmos, LIB_BASE + 4096, 1, squat, 0, Perms::R.user())
@@ -962,8 +984,9 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
     fn world2() -> W {
         let mut w = world();
         let more = w.vmos.create(&mut w.jobs, 1);
-        w.us.procs
-            .get_mut(&1)
+        w.us.shared
+            .procs
+            .get(&1)
             .unwrap()
             .aspace
             .held_mut()
@@ -980,14 +1003,14 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
     }
     fn put(w: &mut W, at: u64, data: &[u8]) {
         kcore::usercopy::copy_to_user_in(
-            w.us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+            w.us.shared.procs.get(&1).unwrap().aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             at,
             data,
         )
         .unwrap();
     }
-    fn call(w: &mut W, ph: u64, at: u64, size: u64) -> Result<(usize, u8), Status> {
+    fn call(w: &mut W, ph: u64, at: u64, size: u64) -> Result<(ksys::ThreadStart, u8), Status> {
         ksys::process_start_sections(
             &mut w.us,
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -995,7 +1018,7 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
             1,
             [ph, at, size, 0, 0, 0],
         )
-        .map(|s| (s.token, s.prio))
+        .map(|s| (s.start(), s.prio))
     }
     // the refusals, in one world: nothing changes
     let mut w = world2();
@@ -1058,7 +1081,11 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
         Err(Status::BadHandle),
         "the bootstrap handle the record names"
     );
-    assert_eq!(w.us.procs[&2].state, ProcState::Created, "nothing started");
+    assert_eq!(
+        w.us.procs[&2].state(),
+        ProcState::Created,
+        "nothing started"
+    );
     assert!(
         w.us.procs[&1]
             .handles
@@ -1083,10 +1110,10 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
         let ph = w.ph;
         call(&mut w, ph, at, size as u64)
             .unwrap_or_else(|e| panic!("size {size} at {at:#x}: {e:?}"));
-        let t = &w.us.procs[&2];
+        let t = &w.us.shared.procs[&2];
         assert_eq!(
-            (t.state, t.entry, t.arg, t.start_sp),
-            (ProcState::Running, CODE, 99, SP),
+            (t.state(), t.entry(), t.arg()),
+            (ProcState::Running, CODE, 99),
             "size {size}"
         );
         assert!(
@@ -1102,7 +1129,7 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
     let mut w = world();
     let bh = w.channel();
     let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
-    let mut own = ksys::Spaces::one(&w.us.procs, 1);
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
     let rec = ksys::process_start_record(
         &w.us,
         &mut own,
@@ -1120,14 +1147,14 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
     assert_eq!(rec.target(), 2, "the handle resolved to the target first");
     assert_eq!(
         ksys::start_target(
-            &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
-            &w.us.procs,
+            &kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            &w.us.shared.procs,
             1,
             a[0]
         ),
         Some(2)
     );
-    let mut target = ksys::Spaces::one(&w.us.procs, rec.target());
+    let mut target = ksys::Spaces::one(&w.us.shared.procs, rec.target());
     assert_eq!(
         target.pids(),
         vec![2],
@@ -1142,7 +1169,15 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
         &rec,
     )
     .expect("the process starts");
-    assert_eq!(w.us.procs[&2].state, ProcState::Running);
+    // (the commit is under `PROC`, taken after the target's space is let go)
+    assert_eq!(w.us.procs[&2].state(), ProcState::Starting);
+    {
+        let mut cx = ksys::AsProcCx::proc_cx(&mut w.us);
+        let target = cx.shared.procs.get(&2).unwrap();
+        let _g = target.lock();
+        ksys::process_start_commit(&mut cx, &mut w.jobs, (1, &rec), target, &mut sp).unwrap();
+    }
+    assert_eq!(w.us.procs[&2].state(), ProcState::Running);
     // (OSP4 part 2: the start lets the target's space go before it returns, the main stack noted; the kernel's spawner registers the thread
     // with the call's spaces still in scope, and the registration takes objects (the room for the thread's exceptions), which come before AS)
     assert!(

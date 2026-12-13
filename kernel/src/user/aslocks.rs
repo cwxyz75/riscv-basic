@@ -8,8 +8,6 @@
 //! one lock and nothing else of the big lock's. A syscall never sleeps with these held: they are dropped (the value goes out of scope) before
 //! any wait, as the memory locks are.
 
-use super::*;
-
 /// Address spaces held until this is dropped (released last taken first, the order the checker and the saved interrupt state expect): a
 /// `ksys::Spaces`: none, one or two spaces, held inline (no allocation; the checker's limit for `AS` is two, whatever the number of processes).
 pub(super) struct AsLocks(ksys::Spaces);
@@ -31,7 +29,7 @@ impl AsLocks {
     /// The address space of process `pid` (nothing when it is absent): found with **no lock** (OSP5 item 3, PT2: `super::proc_space`, a walker's share of
     /// the cell, which the process's teardown waits for). The state is not read: a caller that holds the big lock finds what the table holds (the index
     /// and the records change together under it). Allocates nothing.
-    pub(super) fn one(_s: &UserState, pid: u64) -> AsLocks {
+    pub(super) fn one(_s: &ksys::Shared, pid: u64) -> AsLocks {
         AsLocks::of(pid)
     }
 
@@ -45,7 +43,7 @@ impl AsLocks {
 
     /// The address spaces of processes `a` and `b`, the lower id first (equal ids take one; an absent process is left out): a call's source and
     /// target (SCHED-SMP-SPEC amendment of 2026-12-04 (a)). Found with no lock, as `one`. Allocates nothing.
-    pub(super) fn pair(_s: &UserState, a: u64, b: u64) -> AsLocks {
+    pub(super) fn pair(_s: &ksys::Shared, a: u64, b: u64) -> AsLocks {
         if a == b {
             return AsLocks::of(a);
         }
@@ -61,7 +59,7 @@ impl AsLocks {
     }
 
     /// The spaces `need` names (`ksys::call_spaces`: the call's handles resolved first).
-    pub(super) fn need(s: &UserState, need: ksys::SpaceNeed) -> AsLocks {
+    pub(super) fn need(s: &ksys::Shared, need: ksys::SpaceNeed) -> AsLocks {
         match need {
             ksys::SpaceNeed::None => AsLocks::none(),
             ksys::SpaceNeed::One(p) => AsLocks::one(s, p),
@@ -70,7 +68,7 @@ impl AsLocks {
     }
 
     /// The spaces the section of call `n` that resolves its handles holds (`ksys::call_spaces`, resolved now: the big lock is held and no `AS`).
-    pub(super) fn of_call(s: &UserState, me: u64, n: usize, a: &[u64; 6]) -> AsLocks {
+    pub(super) fn of_call(s: &ksys::Shared, me: u64, n: usize, a: &[u64; 6]) -> AsLocks {
         // (the negative control of T335 check 6: `process_map` takes every space, as before the lift; the checker allows two)
         #[cfg(feature = "fault-as-take-all")]
         if n == nr::PROCESS_MAP {

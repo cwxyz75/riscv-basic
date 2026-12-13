@@ -8,7 +8,7 @@ use kcore::ipc::{self, Quota};
 use kcore::job::JobId;
 use kcore::pagetable::PageTable;
 use kcore::Mm;
-use ksys::{ProcState, UserState};
+use ksys::UserState;
 
 pub struct ProcWorld {
     pub us: UserState,
@@ -34,7 +34,7 @@ pub fn world(frames: usize) -> ProcWorld {
     // (no creator yet: process 0 does not exist)
     assert_eq!(first, Err(Status::BadState));
     // (the creator is process 1 and has its object, as every process does: its id is that object's koid, the first the registry issues)
-    let mut creator = blank(&mut mm, &kernel, JobId::ROOT);
+    let creator = blank(&mut mm, &kernel, JobId::ROOT);
     let (_, obj, pid) = ipc::process_object_create_own_in(
         &mut us.objs(),
         creator.handles.held_mut(),
@@ -43,10 +43,10 @@ pub fn world(frames: usize) -> ProcWorld {
     )
     .unwrap();
     assert_eq!(pid, 1);
-    creator.obj = Some(obj);
+    creator.set_obj(obj);
     // (and counts in the root job's `direct`, as the kernel's loader counts its processes, JBO1)
     ipc::job_direct_up(&mut us.objs(), jobs.heads(), JobId::ROOT).unwrap();
-    ksys::put_process(&mut us.procs, pid, creator);
+    ksys::put_process(&us.shared.procs, pid, creator);
     ProcWorld {
         us,
         jobs,
@@ -56,34 +56,28 @@ pub fn world(frames: usize) -> ProcWorld {
 }
 
 pub fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Process {
-    ksys::Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
-            1,
-            kcore::aspace::AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
-        )),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
+                1,
+                kcore::aspace::AddressSpace::new(
+                    PageTable::new_with_kernel_half(mm, kernel).unwrap(),
+                ),
+            )),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+                .ok()
+                .expect("a handle table"),
+            job,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }

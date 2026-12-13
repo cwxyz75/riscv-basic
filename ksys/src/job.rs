@@ -128,7 +128,7 @@ fn job_make<M: PhysMem>(
         .at(|j| j.create(payer.job(), limits))
         .map_err(job_status)?;
     c.job_sched.reset(id.index()); // (the slot may have been used before)
-    c.mem.ledger().at(|j| c.job_sched.sync_budgets(j));
+    c.mem.ledger().at(|j| c.job_sched.sync_budget(j, id));
     match ipc::job_object_create(
         &mut c.objs,
         c.handles.table(),
@@ -176,17 +176,20 @@ pub fn process_left_job(
 /// a live child job object holds it.
 /// Allocates nothing (KT9).
 pub fn job_object_destroyed(
-    us: &mut crate::UserState,
+    us: &mut impl crate::AsProcCx,
     jobs: &mut dyn kcore::job::JobsAt,
     j: &ipc::JobObj,
 ) {
-    if let Some(end) =
-        ipc::job_object_gone(&mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec), jobs, j)
-    {
-        let _ = us
-            .ktable
-            .lock()
-            .close_bounded(&mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec), end);
+    let us = us.proc_cx();
+    if let Some(end) = ipc::job_object_gone(
+        &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut *us.sec),
+        jobs,
+        j,
+    ) {
+        let _ = us.shared.ktable.lock().close_bounded(
+            &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut *us.sec),
+            end,
+        );
     }
 }
 

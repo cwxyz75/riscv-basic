@@ -34,7 +34,7 @@ use kcore::pagetable::{PageTable, Perms};
 use kcore::sched::Tid;
 use kcore::usercopy::copy_from_user_in;
 use kcore::vmofam::MemAccess;
-use ksys::{charge_thread, credit_thread, new_start};
+use ksys::{charge_thread, credit_thread};
 use ksys::{ProcState, Process, UserState};
 
 /// The embedded user programs (see build.rs); empty if they were not built.
@@ -153,6 +153,38 @@ pub(crate) fn proc_index() -> Option<&'static ksys::ProcShared> {
     unsafe { p.as_ref() }
 }
 
+/// The part of the user state every hart reaches with no global lock (OLF1, `ksys::Shared`): the process table, the handle cells, the counters and the
+/// words. Kept for good once `fresh_state` has written it; what a process or thread call with no `OBJ0` runs over.
+static SHARED: core::sync::atomic::AtomicPtr<ksys::Shared> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The shared part, once the user state is made.
+#[allow(clippy::expect_used)] // INVARIANT: set by `fresh_state` before any caller runs (the user state is made at boot)
+pub(crate) fn shared() -> &'static ksys::Shared {
+    let p = SHARED.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: stored once by `fresh_state` from `Arc::into_raw` of a share that is never given back, so it is live for good; everything in it is written
+    // before that store or is reached through locks and atomics of its own.
+    unsafe { p.as_ref() }.expect("the user state is made at boot")
+}
+
+// (what a hart reaches through `shared()` it reaches beside every other hart)
+const _: fn() = || {
+    fn every_hart_reaches<T: Sync + Send>() {}
+    every_hart_reaches::<ksys::Shared>();
+};
+
+/// Run `f` over process `pid`'s record, found with **no lock** in an epoch read section with interrupts off (`ksys::ProcTable::get`'s rule): `f` takes no
+/// sleeping lock and returns nothing that borrows the record. `None`: no such process.
+pub(crate) fn with_process<R>(pid: u64, f: impl FnOnce(&ksys::Process) -> R) -> Option<R> {
+    let was = irq::save_and_disable();
+    let r = {
+        let _pin = klock::kdomain::pin();
+        shared().procs.get(&pid).map(f)
+    };
+    irq::restore(was);
+    r
+}
+
 /// The header of process `pid` (its id, its job, its address-space and handle-table cells), found with **no lock**, inside the epoch read section `s`
 /// (`klock::kdomain::pin`); `None` when no such process is in the table, or before the table exists. The header lives as long as the section; what its
 /// cells' addresses point at is alive only as `ProcHead::aspace` says.
@@ -160,7 +192,7 @@ pub(crate) fn proc_head(pid: u64, s: &klock::kdomain::Section) -> Option<&klock:
     let p = PROCS_SHARED.load(core::sync::atomic::Ordering::Acquire);
     // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the index is never freed.
     let shared = unsafe { p.as_ref() }?;
-    shared.head(pid, s)
+    shared.head(pid, s).map(|r| &**r)
 }
 
 /// A share of process `pid`'s address-space cell, found with **no lock** (OSP5 item 3, INVARIANTS PT2): the header read in an epoch read section (with
@@ -220,19 +252,21 @@ impl ksys::Procs for Index {
 }
 
 /// The process of the calling thread, with **no lock** (OSP5 item 3): the hart's publication when it answers (`current_pid`), else the thread's own
-/// record (`thread::user_binding`: the process its last return to user mode ran, which never changes for a thread; no lock at all since TTB1: the thread's own record through the hart). `None`:
-/// a kernel thread, or a user thread that has never returned to user mode (it has made no call and taken no fault). Like `current_pid`, it still
-/// names the process after the thread left the thread table (its exit, its process's teardown): a caller that needs the process looks it up and finds
-/// it gone (process ids are never reused).
+/// record (`thread::user_binding`, written by its returns to user mode: the thread's own record through the hart), else its user part, which every
+/// user thread has from its spawn (OLF2: a thread on its first run that faults and then sleeps for its pager has neither of the other two, and its
+/// exception's delivery asks here). `None`: a kernel thread. Like `current_pid`, it still names the process after the thread left the thread table
+/// (its exit, its process's teardown): a caller that needs the process looks it up and finds it gone (process ids are never reused).
 pub(crate) fn own_pid() -> Option<u64> {
-    current_pid().or_else(|| thread::user_binding().map(|b| b.pid))
+    current_pid()
+        .or_else(|| thread::user_binding().map(|b| b.pid))
+        .or_else(|| thread::own_part().map(|p| p.pid()))
 }
 
 /// The process of the thread running on this hart, with **no lock** (OSP5 item 3, `pid_of` for the running thread): the hart's published `cur_pid`. The
 /// hart publishes it at every return to user mode, for the thread it returns with (`trap::publish_running`), and clears it at every switch
 /// (`thread::reschedule`'s `kcore::attention::leave`), so a value that is not 0 is the running thread's own: the thread has not been switched since it
 /// was published (a trap from user mode, a fault, a call before it slept). `None` (0): the thread was switched since, or is a kernel thread; the caller
-/// asks the thread table under the object lock (`UserState::pid_of`). Read with interrupts off (the thread cannot move between the read and the use).
+/// asks the thread's own record (`own_pid`). Read with interrupts off (the thread cannot move between the read and the use).
 pub(crate) fn current_pid() -> Option<u64> {
     let was = crate::irq::save_and_disable();
     let pid = crate::percpu::this()
@@ -255,10 +289,19 @@ pub(crate) fn with_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
     let _one = StateOpen::enter();
     let s = state();
     install_dying(s);
-    let r = f(s);
+    let r = in_read_section(s, f);
     remove_dying(s);
     epoch_safe_point();
     r
+}
+
+/// The closure of an object-lock section, inside an epoch read section (OLF3): a process leaves the table with no object lock (its teardown), so a
+/// section that reads a process's header or body is one of the readers the reclaim waits for. Its closure reaches no switch point (which the pin
+/// would refuse): it holds the state for itself.
+#[inline]
+fn in_read_section<R>(s: &mut UserState, f: impl FnOnce(&mut UserState) -> R) -> R {
+    let _pin = klock::kdomain::pin();
+    f(s)
 }
 
 /// The section opens: the running thread's own list of destructions (`kcore::dying`, ORG1) goes into the registry for the section, so the references the
@@ -387,7 +430,7 @@ pub(crate) fn locked_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
         let _one = StateOpen::enter();
         let s = state();
         install_dying(s);
-        let r = f(s);
+        let r = in_read_section(s, f);
         remove_dying(s);
         epoch_safe_point();
         r
@@ -437,7 +480,7 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     let mut s = UserState::with_cells(cells, crate::aia::slots(), &thread::KERNEL_PARTS);
     // (OSP5 item 3: the process table sharded for the harts there are, `ksys::PROC_SHARDS_PER_HART` each, before any process is in it; one share of its
     // index kept for good, `proc_head`)
-    s.procs = ksys::ProcTable::for_harts(crate::percpu::count());
+    s.boot_mut().procs = ksys::ProcTable::for_harts(crate::percpu::count());
     PROCS_SHARED.store(
         alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(s.procs.shared())).cast_mut(),
         core::sync::atomic::Ordering::Release,
@@ -447,9 +490,14 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         kmem::stats().memory_frames.saturating_mul(4096),
         crate::kstack::max_slots() as usize,
     );
-    s.backstops = b;
+    s.boot_mut().backstops = b;
+    // (OLF1: the backstops' stocks, one per hart)
+    s.boot_mut().process_count =
+        kcore::backstop::Backstop::new(ksys::PROCESS_BATCH, crate::percpu::count());
+    s.boot_mut().thread_count =
+        kcore::backstop::Backstop::new(ksys::THREAD_BATCH, crate::percpu::count());
     // (OF2) the processes' CPU clocks are the scheduler's table: its accounting of a thread adds to the record of the thread's process
-    s.clocks = thread::clock_table();
+    s.boot_mut().clocks = thread::clock_table();
     // (KT9, T177: the address-space cells `process_create` arms, one per process the backstop allows)
     s.fill_as_pool(b.processes);
     s.objs().set_caps(b.objects, b.ipc_bytes);
@@ -494,14 +542,14 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     hot::init();
     // (the kernel's own table holds one end per process and job: bounded by the object backstop, like the rest)
     // (the kernel's table is the last instance of `HT`)
-    s.ktable = alloc::sync::Arc::new(klock::htcell::HtCell::new(
+    s.boot_mut().ktable = alloc::sync::Arc::new(klock::htcell::HtCell::new(
         u64::from(u32::MAX),
         b.objects,
         alloc::sync::Arc::new(kcore::handle::Growth::new()),
         alloc::sync::Arc::new(klock::htdir::Dir::new()),
     ));
     // the ASID field the harts implement (L18): the allocator hands out ASIDs from it and turns the generation when they are used up
-    s.asids = kcore::asid::Asids::new(if cfg!(feature = "fault-asid-reuse-no-flush") {
+    s.boot_mut().asids = kcore::asid::Asids::new(if cfg!(feature = "fault-asid-reuse-no-flush") {
         1
     } else {
         crate::smp::asid_bits() // (the boot hart's, which every hart matches: T205 (4))
@@ -516,12 +564,12 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         s.objs().set_first_generation(n);
     }
     if let Some(n) = crate::dtb::ff_value("handlegen") {
-        s.first_handle_gen = n;
+        s.boot_mut().first_handle_gen = n;
     }
     // (JBO1, OD336 (1)) the job heads the sweep reads the kernel-held job objects from (the ledger's own), and the root job's one object, made once
     // with a reference the kernel keeps for good, before any process counts in the root and after the `ff=` counters (so its koid and slot generation are theirs); every program the kernel starts gets a new handle to it
     // (`Roots::make`)
-    s.job_heads = kmem::job_heads_shared();
+    s.boot_mut().job_heads = kmem::job_heads_shared();
     // (LGS3, OD342: a destroyed object's charges go back to the kernel's ledger at once, from wherever its last reference went)
     s.reg_boot().bind_ledger(kmem::ledger());
     // (a destruction's credit inside the ledger's gate, as every charge and credit: the frame ledger's audit reads between none of its steps)
@@ -544,12 +592,17 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     timers::init(s.reg_boot());
     // (ORG4: the registry, kept for good: every call over it holds `&Registry`, `registry()`)
     REGISTRY.store(
-        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.reg)).cast_mut(),
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.shared.reg)).cast_mut(),
         core::sync::atomic::Ordering::Release,
     );
     // (the kernel's table, kept for good through its own share: `ktable()` never reaches into the user state, which a section holds `&mut`)
     KTABLE.store(
-        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.ktable)).cast_mut(),
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.shared.ktable)).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+    // (OLF1: the last write through `boot_mut` is behind: one share of the shared part is kept for good, `shared()`)
+    SHARED.store(
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.shared)).cast_mut(),
         core::sync::atomic::Ordering::Release,
     );
     let st = slot.insert(s);
@@ -613,8 +666,8 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
 }
 
 pub fn process_count() -> usize {
-    // (`any_state`: also read inside `wait_for_teardowns`'s condition, which runs with the big lock held, T308)
-    any_state(|s| s.procs.len())
+    // (the shards' counts, with no lock; also read inside `wait_for_teardowns`'s condition, which runs with the big lock held, T308)
+    shared().procs.len()
 }
 
 /// The number of the last reachability sweep begun (a leak report's count of the sweeps a teardown storm ran, T265).
@@ -648,24 +701,44 @@ const KIND_NAMES: [&str; 18] = [
 /// [`KIND_NAMES`]'s index for a handle whose object is gone.
 const KIND_GONE: usize = 17;
 
+/// Run `f` over the registry and the process table with **no `OBJ0`**, interrupts off and inside an epoch read section (the rule on
+/// `ksys::ProcTable`): what the two diagnostic reports read. The stall report runs on a hart's idle loop, which takes `OBJ0` for nothing
+/// (OLF4). `f` reaches no switch point. `None` before the user state exists.
+fn report_read<R>(
+    f: impl FnOnce(&kcore::object::Registry<kcore::ipc::KObj>, &ksys::ProcTable) -> R,
+) -> Option<R> {
+    if !USER_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let reg = registry()?;
+    let was = irq::save_and_disable();
+    let r = {
+        let _pin = klock::kdomain::pin();
+        f(reg, &shared().procs)
+    };
+    irq::restore(was);
+    Some(r)
+}
+
 /// Print every process that exists (a leak test's failure report, T278): what it is waiting for to be torn down. The report is built
-/// under the lock and printed after it.
+/// first and printed after it. No `OBJ0` ([`report_read`]): each object and process is read under its own lock, so what is printed is
+/// not one instant's picture.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a leak test's report, on the boot thread after init has ended, and the harness-only stall report)
 pub fn report_processes() {
     use core::fmt::Write as _;
-    let lines: alloc::vec::Vec<alloc::string::String> = locked_state(|s| {
+    let lines: Option<alloc::vec::Vec<alloc::string::String>> = report_read(|reg, procs| {
         // (every live kernel object by kind, and each process object with the process it names and whether it ended: which process
         // handle is what keeps a process alive)
         let mut live = [0usize; KIND_NAMES.len()];
         let mut process_objs = alloc::vec::Vec::new();
-        for o in s.objs().live_ids() {
-            let Some(k) = ipc::kind_index_of(&s.objs(), o) else {
+        for o in reg.live_ids() {
+            let Some(k) = ipc::kind_index_of(reg, o) else {
                 continue;
             };
             if let Some(c) = live.get_mut(k) {
                 *c = c.saturating_add(1);
             }
-            if let Some((pid, ended)) = ipc::process_object_state(&s.objs(), o) {
+            if let Some((pid, ended)) = ipc::process_object_state(reg, o) {
                 process_objs.push((o, pid, ended));
             }
         }
@@ -679,19 +752,23 @@ pub fn report_processes() {
             "leak: live objects {live:?}; process objects (object, pid, ended) {process_objs:?}"
         );
         // (T278: every process on its way out, in the table or not: how long it has been ending and where its teardown is)
-        let dying = dying::report(|pid| s.procs.contains_key(&pid));
+        let dying = dying::report(|pid| procs.contains_key(&pid));
         core::iter::once(summary)
             .chain(dying)
-            .chain(s.procs.iter()
+            .chain(procs.iter()
             .map(|(pid, p)| {
                 // (what its handles name, by kind: a fingerprint of which program it is, since a process has no name)
-                let mut kinds = [0usize; KIND_NAMES.len()];
-                for o in p.handles.with_table(|t| t.objects().collect::<alloc::vec::Vec<_>>()) {
-                    let k = ipc::kind_index_of(&s.reg, o).unwrap_or(KIND_GONE);
-                    if let Some(c) = kinds.get_mut(k) {
-                        *c = c.saturating_add(1);
+                // (counted under the table's lock, with no list of them: a table of thousands of handles would be one block past the heap's order)
+                let kinds = p.handles.with_table(|t| {
+                    let mut kinds = [0usize; KIND_NAMES.len()];
+                    for o in t.objects() {
+                        let k = ipc::kind_index_of(reg, o).unwrap_or(KIND_GONE);
+                        if let Some(c) = kinds.get_mut(k) {
+                            *c = c.saturating_add(1);
+                        }
                     }
-                }
+                    kinds
+                });
                 let held: alloc::vec::Vec<(&str, usize)> = KIND_NAMES
                     .iter()
                     .zip(kinds)
@@ -699,47 +776,49 @@ pub fn report_processes() {
                     .map(|(&k, n)| (k, n))
                     .collect();
                 // (OF6: the name the program gave it, if any; display only)
-                let name = process_name(s, *pid);
+                let name = process_name(reg, p);
+                // (the table's length is read before `PROC`: `HT` comes first)
+                let named = p.handles.with_table(|t| t.len());
+                let g = p.lock();
                 alloc::format!(
                     "leak: proc {pid} named {name:?}: state {:?} detached {} killed {:?} exit {:?} stopped {} threads alive {} live {:?} \
                      handles {} {held:?} vmos {} job {:?} object {:?} bootstrap end {:?} exception channel {:?} entry {:#x}",
-                    p.state,
+                    p.state(),
                     p.detached,
-                    p.killed,
-                    p.exit_code,
-                    p.stopped,
+                    p.killed(),
+                    p.exit_code(),
+                    p.stopped(),
                     p.threads_alive(),
-                    p.live_tids.iter().collect::<alloc::vec::Vec<_>>(),
-                    p.handles.with_table(|t| t.len()),
-                    p.vmos.len(),
+                    g.live_tids.iter().collect::<alloc::vec::Vec<_>>(),
+                    named,
+                    g.vmos.len(),
                     p.job,
-                    p.obj,
-                    p.kernel_end,
-                    p.exc_channel,
-                    p.entry
+                    p.obj(),
+                    g.kernel_end,
+                    g.exc_channel,
+                    p.entry()
                 )
             }))
             .collect()
     });
     let mut out = crate::console::Console;
-    for l in lines {
+    for l in lines.into_iter().flatten() {
         let _ = writeln!(out, "{l}");
     }
 }
 
 /// The user half of the stall report (`stalldiag`): the pager table (the waits, the requests not written, the wakes not yet issued), every thread registered
 /// on an object's signals with the object's kind and **current signals** (a thread that waits for READABLE on an object that shows it is a lost wake), the
-/// user threads' flags, and the futex sleepers. Built under the lock, printed after it.
+/// user threads' flags, and the futex sleepers. Built first, printed after. No `OBJ0`: the observer records are read from their own
+/// atomics, and the threads are walked under a pin (H2, OLF4).
 #[inline(never)]
 pub fn report_stall() {
     use core::fmt::Write as _;
     let mut lines: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     // (OMM1: the pagers' waits are read under each pager's `OBJ`, not under the state's)
     lines.push(pagers::pager_describe());
-    locked_state(|s| {
-        stall_waits(s, &mut lines);
-        stall_threads(s, &mut lines);
-    });
+    report_read(|reg, _| stall_waits(reg, &mut lines));
+    stall_threads(&mut lines);
     let mut out = crate::console::Console;
     for l in lines {
         let _ = writeln!(out, "stalldiag: {l}");
@@ -749,87 +828,124 @@ pub fn report_stall() {
 
 /// `report_stall`'s lines for the threads registered on an object (a frame of its own, KT13).
 #[inline(never)]
-fn stall_waits(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
-    for (t, o, k, via) in s.reg.obs_registrations() {
-        let kind = ipc::kind_index_of(&s.reg, o)
+fn stall_waits(
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
+    v: &mut alloc::vec::Vec<alloc::string::String>,
+) {
+    for (t, o, k, via) in reg.obs_registrations() {
+        let kind = ipc::kind_index_of(reg, o)
             .map_or("gone", |k| KIND_NAMES.get(k).copied().unwrap_or("?"));
-        let sig = ipc::signals_of_object(&s.reg, o);
+        let sig = ipc::signals_of_object(reg, o);
         v.push(alloc::format!(
             "waiter thread {t} on {kind} {o:?}: {k:?} through {via:?} (the object's signals now {sig:?})"
         ));
     }
 }
 
-/// The display name of process `pid`, from its own object (empty when it has none or none was set). For the dumps; **display only (NM1)**.
-fn process_name(s: &UserState, pid: u64) -> kcore::name::DisplayName {
-    s.procs
-        .get(&pid)
-        .and_then(|p| p.obj)
-        .and_then(|o| ipc::display_name_of(&s.reg, o))
+/// The display name of process `p`, from its own object (empty when it has none or none was set). For the dumps; **display only (NM1)**.
+fn process_name(
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
+    p: &ksys::Process,
+) -> kcore::name::DisplayName {
+    p.obj()
+        .and_then(|o| ipc::display_name_of(reg, o))
         .unwrap_or_default()
 }
 
-/// The display name of process `pid` for the panic report: only when the object lock is free now and this hart does not hold it (a closure up this stack
-/// may hold the state), so it never waits and never reads state another reference is changing. `None` otherwise. **Display only (NM1).**
+/// The display name of process `pid` for the panic report: only when this hart holds no lock (the name is read under the process object's own lock,
+/// which a closure up this stack may hold), so it never waits on itself. `None` otherwise. **Display only (NM1).**
 pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
-    // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when this hart holds no lock at all)
-    let was = irq::save_and_disable();
     // (interrupts off for the reads: the hart's lock record is read by its own hart with interrupts off alone)
-    // (nor inside the job ledger's gate: the object lock is never taken there, `bkl::lock`'s assertion)
-    if crate::bkl::holds()
-        || crate::kmem::in_ledger()
+    let was = irq::save_and_disable();
+    let name = if !USER_READY.load(Ordering::Acquire)
         || !crate::percpu::this().held.with(|h| h.is_empty())
-        // (a panic inside an epoch read section: the state's guard refuses a pinned hart)
         || klock::kdomain::pinned()
     {
-        irq::restore(was);
-        return None;
-    }
-    let name = if crate::bkl::try_lock() {
-        // (the object lock is ours, taken just above, and this hart did not hold it before, so no closure up this stack has the state open)
-        // (`with_state`, not `locked_state`: that takes the lock again, and the take of a hart that holds it is a panic of its own (L20) inside the report of the first,
-        // red run 48607347662; and `unlock_quiet`: the wakes a section ends with are no work for a panic)
-        let n = Some(with_state(|s| process_name(s, pid)));
-        crate::bkl::unlock_quiet();
-        n
-    } else {
         None
+    } else {
+        let obj = with_process(pid, |p| p.obj()).flatten();
+        Some(
+            obj.and_then(|o| ipc::display_name_of(&shared().reg, o))
+                .unwrap_or_default(),
+        )
     };
     irq::restore(was);
     name
 }
-
-/// `report_stall`'s lines for the user threads that are parked, suspended, interrupted or stopped for an exception (a frame of its own, KT13).
-#[inline(never)]
-fn stall_threads(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
-    // (H2: a diagnostic: a thread whose lock is busy is skipped, never waited for)
-    s.parts.each(&mut |tid, p| stall_line(s, tid, p, v));
+/// What `stall_threads` reads of one user thread: its process and, when its lock was free, `(parked, suspended, interrupted, stopped for exception)`.
+struct StalledThread {
+    tid: kcore::sched::Tid,
+    pid: u64,
+    state: Option<(bool, bool, bool, Option<u64>)>,
 }
 
-/// One thread's line of `stall_threads` (a frame of its own, KT13).
+/// `report_stall`'s lines for the user threads that are parked, suspended, interrupted or stopped for an exception (H2, OLF4: the thread table walked
+/// under a pin, a shard at a time, and each record's lock only tried: a thread whose lock is held is printed as busy, and nothing here waits for it).
+/// The names are read after the walk (a frame of its own, KT13).
 #[inline(never)]
-fn stall_line(
-    s: &UserState,
+fn stall_threads(v: &mut alloc::vec::Vec<alloc::string::String>) {
+    let mut found = alloc::vec::Vec::new();
+    for shard in 0..thread::shards() {
+        thread::each_user_part_in(shard, |tid, p| stall_read(tid, p, &mut found));
+    }
+    for t in found {
+        v.push(stall_line(t));
+    }
+}
+
+#[inline(never)]
+fn stall_read(
     tid: kcore::sched::Tid,
     p: &ksys::UserPart,
-    v: &mut alloc::vec::Vec<alloc::string::String>,
+    found: &mut alloc::vec::Vec<StalledThread>,
 ) {
-    let Some(t) = p.try_lock() else {
-        return;
+    let state = match p.try_lock() {
+        None => None,
+        Some(t) => {
+            let interrupt = p.interrupt_pending();
+            if !(t.parked || t.suspend().is_some() || interrupt || t.exc_pending.is_some()) {
+                return;
+            }
+            Some((t.parked, t.suspend().is_some(), interrupt, t.exc_pending))
+        }
     };
-    let interrupt = p.interrupt_pending();
-    if t.parked || t.suspend().is_some() || interrupt || t.exc_pending.is_some() {
-        v.push(alloc::format!(
-            "thread {tid} named {:?} of process {} named {:?}: parked {} suspended {} interrupt {} exc_pending {:?}",
-            thread::user_name(tid).unwrap_or_default(),
-            p.pid(),
-            process_name(s, p.pid()),
-            t.parked,
-            t.suspend().is_some(),
-            interrupt,
-            t.exc_pending
-        ));
-    }
+    found.push(StalledThread {
+        tid,
+        pid: p.pid(),
+        state,
+    });
+}
+
+/// One thread's line of `stall_threads` (frames of their own: KT13).
+#[inline(never)]
+fn stall_line(t: StalledThread) -> alloc::string::String {
+    let mut line = stall_who(t.tid, t.pid);
+    stall_what(&mut line, t.state);
+    line
+}
+
+#[inline(never)]
+fn stall_who(tid: kcore::sched::Tid, pid: u64) -> alloc::string::String {
+    let name = alloc::format!("{:?}", thread::user_name(tid).unwrap_or_default());
+    let process = stall_process(pid);
+    alloc::format!("thread {tid} named {name} of process {pid} named {process}: ")
+}
+
+#[inline(never)]
+fn stall_process(pid: u64) -> alloc::string::String {
+    alloc::format!("{:?}", try_process_name(pid).unwrap_or_default())
+}
+
+#[inline(never)]
+fn stall_what(line: &mut alloc::string::String, state: Option<(bool, bool, bool, Option<u64>)>) {
+    use core::fmt::Write as _;
+    let _ = match state {
+        None => write!(line, "busy"),
+        Some((parked, suspended, interrupt, exc)) => write!(
+            line,
+            "parked {parked} suspended {suspended} interrupt {interrupt} exc_pending {exc:?}"
+        ),
+    };
 }
 
 /// Threads sleeping on a futex (for leak checks).
@@ -898,10 +1014,12 @@ pub(crate) mod dying;
 mod fence;
 pub(crate) mod hot;
 mod htlocks;
+mod jobcalls;
 mod kobjects;
 mod lifecycle;
 mod loader;
 pub(crate) mod pagers;
+mod proccalls;
 mod syslib;
 pub mod timers;
 mod trap;
@@ -939,10 +1057,10 @@ pub use wake::*;
 pub(crate) fn dump_state(s: &UserState) {
     dump_state_header(s);
     for (pid, p) in s.procs.iter() {
-        if p.live_tids.is_empty() && !p.stopped && p.killed.is_none() {
+        if p.threads_alive() == 0 && !p.stopped() && p.killed().is_none() {
             continue;
         }
-        dump_process(*pid, p);
+        dump_process(pid, p);
     }
 }
 
@@ -953,26 +1071,44 @@ fn dump_state_header(s: &UserState) {
     use core::fmt::Write;
     let _ = writeln!(
         crate::console::Console,
-        "##SCHED user: job exception channels {:?}, suspends {:?}, parked {:?}",
+        "##SCHED user: job exception channels {:?}, suspends {:?}, parked {:?}, busy {:?}",
         // (JBO2: the jobs whose head has a channel, each end read through its object, a job at a time)
         ksys::exception::job_channels(s, &mut kmem::lazy_jobs())
             .into_iter()
             .map(|(j, _)| j)
             .collect::<alloc::vec::Vec<_>>(),
-        dump_threads(s, |t| t.suspend().is_some()),
-        dump_threads(s, |t| t.parked)
+        dump_threads(|t| t.suspend().is_some()),
+        dump_threads(|t| t.parked),
+        dump_busy()
     );
 }
 
-/// The user threads whose guarded fields `f` says yes to, for `dump_state` (a diagnostic: a thread whose lock is busy is skipped).
+/// The user threads whose guarded fields `f` says yes to, for `dump_state` (H2: the walk takes no lock; a thread whose lock is held is not looked at, and
+/// `dump_busy` names it).
 #[cfg(debug_assertions)]
-fn dump_threads(s: &UserState, f: impl Fn(&ksys::UThread) -> bool) -> alloc::vec::Vec<Tid> {
+fn dump_threads(f: impl Fn(&ksys::UThread) -> bool) -> alloc::vec::Vec<Tid> {
     let mut out = alloc::vec::Vec::new();
-    s.parts.each(&mut |tid, p| {
-        if p.try_lock().is_some_and(|t| f(&t)) {
-            out.push(tid);
-        }
-    });
+    for shard in 0..thread::shards() {
+        thread::each_user_part_in(shard, |tid, p| {
+            if p.try_lock().is_some_and(|t| f(&t)) {
+                out.push(tid);
+            }
+        });
+    }
+    out
+}
+
+/// The user threads whose lock is held as `dump_state` looks.
+#[cfg(debug_assertions)]
+fn dump_busy() -> alloc::vec::Vec<Tid> {
+    let mut out = alloc::vec::Vec::new();
+    for shard in 0..thread::shards() {
+        thread::each_user_part_in(shard, |tid, p| {
+            if p.try_lock().is_none() {
+                out.push(tid);
+            }
+        });
+    }
     out
 }
 
@@ -981,9 +1117,15 @@ fn dump_threads(s: &UserState, f: impl Fn(&ksys::UThread) -> bool) -> alloc::vec
 #[inline(never)]
 fn dump_process(pid: u64, p: &Process) {
     use core::fmt::Write;
+    let g = p.lock(); // (one take: two guards in one statement would be a recursive take)
     let _ = writeln!(
         crate::console::Console,
         "##SCHED proc {pid}: state {:?} stopped {} killed {:?} exc_channel {:?} threads {:?} job {:?}",
-        p.state, p.stopped, p.killed, p.exc_channel, p.live_tids, p.job
+        p.state(),
+        p.stopped(),
+        p.killed(),
+        g.exc_channel,
+        g.live_tids,
+        p.job
     );
 }

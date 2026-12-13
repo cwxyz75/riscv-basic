@@ -6,6 +6,7 @@
 //! children; an `add_member` that also records the process in the parent's set visits it twice.
 
 use kcore::job::{JobId, Jobs, Limits};
+use kcore::jobhead::JobHeads;
 
 struct Lcg(u64);
 impl Lcg {
@@ -157,4 +158,23 @@ fn a_walk_survives_changes_between_its_steps() {
             );
         }
     }
+}
+
+/// OLF1: the mark `job_kill` leaves for a creation that overlapped it: seen by the job and everything below it, by no other job, and not by a creation
+/// that looked after the kill.
+#[test]
+fn a_kill_marks_the_jobs_below_it_for_the_creations_that_overlapped() {
+    let jobs = Jobs::new();
+    let a = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let below = jobs.create(a, Limits::UNLIMITED).unwrap();
+    let other = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let heads: &JobHeads = jobs.heads();
+    let before = heads.kills();
+    assert_eq!(heads.killed_since(below, before), None);
+    heads.note_kill(a, -7);
+    assert_eq!(heads.killed_since(a, before), Some(-7));
+    assert_eq!(heads.killed_since(below, before), Some(-7));
+    assert_eq!(heads.killed_since(other, before), None);
+    assert_eq!(heads.killed_since(JobId::ROOT, before), None);
+    assert_eq!(heads.killed_since(a, heads.kills()), None);
 }

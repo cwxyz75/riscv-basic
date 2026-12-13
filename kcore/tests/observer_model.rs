@@ -185,7 +185,7 @@ fn apply(w: &mut World, op: &Op) -> String {
         }
         Op::ProcStop(t, h, b) => {
             if let Ok(e) = tables[*t].get(*h) {
-                process_set_stopped(&mut reg.cx(), e.obj, *b);
+                process_set_stopped(&mut reg.cx(), e.obj, *b, &|| ());
             }
             String::new()
         }
@@ -278,6 +278,8 @@ struct Cov {
     edge_reports: usize,
     edge_coalesced: usize,
     edge_reasserted: usize,
+    latched: usize,
+    latched_outlived: usize,
 }
 
 fn run(seed: u64, cov: &mut Cov) {
@@ -287,6 +289,8 @@ fn run(seed: u64, cov: &mut Cov) {
     let mut blocked: BTreeMap<u64, Waiting> = BTreeMap::new();
     // the threads that have been woken and have yet to poll (a woken poller polls: the baton passes at the next commit)
     let mut polls: Vec<ObjId> = Vec::new();
+    // (OLF5) the threads a match woke and that have not run yet: the word each was matched with, which nothing that happens later may change
+    let mut matched: BTreeMap<u64, u32> = BTreeMap::new();
     let mut pairs: Vec<(usize, Handle, Handle)> = Vec::new();
     let mut calls: Vec<(usize, Handle, Handle, u32)> = Vec::new(); // (table, the caller's end, the server's end, txid)
                                                                    // each port's ready list at the end of the last step: a port whose list changed is named in the answer
@@ -352,7 +356,9 @@ fn run(seed: u64, cov: &mut Cov) {
             17 => pick(&mut rng, &nw.tables[ti]).map(|h| Op::Shutdown(ti, h)),
             18 | 29 | 30 => {
                 // a call: a thread writes a request numbered `txid` on one end of a pair and waits for the reply on that end
-                let free: Vec<u64> = (1..=6u64).filter(|t| !blocked.contains_key(t)).collect();
+                let free: Vec<u64> = (1..=6u64)
+                    .filter(|t| !blocked.contains_key(t) && !matched.contains_key(t))
+                    .collect();
                 if pairs.is_empty() || free.is_empty() {
                     None
                 } else {
@@ -498,6 +504,67 @@ fn run(seed: u64, cov: &mut Cov) {
                 polls.push(w.obj);
             }
             assert!(nw.reg.cx().obs_registration(*t).is_none());
+            // (OLF5) a wake that a match made left the word; no other wake left one
+            let rec = nw.reg.reg.obs_rec_of(*t).unwrap();
+            let got = nw.reg.reg.shared().obs_matched(rec);
+            let closed_first = !w.none
+                && matches!(&op, Some(Op::Close(ct, h) | Op::Replace(ct, h)) if *ct == w.table && *h == w.handle);
+            match (w.kind, got) {
+                (Kind::Mask(m), Some(word)) => {
+                    assert!(
+                        word & m != 0 && !closed_first,
+                        "{}",
+                        ctx(&format!(
+                            "{op:?}: thread {t} ({w:?}) has the word {word:#x}"
+                        ))
+                    );
+                    // (one mutation and one settle: the word is the one the object shows)
+                    if matches!(op, Some(Op::Signal(..))) {
+                        assert_eq!(
+                            Some(word),
+                            signals_of_object(&nw.reg.reg, w.obj),
+                            "{}",
+                            ctx("the word of a signal's match")
+                        );
+                    }
+                    cov.latched += 1;
+                    matched.insert(*t, word);
+                }
+                (Kind::Mask(_), None) => assert!(
+                    removed || signals_of_object(&nw.reg.reg, w.obj).is_none(),
+                    "{}",
+                    ctx(&format!(
+                        "{op:?}: thread {t} ({w:?}) was matched and has no word"
+                    ))
+                ),
+                (_, got) => assert_eq!(
+                    got,
+                    None,
+                    "{}",
+                    ctx(&format!("{op:?}: {w:?} is no mask wait and has a word"))
+                ),
+            }
+        }
+        // (OLF5) the woken threads run when they run: the word is still the one of the match, and it is taken once
+        for t in 1..=6u64 {
+            let Some(&word) = matched.get(&t) else {
+                continue;
+            };
+            let rec = nw.reg.reg.obs_rec_of(t).unwrap();
+            assert_eq!(
+                nw.reg.reg.shared().obs_matched(rec),
+                Some(word),
+                "{}",
+                ctx(&format!(
+                    "{op:?}: the word of thread {t} changed before it ran"
+                ))
+            );
+            if rng.chance(30) {
+                assert_eq!(nw.reg.reg.shared().obs_take_matched(rec), Some(word));
+                assert_eq!(nw.reg.reg.shared().obs_take_matched(rec), None);
+                matched.remove(&t);
+                cov.latched_outlived += 1;
+            }
         }
         // W4 of the new world
         for (t, w) in &blocked {
@@ -507,6 +574,13 @@ fn run(seed: u64, cov: &mut Cov) {
                 ctx(&format!(
                     "thread {t} is blocked in the model and in no list"
                 ))
+            );
+            let rec = nw.reg.reg.obs_rec_of(*t).unwrap();
+            assert_eq!(
+                nw.reg.reg.shared().obs_matched(rec),
+                None,
+                "{}",
+                ctx(&format!("thread {t} is asleep and has a word"))
             );
             let p = predicate(&nw.reg.reg, w);
             // (a poller may sleep with a true predicate only behind the baton: a poller of its port was woken in this step and has yet to poll)
@@ -568,7 +642,7 @@ fn run(seed: u64, cov: &mut Cov) {
         }
         // --- some threads start to wait (only when their predicate is false, as the kernel does); some give up
         for t in 1..=6u64 {
-            if !blocked.contains_key(&t) && rng.chance(30) {
+            if !blocked.contains_key(&t) && !matched.contains_key(&t) && rng.chance(30) {
                 let Some(h) = pick(&mut rng, &nw.tables[ti]) else {
                     continue;
                 };
@@ -623,6 +697,12 @@ fn run(seed: u64, cov: &mut Cov) {
         if rng.chance(10) {
             if let Some((&t, _)) = blocked.iter().next() {
                 assert!(nw.reg.cx().obs_forget(t));
+                let rec = nw.reg.reg.obs_rec_of(t).unwrap();
+                assert_eq!(
+                    nw.reg.reg.shared().obs_matched(rec),
+                    None,
+                    "a wait given up has no word"
+                );
                 blocked.remove(&t);
             }
         }
@@ -644,10 +724,104 @@ fn observers_wake_exactly_what_the_predicates_say_and_keep_the_ports_in_order() 
         "{cov:?}"
     );
     assert!(cov.port_lists_nonempty > 100, "{cov:?}");
+    assert!(cov.latched > 50 && cov.latched_outlived > 20, "{cov:?}");
     assert!(
         cov.none_wakes > 3 && cov.dup_calls > 20 && cov.other_kinds > 3,
         "{cov:?}"
     );
+}
+
+/// OLF5 (SYSCALLS.md `object_wait`): a match writes the word it saw into the waiter's record; whatever happens afterwards the waiter has it, and whichever
+/// unlinks the observer first decides.
+#[test]
+fn a_matched_waiter_keeps_the_word_it_was_matched_with() {
+    const B: u32 = 1 << 24;
+    const OTHER: u32 = 1 << 25;
+    let mut w = World::new(true);
+    let World { reg, tables, .. } = &mut w;
+    let t = &mut tables[0];
+    let h = event_create(&mut reg.cx(), t).unwrap();
+    let h2 = t.duplicate(&mut reg.cx(), h, Rights::SAME).unwrap();
+    let obj = t.get(h).unwrap().obj;
+    let via = |t: &HandleTable, h: Handle| Via {
+        table: t.id(),
+        handle: h.0,
+    };
+    let recs: Vec<u32> = (1..=3u64)
+        .map(|tid| {
+            reg.cx().obs_admit(tid).unwrap();
+            reg.reg.obs_rec_of(tid).unwrap()
+        })
+        .collect();
+    let [a, b, c] = recs[..] else { unreachable!() };
+    let word = |reg: &kcore::ipc::KOwned, r: u32| reg.reg.shared().obs_matched(r);
+
+    // signalled and at once cleared: the two waiters of the bit have it, the waiter of another bit does not
+    for (tid, hh, m) in [(1u64, h, B), (2, h, B), (3, h2, OTHER)] {
+        let v = via(t, hh);
+        assert!(reg
+            .cx()
+            .obs_register(tid, obj, ObsKind::Mask(m), v)
+            .unwrap());
+    }
+    event_signal(&mut reg.cx(), t, h2, 0, B).unwrap();
+    event_signal(&mut reg.cx(), t, h2, B, 0).unwrap();
+    assert_eq!(word(reg, a), Some(B));
+    assert_eq!(word(reg, b), Some(B));
+    assert_eq!(word(reg, c), None);
+    // (a waiter that goes round after a wake of another kind asks whether it is still listed, and then looks at its word)
+    assert!(
+        !reg.cx().view().still_registered(a),
+        "the match unlinked it"
+    );
+    assert!(reg.cx().view().still_registered(c), "nothing matched it");
+    assert!(!reg.cx().obs_forget_rec(a));
+    assert_eq!(word(reg, a), Some(B));
+    // the match first, the handle closed before the waiter runs: the word stays
+    t.close(&mut reg.cx(), h).unwrap();
+    assert_eq!(word(reg, a), Some(B));
+    assert_eq!(reg.reg.shared().obs_take_matched(a), Some(B));
+    assert_eq!(reg.reg.shared().obs_take_matched(a), None);
+    // a registration clears the word of an earlier wait
+    let v = via(t, h2);
+    assert!(reg.cx().obs_register(2, obj, ObsKind::Mask(B), v).unwrap());
+    assert_eq!(word(reg, b), None);
+
+    // the handle removed first: no word, and a signal afterwards writes none
+    let h3 = t.duplicate(&mut reg.cx(), h2, Rights::SAME).unwrap();
+    let v = via(t, h3);
+    assert!(reg.cx().obs_register(1, obj, ObsKind::Mask(B), v).unwrap());
+    t.close(&mut reg.cx(), h3).unwrap();
+    event_signal(&mut reg.cx(), t, h2, 0, B).unwrap();
+    assert_eq!(word(reg, a), None);
+    assert_eq!(
+        word(reg, b),
+        Some(B),
+        "the one still registered was matched"
+    );
+    event_signal(&mut reg.cx(), t, h2, B, 0).unwrap();
+
+    // the waiter first (a deadline, a kill, an interrupt: it unlinks itself): no word
+    let v = via(t, h2);
+    assert!(reg.cx().obs_register(1, obj, ObsKind::Mask(B), v).unwrap());
+    assert!(reg.cx().obs_forget_rec(a));
+    event_signal(&mut reg.cx(), t, h2, 0, B).unwrap();
+    assert_eq!(word(reg, a), None);
+
+    // a port's `object_wait` (its list is under `PORTQ`) is a mask wait like any other
+    let p = port_create(&mut reg.cx(), t).unwrap();
+    let pobj = t.get(p).unwrap().obj;
+    let v = via(t, p);
+    assert!(reg
+        .cx()
+        .obs_register(3, pobj, ObsKind::Mask(signals::READABLE), v)
+        .unwrap());
+    port_queue(&mut reg.cx(), t, p, 1, [0; 32]).unwrap();
+    assert_eq!(
+        word(reg, c).map(|s| s & signals::READABLE),
+        Some(signals::READABLE)
+    );
+    assert!(reg.cx().obs_audit().is_ok());
 }
 
 // --- WOB3: EDGE bindings against a counter of assertions ---

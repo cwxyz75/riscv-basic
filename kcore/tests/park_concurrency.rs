@@ -329,7 +329,14 @@ fn is_caught(v: Variant) -> bool {
 
 #[test]
 fn the_protocol_loses_no_wake() {
-    explore(Variant::Right);
+    // (shuttle's seeds are random, and one exploration of 5,000 executions had no late wake 2 times in 3,000: explore again until one has,
+    // at most eight times; loom's exploration is exhaustive and has one in the first)
+    for _ in 0..8 {
+        explore(Variant::Right);
+        if LATE_WAKES_SEEN.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
     // (the checkers reached the case the second round is for: a late wake from round 1 that lands on round 2's block, which the
     // round survives by waiting again)
     assert!(LATE_WAKES_SEEN.load(std::sync::atomic::Ordering::SeqCst) > 0);

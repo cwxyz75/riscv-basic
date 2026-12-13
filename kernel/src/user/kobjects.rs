@@ -13,10 +13,10 @@ impl Drop for KernelEnd {
     /// Dropping an end closes it, so a forgotten end cannot leak a kernel-table slot.
     fn drop(&mut self) {
         locked_state(|s| {
-            let _ = s
-                .ktable
-                .lock()
-                .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), self.handle);
+            let _ = s.shared.ktable.lock().close(
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                self.handle,
+            );
         });
         notify();
     }
@@ -26,7 +26,8 @@ impl Drop for KernelEnd {
 pub fn take_bootstrap(pid: u64) -> Option<KernelEnd> {
     locked_state(|s| {
         s.procs
-            .get_mut(&pid)?
+            .get(&pid)?
+            .lock()
             .kernel_end
             .take()
             .map(|handle| KernelEnd { handle })
@@ -37,8 +38,8 @@ impl KernelEnd {
     pub fn write(&self, data: &[u8]) -> Result<(), Status> {
         let r = locked_state(|s| {
             ipc::channel_write_in(
-                &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                &mut s.ktable.lock(),
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                &mut s.shared.ktable.lock(),
                 self.handle,
                 data,
                 &[],
@@ -53,8 +54,8 @@ impl KernelEnd {
     pub fn read(&self) -> Result<Vec<u8>, Status> {
         let r = locked_state(|s| {
             let got = ipc::channel_read_in(
-                &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                &mut s.ktable.lock(),
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                &mut s.shared.ktable.lock(),
                 self.handle,
                 MAX_MSG_BYTES,
                 MAX_MSG_HANDLES,
@@ -64,9 +65,10 @@ impl KernelEnd {
                 Ok(msg) => {
                     for h in msg.handles {
                         let _ = s
+                            .shared
                             .ktable
                             .lock()
-                            .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
+                            .close(&mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec), h);
                     }
                     Ok(msg.data)
                 }
@@ -87,8 +89,8 @@ impl KernelEnd {
             // (the ledger lazily: its gate for each charge alone, OBJ before it)
             let mut jobs_l = kmem::lazy_jobs();
             let h = match ipc::vmo_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                &mut s.ktable.lock(),
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                &mut s.shared.ktable.lock(),
                 id,
                 &mut ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT)),
             ) {
@@ -99,8 +101,8 @@ impl KernelEnd {
                 }
             };
             let r = ipc::channel_write_in(
-                &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                &mut s.ktable.lock(),
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                &mut s.shared.ktable.lock(),
                 self.handle,
                 data,
                 &[h],
@@ -108,9 +110,10 @@ impl KernelEnd {
             );
             if r.is_err() {
                 let _ = s
+                    .shared
                     .ktable
                     .lock()
-                    .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
+                    .close(&mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec), h);
             }
             r
         });
@@ -123,8 +126,8 @@ impl KernelEnd {
     pub fn write_handles(&self, data: &[u8], handles: &[Handle]) -> Result<(), Status> {
         let r = locked_state(|s| {
             ipc::channel_write_in(
-                &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                &mut s.ktable.lock(),
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                &mut s.shared.ktable.lock(),
                 self.handle,
                 data,
                 handles,
@@ -207,10 +210,10 @@ pub struct KernelSocket {
 impl Drop for KernelSocket {
     fn drop(&mut self) {
         any_state(|s| {
-            let _ = s
-                .ktable
-                .lock()
-                .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), self.handle);
+            let _ = s.shared.ktable.lock().close(
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                self.handle,
+            );
         });
         notify();
     }
@@ -223,8 +226,8 @@ pub fn kernel_socket_pair() -> Result<(KernelSocket, Handle), Status> {
     any_state(|s| {
         let (kernel, user) = with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
             ipc::socket_create_in(
-                &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                &mut s.ktable.lock(),
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                &mut s.shared.ktable.lock(),
                 q,
             )
         })?;
@@ -238,9 +241,10 @@ pub fn kernel_socket_pair() -> Result<(KernelSocket, Handle), Status> {
 pub fn ktable_close(h: Handle) {
     any_state(|s| {
         let _ = s
+            .shared
             .ktable
             .lock()
-            .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
+            .close(&mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec), h);
     });
     notify();
 }
@@ -249,8 +253,8 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
     locked_state(|s| {
         let id = crate::vmofam::vmo_with_bytes(bytes, JobId::ROOT)?;
         let made = ipc::vmo_object_create_in(
-            &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-            &mut s.ktable.lock(),
+            &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+            &mut s.shared.ktable.lock(),
             id,
             &mut ipc::Quota::new(
                 &mut kmem::lazy_jobs(),
@@ -264,8 +268,8 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
                 return Err(e);
             }
         };
-        let replaced = s.ktable.lock().replace(
-            &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
+        let replaced = s.shared.ktable.lock().replace(
+            &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
             h,
             Rights(
                 Rights::READ.0
@@ -277,9 +281,10 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
         );
         if replaced.is_err() {
             let _ = s
+                .shared
                 .ktable
                 .lock()
-                .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
+                .close(&mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec), h);
         }
         replaced
     })
@@ -291,8 +296,8 @@ impl KernelSocket {
     pub fn read(&self, max: usize) -> Result<Vec<u8>, Status> {
         let r = any_state(|s| {
             ipc::socket_read_in(
-                &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                &s.ktable,
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                &s.shared.ktable,
                 self.handle,
                 max,
                 &mut kmem::lazy_jobs(),
@@ -306,8 +311,8 @@ impl KernelSocket {
     pub fn write(&self, data: &[u8]) -> Result<usize, Status> {
         let r = any_state(|s| {
             ipc::socket_write_in(
-                &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                &s.ktable,
+                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
+                &s.shared.ktable,
                 self.handle,
                 data,
                 &mut kmem::lazy_jobs(),
@@ -319,7 +324,7 @@ impl KernelSocket {
 
     /// The socket's signals (READABLE, PEER_CLOSED, ...), 0 if it names nothing.
     pub fn signals(&self) -> u32 {
-        any_state(|s| ipc::signals_of(&s.reg, &s.ktable, self.handle).unwrap_or(0))
+        any_state(|s| ipc::signals_of(&s.shared.reg, &s.shared.ktable, self.handle).unwrap_or(0))
     }
 }
 
@@ -346,11 +351,9 @@ impl Roots {
     fn make_in(s: &mut UserState) -> Result<Roots, Status> {
         // (JBO1, OD336 (1): the root job's one object, made in `fresh_state`)
         let root = s.root_job.ok_or(Status::BadState)?;
-        let UserState {
-            reg, sec, ktable, ..
-        } = s;
-        let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
-        let mut kt_g = ktable.lock();
+        let UserState { shared, sec, .. } = s;
+        let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, sec);
+        let mut kt_g = shared.ktable.lock();
         let kt = &mut *kt_g;
         // (a new handle to the root job's one object; nothing is made or charged for it)
         let job = ksys::roots::give_root_job(objs, kt, kmem::job_heads(), root, Rights::JOB)?;

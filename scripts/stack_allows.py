@@ -73,6 +73,8 @@ BOOT = {
     ("ksys/src/state.rs", "over"),
     ("ksys/src/state.rs", "host_kobjs"),
     ("ksys/src/state.rs", "default"),
+    # OLF1: `process_start` whole in one call, built only with ksys's `host` feature (the host tests; the kernel runs the sections itself)
+    ("ksys/src/thread.rs", "process_start_sections"),
     # a process record put in the table by the boot loader (`kernel::user::loader::start_locked`) and by the host tests
     ("ksys/src/proc.rs", "put_process"),
     # kcore: the device tree, the ELF images and the IOMMU tables are read by boot code only; the audits are the tests' invariant checks

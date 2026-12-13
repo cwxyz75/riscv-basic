@@ -461,7 +461,12 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
-      - run: make os-boot-test-smoke-c
+      - id: smoke
+        run: make os-boot-test-smoke-c
+      # (AB8's negative control of the entry check: moved here from `kernel (abi)`, which met its 10 minutes on the obj0-lifecycle epic's gate;
+      # TESTING.md, Budgets. It runs when the shard failed too, but not when the set-up before it failed)
+      - if: ${{ !cancelled() && steps.smoke.conclusion != 'skipped' }}
+        run: make os-ktest-entry-neg
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -470,8 +475,8 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
-  # The kernel-only boot (KT1), in parallel jobs: one hart (without the slow tests), four harts in two halves (the second half's job also boots two harts,
-  # without the slow tests, `os-ktest-2`), the 4 GiB machine in two, and the optimised kernel at four.
+  # The kernel-only boot (KT1), in parallel jobs: one hart (without the slow tests), four harts in two halves, the 4 GiB machine in two, and the optimised
+  # kernel at four. The two-hart boot without the slow tests (`os-ktest-2`) is a step of `kernel (home computer)`.
   kernel-only:
     name: kernel (ktest)
     needs: [changes, qemu]
@@ -547,12 +552,7 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
-      - id: swap
-        run: make os-ktest-4-swap
-      # (the two-hart kernel-only boot with the counters near 2^32: moved here from `kernel (ktest)`, which met its 10 minutes on the obj0-memory epic's smokes; TESTING.md,
-      # Budgets. It runs when the swap half failed too, so that the job says how both went, but not when the set-up before it failed)
-      - if: ${{ !cancelled() && steps.swap.conclusion != 'skipped' }}
-        run: make os-ktest-2
+      - run: make os-ktest-4-swap
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -608,7 +608,12 @@ jobs:
           key: ktestbig
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
-      - run: make os-ktest-big-threads
+      - id: threads
+        run: make os-ktest-big-threads
+      # (the SFU6 negative control: moved here from `kernel (ktest release content)`, which met its 10 minutes on the obj0-lifecycle epic's smoke; TESTING.md,
+      # Budgets. It runs when the threads boot failed too, but not when the set-up before it failed)
+      - if: ${{ !cancelled() && steps.threads.conclusion != 'skipped' }}
+        run: make os-ktest-window-neg
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -665,7 +670,6 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-release-content
-      - run: make os-ktest-window-neg
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -674,7 +678,7 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
-  # AB8: the negative control of the entry check, and the suite at shuffled syscall numbers (ABI_SHUFFLE_SEED).
+  # AB8: the suite at shuffled syscall numbers (ABI_SHUFFLE_SEED). Its negative control, of the entry check, runs in `kernel (smoke c)`.
   kernel-only-abi:
     name: kernel (abi)
     needs: [changes, qemu]
@@ -694,7 +698,6 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
-      - run: make os-ktest-entry-neg
       - run: make os-ktest-shuffle
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -817,22 +820,40 @@ jobs:
         run: |
           make os-boot-test-fail-demo
 
-  # The home computer is its own job: it only needs to run when home/ or something shared changed.
+  # The home computer's boot, which only runs when home/ or something shared changed, and (since 2026-12-12) the OS track's two-hart kernel-only boot with the counters
+  # near 2^32 (`os-ktest-2`), which runs when the OS changed: this job ran a little over a minute, and `kernel (ktest 4 harts, swap)`, where the boot was, was cancelled
+  # at its 10 minutes (TESTING.md, Budgets). The name stays: the rulesets name the jobs.
   home-kernel:
     name: kernel (home computer)
     needs: [changes, qemu]
-    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.home == 'true')) }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && (needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           key: home
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - id: qemu
+        name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - if: ${{ needs.changes.result != 'success' || needs.changes.outputs.home == 'true' }}
+        run: make home-boot-test
+      # (it runs when the home computer's boot failed too, so that the job says how both went, but not when the set-up before it failed)
+      - if: ${{ !cancelled() && steps.qemu.conclusion == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.os == 'true') }}
+        run: make os-ktest-2
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
         with:
-          packages: ''
-      - run: make home-boot-test
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore

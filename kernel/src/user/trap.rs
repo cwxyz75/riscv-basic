@@ -2,28 +2,31 @@
 
 use super::*;
 
-pub(super) fn aspace_token_of(p: &Process) -> u64 {
-    crate::arch::aspace_token_asid(p.aspace.root(), p.tag.asid)
-}
-
-/// The token to install for `p` on this hart (interrupts off, big lock held): a tag of an older generation names an ASID that may be
+/// The token to install for `p` on this hart (interrupts off; no lock: the tag is the cell's atomic word and the sets take their writers one at a
+/// time, OLF2): a tag of an older generation names an ASID that may be
 /// another space's now, so the space takes a fresh one first, and this hart flushes everything if it has not since the generation turned
 /// (TLB1 per generation, L18).
-pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) -> u64 {
-    asids.refresh(&mut p.tag);
+pub(super) fn install_token_of(asids: &kcore::asid::Asids, p: &Process) -> u64 {
+    // (the tag is the cell's word: a stale one is replaced, and a hart that replaced it first wins)
+    let old = p.aspace.tag();
+    let mut tag = old;
+    if asids.refresh(&mut tag) {
+        tag = p.aspace.replace_tag(old, tag);
+    }
     let me = crate::percpu::this();
     // (T312, T205 item 3: the tag's ASID is in the space's set **before** the `satp` write too, so that a flush by ASID names the one this hart caches under, also
     // when a refresh left another hart on the old one; the old one stays until every hart that ran the space has flushed since)
-    p.aspace.asids().note(p.tag);
     // (OD158 (1), TLB2: this hart is in the space's `ran_on` **before** it writes `satp` with the space's root, so an unmapper that reads the set after it
     // changed the table either sees the bit, or this hart's walks see the change; both callers install the token this returns, `activate_current` and
-    // `user_thread_main` through `enter_token`)
+    // `user_thread_main` through `enter_token`. And **before** the ASID is noted (OLF2: nothing serialises this with another hart's install and prune),
+    // so that a prune that does not see this hart's bit either finds the ASID current, and keeps it, or has its swap fail: `AsidSet`)
     p.aspace.ran_on().note(me.index.load(Ordering::Relaxed));
-    if p.tag.gen > me.asid_seen.load(Ordering::Relaxed)
+    p.aspace.asids().note(tag);
+    if tag.gen > me.asid_seen.load(Ordering::Relaxed)
         && !cfg!(feature = "fault-asid-reuse-no-flush")
     {
         crate::arch::tlb_flush_all();
-        me.asid_seen.store(p.tag.gen, Ordering::Relaxed);
+        me.asid_seen.store(tag.gen, Ordering::Relaxed);
     }
     if p.aspace.asids().has_old() {
         // (the old ASIDs are dead once every online hart that ran the space has flushed for a newer generation: `HartGen`)
@@ -32,7 +35,7 @@ pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) 
             .asids()
             .prune(|gen| crate::smp::flushed_beyond(ran, gen));
     }
-    aspace_token_of(p)
+    crate::arch::aspace_token_asid(p.aspace.root(), tag.asid)
 }
 
 /// Register writes (`thread_write_state`) that were left for this thread while it was parked: applied here, by the thread to its own frame (the
@@ -58,8 +61,8 @@ fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
 
 /// KSC2 (K6): this hart is about to return to user mode with the calling thread, of process `pid` whose address-space cell is `cell` (`None`: no such
 /// process). Publish the process (`cur_pid`) and its cell (`cur_as`, which the quiet paths read the attention word through), read the process's attention
-/// word and keep it as `attention_seen`, **before** the caller reads the process's marks (`kcore::attention::enter` has the protocol and its rules). Under
-/// the object lock, on the hart the thread will return on: a thread that slept after this (a parked one) publishes again where it wakes.
+/// word and keep it as `attention_seen`, **before** the caller reads the process's marks (`kcore::attention::enter` has the protocol and its rules). With
+/// interrupts off and no lock needed (OLF2), on the hart the thread will return on: a thread that slept after this (a parked one) publishes again where it wakes.
 pub(super) fn publish_running(
     pid: u64,
     cell: Option<(
@@ -150,7 +153,7 @@ pub(super) fn running_growth() -> Option<&'static kcore::handle::Growth> {
 /// names the thread's process: a switch clears it), so the value of the process's attention word the hart saw then is the thread's own; if the word has
 /// not moved since, nothing was marked (no kill, stop or suspend) and the marks this hart read then were clear, no thread has register writes left for
 /// it, and the thread's own record (`thread::user_binding`) gives its space, tag and token: `activate_quick`. Anything else (a mark, a thread switched
-/// since, a tag of an older generation, a thread's first return) takes the slow way below, which reads the process under the object lock.
+/// since, a tag of an older generation, a thread's first return) takes the slow way below, which reads the process in an epoch read section, with no lock (OLF2).
 pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
     if activate_quick((0, 0)) {
         return;
@@ -192,8 +195,8 @@ pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce
     crate::deferred::kick_owed();
     thread::preempt_point();
     if !activate_quick(before) {
-        // (the slow way's section end delivers its wakes after the preemption point above: a hand-off designated to this hart is taken here, and the
-        // thread that comes back goes the slow way again, bounded by the wakes each section makes; OSP7 re-review)
+        // (a wake or a tick may have asked for a switch after the preemption point above: it is taken here, and the thread that comes back goes the
+        // slow way again; OSP7 re-review)
         loop {
             SLOW_RETURNS.fetch_add(1, Ordering::Relaxed);
             activate_current_slow(frame);
@@ -207,7 +210,7 @@ pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce
     crate::census::set_path(tagged);
 }
 
-/// The returns to user mode that took `activate_current`'s slow way (the object lock), since boot: `debug_stat` 344.
+/// The returns to user mode that took `activate_current`'s slow way, since boot: `debug_stat` 344.
 pub static SLOW_RETURNS: AtomicU64 = AtomicU64::new(0);
 
 /// The `futex_wait`s that slept on the quiet path (`futex_wait_quiet` got as far as the sleep) since boot: `debug_stat` 358 (TTB3: the suite's
@@ -243,7 +246,7 @@ fn activate_quick(before: (u64, u64)) -> bool {
     activate_current_quiet(seen)
 }
 
-/// `activate_current`'s slow way: the marks and the process under the object lock.
+/// `activate_current`'s slow way: the marks, the register writes and the token, with **no lock** (OLF2).
 fn activate_current_slow(frame: &mut crate::trap::TrapFrame) {
     // (ORG5: the slow return is the trap's own work, on the census path `return_tail` wherever it runs; the tag is put back at the end)
     let was = crate::census::enter_off(crate::census::path::RETURN_TAIL);
@@ -251,77 +254,71 @@ fn activate_current_slow(frame: &mut crate::trap::TrapFrame) {
     crate::census::set_path_off(was);
 }
 
-/// `activate_current_slow`'s body, on the path `return_tail`.
+/// `activate_current_slow`'s body, on the path `return_tail`: **one region with interrupts off and no switch point** but the park, after which it starts
+/// again from the publication of the process (a switch between the publication and the install would return this thread with the hart's published
+/// process, table and attention value another thread's).
 fn activate_current_slow_in(frame: &mut crate::trap::TrapFrame) {
-    // (OSP7 review finding 2: the marks, the register writes and the token in one hold of the object lock, taken by hand: the end of an outermost
-    // `bkl::section` (each `any_state` of the steps, with no lock held) is a preemption point, and a switch between the publication and the install
-    // would return this thread with the hart's published process, table and attention value another thread's)
-    crate::bkl::in_trap(|| activate_current_slow_held(frame));
+    irq::off(|| {
+        // A process that was killed while its thread was not running dies here, at the point
+        // where it would otherwise return to user mode. (KSC2: the process is published and its attention word read there, before the marks, in the
+        // same pass: `publish_running`)
+        park_while_stopped();
+        apply_pending_regs(frame);
+        install_own_space();
+    });
 }
 
-/// `activate_current_slow` with the object lock held.
-fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
-    // A process that was killed while its thread was not running dies here, at the point
-    // where it would otherwise return to user mode. (KSC2: the process is published and its attention word read there, in the same section as
-    // the marks, before them: `publish_running`)
-    park_while_stopped();
-    apply_pending_regs(frame);
-    // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241. Not
-    // `bkl::section`, whose outermost end is a preemption point: a switch after the install would return this thread to user mode in whatever space the
-    // hart was left in; interrupts are off, as on every trap's return)
-    // (`activate_current_slow` holds the object lock: the token is computed and installed in that one hold)
-    debug_assert!(crate::bkl::holds());
-    {
-        let token = with_state(|s| {
-            let pid = s.pid_of(thread::current()).unwrap_or(0);
-            let UserState { asids, procs, .. } = s;
-            let p = procs.get_mut(&pid);
-            let (ls, le) = p
-                .as_ref()
-                .map_or((0, 0), |p| (p.libsys.text_start, p.libsys.text_end));
-            crate::percpu::this()
-                .cur_lib_start
-                .store(ls, Ordering::Relaxed);
-            crate::percpu::this()
-                .cur_lib_end
-                .store(le, Ordering::Relaxed);
-            let p = p?;
-            // (a tag of an older generation names an ASID that may be another space's now: take a fresh one before this space is installed,
-            // and flush this hart if it has not since the generation turned (TLB1 per generation, L18))
-            let token = install_token_of(asids, p);
-            // (what the next return of this thread can use with no big lock: `activate_current_quiet`; written only when the thread or its tag is not what
-            // this hart wrote last: the common syscall returns to the same thread under the same tag and takes no table for it)
-            let me = crate::percpu::this();
-            let tid = thread::current() as u64;
-            let key = (p.tag.gen << 16) | u64::from(p.tag.asid);
-            if me.bound_tid.load(Ordering::Relaxed) != tid
-                || me.bound_tag.load(Ordering::Relaxed) != key
-            {
-                thread::bind_user(thread::UserBinding {
-                    pid,
-                    tag: p.tag,
-                    token,
-                    aspace: alloc::sync::Arc::as_ptr(&p.aspace) as usize,
-                    handles: &*p.handles as *const klock::htcell::HtCell as usize,
-                    lib: (p.libsys.text_start, p.libsys.text_end),
-                });
-                me.bound_tid.store(tid, Ordering::Relaxed);
-                me.bound_tag.store(key, Ordering::Relaxed);
-            }
-            Some(token)
-        });
-        if let Some(token) = token {
-            if crate::percpu::this()
-                .active_aspace
-                .swap(token, Ordering::SeqCst)
-                != token
-                || crate::arch::aspace_current() != token
-            {
-                // SAFETY: `token` names a live process root whose upper half is the kernel's, with an ASID from the allocator (never 0) of
-                // the current generation (`install_token_of` refreshed it and flushed this hart if the generation had turned just above).
-                // No flush: translations are tagged with the ASID (L18).
-                unsafe { crate::arch::aspace_install_noflush(token) };
-            }
+/// Install the calling thread's address space with a token of the current generation, and record what its next returns use with no look at the process
+/// (interrupts off; no lock). The process is found by the thread's own part, its header read in an epoch read section that ends before `satp` is
+/// written: the cell lives while this thread does. A tag another thread of the process refreshes after this one read it is caught by the generation
+/// check of the next quick return (P19 of LA6).
+#[inline(never)]
+fn install_own_space() {
+    let Some(part) = thread::own_part() else {
+        return;
+    };
+    let pid = part.pid();
+    let token = super::with_process(pid, |p| {
+        let lib = p.libsys();
+        let me = crate::percpu::this();
+        me.cur_lib_start.store(lib.text_start, Ordering::Relaxed);
+        me.cur_lib_end.store(lib.text_end, Ordering::Relaxed);
+        // (a tag of an older generation names an ASID that may be another space's now: take a fresh one before this space is installed,
+        // and flush this hart if it has not since the generation turned (TLB1 per generation, L18))
+        let token = install_token_of(&super::shared().asids, p);
+        let tag = p.aspace.tag();
+        // (what the next return of this thread can use with no look at the process: `activate_current_quiet`; written only when the thread or its tag
+        // is not what this hart wrote last: the common syscall returns to the same thread under the same tag and writes nothing)
+        let tid = thread::current() as u64;
+        let key = (tag.gen << 16) | u64::from(tag.asid);
+        if me.bound_tid.load(Ordering::Relaxed) != tid
+            || me.bound_tag.load(Ordering::Relaxed) != key
+        {
+            thread::bind_user(thread::UserBinding {
+                pid,
+                tag,
+                token,
+                aspace: alloc::sync::Arc::as_ptr(&p.aspace) as usize,
+                handles: &*p.handles as *const klock::htcell::HtCell as usize,
+                lib: (lib.text_start, lib.text_end),
+            });
+            me.bound_tid.store(tid, Ordering::Relaxed);
+            me.bound_tag.store(key, Ordering::Relaxed);
+        }
+        token
+    });
+    if let Some(token) = token {
+        if crate::percpu::this()
+            .active_aspace
+            .swap(token, Ordering::SeqCst)
+            != token
+            || crate::arch::aspace_current() != token
+        {
+            // SAFETY: `token` names a live process root (the calling thread's own process) whose upper half is the kernel's, with an ASID from the
+            // allocator (never 0) of the current generation as this hart read it (`install_token_of` refreshed it and flushed this hart if the
+            // generation had turned just above).
+            // No flush: translations are tagged with the ASID (L18).
+            unsafe { crate::arch::aspace_install_noflush(token) };
         }
     }
 }
@@ -528,26 +525,10 @@ pub(super) fn stage_call_in(a: [u64; 6]) -> Option<ksys::Staged> {
     Some(ksys::Staged { data, handles })
 }
 
-/// The rest of a big `channel_read`, `socket_read` or `channel_call` reply, after the object lock was let go (T215, OD161: take, copy, commit). The
-/// call took the message (held: its bytes out, every other read skips it) or claimed the bytes, and checked the destinations against them, and nothing
-/// has been taken: the copy runs here under the caller's address-space lock and the memory locks only, a piece at a time, with no other lock (not the
-/// object lock, not the caller's `HT`), and then the object lock is taken again to take exactly what was copied (a message's handles are moved into
-/// the table, their numbers written, at the commit). A copy that fails (a sibling that unmapped or decommitted the buffer in between, no memory for a
-/// commit or a copy-on-write, a page a pager owes) takes nothing and reports its status: the message goes back first in the queue. `None`: another
-/// read took the socket bytes that were claimed between the claim and the commit, and the caller makes the read again from the start.
-#[inline(never)]
-pub(super) fn finish_read(d: ksys::Deferred, lent: &mut Option<(u64, u64)>) -> Option<Reply> {
-    if let Err(e) = copy_deferred(&d) {
-        locked_state(|s| ksys::deferred_abort(&mut s.objs(), d));
-        return Some(Err((e, None, None)));
-    }
-    match locked_state(|s| commit_deferred(s, d, lent)) {
-        ksys::Committed::Done(r) => Some(r),
-        ksys::Committed::Moved => None,
-    }
-}
-
-/// The copy of `finish_read`, in `COPY_CHUNK` pieces with an interrupts window between them (T206). The pager-need slot is put back as it was,
+/// The copy of a big `channel_read`, `socket_read` or `channel_call` reply (T215, OD161: take, copy, commit): the call took the message (held: its
+/// bytes out, every other read skips it) or claimed the bytes, and checked the destinations against them, and nothing has been taken: the copy runs
+/// here under the caller's address-space lock and the memory locks only, then the commit (`commit_free`) takes exactly what was copied. A copy that
+/// fails takes nothing and reports its status. In `COPY_CHUNK` pieces with an interrupts window between them (T206). The pager-need slot is put back as it was,
 /// except after a copy that stopped for a page a pager owes: then the need stays for `pager_after_call` (or `channel_call`) to wait on.
 #[inline(never)]
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at < len in the loop, n <= len - at, so at + n <= len
@@ -578,50 +559,6 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
         }
     }
     Ok(())
-}
-
-/// The commit of `finish_read`, under the object lock with the caller's table and address space and the memory locks (the order of `dispatch`). A
-/// process that was killed while its thread copied takes nothing: the message goes back for another reader of the endpoint (the thread never
-/// returns to see it).
-#[inline(never)]
-fn commit_deferred(
-    s: &mut UserState,
-    d: ksys::Deferred,
-    lent: &mut Option<(u64, u64)>,
-) -> ksys::Committed {
-    let Ok(pid) = caller_pid(s) else {
-        ksys::deferred_abort(&mut s.objs(), d);
-        return ksys::Committed::Done(fail(Status::BadState));
-    };
-    let _ht = super::htlocks::TableLocks::one(s, pid); // (the reader's table takes the handles: `HT` before `AS`)
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        procs,
-        ..
-    } = s;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    match procs.get_mut(&pid).filter(|p| p.killed.is_none()) {
-        Some(p) => commit_deferred_in(objs, p, d, lent),
-        None => {
-            ksys::deferred_abort(objs, d);
-            ksys::Committed::Done(fail(Status::BadState))
-        }
-    }
-}
-
-/// `commit_deferred` over the caller's process (a frame of its own: the memory session is the largest part, KT13).
-#[inline(never)]
-fn commit_deferred_in(
-    objs: &mut ipc::Kobjs,
-    p: &mut ksys::Process,
-    d: ksys::Deferred,
-    lent: &mut Option<(u64, u64)>,
-) -> ksys::Committed {
-    // (the caller's space taken at the copy, after the objects: OSP4 part 2)
-    let mut space = ksys::Spaces::of_cell(&p.aspace);
-    let mut mem = crate::vmofam::Session::call();
-    ksys::deferred_commit(objs, p.handles.held_mut(), &mut space, &mut mem, d, lent)
 }
 
 /// `vmo_read` and `vmo_write` (T215, OMM3): the handle looked up with no lock (`vmo_resolve`), the copy under the caller's address-space lock and the memory
@@ -703,34 +640,6 @@ fn vmo_commit_locked(
     (r, mem.take_need())
 }
 
-/// `hart_set_online(resource, index, online)` and `hart_info(resource, index)` (PM1): the resource is checked under the object lock, which is dropped before the call waits
-/// for the hart (its displaced threads need the object domain to switch).
-fn hart_call(n: usize, a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        ipc::resource_of(&s.reg, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
-        Ok((None, None))
-    })?;
-    if n == nr::SYSTEM_SUSPEND {
-        // (PM3: with no system-suspend extension nothing is done; with it, the kernel still cannot stop its harts for the firmware, T229)
-        return fail(Status::NotSupported);
-    }
-    if n == nr::HART_INFO {
-        return match thread::hart_state_of(a[1]) {
-            Some(st) => Ok((Some(st), None)),
-            None => fail(Status::InvalidArgs),
-        };
-    }
-    if a[2] > 1 {
-        return fail(Status::InvalidArgs);
-    }
-    match thread::hart_set_online(a[1], a[2] == 1) {
-        Ok(()) => Ok((None, None)),
-        Err(e) => fail(e),
-    }
-}
-
 /// `debug_stat` 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages; `None` for any other index.
 #[inline(never)]
 fn backstop_stat(s: &UserState, which: u64) -> Option<u64> {
@@ -764,12 +673,38 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     if (310..=318).contains(&a[1]) || (347..=353).contains(&a[1]) {
         return lock_stat_call(a);
     }
+    // 380 (OLF4; test kernels): `a2` names a hart and `a3` is 1 to make a kernel thread pinned to it (1: made; 0: refused, the hart is offline or going)
+    // or 0 to end that thread. Run with no lock held: the thread's end is waited for.
+    if a[1] == 380 {
+        return pin_probe_call(a);
+    }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
     if a[1] == 230 {
         locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
         return Ok((Some(crate::ledger::stat()), None));
     }
     locked_state(|s| debug_stat_locked(s, a))
+}
+
+/// `debug_stat` 380: the pinned probe thread (a frame of its own, KT13). A release kernel answers 0 and does nothing.
+#[inline(never)]
+fn pin_probe_call(a: [u64; 6]) -> Reply {
+    let me = super::current_pid().ok_or((Status::BadState, None, None))?;
+    super::proccalls::pinned(|| -> Result<(), Status> {
+        let shared = super::shared();
+        let p = shared.procs.get(&me).ok_or(Status::BadState)?;
+        ipc::debug_of(&shared.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
+    })
+    .map_err(|e| (e, None, None))?;
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    let done = match (usize::try_from(a[2]), a[3]) {
+        (Ok(h), 1) => thread::start_pin_probe(h),
+        (_, 0) => thread::end_pin_probe(),
+        _ => false,
+    };
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    let done = false;
+    Ok((Some(u64::from(done)), None))
 }
 
 /// `debug_stat` 300: the window passes of the calling thread's last call (a frame of its own, KT13).
@@ -795,7 +730,7 @@ fn watch_call(handle: u64, add: bool) -> Reply {
 fn debug_caller(s: &UserState, h: Handle) -> Result<u64, ReplyErr> {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
     let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-    ipc::debug_of(&s.reg, &p.handles, h, Rights::INSPECT).map_err(|e| (e, None, None))?;
+    ipc::debug_of(&s.shared.reg, &p.handles, h, Rights::INSPECT).map_err(|e| (e, None, None))?;
     Ok(me)
 }
 
@@ -825,7 +760,7 @@ fn stat_or_collector(s: &mut UserState, me: u64, a: [u64; 6]) -> u64 {
 
 #[inline(never)]
 fn collector_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
-    collector_stat_of(&s.reg, a)
+    collector_stat_of(&s.shared.reg, a)
 }
 
 /// `collector_stat` over the registry alone (ORG4: the selectors are atomics, read with no lock, and 327 is a compare-and-swap loop on the cap, P26).
@@ -998,9 +933,9 @@ fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
         return None;
     }
     Some(
-        ipc::process_of(&s.reg, &p.handles, Handle(a[2]), Rights::NONE)
+        ipc::process_of(&s.shared.reg, &p.handles, Handle(a[2]), Rights::NONE)
             .ok()
-            .filter(|&(obj, pid, _, _)| s.procs.get(&pid).is_some_and(|q| q.obj == Some(obj)))
+            .filter(|&(obj, pid, _, _)| s.procs.get(&pid).is_some_and(|q| q.obj() == Some(obj)))
             .map_or(u64::MAX, |(_, pid, _, _)| pid),
     )
 }
@@ -1012,7 +947,7 @@ fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
 fn family_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
     Some(match a[1] {
         247 => crate::vmofam::family_spins(),
-        248 => ipc::vmo_of(&s.reg, &p.handles, Handle(a[2]), Rights::NONE)
+        248 => ipc::vmo_of(&s.shared.reg, &p.handles, Handle(a[2]), Rights::NONE)
             .ok()
             .and_then(crate::vmofam::spins_of)
             .unwrap_or(u64::MAX),
@@ -1133,6 +1068,8 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         // (OMM4) 376: 1 while a drain of dying VMOs is pending (`DRAIN_PENDING`), 377 the units of the drain begun since boot (by the memory worker, a helper or an idle
         // hart's scrub), 378 the items the memory worker has run since boot
         376..=378 => Some(drain_stat(a[1])),
+        // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
+        379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
         _ => collector_stat_of(objs, a),
     }
 }
@@ -1305,7 +1242,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // 148 (IOMMU7): where the vector of the caller's interrupt handle `a2` sends its notices (the fenced entry's target), as
     // (interrupt file << 16) | identity, or all ones for anything else
     if a[1] == 148 {
-        let at = crate::iommu::vector_route(&s.reg, &*p.handles, a[2]);
+        let at = crate::iommu::vector_route(&s.shared.reg, &*p.handles, a[2]);
         return at.unwrap_or(u64::MAX);
     }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
@@ -1425,7 +1362,7 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
     let aspace = locked_state(|s| -> Result<_, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        ipc::debug_of(&s.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
+        ipc::debug_of(&s.shared.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
             .map_err(|e| (e, None, None))?;
         Ok(p.aspace.clone())
     })?;
@@ -1599,6 +1536,8 @@ fn quiet_sleep(
         || {
             word.load() != seen
                 || thread::interrupt_pending_own()
+                // (OLF4: a suspended thread stops at its full path's wait, `suspend_blocks`)
+                || thread::stop_owed_own()
                 || !futex_table().still_queued(key, mark, who)
         },
         deadline,
@@ -2134,30 +2073,57 @@ fn fault_or_exit(fault: &crate::arch::Fault) {
     });
 }
 
-/// `fault_or_exit` for a fault already described (a PAGER fault, MM9, has the pager's status as its cause).
+/// `fault_or_exit` for a fault already described (a PAGER fault, MM9, has the pager's status as its cause). **No `OBJ0`** (OLF2): the delivery
+/// takes, one at a time, the process's `PROC`, each covering job's object, the thread's `THREAD` and the channel's object.
 fn raise_fault(f: ksys::exception::Fault) {
-    let delivered = any_state(|s| {
-        let tid = thread::current();
-        let Some(pid) = s.pid_of(tid) else {
-            return false;
-        };
-        // (P26, TTB3: the thread is stopped **before** the message is sent, so a handler that reads it and resolves it at once always finds the stop; a fault
-        // nobody takes lets the stop go again)
-        ksys::exception::stop_thread(s, tid);
-        if !ksys::exception::deliver(s, &mut kmem::lazy_jobs(), pid, tid, &f, None) {
-            ksys::exception::unstop_thread(s, tid);
-            return false;
-        }
-        true
-    });
-    if delivered {
-        crate::bkl::flush_wakes(); // the channel is readable now
+    if deliver_fault(&f) {
         park_while_stopped();
     } else {
         // (the thread leaves its fault's path: its end and its process's teardown are a thread end's, with their own points)
         super::calls::fault_path(false);
         exit_process(abi::arch::fault::exit_code(f.kind));
     }
+}
+
+/// The delivery of `raise_fault`, with a call's context of its own (its section: what it releases, the waiters of the channel's object). True when a
+/// level took it: the thread is stopped then. A frame of its own (KT13).
+#[inline(never)]
+fn deliver_fault(f: &ksys::exception::Fault) -> bool {
+    let tid = thread::current();
+    let Some(pid) = thread::own_part().map(|p| p.pid()) else {
+        return false;
+    };
+    // (no section: the process is being torn down, or a thread killed while it waited for memory: the thread ends)
+    let Ok(mut cx) = super::call::CallCx::new_patient() else {
+        return false;
+    };
+    let delivered = offer_fault(cx.sec(), pid, tid, f);
+    super::call::call_end(cx);
+    super::wake::pay_dying();
+    delivered
+}
+
+/// The offer to each level, in an epoch read section with interrupts off (the process's header and record). A frame of its own (KT13).
+#[inline(never)]
+fn offer_fault(
+    sec: &mut kcore::observe::Section,
+    pid: u64,
+    tid: kcore::sched::Tid,
+    f: &ksys::exception::Fault,
+) -> bool {
+    let shared = super::shared();
+    let mut us = ksys::ProcCx { shared, sec };
+    crate::irq::off(|| {
+        let _pin = klock::kdomain::pin();
+        // (P26, TTB3: the thread is stopped **before** the message is sent, in the hold that takes its room's slot, so a handler that reads it and
+        // resolves it at once always finds the stop; a fault nobody takes lets the stop go again)
+        let delivered =
+            ksys::exception::deliver(&mut us, &mut kmem::lazy_jobs(), pid, tid, f, None);
+        if !delivered {
+            ksys::exception::unstop_thread(shared, tid);
+        }
+        delivered
+    })
 }
 
 pub(super) fn status_ret(frame: &mut crate::trap::TrapFrame, s: Status) {
@@ -2341,7 +2307,7 @@ fn dispatch_call(
             if !syscall_special(frame, n, a, None) {
                 match direct_call(n, a, None) {
                     Some(r) => reply(frame, r),
-                    None => object_call(frame, n, a),
+                    None => reply(frame, fail(Status::BadSyscall)),
                 }
             }
         }
@@ -2350,7 +2316,7 @@ fn dispatch_call(
 
 /// The memory calls (OMM3, OMM0's list): they run with **no `OBJ0`** over the call's context (`call::CallCx`), on their own routes (`syscall_special`'s
 /// `process_call` and LARGE `vmo_create`, `direct_call`'s `vmo_read`, `vmo_write` and `vmo_commit`). `pager_create_vmo` and `job_set_nonpaged`, which take
-/// `object_call`'s route, are in [`free_of_obj0`].
+/// the object calls' route, are in [`free_of_obj0`].
 #[inline(never)]
 pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
     match n {
@@ -2521,9 +2487,6 @@ fn syscall_special(
         nr::PROCESS_EXIT => exit_process(a[0] as i32),
         nr::THREAD_EXIT => leave(a[0] as i32, false),
         nr::PROCESS_CREATE
-        | nr::JOB_SET_SCHED
-        | nr::THREAD_SET_SCHED
-        | nr::JOB_KILL
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP
@@ -2545,9 +2508,6 @@ fn syscall_special(
         | nr::OBJECT_SET_NAME
         | nr::THREAD_INTERRUPT
         | nr::THREAD_SUSPEND
-        | nr::PROCESS_EXCEPTION_CHANNEL
-        | nr::JOB_EXCEPTION_CHANNEL
-        | nr::EXCEPTION_RESUME
         | nr::THREAD_RESUME
         | nr::THREAD_READ_STATE
         | nr::THREAD_WRITE_STATE
@@ -2593,7 +2553,6 @@ fn direct_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::CallCx>) -> O
 fn direct_call_legacy(n: usize, a: [u64; 6]) -> Option<Reply> {
     let r: Reply = match n {
         nr::DEBUG_STAT => debug_stat_call(a),
-        nr::HART_SET_ONLINE | nr::HART_INFO | nr::SYSTEM_SUSPEND => hart_call(n, a),
         nr::FUTEX_WAIT => futex_wait(a),
         nr::FUTEX_LOCK_PI => futex_lock_pi(a),
         nr::FUTEX_UNLOCK_PI => futex_unlock_pi(a),
@@ -2608,75 +2567,6 @@ fn direct_call_legacy(n: usize, a: [u64; 6]) -> Option<Reply> {
         _ => return None,
     };
     Some(r)
-}
-
-/// The object calls (L20: one section under the object lock, as the final design has them, SCHED-SMP-SPEC 3.3, T70), with the copy of a big read
-/// after it (OD161), the wakes the call made and the reply.
-#[inline(never)]
-fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
-    // (L20: the object calls are one section under the object lock, as the final design has them (SCHED-SMP-SPEC 3.3, T70))
-    let mut staged = stage_in(n, a);
-    // (L22, DC1: the `channel_call` request a read took, returned by the read itself)
-    let mut lent = None;
-    let result = loop {
-        let mut deferred = None;
-        let result =
-            crate::bkl::section(|| dispatch(n, a, staged.take(), (&mut deferred, &mut lent)));
-        let Some(d) = deferred else {
-            break result;
-        };
-        // (KT7, T266: under `chaos`, a delay and a yield here switch the reader out between its claim and its copy; nothing without the
-        // feature)
-        crate::chaos::point(crate::chaos::Point::CopyOut);
-        // (OD161) the copy, then the commit; `None`: another read took the socket bytes this one claimed, so it reads again (the next bytes, or
-        // the status an empty buffer gives), after a preemption point (KW1: the readers that keep taking the claim do not keep this call in the kernel
-        // without one)
-        if let Some(r) = finish_read(d, &mut lent) {
-            break r;
-        }
-        crate::irq::window();
-    };
-    if matches!(n, nr::CHANNEL_READ | nr::CHANNEL_READ_TXID) {
-        // (L22) a thread that read a `channel_call` request is lent its caller's priority, while the caller still waits for that reply
-        lend_to_reader(lent);
-    }
-    // A syscall that can change a signal wakes every waiter (after the borrows of
-    // `dispatch` are gone, since waking may switch threads).
-    if matches!(
-        n,
-        nr::CHANNEL_WRITE
-            | nr::CHANNEL_READ
-            | nr::CHANNEL_READ_TXID
-            | nr::HANDLE_CLOSE
-            // a replaced handle's old value names nothing: waits on it end
-            | nr::HANDLE_REPLACE
-            | nr::EVENT_SIGNAL
-            // (creating calls: a creation no longer runs a pass; the list is kept as it was, and `notify` finds nothing to do for one that woke nobody)
-            | nr::CHANNEL_CREATE
-            | nr::EVENT_CREATE
-            | nr::SOCKET_CREATE
-            | nr::PORT_CREATE
-            // data moved, space freed, or a binding that is ready at once
-            | nr::SOCKET_WRITE
-            | nr::SOCKET_READ
-            | nr::SOCKET_SHUTDOWN
-            | nr::PORT_BIND
-            | nr::PORT_UNBIND
-            | nr::PORT_REARM
-            // (OF3) a user packet: the port is readable
-            | nr::PORT_QUEUE
-            // (OF1) a timer's arming, cancelling and taking change its signal; creating one asks the collector when garbage may have piled up
-            | nr::TIMER_CREATE
-            | nr::TIMER_SET
-            | nr::TIMER_CANCEL
-            | nr::TIMER_TAKE
-    ) {
-        // (ORG1: what the call released is on this thread's dying list, paid by `notify` in slices with a window between, the cleanups with no lock held, and
-        // a job exception channel whose user end was just closed has its kernel end reaped there (EX2, KSC4: the counter of the close watch))
-        notify();
-    }
-    // (the threads whose wait this syscall ended were woken at the end of the section that ended it)
-    reply(frame, result);
 }
 
 /// The requests the call just read (`channel_read`, `channel_read_txid`) were sent by threads blocked in `channel_call`: each lends its priority to
@@ -2777,11 +2667,6 @@ fn room_decide_cx(cx: &mut super::call::CallCx, r: &Reply) {
 /// call's context. A call that is not here keeps its section until the ticket that owns it takes it out (OMM3, ODV2, ODV3, OLF1 to OLF4 add theirs).
 #[inline(never)]
 pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
-    // (the negative control of `registry_calls_take_no_global_lock`: one converted call routed back through its section)
-    #[cfg(feature = "fault-registry-section")]
-    if n == nr::OBJECT_SIGNALS {
-        return false;
-    }
     match n {
         nr::HANDLE_DUPLICATE
         | nr::HANDLE_REPLACE
@@ -2828,33 +2713,44 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::INTERRUPT_CREATE
         | nr::RESOURCE_DTB
         | nr::DEBUG_WRITE => true,
-        // (the topics that read a process record, `live_tids` and the CPU sums, and the name of a process, keep their section until OLF1)
-        nr::OBJECT_GET_INFO => match a[1] {
-            abi::info::PROCESS | abi::info::THREAD => false,
-            abi::info::NAME => !names_a_process(a[0]),
-            _ => true,
-        },
-        nr::OBJECT_SET_NAME => !names_a_process(a[0]),
+        // (OLF1: the process and thread calls, `proccalls`; every topic of `object_get_info` and every `object_set_name`, a process's included)
+        nr::PROCESS_CREATE
+        | nr::PROCESS_START
+        | nr::PROCESS_SELF
+        | nr::PROCESS_CLONE_HANDLES
+        | nr::PROCESS_SUSPEND
+        | nr::PROCESS_RESUME
+        | nr::THREAD_SPAWN
+        | nr::OBJECT_GET_INFO
+        | nr::OBJECT_SET_NAME => true,
+        // (OLF4: `job_create` and `job_set_limits` over the call's context, each job under its own lock; the placement policy, an atomic word)
+        nr::JOB_CREATE | nr::JOB_SET_LIMITS | nr::SYSTEM_SET_PLACEMENT => true,
+        // (OLF4: the hart calls: the resource looked up with no lock)
+        nr::HART_SET_ONLINE | nr::HART_INFO | nr::SYSTEM_SUSPEND => true,
+        // (OLF4: the scheduling limits and `job_kill`)
+        nr::THREAD_SET_SCHED | nr::JOB_SET_SCHED | nr::JOB_KILL => true,
+        // (OLF4: the exception channels and the decision about an exception)
+        nr::PROCESS_EXCEPTION_CHANNEL | nr::JOB_EXCEPTION_CHANNEL | nr::EXCEPTION_RESUME => true,
         // (`debug_stat`: the handle check and the selectors that are atomics, the registry's, the collector's, the lock census's; the others keep their owners'
         // sections)
         nr::DEBUG_STAT => {
-            matches!(a[1], 164 | 216..=218 | 300 | 310..=318 | 320..=334 | 347..=353 | 366 | 367 | 375..=378)
+            matches!(a[1], 164 | 216..=218 | 300 | 310..=318 | 320..=334 | 347..=353 | 366 | 367 | 375..=379)
         }
         // (a LARGE VMO is `syscall_special`'s, over the call's context: `mem_route`, OMM3)
         nr::VMO_CREATE => a[2] & abi::vmo_flags::LARGE == 0,
-        // (OMM3, X2: the two memory calls that take `object_call`'s route)
+        // (OMM3, X2: the two memory calls that take the object calls' route)
         nr::PAGER_CREATE_VMO | nr::JOB_SET_NONPAGED => true,
         _ => false,
     }
 }
 
 /// Does `h` name a process in the caller's table (or can the caller's table not be read)? Asked with no lock: the table's header in an epoch read section. A
-/// process's name is kept in the process's own object, which the process table says (`ProcTable`), so `object_set_name` and the NAME topic of a process keep their
-/// section until OLF1; handle 0 names the calling thread. The answer is the call's choice of path and is not held: a handle another thread of the process
+/// process's name is kept in the process's own object, which the process table says (`ProcTable`), so `object_set_name` and the NAME topic of a process run
+/// over the process table (`proccalls`); handle 0 names the calling thread. The answer is the call's choice of path and is not held: a handle another thread of the process
 /// replaces between this look and the call's own resolution is a race the program made, and the call then names what the handle names at its own look (a process
 /// named through a handle that was no process when the path was chosen has its name kept on that object, not on the process's own).
 #[inline(never)]
-fn names_a_process(h: u64) -> bool {
+pub(super) fn names_a_process(h: u64) -> bool {
     if h == 0 {
         return false;
     }
@@ -2934,8 +2830,7 @@ fn thread_call_free(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Repl
 /// `thread_suspend` of `tid` (process `pid`) with no `OBJ0` (a frame of its own: KT13).
 #[inline(never)]
 fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Reply {
-    let blocked = thread::is_blocked(tid);
-    let raised = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, blocked, &mut |obj, on| {
+    let parked = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
         set_suspended_free(cx, obj, on)
     })
     .map_err(|e| (e, None, None))?;
@@ -2943,9 +2838,9 @@ fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Repl
     if let Some(sp) = super::proc_space(pid) {
         crate::smp::raise_attention(sp.attention(), pid, true, || ());
     }
-    if !raised {
-        // (the target was not blocked when it was looked at, and may have gone on to block past its own look at the flag: the flag is set, so a wake
-        // makes it look again, TTB3)
+    if !parked {
+        // (OLF4: the target raises SUSPENDED itself at its stop point. One blocked in a call is woken to its wait's head; one that has not blocked yet
+        // sees the flag there, after it prepares, so the wake is not needed for it; one running user code is kicked above)
         super::wake::wake_id(tid);
     }
     Ok((None, None))
@@ -2986,6 +2881,11 @@ fn dispatch_free(
     a: [u64; 6],
     lent: &mut Option<(u64, u64)>,
 ) -> Reply {
+    // (the negative control of `registry_calls_take_no_global_lock`: one converted call takes the object lock again)
+    #[cfg(feature = "fault-registry-section")]
+    if n == nr::OBJECT_SIGNALS {
+        crate::bkl::section(|| ());
+    }
     let mut staged = stage_in(n, a);
     loop {
         let mut deferred = None;
@@ -3001,7 +2901,7 @@ fn dispatch_free(
     }
 }
 
-/// The free path's `object_call`: the call over the caller's context, the copy of a big read after it (OD161), the lend of the reader's priority, the reply.
+/// The object calls' route: the call over the caller's context, the copy of a big read after it (OD161), the lend of the reader's priority, the reply.
 /// The wakes, the bindings' end and the payment of the destructions are the call's end (`call::call_end`), after the reply is in the frame.
 #[inline(never)]
 fn free_object_call(
@@ -3023,7 +2923,7 @@ fn free_object_call(
     reply(frame, result);
 }
 
-/// `dispatch` for a call that runs with no `OBJ0` (ORG4): the same `ksys` entry points over the registry (shared, with the call's own section), the caller's
+/// The object calls over the call's context (ORG4): the `ksys` entry points over the registry (shared, with the call's own section), the caller's
 /// table from the process's header, and a ledger that is entered lazily. The caller's table is taken (its `HT`) for a call that changes it, before anything
 /// that comes after `HT` in the order; a lookup takes none.
 pub(super) fn dispatch_view(
@@ -3086,6 +2986,9 @@ fn dispatch_view_routed(
     staged: Option<ksys::Staged>,
     out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
+    if let Some(r) = super::proccalls::route(cx, n, a) {
+        return r;
+    }
     if let Some(r) = device_call(cx, n, a) {
         return r;
     }
@@ -3140,6 +3043,7 @@ fn dispatch_view_in(
                 | nr::DEBUG_WRITE
                 | nr::INTERRUPT_ACK
                 | nr::INTERRUPT_DELIVER_HERE
+                | nr::SYSTEM_SET_PLACEMENT
         ) {
         super::htlocks::TableLocks::none()
     } else {
@@ -3148,14 +3052,25 @@ fn dispatch_view_in(
     if let Some(r) = obj_or_ledger(&mut objs, &caller, n, a, staged) {
         return r;
     }
+    view_other(&mut objs, &caller, n, a, out)
+}
+
+/// `dispatch_view_in`'s calls over the view that are neither the handles' alone nor the ledger's (a frame of its own: KT13).
+#[inline(never)]
+fn view_other(
+    objs: &mut ipc::Kobjs<'_>,
+    caller: &Caller<'_>,
+    n: usize,
+    a: [u64; 6],
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+) -> Reply {
     match n {
-        nr::TIMER_SET => timer_set_call(&mut objs, &caller, a),
-        nr::OBJECT_GET_INFO | nr::OBJECT_SET_NAME => info_call(&mut objs, &caller, n, a),
-        nr::DEBUG_STAT => debug_stat_view(&objs, &caller, a),
-        nr::DEBUG_WRITE => debug_write_view(&objs, &caller, a),
-        _ => {
-            ksys_section(&mut objs, &caller, n, a, out).unwrap_or_else(|| fail(Status::BadSyscall))
-        }
+        nr::TIMER_SET => timer_set_call(objs, caller, a),
+        nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, caller, a),
+        nr::OBJECT_GET_INFO | nr::OBJECT_SET_NAME => info_call(objs, caller, n, a),
+        nr::DEBUG_STAT => debug_stat_view(objs, caller, a),
+        nr::DEBUG_WRITE => debug_write_view(objs, caller, a),
+        _ => ksys_section(objs, caller, n, a, out).unwrap_or_else(|| fail(Status::BadSyscall)),
     }
 }
 
@@ -3185,7 +3100,7 @@ fn commit_free(
     }
 }
 
-/// `finish_read` for a call that runs with no `OBJ0`: the copy, then the commit with the caller's table and address space and the memory locks (the order of
+/// The end of a big read: the copy, then the commit with the caller's table and address space and the memory locks (the order of
 /// `dispatch_view`); a process that was killed while its thread copied takes nothing: the message goes back for another reader of the endpoint.
 #[inline(never)]
 pub(super) fn finish_read_free(
@@ -3209,98 +3124,6 @@ pub(super) fn status_of(r: &Reply) -> Option<Status> {
     r.as_ref().err().map(|e| e.0)
 }
 
-pub(super) fn dispatch(
-    n: usize,
-    a: [u64; 6],
-    staged: Option<ksys::Staged>,
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
-) -> Reply {
-    let creating = is_creating(n);
-    let (r, kick) = with_state(|s| {
-        if creating {
-            // (KSC6: a refusal an earlier call noted does not count for this one)
-            s.objs().clear_short();
-        }
-        let r = dispatch_in(s, n, a, staged, out);
-        if creating {
-            // (the legacy section keeps no wait for room: the shortage note is dropped)
-            let _ = s.objs().take_short();
-        }
-        // (KSC6, the threshold trigger: when garbage may have piled up the collector is asked, in the section that made the object. **It does no sweep work**: a
-        // creation with room costs what it cost before, whatever the registry holds. SFU7: the memory-pressure level and the refusal of one of the five calls that
-        // answer at once ask too, and lift the thread, here, in the section that saw them; a refusal waits for nothing)
-        let kick = super::collector::triggers(n, creating, status_of(&r));
-        (r, kick)
-    });
-    if kick {
-        super::collector::kick();
-    }
-    if matches!(n, nr::TIMER_SET | nr::TIMER_TAKE) {
-        // (OF1; `timer_take` re-homes a periodic timer here) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed
-        // the timer (interrupts off, the hart it was homed on)
-        // (OF2: and the pokes a CPU timer's new alarm owes to the harts that may run its subject)
-        thread::timer_call_done();
-    }
-    r
-}
-
-#[allow(clippy::expect_used)] // INVARIANT: the process of a calling thread exists
-fn dispatch_in(
-    s: &mut UserState,
-    n: usize,
-    a: [u64; 6],
-    staged: Option<ksys::Staged>,
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
-) -> Reply {
-    let tid = thread::current();
-    let Some(pid) = s.pid_of(tid) else {
-        return fail(Status::BadState);
-    };
-    // The syscall layer that needs no machine is in the `ksys` crate (TS3): the width check of the 32-bit arguments first, then the calls
-    // on handles, events, channels, sockets and ports, over this machine's memory.
-    if let Some(status) = ksys::wide_argument_error(n, &a) {
-        return fail(status);
-    }
-    // (the tables the call changes, before anything that comes after `HT` in the order: `AS`, `JOB`, the memory locks; a lookup takes none. Nearly every
-    // call changes the caller's table alone, which is taken through the record found below, not looked up again)
-    let mut _ht = super::htlocks::TableLocks::of_call_or_mine(s, pid, n, &a);
-    let UserState {
-        reg: objs_reg,
-        sec: objs_sec,
-        procs,
-        ..
-    } = s;
-    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
-    if let super::htlocks::CallTables::Mine = _ht {
-        _ht = super::htlocks::CallTables::Held(super::htlocks::TableLocks::of_cell(&p.handles));
-    }
-    // (T304, T204) the calls that touch no memory take none of the memory locks and not the caller's address space
-    if let Some(r) = narrow_sections(objs, p, n, a, staged) {
-        return r;
-    }
-    wide_sections(objs, p, n, a, out)
-}
-
-/// The calls `narrow_sections` left: the kernel's own (before the section over memory, which they do not need), then the `ksys` calls over the
-/// caller's address space and the memory locks. Each call a frame of its own, so the largest of them, not their sum, is on the stack (KT13, T289).
-#[inline(never)]
-fn wide_sections(
-    objs: &mut ipc::Kobjs,
-    p: &mut ksys::Process,
-    n: usize,
-    a: [u64; 6],
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
-) -> Reply {
-    match n {
-        // (`DEBUG_WRITE` is answered in `syscall`, before this table: it holds the big lock only for the handle and the tally)
-        nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, p, a),
-        nr::TIMER_SET => timer_set_call(objs, &Caller::of(p), a),
-        _ => ksys_section(objs, &Caller::of(p), n, a, out)
-            .unwrap_or_else(|| fail(Status::BadSyscall)),
-    }
-}
-
 /// What a call over the caller's objects needs of the caller (ORG4): its handle table, the job its new objects are charged to and its address space. The legacy
 /// path takes them from the process record under `OBJ0`; a converted call from the process's header, with no lock (`call::CallCx`).
 pub(super) struct Caller<'a> {
@@ -3309,40 +3132,11 @@ pub(super) struct Caller<'a> {
     pub aspace: &'a alloc::sync::Arc<klock::aslock::AsCell>,
 }
 
-impl<'a> Caller<'a> {
-    fn of(p: &'a ksys::Process) -> Caller<'a> {
-        Caller {
-            handles: &p.handles,
-            job: p.job,
-            aspace: &p.aspace,
-        }
-    }
-}
-
 /// The negative-control switches of this kernel (`fault-*` features).
 fn ksys_faults() -> ksys::Faults {
     ksys::Faults {
         skip_forced_touch: cfg!(feature = "fault-skip-forced-touch"),
     }
-}
-
-/// The calls that touch no memory (T304): first the calls over the handles alone (`ObjCtx` has no ledger and no memory), then the ledger's calls
-/// inside the ledger's gate alone (`JobCtx` has no memory; a staged write is one of them). `None`: any other call, for the section over memory. A frame of
-/// its own (KT13).
-#[inline(never)]
-fn narrow_sections(
-    objs: &mut ipc::Kobjs,
-    p: &mut ksys::Process,
-    n: usize,
-    a: [u64; 6],
-    staged: Option<ksys::Staged>,
-) -> Option<Reply> {
-    let c = Caller::of(p);
-    if let Some(r) = obj_section(objs, &c, n, a) {
-        return Some(r);
-    }
-    let call = ksys::ledger_call_of(n, staged)?;
-    Some(ledger_section(objs, &c, call, n, a))
 }
 
 /// The calls over the caller's handles alone (T304): no memory lock, no entry of the ledger's gate, no address space. `None` for any other call.
@@ -3547,8 +3341,8 @@ fn timer_set_record(
 
 /// `system_set_placement(resource, policy)`.
 #[inline(never)]
-fn set_placement_call(objs: &mut ipc::Kobjs, p: &ksys::Process, a: [u64; 6]) -> Reply {
-    ipc::resource_of(objs, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
+fn set_placement_call(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
+    ipc::resource_of(objs, p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
     if thread::set_placement(a[1]) {
         Ok((None, None))
     } else {

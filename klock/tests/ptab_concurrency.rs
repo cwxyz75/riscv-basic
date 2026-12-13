@@ -82,6 +82,7 @@ struct World {
 }
 
 /// The retire the table is given: into the model's domain; a record given back at once (the first control) is marked and kept as a reclaimed one is.
+#[derive(Clone)]
 struct R(Arc<World>);
 
 impl Retire for R {
@@ -101,7 +102,13 @@ fn bury(w: &World, e: Erased) {
     w.grave.lock().unwrap().push(e);
 }
 
-type Tab = ProcTab<Head, u64, M, R>;
+type Tab = ProcTab<Head, M, R>;
+
+/// Put `pid` in the table (the room is made first, as the kernel's insert does).
+fn put(tab: &Tab, pid: u64, head: Head) {
+    let room = Tab::room().expect("room for a record");
+    tab.insert(pid, head, room);
+}
 
 fn world() -> (Arc<World>, Tab) {
     ME.with(|m| m.set(MAIN)); // (the model's main thread owns no record of the domain)
@@ -158,16 +165,15 @@ fn reader(w: &World, tab: &ptab::Shared<Head, M>, pid: u64, want: u64) -> bool {
 /// Exit: the writer removes 65 (the first record of the bucket 1 is in) and retires it, the helper moves the epoch on twice, the writer reclaims; the
 /// reader looks for 65 and then for 1, which it must always find (the walk passes through 65's record, removed or not).
 fn exit_model() {
-    let (w, mut tab) = world();
-    assert!(tab.reserve(2).is_ok());
-    tab.insert_reserved(1, head(10), 1);
-    tab.insert_reserved(65, head(650), 65);
+    let (w, tab) = world();
+    put(&tab, 1, head(10));
+    put(&tab, 65, head(650));
     let shared = tab.shared().clone();
     let writer = {
         let w = w.clone();
         thread::spawn(move || {
             ME.with(|m| m.set(WRITER));
-            assert_eq!(tab.remove(65), Some(65));
+            assert!(tab.remove(65).is_some());
             w.domain.reclaim(|e| bury(&w, e));
             tab
         })
@@ -198,13 +204,12 @@ fn exit_model() {
 
 /// Insert: the writer puts 65 in the bucket 1 is in; the reader finds nothing or the whole record, and always finds 1.
 fn insert_model() {
-    let (w, mut tab) = world();
-    assert!(tab.reserve(2).is_ok());
-    tab.insert_reserved(1, head(10), 1);
+    let (w, tab) = world();
+    put(&tab, 1, head(10));
     let shared = tab.shared().clone();
     let writer = thread::spawn(move || {
         ME.with(|m| m.set(WRITER));
-        assert_eq!(tab.insert_reserved(65, head(650), 65), None);
+        put(&tab, 65, head(650));
         tab
     });
     let r = {
@@ -228,18 +233,17 @@ fn insert_model() {
 /// those always present or the one the writer is changing, never past an always-present one (the walk of an unsorted bucket answers 65 for the query 1).
 #[cfg(shuttle)]
 fn order_model() {
-    let (w, mut tab) = world();
-    assert!(tab.reserve(5).is_ok());
+    let (w, tab) = world();
     for k in [1u64, 2, 33, 129] {
-        tab.insert_reserved(k, head(k * 10), k);
+        put(&tab, k, head(k * 10));
     }
     let shared = tab.shared().clone();
     let writer = {
         let w = w.clone();
         thread::spawn(move || {
             ME.with(|m| m.set(WRITER));
-            tab.insert_reserved(65, head(650), 65);
-            assert_eq!(tab.remove(33), Some(33));
+            put(&tab, 65, head(650));
+            assert!(tab.remove(33).is_some());
             w.domain.reclaim(|e| bury(&w, e));
             tab
         })
@@ -337,10 +341,9 @@ fn random_model(seed: u64) {
     }
     let queries: Vec<u64> = (0..6).map(|_| (next() % 200) as u64).collect();
     let snaps = Arc::new(snaps);
-    let (w, mut tab) = world();
-    assert!(tab.reserve(ops.len() + initial.len()).is_ok());
+    let (w, tab) = world();
     for &k in &initial {
-        tab.insert_reserved(k, head(k * 10), k);
+        put(&tab, k, head(k * 10));
     }
     let shared = tab.shared().clone();
     let started = Arc::new(AtomicUsize::new(0));
@@ -352,9 +355,9 @@ fn random_model(seed: u64) {
             for &(insert, k) in &ops {
                 started.fetch_add(1, Ordering::SeqCst);
                 if insert {
-                    tab.insert_reserved(k, head(k * 10), k);
+                    put(&tab, k, head(k * 10));
                 } else {
-                    assert_eq!(tab.remove(k), Some(k));
+                    assert!(tab.remove(k).is_some());
                 }
                 done.fetch_add(1, Ordering::SeqCst);
                 thread::yield_now();
@@ -458,6 +461,7 @@ struct WWorld {
 }
 
 /// The walk model's retire: into its domain; at once, into the graveyard (the records' memory is not the point here).
+#[derive(Clone)]
 struct WR(Arc<WWorld>);
 
 impl Retire for WR {
@@ -500,21 +504,21 @@ fn walk_model() {
             armed: AtomicU64::new(OWNER),
         },
     });
-    let mut tab: ProcTab<WHead, u64, M, WR> = ProcTab::new(4, WR(w.clone()));
-    assert!(tab.reserve(1).is_ok());
-    tab.insert_reserved(
+    let tab: ProcTab<WHead, M, WR> = ProcTab::new(4, WR(w.clone()));
+    let room = ProcTab::<WHead, M, WR>::room().expect("room for a record");
+    tab.insert(
         OWNER,
         WHead {
             cell: &w.cell as *const Cell as usize,
         },
-        OWNER,
+        room,
     );
     let shared = tab.shared().clone();
     let teardown = {
         let w = w.clone();
         thread::spawn(move || {
             ME.with(|m| m.set(WRITER));
-            assert_eq!(tab.remove(OWNER), Some(OWNER));
+            assert!(tab.remove(OWNER).is_some());
             let waited = ptab::wait_walkers(
                 &mut Q(&w.domain),
                 // (as `Arc::strong_count`: a relaxed look)

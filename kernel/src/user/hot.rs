@@ -1019,22 +1019,18 @@ fn thread_suspend_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         Ok(t) => t,
         Err(e) => return Out::Done(fail(e)),
     };
-    let blocked = thread::is_blocked(tid);
-    let r = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, blocked, &mut |obj, on| {
+    let r = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
         set_suspended_hot(cx, ans, obj, on)
     });
     match r {
         Err(e) => Out::Done(fail(e)),
-        Ok(raised) => {
+        Ok(parked) => {
             // (KSC2: the suspend's marks are made; the word of the thread's process moves, and the harts that run a thread of it are kicked)
             if let Some(sp) = super::proc_space(pid) {
                 crate::smp::raise_attention(sp.attention(), pid, true, || ());
             }
-            if !raised {
-                // (the target was not blocked when it was looked at above, and may have gone on to block since, past its own look at the flag in `suspend_blocks`:
-                // the flag is set now, so a wake makes it look again. Nothing is lost either way: a target that has prepared to block does not sleep, one that is
-                // asleep runs its wait's loop and raises SUSPENDED, one that is running sees the flag at its return to user mode. TTB3: the lock-free suspend
-                // no longer has the big lock's atomicity between its look and the target's sleep)
+            if !parked {
+                // (OLF4: the target raises SUSPENDED itself at its stop point; one blocked in a call is woken to reach it)
                 super::wake::wake_id(tid);
             }
             Out::Done(Ok((None, None)))
@@ -1159,7 +1155,13 @@ fn object_wait_loop(
         }
         match register(cx, ans, h, rec, ObsKind::Mask(mask)) {
             Ok(true) => {
-                if sleep_registered(cx, ans, rec, deadline) {
+                let disturbed = sleep_registered(cx, ans, rec, deadline);
+                // (OLF5: off every list now, so a match that came at all has written its word; it decides, whatever else woke the thread too and
+                // whatever has become of the signal and the handle since)
+                if let Some(word) = cx.shared.obs_take_matched(rec) {
+                    return Out::Done(Ok((Some(u64::from(word)), None)));
+                }
+                if disturbed {
                     return Out::Fallback;
                 }
             }

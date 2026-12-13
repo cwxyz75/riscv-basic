@@ -21,7 +21,8 @@
 //!
 //! **The exception channel mirror (JBO2, Q-JOBEXC (b)).** The kernel's end of a job's exception channel is the job object's (`ipc::JobObj::exc`, under
 //! its `OBJ`); `exc_state` bit 0 says the job has one, so a spawn counts the levels that cover its thread and a fault skips a level with none with no lock
-//! at all. Bits 1 to 63 are reserved (OLF4's install serial). [`JobHeads::with_channel`] counts the jobs with bit 0 set (the fault path's "no job has a
+//! at all. Bits 2 to 63 are the number of a channel install under way (OLF4, P25; 0 none), which a spawn counts as a channel, and bit 1 says that
+//! install is being undone (a spawn no longer counts it; no second one starts yet). [`JobHeads::with_channel`] counts the jobs with bit 0 set (the fault path's "no job has a
 //! channel" test): it is raised before a bit is set and lowered after one is cleared, so it is never below the number of bits set.
 
 use crate::job::{JobId, MAX_JOBS};
@@ -39,15 +40,23 @@ pub struct JobHead {
     parent: AtomicU32,
     /// The job's own processes (from their admission to the end of their teardown) and its live child job objects.
     direct: AtomicU64,
-    /// JBO2: bit 0, the job's object holds an exception channel end (`EXC_CHANNEL`); bits 1 to 63 reserved (OLF4).
+    /// JBO2: bit 0, the job's object holds an exception channel end (`EXC_CHANNEL`); bit 1 and bits 2 to 63, an install under way (OLF4).
     exc_state: AtomicU64,
     /// LGS3: the value of NO_PROCESSES the job's object shows (true at creation: a new job has no process), stored in the take of the object's `OBJ`
     /// that sets the signal, so `ipc::sync_job_signals` skips a level whose flag would not change with no lock at all.
     np_shown: AtomicBool,
+    /// OLF1: the number ([`JobHeads::kills`]) of the last `job_kill` of this job, and its exit code (the low 32 bits). A creation that overlapped the
+    /// kill reads them after its process is in the job's members, which the kill's walk reads under the same job's lock.
+    killed_at: AtomicU64,
+    kill_code: AtomicU64,
 }
 
 /// `exc_state`'s bit 0: the job's object holds the kernel's end of an exception channel.
 const EXC_CHANNEL: u64 = 1;
+/// Bit 1: the install under way is being undone.
+const EXC_UNDOING: u64 = 2;
+/// The install's number starts at this bit.
+const EXC_SERIAL: u32 = 2;
 
 impl JobHead {
     fn new() -> JobHead {
@@ -58,6 +67,8 @@ impl JobHead {
             direct: AtomicU64::new(0),
             exc_state: AtomicU64::new(0),
             np_shown: AtomicBool::new(true),
+            killed_at: AtomicU64::new(0),
+            kill_code: AtomicU64::new(0),
         }
     }
 }
@@ -79,6 +90,10 @@ pub struct JobHeads {
     heads: Vec<JobHead>,
     /// JBO2: how many jobs have `exc_state` bit 0 set (never fewer: see the module comment).
     with_channel: AtomicUsize,
+    /// OLF4: how many jobs have an install under way that spawns count (never fewer).
+    installing: AtomicUsize,
+    /// OLF1: how many `job_kill`s there have been.
+    kills: AtomicU64,
 }
 
 impl Default for JobHeads {
@@ -103,6 +118,8 @@ impl JobHeads {
         JobHeads {
             heads,
             with_channel: AtomicUsize::new(0),
+            installing: AtomicUsize::new(0),
+            kills: AtomicU64::new(0),
         }
     }
 
@@ -117,6 +134,35 @@ impl JobHeads {
         let i = h.obj_index.load(Ordering::Acquire);
         let index = i.checked_sub(1)?;
         ObjId::from_words([u64::from(index), h.obj_gen.load(Ordering::Acquire)])
+    }
+
+    /// How many `job_kill`s have marked a job so far: what a creation reads **before** it is charged ([`JobHeads::killed_since`]).
+    pub fn kills(&self) -> u64 {
+        self.kills.load(Ordering::SeqCst)
+    }
+
+    /// `job_kill` of `id` with `code`: after the job's limits went to 0, before its walk looks at any member. Kills may be made at once (OLF4): each takes its own
+    /// number, and the mark of a job keeps the later one.
+    pub fn note_kill(&self, id: JobId, code: i32) {
+        let n = self.kills.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if let Some(h) = self.head(id) {
+            h.kill_code.store(u64::from(code as u32), Ordering::SeqCst);
+            h.killed_at.fetch_max(n, Ordering::SeqCst);
+        }
+    }
+
+    /// The code of a `job_kill` of `id` or an ancestor made after `kills` was read (the nearest job's), if any. A creation asks once its process is a
+    /// member: a kill whose walk missed the process marked before it looked, so the mark is seen here.
+    pub fn killed_since(&self, id: JobId, kills: u64) -> Option<i32> {
+        let mut j = Some(id);
+        while let Some(x) = j {
+            let h = self.head(x)?;
+            if h.killed_at.load(Ordering::SeqCst) > kills {
+                return Some(h.kill_code.load(Ordering::SeqCst) as u32 as i32);
+            }
+            j = self.parent(x);
+        }
+        None
     }
 
     /// Set or clear the job's object. Under the job's own lock (LGS3) (`Jobs::object_made`, `Jobs::object_gone`): the set before the object's first handle, the
@@ -180,8 +226,12 @@ impl JobHeads {
             h.obj_index.store(0, Ordering::Release);
             h.parent.store(0, Ordering::Release);
             h.direct.store(0, Ordering::Release);
-            h.exc_state.store(0, Ordering::Release);
+            // (an install still under way on a job that goes: it is counted no more, and its own end finds another number or none)
+            if h.exc_state.swap(0, Ordering::AcqRel) >> EXC_SERIAL != 0 {
+                self.installing.fetch_sub(1, Ordering::AcqRel);
+            }
             h.np_shown.store(true, Ordering::SeqCst);
+            h.killed_at.store(0, Ordering::SeqCst);
         }
     }
 
@@ -249,6 +299,62 @@ impl JobHeads {
     /// JBO2: does any job have an exception channel? (0: a fault and a spawn skip the walk of the job levels.)
     pub fn any_channel(&self) -> bool {
         self.with_channel.load(Ordering::Acquire) > 0
+    }
+
+    /// OLF4: does job `id` cover the threads below it: it has a channel, or one is being installed? With no lock (a spawn's count of levels).
+    pub fn covers(&self, id: JobId) -> bool {
+        self.head(id).is_some_and(|h| {
+            let w = h.exc_state.load(Ordering::Acquire);
+            w & EXC_CHANNEL != 0 || (w >> EXC_SERIAL != 0 && w & EXC_UNDOING == 0)
+        })
+    }
+
+    /// OLF4: does any job cover anything ([`JobHeads::covers`])?
+    pub fn any_cover(&self) -> bool {
+        self.any_channel() || self.installing.load(Ordering::Acquire) > 0
+    }
+
+    /// OLF4: mark install number `serial` under way on `id`. Only under the job object's `OBJ`. False when one is already.
+    pub(crate) fn begin_install(&self, id: JobId, serial: u64) -> bool {
+        let Some(h) = self.head(id) else {
+            return false;
+        };
+        if h.exc_state.load(Ordering::Acquire) >> EXC_SERIAL != 0 {
+            return false;
+        }
+        self.installing.fetch_add(1, Ordering::AcqRel);
+        h.exc_state.fetch_or(serial << EXC_SERIAL, Ordering::AcqRel);
+        true
+    }
+
+    /// Change install number `serial`'s word on `id` by `f`, and only that install's: false when the head carries another number or none.
+    fn update_install(&self, id: JobId, serial: u64, f: impl Fn(u64) -> u64) -> bool {
+        let Some(h) = self.head(id) else {
+            return false;
+        };
+        let mut w = h.exc_state.load(Ordering::Acquire);
+        while w >> EXC_SERIAL == serial {
+            match h
+                .exc_state
+                .compare_exchange(w, f(w), Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(now) => w = now,
+            }
+        }
+        false
+    }
+
+    /// OLF4: install number `serial` on `id` is being undone (spawns stop counting it).
+    pub(crate) fn refuse_install(&self, id: JobId, serial: u64) {
+        let _ = self.update_install(id, serial, |w| w | EXC_UNDOING);
+    }
+
+    /// OLF4: install number `serial` on `id` is over.
+    pub(crate) fn end_install(&self, id: JobId, serial: u64) {
+        if self.update_install(id, serial, |w| w & EXC_CHANNEL) {
+            self.installing.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// JBO2: how many jobs have an exception channel (no lock; the debug report's and the tests').
@@ -391,5 +497,28 @@ impl JobHeads {
                 Err(now) => d = now,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// OLF4: a job that goes while an install is under way on it is counted no more, and that install's late end touches nothing of the next
+    /// job's in its slot.
+    #[test]
+    fn an_install_on_a_job_that_goes_is_counted_no_more() {
+        let heads = JobHeads::with_slots(4);
+        let id = JobId::from_index(2);
+        assert!(heads.begin_install(id, 1));
+        heads.reset(id);
+        assert!(!heads.any_cover());
+        assert!(heads.begin_install(id, 2));
+        heads.refuse_install(id, 1);
+        heads.end_install(id, 1);
+        assert!(heads.covers(id), "the later install stands");
+        heads.end_install(id, 2);
+        assert!(!heads.covers(id));
+        assert!(!heads.any_cover());
     }
 }

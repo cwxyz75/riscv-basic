@@ -153,6 +153,8 @@ pub struct ProcessObj {
     /// For a process the loader started (no creator holds a handle to its object): the handle in the kernel's own table that keeps the object
     /// alive and reachable for the sweep while the process lives; the teardown closes it. `None` for a process a creator holds.
     pub kernel_hold: Option<Handle>,
+    /// Its teardown took the record of a process that no `process_start` had committed (OLF1): the PROCESS topic reports NEW until ENDED.
+    pub never_ran: bool,
     /// The display name (OF6, NM1: **for display only**, never compared, keyed or decided by).
     pub name: crate::name::DisplayName,
 }
@@ -5088,8 +5090,9 @@ pub fn job_exc_of(
 
 /// Store `new` as job object `obj`'s exception channel end in place of `expected` (the end the caller tested: its user end closed, or none) and return
 /// it, in one take of its `OBJ`, with the head's mirror bit and count (JBO2; the channel call's install, administrative): a compare-and-set, so an end
-/// another call installed since the test is never replaced unseen. The caller closes the old end after this take, never under it (the channel's `OBJ`
-/// is another object's lock). BAD_STATE when `obj` is no live job object or its end is no longer `expected` (nothing changed).
+/// another call installed since the test is never replaced unseen. An end the reaper took out since the test (its user end closed) is as `expected`:
+/// the job has none, and there is nothing to close. The caller closes the old end after this take, never under it (the channel's `OBJ`
+/// is another object's lock). BAD_STATE when `obj` is no live job object or it holds another end than `expected` (nothing changed).
 #[inline(never)]
 pub fn job_set_exc(
     reg: &Registry<KObj>,
@@ -5098,7 +5101,7 @@ pub fn job_set_exc(
     (expected, new): (Option<Handle>, Option<Handle>),
 ) -> Result<Option<Handle>, Status> {
     reg.with_obj(obj, |o| match o {
-        KObj::Job(j) if j.exc == expected => {
+        KObj::Job(j) if j.exc == expected || j.exc.is_none() => {
             let old = core::mem::replace(&mut j.exc, new);
             heads.set_channel(j.id, new.is_some());
             Ok(old)
@@ -5106,6 +5109,52 @@ pub fn job_set_exc(
         _ => Err(Status::BadState),
     })
     .unwrap_or(Err(Status::BadState))
+}
+
+/// Mark an exception channel install under way on job object `obj`, number `serial` (not 0), in one take of its `OBJ` (OLF4, P25). BAD_STATE when
+/// one is already, or `obj` is no live job object.
+pub fn job_begin_install(
+    reg: &Registry<KObj>,
+    heads: &crate::jobhead::JobHeads,
+    obj: ObjId,
+    serial: u64,
+) -> Result<(), Status> {
+    reg.with_obj(obj, |o| match o {
+        KObj::Job(j) if heads.begin_install(j.id, serial) => Ok(()),
+        _ => Err(Status::BadState),
+    })
+    .unwrap_or(Err(Status::BadState))
+}
+
+/// Install number `serial` on job `job` (object `obj`) is being undone: spawns stop counting it, and no second one starts until [`job_end_install`].
+/// Nothing when the job's head no longer carries that number (the job went, and its slot may be another's).
+pub fn job_refuse_install(
+    reg: &Registry<KObj>,
+    heads: &crate::jobhead::JobHeads,
+    obj: ObjId,
+    (job, serial): (JobId, u64),
+) {
+    if reg
+        .with_obj(obj, |_| heads.refuse_install(job, serial))
+        .is_none()
+    {
+        heads.refuse_install(job, serial); // (the object went)
+    }
+}
+
+/// Install number `serial` on job `job` is over (nothing when the head no longer carries that number).
+pub fn job_end_install(
+    reg: &Registry<KObj>,
+    heads: &crate::jobhead::JobHeads,
+    obj: ObjId,
+    (job, serial): (JobId, u64),
+) {
+    if reg
+        .with_obj(obj, |_| heads.end_install(job, serial))
+        .is_none()
+    {
+        heads.end_install(job, serial);
+    }
 }
 
 /// Take job object `obj`'s exception channel end out if it is still `end` (the reap of an end whose peer closed, JBO2): the comparison and the take are
@@ -6020,6 +6069,7 @@ pub fn process_object_create_in(
             clock: 0,
             kill_on_close,
             kernel_hold: None,
+            never_ran: false,
             name: crate::name::DisplayName::EMPTY,
         }),
     );
@@ -6058,6 +6108,7 @@ pub fn process_object_create_own_in(
             clock: 0,
             kill_on_close,
             kernel_hold: None,
+            never_ran: false,
             name: crate::name::DisplayName::EMPTY,
         })
     });
@@ -6082,6 +6133,13 @@ pub fn process_set_clock(reg: &mut Kobjs, obj: ObjId, clock: crate::cpuclock::Cl
 pub fn process_set_kernel_hold(reg: &mut Kobjs, obj: ObjId, hold: Handle) {
     with_process(reg, obj, |p| {
         p.kernel_hold = Some(hold);
+    });
+}
+
+/// The teardown of a process that never ran is about to take its record out of the process table (see `ProcessObj::never_ran`).
+pub fn process_set_never_ran(reg: &mut Kobjs, obj: ObjId) {
+    with_process(reg, obj, |p| {
+        p.never_ran = true;
     });
 }
 
@@ -6126,9 +6184,12 @@ pub fn process_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
 }
 
 /// Record that the process behind `obj` was stopped or continued (raises or clears STOPPED).
-pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool) {
+/// `mark` (the process's own stopped word) runs in the same hold of the object's lock, so that the word and the object agree whichever of a racing
+/// `process_suspend` and `process_resume` comes last (OLF1: no lock spans the two calls).
+pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool, mark: &dyn Fn()) {
     obj_settled(reg, obj, |o| match o {
         KObj::Process(p) => {
+            mark();
             p.stopped = stopped;
             Some(((), 0))
         }
@@ -6288,10 +6349,9 @@ pub fn channel_end_closed(reg: &Registry<KObj>, end: ObjId) -> bool {
     .unwrap_or(true)
 }
 
-pub fn exception_set_resolved(reg: &mut Kobjs, obj: ObjId) {
-    with_exception(reg, obj, |e| {
-        e.resolved = true;
-    });
+/// Mark exception object `obj` resolved, in one take of its own lock. False: it was already, or the object has gone.
+pub fn exception_set_resolved(reg: &mut Kobjs, obj: ObjId) -> bool {
+    with_exception(reg, obj, |e| !core::mem::replace(&mut e.resolved, true)) == Some(true)
 }
 
 /// A thread object for a user thread of `pid`, with a handle in `table` (default thread rights).

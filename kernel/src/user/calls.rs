@@ -19,17 +19,7 @@ pub(super) fn process_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::C
     if let Some(cx) = cx {
         return mem_process_call(cx, n, a);
     }
-    match n {
-        nr::PROCESS_CREATE => process_create(a),
-        nr::JOB_SET_SCHED => job_set_sched(a),
-        nr::THREAD_SET_SCHED => thread_set_sched(a),
-        nr::JOB_KILL => job_kill(a),
-        nr::PROCESS_SELF
-        | nr::PROCESS_CLONE_HANDLES
-        | nr::OBJECT_GET_INFO
-        | nr::OBJECT_SET_NAME => process_table_call(n, a),
-        _ => process_call_more(n, a),
-    }
+    process_call_more(n, a)
 }
 
 /// The memory calls of `process_call` (OMM3: they run with **no `OBJ0`**, over the call's context `cx`, which `trap::dispatch_call` passes them: `trap::mem_route`
@@ -69,22 +59,15 @@ fn mem_pager_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
 #[inline(never)]
 fn process_call_more(n: usize, a: [u64; 6]) -> Reply {
     match n {
-        nr::PROCESS_START => process_start(a),
         nr::PROCESS_KILL => process_kill(a),
-        nr::PROCESS_SUSPEND => process_stop(a, true),
-        nr::PROCESS_RESUME => process_stop(a, false),
-        nr::THREAD_SPAWN => thread_spawn(a),
         _ => process_call_rest(n, a),
     }
 }
 
-/// `process_call`'s exception, pager and thread-state calls.
+/// `process_call`'s thread-state calls.
 #[inline(never)]
 fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
     match n {
-        nr::PROCESS_EXCEPTION_CHANNEL => exception_channel_call(a, false),
-        nr::JOB_EXCEPTION_CHANNEL => exception_channel_call(a, true),
-        nr::EXCEPTION_RESUME => exception_resume_call(a),
         nr::THREAD_READ_STATE => thread_state_call(a, false),
         nr::THREAD_WRITE_STATE => thread_state_call(a, true),
         _ => bad(Status::BadSyscall),
@@ -136,8 +119,18 @@ impl KernelMachine {
         m
     }
 
+    /// The calling thread, which handle 0 names (OF6).
+    pub(super) fn set_current(&mut self, tid: kcore::sched::Tid) {
+        self.current_tid = tid;
+    }
+
+    /// Did `read_cpu` find no memory for its list?
+    pub(super) fn no_memory(&self) -> bool {
+        self.no_memory
+    }
+
     /// The thread's display name the call read or gave, if any.
-    fn label(&self) -> Option<(kcore::sched::Tid, kcore::name::DisplayName)> {
+    pub(super) fn label(&self) -> Option<(kcore::sched::Tid, kcore::name::DisplayName)> {
         match self.after {
             After::Label(t, n) => Some((t, n)),
             _ => None,
@@ -171,7 +164,7 @@ impl KernelMachine {
     /// For `object_get_info`'s THREAD and PROCESS topics (AC5): the CPU time of every thread the call may be asked about, and the scheduling state of
     /// the thread the THREAD topic names. The list is user-driven (as long as the process has threads), so its memory is reserved first and a refusal
     /// is NO_MEMORY (`no_memory`), not the allocation-error panic (class R, T150). A handle the call will refuse reads nothing (the call says why).
-    fn read_cpu(&mut self, s: &UserState, me: u64, a: [u64; 6]) {
+    pub(super) fn read_cpu(&mut self, s: &ksys::Shared, me: u64, a: [u64; 6]) {
         let Some(caller) = s.procs.get(&me) else {
             return;
         };
@@ -200,12 +193,15 @@ impl KernelMachine {
 
     /// `read_cpu` for a thread handle: its CPU time and scheduling state, if it lives. A frame of its own (KT13).
     #[inline(never)]
-    fn read_thread(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
+    fn read_thread(&mut self, s: &ksys::Shared, handles: &dyn kcore::hview::Lookup, h: Handle) {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.reg, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = ipc::thread_object_tid(&s.reg, obj)
-            .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        let tid = ipc::thread_object_tid(&s.reg, obj).filter(|t| {
+            s.procs
+                .get(&pid)
+                .is_some_and(|p| p.lock().live_tids.contains(t))
+        });
         if let Some(t) = tid {
             if !self.room(1) {
                 return;
@@ -217,12 +213,20 @@ impl KernelMachine {
 
     /// `read_cpu` for the NAME topic on a handle: the display name of the thread it names, if it names a live one. A frame of its own (KT13).
     #[inline(never)]
-    fn read_thread_label(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
+    fn read_thread_label(
+        &mut self,
+        s: &ksys::Shared,
+        handles: &dyn kcore::hview::Lookup,
+        h: Handle,
+    ) {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.reg, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = ipc::thread_object_tid(&s.reg, obj)
-            .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        let tid = ipc::thread_object_tid(&s.reg, obj).filter(|t| {
+            s.procs
+                .get(&pid)
+                .is_some_and(|p| p.lock().live_tids.contains(t))
+        });
         if let Some(t) = tid {
             if let Some(n) = thread::user_name(t) {
                 self.after = After::Label(t, n);
@@ -232,15 +236,20 @@ impl KernelMachine {
 
     /// `read_cpu` for a process handle: the CPU time of each of its live threads. A frame of its own (KT13).
     #[inline(never)]
-    fn read_process(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
+    fn read_process(&mut self, s: &ksys::Shared, handles: &dyn kcore::hview::Lookup, h: Handle) {
         let Ok((pid, ..)) = ipc::process_cpu_info(&s.reg, handles, h, Rights::INSPECT) else {
             return;
         };
         if let Some(p) = s.procs.get(&pid) {
-            if !self.room(p.live_tids.len()) {
+            // (the room before the process's lock, from its count; a thread made between the count and the walk is left out: a sum allowed to be torn)
+            if !self.room(p.threads_alive()) {
                 return;
             }
-            for &t in p.live_tids.iter() {
+            let g = p.lock();
+            for &t in g.live_tids.iter().take(p.threads_alive()) {
+                if !self.room(1) {
+                    return;
+                }
                 self.cpu.push((t, thread::cpu_ns(t)));
             }
         }
@@ -257,7 +266,7 @@ impl KernelMachine {
 
 /// A live thread's base and effective priority and its flags (the THREAD topic, AC5), read under the object lock and before the memory locks, as
 /// the THREAD topic read them; `None` for a thread the scheduler has forgotten.
-fn sched_of(s: &UserState, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
+fn sched_of(s: &ksys::Shared, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
     let base = thread::priority_of(tid)?;
     Some(ksys::SchedReading {
         base,
@@ -303,6 +312,17 @@ impl ksys::Machine for KernelMachine {
             .get(at)
             .filter(|(t, _)| *t == tid)
             .map_or(0, |(_, ns)| *ns)
+    }
+    // (OLF1: `object_get_info` runs under an object's lock and the caller's `AS`, which come after `PROC`: the two answers about a process's threads
+    // are the ones `read_cpu` took before them)
+    fn live_cpu_ns(&self, _p: &ksys::Process) -> u64 {
+        self.cpu
+            .iter()
+            .fold(0u64, |s, (_, ns)| s.saturating_add(*ns))
+    }
+    fn thread_is_live(&self, _p: &ksys::Process, tid: kcore::sched::Tid) -> bool {
+        let at = self.cpu.partition_point(|(t, _)| *t < tid);
+        self.cpu.get(at).is_some_and(|(t, _)| *t == tid)
     }
     fn current_thread_cpu_ns(&self) -> u64 {
         self.current
@@ -1349,94 +1369,14 @@ fn mem_table_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
     r
 }
 
-/// The calls that only read and change the process table (`ksys::proc_call`).
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn process_table_call(n: usize, a: [u64; 6]) -> Reply {
-    if n == nr::OBJECT_GET_INFO
-        && matches!(
-            a[1],
-            abi::info::THREAD | abi::info::PROCESS | abi::info::JOB
-        )
-    {
-        thread::charge_running(); // (the CPU time of what runs now, the caller included, is brought up to date before it is read: AB6)
-    }
-    locked_state(|s| process_table_locked(s, n, a))
-}
-
-/// `process_table_call` under the object lock: the CPU times it may report, the address spaces it needs, then the call.
-#[inline(never)]
-fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
-    let me = caller_pid(s).map_err(|e| (e, None, None))?;
-    let _ht = super::htlocks::TableLocks::of_call(s, me, n, &a); // (`HT` before `AS` and the memory locks; a clone's source and target)
-    table_call_machine(s, me, n, a)
-}
-
-/// The call with its machine (a frame of its own, KT13: the table locks of the caller are held by the frame above).
-#[inline(never)]
-fn table_call_machine(s: &mut UserState, me: u64, n: usize, a: [u64; 6]) -> Reply {
-    let mut machine = KernelMachine::default();
-    if n == nr::OBJECT_SET_NAME {
-        machine.current_tid = thread::current(); // (handle 0 names the calling thread, OF6)
-    }
-    if n == nr::OBJECT_GET_INFO {
-        machine.read_cpu(s, me, a); // (before the memory lock: AB6)
-        if machine.no_memory {
-            return Err((Status::NoMemory, None, None));
-        }
-    }
-    let r = table_call_in_spaces(s, me, &mut machine, n, a);
-    match machine.label() {
-        Some(label) if n == nr::OBJECT_SET_NAME && r.is_ok() => give_label(label),
-        _ => r,
-    }
-}
-
-/// The address spaces the call needs, then the call (a frame of its own, KT13: the space guards are dropped when it returns, before a thread's name is written).
-#[inline(never)]
-fn table_call_in_spaces(
-    s: &mut UserState,
-    me: u64,
-    machine: &mut KernelMachine,
-    n: usize,
-    a: [u64; 6],
-) -> Reply {
-    // (the handles resolved first, then the spaces they name, before the memory locks: none, or the caller's)
-    let mut held = AsLocks::of_call(s, me, n, &a);
-    proc_call_in(s, (me, &mut held), machine, n, a)
-}
-
 /// `object_set_name` of a thread, after the call (OF6): the name goes into the scheduler's record now that the memory locks are dropped. BAD_STATE if the scheduler has
 /// forgotten the thread (nothing else changed). A frame of its own (KT13).
 #[inline(never)]
-fn give_label((tid, name): (kcore::sched::Tid, kcore::name::DisplayName)) -> Reply {
+pub(super) fn give_label((tid, name): (kcore::sched::Tid, kcore::name::DisplayName)) -> Reply {
     if thread::set_user_name(tid, name) {
         Ok((None, None))
     } else {
         Err((Status::BadState, None, None))
-    }
-}
-
-/// `ksys::proc_call` over this machine's memory (the locks are the caller's).
-#[inline(never)]
-fn proc_call_in(
-    s: &mut UserState,
-    (me, held): (u64, &mut ksys::Spaces),
-    machine: &mut KernelMachine,
-    n: usize,
-    a: [u64; 6],
-) -> Reply {
-    let mut mem = crate::vmofam::Session::call();
-    let mut ctx = ksys::PCtx {
-        objs: kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-        procs: &mut s.procs,
-        spaces: held,
-        me,
-        mem: &mut mem,
-        machine,
-    };
-    match ksys::proc_call(n, a, &mut ctx) {
-        Some(r) => r,
-        None => bad(Status::BadSyscall),
     }
 }
 
@@ -1609,391 +1549,25 @@ pub(super) fn caller_pid(s: &UserState) -> Result<u64, Status> {
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn process_create(a: [u64; 6]) -> Reply {
-    // (SFU7: a refusal asks the collector for a pass in this very section and wakes it after; it waits for nothing)
-    let mut wake = false;
-    let r = locked_state(|s| -> Reply {
-        let r = process_create_in(s, a);
-        wake = collector::refused_in_section(nr::PROCESS_CREATE, status_of(&r));
-        r
-    });
-    if wake {
-        collector::kick();
-    }
-    r
-}
-
-/// `process_create` under the object lock.
-#[inline(never)]
-fn process_create_in(s: &mut UserState, a: [u64; 6]) -> Reply {
-    {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let _ht = super::htlocks::TableLocks::one(s, me); // (the creator's table takes the process's first handle; `HT` before `AS` and the memory locks)
-        let handle = create_steps(s, me, a).map_err(|e| (e, None, None))?;
-        Ok((Some(handle), None))
-    }
-}
-
-/// `process_create`'s three steps, under the creator's table lock (a frame of its own: KT13). Charge-then-publish (OSP4 part 2): the payer's
-/// handle and the new process's object are taken holding no memory lock, an object lock coming before the ledger's gate and `FRAME`; the ledger is taken
-/// around each charge alone, and the memory locks for the page table and the record alone.
-#[inline(never)]
-fn create_steps(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<u64, Status> {
-    let kernel_half_ok = kmem::kernel_half_unchanged(); // (before the memory locks: it takes them itself)
-    let payer = create_charge(s, kernel_half_ok, me, a)?;
-    let built = match create_build(s, payer) {
-        Ok(b) => b,
-        Err(e) => {
-            // (JBO1: the process's count in its job, after the memory locks)
-            ksys::process_create_unbuilt(s, kmem::job_heads(), payer);
-            return Err(e);
-        }
-    };
-    create_publish(s, me, built)
-}
-
-/// `process_create`'s charge: the payer's handle looked up holding no memory lock, the ledger's gate around each charge alone (a frame of its own: KT13).
-#[inline(never)]
-fn create_charge(
-    s: &mut UserState,
-    kernel_half_ok: bool,
-    me: u64,
-    a: [u64; 6],
-) -> Result<kcore::job::Payer, Status> {
-    ksys::process_create_charge(s, &mut kmem::lazy_jobs(), kernel_half_ok, me, a)
-}
-
-/// `process_create`'s publish: the objects taken holding no memory lock; a refusal drops the page table in a section of its own, after them
-/// (a frame of its own: KT13).
-#[inline(never)]
-fn create_publish(s: &mut UserState, me: u64, built: ksys::CreateBuilt) -> Result<u64, Status> {
-    ksys::process_create_publish(
-        s,
-        &mut kmem::lazy_jobs(),
-        &mut |t| {
-            let mut mem = crate::vmofam::Session::call();
-            kcore::pagetable::PageTable::destroy_user(t, kcore::vmofam::MemAccess::mm(&mut mem));
-        },
-        me,
-        built,
-    )
-}
-
-/// `process_create`'s build under the memory locks (held in this frame alone: KT13), taking no object.
-#[inline(never)]
-fn create_build(s: &mut UserState, payer: kcore::job::Payer) -> Result<ksys::CreateBuilt, Status> {
-    let mut mem = crate::vmofam::Session::call();
-    let (jobs, mm) = mem.jobs_mm();
-    ksys::process_create_build(
-        s,
-        mm,
-        jobs,
-        &kmem::kernel_table(),
-        payer,
-        random_stack_hint(),
-    )
-}
-
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn process_start(a: [u64; 6]) -> Reply {
-    let pin = thread::take_spawn_pin(); // (T226: the test-only pin is consumed by this call, whatever its outcome)
-    if !thread::user_thread_ids_left() {
-        return bad(Status::NoMemory);
-    }
-    // The kernel stack is made first (NO_MEMORY with nothing changed), the thread is spawned in the same critical section that makes its start
-    // and registers it (its first act is to take the object lock, so it cannot run before that is done: L20), and a refusal frees the stack.
-    locked_state(|s| process_start_locked(s, a, pin))?;
-    Ok((None, None))
-}
-
-/// `process_start` under the object lock: the stack, the start, the spawn.
-#[inline(never)]
-fn process_start_locked(
-    s: &mut UserState,
-    a: [u64; 6],
-    pin: Option<usize>,
-) -> Result<(), ReplyErr> {
-    let me = caller_pid(s).map_err(|e| (e, None, None))?;
-    process_start_steps(s, me, a, pin).map_err(|e| (e, None, None))
-}
-
-/// `process_start_locked` once the caller is known.
-#[inline(never)]
-fn process_start_steps(
-    s: &mut UserState,
-    me: u64,
-    a: [u64; 6],
-    pin: Option<usize>,
-) -> Result<(), Status> {
-    // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the handle and the record, copied in from
-    // the caller's memory holding the caller's space alone; then the target's alone: T335)
-    let (_ht, _kt) = start_tables(s, me, &a); // (the caller's and the target's: the bootstrap handle moves between them; the kernel's, for the first thread's exception room)
-    let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
-    let rec = start_record_in(s, me, a)?;
-    let mut held = AsLocks::one(s, rec.target());
-    start_and_spawn(s, (me, &mut held), &rec, prepared, pin)
-}
-
-/// `ksys::process_start_record` under the caller's address-space lock and the memory locks (both let go on return: a frame of its own, KT13).
-#[inline(never)]
-fn start_record_in(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<ksys::StartRecord, Status> {
-    let mut own = AsLocks::one(s, me);
-    let mut mem = crate::vmofam::Session::call();
-    ksys::process_start_record(s, &mut own, &mut mem, me, a)
-}
-
-/// The start (`start_in`), then the spawn of its thread (a frame of its own: the call's `Spawn` lives here, KT13).
-#[inline(never)]
-fn start_and_spawn(
-    s: &mut UserState,
-    (me, held): (u64, &mut ksys::Spaces),
-    rec: &ksys::StartRecord,
-    prepared: thread::PreparedThread,
-    pin: Option<usize>,
-) -> Result<(), Status> {
-    // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
-    let mut started = start_in(s, (me, held), rec)?;
-    // (TTB3: no address-space lock is held across the registration, which takes the thread table's shard and the thread's own lock, both after it in the
-    // order: the start has let go of the target's already, and this makes it so whatever the start did)
-    held.release();
-    spawn_registered(s, prepared, &mut started, pin);
-    Ok(())
-}
-
-/// `ksys::process_start` with the system library mapped from this machine's memory (the memory locks are held only in this frame).
-#[inline(never)]
-fn start_in(
-    s: &mut UserState,
-    (me, held): (u64, &mut ksys::Spaces),
-    rec: &ksys::StartRecord,
-) -> Result<ksys::Spawn, Status> {
-    let mut mem = crate::vmofam::Session::call();
-    super::syslib::ensure(&mut mem);
-    // (a library built just now leaves its family's section open: it ends before the start takes objects and the target's space, which come before
-    // the memory locks, OSP4 part 2)
-    mem.end();
-    ksys::process_start(s, held, &mut mem, &mut super::syslib::KernelLib, me, rec)
-}
-
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn process_kill(a: [u64; 6]) -> Reply {
     let ph = Handle(a[0]);
     let code = a[1] as i32;
-    let (tpid, me) = locked_state(|s| -> Result<(u64, u64), ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let tpid = ksys::kill_target(&s.reg, &s.procs, me, ph).map_err(|e| (e, None, None))?;
-        Ok((tpid, me))
-    })?;
+    // (OLF3: no `OBJ0`. The target is read from the caller's own handle and the process table, inside a read section; a target that ends between
+    // this look and the kill is a kill of a process already gone, which does nothing)
+    let s = super::shared();
+    let me = super::own_pid().ok_or((Status::BadState, None, None))?;
+    let tpid = irq::off(|| {
+        let _pin = klock::kdomain::pin();
+        ksys::kill_target(&s.reg, &s.procs, me, ph)
+    })
+    .map_err(|e| (e, None, None))?;
     if tpid == me {
         exit_process(code);
     }
     // (a kill cannot be refused and allocates nothing, T257: a started process's threads are woken sixteen at a time, an unstarted one's teardown
-    // has its sweep's room from `process_create`)
+    // is an item of its record, pushed to the teardown worker (OLF3), and has its sweep's room from `process_create`)
     request_kill(tpid, code);
     Ok((None, None))
-}
-
-/// `process_suspend(process)` and `process_resume(process)` (SIG2): stop or continue every thread of a process. Both need
-/// SUSPEND on the handle (AC2: it was KILL), are idempotent, and refuse an ended process
-/// (BAD_STATE). A process may stop itself: its calling thread parks as it returns.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn process_stop(a: [u64; 6], stop: bool) -> Reply {
-    let ph = Handle(a[0]);
-    let tpid = locked_state(|s| -> Result<u64, ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let tpid = ksys::stop_target(
-            &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-            &mut s.procs,
-            me,
-            ph,
-            stop,
-        )
-        .map_err(|e| (e, None, None))?;
-        // (KSC2: the process's word moves after the mark, which `stop_target` made; a stop kicks the harts that run a thread of it, a resume none)
-        if let Some(p) = s.procs.get(&tpid) {
-            if stop {
-                // a thread running user code on another hart parks at its next trap: the flag is set first and the kick comes
-                // in the same locked region (as for a kill)
-                crate::smp::raise_attention(p.aspace.attention(), tpid, true, || ());
-            } else {
-                p.aspace.attention().bump();
-            }
-        }
-        Ok(tpid)
-    })?;
-    if !stop {
-        wake_threads_of(tpid);
-    }
-    Ok((None, None))
-}
-
-/// Spawn the kernel thread a call made a start for, on the stack prepared for it, and register it (EX1): known to `thread_suspend` and the rest from
-/// the moment the call returns, a SUSPENDED one stopped, with its register image, before the handle that can resume it is handed back. Cannot fail.
-#[inline(never)]
-fn spawn_registered(
-    s: &mut UserState,
-    prepared: thread::PreparedThread,
-    spawn: &mut ksys::Spawn,
-    pin: Option<usize>,
-) -> Tid {
-    let clock = s.procs.get(&spawn.pid).map_or(0, |p| p.clock);
-    // (TTB3: the user part goes into the record at the insert, complete: the record is in the table with it before the thread can run, P6)
-    let part = spawn.take_part();
-    let tid = thread::spawn_prepared(
-        prepared,
-        "user",
-        spawn.prio,
-        user_thread_main,
-        spawn.token,
-        pin,
-        (clock, part),
-    );
-    s.clocks.thread_started(clock); // (OF2: how many threads can run the process's clock at once, for its alarm's arming)
-    ksys::thread_registered_by_spawner(s, tid, spawn);
-    tid
-}
-
-/// `thread_spawn(process, args) -> handle, tid` (SYSCALLS.md, SCHED-SMP-SPEC 5.3): create and start a thread (`ksys::thread_spawn`), then spawn it.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn thread_spawn(a: [u64; 6]) -> Reply {
-    let pin = thread::take_spawn_pin(); // (T226: the test-only pin is consumed by this call, whatever its outcome)
-                                        // One critical section (KT9): the kernel stack first (NO_MEMORY with nothing changed), the call, the spawn and the spawner's half of the registration.
-                                        // The new thread's first act is to take the object lock, so it cannot run a line of `user_thread_main` (or exit) before that half is done (L20).
-                                        // (SFU7: a refusal, the ids check included, asks the collector for a pass in this very section and wakes it after; it waits for nothing. A pass can free a
-                                        // process only a cycle held, and its threads' ids come back)
-    let mut wake = false;
-    let r = locked_state(|s| {
-        let r = if thread::user_thread_ids_left() {
-            thread_spawn_locked(s, a, pin)
-        } else {
-            Err((Status::NoMemory, None, None))
-        };
-        let status = r.as_ref().err().map(|e| e.0);
-        wake = collector::refused_in_section(nr::THREAD_SPAWN, status);
-        r
-    });
-    if wake {
-        collector::kick();
-    }
-    let (handle, tid) = r?;
-    Ok((Some(handle), Some(tid)))
-}
-
-/// `thread_spawn` under the object lock.
-#[inline(never)]
-fn thread_spawn_locked(
-    s: &mut UserState,
-    a: [u64; 6],
-    pin: Option<usize>,
-) -> Result<(u64, Tid), ReplyErr> {
-    let me = caller_pid(s).map_err(|e| (e, None, None))?;
-    thread_spawn_steps(s, me, a, pin).map_err(|e| (e, None, None))
-}
-
-/// The tables of a `thread_spawn`: the caller's, and the kernel's when the target process is covered by an exception channel (a frame of its own: KT13).
-#[inline(never)]
-fn spawn_tables(
-    s: &UserState,
-    me: u64,
-    a: &[u64; 6],
-) -> (super::htlocks::TableLocks, super::htlocks::KernelHold) {
-    let target = ksys::spawn_target(&s.reg, &s.procs, me, a[0]).unwrap_or(me);
-    (
-        super::htlocks::TableLocks::one(s, me),
-        super::htlocks::KernelHold::if_covered(s, target),
-    )
-}
-
-/// The tables of a `process_start`: the caller's and the target's, and the kernel's when the target is covered (a frame of its own: KT13).
-#[inline(never)]
-fn start_tables(
-    s: &UserState,
-    me: u64,
-    a: &[u64; 6],
-) -> (super::htlocks::TableLocks, super::htlocks::KernelHold) {
-    let target = ksys::start_target(&s.reg, &s.procs, me, a[0]).unwrap_or(me);
-    (
-        super::htlocks::TableLocks::of_call(s, me, nr::PROCESS_START, a),
-        super::htlocks::KernelHold::if_covered(s, target),
-    )
-}
-
-/// `thread_spawn_locked` once the caller is known.
-#[inline(never)]
-fn thread_spawn_steps(
-    s: &mut UserState,
-    me: u64,
-    a: [u64; 6],
-    pin: Option<usize>,
-) -> Result<(u64, Tid), Status> {
-    let creator = creator_prio(s);
-    let (_ht, _kt) = spawn_tables(s, me, &a); // (the thread's handle goes into the caller's table, and its exception room's into the kernel's, made under the address space's section; `HT` before `AS`)
-                                              // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the record, copied in from the caller's memory
-                                              // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
-    let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
-    let rec = spawn_record_in(s, me, a)?;
-    spawn_in_target(s, (me, creator, a), &rec, prepared, pin)
-}
-
-/// `thread_spawn_steps`' last part: the target's address space alone, then the spawn (a frame of its own: KT13).
-#[inline(never)]
-fn spawn_in_target(
-    s: &mut UserState,
-    (me, creator, a): (u64, kcore::sched::Prio, [u64; 6]),
-    rec: &ksys::SpawnRecord,
-    prepared: thread::PreparedThread,
-    pin: Option<usize>,
-) -> Result<(u64, Tid), Status> {
-    let mut held = match ksys::spawn_target(&s.reg, &s.procs, me, a[0]) {
-        Some(t) => AsLocks::one(s, t),
-        // (the call refuses the handle with the same lookup, before it reaches a space)
-        None => AsLocks::none(),
-    };
-    spawn_and_register(s, (me, creator, a), (&mut held, rec), prepared, pin)
-}
-
-/// `ksys::thread_spawn_record` under the caller's address-space lock and the memory locks (both let go on return: a frame of its own, KT13).
-#[inline(never)]
-fn spawn_record_in(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<ksys::SpawnRecord, Status> {
-    let mut own = AsLocks::one(s, me);
-    let mut mem = crate::vmofam::Session::call();
-    ksys::thread_spawn_record(s, &mut own, &mut mem, me, a)
-}
-
-/// `thread_spawn_steps` once the kernel stack is prepared: the call, then the spawn and its registration (the `Spawn` lives in this frame only:
-/// KT13).
-#[inline(never)]
-fn spawn_and_register(
-    s: &mut UserState,
-    (me, creator, a): (u64, kcore::sched::Prio, [u64; 6]),
-    (held, rec): (&mut ksys::Spaces, &ksys::SpawnRecord),
-    prepared: thread::PreparedThread,
-    pin: Option<usize>,
-) -> Result<(u64, Tid), Status> {
-    let mut spawn = spawn_in(s, (me, held), creator, a, rec)?;
-    let handle = spawn.handle;
-    // (TTB3: no address-space lock is held across the registration, which takes the thread table's shard and the thread's own lock, both after it in the order)
-    held.release();
-    Ok((handle, spawn_registered(s, prepared, &mut spawn, pin)))
-}
-
-/// `ksys::thread_spawn` over this machine's memory (the memory locks are held only in this frame).
-#[inline(never)]
-fn spawn_in(
-    s: &mut UserState,
-    (me, held): (u64, &mut ksys::Spaces),
-    creator: kcore::sched::Prio,
-    a: [u64; 6],
-    rec: &ksys::SpawnRecord,
-) -> Result<ksys::Spawn, Status> {
-    let mut mem = crate::vmofam::Session::call();
-    ksys::thread_spawn(s, held, &mut mem, (me, creator), a, rec)
-}
-
-/// The job of user thread `tid`, from the state the caller holds (`fp::write_fp` charges the register state to it and must not open the state again).
-fn job_of(s: &UserState, tid: kcore::sched::Tid) -> Option<kcore::job::JobId> {
-    let pid = s.pid_of(tid)?;
-    Some(s.procs.get(&pid)?.job)
 }
 
 /// The caller of a pager or swap call as `ksys::pager` reads it (OMM3): the registry, the caller's table (looked up with no lock) and the other processes' headers.
@@ -2183,24 +1757,6 @@ pub(super) fn swap_done_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply
     Ok((None, None))
 }
 
-/// `process_exception_channel(process) -> channel` and `job_exception_channel(job) -> channel` (EX2): the user end of the channel the kernel writes
-/// the exceptions of that process's threads (or of the processes below that job) on.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn exception_channel_call(a: [u64; 6], job: bool) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let _ht = super::htlocks::TableLocks::one(s, me); // (before the ledger's gate)
-        let target = if job {
-            ksys::exception::Target::Job(a[0])
-        } else {
-            ksys::exception::Target::Process(a[0])
-        };
-        let h = ksys::exception::exception_channel(s, &mut kmem::lazy_jobs(), me, target)
-            .map_err(|e| (e, None, None))?;
-        Ok((Some(h), None))
-    })
-}
-
 /// Do what a decision about an exception comes to: wake a retried thread, end a process.
 pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
     use ksys::exception::Resolved;
@@ -2215,51 +1771,36 @@ pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
     }
 }
 
-/// `exception_resume(exception, how)` (EX2): RETRY, NEXT or KILL.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
-    let r = locked_state(|s| -> Result<ksys::exception::Resolved, ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::exception::exception_resume(s, &mut kmem::lazy_jobs(), me, a[0], a[1])
-            .map_err(|e| (e, None, None))
-    })?;
-    act_on_resolution(Some(r));
-    Ok((None, None))
-}
-
 /// The user registers of a stopped thread, in the GENERAL layout, into `out`: its starting image if it has not run, else its saved frame. False when
 /// there is neither. (Written in place: a register image is a quarter of a KiB, and a frame holds one copy of it, not one per path: KT13.)
 #[inline(never)]
-fn general_into(
-    s: &UserState,
-    tid: Tid,
-    frame: Option<*mut crate::trap::TrapFrame>,
-    out: &mut [u64; 32],
-) -> bool {
+fn general_into(tid: Tid, frame: Option<*mut crate::trap::TrapFrame>, out: &mut [u64; 32]) -> bool {
     // (the starting image, or a write the thread has not applied yet, which is what it will have; else the saved frame: all read under the thread's lock,
     // with "stopped" checked again in the same hold, so a resume (which takes that lock) cannot land between the check and the read, TTB3)
-    s.with_thread(tid, |t| {
-        if let Some(image) = t.initial_regs.as_deref() {
-            *out = *image;
-            return true;
-        }
-        if let Some(g) = t.pending_regs().and_then(|p| p.general.as_ref()) {
-            *out = *g;
-            return true;
-        }
-        let Some(frame) = frame else {
-            return false;
-        };
-        if !t.suspend().is_some_and(|s| s.stopped()) {
-            return false;
-        }
-        // SAFETY: the thread is stopped in the kernel after a trap from user mode (checked above, under its lock), so the frame at the top of its kernel stack
-        // is its saved registers and is mapped. A thread whose wait just ended writes its reply before it parks, so a read in that window can see old and new
-        // register values mixed (T241, part 2: not corruption).
-        *out = unsafe { (*frame).general() };
-        true
-    })
-    .unwrap_or(false)
+    super::shared()
+        .with_thread(tid, |t| {
+            if let Some(image) = t.initial_regs.as_deref() {
+                *out = *image;
+                return true;
+            }
+            if let Some(g) = t.pending_regs().and_then(|p| p.general.as_ref()) {
+                *out = *g;
+                return true;
+            }
+            let Some(frame) = frame else {
+                return false;
+            };
+            if !t.suspend().is_some_and(|s| s.stopped()) {
+                return false;
+            }
+            // SAFETY: the thread is stopped in the kernel after a trap from user mode (checked above, under its lock), so the frame at the top of its kernel stack
+            // is its saved registers, and it is mapped for the whole hold: `with_thread` answers only for a thread that has not ended, and a thread ends (under
+            // this lock) before its stack is freed. The hold keeps the thread in its stop: a resume takes the same lock. A stopped thread writes nothing to
+            // the frame: it raised SUSPENDED itself, parked at its return with its reply written, or held at a wait's head with none written yet.
+            *out = unsafe { (*frame).general() };
+            true
+        })
+        .unwrap_or(false)
 }
 
 /// `thread_read_state(thread, kind, buffer, length)` and `thread_write_state(...)` (EX1): the registers of a thread that has stopped. The
@@ -2283,17 +1824,31 @@ pub(super) fn thread_state_call(a: [u64; 6], write: bool) -> Reply {
     if len != want {
         return bad(Status::InvalidArgs);
     }
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (tid, _) = ksys::thread_state_target(s, me, thread::current(), a[0], write)
-            .map_err(|e| (e, None, None))?;
-        // (before the memory locks: the frame lookup takes the big lock, which must not be taken under a later lock)
-        let frame_ptr = thread::user_frame_ptr(tid);
-        if write {
-            state_write(s, me, tid, kind, buf, len as usize, frame_ptr)
-        } else {
-            state_read(s, me, tid, kind, buf, frame_ptr)
-        }
+    // (no `OBJ0`, OLF2: the target is resolved with no lock, its registers are read and written under its own `THREAD`, and the user buffer is copied
+    // under the caller's `AS` with no thread lock held)
+    let Some(me) = super::own_pid() else {
+        return bad(Status::BadState);
+    };
+    let target = state_target(me, a[0], write);
+    let tid = match target {
+        Ok(tid) => tid,
+        Err(e) => return bad(e),
+    };
+    if write {
+        state_write(me, tid, kind, buf, len as usize)
+    } else {
+        state_read(me, tid, kind, buf)
+    }
+}
+
+/// The thread a state call may act on (`ksys::thread_state_target`), in an epoch read section with interrupts off (the caller's process and table, and
+/// the target's record). A frame of its own (KT13).
+#[inline(never)]
+fn state_target(me: u64, h: u64, write: bool) -> Result<Tid, Status> {
+    irq::off(|| {
+        let _pin = klock::kdomain::pin();
+        ksys::thread_state_target(super::shared(), me, thread::current(), h, write)
+            .map(|(tid, _)| tid)
     })
 }
 
@@ -2326,19 +1881,10 @@ fn words_to_bytes(words: &[u64]) -> Result<alloc::vec::Vec<u8>, Status> {
 }
 
 #[inline(never)]
-fn state_write(
-    s: &mut UserState,
-    me: u64,
-    tid: Tid,
-    kind: u64,
-    buf: u64,
-    len: usize,
-    frame_ptr: Option<*mut crate::trap::TrapFrame>,
-) -> Reply {
+fn state_write(me: u64, tid: Tid, kind: u64, buf: u64, len: usize) -> Reply {
     use abi::thread_state as ts;
-    let _ = frame_ptr;
-    // (the memory locks are held for the copy only: writing FP or vector state charges the job, which takes them itself)
-    let data = match copy_state_in(s, me, buf, len) {
+    // (the memory locks are held for the copy only: writing FP or vector state charges the job)
+    let data = match copy_state_in(me, buf, len) {
         Ok(data) => data,
         Err(e) => return bad(e),
     };
@@ -2346,12 +1892,11 @@ fn state_write(
     // A thread that has not run is written through its starting image. One that has is parked at the return to user mode holding a `&mut` to its
     // own frame, so nobody else writes the frame: the write is left for it (`pending_regs`) and it applies it itself when it wakes.
     // (P16, TTB3: the check that the thread is stopped and parked, the write, and the flag are one hold of the target's lock: `thread_resume` and the thread's own
-    // unpark take the same lock, so the thread cannot run between them. The job that pays for FP and vector state is looked up before, with the object lock)
-    let job = job_of(s, tid);
+    // unpark take the same lock, so the thread cannot run between them. The job that pays for FP and vector state is looked up before)
     let r = match kind {
-        ts::GENERAL => write_general(s, tid, &data),
-        ts::FP => write_fp_state(s, tid, job, &data),
-        _ => write_vec_state(s, tid, job, &data),
+        ts::GENERAL => write_general(tid, &data),
+        ts::FP => write_fp_state(tid, job_of(tid), &data),
+        _ => write_vec_state(tid, job_of(tid), &data),
     };
     match r {
         Ok(()) => Ok((None, None)),
@@ -2359,15 +1904,16 @@ fn state_write(
     }
 }
 
+/// The job of user thread `tid` (who pays for register state written to it), found with no lock.
+fn job_of(tid: Tid) -> Option<kcore::job::JobId> {
+    let pid = super::shared().pid_of(tid)?;
+    super::with_process(pid, |p| p.job)
+}
+
 /// The bytes of `thread_write_state` copied from the caller's buffer, under its address-space lock and the memory locks.
 #[inline(never)]
-fn copy_state_in(
-    s: &mut UserState,
-    me: u64,
-    buf: u64,
-    len: usize,
-) -> Result<alloc::vec::Vec<u8>, Status> {
-    let mut own = AsLocks::one(s, me);
+fn copy_state_in(me: u64, buf: u64, len: usize) -> Result<alloc::vec::Vec<u8>, Status> {
+    let mut own = AsLocks::one(super::shared(), me);
     if !own.holds(me) {
         return Err(Status::BadState);
     }
@@ -2375,9 +1921,9 @@ fn copy_state_in(
     kcore::usercopy::copy_from_user_in(&mut *own, &mut mem, buf, len)
 }
 
-/// The write's check (P16): the target is stopped and parked at the return to user mode, under its lock.
+/// The write's check (P16, `UThread::registers_writable`), under the target's lock.
 fn writable(t: &ksys::Locked<'_>) -> Result<(), Status> {
-    if t.suspend().is_some_and(|s| s.stopped() && s.parked()) {
+    if t.registers_writable() {
         Ok(())
     } else {
         Err(Status::BadState)
@@ -2387,7 +1933,7 @@ fn writable(t: &ksys::Locked<'_>) -> Result<(), Status> {
 /// A GENERAL write: into the starting image of a thread that has not run, else left for the thread to apply (`pending_regs`).
 /// (the words are decoded where they go, not into a copy on the stack first: KT13)
 #[inline(never)]
-fn write_general(s: &UserState, tid: Tid, data: &[u8]) -> Result<(), Status> {
+fn write_general(tid: Tid, data: &[u8]) -> Result<(), Status> {
     // the pc (word 31) is a user address, on a 2-byte boundary
     let pc = data
         .get(31 * 8..32 * 8)
@@ -2396,120 +1942,136 @@ fn write_general(s: &UserState, tid: Tid, data: &[u8]) -> Result<(), Status> {
     if !(abi::user::BASE..abi::user::TOP).contains(&pc) || pc & 1 != 0 {
         return Err(Status::InvalidArgs);
     }
-    s.with_thread(tid, |t| {
-        writable(t)?;
-        if let Some(image) = t.initial_regs.as_deref_mut() {
-            le_into(data, image);
-        } else {
-            // (the record is made at an R point: no room is NO_MEMORY, with nothing written)
-            let p = t.pending_regs_entry()?;
-            le_into(data, p.general.insert([0; 32]));
-        }
-        Ok(())
-    })
-    .unwrap_or(Err(Status::BadState))
+    super::shared()
+        .with_thread(tid, |t| {
+            writable(t)?;
+            if let Some(image) = t.initial_regs.as_deref_mut() {
+                le_into(data, image);
+            } else {
+                // (the record is made at an R point: no room is NO_MEMORY, with nothing written)
+                let p = t.pending_regs_entry()?;
+                le_into(data, p.general.insert([0; 32]));
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(Status::BadState))
 }
 
-/// An FP write (the record of a thread that ran is made first, at an R point). `FP.*` keeps the object lock until OLF2, taken before the thread's lock.
+/// An FP write (the record of a thread that ran is made first, at an R point), all under the target's lock.
 #[inline(never)]
-fn write_fp_state(
-    s: &UserState,
-    tid: Tid,
-    job: Option<kcore::job::JobId>,
-    data: &[u8],
-) -> Result<(), Status> {
+fn write_fp_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Result<(), Status> {
     let g: [u64; 33] = le_array(data);
-    s.with_thread(tid, |t| {
-        writable(t)?;
-        let ran = t.initial_regs.is_none();
-        if ran {
-            t.pending_regs_entry()?;
-        }
-        if !crate::fp::write_fp(tid, job, &g) {
-            return Err(Status::Quota);
-        }
-        if ran {
-            if let Ok(p) = t.pending_regs_entry() {
-                p.fp = true;
+    super::shared()
+        .with_thread(tid, |t| {
+            writable(t)?;
+            let ran = t.initial_regs.is_none();
+            if ran {
+                t.pending_regs_entry()?;
             }
-        }
-        Ok(())
-    })
-    .unwrap_or(Err(Status::BadState))
+            if !crate::fp::write_fp(t, tid, job, &g) {
+                return Err(Status::Quota);
+            }
+            if ran {
+                if let Ok(p) = t.pending_regs_entry() {
+                    p.fp = true;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(Status::BadState))
 }
 
-/// A VECTOR write (as `write_fp_state`).
+/// A VECTOR write (as `write_fp_state`; the registers are made before the lock).
 #[inline(never)]
-fn write_vec_state(
-    s: &UserState,
-    tid: Tid,
-    job: Option<kcore::job::JobId>,
-    data: &[u8],
-) -> Result<(), Status> {
-    s.with_thread(tid, |t| {
-        writable(t)?;
-        let ran = t.initial_regs.is_none();
-        if ran {
-            t.pending_regs_entry()?;
-        }
-        if !crate::fp::write_vec(tid, job, data) {
-            return Err(Status::Quota);
-        }
-        if ran {
-            if let Ok(p) = t.pending_regs_entry() {
-                p.vec = true;
+fn write_vec_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Result<(), Status> {
+    let regs = crate::fp::vec_regs(data).ok_or(Status::Quota)?;
+    super::shared()
+        .with_thread(tid, |t| {
+            writable(t)?;
+            let ran = t.initial_regs.is_none();
+            if ran {
+                t.pending_regs_entry()?;
             }
-        }
-        Ok(())
-    })
-    .unwrap_or(Err(Status::BadState))
+            if !crate::fp::write_vec(t, tid, job, regs) {
+                return Err(Status::Quota);
+            }
+            if ran {
+                if let Ok(p) = t.pending_regs_entry() {
+                    p.vec = true;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(Status::BadState))
 }
 
 #[inline(never)]
-fn state_read(
-    s: &mut UserState,
-    me: u64,
-    tid: Tid,
-    kind: u64,
-    buf: u64,
-    frame_ptr: Option<*mut crate::trap::TrapFrame>,
-) -> Reply {
+fn state_read(me: u64, tid: Tid, kind: u64, buf: u64) -> Reply {
     use abi::thread_state as ts;
     let bytes = match kind {
-        ts::GENERAL => general_bytes(s, tid, frame_ptr),
+        ts::GENERAL => general_bytes(tid),
         ts::FP => fp_bytes(tid),
-        _ => crate::fp::read_vec(tid).ok_or(Status::NoMemory),
+        _ => vec_bytes(tid),
     };
     match bytes {
-        Ok(bytes) => copy_state_out(s, me, buf, &bytes),
+        Ok(bytes) => copy_state_out(me, buf, &bytes),
         Err(e) => bad(e),
     }
 }
 
 /// A stopped thread's GENERAL registers as the layout's bytes.
 #[inline(never)]
-fn general_bytes(
-    s: &UserState,
-    tid: Tid,
-    frame_ptr: Option<*mut crate::trap::TrapFrame>,
-) -> Result<alloc::vec::Vec<u8>, Status> {
+fn general_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
     let mut g = [0u64; 32];
-    if !general_into(s, tid, frame_ptr, &mut g) {
+    // (looked up before the thread's lock; the frame is read only while that lock shows a live, stopped thread: a thread that ends takes it first, so its
+    // stack is there)
+    if !general_into(tid, thread::user_frame_ptr(tid), &mut g) {
         return Err(Status::BadState);
     }
     words_to_bytes(&g)
 }
 
-/// A thread's FP registers as the layout's bytes.
+/// A read's check: the target is still stopped, under its lock.
+fn readable(t: &ksys::Locked<'_>) -> Result<(), Status> {
+    if t.registers_readable() {
+        Ok(())
+    } else {
+        Err(Status::BadState)
+    }
+}
+
+/// A thread's FP registers as the layout's bytes (the room for them is made before the thread's lock is taken).
 #[inline(never)]
 fn fp_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
-    words_to_bytes(&crate::fp::read_fp(tid))
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(crate::fp::FP_STATE_LEN)
+        .map_err(|_| Status::NoMemory)?;
+    super::shared()
+        .with_thread(tid, |t| {
+            readable(t).map(|()| crate::fp::read_fp(t, &mut out))
+        })
+        .unwrap_or(Err(Status::BadState))?;
+    Ok(out)
+}
+
+/// A thread's vector registers as the layout's bytes (the room for them is made before the thread's lock is taken).
+#[inline(never)]
+fn vec_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(crate::fp::vec_state_len())
+        .map_err(|_| Status::NoMemory)?;
+    super::shared()
+        .with_thread(tid, |t| {
+            readable(t).map(|()| crate::fp::read_vec(t, &mut out))
+        })
+        .unwrap_or(Err(Status::BadState))?;
+    Ok(out)
 }
 
 /// The bytes of `thread_read_state` copied to the caller's buffer, under its address-space lock and the memory locks.
 #[inline(never)]
-fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
-    let mut own = AsLocks::one(s, me);
+fn copy_state_out(me: u64, buf: u64, bytes: &[u8]) -> Reply {
+    let mut own = AsLocks::one(super::shared(), me);
     if !own.holds(me) {
         return Err((Status::BadState, None, None));
     }
@@ -2523,128 +2085,13 @@ fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
 
 /// The priority a thread created by the calling thread inherits: the caller's own base if it is a user thread, else
 /// the default (10).
-pub(super) fn creator_prio(s: &UserState) -> u8 {
+pub(super) fn creator_prio(s: &ksys::Shared) -> u8 {
     let me = thread::current();
     if s.pid_of(me).is_some() {
         thread::priority_of(me).unwrap_or(10)
     } else {
         10
     }
-}
-
-/// `thread_set_sched(thread, priority, flags)`: set a thread's base priority (1 to 63) and flags (bit 0: round robin
-/// within its level). Needs MANAGE on the handle (none for 0, the caller), and the priority may not exceed the
-/// thread's job's `max_prio`.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (tid, prio, flags) = ksys::thread_set_sched_target(
-            &s.reg,
-            &s.procs,
-            &mut kmem::lazy_jobs(),
-            me,
-            s.parts,
-            thread::current(),
-            a,
-        )
-        .map_err(|e| (e, None, None))?;
-        // (an atomic of the thread's own part: no lock)
-        s.with_part(tid, |p| {
-            p.sched_flags
-                .store(flags, core::sync::atomic::Ordering::Relaxed)
-        });
-        thread::set_priority(tid, prio);
-        Ok((None, None))
-    })
-}
-
-/// `job_set_sched(job, max_prio, rt_budget_ns, cpu_weight)`: needs SET_LIMITS. No value may exceed the parent job's;
-/// lowering `max_prio` lowers the base priority of every thread in the job and below that is above it.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn job_set_sched(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        match job_set_limits_in(s, me, a) {
-            Ok(job) => {
-                cap_priorities(s, job);
-                Ok((None, None))
-            }
-            Err(e) => bad(e),
-        }
-    })
-}
-
-/// `job_set_sched`'s change to the ledger, and the scheduler's mirror of every job's RT budget. (The job's lock is held only while the ledger is read:
-/// `thread::priority_of` takes the big kernel lock, which comes before it.)
-#[inline(never)]
-fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::JobId, Status> {
-    // (the handle before the ledger: OBJ comes before the ledger's gate, so the call enters the ledger's gate for its change alone)
-    let job = ksys::job_set_sched(&s.reg, &s.procs, &mut kmem::lazy_jobs(), me, a)?;
-    let mut jobs_g = kmem::jobs();
-    thread::job_sched().sync_budgets(jobs_g.parts().jobs);
-    Ok(job)
-}
-
-/// PR1: the threads of `job` and everything below it are held to the maximum their own job now allows. One thread at a time, in the caller's
-/// critical section: nothing is collected, so the call cannot fail for want of memory (T248).
-#[inline(never)]
-fn cap_priorities(s: &UserState, job: kcore::job::JobId) {
-    // (a walk of the thread table's shards under a pin, TTB3: a thread's pid is immutable, so no thread lock is taken)
-    s.parts.each(&mut |tid, p| {
-        let max = {
-            let mut jobs_g = kmem::jobs();
-            let jobs = jobs_g.parts();
-            let Some(pj) = s.procs.get(&p.pid()).map(|p| p.job) else {
-                return;
-            };
-            match jobs.jobs.sched(pj) {
-                Some(l) if jobs.jobs.is_within(pj, job) => l.max_prio,
-                _ => return,
-            }
-        };
-        if thread::priority_of(tid).is_some_and(|now| now > max) {
-            thread::set_priorities(&[(tid, max)]);
-        }
-    });
-}
-
-/// `job_kill(job, code)`: end every process in the job and its descendants with exit code
-/// `code` and forbid new processes and threads there (their limits become 0). Needs KILL. A
-/// caller inside the job ends too, last.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn job_kill(a: [u64; 6]) -> Reply {
-    let code = a[1] as i32;
-    let (mut walk, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (walk, me_inside) =
-            ksys::job_kill_begin(&s.reg, &s.procs, &mut kmem::lazy_jobs(), me, Handle(a[0]))
-                .map_err(|e| (e, None, None))?;
-        Ok((walk, me_inside, me))
-    })?;
-    // (a cursor on the job and the process id, one victim per step (LGS3): no list is made, so nothing here can be refused for want of memory,
-    // and a step costs the same however many other processes exist. The handle is looked at again at every step: a victim's teardown can let go
-    // of the big lock, the caller's other threads can close the handle, and a job id is reused once its job is gone. The loop runs to the walk's
-    // end, which gives back the use of the job the walk stands on)
-    while let Some(pid) = locked_state(|s| {
-        ksys::job_kill_next(
-            &s.reg,
-            &s.procs,
-            &mut kmem::lazy_jobs(),
-            me,
-            Handle(a[0]),
-            &mut walk,
-        )
-    }) {
-        // (each kill allocates nothing: T257)
-        request_kill(pid, code);
-        // (KW1, AC7: a preemption point between two victims; a kill is a mark set once and wakes, so a victim seen twice is killed once, J1, J2)
-        irq::window();
-    }
-    if me_inside {
-        exit_process(code);
-    }
-    Ok((None, None))
 }
 
 /// Where a new process's `thread_spawn` stacks start looking for a gap (HD2): a random page in the lower half of the stack arena (first fit from its

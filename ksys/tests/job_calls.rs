@@ -785,9 +785,9 @@ fn a_child_job_object_keeps_its_parent_object() {
 
 /// A handle in process 1's table to `job`'s object (made if it has none).
 fn job_handle_of(w: &mut common::procs::ProcWorld, job: JobId) -> u64 {
-    let p = w.us.procs.get_mut(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     job_handle_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         p.handles.held_mut(),
         &mut w.jobs,
         job,
@@ -798,11 +798,11 @@ fn job_handle_of(w: &mut common::procs::ProcWorld, job: JobId) -> u64 {
 /// Process 1 closes `h` (0: none), and the objects destroyed are cleaned up as the kernel's `bury` does.
 fn close_in(w: &mut common::procs::ProcWorld, h: u64) {
     if h != 0 {
-        let p = w.us.procs.get_mut(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         p.handles
             .held_mut()
             .close(
-                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
                 abi::Handle(h),
             )
             .unwrap();
@@ -840,7 +840,7 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
     let h = job_handle_of(&mut w, id);
     w.jobs.release(id); // (the object holds the record)
     let o = {
-        let p = w.us.procs.get(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         p.handles.held_ref().get(abi::Handle(h)).unwrap().obj
     };
     close_in(&mut w, h);
@@ -860,7 +860,7 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
     let h = job_handle_of(&mut w, id);
     w.jobs.release(id);
     let o = {
-        let p = w.us.procs.get(&1).unwrap();
+        let p = w.us.shared.procs.get(&1).unwrap();
         p.handles.held_ref().get(abi::Handle(h)).unwrap().obj
     };
     let ph = create_in(&mut w, h).unwrap();
@@ -902,7 +902,7 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
 
 /// The koid of what process 1's handle `h` names (its process id, for a process).
 fn koid_in(w: &common::procs::ProcWorld, h: u64) -> u64 {
-    let p = w.us.procs.get(&1).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
     let o = p.handles.held_ref().get(abi::Handle(h)).unwrap().obj;
     w.us.reg.koid(o).unwrap()
 }
@@ -935,7 +935,7 @@ fn every_refusal_after_the_process_admission_gives_the_count_back() {
                 .unwrap();
             let h = job_handle_of(&mut w, id);
             let o = {
-                let p = w.us.procs.get(&1).unwrap();
+                let p = w.us.shared.procs.get(&1).unwrap();
                 p.handles.held_ref().get(abi::Handle(h)).unwrap().obj
             };
             if counted {

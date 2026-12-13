@@ -8,8 +8,10 @@ use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kcore::aspace::AddressSpace;
 use kcore::aspace::Vmos;
+use kcore::fbox::FBox;
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
 
@@ -81,6 +83,19 @@ pub trait Machine {
     fn thread_cpu_ns(&self, _tid: Tid) -> u64 {
         0
     }
+    /// The CPU time of the live threads of process `p`, summed (the PROCESS topic). The default reads the set under the process's `PROC`; a machine
+    /// that runs the call with locks held that come after `PROC` (the kernel's: the object's lock and the caller's `AS`) answers from what it read
+    /// before them.
+    fn live_cpu_ns(&self, p: &Process) -> u64 {
+        p.lock()
+            .live_tids
+            .iter()
+            .fold(0u64, |s, &t| s.saturating_add(self.thread_cpu_ns(t)))
+    }
+    /// Is `tid` one of the live threads of process `p` (the THREAD topic)? As [`Machine::live_cpu_ns`].
+    fn thread_is_live(&self, p: &Process, tid: Tid) -> bool {
+        p.lock().live_tids.contains(&tid)
+    }
     /// The same for the calling thread (the THREAD topic with handle 0).
     fn current_thread_cpu_ns(&self) -> u64 {
         0
@@ -130,7 +145,7 @@ pub trait Machine {
 /// A call acting on the process table: every process, the kernel objects, the memory and the ledger, and which process is calling.
 pub struct PCtx<'a, M: PhysMem, X: Machine> {
     pub objs: Kobjs<'a>,
-    pub procs: &'a mut crate::ProcTable,
+    pub procs: &'a crate::ProcTable,
     /// The address spaces the section holds (`crate::call_spaces` names them; T335 slice B, T214 (1)): a space is reached only through these.
     pub spaces: &'a mut crate::Spaces,
     /// The calling process.
@@ -233,21 +248,41 @@ impl<M: PhysMem, X: Machine> AsCall<M, X> for PCtx<'_, M, X> {
 /// Shards of the process table per hart (OSP5 item 3, OD316: at least four; the count is rounded up to a power of two).
 pub const PROC_SHARDS_PER_HART: usize = 4;
 
-/// The process table's shared index: what a hart with no `UserState` reads, by process id, with no lock (`klock::ptab::Shared::head`).
-pub type ProcShared = klock::ptab::Shared<klock::ptab::ProcHead, klock::aslock::HookMachine>;
+/// One process in the table (OLF1): the header a reader with no lock takes (`klock::ptab::ProcHead`) and the body it points into. The two are
+/// published together and retired together.
+pub struct ProcRec {
+    head: klock::ptab::ProcHead,
+    body: FBox<Process>,
+}
 
-/// The process table (OSP5 item 3, `klock::ptab`): the records ordered by process id, with fallible growth (KT9: a process record in an `FBox`, and the
-/// room for an insert made by `reserve`, so that making a process can say no), and beside them a sharded index of each record's header
-/// (`klock::ptab::ProcHead`: the id, the job, the address-space and handle-table cells) that is read under an epoch and written through the owner's `&mut` (the shard lock `PROCS` was deleted by LA1). The full path reads the records through `Deref` (the map's `get`, `contains_key`, `iter`, `range`, ...) and changes them through the methods
-/// here; only `insert_reserved`, `try_insert` and `remove` change which processes are in the table, and they keep the index in step.
-pub struct ProcTable(
-    klock::ptab::ProcTab<
-        klock::ptab::ProcHead,
-        kcore::fbox::FBox<Process>,
-        klock::aslock::HookMachine,
-        klock::ptab::KernelRetire,
-    >,
-);
+impl core::ops::Deref for ProcRec {
+    type Target = klock::ptab::ProcHead;
+    fn deref(&self) -> &klock::ptab::ProcHead {
+        &self.head
+    }
+}
+
+impl ProcRec {
+    pub fn body(&self) -> &Process {
+        &self.body
+    }
+}
+
+/// The process table's shared index: what a hart reads by process id, with no lock (`klock::ptab::Shared::head`).
+pub type ProcShared = klock::ptab::Shared<ProcRec, klock::aslock::HookMachine>;
+
+type Tab = klock::ptab::ProcTab<ProcRec, klock::aslock::HookMachine, klock::ptab::KernelRetire>;
+
+/// The room for one record, made before the insert (KT9: making a process can say no).
+pub struct ProcRoom(klock::ptab::PRoom<ProcRec>);
+
+/// The process table (OSP5 item 3, `klock::ptab`; OLF1: no owner-only map, the records are the shared index's). Every operation takes `&self`:
+/// an insert and a remove take the shard's `PROCS` lock, a lookup and a walk take none.
+///
+/// **The rule of [`ProcTable::get`] and the walks:** the caller is inside an epoch read section for as long as it uses the reference (the kernel pins
+/// its whole section of a call with no `OBJ0`, and its every section of the object lock: a teardown takes no `OBJ0`, OLF3), or is a thread of the
+/// process, which is not torn down while it is counted; a host test is the one thread of control.
+pub struct ProcTable(Tab);
 
 impl Default for ProcTable {
     fn default() -> Self {
@@ -255,10 +290,36 @@ impl Default for ProcTable {
     }
 }
 
-impl core::ops::Deref for ProcTable {
-    type Target = kcore::fmap::FMap<u64, kcore::fbox::FBox<Process>>;
-    fn deref(&self) -> &Self::Target {
-        self.0.index()
+impl core::ops::Index<&u64> for ProcTable {
+    type Output = Process;
+    #[allow(clippy::expect_used)] // INVARIANT: as a map's indexing: the key is there
+    fn index(&self, pid: &u64) -> &Process {
+        self.get(pid).expect("no such process")
+    }
+}
+
+/// A record taken out of the table: readers that found it before may still be reading it.
+pub struct RemovedProc(klock::ptab::Removed<ProcRec, klock::ptab::KernelRetire>);
+
+impl core::ops::Deref for RemovedProc {
+    type Target = Process;
+    fn deref(&self) -> &Process {
+        self.0.body()
+    }
+}
+
+impl RemovedProc {
+    /// Wait for a grace period and take the body by value (`klock::ptab::Removed::reclaim`): no reader holds it after. Holds no lock while it
+    /// waits; after `bound` looks the record is handed back.
+    pub fn reclaim<Q: klock::ptab::Quiesce>(
+        self,
+        q: &mut Q,
+        bound: u64,
+    ) -> Result<FBox<Process>, (Self, klock::ptab::Stuck)> {
+        match self.0.reclaim(q, bound) {
+            Ok(r) => Ok(r.body),
+            Err((r, e)) => Err((RemovedProc(r), e)),
+        }
     }
 }
 
@@ -270,7 +331,7 @@ impl ProcTable {
 
     /// An empty table for a machine of `harts` harts: `PROC_SHARDS_PER_HART` shards per hart, rounded up to a power of two (the kernel's, at boot).
     pub fn for_harts(harts: usize) -> ProcTable {
-        ProcTable(klock::ptab::ProcTab::new(
+        ProcTable(Tab::new(
             harts.max(1).saturating_mul(PROC_SHARDS_PER_HART),
             klock::ptab::KernelRetire,
         ))
@@ -281,151 +342,356 @@ impl ProcTable {
         self.0.shared()
     }
 
-    /// The header of process `pid`, with no lock, for the length of the epoch read section `s`.
-    pub fn head<'a, S: klock::ptab::Section>(
-        &'a self,
-        pid: u64,
-        s: &'a S,
-    ) -> Option<&'a klock::ptab::ProcHead> {
-        self.0.shared().head(pid, s)
+    /// Process `pid`'s body (see the rule on the type).
+    pub fn get(&self, pid: &u64) -> Option<&Process> {
+        self.0.shared().head_held(*pid).map(ProcRec::body)
     }
 
-    /// The header a record has in the index.
-    fn head_of(pid: u64, p: &Process) -> klock::ptab::ProcHead {
-        klock::ptab::ProcHead::new(pid, p.job, &p.aspace, &p.handles)
+    /// Process `pid`'s body, to change, while nothing else holds a share of the table (boot, and tests that build a world by hand).
+    pub fn get_mut(&mut self, pid: &u64) -> Option<&mut Process> {
+        self.0.get_mut(*pid).map(|r| &mut *r.body)
     }
 
-    /// Room for `n` inserts (at most `kcore::fmap::MAX_RESERVE`).
-    pub fn reserve(&mut self, n: usize) -> Result<(), kcore::fmap::NoMem> {
-        self.0.reserve(n)
+    pub fn contains_key(&self, pid: &u64) -> bool {
+        self.get(pid).is_some()
     }
 
-    /// Put process `pid` in the table (its header in its shard): allocates nothing after `reserve`.
-    pub fn insert_reserved(
-        &mut self,
-        pid: u64,
-        p: kcore::fbox::FBox<Process>,
-    ) -> Option<kcore::fbox::FBox<Process>> {
-        // (the shard lock `PROCS` is gone, LA1; the oracle's check that no memory lock or the ledger's gate is held at an insert or a remove stays, as a rule of the full path)
+    /// The process with the lowest id at or above `pid` (see the rule on the type).
+    pub fn next_at_or_after(&self, pid: u64) -> Option<(u64, &Process)> {
+        self.0
+            .shared()
+            .next_at_or_after_held(pid)
+            .map(|r| (r.pid(), r.body()))
+    }
+
+    /// The processes from id `from` up, in order.
+    pub fn range_from(&self, from: u64) -> impl Iterator<Item = (u64, &Process)> + '_ {
+        let mut next = Some(from);
+        core::iter::from_fn(move || {
+            let (pid, p) = self.next_at_or_after(next?)?;
+            next = pid.checked_add(1);
+            Some((pid, p))
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &Process)> + '_ {
+        self.range_from(0)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.iter().map(|x| x.0)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Process> + '_ {
+        self.iter().map(|x| x.1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.shared().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Room for one record.
+    pub fn room() -> Result<ProcRoom, kcore::fmap::NoMem> {
+        Tab::room().map(ProcRoom)
+    }
+
+    /// Put process `pid` in the table, in the room made for it: allocates nothing.
+    pub fn insert(&self, pid: u64, body: FBox<Process>, room: ProcRoom) {
+        // (the oracle's check that no memory lock or the ledger's gate is held at an insert or a remove)
         kcore::order::check_take(kcore::order::After::As);
-        let head = ProcTable::head_of(pid, &p);
-        self.0.insert_reserved(pid, head, p)
+        let head = klock::ptab::ProcHead::new(pid, body.job, &body.aspace, &body.handles);
+        self.0.insert(pid, ProcRec { head, body }, room.0);
     }
 
-    /// `reserve(1)` and `insert_reserved`.
-    pub fn try_insert(
-        &mut self,
-        pid: u64,
-        p: kcore::fbox::FBox<Process>,
-    ) -> Result<Option<kcore::fbox::FBox<Process>>, kcore::fmap::NoMem> {
+    /// `room` and `insert`.
+    pub fn try_insert(&self, pid: u64, body: FBox<Process>) -> Result<(), kcore::fmap::NoMem> {
+        let room = ProcTable::room()?;
+        self.insert(pid, body, room);
+        Ok(())
+    }
+
+    /// Take process `pid` out of the table. Allocates nothing.
+    pub fn remove(&self, pid: &u64) -> Option<RemovedProc> {
         kcore::order::check_take(kcore::order::After::As);
-        let head = ProcTable::head_of(pid, &p);
-        self.0.try_insert(pid, head, p)
-    }
-
-    /// Take process `pid` out of the table: its header is unlinked and retired through the epoch (a reader that found it keeps it
-    /// whole until its section ends). Allocates nothing.
-    pub fn remove(&mut self, pid: &u64) -> Option<kcore::fbox::FBox<Process>> {
-        kcore::order::check_take(kcore::order::After::As);
-        self.0.remove(*pid)
-    }
-
-    /// Process `pid`'s record, to change.
-    pub fn get_mut(&mut self, pid: &u64) -> Option<&mut kcore::fbox::FBox<Process>> {
-        self.0.get_mut(pid)
-    }
-
-    /// Every record, to change, in pid order.
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut kcore::fbox::FBox<Process>> {
-        self.0.values_mut()
-    }
-
-    /// Every record with its id, to change, in pid order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&u64, &mut kcore::fbox::FBox<Process>)> {
-        self.0.iter_mut()
-    }
-
-    /// Inserts that found no room reserved (a caller's bug: the audits read it).
-    pub fn short_inserts(&self) -> u32 {
-        self.0.short_inserts()
+        self.0.remove(*pid).map(RemovedProc)
     }
 }
 
 /// Put a process in the table (the boot loader and the host tests, which have nobody to tell). Panics when there is no memory.
 #[allow(clippy::expect_used)] // INVARIANT: boot and test setup only: allocation failure there is a failure to start
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the boot loader's and the host tests' records)
-pub fn put_process(procs: &mut ProcTable, pid: u64, p: Process) {
-    let b = kcore::fbox::FBox::try_new(p)
-        .ok()
-        .expect("memory for a process record");
+pub fn put_process(procs: &ProcTable, pid: u64, p: Process) {
+    let mut b = FBox::try_new(p).ok().expect("memory for a process record");
+    b.set_instance(pid);
     procs
         .try_insert(pid, b)
         .expect("memory for a process table entry");
 }
 
-impl Process {
-    /// User threads that exist and have not ended, including one that has not run yet: the length of `live_tids`, so that the count and the set
-    /// cannot disagree (T191). A spawner registers the thread in the section that makes it (KT9), so no reader sees a thread counted and not in
-    /// the set. The process is torn down when this reaches 0.
-    pub fn threads_alive(&self) -> usize {
-        self.live_tids.len()
-    }
-}
-
-pub struct Process {
-    /// The user threads of this process that exist and have not ended (T191), a thread that has not run yet included: what a kill, a suspend, a
-    /// teardown and the count of threads (`threads_alive`) use, instead of a walk of every thread in the system. A thread is added by its spawner, in
-    /// the section that makes it (`UserState::register_thread`), and removed when it ends or its process is torn down; `UserState::threads` holds
-    /// the same threads keyed by tid.
-    pub live_tids: kcore::fmap::FSet<Tid>,
-    /// The address space behind its `AS` lock (L17): shared by `Arc` so a syscall can hold the locks of the spaces it touches ([`klock::aslock::AsCell::hold`])
-    /// while the process table is borrowed as the pure code likes.
+/// What a process record holds that never changes while it is in the table.
+pub struct ProcParts {
+    /// The address space behind its `AS` lock (L17), with the process's lifecycle words and tag: shared by `Arc` so a syscall can hold the locks
+    /// of the spaces it touches.
     pub aspace: alloc::sync::Arc<klock::aslock::AsCell>,
-    /// The process's handle table behind its `HT` lock (OSP3): changed through `lock`, read through `Lookup` with no lock. `HtCell::owned_table` is for what builds a
-    /// process before anything can see it and for the host tests (`scripts/check_docs.py` keeps it out of the kernel's call paths).
-    pub handles: kcore::fbox::FBox<klock::htcell::HtCell>,
-    /// The address-space identifier and the generation it was allocated in (L18); the allocator is `UserState::asids`.
-    pub tag: kcore::asid::AsTag,
-    pub vmos: Vec<u64>,
-    pub entry: u64,
-    pub arg: u64,
-    pub exit_code: Option<i32>,
-    /// A kill made by a destruction's cleanup (ORG1, T308) marked this never-started process and left its teardown to the outermost payer, which finds it by this
-    /// flag (popped from the stack, `run_deferred_teardowns`) and clears it: the note of a deferred teardown is a bit in the process, so a destruction allocates nothing for it.
-    pub teardown_deferred: bool,
-    /// The next process on the deferred-teardown stack (`UserState::deferred_head`) while `teardown_deferred` is set: an intrusive stack through the processes, so
-    /// noting a teardown allocates nothing and finding the deferred ones walks only them. `teardown_take` unlinks a process another killer took first.
-    pub teardown_next: Option<u64>,
-    /// The creator's end of the bootstrap channel (a handle in `UserState::ktable`), until
-    /// a test or server takes it with `take_bootstrap`.
-    pub kernel_end: Option<Handle>,
-    /// The kernel's end of the channel exceptions of this process's threads are delivered on (EX2; a handle in `UserState::ktable`).
-    pub exc_channel: Option<Handle>,
-    /// Where the first thread starts the stack (0: the default `STACK_TOP`).
-    pub start_sp: u64,
+    /// The process's handle table behind its `HT` lock (OSP3).
+    pub handles: FBox<klock::htcell::HtCell>,
+    /// The job this process is charged to (it holds one use of it): its process, its threads and, through the VMOs made for it, its memory.
+    pub job: JobId,
     /// The process's object (for TERMINATED and kill-on-close), if it has one.
     pub obj: Option<kcore::object::ObjId>,
-    pub state: ProcState,
-    /// Started by `process_start`: its own thread tears it down when it ends and nobody
-    /// joins that thread.
+    /// Started by `process_start`: its own thread tears it down when it ends and nobody joins that thread.
     pub detached: bool,
-    /// `process_kill` asked for it to end, with this exit code; its thread dies at its next
-    /// return to user mode (or wakes from a wait to do so).
-    pub killed: Option<i32>,
-    /// `process_suspend` stopped it: every thread parks at its next return to user mode (a thread blocked in a call
-    /// stays blocked, and parks when the call returns) until `process_resume` or a kill. SIG2, SYSCALLS.md.
-    pub stopped: bool,
-    /// The job this process is charged to (it holds one use of it): its process, its threads
-    /// and, through the VMOs made for it, its memory.
-    pub job: JobId,
-    /// The stacks `thread_spawn` provisioned, by thread: freed when the thread ends (or with the process). Entered at the spawn with room `reserve_thread` made.
+    /// The process's CPU clock (OF2): its tag in `UserState::clocks`; 0 when the table had no free record.
+    pub clock: kcore::cpuclock::ClockTag,
+}
+
+/// What changes in a process record, under its `PROC` lock (OLF1).
+#[derive(Default)]
+pub struct ProcInner {
+    /// The user threads of this process that exist and have not ended (T191). Changed with [`Process::thread_joins`] and
+    /// [`Process::thread_leaves`], which keep the count readable with no lock.
+    pub live_tids: kcore::fmap::FSet<Tid>,
+    /// The stacks `thread_spawn` provisioned, by thread: freed when the thread ends (or with the process).
     pub stacks: kcore::fmap::FMap<Tid, SpawnStack>,
     /// Where the next stack search in the arena starts (just above the last stack handed out).
     pub stack_hint: u64,
-    /// Where the system library (AB7) is mapped in this process: its base and its text range (all zero when it is not).
-    pub libsys: LibRange,
-    /// The process's CPU clock (OF2): its tag in `UserState::clocks`, shared by its object and its threads' scheduler records; 0 when the table had no free record.
+    pub vmos: Vec<u64>,
+    /// The creator's end of the bootstrap channel (a handle in `UserState::ktable`), until a test or server takes it with `take_bootstrap`.
+    pub kernel_end: Option<Handle>,
+    /// The kernel's end of the channel exceptions of this process's threads are delivered on (EX2). Set with [`Process::set_exc_channel`].
+    pub exc_channel: Option<Handle>,
+}
+
+impl ProcInner {
+    /// Room for one more thread in the sets (before the call that adds it changes anything).
+    pub fn reserve_thread(&mut self) -> Result<(), Status> {
+        self.live_tids.reserve(1).map_err(|_| Status::NoMemory)?;
+        self.stacks.reserve(1).map_err(|_| Status::NoMemory)
+    }
+}
+
+/// A process's record (OLF1): what never changes while it is in the table, plain; what its start writes once; and the rest under `PROC`.
+pub struct Process {
+    pub aspace: alloc::sync::Arc<klock::aslock::AsCell>,
+    pub handles: FBox<klock::htcell::HtCell>,
+    pub job: JobId,
+    pub detached: bool,
     pub clock: kcore::cpuclock::ClockTag,
+    /// The process's object, written once (at the install, or by the first `process_self` of a process that was made without one): the slot's index
+    /// plus one (0: none), then the generation.
+    obj: [AtomicU64; 2],
+    /// The first thread's entry and argument and the system library's range: written by `process_start` before the state goes `Running`.
+    entry: AtomicU64,
+    arg: AtomicU64,
+    lib: [AtomicU64; 3],
+    /// Is `exc_channel` set: what a spawn looks at with no lock.
+    has_exc: AtomicBool,
+    /// Boxed: the record is small, so that the calls that make and move one keep small frames (KT13).
+    inner: ProcLock,
+    /// The process's teardown when it is not its last thread's own (OLF3): queued to the teardown worker by the one side that owes it (a kill of a
+    /// process never started, a start that lost to a kill), with the process's id in its word. It is in the body, so the queue allocates nothing; the
+    /// body leaves the table only in the teardown it runs.
+    pub teardown_work: klock::workq::Item,
+}
+
+/// A process's `PROC` lock in its box.
+pub type ProcLock = FBox<klock::Spin<ProcInner, klock::aslock::HookMachine>>;
+
+/// The guard of a process's `PROC` lock.
+pub type ProcGuard<'a> = klock::Guard<'a, ProcInner, klock::aslock::HookMachine>;
+
+/// The two words a process's object is kept in (0: none; else the slot's index plus one, then the generation).
+fn obj_words(obj: Option<kcore::object::ObjId>) -> [u64; 2] {
+    obj.map_or([0, 0], |o| {
+        let [i, g] = o.to_words();
+        [i.saturating_add(1), g]
+    })
+}
+
+impl Process {
+    /// A record whose lock's instance is set when the process has its id ([`Process::set_instance`]).
+    pub fn new(parts: ProcParts, inner: ProcInner) -> Process {
+        // (what the record says beside its lock is read before the lock is made: a record nobody else has is not locked, and the boot loader makes one
+        // while it holds the memory locks, which are after `PROC`)
+        let (has_exc, threads) = (inner.exc_channel.is_some(), inner.live_tids.len());
+        #[allow(clippy::expect_used)]
+        // INVARIANT: the boot loader and the host tests only (`process_create` makes its box with `Process::lock_box`, which refuses)
+        let lock = Process::lock_box(inner).expect("memory for a process's lock at boot");
+        let process = Process::with_lock(parts, lock);
+        process.has_exc.store(has_exc, Ordering::SeqCst);
+        #[allow(clippy::cast_possible_truncation)]
+        // INVARIANT: a count of live threads is far below 2^32
+        process.aspace.life().set_threads(threads as u32);
+        process
+    }
+
+    /// The record's `PROC` lock around `inner`, in its box (`None`: no memory). A frame of its own (KT13): the record stays small.
+    #[inline(never)]
+    pub fn lock_box(inner: ProcInner) -> Option<ProcLock> {
+        let room = FBox::room()?;
+        Some(room.fill_with(move || klock::Spin::new(klock::Class::Proc, 0, inner)))
+    }
+
+    /// [`Process::new`] with the lock made by the caller, around a part that has no thread and no exception channel (a new process's).
+    #[inline(never)]
+    pub fn with_lock(parts: ProcParts, inner: ProcLock) -> Process {
+        let ProcParts {
+            aspace,
+            handles,
+            job,
+            obj,
+            detached,
+            clock,
+        } = parts;
+        // (the object's words made in place, not stored into a moved record: KT13)
+        let [index, gen] = obj_words(obj);
+        Process {
+            aspace,
+            handles,
+            job,
+            detached,
+            clock,
+            obj: [AtomicU64::new(index), AtomicU64::new(gen)],
+            entry: AtomicU64::new(0),
+            arg: AtomicU64::new(0),
+            lib: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            has_exc: AtomicBool::new(false),
+            inner,
+            teardown_work: klock::workq::Item::teardown(),
+        }
+    }
+
+    /// The process's object (for TERMINATED and kill-on-close), if it has one.
+    pub fn obj(&self) -> Option<kcore::object::ObjId> {
+        let [index, gen] = &self.obj;
+        let index = index.load(Ordering::Acquire).checked_sub(1)?;
+        kcore::object::ObjId::from_words([index, gen.load(Ordering::Relaxed)])
+    }
+
+    /// Give the process its object. Once: the writers are the install and a `process_self` of the process, which holds its own `HT`.
+    pub fn set_obj(&self, o: kcore::object::ObjId) {
+        let [i, g] = o.to_words();
+        let [index, gen] = &self.obj;
+        gen.store(g, Ordering::Relaxed);
+        index.store(i.saturating_add(1), Ordering::Release);
+    }
+
+    /// The lock's instance is the process id (before the record is in the table).
+    #[allow(clippy::cast_possible_truncation)] // INVARIANT: the instance only names the lock in the order checker
+    pub fn set_instance(&mut self, pid: u64) {
+        self.inner.set_instance(pid as u32);
+    }
+
+    /// Take the process's `PROC` lock (after `HT`, before `THREAD`, so before `AS`, the objects and the ledger). Never two; never in an interrupt.
+    #[track_caller]
+    pub fn lock(&self) -> ProcGuard<'_> {
+        self.inner.lock()
+    }
+
+    /// The state word's value.
+    pub fn state(&self) -> ProcState {
+        match self.aspace.life().state() {
+            kcore::procstate::CREATED => ProcState::Created,
+            kcore::procstate::STARTING => ProcState::Starting,
+            kcore::procstate::RUNNING => ProcState::Running,
+            kcore::procstate::ENDING => ProcState::Ending,
+            _ => ProcState::Dead,
+        }
+    }
+
+    /// `process_kill`'s code, if it asked for the process to end.
+    pub fn killed(&self) -> Option<i32> {
+        self.aspace.killed()
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.aspace.exit_code()
+    }
+
+    /// `process_suspend` stopped it.
+    pub fn stopped(&self) -> bool {
+        self.aspace.life().stopped()
+    }
+
+    pub fn tag(&self) -> kcore::asid::AsTag {
+        self.aspace.tag()
+    }
+
+    /// The record with the tag `tag` and the state `state` (the boot loader and the host tests, which make started processes by hand).
+    pub fn started_with(self, tag: kcore::asid::AsTag, state: ProcState) -> Process {
+        self.aspace.set_tag(tag);
+        if state == ProcState::Running {
+            let _ = self.aspace.life().start_begin();
+            let _ = self.aspace.life().start_commit();
+        }
+        self
+    }
+
+    pub fn entry(&self) -> u64 {
+        self.entry.load(Ordering::Acquire)
+    }
+
+    pub fn arg(&self) -> u64 {
+        self.arg.load(Ordering::Acquire)
+    }
+
+    /// Where the system library (AB7) is mapped in this process (all zero when it is not).
+    pub fn libsys(&self) -> LibRange {
+        let [base, text_start, text_end] = &self.lib;
+        LibRange {
+            base: base.load(Ordering::Acquire),
+            text_start: text_start.load(Ordering::Acquire),
+            text_end: text_end.load(Ordering::Acquire),
+        }
+    }
+
+    /// What a start writes, before the state goes `Running`.
+    pub fn set_start(&self, entry: u64, arg: u64, lib: LibRange) {
+        self.entry.store(entry, Ordering::Release);
+        self.arg.store(arg, Ordering::Release);
+        let [base, text_start, text_end] = &self.lib;
+        base.store(lib.base, Ordering::Release);
+        text_start.store(lib.text_start, Ordering::Release);
+        text_end.store(lib.text_end, Ordering::Release);
+    }
+
+    /// Does an exception channel of the process's own exist (no lock)?
+    pub fn has_exc_channel(&self) -> bool {
+        self.has_exc.load(Ordering::SeqCst)
+    }
+
+    /// Set the process's exception channel under its lock; the old one back.
+    pub fn set_exc_channel(&self, g: &mut ProcInner, h: Option<Handle>) -> Option<Handle> {
+        self.has_exc.store(h.is_some(), Ordering::SeqCst);
+        core::mem::replace(&mut g.exc_channel, h)
+    }
+
+    /// Thread `tid` joins (under `PROC`, in the room reserved for it).
+    #[allow(clippy::cast_possible_truncation)] // INVARIANT: as `new`
+    pub fn thread_joins(&self, g: &mut ProcInner, tid: Tid, stack: Option<SpawnStack>) {
+        g.live_tids.insert_reserved(tid);
+        if let Some(st) = stack {
+            g.stacks.insert_reserved(tid, st);
+        }
+        self.aspace.life().set_threads(g.live_tids.len() as u32);
+    }
+
+    /// Thread `tid` leaves the set (under `PROC`). How many are left.
+    #[allow(clippy::cast_possible_truncation)] // INVARIANT: as `new`
+    pub fn thread_leaves(&self, g: &mut ProcInner, tid: Tid) -> usize {
+        g.live_tids.remove(&tid);
+        self.aspace.life().set_threads(g.live_tids.len() as u32);
+        g.live_tids.len()
+    }
+
+    /// User threads that exist and have not ended, including one that has not run yet (no lock: the count stored with every change of the set).
+    pub fn threads_alive(&self) -> usize {
+        self.aspace.life().threads() as usize
+    }
 }
 
 /// Where the system library lies in a process: the base the kernel chose, and the text range (the only place `ecall` is allowed from, AB8).
@@ -455,6 +721,10 @@ pub trait StartMap<M: PhysMem> {
         range: LibRange,
         span: u64,
     );
+    /// The bytes of address space one mapping spans, for a start given up after `map` (its `unmap`'s `span`).
+    fn span(&self) -> u64 {
+        0
+    }
 }
 
 /// One loadable segment of the system library, as the mapper sees it: a VMO, placed `first` pages after the library's base.
@@ -557,7 +827,13 @@ pub struct SpawnStack {
 pub enum ProcState {
     /// Created and possibly populated, no thread yet.
     Created,
+    /// A `process_start` has it (OLF1).
+    Starting,
     Running,
+    /// The last thread has ended; the teardown has not taken it.
+    Ending,
+    /// The teardown has it, or it was killed before it started.
+    Dead,
 }
 
 /// A chunked decommit or shrink that `vmo_range_begin` started: the VMO is busy until `vmo_range_end`.
@@ -873,7 +1149,7 @@ pub fn visit_owner<M: PhysMem, X: Machine>(
     apply: impl FnOnce(&mut AddressSpace, &mut Mm<M>) -> u64,
 ) -> u64 {
     visit_in(
-        (&*c.procs, &mut *c.spaces),
+        (c.procs, &mut *c.spaces),
         &mut *c.mem,
         &mut *c.machine,
         (visit, shoot),
@@ -2813,7 +3089,7 @@ fn process_clone_handles<M: PhysMem, X: Machine>(
     // (the plan is made from the source alone, then installed into the target: the two tables are not borrowed together)
     // (not the target's own process object: its creator's handle is the kill-on-close one, and a copy in its own table would keep it alive)
     let plan = clone_plan_of(procs, spid, tpid)?;
-    let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
+    let target = procs.get(&tpid).ok_or(Status::BadState)?;
     let jobs = mem.ledger();
     target
         .handles
@@ -2833,7 +3109,7 @@ fn clone_plan_of(
     spid: u64,
     tpid: u64,
 ) -> Result<kcore::handle::ClonePlan, Status> {
-    let own = procs.get(&tpid).and_then(|t| t.obj);
+    let own = procs.get(&tpid).and_then(|t| t.obj());
     procs
         .get(&spid)
         .ok_or(Status::BadState)?
@@ -2873,10 +3149,10 @@ fn clone_handles_check(
     if source.job != target.job {
         return Err(Status::AccessDenied);
     }
-    if source.exit_code.is_some()
-        || source.killed.is_some()
-        || target.exit_code.is_some()
-        || target.killed.is_some()
+    if source.exit_code().is_some()
+        || source.killed().is_some()
+        || target.exit_code().is_some()
+        || target.killed().is_some()
     {
         return Err(Status::BadState);
     }
@@ -3498,7 +3774,7 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
         ..
     } = c;
     let jobs = mem.ledger();
-    let caller = procs.get_mut(me).ok_or(Status::BadState)?;
+    let caller = procs.get(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
     // (AC4: the job `a[1]` names pays for the object, and its policy may forbid pressure objects)
     let payer = crate::payer_admit(
@@ -3568,7 +3844,7 @@ fn process_self<M: PhysMem, X: Machine>(
     } = c;
     let jobs = mem.ledger();
     let me = *me;
-    let p = procs.get_mut(&me).ok_or(Status::BadState)?;
+    let p = procs.get(&me).ok_or(Status::BadState)?;
     let rights = Rights::PROCESS_SELF;
     if p.handles.held_ref().room() < 1 {
         return Err(Status::Quota);
@@ -3579,7 +3855,7 @@ fn process_self<M: PhysMem, X: Machine>(
     // A process its parent created has a kill-on-close object (the parent's handle to it); the child's own view must not be
     // another reference to *that* object, or the parent closing its handle would never destroy it and the child would not
     // be killed (review 2026-11-14). Such a child gets a separate view object; the view is only ever held by the child.
-    let own = p.obj.filter(|&o| objs.is_alive(o));
+    let own = p.obj().filter(|&o| objs.is_alive(o));
     let kill_on_close = own.is_some_and(|o| ipc::process_kill_on_close(objs, o));
     match own.filter(|_| !kill_on_close) {
         Some(obj) => {
@@ -3601,7 +3877,7 @@ fn process_self<M: PhysMem, X: Machine>(
 #[inline(never)]
 fn self_view(
     objs: &mut Kobjs,
-    p: &mut Process,
+    p: &Process,
     jobs: &mut dyn JobsAt,
     (me, rights): (u64, Rights),
     first: bool,
@@ -3626,7 +3902,7 @@ fn self_view(
     };
     ipc::process_set_clock(objs, obj, p.clock);
     if first {
-        p.obj = Some(obj);
+        p.set_obj(obj);
     }
     Ok(h.0)
 }

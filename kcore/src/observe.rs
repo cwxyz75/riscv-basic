@@ -140,12 +140,25 @@ pub struct ObsCounters {
 }
 
 impl<T: Object> Shared<T> {
+    /// The signal word a match wrote into record `rec` and nobody has taken (OLF5, SYSCALLS.md `object_wait`: the word that ended the wait, whatever
+    /// the signal is now). Read by the record's own thread, with no lock: once it has seen the record unregistered (`View::forget`), no later mutation
+    /// can write it.
+    pub fn obs_matched(&self, rec: u32) -> Option<u32> {
+        Some(self.recs.matched(rec)).filter(|&w| w != 0)
+    }
+
+    /// [`Shared::obs_matched`], taken: the word is gone from the record.
+    pub fn obs_take_matched(&self, rec: u32) -> Option<u32> {
+        Some(self.recs.take_matched(rec)).filter(|&w| w != 0)
+    }
+
     /// Admit a thread (ORG2, K22, pair P14): a free record from the stack, its state made fresh for `thread`, the admitted count up. The whole of it is one
     /// compare-and-swap on the stack's head and stores to a record nobody else holds: no lock, no map. `NoMem` when every record is in use (the kernel's
     /// table is sized at boot for the thread backstop and never grows; the host tests size theirs).
     pub fn obs_admit(&self, thread: Tid) -> Result<u32, NoMem> {
         let rec = self.recs.pop_free().ok_or(NoMem)?;
         self.recs.set(rec, Rec::fresh(thread));
+        self.recs.set_matched(rec, 0);
         self.obs_counters().threads.fetch_add(1, Relaxed);
         Ok(rec)
     }
@@ -747,6 +760,8 @@ impl<'a, T: Object> View<'a, T> {
             return Ok(false);
         }
         self.forget(rec);
+        // (unlinked: nothing writes the word of an earlier wait any more; a caller that goes round a wait looks at it after a `forget` and before this)
+        self.shared.recs.set_matched(rec, 0);
         // (on the object's list, and a call in its end's map, in one take of its lock; a port's waiters are under its second lock, taken after)
         let cells = self.cells();
         let may_alloc = self.ans.own;
@@ -785,6 +800,7 @@ impl<'a, T: Object> View<'a, T> {
             return false;
         };
         let Some(on) = r.on else {
+            RecArena::unlisted_fence();
             return false;
         };
         let mut out = None;
@@ -806,6 +822,7 @@ impl<'a, T: Object> View<'a, T> {
             return false;
         };
         let Some(on) = r.on else {
+            RecArena::unlisted_fence();
             return false;
         };
         let recs = &self.shared.recs;
@@ -1983,6 +2000,11 @@ impl Obs<'_> {
                 ObsKind::Call(_) => word & abi::signals::PEER_CLOSED != 0,
             };
             if hit {
+                // (OLF5: a `Mask` waiter is told the word that matched it, whatever the signal is when it runs; only a match writes one. Before the
+                // unlink, whose store the waiter's look with no lock pairs with. The negative control `fault-wait-no-latch` records nothing)
+                if matches!(on.kind, ObsKind::Mask(_)) && !cfg!(feature = "fault-wait-no-latch") {
+                    self.recs.set_matched(at, word);
+                }
                 self.unregister_in(list, map.as_deref_mut(), at, of);
                 self.collect(at, r.thread);
             }

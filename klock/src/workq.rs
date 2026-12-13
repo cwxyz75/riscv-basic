@@ -53,6 +53,18 @@ impl Item {
         }
     }
 
+    /// The item of a process record's teardown (OLF3): runs the kernel's hook ([`set_teardown_hook`]) with the word set before the queue.
+    #[cfg(not(any(loom, shuttle)))]
+    pub const fn teardown() -> Item {
+        Item::new(run_teardown)
+    }
+
+    /// As the `const` one (the model checkers' atomics are not `const`).
+    #[cfg(any(loom, shuttle))]
+    pub fn teardown() -> Item {
+        Item::new(run_teardown)
+    }
+
     /// Set the owner's word (before the item is queued).
     pub fn set_arg(&self, arg: usize) {
         self.arg.store(arg, Ordering::Release);
@@ -67,6 +79,27 @@ impl Item {
     pub fn is_queued(&self) -> bool {
         self.state.load(Ordering::Acquire) != IDLE
     }
+}
+
+/// The kernel's function behind [`Item::teardown`] (null: none installed): a process record is made by code that cannot name the kernel.
+static TEARDOWN_HOOK: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(null_mut());
+
+/// Install what a [`Item::teardown`] item runs (the kernel's, once, at boot): `f(arg)` with the item's word.
+pub fn set_teardown_hook(f: fn(usize) -> Unit) {
+    TEARDOWN_HOOK.store(f as *mut (), core::sync::atomic::Ordering::Release);
+}
+
+fn run_teardown(item: *const Item) -> Unit {
+    // SAFETY: `run` is given the address of a queued item, alive until its run has started (`Queue::queue`); the reference ends with this read.
+    let arg = unsafe { &*item }.arg();
+    let f = TEARDOWN_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if f.is_null() {
+        return Unit::Done;
+    }
+    // SAFETY: a non-null value was stored by `set_teardown_hook` from a `fn(usize) -> Unit`, which has the size and representation of a pointer.
+    let f = unsafe { core::mem::transmute::<*mut (), fn(usize) -> Unit>(f) };
+    f(arg)
 }
 
 /// A queue of items: the producers' side is a Treiber stack.

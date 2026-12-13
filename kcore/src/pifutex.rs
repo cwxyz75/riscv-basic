@@ -269,10 +269,22 @@ impl PiFutexes {
             // (the word names another owner than the record does: user code stored to it outside the protocol; the old waiters are ended)
             let r = self.block_on(d, key, me, owner, spare, sink);
             if r.is_err() {
-                // (refused after `WAITERS` was set: nobody is queued for it)
-                self.clear_waiters(w, key);
+                self.refused(w, key, owner, matches!(live(owner).into(), Owner::Gone));
             }
             return r;
+        }
+    }
+
+    /// A refused edge, after `WAITERS` was set: nobody is queued for it. An owner that is `gone` by now ended between the look and the edge (on
+    /// another hart, with no lock between them): the word is poisoned, as the look would have done. A frame of its own (KT13).
+    #[inline(never)]
+    fn refused<W: Word>(&self, w: &W, key: Key, owner: Tid, gone: bool) {
+        self.clear_waiters(w, key);
+        if gone {
+            let v = w.load();
+            if v & OWNER_MASK == owner && v & OWNER_DIED == 0 {
+                let _ = w.cas(v, (v | OWNER_DIED) & !WAITERS);
+            }
         }
     }
 
@@ -526,12 +538,17 @@ impl PiFutexes {
         true
     }
 
-    /// Mark the word of a poisoned futex: `OWNER_DIED`, owner kept, no `WAITERS`.
+    /// Mark the word of a futex whose owner `dead` has gone: `OWNER_DIED`, owner kept, no `WAITERS`. Only a word that still names `dead` and is not
+    /// marked is written: the owner's end read the word before it took the record's bucket lock and marks it after letting that go (OLF2: no lock holds a
+    /// locker out meanwhile), and a locker that found `dead` gone may have poisoned the word itself and a thread have taken it over in user mode since.
     /// A word that other harts keep changing is given up on after `SETTLE_TRIES` looks (its waiters have ended with `Died` already, and the next
     /// `lock` finds the owner gone and poisons it: the kernel's `Owner::Gone`).
-    pub fn poison<W: Word>(w: &W) {
+    pub fn poison<W: Word>(w: &W, dead: Tid) {
         for _ in 0..SETTLE_TRIES {
             let v = w.load();
+            if v & OWNER_MASK != dead || v & OWNER_DIED != 0 {
+                return;
+            }
             if w.cas(v, (v | OWNER_DIED) & !WAITERS).is_ok() {
                 return;
             }

@@ -45,8 +45,19 @@ pub struct UThread {
     pub exc_pending: Option<u64>,
     /// Asleep in the park at the return to user mode, so that a suspend that finds it there knows it is not blocked in a call.
     pub parked: bool,
+    /// The thread is leaving: its FP and vector records are being, or have been, taken for good ([`UserPart::leave_registers`], which alone sets it): no
+    /// `thread_write_state` may make one again, and `thread_read_state` answers nothing (OLF2: the two hold only this lock between them).
+    regs_gone: bool,
     /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257).
     pub exc_room: Option<FBox<crate::exception::ExcRoom>>,
+    /// What the thread starts with (OLF1): written by its spawner before the record is published, taken by the thread at its first run.
+    pub start: Option<crate::ThreadStart>,
+    /// The thread's saved FP state, made at its first use of the unit (or a `thread_write_state`), and its vector state (OLF2).
+    pub fp: Option<FBox<kcore::fp::FpThread>>,
+    pub vec: Option<FBox<kcore::fp::VecThread>>,
+    /// What each was charged to its job's kernel bytes (MM5): credited when the thread ends.
+    pub fp_charge: Option<(kcore::job::JobId, u64)>,
+    pub vec_charge: Option<(kcore::job::JobId, u64)>,
 }
 
 impl UThread {
@@ -70,6 +81,19 @@ impl UThread {
     }
     pub fn has_pending_regs(&self) -> bool {
         self.pending_regs.is_some()
+    }
+    /// May another thread write this one's saved registers (`thread_write_state`, P16)? It is stopped, parked at the return to user mode, and not on
+    /// its way out (a killed thread's marks stay up while it leaves). Asked, and acted on, in one hold of the thread's lock.
+    pub fn registers_writable(&self) -> bool {
+        !self.regs_gone
+            && self
+                .suspend
+                .as_ref()
+                .is_some_and(|s| s.stopped() && s.parked())
+    }
+    /// May another thread read them (`thread_read_state`)? It is stopped and not on its way out. Asked in the hold that copies them.
+    pub fn registers_readable(&self) -> bool {
+        !self.regs_gone && self.suspend.as_ref().is_some_and(|s| s.stopped())
     }
     /// The register writes left for the thread (read only: changes go through [`Locked`], which keeps `regs_owed`).
     pub fn pending_regs(&self) -> Option<&PendingRegs> {
@@ -100,6 +124,15 @@ pub struct UserPart {
 }
 
 impl UserPart {
+    /// The thread's end, for its saved register state (INVARIANTS FP4), in this order: the thread is marked leaving under its lock (a debugger's write or
+    /// read holds that lock alone, so one before this hold has finished and one after it finds the thread gone, and makes no record, charge or published
+    /// copy that nothing would take back); then `clear_copies` (what the lock-free return reads of the records); then `take` (the records themselves).
+    pub fn leave_registers(&self, clear_copies: impl FnOnce(), take: impl FnOnce(&UserPart)) {
+        self.lock().regs_gone = true;
+        clear_copies();
+        take(self);
+    }
+
     /// A part for a thread of `pid` with the guarded fields `t` (its instance is set when the record is published, `published`).
     pub fn new(pid: u64, sched_flags: u8, a1_is_tid: bool, t: UThread) -> UserPart {
         let stop = t.suspend.is_some();

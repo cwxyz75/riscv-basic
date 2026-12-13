@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -113,6 +113,8 @@ OS_OMM4NOHELP_ELF := target/os-fault-omm4-no-help/$(KERNEL_TARGET)/debug/kernel
 OS_OMM4POINT_ELF := target/os-fault-omm4-point-in-drop/$(KERNEL_TARGET)/debug/kernel
 OS_NOREGWAIT_ELF := target/os-fault-registry-wait-section/$(KERNEL_TARGET)/debug/kernel
 OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
+OS_LATESTART_ELF := target/os-fault-start-after-wake/$(KERNEL_TARGET)/debug/kernel
+OS_NODRAIN_ELF := target/os-fault-backstop-no-drain/$(KERNEL_TARGET)/debug/kernel
 OS_AIAREADLOCKED_ELF := target/os-fault-aia-read-locked/$(KERNEL_TARGET)/debug/kernel
 OS_NOBOOST_ELF := target/os-fault-no-boost/$(KERNEL_TARGET)/debug/kernel
 OS_NOTICKARM_ELF := target/os-fault-no-tick-arm/$(KERNEL_TARGET)/debug/kernel
@@ -143,8 +145,10 @@ os-user:
 kernel-main: os-user
 	cd kernel && cargo build
 
-kernel: kernel-main
+kernel-fail: os-user
 	cd kernel && cargo build --features fail-demo --target-dir ../target/os-fail
+
+kernel: kernel-main kernel-fail
 	cd kernel && cargo build --features sched-round-robin --target-dir ../target/os-rr
 
 # Host tests of the OS crates: plain, then the same code under the loom and
@@ -218,11 +222,6 @@ os-models-futex-requeue:
 	@scripts/neg_control.sh 'fault-home-none-moving was not caught by sched2_smp_model' cargo test -p kcore --features fault-home-none-moving --test sched2_smp_model --target-dir target/neg-hartset
 	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by hartset' cargo test -p kcore --features fault-hartset-low-word --test hartset --target-dir target/neg-hartset
 	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by asid_model' cargo test -p kcore --features fault-hartset-low-word --test asid_model --target-dir target/neg-hartset
-	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
-	@scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_model' cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port
-	@scripts/neg_control.sh 'fault-port-no-credit was not caught by port_model' cargo test -p kcore --features fault-port-no-credit --test port_model --target-dir target/neg-port
-	@scripts/neg_control.sh 'fault-port-binding-starves was not caught by port_model' cargo test -p kcore --features fault-port-binding-starves --test port_model --target-dir target/neg-port
-	@scripts/neg_control.sh 'fault-writable-some-room was not caught by channel_model' cargo test -p kcore --features fault-writable-some-room --test channel_model --target-dir target/neg-port
 
 # The loom and shuttle model checkers alone. CI runs them as jobs side by side, `models`, `models (loom, waits)` and `models (loom, observers)`
 # (os-models-loom, in three parts) and `models (shuttle, controls)`, `models (host, controls)`, `models (shuttle, runs)` and `models (shuttle, runs, hot)` (os-models-shuttle: the negative
@@ -259,15 +258,16 @@ os-models-loom-core:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test frame_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-frame-plain-store was not caught by frame_concurrency (loom)' cargo test -p kcore --release --features fault-frame-plain-store --test frame_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test quiesce_concurrency --target-dir target/loom
+	# OLF1: the exact backstop with a per-hart stock, and the process state words (start against kill, spawn against the last thread's end), with their negative controls
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test backstop_concurrency --test proc_state_model --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-backstop-no-drain was not caught by backstop_concurrency (loom)' cargo test -p kcore --release --features fault-backstop-no-drain --test backstop_concurrency --target-dir target/neg-loom
+	@scripts/neg_control.sh 'fault-backstop-no-drain was not caught by backstop_model' cargo test -p kcore --features fault-backstop-no-drain --test backstop_model --target-dir target/neg-backstop
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-spawn-unlocked was not caught by proc_state_model (loom)' cargo test -p kcore --release --features fault-spawn-unlocked --test proc_state_model --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-teardown-pushed-twice was not caught by proc_state_model (loom)' cargo test -p kcore --release --features fault-teardown-pushed-twice --test proc_state_model --target-dir target/neg-loom
 	# ODV2: a vector's notice and acknowledgement as one take of the object's lock each (D5), and its negative control (the three steps of a notice in three takes)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test iovec_notice_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-notice-split-takes was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-notice-split-takes --test iovec_notice_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-vector-no-repend was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-vector-no-repend --test iovec_notice_loom --target-dir target/neg-loom
-	# ODV3: the source's word between two creators and the burial of an older owner, and the DMA backstop's one reservation (sub-second runs; the controls' rebuilds are the time, about 30 s)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test irqown_claim --test dma_budget --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-irqown-no-claim was not caught by irqown_claim (loom)' cargo test -p kcore --release --features fault-irqown-no-claim --test irqown_claim --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-dma-share-snapshot was not caught by dma_budget (loom)' cargo test -p kcore --release --features fault-dma-share-snapshot --test dma_budget --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-quiesce-no-wait was not caught by quiesce_concurrency (loom)' cargo test -p kcore --release --features fault-quiesce-no-wait --test quiesce_concurrency --target-dir target/neg-loom
 
 # `models (loom, waits)`: the ticket lock, the futex table, the user-space sync words, park, the FP claim, ran-on and the CPU clocks (about 5 minutes
 # on CI: ticket about 1, usync about 1, park 1.3 to 1.7)
@@ -275,6 +275,9 @@ os-models-loom-waits:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test usync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test thread_flags_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fp-free-before-unclaim was not caught by fp_claim_concurrency (loom)' cargo test -p kcore --release --features fault-fp-free-before-unclaim --test fp_claim_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-asid-prune-drops-current was not caught by ran_on_concurrency (loom)' cargo test -p kcore --release --features fault-asid-prune-drops-current --test ran_on_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-asid-uncounted-old was not caught by ran_on_concurrency (loom)' cargo test -p kcore --release --features fault-asid-uncounted-old --test ran_on_concurrency --target-dir target/neg-loom
 	# ODV4: the lock-free fence look (`cmdq_seen`: the waiter never counts more than the IOMMU retired; head-first must fail) and the store's split on one domain
 	# (`iodomain_cells`: a map's steps, a destroy and a fault's two holds; a fault stored without its state check must fail). Placed here: this job ran about
 	# 155 s of its 10 minutes (run 48813917357); the two runs are seconds, the controls' rebuilds about a minute
@@ -294,10 +297,18 @@ os-models-loom-waits:
 # `models (loom, observers)`: the observer lists (2.6 to 3.5 minutes on CI alone), the hot creation and copy-on-write sync (about 4.5 minutes)
 os-models-loom-observers:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --test cow_sync_concurrency --target-dir target/loom
+	# OLF5's ordering (the matched word and the waiter's look with no lock): the look without its acquire fence, and the unlink without its release, must fail
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-latch-no-fence was not caught by hot_concurrency (loom)' cargo test -p kcore --release --features fault-latch-no-fence --test hot_concurrency --target-dir target/neg-loom -- a_waiter_that_reads_itself_unlisted
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-latch-on-relaxed was not caught by hot_concurrency (loom)' cargo test -p kcore --release --features fault-latch-on-relaxed --test hot_concurrency --target-dir target/neg-loom -- a_waiter_that_reads_itself_unlisted
 	# ODV4's host controls (this job ran about 168 s of its 10 minutes, run 48813917357): the fence's look reading the head first must fail `cmdq_seen`'s property
 	# test, and a fence's every look under the unit's lock again must fail the lock counts of `iodomain_calls`
 	@scripts/neg_control.sh 'fault-cmdq-head-first was not caught by cmdq_seen' cargo test -p iommucore --features fault-cmdq-head-first --test cmdq_seen --target-dir target/neg-iommu
 	@scripts/neg_control.sh 'fault-fence-look-locked was not caught by iodomain_calls' cargo test -p ksys --features fault-fence-look-locked --test iodomain_calls --target-dir target/neg-collect -- a_map_and_an_unmap_take_the_unit_once
+	# (moved from `os-models-shuttle-runs` on 2026-12-12: that job took 559 s on a slow runner; TESTING.md, Budgets)
+	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hview_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-publish-first was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-publish-first --test hview_concurrency --target-dir target/neg-shuttle
 
 # The object split's model checks, CI jobs of their own (`models (objects, ...)`): the loom, shuttle and futex jobs were at their 10 minutes. OSP5's slot
 # pool and process table (loom), and OSP6's in-flight collector (OD324): the pass beside a reader and a writer on the hot paths (loom and shuttle); a
@@ -323,6 +334,12 @@ os-models-objects-slots:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-workq-no-guard was not caught by workq' cargo test -p klock --release --features fault-workq-no-guard --test workq --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test deferred_model --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-help-try-running was not caught by deferred_model' cargo test -p kcore --release --features fault-help-try-running --test deferred_model --target-dir target/neg-loom
+	# (moved from `os-models-futex-requeue` on 2026-12-12: that job ran 549 s; TESTING.md, Budgets)
+	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
+	@scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_model' cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port
+	@scripts/neg_control.sh 'fault-port-no-credit was not caught by port_model' cargo test -p kcore --features fault-port-no-credit --test port_model --target-dir target/neg-port
+	@scripts/neg_control.sh 'fault-port-binding-starves was not caught by port_model' cargo test -p kcore --features fault-port-binding-starves --test port_model --target-dir target/neg-port
+	@scripts/neg_control.sh 'fault-writable-some-room was not caught by channel_model' cargo test -p kcore --features fault-writable-some-room --test channel_model --target-dir target/neg-port
 
 os-models-objects-ptab:
 	# OSP5 item 3: the process table's lookup with no lock against an exit (the record retired, the epoch moved on, reclaimed) and an insert, and a walk's share of the owner's cell against the teardown's wait (PT2); and its negative controls (a removed record freed at once, a record published with a relaxed store, a cell vacated without the wait)
@@ -374,6 +391,12 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-np-no-reread was not caught by no_processes_concurrency (loom)' cargo test -p kcore --release --features fault-np-no-reread --test no_processes_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_walk_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-job-walk-no-recheck was not caught by job_walk_concurrency (shuttle)' cargo test -p kcore --release --features fault-job-walk-no-recheck --test job_walk_concurrency --target-dir target/neg-shuttle
+	# (moved from `os-models-loom-core` on 2026-12-12: that job took 584 s on a slow runner; TESTING.md, Budgets)
+	# ODV3: the source's word between two creators and the burial of an older owner, and the DMA backstop's one reservation (sub-second runs; the controls' rebuilds are the time, about 30 s)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test irqown_claim --test dma_budget --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-irqown-no-claim was not caught by irqown_claim (loom)' cargo test -p kcore --release --features fault-irqown-no-claim --test irqown_claim --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-dma-share-snapshot was not caught by dma_budget (loom)' cargo test -p kcore --release --features fault-dma-share-snapshot --test dma_budget --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-quiesce-no-wait was not caught by quiesce_concurrency (loom)' cargo test -p kcore --release --features fault-quiesce-no-wait --test quiesce_concurrency --target-dir target/neg-loom
 
 # LGS2 (OD341): the machine's state (`kcore::commit`, `heapacct`, `swapmap`, `machine`), a CI job of its own (`models (machine)`: with LGS1's
 # ledger in one job the controls' rebuilds met its 10 minutes). The commit counter against an exact count, the heap's account as atomics
@@ -425,10 +448,6 @@ os-models-shuttle-controls:
 	# OF2's negative controls: the process CPU clocks with relaxed orderings (loom) and `set_cpu_alarm` that does not look for a thread that moved (shuttle)
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-cpuclock-relaxed was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-cpuclock-relaxed --test cpu_clock_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-alarm-no-retry was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-cpu-alarm-no-retry --test cpu_clock_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-bind-check-apart was not caught by port_concurrency' cargo test -p kcore --release --features fault-bind-check-apart --test port_concurrency --target-dir target/neg-shuttle -- two_binds_of_one_key
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-sync-outside-obj was not caught by cpu_list_model' cargo test -p kcore --release --features fault-cpu-sync-outside-obj --test cpu_list_model --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-obs-stack-no-tag was not caught by observer_concurrency' cargo test -p kcore --release --features fault-obs-stack-no-tag --test observer_concurrency --target-dir target/neg-shuttle
-	@scripts/neg_control.sh 'fault-cpu-tick-thread-only was not caught by cpu_list_concurrency' cargo test -p kcore --release --features fault-cpu-tick-thread-only --test cpu_list_concurrency
 
 # The negative controls that run on the host (no model checker) with the scheduler, sweep, hart set and port models: OSP3's sweep, the scheduler, SC2, KSC5's hart set and OF3's port and channel models (about 3.5 minutes of make on CI).
 # Split from `os-models-shuttle-controls` on 2026-12-09 (its job ran into its 10 minutes after TTB2 added six controls): the CI job `models (host, controls)`. The shuttle controls of ODV2's
@@ -436,6 +455,8 @@ os-models-shuttle-controls:
 # port and channel models' host controls (ten) moved on to `os-models-futex-requeue` on 2026-12-11: this job was cancelled at its 10 minutes on the obj0-devices smoke's second run
 # (48833193399), in its last control.
 os-models-host-controls:
+	# OLF5's negative control: a match that records no word for its waiter (`object_wait` would sleep again after a signal cleared at once)
+	@scripts/neg_control.sh 'fault-wait-no-latch was not caught by observer_model' cargo test -p kcore --features fault-wait-no-latch --test observer_model --target-dir target/neg-latch
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-credit was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle
@@ -446,6 +467,7 @@ os-models-host-controls:
 	# ORG1's negative control (OD353): a finished body left in its slot on no list is out of `live`, the meter and the ledger; the shells outstanding (`Shared::dying_owed`) must show it
 	@scripts/neg_control.sh 'fault-dying-leak-shell was not caught by dying_refs_oracle' cargo test -p kcore --features fault-dying-leak-shell --test dying_refs_oracle --target-dir target/neg-leakshell
 	@scripts/neg_control.sh 'fault-offline-skip-blocked was not caught by sched_offline' cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline
+	@scripts/neg_control.sh 'fault-offline-pin-open was not caught by sched2_smp_model' cargo test -p kcore --features fault-offline-pin-open --test sched2_smp_model --target-dir target/neg-offline
 	# ODV2 (review): the lock-free reads of the vectors' words against the writers (the vectors' concurrency model with its memory that panics on a write to a freed frame), the identity words, the placement word, the
 	# work loop and the source requests; each control is a feature of kcore that the model must catch
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-readers-uncounted was not caught by iodomain_vectors_concurrency' cargo test -p kcore --release --features fault-readers-uncounted --test iodomain_vectors_concurrency --target-dir target/neg-shuttle
@@ -501,10 +523,6 @@ os-models-shuttle-runs:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-insert-head was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-insert-head --test ptab_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ttab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency (shuttle)' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-shuttle
-	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hview_concurrency --target-dir target/shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-publish-first was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-publish-first --test hview_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
 	# JBO1: the job heads' direct count under shuttle, and its negative control
@@ -551,6 +569,11 @@ os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hot_create_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-payer-unheld was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-payer-unheld --test hot_create_concurrency --target-dir target/neg-shuttle a_hot_creation_charges_the_job
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-stash-shared was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-stash-shared --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
+	# OF3's port, the hot lists' and the CPU lists' negative controls (moved from `os-models-shuttle-controls` on 2026-12-12: that job ran 551 s; TESTING.md, Budgets)
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-bind-check-apart was not caught by port_concurrency' cargo test -p kcore --release --features fault-bind-check-apart --test port_concurrency --target-dir target/neg-shuttle -- two_binds_of_one_key
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-sync-outside-obj was not caught by cpu_list_model' cargo test -p kcore --release --features fault-cpu-sync-outside-obj --test cpu_list_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-obs-stack-no-tag was not caught by observer_concurrency' cargo test -p kcore --release --features fault-obs-stack-no-tag --test observer_concurrency --target-dir target/neg-shuttle
+	@scripts/neg_control.sh 'fault-cpu-tick-thread-only was not caught by cpu_list_concurrency' cargo test -p kcore --release --features fault-cpu-tick-thread-only --test cpu_list_concurrency
 
 # Miri needs a nightly toolchain with the miri component (rustup toolchain install
 # nightly --profile minimal --component miri); CI runs it, `make check` does not.
@@ -622,17 +645,17 @@ os-ktest-small: kernel-main
 
 # two harts, without the tests marked `slow`. AB3 (CNT1): every counter started 16 below 2^32, so the whole shard runs across the old 32-bit boundaries (counters
 # from zero run at one and four harts). One boot, not two: the plain two-hart boot was a third copy of the shard (red smoke 46168818849). It was the second boot
-# of `os-ktest-small` until the obj0-memory epic's smokes ran that job into its 10 minutes (TESTING.md, Budgets): CI runs it after
-# `os-ktest-4-swap`, in that job.
+# of `os-ktest-small` until the obj0-memory epic's smokes ran that job into its 10 minutes, then the second step of the swap job until the obj0-lifecycle
+# epic's gate cancelled that one (TESTING.md, Budgets): CI runs it in `kernel (home computer)`.
 os-ktest-2: kernel-main
 	OS_BOOT_ARGS="ff=tid:0xfffffff0,koid:0xfffffff0,objgen:0xfffffff0,handlegen:0xfffffff0,fptoken:0xfffffff0" OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
 
-# four harts, every Kernel test
+# four harts, every Kernel test between this target and `os-ktest-4-swap`
 # (in two boots, as the 4 GiB one is: the one boot ran at the edge of its 10-minute job, red smoke 47617627701; TESTING.md, Budgets)
 os-ktest-4: kernel-main
 	OS_KPART=noswap OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_ELF)
 
-# the other half: the three heavy swap tests (134 s of guest time), alone after the kernel's own tests. A separate CI job.
+# the other half: the heavy swap tests (134 s of guest time) and the five heavy lifecycle tests (`LIFECYCLE_HEAVY` of the harness), after the kernel's own tests. A separate CI job.
 os-ktest-4-swap: kernel-main
 	OS_KPART=swap OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_ELF)
 
@@ -738,7 +761,9 @@ os-boot-test-main: kernel
 # (the deliberate failure is a kernel test that runs in every shard, so the fast kernel-only boot (`k`, `kfast`: the `slow` tests of
 # `init/ktests.txt` are skipped) is enough to prove the harness sees it; shard b ran the swap tests, which take minutes in this
 # unoptimised kernel and went silent for longer than the stall limit)
-os-boot-test-fail-demo: kernel
+# (it builds the fail-demo kernel alone, not the other kernels of `kernel`: with them its job ran past its 10 minutes on the obj0-lifecycle
+# epic's gate, TESTING.md, Budgets)
+os-boot-test-fail-demo: kernel-fail
 	OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
 
 os-boot-test-rr: kernel
@@ -830,6 +855,12 @@ os-boot-test-smp-neg: kernel os-interactive
 	# ORG4 (review): the full path's sleeps (`sleep_on_object`, `port_block`) take the section again: the first waits of the suite's threads then take `OBJ0` on `OBJECT_WAIT` and `PORT_WAIT_MANY`
 	cd kernel && cargo build --features fault-registry-wait-section --target-dir ../target/os-fault-registry-wait-section
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGWAIT_ELF) registry_calls_take_no_global_lock
+	# OLF1: a thread's start written into its record after the thread is runnable: the kernel stops in the first run of a thread of `a_thread_runs_only_after_its_record_is_complete`
+	cd kernel && cargo build --features fault-start-after-wake --target-dir ../target/os-fault-start-after-wake
+	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "a thread start in the record" $(OS_LATESTART_ELF)
+	# OLF1: a backstop that refuses without taking the other harts' stock back: the process and thread backstops are not exact
+	cd kernel && cargo build --features fault-backstop-no-drain --target-dir ../target/os-fault-backstop-no-drain
+	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODRAIN_ELF) the_process_backstop_is_exact_with_stock_on_other_harts
 	# ODV1: the device unit run at the tail of a call again (`cow_sync`): the takes of `AIA` and `IOMMU` rise on `channel_write`, `channel_read` and `vmo_read` beside the churn of domains and vectors
 	cd kernel && cargo build --features fault-deferred-on-tail --target-dir ../target/os-fault-deferred
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODEFERRED_ELF) device_teardown_is_off_other_calls
@@ -1122,9 +1153,11 @@ soak-piece:
 # Each KT item that adds a long run adds its target here, and `overnight.yml` runs it as a job. Never required to merge.
 OVERNIGHT_TARGETS := overnight-repeat-smp os-boot-test-checked os-chaos os-mutants os-coverage os-fuzz-host os-allocfail
 # N (20) consecutive kernel-only boots at four harts: the intermittent-failure hunt of OD140 (a red run is a work item the same day). It
-# repeats `os-ktest-4`, the boot the epic gate runs (OD161, Q3 of T266); a piece of two hours is about N=20 on a hosted runner.
+# repeats `os-ktest-4` and `os-ktest-4-swap`, the two halves of the boot the epic gate runs (OD161, Q3 of T266; the second has the swap tests and, since
+# 2026-12-12, the lifecycle race tests); a piece of two hours is about N=12 on a hosted runner.
 overnight-repeat-smp:
 	$(MAKE) os-repeat TARGET=os-ktest-4 N=$(N)
+	$(MAKE) os-repeat TARGET=os-ktest-4-swap N=$(N)
 
 # One overnight target as a piece of at most two hours (STAB0, T283): `make overnight-piece PIECE=os-chaos CHAOS_SEEDS=1..10`,
 # `PIECE=overnight-repeat-smp N=10`, `PIECE=os-mutants PKG=kcore SHARD=3/8`. overnight.yml's `piece` job runs it when the owner

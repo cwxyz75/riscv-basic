@@ -955,7 +955,7 @@ def wait_streaming(proc, started, last_out, chunks):
 
 
 # The smoke tier runs the suite as three boots that CI starts as parallel jobs (OS_SHARD=a | b | c; TESTING.md, OD121, Budgets): the guest
-# runs only its part when the kernel line says `shard=a` or `shard=b`. Shard b is the network tests (`net_*` and the C sockets test) and the three heaviest stress tests and the two swap tests
+# runs only its part when the kernel line says `shard=a` or `shard=b`. Shard b is the network tests (`net_*` and the C sockets test), the three heaviest stress tests, the two swap tests and `LIFECYCLE_HEAVY`
 # (the same rule is in init/src/bin/suite.rs). Without OS_SHARD the whole suite runs, as the soak tier does.
 SHARD = os.environ.get("OS_SHARD", "")
 if SHARD not in ("", "a", "b", "c", "e", "k", "x"):
@@ -969,10 +969,16 @@ EXHAUST_TEST = "user_memory_is_refused_before_the_kernel_runs_dry"
 KPART = os.environ.get("OS_KPART", "")
 BIG_THREADS_TEST = "more_threads_than_the_old_stack_window_held"
 # The four-hart debug boot (`make os-ktest-4`, `os-ktest-4-swap`) is two boots for the same reason: `OS_KPART=noswap` runs every Kernel test but `SWAP_HEAVY` (the three heavy
-# swap tests, 134 s of guest time, and OMM4's `passes_take_no_obj0`, which attaches a swap area too), `OS_KPART=swap` runs those alone after the kernel's own.
+# swap tests, 134 s of guest time, and OMM4's `passes_take_no_obj0`, which attaches a swap area too), `OS_KPART=swap` runs those (and `LIFECYCLE_HEAVY`) alone after the kernel's own.
 SWAP_PREREQ = "fetch_the_program_image"  # (the swap tests launch children from the image it fetches)
 SWAP_HEAVY = ["committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails_only_the_pages_on_swap", "a_fork_child_on_swap_sees_its_snapshot",
               "passes_take_no_obj0"]
+# The five heavy lifecycle tests (80 to 95 s of guest time on a slow runner; TESTING.md, Budgets): they run in the swap half of the four-hart boot, not the noswap half,
+# and in smoke shard `b`, not `a`, so that neither of the jobs that ran them meets its 10 minutes. The same list is in `init/src/bin/suite.rs`.
+LIFECYCLE_HEAVY = [
+    "lifecycle_calls_take_no_global_lock", "a_thread_runs_only_after_its_record_is_complete",
+    "process_calls_take_no_global_lock", "a_spawn_racing_the_last_thread_exit_is_refused_or_counted",
+    "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked"]
 if KPART not in ("", "rest", "threads", "noswap", "swap"):
     sys.exit(f"OS_KPART must be rest, threads, noswap or swap, not {KPART!r}")
 if KPART and os.environ.get("OS_SHARD") != "k":
@@ -1057,7 +1063,7 @@ SHARD_B_STRESS = ["ten_thousand_threads_leak_nothing", "a_thread_hog_cannot_exha
 
 
 def is_shard_b_test(name):
-    return name.startswith("net_") or name == "c_sockets_over_the_stack" or name in SHARD_B_STRESS
+    return name.startswith("net_") or name == "c_sockets_over_the_stack" or name in SHARD_B_STRESS or name in LIFECYCLE_HEAVY
 
 
 # Shard c (red smoke 47630980214 on the wake-observers epic: smoke a was cancelled at its 10 minutes with 577 of 607 tests done): the slowest tests of what was shard a,
@@ -1094,14 +1100,14 @@ def shard_required(required):
     if SHARD == "c":
         return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_c_test(n) or n == SHARD_C_PREREQ]
     if SHARD == "b":
-        return [n for n in names if is_shard_b_test(n)]
+        return [n for n in names if is_shard_b_test(n)] + [n for n in LIFECYCLE_HEAVY if n not in names]  # (named: a moved test that does not run is reported)
     if SHARD == "k" and KPART == "threads":
         return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [BIG_THREADS_TEST]
     if SHARD == "k" and KPART == "swap":
-        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + SWAP_HEAVY
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + SWAP_HEAVY + LIFECYCLE_HEAVY
     if SHARD == "k":
         return [n for n in names if not is_system_test(n) and not (KFAST and n in SLOW_TESTS) and not (KPART == "rest" and n == BIG_THREADS_TEST)
-                and not (KPART == "noswap" and n in SWAP_HEAVY)]
+                and not (KPART == "noswap" and n in SWAP_HEAVY + LIFECYCLE_HEAVY)]
     return names
 
 
@@ -1610,10 +1616,10 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append(f"the first half of the 4 GiB boot ran {BIG_THREADS_TEST}")
     if KPART == "threads" and any(n in SUITE_TESTS and n != BIG_THREADS_TEST for n, _, _ in tests):
         found.append(f"the thread-window half of the 4 GiB boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n != BIG_THREADS_TEST]}")
-    if KPART == "noswap" and any(n in SWAP_HEAVY for n, _, _ in tests):
-        found.append(f"the first half of the four-hart boot ran a heavy swap test: {[n for n, _, _ in tests if n in SWAP_HEAVY]}")
-    if KPART == "swap" and any(n in SUITE_TESTS and n not in SWAP_HEAVY and n != SWAP_PREREQ for n, _, _ in tests):
-        found.append(f"the swap half of the four-hart boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in SWAP_HEAVY and n != SWAP_PREREQ]}")
+    if KPART == "noswap" and any(n in SWAP_HEAVY + LIFECYCLE_HEAVY for n, _, _ in tests):
+        found.append(f"the first half of the four-hart boot ran a test of the second: {[n for n, _, _ in tests if n in SWAP_HEAVY + LIFECYCLE_HEAVY]}")
+    if KPART == "swap" and any(n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY and n != SWAP_PREREQ for n, _, _ in tests):
+        found.append(f"the swap half of the four-hart boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY and n != SWAP_PREREQ]}")
     if SHARD == "k" and any(is_system_test(n) for n, _, _ in tests):
         found.append(f"a kernel-only boot ran System tests: {[n for n, _, _ in tests if is_system_test(n)]}")
     if missing:

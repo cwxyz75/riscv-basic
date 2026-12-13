@@ -150,7 +150,7 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
                         assert_eq!(allocs() - at, 0, "owner_died_one");
                         if poison {
                             if let Some(i) = keys.iter().position(|k| *k == key) {
-                                PiFutexes::poison(&words[i]);
+                                PiFutexes::poison(&words[i], t);
                             }
                         }
                         pi.drain_wake_into(|_| {});

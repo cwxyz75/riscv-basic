@@ -526,9 +526,9 @@ pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
     });
 }
 
-/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the big lock): in its record, and on this hart if the thread is the one it runs.
+/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the thread's lock): in its record, and on this hart if the thread is the one it runs.
 /// The callers are the thread itself (its first use, its slow save or load, `thread_gone`) or a parked thread (`write_fp`, `write_vec` of `thread_write_state`,
-/// which require the target stopped and parked: a flag, so the thread may already be switched in on another hart, waiting for the big lock). The switch that runs it loads the record's copy
+/// which require the target stopped and parked: a flag, so the thread may already be switched in on another hart, waiting for its own lock). The switch that runs it loads the record's copy
 /// (`pick_next`, `Acquire`), and a thread that was written for reloads its hart's copy before it uses it (`refresh_running_fp_bufs`, from `fp::apply_written` and `fp::mark_present`).
 /// P23 of LA6: the claim names the thread, and the box is freed only by the thread's own `thread_gone`, after it cleared the pointer here.
 pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
@@ -545,7 +545,7 @@ pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
 }
 
 /// Reload this hart's copy of where the running thread's saved FP and vector copies are from its record (`fp`, where a write made for a thread that was already
-/// switched in elsewhere, waiting for the big lock, has replaced them: its own hart's copy named the old boxes). Interrupts off, called by the thread itself.
+/// switched in elsewhere, waiting for its own lock, has replaced them: its own hart's copy named the old boxes). Interrupts off, called by the thread itself.
 pub fn refresh_running_fp_bufs() {
     irq::off(|| {
         if let Some(r) = running_rec_opt() {
@@ -1147,7 +1147,7 @@ fn hart_idle_step() -> bool {
     match me.hart_state.load(Ordering::Acquire) {
         HART_DRAINING => {
             if sched().is_scheduler_online(hart()) {
-                return false; // (the call has published Draining but `begin_offline` has not finished, or was refused: nothing to drain yet)
+                return false; // (the call has published Draining but `offline_commit` has not been made, or the call was refused: nothing to drain yet)
             }
             // (OF1) the kernel timer objects homed here go to an online hart too: they fire there from now on
             let timers_left = crate::user::timers::evacuate(hart());
@@ -1167,7 +1167,7 @@ fn hart_idle_step() -> bool {
             crate::arch::tlb_flush_all();
             // (KERNEL-V1-SPEC 5.3: this hart is out of every address space's `ran_on` before it is out of `online`: it has no translation of any, and a hart
             // that returns flushes again before it installs one, so a shootdown that skips it in between loses nothing)
-            // (`forget_hart` takes the process table's lock, a switch point: nothing here relies on staying on this hart's run state across it, and the hart is draining)
+            // (`forget_hart` has preemption points: nothing here relies on staying on this hart's run state across it, and the hart is draining)
             crate::user::forget_hart(crate::percpu::this().index.load(Ordering::Relaxed));
             me.online.store(false, Ordering::SeqCst);
             crate::user::publish_harts_online(); // (T236: the data page's count, after the flag and before the caller sees Offline)
@@ -1238,15 +1238,19 @@ fn hart_change(
     }
     if !online {
         // IOMMU-SPEC 8.5: every interrupt route on it moves first, to the online hart with the fewest routes, and only if the hart may
-        // go at all; under the object lock, so nothing places a route or pins a thread in between. A refusal changes nothing:
-        // BAD_STATE (the last hart, a pinned thread), NO_MEMORY (the others have too few free identities). A hart that is Draining is
-        // no target, so nothing moves back to it.
-        let r = crate::bkl::section(|| {
-            if sched().offline_refused(v) {
-                return Err(Status::BadState);
+        // go at all. A refusal changes nothing: BAD_STATE (the last hart, a pinned thread), NO_MEMORY (the others have too few free
+        // identities). A hart that is Draining is no target, so nothing moves back to it.
+        // (OLF4, P34, P35: `AIA` is held across the three steps, so no route is placed in between, and the hart's idle step starts to
+        // drain only once it is out of the scheduler, after its routes moved. The pin is held by the hart's run-queue lock: the
+        // reservation closes the door on a new pinned thread under it)
+        let r = crate::aia::with_routes_held(|routes| {
+            sched().offline_reserve(v).map_err(|_| Status::BadState)?;
+            if let Err(e) = routes.evacuate(v) {
+                sched().offline_cancel(v);
+                return Err(e);
             }
-            crate::aia::evacuate(v)?;
-            sched().begin_offline(v).map_err(|_| Status::BadState)
+            sched().offline_commit(v);
+            Ok(())
         });
         if let Err(e) = r {
             st.hart_state.store(HART_ONLINE, Ordering::Release);
@@ -1436,17 +1440,17 @@ fn register_kthread(
     clock: kcore::cpuclock::ClockTag,
 ) -> Tid {
     // (class N: the scheduler's queues, timers and maps grow here, and a thread that has been made cannot be refused; `prepare_user_thread` made the
-    // room that can be refused: the stack)
-    register_kthread_inner(thread, prio, affinity, clock)
+    // room that can be refused: the stack. The one refusal left is a pin to a hart that is offline or going offline, which the kernel's own threads
+    // and the test-only pin do not ask for)
+    register_kthread_inner(thread, prio, affinity, clock).expect("valid priority, an online hart")
 }
 
-#[allow(clippy::expect_used)] // INVARIANT: as above
 fn register_kthread_inner(
     thread: ThreadRec,
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
-) -> Tid {
+) -> Option<Tid> {
     irq::off(|| {
         heap::nofail(|| {
             // (the record's room is made here, before any lock: nothing is allocated under the shard's lock, KT9; the thread's own cell is the one its record
@@ -1484,11 +1488,62 @@ fn register_kthread_inner(
                         }
                     },
                 )
-                .expect("valid priority");
+                .ok()?;
             note_resched();
-            tid
+            Some(tid)
         })
     })
+}
+
+/// The pinned thread of `debug_stat` 380 (OLF4; test kernels): its id, 0 for none, and the word that tells it to end.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static PIN_PROBE: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static PIN_PROBE_END: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+fn pin_probe(_arg: usize) {
+    loop {
+        prepare_block(); // (before the look: a wake that comes after it counts)
+        if PIN_PROBE_END.load(Ordering::SeqCst) {
+            irq::off(|| {
+                let _ = sched().cancel_block_on(hart());
+            });
+            return;
+        }
+        block();
+    }
+}
+
+/// Make a kernel thread pinned to hart `h` that waits until `end_pin_probe` (`debug_stat` 380: a suite test's only way to name a hart in a
+/// creation). Whether it was made: false when the hart is offline or going offline (the refusal `spawn_published` decides under that hart's run-queue
+/// lock), there is no such hart, or one is there already. No lock is held.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub fn start_pin_probe(h: usize) -> bool {
+    if h >= crate::smp::started() || PIN_PROBE.load(Ordering::SeqCst) != 0 {
+        return false;
+    }
+    PIN_PROBE_END.store(false, Ordering::SeqCst);
+    let thread = new_kthread("pin_probe", pin_probe, 0, false);
+    match register_kthread_inner(thread, 20, Some(h), 0) {
+        Some(tid) => {
+            PIN_PROBE.store(tid, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
+/// End the probe and wait until it is gone. Whether there was one.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub fn end_pin_probe() -> bool {
+    let tid = PIN_PROBE.swap(0, Ordering::SeqCst);
+    if tid == 0 {
+        return false;
+    }
+    PIN_PROBE_END.store(true, Ordering::SeqCst);
+    wake(tid);
+    join(tid)
 }
 
 /// A user thread's kernel stack, made before the call that creates the thread changes anything (KT9, T177: running out of stack memory is
@@ -2417,8 +2472,6 @@ pub fn park_state(tid: Tid) -> Option<kcore::park::ParkState> {
 /// the wake had already arrived (a test reads it, `wake_before_block_is_not_lost`: a fact about the call, not about the clock).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn block() -> bool {
-    // (EX1) a thread that was suspended after it entered the call has stopped where it is
-    crate::user::suspend_blocks();
     // (MM8) a page the call made visible or replaced may be shown stale through other mappings until the call ends; a thread that sleeps
     // inside it would leave them so for as long as it sleeps
     crate::user::cow_sync();
@@ -2616,25 +2669,32 @@ pub fn pi_leaving(tid: Tid) {
     irq::off(|| kcore::donate::leaving(&KGraph::new(), tid));
 }
 
-/// A user thread has exited and its PI futexes are settled: the donations it made and received lapse. Big lock held.
+/// A user thread has exited and its PI futexes are settled: the donations it made and received lapse.
 pub fn pi_gone(tid: Tid) {
     irq::off(|| pi_op(|g, sink| kcore::donate::gone(g, tid, sink)));
+}
+
+/// How many shards the thread table has.
+pub fn shards() -> usize {
+    tab().shards()
+}
+
+/// Run `f` on the user part of every thread in shard `shard` of the thread table, in one epoch read section with interrupts off (no lock): a walk of
+/// the table with a preemption point between two shards is a call per shard.
+pub fn each_user_part_in(shard: usize, mut f: impl FnMut(Tid, &ksys::UserPart)) {
+    irq::off(|| {
+        let pin = klock::kdomain::pin();
+        tab().for_each_in(shard, &pin, |tid, r| {
+            if let Some(p) = r.part.as_deref() {
+                f(tid as Tid, p);
+            }
+        });
+    });
 }
 
 /// A thread's current priority (its base: nothing donates yet).
 pub fn priority_of(tid: Tid) -> Option<Prio> {
     irq::off(|| sched().priority(tid))
-}
-
-/// Set several threads' priorities in one critical section and reschedule once (a clamp must reach every thread
-/// before anything can run on the new, lower limit; review of task 8).
-pub fn set_priorities(changes: &[(Tid, Prio)]) {
-    irq::off(|| {
-        for &(tid, prio) in changes {
-            set_priority_held(tid, prio);
-        }
-        note_resched();
-    });
 }
 
 pub fn set_priority(tid: Tid, prio: Prio) {
@@ -2820,50 +2880,9 @@ pub enum Registered {
     Met,
 }
 
-/// `wait_deadline_private` for a wait whose waker holds no big kernel lock (L14, the futex): the thread **prepares first** and only then
-/// looks at its condition (SCHED-SMP-SPEC 3.7), so a wake that dequeues the thread after the look finds it prepared and is not lost. (Every wait now prepares
-/// first, `wait_deadline_registered` too: a waker that takes no big lock, as `thread_resume`'s hot path, can come at any point.) A thread that leaves cancels the
-/// preparation, so it never runs user code with a park word set.
-#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
-pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
-    let mut slept = false;
-    loop {
-        let result = crate::bkl::section(|| {
-            // (EX1, MM8: a stop the thread owes and the translations a copy made stale, before it prepares: the stop can itself block it)
-            crate::user::suspend_blocks();
-            crate::user::cow_sync();
-            let _ = sched().prepare_block_on(hart());
-            if crate::user::suspend_unrecorded() {
-                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
-                let _ = sched().cancel_block_on(hart());
-                return None;
-            }
-            if ready() {
-                let _ = sched().cancel_block_on(hart()); // (a wake that dequeued us after the look is spent: nothing stays prepared)
-                return Some(true);
-            }
-            if now_ns() >= deadline {
-                let _ = sched().cancel_block_on(hart());
-                return Some(false);
-            }
-            count_sleep(&mut slept);
-            if sched()
-                .sleep_until_on(hart(), deadline)
-                .expect("running thread")
-            {
-                reschedule();
-            }
-            None
-        });
-        if let Some(r) = result {
-            return r;
-        }
-    }
-}
-
-/// `wait_deadline_futex` for the quiet path of L19: **no big kernel lock** (the thread table is read under the epoch, the scheduler has its own locks, the switch
+/// The futex wait of the quiet path of L19: **no big kernel lock** (the thread table is read under the epoch, the scheduler has its own locks, the switch
 /// releases a lock the thread does not hold). Interrupts are off (it runs inside a trap). `ready` must be readable with no lock. The thread
-/// prepares to block before it looks, as the full version does; nothing else of the full version is needed (the caller took the quiet path only
+/// prepares to block before it looks, as [`wait_prepared`] does; nothing else of [`wait_prepared`] is needed (the caller took the quiet path only
 /// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the running process's attention word moved).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
@@ -2904,21 +2923,16 @@ pub fn wait_deadline_registered_held(
     let mut met_run = 0u32;
     loop {
         let result = crate::bkl::ensure(|| {
-            // (EX1, MM8) a thread that was suspended after it entered the call has stopped where it is, and the translations a copy made stale
-            // are dropped before it sleeps (both are one load when nothing is pending). **Before the look at `ready`**: the sync's points let go of the
-            // big lock between its sections (ASF1, OD290), and what the look found must still hold when the thread registers and sleeps
-            crate::user::suspend_blocks();
+            // (MM8) the translations a copy made stale are dropped before it sleeps (one load when nothing is pending). **Before the look at
+            // `ready`**: the sync's points let go of the big lock between its sections (ASF1, OD290), and what the look found must still hold when the
+            // thread registers and sleeps. (No stop for a suspended thread here: only kernel threads wait this way, and a user thread stops at
+            // `wait_prepared`'s head.)
             crate::user::cow_sync();
             // (**prepared before the look**, the order of SCHED-SMP-SPEC 3.7: the big lock does not hold off a waker that takes none (`thread_resume`'s hot path, a
             // `thread_interrupt`, a kill's kick), and a wake is never remembered: one that comes between the look and the preparation finds the thread running and
             // unprepared, and is lost. Smoke 4: the first park of a thread made suspended, resumed by its creator on another hart in that window, slept for good,
             // with its whole chain of joiners behind it)
             let _ = sched().prepare_block_on(hart());
-            if crate::user::suspend_unrecorded() {
-                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
-                let _ = sched().cancel_block_on(hart());
-                return None;
-            }
             if ready() {
                 let _ = sched().cancel_block_on(hart()); // (a wake that came after the look is spent: nothing stays prepared)
                 return Some(true);
@@ -2970,37 +2984,89 @@ pub fn wait_deadline_registered_held(
 /// dequeues the thread after the look finds it prepared and is not lost. A thread that leaves cancels the preparation.
 ///
 /// `ready` and `register` run with interrupts off and **no lock held by this function** (not the object lock: the point of it). A user thread first syncs what it owes
-/// (a stop, the copies' translations: `suspend_blocks`, `cow_sync`, with interrupts on, before it prepares: they can block it); a kernel thread has none to sync.
-/// Returns whether `ready` held.
-#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
+/// (the copies' translations: `cow_sync`; and a `thread_suspend`: `suspend_blocks`, where it **stops and sleeps until resumed**, OLF4; with interrupts on,
+/// before it prepares: they can block it); a kernel thread has none to sync. Returns whether `ready` held.
 pub fn wait_prepared(
+    ready: impl FnMut() -> bool,
+    register: impl FnMut() -> Registered,
+    deadline: u64,
+) -> bool {
+    wait_at(AtHead::Stop, ready, register, deadline) == Waited::Ready
+}
+
+/// [`wait_prepared`] that does not stop a suspended thread: for the stop itself (`suspend_blocks`, the park at the return to user mode) and for a wait that
+/// is inside the kernel's own work and certain to end soon (the deferred workers' completions: the waiter lends the worker its priority, which a stop
+/// would leave lent for as long as it lasts). The thread stops at its next wait or at its return.
+pub fn wait_unstopping(
+    ready: impl FnMut() -> bool,
+    register: impl FnMut() -> Registered,
+    deadline: u64,
+) -> bool {
+    wait_at(AtHead::Never, ready, register, deadline) == Waited::Ready
+}
+
+/// [`wait_prepared`] that comes back with [`Waited::Stop`] instead of stopping: for a wait that holds something another waiter needs (a port's poller, which
+/// may hold the port's baton): the caller hands it on, calls `suspend_blocks` itself and waits again.
+pub fn wait_leaving(
+    ready: impl FnMut() -> bool,
+    register: impl FnMut() -> Registered,
+    deadline: u64,
+) -> Waited {
+    wait_at(AtHead::Leave, ready, register, deadline)
+}
+
+/// What a wait does at the head of its loop when its thread is to stop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtHead {
+    Stop,
+    Never,
+    Leave,
+}
+
+/// How a wait ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    Ready,
+    Deadline,
+    /// A `thread_suspend` is pending ([`wait_leaving`] alone).
+    Stop,
+}
+
+#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
+fn wait_at(
+    at_head: AtHead,
     mut ready: impl FnMut() -> bool,
     mut register: impl FnMut() -> Registered,
     deadline: u64,
-) -> bool {
+) -> Waited {
     let mut slept = false;
     let mut met_run = 0u32;
     loop {
         // (1) what the thread owes, with interrupts on and before it prepares: a user thread's only
         if own_part().is_some() {
-            crate::user::suspend_blocks();
+            match at_head {
+                AtHead::Stop => crate::user::suspend_blocks(),
+                AtHead::Leave if crate::user::suspend_unrecorded() => return Waited::Stop,
+                AtHead::Leave | AtHead::Never => {}
+            }
             crate::user::cow_sync();
         }
         let result = irq::off(|| {
             // (2) prepared, (3) then the look
             let _ = sched().prepare_block_on(hart());
-            if own_part().is_some() && crate::user::suspend_unrecorded() {
-                // (suspended after the look at the head of this wait: go round, the head raises SUSPENDED; a wake of the suspender's would be lost on a thread not yet prepared)
+            if at_head != AtHead::Never && own_part().is_some() && crate::user::suspend_unrecorded()
+            {
+                // (suspended after the look at the head of this wait: go round, the head stops the thread; a wake of the suspender's would be lost on a thread not yet prepared)
                 let _ = sched().cancel_block_on(hart());
                 return None;
             }
             if ready() {
                 let _ = sched().cancel_block_on(hart());
-                return Some(true);
+                return Some(Waited::Ready);
             }
             if now_ns() >= deadline {
                 let _ = sched().cancel_block_on(hart());
-                return Some(false);
+                return Some(Waited::Deadline);
             }
             // (4) the registration
             let mut registered = register();
@@ -3187,7 +3253,7 @@ pub fn wake_stat(which: u64) -> u64 {
             crate::dtb::boot_arg_value("hostports=").map_or(0, |v| kcore::testlog::host_ports(&v))
         }
         // 340: which half of the 4 GiB kernel-only boot the kernel line asks for (`kpart=rest`: 1, every Kernel test but the thread-window one;
-        // `kpart=threads`: 2, that one test alone; `kpart=noswap`: 3, every Kernel test but the three heavy swap tests; `kpart=swap`: 4, those three alone; 0 for any other boot: it runs with the rest). The 4 GiB boot outgrew its 300 s budget as one boot (TESTING.md, Budgets)
+        // `kpart=threads`: 2, that one test alone; `kpart=noswap`: 3, every Kernel test but the heavy swap and lifecycle tests; `kpart=swap`: 4, those alone; 0 for any other boot: it runs with the rest). The 4 GiB boot outgrew its 300 s budget as one boot (TESTING.md, Budgets)
         340 => {
             if crate::dtb::boot_arg_present("kpart=rest") {
                 1
@@ -3482,7 +3548,7 @@ pub fn current_stack_top() -> u64 {
 
 /// Where the registers of a user thread's last trap from user mode are: the frame at the top of its kernel stack (EX1). `None` for a thread
 /// that has no kernel stack of its own. The frame is meaningful while the thread is in the kernel after a trap from user mode (blocked in a
-/// call, or parked at the return to user mode); the caller holds the big kernel lock, which every other access to it holds too.
+/// call, or parked at the return to user mode); the caller reads it only in a hold of the thread's own lock that shows the thread stopped (OLF2).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a kernel stack is far larger than the 288-byte frame
 pub fn user_frame_ptr(tid: Tid) -> Option<*mut crate::trap::TrapFrame> {
     // (the stack's top is fixed when the record is made: an epoch read, no lock)

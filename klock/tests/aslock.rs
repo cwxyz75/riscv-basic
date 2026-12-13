@@ -183,3 +183,15 @@ fn the_end_word_is_stored_before_the_attention_bump() {
     assert_ne!(cell.attention().load(), before, "the word moved");
     assert_eq!(cell.killed(), Some(-3), "and the code was there");
 }
+
+/// A cell that is not the pool's (the boot loader's, made by `AsCell::new`) is dropped by `give`, whatever slot is out: stored there, two live cells would
+/// share a slot and the stack of free slots would be corrupted (OLF1 review).
+#[test]
+fn a_pool_drops_a_cell_that_is_not_its_own() {
+    let pool = klock::aspool::AsPool::try_new(1).expect("memory for the pool");
+    let mine = pool.take().expect("the one cell");
+    pool.give(cell(7));
+    assert!(pool.take().is_none(), "the foreign cell went into the pool");
+    pool.give(mine);
+    assert_eq!(pool.take().expect("the pool's cell is back").pool_slot(), 0);
+}

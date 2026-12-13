@@ -58,7 +58,7 @@ pub mod exception;
 pub use job::{job_call, job_ledger_call, job_object_destroyed, job_status, process_left_job};
 pub use lifecycle::{
     job_kill_begin, job_kill_next, job_set_sched, kill_target, stop_target,
-    thread_set_sched_target, thread_target,
+    thread_set_sched_target, thread_target, SchedTarget,
 };
 #[cfg(feature = "host")]
 pub use part::HostParts;
@@ -71,18 +71,25 @@ pub use proc::{
     process_unmap_step, put_process, tables_current, tables_prepare, tables_step, tables_undo_step,
     visit_in, visit_owner, vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take,
     vmo_range_unmap_in, vmo_range_unmap_owner, AsCall, CallCtx, LibRange, LibSeg, Machine,
-    MapInfoCall, NoMap, PCtx, ProcShared, ProcState, ProcTable, Process, ProtectCall, RangeBatch,
-    RangeCall, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall,
-    MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
+    MapInfoCall, NoMap, PCtx, ProcGuard, ProcInner, ProcParts, ProcRec, ProcRoom, ProcShared,
+    ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall, RemovedProc, ReplaceCall,
+    Shoot, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART,
+    REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
-pub use state::{host_cells, host_kobjs, Left, ThreadStart, Unit, UserState};
+pub use state::{
+    hart, host_cells, host_kobjs, AsProcCx, Left, ProcCx, Shared, ThreadStart, Unit, UserState,
+    PROCESS_BATCH, THREAD_BATCH,
+};
+#[cfg(feature = "host")]
+pub use thread::process_start_sections;
 pub use thread::{
-    charge_thread, clamp_prio, credit_thread, initial_general, new_start, part_resume,
-    part_suspend, process_start, process_start_record, process_start_sections, thread_at_return,
-    thread_blocks, thread_is_suspended, thread_registered_by_spawner, thread_resume, thread_spawn,
-    thread_spawn_record, thread_spawn_sections, thread_state_target, thread_stop_pending,
-    thread_suspend, thread_suspend_forget, thread_unparked, total_threads, Spawn, SpawnRecord,
-    StartRecord, KSTACK_PAGES,
+    charge_thread, clamp_prio, credit_thread, initial_general, part_resume, part_suspend,
+    process_start, process_start_abandoned, process_start_commit, process_start_record,
+    process_start_reserve, process_start_room_fit, process_start_room_off, process_start_unmap,
+    thread_blocks, thread_is_suspended, thread_registered_by_spawner, thread_registered_locked,
+    thread_resume, thread_spawn, thread_spawn_locked, thread_spawn_record, thread_spawn_sections,
+    thread_state_target, thread_stop_pending, thread_suspend, thread_suspend_forget,
+    thread_unparked, total_threads, Spawn, SpawnRecord, StartRecord, KSTACK_PAGES,
 };
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_hot_args,

@@ -20,7 +20,7 @@ impl Lcg {
 #[test]
 fn asids_are_unique_in_a_generation_never_zero_and_a_new_generation_starts_afresh() {
     for bits in [1u32, 2, 3, 5, 16] {
-        let mut a = Asids::new(bits);
+        let a = Asids::new(bits);
         let per_gen = (1u64 << bits) - 1;
         let mut seen = BTreeSet::new();
         let g0 = a.generation();
@@ -38,7 +38,7 @@ fn asids_are_unique_in_a_generation_never_zero_and_a_new_generation_starts_afres
 
 #[test]
 fn a_stale_tag_is_refreshed_and_the_kernels_never_is() {
-    let mut a = Asids::new(2); // 3 ASIDs per generation
+    let a = Asids::new(2); // 3 ASIDs per generation
     let mut t = a.alloc();
     assert!(!a.refresh(&mut t), "a current tag stays");
     for _ in 0..3 {
@@ -60,7 +60,7 @@ fn a_hart_never_caches_two_owners_under_one_asid_when_it_flushes_before_a_newer_
     for seed in 1..=40u64 {
         let mut rng = Lcg(seed);
         let bits = 1 + (rng.next() % 3) as u32; // 1 to 3 bits: generations turn over fast
-        let mut a = Asids::new(bits);
+        let a = Asids::new(bits);
         let harts = 3usize;
         let mut hg: Vec<HartGen> = (0..harts).map(|_| HartGen::new()).collect();
         // what each hart has cached: asid -> owner
@@ -106,7 +106,7 @@ fn a_hart_never_caches_two_owners_under_one_asid_when_it_flushes_before_a_newer_
 #[test]
 fn without_the_flush_two_owners_do_share_an_asid_so_the_flush_is_what_the_rule_needs() {
     // the negative control of the model: a hart that never flushes at a generation change caches two owners under one ASID
-    let mut a = Asids::new(1); // one ASID per generation
+    let a = Asids::new(1); // one ASID per generation
     let mut tlb: BTreeMap<u16, u32> = BTreeMap::new();
     let first = a.alloc();
     tlb.insert(first.asid, 1);
@@ -528,7 +528,7 @@ mod ranged {
 
     impl Machine {
         fn new(fault: Fault, bits: u32) -> Machine {
-            let mut asids = Asids::new(bits);
+            let asids = Asids::new(bits);
             let tag: Vec<AsTag> = (0..SPACES).map(|_| asids.alloc()).collect();
             Machine {
                 asids,

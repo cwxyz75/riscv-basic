@@ -21,7 +21,7 @@ use kcore::job::{
 };
 use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
-use ksys::{ProcState, Process, UserState};
+use ksys::{Process, UserState};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
@@ -88,36 +88,28 @@ const CODE: u64 = 0x40_0000;
 const REC: u64 = 0x50_0000;
 
 fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
-    Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
-            1,
-            AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
-        )),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 4096))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        teardown_deferred: false,
-        teardown_next: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
+                1,
+                AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
+            )),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 4096))
+                .ok()
+                .expect("a handle table"),
+            job,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
 }
 
 fn mm() -> Mm<FakeMem> {
@@ -138,13 +130,13 @@ fn a_threads_record_pays_for_what_it_holds() {
     let kernel = PageTable::new(&mut mm).unwrap();
     let mut us = UserState::new();
     us.fill_as_pool(600);
-    ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
-    ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, JobId::ROOT));
+    ksys::put_process(&us.shared.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
+    ksys::put_process(&us.shared.procs, 2, process(&mut mm, &kernel, JobId::ROOT));
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let code = vmos.create(&mut jobs, 1);
     {
-        let p2 = us.procs.get_mut(&2).unwrap();
+        let p2 = us.shared.procs.get(&2).unwrap();
         let s = p2.aspace.held_mut();
         s.set_meter(JobId::ROOT);
         s.reserve_regions(&mut jobs, 2).unwrap();
@@ -152,16 +144,17 @@ fn a_threads_record_pays_for_what_it_holds() {
             .unwrap();
     }
     let rec = vmos.create(&mut jobs, 1);
-    us.procs
-        .get_mut(&1)
+    us.shared
+        .procs
+        .get(&1)
         .unwrap()
         .aspace
         .held_mut()
         .map_region(&mut vmos, REC, 1, rec, 0, Perms::RW.user())
         .unwrap();
-    let p = us.procs.get_mut(&1).unwrap();
+    let p = us.shared.procs.get(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
-        &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
+        &mut kcore::ipc::Kobjs::new(&us.shared.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,
@@ -173,7 +166,7 @@ fn a_threads_record_pays_for_what_it_holds() {
         .flat_map(|v: &u64| v.to_le_bytes())
         .collect();
     kcore::usercopy::copy_to_user(
-        us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+        us.shared.procs.get(&1).unwrap().aspace.held_mut(),
         &mut mm,
         &mut vmos,
         &mut jobs,
@@ -216,8 +209,9 @@ fn a_threads_record_pays_for_what_it_holds() {
             let _ = t;
         }
         // (the handle table's growth is settled after the call, as the kernel does: charged to the job that holds it)
-        us.procs
-            .get_mut(&1)
+        us.shared
+            .procs
+            .get(&1)
             .unwrap()
             .handles
             .held_mut()
@@ -249,7 +243,7 @@ fn a_processs_record_pays_for_what_it_holds() {
     us.fill_as_pool(600);
     let mut jobs = Jobs::new();
     let mut vmos = Vmos::new();
-    ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
+    ksys::put_process(&us.shared.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
     // (a process's id is its object's koid: the processes made below get koids, which must not meet the id this world gave process 1 by hand)
     us.reg.fast_forward_koid(1000);
     let code = vmos.create(&mut jobs, 1);
@@ -275,14 +269,15 @@ fn a_processs_record_pays_for_what_it_holds() {
                 [0; 6],
             )
             .unwrap();
-            let pid = *us.procs.keys().next_back().unwrap();
-            let s = us.procs.get_mut(&pid).unwrap().aspace.held_mut();
+            let pid = us.procs.keys().max().unwrap();
+            let s = us.shared.procs.get(&pid).unwrap().aspace.held_mut();
             s.reserve_regions(&mut jobs, 1).unwrap();
             s.map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
                 .unwrap();
         }
-        us.procs
-            .get_mut(&1)
+        us.shared
+            .procs
+            .get(&1)
             .unwrap()
             .handles
             .held_mut()

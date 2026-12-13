@@ -28,7 +28,7 @@ pub fn kill_target(
 /// killed process is BAD_STATE. The caller moves the process's attention word and, to stop, kicks the harts that run its threads.
 pub fn stop_target(
     objs: &mut Kobjs,
-    procs: &mut crate::ProcTable,
+    procs: &crate::ProcTable,
     me: u64,
     ph: Handle,
     stop: bool,
@@ -36,13 +36,14 @@ pub fn stop_target(
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let (_, tpid, terminated, _) =
         ipc::process_of(objs, &caller.handles, ph, ProcessRights::SUSPEND)?;
-    let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
-    if terminated || target.exit_code.is_some() || target.killed.is_some() {
+    let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    if terminated || target.exit_code().is_some() || target.killed().is_some() {
         return Err(Status::BadState);
     }
-    target.stopped = stop;
-    if let Some(obj) = target.obj {
-        ipc::process_set_stopped(objs, obj, stop);
+    let mark = || target.aspace.life().set_stopped(stop);
+    match target.obj() {
+        Some(obj) => ipc::process_set_stopped(objs, obj, stop, &mark),
+        None => mark(),
     }
     Ok(tpid)
 }
@@ -133,6 +134,17 @@ pub fn thread_target(
     }
 }
 
+/// What `thread_set_sched` is to do, checked against the maximum of the thread's process's job as it was at generation `gen` of the job's scheduling
+/// limits (P28: the caller sets the priority, then looks again if the generation moved).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct SchedTarget {
+    pub tid: Tid,
+    pub prio: u8,
+    pub flags: u8,
+    pub job: JobId,
+    pub gen: u64,
+}
+
 /// `thread_set_sched(thread, priority, flags)`: validate and name the thread, with the priority and flags to set. The priority may
 /// not exceed the thread's job's `max_prio`.
 pub fn thread_set_sched_target(
@@ -143,20 +155,24 @@ pub fn thread_set_sched_target(
     dir: &dyn crate::PartDir,
     current: Tid,
     a: [u64; 6],
-) -> Result<(Tid, u8, u8), Status> {
+) -> Result<SchedTarget, Status> {
     let (prio, flags) = (a[1], a[2]);
     if !(1..=63).contains(&prio) || flags & !1 != 0 {
         return Err(Status::InvalidArgs);
     }
     let (tid, pid) = thread_target(objs, procs, dir, me, current, a[0], Rights::MANAGE)?;
     let job = procs.get(&pid).ok_or(Status::BadState)?.job;
-    let max = jobs
-        .at(|jl| jl.sched(job).map(|j| j.max_prio))
-        .ok_or(Status::BadState)?;
+    let (max, gen) = jobs.at(|jl| jl.max_prio_gen(job)).ok_or(Status::BadState)?;
     if prio as u8 > max {
         return Err(Status::AccessDenied);
     }
-    Ok((tid, prio as u8, flags as u8))
+    Ok(SchedTarget {
+        tid,
+        prio: prio as u8,
+        flags: flags as u8,
+        job,
+        gen,
+    })
 }
 
 /// `job_set_sched(job, max_prio, rt_budget_ns, cpu_weight)`: needs SET_LIMITS; no value may exceed the parent job's. Sets the job's

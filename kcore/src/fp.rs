@@ -18,7 +18,7 @@
 //!   state returns with the unit off.
 //!
 //! Tokens are unique and never reused, so a stale hart (the thread ran elsewhere and changed its
-//! state in between) always reloads. The model runs under the big kernel lock; the kernel's lock-free paths (claims, `kernel/src/arch/riscv64/fp.rs`) only skip a load or save this model would have done as a no-op or do the save into the same buffer.
+//! state in between) always reloads. The model's steps run under the thread's `THREAD` lock (OLF2); the kernel's lock-free paths (claims, `kernel/src/arch/riscv64/fp.rs`) only skip a load or save this model would have done as a no-op or do the save into the same buffer.
 //!
 //! **The claim decides (OSP4 part 3).** The kernel's return to user mode loads unless this hart's **claim** names the thread ([`FpHart::return_claimed`]):
 //! a claim is set by the save or load that put the thread's latest state in the hart's registers and cleared on every other hart then ([`claim`],
@@ -124,7 +124,8 @@ pub enum Fs {
 /// for another's. A token is never repeated, so two states never share one (FP1, FP2, VS1).
 #[derive(Default)]
 pub struct Tokens {
-    last: u64,
+    /// The last value handed out (OLF2: one atomic, so that two threads' saves need no lock between them).
+    last: core::sync::atomic::AtomicU64,
 }
 
 impl Tokens {
@@ -134,23 +135,32 @@ impl Tokens {
 
     /// For test builds (`ff=fptoken:<n>`): the next token is `n + 1`, so the counter's far end is reached in a few steps.
     pub const fn starting_at(n: u64) -> Tokens {
-        Tokens { last: n }
+        Tokens {
+            last: core::sync::atomic::AtomicU64::new(n),
+        }
+    }
+
+    /// [`Tokens::starting_at`] for a counter already made (boot, before the first token is handed out).
+    pub fn start_at(&self, n: u64) {
+        self.last.store(n, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// The next token, or [`NO_TOKEN`] once every value has been handed out (never a value twice: CNT1).
-    fn next(&mut self) -> u64 {
-        match self.last.checked_add(1) {
-            Some(n) => {
-                self.last = n;
-                n
+    fn next(&self) -> u64 {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut n = self.last.load(Relaxed);
+        while let Some(next) = n.checked_add(1) {
+            match self.last.compare_exchange_weak(n, next, Relaxed, Relaxed) {
+                Ok(_) => return next,
+                Err(now) => n = now,
             }
-            None => NO_TOKEN,
         }
+        NO_TOKEN
     }
 
     /// Has every token been handed out (from now on every state gets [`NO_TOKEN`])?
     pub fn exhausted(&self) -> bool {
-        self.last == u64::MAX
+        self.last.load(core::sync::atomic::Ordering::Relaxed) == u64::MAX
     }
 }
 
@@ -180,20 +190,18 @@ pub type FpThread = UnitThread<FpRegs>;
 pub type VecThread = UnitThread<VecRegs>;
 
 /// The kernel heap one thread's FP state holds, charged to its job as kernel bytes at its first use of the unit (MM5; T254 by the allocator's
-/// classes): its registers in a box, its entry in the kernel's map of FP states (`BTreeMap<tid, FpThread>`) and its entry in the map of what was
-/// charged for it (`BTreeMap<tid, (JobId, u64)>`). `kcore/tests/record_bytes.rs` builds the maps with a counting allocator.
+/// classes): its registers in a box and its record ([`FpThread`]) in one. What the thread's own record holds of it (two pointers and the two charges) is
+/// part of the thread. `kcore/tests/record_bytes.rs` makes them with a counting allocator.
 pub const FP_STATE_BYTES: u64 = crate::job::charged_bytes(core::mem::size_of::<FpRegs>() as u64)
-    + crate::job::btree_entry_bytes(8, core::mem::size_of::<FpThread>())
-    + crate::job::btree_entry_bytes(8, core::mem::size_of::<(crate::job::JobId, u64)>());
+    + crate::job::charged_bytes(core::mem::size_of::<FpThread>() as u64);
 
 /// The same for a thread's vector state on a machine whose vector registers are `vlenb` bytes: the boxed `VecRegs`, the block of its 32 registers,
-/// and the two map entries.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `vlenb` is the machine's vector register length (at most 8 KiB by the ISA); the sum of four charges of compile-time sizes
+/// and the record ([`VecThread`]).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `vlenb` is the machine's vector register length (at most 8 KiB by the ISA); the sum of three charges of compile-time sizes
 pub const fn vec_state_bytes(vlenb: usize) -> u64 {
     crate::job::charged_bytes(core::mem::size_of::<VecRegs>() as u64)
         + crate::job::charged_bytes((vlenb * 32) as u64)
-        + crate::job::btree_entry_bytes(8, core::mem::size_of::<VecThread>())
-        + crate::job::btree_entry_bytes(8, core::mem::size_of::<(crate::job::JobId, u64)>())
+        + crate::job::charged_bytes(core::mem::size_of::<VecThread>() as u64)
 }
 
 impl<R> UnitThread<R> {
@@ -232,7 +240,7 @@ impl<R> UnitThread<R> {
 
     /// The first use of the unit: start from `zero`, a zeroed register file. Returns false if already enabled (then
     /// an illegal instruction with the unit enabled is a real one).
-    pub fn enable_with(&mut self, tokens: &mut Tokens, zero: R) -> bool {
+    pub fn enable_with(&mut self, tokens: &Tokens, zero: R) -> bool {
         if self.state.is_some() {
             return false;
         }
@@ -244,7 +252,7 @@ impl<R> UnitThread<R> {
 impl<R> UnitThread<R> {
     /// Replace the saved registers (a debugger's write, EX1): the thread has state from now on, under a new token (so every hart that holds the
     /// old copy reloads) and with no holder.
-    pub fn replace_regs(&mut self, tokens: &mut Tokens, regs: R) {
+    pub fn replace_regs(&mut self, tokens: &Tokens, regs: R) {
         self.state = Some((Box::new(regs), tokens.next()));
         self.holder = None;
     }
@@ -252,7 +260,7 @@ impl<R> UnitThread<R> {
 
 impl UnitThread<FpRegs> {
     /// `replace_regs` with the registers written in their box by `fill` (from zeros): no copy of the register file on the caller's stack (KT13).
-    pub fn replace_regs_with(&mut self, tokens: &mut Tokens, fill: impl FnOnce(&mut FpRegs)) {
+    pub fn replace_regs_with(&mut self, tokens: &Tokens, fill: impl FnOnce(&mut FpRegs)) {
         let mut regs = Box::new(FpRegs::ZERO);
         fill(&mut regs);
         self.state = Some((regs, tokens.next()));
@@ -260,12 +268,12 @@ impl UnitThread<FpRegs> {
     }
 
     /// The first FP use: start from a zeroed register file.
-    pub fn enable(&mut self, tokens: &mut Tokens) -> bool {
+    pub fn enable(&mut self, tokens: &Tokens) -> bool {
         self.enable_with(tokens, FpRegs::ZERO)
     }
 }
 
-/// One hart's FP bookkeeping: the token of the state its registers currently hold (0: none known).
+/// One hart's FP bookkeeping: the token of the state its registers currently hold (0: none known). Written by its own hart only.
 #[derive(Default)]
 pub struct FpHart {
     owner: u64,
@@ -274,11 +282,6 @@ pub struct FpHart {
 impl FpHart {
     pub const fn new() -> FpHart {
         FpHart { owner: 0 }
-    }
-
-    /// This hart no longer holds anything known: the next return to user mode loads (another hart took the thread's state over).
-    pub fn forget(&mut self) {
-        self.owner = 0;
     }
 
     /// Does this hart's register file hold exactly `thread`'s current state?
@@ -296,7 +299,7 @@ impl FpHart {
         &mut self,
         thread: &mut UnitThread<U::Regs>,
         dirty: bool,
-        tokens: &mut Tokens,
+        tokens: &Tokens,
         unit: &mut U,
     ) -> bool {
         if !dirty {
@@ -374,9 +377,9 @@ pub enum Lazy {
 }
 
 /// The per-hart claim cells of one unit (T188): the thread (0: none) whose latest state this hart's register file holds, and the address of that
-/// thread's saved copy. The kernel backs them with atomics in the hart's record; the model with plain cells. Every write is under the big lock; the
-/// lock-free paths read their own hart's cells with interrupts off, and a lock-free claim ([`claim_quiet`]) writes its own hart's and clears another's with a
-/// compare-and-swap ([`ClaimCells::clear_if`]).
+/// thread's saved copy. The kernel backs them with atomics in the hart's record; the model with plain cells. A hart's cells are set by that hart alone,
+/// and cleared by it or by a holder of the claimed thread's lock, with a compare-and-swap ([`ClaimCells::clear_if`]); no lock covers the cells
+/// themselves. The paths that take no lock read their own hart's cells with interrupts off.
 pub trait ClaimCells {
     /// The thread this hart claims (0: none).
     fn claim(&self, hart: usize) -> u64;
@@ -400,41 +403,25 @@ pub trait ClaimCells {
     }
 }
 
-/// Clear every claim of `tid` but `keep`'s (the copies they name are stale, or about to be); `on_cleared` for each hart cleared. A thread runs on one
-/// hart at a time and only the hart it runs on claims it, so no claim of `tid` can be set meanwhile: what this misses was never there.
-fn clear_others<C: ClaimCells>(
-    cells: &C,
-    tid: u64,
-    keep: Option<usize>,
-    mut on_cleared: impl FnMut(usize),
-) {
+/// Clear every claim of `tid` but `keep`'s (the copies they name are stale, or about to be). A thread runs on one hart at a time and only the hart it
+/// runs on claims it, so no claim of `tid` can be set meanwhile: what this misses was never there.
+fn clear_others<C: ClaimCells>(cells: &C, tid: u64, keep: Option<usize>) {
     for h in 0..cells.harts() {
-        if Some(h) != keep && cells.clear_if(h, tid) {
-            on_cleared(h);
+        if Some(h) != keep {
+            cells.clear_if(h, tid);
         }
     }
 }
 
 /// This hart's register file now holds `tid`'s latest state (`claim` follows the save or the load that made it so): record the claim, and drop the one
-/// the thread's previous holder hart had (that copy is stale now). Under the big lock.
-pub fn claim<R, C: ClaimCells>(
-    cells: &C,
-    t: &mut UnitThread<R>,
-    harts: &mut [FpHart],
-    tid: u64,
-    h: usize,
-) {
+/// the thread's previous holder hart had (that copy is stale now). `own` is this hart's bookkeeping. Under the thread's own lock.
+pub fn claim<R, C: ClaimCells>(cells: &C, t: &mut UnitThread<R>, own: &FpHart, tid: u64, h: usize) {
     // (every other hart that still claims this thread: a lock-free claim, `claim_quiet`, moves a claim without the holder, so every hart is looked at;
     // another thread's load there has replaced the claim already, and `clear_if` leaves that one)
-    clear_others(cells, tid, Some(h), |old| {
-        // (a save that takes no lock keeps the token, so the old hart's token must stop matching)
-        if let Some(f) = harts.get_mut(old) {
-            f.forget();
-        }
-    });
+    clear_others(cells, tid, Some(h));
     // (a state with no token, CNT1, is held all the same: the registers are the thread's; the token only says the next return reloads)
     debug_assert!(
-        harts.get(h).is_some_and(|f| f.holds(t))
+        own.holds(t)
             || t.state
                 .as_ref()
                 .is_some_and(|(_, token)| *token == NO_TOKEN),
@@ -445,24 +432,33 @@ pub fn claim<R, C: ClaimCells>(
 }
 
 /// The thread's state is going away or being replaced (it ended, or a debugger wrote its registers): a claim must not outlive the state it names. Only for
-/// a thread that is on no hart. `forget_hart`: also make that hart's token stop matching (a replacement keeps the thread; the new state has a new token
-/// anyway, so this is for the debugger's write, as the kernel did). Under the big lock.
-pub fn drop_claim<R, C: ClaimCells>(
-    cells: &C,
-    t: &UnitThread<R>,
-    harts: &mut [FpHart],
-    tid: u64,
-    forget_hart: bool,
-) {
-    let _ = t;
+/// a thread that is on no hart. Under the thread's own lock.
+pub fn drop_claim<C: ClaimCells>(cells: &C, tid: u64) {
     // (every hart: a lock-free claim moved it without the holder; another thread's load there has replaced the claim already, and is left)
-    clear_others(cells, tid, None, |h| {
-        if forget_hart {
-            if let Some(f) = harts.get_mut(h) {
-                f.forget();
-            }
-        }
-    });
+    clear_others(cells, tid, None);
+}
+
+/// A thread's unit state behind the lock it is taken by (the kernel: the thread's `THREAD`).
+pub trait Held<R> {
+    /// Run `f` on the state with the lock held (on an empty state for a thread that has none).
+    fn hold<X>(&self, f: impl FnOnce(&mut UnitThread<R>) -> X) -> X;
+}
+
+/// Thread `tid` ends: its claim is dropped and its saved registers are taken out of the record, in one hold of its lock (so whoever finds the claim
+/// under that lock finds the registers). The registers are returned, to be freed with no lock. Only for a thread that is on no hart.
+pub fn retire<R, C: ClaimCells>(cells: &C, rec: &impl Held<R>, tid: u64) -> Option<Box<R>> {
+    if cfg!(feature = "fault-fp-free-before-unclaim") {
+        // (the negative control: the box is gone, and another holder of the lock can come in, while the claim still names it)
+        let gone = rec.hold(|t| t.state.take());
+        rec.hold(|_| ());
+        drop_claim(cells, tid);
+        return gone.map(|(r, _)| r);
+    }
+    rec.hold(|t| {
+        drop_claim(cells, tid);
+        t.holder = None;
+        t.state.take().map(|(r, _)| r)
+    })
 }
 
 /// The return to user mode of thread `tid` on hart `h` with **no lock** (OSP4 part 3), when its frame says Clean (it has state, saved) and `h`'s claim
@@ -478,7 +474,7 @@ pub fn claim_quiet<C: ClaimCells, U: StateUnit>(
     h: usize,
 ) {
     unit.load(regs);
-    clear_others(cells, tid, Some(h), |_| {});
+    clear_others(cells, tid, Some(h));
     cells.set(h, tid, regs as *const U::Regs as usize);
 }
 
