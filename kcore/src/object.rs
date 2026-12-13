@@ -1992,7 +1992,7 @@ impl<T: Object> Shared<T> {
 
 /// What a creating call that was refused for want of room waits for (KSC6): the drops (`Registry::room_step`) a pass must have covered before the refusal may stand.
 /// One per call, made fresh for each call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoomWait {
     /// The events the pass this call waits for must have covered (`NONE`: the call has not waited yet).
     covered_by: u64,
@@ -2005,6 +2005,14 @@ pub struct RoomWait {
     started: bool,
     /// The decision of the last refused attempt, made in the section that refused it: wait for a pass and make the call again (the kernel's `room_decide`).
     pub wait: bool,
+}
+
+/// The wait of a call that has not waited ([`RoomWait::new`]). Not derived: a zeroed `covered_by` says "covered by events 0", so the first refusal would be
+/// judged as one whose pass had ended, and answered at once whenever the last pass freed nothing.
+impl Default for RoomWait {
+    fn default() -> Self {
+        RoomWait::new()
+    }
 }
 
 /// The covering passes a creating call waits through before its refusal stands (a job's own limit, or a thief that takes every freed slot, would otherwise
