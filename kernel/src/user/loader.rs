@@ -6,10 +6,13 @@ use super::*;
 /// Load `image` into a new process and start it with start argument `arg`. Returns the
 /// process id and the id of its thread. It takes the locks of what it touches, each where it touches it: the memory locks, the objects and the kernel's
 /// table through a call with no process (`CallCx::kernel`), the process's `PROC` over its first thread's registration. A kernel thread's work at boot (and
-/// the self-tests'), never a user thread's. The work on the objects runs with interrupts off, as in a user's call (the lookups pin an epoch).
+/// the self-tests'), never a user thread's. The whole of it runs with interrupts off, as a user's call does (the lookups pin an epoch, and the frame
+/// ledger's audit must not see the process half built).
 pub fn start(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadError> {
     let mut cx = CallCx::kernel().map_err(|_| LoadError::NoMemory)?;
-    let started = build_and_start(&mut cx, image, arg);
+    // Interrupts off for the whole construction (MLK1, K5): until the process is in the table its page tables are in no term of the frame ledger, and the
+    // ledger's audit stops a hart at the first instant its interrupts are on.
+    let started = crate::irq::off(|| build_and_start(&mut cx, image, arg));
     crate::irq::off(|| call_end(cx));
     // (a deferred-work worker kicked while the program was built has its wake owed until now, when no lock is held)
     crate::deferred::kick_owed();

@@ -1447,7 +1447,7 @@ pub fn spawn_free_clocked(
 }
 
 /// (self-test) Create a thread that runs only on hart `hart`.
-#[cfg(not(feature = "release"))]
+#[cfg(any(not(feature = "release"), feature = "release-suite"))]
 pub fn spawn_on(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, hart: usize) -> Tid {
     spawn_with_affinity(name, prio, entry, arg, false, Some(hart))
 }

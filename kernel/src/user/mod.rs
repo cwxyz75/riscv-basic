@@ -888,6 +888,8 @@ pub use kobjects::*;
 pub use lifecycle::*;
 #[allow(unused_imports)]
 pub use loader::*;
+#[cfg(any(not(feature = "release"), feature = "release-suite"))]
+pub use syslib::build_system_library;
 pub use syslib::publish_harts_online;
 pub use trap::*;
 pub(crate) use wake::{drain_port_work, port_priority_changed, with_irq_view};

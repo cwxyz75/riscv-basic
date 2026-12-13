@@ -82,6 +82,16 @@ pub(super) fn ensure(mem: &mut dyn MemAccess<kmem::DirectMap>) {
     }
 }
 
+/// Build the library now, if no program start has yet: the boot tests, before they take the baselines their leak checks compare against.
+#[cfg(any(not(feature = "release"), feature = "release-suite"))]
+pub fn build_system_library() {
+    crate::irq::off(|| {
+        let mut mem = crate::vmofam::Session::call();
+        ensure(&mut mem);
+        kcore::vmofam::MemAccess::end(&mut mem);
+    });
+}
+
 /// `ensure`'s work, at the first process start: the boot loader's (`kmain` starts `init`, or the boot tests start their programs, before any
 /// program can call `process_start`). Panics at boot-time on a library the loader cannot read: `build.rs` checked it.
 #[allow(

@@ -7,6 +7,7 @@ use crate::{kmem, thread, user};
 use abi::status::Status;
 use alloc::format;
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kcore::sched2::MS;
 
 use crate::report::Outcome;
@@ -67,6 +68,68 @@ pub fn windows_hold_what_their_formulas_say() -> Outcome {
     } else {
         Err(format!("walked and formula: stack window {stacks:?}"))
     }
+}
+
+/// Stops the auditing thread of `audit_while_the_loader_builds`.
+static AUDIT_STOP: AtomicBool = AtomicBool::new(false);
+/// The audits that found an identity broken, and the audits made.
+static AUDITS_BROKEN: AtomicU64 = AtomicU64::new(0);
+static AUDITS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Audit the books over and over, while the loader works.
+fn auditor(_: usize) {
+    while !AUDIT_STOP.load(Ordering::Acquire) {
+        let r = crate::ledger::audit();
+        if r != Err(4) {
+            // (4: no still moment, which says nothing about the books)
+            AUDITS_MADE.fetch_add(1, Ordering::Relaxed);
+            if r.is_err() {
+                AUDITS_BROKEN.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        thread::sleep_ns(MS / 10);
+    }
+}
+
+/// The books are exact at every moment an audit can stop the boot loader (MLK1: a reading stops a hart, and preempts its thread, only where its interrupts are
+/// on): a new process's page tables are no term of the books until the process is in the table, so the loader is never stopped between.
+fn audit_while_the_loader_builds() -> Outcome {
+    // (on another hart where there is one: its stop of this hart is taken at the first instant interrupts are on here, which is what the idle hart's audit does)
+    let other = usize::from(crate::smp::started() > 1);
+    let auditor = thread::spawn_on("auditor", 25, auditor, 0, other);
+    let ran = load_twenty_programs();
+    AUDIT_STOP.store(true, Ordering::Release);
+    thread::join(auditor);
+    ran?;
+    audits_found_the_books_exact()
+}
+
+/// The loader's work under the auditor. A frame of its own (KT13).
+#[inline(never)]
+fn load_twenty_programs() -> Outcome {
+    for _ in 0..20 {
+        match run(user::CRASH_ELF, 8) {
+            Ok(42) => {}
+            r => return Err(format!("the program: {r:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// What the auditor counted, after it ended. A frame of its own (KT13).
+#[inline(never)]
+fn audits_found_the_books_exact() -> Outcome {
+    let (broken, made) = (
+        AUDITS_BROKEN.load(Ordering::Relaxed),
+        AUDITS_MADE.load(Ordering::Relaxed),
+    );
+    if broken != 0 {
+        return Err(format!("{broken} of {made} audits found the books broken"));
+    }
+    if made < 20 {
+        return Err(format!("only {made} audits were made"));
+    }
+    Ok(())
 }
 
 fn run(image: &[u8], arg: u64) -> Result<i32, String> {
@@ -198,6 +261,9 @@ pub fn run_all() -> Report {
         idle_harts_take_no_timer_ticks(),
     );
 
+    // (the system library's two VMOs are made at the first program start and kept for good: built before the baselines, so that they are not counted as
+    // init's leak on a boot whose earlier tests started no program, the release content's)
+    user::build_system_library();
     // The user-level suite, as a process.
     let frames = free_frames();
     let frames_terms = frame_terms();
@@ -633,6 +699,10 @@ pub fn run_all() -> Report {
         } else {
             Err(other_abi)
         },
+    );
+    push(
+        "the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program",
+        audit_while_the_loader_builds(),
     );
     Report {
         tests,
