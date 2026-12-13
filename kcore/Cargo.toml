@@ -22,6 +22,11 @@ fault-obs-stack-no-tag = []
 # OLF5's negative control: a mutation that matches a waiter's mask records no word, so a waiter whose signal was cleared before it ran looks, finds it
 # clear and sleeps again: `observer_model` must fail.
 fault-wait-no-latch = []
+# ... and its ordering's (`hot_concurrency`'s latch model, loom, must fail with each: shuttle is sequentially consistent and cannot): the look with no
+# lock at an unlisted record makes no acquire fence, or the unlink stores the record's `on` flag relaxed, so the waiter reads itself unlisted and the
+# matched word of before the match.
+fault-latch-no-fence = []
+fault-latch-on-relaxed = []
 # ... and the port bind's check of the key in a take of its own before the one that makes the binding (`port_concurrency`, shuttle).
 fault-bind-check-apart = []
 fault-deferred-look-first = []
