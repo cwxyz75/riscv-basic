@@ -69,6 +69,11 @@ pub fn any_pending() -> bool {
 /// The device worker's one item (a static: it is queued by anything that leaves device work, and runs [`crate::iommu::device_unit`]).
 static DEVICE_UNIT: Item = Item::new(run_device_unit);
 
+/// Is the running thread the memory worker?
+pub fn on_memory_worker() -> bool {
+    crate::thread::current() == MEMORY.tid.load(Ordering::Acquire)
+}
+
 /// The memory worker's census entries, for the suite (`debug_stat` 378: items run by the memory worker).
 pub fn memory_ran() -> u64 {
     MEMORY.ran.load(Ordering::Relaxed)

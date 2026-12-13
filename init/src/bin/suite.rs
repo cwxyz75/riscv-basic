@@ -3161,6 +3161,10 @@ fn memory_calls_take_no_global_lock() -> Outcome {
         "memory_calls_take_no_global_lock: {} rounds in the second thread, {passes} entries of reclaim_pass",
         MEMCALLS_ROUNDS.load(Ordering::SeqCst)
     );
+    ensure!(
+        passes > 0,
+        "the forced NO_MEMORY of vmo_commit ran no reclaim pass on its path"
+    );
     if let Some(name) = unentered {
         println!("the census counted no entry of {name}");
         return Err(detail("a census path the test names was never entered"));
@@ -3433,7 +3437,7 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
     Ok(())
 }
 
-/// KSC1: the lock-take counters count per class, exactly. On one hart, a `debug_stat`, a `handle_duplicate` and a `handle_close` of the duplicate take `HT` (the
+/// KSC1: the lock-take counters count per class. On one hart, a `debug_stat`, a `handle_duplicate` and a `handle_close` of the duplicate take `HT` (the
 /// caller's handle table) and never `AS`. Two controls: an empty bracket costs nothing (the readings' own takes are taken out), and a
 /// call over memory (`vmo_write` into a new VMO takes the caller's `AS`) moves the `AS` counter, so the zero is not a counter that never moves.
 ///
@@ -3568,13 +3572,12 @@ fn lock_takes_are_counted_per_class() -> Outcome {
 /// * an `object_wait` on an event that blocks until the helper signals it (the helper waits for this thread's `event_signal` of a gate);
 /// * a device interrupt: the RTC's alarm raised, taken while this thread polls its interrupt object (`object_wait` with a deadline already past)
 ///   (the acknowledgement, a full-path call, is outside the bracket; a machine with no RTC window or no controller skips this part, said);
-/// * a full-path return: `debug_stat`, `hart_info`, the entry's FP save and the way back to user mode take it not; the hot
+/// * a full-path return: `debug_stat`, `hart_info`, the entry's FP save and the way back to user mode take no `COLLECTOR`; the hot
 ///   `handle_close` of the duplicate takes none.
 ///
 /// The count is exact, not the least of several attempts (the OSP7 follow-up, the Fable review's finding 6): the kernel charges each take of the class
 /// to the thread its hart runs as it is made (`debug_stat` 347 and 349), and the three threads are the ones watched, so the takes of other
-/// threads and other harts are out of the count by construction, as is the work of no thread (a kernel-owned device's handler, an MSI vector's
-/// notice, the CPU-clock alarm). Every bracket is made four times and each must match; an empty bracket is checked to cost nothing.
+/// threads and other harts are out of the count by construction. Every bracket is made four times and each must match; an empty bracket is checked to cost nothing.
 fn object_calls_take_no_global_lock() -> Outcome {
     const ROUNDS: usize = 4;
     static WATCHERS: AtomicU32 = AtomicU32::new(0);
@@ -3916,8 +3919,7 @@ fn with_spinners<R>(f: &mut dyn FnMut() -> Result<R, Detail>) -> Result<R, Detai
 /// OSP3 (OD276, OD319): a handle is looked up with no lock, and a table's `HT` lock is taken once by a call that changes the table. On one hart (the
 /// counters are the calling hart's): a pure lookup (`object_signals`) takes `HT` **never**; `handle_duplicate` takes it **once** (its insert), and a
 /// `handle_close` once; and none of them takes `AS`. The positive control is the same bracket around the pair, which moves the counter. (The ticket's
-/// words "and no global lock" for the duplicate are for OSP5: the registry's reference count of the object is still behind the object lock, which the
-/// duplicate takes as many times as `lock_takes_are_counted_per_class` counts; OD319.)
+/// words "and no global lock" for the duplicate hold since OSP5; OD319.)
 fn handle_lookups_take_no_lock() -> Outcome {
     let e = event()?;
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
@@ -19323,9 +19325,8 @@ extern "C" fn pg_reads(_arg: usize) -> ! {
 /// OMM1 (owner answer 1, review M3): a pager's death is not run on the tail of other calls, and its waiter does not wait for the memory worker. A thread at
 /// priority 30 waits for a page whose request the pager has read; hogs at priority 20 run on every hart (the memory worker, below them, does not run); the
 /// pager's reader closes its channel's end. The waiter takes the PAGER exception within 100 ms (its 10 ms tick finds the closed end and ends the waits itself),
-/// and a third thread's 1,000 reads made meanwhile move neither (`VMO`, `CHANNEL_READ`) nor (`VMOSTORE`, `CHANNEL_READ`):
-/// no call's end reaps the pager.
-/// The census cells are skipped (with a line) on a kernel whose census is off; the timing is checked always.
+/// while a third thread's 1,000 reads run. That no call's end runs the walk for dead pagers is asserted in the kernel: a debug build panics when
+/// `pager_deaths_unit` runs on any thread but the memory worker.
 fn pager_death_runs_off_the_call_tail() -> Outcome {
     let me = me()?;
     let (pager, ch, v) = pager_vmo()?;
@@ -19367,14 +19368,6 @@ fn pager_death_runs_off_the_call_tail() -> Outcome {
     while PG_HOGS_UP.load(Ordering::SeqCst) < harts as u32 && sys::clock_get() < until {
         nap_ticks(1);
     }
-    let census = census_cell(353, rt::abi::syscall::CHANNEL_READ, 0) != u64::MAX;
-    let cells = || {
-        (
-            census_cell(351, rt::abi::syscall::CHANNEL_READ, lock_class::VMO),
-            census_cell(351, rt::abi::syscall::CHANNEL_READ, lock_class::VMOSTORE),
-        )
-    };
-    let before = cells();
     // the reader of the pager's channel goes: the pager is dead
     let t0 = sys::clock_get();
     sys::handle_close(ch);
@@ -19385,7 +19378,6 @@ fn pager_death_runs_off_the_call_tail() -> Outcome {
     while PG_READS_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
         nap_ticks(1);
     }
-    let after = cells();
     PG_HOG_STOP.store(1, Ordering::SeqCst);
     for h in hogs {
         sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 2000);
@@ -19410,20 +19402,6 @@ fn pager_death_runs_off_the_call_tail() -> Outcome {
         "the pager died: PEER_CLOSED"
     );
     ensure_eq!(PG_READS_DONE.load(Ordering::SeqCst), 1, "the reads ran");
-    if census {
-        ensure_eq!(
-            after.0,
-            before.0,
-            "(VMO, CHANNEL_READ) moved for the unrelated reads: a call's end reaped the pager"
-        );
-        ensure_eq!(
-            after.1,
-            before.1,
-            "(VMOSTORE, CHANNEL_READ) moved: a call's end reaped the pager"
-        );
-    } else {
-        println!("pager_death_runs_off_the_call_tail: census cells skipped, the census is off");
-    }
     // the handler puts plain memory where the dead pager's VMO was, and the reader retries and ends
     let plain = vmo(PG_PAGES)?;
     ensure_eq!(
@@ -37702,8 +37680,8 @@ fn admin_dropped_exception() -> Outcome {
 }
 
 /// OLF4 (acceptance): each administrative call of the ticket, and the closes of exception channels and exception objects, takes **no global lock** on
-/// its path or on the cleanup's and the idle loop's, with `census_noise()` beside them (the least of up to three windows, as
-/// `incidental_work_has_its_own_paths`). Skipped, with a line, on a kernel whose census is off.
+/// its path or on the cleanup's and the idle loop's, with `census_noise()` beside them: each call's census path is entered, and the boot's census check
+/// judges the locks. Skipped, with a line, on a kernel whose census is off.
 fn admin_calls_take_no_global_lock() -> Outcome {
     use rt::abi::syscall as nr;
     if census_cell(353, nr::JOB_CREATE, 0) == u64::MAX {

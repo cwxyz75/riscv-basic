@@ -226,6 +226,11 @@ fn pager_wait_leave(
 /// The memory worker's unit `PAGER_DEATHS` (OMM1, `deferred::queue_pager_deaths`): the walk for the pagers whose request channel lost its reader
 /// (`ksys::pager::pager_deaths_run`), with no `OBJ0`.
 pub(crate) fn pager_deaths_unit() -> bool {
+    // (no call's end pays another's cleanup: the walk is the memory worker's alone, INVARIANTS and the suite's `pager_death_runs_off_the_call_tail`)
+    debug_assert!(
+        crate::deferred::on_memory_worker(),
+        "the walk for dead pagers ran off the memory worker"
+    );
     let Some(mut env) = KernelEnv::new() else {
         return false;
     };

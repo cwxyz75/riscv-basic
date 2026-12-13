@@ -788,7 +788,7 @@ fn ipi_trap(frame: &mut TrapFrame) {
         if frame.sstatus & (1 << 8) == 0 {
             // interrupted user mode (L12b): no big lock when the hart need not switch and no kill or stop was recorded (the
             // kill IPI follows the epoch bump, so it takes the full path, where a killed process dies at the return to user mode)
-            // (and, as for the tick, a heap below its mark is a reason for the lock: these are the safe points of K6, L12 step 1 review finding 8, T150)
+            // (and, as for the tick, a heap below its mark is a reason for the lock: these are the safe points of HP1, L12 step 1 review finding 8, T150)
             if crate::fp::light_save(frame)
                 && !crate::thread::reschedule_fast()
                 && crate::user::user_return_is_quiet()

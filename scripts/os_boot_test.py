@@ -1363,8 +1363,12 @@ def keep_census(text: str, label: str) -> list:
             f.write(f"# boot: {label} shard={SHARD or '-'} harts={os.environ.get('OS_SMP', '1')}\n")
             f.write("\n".join(lines) + "\n")
     problems_found = []
-    if census_on() and "lock_census_counts_by_path: skipped, the census is off" in text:
+    # (the census check is the only judge of which locks a path takes, so a boot may not pass without it: a test that says it was off, or a census
+    # test that passed on a boot that printed no census, fails the boot)
+    if census_on() and "skipped, the census is off" in text:
         problems_found.append("the census is on on the kernel line but the kernel says it is off")
+    if census_on() and not lines and re.search(r"##TEST \w*(?:census|no_global_lock)\w* PASS", text):
+        problems_found.append("the census is on and its tests ran, but the boot printed no census line: nothing was checked")
     if census_on() and lines:
         m = re.fullmatch(r"LOCKCENSUS end lines=(\d+)", lines[-1])
         if not m:
