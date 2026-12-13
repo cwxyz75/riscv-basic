@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: ipc-fast
-blocked_by: [OLF0]
+blocked_by: []
 refs: [IPF0, OD278, DC1, L24, KW1, R4, docs/prompts/sync-scale.md]
 ---
 
