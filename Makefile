@@ -298,13 +298,11 @@ os-models-loom-waits:
 os-models-loom-observers:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --test cow_sync_concurrency --target-dir target/loom
 	# IPF2: a port's block hook racing an arrival, two blocks under one mark, a filing racing a priority change and a refile racing a leave; its
-	# controls (loom): each side of each two-step pair with its fence left out, and the count lowered after the look
+	# controls (loom): the hook's fence left out and the count lowered after the look (the other fences' controls are in `os-models-shuttle-runs-hot`,
+	# for this job's 10 minutes)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test port_hook_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-hook-no-fence was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-hook-no-fence --test port_hook_concurrency --target-dir target/neg-loom -- --exact a_block_racing_an_arrival_wakes_the_waiter
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-hook-late-count was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-hook-late-count --test port_hook_concurrency --target-dir target/neg-loom -- --exact a_block_racing_an_arrival_wakes_the_waiter
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-publish-no-fence was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-publish-no-fence --test port_hook_concurrency --target-dir target/neg-loom -- --exact a_block_racing_an_arrival_wakes_the_waiter
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-register-no-fence was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-register-no-fence --test port_hook_concurrency --target-dir target/neg-loom -- --exact refile::a_filing_racing_a_priority_change_ends_under_the_new_one
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-priority-no-fence was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-priority-no-fence --test port_hook_concurrency --target-dir target/neg-loom -- --exact refile::a_filing_racing_a_priority_change_ends_under_the_new_one
 	# OLF5's ordering (the matched word and the waiter's look with no lock): the look without its acquire fence, and the unlink without its release, must fail
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-latch-no-fence was not caught by hot_concurrency (loom)' cargo test -p kcore --release --features fault-latch-no-fence --test hot_concurrency --target-dir target/neg-loom -- a_waiter_that_reads_itself_unlisted
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-latch-on-relaxed was not caught by hot_concurrency (loom)' cargo test -p kcore --release --features fault-latch-on-relaxed --test hot_concurrency --target-dir target/neg-loom -- a_waiter_that_reads_itself_unlisted
@@ -557,6 +555,10 @@ os-models-shuttle-runs:
 # The second part of the shuttle runs (OF2's CPU clocks onward: the page, VMO and IOMMU models, OF3's port, the hot lists and OSP5's creation, with their controls),
 # split from `os-models-shuttle-runs` on 2026-12-09 (it ran 9 minutes 13 seconds on the pull request gate of #957): the CI job `models (shuttle, runs, hot)`.
 os-models-shuttle-runs-hot:
+	# IPF2's other loom controls (here for the time `os-models-loom-observers` has): the port's side of the hook's pair, and each side of the filing's
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-publish-no-fence was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-publish-no-fence --test port_hook_concurrency --target-dir target/neg-loom -- --exact a_block_racing_an_arrival_wakes_the_waiter
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-register-no-fence was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-register-no-fence --test port_hook_concurrency --target-dir target/neg-loom -- --exact refile::a_filing_racing_a_priority_change_ends_under_the_new_one
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-priority-no-fence was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-priority-no-fence --test port_hook_concurrency --target-dir target/neg-loom -- --exact refile::a_filing_racing_a_priority_change_ends_under_the_new_one
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
