@@ -225,6 +225,24 @@ longer runs that block).
 before). OSP3's shuttle block (`hview_concurrency` and its two controls, about 80 s), unchanged, now runs at the end of `models (loom, waits)`
 (`make os-models-loom-waits`, which ran 323 to 393 s: expected about 450 s).
 
+The 4 GiB kernel-only boot passed the harness's 300 s again on the ipc-fast epic's gate (run 49120817534, 2026-12-13): 559 tests done, the
+progress lines steady, no failure. The guest had not got slower: one boot each of `main` and the epic (`OS_PROFILE`, one machine) gave 144.8 s
+and 145.6 s of guest time over the 581 tests both have, and 6.3 s over the epic's 13 new tests. The boot had no room left: its suite guest
+time was 164 to 175 s on a fast runner and 264 to 267 s on a slow one, on `main` (49069244398, 49061779910) as on the epic (49115340300,
+49118886182), and the slow ones passed at 284 and 287 s. Five more of the slowest tests now run in the second half (`OS_KPART=threads`,
+`BIG_SECOND_HALF` in the harness and the suite), after the image fetch three of them launch children from:
+`the_process_backstop_is_exact_with_stock_on_other_harts`, `cost_does_not_grow_with_the_number_of_objects`,
+`many_processes_and_the_calls_that_once_locked_every_space`, `channel_call_takes_two_sections` and
+`fenced_writers_wake_at_the_walks_end_on_four_harts` (45 s of guest time on a fast runner, 74 s in the red run). All still run at 4 GiB and four
+harts with the same checks. On one machine the first half went from 164 to 128 s of boot and the second is 63 s; `kernel (ktest 4 GiB,
+threads)` ran 257 to 365 s before, so about 440 s at most is expected. No job was added.
+
+The same day three models jobs were at or near their 10 minutes (run 49120817534: `models (objects, slots)` 581 s, `models (loom, waits)` 544 s,
+`models (loom, observers)` 533 s). Commands moved, unchanged, so `make os-models` is the same set: the VMO store's families and the work queue
+(`famtab_concurrency`, `workq` and their controls, about 100 s) from `os-models-objects-slots` to `os-models-machine`; `fence_model` and its two
+controls (about 80 s) from `os-models-loom-waits` to `os-models-objects-inflight`; the port hook's loom run and its two controls (about 60 s)
+from `os-models-loom-observers` to `os-models-objects-ptab`. The three jobs that received them ran 311 to 410 s before.
+
 **The one exception: the tool-build job** (2026-11-26). CI's QEMU is built from its release tarball and cached (`TEST-TOOLS.md`,
 "CI's QEMU"), because the distribution's QEMU is too old for the IOMMU. The `qemu` job of `ci.yml` looks the cache entry up and, only
 when it is missing, builds it before the boots start. Its timeout is 20 minutes, not 7: a cold build does not fit the gate's budget,

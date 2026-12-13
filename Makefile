@@ -292,10 +292,6 @@ os-models-loom-waits:
 	# from threads, the node freed as soon as its result is seen)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_waitlist --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test waitlist --target-dir target/loom
-	# OMM2: a walk's fence sleepers in the fenced VMO's family (`fence_model`: the join, the walk's last section and end, a kill, a second walker)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test fence_model --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-collect-before-bump was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-collect-before-bump --test fence_model --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-cmdq-head-first was not caught by cmdq_seen (loom)' cargo test -p iommucore --release --features fault-cmdq-head-first --test cmdq_seen --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fault-store-any-state was not caught by iodomain_cells (loom)' cargo test -p kcore --release --features fault-fault-store-any-state --test iodomain_cells --target-dir target/neg-loom
 	# (from `os-models-shuttle-runs` on 2026-12-12, and from `os-models-loom-observers` on 2026-12-13: that job was cancelled at its 10 minutes; TESTING.md, Budgets)
@@ -307,12 +303,6 @@ os-models-loom-waits:
 # `models (loom, observers)`: the observer lists (2.6 to 3.5 minutes on CI alone), the hot creation and copy-on-write sync (about 4.5 minutes)
 os-models-loom-observers:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --test cow_sync_concurrency --target-dir target/loom
-	# IPF2: a port's block hook racing an arrival, two blocks under one mark, a filing racing a priority change and a refile racing a leave; its
-	# controls (loom): the hook's fence left out and the count lowered after the look (the other fences' controls are in `os-models-shuttle-runs-hot`,
-	# for this job's 10 minutes)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test port_hook_concurrency --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-hook-no-fence was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-hook-no-fence --test port_hook_concurrency --target-dir target/neg-loom -- --exact a_block_racing_an_arrival_wakes_the_waiter
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-hook-late-count was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-hook-late-count --test port_hook_concurrency --target-dir target/neg-loom -- --exact a_block_racing_an_arrival_wakes_the_waiter
 	# OLF5's ordering (the matched word and the waiter's look with no lock): the look without its acquire fence, and the unlink without its release, must fail
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-latch-no-fence was not caught by hot_concurrency (loom)' cargo test -p kcore --release --features fault-latch-no-fence --test hot_concurrency --target-dir target/neg-loom -- a_waiter_that_reads_itself_unlisted
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-latch-on-relaxed was not caught by hot_concurrency (loom)' cargo test -p kcore --release --features fault-latch-on-relaxed --test hot_concurrency --target-dir target/neg-loom -- a_waiter_that_reads_itself_unlisted
@@ -334,15 +324,6 @@ os-models-objects-slots:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-reuse-no-epoch was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-reuse-no-epoch --test slot_pool_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-list-unlocked was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-list-unlocked --test slot_pool_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-drain-unlocked was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-drain-unlocked --test slot_pool_concurrency --target-dir target/neg-loom
-	# MLK3 (OD347): the VMO store's table of families (a lookup against the family's death and the last unpin, the queues' flag), and its two negative controls (the last unpin frees the cell at once, a push that looks at the flag and sets it in two steps)
-	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test famtab_concurrency --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-free-early was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-free-early --test famtab_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-queue-no-flag was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-queue-no-flag --test famtab_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-hint-order was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-hint-order --test famtab_concurrency --target-dir target/neg-loom
-	# ODV1: the lock-free work queue and its completion list (a queue racing a worker's take, a queue made from inside a run, a node untouched after its owner may leave), and the helpable-help and pending-set models; negative controls: an item made idle after its run, no once-only guard, a help that runs a unit it did not take
-	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test workq --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-workq-idle-after-run was not caught by workq' cargo test -p klock --release --features fault-workq-idle-after-run --test workq --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-workq-no-guard was not caught by workq' cargo test -p klock --release --features fault-workq-no-guard --test workq --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test deferred_model --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-help-try-running was not caught by deferred_model' cargo test -p kcore --release --features fault-help-try-running --test deferred_model --target-dir target/neg-loom
 	# (moved from `os-models-futex-requeue` on 2026-12-12: that job ran 549 s; TESTING.md, Budgets)
@@ -367,6 +348,13 @@ os-models-objects-ptab:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_hook_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'a wake under the run-queue lock was not caught by port_hook_concurrency' env IPF2_WAKE_UNDER_RQ=1 cargo test -p kcore --release --test port_hook_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-refile-unchecked was not caught by port_hook_concurrency' cargo test -p kcore --release --features fault-port-refile-unchecked --test port_hook_concurrency --target-dir target/neg-shuttle
+	# (from `os-models-loom-observers`, 2026-12-13: that job ran 533 s; TESTING.md, Budgets)
+	# IPF2: a port's block hook racing an arrival, two blocks under one mark, a filing racing a priority change and a refile racing a leave; its
+	# controls (loom): the hook's fence left out and the count lowered after the look (the other fences' controls are in `os-models-shuttle-runs-hot`,
+	# for `models (loom, observers)`'s 10 minutes)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test port_hook_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-hook-no-fence was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-hook-no-fence --test port_hook_concurrency --target-dir target/neg-loom -- --exact a_block_racing_an_arrival_wakes_the_waiter
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-port-hook-late-count was not caught by port_hook_concurrency (loom)' cargo test -p kcore --release --features fault-port-hook-late-count --test port_hook_concurrency --target-dir target/neg-loom -- --exact a_block_racing_an_arrival_wakes_the_waiter
 
 os-models-objects-inflight:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test inflight_concurrency --target-dir target/loom
@@ -387,6 +375,11 @@ os-models-objects-inflight:
 	# refused attach that does not close the new handle (a destroy or a revoke between the two steps leaves the object and its charge): this job had the headroom (252 s, PR #996)
 	@scripts/neg_control.sh 'fault-attach-no-live-check was not caught by iodomain_calls' cargo test -p ksys --features fault-attach-no-live-check --test iodomain_calls --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-grant-keeps-handle was not caught by iodomain_calls' cargo test -p ksys --features fault-grant-keeps-handle --test iodomain_calls --target-dir target/neg-collect -- between_a_grants_object
+	# (from `os-models-loom-waits`, 2026-12-13: that job ran 544 s; TESTING.md, Budgets)
+	# OMM2: a walk's fence sleepers in the fenced VMO's family (`fence_model`: the join, the walk's last section and end, a kill, a second walker)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test fence_model --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-collect-before-bump was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-collect-before-bump --test fence_model --target-dir target/neg-loom
 
 # LGS1 (OD340): the job ledger's counters and per-hart stock, a CI job of its own (`models (ledger)`: every other models job is near its 10
 # minutes). The model against today's ledger runs with the host tests; here its two host controls (a refusal that does not drain, a report that forgets the stock); the
@@ -433,6 +426,16 @@ os-models-machine:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-machine-note-gives-up was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-machine-note-gives-up --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-drain-unmarked was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-drain-unmarked --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swapmap-sub-then-empty was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swapmap-sub-then-empty --test swapmap_concurrency --target-dir target/neg-shuttle
+	# (from `os-models-objects-slots`, 2026-12-13: that job ran 581 s; TESTING.md, Budgets)
+	# MLK3 (OD347): the VMO store's table of families (a lookup against the family's death and the last unpin, the queues' flag), and its two negative controls (the last unpin frees the cell at once, a push that looks at the flag and sets it in two steps)
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test famtab_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-free-early was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-free-early --test famtab_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-queue-no-flag was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-queue-no-flag --test famtab_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-hint-order was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-hint-order --test famtab_concurrency --target-dir target/neg-loom
+	# ODV1: the lock-free work queue and its completion list (a queue racing a worker's take, a queue made from inside a run, a node untouched after its owner may leave), and the helpable-help and pending-set models; negative controls: an item made idle after its run, no once-only guard, a help that runs a unit it did not take
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test workq --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-workq-idle-after-run was not caught by workq' cargo test -p klock --release --features fault-workq-idle-after-run --test workq --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-workq-no-guard was not caught by workq' cargo test -p klock --release --features fault-workq-no-guard --test workq --target-dir target/neg-loom
 
 # `os-models-shuttle` is two CI jobs since 2026-12-07 (`models (shuttle, controls)`: os-models-shuttle-controls; `models (shuttle, runs)`:
 # os-models-shuttle-runs): one job ran 7.5 to 8.5 minutes and met its 10 on slow runners (epic gate 47882776391). The controls job grew with TTB2 and met its 10
@@ -691,7 +694,7 @@ os-ktest-big: os-user
 	cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig
 	OS_KPART=rest OS_RAM=4G OS_KFAST=1 OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=300 python3 scripts/os_boot_test.py $(OS_KBIG_ELF)
 
-# The other half of the 4 GiB boot (it outgrew 300 s as one): the one test that makes 33,000 threads, alone, after the kernel's own tests. A separate CI job.
+# The other half of the 4 GiB boot (it outgrew 300 s as one): the test that makes 33,000 threads and five more of the slowest (`BIG_SECOND_HALF` in the harness and the suite), after the kernel's own tests. A separate CI job.
 os-ktest-big-threads: os-user
 	cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig
 	OS_KPART=threads OS_RAM=4G OS_KFAST=1 OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=300 python3 scripts/os_boot_test.py $(OS_KBIG_ELF)
