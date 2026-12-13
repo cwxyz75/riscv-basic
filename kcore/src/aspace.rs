@@ -7361,10 +7361,14 @@ impl Vmos {
         // to make it) and those of the VMOs below it, in every address space. Nothing else can hold such a translation when the VMO has a
         // single holder and no children.
         // (a page nobody had, in a VMO that inherits nothing, can have no translation of an older version: only what is below it can)
+        // (a copy of another node's page in a VMO that is mapped, whatever the holders: the writer's own mapping may show it, and until that is flushed
+        // the invalidation is pending, so that no merge frees the node's frame under it, TLB2)
         let stale_possible = if hit.is_none() && !inherits && !vmo.had_parent {
             !vmo.children.is_empty()
         } else {
-            vmo.refs > 1 || !vmo.children.is_empty()
+            (copy_from.is_some() && !vmo.maps.is_empty())
+                || vmo.refs > 1
+                || !vmo.children.is_empty()
         };
         // (OD285 (3): a logger that cannot remember this family is refused before anything is taken, as for no room in the log)
         if stale_possible && self.copy_state & OWE_REFUSED != 0 {

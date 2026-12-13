@@ -172,6 +172,49 @@ fn the_frames_a_merge_kept_go_back_in_slices() {
     vmos.release(&mut mm, &mut jobs, src).unwrap();
 }
 
+/// A copy-on-write fault of a VMO nothing else holds (its handle closed, one region, no child) is logged all the same: until the writer has flushed,
+/// its harts may cache the node's frame, and a merge must not free it (TLB2).
+#[test]
+fn a_sole_holders_copy_keeps_a_merge_from_freeing_the_frame_it_replaced() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 300),
+        mem: FakeMem::default(),
+    };
+    let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
+    let src = vmos.create(&mut jobs, 4);
+    vmos.write(&mut mm, &mut jobs, src, 0, &[1]).unwrap();
+    vmos.reserve_n(2).unwrap();
+    let child = vmos
+        .child_prepare_as(&mut jobs, src, 0, 4, JobId::ROOT, ChildMode::Snapshot, true)
+        .unwrap();
+    vmos.child_attach(&mut jobs, child, src, 0, 4, ChildMode::Snapshot);
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    a.map_region(&mut vmos, BASE, 4, child, 0, rw()).unwrap();
+    vmos.release(&mut mm, &mut jobs, child).unwrap();
+    a.handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read)
+        .unwrap();
+    let shared = a.table().translate(&mm, BASE).unwrap().pfn;
+    a.handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, BASE, Access::Write)
+        .unwrap();
+    assert_eq!(
+        a.take_replaced(),
+        1,
+        "a translation went, and is owed a flush"
+    );
+    assert!(vmos.copy_log_len() > 0, "the writer has a sync to make");
+    // the other child of the hidden node goes: a merge
+    vmos.release(&mut mm, &mut jobs, src).unwrap();
+    assert_eq!(mm.db.refs(shared), Some(1), "kept until the writer's sync");
+    let mut walk = vmos.copy_sync_begin(0).unwrap();
+    while let Some(v) = walk.next_visit(&vmos) {
+        let (first, count) = v.span();
+        a.unmap_vmo_pages(&mut mm, v.node, first, count);
+    }
+    assert!(!vmos.copy_sync_end(&mut mm));
+    assert_eq!(mm.db.refs(shared), None);
+    a.unmap_region(&mut mm, &mut vmos, &mut jobs, BASE).unwrap();
+}
+
 #[test]
 fn every_frame_of_a_user_mapping_is_named_and_no_table_and_no_kernel_half() {
     let mut mm = Mm {
