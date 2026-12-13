@@ -2709,7 +2709,7 @@ pub fn channel_peek(
             c,
             txid,
             (max_bytes, max_handles),
-            (table.room(), reg.shared().lent(me)),
+            (table.room(), &|| reg.shared().lent_wanted(me)),
         )
         .map_err(read_error)?;
         let m = c.queue.get(i).ok_or(ReadError::Status(Status::BadState))?;

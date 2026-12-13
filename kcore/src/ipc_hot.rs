@@ -372,7 +372,7 @@ fn read_take(
         let KObj::Channel(c) = o else {
             return Err(Status::WrongType.into());
         };
-        let i = read_pick(c, txid, max, (room, shared.lent(me)))?;
+        let i = read_pick(c, txid, max, (room, &|| shared.lent_wanted(me)))?;
         let peer = c.peer;
         let m = c.queue.get_mut(i).ok_or(Status::BadState)?;
         Ok(hold(me, peer, m))
@@ -386,7 +386,7 @@ pub(crate) fn read_pick(
     c: &Channel,
     txid: Option<u32>,
     (max_bytes, max_handles): (usize, usize),
-    (room, lent): (usize, u32),
+    (room, lent): (usize, &dyn Fn() -> bool),
 ) -> Result<usize, HotError> {
     // (the serial a call's entry kept, read under the same lock: OSP4)
     let serial = txid.and_then(|t| crate::observe::call_serial_in(Some(&c.calls), t));
@@ -405,8 +405,9 @@ pub(crate) fn read_pick(
             }
             None => c.queue.iter().any(|m| m.is_held()),
         };
-        let out = lent != 0 && !cfg!(feature = "fault-lent-peer-closed");
-        return Err(if c.peer_closed && !out && !held() {
+        // (a read by number whose reply is queued looks only at that message, as above: a lent one is no longer noted by the call's entry)
+        let out = || serial.is_none() && !cfg!(feature = "fault-lent-peer-closed") && lent();
+        return Err(if c.peer_closed && !held() && !out() {
             Status::PeerClosed
         } else {
             Status::ShouldWait
@@ -871,7 +872,7 @@ fn once_take(
             ms,
             (me, peer),
             ask,
-            (room, have_table, cx.shared.lent(me)),
+            (room, have_table, &|| cx.shared.lent_wanted(me)),
             read,
         );
         let changed = read.live;
@@ -895,7 +896,7 @@ fn once_pick(
     ms: &mut crate::object::Slot<KObj>,
     (me, peer): (ObjId, Option<ObjId>),
     ask: &OnceAsk,
-    (room, have_table, lent): (usize, bool, u32),
+    (room, have_table, lent): (usize, bool, &dyn Fn() -> bool),
     read: &mut OnceRead,
 ) -> Result<(), HotError> {
     let job = ms.job();
@@ -1019,7 +1020,7 @@ impl OnceRead {
     /// which the caller of this makes now.
     pub fn done(
         &mut self,
-        v: &View<'_, KObj>,
+        v: &mut View<'_, KObj>,
         table: Option<&mut HandleTable>,
         jobs: &mut dyn JobsAt,
     ) -> Received {
@@ -1030,7 +1031,9 @@ impl OnceRead {
                 t.publish(h);
             }
         }
-        v.shared().unlend(self.me);
+        if v.shared().unlend(self.me) {
+            end_of_stream(v, (self.me, self.peer));
+        }
         v.shared().meter_sub(self.cost);
         if let Some(j) = self.job {
             jobs.at(|jl| {
@@ -1069,7 +1072,8 @@ impl OnceRead {
         let _ = v.with_pair_settled(me, self.peer, |cx, ms, _| {
             let back = once_put_back(cx.shared, ms, &mut msg);
             if back {
-                cx.shared.unlend(me);
+                // (the put back asserts READABLE: a reader turned away is told by it)
+                let _ = cx.shared.unlend(me);
             }
             Settled {
                 out: (),
@@ -1086,6 +1090,21 @@ impl OnceRead {
             jobs.at(|jl| jl.release(j));
         }
     }
+}
+
+/// The last message out of a closed peer's end was read, after a read was told SHOULD_WAIT for it: PEER_CLOSED is asserted again, so that the end's
+/// waiters and EDGE bindings look once more and are told the stream ended. A frame of its own (KT13).
+#[inline(never)]
+fn end_of_stream(v: &mut View<'_, KObj>, (me, peer): (ObjId, Option<ObjId>)) {
+    let _ = v.with_pair_settled(me, peer, |_, ms, _| {
+        let closed = matches!(ms.obj.as_ref(), Some(KObj::Channel(c)) if c.peer_closed);
+        Settled {
+            out: (),
+            changed: closed,
+            asserted: if closed { abi::signals::PEER_CLOSED } else { 0 },
+            arrived: None,
+        }
+    });
 }
 
 /// The message back in its queue at its place, if its end is there (it stays in `msg` else). Its place was kept (every push leaves room for the lent,

@@ -890,8 +890,8 @@ fn once_finish(
 fn once_done(cx: &Ctx, ans: &mut Answer, read: &mut hot::OnceRead) -> kcore::ipc::Received {
     let mut table = (!read.handles().is_empty()).then(|| cx.ht.lock());
     let _pin = klock::kdomain::pin();
-    let v = View::new(cx.shared, cx.timers, ans);
-    read.done(&v, table.as_deref_mut(), &mut kmem::lazy_jobs())
+    let mut v = View::new(cx.shared, cx.timers, ans);
+    read.done(&mut v, table.as_deref_mut(), &mut kmem::lazy_jobs())
 }
 
 /// A message taken whole put back (`OnceRead::restore`), under `HT` if it has handles. A frame of its own (KT13).

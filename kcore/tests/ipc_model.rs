@@ -1574,7 +1574,7 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                                 false
                             } else {
                                 taken += 1;
-                                let rx = read.done(&v, Some(&mut t), &mut jobs);
+                                let rx = read.done(&mut v, Some(&mut t), &mut jobs);
                                 assert_eq!(rx.lent.is_some(), call, "{ctx}: the caller");
                                 assert_eq!(rx.handles.len(), usize::from(with), "{ctx}");
                                 for h in rx.handles {

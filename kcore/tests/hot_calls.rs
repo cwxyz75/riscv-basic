@@ -497,6 +497,60 @@ fn a_message_out_with_a_one_section_read_is_not_the_end_of_the_stream() {
     reg.cx().obs_audit().unwrap();
 }
 
+/// IPF1 (review L1): a reader turned away for a lent message is told of the end of the stream when that read succeeds: an EDGE binding of
+/// PEER_CLOSED fires again.
+#[test]
+fn a_reader_turned_away_is_told_the_stream_ended_when_the_copy_succeeds() {
+    let (mut reg, mut t, mut jobs) = world();
+    reg.cx().obs_enable().unwrap();
+    let (a, b) =
+        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let port = port_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    port_bind_flags_in(
+        &mut reg.cx(),
+        &t,
+        port,
+        b,
+        u64::from(abi::signals::READABLE | abi::signals::PEER_CLOSED),
+        1,
+        abi::port_flags::EDGE,
+        &mut jobs,
+    )
+    .unwrap();
+    let mut ans = Answer::new();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[], &mut jobs, None).unwrap();
+    }
+    t.close(&mut reg.cx(), a).unwrap();
+    let mut read = hot::OnceRead::new();
+    once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut read).unwrap();
+    // (the packets of the write and the close are taken: the binding is quiet)
+    while port_poll_in(&mut reg.cx(), &t, port, &mut jobs)
+        .unwrap()
+        .is_some()
+    {}
+    let mut second = hot::OnceRead::new();
+    assert_eq!(
+        once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut second),
+        Err(HotError::Status(Status::ShouldWait))
+    );
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        read.done(&mut v, None, &mut jobs);
+    }
+    assert!(
+        port_poll_in(&mut reg.cx(), &t, port, &mut jobs)
+            .unwrap()
+            .is_some(),
+        "the binding did not fire again for the end of the stream"
+    );
+    assert_eq!(
+        channel_read_in(&mut reg.cx(), &mut t, b, 64, 0, &mut jobs).err(),
+        Some(ReadError::Status(Status::PeerClosed))
+    );
+}
+
 /// IPF1: the place of a message out with a one-section read is kept. A queue at its capacity refuses a hot write meanwhile (the full path makes room
 /// for both), and the put back allocates nothing and loses nothing, in order. Mutation: `fault-lent-no-room` fails the hot write's assert.
 #[test]

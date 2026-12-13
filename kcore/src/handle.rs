@@ -1008,6 +1008,14 @@ mod tests {
         assert_eq!((t.len(), t.get(gone)), (2, Err(Status::BadHandle)));
         let next = t.insert(&mut reg, obj, Rights::EVENT).unwrap();
         assert_ne!(next, gone, "the value is spent");
+        // (a clone does not copy a hidden handle, and its value is spent there; a drain gives its reference back)
+        let held = t.insert_hidden(&mut reg, obj, Rights::EVENT).unwrap();
+        let plan = t.clone_plan(None).unwrap();
+        assert_eq!(plan.copied(), 3);
+        let mut dst = HandleTable::new(64);
+        dst.install_clone(&mut reg, plan, |_| Ok(())).unwrap();
+        assert_eq!(dst.get(held), Err(Status::BadHandle));
+        dst.drain(&mut reg);
         t.drain(&mut reg);
     }
 }

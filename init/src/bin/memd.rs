@@ -615,6 +615,8 @@ impl Service for Memd {
     }
 
     fn tick(&mut self) {
+        // (`evaluate` may kill a job: the last request's client has its answer first)
+        self.core.flush();
         // (a timer that fell due; the level's changes arrive as events)
         self.evaluate();
     }

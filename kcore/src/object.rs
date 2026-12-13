@@ -502,7 +502,9 @@ impl Default for Aux {
 /// `Aux::lent`: the count's bits, the `carries` bit, and the generation's above them.
 const LENT_BITS: u32 = 24;
 const LENT_CARRIES: u64 = 1 << (LENT_BITS - 1);
-const LENT_COUNT: u64 = LENT_CARRIES - 1;
+/// A read was told SHOULD_WAIT on a closed peer's end only because of the lent ([`Shared::lent_wanted`]).
+const LENT_WANTED: u64 = 1 << (LENT_BITS - 2);
+const LENT_COUNT: u64 = LENT_WANTED - 1;
 const LENT_GEN: u64 = (1 << (64 - LENT_BITS)) - 1;
 
 /// Which of a cell's links ([`Aux`]).
@@ -1322,22 +1324,48 @@ impl<T: Object> Shared<T> {
         self.lent_update(id, |w| w.wrapping_add(1));
     }
 
-    /// A read with one of `id`'s messages ended: nothing for an end that is gone and whose slot another object lent from since.
-    pub fn unlend(&self, id: ObjId) {
+    /// Whether a message of `id`'s queue is out with a read, noting that a read of the end is about to be told SHOULD_WAIT for it: the last read that
+    /// ends then tells the end's waiters again ([`Shared::unlend`]). One step with that read's lowering of the count. The end's lock held.
+    pub fn lent_wanted(&self, id: ObjId) -> bool {
         aux_do(&*self.cells, id.index, |a| {
             let mut w = a.lent.load(crate::sync::Ordering::Acquire);
             while w >> LENT_BITS == id.gen & LENT_GEN && w & LENT_COUNT != 0 {
                 match a.lent.compare_exchange(
                     w,
-                    w.wrapping_sub(1),
+                    w | LENT_WANTED,
                     crate::sync::Ordering::AcqRel,
                     crate::sync::Ordering::Acquire,
                 ) {
-                    Ok(_) => return,
+                    Ok(_) => return true,
                     Err(now) => w = now,
                 }
             }
-        });
+            false
+        })
+        .unwrap_or(false)
+    }
+
+    /// A read with one of `id`'s messages ended: nothing for an end that is gone and whose slot another object lent from since. True when it was the
+    /// last one and a read was turned away meanwhile ([`Shared::lent_wanted`]): the caller settles the end.
+    pub fn unlend(&self, id: ObjId) -> bool {
+        aux_do(&*self.cells, id.index, |a| {
+            let mut w = a.lent.load(crate::sync::Ordering::Acquire);
+            while w >> LENT_BITS == id.gen & LENT_GEN && w & LENT_COUNT != 0 {
+                let last = w & LENT_COUNT == 1;
+                let next = w.wrapping_sub(1) & if last { !LENT_WANTED } else { u64::MAX };
+                match a.lent.compare_exchange(
+                    w,
+                    next,
+                    crate::sync::Ordering::AcqRel,
+                    crate::sync::Ordering::Acquire,
+                ) {
+                    Ok(_) => return last && w & LENT_WANTED != 0,
+                    Err(now) => w = now,
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
     }
 
     /// Object `id`'s references in queued messages (OSP6; 0 for a slot not made).
