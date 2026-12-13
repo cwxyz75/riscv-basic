@@ -1472,13 +1472,17 @@ impl Noted {
     }
 }
 
-/// The looks a store keeps under way: a list that grows with the calls that are making a check, and holds nothing when none is (OD292).
+/// What a store keeps that few families ever need, in one box so that the store's record holds one word (KT13): the stranger looks under way, a list
+/// that grows with the calls that are making a check (OD292), and the frames merges hold back. Nothing is held when both are empty.
 #[derive(Debug, Default)]
 pub struct StrangerLooks {
     clock: u64,
     /// **For the model tests only**: a negative control that starts every look over at any mapping made, as OD291 did.
     restart_on_change: bool,
     looks: alloc::vec::Vec<StrangerLook>,
+    /// Frames a merge dropped while a copy invalidation was pending and a mapping still named them (TLB2): the store's until no copy walk is pending
+    /// (`copy_sync_end`), counted in `Vmos::detached`, charged to nobody (the merge gave the charge back).
+    merged_held: alloc::vec::Vec<Pfn>,
 }
 
 impl StrangerLooks {
@@ -2400,7 +2404,7 @@ impl Vmos {
         if self
             .stranger_looks
             .as_ref()
-            .is_some_and(|l| l.looks.is_empty() && !l.restart_on_change)
+            .is_some_and(|l| l.looks.is_empty() && l.merged_held.is_empty() && !l.restart_on_change)
         {
             self.stranger_looks = None;
         }
@@ -5024,7 +5028,8 @@ impl Vmos {
     }
 
     /// One page `pg` of `try_merge`: the entry moves to child `c` (at `pg - off_c`) when the child can see it and has nothing there itself, or
-    /// is freed; then it leaves node `p`'s index. `false`: a move could not have its bookkeeping (nothing changed for this page; stop).
+    /// is freed; then it leaves node `p`'s index. `false`: a move, or the room to hold a frame
+    /// back (`merged_held_room`), could not have its bookkeeping (nothing changed for this page; stop).
     #[inline(never)]
     fn merge_page<M: PhysMem>(
         &mut self,
@@ -5037,29 +5042,8 @@ impl Vmos {
     ) -> bool {
         let q = pg.checked_sub(off_c).filter(|&q| q < c_inherit);
         let mut transferred = false;
-        // (T349, TLB2: a frame that would go back while a mapping still names it, a copy of the page whose invalidation is pending, stays the node's: the
-        // mapping would be all it had, and the walk that takes the mapping away would free it before its shootdown. The merge stops; the node goes with
-        // its child)
-        if let Entry::Frame(pfn) = entry {
-            let dropped = q.is_none_or(|q| {
-                self.vmo(c)
-                    .is_some_and(|cv| cv.committed.entry(q) != Entry::None)
-            });
-            if dropped && self.copies_pending() && mm.db.refs(pfn).is_some_and(|n| n > 1) {
-                return false;
-            }
-        }
-        // (a frame the child cannot see goes back; the charge stays where it was: nobody was charged for the hidden node's pages but their owners. A swap slot
-        // that goes the same way goes back to its area (T324))
-        let drop_frame = |mm: &mut Mm<M>, jobs: &mut dyn JobsAt| match entry {
-            Entry::Frame(pfn) => {
-                mm.db.dec(pfn).ok();
-            }
-            // (T324: the slot of a page nobody sees any more goes back to its area)
-            Entry::Swap(slot) => {
-                jobs.machine().swap().free(slot);
-            }
-            _ => {}
+        let Some(hold) = self.merge_holds_back(mm, c, q, entry) else {
+            return false;
         };
         match q {
             Some(q) => {
@@ -5068,7 +5052,7 @@ impl Vmos {
                 };
                 if cvm.committed.entry(q) != Entry::None {
                     // (shadowed by the child's own page or hole)
-                    drop_frame(mm, jobs);
+                    self.merge_drop(mm, jobs, entry, hold);
                 } else {
                     let moved = match entry {
                         Entry::Frame(_) | Entry::Swap(_) => cvm.put_entry(jobs, q, entry),
@@ -5087,7 +5071,7 @@ impl Vmos {
                     }
                 }
             }
-            None => drop_frame(mm, jobs),
+            None => self.merge_drop(mm, jobs, entry, hold),
         }
         if let Some(pvm) = Self::vmo_in(&mut self.slots, p) {
             pvm.clear_page(jobs, pg);
@@ -5101,6 +5085,66 @@ impl Vmos {
             }
         }
         true
+    }
+
+    /// Whether the frame a merge is about to drop (child `c` has its own at `q`, or cannot see the page) is to be held back (T349, TLB2): a mapping
+    /// still names it and the invalidation of a copy is pending, so freed now it would be the mapping's alone, and the walk that takes the mapping
+    /// away would free it before its shootdown. The room is made here, before anything changes; `None`: there is none.
+    #[inline(never)]
+    fn merge_holds_back<M: PhysMem>(
+        &mut self,
+        mm: &Mm<M>,
+        c: u64,
+        q: Option<u64>,
+        entry: Entry,
+    ) -> Option<bool> {
+        let Entry::Frame(pfn) = entry else {
+            return Some(false);
+        };
+        let dropped = q.is_none_or(|q| {
+            self.vmo(c)
+                .is_some_and(|cv| cv.committed.entry(q) != Entry::None)
+        });
+        let hold = dropped && self.copies_pending() && mm.db.refs(pfn).is_some_and(|n| n > 1);
+        (!hold || self.merged_held_room()).then_some(hold)
+    }
+
+    /// What a merge drops: a frame the child cannot see goes back, or is held (`hold`: no page's any more and still this store's, counted as a
+    /// detached frame); the charge stays where it was (nobody was charged for the hidden node's pages but their owners). A swap slot that goes the
+    /// same way goes back to its area (T324).
+    #[inline(never)]
+    fn merge_drop<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        entry: Entry,
+        hold: bool,
+    ) {
+        match entry {
+            Entry::Frame(pfn) if hold => {
+                if let Some(l) = self.stranger_looks.as_mut() {
+                    l.merged_held.push(pfn);
+                    self.detached = self.detached.saturating_add(1);
+                }
+            }
+            Entry::Frame(pfn) => {
+                mm.db.dec(pfn).ok();
+            }
+            Entry::Swap(slot) => {
+                jobs.machine().swap().free(slot);
+            }
+            _ => {}
+        }
+    }
+
+    /// Room for one more frame in `merged_held`; `false` when the heap has none.
+    fn merged_held_room(&mut self) -> bool {
+        if self.stranger_looks.is_none() {
+            self.stranger_looks = StrangerLooks::made();
+        }
+        self.stranger_looks
+            .as_mut()
+            .is_some_and(|l| l.merged_held.try_reserve(1).is_ok())
     }
 
     /// The end of `try_merge`: the child takes the node's place under the node's parent, and the node goes (a frame of its own: KT13).
@@ -5360,10 +5404,20 @@ impl Vmos {
     }
 
     /// The end of a walk `copy_sync_begin` began, its last visit done (`WalkEnd::Copy`'s last section): the family is no longer being synced by it.
-    pub fn copy_sync_end(&mut self) {
+    /// With no copy pending any more, what the merges kept for one (`merged_held`) goes back: every mapping of an old page has been replaced and shot
+    /// down, but for a dying space's, whose teardown drops the last reference.
+    pub fn copy_sync_end<M: PhysMem>(&mut self, mm: &mut Mm<M>) {
         debug_assert!(self.syncing() > 0, "a copy walk ends that began");
         if self.syncing() > 0 {
             self.copy_state = self.copy_state.saturating_sub(1 << SYNCING_SHIFT);
+        }
+        if !self.copies_pending() {
+            if let Some(l) = self.stranger_looks.as_mut() {
+                let held = core::mem::take(&mut l.merged_held);
+                self.detached = self.detached.saturating_sub(held.len() as u64);
+                self.range_free(mm, &held);
+                self.drop_looks_if_empty();
+            }
         }
     }
 

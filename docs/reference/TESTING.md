@@ -214,10 +214,12 @@ as they are: `kernel (ktest release)` (498), `models (host, controls)` (496), `m
 latency)` (474), `kernel (counts)` and `kernel (abi)` (464). The shell test has its own 20 minutes (682).
 
 `models (shuttle, runs)` met its 10 minutes again on IPF3's pull request gate (run 49098687238: 10 m 0 s, its make step 581 s; 2026-12-13): IPF2 had
-added the port hook's shuttle checks and their controls. That block (six commands, about 150 s), unchanged and in its order, now runs at the end of
-`models (futex, requeue)` (`make os-models-futex-requeue`), which ran 319 to 333 s: expected about 480 s, and `models (shuttle, runs)` about 390 s (384 s
-on PR 1047's first run). `models (objects, process table)` was tried first and left the block no room (551 s: its own loom runs took longer than on the
-IPF3 run). Nothing dropped, no job added or renamed; `make os-models` is the union as before (`make os-models-shuttle` alone no longer runs that block).
+added the port hook's shuttle checks and their controls. That block (six commands, about 180 s), unchanged, is now in two jobs: its three shuttle
+commands at the end of `models (objects, process table)` (`make os-models-objects-ptab`, which ran 247 to 281 s without them: expected about 400 s) and
+its three host controls at the end of `models (futex, requeue)` (`make os-models-futex-requeue`, 319 to 390 s: expected about 420 s);
+`models (shuttle, runs)` without it ran 384 and 475 s on PR 1047. Each took the whole block first and was left too near the limit (551 s and 555 s: the
+runners vary by a third and more). Nothing dropped, no job added or renamed; `make os-models` is the union as before (`make os-models-shuttle` alone no
+longer runs that block).
 
 **The one exception: the tool-build job** (2026-11-26). CI's QEMU is built from its release tarball and cached (`TEST-TOOLS.md`,
 "CI's QEMU"), because the distribution's QEMU is too old for the IOMMU. The `qemu` job of `ci.yml` looks the cache entry up and, only

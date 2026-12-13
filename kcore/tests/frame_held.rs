@@ -82,8 +82,9 @@ fn a_frame_its_vmo_let_go_of_is_held_by_the_mappings_that_remain() {
     mm.db.unpin(frames[0]).unwrap();
 }
 
-/// A merge of a hidden node, while a copy's invalidation is pending, leaves the node the frame a stale mapping still names: freed under it, the frame
-/// would be the mapping's alone, and the walk that takes the mapping away would free it before its shootdown (T349, TLB2).
+/// A merge of a hidden node, while a copy's invalidation is pending, keeps the frame a stale mapping still names until the copy's walk ends: freed
+/// under it, the frame would be the mapping's alone, and the walk that takes the mapping away would free it before its shootdown (T349, TLB2). The
+/// node goes all the same: nothing would try the merge again.
 #[test]
 fn a_merge_keeps_a_frame_a_stale_mapping_still_names() {
     let mut mm = Mm {
@@ -111,18 +112,23 @@ fn a_merge_keeps_a_frame_a_stale_mapping_still_names() {
         "the copy's invalidation is pending"
     );
     vmos.release(&mut mm, &mut jobs, child).unwrap();
+    assert_eq!(vmos.totals().live, 1, "the node merged");
     assert_eq!(
         mm.db.refs(shared),
         Some(2),
-        "the node keeps the frame the stale mapping names"
+        "the store keeps the frame the stale mapping names"
     );
+    assert_eq!(vmos.totals().frames, 2, "and counts it");
+    let _walk = vmos.copy_sync_begin(0).unwrap();
     assert_eq!(stale.unmap_vmo_pages(&mut mm, src, 0, 4), 1);
-    assert_eq!(mm.db.refs(shared), Some(1), "the node's alone");
+    assert_eq!(mm.db.refs(shared), Some(1), "the store's alone");
+    vmos.copy_sync_end(&mut mm);
+    assert_eq!(mm.db.refs(shared), None, "freed when the walk ends");
+    assert_eq!(vmos.totals().frames, 1);
     stale
         .unmap_region(&mut mm, &mut vmos, &mut jobs, BASE)
         .unwrap();
     vmos.release(&mut mm, &mut jobs, src).unwrap();
-    assert_eq!(mm.db.refs(shared), None, "the node goes with its child");
 }
 
 #[test]
