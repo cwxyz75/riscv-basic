@@ -545,16 +545,10 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
 fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
     use abi::syscall as nr;
     let n = frame.arg(17) as usize;
-    // (OF4: a SHARED futex needs the word's mapping and its VMO, which the full path looks at: the flags word is `a3` of a wait and `a2` of a wake)
-    let shared = match n {
-        nr::FUTEX_WAIT => frame.arg(13),
-        nr::FUTEX_WAKE => frame.arg(12),
-        _ => 0,
-    } & abi::futex_flags::SHARED
-        != 0;
+    // (IPF3: a `futex_wait` or `futex_wake` is taken here whatever its flags: a SHARED one reads the word's mapping under the running process's `AS`
+    // lock and, for a wait, the VMO's family under its own)
     let hot = crate::user::is_hot(n);
     if (n != nr::THREAD_YIELD && n != nr::FUTEX_WAKE && n != nr::FUTEX_WAIT && !hot)
-        || shared
         || !crate::fp::light_save(frame)
         || !crate::user::user_return_is_quiet_uncounted()
         || !crate::user::call_from_library(frame.pc())
@@ -576,8 +570,12 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
             return false;
         }
     } else if n == nr::FUTEX_WAKE {
-        // L14: the bucket lock and the scheduler's own locks, no big lock; the lock only for a switch the wake asked for
-        crate::user::futex_wake_quiet(frame);
+        // L14: the bucket lock and the scheduler's own locks, no big lock (IPF3: a SHARED wake takes the process's `AS` lock first; false: nothing was
+        // done, and the call starts again on the full path)
+        if !crate::user::futex_wake_quiet(frame) {
+            frame.sepc -= 4;
+            return false;
+        }
         if crate::thread::need_resched_pending() {
             // (OSP7: the switch and the return with no lock)
             crate::user::return_tail_after(frame, crate::thread::switch_if_designated);

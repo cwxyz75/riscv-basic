@@ -371,8 +371,9 @@ pub struct FutexWord {
 
 /// First half of `futex_wait(addr, expected, deadline, flags, bitset)` (the memory locks, which are let go before the second
 /// half): validate the arguments and translate the word, committing a lazily backed page, so that the word is in a frame. The frame cannot
-/// go while the caller holds its space's `AS` (every removal of a mapping takes it), which is what keeps it for the second half's read. A shared key's resolution is under the object lock too
-/// (`waits::resolving`, until IPF3).
+/// go while the caller holds its space's `AS` (every removal or change of a translation takes it), which is what keeps it
+/// for the second half's read; a SNAPSHOT made meanwhile fences the source's writes until its walk has had this `AS`, so no new frame is written first. A shared key needs no lock beyond that and the VMO's family's (IPF3): the region names the VMO, whose id is never used
+/// again (CNT1), and `futex_stable` answers for the call's own instant (OD270: a child made after does not unmake a sleeper).
 pub fn futex_wait_resolve<M: PhysMem>(
     us: &Shared,
     spaces: &mut crate::Spaces,
@@ -746,8 +747,8 @@ pub fn futex_wake<B: Buckets>(
     Ok(table.wake_with(Key::private(me, w.addr), w.count, w.flags.mask, wake))
 }
 
-/// First half of `futex_wake` of either kind, in the full path (the big kernel lock held and the caller's `AS` lock; the memory locks the lookup of a
-/// shared word's VMO takes are let go before the second half): the arguments and the futex they name.
+/// First half of `futex_wake` of either kind where the space is looked at (the caller's `AS` lock held, no global lock): the arguments and the futex they
+/// name. A shared word's key is its mapping's VMO and offset: a wake needs no frame, so it looks at no VMO family.
 pub fn futex_wake_resolve<M: PhysMem>(
     space: &kcore::aspace::AddressSpace,
     mem: &mut dyn MemAccess<M>,

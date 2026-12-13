@@ -245,6 +245,9 @@ pub struct PerHart {
     pub hart_state: AtomicU8,
     /// Timer interrupts this hart has taken.
     pub timer_ticks: AtomicU64,
+    /// (IPF3) `SHARED` futex waits that slept on the quiet path on this hart, and `SHARED` quiet wakes that woke someone (`debug_stat` 381 and 382).
+    pub quiet_shared_sleeps: AtomicU64,
+    pub quiet_shared_wakes: AtomicU64,
     /// Kernel timer objects whose expiry ran on this hart (OF1; the boot self-test reads it).
     pub timer_fired: AtomicU64,
     /// Inter-hart interrupts (IPIs) this hart has taken.
@@ -575,6 +578,8 @@ impl PerHart {
             online: AtomicBool::new(false),
             hart_state: AtomicU8::new(HART_OFFLINE),
             timer_ticks: AtomicU64::new(0),
+            quiet_shared_sleeps: AtomicU64::new(0),
+            quiet_shared_wakes: AtomicU64::new(0),
             timer_fired: AtomicU64::new(0),
             ipis: AtomicU64::new(0),
             in_user: AtomicBool::new(false),
