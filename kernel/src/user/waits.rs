@@ -131,8 +131,11 @@ fn sleep_on_object(
     let handles = ksys::Handles::new(caller.handles);
     let aspace = caller.aspace;
     let (shared, rec) = (reg.shared(), thread::obs_rec(me));
-    // (every wait takes its word as it ends: one left here would answer this wait)
-    debug_assert!(rec.and_then(|r| shared.obs_matched(r)).is_none());
+    // (every blocking call leaves its record unlisted and its word taken: a registration left here would be kept as this wait's, `register_wait_kind`,
+    // and a word left here would answer it; both looked at with no lock)
+    debug_assert!(
+        rec.is_none_or(|r| reg.obs_registration_of(r).is_none() && shared.obs_matched(r).is_none())
+    );
     // The signal word that ended the wait, read in the same step that decided it: another thread may clear the signal (an `interrupt_ack`, a read) once
     // the step is over, and a wait whose condition held must not then report TIMED_OUT before its deadline (SYSCALLS.md: TIMED_OUT only when the deadline
     // arrived first). A mutation that woke the waiter wrote that word into its record (OLF5): it is the answer, with no look at the signal.
