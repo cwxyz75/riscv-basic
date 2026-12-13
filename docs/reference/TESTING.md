@@ -76,7 +76,7 @@ in `ci.yml` leaves it out and puts back the Markdown that code reads. The docs c
    adds or moves a take of a covered lock class, adds a call path that takes one, or adds or removes an allow-list
    row runs **one** targeted kernel-only boot with the census on (it is on by default in the harness): `make os-ktest-4` (that is
    `OS_KPART=noswap OS_SHARD=k OS_SMP=4`, the kernel shard at four harts), with `OS_CENSUS_OUT=<file>` set, then
-   `scripts/lock_census.py check <file>` on that log. (The harness runs the same check on the boot itself; the file
+   `scripts/lock_census.py check <file>` on that log. (The harness runs the same check, strict, on the boot itself; the file
    gives the list of failures a second time and the census to read.) If the change touches a per-hart or wake path
    (the per-hart caches, the run queues, wakes, timers, idle), it also runs the one-hart boot:
    `OS_SHARD=k OS_KFAST=1 OS_SMP=1 OS_CENSUS_OUT=<file> python3 scripts/os_boot_test.py target/riscv64gc-unknown-none-elf/debug/kernel`
