@@ -1671,11 +1671,14 @@ pub fn channel_reserve_queue(
     }
     // (the look at `reserved` is made again in the take that keeps the room: a keeper that came between the first look and this one has kept it, and
     // this charge goes back; OSP4 review finding 5)
+    let lent = reg.shared().lent(me) as usize;
     let kept = with_channel(reg, me, |c| {
         if c.reserved != 0 {
             return Some(false);
         }
-        let more = MAX_QUEUED_MSGS.saturating_sub(c.queue.len());
+        let more = MAX_QUEUED_MSGS
+            .saturating_sub(c.queue.len())
+            .max(c.held.saturating_add(lent));
         if c.queue.try_reserve_exact(more).is_err() {
             return None;
         }
@@ -1769,7 +1772,8 @@ fn exception_hold(
         let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
             return refused(Err(Status::PeerClosed));
         };
-        if p.queue.len().saturating_add(p.held) >= p.queue.capacity() || !p.has_room_for(len) {
+        let kept = p.held.saturating_add(lent_places(cx.shared, route.to()));
+        if p.queue.len().saturating_add(kept) >= p.queue.capacity() || !p.has_room_for(len) {
             return refused(Err(Status::ShouldWait));
         }
         // (the system's budget: taken atomically, so two writers under different locks cannot both find room for one: OSP4 re-review finding 3)
@@ -1850,6 +1854,7 @@ fn exception_queue(
         for e in &mm.handles {
             cx.shared.infl_in(e.obj);
         }
+        cx.shared.set_carries(route.to());
         p.queue.push_back(mm); // (room kept: `channel_reserve_queue`, and the place held)
         Settled {
             out: true,
@@ -2355,8 +2360,9 @@ fn enqueue_message(
     // (a `channel_call`'s wait for the reply is registered on the sender's end in this take: room in its map first, before anything changes)
     let call = reg.answer().call.is_some();
     let hint = route.from_hint().then_some(route.to());
-    let r = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, me| {
-        enqueue_take(cx, (ps, me), msg, (jobs, call, cost), hint)
+    let to = route.to();
+    let r = reg.with_pair_settled(to, Some(route.from()), |cx, ps, me| {
+        enqueue_take(cx, (ps, me), msg, (jobs, call, cost), (to, hint.is_some()))
     });
     match r {
         Some(r) => r,
@@ -2376,10 +2382,10 @@ fn enqueue_take(
     ),
     msg: &mut Option<Message>,
     (jobs, call, cost): (&mut dyn JobsAt, bool, usize),
-    hint: Option<ObjId>,
+    (to, hinted): (ObjId, bool),
 ) -> Settled<Result<(), HotError>> {
     // (a route by the peer hint holds only if the sender's end, live and locked, names that peer; OBJ_ID equality covers the generation)
-    if let Some(to) = hint {
+    if hinted {
         let names = me.as_deref().and_then(|s| s.obj.as_ref());
         if !matches!(names, Some(KObj::Channel(c)) if c.peer == Some(to)) {
             return refused(Err(HotError::Full(Full::Route)));
@@ -2398,7 +2404,12 @@ fn enqueue_take(
             return refused(Err(e));
         }
     }
-    admit_put(cx, p, msg, (job, jobs), (len, cost))
+    let lent = lent_places(cx.shared, to);
+    // (IPF1: a read of this end takes its reader's `HT` from now on, `Shared::carries`; set even if the put is then refused)
+    if msg.as_ref().is_some_and(|m| !m.handles.is_empty()) {
+        cx.shared.set_carries(to);
+    }
+    admit_put(cx, p, msg, (job, jobs), (len, cost, lent))
 }
 
 /// `enqueue_take`'s admission and put (a frame of its own: KT13).
@@ -2408,9 +2419,9 @@ fn admit_put(
     p: &mut Channel,
     msg: &mut Option<Message>,
     (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    (len, cost): (usize, usize),
+    (len, cost, lent): (usize, usize, usize),
 ) -> Settled<Result<(), HotError>> {
-    if let Err(e) = admit_message(cx, p, (job, jobs), len, cost) {
+    if let Err(e) = admit_message(cx, p, (job, jobs), (len, lent), cost) {
         return refused(Err(e));
     }
     let Some(m) = msg.take() else {
@@ -2474,7 +2485,7 @@ fn admit_message(
     cx: &crate::observe::SettleCx<'_, KObj>,
     p: &mut Channel,
     (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    len: usize,
+    (len, lent): (usize, usize),
     cost: usize,
 ) -> Result<(), HotError> {
     let shared = cx.shared;
@@ -2483,7 +2494,9 @@ fn admit_message(
     }
     // (the queue's place: grown under the lock only on the registry's own path; a hot write whose queue is full to its capacity goes to the full path,
     // before anything is taken. K6)
-    if !cx.may_grow && p.queue.len() >= p.queue.capacity() {
+    // (the places kept are not a write's to use: an exception's, and a lent message's, which goes back with no allocation, IPF1)
+    let kept = p.held.saturating_add(lent);
+    if !cx.may_grow && p.queue.len().saturating_add(kept) >= p.queue.capacity() {
         return Err(HotError::Full(Full::QueueRoom));
     }
     // (the system-wide budget for queued data: a user must not be able to exhaust kernel memory; taken atomically, OSP4 re-review finding 3)
@@ -2497,7 +2510,7 @@ fn admit_message(
             return Err(quota_or_full(cx, e.status()));
         }
     }
-    if cx.may_grow && p.queue.try_reserve(1).is_err() {
+    if cx.may_grow && p.queue.try_reserve(kept.saturating_add(1)).is_err() {
         unadmit_message(shared, (job, jobs), cost);
         return Err(Status::NoMemory.into());
     }
@@ -2507,6 +2520,16 @@ fn admit_message(
 /// A job's refusal of a charge on a hot path: its own (LGS3: no credit is ever owed, so the full path would answer the same).
 fn quota_or_full(_cx: &crate::observe::SettleCx<'_, KObj>, st: Status) -> HotError {
     HotError::Status(st)
+}
+
+/// The places of end `end`'s queue kept for messages out with a read (IPF1, `Shared::lent`; the end's lock held). The negative control
+/// `fault-lent-no-room` keeps none: a write then takes the place, and the put back finds the queue full.
+fn lent_places(shared: &crate::object::Shared<KObj>, end: ObjId) -> usize {
+    if cfg!(feature = "fault-lent-no-room") {
+        0
+    } else {
+        shared.lent(end) as usize
+    }
 }
 
 /// What `admit_message` took, given back.
@@ -2682,8 +2705,13 @@ pub fn channel_peek(
 ) -> Result<(usize, usize), ReadError> {
     let me = channel_of(reg, table, ch, Rights::READ)?;
     with_channel(reg, me, |c| {
-        let i =
-            hot::read_pick(c, txid, (max_bytes, max_handles), table.room()).map_err(read_error)?;
+        let i = hot::read_pick(
+            c,
+            txid,
+            (max_bytes, max_handles),
+            (table.room(), reg.shared().lent(me)),
+        )
+        .map_err(read_error)?;
         let m = c.queue.get(i).ok_or(ReadError::Status(Status::BadState))?;
         Ok((m.data.len(), m.handles.len()))
     })

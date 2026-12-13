@@ -461,6 +461,11 @@ impl<Q: Default> QCell<Q> {
 /// * `peer`: a **hint**, the slot index of a channel end's peer, set when the pair is made (IPF1: a call or a write finds the two locks to take with
 ///   no take of the end's own first). A hint and nothing more: whoever uses it checks under the pair's locks that the two name each other, so a stale
 ///   one (a slot used again) is refused, never believed.
+/// * `lent`: how many messages of this channel end's queue are **out with a read that may put them back** (IPF1: `ipc::hot::OnceRead`), a bit saying
+///   that a message with handles was ever queued ([`Shared::carries`]), and the low bits of the object's generation above them, so that a slot used
+///   again starts at none. Raised under the end's lock, lowered under it (a put
+///   back) or with no lock (the read's end). Every push into the queue leaves room for this many, and a read of a closed peer's end that finds nothing
+///   answers SHOULD_WAIT, not PEER_CLOSED, while it is not zero.
 pub struct Aux {
     pub(crate) infl: crate::sync::AtomicU32,
     pub(crate) ilink: crate::sync::AtomicU32,
@@ -470,6 +475,7 @@ pub struct Aux {
     /// object is dying (the slot is on no free list then).
     pub(crate) dlink: crate::sync::AtomicU32,
     pub(crate) peer: crate::sync::AtomicU32,
+    pub(crate) lent: crate::sync::AtomicU64,
 }
 
 impl Aux {
@@ -482,6 +488,7 @@ impl Aux {
             gc: crate::sync::AtomicU32::new(0),
             dlink: crate::sync::AtomicU32::new(NIL),
             peer: crate::sync::AtomicU32::new(NIL),
+            lent: crate::sync::AtomicU64::new(0),
         }
     }
 }
@@ -491,6 +498,12 @@ impl Default for Aux {
         Aux::new()
     }
 }
+
+/// `Aux::lent`: the count's bits, the `carries` bit, and the generation's above them.
+const LENT_BITS: u32 = 24;
+const LENT_CARRIES: u64 = 1 << (LENT_BITS - 1);
+const LENT_COUNT: u64 = LENT_CARRIES - 1;
+const LENT_GEN: u64 = (1 << (64 - LENT_BITS)) - 1;
 
 /// Which of a cell's links ([`Aux`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1250,6 +1263,81 @@ impl<T: Object> Shared<T> {
                 aux.peer.store(y.index, crate::sync::Ordering::Relaxed)
             });
         }
+    }
+
+    /// Channel end `id`'s messages out with a read ([`Aux`]). Under the end's lock the value is never below the true one: it rises only there.
+    pub fn lent(&self, id: ObjId) -> u32 {
+        aux_do(&*self.cells, id.index, |a| {
+            let w = a.lent.load(crate::sync::Ordering::Acquire);
+            if w >> LENT_BITS == id.gen & LENT_GEN {
+                (w & LENT_COUNT) as u32
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+    }
+
+    /// Whether a message with handles was ever put into `id`'s queue ([`Aux`]): a one-section read of an end that never had one takes no `HT`. A hint:
+    /// a read that guessed wrong holds the message and reads it the held way.
+    pub fn carries(&self, id: ObjId) -> bool {
+        aux_do(&*self.cells, id.index, |a| {
+            let w = a.lent.load(crate::sync::Ordering::Acquire);
+            w >> LENT_BITS == id.gen & LENT_GEN && w & LENT_CARRIES != 0
+        })
+        .unwrap_or(false)
+    }
+
+    /// A message with handles goes into `id`'s queue (the end's lock held).
+    pub fn set_carries(&self, id: ObjId) {
+        self.lent_update(id, |w| w | LENT_CARRIES);
+    }
+
+    /// `f` of `id`'s `lent` word, one of another generation's (or a fresh one) starting at nothing. The end's lock held.
+    fn lent_update(&self, id: ObjId, f: impl Fn(u64) -> u64) {
+        aux_do(&*self.cells, id.index, |a| {
+            // (the only writer of a generation holds the end's lock; a lowerer with no lock changes the count between the load and the exchange)
+            let mut w = a.lent.load(crate::sync::Ordering::Acquire);
+            loop {
+                let mine = if w >> LENT_BITS == id.gen & LENT_GEN {
+                    w
+                } else {
+                    (id.gen & LENT_GEN) << LENT_BITS
+                };
+                match a.lent.compare_exchange(
+                    w,
+                    f(mine),
+                    crate::sync::Ordering::AcqRel,
+                    crate::sync::Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(now) => w = now,
+                }
+            }
+        });
+    }
+
+    /// One more message of `id`'s queue is out with a read (the end's lock held).
+    pub fn lend(&self, id: ObjId) {
+        self.lent_update(id, |w| w.wrapping_add(1));
+    }
+
+    /// A read with one of `id`'s messages ended: nothing for an end that is gone and whose slot another object lent from since.
+    pub fn unlend(&self, id: ObjId) {
+        aux_do(&*self.cells, id.index, |a| {
+            let mut w = a.lent.load(crate::sync::Ordering::Acquire);
+            while w >> LENT_BITS == id.gen & LENT_GEN && w & LENT_COUNT != 0 {
+                match a.lent.compare_exchange(
+                    w,
+                    w.wrapping_sub(1),
+                    crate::sync::Ordering::AcqRel,
+                    crate::sync::Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(now) => w = now,
+                }
+            }
+        });
     }
 
     /// Object `id`'s references in queued messages (OSP6; 0 for a slot not made).

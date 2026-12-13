@@ -459,6 +459,9 @@ os-models-shuttle-controls:
 os-models-host-controls:
 	# OLF5's negative control: a match that records no word for its waiter (`object_wait` would sleep again after a signal cleared at once)
 	@scripts/neg_control.sh 'fault-wait-no-latch was not caught by observer_model' cargo test -p kcore --features fault-wait-no-latch --test observer_model --target-dir target/neg-latch
+	# IPF1's negative controls: a write that takes the place of a message out with a one-section read, and a read that says PEER_CLOSED while it is out
+	@scripts/neg_control.sh 'fault-lent-no-room was not caught by hot_calls' cargo test -p kcore --features fault-lent-no-room --test hot_calls --target-dir target/neg-lent
+	@scripts/neg_control.sh 'fault-lent-peer-closed was not caught by hot_calls' cargo test -p kcore --features fault-lent-peer-closed --test hot_calls --target-dir target/neg-lent
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-credit was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle

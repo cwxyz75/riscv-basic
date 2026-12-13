@@ -721,8 +721,8 @@ fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], txid: Option<u3
 }
 
 /// A hot channel read (of a request, a message, or a call's reply). **A call's reply and a call's request are taken in one section** of the pair
-/// (IPF1, OD326 (5): `hot::read_once`) when they carry no handles, their bytes copied after with no lock. Any other message (and any with handles)
-/// is read in three steps (OSP4 part 3, OD321): the take (the
+/// (IPF1, OD326 (5): `hot::read_once`), their handles into the table hidden in it and published after the copy, their bytes copied with no lock.
+/// Any other message is read in three steps (OSP4 part 3, OD321): the take (the
 /// message held, its bytes out); the copy of the bytes with **no lock held** (in pieces, with a window between: the thread may
 /// move); then, for a message with handles, the caller's `HT` and one pin from their take-out of the message to their insert (SW1), their numbers
 /// written with `HT` alone held (at most `MAX_MSG_HANDLES` words); then the commit in a pin of its own. `fallback` says the call must go to the full
@@ -812,7 +812,7 @@ fn read_one_section(
     cx: &mut Ctx,
     ans: &mut Answer,
     (ch, txid, max, calls_only): (Handle, Option<u32>, (usize, usize), bool),
-    (bytes_at, _): (u64, u64),
+    (bytes_at, handles_at): (u64, u64),
     fallback: &mut bool,
     (donate, held): (&mut Lend<'_>, &mut Option<hot::HeldRead>),
 ) -> Result<Option<Counts>, HotError> {
@@ -826,10 +826,11 @@ fn read_one_section(
     if read.held_into(held) {
         return Ok(None);
     }
-    once_finish(cx, ans, &mut read, bytes_at, fallback, donate).map(Some)
+    once_finish(cx, ans, &mut read, (bytes_at, handles_at), fallback, donate).map(Some)
 }
 
-/// The one section of a hot read (`hot::read_once`), in a pin. A frame of its own (KT13).
+/// The one section of a hot read (`hot::read_once`), in a pin; for a read that may get handles (`hot::once_wants_table`), under the caller's `HT` as
+/// well (they go into the table hidden in the take's epoch section, SW1). A frame of its own (KT13).
 #[inline(never)]
 fn take_once(
     cx: &Ctx,
@@ -838,46 +839,68 @@ fn take_once(
     ask: &hot::OnceAsk,
     read: &mut hot::OnceRead,
 ) -> Result<(), HotError> {
+    let (end, handles) = {
+        let _pin = klock::kdomain::pin();
+        let v = View::new(cx.shared, cx.timers, ans);
+        let end = hot::once_end(&v, cx.ht, ch)?;
+        (end, hot::once_wants_table(&v, end, ask.max.1))
+    };
+    let mut table = handles.then(|| cx.ht.lock());
     let _pin = klock::kdomain::pin();
     let mut v = View::new(cx.shared, cx.timers, ans);
-    let end = hot::once_end(&v, cx.ht, ch)?;
-    hot::read_once(&mut v, end, ask, &mut kmem::lazy_jobs(), read)
+    hot::read_once(
+        &mut v,
+        table.as_deref_mut(),
+        end,
+        ask,
+        &mut kmem::lazy_jobs(),
+        read,
+    )
 }
 
-/// A message taken whole (it carries no handles): its bytes copied out with no lock but the caller's space, then the charge given back and, for a
-/// call request, the caller's priority lent (DC1: after the section, no object lock held). A copy that failed puts the message back and sends the call
-/// to the full path (`fallback`). The message is taken: a mark or an interrupt that arrived meanwhile does not undo it. A frame of its own (KT13).
+/// A message taken whole: its bytes and its handles' numbers copied out with no lock but the caller's space, then the handles published, the charge
+/// given back and, for a call request, the caller's priority lent (DC1: after the section, no object lock held). A copy that failed puts the message
+/// back and sends the call to the full path (`fallback`). The message is taken: a mark or an interrupt that arrived meanwhile does not undo it. A
+/// frame of its own (KT13).
 #[inline(never)]
 fn once_finish(
     cx: &mut Ctx,
     ans: &mut Answer,
     read: &mut hot::OnceRead,
-    bytes_at: u64,
+    (bytes_at, handles_at): (u64, u64),
     fallback: &mut bool,
     donate: &mut Lend<'_>,
 ) -> Result<Counts, HotError> {
-    if copy_out_chunked(cx, bytes_at, read.data()).is_err() {
+    if copy_out_chunked(cx, bytes_at, read.data()).is_err()
+        || copy_handles_out(cx, handles_at, read.handles()).is_err()
+    {
         *fallback = true;
         once_restore(cx, ans, read);
         return Err(Status::BadState.into());
     }
-    let rx = {
-        let _pin = klock::kdomain::pin();
-        let v = View::new(cx.shared, cx.timers, ans);
-        read.done(&v, &mut kmem::lazy_jobs())
-    };
+    let rx = once_done(cx, ans, read);
     if let Some(lent) = rx.lent {
         donate(lent);
     }
-    Ok((Some(rx.data.len() as u64), Some(0)))
+    Ok((Some(rx.data.len() as u64), Some(rx.handles.len() as u64)))
 }
 
-/// A message taken whole put back (`OnceRead::restore`). A frame of its own (KT13).
+/// `OnceRead::done`, under `HT` if it has handles to publish. A frame of its own (KT13).
+#[inline(never)]
+fn once_done(cx: &Ctx, ans: &mut Answer, read: &mut hot::OnceRead) -> kcore::ipc::Received {
+    let mut table = (!read.handles().is_empty()).then(|| cx.ht.lock());
+    let _pin = klock::kdomain::pin();
+    let v = View::new(cx.shared, cx.timers, ans);
+    read.done(&v, table.as_deref_mut(), &mut kmem::lazy_jobs())
+}
+
+/// A message taken whole put back (`OnceRead::restore`), under `HT` if it has handles. A frame of its own (KT13).
 #[inline(never)]
 fn once_restore(cx: &Ctx, ans: &mut Answer, read: &mut hot::OnceRead) {
+    let mut table = (!read.handles().is_empty()).then(|| cx.ht.lock());
     let _pin = klock::kdomain::pin();
     let mut v = View::new(cx.shared, cx.timers, ans);
-    read.restore(&mut v, &mut kmem::lazy_jobs());
+    read.restore(&mut v, table.as_deref_mut(), &mut kmem::lazy_jobs());
 }
 
 /// The take of a hot read, in one pin with no `HT` (the table's room is looked at under its `HT` when the handles move: a full table then puts the

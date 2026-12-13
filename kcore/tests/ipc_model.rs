@@ -1537,9 +1537,18 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                         calls_only,
                     };
                     let at = hot::once_end(&v, &t, end).unwrap();
+                    // (with the table or without: with none, a message with handles is held)
+                    let give = rng.chance(70);
                     let mut read = hot::OnceRead::new();
-                    let got = hot::read_once(&mut v, at, &ask, &mut jobs, &mut read)
-                        .map(|()| read.take_held());
+                    let got = hot::read_once(
+                        &mut v,
+                        give.then_some(&mut t),
+                        at,
+                        &ask,
+                        &mut jobs,
+                        &mut read,
+                    )
+                    .map(|()| read.take_held());
                     let Some((byte, with, call)) = front else {
                         assert!(
                             matches!(got, Err(HotError::Status(Status::ShouldWait))),
@@ -1549,23 +1558,33 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                     };
                     let pop = match got.unwrap_or_else(|e| panic!("{ctx}: {e:?}")) {
                         None => {
-                            // (never one with handles: they would be in the table with no lock held while the bytes are copied)
-                            assert!(!with && (!calls_only || call), "{ctx}: taken whole");
+                            assert!(
+                                (!with || give) && (!calls_only || call),
+                                "{ctx}: taken whole"
+                            );
                             assert_eq!(read.data()[0], byte, "{ctx}: the oldest");
+                            // (no value names a handle of a message out with its read)
+                            assert_eq!(read.handles().len(), usize::from(with), "{ctx}");
+                            for &h in read.handles() {
+                                assert_eq!(t.get(h).err(), Some(Status::BadHandle));
+                            }
                             if fail {
                                 restored += 1;
-                                read.restore(&mut v, &mut jobs);
+                                read.restore(&mut v, Some(&mut t), &mut jobs);
                                 false
                             } else {
                                 taken += 1;
-                                let rx = read.done(&v, &mut jobs);
+                                let rx = read.done(&v, Some(&mut t), &mut jobs);
                                 assert_eq!(rx.lent.is_some(), call, "{ctx}: the caller");
-                                assert!(rx.handles.is_empty(), "{ctx}");
+                                assert_eq!(rx.handles.len(), usize::from(with), "{ctx}");
+                                for h in rx.handles {
+                                    t.close(&mut own.cx(), h).unwrap();
+                                }
                                 true
                             }
                         }
                         Some(held) => {
-                            assert!(calls_only && (!call || with), "{ctx}: held");
+                            assert!((calls_only && !call) || (with && !give), "{ctx}: held");
                             assert_eq!(held.data()[0], byte, "{ctx}: the oldest");
                             held.abort(&mut v);
                             false
@@ -1577,8 +1596,9 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                         } else {
                             m.to_server.pop_front();
                         }
-                    } else if !fail && front.is_some_and(|(_, with, call)| !call || with) {
-                        // (a held request is read the ordinary way)
+                    } else if !fail && front.is_some_and(|(_, with, call)| !call || (with && !give))
+                    {
+                        // (a held message is read the ordinary way)
                         if side == 3 {
                             let rx =
                                 channel_read_in(&mut own.cx(), &mut t, server, 16, 4, &mut jobs)

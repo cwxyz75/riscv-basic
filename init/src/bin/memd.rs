@@ -211,8 +211,13 @@ impl Memd {
         let keys: Vec<u64> = self.pager_keys();
         let mut sent = 0u64;
         for k in &keys {
-            match self.core.send(*k, pm::encode_notice(level), None) {
+            // (flushed here: inside a request a reply is kept back, and what was counted as sent must be what went; a write that failed closed the
+            // connection)
+            let sent_to = self.core.send(*k, pm::encode_notice(level), None);
+            self.core.flush();
+            match sent_to {
                 Sent::Closed => {}
+                _ if !self.core.has_conn(*k) => {}
                 _ => {
                     sent += 1;
                     let mut of = None;
@@ -486,6 +491,8 @@ impl Service for Memd {
                     None => pm::status::BAD_HANDLE,
                 };
                 self.reply(key, txid, st, &[]);
+                // (`evaluate` may kill a job: the client has its answer first)
+                self.core.flush();
                 self.evaluate();
             }
             pm::OP_POLICY => {
@@ -681,6 +688,7 @@ impl Memd {
             }
         }
         self.reply(key, txid, pm::status::OK, &[marked]);
+        self.core.flush();
         self.evaluate();
     }
 }

@@ -781,9 +781,10 @@ stays queued). A call takes nothing until the copy has succeeded (OD161); if ano
 copies it, the call waits again for a reply with its transaction id, to its deadline.
 **The two sections (IPF1, OD326 (5), OD364).** On the fast path the call takes its channel's locks twice: once to queue the request and register
 for the reply, once to take the reply, which leaves the queue in that section and is copied after it with no lock; a copy that fails puts the
-message back at its place and the full path reads it again and reports. While such a copy runs the reply is not in the queue: a reader of the same
-end that finds nothing there is told SHOULD_WAIT, or PEER_CLOSED if the peer has closed. The same holds for a `channel_read` of a `channel_call`
-request that carries no handles.
+message back at its place and the full path reads it again and reports. Handles that came with it are in the reader's table meanwhile, but **no value
+names them until the copy has succeeded**: no other thread can close, duplicate or send one, so a failed copy puts the message back with all of them.
+The message keeps its place in the queue while it is out (a write meanwhile cannot take it), and a reader of the same end that finds nothing else
+there is told SHOULD_WAIT, not PEER_CLOSED, even if the peer has closed. The same holds for a `channel_read` of a `channel_call` request.
 The server that read the request runs at the caller's effective priority while the caller is in the call (DC1).
 Tests: `channel_call_*` in `init`.
 
@@ -817,7 +818,7 @@ BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, BUFFER_TOO_SMALL, INTERRUPTED, TIMED_OUT,
 
 Once the message is sent the call is never made again by the kernel or asks the caller to: a page of the packet buffer that a pager has not
 supplied, or that a walk holds off, is waited for inside the call, and a pager's failure is then its status.
-Tests: `reply_and_wait_*` and `channel_call_takes_two_sections` in `init`.
+Tests: `reply_and_wait_*`, `channel_call_takes_two_sections` and `a_failed_copy_of_a_reply_puts_it_back_with_its_handles` in `init`.
 
 ### The bootstrap handle
 
@@ -1795,7 +1796,7 @@ and it stays first in the queue; a read that skipped it may meanwhile have deliv
 order of the queue. A second reader that waits on READABLE while the only queued message is held may be answered SHOULD_WAIT again and again for
 the length of the first read's copy (the bytes, up to `MAX_MSG_BYTES` in pieces of 16 KiB, then the handle numbers). While a held message is queued
 on an end whose peer is closed, a read that finds nothing else answers **SHOULD_WAIT**, not PEER_CLOSED (the message may come back: OSP4 part 3,
-review M5); a put-back asserts READABLE (the end's waiters and EDGE bindings are told) and wakes the `channel_call`s waiting for its number. A
+review M5; the same while a message is out with a one-section read, IPF1); a put-back asserts READABLE (the end's waiters and EDGE bindings are told) and wakes the `channel_call`s waiting for its number. A
 `channel_call` whose reply another read of the caller's end holds waits for it (its reply is not there to take until that read puts it back), and
 its reply half never answers SHOULD_WAIT: nothing to take before the deadline is waited for again (review M1, m4), except by a caller whose
 process is killed or ending, whose call ends at once with TIMED_OUT (re-review A1).
