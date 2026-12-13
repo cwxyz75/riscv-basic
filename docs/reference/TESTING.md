@@ -177,9 +177,10 @@ the harness's 300 s: the epic's lifecycle tests added 45 to 90 s of guest time t
 `init/ktests.txt` (`lifecycle_calls_take_no_global_lock`, `a_thread_runs_only_after_its_record_is_complete`,
 `process_calls_take_no_global_lock`, `a_spawn_racing_the_last_thread_exit_is_refused_or_counted`,
 `a_thread_made_suspended_and_resumed_at_once_is_never_left_parked`): they are counting and race tests that the boots at four harts and the
-shuffled boot still run, and the `OS_KFAST` boots (one hart, two harts, 4 GiB, fail-demo) skip. The fail-demo target builds only the
-fail-demo kernel (`make kernel-fail`), not the two others, and `make os-ktest-entry-neg` moved from `kernel (abi)` to `kernel (smoke c)`.
-No job was added.
+shuffled boot still run, and the `OS_KFAST` boots (one hart, two harts, 4 GiB, fail-demo) skip, so none of the five runs at one hart or with
+the counters near 2^32 (`os-ktest-2`). The fail-demo target builds only the fail-demo kernel (`make kernel-fail`), not the two others, and
+`make os-ktest-entry-neg` moved from `kernel (abi)` to `kernel (smoke c)`: it took 2 minutes 42 seconds there, and `kernel (smoke c)` ran 4
+minutes 37 seconds on the same run, so about 7.4 minutes together. No job was added.
 
 The host tests were split the same way (2026-12-01): one `host` job outgrew its then budget of 7 minutes (kcore's tests about 127 s, every other crate's about
 96 s, each with its build), so `host` runs kcore's and `host (rest)` the others', side by side.
