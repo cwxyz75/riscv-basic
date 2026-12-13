@@ -839,6 +839,18 @@ impl<'a, T: Object> View<'a, T> {
         still
     }
 
+    /// Is record `rec` still registered? **No lock** (IPF1: a `channel_call`'s sleep, whose wake is this: the record unlinked by the reply, the peer's
+    /// end or the handle's). The unlink's store of `on` is `Release` and a look that reads it unlinked fences `Acquire` ([`RecArena::unlisted_fence`]);
+    /// one that still reads it linked is right to sleep, because the waiter prepared to block before this look (PK1) and whoever unlinks the record
+    /// wakes its thread after, which finds it prepared.
+    pub fn listed_now(&self, rec: u32) -> bool {
+        let listed = self.shared.recs.get(rec).is_some_and(|r| r.on.is_some());
+        if !listed {
+            RecArena::unlisted_fence();
+        }
+        listed
+    }
+
     /// The stored signal word of live object `id` (a port's is with its ready list), read under its lock (`None`: not live). What a hot wait's predicate
     /// looks at, the word its registration is checked against (PK1).
     pub fn stored_signals(&self, id: ObjId) -> Option<u32> {
@@ -1410,6 +1422,9 @@ fn settle_slot_in<T: Object>(
 ) {
     let (Some(s), Some(w)) = (s, w) else { return };
     let rose = w & !s.sig;
+    // (IPF1: a binding is told when its object's word changed or a bit was asserted again, and not else: it has this word already, told under this
+    // object's lock, so the take of a `channel_call`'s reply, which changes nothing of the server's end, takes no `PORTQ` for it)
+    let news = w != s.sig || bits & w != 0;
     s.sig = w;
     let Slot {
         ol,
@@ -1419,7 +1434,7 @@ fn settle_slot_in<T: Object>(
         ..
     } = s;
     obs.eval_in(ol, obj.as_mut().and_then(|o| o.call_map()), oid, false, w);
-    if *watchers > 0 {
+    if *watchers > 0 && news {
         cascade_in(cells, obs, binds.as_deref(), Some(w), (bits & w) | rose);
     }
 }

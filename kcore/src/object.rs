@@ -76,6 +76,8 @@ impl ObjPair {
 pub struct PairTo {
     pair: ObjPair,
     to: ObjId,
+    /// The two were paired by the peer hint ([`Shared::peer_hint`]), not read under a lock: the take that uses them checks that they name each other.
+    hinted: bool,
 }
 
 impl PairTo {
@@ -84,7 +86,21 @@ impl PairTo {
         PairTo {
             pair: ObjPair::new(from, to),
             to,
+            hinted: false,
         }
+    }
+
+    /// The operation from `from` to the object its peer hint names.
+    pub fn hinted(from: ObjId, to: ObjId) -> PairTo {
+        PairTo {
+            hinted: true,
+            ..PairTo::new(from, to)
+        }
+    }
+
+    /// Was the pair made from the hint?
+    pub fn from_hint(&self) -> bool {
+        self.hinted
     }
 
     /// The two objects, in `ObjId` order.
@@ -441,7 +457,10 @@ impl<Q: Default> QCell<Q> {
 ///   collector's (the shared one, `Shared::ihead`, or the collector's own, `collect::Pass`), so a count that rises from zero pushes it at most once;
 /// * `ilink`: the next cell on that list (the list's owner alone writes it: a writer that set `LISTED`, or the collector);
 /// * `glink`: the next cell on the stack of objects the barrier or the collector made live during a pass (`Shared::ghead`);
-/// * `gc`: the pass's count of a candidate's references not yet seen to come from another candidate (trial deletion's).
+/// * `gc`: the pass's count of a candidate's references not yet seen to come from another candidate (trial deletion's);
+/// * `peer`: a **hint**, the slot index of a channel end's peer, set when the pair is made (IPF1: a call or a write finds the two locks to take with
+///   no take of the end's own first). A hint and nothing more: whoever uses it checks under the pair's locks that the two name each other, so a stale
+///   one (a slot used again) is refused, never believed.
 pub struct Aux {
     pub(crate) infl: crate::sync::AtomicU32,
     pub(crate) ilink: crate::sync::AtomicU32,
@@ -450,6 +469,7 @@ pub struct Aux {
     /// `dlink`: the next slot on a call's dying list ([`crate::dying::Dying`], ORG1): written and read only by the call that owns the list, while the slot's
     /// object is dying (the slot is on no free list then).
     pub(crate) dlink: crate::sync::AtomicU32,
+    pub(crate) peer: crate::sync::AtomicU32,
 }
 
 impl Aux {
@@ -461,6 +481,7 @@ impl Aux {
             glink: crate::sync::AtomicU32::new(NIL),
             gc: crate::sync::AtomicU32::new(0),
             dlink: crate::sync::AtomicU32::new(NIL),
+            peer: crate::sync::AtomicU32::new(NIL),
         }
     }
 }
@@ -1209,6 +1230,26 @@ impl<T: Object> Shared<T> {
     /// The objects with a reference in a queued message (OSP6).
     pub fn inflight(&self) -> usize {
         self.inflight.load(SeqCst)
+    }
+
+    /// `id`'s peer as its hint names it (IPF1, [`Aux`]): the object in that slot now, read with no lock. `None`: no hint, or the slot is empty.
+    pub fn peer_hint(&self, id: ObjId) -> Option<ObjId> {
+        let i = aux_do(&*self.cells, id.index, |a| {
+            a.peer.load(crate::sync::Ordering::Relaxed)
+        })?;
+        if i == NIL {
+            return None;
+        }
+        self.cells.published(i).map(|gen| ObjId::from_parts(i, gen))
+    }
+
+    /// The two ends of a new channel: each one's hint names the other (IPF1; made before either handle is published).
+    pub fn set_peer_hints(&self, a: ObjId, b: ObjId) {
+        for (x, y) in [(a, b), (b, a)] {
+            aux_do(&*self.cells, x.index, |aux| {
+                aux.peer.store(y.index, crate::sync::Ordering::Relaxed)
+            });
+        }
     }
 
     /// Object `id`'s references in queued messages (OSP6; 0 for a slot not made).

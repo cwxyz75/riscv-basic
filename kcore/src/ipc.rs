@@ -50,6 +50,19 @@ const BINDING_COST: usize = 32;
 pub const PACKET_COST: usize = 64;
 
 impl Message {
+    /// What is left of a message moved out whole (`hot::OnceRead::restore`): nothing, and no allocation.
+    fn empty() -> Message {
+        Message {
+            data: Vec::new(),
+            handles: Vec::new(),
+            caller: None,
+            serial: 0,
+            out: 0,
+            taken: 0,
+            held: false,
+        }
+    }
+
     /// Its data bytes, those a hot read holds out included.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most MAX_MSG_BYTES
     fn len(&self) -> usize {
@@ -1913,6 +1926,9 @@ pub enum Full {
     NotObserving,
     /// A channel end's queue is full to its capacity: growing it is an allocation under the end's lock.
     QueueRoom,
+    /// A write routed by the peer hint ([`Shared::peer_hint`], IPF1) found under the lock that the hint does not hold: the full path reads the end
+    /// under its lock and answers.
+    Route,
     /// A channel end's call map has no room made for a `channel_call`'s entry.
     CallRoom,
     /// A socket end's buffer holds bytes and has no capacity left for the write's.
@@ -2036,7 +2052,8 @@ pub fn channel_create_in(
     let a = new_channel_end(reg, q, qa);
     let b = new_channel_end(reg, q, qb);
     // (the two ends joined and their words settled in one take)
-    reg.with_pair_settled(a, Some(b), |_, x, y| {
+    reg.with_pair_settled(a, Some(b), |cx, x, y| {
+        cx.shared.set_peer_hints(a, b);
         if let (Some(KObj::Channel(x)), Some(KObj::Channel(y))) =
             (x.obj.as_mut(), y.and_then(|y| y.obj.as_mut()))
         {
@@ -2337,10 +2354,16 @@ fn enqueue_message(
     let cost = msg.as_ref().map_or(0, Message::cost);
     // (a `channel_call`'s wait for the reply is registered on the sender's end in this take: room in its map first, before anything changes)
     let call = reg.answer().call.is_some();
+    let hint = route.from_hint().then_some(route.to());
     let r = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, me| {
-        enqueue_take(cx, (ps, me), msg, (jobs, call, cost))
+        enqueue_take(cx, (ps, me), msg, (jobs, call, cost), hint)
     });
-    r.unwrap_or(Err(Status::PeerClosed.into()))
+    match r {
+        Some(r) => r,
+        // (the hinted object is gone: nothing changed, the full path says what is so)
+        None if hint.is_some() => Err(HotError::Full(Full::Route)),
+        None => Err(Status::PeerClosed.into()),
+    }
 }
 
 /// `enqueue_message`'s take, both ends locked (a frame of its own: KT13).
@@ -2353,7 +2376,15 @@ fn enqueue_take(
     ),
     msg: &mut Option<Message>,
     (jobs, call, cost): (&mut dyn JobsAt, bool, usize),
+    hint: Option<ObjId>,
 ) -> Settled<Result<(), HotError>> {
+    // (a route by the peer hint holds only if the sender's end, live and locked, names that peer; OBJ_ID equality covers the generation)
+    if let Some(to) = hint {
+        let names = me.as_deref().and_then(|s| s.obj.as_ref());
+        if !matches!(names, Some(KObj::Channel(c)) if c.peer == Some(to)) {
+            return refused(Err(HotError::Full(Full::Route)));
+        }
+    }
     let job = ps.job();
     let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
         return refused(Err(Status::PeerClosed.into()));

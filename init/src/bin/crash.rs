@@ -880,6 +880,8 @@ pub fn app_main() -> i32 {
         154 => return call_client(),
         // TTB3: on a byte from the parent, 1,000 rounds of a full-path call (an event's handle duplicated and closed), then `d` on the bootstrap channel
         155 => return full_path_rounds(),
+        // IPF1: a server that writes `r` and waits in `channel_reply_wait` until it is killed (the suite's `reply_and_wait_of_a_killed_server_stops_waiting`)
+        169 => return reply_and_wait_for_ever(),
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
         // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
         147 => return cloned_signaller(),
@@ -3435,6 +3437,15 @@ fn call_server() -> i32 {
             _ => return 0,
         }
     }
+}
+
+/// Mode 169: write `r` to the bootstrap channel by `channel_reply_wait` and wait for a request that never comes. Exit 1 if the call returns.
+fn reply_and_wait_for_ever() -> i32 {
+    let port = rt::sys::port_create().a1 as u64;
+    rt::sys::port_bind(port, rt::BOOTSTRAP, rt::abi::signals::READABLE, 1);
+    let mut packets = [rt::PortPacket::default(); 1];
+    rt::sys::channel_reply_wait(rt::BOOTSTRAP, b"r", &[], port, &mut packets, u64::MAX);
+    1
 }
 
 /// Mode 154: read the server's channel from the bootstrap channel, then `channel_call` it in a loop, looking (a read that does not wait) for the stop

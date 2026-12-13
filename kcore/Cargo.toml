@@ -242,6 +242,8 @@ fault-commit-drain-unmarked = []
 fault-donate-no-revalidate = []
 fault-donate-check-first = []
 fault-donate-pair-unordered = []
+# IPF1: the lend of a call without the check of the caller's call record under its node lock (`donate_concurrency`'s lend against the call's end must fail).
+fault-donate-no-callcheck = []
 
 # ORG1's negative controls. `dying_list_concurrency` (shuttle) must fail with `fault-dying-shared`: the registry keeps **one** list of destructions all calls share, a
 # section's end leaves what it holds there and the next section puts its own copy back over it (a take-out and a put-back: a reference another call pushed

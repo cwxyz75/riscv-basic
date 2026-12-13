@@ -2695,6 +2695,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::OBJECT_WAIT
         | nr::PORT_WAIT_MANY
         | nr::CHANNEL_CALL
+        | nr::CHANNEL_REPLY_WAIT
         | nr::THREAD_SUSPEND
         | nr::THREAD_RESUME
         | nr::THREAD_INTERRUPT
@@ -2866,6 +2867,7 @@ fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<
         nr::OBJECT_WAIT => Some(super::waits::object_wait(cx, a)),
         nr::PORT_WAIT_MANY => Some(super::waits::port_wait_many(cx, a)),
         nr::CHANNEL_CALL => Some(super::waits::channel_call(cx, a)),
+        nr::CHANNEL_REPLY_WAIT => Some(super::waits::channel_reply_wait(cx, a)),
         nr::THREAD_SUSPEND | nr::THREAD_RESUME | nr::THREAD_INTERRUPT => {
             Some(thread_call_free(cx, n, a))
         }
@@ -2875,7 +2877,7 @@ fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<
 
 /// The call over the caller's context, and the copy and commit of a big read (OD161) that follow it, repeated until the commit answers (a frame of its own: KT13).
 #[inline(never)]
-fn dispatch_free(
+pub(super) fn dispatch_free(
     cx: &mut super::call::CallCx,
     n: usize,
     a: [u64; 6],

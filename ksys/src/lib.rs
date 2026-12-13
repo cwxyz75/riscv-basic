@@ -104,9 +104,9 @@ pub use wait::{
     futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
     futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
     futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report,
-    pi_lock_rechecking, port_poll_many, port_wait_many_check, port_wait_many_report, Call,
-    FutexCheck, FutexFlags, FutexWord, ObjectWait, PiTry, PiWord, RequeueWord, WakeArgs,
-    PI_RECHECKS,
+    pi_lock_rechecking, port_poll_many, port_wait_many_check, port_wait_many_report,
+    reply_wait_args, reply_wait_record, Call, FutexCheck, FutexFlags, FutexWord, ObjectWait, PiTry,
+    PiWord, ReplyWait, RequeueWord, WakeArgs, PI_RECHECKS,
 };
 
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};

@@ -27,7 +27,7 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 - There is **no errno** and no partial success: a call either does everything it says
   or changes nothing (the exception, `channel_read` with a too-small buffer, is
   stated where it happens).
-- **The ABI version is a pair, major and minor** (`abi::version::{MAJOR, MINOR}`, AC1b, P10; 23.0 since OLF1 (the lock-class numbers of `debug_stat` 310 to 315 changed: `PROC` and `PROCS` were put into the order, a major bump); 22.1 since WOB3 (OD311: the `EDGE` flag of `port_bind`, additive, a minor bump); 22.0 since ASF3 (OD289, OD295): the PI lock word is 64 bits and 8-byte aligned, a major bump because the layout of a word every PI mutex builds changed; 21.0 since T208: `process_map_info` takes the record's size and writes a versioned record (the VMO's koid, flags, committed pages) and `process_sync_icache` is new, a major bump because the arguments and the layout of a call changed (OD272); 20.1 was OF6: the NAME topic and `object_set_name`, additive, a minor bump (OD271); 20.0 since OF4 (the futex flags word, a major bump); 19.0 since OF3: 18.1 was the timer object (OF1) and 18.2 the CPU clocks of its record, both additive, minor bumps; 19 is `port_queue`, the port's wait record of 48 bytes with a size argument and the changed meaning of a channel's WRITABLE (OF3, OD269), a major bump; the major continues the count the single number had since AC6, so the version never goes back).
+- **The ABI version is a pair, major and minor** (`abi::version::{MAJOR, MINOR}`, AC1b, P10; 23.1 since IPF1 (OD364: `channel_reply_wait` is new, additive, a minor bump); 23.0 since OLF1 (the lock-class numbers of `debug_stat` 310 to 315 changed: `PROC` and `PROCS` were put into the order, a major bump); 22.1 since WOB3 (OD311: the `EDGE` flag of `port_bind`, additive, a minor bump); 22.0 since ASF3 (OD289, OD295): the PI lock word is 64 bits and 8-byte aligned, a major bump because the layout of a word every PI mutex builds changed; 21.0 since T208: `process_map_info` takes the record's size and writes a versioned record (the VMO's koid, flags, committed pages) and `process_sync_icache` is new, a major bump because the arguments and the layout of a call changed (OD272); 20.1 was OF6: the NAME topic and `object_set_name`, additive, a minor bump (OD271); 20.0 since OF4 (the futex flags word, a major bump); 19.0 since OF3: 18.1 was the timer object (OF1) and 18.2 the CPU clocks of its record, both additive, minor bumps; 19 is `port_queue`, the port's wait record of 48 bytes with a size argument and the changed meaning of a channel's WRITABLE (OF3, OD269), a major bump; the major continues the count the single number had since AC6, so the version never goes back).
   - **The rule.** A program runs only if its major **equals** the kernel's major **and** the kernel's minor is **at least** the minor the program was built against
     (`abi::version::compatible(built, running)`). The build minor is conservative: the minor the program was built against, not the lowest it needs.
   - **A minor bump is strictly additive:** new calls, new `object_get_info` topics, new trailing fields of `(ptr, size)` records, new flag bits. **Anything that changes or removes
@@ -272,6 +272,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 |---|---|---|---|
 | channel_call | `a0` channel, `a1` args pointer | `a1` nbytes, `a2` nhandles | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES) + sliced(bytes, 16384) + blocking(the reply, a page a pager owes) |
 | channel_create | `a0` job (0: the caller's) | `a1`, `a2` the two handles | capped(objects) + sliced(objects, 256) |
+| channel_reply_wait | `a0` args pointer, `a1` args size | `a1` packets written, `a2` 1 if the message was sent (else 0) | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, PORT_PACKETS_MAX, queued bytes) + sliced(bytes, 16384) + blocking(the port, a page a pager owes) |
 | channel_read | `a0` channel, `a1` bytes buf, `a2` max_bytes, `a3` handles buf, `a4` max_handles | `a1` nbytes, `a2` nhandles (set on OK and on BUFFER_TOO_SMALL) | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_MSGS) + sliced(bytes, 16384) + blocking(a page a pager owes) |
 | channel_read_txid | `a0` channel, `a1` txid, `a2` bytes buf, `a3` max_bytes, `a4` handles buf, `a5` max_handles | `a1`, `a2` as 22 | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_MSGS) + sliced(bytes, 16384) + blocking(a page a pager owes) |
 | channel_write | `a0` channel, `a1` bytes, `a2` nbytes, `a3` handles, `a4` nhandles |  | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) |
@@ -386,13 +387,13 @@ section takes the answer of what the section changed (the threads whose waits it
 there only records `need_resched`, and the window's own switch point makes the switch, X7) and the return to user mode. `debug_stat` 300 reads how many
 windows the calling thread's last call passed (AC6).
 
-**The hot calls (OSP4 part 3, OD321, INVARIANTS HOT1).** `channel_write`, `channel_read`, `channel_read_txid`, `channel_call`, `socket_write`,
+**The hot calls (OSP4 part 3, OD321, INVARIANTS HOT1).** `channel_write`, `channel_read`, `channel_read_txid`, `channel_call`, `channel_reply_wait`, `socket_write`,
 `socket_read`, `socket_shutdown`, `event_signal`, `port_queue`, `port_wait_many` and `object_wait` are taken by the trap's quiet path with **no object
 lock (`OBJ0`)**: the caller's handle table under its own `HT`, each object under its own `OBJ` (and a port's `PORTQ`), the bytes copied in before and out
 after those locks, the wakes made after them, a wait registered under its object's lock and slept with no lock. Whenever the quiet path cannot finish a
 call as the full path would (the return is not quiet, the thread is not yet an observer, a copy fails, an allocation would be needed under a lock), it
 changes nothing and the full path makes the call from the start, so the results, the order of errors and the blocking points are the same either way; a
-`channel_call` whose request was queued is finished by the full path's reply half (it is never sent twice). The quiet path's own return switches threads
+`channel_call` whose request was queued is finished by the full path's reply half, and a `channel_reply_wait` whose message was queued by the full path's wait alone (neither is sent twice). The quiet path's own return switches threads
 with no lock when a wake asked for it. On the quiet path a read's bytes and a `port_wait_many`'s records are copied out with no lock held (a read's
 handle numbers under the caller's table alone); on the full path a big read's bytes are, and a poll's records are written holding no handle table. A
 process marked, or a thread interrupted, during a hot read's copy sends the read to the full path with the message put back. Since OSP5 item 5,
@@ -776,11 +777,47 @@ TIMED_OUT (the deadline passed first; the reply may still arrive and can be read
 and the sizes come back in `nbytes`, `nhandles`), INVALID_ARGS (the reply buffer or reply handles
 buffer is not writable, or stops being writable during the copy; the reply stays queued), QUOTA (the reply carries handles and the
 table has no room); NO_MEMORY (there is no memory to commit a page of the reply buffers or for the kernel's copy of a reply of 1 KiB or more; it
-stays queued). The reply is removed only after it has been copied (OD161); if another thread reads the reply off the channel while the call
+stays queued). A call takes nothing until the copy has succeeded (OD161); if another thread reads the reply off the channel while the full path
 copies it, the call waits again for a reply with its transaction id, to its deadline.
-The kernel does not donate priority to the server yet (OS-ARCHITECTURE 5.3): the call is
-where that attaches.
+**The two sections (IPF1, OD326 (5), OD364).** On the fast path the call takes its channel's locks twice: once to queue the request and register
+for the reply, once to take the reply, which leaves the queue in that section and is copied after it with no lock; a copy that fails puts the
+message back at its place and the full path reads it again and reports. While such a copy runs the reply is not in the queue: a reader of the same
+end that finds nothing there is told SHOULD_WAIT, or PEER_CLOSED if the peer has closed. The same holds for a `channel_read` of a `channel_call`
+request that carries no handles.
+The server that read the request runs at the caller's effective priority while the caller is in the call (DC1).
 Tests: `channel_call_*` in `init`.
+
+### channel_reply_wait(args, size) -> status, count, sent
+
+`channel_write` of one message, then `port_wait_many`, in one call (seL4's ReplyRecv, QNX's reply-then-receive; IPF1, OD364): a server replies to
+one request and waits for the next with one trap. `args` points to a versioned record of `u64` words, little endian, `size` bytes long
+(`abi::reply_wait`; 80 bytes today, OD258):
+
+| offset | field |
+|---|---|
+| 0 | channel the message is written to |
+| 8 | message bytes pointer |
+| 16 | message byte count |
+| 24 | message handles pointer (8 bytes a handle) |
+| 32 | message handle count |
+| 40 | port waited on |
+| 48 | packet buffer |
+| 56 | packet capacity (1 to 64 records) |
+| 64 | deadline (absolute nanoseconds, 0: do not block, `u64::MAX`: none) |
+| 72 | packet record size (`port_wait_many`'s `record_size`) |
+
+Rights: WRITE on the channel, TRANSFER on each listed handle, WAIT on the port.
+Effects: as `channel_write` then `port_wait_many`. `sent` is 1 once the message is queued, whatever the status then says, and 0 when it was not.
+The thread the message woke is handed to the caller's hart if the call blocks (L24).
+Blocking: as `port_wait_many`.
+Errors, in order: INVALID_ARGS (`size` below 80 or above 4096, or `args` not readable); NOT_SUPPORTED (a byte past the record's 80 that is not
+zero); then those of `channel_write` for the message, with nothing sent and nothing waited for: TOO_BIG, BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED,
+NOT_SUPPORTED, INVALID_ARGS, PEER_CLOSED, SHOULD_WAIT, QUOTA, NO_MEMORY; then, with the message sent, those of `port_wait_many`: INVALID_ARGS,
+BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, BUFFER_TOO_SMALL, INTERRUPTED, TIMED_OUT, NO_MEMORY.
+
+Once the message is sent the call is never made again by the kernel or asks the caller to: a page of the packet buffer that a pager has not
+supplied, or that a walk holds off, is waited for inside the call, and a pager's failure is then its status.
+Tests: `reply_and_wait_*` and `channel_call_takes_two_sections` in `init`.
 
 ### The bootstrap handle
 
@@ -2072,7 +2109,7 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version as a pair, now 23.0: `a1` the major and `a2` the minor (see "ABI" above for the rule, the ELF note and the refusals). The minor is 0 since the major was bumped by OLF1 (two lock classes, `PROC` and `PROCS`, renumber those after them in `debug_stat` 310); it was 1 at 22.1 since WOB3 (OD311: `port_bind`'s `EDGE` flag; additive); it was 0 at 22.0, since the major was bumped by T208 (OD272: `process_map_info`'s versioned record and size, `process_sync_icache`); it was 1 at 20.1, since the display names (OF6, OD271: `object_set_name`, the NAME topic and the SET_NAME right; the minor restarts at a major: 20 since the futex flags word, OF4); it was 2 at 18.2: 1 since the timer object (OF1, OD267: `timer_create`, `timer_set`, `timer_cancel`, `timer_take`, the TIMER topic and kind, the SIGNALED signal and the TIMER bit of a creation policy), 2 since the timer record's `subject` word and the two CPU clocks (OF2, OD268). The major counts as the single number did (19 since `port_queue`, the 48-byte record of `port_wait_many` with its `record_size` argument and a channel's WRITABLE meaning room for a maximum-size message, OF3, OD266 D3, OD269; 18 since the status RETRY (-16) took SHOULD_WAIT's "try again" meanings and every call's work is bounded between preemption points (KW1: `process_clone_handles`, `vmo_create_physical` and the pager range calls have limits, `port_bind` checks the system-wide budget), AC6 and AC7, OD261; 17 since the one introspection call `object_get_info` replaced `object_info`, `vmo_get_size`, `process_info`, `thread_info`, `job_info` and `thread_get_sched`, AC5, OD260; 16 since every creating call names the job it charges (`job`, 0 the caller's own, the last argument) and a job has a creation-policy mask, a field of the limits record that makes it 13 words, AC4; 15 since the records of `job_create`, `job_set_limits`, `thread_spawn` and `process_start` are versioned `(ptr, size)` records, the region and I/O limits are fields of the limits record and `job_set_region_limit` and `job_set_io_limits` are gone, AC3; 14 since the rights are two ranges, generic and per kind, process MANAGE is split into START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION and CLONE_FROM, and `process_suspend` needs SUSPEND not KILL, AC2, OD257; 13 since the data page has a minor word, the call returns it and every program carries its pair in a note the loaders check, AC1b; 12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+- `sys_abi_version()` returns the ABI version as a pair, now 23.1: `a1` the major and `a2` the minor (see "ABI" above for the rule, the ELF note and the refusals). The minor is 1 since IPF1 (OD364: `channel_reply_wait`, additive); it was 0 at 23.0, since the major was bumped by OLF1 (two lock classes, `PROC` and `PROCS`, renumber those after them in `debug_stat` 310); it was 1 at 22.1 since WOB3 (OD311: `port_bind`'s `EDGE` flag; additive); it was 0 at 22.0, since the major was bumped by T208 (OD272: `process_map_info`'s versioned record and size, `process_sync_icache`); it was 1 at 20.1, since the display names (OF6, OD271: `object_set_name`, the NAME topic and the SET_NAME right; the minor restarts at a major: 20 since the futex flags word, OF4); it was 2 at 18.2: 1 since the timer object (OF1, OD267: `timer_create`, `timer_set`, `timer_cancel`, `timer_take`, the TIMER topic and kind, the SIGNALED signal and the TIMER bit of a creation policy), 2 since the timer record's `subject` word and the two CPU clocks (OF2, OD268). The major counts as the single number did (19 since `port_queue`, the 48-byte record of `port_wait_many` with its `record_size` argument and a channel's WRITABLE meaning room for a maximum-size message, OF3, OD266 D3, OD269; 18 since the status RETRY (-16) took SHOULD_WAIT's "try again" meanings and every call's work is bounded between preemption points (KW1: `process_clone_handles`, `vmo_create_physical` and the pager range calls have limits, `port_bind` checks the system-wide budget), AC6 and AC7, OD261; 17 since the one introspection call `object_get_info` replaced `object_info`, `vmo_get_size`, `process_info`, `thread_info`, `job_info` and `thread_get_sched`, AC5, OD260; 16 since every creating call names the job it charges (`job`, 0 the caller's own, the last argument) and a job has a creation-policy mask, a field of the limits record that makes it 13 words, AC4; 15 since the records of `job_create`, `job_set_limits`, `thread_spawn` and `process_start` are versioned `(ptr, size)` records, the region and I/O limits are fields of the limits record and `job_set_region_limit` and `job_set_io_limits` are gone, AC3; 14 since the rights are two ranges, generic and per kind, process MANAGE is split into START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION and CLONE_FROM, and `process_suspend` needs SUSPEND not KILL, AC2, OD257; 13 since the data page has a minor word, the call returns it and every program carries its pair in a note the loaders check, AC1b; 12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
   permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307; the same change also took COMMIT away from
   every handle but a RESERVE VMO's creator's, so a DMA VMO's commit, a no-op before, is ACCESS_DENIED: a removal, which the owner decided in OD213

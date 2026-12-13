@@ -946,6 +946,82 @@ fn port_wait_many_until(
     Ok(got)
 }
 
+/// `channel_reply_wait(record, size)` on the full path (IPF1, OD364): the record read, the message written as `channel_write` writes it, then the wait
+/// of `port_wait_many` ([`reply_wait_wait`]). The write's errors come first and nothing is waited for; `a2` says whether the message was sent.
+pub(super) fn channel_reply_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let rw = match reply_wait_read(cx, a) {
+        Ok(rw) => rw,
+        Err(e) => return Err((e, Some(0), Some(0))),
+    };
+    let mut lent = None;
+    if let Err((e, _, _)) = super::trap::dispatch_free(cx, nr::CHANNEL_WRITE, rw.write, &mut lent) {
+        return Err((e, Some(0), Some(0)));
+    }
+    // (the message is queued and this thread waits next: whoever it woke runs on this hart, L24)
+    super::wake::ask_sync_wake();
+    cx.wake_now();
+    reply_wait_wait(cx, rw.wait)
+}
+
+/// The record of `channel_reply_wait` (a frame of its own: KT13).
+#[inline(never)]
+fn reply_wait_read(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<ksys::ReplyWait, Status> {
+    let (_objs, caller) = cx.split();
+    let mut space = ksys::Spaces::of_cell(caller.aspace);
+    let mut mem = crate::vmofam::Session::call();
+    ksys::reply_wait_record(&mut space, &mut mem, a[0], a[1])
+}
+
+/// The wait half of a `channel_reply_wait` whose message **was sent**: `port_wait_many`, its answer with `a2` 1. Nothing past this point may answer
+/// RETRY (the call would be made again and the message sent twice): a page of the packet buffer that a pager has not supplied, or that a walk holds off,
+/// is waited for **here** and the wait made again.
+pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let r = loop {
+        let r = port_wait_many(cx, a);
+        if !matches!(&r, Err((Status::Retry, _, _))) {
+            break r;
+        }
+        match reply_wait_page() {
+            Ok(()) => {}
+            Err(e) => break Err((e, None, None)),
+        }
+    };
+    thread::push_owed();
+    match r {
+        Ok((n, _)) => Ok((n, Some(1))),
+        Err((e, _, _)) => Err((e, Some(0), Some(1))),
+    }
+}
+
+/// The page a RETRY of the wait half asked for, waited for as the trap's own retries wait (`trap::fence_restart`, `pager_after_call`). `Ok`: look again.
+#[inline(never)]
+fn reply_wait_page() -> Result<(), Status> {
+    let Some(need) = crate::vmofam::take_need() else {
+        // (a RETRY with no need noted: the preemption point, then look again, unless the process is being killed)
+        crate::irq::window();
+        return match super::lifecycle::killed_now() {
+            None => Ok(()),
+            Some(_) => Err(Status::Interrupted),
+        };
+    };
+    if need.pager == kcore::aspace::LOOK_PAGER {
+        crate::irq::window();
+        if super::lifecycle::killed_now().is_some() {
+            super::calls::look_abandon(need.vmo, need.page);
+            return Err(Status::Interrupted);
+        }
+        Ok(())
+    } else if need.pager == kcore::aspace::FENCE_PAGER {
+        if super::fence::wait(need) {
+            Ok(())
+        } else {
+            Err(Status::Interrupted)
+        }
+    } else {
+        pager_wait(need, true)
+    }
+}
+
 /// `channel_call(channel, record)` with no `OBJ0` (ORG4): the request sent, the reply waited for and taken.
 pub(super) fn channel_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     // (T215: a big request is copied in before the table's lock, a big reply is copied out after it)
