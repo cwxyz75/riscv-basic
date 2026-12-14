@@ -1,0 +1,21 @@
+children started: 200
+WNOHANG with all of them running: 0 0
+a blocked read makes the same system calls with 200 children as with none: 1
+and no more than it needs: 1
+pipe reads in between: 1000
+waited for in turn, each with its status: 50
+and then no longer a child: 50
+WNOHANG with the others running: 0
+SIGCHLD ends a sigsuspend: 1, handler ran 1
+and the child is waited for: 1
+with SIGCHLD ignored waitpid says ECHILD: 1
+a vfork child's SIG_IGN leaves the parent's: 1
+and the vfork child is waited for: 1
+threads: waitpid 1, read 1, reads beside them 100, this thread's waitpid 1
+a child waits for its own children: 1
+stopped: 1
+a fork child does not carry the parent's stopped child: 1
+continued: 1
+killed: 1
+the others: 150, codes 16175, then ECHILD 1
+WNOHANG with no children: 1

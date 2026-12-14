@@ -15,6 +15,33 @@ pub const MAX_COMPONENT: usize = 255;
 pub const MAX_COMPONENTS: usize = 32;
 pub const MAX_PATH: usize = 1024;
 
+/// The most bytes of entries a `READDIR` reply may carry: what the request names in `b` (0: [`MAX_IO`]), never under one entry
+/// of the longest name, so that a page is empty only at the directory's end.
+pub fn dir_page(b: u64) -> usize {
+    match usize::try_from(b) {
+        Ok(0) | Err(_) => MAX_IO,
+        Ok(n) => n.clamp(3 + MAX_COMPONENT, MAX_IO),
+    }
+}
+
+/// What a listing has after `cookie` (the last name the client saw; empty: all of it), for a server whose whole directory is at
+/// hand in a fixed order (procd, devd). A cookie that has left the list is followed by the larger numbers and every other name, if
+/// it was a number (a process that has ended), and by nothing otherwise.
+pub fn entries_after(mut entries: Vec<DirEntry>, cookie: &[u8]) -> Vec<DirEntry> {
+    if cookie.is_empty() {
+        return entries;
+    }
+    if let Some(i) = entries.iter().position(|e| e.name == cookie) {
+        return entries.split_off(i + 1);
+    }
+    let number = |name: &[u8]| core::str::from_utf8(name).ok()?.parse::<u64>().ok();
+    match number(cookie) {
+        Some(n) => entries.retain(|e| number(&e.name).is_none_or(|m| m > n)),
+        None => entries.clear(),
+    }
+    entries
+}
+
 /// Protocol rights (not kernel rights).
 pub mod rights {
     pub const READ: u32 = 1;
@@ -240,10 +267,18 @@ pub enum FrameError {
 
 impl Request<'_> {
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// [`Request::encode`] into a buffer the caller keeps (cleared first; it grows only if it is too small).
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
         if self.payload.len() > MAX_IO {
             return Err(FrameError::TooBig);
         }
-        let mut out = Vec::with_capacity(REQUEST_HEADER + self.payload.len());
+        out.clear();
+        out.reserve_exact(REQUEST_HEADER + self.payload.len());
         out.extend_from_slice(&self.txid.to_le_bytes());
         out.extend_from_slice(&self.op.to_le_bytes());
         out.extend_from_slice(&self.flags.to_le_bytes());
@@ -252,7 +287,7 @@ impl Request<'_> {
         out.extend_from_slice(&self.b.to_le_bytes());
         out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
         out.extend_from_slice(self.payload);
-        Ok(out)
+        Ok(())
     }
 }
 

@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: server-io
-blocked_by: [SIO3, LSC0]
+blocked_by: [SIO3]
 refs: [SIO0, OD280, FS-SPEC, S4-SPEC, OD212, PG2, docs/prompts/sync-scale.md]
 ---
 

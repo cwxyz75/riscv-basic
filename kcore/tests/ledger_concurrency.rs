@@ -21,9 +21,12 @@
 //! - **A charge against a lowering** that looks at usage before the charge lands: the job, above its new limit, stays marked. Negative control
 //!   `fault-ledger-charge-no-remark` (shuttle).
 //! - **A credit's merge against a drain**, and **an eviction against the evicted job's death**: nothing lost or doubled, no credit to a freed record.
+//! - **A job's last release against a drain of its stock** (T355): the release passes its check that the job has no usage while another hart is
+//!   moving the job's stock back to the counters (a check made of a report, the counter less the stock, read one after the other, saw the stock as
+//!   usage).
 #![cfg(any(loom, shuttle))]
 
-use kcore::job::{JobError, JobId, Limits, Resource};
+use kcore::job::{JobError, JobId, Jobs, Limits, Resource};
 use kcore::ledger::{Config, Ledger};
 
 #[cfg(loom)]
@@ -266,6 +269,27 @@ fn eviction_against_death() {
     assert_eq!(l.counted(JobId::ROOT, O), 1);
 }
 
+/// T355: the last release of a job whose stock holds 65 objects (a charge's batch and its credit), through `Jobs` as the kernel's, against a drain
+/// of that stock on another hart (a refusal's or a lowered limit's drain, and what an eviction does to one cell). The job uses nothing, so no check
+/// on its death may see usage, and the drain's credit must land before the record is freed.
+fn release_against_a_drain() {
+    let jobs = Jobs::new();
+    let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    jobs.charge(j, O, 1).unwrap();
+    jobs.credit(j, O, 1);
+    assert_eq!(jobs.counters().stocked(j, O), 65);
+    let releaser = {
+        let jobs = jobs.clone();
+        thread::spawn(move || jobs.release(j))
+    };
+    jobs.counters().drain_job(0, JobId::ROOT);
+    releaser.join().unwrap();
+    assert!(!jobs.exists(j));
+    let root = jobs.counters();
+    root.drain_job(0, JobId::ROOT);
+    assert_eq!(root.counted(JobId::ROOT, O), 0, "no credit lost or doubled");
+}
+
 /// Bounded preemptions keep each model inside the models job's budget (the controls' races need two).
 #[cfg(loom)]
 fn bounded() -> loom::model::Builder {
@@ -360,6 +384,18 @@ fn loom_eviction_against_death() {
 #[test]
 fn shuttle_eviction_against_death() {
     shuttle::check_pct(eviction_against_death, 20000, 3);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_release_against_a_drain() {
+    bounded().check(release_against_a_drain);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_release_against_a_drain() {
+    shuttle::check_pct(release_against_a_drain, 20000, 3);
 }
 
 #[cfg(shuttle)]

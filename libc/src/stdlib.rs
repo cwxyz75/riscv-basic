@@ -4,62 +4,49 @@ use crate::errno;
 use alloc::alloc::{alloc, dealloc, realloc as rust_realloc, Layout};
 use core::ffi::{c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
 
+/// Every block carries, in the 16 bytes below the pointer handed out, the size asked for and the alignment (16 unless
+/// `posix_memalign` and its kin asked for more), so `free` and `realloc` need nothing else. The block itself is `rt`'s allocator's
+/// (LSC1): the one Rust's `alloc` uses, with no second lock.
 const HEADER: usize = 16;
-const ALIGN: usize = 16;
-/// Blocks up to this size come from size-class free lists (16-byte classes) that are never given
-/// back to the heap: the runtime's first-fit heap walks its whole free list, which a program
-/// that allocates and frees many small objects (Lua) turns into quadratic time (T50, measured in S7d).
-const SMALL_MAX: usize = 512;
-const CLASSES: usize = SMALL_MAX / 16 + 1;
 
-/// The heads of the free lists, one per class (class `c` holds blocks with `c * 16` bytes of
-/// payload; a free block's first payload word links to the next).
-static BINS: rt::sync::Mutex<[usize; CLASSES]> = rt::sync::Mutex::new([0; CLASSES]);
-
-fn class_of(n: usize) -> usize {
-    // (at least one: a free block holds its link in the first payload word)
-    n.div_ceil(16).max(1)
+/// The layout of the allocation behind a block of `n` bytes aligned to `align` (at least `HEADER`): the header sits in the
+/// `align` bytes before the block.
+fn layout_of(n: usize, align: usize) -> Option<Layout> {
+    Layout::from_size_align(n.checked_add(align)?, align).ok()
 }
 
-/// Every block carries its requested size in a 16-byte header, so `free` and `realloc` need nothing else.
+fn allocate(n: usize, align: usize) -> *mut c_void {
+    let Some(layout) = layout_of(n, align) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: a non-zero-size layout.
+    let base = unsafe { alloc(layout) };
+    if base.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `base` holds `n + align` bytes aligned to `align`, and `align` is at least `HEADER`.
+    unsafe {
+        let p = base.add(align);
+        let header = p.sub(HEADER) as *mut usize;
+        *header = n;
+        *header.add(1) = align;
+        p as *mut c_void
+    }
+}
+
+/// The size asked for and the alignment of the live block at `p`.
+unsafe fn header(p: *mut c_void) -> (usize, usize) {
+    let header = (p as *const u8).sub(HEADER) as *const usize;
+    (*header, *header.add(1))
+}
+
 #[no_mangle]
 pub extern "C" fn malloc(n: usize) -> *mut c_void {
-    let small = n <= SMALL_MAX;
-    if small {
-        let c = class_of(n);
-        let mut bins = BINS.lock();
-        let head = bins[c];
-        if head != 0 {
-            // SAFETY: a binned block is a live heap block of this class whose payload's first word
-            // is the next link; it is unlinked here under the lock.
-            unsafe {
-                bins[c] = *(head as *const usize);
-                let base = (head as *mut u8).sub(HEADER);
-                *(base as *mut usize) = n;
-            }
-            return head as *mut c_void;
-        }
-    }
-    let payload = if small { class_of(n) * 16 } else { n };
-    let Some(total) = payload.checked_add(HEADER) else {
-        errno::set(errno::ENOMEM);
-        return core::ptr::null_mut();
-    };
-    let Ok(layout) = Layout::from_size_align(total, ALIGN) else {
-        errno::set(errno::ENOMEM);
-        return core::ptr::null_mut();
-    };
-    // SAFETY: a non-zero-size layout; the allocator is the runtime's heap.
-    let p = unsafe { alloc(layout) };
+    let p = allocate(n, HEADER);
     if p.is_null() {
         errno::set(errno::ENOMEM);
-        return p as *mut c_void;
     }
-    // SAFETY: `p` is valid for `total >= HEADER` bytes and 16-aligned.
-    unsafe {
-        *(p as *mut usize) = n;
-        p.add(HEADER) as *mut c_void
-    }
+    p
 }
 
 #[no_mangle]
@@ -81,16 +68,11 @@ pub unsafe extern "C" fn free(p: *mut c_void) {
     if p.is_null() {
         return;
     }
-    let base = (p as *mut u8).sub(HEADER);
-    let n = *(base as *const usize);
-    if n <= SMALL_MAX {
-        let c = class_of(n);
-        let mut bins = BINS.lock();
-        *(p as *mut usize) = bins[c];
-        bins[c] = p as usize;
-        return;
-    }
-    dealloc(base, Layout::from_size_align_unchecked(n + HEADER, ALIGN));
+    let (n, align) = header(p);
+    dealloc(
+        (p as *mut u8).sub(align),
+        Layout::from_size_align_unchecked(n + align, align),
+    );
 }
 
 #[no_mangle]
@@ -102,34 +84,21 @@ pub unsafe extern "C" fn realloc(p: *mut c_void, n: usize) -> *mut c_void {
         free(p);
         return core::ptr::null_mut();
     }
-    let base = (p as *mut u8).sub(HEADER);
-    let old = *(base as *const usize);
-    if old > SMALL_MAX && n > SMALL_MAX {
-        // the same layout check as `malloc`: an absurd size is ENOMEM, not undefined behaviour
-        let Some(total) = n
-            .checked_add(HEADER)
-            .filter(|t| Layout::from_size_align(*t, ALIGN).is_ok())
-        else {
+    let (old, align) = header(p);
+    // (a block of `aligned_alloc` moves to an ordinary one: `realloc` promises no more than `malloc`'s alignment)
+    if align == HEADER {
+        let (Some(was), Some(is)) = (layout_of(old, HEADER), layout_of(n, HEADER)) else {
             errno::set(errno::ENOMEM);
             return core::ptr::null_mut();
         };
-        let q = rust_realloc(
-            base,
-            Layout::from_size_align_unchecked(old + HEADER, ALIGN),
-            total,
-        );
-        if q.is_null() {
+        let base = rust_realloc((p as *mut u8).sub(HEADER), was, is.size());
+        if base.is_null() {
             errno::set(errno::ENOMEM);
             return core::ptr::null_mut();
         }
-        *(q as *mut usize) = n;
-        return q.add(HEADER) as *mut c_void;
+        *(base as *mut usize) = n;
+        return base.add(HEADER) as *mut c_void;
     }
-    if old <= SMALL_MAX && n <= SMALL_MAX && class_of(old) == class_of(n) {
-        *(base as *mut usize) = n; // the block already has room
-        return p;
-    }
-    // a size class changes: a new block, a copy, and the old one back
     let q = malloc(n);
     if q.is_null() {
         return q;
@@ -137,6 +106,39 @@ pub unsafe extern "C" fn realloc(p: *mut c_void, n: usize) -> *mut c_void {
     core::ptr::copy_nonoverlapping(p as *const u8, q as *mut u8, old.min(n));
     free(p);
     q
+}
+
+/// `aligned_alloc` (C11): `align` a power of two, else `EINVAL`.
+#[no_mangle]
+pub extern "C" fn aligned_alloc(align: usize, n: usize) -> *mut c_void {
+    if !align.is_power_of_two() {
+        errno::set(errno::EINVAL);
+        return core::ptr::null_mut();
+    }
+    let p = allocate(n, align.max(HEADER));
+    if p.is_null() {
+        errno::set(errno::ENOMEM);
+    }
+    p
+}
+
+#[no_mangle]
+pub extern "C" fn memalign(align: usize, n: usize) -> *mut c_void {
+    aligned_alloc(align, n)
+}
+
+/// `posix_memalign`: the error is the result (`errno` is left alone), and `*out` is written only on success.
+#[no_mangle]
+pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, align: usize, n: usize) -> c_int {
+    if !align.is_power_of_two() || !align.is_multiple_of(core::mem::size_of::<*mut c_void>()) {
+        return errno::EINVAL;
+    }
+    let p = allocate(n, align.max(HEADER));
+    if p.is_null() {
+        return errno::ENOMEM;
+    }
+    *out = p;
+    0
 }
 
 #[no_mangle]

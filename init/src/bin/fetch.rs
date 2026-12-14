@@ -101,14 +101,14 @@ pub fn app_main() -> i32 {
         return 9;
     };
     let mut fs = Fs::new(svc);
-    let mut net = match Net::connect(&mut fs, b"net", sys::clock_get() + 10_000) {
+    let net = match Net::connect(&mut fs, b"net", sys::clock_get() + 10_000) {
         Ok(n) => n,
         Err(_) => {
             let _ = p.complain(b"", "cannot reach the network service");
             return 9;
         }
     };
-    let addr = match resolve(&mut net, host, dns, overall.min(sys::clock_get() + 10_000)) {
+    let addr = match resolve(&net, host, dns, overall.min(sys::clock_get() + 10_000)) {
         Ok(a) => a,
         Err(e) => {
             let _ = p.out(
@@ -121,7 +121,7 @@ pub fn app_main() -> i32 {
             return if e == ResolveError::Timeout { 7 } else { 3 };
         }
     };
-    let mut s = match net.connect_stream(addr, port, 0, 0, 0, overall) {
+    let s = match net.connect_stream(addr, port, 0, 0, 0, overall) {
         Ok(s) => s,
         Err(e) => {
             let _ = p.out(format!("fetch: cannot connect: {e:?}\n").as_bytes());

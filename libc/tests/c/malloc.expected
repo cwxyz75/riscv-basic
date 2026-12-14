@@ -1,0 +1,20 @@
+wave 0 thread 0: 800 blocks, 3373949 bytes, 179 sent (451289 bytes)
+wave 0 thread 1: 800 blocks, 2716969 bytes, 217 sent (846879 bytes)
+wave 0 thread 2: 800 blocks, 2240782 bytes, 196 sent (363980 bytes)
+wave 0 thread 3: 800 blocks, 3053617 bytes, 213 sent (860500 bytes)
+wave 0 thread 4: 800 blocks, 3268714 bytes, 215 sent (379454 bytes)
+wave 0 thread 5: 800 blocks, 2535066 bytes, 193 sent (685628 bytes)
+wave 0 thread 6: 800 blocks, 2080941 bytes, 214 sent (334868 bytes)
+wave 0 thread 7: 800 blocks, 2184665 bytes, 196 sent (314791 bytes)
+wave 1 thread 0: 800 blocks, 2163211 bytes, 179 sent (342410 bytes)
+wave 1 thread 1: 800 blocks, 2185899 bytes, 214 sent (551421 bytes)
+wave 1 thread 2: 800 blocks, 2617121 bytes, 199 sent (342435 bytes)
+wave 1 thread 3: 800 blocks, 2470224 bytes, 219 sent (1157928 bytes)
+wave 1 thread 4: 800 blocks, 2028082 bytes, 230 sent (386543 bytes)
+wave 1 thread 5: 800 blocks, 1971893 bytes, 221 sent (355423 bytes)
+wave 1 thread 6: 800 blocks, 2675033 bytes, 196 sent (356058 bytes)
+wave 1 thread 7: 800 blocks, 2095463 bytes, 206 sent (406784 bytes)
+total: 12800 blocks, 3287 passed to another thread, 12800 freed
+corrupt 0, misaligned 0, refused 0
+edges: 0
+malloc: 0 failures

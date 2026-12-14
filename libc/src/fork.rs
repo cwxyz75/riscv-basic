@@ -10,7 +10,7 @@
 //! 3. `process_clone_handles`: the child's handles are the parent's, at the same values (OD235 (5));
 //! 4. every region of the parent but the system library's is made the child's at the same address: a piece of the C library's table by its kind
 //!    (anonymous private: the child's own VMO, mapped with `process_map`; shared, anonymous or of a file, and the description page: `SHARE`; a
-//!    hole: `SHARE`), any other region (the image, the heap's arenas, the stacks) with `process_clone_region`: `SNAPSHOT` when it can be written
+//!    hole: `SHARE`), any other region (the image, the heap's chunks and large runs, the stacks) with `process_clone_region`: `SNAPSHOT` when it can be written
 //!    and `SHARE` when it cannot (a read-only region is the same memory for both for good, and costs nobody a copy);
 //!    a mapping of a LARGE VMO (large pages, T318) has no snapshot: a shared one (`MAP_SHARED`) is cloned `SHARE` as any, a private one fails the
 //!    `fork` with `ENOMEM` (the kernel's NOT_SUPPORTED for a SNAPSHOT of it; nothing is left behind, the child is torn down as for any refusal);
@@ -325,8 +325,16 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
         return -1;
     }
     let child = created.a1 as u64;
+    // the child is bound to the signal port before it runs, and before the memory it is a copy of is taken
+    let watched = pid_of(child)
+        .ok_or(11)
+        .and_then(|pid| crate::spawn::adopt_child(pid as c_int, child));
     let mut made: Vec<(u64, u64)> = Vec::new();
-    match build(me, child, ctx, &mut made) {
+    let built = match watched {
+        Ok(_) => build(me, child, ctx, &mut made),
+        Err(e) => Err(e),
+    };
+    match built {
         Ok(pid) => {
             // (the child holds its own handles to what it was given; ours are closed)
             for &(_, new) in &made {
@@ -340,11 +348,13 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
                     core::ptr::slice_from_raw_parts_mut(p as *mut (u64, u64), made.len()),
                 ));
             }
-            crate::spawn::adopt_child(pid as c_int, child);
             pid as c_int
         }
         Err(e) => {
             // nothing of the child is left: it never ran, and its process ends with its handle
+            if let Ok((_, serial)) = watched {
+                crate::spawn::forget_child(serial);
+            }
             sys::process_kill(child, -1);
             sys::handle_close(child);
             for &(_, new) in &made {
@@ -379,7 +389,7 @@ unsafe fn build(
     let ppid = crate::sig::getpid() as u32;
 
     // ---- the plan: everything that allocates ----
-    // (the list of regions is taken last: an allocation can make the heap map a new arena, which the child would lack)
+    // (the list of regions is taken last: an allocation can make the heap map a new chunk or run, which the child would lack)
     crate::fd::fork_prepare()?;
     let aborted = |e: c_int| -> c_int {
         crate::fd::fork_abort();
@@ -428,7 +438,6 @@ unsafe fn build(
     }
     drop(counted);
     regions(me, &mut regs).map_err(aborted)?;
-    let desc = crate::fd::descriptions_base() as u64;
     let find = |at: u64| {
         pieces
             .iter()
@@ -442,7 +451,7 @@ unsafe fn build(
     }
     for g in &regs {
         let share = |why: u64| sys::process_clone_region(me, child, g.base, why);
-        let r = if g.base == desc && desc != 0 {
+        let r = if crate::fd::is_descriptions(g.base) {
             share(clone_mode::SHARE)
         } else if let Some(p) = find(g.base) {
             match p.kind {
@@ -517,6 +526,7 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::thread::forget_tid();
     crate::compat::fork_child_fix(remap);
     crate::sig::fork_child(pid, ppid);
+    crate::reactor::fork_child();
     let prefix = prefix_of(pid);
     rt::fs::TXID_PREFIX.store(prefix, Ordering::Relaxed);
     crate::spawn::fork_child(prefix);

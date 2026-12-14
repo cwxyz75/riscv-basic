@@ -28,7 +28,7 @@ help:
 	@echo "make check      the epic gate (smoke): what CI runs on a pull request into main"
 
 test:
-	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
+	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
 	python3 home/scripts/verify_demo_images.py
 
 fmt:
@@ -42,7 +42,7 @@ fmt-check:
 lint: lint-host lint-target
 
 lint-host:
-	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
@@ -377,7 +377,8 @@ os-models-ledger:
 	@scripts/neg_control.sh 'fault-ledger-no-drain was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-no-drain --test ledger_model --target-dir target/neg-ledger
 	@scripts/neg_control.sh 'fault-ledger-report-no-stock was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-report-no-stock --test ledger_model --target-dir target/neg-ledger
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ledger_concurrency --test no_processes_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ledger_concurrency --target-dir target/shuttle
+	# (with the debug assertions on, so the kernel's own checks in `kcore::job` run in the models too: T355's was one, and compiled out it was not seen)
+	RUSTFLAGS="--cfg shuttle -C debug-assertions=on" cargo test -p kcore --release --test ledger_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-check-then-add was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-check-then-add --test ledger_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-take-store was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-take-store --test ledger_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-take-no-busy was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-take-no-busy --test ledger_concurrency --target-dir target/neg-loom

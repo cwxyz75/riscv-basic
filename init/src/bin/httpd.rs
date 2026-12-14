@@ -133,11 +133,11 @@ pub fn app_main() -> i32 {
         return 3;
     };
     let mut www = Fs::new_at(www_h, 1 << 16);
-    let mut net = match Net::connect(&mut Fs::new(svc), b"net", sys::clock_get() + 10_000) {
+    let net = match Net::connect(&mut Fs::new(svc), b"net", sys::clock_get() + 10_000) {
         Ok(n) => n,
         Err(_) => return 4,
     };
-    let mut listener = match net.listen_stream(port, MAX_CONNS, 0, sys::clock_get() + 5000) {
+    let listener = match net.listen_stream(port, MAX_CONNS, 0, sys::clock_get() + 5000) {
         Ok(l) => l,
         Err(e) => {
             let _ = p.out(alloc::format!("httpd: cannot listen on {port}: {e:?}\n").as_bytes());

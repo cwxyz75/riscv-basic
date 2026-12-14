@@ -26226,7 +26226,9 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
             blocks.push(b);
         }
         peak = job_use(root, R::Pages)?.0 - before;
-        ensure!(peak >= 64 * 256, "64 MiB held is charged ({peak} pages)");
+        // (LSC1: one freed big run is kept for the next request of its size, so the warm-up's may serve one block and already be in the baseline; and
+        // the reading is the whole system's, which others credit while the blocks are made: a margin of 1 MiB or more, not an exact count)
+        ensure!(peak >= 60 * 256, "64 MiB held is charged ({peak} pages)");
         for (i, b) in blocks.iter().enumerate() {
             ensure!(
                 b[0] == i as u8 && b[(1 << 20) - 1] == i as u8,
@@ -26235,7 +26237,7 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
         }
     }
     let after = job_use(root, R::Pages)?.0;
-    // (what stays is a spare arena of at most 1 MiB and the tables of what it holds)
+    // (what stays is the one kept run of 1 MiB, which the baseline has too, a kept empty chunk and the tables of what was mapped)
     ensure!(
         after <= before + 300,
         "the job holds {} pages more than at the start, after 64 MiB were freed (peak {peak})",
@@ -29389,7 +29391,31 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
         "an empty file's VMO"
     );
     // (the first request settles what memfsd allocates on its first reply)
-    let base = job_use(mj, R::Pages)?.0;
+    // One round of the writes below on a file that then goes, before the baseline: a request of 32 KiB makes memfsd's heap map a
+    // chunk, and the allocator keeps one empty chunk for the next request (LSC1, OD372), so those 64 pages are memfsd's for good.
+    let cold = job_use(mj, R::Pages)?.0;
+    let mut w = tmp
+        .open(b"w", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    for i in 0..16u64 {
+        w.write(i * 32 * 1024, &alloc::vec![0x41u8; 32 * 1024])
+            .map_err(|e| msg_e(e, line!()))?;
+    }
+    w.set_size(0).map_err(|e| msg_e(e, line!()))?;
+    tmp.unlink(b"w").map_err(|e| msg_e(e, line!()))?;
+    w.close();
+    let until = sys::clock_get() + 2000;
+    let base = loop {
+        let now = job_use(mj, R::Pages)?.0;
+        if now < cold + rt::heap::CHUNK_PAGES as u64 + 16 {
+            break now;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the warm-up file's pages came back ({cold}, now {now})"
+        );
+        rt::io::nap(2);
+    };
     for i in 0..16u64 {
         rw.write(i * 32 * 1024, &alloc::vec![0x42u8; 32 * 1024])
             .map_err(|e| msg_e(e, line!()))?;
@@ -44164,6 +44190,8 @@ static CD_ABORT: AtomicU32 = AtomicU32::new(0);
 static CD_WORK: AtomicU32 = AtomicU32::new(0);
 static CD_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
 static CD_MS: AtomicU64 = AtomicU64::new(0);
+/// The run is the network client's (LSC4): the request is `rt::net::Net::info` and the server answers it as `netd` would.
+static CD_NET: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn cd_server(_: usize) -> ! {
     sys::thread_set_sched(0, 5, 0);
@@ -44184,7 +44212,24 @@ extern "C" fn cd_server(_: usize) -> ! {
         for _ in 0..200_000 {
             CD_WORK.fetch_add(1, Ordering::Relaxed);
         }
-        sys::channel_write(b, req.as_ptr(), 4, core::ptr::null(), 0);
+        if CD_NET.load(Ordering::SeqCst) != 0 {
+            let txid = u32::from_le_bytes([req[0], req[1], req[2], req[3]]);
+            let info = proto::net::Info {
+                addr: [10, 0, 2, 15],
+                mask: [255, 255, 255, 0],
+                gateway: [10, 0, 2, 2],
+                dns: [10, 0, 2, 3],
+                mac: [2; 6],
+                mtu: 1500,
+                link: true,
+                configured: true,
+            };
+            let body = proto::net::encode_info(&info);
+            let reply = proto::net::encode_reply(txid, 0, &body);
+            sys::channel_write(b, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+        } else {
+            sys::channel_write(b, req.as_ptr(), 4, core::ptr::null(), 0);
+        }
     }
     sys::thread_exit(0)
 }
@@ -44205,8 +44250,18 @@ extern "C" fn cd_client(_: usize) -> ! {
         rep_max_handles: 0,
         deadline: t0 + 1_500,
     };
-    let r = sys::channel_call(CD_A.load(Ordering::SeqCst), &args);
-    CD_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    let status = if CD_NET.load(Ordering::SeqCst) != 0 {
+        // (the channel stays the test's: the client is never dropped)
+        let net = core::mem::ManuallyDrop::new(rt::net::Net::new(CD_A.load(Ordering::SeqCst)));
+        match net.info(t0 + 1_500) {
+            Ok(i) if i.configured => 0,
+            Err(rt::net::NetError::TimedOut) => S::TimedOut.code() as i64,
+            _ => 1,
+        }
+    } else {
+        sys::channel_call(CD_A.load(Ordering::SeqCst), &args).status as i64
+    };
+    CD_STATUS.store(status as u64, Ordering::SeqCst);
     CD_MS.store(sys::clock_get() - t0, Ordering::SeqCst);
     sys::thread_exit(0)
 }
@@ -44272,6 +44327,36 @@ fn donation_run(client_prio: u32) -> Result<(u64, u64, u32), Detail> {
         CD_MS.load(Ordering::SeqCst),
         work_under_hogs,
     ))
+}
+
+/// LSC4: a request of the network client (`rt::net`) lends its caller's priority to the thread of the stack that reads it (DC1), so a stack
+/// starved by mid-priority work answers a high-priority caller. The server here is a stand-in for `netd` on the client's own channel: the pattern
+/// needs the server to have read the request before the hogs start, which only the test can order.
+fn a_net_request_lends_its_priority_to_the_stack() -> Outcome {
+    if sys::debug_stat(127) == 1 {
+        return Ok(()); // (round-robin starves nobody)
+    }
+    CD_NET.store(1, Ordering::SeqCst);
+    let r = (|| -> Outcome {
+        let (status, _, work) = donation_run(5)?;
+        ensure_eq!(
+            status as i64,
+            S::TimedOut.code() as i64,
+            "without a higher-priority caller the starved stack answered: the hogs do not load the harts, so the test shows nothing"
+        );
+        ensure_eq!(work, 0, "the starved stack made progress under the hogs");
+        let (status, ms, work) = donation_run(25)?;
+        ensure_eq!(
+            status,
+            0,
+            "the net request of a priority-25 caller did not get its reply"
+        );
+        ensure!(ms < 1_400, "the reply took {ms} ms");
+        ensure_eq!(work, 200_000, "the stack did not finish its work");
+        Ok(())
+    })();
+    CD_NET.store(0, Ordering::SeqCst);
+    r
 }
 
 /// A call lends its priority to the thread that reads its request: a server of priority 5 answers a priority-25 caller under hogs of priority 15; a
@@ -46626,6 +46711,171 @@ fn image_footprint(bytes: &[u8]) -> Result<u64, Detail> {
         pages += end - first;
     }
     Ok(pages)
+}
+
+/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (`hello`, standing for the
+/// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
+fn serve_spawns(ch: u64, image: &[u8], j: u64) -> Result<u32, Detail> {
+    let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
+    let mut served = 0;
+    loop {
+        let w = sys::object_wait(
+            ch,
+            signals::READABLE | signals::PEER_CLOSED,
+            sys::clock_get() + 120_000_000_000,
+        );
+        ensure_eq!(w.status, 0, "a spawn request or the end of the program");
+        let mut hs = [0u64; proto::spawn::HANDLES + 1];
+        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
+        match r.status() {
+            Some(S::Ok) => {}
+            Some(S::ShouldWait) => continue,
+            Some(S::PeerClosed) => return Ok(served),
+            s => {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn channel: {s:?}"));
+                return Err(d);
+            }
+        }
+        let req = match proto::spawn::decode_message(&buf[..r.a1]) {
+            Ok(proto::spawn::Message::Spawn(req)) => req,
+            // (`kill(SIGCONT)` of a child also asks the shell to run its handler: none here has one)
+            Ok(proto::spawn::Message::Signal { txid, .. }) => {
+                let m = proto::spawn::encode_reply(txid, proto::file::status::NOT_FOUND, 0);
+                ensure_eq!(
+                    sys::channel_write(ch, m.as_ptr(), m.len(), core::ptr::null(), 0).status,
+                    0,
+                    "the signal reply"
+                );
+                continue;
+            }
+            _ => return Err(msg_at(line!())),
+        };
+        ensure_eq!(r.a2, proto::spawn::HANDLES, "three streams");
+        let s = Startup {
+            args: req.args.iter().map(|a| a.to_vec()).collect(),
+            env: req.env.iter().map(|a| a.to_vec()).collect(),
+            roles: vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
+            ..Startup::default()
+        };
+        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let p =
+            rt::spawn::spawn_in(image, &bytes, &hs[..proto::spawn::HANDLES], j).map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
+                d
+            })?;
+        // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
+        let pid = match req.args.get(2) {
+            Some(&a) if a == b"exitsame" => 77,
+            _ => sys::koids(p).a1 as u32,
+        };
+        let m = proto::spawn::encode_reply(req.txid, 0, pid);
+        ensure_eq!(
+            sys::channel_write(ch, m.as_ptr(), m.len(), &p, 1).status,
+            0,
+            "the spawn reply"
+        );
+        served += 1;
+    }
+}
+
+/// LSC5 (OD280, OD377): `ctest children` (`libc/tests/c/children.c`): 200 `posix_spawn` children bound once to the C library's signal port,
+/// 50 ended in a known order with 1000 pipe reads in between and each waited for, `WNOHANG`, `SIGCHLD`, threads, grandchildren and
+/// stop and continue. Its transcript must be the host's (`children.expected`, which `posix_tests.py --self-test` holds to the host's
+/// own run), with the line that a blocked read makes the same system calls with 200 children as with none. In a job of its own with
+/// no limit of processes: the shell's session allows 16.
+fn a_c_program_waits_for_200_children_by_events() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/children.expected");
+    children_run(&[b"ctest", b"children"], u64::MAX, WANT, 200)?;
+    // two children with one pid
+    children_run(
+        &[b"ctest", b"children", b"samepid"],
+        u64::MAX,
+        "two children with one pid: 1\nkill goes to the one still running: 1\nboth are waited for: exited 1, killed 1\nthen ECHILD: 1\n",
+        2,
+    )?;
+    // no object left for the signal port: a wait that needs it is refused, and a child that cannot be watched is not started
+    children_run(
+        &[b"ctest", b"children", b"nomem"],
+        100,
+        "out of objects: 1\na read that must hear signals too is refused: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
+        1,
+    )
+}
+
+/// Run `ctest` with `args` in a job of its own that may hold `objects` kernel objects, serving its spawn requests in another: it
+/// must print `want`, exit 0 and have started `starts` programs.
+fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let kid = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut limits = OPEN_LIMITS;
+    limits[4] = objects;
+    ensure_eq!(
+        sys::job_set_limits_with(j, &sys::JobLimits::new(limits)).status,
+        0,
+        "the job's object limit"
+    );
+    let kids = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (out_mine, out_theirs) = socket()?;
+    let (spawn_mine, spawn_theirs) = channel()?;
+    // (the signal channel a shell gives its programs; nothing is sent on it here)
+    let (sig_mine, sig_theirs) = channel()?;
+    let mut roles = vec![(Role::Stdout, 0), (Role::ServiceSpawn, 1)];
+    let mut give = vec![out_theirs, spawn_theirs];
+    if args.last() == Some(&&b"nomem"[..]) {
+        roles.push((Role::SignalChannel, 2));
+        give.push(sig_theirs);
+    } else {
+        sys::handle_close(sig_theirs);
+    }
+    let s = Startup {
+        args: args.iter().map(|a| a.to_vec()).collect(),
+        roles,
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &give, j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    // (its output is a few hundred bytes, which the socket holds while the spawns are served)
+    let spawned = serve_spawns(spawn_mine, &kid, kids)?;
+    sys::handle_close(spawn_mine);
+    let got = read_to_end(out_mine)?;
+    wait_ended(p, 30_000_000_000)?;
+    sys::handle_close(sig_mine);
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    job_settled(j, R::Processes, 0)?;
+    job_is(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    job_settled(kids, R::Processes, 0)?;
+    sys::handle_close(kids);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let mut l = b"c|".to_vec();
+        l.extend_from_slice(&line[..line.len().min(200)]);
+        sys::debug_write(&l);
+    }
+    ensure!(
+        got == want.as_bytes(),
+        "ctest children printed something other than the host (the c| lines)"
+    );
+    ensure_eq!(spawned, starts, "the programs ctest started");
+    ensure_eq!(code, 0, "ctest children exits 0");
+    Ok(())
 }
 
 /// T297 (OD188, OD192, the C library): a C program whose job has no pages left is told so by `malloc` (NULL, `ENOMEM`), and is not ended by a fault on a
@@ -53059,6 +53309,10 @@ pub fn app_main() -> i32 {
         ("several_waiters_on_one_port_are_woken_in_turn", several_waiters_on_one_port_are_woken_in_turn),
         ("a_binding_ends_with_the_handle_it_was_made_through", a_binding_ends_with_the_handle_it_was_made_through),
         ("a_call_lends_its_priority_to_the_server", a_call_lends_its_priority_to_the_server),
+        (
+            "a_net_request_lends_its_priority_to_the_stack",
+            a_net_request_lends_its_priority_to_the_stack,
+        ),
         ("a_call_takes_no_global_lock", a_call_takes_no_global_lock),
         ("pi_futex_bounds_inversion", pi_futex_bounds_inversion),
         ("pi_futex_owner_death_poisons", pi_futex_owner_death_poisons),
@@ -53742,6 +53996,10 @@ pub fn app_main() -> i32 {
         (
             "fork_in_a_threaded_process_is_refused",
             fork_in_a_threaded_process_is_refused,
+        ),
+        (
+            "a_c_program_waits_for_200_children_by_events",
+            a_c_program_waits_for_200_children_by_events,
         ),
         (
             "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing",

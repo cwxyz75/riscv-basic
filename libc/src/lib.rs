@@ -32,6 +32,7 @@ mod netdb;
 mod posix2;
 mod psync;
 mod random;
+mod reactor;
 mod search;
 mod setjmp;
 mod sig;

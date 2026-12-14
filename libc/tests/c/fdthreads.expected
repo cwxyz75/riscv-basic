@@ -1,0 +1,39 @@
+ok: the files are made
+ok: reads and writes at and from an offset
+ok: a steady read or write takes no lock of the allocator that the process shares
+ok: open, stat, dup and close while another thread is inside a read
+ok: a file is made, written and removed meanwhile
+ok: a pipe is polled meanwhile
+ok: pread and fstat of the file being read
+ok: the descriptor being read is duplicated and closed
+ok: the read it was inside got its bytes
+ok: the duplicate shares the offset and reads the rest
+ok: the closed descriptor is EBADF
+ok: dup shares the offset
+ok: dup2 shares it too
+ok: dup2 onto itself and from a closed descriptor
+ok: the description lives while one descriptor holds it
+ok: a pipe ends when the last descriptor of its write end is closed
+ok: the soft limit on descriptors is raised
+ok: 2000 descriptors are open at once
+ok: and they are one description
+ok: closing them frees the lowest numbers again
+ok: at the soft limit dup is EMFILE
+ok: and open is EMFILE and creates nothing
+ok: nothing is made above it
+ok: the limit is put back
+ok: threads writing to one description lose nothing
+ok: 24 threads read and write one descriptor at once
+ok: and 12, each through a descriptor of its own
+ok: 12 threads list a large directory at once
+ok: another thread opens and reads while children are vforked
+ok: a handler another thread sets while a child is vforked stays
+ok: and so does a descriptor it opens
+ok: a handler that ends a vforked child does not leave the signal blocked
+ok: a parent and its forked child writing to one description lose nothing
+ok: forked processes write and read from several threads at once
+ok: select sees the highest descriptor a set can name
+ok: and refuses more than a set can name
+ok: a spawned program gets the limit on descriptors
+ok: and so does one that is exec'd
+fdthreads: 0 failures

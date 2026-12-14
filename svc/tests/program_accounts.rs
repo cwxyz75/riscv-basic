@@ -170,3 +170,31 @@ fn file_bytes_on_the_wire_zero_is_none_and_nothing_larger_than_an_account_holds(
     };
     assert_eq!(l.file_bytes_wire(), 4096);
 }
+
+/// A server reaps closed connections only where they stand in the way: under the highest full account of the chain.
+#[test]
+fn the_highest_full_account_is_the_one_in_the_way() {
+    let mut a = Accounts::new(POOL);
+    let prog = a.open(ROOT, DEFAULT_LIMITS).unwrap();
+    let child = a
+        .open(
+            prog,
+            Limits {
+                conns: 2,
+                ..DEFAULT_LIMITS
+            },
+        )
+        .unwrap();
+    let other = a.open(ROOT, DEFAULT_LIMITS).unwrap();
+    assert_eq!(a.full_for_conn(child), None);
+    a.charge_conn(child).unwrap();
+    a.charge_conn(child).unwrap();
+    assert_eq!(a.full_for_conn(child), Some(child));
+    assert_eq!(a.full_for_conn(prog), None);
+    for _ in 0..DEFAULT_LIMITS.conns - 2 {
+        a.charge_conn(prog).unwrap();
+    }
+    assert_eq!(a.full_for_conn(child), Some(prog));
+    assert!(a.is_within(child, prog) && a.is_within(prog, prog) && a.is_within(child, ROOT));
+    assert!(!a.is_within(prog, child) && !a.is_within(other, prog));
+}

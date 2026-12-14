@@ -90,6 +90,28 @@ pub fn view_step() -> u32 {
     }
 }
 
+/// The message buffers of one call. They are the calling thread's own and are kept from call to call (`heap::take_buffers`), so that a
+/// file read or write allocates nothing and so takes no lock the process shares in the allocator (LSC2): both are of a size the
+/// allocator serves under its central lock.
+#[derive(Default)]
+pub(crate) struct Buffers {
+    /// The encoded request (grown to the largest one this thread has sent).
+    req: Vec<u8>,
+    /// Where the reply lands: [`file::MAX_MESSAGE`] bytes once used.
+    rep: Vec<u8>,
+}
+
+/// Where a thread keeps its [`Buffers`] between calls.
+pub(crate) type BufferSlot = Option<alloc::boxed::Box<Buffers>>;
+
+/// Run `f` with the calling thread's buffers (fresh ones for a thread that has none to keep, or for a call inside `f`).
+fn with_buffers<R>(f: impl FnOnce(&mut Buffers) -> R) -> R {
+    let mut b = crate::heap::take_buffers().unwrap_or_default();
+    let r = f(&mut b);
+    crate::heap::put_buffers(b);
+    r
+}
+
 pub struct Fs {
     pub ch: u64,
     txid: u32,
@@ -117,12 +139,6 @@ impl Fs {
         }
     }
 
-    /// After a `fork` the child holds this connection too: its requests are numbered from a range of its own (`prefix` in the top 16 bits, the low
-    /// 16 bits as they were), so that the two processes never wait for the same transaction id.
-    pub fn rebase_txid(&mut self, prefix: u32) {
-        self.txid = (prefix << 16) | (self.txid & 0xffff);
-    }
-
     fn next_txid(&mut self) -> u32 {
         let n = self.txid.wrapping_add(1);
         let p = TXID_PREFIX.load(core::sync::atomic::Ordering::Relaxed);
@@ -142,49 +158,84 @@ impl Fs {
         payload: &[u8],
         send: Option<u64>,
     ) -> Result<Answer, i32> {
-        let txid = self.next_txid();
-        let req = Request {
-            txid,
-            op,
-            flags,
-            rights,
-            a,
-            b,
-            payload,
-        }
-        .encode()
-        .map_err(|_| abi::status::Status::TooBig.code())?;
-        // One `channel_call` (the kernel picks the reply with this request's transaction id out of the channel and leaves any other for its
-        // reader): a connection may be held by two processes after a `fork` (S11-FORK), and each must get its own reply.
-        let hs = [send.unwrap_or(0)];
-        let n = usize::from(send.is_some());
-        let r = self.exchange(&req, &hs[..n], REPLY_TIMEOUT / 2);
-        // A failed call before anything was sent moves nothing: the endpoint we meant to send is still ours (and is closed here, as a refused
-        // write always did). A request that needs an id (and only one: repeating any other would only make the server do it twice) that gets no
-        // reply in half the time is sent again, once, with the same id and the retry mark and without its handle (which went with the first and
-        // cannot go twice): the server answers a request it already did with the first outcome and does nothing twice (OD189).
-        match r {
-            Err(e) if !self.sent => {
-                if let Some(h) = send {
-                    sys::handle_close(h);
-                }
-                Err(e)
+        self.transact(op, flags, rights, a, b, payload, send, |reply, handle| {
+            Answer {
+                status: reply.status,
+                a: reply.a,
+                payload: reply.payload.to_vec(),
+                handle,
             }
-            Err(e)
-                if e == abi::status::Status::TimedOut.code()
-                    && proto::file::request_key(&req).is_some_and(|k| k.track) =>
-            {
-                let again = proto::retry::marked(&req);
-                self.exchange(&again, &[], REPLY_TIMEOUT / 2)
-            }
-            r => r,
-        }
+        })
     }
 
-    /// Send `req` (with `hs` handles) and wait up to `ticks` for the reply with its transaction id: `channel_call`. `self.sent` says whether the
-    /// request left (a refusal before that moves nothing).
-    fn exchange(&mut self, req: &[u8], hs: &[u64], ticks: u64) -> Result<Answer, i32> {
-        let mut buf = alloc::vec![0u8; file::MAX_MESSAGE];
+    /// Send one request and give the reply, in this thread's buffer, to `take` (which owns the handle that came with it).
+    #[allow(clippy::too_many_arguments)] // the wire format's fields, spelled out
+    fn transact<R>(
+        &mut self,
+        op: u16,
+        flags: u16,
+        rights: u32,
+        a: u64,
+        b: u64,
+        payload: &[u8],
+        send: Option<u64>,
+        take: impl FnOnce(Reply<'_>, Option<u64>) -> R,
+    ) -> Result<R, i32> {
+        let txid = self.next_txid();
+        with_buffers(|buffers| {
+            Request {
+                txid,
+                op,
+                flags,
+                rights,
+                a,
+                b,
+                payload,
+            }
+            .encode_into(&mut buffers.req)
+            .map_err(|_| abi::status::Status::TooBig.code())?;
+            buffers.rep.resize(file::MAX_MESSAGE, 0);
+            let Buffers { req, rep } = buffers;
+            // One `channel_call` (the kernel picks the reply with this request's transaction id out of the channel and leaves any other for its
+            // reader): a connection may be held by two processes after a `fork` (S11-FORK), and each must get its own reply.
+            let hs = [send.unwrap_or(0)];
+            let n = usize::from(send.is_some());
+            let r = self.exchange(req, &hs[..n], rep, REPLY_TIMEOUT / 2);
+            // A failed call before anything was sent moves nothing: the endpoint we meant to send is still ours (and is closed here, as a refused
+            // write always did). A request that needs an id (and only one: repeating any other would only make the server do it twice) that gets no
+            // reply in half the time is sent again, once, with the same id and the retry mark and without its handle (which went with the first and
+            // cannot go twice): the server answers a request it already did with the first outcome and does nothing twice (OD189).
+            let r = match r {
+                Err(e) if !self.sent => {
+                    if let Some(h) = send {
+                        sys::handle_close(h);
+                    }
+                    Err(e)
+                }
+                Err(e)
+                    if e == abi::status::Status::TimedOut.code()
+                        && proto::file::request_key(req).is_some_and(|k| k.track) =>
+                {
+                    let again = proto::retry::marked(req);
+                    self.exchange(&again, &[], rep, REPLY_TIMEOUT / 2)
+                }
+                r => r,
+            };
+            let (len, handle) = r?;
+            let reply = file::decode_reply(&rep[..len]).map_err(|_| -4)?;
+            Ok(take(reply, handle))
+        })
+    }
+
+    /// Send `req` (with `hs` handles) and wait up to `ticks` for the reply with its transaction id, into `buf`: `channel_call`. The
+    /// reply's length and handle. `self.sent` says whether the request left (a refusal before that moves nothing).
+    fn exchange(
+        &mut self,
+        req: &[u8],
+        hs: &[u64],
+        buf: &mut [u8],
+        ticks: u64,
+    ) -> Result<(usize, Option<u64>), i32> {
         let mut got = [0u64; 1];
         let args = crate::CallArgs {
             req_bytes: req.as_ptr() as u64,
@@ -205,19 +256,7 @@ impl Fs {
         if r.status != 0 {
             return Err(r.status);
         }
-        let reply = file::decode_reply(&buf[..r.a1]).map_err(|_| -4)?;
-        let Reply {
-            txid: _,
-            status,
-            a,
-            payload,
-        } = reply;
-        Ok(Answer {
-            status,
-            a,
-            payload: payload.to_vec(),
-            handle: (r.a2 == 1).then_some(got[0]),
-        })
+        Ok((r.a1, (r.a2 == 1).then_some(got[0])))
     }
 
     /// Read the reply to the last request. A reply to an *earlier* request (one that arrived after
@@ -495,6 +534,24 @@ impl Fs {
             .payload)
     }
 
+    /// Read up to `out.len()` bytes at `offset` into `out`, with no allocation: how many (never more than asked: a server's
+    /// reply is not trusted to fit).
+    pub fn read_into(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, i32> {
+        let len = out.len() as u64;
+        self.transact(file::op::READ, 0, 0, offset, len, &[], None, |r, handle| {
+            // (a reply to a read carries no handle; one that does is a misbehaving server's, and ours to close)
+            if let Some(h) = handle {
+                sys::handle_close(h);
+            }
+            if r.status != 0 {
+                return Err(r.status);
+            }
+            let n = r.payload.len().min(out.len());
+            out[..n].copy_from_slice(&r.payload[..n]);
+            Ok(n)
+        })?
+    }
+
     /// The whole file.
     pub fn read_all(&mut self) -> Result<Vec<u8>, i32> {
         let mut out = Vec::new();
@@ -671,13 +728,19 @@ impl Fs {
         let mut all: Vec<DirEntry> = Vec::new();
         loop {
             let cookie: Vec<u8> = all.last().map(|e| e.name.clone()).unwrap_or_default();
-            let a = self.simple(file::op::READDIR, 0, 0, &cookie)?;
-            let page = file::decode_entries(&a.payload).map_err(|_| -4)?;
+            let page = self.read_dir_page(&cookie, 0)?;
             if page.is_empty() {
                 return Ok(all);
             }
             all.extend(page);
         }
+    }
+
+    /// The entries after `cookie` (the last name seen; empty for the start) that fit `max` bytes of reply (0: the most a reply
+    /// holds); none at the end.
+    pub fn read_dir_page(&mut self, cookie: &[u8], max: usize) -> Result<Vec<DirEntry>, i32> {
+        let a = self.simple(file::op::READDIR, 0, max as u64, cookie)?;
+        file::decode_entries(&a.payload).map_err(|_| -4)
     }
 
     /// The file's VMO (read-only; a boot-image file's own pages, T307) and the `(offset, length)` of the file in it (the offset is 0 from memfsd).

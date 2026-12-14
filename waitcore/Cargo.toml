@@ -1,0 +1,11 @@
+[package]
+name = "waitcore"
+version = "0.1.0"
+edition = "2021"
+description = "OS track: the pure part of the C library's waiting (LSC5, OD280): one port per process, shared by every waiting thread, over an `Env` trait (the lock, the port, the parking of a thread). Pure, no_std, checked under shuttle; `oslibc` supplies the machine."
+
+[dependencies]
+
+[dev-dependencies]
+# (every wait ends whatever order the threads run in, `tests/schedules.rs`; in the ordinary host tests, a few seconds)
+shuttle = "0.8"

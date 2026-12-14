@@ -5,6 +5,22 @@ pthread_mutexattr_setpshared
 pthread_condattr_setpshared
 pthread_barrierattr_setpshared
 pthread_rwlockattr_setpshared
+# (LSC3: the read-write locks and condition variables themselves)
+pthread_rwlock_destroy
+pthread_rwlock_init
+pthread_rwlock_rdlock
+pthread_rwlock_timedrdlock
+pthread_rwlock_timedwrlock
+pthread_rwlock_tryrdlock
+pthread_rwlock_trywrlock
+pthread_rwlock_unlock
+pthread_rwlock_wrlock
+pthread_cond_broadcast
+pthread_cond_destroy
+pthread_cond_init
+pthread_cond_signal
+pthread_cond_timedwait
+pthread_cond_wait
 sem_init
 ?sem_open
 ?sem_close

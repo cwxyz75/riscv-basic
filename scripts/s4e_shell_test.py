@@ -864,6 +864,15 @@ def main():
             step(b"ctest pts pshared\n", [b"$ ctest pts pshared"] + [l.encode() for l in pg], "the Open POSIX Test Suite's process-shared tests: the verdict of each as on a Linux host")
         else:
             print("the Open POSIX process-shared group has no committed transcript (pts.pshared.expected): its step is skipped", flush=True)
+    # the allocator under threads (LSC1): eight threads allocate, free and pass blocks to each other, then eight more; the host's transcript (`malloc.expected`)
+    mc = [l.encode() for l in posix_tests.malloc_c_expected()]
+    step(b"ctest malloc\n", [b"$ ctest malloc"] + mc, "malloc under threads: mixed sizes, aligned blocks, realloc and frees across threads")
+    # the descriptor table under threads (LSC2): a thread inside a read blocks nothing of another's, descriptors share a description, the table grows; the host's transcript
+    ft = [l.encode() for l in posix_tests.fdthreads_c_expected()]
+    step(b"ctest fdthreads\n", [b"$ ctest fdthreads"] + ft, "the fd table under threads: open, stat, dup and close while another thread is inside a read; 2000 descriptors; writers on one description")
+    # who has a read-write lock next (LSC3): writers are preferred unless the attribute says readers; a Linux host's transcript (`rwlock.expected`)
+    rw = [l.encode() for l in posix_tests.rwlock_c_expected()]
+    step(b"ctest rwlock\n", [b"$ ctest rwlock"] + rw, "read-write locks: writer preference, reader preference, the wakes of an unlock and of a writer that gives up")
     step(b"ctest signals killparent\n", [b"$ ctest signals killparent", b"[exit -1]"], "a program ends the one that started it (SIGKILL through the shell, while the shell waits for it)")
     # a child holds no more than the program that started it: `ls` is trusted (a root and the volume) when the shell starts it,
     # but not when `busybox`, which holds neither, starts it

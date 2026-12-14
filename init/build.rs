@@ -154,6 +154,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
         &[
             Path::new(dir).join("../libc/tests/c/transcript.c"),
             Path::new(dir).join("../libc/tests/c/sockets.c"),
+            Path::new(dir).join("../libc/tests/c/sockets_threads.c"),
             Path::new(dir).join("../libc/tests/c/mount.c"),
             Path::new(dir).join("../libc/tests/c/signals.c"),
             Path::new(dir).join("../libc/tests/c/posix2.c"),
@@ -161,6 +162,10 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/pts.c"),
             Path::new(dir).join("../libc/tests/c/fork.c"),
             Path::new(dir).join("../libc/tests/c/pshared.c"),
+            Path::new(dir).join("../libc/tests/c/malloc.c"),
+            Path::new(dir).join("../libc/tests/c/fdthreads.c"),
+            Path::new(dir).join("../libc/tests/c/rwlock.c"),
+            Path::new(dir).join("../libc/tests/c/children.c"),
         ],
         &["-Wall".to_string()],
     )

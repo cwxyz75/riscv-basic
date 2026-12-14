@@ -13,7 +13,8 @@ typedef struct { unsigned seq, state; unsigned long mutex; } pthread_cond_t;
 typedef int pthread_condattr_t;
 typedef struct { unsigned in_use, lock, arrived, count, gen, flags; unsigned long reserved; } pthread_barrier_t;
 typedef struct { unsigned pshared; } pthread_barrierattr_t;
-/* the state (low 32 bits: bit 31 a writer, the rest readers) and the sleepers counted (readers from bit 32, writers from bit 48) in one word, flags */
+/* the state (low 32 bits: bit 31 a writer holds, bit 30 a writer waits, the rest readers) and the sleepers counted (readers from bit 32, writers from
+ * bit 48) in one word, flags (bit 0 process-shared, bits 1-2 the kind) */
 typedef struct { unsigned long word; unsigned flags, reserved; } pthread_rwlock_t;
 typedef struct { unsigned pshared; } pthread_rwlockattr_t;
 typedef unsigned pthread_once_t;
@@ -89,11 +90,19 @@ int pthread_barrierattr_getpshared(const pthread_barrierattr_t *a, int *pshared)
 int pthread_barrier_init(pthread_barrier_t *b, const pthread_barrierattr_t *a, unsigned count);
 int pthread_barrier_wait(pthread_barrier_t *b);
 int pthread_barrier_destroy(pthread_barrier_t *b);
-/* Readers are preferred (a reader gets in while no writer holds the lock), as glibc's default is. */
 int pthread_rwlockattr_init(pthread_rwlockattr_t *a);
 int pthread_rwlockattr_destroy(pthread_rwlockattr_t *a);
 int pthread_rwlockattr_setpshared(pthread_rwlockattr_t *a, int pshared);
 int pthread_rwlockattr_getpshared(const pthread_rwlockattr_t *a, int *pshared);
+/* Who has the lock next (LSC3, OD375). The default here prefers writers: a reader waits while a writer waits, so a thread must not take a read
+ * lock it already holds while another may be waiting to write. PREFER_READER_NP keeps glibc's default: readers get in while no writer holds it.
+ * The two writer kinds are the same. */
+#define PTHREAD_RWLOCK_PREFER_READER_NP 0
+#define PTHREAD_RWLOCK_PREFER_WRITER_NP 1
+#define PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP 2
+#define PTHREAD_RWLOCK_DEFAULT_NP PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP
+int pthread_rwlockattr_setkind_np(pthread_rwlockattr_t *a, int kind);
+int pthread_rwlockattr_getkind_np(const pthread_rwlockattr_t *a, int *kind);
 int pthread_rwlock_init(pthread_rwlock_t *l, const pthread_rwlockattr_t *a);
 int pthread_rwlock_destroy(pthread_rwlock_t *l);
 int pthread_rwlock_rdlock(pthread_rwlock_t *l);

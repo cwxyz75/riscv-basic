@@ -8,6 +8,7 @@
 use abi::status::Status;
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use abi;
 
@@ -28,6 +29,7 @@ pub mod name;
 pub mod net;
 pub mod random;
 pub mod resolve;
+mod rpc;
 #[cfg(feature = "heap")]
 pub mod service;
 #[cfg(feature = "heap")]
@@ -145,7 +147,21 @@ impl Ret {
 /// in `a2` of the first thread; `_start` reads the library's `.dynsym` into a table of entry points (`library::init`), and this calls the wrapper the table
 /// names for `number` (or the library's raw entry for a number it has no wrapper for). The program has no `ecall` of its own.
 pub fn syscall(number: usize, args: [usize; 6]) -> Ret {
+    // (a load of a word that is written once, unless a test asked for the count)
+    if COUNTING.load(Ordering::Relaxed) {
+        SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    }
     call(library::entry(number), number, args)
+}
+
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static SYSCALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The system calls this process has made through [`syscall`] since the first call of this function, which starts the count: a test
+/// takes two readings and subtracts.
+pub fn count_syscalls() -> u64 {
+    COUNTING.store(true, Ordering::Relaxed);
+    SYSCALLS.load(Ordering::Relaxed)
 }
 
 /// Call the library's entry point `f` (a wrapper, or `sys_raw`, which takes `number` in `a6`).
@@ -1717,6 +1733,9 @@ pub mod sys {
         syscall(THREAD_INTERRUPT, [thread as usize, 0, 0, 0, 0, 0])
     }
     pub fn thread_exit(code: i32) -> ! {
+        // (the cached blocks of a thread that entered at `rt_start` go back, LSC1; the C library retires its own threads' caches itself)
+        #[cfg(feature = "heap")]
+        crate::heap::retire_entry_thread();
         syscall(THREAD_EXIT, [code as usize, 0, 0, 0, 0, 0]);
         loop {
             core::hint::spin_loop();
@@ -1956,10 +1975,7 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
         }
     }
     // (T244: the argument is the thread's own: kept in a block on its stack, which `tp` points to unless the creator gave the thread a `tp` of its own)
-    let block = ThreadBlock {
-        magic: THREAD_BLOCK_MAGIC,
-        start_arg: arg,
-    };
+    let block = ThreadBlock::new(arg);
     if thread_pointer() == 0 {
         set_thread_pointer(&block as *const ThreadBlock as usize);
     }
@@ -1970,13 +1986,34 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
 }
 
 /// What `tp` points to in a thread that entered at `rt_start` (T244): the start argument the kernel passed in `a0`, per thread. A C library that takes `tp` over for its
-/// own thread control block begins that block with these two words (`oslibc`'s `Tcb`), so `start_arg` goes on answering for the thread that was started at the entry.
+/// own thread control block begins that block with one (`oslibc`'s `Tcb`), so `start_arg` goes on answering for the thread that was started at the entry, and the
+/// allocator finds the thread's cache (LSC1). A creator that gives a thread a `tp` of its own points it at memory of its own (the first word of which is read), or
+/// the thread neither allocates nor asks for its start argument.
 #[repr(C)]
 pub struct ThreadBlock {
     /// [`THREAD_BLOCK_MAGIC`]: what says the block is one (a `tp` a creator chose for its own purposes is not read).
     pub magic: usize,
     /// The start argument.
     pub start_arg: usize,
+    /// The thread's cache of small blocks (`heap`).
+    #[cfg(feature = "heap")]
+    pub cache: core::cell::UnsafeCell<heap::ThreadCache>,
+    /// The thread's file message buffers (`fs`), kept from call to call (LSC2).
+    #[cfg(feature = "heap")]
+    pub(crate) buffers: core::cell::UnsafeCell<fs::BufferSlot>,
+}
+
+impl ThreadBlock {
+    pub const fn new(start_arg: usize) -> ThreadBlock {
+        ThreadBlock {
+            magic: THREAD_BLOCK_MAGIC,
+            start_arg,
+            #[cfg(feature = "heap")]
+            cache: core::cell::UnsafeCell::new(heap::ThreadCache::new()),
+            #[cfg(feature = "heap")]
+            buffers: core::cell::UnsafeCell::new(None),
+        }
+    }
 }
 
 /// The first word of a [`ThreadBlock`].

@@ -9,13 +9,15 @@
 //! call anything but `exec*` and `_exit` (the same rules as POSIX). One `vfork` at a time per process, and the child must be the only thread to call `exec*` or `_exit` meanwhile.
 
 use crate::errno;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void, CStr};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use proto::file::status as ps;
 use rt::abi::rights::Rights;
 use rt::abi::signals;
 use rt::sync::Mutex;
+use rt::sync::Semaphore;
 use rt::sys;
 
 static SPAWN_CH: AtomicU64 = AtomicU64::new(0);
@@ -32,52 +34,278 @@ pub fn init(ch: u64) {
 }
 
 struct Child {
-    /// SIGCHLD has been posted for this child's end.
-    notified: bool,
     pid: c_int,
-    /// The process handle, or 0 for a child that ended before it began (a `vfork` child whose `exec` failed).
+    /// The process handle, or 0 once the child is known to be over (or for one that ended before it began: a `vfork` child
+    /// whose `exec` failed).
     h: u64,
     done: Option<i32>,
     /// A stop was reported to `waitpid(WUNTRACED)` (so a continue can be reported to `WCONTINUED`).
     stop_seen: bool,
-    /// SIGCHLD has been posted for this child's stop.
-    stop_notified: bool,
+    /// The child is stopped, as the signal port last told.
+    stopped: bool,
 }
 
-static CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+/// The children, by a number of their own (the order they were started in, and their key on the signal port: a pid of the
+/// shell's and one of a `fork` child are numbers of two sources), with what `waitpid` looks for kept aside, so that no call
+/// visits every child.
+struct Children {
+    all: BTreeMap<u64, Child>,
+    by_pid: BTreeSet<(c_int, u64)>,
+    /// Those that are over and not yet waited for.
+    done: BTreeSet<u64>,
+    /// Those that are stopped, or whose stop was reported and whose going on was not yet.
+    held: BTreeSet<u64>,
+    next: u64,
+}
 
-fn register(pid: c_int, h: u64, done: Option<i32>) -> c_int {
-    let pid = if pid != 0 {
-        pid
-    } else {
-        NEXT_PSEUDO.fetch_add(1, Ordering::Relaxed) as c_int
+impl Children {
+    const fn new() -> Self {
+        Children {
+            all: BTreeMap::new(),
+            by_pid: BTreeSet::new(),
+            done: BTreeSet::new(),
+            held: BTreeSet::new(),
+            next: 1,
+        }
+    }
+
+    fn insert(&mut self, pid: c_int, h: u64, done: Option<i32>) -> u64 {
+        let serial = self.next;
+        self.next += 1;
+        self.all.insert(
+            serial,
+            Child {
+                pid,
+                h,
+                done,
+                stop_seen: false,
+                stopped: false,
+            },
+        );
+        self.by_pid.insert((pid, serial));
+        serial
+    }
+
+    /// The children with `pid` (a pid of the shell's and one of a `fork` child may be the same number).
+    fn with(&self, pid: c_int) -> impl Iterator<Item = u64> + '_ {
+        self.by_pid
+            .range((pid, 0)..=(pid, u64::MAX))
+            .map(|&(_, s)| s)
+    }
+
+    /// The child a signal to `pid` is for: one that still runs, if there is one.
+    fn of(&self, pid: c_int) -> Option<u64> {
+        self.with(pid)
+            .find(|s| self.all.get(s).is_some_and(|c| c.h != 0))
+            .or_else(|| self.with(pid).next())
+    }
+
+    fn hold(&mut self, serial: u64) {
+        self.held.insert(serial);
+        HELD.store(self.held.len(), Ordering::Release);
+    }
+
+    fn release(&mut self, serial: u64) {
+        self.held.remove(&serial);
+        HELD.store(self.held.len(), Ordering::Release);
+    }
+
+    fn remove(&mut self, serial: u64) -> Option<Child> {
+        let c = self.all.remove(&serial)?;
+        if c.stopped {
+            no_longer_stopped(c.h);
+        }
+        self.by_pid.remove(&(c.pid, serial));
+        self.done.remove(&serial);
+        self.release(serial);
+        Some(c)
+    }
+
+    /// Child `serial` is over: kept for `waitpid`, unless `SIGCHLD` is ignored.
+    fn over(&mut self, serial: u64) {
+        if crate::sig::child_ended() {
+            self.done.insert(serial);
+        } else {
+            self.remove(serial);
+        }
+    }
+}
+
+/// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for. A signal check
+/// does not take it (the stopped children it asks about are kept in `STOPPED`, read with no lock). Order: after `reactor`'s `STATE`, before `sig`'s `VFORK_SAVED` and `TABLE`.
+static CHILDREN: Mutex<Children> = Mutex::new(Children::new());
+/// How many are in `Children::held`: written under the lock, read without it.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+/// The handles of the stopped children, for [`one_went_on`]: written under the lock, read without it (0: a free place). One beyond
+/// these places is asked about only by `waitpid` and when the port has something.
+static STOPPED: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static STOPPED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_STOPPED: AtomicUsize = AtomicUsize::new(0);
+
+fn now_stopped(h: u64) {
+    if let Some(place) = STOPPED.iter().find(|p| p.load(Ordering::Relaxed) == 0) {
+        place.store(h, Ordering::Release);
+        STOPPED_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn no_longer_stopped(h: u64) {
+    if let Some(place) = STOPPED.iter().find(|p| p.load(Ordering::Relaxed) == h) {
+        place.store(0, Ordering::Release);
+        STOPPED_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Did a stopped child go on? Asked of one of them in turn, with no lock: one system call whatever their number (and none while
+/// none is stopped). The handle may have been closed since it was read: the answer is then "yes", and the look under the lock that
+/// follows finds nothing.
+pub fn one_went_on() -> bool {
+    let n = STOPPED_COUNT.load(Ordering::Acquire);
+    if n == 0 {
+        return false;
+    }
+    let turn = NEXT_STOPPED.fetch_add(1, Ordering::Relaxed) % n;
+    let mut places = STOPPED
+        .iter()
+        .map(|p| p.load(Ordering::Acquire))
+        .filter(|&h| h != 0);
+    places.nth(turn).is_some_and(|h| {
+        let r = sys::object_signals(h);
+        r.status != 0 || r.a1 as u32 & signals::STOPPED == 0
+    })
+}
+
+pub fn has_children() -> bool {
+    !CHILDREN.lock().all.is_empty()
+}
+
+/// A packet of the signal port about child `serial` (`waitcore::KIND_CHILD_*`): true if anything was recorded.
+pub fn child_event(kind: u64, serial: u64) -> bool {
+    let mut g = CHILDREN.lock();
+    let Some(c) = g.all.get_mut(&serial) else {
+        return false;
     };
-    CHILDREN.lock().push(Child {
-        notified: false,
-        pid,
-        h,
-        done,
-        stop_seen: false,
-        stop_notified: false,
-    });
-    pid
+    if c.h == 0 {
+        return false;
+    }
+    if kind == waitcore::KIND_CHILD_END {
+        // (its handle goes now, and the bindings made through it with it: all that is kept of it is its status)
+        c.done = Some(sys::process_exit_code(c.h).a1 as i64 as i32);
+        if c.stopped {
+            no_longer_stopped(c.h);
+        }
+        sys::handle_close(c.h);
+        c.h = 0;
+        c.stopped = false;
+        g.release(serial);
+        g.over(serial);
+    } else {
+        if !c.stopped {
+            now_stopped(c.h);
+        }
+        c.stopped = true;
+        g.hold(serial);
+        crate::sig::child_stopped_or_continued();
+    }
+    true
 }
 
-/// A `fork` parent holds its child like a program it started: `waitpid`, `kill` and SIGCHLD see it by its process handle `h` and pid `pid`.
-pub fn adopt_child(pid: c_int, h: u64) {
-    register(pid, h, None);
+/// A stopped child that goes on raises nothing (its STOPPED signal only goes down), so it is asked: true if it went on, which is
+/// recorded and its next stop listened for.
+fn went_on(serial: u64, c: &mut Child) -> bool {
+    if !c.stopped || sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0 {
+        return false;
+    }
+    c.stopped = false;
+    no_longer_stopped(c.h);
+    crate::reactor::rearm_stop(serial);
+    crate::sig::child_stopped_or_continued();
+    true
+}
+
+/// Ask the stopped children, and only them, whether one went on (someone else may have continued it): true if one did.
+pub fn continued_children() -> bool {
+    if HELD.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut g = CHILDREN.lock();
+    let mut any = false;
+    let Children { all, held, .. } = &mut *g;
+    held.retain(|&serial| {
+        let Some(c) = all.get_mut(&serial) else {
+            return false;
+        };
+        any |= went_on(serial, c);
+        c.stopped || c.stop_seen
+    });
+    HELD.store(held.len(), Ordering::Release);
+    any
+}
+
+/// Take a child this process has just started, by its process handle `h` and pid `pid` (0: one is made up), and bind it to the
+/// signal port: its pid and number. Where there is no room for that the child is ended, its handle closed, and the start fails.
+fn adopt(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
+    adopt_child(pid, h).inspect_err(|_| {
+        sys::process_kill(h, -1);
+        sys::handle_close(h);
+    })
+}
+
+/// A `fork` parent holds its child like a program it started: `waitpid`, `kill` and SIGCHLD see it by its process handle `h` and
+/// pid `pid`. On an error the handle is still the caller's.
+pub fn adopt_child(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
+    let pid = if pid != 0 { pid } else { pseudo_pid() };
+    // (in the table before it is bound: what the port then says of it finds it)
+    let serial = CHILDREN.lock().insert(pid, h, None);
+    if !crate::reactor::watch_child(h, serial) {
+        CHILDREN.lock().remove(serial);
+        return Err(11); // EAGAIN
+    }
+    Ok((pid, serial))
+}
+
+/// A `fork` that failed after its child was taken.
+pub fn forget_child(serial: u64) {
+    CHILDREN.lock().remove(serial);
+}
+
+fn pseudo_pid() -> c_int {
+    NEXT_PSEUDO.fetch_add(1, Ordering::Relaxed) as c_int
+}
+
+/// A child that was over before it began (a `vfork` child that ended without starting a program): its pid.
+fn ended_child(code: i32) -> c_int {
+    let pid = pseudo_pid();
+    {
+        let mut g = CHILDREN.lock();
+        let serial = g.insert(pid, 0, Some(code));
+        g.over(serial);
+    }
+    crate::reactor::changed();
+    pid
 }
 
 /// In a `fork` child: it has no children (the handles it copied of its parent's are closed here, in its own table), no `vfork` is running, and its
 /// requests to the shell are numbered from a range of its own (`prefix`), since the channel is the parent's too.
 pub fn fork_child(prefix: u32) {
-    let old = core::mem::take(&mut *CHILDREN.lock());
-    for c in old {
+    // (the parent's stopped children are not this process's: left here, every signal check would ask about a closed handle)
+    for place in &STOPPED {
+        place.store(0, Ordering::Release);
+    }
+    STOPPED_COUNT.store(0, Ordering::Release);
+    NEXT_STOPPED.store(0, Ordering::Relaxed);
+    HELD.store(0, Ordering::Release);
+    let old = core::mem::replace(&mut *CHILDREN.lock(), Children::new());
+    for c in old.all.values() {
         if c.h != 0 {
             sys::handle_close(c.h);
         }
     }
     VFORK_ACTIVE.store(0, Ordering::Relaxed);
+    // (a `fork` from inside a `vfork` child: the new process is no one's `vfork` child)
+    if VFORK_TURN.available() == 0 {
+        VFORK_TURN.post();
+    }
     FORWARD_TO.store(0, Ordering::Relaxed);
     rebase_tx(prefix);
 }
@@ -85,37 +313,6 @@ pub fn fork_child(prefix: u32) {
 /// Number the requests to the shell from `prefix`'s range.
 pub fn rebase_tx(prefix: u32) {
     NEXT_TX.store((prefix << 16) | 1, Ordering::Relaxed);
-}
-
-/// Have children ended since the last look? (Each end is reported once; the library posts SIGCHLD for it.)
-pub fn newly_exited() -> bool {
-    let mut any = false;
-    for c in CHILDREN.lock().iter_mut() {
-        if !c.notified
-            && (c.done.is_some()
-                || (c.h != 0 && sys::object_wait(c.h, signals::TERMINATED, 0).status == 0))
-        {
-            c.notified = true;
-            any = true;
-        }
-    }
-    any
-}
-
-/// Has a child stopped or continued since the last look? (SIGCHLD is posted for it, unless the program set `SA_NOCLDSTOP`.)
-pub fn newly_stopped() -> bool {
-    let mut any = false;
-    for c in CHILDREN.lock().iter_mut() {
-        if c.done.is_some() || c.h == 0 {
-            continue;
-        }
-        let stopped = sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0;
-        if stopped != c.stop_notified {
-            c.stop_notified = stopped;
-            any = true;
-        }
-    }
-    any
 }
 
 /// Stop the calling process (the default action of SIGSTOP and its kin): the shell that holds its handle suspends it, and the reply to
@@ -127,19 +324,9 @@ pub fn stop_self() {
     }
 }
 
-/// The process handles of the children that have not ended yet, for a wait that a child's end should wake.
-pub fn live_child_handles() -> Vec<u64> {
-    CHILDREN
-        .lock()
-        .iter()
-        .filter(|c| !c.notified && c.h != 0)
-        .map(|c| c.h)
-        .collect()
-}
-
-/// Is a `vfork` child running (in this process)?
+/// Is the calling thread a `vfork` child?
 pub fn in_vfork_child() -> bool {
-    VFORK_ACTIVE.load(Ordering::Relaxed) != 0
+    VFORK_ACTIVE.load(Ordering::Relaxed) == crate::thread::owner_id()
 }
 
 /// The wait status of a child: exited with `code`, or killed. Killed is the shell's Ctrl-C (-130: SIGINT), a kill (-1:
@@ -229,6 +416,12 @@ fn shell_call(
 }
 
 /// Ask the shell to start `argv` with `env` and the three standard streams from `fds`; the process handle, or an `errno`.
+/// Is `v` the environment string that carries the descriptor limits (the library's own, not the program's)?
+pub fn is_limits(v: &[u8]) -> bool {
+    v.strip_prefix(crate::fd::LIMITS_ENV.as_bytes())
+        .is_some_and(|rest| rest.first() == Some(&b'='))
+}
+
 fn start(
     prog: &[u8],
     argv: &[Vec<u8>],
@@ -247,10 +440,14 @@ fn start(
     let mut env2: Vec<Vec<u8>> = env
         .iter()
         .filter(|v| {
-            !(v.starts_with(b"STDIN=") || v.starts_with(b"STDOUT=") || v.starts_with(b"STDERR="))
+            !(v.starts_with(b"STDIN=")
+                || v.starts_with(b"STDOUT=")
+                || v.starts_with(b"STDERR=")
+                || is_limits(v))
         })
         .cloned()
         .collect();
+    env2.extend(crate::fd::limits_env());
     let mut hs = [0u64; 3];
     for (i, fd) in fds.iter().enumerate() {
         let got = match crate::fd::stdio_for_child(*fd) {
@@ -359,46 +556,61 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
     if crate::sig::own_pid() != 0 && pid as u32 == crate::sig::own_pid() {
         return crate::sig::raise(sig);
     }
-    if sig == 9 {
-        let g = CHILDREN.lock();
-        if let Some(c) = g.iter().find(|c| c.pid == pid && c.h != 0) {
-            sys::process_kill(c.h, -1);
-            return 0;
-        }
-    }
-    if sig == 19 || sig == 18 {
-        // a child this process holds a handle to is stopped or continued directly (the handle carries SUSPEND)
-        let h = CHILDREN
-            .lock()
-            .iter()
-            .find(|c| c.pid == pid && c.h != 0)
-            .map(|c| c.h);
-        if let Some(h) = h {
-            let r = if sig == 19 {
-                sys::process_suspend(h)
-            } else {
-                sys::process_resume(h)
-            };
-            if r.status == 0 {
-                if sig == 18 {
-                    let _ = signal_via_shell(pid, 18); // (a handler of SIGCONT runs where the child waits)
+    // (the handle of a child is used under the lock: it is closed, under it, as soon as the child's end is heard of)
+    let held = {
+        let mut g = CHILDREN.lock();
+        let serial = g.of(pid);
+        match serial.and_then(|serial| g.all.get(&serial)) {
+            // a child that is over and not yet waited for: a signal to it does nothing
+            Some(c) if c.h == 0 => return 0,
+            Some(c) => {
+                if sig == 9 {
+                    sys::process_kill(c.h, -1);
+                    return 0;
                 }
-                return 0;
+                // a child this process holds a handle to is stopped or continued directly (the handle carries SUSPEND)
+                if sig == 19 || sig == 18 {
+                    let r = if sig == 19 {
+                        sys::process_suspend(c.h)
+                    } else {
+                        sys::process_resume(c.h)
+                    };
+                    if r.status == 0 {
+                        // (a continue the library makes is recorded here, and whoever waits for it is told: nothing is polled)
+                        let resumed = sig == 18
+                            && serial
+                                .is_some_and(|s| g.all.get_mut(&s).is_some_and(|c| went_on(s, c)));
+                        drop(g);
+                        if resumed {
+                            crate::reactor::changed();
+                        }
+                        if sig == 18 {
+                            let _ = signal_via_shell(pid, 18); // (a handler of SIGCONT runs where the child waits)
+                        }
+                        return 0;
+                    }
+                }
+                true
             }
+            None => false,
         }
-    }
+    };
     // a child this process holds exists until it is waited for, whatever the shell says (it has no grant of its own below the
     // depth limit, so the shell may not know it as a program of the chain)
-    let held = CHILDREN.lock().iter().find(|c| c.pid == pid).map(|c| c.h);
-    if sig == 0 && held.is_some() {
+    if sig == 0 && held {
         return 0;
     }
     match signal_via_shell(pid, sig) {
         Ok(()) => 0,
-        Err(3) if held.is_some_and(|h| h != 0) => {
+        Err(3) if held => {
             // the shell has no channel to it: a signal that would end it ends it (the others have nowhere to go)
             if !matches!(sig, 17..=23 | 28) {
-                sys::process_kill(held.unwrap_or(0), -1);
+                let g = CHILDREN.lock();
+                if let Some(c) = g.of(pid).and_then(|serial| g.all.get(&serial)) {
+                    if c.h != 0 {
+                        sys::process_kill(c.h, -1);
+                    }
+                }
             }
             0
         }
@@ -511,11 +723,14 @@ unsafe fn current_env() -> Vec<Vec<u8>> {
 
 // ---- vfork ----
 
-/// Where `vfork` was called (the `setjmp` layout), and whether a `vfork` child is running.
+/// Where `vfork` was called (the `setjmp` layout), and which thread is a `vfork` child now (its owner id; 0 for none).
 #[no_mangle]
 pub static mut VFORK_BUF: [u64; 26] = [0; 26];
 #[no_mangle]
-pub static VFORK_ACTIVE: AtomicU8 = AtomicU8::new(0);
+pub static VFORK_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// One `vfork` child at a time in a process: where it comes back to and what its end restores are single. Held from `vfork` until
+/// the child has started a program or ended; another thread's `vfork` meanwhile waits for that.
+static VFORK_TURN: Semaphore = Semaphore::new(1);
 
 core::arch::global_asm!(
     r#"
@@ -536,29 +751,41 @@ vfork:
 /// dispositions and the mask is its own, not its parent's.
 #[no_mangle]
 extern "C" fn vfork_prepare() {
+    // (undefined in POSIX; waiting for the turn this thread holds would hang it for good)
+    assert!(!in_vfork_child(), "vfork called in a vfork child");
+    assert!(
+        VFORK_TURN.wait_until(u64::MAX),
+        "the wait for the vfork turn failed"
+    );
     crate::sig::vfork_save();
     crate::fd::vfork_enter();
-    VFORK_ACTIVE.store(1, Ordering::Relaxed);
+    VFORK_ACTIVE.store(crate::thread::owner_id(), Ordering::Relaxed);
 }
 
 extern "C" {
     fn longjmp(buf: *mut u64, val: c_int) -> !;
 }
 
-/// The `vfork` child is done (it started a program or ended): back to the caller of `vfork`, with the child's pid.
-fn vfork_return(spid: c_int, h: u64, done: Option<i32>) -> ! {
+/// The `vfork` child is done (it started the program with that pid, or ended with that code): back to the caller of `vfork`,
+/// with the child's pid.
+fn vfork_return(end: Result<c_int, i32>) -> ! {
     VFORK_ACTIVE.store(0, Ordering::Relaxed);
     crate::sig::vfork_restore();
     crate::fd::vfork_leave();
-    let pid = register(spid, h, done);
-    // SAFETY: `VFORK_BUF` was filled by `vfork` and the frame it describes is still live: the child may not return from it.
-    unsafe { longjmp(core::ptr::addr_of_mut!(VFORK_BUF) as *mut u64, pid) }
+    // (after the parent's signal state is back: a child that is over is a SIGCHLD of the parent's)
+    let pid = end.unwrap_or_else(ended_child);
+    // SAFETY: `VFORK_BUF` was filled by this thread's `vfork`, and no other writes it while this one holds the turn.
+    let mut back = unsafe { core::ptr::addr_of!(VFORK_BUF).read() };
+    VFORK_TURN.post();
+    // SAFETY: the frame `back` describes is still live (the child may not return from it), and nothing runs between the copy
+    // on this thread's stack and `longjmp`'s reading of it.
+    unsafe { longjmp(back.as_mut_ptr(), pid) }
 }
 
 /// `_exit` in a `vfork` child: the child ended with `code`; the caller of `vfork` resumes.
 pub fn vfork_child_exit(code: c_int) {
-    if VFORK_ACTIVE.load(Ordering::Relaxed) != 0 {
-        vfork_return(0, 0, Some(code));
+    if in_vfork_child() {
+        vfork_return(Err(code));
     }
 }
 
@@ -593,16 +820,29 @@ unsafe fn exec_with(
             -1
         }
         Ok((h, pid)) => {
-            if VFORK_ACTIVE.load(Ordering::Relaxed) != 0 {
-                vfork_return(pid, h, None)
+            if in_vfork_child() {
+                match adopt(pid, h) {
+                    Ok((pid, _)) => vfork_return(Ok(pid)),
+                    Err(e) => {
+                        errno::set(e);
+                        return -1;
+                    }
+                }
             }
             // not a `vfork` child: this process becomes the program (it runs, and this one ends with its status); what is
             // sent to this process meanwhile is the program's, so it is passed on
             FORWARD_TO.store(pid as u32, Ordering::Relaxed);
-            while !matches!(
-                crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true),
-                crate::sig::Wait::Ready(_)
-            ) {}
+            loop {
+                match crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true) {
+                    crate::sig::Wait::Ready(_) => break,
+                    // (the program is this process now: without room to hear signals meanwhile, its end is all that is waited for)
+                    crate::sig::Wait::NoRoom => {
+                        sys::object_wait(h, signals::TERMINATED, u64::MAX);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             let code = sys::process_exit_code(h).a1 as i64 as i32;
             sys::handle_close(h);
             crate::compat::_exit(code)
@@ -718,13 +958,15 @@ unsafe fn spawn_impl(
         }
     }
     match start(&name, &args, &string_array(envp), map) {
-        Ok((h, spid)) => {
-            let p = register(spid, h, None);
-            if !pid.is_null() {
-                *pid = p;
+        Ok((h, spid)) => match adopt(spid, h) {
+            Ok((p, _)) => {
+                if !pid.is_null() {
+                    *pid = p;
+                }
+                0
             }
-            0
-        }
+            Err(e) => e,
+        },
         Err(e) => e,
     }
 }
@@ -760,100 +1002,101 @@ const WNOHANG: c_int = 1;
 const WUNTRACED: c_int = 2;
 const WCONTINUED: c_int = 8;
 
+/// What a look at the children found for `waitpid`.
+enum Look {
+    /// A child to report: its pid and wait status.
+    Found(c_int, c_int),
+    None,
+    /// Nothing yet; true if a continue is being waited for.
+    Wait(bool),
+}
+
+/// Look for a child that `waitpid(pid, _, options)` has something to say about (`pid` 0 or less: any), and take it. Constant
+/// work whatever the number of children: the ended and the stopped ones are kept aside.
+fn look(pid: c_int, options: c_int) -> Look {
+    let mut g = CHILDREN.lock();
+    let over = if pid > 0 {
+        if g.with(pid).next().is_none() {
+            return Look::None;
+        }
+        let over = g.with(pid).find(|s| g.done.contains(s));
+        over
+    } else {
+        g.done.iter().next().copied()
+    };
+    if let Some(c) = over.and_then(|s| g.remove(s)) {
+        return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
+    }
+    if g.all.is_empty() {
+        return Look::None;
+    }
+    // a stop is reported once to `WUNTRACED`, and the continue after it once to `WCONTINUED`
+    let mut watching_continue = false;
+    let mut report = None;
+    let Children { all, held, .. } = &mut *g;
+    for &serial in held.iter() {
+        let Some(c) = all.get_mut(&serial) else {
+            continue;
+        };
+        if pid > 0 && c.pid != pid {
+            continue;
+        }
+        if c.stopped && !c.stop_seen && options & WUNTRACED != 0 {
+            c.stop_seen = true;
+            report = Some((c.pid, (19 << 8) | 0x7f)); // stopped by SIGSTOP
+            break;
+        }
+        if !c.stopped && c.stop_seen {
+            c.stop_seen = false;
+            if options & WCONTINUED != 0 {
+                report = Some((c.pid, 0xffff));
+                break;
+            }
+        }
+        watching_continue |= c.stop_seen;
+    }
+    match report {
+        Some((pid, status)) => Look::Found(pid, status),
+        None => Look::Wait(watching_continue && options & WCONTINUED != 0),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int {
+    let give = |found: c_int, st: c_int| {
+        if !status.is_null() {
+            *status = st;
+        }
+        // (a pending signal is delivered as the call returns, as on Linux: the `SIGCHLD` of a child reported here does not
+        // wait to interrupt a later call)
+        crate::sig::deliver();
+        found
+    };
     loop {
-        let handles: Vec<u64> = {
-            let mut g = CHILDREN.lock();
-            let mut any = false;
-            let mut found = None;
-            for (i, c) in g.iter_mut().enumerate() {
-                if pid > 0 && c.pid != pid {
-                    continue;
-                }
-                any = true;
-                let over = match c.done {
-                    Some(_) => true,
-                    None => sys::object_wait(c.h, signals::TERMINATED, 0).status == 0,
-                };
-                if over {
-                    found = Some(i);
-                    break;
-                }
-                // a stop is reported once to `WUNTRACED`, and the continue after it once to `WCONTINUED`
-                if c.h != 0 {
-                    let stopped = sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0;
-                    if stopped && !c.stop_seen && options & WUNTRACED != 0 {
-                        c.stop_seen = true;
-                        if !status.is_null() {
-                            *status = (19 << 8) | 0x7f; // stopped by SIGSTOP
-                        }
-                        return c.pid;
-                    }
-                    if !stopped && c.stop_seen {
-                        c.stop_seen = false;
-                        if options & WCONTINUED != 0 {
-                            if !status.is_null() {
-                                *status = 0xffff;
-                            }
-                            return c.pid;
-                        }
-                    }
-                }
-            }
-            if let Some(i) = found {
-                let c = g.remove(i);
-                let code = match c.done {
-                    Some(code) => code,
-                    None => {
-                        let code = sys::process_exit_code(c.h).a1 as i64 as i32;
-                        sys::handle_close(c.h);
-                        code
-                    }
-                };
-                if !status.is_null() {
-                    *status = wait_status(code);
-                }
-                return c.pid;
-            }
-            if !any {
+        // (read before the children are looked at: what is recorded after this ends the wait below)
+        let seen = crate::reactor::changes();
+        crate::reactor::check();
+        crate::spawn::continued_children(); // (all of them; a signal check asks about one)
+        let watching_continue = match look(pid, options) {
+            Look::Found(p, st) => return give(p, st),
+            Look::None => {
                 errno::set(10); // ECHILD
                 return -1;
             }
-            if options & WNOHANG != 0 {
-                return 0;
-            }
-            g.iter()
-                .filter(|c| pid <= 0 || c.pid == pid)
-                .map(|c| c.h)
-                .collect()
+            Look::Wait(_) if options & WNOHANG != 0 => return 0,
+            Look::Wait(w) => w,
         };
-        // (a child that is stopped and already reported does not wake the wait: the level signal would spin it)
-        let want_stop = options & WUNTRACED != 0;
-        let mut watching_continue = false;
-        let items: Vec<(u64, u32)> = {
-            let g = CHILDREN.lock();
-            handles
-                .iter()
-                .map(|&h| {
-                    let seen = g.iter().any(|c| c.h == h && c.stop_seen);
-                    watching_continue |= seen;
-                    let mask = if want_stop && !seen {
-                        signals::TERMINATED | signals::STOPPED
-                    } else {
-                        signals::TERMINATED
-                    };
-                    (h, mask)
-                })
-                .collect()
-        };
-        // (the end of a stop is a level that goes away, which wakes nothing: look again soon when a continue is asked for)
-        let deadline = if watching_continue && options & WCONTINUED != 0 {
+        // (a continue someone else makes is a level that goes away, which wakes nothing: look again soon when one is asked for)
+        let deadline = if watching_continue {
             sys::clock_get() + 10
         } else {
             u64::MAX
         };
-        if let crate::sig::Wait::Interrupted = crate::sig::wait_any(&items, deadline, true) {
+        if let crate::sig::Wait::Interrupted = crate::sig::wait_change(seen, deadline, true) {
+            // (the signal may be the news of this child's end: it is then reported, as the call's answer comes first)
+            if let Look::Found(p, st) = look(pid, options) {
+                return give(p, st);
+            }
             errno::set(4); // EINTR
             return -1;
         }
@@ -911,7 +1154,13 @@ pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
     }
     match start_shell(cmd, [0, 1, 2]) {
         Ok((h, pid)) => {
-            register(pid, h, None);
+            let pid = match adopt(pid, h) {
+                Ok((pid, _)) => pid,
+                Err(e) => {
+                    errno::set(e);
+                    return -1;
+                }
+            };
             let mut status = 0;
             if waitpid(pid, &mut status, 0) < 0 {
                 return -1;
@@ -953,7 +1202,14 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
     crate::fd::close(theirs);
     match started {
         Ok((h, pid)) => {
-            register(pid, h, None);
+            let pid = match adopt(pid, h) {
+                Ok((pid, _)) => pid,
+                Err(e) => {
+                    crate::fd::close(mine);
+                    errno::set(e);
+                    return core::ptr::null_mut();
+                }
+            };
             let f = crate::file::fdopen(mine, mode);
             if f.is_null() {
                 crate::fd::close(mine);

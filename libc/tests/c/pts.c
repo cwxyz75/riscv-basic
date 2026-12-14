@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -89,6 +90,15 @@ int pts_test(int argc, char **argv) {
          * depends on how the stream is buffered, so it is set here, the same on the host (a pipe) and on a terminal) */
         static char buf[1 << 14];
         setvbuf(stdout, buf, _IOFBF, sizeof buf);
+        /* (the condition-variable cases narrate on standard error, in the order their threads happen to run: the host's transcript is standard
+         * output alone, so their standard error goes nowhere here too) */
+        if (strncmp(argv[3], "pthread_cond_", 13) == 0) {
+            int null = open("/dev/null", O_WRONLY);
+            if (null >= 0) {
+                dup2(null, 2);
+                close(null);
+            }
+        }
         for (int i = 0; i < pts_ncases; i++)
             if (strcmp(pts_cases[i].name, argv[3]) == 0) return pts_cases[i].fn();
         printf("no such case\n");

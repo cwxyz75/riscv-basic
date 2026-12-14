@@ -787,6 +787,14 @@ int fork_test(const char *which);
 #define RUN_FORK(argc, argv) ((argc) > 2 && strcmp((argv)[1], "fork") == 0)
 int pshared_test(void);
 #define RUN_PSHARED(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pshared") == 0)
+int malloc_test(void);
+#define RUN_MALLOC(argc, argv) ((argc) > 1 && strcmp((argv)[1], "malloc") == 0)
+int fdthreads_test(int argc, char **argv);
+#define RUN_FDTHREADS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "fdthreads") == 0)
+int rwlock_test(void);
+#define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
+int children_test(int argc, char **argv);
+#define RUN_CHILDREN(argc, argv) ((argc) > 1 && strcmp((argv)[1], "children") == 0)
 #else
 static int sockets_test(void) { return 0; }
 #define RUN_SOCKETS(argc, argv) 0
@@ -812,6 +820,14 @@ static int fork_test(const char *which) { (void)which; return 0; }
 #define RUN_FORK(argc, argv) 0
 static int pshared_test(void) { return 0; }
 #define RUN_PSHARED(argc, argv) 0
+static int malloc_test(void) { return 0; }
+static int fdthreads_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_FDTHREADS(argc, argv) 0
+#define RUN_MALLOC(argc, argv) 0
+static int rwlock_test(void) { return 0; }
+#define RUN_RWLOCK(argc, argv) 0
+static int children_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_CHILDREN(argc, argv) 0
 #endif
 
 /* PL3: the user build is RVA23U64, so a vector loop and `cbo.zero` run here when the compiler was told so (`__riscv_vector`,
@@ -873,6 +889,10 @@ int main(int argc, char **argv) {
     if (RUN_TRIM(argc, argv)) return trim_test();
     if (RUN_FORK(argc, argv)) return fork_test(argv[2]);
     if (RUN_PSHARED(argc, argv)) return pshared_test();
+    if (RUN_MALLOC(argc, argv)) return malloc_test();
+    if (RUN_FDTHREADS(argc, argv)) return fdthreads_test(argc, argv);
+    if (RUN_RWLOCK(argc, argv)) return rwlock_test();
+    if (RUN_CHILDREN(argc, argv)) return children_test(argc, argv);
     atexit(tail);
     printf("argc %d\n", argc);
     formats();
