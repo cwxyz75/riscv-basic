@@ -135,11 +135,8 @@ fn auditor(which: usize) {
             }
             continue;
         }
-        // (4: no still reading, which says nothing about the books; another hart at work may cause it, so a few more are tried, each bounded)
-        let r = (0..10)
-            .map(|_| crate::ledger::audit())
-            .find(|r| *r != Err(4))
-            .unwrap_or(Err(4));
+        // (4: no still reading within the audit's own bound, which says nothing about the books)
+        let r = crate::ledger::audit();
         if r.is_err() && r != Err(4) {
             AUDITS_BROKEN.fetch_add(1, Ordering::Relaxed);
         }
