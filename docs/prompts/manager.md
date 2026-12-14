@@ -47,10 +47,14 @@ of `blocked_by`. If you are not given a name and an umbrella, ask the user once,
    smoke, and running both wastes a cycle. Open the pull request into `main` (step 3) and treat its gate as the epic gate. (A
    hand-started smoke, `gh workflow run ci.yml --ref epic/<name>`, is only a mid-epic checkpoint after a risky slice, as the
    umbrella ticket says.) Never start a soak or long run (only the owner does), and do not put one on a schedule or a label.
-3. Open a pull request `epic/<name>` into `main` and wait for its gate. **Green:** make the closing commit on the epic (a
-   `work/`-only change, which CI does not boot for; it goes through a small pull request into the epic, as direct pushes are refused): `scripts/work.py done <id> "what was done" <PR>` for each completed
-   ticket (an item closes only now, when its acceptance is backed by the green smoke; say plainly which boots ran and at
-   how many harts), and merge it into the epic. When the pull request into `main` is green again, merge it with a **merge commit** (not a squash, not a rebase), so the epic's commits survive on `main`.
+3. **Before** opening the pull request into `main`, make the closing commit on the epic (`work/` and `docs/` only; it goes
+   through a small pull request into the epic, as direct pushes are refused): `scripts/work.py done <id> "what was done" <PR>`
+   for each completed ticket. It goes in first because the gate compares the whole pull request with `main`: a closing commit
+   pushed after a green gate runs every boot a second time. It reaches `main` only if the gate is green. Do not quote results
+   you do not have yet: name the epic gate, not an outcome or a run.
+4. Open a pull request `epic/<name>` into `main` and wait for its gate. **Green:** merge it with a **merge commit** (not a
+   squash, not a rebase), so the epic's commits survive on `main`. Say plainly in your report which boots ran and at how many
+   harts.
    **Then prune**, so merged work leaves nothing behind: `git fetch --prune`; remove the worktrees of this epic's engineers
    (`git worktree remove <path>`; a worktree with uncommitted changes is reported, not forced); delete the local branches
    whose upstream is gone or whose pull request merged (feature branches are squash-merged, so `git branch -d` refuses:
@@ -58,11 +62,14 @@ of `blocked_by`. If you are not given a name and an umbrella, ask the user once,
    closed pull request of the epic that GitHub did not delete (`git push origin --delete <branch>`), and the epic branch
    itself once its merge commit is on `main`. Never delete `main`, a branch with an open pull request, or one with commits
    that no merged pull request carries (report it). Then report.
-4. **Red** (the smoke, or the pull request's gate): do not re-run it to see if it passes. Start a subagent in **fixer
+5. **Red** (the smoke, or the pull request's gate): do not re-run it to see if it passes. Start a subagent in **fixer
    mode** (`docs/prompts/engineer.md`, "Fixer mode") and give it the failing job names, the log, the run or PR link and
-   the epic branch. Start it on Sonnet, as in "The loop" step 2. When it reports a fix merged into the epic, go back to step 1. An infrastructure failure (a package
+   the epic branch. Start it on Sonnet, as in "The loop" step 2. The closing commit has deleted the epic's tickets on the epic
+   branch, so give a fixer the text of any it needs (`git show origin/main:work/<id>.md`). If a fix changes what the closing
+   commit says (an item to close or to reopen, a note that is no longer true), amend it in the fix's own pull request, so it
+   costs no extra gate run. When it reports a fix merged into the epic, go back to step 1. An infrastructure failure (a package
    mirror timing out, a GitHub outage) is the one case you simply re-run.
-5. If three fixer rounds fail to make the same failure go away, stop and report to the user with the logs and what was
+6. If three fixer rounds fail to make the same failure go away, stop and report to the user with the logs and what was
    tried.
 
 ## Rules

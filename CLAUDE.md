@@ -87,7 +87,8 @@ the OS track's crates (`abi/`, `kcore/`, `rt/`, `init/`, `kernel/`) are at the t
 - If `home/BASIC.md` is ambiguous or wrong, stop and ask. Don't silently decide a
   language semantic; settle it in the spec, then code it.
 - Only close a work item (`scripts/work.py done`) when its acceptance criterion has actually
-  been verified. For anything that needs a boot, that is its epic's green smoke: run `work.py done` in the epic's closing commit.
+  been verified. For anything that needs a boot, that is its epic's green smoke: run `work.py done` in the epic's closing commit,
+  which goes into the epic before the pull request into `main` is opened, so it reaches `main` only with that green smoke.
 - **Documents come in three kinds** (`docs/README.md`): specs (`docs/specs/`: the end state,
   versioned; a change is a dated amendment appended at the end, never a rewrite of the body),
   reference (`docs/reference/`: SYSCALLS, INVARIANTS, TESTING, changed in place with the code)

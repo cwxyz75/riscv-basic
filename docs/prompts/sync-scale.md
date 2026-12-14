@@ -107,5 +107,5 @@ there are only 64" is a defect here.
   re-review follows `engineer.md`'s "Reviews" (only for complex fixes, by Opus, on the fix diff).
 - **Finish the work.** Nothing is left behind as a shortcut or a "later". A new work item is written only for the three reasons
   in `CLAUDE.md`.
-- **Closing.** The manager closes each child and the umbrella with `work.py done` in the epic's closing commit, after the green
-  epic gate. It updates FZ1's `blocked_by` for the kernel epics, and **stops and reports to the owner** when its epic has landed.
+- **Closing.** The manager closes each child and the umbrella with `work.py done` in the epic's closing commit, made before the pull
+  request into `main` is opened (`manager.md`, "Landing the epic"). It updates FZ1's `blocked_by` for the kernel epics, and **stops and reports to the owner** when its epic has landed.
