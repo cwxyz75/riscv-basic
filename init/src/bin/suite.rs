@@ -3473,6 +3473,20 @@ fn lock_takes_are_counted_per_class() -> Outcome {
             );
         }
     }
+    // (LOCKWAIT: the longest wait of a class is read by its number, on every kernel: 0 without `latency-trace`, and all ones for a number
+    // that is no class)
+    for (class, is_a_class) in [(0, false), (1, true), (200, false)] {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 385, class, 0, 0, 0],
+        );
+        ensure_eq!(r.status, 0, "debug_stat 385");
+        ensure_eq!(
+            r.a1 as u64 != u64::MAX,
+            is_a_class,
+            "debug_stat 385 by class"
+        );
+    }
     let r = rt::syscall(
         rt::abi::syscall::DEBUG_STAT,
         [rt::debug::handle() as usize, 347, 0, 0, 0, 0],

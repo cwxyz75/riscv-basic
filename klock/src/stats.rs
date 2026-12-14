@@ -77,6 +77,50 @@ impl HartStats {
     }
 }
 
+/// The longest time a hart waited for a lock of each class (SCHED-SMP-SPEC 3.12, B2), in the machine's clock units. One hart's: only that
+/// hart writes it (with interrupts off, as [`HartStats`]), others read it; a reader takes the largest over the harts. The kernel keeps
+/// these under `latency-trace` only.
+pub struct Longest {
+    cells: [AtomicU64; CLASSES],
+}
+
+impl Default for Longest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Longest {
+    pub const fn new() -> Longest {
+        Longest {
+            cells: [const { AtomicU64::new(0) }; CLASSES],
+        }
+    }
+
+    /// The owning hart waited `waited` clock units for a lock of `class`.
+    pub fn record(&self, class: Class, waited: u64) {
+        if let Some(c) = self.cells.get(index(class)) {
+            if waited > c.load(Ordering::Relaxed) {
+                c.store(waited, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The longest wait recorded for `class` (0: none).
+    pub fn get(&self, class: Class) -> u64 {
+        self.cells
+            .get(index(class))
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    /// Start again from nothing. (A write to a hart's record by another: it may lose against a wait that hart records at that instant.)
+    pub fn reset(&self) {
+        for c in &self.cells {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The class numbered `n` (1 to `CLASSES`), if there is one.
 pub fn class_of(n: u64) -> Option<Class> {
     let i = usize::try_from(n).ok()?.checked_sub(1)?;

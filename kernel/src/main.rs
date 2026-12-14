@@ -312,6 +312,14 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
             Ok(()) => tally.record("the_latency_trace_can_see_a_long_section", Ok(())),
             Err(d) => tally.record("the_latency_trace_can_see_a_long_section", Err(&d)),
         }
+        // (one hart cannot wait for itself: no verdict is recorded there, rather than a pass that checked nothing)
+        #[cfg(all(not(feature = "release"), debug_assertions))]
+        if smp::started() >= 2 {
+            match smp_tests::the_longest_lock_wait_is_recorded_per_class() {
+                Ok(()) => tally.record("the_longest_lock_wait_is_recorded_per_class", Ok(())),
+                Err(d) => tally.record("the_longest_lock_wait_is_recorded_per_class", Err(&d)),
+            }
+        }
     }
     #[cfg(feature = "fail-demo")]
     tally.record(

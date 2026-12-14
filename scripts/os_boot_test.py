@@ -1806,6 +1806,9 @@ def main() -> int:
         for name, value, unit in LAST_BENCH:
             if name.startswith("pair_scaling_"):
                 print(f"scaling: smp{os.environ.get('OS_SMP', '1')} {name} {value} {unit}")
+            # (LOCKWAIT: the latency figures, B1 to B3 of SCHED-SMP-SPEC 3.12, in the job's log, for the record after the epic gate)
+            elif name.startswith(("lock_wait_max_", "rt_")) or name == "irq_off_max":
+                print(f"latency-figure: smp{os.environ.get('OS_SMP', '1')} {name} {value} {unit}")
         if os.environ.get("OS_BENCH") and not found:
             bench_label = f"smp{os.environ.get('OS_SMP', '1')}"
             with open(os.environ["OS_BENCH"], "a") as f:

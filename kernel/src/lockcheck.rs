@@ -150,6 +150,9 @@ pub struct Machine;
 fn count_take(class: Class, contended: bool, waited: u64) {
     let me = percpu::this();
     me.lock_stats.record(class, contended, waited);
+    if contended {
+        crate::latency::lock_waited(class, waited);
+    }
     // (LA1: the census, one load and a branch when it is off)
     if let Some(census) = me.census.mine() {
         crate::census::note_take(me, census, class);
