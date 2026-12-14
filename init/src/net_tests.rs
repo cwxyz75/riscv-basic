@@ -762,7 +762,7 @@ pub fn net_static_config_and_ping_the_gateway() -> Outcome {
     };
     let r = (|| -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
-        let mut cfg = f.connect(b"net-config")?;
+        let cfg = f.connect(b"net-config")?;
         let i = cfg.info(t(3000)).map_err(|_| msg_at(line!()))?;
         ensure!(!i.configured, "unconfigured to begin with");
         ensure_eq!(i.mtu, 1500, "the MTU");
@@ -785,7 +785,7 @@ pub fn net_static_config_and_ping_the_gateway() -> Outcome {
         ensure_eq!(info.mac, OUR_MAC, "the MAC the driver read from the device");
         ensure_eq!(info.addr, [10, 0, 2, 15], "the address");
         // a normal client pings the gateway
-        let mut net = f.connect(b"net")?;
+        let net = f.connect(b"net")?;
         let mut echo = net.open_echo(t(3000)).map_err(|_| msg_at(line!()))?;
         let mut got = 0;
         for seq in 1..=5u16 {
@@ -827,7 +827,7 @@ pub fn net_udp_echo_through_hostfwd() -> Outcome {
     };
     let r = (|| -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
-        let mut cfg = f.connect(b"net-config")?;
+        let cfg = f.connect(b"net-config")?;
         cfg.set_config(
             [10, 0, 2, 15],
             [255, 255, 255, 0],
@@ -836,8 +836,8 @@ pub fn net_udp_echo_through_hostfwd() -> Outcome {
             t(3000),
         )
         .map_err(|_| msg_at(line!()))?;
-        let mut net = f.connect(b"net")?;
-        let mut udp = net
+        let net = f.connect(b"net")?;
+        let udp = net
             .open_udp(7777, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         ensure_eq!(udp.port, 7777, "the port asked for");
@@ -937,7 +937,7 @@ pub fn net_dhcp_configures_the_interface() -> Outcome {
     };
     let r = (|| -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
-        let mut net = f.connect(b"net")?;
+        let net = f.connect(b"net")?;
         let until = t(25_000);
         let mut info = net.info(t(3000)).map_err(|_| msg_at(line!()))?;
         while !info.configured && sys::clock_get() < until {
@@ -977,7 +977,7 @@ pub fn net_dhcp_configures_the_interface() -> Outcome {
             "slirp's DNS address answers pings too"
         );
         // nobody answers for 10.0.2.99: three ARP requests, then NoRoute, and no echo reply
-        let mut cfg = f.connect(b"net-config")?;
+        let cfg = f.connect(b"net-config")?;
         let before = counter(
             &cfg.stats(t(3000)).map_err(|_| msg_at(line!()))?,
             "arp_requests_sent",
@@ -1434,7 +1434,7 @@ pub fn net_clients_are_confined() -> Outcome {
         );
         ensure!(net.info(t(3000)).is_ok(), "Info is for everyone");
         // the privileged class
-        let mut privileged = f.connect(b"net-priv")?;
+        let privileged = f.connect(b"net-priv")?;
         let p80 = privileged.open_udp(80, 0, t(3000));
         ensure!(p80.is_ok(), "port 80 on /svc/net-priv");
         ensure!(
@@ -1491,7 +1491,7 @@ pub fn net_clients_are_confined() -> Outcome {
             31,
             "exactly 31 endpoints beside the service connection"
         );
-        let mut second = f.connect(b"net")?;
+        let second = f.connect(b"net")?;
         ensure!(
             second.open_udp(0, 0, t(3000)).is_ok(),
             "a second client's endpoints are unaffected"
@@ -1611,7 +1611,7 @@ pub fn net_children_restart() -> Outcome {
     };
     let r = (|| -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
-        let mut net = f.connect(b"net")?;
+        let net = f.connect(b"net")?;
         let until = t(25_000);
         while !net.info(t(3000)).map_err(|_| msg_at(line!()))?.configured
             && sys::clock_get() < until
@@ -1730,7 +1730,7 @@ pub fn net_children_restart() -> Outcome {
             closed,
             "the old endpoint's channel was closed when the stack died"
         );
-        let mut net2 = f.connect(b"net")?;
+        let net2 = f.connect(b"net")?;
         let i2 = net2.info(t(3000)).map_err(|_| msg_at(line!()))?;
         ensure!(
             i2.configured && i2.addr == [10, 0, 2, 15],
@@ -1782,7 +1782,7 @@ pub fn net_faults_are_survived() -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
-        let mut net = f.connect(b"net")?;
+        let net = f.connect(b"net")?;
         let mut echo = net.open_echo(t(3000)).map_err(|_| msg_at(line!()))?;
         // traffic: the first received frame makes the faulty driver publish the bad slot
         let mut ok = false;
@@ -1826,7 +1826,7 @@ pub fn net_faults_are_survived() -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
-        let mut net = f.connect(b"net")?;
+        let net = f.connect(b"net")?;
         let mut echo = net.open_echo(t(3000)).map_err(|_| msg_at(line!()))?;
         let mut got = 0;
         for seq in 1..=10u16 {
@@ -1850,10 +1850,10 @@ pub fn net_faults_are_survived() -> Outcome {
         configure_static(&mut cfg)?;
         drop(cfg);
         for round in 0..6 {
-            let Ok(mut net) = f.connect(b"net") else {
+            let Ok(net) = f.connect(b"net") else {
                 break;
             };
-            let Ok(mut udp) = net.open_udp(0, 0, t(3000)) else {
+            let Ok(udp) = net.open_udp(0, 0, t(3000)) else {
                 break;
             };
             let _ = udp.send_to([10, 0, 2, 2], 9, b"##crash please");
@@ -1891,7 +1891,7 @@ pub fn net_ping_round_trip_is_measured() -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
-        let mut net = f.connect(b"net")?;
+        let net = f.connect(b"net")?;
         let mut echo = net.open_echo(t(3000)).map_err(|_| msg_at(line!()))?;
         // warm up (ARP, link)
         for seq in 0..5u16 {
@@ -1953,7 +1953,7 @@ fn pair(
     port: u16,
 ) -> Result<(rt::net::Stream, rt::net::Stream, rt::net::Listener), Detail> {
     let t = |n: u64| sys::clock_get() + n;
-    let mut l = net
+    let l = net
         .listen_stream(port, 4, 0, t(3000))
         .map_err(|_| msg_at(line!()))?;
     let c = net
@@ -2073,7 +2073,7 @@ pub fn net_streams_over_loopback() -> Outcome {
         );
         drop((c, s));
         // ---- abort: the peer sees a reset, never a clean end
-        let (mut c, mut s, _l2) = pair(&mut net, 7001)?;
+        let (mut c, s, _l2) = pair(&mut net, 7001)?;
         c.abort();
         ensure_eq!(
             s.read(&mut one, t(5000)).err(),
@@ -2083,7 +2083,7 @@ pub fn net_streams_over_loopback() -> Outcome {
         let _ = &mut c;
         drop((c, s));
         // ---- write and leave: the stack keeps what was queued and finishes it as an orphan (review 2026-11-15, finding 3)
-        let (mut c, mut s, _l3) = pair(&mut net, 7002)?;
+        let (c, s, _l3) = pair(&mut net, 7002)?;
         let blob: Vec<u8> = (0..60_000usize).map(|i| pattern(5, i)).collect();
         c.write_all(&blob, t(5000)).map_err(|_| msg_at(line!()))?;
         drop(c);
@@ -2136,9 +2136,9 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
-        let mut server = f.connect(b"net")?;
+        let server = f.connect(b"net")?;
         let mut client = f.connect(b"net")?;
-        let mut l = server
+        let l = server
             .listen_stream(7100, 16, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         // sixteen default streams (32 KiB each) fill the client's 512 KiB; the seventeenth is Quota
@@ -2162,7 +2162,7 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
         );
         // another client is not affected: it gets the posted accepts that are left over (none: the server's are used up), so
         // its connect is dropped at the listener and ends by refusal or timeout rather than Quota
-        let mut other = f.connect(b"net")?;
+        let other = f.connect(b"net")?;
         let e = other
             .connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(2500))
             .err();
@@ -2198,7 +2198,7 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
         // are taken (4 of about 128 KiB in 512 KiB); the fifth connect gets no answer until a stream is gone
         drop(l); // (its posted accepts and the connection `again` took go with it)
         nap(1500)?; // (the orphans of the streams above finish and give their reservations back)
-        let mut big = server
+        let big = server
             .listen_stream(7101, 0, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         for _ in 0..6 {
@@ -2340,7 +2340,7 @@ pub fn net_streams_survive_a_stack_restart() -> Outcome {
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
         let mut net = f.connect(b"net")?;
-        let (mut c, mut s, _l) = pair(&mut net, 7200)?;
+        let (c, mut s, _l) = pair(&mut net, 7200)?;
         c.write_all(b"before", t(3000))
             .map_err(|_| msg_at(line!()))?;
         let mut six = [0u8; 6];
@@ -2360,7 +2360,7 @@ pub fn net_streams_survive_a_stack_restart() -> Outcome {
         drop((c, s));
         // the stack is back: a new connection works (the address came back from the blob)
         let mut net2 = f.connect(b"net")?;
-        let (mut c, mut s, _l2) = pair(&mut net2, 7201)?;
+        let (c, mut s, _l2) = pair(&mut net2, 7201)?;
         c.write_all(b"after", t(3000))
             .map_err(|_| msg_at(line!()))?;
         let mut five = [0u8; 5];
@@ -2383,12 +2383,12 @@ pub fn net_tcp_echo_for_the_host() -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
-        let mut net = f.connect(b"net")?;
-        let mut l = net
+        let net = f.connect(b"net")?;
+        let l = net
             .listen_stream(7778, 2, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         sys::debug_write(b"s9: tcpecho ready\n");
-        let Ok(mut s) = l.accept(t(40_000)) else {
+        let Ok(s) = l.accept(t(40_000)) else {
             sys::debug_write(
                 b"s9: no host TCP client came (the harness did not start one): skipped\n",
             );
@@ -2444,7 +2444,7 @@ pub fn net_tcp_to_the_host_server() -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
-        let mut net = f.connect(b"net")?;
+        let net = f.connect(b"net")?;
         let Some(port) = host_fixture(0) else {
             sys::debug_write(b"s9: no host TCP server (the kernel line names none): skipped\n");
             return Ok(());
@@ -2538,7 +2538,7 @@ pub fn net_tcp_churn() -> Outcome {
         let t0 = sys::clock_get();
         // ---- in sequence: one listener, N connections, four ways to end
         let n_seq = if full { 2000 } else { 100 };
-        let mut l = sa
+        let l = sa
             .listen_stream(7200, 4, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         for i in 0..n_seq {
@@ -2610,7 +2610,7 @@ pub fn net_tcp_churn() -> Outcome {
                     0 => drop(c),
                     1 => drop(s),
                     2 => {
-                        let mut c = c;
+                        let c = c;
                         c.abort();
                     }
                     _ => {}
@@ -2620,7 +2620,7 @@ pub fn net_tcp_churn() -> Outcome {
         drop(ls);
         // ---- nothing left behind: the account takes streams again (eight, the listener's backlog), once the
         // orphans and the closing connections have gone (a bounded time: 20 s for an orphan, TIME-WAIT is not charged)
-        let mut l = sa
+        let l = sa
             .listen_stream(7210, 8, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         let mut settled = false;
@@ -3286,8 +3286,8 @@ pub fn net_request_ids() -> Outcome {
                 },
             )
         };
-        let mut cfg = f.connect(b"net-config")?;
-        let mut other = f.connect(b"net-config")?;
+        let cfg = f.connect(b"net-config")?;
+        let other = f.connect(b"net-config")?;
         let ch = cfg.channel();
         // SetConfig: dropped reply; the other client clears; the retry must not set it again
         let set = set_req(9001);
@@ -3412,7 +3412,7 @@ pub fn net_stream_cookies() -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
-        let mut net = f.connect(b"net")?;
+        let net = f.connect(b"net")?;
         // a listener with no accepts posted by the library: this test posts them by hand
         let l = net
             .listen_stream(8100, 0, 0, t(3000))
@@ -3429,7 +3429,7 @@ pub fn net_stream_cookies() -> Outcome {
             );
         }
         // one connection from a peer takes the one accept
-        let mut a = net
+        let a = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
         a.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
@@ -3444,7 +3444,7 @@ pub fn net_stream_cookies() -> Outcome {
         }
         quiet(lch)?;
         // a second peer finds no accept: the repeat did not post a second one
-        let mut b = net
+        let b = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
         ensure!(
@@ -3470,7 +3470,7 @@ pub fn net_stream_cookies() -> Outcome {
         quiet(lch)?;
         // control: a fresh cookie is a second accept, and its connection is Accepted once, for that cookie
         let (c4, s4) = post_accept_by_hand(lch, 42)?;
-        let mut d = net
+        let d = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
         d.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
@@ -3552,7 +3552,7 @@ pub fn net_stream_cookies() -> Outcome {
         sys::handle_close(s5);
         nap(50)?;
         let (c6, s6) = post_accept_by_hand(lch, 51)?;
-        let mut e = net
+        let e = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
         e.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;

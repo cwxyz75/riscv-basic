@@ -4,12 +4,23 @@
 //!
 //! Blocking is done here, by waiting on the objects' signals; the native objects are never blocking. A blocking call may wait
 //! for ever on the program's own objects (as a pipe read does); every request to the stack carries a deadline.
+//!
+//! **Threads (LSC4).** A blocking call holds no lock while it waits: it takes a reference to the socket's endpoint and waits on the
+//! endpoint's own objects, so that a `send`, a `recv`, an `accept` and a `poll` of one socket from several threads never wait for one
+//! another. A socket's locks, none of which is held while another is taken:
+//! * `rx`, the receive half (its endpoint, the peer a datagram socket takes from, the receive timeout): copied out by `recv` and
+//!   `accept` at their start;
+//! * `tx`, the send half (its endpoint, the peer it sends to, the send timeout): copied out by `send` and `connect`;
+//! * `shared` (the endpoint, the bound address, the options, the pending error): `poll`, the names and the options;
+//! * `ctl`, taken before the others and only by `bind`, `listen`, `connect` and the first `send` of an unbound datagram socket,
+//!   which change what the socket is: held over their requests to the stack (each with a deadline) so that two of them do not
+//!   both open an endpoint, never over the wait for a connection, and by no call that only moves data or asks for readiness.
 
 use crate::errno;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rt::abi::signals as sig;
 use rt::fs::Fs;
 use rt::net::{Listener, Net, NetError, Stream, Udp};
@@ -20,7 +31,8 @@ use sockshim::{opt, SetOpt};
 /// The `/svc` directory of the namespace (0 if the program has no network view).
 pub static SVC: AtomicU64 = AtomicU64::new(0);
 
-static NET: Mutex<Option<Net>> = Mutex::new(None);
+/// The process's connection to the stack. The lock is held to take a reference to it (and over its opening), not over a request.
+static NET: Mutex<Option<Arc<Net>>> = Mutex::new(None);
 static NET_TXIDS: AtomicU32 = AtomicU32::new(1 << 20);
 
 const NEVER: u64 = u64::MAX;
@@ -40,29 +52,37 @@ fn failn(e: c_int) -> isize {
 }
 
 /// Run `f` with the process's connection to `/svc/net`, opening it on first use. `EACCES` if the program has no such name.
-fn with_net<R>(f: impl FnOnce(&mut Net) -> Result<R, NetError>) -> Result<R, c_int> {
-    let mut g = NET.lock();
-    if g.is_none() {
-        let h = SVC.load(Ordering::Relaxed);
-        if h == 0 {
-            return Err(EACCES);
+fn with_net<R>(f: impl FnOnce(&Net) -> Result<R, NetError>) -> Result<R, c_int> {
+    let net = {
+        let mut g = NET.lock();
+        match &*g {
+            Some(n) => n.clone(),
+            None => {
+                let h = SVC.load(Ordering::Relaxed);
+                if h == 0 {
+                    return Err(EACCES);
+                }
+                let mut svc = Fs::new_at(
+                    h,
+                    NET_TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed),
+                );
+                match Net::connect(&mut svc, b"net", now() + 10_000) {
+                    Ok(n) => g.insert(Arc::new(n)).clone(),
+                    Err(NetError::Sys(_)) => return Err(ENETDOWN),
+                    Err(e) => return Err(errno_of_net(e)),
+                }
+            }
         }
-        let mut svc = Fs::new_at(
-            h,
-            NET_TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed),
-        );
-        match Net::connect(&mut svc, b"net", now() + 10_000) {
-            Ok(n) => *g = Some(n),
-            Err(NetError::Sys(_)) => return Err(ENETDOWN),
-            Err(e) => return Err(errno_of_net(e)),
-        }
-    }
-    let net = g.as_mut().unwrap();
-    match f(net) {
+    };
+    match f(&net) {
         Ok(r) => Ok(r),
         Err(e) => {
             if e == NetError::Closed {
-                *g = None; // the stack died: the next call opens a new connection
+                // the stack died: the next call opens a new connection (unless another thread has done so already)
+                let mut g = NET.lock();
+                if g.as_ref().is_some_and(|n| Arc::ptr_eq(n, &net)) {
+                    *g = None;
+                }
             }
             Err(errno_of_net(e))
         }
@@ -70,7 +90,7 @@ fn with_net<R>(f: impl FnOnce(&mut Net) -> Result<R, NetError>) -> Result<R, c_i
 }
 
 /// `with_net` for the other modules of the library (`getaddrinfo`), with the stack's own errors as plain values.
-pub(crate) fn with_net_pub<R>(f: impl FnOnce(&mut Net) -> Result<R, NetError>) -> Result<R, c_int> {
+pub(crate) fn with_net_pub<R>(f: impl FnOnce(&Net) -> Result<R, NetError>) -> Result<R, c_int> {
     with_net(f)
 }
 
@@ -93,58 +113,113 @@ fn errno_of_net(e: NetError) -> c_int {
 
 // ---------------------------------------------------------------------------------------------------- the descriptor
 
-enum St {
-    New,
-    Udp {
-        ep: Udp,
-        peer: Option<([u8; 4], u16)>,
-    },
-    Connecting(Stream),
+/// What a socket has at the stack: its calls take `&self` (`rt::net`).
+enum Ep {
+    Udp(Udp),
+    /// Connecting, connected or failed: the stream knows which.
     Stream(Stream),
     Listener(Listener),
-    Dead(c_int),
 }
 
-pub struct Sock {
-    stream: bool,
-    nonblock: bool,
-    st: St,
-    rcv_ms: u64,
-    snd_ms: u64,
+/// An IPv4 address and port.
+type Addr = ([u8; 4], u16);
+
+/// A half as a call copies it out: its endpoint, peer and timeout.
+type Taken = (Option<Arc<Ep>>, Option<Addr>, u64);
+
+/// One direction of a socket.
+#[derive(Default)]
+struct Half {
+    ep: Option<Arc<Ep>>,
+    /// The peer a connected datagram socket takes from and sends to.
+    peer: Option<([u8; 4], u16)>,
+    /// `SO_RCVTIMEO` of the receive half, `SO_SNDTIMEO` of the send half (0: none).
+    ms: u64,
+}
+
+#[derive(Default)]
+struct Shared {
+    ep: Option<Arc<Ep>>,
+    bound: Option<([u8; 4], u16)>,
     snd_buf: u32,
     rcv_buf: u32,
     nodelay: bool,
     linger_abort: bool,
-    bound: Option<([u8; 4], u16)>,
-    shut_rd: bool,
     /// A pending asynchronous error for `SO_ERROR` (a failed nonblocking connect).
     err: c_int,
 }
 
 /// A socket's description: what the descriptors that share it point to. The last reference closes it.
-pub struct SockObj(Mutex<Sock>);
+pub struct SockObj {
+    stream: bool,
+    nonblock: AtomicBool,
+    shut_rd: AtomicBool,
+    ctl: Mutex<()>,
+    rx: Mutex<Half>,
+    tx: Mutex<Half>,
+    shared: Mutex<Shared>,
+}
 
 impl SockObj {
-    fn new(s: Sock) -> SockRef {
-        Arc::new(SockObj(Mutex::new(s)))
+    fn new(stream: bool, nonblock: bool, ep: Option<Arc<Ep>>) -> SockRef {
+        let half = || {
+            Mutex::new(Half {
+                ep: ep.clone(),
+                ..Half::default()
+            })
+        };
+        Arc::new(SockObj {
+            stream,
+            nonblock: AtomicBool::new(nonblock),
+            shut_rd: AtomicBool::new(false),
+            ctl: Mutex::new(()),
+            rx: half(),
+            tx: half(),
+            shared: Mutex::new(Shared {
+                ep,
+                ..Shared::default()
+            }),
+        })
+    }
+
+    fn nonblocking(&self) -> bool {
+        self.nonblock.load(Ordering::Relaxed)
+    }
+
+    /// What the socket is now (`poll`, the names, the options).
+    fn endpoint(&self) -> Option<Arc<Ep>> {
+        self.shared.lock().ep.clone()
+    }
+
+    /// A half's endpoint, peer and timeout as they are now; the lock is not held afterwards.
+    fn half(h: &Mutex<Half>) -> Taken {
+        let h = h.lock();
+        (h.ep.clone(), h.peer, h.ms)
+    }
+
+    /// Make `ep` the socket's endpoint, for both halves. The caller holds `ctl`.
+    fn publish(&self, ep: Option<Arc<Ep>>) {
+        self.shared.lock().ep = ep.clone();
+        self.rx.lock().ep = ep.clone();
+        self.tx.lock().ep = ep;
     }
 
     /// In a `fork` child: the description is given up without a word to the stack (the connection is the parent's).
     pub fn forget(&self) {
-        self.0.lock().linger_abort = false;
-    }
-}
-
-impl core::ops::Deref for SockObj {
-    type Target = Mutex<Sock>;
-    fn deref(&self) -> &Mutex<Sock> {
-        &self.0
+        self.shared.lock().linger_abort = false;
     }
 }
 
 impl Drop for SockObj {
     fn drop(&mut self) {
-        sock_close(&mut self.0.lock());
+        // (no call can be under way: each holds a reference. The endpoint's channel and socket are closed as its last reference goes,
+        // a `poll` that still looks at them included)
+        let s = self.shared.lock();
+        if s.linger_abort {
+            if let Some(Ep::Stream(st)) = s.ep.as_deref() {
+                st.abort();
+            }
+        }
     }
 }
 
@@ -166,21 +241,8 @@ pub extern "C" fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let s = Sock {
-        stream: kind == sockshim::SOCK_STREAM,
-        nonblock,
-        st: St::New,
-        rcv_ms: 0,
-        snd_ms: 0,
-        snd_buf: 0,
-        rcv_buf: 0,
-        nodelay: false,
-        linger_abort: false,
-        bound: None,
-        shut_rd: false,
-        err: 0,
-    };
-    match crate::fd::install_socket(SockObj::new(s)) {
+    let s = SockObj::new(kind == sockshim::SOCK_STREAM, nonblock, None);
+    match crate::fd::install_socket(s) {
         Some(fd) => fd,
         None => fail(EMFILE),
     }
@@ -222,32 +284,39 @@ pub unsafe extern "C" fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let mut s = sock.lock();
-    if !matches!(s.st, St::New) || s.bound.is_some() {
-        return fail(EINVAL);
+    let _ctl = sock.ctl.lock();
+    {
+        let s = sock.shared.lock();
+        if s.ep.is_some() || s.bound.is_some() {
+            return fail(EINVAL);
+        }
     }
-    if !s.stream {
+    if !sock.stream {
         // a UDP socket opens its endpoint now
         match with_net(|n| n.open_udp(port, 0, now() + 5000)) {
             Ok(ep) => {
-                s.bound = Some((a, ep.port));
-                s.st = St::Udp { ep, peer: None };
+                sock.shared.lock().bound = Some((a, ep.port));
+                sock.publish(Some(Arc::new(Ep::Udp(ep))));
                 0
             }
             Err(e) => fail(e),
         }
     } else {
-        s.bound = Some((a, port));
+        sock.shared.lock().bound = Some((a, port));
         0
     }
 }
 
 /// An unbound UDP socket gets its endpoint on first use (an ephemeral port).
-fn ensure_udp(s: &mut Sock) -> Result<(), c_int> {
-    if matches!(s.st, St::New) && !s.stream {
+fn ensure_udp(sock: &SockObj) -> Result<(), c_int> {
+    if sock.stream || sock.tx.lock().ep.is_some() {
+        return Ok(());
+    }
+    let _ctl = sock.ctl.lock();
+    if sock.endpoint().is_none() {
         let ep = with_net(|n| n.open_udp(0, 0, now() + 5000))?;
-        s.bound = Some(([0; 4], ep.port));
-        s.st = St::Udp { ep, peer: None };
+        sock.shared.lock().bound = Some(([0; 4], ep.port));
+        sock.publish(Some(Arc::new(Ep::Udp(ep))));
     }
     Ok(())
 }
@@ -262,24 +331,30 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let mut s = sock.lock();
-    if !s.stream {
-        if let Err(e) = ensure_udp(&mut s) {
+    if !sock.stream {
+        if let Err(e) = ensure_udp(&sock) {
             return fail(e);
         }
-        if let St::Udp { peer, .. } = &mut s.st {
-            *peer = Some((a, port));
-            return 0;
+        sock.rx.lock().peer = Some((a, port));
+        sock.tx.lock().peer = Some((a, port));
+        return 0;
+    }
+    let ctl = sock.ctl.lock();
+    let (snd, rcv, nodelay) = {
+        let s = sock.shared.lock();
+        match s.ep.as_deref() {
+            None => (s.snd_buf, s.rcv_buf, s.nodelay),
+            Some(Ep::Stream(st)) => {
+                // (a connection that is up, or one still under way or failed)
+                return fail(if st.connect_outcome() == Some(Ok(())) {
+                    EISCONN
+                } else {
+                    EALREADY
+                });
+            }
+            Some(_) => return fail(EINVAL),
         }
-        return fail(EINVAL);
-    }
-    match &s.st {
-        St::New => {}
-        St::Connecting(_) => return fail(EALREADY),
-        St::Stream(_) => return fail(EISCONN),
-        _ => return fail(EINVAL),
-    }
-    let (snd, rcv, nodelay) = (s.snd_buf, s.rcv_buf, s.nodelay);
+    };
     let begun = with_net(|n| {
         n.begin_connect(
             a,
@@ -294,25 +369,30 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
             now() + 5000,
         )
     });
-    let mut st = match begun {
-        Ok(st) => st,
+    let ep = match begun {
+        Ok(st) => Arc::new(Ep::Stream(st)),
         Err(e) => return fail(e),
     };
-    if s.nonblock {
-        s.st = St::Connecting(st);
+    sock.publish(Some(ep.clone()));
+    drop(ctl);
+    if sock.nonblocking() {
         return fail(EINPROGRESS);
     }
-    let deadline = deadline_of(s.snd_ms);
-    match st.finish_connect(deadline) {
-        Ok(()) => {
-            s.st = St::Stream(st);
-            0
+    let Ep::Stream(st) = &*ep else {
+        return fail(EINVAL);
+    };
+    let (_, _, ms) = SockObj::half(&sock.tx);
+    match st.finish_connect(deadline_of(ms)) {
+        Ok(()) => 0,
+        Err(NetError::TimedOut) => fail(EAGAIN),
+        Err(e) => {
+            // the socket is as it was before the call
+            let _ctl = sock.ctl.lock();
+            if sock.endpoint().is_some_and(|now| Arc::ptr_eq(&now, &ep)) {
+                sock.publish(None);
+            }
+            fail(errno_of_net(e))
         }
-        Err(NetError::TimedOut) => {
-            s.st = St::Connecting(st);
-            fail(EAGAIN)
-        }
-        Err(e) => fail(errno_of_net(e)),
     }
 }
 
@@ -322,17 +402,20 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    let mut s = sock.lock();
-    if !s.stream || !matches!(s.st, St::New) {
-        return fail(EOPNOTSUPP);
-    }
-    let Some((_, port)) = s.bound else {
+    let _ctl = sock.ctl.lock();
+    let (bound, snd, rcv, nodelay) = {
+        let s = sock.shared.lock();
+        if !sock.stream || s.ep.is_some() {
+            return fail(EOPNOTSUPP);
+        }
+        (s.bound, s.snd_buf, s.rcv_buf, s.nodelay)
+    };
+    let Some((host, port)) = bound else {
         return fail(EDESTADDRREQ);
     };
-    let (snd, rcv, nodelay) = (s.snd_buf, s.rcv_buf, s.nodelay);
     let n = (backlog.max(1) as usize).min(proto::net::limits::POSTED_ACCEPTS_MAX);
     let made = with_net(|net| {
-        let mut l = net.listen_stream(
+        let l = net.listen_stream(
             port,
             0,
             if nodelay {
@@ -349,8 +432,8 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     });
     match made {
         Ok(l) => {
-            s.bound = Some((s.bound.map_or([0; 4], |b| b.0), l.port));
-            s.st = St::Listener(l);
+            sock.shared.lock().bound = Some((host, l.port));
+            sock.publish(Some(Arc::new(Ep::Listener(l))));
             0
         }
         Err(e) => fail(e),
@@ -373,36 +456,26 @@ pub unsafe extern "C" fn accept4(
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    let (stream, remote) = {
-        let mut s = sock.lock();
-        let (nonblock, rcv_ms) = (s.nonblock, s.rcv_ms);
-        let St::Listener(l) = &mut s.st else {
-            return fail(EINVAL);
-        };
-        let deadline = if nonblock { now() } else { deadline_of(rcv_ms) };
-        match l.accept(deadline) {
-            Ok(st) => {
-                let r = st.remote();
-                (st, r)
-            }
-            Err(e) => return fail(errno_of_net(e)),
-        }
+    let (ep, _, ms) = SockObj::half(&sock.rx);
+    let Some(Ep::Listener(l)) = ep.as_deref() else {
+        return fail(EINVAL);
     };
-    let new = Sock {
-        stream: true,
-        nonblock: flags & sockshim::SOCK_NONBLOCK != 0,
-        st: St::Stream(stream),
-        rcv_ms: 0,
-        snd_ms: 0,
-        snd_buf: 0,
-        rcv_buf: 0,
-        nodelay: false,
-        linger_abort: false,
-        bound: None,
-        shut_rd: false,
-        err: 0,
+    let deadline = if sock.nonblocking() {
+        now()
+    } else {
+        deadline_of(ms)
     };
-    match crate::fd::install_socket(SockObj::new(new)) {
+    let stream = match l.accept(deadline) {
+        Ok(st) => st,
+        Err(e) => return fail(errno_of_net(e)),
+    };
+    let remote = stream.remote();
+    let new = SockObj::new(
+        true,
+        flags & sockshim::SOCK_NONBLOCK != 0,
+        Some(Arc::new(Ep::Stream(stream))),
+    );
+    match crate::fd::install_socket(new) {
         Some(nfd) => {
             if let Some(r) = remote {
                 put_addr(addr, len, r);
@@ -415,6 +488,21 @@ pub unsafe extern "C" fn accept4(
 
 // ---------------------------------------------------------------------------------------------------- data
 
+/// A data call on a stream whose connect may still be under way: a blocking call waits for its outcome, a nonblocking one does
+/// not.
+fn connected(st: &Stream, nonblock: bool, deadline: u64) -> Result<(), c_int> {
+    if st.is_connected() {
+        return Ok(());
+    }
+    if nonblock {
+        return match st.connect_outcome() {
+            Some(Ok(())) => Ok(()),
+            _ => Err(ENOTCONN),
+        };
+    }
+    st.finish_connect(deadline).map_err(errno_of_net)
+}
+
 /// Receive on a socket descriptor (`read`, `recv`, `recvfrom`). `from` receives the datagram's source.
 pub fn sock_recv(
     sock: &SockRef,
@@ -422,24 +510,27 @@ pub fn sock_recv(
     dontwait: bool,
     from: Option<&mut Option<([u8; 4], u16)>>,
 ) -> isize {
-    let mut s = sock.lock();
-    if s.shut_rd {
+    if sock.shut_rd.load(Ordering::Relaxed) {
         return 0;
     }
-    let nonblock = s.nonblock || dontwait;
-    let deadline = if nonblock {
-        now()
-    } else {
-        deadline_of(s.rcv_ms)
-    };
-    match &mut s.st {
-        St::Stream(st) => match st.read(buf, deadline) {
-            Ok(n) => n as isize,
-            Err(e) => failn(errno_of_net(e)),
-        },
-        St::Udp { ep, peer } => loop {
-            match ep.recv(deadline) {
+    let (ep, _, ms) = SockObj::half(&sock.rx);
+    let nonblock = sock.nonblocking() || dontwait;
+    let deadline = if nonblock { now() } else { deadline_of(ms) };
+    match ep.as_deref() {
+        Some(Ep::Stream(st)) => {
+            if let Err(e) = connected(st, nonblock, deadline) {
+                return failn(e);
+            }
+            match st.read(buf, deadline) {
+                Ok(n) => n as isize,
+                Err(e) => failn(errno_of_net(e)),
+            }
+        }
+        Some(Ep::Udp(u)) => loop {
+            match u.recv(deadline) {
                 Ok(d) => {
+                    // (the peer as it is now: a `connect` of another thread may have set it while this one waited)
+                    let peer = sock.rx.lock().peer;
                     if peer.is_some_and(|p| p != (d.src, d.port)) {
                         continue; // a connected UDP socket sees only its peer's datagrams
                     }
@@ -453,15 +544,14 @@ pub fn sock_recv(
                 Err(e) => return failn(errno_of_net(e)),
             }
         },
-        St::Connecting(_) | St::New | St::Listener(_) => failn(ENOTCONN),
-        St::Dead(e) => failn(*e),
+        Some(Ep::Listener(_)) | None => failn(ENOTCONN),
     }
 }
 
 /// Send on a socket descriptor (`write`, `send`, `sendto`). `to` is the destination of a datagram.
-/// `sock_send` as `write` and `send` have it: a send on a closed stream raises SIGPIPE (neither the lock nor the description is
-/// held then: the handler may `longjmp`, and a held description would never close) unless `nosignal` (`MSG_NOSIGNAL`), and fails
-/// with `EPIPE` either way.
+/// `sock_send` as `write` and `send` have it: a send on a closed stream raises SIGPIPE (the description is not held then: the
+/// handler may `longjmp`, and a held description would never close) unless `nosignal` (`MSG_NOSIGNAL`), and fails with `EPIPE`
+/// either way.
 pub fn send_signalling(
     sock: SockRef,
     data: &[u8],
@@ -480,20 +570,17 @@ pub fn send_signalling(
 }
 
 pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4], u16)>) -> isize {
-    let mut s = sock.lock();
-    let nonblock = s.nonblock || dontwait;
-    let deadline = if nonblock {
-        now()
-    } else {
-        deadline_of(s.snd_ms)
-    };
-    if !s.stream {
-        if let Err(e) = ensure_udp(&mut s) {
-            return failn(e);
-        }
+    if let Err(e) = ensure_udp(sock) {
+        return failn(e);
     }
-    match &mut s.st {
-        St::Stream(st) => {
+    let (ep, peer, ms) = SockObj::half(&sock.tx);
+    let nonblock = sock.nonblocking() || dontwait;
+    let deadline = if nonblock { now() } else { deadline_of(ms) };
+    match ep.as_deref() {
+        Some(Ep::Stream(st)) => {
+            if let Err(e) = connected(st, nonblock, deadline) {
+                return failn(e);
+            }
             if data.is_empty() {
                 return 0;
             }
@@ -526,22 +613,19 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
                 done as isize
             }
         }
-        St::Udp { ep, peer } => {
-            let Some((a, p)) = to.or(*peer) else {
+        Some(Ep::Udp(u)) => {
+            let Some((a, p)) = to.or(peer) else {
                 return failn(EDESTADDRREQ);
             };
             if data.len() > proto::net::limits::UDP_MAX {
                 return failn(EMSGSIZE);
             }
-            match ep.send_to(a, p, data) {
+            match u.send_to(a, p, data) {
                 Ok(()) => data.len() as isize,
                 Err(e) => failn(errno_of_net(e)),
             }
         }
-        St::Connecting(_) | St::New | St::Listener(_) => {
-            failn(if s.stream { ENOTCONN } else { EINVAL })
-        }
-        St::Dead(e) => failn(*e),
+        Some(Ep::Listener(_)) | None => failn(if sock.stream { ENOTCONN } else { EINVAL }),
     }
 }
 
@@ -641,31 +725,20 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    let mut s = sock.lock();
     if !(0..=2).contains(&how) {
         return fail(EINVAL);
     }
     if how == 0 || how == 2 {
-        s.shut_rd = true;
+        sock.shut_rd.store(true, Ordering::Relaxed);
     }
     if how >= 1 {
-        match &mut s.st {
-            St::Stream(st) => st.shutdown_write(),
-            St::New | St::Connecting(_) | St::Listener(_) => return fail(ENOTCONN),
-            _ => {}
+        match sock.endpoint().as_deref() {
+            Some(Ep::Stream(st)) if st.connect_outcome() == Some(Ok(())) => st.shutdown_write(),
+            Some(Ep::Udp(_)) => {}
+            _ => return fail(ENOTCONN),
         }
     }
     0
-}
-
-fn sock_close(s: &mut Sock) {
-    let abort = s.linger_abort;
-    if let St::Stream(st) = &mut s.st {
-        if abort {
-            st.abort();
-        }
-    }
-    s.st = St::Dead(EBADF); // dropping the endpoint closes its channel and socket
 }
 
 // ---------------------------------------------------------------------------------------------------- names and options
@@ -676,12 +749,17 @@ pub unsafe extern "C" fn getsockname(fd: c_int, addr: *mut c_void, len: *mut u32
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    let s = sock.lock();
-    let a = match &s.st {
-        St::Stream(st) => st.local(),
-        St::Connecting(st) => st.local(),
-        St::Udp { ep, .. } => Some((s.bound.map_or([0; 4], |b| b.0), ep.port)),
-        _ => s.bound,
+    let (ep, bound) = {
+        let s = sock.shared.lock();
+        (s.ep.clone(), s.bound)
+    };
+    let a = match ep.as_deref() {
+        Some(Ep::Stream(st)) => {
+            st.connect_outcome();
+            st.local()
+        }
+        Some(Ep::Udp(u)) => Some((bound.map_or([0; 4], |b| b.0), u.port)),
+        _ => bound,
     };
     match a {
         Some(a) => {
@@ -701,10 +779,12 @@ pub unsafe extern "C" fn getpeername(fd: c_int, addr: *mut c_void, len: *mut u32
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    let s = sock.lock();
-    let a = match &s.st {
-        St::Stream(st) => st.remote(),
-        St::Udp { peer, .. } => *peer,
+    let a = match sock.endpoint().as_deref() {
+        Some(Ep::Stream(st)) => {
+            st.connect_outcome();
+            st.remote()
+        }
+        Some(Ep::Udp(_)) => sock.tx.lock().peer,
         _ => None,
     };
     match a {
@@ -733,35 +813,20 @@ pub unsafe extern "C" fn setsockopt(
     } else {
         core::slice::from_raw_parts(val as *const u8, (len as usize).min(64))
     };
-    let mut s = sock.lock();
-    match sockshim::set_option(level, name, bytes) {
-        Ok(SetOpt::Accept) => 0,
-        Ok(SetOpt::SndBuf(v)) => {
-            s.snd_buf = v;
-            0
-        }
-        Ok(SetOpt::RcvBuf(v)) => {
-            s.rcv_buf = v;
-            0
-        }
-        Ok(SetOpt::RcvTimeoutMs(ms)) => {
-            s.rcv_ms = ms;
-            0
-        }
-        Ok(SetOpt::SndTimeoutMs(ms)) => {
-            s.snd_ms = ms;
-            0
-        }
-        Ok(SetOpt::NoDelay(on)) => {
-            s.nodelay = on;
-            0
-        }
-        Ok(SetOpt::LingerAbort(on)) => {
-            s.linger_abort = on;
-            0
-        }
-        Err(e) => fail(e),
+    let set = match sockshim::set_option(level, name, bytes) {
+        Ok(set) => set,
+        Err(e) => return fail(e),
+    };
+    match set {
+        SetOpt::Accept => {}
+        SetOpt::SndBuf(v) => sock.shared.lock().snd_buf = v,
+        SetOpt::RcvBuf(v) => sock.shared.lock().rcv_buf = v,
+        SetOpt::RcvTimeoutMs(ms) => sock.rx.lock().ms = ms,
+        SetOpt::SndTimeoutMs(ms) => sock.tx.lock().ms = ms,
+        SetOpt::NoDelay(on) => sock.shared.lock().nodelay = on,
+        SetOpt::LingerAbort(on) => sock.shared.lock().linger_abort = on,
     }
+    0
 }
 
 #[no_mangle]
@@ -779,10 +844,9 @@ pub unsafe extern "C" fn getsockopt(
     if val.is_null() || len.is_null() || (*len as usize) < 4 {
         return fail(EINVAL);
     }
-    let mut s = sock.lock();
     let v: i32 = match (level, name) {
         (opt::SOL_SOCKET, opt::SO_TYPE) => {
-            if s.stream {
+            if sock.stream {
                 sockshim::SOCK_STREAM
             } else {
                 sockshim::SOCK_DGRAM
@@ -790,24 +854,23 @@ pub unsafe extern "C" fn getsockopt(
         }
         (opt::SOL_SOCKET, opt::SO_ERROR) => {
             // the outcome of a nonblocking connect, once known; an error is reported once
-            if let St::Connecting(st) = &mut s.st {
-                match st.connect_outcome() {
-                    Some(Ok(())) => {
-                        let St::Connecting(st) = core::mem::replace(&mut s.st, St::New) else {
-                            unreachable!()
-                        };
-                        s.st = St::Stream(st);
-                    }
-                    Some(Err(e)) => s.err = sockshim::errno_of_status(e),
-                    None => {}
-                }
+            let failed = match sock.endpoint().as_deref() {
+                Some(Ep::Stream(st)) => match st.connect_outcome() {
+                    Some(Err(e)) => Some(sockshim::errno_of_status(e)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let mut s = sock.shared.lock();
+            if let Some(e) = failed {
+                s.err = e;
             }
             core::mem::take(&mut s.err)
         }
         (opt::SOL_SOCKET, opt::SO_REUSEADDR) => 1,
-        (opt::SOL_SOCKET, opt::SO_SNDBUF) => s.snd_buf as i32,
-        (opt::SOL_SOCKET, opt::SO_RCVBUF) => s.rcv_buf as i32,
-        (opt::IPPROTO_TCP, opt::TCP_NODELAY) => i32::from(s.nodelay),
+        (opt::SOL_SOCKET, opt::SO_SNDBUF) => sock.shared.lock().snd_buf as i32,
+        (opt::SOL_SOCKET, opt::SO_RCVBUF) => sock.shared.lock().rcv_buf as i32,
+        (opt::IPPROTO_TCP, opt::TCP_NODELAY) => i32::from(sock.shared.lock().nodelay),
         _ => return fail(ENOPROTOOPT),
     };
     core::ptr::copy_nonoverlapping(v.to_ne_bytes().as_ptr(), val as *mut u8, 4);
@@ -821,11 +884,11 @@ const O_NONBLOCK: c_int = 0o4000;
 
 /// `fcntl` for the flag a socket descriptor supports.
 pub fn sock_fcntl(sock: &SockRef, cmd: c_int, arg: c_int) -> c_int {
-    let mut s = sock.lock();
     match cmd {
-        F_GETFL => 2 | if s.nonblock { O_NONBLOCK } else { 0 },
+        F_GETFL => 2 | if sock.nonblocking() { O_NONBLOCK } else { 0 },
         F_SETFL => {
-            s.nonblock = arg & O_NONBLOCK != 0;
+            sock.nonblock
+                .store(arg & O_NONBLOCK != 0, Ordering::Relaxed);
             0
         }
         1 | 2 => 0, // F_GETFD / F_SETFD
@@ -843,32 +906,46 @@ pub struct PollFd {
     pub revents: i16,
 }
 
-/// The current readiness of a socket and the objects whose signals can change it: `(revents, [(handle, mask)])`.
-fn sock_ready(s: &mut Sock, events: i16) -> (i16, Vec<(u64, u32)>) {
+/// The current readiness of a socket and the objects whose signals can change it: `(revents, [(handle, mask)])`. It takes neither
+/// half's lock, so that no call in progress holds it up (LSC4).
+fn sock_ready(sock: &SockObj, events: i16) -> Result<(i16, Vec<(u64, u32)>), c_int> {
     let mut watch = Vec::new();
-    let ev = match &mut s.st {
-        St::Stream(st) => {
-            let sigs = rt::sys::object_signals(st.socket()).a1 as u32;
-            let readable = sigs & (sig::READABLE | sig::PEER_CLOSED | sig::WRITE_CLOSED) != 0;
-            let writable = sigs & sig::WRITABLE != 0;
-            let failed = st.failed();
-            watch.push((
-                st.socket(),
-                sig::READABLE | sig::PEER_CLOSED | sig::WRITE_CLOSED | sig::WRITABLE,
-            ));
-            watch.push((st.channel(), sig::READABLE | sig::PEER_CLOSED));
-            sockshim::poll_stream(events, readable, writable, failed)
-        }
-        St::Connecting(st) => {
-            let out = st.connect_outcome();
-            watch.push((st.channel(), sig::READABLE | sig::PEER_CLOSED));
-            let failed = matches!(out, Some(Err(_)));
-            if let Some(Err(e)) = out {
-                s.err = sockshim::errno_of_status(e);
+    let ep = sock.endpoint();
+    let ev = match ep.as_deref() {
+        Some(Ep::Stream(st)) => {
+            // Another thread (in `connect`, or a `poll`) may read the notice that says how the connect ended before this one is
+            // woken for it: the watch for that is taken first, so that an outcome after the look below still wakes this `poll`.
+            let told = if st.is_connected() {
+                None
+            } else {
+                st.connect_watch().map_err(errno_of_net)?
+            };
+            let outcome = if st.is_connected() {
+                Some(Ok(()))
+            } else {
+                st.connect_outcome()
+            };
+            if outcome == Some(Ok(())) {
+                let sigs = rt::sys::object_signals(st.socket()).a1 as u32;
+                let readable = sigs & (sig::READABLE | sig::PEER_CLOSED | sig::WRITE_CLOSED) != 0;
+                let writable = sigs & sig::WRITABLE != 0;
+                let failed = st.failed();
+                watch.push((
+                    st.socket(),
+                    sig::READABLE | sig::PEER_CLOSED | sig::WRITE_CLOSED | sig::WRITABLE,
+                ));
+                watch.push((st.channel(), sig::READABLE | sig::PEER_CLOSED));
+                sockshim::poll_stream(events, readable, writable, failed)
+            } else {
+                watch.push((st.channel(), sig::READABLE | sig::PEER_CLOSED));
+                watch.extend(told);
+                if let Some(Err(e)) = outcome {
+                    sock.shared.lock().err = sockshim::errno_of_status(e);
+                }
+                sockshim::poll_connecting(events, outcome.is_some(), outcome.is_some())
             }
-            sockshim::poll_connecting(events, out.is_some(), failed)
         }
-        St::Listener(l) => {
+        Some(Ep::Listener(l)) => {
             watch.push((l.channel(), sig::READABLE | sig::PEER_CLOSED));
             let sigs = rt::sys::object_signals(l.channel()).a1 as u32;
             let mut r = 0;
@@ -880,9 +957,9 @@ fn sock_ready(s: &mut Sock, events: i16) -> (i16, Vec<(u64, u32)>) {
             }
             r & (events | sockshim::POLLHUP)
         }
-        St::Udp { ep, .. } => {
-            watch.push((ep.channel(), sig::READABLE | sig::PEER_CLOSED));
-            let sigs = rt::sys::object_signals(ep.channel()).a1 as u32;
+        Some(Ep::Udp(u)) => {
+            watch.push((u.channel(), sig::READABLE | sig::PEER_CLOSED));
+            let sigs = rt::sys::object_signals(u.channel()).a1 as u32;
             let mut r = sockshim::POLLOUT;
             if sigs & sig::READABLE != 0 {
                 r |= sockshim::POLLIN;
@@ -892,10 +969,9 @@ fn sock_ready(s: &mut Sock, events: i16) -> (i16, Vec<(u64, u32)>) {
             }
             r & (events | sockshim::POLLHUP)
         }
-        St::New => 0,
-        St::Dead(_) => sockshim::POLLHUP,
+        None => 0,
     };
-    (ev, watch)
+    Ok((ev, watch))
 }
 
 /// `poll`: sockets are checked now, and if none is ready the objects behind them are bound to a port and waited on.
@@ -933,12 +1009,18 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) ->
                 continue;
             }
             match crate::fd::socket_of(p.fd) {
-                Ok(Some(sock)) => {
-                    let mut s = sock.lock();
-                    let (r, w) = sock_ready(&mut s, p.events);
-                    p.revents = r;
-                    watch.extend(w);
-                }
+                Ok(Some(sock)) => match sock_ready(&sock, p.events) {
+                    Ok((r, w)) => {
+                        p.revents = r;
+                        watch.extend(w);
+                    }
+                    Err(e) => {
+                        if port != 0 {
+                            rt::sys::handle_close(port);
+                        }
+                        return fail(e);
+                    }
+                },
                 Ok(None) => p.revents = p.events & (sockshim::POLLIN | sockshim::POLLOUT),
                 Err(()) => p.revents = sockshim::POLLNVAL,
             }

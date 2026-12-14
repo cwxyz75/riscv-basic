@@ -34,14 +34,14 @@ pub fn app_main() -> i32 {
     };
     let mut fs = Fs::new(svc);
     let name: &[u8] = if port < 1024 { b"net-priv" } else { b"net" };
-    let mut net = match Net::connect(&mut fs, name, sys::clock_get() + 10_000) {
+    let net = match Net::connect(&mut fs, name, sys::clock_get() + 10_000) {
         Ok(n) => n,
         Err(e) => {
             let _ = p.complain(b"", &format!("cannot reach the network service: {e:?}"));
             return 4;
         }
     };
-    let mut udp = match net.open_udp(port, 0, sys::clock_get() + 5000) {
+    let udp = match net.open_udp(port, 0, sys::clock_get() + 5000) {
         Ok(u) => u,
         Err(e) => {
             let _ = p.complain(b"", &format!("cannot bind port {port}: {e:?}"));

@@ -1,11 +1,10 @@
 //! A client of the block protocol (`proto::blk`) as an `fsfmt::Device`: a filesystem's 4 KiB blocks over one channel to a
-//! block driver. Calls are synchronous (one request, wait for its reply). Any failure of the channel or the driver is an I/O
+//! block driver. Calls are synchronous (one `channel_call`: the request and its reply). Any failure of the channel or the driver is an I/O
 //! error: the filesystem above never retries (FS-SPEC section 3).
 
 extern crate alloc;
 
-use crate::sys;
-use abi::signals;
+use crate::rpc;
 use alloc::vec;
 use alloc::vec::Vec;
 use fsfmt::{DevError, Device, BLOCK};
@@ -21,7 +20,12 @@ pub struct BlkDevice {
     txid: u32,
     blocks: u64,
     read_only: bool,
+    /// A call gave up, so its reply may arrive and must be taken out of the channel.
+    late: bool,
 }
+
+/// The largest reply of the driver.
+const REPLY_MAX: usize = blk::REPLY_HEADER + blk::MAX_IO_SECTORS as usize * SECTOR;
 
 impl BlkDevice {
     /// Ask the driver on `ch` for its size and take the device over (the channel is the caller's no longer).
@@ -31,6 +35,7 @@ impl BlkDevice {
             txid: 0,
             blocks: 0,
             read_only: false,
+            late: false,
         };
         let (st, body) = d.call(Op::Info).ok()?;
         if st != Status::Ok {
@@ -56,38 +61,28 @@ impl BlkDevice {
 
     fn call(&mut self, op: Op<'_>) -> Result<(Status, Vec<u8>), DevError> {
         self.txid = self.txid.wrapping_add(1);
-        let txid = self.txid;
-        let req = blk::Request { txid, op }.encode();
-        if sys::channel_write(self.ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
+        let req = blk::Request {
+            txid: self.txid,
+            op,
+        }
+        .encode();
+        let mut buf = vec![0u8; REPLY_MAX];
+        if self.late {
+            rpc::discard_queued(self.ch, &mut buf);
+            self.late = false;
+        }
+        let deadline = crate::sys::clock_get() + REPLY_TIMEOUT;
+        let len = match rpc::call(self.ch, &req, &[], &mut buf, &mut [], deadline) {
+            Ok((len, _)) => len,
+            Err(s) => {
+                self.late = rpc::gave_up(s);
+                return Err(DevError::Io);
+            }
+        };
+        let Some((_, status, body)) = blk::decode_reply(&buf[..len]) else {
             return Err(DevError::Io);
-        }
-        let deadline = sys::clock_get() + REPLY_TIMEOUT;
-        loop {
-            let w = sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, deadline);
-            if w.status != 0 {
-                return Err(DevError::Io);
-            }
-            let mut buf = vec![0u8; blk::REPLY_HEADER + blk::MAX_IO_SECTORS as usize * SECTOR];
-            let r = sys::channel_read(
-                self.ch,
-                buf.as_mut_ptr(),
-                buf.len(),
-                core::ptr::null_mut(),
-                0,
-            );
-            if r.status != 0 {
-                // nothing to read: the peer closed, or the wait was for the close
-                return Err(DevError::Io);
-            }
-            buf.truncate(r.a1);
-            let Some((t, status, body)) = blk::decode_reply(&buf) else {
-                return Err(DevError::Io);
-            };
-            if t != txid {
-                continue; // a late answer to an earlier request: not ours
-            }
-            return Ok((status, body.to_vec()));
-        }
+        };
+        Ok((status, body.to_vec()))
     }
 }
 

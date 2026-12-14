@@ -44228,8 +44228,7 @@ extern "C" fn cd_client(_: usize) -> ! {
     };
     let status = if CD_NET.load(Ordering::SeqCst) != 0 {
         // (the channel stays the test's: the client is never dropped)
-        #[allow(unused_mut)]
-        let mut net = core::mem::ManuallyDrop::new(rt::net::Net::new(CD_A.load(Ordering::SeqCst)));
+        let net = core::mem::ManuallyDrop::new(rt::net::Net::new(CD_A.load(Ordering::SeqCst)));
         match net.info(t0 + 1_500) {
             Ok(i) if i.configured => 0,
             Err(rt::net::NetError::TimedOut) => S::TimedOut.code() as i64,
