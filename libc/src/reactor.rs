@@ -150,6 +150,17 @@ fn word<'a>(w: usize) -> &'a AtomicU32 {
     unsafe { &*(w as *const AtomicU32) }
 }
 
+/// Has nothing but `items` any way to end a wait? One thing to wait for, no port yet, no other thread, no signal channel and no
+/// child: then there is nothing to hear beside it, the wait is on the object alone and no port is made (a `fork` child that only
+/// reads a pipe costs its job no objects).
+pub fn nothing_else(items: &[(u64, u32)]) -> bool {
+    items.len() == 1
+        && PORT.load(Ordering::Acquire) == 0
+        && crate::sig::channel() == 0
+        && crate::thread::single_threaded()
+        && !crate::spawn::has_children()
+}
+
 /// The count of changes recorded so far (read before looking at what a change would alter, then given to [`wait`]).
 pub fn changes() -> u64 {
     made().map_or(0, |env| waitcore::changes(&env))

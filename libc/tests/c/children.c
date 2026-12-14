@@ -145,6 +145,10 @@ int children_test(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     catch(SIGALRM, on_alarm);
     if (mkpipe(quiet) || mkpipe(req) || mkpipe(rep) || mkpipe(stay)) return 1;
+    /* "none": a process that has had a child and has none now (one that never had a child waits on the pipe alone) */
+    pid_t first = fork();
+    if (first == 0) _exit(0);
+    if (first < 0 || waitpid(first, &st, 0) != first) return 1;
     blocked_read(quiet[0]); /* (the first one makes what a process makes once) */
     unsigned long none = blocked_read(quiet[0]);
 

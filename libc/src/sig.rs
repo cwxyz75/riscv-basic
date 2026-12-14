@@ -386,6 +386,13 @@ fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: 
         } else {
             deadline
         };
+        if let (&[(h, m)], true) = (items, crate::reactor::nothing_else(items)) {
+            if sys::object_wait(h, m, until).status == 0 {
+                return Wait::Ready(0);
+            }
+            looked = false;
+            continue;
+        }
         match crate::reactor::wait(items, until, seen) {
             Some(Outcome::Ready(i)) => return Wait::Ready(i),
             Some(Outcome::Changed | Outcome::Timeout) => looked = true,
