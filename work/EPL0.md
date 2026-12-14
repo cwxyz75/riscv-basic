@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: epoll
-blocked_by: [LSC0]
+blocked_by: []
 refs: [OD275, OD277, OD280, T100, S9-SPEC, docs/prompts/sync-scale.md]
 ---
 
