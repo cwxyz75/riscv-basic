@@ -979,7 +979,7 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) ->
 }
 
 /// `<sys/select.h>`'s `FD_SETSIZE`: the descriptors an `fd_set` can name.
-const FD_SETSIZE: usize = 1024;
+const FD_SETSIZE: usize = 256;
 
 #[repr(C)]
 pub struct FdSet {

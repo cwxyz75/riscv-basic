@@ -44,5 +44,5 @@ refs: [LSC0, OD280, T52, T100, docs/prompts/sync-scale.md]
 descriptors; since OD373 the soft limit starts at 1024 (hard 65,536), as this item asks. `FD_SETSIZE` is still 256, as S9-SPEC
 says, so `select` cannot watch a descriptor of 256 or more (`poll` can). The spec is the owner's to amend.
 
-2026-12-14 (follow-up PR): `FD_SETSIZE` is now 1024, not the 256 of S9-SPEC 9.1 and section 12 (OD374). The process-wide gate on data calls
+2026-12-14 (follow-up PR, OD374): `FD_SETSIZE` stays 256 and `select` now refuses an `n` past it. The process-wide gate on data calls
 is gone: data messages are sized to the program's queued-bytes allowance. RLIMIT_NOFILE is inherited by `posix_spawn` and `exec`.

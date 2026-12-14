@@ -548,20 +548,15 @@ static void forked(void) {
     check(ok, "a parent and its forked child writing to one description lose nothing");
 }
 
-/* ---- select past 255, and the limit a started program gets ---- */
+/* ---- select's bound, and the limit a started program gets ---- */
 
 static void selects(void) {
-    struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 1024) { /* (a host may start with fewer) */
-        rl.rlim_cur = 1024;
-        setrlimit(RLIMIT_NOFILE, &rl);
-    }
-    int a = open("fdt-small", O_RDONLY), high = a < 0 ? -1 : dup2(a, 900);
+    int a = open("fdt-small", O_RDONLY), high = a < 0 ? -1 : dup2(a, 255);
     struct timeval now = {0, 0};
     fd_set r;
     FD_ZERO(&r);
-    if (high == 900) FD_SET(high, &r);
-    check(high == 900 && select(901, &r, NULL, NULL, &now) == 1 && FD_ISSET(900, &r), "select sees a descriptor numbered 900");
+    if (high == 255) FD_SET(high, &r);
+    check(high == 255 && select(256, &r, NULL, NULL, &now) == 1 && FD_ISSET(255, &r), "select sees the highest descriptor a set can name");
     FD_ZERO(&r);
     errno = 0;
 #ifdef STANDALONE
@@ -569,7 +564,7 @@ static void selects(void) {
 #else
     int refused = select(FD_SETSIZE + 1, &r, NULL, NULL, &now) == -1 && errno == EINVAL;
 #endif
-    check(FD_SETSIZE >= 1024 && refused, "and refuses more than a set can name");
+    check(refused, "and refuses more than a set can name");
     close(a);
     close(high);
 }
