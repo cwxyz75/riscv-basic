@@ -205,6 +205,8 @@ pub struct FileState(pub u64);
 impl FileState {
     const SIZE_BITS: u32 = 40;
     const SIZE_MASK: u64 = (1 << Self::SIZE_BITS) - 1;
+    /// The longest file a state can say: a longer one has no data handle.
+    pub const MAX_SIZE: u64 = Self::SIZE_MASK;
 
     pub fn new(cuts: u64, size: u64) -> FileState {
         FileState((cuts << Self::SIZE_BITS) | size.min(Self::SIZE_MASK))

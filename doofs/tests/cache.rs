@@ -1406,7 +1406,7 @@ fn closing_a_file_drops_its_pages_and_frees_its_place() {
     }
     c.set_writable(id);
     assert_eq!(c.resident(), 3);
-    c.close(&mut k, id);
+    assert!(c.close(&mut k, id));
     assert_eq!((c.resident(), c.files()), (0, 0));
     assert!(!c.has(id) && !c.is_writable(id));
     assert_eq!(k.vmos[&id].pages, 1);
@@ -1423,18 +1423,40 @@ fn closing_a_file_drops_its_pages_and_frees_its_place() {
     c.close(&mut k, id);
 }
 
-/// SIO4: a child of the VMO stops the cut; the pages go all the same.
+/// SIO4: a child of the VMO keeps it: a private mapping's faults ask this pager, so nothing goes while the child lives, a VMO of one page included.
 #[test]
-fn closing_a_file_with_a_child_drops_its_pages_one_by_one() {
+fn closing_a_file_with_a_child_keeps_it() {
+    for pages in [1, 3] {
+        let (mut fs, id, _) = setup((pages * PAGE) as usize);
+        let (mut k, mut c) = (Kernel::default(), Cache::new(64, 4));
+        c.open(&mut k, id, pages * PAGE, QUOTA).unwrap();
+        for page in 0..pages {
+            assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+        }
+        k.has_child = true;
+        assert!(!c.close(&mut k, id), "{pages} pages");
+        assert!(c.has(id));
+        assert_eq!(c.resident(), pages as usize);
+        assert_eq!(k.vmos[&id].data.len(), pages as usize);
+        k.has_child = false;
+        assert!(c.close(&mut k, id));
+        assert_eq!((c.resident(), c.files()), (0, 0));
+    }
+}
+
+/// SIO4: a page stored to since the writeback keeps the VMO, at its length; an unlinked file's dirty pages may be given up.
+#[test]
+fn closing_a_file_keeps_a_dirty_page_until_it_is_given_up() {
     let (mut fs, id, _) = setup(3 * PAGE as usize);
     let (mut k, mut c) = (Kernel::default(), Cache::new(64, 4));
     c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
-    for page in 0..3 {
-        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
-    }
-    k.has_child = true;
-    c.close(&mut k, id);
-    assert_eq!(c.resident(), 0);
-    assert_eq!(k.vmos[&id].pages, 3);
+    c.set_writable(id);
+    assert_eq!(c.serve(&mut k, &mut fs, id, 0), Served::Done);
+    k.store(id, 0, 1, 0x5a);
+    assert!(!c.close(&mut k, id));
+    assert!(c.has(id));
+    assert_eq!((c.resident(), k.vmos[&id].pages), (1, 3));
+    c.discard(&mut k, id);
+    assert!(c.close(&mut k, id));
     assert!(k.vmos[&id].data.is_empty());
 }

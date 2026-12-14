@@ -314,21 +314,57 @@ impl Cache {
         Ok(())
     }
 
-    /// Forget `node`'s VMO: its pages are dropped and it is cut to one page (somebody who kept a handle keeps nothing). The caller has written the
-    /// dirty pages back, and closes its handle after. Nothing for a file with no VMO.
-    pub fn close<P: Pages>(&mut self, p: &mut P, node: NodeId) {
-        let Some(e) = self.files.remove(&node) else {
-            return;
+    /// Let `node`'s VMO go, if it can go leaving nothing behind: cut to one page, that page dropped (somebody who kept a handle keeps nothing). `true`:
+    /// it is forgotten, and the caller closes its handle. `false`: it stays, with its handle, because something still hangs on it: a child (a holder
+    /// of READ may make a private one and map it, and its faults ask this pager; a VMO with a child does not shrink), or a page stored to since the
+    /// writeback. The caller has written the dirty pages back. `true` for a file with no VMO.
+    pub fn close<P: Pages>(&mut self, p: &mut P, node: NodeId) -> bool {
+        let Some(e) = self.files.get_mut(&node) else {
+            return true;
         };
-        self.writable.remove(&node);
-        // (refused under a private child: the pages are then dropped one by one below, and the VMO keeps its length)
-        let cut = e.vmo_pages > 1 && p.resize(node, 1).is_ok();
-        for (page, stamp) in e.held {
-            if !cut || page == 0 {
-                let _ = p.decommit(node, page, 1);
+        let was = e.vmo_pages;
+        // (the kernel is asked about children by a shrink, so a VMO of one page is grown first)
+        if was == 1 {
+            if p.resize(node, 2).is_err() {
+                return false;
             }
+            e.vmo_pages = 2;
+        }
+        if p.resize(node, 1).is_err() {
+            return false;
+        }
+        // (the pages past the first went, whatever their state)
+        e.vmo_pages = 1;
+        let gone: Vec<u64> = e.held.range(1..).map(|(&pg, _)| pg).collect();
+        for pg in gone {
+            if let Some(stamp) = e.held.remove(&pg) {
+                self.lru.remove(&stamp);
+                self.resident -= 1;
+            }
+        }
+        if p.decommit(node, 0, 1).is_err() {
+            // (page 0 went dirty since the writeback: it stays, and the VMO is its old length again)
+            if p.resize(node, was).is_ok() {
+                e.vmo_pages = was;
+            }
+            return false;
+        }
+        if let Some(stamp) = e.held.remove(&0) {
             self.lru.remove(&stamp);
             self.resident -= 1;
+        }
+        self.files.remove(&node);
+        self.writable.remove(&node);
+        true
+    }
+
+    /// Give up `node`'s dirty pages: they are marked clean and never written. For a file nobody can read again (unlinked, and nobody holds it) whose
+    /// writeback the file system would not take.
+    pub fn discard<P: Pages>(&mut self, p: &mut P, node: NodeId) {
+        if let Some(e) = self.files.get(&node) {
+            let pages = e.vmo_pages;
+            let _ = p.writeback_begin(node, 0, pages);
+            let _ = p.writeback_done(node, 0, pages);
         }
     }
 

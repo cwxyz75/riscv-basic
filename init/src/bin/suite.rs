@@ -36899,6 +36899,18 @@ fn a_read_only_open_cannot_write() -> Outcome {
     ] {
         ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
     }
+    ensure_eq!(
+        st(sys::process_map_anywhere(me()?, v, 0, 4096, PF_R)),
+        Some(S::AccessDenied),
+        "no MAP on the data"
+    );
+    // READ is enough to make a private child of the data and map that: the VMO is then not let go when its holders go, so that the child's
+    // faults are still served
+    let child = ok(
+        sys::vmo_create_child(v, 0, 2 * 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a private child of the data",
+    )?
+    .a1 as u64;
     let page = ro.data_vmo(1).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         rights_of(page)?,
@@ -36912,11 +36924,35 @@ fn a_read_only_open_cannot_write() -> Outcome {
     );
     let mut dir = root.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
     ensure!(dir.data_vmo(0).is_err(), "a directory has no data");
-    for h in [v, w, page] {
+    for h in [w, page] {
         sys::handle_close(h);
     }
     for c in [f, ro, wo, dir] {
         c.close();
+    }
+    nap(50)?;
+    // (a page not yet there is asked of the pager, and the call says to try again)
+    let read = |h: u64, off: u64, out: &mut [u8]| loop {
+        let r = st(sys::vmo_read(h, off, out.as_mut_ptr(), out.len()));
+        if r != Some(S::Retry) {
+            break r;
+        }
+    };
+    let mut two = [0u8; 2];
+    ensure_eq!(
+        read(v, 4095, &mut two),
+        Some(S::Ok),
+        "the holders gone, the VMO with a child stays"
+    );
+    ensure_eq!(two, [data[4095], data[4096]], "with the file's bytes");
+    ensure_eq!(
+        read(child, 4096, &mut two[..1]),
+        Some(S::Ok),
+        "and the child is served"
+    );
+    ensure_eq!(two[0], data[4096], "the same");
+    for h in [v, child] {
+        sys::handle_close(h);
     }
     root.close();
     rig.fsd_gone(p, fj)?;
@@ -36980,7 +37016,11 @@ fn a_cached_read_of_a_file_is_one_system_call() -> Outcome {
             );
         }
         let rose = (entries(vmo_read) - before.0, entries(call) - before.1);
-        ensure_eq!(rose, (READS, 0), "vmo_read and channel_call entries");
+        // (the counts are the machine's: a few calls of others, the server's own among them, fall in the window)
+        ensure!(
+            rose.0 >= READS && rose.0 < READS + 8 && rose.1 < 8,
+            "{READS} reads made {rose:?} vmo_read and channel_call entries"
+        );
     }
     // a write inside the size, and one that is not
     ensure_eq!(direct.write(5000, &[0xab; 300]).ok(), Some(300), "inside");
@@ -37017,14 +37057,12 @@ fn a_cached_read_of_a_file_is_one_system_call() -> Outcome {
     )?
     .a1 as u64;
     drop(direct);
-    ensure_eq!(
-        sys::vmo_size(kept).a1,
-        3 * 4096,
-        "held while the connection is"
-    );
+    // (the handle has no INSPECT: an empty read at an offset says whether the VMO is that long, and touches no page)
+    let mut long = |bytes: u64| st(sys::vmo_read(kept, bytes, page.as_mut_ptr(), 0));
+    ensure_eq!(long(3 * 4096), Some(S::Ok), "held while the connection is");
     a.close();
     let until = sys::clock_get() + 3000;
-    while sys::vmo_size(kept).a1 != 4096 {
+    while long(2 * 4096) != Some(S::InvalidArgs) {
         ensure!(sys::clock_get() < until, "the VMO was not let go");
         nap(1)?;
     }

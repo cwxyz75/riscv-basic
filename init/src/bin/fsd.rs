@@ -79,7 +79,8 @@ const POOL: Limits2 = Limits2 {
 const CACHE_PAGES: usize = 4096;
 /// The most files that have a VMO at once. A VMO that was given out to be mapped (`GetVmo`) lives as long as `fsd` does: the kernel tells `fsd`
 /// nothing when the last holder of a VMO lets go, and a pager that has closed its handle cannot answer for the pages (a waiter would wait for ever).
-/// One given out for reading and writing alone (`DataVmo`: no MAP) goes with the last connection that holds it.
+/// One given out as data alone (`DataVmo`: the handle has no MAP) goes with the last connection that holds it, unless a holder has made a child of
+/// it (READ is enough for that, and a private child can be mapped): then it stays until the child is gone.
 const CACHE_FILES: usize = 1024;
 /// The key `fsd` binds its pager's request channel on the port with (the top bit: the runtime's keys count up from 1).
 const PAGER_KEY: u64 = 1 << 63;
@@ -409,6 +410,8 @@ struct Server {
     /// The files with a state page, and those whose VMO was given out to be mapped (it stays for good).
     shared: BTreeMap<NodeId, Shared>,
     mapped: BTreeSet<NodeId>,
+    /// Files nobody holds whose VMO could not be let go (a child of it, a dirty page, a writeback that failed): tried again at the next `sync`.
+    stuck: BTreeSet<NodeId>,
     core: Core<Conn>,
     /// The tick of the first change not yet committed (`None`: nothing to commit).
     dirty_since: Option<u64>,
@@ -859,6 +862,9 @@ impl Server {
         conn_rights: u32,
         which: u64,
     ) -> Result<u64, i32> {
+        if len > FileState::MAX_SIZE {
+            return Err(Status::NotSupported.code());
+        }
         let store = self.may_store(node, conn_rights);
         let vmo = self.file_vmo(node, len)?;
         let page = match self.state_page(node, len) {
@@ -976,19 +982,28 @@ impl Server {
         self.changed();
     }
 
-    /// Nothing holds `node`'s data and nothing was given leave to map it: write its dirty pages, let the VMO and the state page go. A page the file
-    /// system would not take keeps the VMO (the bytes are nowhere else): the next holder's end tries again.
+    /// Nothing holds `node`'s data and nothing was given leave to map it: write its dirty pages, let the VMO and the state page go. It stays in
+    /// `stuck`, to be tried again, if the file system would not take a page (unless nobody can read the file again: unlinked) or if something still
+    /// hangs on the VMO (`Cache::close`).
     fn evict(&mut self, node: NodeId) {
-        if self.flush_file(node) != 0 {
-            return;
-        }
         if self.cache.has(node) {
-            self.cache.close(&mut self.kernel, node);
+            if self.flush_file(node) != 0 {
+                if self.fs.links(node) != Ok(0) {
+                    self.stuck.insert(node);
+                    return;
+                }
+                self.cache.discard(&mut self.kernel, node);
+            }
+            if !self.cache.close(&mut self.kernel, node) {
+                self.stuck.insert(node);
+                return;
+            }
             if let Some(vmo) = self.kernel.vmos.remove(&node) {
                 sys::handle_close(vmo);
             }
             let _ = self.fs.release(node);
         }
+        self.stuck.remove(&node);
         if let Some(s) = self.shared.remove(&node) {
             let me = sys::process_self();
             if me.status == 0 {
@@ -996,6 +1011,16 @@ impl Server {
                 sys::handle_close(me.a1 as u64);
             }
             sys::handle_close(s.vmo);
+        }
+    }
+
+    /// The evictions that could not be made, again, for the files still unheld.
+    fn retry_evictions(&mut self) {
+        for node in core::mem::take(&mut self.stuck) {
+            let unheld = self.shared.get(&node).is_some_and(|s| s.holders == 0);
+            if unheld && !self.mapped.contains(&node) {
+                self.evict(node);
+            }
         }
     }
 
@@ -1122,6 +1147,7 @@ impl Server {
 
     /// Make everything so far durable: the pages stored through mappings first, then the commit.
     fn sync(&mut self) -> i32 {
+        self.retry_evictions();
         let wb = self.flush();
         match self.fs.commit() {
             Ok(()) => {
@@ -1902,6 +1928,10 @@ impl Server {
         };
         // Truncate last: nothing destructive happens unless the open succeeds.
         if fl & flags::TRUNCATE != 0 {
+            if !self.hold_to_publish(target) {
+                self.close_conn(key);
+                return Err(status::IO_ERROR);
+            }
             self.publish_cut(target, 0);
             let r = self
                 .cache
@@ -2016,6 +2046,7 @@ pub fn app_main() -> i32 {
         },
         shared: BTreeMap::new(),
         mapped: BTreeSet::new(),
+        stuck: BTreeSet::new(),
         core: Core::new(port, POOL, file::MAX_MESSAGE, 1, HOLD_TIMEOUT),
         dirty_since: None,
         clock,
