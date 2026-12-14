@@ -864,6 +864,9 @@ def main():
             step(b"ctest pts pshared\n", [b"$ ctest pts pshared"] + [l.encode() for l in pg], "the Open POSIX Test Suite's process-shared tests: the verdict of each as on a Linux host")
         else:
             print("the Open POSIX process-shared group has no committed transcript (pts.pshared.expected): its step is skipped", flush=True)
+    # the allocator under threads (LSC1): eight threads allocate, free and pass blocks to each other, then eight more; the host's transcript (`malloc.expected`)
+    mc = [l.encode() for l in posix_tests.malloc_c_expected()]
+    step(b"ctest malloc\n", [b"$ ctest malloc"] + mc, "malloc under threads: mixed sizes, aligned blocks, realloc and frees across threads")
     step(b"ctest signals killparent\n", [b"$ ctest signals killparent", b"[exit -1]"], "a program ends the one that started it (SIGKILL through the shell, while the shell waits for it)")
     # a child holds no more than the program that started it: `ls` is trusted (a root and the volume) when the shell starts it,
     # but not when `busybox`, which holds neither, starts it

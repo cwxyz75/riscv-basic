@@ -26226,7 +26226,9 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
             blocks.push(b);
         }
         peak = job_use(root, R::Pages)?.0 - before;
-        ensure!(peak >= 64 * 256, "64 MiB held is charged ({peak} pages)");
+        // (LSC1: one freed big run is kept for the next request of its size, so the warm-up's may serve one block and already be in the baseline; and
+        // the reading is the whole system's, which others credit while the blocks are made: a margin of 1 MiB or more, not an exact count)
+        ensure!(peak >= 60 * 256, "64 MiB held is charged ({peak} pages)");
         for (i, b) in blocks.iter().enumerate() {
             ensure!(
                 b[0] == i as u8 && b[(1 << 20) - 1] == i as u8,
@@ -26235,7 +26237,7 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
         }
     }
     let after = job_use(root, R::Pages)?.0;
-    // (what stays is a spare arena of at most 1 MiB and the tables of what it holds)
+    // (what stays is the one kept run of 1 MiB, which the baseline has too, a kept empty chunk and the tables of what was mapped)
     ensure!(
         after <= before + 300,
         "the job holds {} pages more than at the start, after 64 MiB were freed (peak {peak})",
