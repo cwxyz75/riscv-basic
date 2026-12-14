@@ -6,8 +6,12 @@ entries=<n>`, and `LOCKCENSUS end lines=<n>`. The allow-list is `docs/reference/
 
     check LOG...       every (class, path) pair with takes > 0 whose class is covered must be in the Allowed table; a census cut off before its `end`
                        line fails; a log with no census lines passes (a boot without `census=on`). A log may hold several boots (CI's census artifacts do).
+    check --strict LOG...
+                       the epic gate's form (ODL3; the boot harness uses it): also fails a list that has a row labelled `to go:` (the program that removed
+                       such takes has ended, so a new one cannot be added), whatever the census shows.
     sites [--list]     counts each covered class's take sites in the source (the regular expression of each entry point, comments excluded) and compares them
-                       with the Sites table: equal passes, anything else fails. `--list` prints every site as `class, file:function, entry point`.
+                       with the Sites table: equal passes, anything else fails. It also reads the Allowed table as `--strict` does, so a bad list (a
+                       `to go:` row, a malformed one) fails the feature gate and not only the next smoke. `--list` prints every site as `class, file:function, entry point`.
     merge LOG...       one table (TSV) of every log's cells summed.
     --self-test        fixtures of census lines and a small fake source tree.
 
@@ -135,7 +139,7 @@ def load_allowed(text):
         if cls not in COVERED:
             raise Fail(f"{ALLOW}: Allowed row {n}: class {cls} is not a covered class")
         if not ALLOWED_BY.match(by):
-            raise Fail(f"{ALLOW}: Allowed row {n} ({cls} {path}): 'Allowed by' is '{by}', not 'exception 1|2|3|4', an OD number or 'to go: <item>'")
+            raise Fail(f"{ALLOW}: Allowed row {n} ({cls} {path}): 'Allowed by' is '{by}', not 'exception 1|2|3|4', or an OD number")
         if (cls, path) in out:
             raise Fail(f"{ALLOW}: Allowed row {n}: {cls} {path} is listed twice")
         out[(cls, path)] = by
@@ -165,6 +169,13 @@ def load_sites(text):
     if missing:
         raise Fail(f"{ALLOW}: the Sites table has no row for {', '.join(missing)}")
     return out
+
+
+def refuse_to_go(allowed):
+    """`--strict` (ODL3): no row is `to go:`. The lock program that had them has ended (OD326 (7)), so a take is an exception of SCHED-SMP-SPEC (e) or an OD."""
+    bad = [f"{cls} `{path}` ({by})" for (cls, path), by in sorted(allowed.items()) if by.startswith("to go:")]
+    if bad:
+        raise Fail(f"{ALLOW}: a `to go:` row is not allowed (--strict): " + "; ".join(bad))
 
 
 def read_allow(root):
@@ -217,7 +228,7 @@ def say_unlisted(bad, root=None, allow_text=None):
                 lines.append(f"  sites that take {cls}: " + "; ".join(shown))
             else:
                 lines.append(f"  sites that take {cls}: none found in the source (`scripts/lock_census.py sites --list`)")
-            lines.append(f"  row to add (exception form: replace the last cell with `exception N`): | {cls} | `{path}` | to go: <ticket> |")
+            lines.append(f"  row to add (only for a take the code already made, with `exception 1` to `exception 4` or an OD number): | {cls} | `{path}` | exception N |")
         else:
             lines.append(f"  {cls} is not known to this script: add it to COVERED (and the Sites table) or PER_INSTANCE")
     lines.append(
@@ -227,18 +238,22 @@ def say_unlisted(bad, root=None, allow_text=None):
     return lines
 
 
-def problems(text, name):
+def problems(text, name, root=ROOT):
     """For the boot harness: the problems of one boot's census lines (an unlisted covered pair, a bad list), as a list of strings; empty when it is fine."""
     try:
-        allow_text = read_allow(ROOT)
-        bad = unlisted(parse_log(text, name), load_allowed(allow_text))
+        allow_text = read_allow(root)
+        allowed = load_allowed(allow_text)
+        refuse_to_go(allowed)
+        bad = unlisted(parse_log(text, name), allowed)
     except (Fail, OSError) as e:
         return [f"lock_census: {e}"]
-    return say_unlisted(bad, ROOT, allow_text) if bad else []
+    return say_unlisted(bad, root, allow_text) if bad else []
 
 
-def check(logs, allow_text, root=ROOT):
+def check(logs, allow_text, root=ROOT, strict=False):
     allowed = load_allowed(allow_text)
+    if strict:
+        refuse_to_go(allowed)
     bad, seen_census = {}, False
     for log in logs:
         boots = read_log(log)
@@ -348,6 +363,7 @@ def sites(root, allow_text, listing):
             for rel, _line, fn, e in sorted(find_sites(root, table[cls][0])):
                 print(f"{cls}\t{rel}:{fn}\t{e}")
         return 0
+    refuse_to_go(load_allowed(allow_text))  # (ODL3: the list itself, as `--strict` reads it, with no census)
     bad = []
     for cls in COVERED:
         eps, want = table[cls]
@@ -439,13 +455,14 @@ def self_test():
             return p
 
         allow = st_allow()
+        clean = lambda text: text.replace("to go: MLK4", "exception 2")  # (the list `sites` accepts: no `to go:` row)
         good = write("good.log", ST_GOOD)
         expect("a listed pair, a refill-only take and an uncovered class pass", run(check, [good], allow)[0] == 0)
         r, out = run(check, [write("unlisted.log", ST_GOOD.replace("DEBUG_WRITE class=Aia", "event_signal class=Aia"))], allow)
         expect("an unlisted covered pair fails and is named with its takes", r == 1 and "AIA" in out and "event_signal" in out and "takes=4" in out)
         extra = ST_GOOD.replace("LOCKCENSUS end", "LOCKCENSUS path=event_signal class=Aia takes=1 refill=0\nLOCKCENSUS end").replace("lines=5", "lines=6")
         r, out = run(check, [write("unlisted2.log", ST_GOOD.replace("DEBUG_WRITE class=Aia", "event_signal class=Aia"))], allow, d)
-        expect("a failure names class, path, count, the row to add, the rule and the sites (the fake tree is not written yet: none found)", r == 1 and "class AIA, path event_signal: takes=4" in out and "| AIA | `event_signal` | to go: <ticket> |" in out and "exception N" in out and "goes back to the change that made it" in out and "OD326 (3)" in out)
+        expect("a failure names class, path, count, the row to add, the rule and the sites (the fake tree is not written yet: none found)", r == 1 and "class AIA, path event_signal: takes=4" in out and "| AIA | `event_signal` | exception N |" in out and "to go" not in out and "goes back to the change that made it" in out and "OD326 (3)" in out)
         expect("a failure is one block per offending row, with no log noise", out.count("\n- class ") == 1 and "LOCKCENSUS" not in out and "DEBUG_WRITE" not in out)
         expect("one extra Aia line on a good log fails (negative control 2)", run(check, [write("extra.log", extra)], allow)[0] == 1)
         r, _ = run(check, [write("cut.log", ST_GOOD.replace("LOCKCENSUS end lines=5\n", ""))], allow)
@@ -473,11 +490,13 @@ def self_test():
         write("kcore/src/target/skipped.rs", "fn z() { tbl::section(|| 0); }\n")
         write("kernel/target/skipped.rs", "fn z() { tbl::section(|| 0); }\n")
         write("kernel/src/c.rs", "fn s(){ tbl::section::<u8>(|| 0); }\n")
-        r, out = run(sites, d, st_allow(), False)
+        r, out = run(sites, d, clean(st_allow()), False)
         expect("equal counts pass (comments, definitions, target dirs and other files do not count)", r == 0)
-        r, out = run(sites, d, st_allow({"AIA": 3}), False)
+        r, _ = run(sites, d, st_allow(), False)
+        expect("sites fails a to go row, so the feature gate does", isinstance(r, str) and "to go: MLK4" in r)
+        r, out = run(sites, d, clean(st_allow({"AIA": 3})), False)
         expect("a count higher than the table fails and says a new site is not allowed", r == 1 and "AIA: 4 take sites, the table says 3" in out and "new take site" in out)
-        r, out = run(sites, d, st_allow({"AIA": 5}), False)
+        r, out = run(sites, d, clean(st_allow({"AIA": 5})), False)
         expect("a count lower than the table fails and says to lower the table", r == 1 and "lower the number" in out)
         r, out = run(check, [write("unlisted3.log", ST_GOOD.replace("DEBUG_WRITE class=Aia", "event_signal class=Aia"))], allow, d)
         expect("a failure lists the file:function sites of the class", "kernel/src/a.rs:one" in out and "kernel/src/a.rs:two" in out and "kernel/src/c.rs:s" in out)
@@ -486,12 +505,30 @@ def self_test():
         r, out = run(sites, d, st_allow(), True)
         expect("--list names file:function", "AIA\tkernel/src/a.rs:one\t" in out and "KSTACK\tklock/src/b.rs:lock_them\t" in out)
         write("kernel/src/c.rs", "fn s(){ tbl::section::<u8>(|| 0); tbl::section(|| 1); }\n")
-        r, out = run(sites, d, st_allow(), False)
+        r, out = run(sites, d, clean(st_allow()), False)
         expect("a site added fails", r == 1 and "AIA: 5" in out)
         write("kernel/src/c.rs", "fn s(){}\n")
-        r, out = run(sites, d, st_allow(), False)
+        r, out = run(sites, d, clean(st_allow()), False)
         expect("a site removed fails until the table is lowered", r == 1 and "AIA: 3 take sites" in out)
-        expect("a site removed passes once the table is lowered", run(sites, d, st_allow({"AIA": 3}), False)[0] == 0)
+        expect("a site removed passes once the table is lowered", run(sites, d, clean(st_allow({"AIA": 3})), False)[0] == 0)
+        # ODL3: `--strict`, the epic gate's form: a row labelled `to go:` fails, whatever the census shows; an exception row and an OD row pass
+        r, out = run(check, [good], allow, d, True)
+        expect("strict fails a to go row, naming the class, the path and the label", isinstance(r, str) and "KSTACK" in r and "boot" in r and "to go: MLK4" in r)
+        r, out = run(check, [good], allow.replace("to go: MLK4", "exception 2"), d, True)
+        expect("strict passes a list of exception and OD rows", r == 0)
+        expect("the same to go row passes without strict", run(check, [good], allow, d)[0] == 0)
+        r, _ = run(check, [write("none2.log", "boot ok\n")], allow, d, True)
+        expect("strict fails a to go row even where the log has no census", isinstance(r, str) and "to go" in r)
+        # the harness's own way in (`problems`, on every boot) and the command line's flag
+        write(ALLOW, allow)
+        r = problems(ST_GOOD, "boot", d)
+        expect("the harness's check (problems) is strict: a to go row fails the boot", len(r) == 1 and "a `to go:` row is not allowed" in r[0])
+        r, out = run(main, ["lock_census.py", "check", "--strict", good, "--root", d])
+        expect("check --strict on the command line fails a to go row", r == 1 and "to go: MLK4" in out)
+        expect("check without the flag passes it", run(main, ["lock_census.py", "check", good, "--root", d])[0] == 0)
+        write(ALLOW, clean(allow))
+        expect("the harness's check passes a list with none", problems(ST_GOOD, "boot", d) == [])
+
         # ODL2: the deleted class and the deleted lock's names are refused
         r, _ = run(check, [write("obj0.log", ST_GOOD.replace("class=Aia", "class=Obj0"))], allow, d)
         expect("a census line with class OBJ0 fails check", isinstance(r, str) and "OBJ0 was deleted" in r)
@@ -501,7 +538,7 @@ def self_test():
         expect("a Sites row that names OBJ0 fails", isinstance(r, str) and "OBJ0 was deleted" in r)
         for name in ("bkl::lock();", "// see locked_state", "with_state(f);", "any_state();"):
             write("kcore/src/gone.rs", f"fn g() {{}}\n{name}\n")
-            r, out = run(sites, d, st_allow(), False)
+            r, out = run(sites, d, clean(st_allow()), False)
             expect(f"a source that names a deleted accessor fails sites ({name})", r == 1 and "kcore/src/gone.rs:2" in out)
         write("kcore/src/gone.rs", "fn g() {}\n")
 
@@ -524,7 +561,9 @@ def main(argv):
         if cmd == "--self-test":
             return self_test()
         if cmd == "check":
-            return check(rest, read_allow(root), root) if rest else 2
+            strict = "--strict" in rest
+            rest = [a for a in rest if a != "--strict"]
+            return check(rest, read_allow(root), root, strict) if rest else 2
         if cmd == "merge":
             return merge(rest) if rest else 2
         if cmd == "sites":

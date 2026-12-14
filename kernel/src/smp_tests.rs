@@ -531,7 +531,7 @@ fn census_path_survives_a_switch() -> Result<(), String> {
 }
 
 /// LA1, run 47968164690: the reap after a switch (`thread::reap_prev`) is counted under its own path, `switch_reap`, and not under the path of the thread that
-/// resumed. A thread tagged 200 (a listed path of the kernel tests) yields in a loop on hart 0; twenty detached threads on the same hart wait for a flag and exit
+/// resumed. A thread tagged 200 (a path of the kernel tests) yields in a loop on hart 0; twenty detached threads on the same hart wait for a flag and exit
 /// together, and the switch to the yielder frees their stacks: the slots go to the hart's cache (MLK4: no take of `KSTACK`) and the ninth, with the cache full, drains
 /// a batch to the slot set, which is a take of `KSTACK` in the refill column: it is on `switch_reap` and none, in either column, is on the yielder's tag.
 static CENSUS_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
