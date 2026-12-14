@@ -16,6 +16,11 @@
 //!
 //! **The lock** ([`Env::locked`]) guards [`State`]. Nothing that blocks is called with it held: [`Env::take`] is a poll, and both
 //! sleeps ([`Env::wait_port`], [`Env::park`]) are outside it.
+//!
+//! **A check takes no lock when there is nothing to take** ([`check`]). It looks at the port and then at a flag that whoever takes
+//! from the port holds up from before the take until what it took is recorded. A packet that was there before the check is either
+//! still on the port, or its taker had raised the flag first and the check sees the flag, or sees it lowered and then what was
+//! recorded. The count of changes is a word of its own ([`Env::changes`]), read with no lock too.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -70,8 +75,6 @@ pub struct State<W> {
     /// The waiter that sleeps on the port.
     leader: Option<u64>,
     next: u64,
-    /// Counts the changes recorded (a child's, a signal's): a wait made since an older count does not sleep.
-    changes: u64,
     kicked: bool,
 }
 
@@ -81,7 +84,6 @@ impl<W> State<W> {
             waiters: Vec::new(),
             leader: None,
             next: 1,
-            changes: 0,
             kicked: false,
         }
     }
@@ -132,6 +134,19 @@ pub trait Env {
     fn recheck(&self) -> bool;
     /// Is there a signal a waiting call must run or act on? Locked.
     fn urgent(&self) -> bool;
+    /// The count of changes recorded (a child's, a signal's): a wait made since an older count does not sleep. No lock.
+    fn changes(&self) -> u64;
+    /// Count one more. Locked.
+    fn add_change(&self);
+    /// Is there anything on the port? No lock.
+    fn port_ready(&self) -> bool;
+    /// Raise or lower the flag that says something is being taken from the port and recorded. Locked.
+    fn set_taking(&self, on: bool);
+    /// The flag. No lock.
+    fn taking(&self) -> bool;
+    /// Is there something no packet tells of, which [`Env::recheck`] would record (a stopped child that went on)? No lock, and a
+    /// constant number of system calls.
+    fn unheard(&self) -> bool;
     /// Raise or lower the kick. Locked.
     fn kick(&self, on: bool);
     /// Sleep until the port is readable or `deadline` passes. May return early.
@@ -145,14 +160,27 @@ pub trait Env {
     fn expired(&self, deadline: u64) -> bool;
 }
 
-/// The count of changes recorded so far. Read it before looking at what a change would alter, and give it to [`wait`].
-pub fn changes<E: Env>(env: &E) -> u64 {
-    env.locked(|s| s.changes)
+/// Take and record what is on the port: a signal check. A poll, never a sleep, and no lock when there is nothing to take. What
+/// was on the port when it was called is recorded when it returns.
+pub fn check<E: Env>(env: &E) {
+    // (the port first and the flag second: see the module's documentation)
+    if !env.port_ready() && !env.taking() && !env.unheard() {
+        return;
+    }
+    env.locked(|s| pump(env, s, None));
 }
 
-/// Take and record what is on the port: a signal check. A poll, never a sleep.
-pub fn check<E: Env>(env: &E) {
-    env.locked(|s| pump(env, s, None));
+/// Bind a child's process handle: its stops under `stop`, then its end under `end`. In that order: the end may be heard of by
+/// another thread as soon as it is bound, and whoever hears it closes the handle. False (nothing left bound) if either could not be.
+pub fn watch<E: Env>(env: &E, object: u64, end: (u64, u32), stop: (u64, u32)) -> bool {
+    if env.bind(stop.0, object, stop.1) != Bound::Ok {
+        return false;
+    }
+    if env.bind(end.0, object, end.1) != Bound::Ok {
+        env.unbind(stop.0);
+        return false;
+    }
+    true
 }
 
 /// A change that did not come through the port (a child that was over before it began).
@@ -170,7 +198,7 @@ fn wake<E: Env>(env: &E, leader: Option<u64>, kicked: &mut bool, w: &Waiter<E::W
 }
 
 fn record_change<E: Env>(env: &E, s: &mut State<E::Waker>, me: Option<u64>) {
-    s.changes += 1;
+    env.add_change();
     let urgent = env.urgent();
     for w in s
         .waiters
@@ -185,6 +213,7 @@ fn record_change<E: Env>(env: &E, s: &mut State<E::Waker>, me: Option<u64>) {
 fn pump<E: Env>(env: &E, s: &mut State<E::Waker>, me: Option<u64>) {
     let mut keys = [0u64; BATCH];
     let mut change = false;
+    env.set_taking(true);
     loop {
         let n = env.take(&mut keys).min(BATCH);
         for &key in &keys[..n] {
@@ -214,16 +243,29 @@ fn pump<E: Env>(env: &E, s: &mut State<E::Waker>, me: Option<u64>) {
     if change {
         record_change(env, s, me);
     }
+    env.set_taking(false);
 }
 
-enum Step {
-    Done(Outcome),
-    Lead,
-    Park,
+/// Take waiter `serial` off the list; if it led, the port goes to a waiter that stays.
+fn leave<E: Env>(env: &E, s: &mut State<E::Waker>, serial: u64) {
+    s.waiters.retain(|w| w.serial != serial);
+    if s.leader == Some(serial) {
+        s.leader = s.waiters.first().map(|w| w.serial);
+        if let Some(w) = s.waiters.first() {
+            env.unpark(w.waker);
+        } else if s.kicked {
+            // (nobody is left to look: a kick left up would have every check take the lock)
+            s.kicked = false;
+            env.kick(false);
+        }
+    }
 }
 
 /// Wait until one of `items` (object, signal mask) is ready, something is recorded after the count `seen`, or `deadline` passes.
 /// `waker` is this thread's, for as long as the call lasts.
+///
+/// The lock is taken to register and once after each sleep (the last of those also leaves): twice for a wait that is woken once.
+/// The caller has just looked ([`check`]) and the port is a level, so there is no look before the first sleep.
 pub fn wait<E: Env>(
     env: &E,
     waker: E::Waker,
@@ -231,78 +273,89 @@ pub fn wait<E: Env>(
     deadline: u64,
     seen: u64,
 ) -> Outcome {
-    let serial = env.locked(|s| {
+    let any = items.is_empty();
+    let news = |env: &E| env.changes() != seen && (any || env.urgent());
+    let start = env.locked(|s| {
+        if news(env) {
+            return None;
+        }
         let serial = s.next;
         s.next += 1;
         s.waiters.push(Waiter {
             serial,
             waker,
             ready: None,
-            any: items.is_empty(),
+            any,
         });
-        serial
+        let leads = *s.leader.get_or_insert(serial) == serial;
+        // (before the objects are bound: nothing can be recorded for them that does not unpark from here on)
+        if !leads {
+            env.prepare_park(waker);
+        }
+        Some((serial, leads))
     });
+    let Some((serial, mut leads)) = start else {
+        return Outcome::Changed;
+    };
     let mut bound = 0;
     let mut out = None;
     for (i, &(object, mask)) in items.iter().enumerate() {
         match env.bind(item_key(serial, i), object, mask) {
             Bound::Ok | Bound::Gone => bound = i + 1,
             Bound::NoRoom => {
+                env.locked(|s| leave(env, s, serial));
                 out = Some(Outcome::NoRoom);
                 break;
             }
         }
     }
-    // (the caller has just looked, and the port is a level: what is ready on it ends the sleep below at once)
-    let mut first = true;
+    // (a deadline that has passed is a poll: look without sleeping)
+    let mut sleep = !env.expired(deadline);
     let out = out.unwrap_or_else(|| loop {
-        let step = env.locked(|s| {
-            let leads = *s.leader.get_or_insert(serial) == serial;
-            if !first || env.expired(deadline) {
-                // (lowered before the look: what is recorded from here on raises it again)
-                if leads && s.kicked {
-                    s.kicked = false;
-                    env.kick(false);
-                }
-                pump(env, s, Some(serial));
+        if sleep {
+            if leads {
+                env.wait_port(deadline);
+            } else {
+                env.park(waker, deadline);
             }
-            first = false;
+        }
+        sleep = true;
+        let done = env.locked(|s| {
+            leads = *s.leader.get_or_insert(serial) == serial;
+            // (lowered before the look: what is recorded from here on raises it again)
+            if leads && s.kicked {
+                s.kicked = false;
+                env.kick(false);
+            }
+            pump(env, s, Some(serial));
             let ready = s
                 .waiters
                 .iter()
                 .find(|w| w.serial == serial)
                 .and_then(|w| w.ready);
-            if let Some(i) = ready {
-                Step::Done(Outcome::Ready(i))
-            } else if s.changes != seen && (items.is_empty() || env.urgent()) {
-                Step::Done(Outcome::Changed)
+            let done = if let Some(i) = ready {
+                Some(Outcome::Ready(i))
+            } else if news(env) {
+                Some(Outcome::Changed)
             } else if env.expired(deadline) {
-                Step::Done(Outcome::Timeout)
-            } else if leads {
-                Step::Lead
+                Some(Outcome::Timeout)
             } else {
+                None
+            };
+            if done.is_some() {
+                leave(env, s, serial);
+            } else if !leads {
                 env.prepare_park(waker);
-                Step::Park
             }
+            done
         });
-        match step {
-            Step::Done(o) => break o,
-            Step::Lead => env.wait_port(deadline),
-            Step::Park => env.park(waker, deadline),
+        if let Some(o) = done {
+            break o;
         }
     });
+    // (a packet of one of these still on the port names a waiter that is gone, and is dropped by whoever takes it)
     for i in 0..bound {
         env.unbind(item_key(serial, i));
     }
-    env.locked(|s| {
-        s.waiters.retain(|w| w.serial != serial);
-        if s.leader == Some(serial) {
-            // the port goes to a waiter that stays
-            s.leader = s.waiters.first().map(|w| w.serial);
-            if let Some(w) = s.waiters.first() {
-                env.unpark(w.waker);
-            }
-        }
-    });
     out
 }

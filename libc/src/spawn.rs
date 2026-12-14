@@ -112,6 +112,9 @@ impl Children {
 
     fn remove(&mut self, serial: u64) -> Option<Child> {
         let c = self.all.remove(&serial)?;
+        if c.stopped {
+            no_longer_stopped(c.h);
+        }
         self.by_pid.remove(&(c.pid, serial));
         self.done.remove(&serial);
         self.release(serial);
@@ -128,11 +131,49 @@ impl Children {
     }
 }
 
-/// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for, never per read
-/// (`HELD` spares the signal check it). Order: after `reactor`'s `STATE`, before `sig`'s `VFORK_SAVED` and `TABLE`.
+/// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for. A signal check
+/// does not take it (the stopped children it asks about are kept in `STOPPED`, read with no lock). Order: after `reactor`'s `STATE`, before `sig`'s `VFORK_SAVED` and `TABLE`.
 static CHILDREN: Mutex<Children> = Mutex::new(Children::new());
 /// How many are in `Children::held`: written under the lock, read without it.
 static HELD: AtomicUsize = AtomicUsize::new(0);
+/// The handles of the stopped children, for [`one_went_on`]: written under the lock, read without it (0: a free place). One beyond
+/// these places is asked about only by `waitpid` and when the port has something.
+static STOPPED: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static STOPPED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_STOPPED: AtomicUsize = AtomicUsize::new(0);
+
+fn now_stopped(h: u64) {
+    if let Some(place) = STOPPED.iter().find(|p| p.load(Ordering::Relaxed) == 0) {
+        place.store(h, Ordering::Release);
+        STOPPED_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn no_longer_stopped(h: u64) {
+    if let Some(place) = STOPPED.iter().find(|p| p.load(Ordering::Relaxed) == h) {
+        place.store(0, Ordering::Release);
+        STOPPED_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Did a stopped child go on? Asked of one of them in turn, with no lock: one system call whatever their number (and none while
+/// none is stopped). The handle may have been closed since it was read: the answer is then "yes", and the look under the lock that
+/// follows finds nothing.
+pub fn one_went_on() -> bool {
+    let n = STOPPED_COUNT.load(Ordering::Acquire);
+    if n == 0 {
+        return false;
+    }
+    let turn = NEXT_STOPPED.fetch_add(1, Ordering::Relaxed) % n;
+    let mut places = STOPPED
+        .iter()
+        .map(|p| p.load(Ordering::Acquire))
+        .filter(|&h| h != 0);
+    places.nth(turn).is_some_and(|h| {
+        let r = sys::object_signals(h);
+        r.status != 0 || r.a1 as u32 & signals::STOPPED == 0
+    })
+}
 
 pub fn has_children() -> bool {
     !CHILDREN.lock().all.is_empty()
@@ -150,12 +191,18 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
     if kind == waitcore::KIND_CHILD_END {
         // (its handle goes now, and the bindings made through it with it: all that is kept of it is its status)
         c.done = Some(sys::process_exit_code(c.h).a1 as i64 as i32);
+        if c.stopped {
+            no_longer_stopped(c.h);
+        }
         sys::handle_close(c.h);
         c.h = 0;
         c.stopped = false;
         g.release(serial);
         g.over(serial);
     } else {
+        if !c.stopped {
+            now_stopped(c.h);
+        }
         c.stopped = true;
         g.hold(serial);
         crate::sig::child_stopped_or_continued();
@@ -170,6 +217,7 @@ fn went_on(serial: u64, c: &mut Child) -> bool {
         return false;
     }
     c.stopped = false;
+    no_longer_stopped(c.h);
     crate::reactor::rearm_stop(serial);
     crate::sig::child_stopped_or_continued();
     true
@@ -240,6 +288,13 @@ fn ended_child(code: i32) -> c_int {
 /// In a `fork` child: it has no children (the handles it copied of its parent's are closed here, in its own table), no `vfork` is running, and its
 /// requests to the shell are numbered from a range of its own (`prefix`), since the channel is the parent's too.
 pub fn fork_child(prefix: u32) {
+    // (the parent's stopped children are not this process's: left here, every signal check would ask about a closed handle)
+    for place in &STOPPED {
+        place.store(0, Ordering::Release);
+    }
+    STOPPED_COUNT.store(0, Ordering::Release);
+    NEXT_STOPPED.store(0, Ordering::Relaxed);
+    HELD.store(0, Ordering::Release);
     let old = core::mem::replace(&mut *CHILDREN.lock(), Children::new());
     for c in old.all.values() {
         if c.h != 0 {
@@ -1021,6 +1076,7 @@ pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int)
         // (read before the children are looked at: what is recorded after this ends the wait below)
         let seen = crate::reactor::changes();
         crate::reactor::check();
+        crate::spawn::continued_children(); // (all of them; a signal check asks about one)
         let watching_continue = match look(pid, options) {
             Look::Found(p, st) => return give(p, st),
             Look::None => {

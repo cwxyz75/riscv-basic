@@ -46741,7 +46741,11 @@ fn serve_spawns(ch: u64, image: &[u8], j: u64) -> Result<u32, Detail> {
                 let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
                 d
             })?;
-        let pid = sys::koids(p).a1 as u32;
+        // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
+        let pid = match req.args.get(2) {
+            Some(&a) if a == b"exitsame" => 77,
+            _ => sys::koids(p).a1 as u32,
+        };
         let m = proto::spawn::encode_reply(req.txid, 0, pid);
         ensure_eq!(
             sys::channel_write(ch, m.as_ptr(), m.len(), &p, 1).status,
@@ -46759,6 +46763,26 @@ fn serve_spawns(ch: u64, image: &[u8], j: u64) -> Result<u32, Detail> {
 /// no limit of processes: the shell's session allows 16.
 fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     const WANT: &str = include_str!("../../../libc/tests/c/children.expected");
+    children_run(&[b"ctest", b"children"], u64::MAX, WANT, 200)?;
+    // two children with one pid
+    children_run(
+        &[b"ctest", b"children", b"samepid"],
+        u64::MAX,
+        "two children with one pid: 1\nkill goes to the one still running: 1\nboth are waited for: exited 1, killed 1\nthen ECHILD: 1\n",
+        2,
+    )?;
+    // no object left for the signal port: a wait that needs it is refused, and a child that cannot be watched is not started
+    children_run(
+        &[b"ctest", b"children", b"nomem"],
+        100,
+        "out of objects: 1\na read that must hear signals too is refused: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
+        1,
+    )
+}
+
+/// Run `ctest` with `args` in a job of its own that may hold `objects` kernel objects, serving its spawn requests in another: it
+/// must print `want`, exit 0 and have started `starts` programs.
+fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
@@ -46766,30 +46790,51 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     let kid = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut limits = OPEN_LIMITS;
+    limits[4] = objects;
+    ensure_eq!(
+        sys::job_set_limits_with(j, &sys::JobLimits::new(limits)).status,
+        0,
+        "the job's object limit"
+    );
+    let kids = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (out_mine, out_theirs) = socket()?;
     let (spawn_mine, spawn_theirs) = channel()?;
+    // (the signal channel a shell gives its programs; nothing is sent on it here)
+    let (sig_mine, sig_theirs) = channel()?;
+    let mut roles = vec![(Role::Stdout, 0), (Role::ServiceSpawn, 1)];
+    let mut give = vec![out_theirs, spawn_theirs];
+    if args.last() == Some(&&b"nomem"[..]) {
+        roles.push((Role::SignalChannel, 2));
+        give.push(sig_theirs);
+    } else {
+        sys::handle_close(sig_theirs);
+    }
     let s = Startup {
-        args: vec![b"ctest".to_vec(), b"children".to_vec()],
-        roles: vec![(Role::Stdout, 0), (Role::ServiceSpawn, 1)],
+        args: args.iter().map(|a| a.to_vec()).collect(),
+        roles,
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn_in(&image, &bytes, &[out_theirs, spawn_theirs], j).map_err(|e| {
+    let p = rt::spawn::spawn_in(&image, &bytes, &give, j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
     })?;
     // (its output is a few hundred bytes, which the socket holds while the spawns are served)
-    let spawned = serve_spawns(spawn_mine, &kid, j)?;
+    let spawned = serve_spawns(spawn_mine, &kid, kids)?;
     sys::handle_close(spawn_mine);
     let got = read_to_end(out_mine)?;
     wait_ended(p, 30_000_000_000)?;
+    sys::handle_close(sig_mine);
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     sys::handle_close(out_mine);
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
+    job_settled(kids, R::Processes, 0)?;
+    sys::handle_close(kids);
     sys::handle_close(root);
     ensure!(
         code != 99,
@@ -46801,10 +46846,10 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
         sys::debug_write(&l);
     }
     ensure!(
-        got == WANT.as_bytes(),
+        got == want.as_bytes(),
         "ctest children printed something other than the host (the c| lines)"
     );
-    ensure_eq!(spawned, 200, "the programs ctest started");
+    ensure_eq!(spawned, starts, "the programs ctest started");
     ensure_eq!(code, 0, "ctest children exits 0");
     Ok(())
 }

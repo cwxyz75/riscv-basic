@@ -29,8 +29,12 @@
 extern char **environ;
 
 #ifdef STANDALONE
+#define HEARD_TRIES 100000
+#define VFORK fork /* (a real `vfork` child may only `exec`: the host's answers are a `fork` child's) */
 static unsigned long __os_syscall_count(void) { return 0; }
 #else
+#define VFORK vfork
+#define HEARD_TRIES 0x7fffffff
 unsigned long __os_syscall_count(void);
 #endif
 
@@ -125,6 +129,55 @@ static pid_t waiting_child(int go[2], int code) {
 
 static int exited_with(int st, int code) { return WIFEXITED(st) && WEXITSTATUS(st) == code; }
 
+/* (on the OS only, run by the suite) two children with one pid, which the suite's server gives to every `exitsame` child */
+static int same_pid(const char *self) {
+    int go1[2], go2[2], st = 0;
+    sigset_t block, pend;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    if (mkpipe(go1) || mkpipe(go2)) return 1;
+    pid_t a = spawn_child(self, "exitsame", 5, go1[0], -1), b = spawn_child(self, "exitsame", 6, go2[0], -1);
+    printf("two children with one pid: %d\n", a > 0 && a == b);
+    if (write(go1[1], "g", 1) != 1) return 1;
+    do {
+        sched_yield();
+        sigpending(&pend);
+    } while (!sigismember(&pend, SIGCHLD)); /* (the first one's end is recorded) */
+    printf("kill goes to the one still running: %d\n", kill(a, SIGKILL) == 0);
+    close(go2[1]); /* (had the kill missed it, it now ends by itself) */
+    int exited = 0, killed = 0;
+    for (int i = 0; i < 2; i++) {
+        if (waitpid(a, &st, 0) != a) break;
+        exited += WIFEXITED(st) && WEXITSTATUS(st) == 5;
+        killed += WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL;
+    }
+    printf("both are waited for: exited %d, killed %d\n", exited, killed);
+    printf("then ECHILD: %d\n", waitpid(a, &st, 0) == -1 && errno == ECHILD);
+    return 0;
+}
+
+/* (on the OS only) a process with a signal channel, as a shell's programs have, whose job has no object left for a signal port:
+ * a wait that must hear signals beside its object is refused, one for signals alone sleeps on the channel, and a child that cannot
+ * be watched is not started */
+static int no_room(const char *self) {
+    int quiet[2], p[2], st = 0, n = 0;
+    char c;
+    catch(SIGALRM, on_alarm);
+    if (mkpipe(quiet)) return 1;
+    while (n < 400 && pipe(p) == 0) n++;
+    printf("out of objects: %d\n", n < 400);
+    int r = (int)read(quiet[0], &c, 1);
+    printf("a read that must hear signals too is refused: %d\n", r == -1 && errno == ENOMEM);
+    alarm(1);
+    r = pause();
+    printf("a wait for a signal alone sleeps until the alarm: %d\n", r == -1 && errno == EINTR && alarms == 1);
+    pid_t k = spawn_child(self, "stay", 0, quiet[0], -1);
+    printf("a child that cannot be watched is not started: %d\n", k == -1 && errno == EAGAIN);
+    printf("and is no child: %d\n", waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+    return 0;
+}
+
 static void *wait_thread(void *arg) {
     int st = 0;
     pid_t p = (pid_t)(long)arg;
@@ -139,6 +192,8 @@ static void *read_thread(void *arg) {
 int children_test(int argc, char **argv) {
     if (argc > 3) return child_main(argv[2], atoi(argv[3]));
     const char *self = argv[0];
+    if (argc == 3 && strcmp(argv[2], "samepid") == 0) return same_pid(self);
+    if (argc == 3 && strcmp(argv[2], "nomem") == 0) return no_room(self);
     static pid_t kids[CHILDREN];
     static int go[CHILDREN][2];
     int quiet[2], st = 0;
@@ -223,6 +278,28 @@ int children_test(int argc, char **argv) {
     }
     printf("with SIGCHLD ignored waitpid says ECHILD: %d\n", waitpid(p, &st, 0) == p && exited_with(st, 4));
 
+    /* a vfork child that ignores SIGCHLD on its way does not change what becomes of the parent's children meanwhile */
+    int gv[2];
+    sigprocmask(SIG_BLOCK, &block, &was);
+    pid_t other = waiting_child(gv, 8);
+    if (other < 0) return 1;
+    pid_t v = VFORK();
+    if (v == 0) {
+        signal(SIGCHLD, SIG_IGN);
+        sigset_t pend;
+        if (write(gv[1], "g", 1) != 1) _exit(1);
+        /* (until the other one's end is heard of here: certain on the OS; the host's `fork` child never hears of it) */
+        for (int i = 0; i < HEARD_TRIES; i++) {
+            sigpending(&pend);
+            if (sigismember(&pend, SIGCHLD)) break;
+            sched_yield();
+        }
+        _exit(0);
+    }
+    printf("a vfork child's SIG_IGN leaves the parent's: %d\n", waitpid(other, &st, 0) == other && exited_with(st, 8));
+    printf("and the vfork child is waited for: %d\n", waitpid(v, &st, 0) == v && exited_with(st, 0));
+    sigprocmask(SIG_SETMASK, &was, NULL);
+
     /* one thread waits for a child and one reads a pipe while this one reads another */
     int g[2], g2[2], tp[2];
     pid_t a = waiting_child(g, 7), b = waiting_child(g2, 9);
@@ -263,6 +340,18 @@ int children_test(int argc, char **argv) {
     kill(p, SIGSTOP);
     r = waitpid(p, &st, WUNTRACED) == p;
     printf("stopped: %d\n", r && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+    /* a `fork` child made now has no stopped child of its own: its signal checks cost what they did without one */
+    pid_t f = fork();
+    if (f == 0) {
+        pid_t q = fork();
+        if (q == 0) _exit(0);
+        if (q < 0 || waitpid(q, &st, 0) != q) _exit(1);
+        unsigned long n = blocked_read(quiet[0]);
+        if (n != none) printf("DEBUG calls: %lu in the fork child, %lu before\n", n, none);
+        fflush(stdout);
+        _exit(n == none ? 0 : 2);
+    }
+    printf("a fork child does not carry the parent's stopped child: %d\n", waitpid(f, &st, 0) == f && exited_with(st, 0));
     kill(p, SIGCONT);
     r = waitpid(p, &st, WCONTINUED) == p;
     printf("continued: %d\n", r && WIFCONTINUED(st));

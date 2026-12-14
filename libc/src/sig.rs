@@ -47,7 +47,43 @@ static ALARM_EVERY: AtomicU64 = AtomicU64::new(0);
 
 use cfmt::sigtab::SigTable as Table;
 
-static TABLE: Mutex<Table> = Mutex::new(Table::new());
+/// The signal table. Its lock is one per process, so the delivery check does not take it when there is nothing to deliver:
+/// [`OPEN`] is the pending signals that are not blocked, written by whoever changes the table before it lets go.
+static TABLE: Signals = Signals(Mutex::new(Table::new()));
+static OPEN: AtomicU64 = AtomicU64::new(0);
+/// All the pending signals, blocked ones too (what is passed on to an `exec`'d program), written like [`OPEN`].
+static PENDING: AtomicU64 = AtomicU64::new(0);
+
+struct Signals(Mutex<Table>);
+
+struct Held<'a>(rt::sync::MutexGuard<'a, Table>);
+
+impl Signals {
+    fn lock(&self) -> Held<'_> {
+        Held(self.0.lock())
+    }
+}
+
+impl core::ops::Deref for Held<'_> {
+    type Target = Table;
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Table {
+        &mut self.0
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        // (before the lock goes: the guard inside is dropped after this)
+        OPEN.store(self.0.open(), Ordering::SeqCst);
+        PENDING.store(self.0.pending, Ordering::SeqCst);
+    }
+}
 
 /// The signal state a `vfork` child must not change for its parent: saved when `vfork` is called, put back when the child ends
 /// (the signals that arrived meanwhile stay pending).
@@ -227,12 +263,18 @@ fn deliver_from(mut look: bool) -> Delivered {
         // a process waiting for the program it `exec`'d passes its signals on to it
         let fwd = crate::spawn::FORWARD_TO.load(Ordering::Relaxed);
         if fwd != 0 {
+            if PENDING.load(Ordering::SeqCst) == 0 {
+                return out;
+            }
             let all = core::mem::take(&mut TABLE.lock().pending);
             for sig in 1..=64 {
                 if all & bit(sig) != 0 {
                     crate::spawn::kill_pid(fwd as c_int, sig);
                 }
             }
+            return out;
+        }
+        if OPEN.load(Ordering::SeqCst) == 0 {
             return out;
         }
         let Some(cfmt::sigtab::Ready {
@@ -569,20 +611,6 @@ fn before_disposition(sig: c_int) {
     }
 }
 
-/// A signal that is pending, not blocked and ignored (by `SIG_IGN` or by its default) was discarded when it came: a handler
-/// installed now does not get it. (It can still be marked here: a wait for objects is not woken to take it.)
-fn discard_ignored(t: &mut Table, sig: c_int) {
-    use cfmt::sigtab::Action;
-    let ignored = match t.handler[sig as usize] {
-        SIG_IGN => true,
-        SIG_DFL => matches!(cfmt::sigtab::default_action(sig), Action::Ignore),
-        _ => false,
-    };
-    if ignored && t.blocked & bit(sig) == 0 {
-        t.pending &= !bit(sig);
-    }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn sigaction(
     sig: c_int,
@@ -604,7 +632,7 @@ pub unsafe extern "C" fn sigaction(
     }
     if !act.is_null() {
         child_sets(sig);
-        discard_ignored(&mut t, sig);
+        t.discard_ignored(sig);
         t.handler[sig as usize] = (*act).handler;
         t.mask[sig as usize] = (*act).mask;
         t.flags[sig as usize] = (*act).flags;
@@ -627,7 +655,7 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     let mut t = TABLE.lock();
     let old = t.handler[sig as usize];
     child_sets(sig);
-    discard_ignored(&mut t, sig);
+    t.discard_ignored(sig);
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;

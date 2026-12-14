@@ -2,12 +2,13 @@
 //! bound to it once; a waiting thread binds its own objects to it for the time of the wait. It is made when first needed and lives as
 //! long as the process; a `fork` child makes its own.
 //!
-//! **Locks.** `OPENING` (making the port, once) and `STATE` (the waiters and what was recorded for them: one per process, as the port
-//! is; taken by each signal check and each wait, for calls that do not block). The order is `STATE`, then `spawn`'s `CHILDREN`, then
+//! **Locks.** `OPENING` (making the port, once) and `STATE` (the waiters, and the recording of what is taken from the port: one per
+//! process, as the port is). A signal check takes `STATE` only when the port or a stopped child has something to tell; a call that
+//! is about to sleep takes it to register, to look after each wake and to leave. Nothing that blocks is done under it. The order is `STATE`, then `spawn`'s `CHILDREN`, then
 //! `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none with one after it). Nothing that
 //! holds `CHILDREN` or `TABLE` calls into this module.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rt::abi::port_flags;
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
@@ -21,6 +22,9 @@ static KICK: AtomicU64 = AtomicU64::new(0);
 static OPENING: Mutex<()> = Mutex::new(());
 static STATE: Mutex<State<usize>> = Mutex::new(State::new());
 const KICKED: u32 = 1 << 24; // (a user bit of the event)
+/// `waitcore`'s count of changes and its flag of a take under way: words of their own, read with no lock.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+static TAKING: AtomicBool = AtomicBool::new(false);
 
 struct Libc {
     port: u64,
@@ -117,6 +121,31 @@ impl waitcore::Env for Libc {
         crate::sig::urgent()
     }
 
+    fn changes(&self) -> u64 {
+        CHANGES.load(Ordering::SeqCst)
+    }
+
+    fn add_change(&self) {
+        CHANGES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn port_ready(&self) -> bool {
+        let r = sys::object_signals(self.port);
+        r.status != 0 || r.a1 as u32 & sg::READABLE != 0
+    }
+
+    fn set_taking(&self, on: bool) {
+        TAKING.store(on, Ordering::SeqCst);
+    }
+
+    fn taking(&self) -> bool {
+        TAKING.load(Ordering::SeqCst)
+    }
+
+    fn unheard(&self) -> bool {
+        crate::spawn::one_went_on()
+    }
+
     fn kick(&self, on: bool) {
         let (clear, set) = if on { (0, KICKED) } else { (KICKED, 0) };
         sys::event_signal(KICK.load(Ordering::Relaxed), clear, set);
@@ -150,20 +179,19 @@ fn word<'a>(w: usize) -> &'a AtomicU32 {
     unsafe { &*(w as *const AtomicU32) }
 }
 
-/// Has nothing but `items` any way to end a wait? One thing to wait for, no port yet, no other thread, no signal channel and no
-/// child: then there is nothing to hear beside it, the wait is on the object alone and no port is made (a `fork` child that only
+/// Has nothing but `items` any way to end a wait? One thing to wait for, no other thread, no signal channel and no port (so no
+/// child that runs: one is bound to the port when it is taken): then there is nothing to hear beside it, the wait is on the object alone and no port is made (a `fork` child that only
 /// reads a pipe costs its job no objects).
 pub fn nothing_else(items: &[(u64, u32)]) -> bool {
     items.len() == 1
         && PORT.load(Ordering::Acquire) == 0
         && crate::sig::channel() == 0
         && crate::thread::single_threaded()
-        && !crate::spawn::has_children()
 }
 
 /// The count of changes recorded so far (read before looking at what a change would alter, then given to [`wait`]).
 pub fn changes() -> u64 {
-    made().map_or(0, |env| waitcore::changes(&env))
+    CHANGES.load(Ordering::SeqCst)
 }
 
 /// A signal check: take what is on the port, a poll. Before there is a port the signal channel is read itself.
@@ -203,15 +231,7 @@ pub fn watch_child(h: u64, child: u64) -> bool {
     };
     let end = waitcore::child_key(waitcore::KIND_CHILD_END, child);
     let stop = waitcore::child_key(waitcore::KIND_CHILD_STOP, child);
-    // (the stop first: nothing closes `h` before the end can be heard of, and another thread may hear of it as soon as it is bound)
-    if sys::port_bind_flags(env.port, h, sg::STOPPED, stop, port_flags::ONESHOT).status != 0 {
-        return false;
-    }
-    if sys::port_bind_flags(env.port, h, sg::TERMINATED, end, port_flags::ONESHOT).status != 0 {
-        sys::port_unbind(env.port, stop);
-        return false;
-    }
-    true
+    waitcore::watch(&env, h, (end, sg::TERMINATED), (stop, sg::STOPPED))
 }
 
 /// A child that stopped goes on: hear of its next stop.
@@ -232,6 +252,7 @@ pub fn fork_child() {
         sys::handle_close(KICK.swap(0, Ordering::Relaxed));
     }
     *STATE.lock() = State::new();
+    TAKING.store(false, Ordering::SeqCst);
 }
 
 /// The system calls the process has made since the first time this was asked (LSC5's acceptance check counts those of a read).
