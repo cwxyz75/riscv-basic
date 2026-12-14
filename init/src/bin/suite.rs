@@ -29391,7 +29391,31 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
         "an empty file's VMO"
     );
     // (the first request settles what memfsd allocates on its first reply)
-    let base = job_use(mj, R::Pages)?.0;
+    // One round of the writes below on a file that then goes, before the baseline: a request of 32 KiB makes memfsd's heap map a
+    // chunk, and the allocator keeps one empty chunk for the next request (LSC1, OD372), so those 64 pages are memfsd's for good.
+    let cold = job_use(mj, R::Pages)?.0;
+    let mut w = tmp
+        .open(b"w", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    for i in 0..16u64 {
+        w.write(i * 32 * 1024, &alloc::vec![0x41u8; 32 * 1024])
+            .map_err(|e| msg_e(e, line!()))?;
+    }
+    w.set_size(0).map_err(|e| msg_e(e, line!()))?;
+    tmp.unlink(b"w").map_err(|e| msg_e(e, line!()))?;
+    w.close();
+    let until = sys::clock_get() + 2000;
+    let base = loop {
+        let now = job_use(mj, R::Pages)?.0;
+        if now < cold + rt::heap::CHUNK_PAGES as u64 + 16 {
+            break now;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the warm-up file's pages came back ({cold}, now {now})"
+        );
+        rt::io::nap(2);
+    };
     for i in 0..16u64 {
         rw.write(i * 32 * 1024, &alloc::vec![0x42u8; 32 * 1024])
             .map_err(|e| msg_e(e, line!()))?;

@@ -15,8 +15,8 @@
 use crate::{sys, ThreadBlock, THREAD_BLOCK_MAGIC};
 use alloc::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
-pub use heapcore::ThreadCache;
 use heapcore::{Central, Env};
+pub use heapcore::{ThreadCache, CHUNK_PAGES};
 
 extern crate alloc;
 
