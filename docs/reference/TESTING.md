@@ -99,7 +99,8 @@ in `ci.yml` leaves it out and puts back the Markdown that code reads. The docs c
    owner may start either tier as pieces of at most two hours (the workflows' dispatch inputs, `make soak-piece`,
    `make overnight-piece`; `TEST-TOOLS.md`, "Running several boots at once").
 7. **A work item closes when its epic's gate is green.** An item's acceptance check is written first, as before. `scripts/work.py done` runs in the epic's closing commit,
-   so the record reaches `main` only with a green boot behind it. The kernel-only boots of tier 1 are the verification
+   made before the pull request into `main` is opened (a push after a green gate runs it all again), so the record reaches `main`
+   only with a green boot behind it. The kernel-only boots of tier 1 are the verification
    at one, two and four harts.
 8. **Where a new test goes.** Pure logic (a decision, a data structure, a codec, an accounting rule): a host test in a
    pure crate (`kcore`, `ksys`, `proto`, ...), model-based or property-based where it can be. A syscall or server
