@@ -121,6 +121,14 @@ pub mod op {
     /// Make everything written so far durable (`fsync`/`sync`): the reply comes when the volume has committed. Valid on a
     /// connection of either kind; a server with nothing to flush answers Ok.
     pub const SYNC: u16 = 28;
+    /// The file's data, held by the client (SIO4, OD383): one handle in the reply. `a` 0: the file's pager VMO, with READ if the connection has
+    /// `rights::READ`, WRITE if it has `rights::WRITE` and the node is not read-only, DUPLICATE and TRANSFER; never MAP, RESIZE or COMMIT. `a` 1: the
+    /// file's state page (one page; [`super::FileState`]), READ, MAP and TRANSFER. Needs either right. A server with no such thing answers
+    /// NOT_SUPPORTED, and the client goes on with `READ` and `WRITE`.
+    pub const DATA_VMO: u16 = 29;
+    /// Write the payload at the file's end as it is when the server gets to it (`O_APPEND`: the server's one loop is what makes it atomic between
+    /// processes). The reply's `a` is how much was written, its payload the eight bytes of the offset it was written at.
+    pub const APPEND: u16 = 30;
 
     /// How many handles a request with this op carries (`None`: unknown op).
     pub fn handles(op: u16) -> Option<usize> {
@@ -128,7 +136,7 @@ pub mod op {
             OPEN | CLONE | ACCOUNT | PUBLISH | VIEW => Some(1),
             READDIR | MKDIR | UNLINK | RENAME | STAT | READ | WRITE | GETSIZE | SETSIZE | FSTAT
             | GETVMO | UNPUBLISH | ATTR_SET | ATTR_GET | ATTR_REMOVE | ATTR_LIST | MAKE_INDEX
-            | QUERY | SYMLINK | READLINK | SYNC => Some(0),
+            | QUERY | SYMLINK | READLINK | SYNC | DATA_VMO | APPEND => Some(0),
             _ => None,
         }
     }
@@ -183,7 +191,39 @@ pub const REQUESTS: &[(&str, u16, Retry)] = &[
     ("file::SYMLINK", op::SYMLINK, Retry::Id),
     ("file::READLINK", op::READLINK, Retry::ReadOnly),
     ("file::SYNC", op::SYNC, Retry::Idempotent),
+    ("file::DATA_VMO", op::DATA_VMO, Retry::ReadOnly),
+    ("file::APPEND", op::APPEND, Retry::Id),
 ];
+
+/// The word at the start of a file's state page (`op::DATA_VMO`, `a` 1), which the server alone writes: the file's size in the low 40 bits and, above
+/// them, a count of the times the file has been cut. A client reads it with acquire ordering. The server publishes a cut **before** it changes the
+/// file's pages and a growth **after**, so a reader that finds the same cut count before and after a `vmo_read` of bytes below the size it saw has
+/// read the file's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileState(pub u64);
+
+impl FileState {
+    const SIZE_BITS: u32 = 40;
+    const SIZE_MASK: u64 = (1 << Self::SIZE_BITS) - 1;
+
+    pub fn new(cuts: u64, size: u64) -> FileState {
+        FileState((cuts << Self::SIZE_BITS) | size.min(Self::SIZE_MASK))
+    }
+
+    pub fn size(self) -> u64 {
+        self.0 & Self::SIZE_MASK
+    }
+
+    pub fn cuts(self) -> u64 {
+        self.0 >> Self::SIZE_BITS
+    }
+
+    /// The state once the file is `size` long: one more cut if that is shorter.
+    #[must_use]
+    pub fn resized(self, size: u64) -> FileState {
+        FileState::new(self.cuts() + u64::from(size < self.size()), size)
+    }
+}
 
 /// How `op` is made safe to repeat (`None`: not an operation).
 pub fn retry_class(op: u16) -> Option<Retry> {

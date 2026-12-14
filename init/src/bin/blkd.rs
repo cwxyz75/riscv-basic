@@ -15,11 +15,13 @@
 //! PL6). One request in flight at the device. A device that does not answer within two seconds gets TIMEOUT back to the client
 //! and the driver exits, so its supervisor tears the claim down and a new driver gets the device afresh (IOMMU-SPEC 10.2).
 //!
-//! **The ring** (SIO3): a client that attaches (`OP_ATTACH`) gives a VMO holding a submission ring, a completion ring and its
-//! data, and two events (OD380). Its submissions are served in order, a ring's worth at a time between the channels; the data is
-//! copied between the client's VMO and the data buffer. A ring lends this process no priority. Nothing in the VMO is trusted
-//! (`kcore::ring`, `blk::ring::Entry::judge`): a ring that breaks the protocol ends its connection. The client holds the whole disk, so
-//! its VMO is trusted not to take its pages away under this process (a resizable or reserve VMO is refused).
+//! **The ring** (SIO3): a client that attaches (`OP_ATTACH`) gives two events and gets back a VMO holding a submission ring, a completion ring and
+//! its data (OD380, OD383). Its submissions are served in order, a ring's worth at a time between the channels; the data is
+//! copied between the ring's VMO and the data buffer. A ring lends this process no priority. Nothing in the VMO is trusted
+//! (`kcore::ring`, `blk::ring::Entry::judge`): a ring that breaks the protocol ends its connection. **The VMO is this process's own** (OD383):
+//! made and committed here, charged to the driver's job, and handed to the client without RESIZE, so nothing the client can do takes a page from
+//! under this process or makes a touch of one wait (a client's own VMO could have been a pager's, or a child of one). A new one is made at every
+//! attach, so that a holder of an earlier one sees nothing of the next; a connection attaches `blk::MAX_ATTACHES` times at most.
 #![no_std]
 #![no_main]
 
@@ -31,6 +33,7 @@ use alloc::vec::Vec;
 use proto::blk::{self, ring::Entry, Op, Status};
 use proto::devmgr::{self, PciClaim};
 use proto::startup::Role;
+use rt::abi::rights::{Rights, VmoRights};
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
 use rt::ring::{Consumer, EventBell, Mapping, Producer, DOORBELL};
@@ -373,17 +376,16 @@ struct Ring {
 }
 
 impl Ring {
-    /// Map the client's VMO and watch its submission event on `port` under `key`. The three handles are consumed.
+    /// Make the ring's VMO and both rings' headers, and watch the client's submission event on `port` under `key`: the ring and the handle the
+    /// client gets. The two events are consumed.
     fn attach(
         hs: [u64; blk::ATTACH_HANDLES],
         data_bytes: u32,
         port: u64,
         key: u64,
-    ) -> Option<Ring> {
-        let [vmo, sq_event, cq_event] = hs;
-        let mapped = Ring::map(vmo, data_bytes);
-        sys::handle_close(vmo);
-        let built = mapped.and_then(|va| {
+    ) -> Option<(Ring, u64)> {
+        let [sq_event, cq_event] = hs;
+        let built = Ring::make(data_bytes).and_then(|(va, theirs)| {
             // SAFETY: the mapping of at least `DATA_OFFSET` bytes made just now; it is unmapped when the `Ring` is dropped (or
             // below, if there is none), and the rings' words are touched through these two only.
             let (sq, cq) = unsafe {
@@ -392,17 +394,22 @@ impl Ring {
                     Mapping::new(va as usize + blk::ring::CQ_OFFSET, blk::ring::CQ_OFFSET),
                 )
             };
-            let sq = Consumer::attach(sq, rt::blk::sq_shape()?);
-            let cq = Producer::attach(cq, rt::blk::cq_shape()?);
-            match (sq, cq) {
-                (Ok(sq), Ok(cq)) => Some((va, sq, cq)),
-                _ => {
+            let shapes = rt::blk::sq_shape().zip(rt::blk::cq_shape());
+            let ends = shapes.and_then(|(s, c)| {
+                s.create(&sq).ok()?;
+                c.create(&cq).ok()?;
+                Some((Consumer::attach(sq, s).ok()?, Producer::attach(cq, c).ok()?))
+            });
+            match ends {
+                Some((sq, cq)) => Some((va, sq, cq, theirs)),
+                None => {
                     unmap(va);
+                    sys::handle_close(theirs);
                     None
                 }
             }
         });
-        let Some((va, sq, cq)) = built else {
+        let Some((va, sq, cq, theirs)) = built else {
             sys::handle_close(sq_event);
             sys::handle_close(cq_event);
             return None;
@@ -419,22 +426,44 @@ impl Ring {
         };
         // (empty: the client's first submission rings)
         let _ = ring.sq.announce();
-        (sys::port_bind(port, sq_event, DOORBELL, key).status == 0).then_some(ring)
+        if sys::port_bind(port, sq_event, DOORBELL, key).status != 0 {
+            sys::handle_close(theirs);
+            return None;
+        }
+        Some((ring, theirs))
     }
 
-    fn map(vmo: u64, data_bytes: u32) -> Option<u64> {
+    /// The VMO of a ring with `data_bytes` of data, committed and mapped here: its address and the client's handle to it (READ, WRITE, MAP and
+    /// TRANSFER: no RESIZE, no DUPLICATE).
+    fn make(data_bytes: u32) -> Option<(u64, u64)> {
         if data_bytes == 0 || data_bytes > blk::ring::MAX_DATA || !data_bytes.is_multiple_of(4096) {
             return None;
         }
         let bytes = blk::ring::DATA_OFFSET as u64 + u64::from(data_bytes);
-        let info = sys::vmo_record(vmo).ok()?;
-        if info.flags != 0 || info.size < bytes {
+        let v = sys::vmo_create(bytes / PAGE);
+        if v.status != 0 {
             return None;
         }
+        let vmo = v.a1 as u64;
+        // (a stranger's job maps it, so it is committed now: V1. At most 258 pages, one call)
         let me = sys::process_self().a1 as u64;
-        let m = sys::process_map_anywhere(me, vmo, 0, bytes, PF_RW);
+        let mut mapped = None;
+        if sys::vmo_commit(vmo, 0, bytes).status == 0 {
+            let m = sys::process_map_anywhere(me, vmo, 0, bytes, PF_RW);
+            mapped = (m.status == 0).then_some(m.a1 as u64);
+        }
         sys::handle_close(me);
-        (m.status == 0).then_some(m.a1 as u64)
+        let rights = Rights::READ.0 | Rights::WRITE.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0;
+        let theirs = mapped.and_then(|va| {
+            let d = sys::handle_duplicate(vmo, rights);
+            if d.status != 0 {
+                unmap(va);
+                return None;
+            }
+            Some((va, d.a1 as u64))
+        });
+        sys::handle_close(vmo);
+        theirs
     }
 
     /// Serve what has been submitted, at most a ring's worth: the rest is come back to by the port. `Ok(false)`: the client
@@ -645,7 +674,11 @@ pub fn app_main() -> i32 {
         ),
         dev,
     };
-    if server.core.add_conn(chan, svc::ROOT, None).is_none() {
+    if server
+        .core
+        .add_conn(chan, svc::ROOT, Conn::default())
+        .is_none()
+    {
         return 9;
     }
     service::run(&mut server)
@@ -665,47 +698,59 @@ const HOLD_TIMEOUT: u64 = 30_000;
 /// The port key of the ring of connection `key`.
 const RING_KEY: u64 = 1 << 63;
 
+/// A connection's ring, and how often it has asked for one.
+#[derive(Default)]
+struct Conn {
+    ring: Option<Box<Ring>>,
+    attaches: u32,
+}
+
 struct BlkServer {
-    core: Core<Option<Box<Ring>>>,
+    core: Core<Conn>,
     dev: Dev,
 }
 
 impl BlkServer {
-    /// Give connection `key` the ring of these handles (in place of any it had).
-    fn attach(&mut self, key: u64, data_bytes: u32, hs: &[u64]) -> Status {
-        let Ok(hs) = <[u64; blk::ATTACH_HANDLES]>::try_from(hs) else {
+    /// Give connection `key` a new ring with these events (in place of any it had): the handle of its VMO, for the reply.
+    fn attach(&mut self, key: u64, data_bytes: u32, hs: &[u64]) -> Result<u64, Status> {
+        let refuse = |hs: &[u64]| {
             for &h in hs {
                 sys::handle_close(h);
             }
-            return Status::BadRequest;
+            Err(Status::BadRequest)
+        };
+        let Ok(events) = <[u64; blk::ATTACH_HANDLES]>::try_from(hs) else {
+            return refuse(hs);
         };
         let port = self.core.port();
         let Some(conn) = self.core.conn_mut(key) else {
-            for h in hs {
-                sys::handle_close(h);
-            }
-            return Status::BadRequest;
+            return refuse(hs);
         };
-        *conn = None; // (unbinds the old ring's key first)
-        *conn = Ring::attach(hs, data_bytes, port, RING_KEY | key).map(Box::new);
-        if conn.is_some() {
-            Status::Ok
-        } else {
-            Status::BadRequest
+        if conn.attaches >= blk::MAX_ATTACHES {
+            return refuse(hs);
+        }
+        conn.attaches += 1;
+        conn.ring = None; // (unbinds the old ring's key first)
+        match Ring::attach(events, data_bytes, port, RING_KEY | key) {
+            Some((ring, theirs)) => {
+                conn.ring = Some(Box::new(ring));
+                Ok(theirs)
+            }
+            None => Err(Status::BadRequest),
         }
     }
 }
 
 impl Service for BlkServer {
-    type Conn = Option<Box<Ring>>;
+    type Conn = Conn;
 
-    fn core(&mut self) -> &mut Core<Option<Box<Ring>>> {
+    fn core(&mut self) -> &mut Core<Conn> {
         &mut self.core
     }
 
     fn other_event(&mut self, event_key: u64, _observed: u32) {
         let key = event_key & !RING_KEY;
-        let Some(Some(ring)) = self.core.conn_mut(key) else {
+        let Some(ring) = self.core.conn_mut(key).and_then(|c| c.ring.as_mut()) else {
             return;
         };
         match ring.serve(&mut self.dev) {
@@ -722,15 +767,15 @@ impl Service for BlkServer {
             op: Op::Attach { data_bytes },
         }) = blk::decode_request(msg)
         {
-            let st = self.attach(key, data_bytes, hs);
-            let body = if st == Status::Ok {
-                blk::MAX_IO_SECTORS.to_le_bytes().to_vec()
-            } else {
-                Vec::new()
+            let (st, body, vmo) = match self.attach(key, data_bytes, hs) {
+                Ok(vmo) => (
+                    Status::Ok,
+                    blk::MAX_IO_SECTORS.to_le_bytes().to_vec(),
+                    Some(vmo),
+                ),
+                Err(st) => (st, Vec::new(), None),
             };
-            let _ = self
-                .core
-                .send(key, blk::encode_reply(txid, st, &body), None);
+            let _ = self.core.send(key, blk::encode_reply(txid, st, &body), vmo);
             return;
         }
         // no other request carries handles: close whatever came (authority we did not ask for)
@@ -768,5 +813,5 @@ impl Service for BlkServer {
         let _ = self.core.send(key, reply, None);
     }
 
-    fn closed(&mut self, _conn: Option<Box<Ring>>) {}
+    fn closed(&mut self, _conn: Conn) {}
 }

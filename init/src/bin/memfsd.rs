@@ -645,6 +645,21 @@ impl Server {
                     Err(e) => self.send(key, txid, err_status(e, 0), 0, &[], None),
                 }
             }
+            op::APPEND => {
+                if !need(pr::WRITE) {
+                    return self.send(key, txid, denied, 0, &[], None);
+                }
+                let r = self
+                    .fs
+                    .size(node)
+                    .and_then(|at| Ok((at, self.fs.write(node, at, req.payload)?)));
+                match r {
+                    Ok((at, n)) => self.send(key, txid, 0, n as u64, &at.to_le_bytes(), None),
+                    Err(e) => self.send(key, txid, err_status(e, 0), 0, &[], None),
+                }
+            }
+            // (a file of memfsd's is read and written by the protocol: a data handle would pin it, SIO4)
+            op::DATA_VMO => self.send(key, txid, Status::NotSupported.code(), 0, &[], None),
             op::READLINK => {
                 if !need(pr::READ) {
                     return self.send(key, txid, denied, 0, &[], None);

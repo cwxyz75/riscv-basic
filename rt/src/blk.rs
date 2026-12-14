@@ -4,7 +4,7 @@
 //! caller's priority (DC1; CONCURRENCY rule 3).
 //!
 //! **A read left outstanding** ([`BlkDevice::start_read`], [`BlkDevice::completion`]) goes by a ring (`rt::ring`), with its data
-//! in a VMO of this client's own, and lends nothing (OD380): for a caller that has other work meanwhile.
+//! in a VMO the driver makes and hands over (OD383), and lends nothing (OD380): for a caller that has other work meanwhile.
 //!
 //! A wait ends with the answer or with the driver's death, never by a deadline (the driver bounds its own wait for the device).
 //! Any failure of the channel, the ring or the driver is an I/O error: the filesystem above never retries (FS-SPEC section 3).
@@ -19,7 +19,7 @@ extern crate alloc;
 
 use crate::ring::{Consumer, EventBell, Kind, Mapping, Producer, Shape, Wait};
 use crate::sys;
-use abi::rights::{Rights, VmoRights};
+use abi::rights::Rights;
 use abi::status::Status as Sys;
 use alloc::vec::Vec;
 use fsfmt::{DevError, Device, BLOCK};
@@ -60,18 +60,10 @@ struct Area {
 }
 
 impl Area {
-    fn new(vmo: u64, bytes: usize) -> Option<Area> {
-        let me = sys::process_self();
-        if me.status != 0 {
-            return None;
-        }
-        let m = sys::process_map_anywhere(me.a1 as u64, vmo, 0, bytes as u64, MAP_READ | MAP_WRITE);
-        sys::handle_close(me.a1 as u64);
-        if m.status != 0 {
-            return None;
-        }
+    /// The two events; the mapping comes with [`Area::map`].
+    fn new() -> Option<Area> {
         let mut area = Area {
-            va: m.a1 as u64,
+            va: 0,
             sq_event: 0,
             cq_event: 0,
         };
@@ -85,25 +77,30 @@ impl Area {
         (sq.status == 0 && cq.status == 0).then_some(area)
     }
 
+    /// Map the driver's VMO (the handle stays the caller's).
+    fn map(&mut self, vmo: u64, bytes: usize) -> Option<()> {
+        let me = sys::process_self();
+        if me.status != 0 {
+            return None;
+        }
+        let m = sys::process_map_anywhere(me.a1 as u64, vmo, 0, bytes as u64, MAP_READ | MAP_WRITE);
+        sys::handle_close(me.a1 as u64);
+        if m.status != 0 {
+            return None;
+        }
+        self.va = m.a1 as u64;
+        Some(())
+    }
+
     fn data(&self, unit: u32) -> *mut u8 {
         (self.va as usize + blk::ring::DATA_OFFSET + unit as usize * BLOCK) as *mut u8
     }
 
-    /// The driver's handles of an attach, in its order: the VMO (no RESIZE), the event it waits on and the one it raises.
-    fn handles(&self, vmo: u64) -> Option<[u64; blk::ATTACH_HANDLES]> {
-        let vmo_rights = Rights::TRANSFER.0
-            | Rights::READ.0
-            | Rights::WRITE.0
-            | Rights::INSPECT.0
-            | VmoRights::MAP.bits();
-        let event_rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
-        let wanted = [
-            (vmo, vmo_rights),
-            (self.sq_event, event_rights),
-            (self.cq_event, event_rights),
-        ];
+    /// The driver's handles of an attach, in its order: the event it waits on and the one it raises.
+    fn handles(&self) -> Option<[u64; blk::ATTACH_HANDLES]> {
+        let rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
         let mut out = [0u64; blk::ATTACH_HANDLES];
-        for (k, (h, rights)) in wanted.into_iter().enumerate() {
+        for (k, h) in [self.sq_event, self.cq_event].into_iter().enumerate() {
             let d = sys::handle_duplicate(h, rights);
             if d.status != 0 {
                 for &h in &out[..k] {
@@ -120,8 +117,10 @@ impl Area {
 impl Drop for Area {
     fn drop(&mut self) {
         let me = sys::process_self();
-        if me.status == 0 {
+        if me.status == 0 && self.va != 0 {
             sys::process_unmap(me.a1 as u64, self.va);
+        }
+        if me.status == 0 {
             sys::handle_close(me.a1 as u64);
         }
         for h in [self.sq_event, self.cq_event] {
@@ -174,42 +173,39 @@ impl BlkDevice {
     /// closed when the value is dropped (the caller may hand the device on: a later `open` replaces the ring).
     pub fn open(ch: u64) -> Option<BlkDevice> {
         let mut reply = [0u8; 64];
-        let n = request(ch, 1, Op::Info, &[], &mut reply)?;
+        let n = request(ch, 1, Op::Info, &[], &mut reply, &mut [])?;
         let info = blk::decode_info(&reply[blk::REPLY_HEADER..n])?;
         if info.sector_size as usize != SECTOR {
             return None;
         }
 
         let (sq_shape, cq_shape) = (sq_shape()?, cq_shape()?);
-        let bytes = blk::ring::DATA_OFFSET + DATA_BYTES as usize;
-        let v = sys::vmo_create((bytes / BLOCK) as u64);
-        if v.status != 0 {
-            return None;
-        }
-        let vmo = v.a1 as u64;
-        let area = Area::new(vmo, bytes);
-        let Some(area) = area else {
-            sys::handle_close(vmo);
-            return None;
-        };
-        // the rings are made and the doorbell bound before the driver's handles are, so that a failure leaks none
-        let rings = Self::rings(&area, ch, sq_shape, cq_shape);
-        // the driver's duplicates are made before the VMO's handle is closed
-        let sent = rings.as_ref().and_then(|_| area.handles(vmo));
-        sys::handle_close(vmo);
-        let (sq, cq, bell) = rings?;
-        let sent = sent?;
+        let mut area = Area::new()?;
+        let bell = EventBell::bind(area.sq_event, area.cq_event, ch).ok()?;
+        let sent = area.handles()?;
         let mut reply = [0u8; 64];
         let attach = Op::Attach {
             data_bytes: DATA_BYTES,
         };
-        let n = request(ch, 2, attach, &sent, &mut reply)?;
-        let max = reply.get(blk::REPLY_HEADER..n)?;
+        let mut got = [0u64; 1];
+        let answered = request(ch, 2, attach, &sent, &mut reply, &mut got);
+        let vmo = got[0];
+        let mapped = answered.and_then(|_| {
+            (vmo != 0).then_some(())?;
+            area.map(vmo, blk::ring::DATA_OFFSET + DATA_BYTES as usize)
+        });
+        // (the mapping holds the pages; the handle has no other use)
+        if vmo != 0 {
+            sys::handle_close(vmo);
+        }
+        mapped?;
+        let max = reply.get(blk::REPLY_HEADER..answered?)?;
         let max = u32::from_le_bytes(max.try_into().ok()?);
         // (a driver of the ring takes `MAX_IO_SECTORS`, which `start_read` keeps to)
         if max < blk::MAX_IO_SECTORS {
             return None;
         }
+        let (sq, cq) = Self::rings(&area, sq_shape, cq_shape)?;
         Some(BlkDevice {
             ch,
             blocks: info.sectors / u64::from(PER_BLOCK),
@@ -229,13 +225,12 @@ impl BlkDevice {
         })
     }
 
-    /// The two rings made in the area's mapping, and the doorbell of this side.
+    /// This side's ends of the two rings the driver made in the area.
     fn rings(
         area: &Area,
-        ch: u64,
         sq_shape: Shape,
         cq_shape: Shape,
-    ) -> Option<(Producer<Mapping>, Consumer<Mapping>, EventBell)> {
+    ) -> Option<(Producer<Mapping>, Consumer<Mapping>)> {
         // SAFETY: `area` maps `DATA_OFFSET` bytes and more read-write until it is dropped; the two mappings live in the same
         // `BlkDevice` as it (or go out of scope before it in `open`), and the rings' words are touched through them only.
         let (sq_map, cq_map) = unsafe {
@@ -247,12 +242,9 @@ impl BlkDevice {
                 ),
             )
         };
-        sq_shape.create(&sq_map).ok()?;
-        cq_shape.create(&cq_map).ok()?;
         let sq = Producer::attach(sq_map, sq_shape).ok()?;
         let cq = Consumer::attach(cq_map, cq_shape).ok()?;
-        let bell = EventBell::bind(area.sq_event, area.cq_event, ch).ok()?;
-        Some((sq, cq, bell))
+        Some((sq, cq))
     }
 
     pub fn read_only(&self) -> bool {
@@ -441,7 +433,7 @@ impl BlkDevice {
             op,
         }
         .encode_into(&mut self.req);
-        let n = match channel_call(self.ch, &self.req, &[], &mut self.rx) {
+        let n = match channel_call(self.ch, &self.req, &[], &mut self.rx, &mut []) {
             Ok(n) => n,
             Err(st) => {
                 if st == Sys::PeerClosed.code() {
@@ -458,11 +450,17 @@ impl BlkDevice {
 }
 
 /// `channel_call` with no deadline, the driver answering or dying: the reply's length.
-fn channel_call(ch: u64, req: &[u8], send: &[u64], reply: &mut [u8]) -> Result<usize, i32> {
+fn channel_call(
+    ch: u64,
+    req: &[u8],
+    send: &[u64],
+    reply: &mut [u8],
+    got: &mut [u64],
+) -> Result<usize, i32> {
     let mut r = Err(Sys::Retry.code());
     // (RETRY: nothing was taken, call again now, KW1; the conflict is another call that is itself bounded)
     for _ in 0..1000 {
-        r = crate::rpc::call(ch, req, send, reply, &mut [], u64::MAX);
+        r = crate::rpc::call(ch, req, send, reply, got, u64::MAX);
         if r != Err(Sys::Retry.code()) {
             break;
         }
@@ -471,10 +469,17 @@ fn channel_call(ch: u64, req: &[u8], send: &[u64], reply: &mut [u8]) -> Result<u
 }
 
 /// One request on the channel (the size question and the attach): the reply's length, if it says Ok. No deadline: the driver
-/// answers or dies. The handles of `send` are gone when this returns, whatever it returns.
-fn request(ch: u64, txid: u32, op: Op<'_>, send: &[u64], reply: &mut [u8]) -> Option<usize> {
+/// answers or dies. The handles of `send` are gone when this returns, whatever it returns; a handle of the reply is in `got`.
+fn request(
+    ch: u64,
+    txid: u32,
+    op: Op<'_>,
+    send: &[u64],
+    reply: &mut [u8],
+    got: &mut [u64],
+) -> Option<usize> {
     let bytes = blk::Request { txid, op }.encode();
-    let Ok(n) = channel_call(ch, &bytes, send, reply) else {
+    let Ok(n) = channel_call(ch, &bytes, send, reply, got) else {
         for &h in send {
             sys::handle_close(h);
         }

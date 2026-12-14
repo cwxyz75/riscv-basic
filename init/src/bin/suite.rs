@@ -15976,14 +15976,17 @@ impl FakeDisk {
                 if r.a2 != blk::ATTACH_HANDLES {
                     return false;
                 }
-                let Some(new) = FakeRing::map(hs[0], hs[1], hs[2], data_bytes) else {
+                let Some((new, theirs)) = FakeRing::make(hs[0], hs[1], data_bytes) else {
                     return false;
                 };
                 if sys::port_bind(port, new.sq_event, rt::ring::DOORBELL, 3).status != 0 {
                     return false;
                 }
                 *ring = Some(new);
-                blk::MAX_IO_SECTORS.to_le_bytes().to_vec()
+                let body = blk::MAX_IO_SECTORS.to_le_bytes();
+                let reply = blk::encode_reply(req.txid, blk::Status::Ok, &body);
+                let _ = sys::channel_write(self.ch, reply.as_ptr(), reply.len(), &theirs, 1);
+                return true;
             }
         };
         self.reply(&blk::encode_reply(req.txid, blk::Status::Ok, &body));
@@ -16109,13 +16112,21 @@ impl FakeDisk {
 const FAKE_DATA: u32 = rt::blk::DATA_BYTES;
 
 impl FakeRing {
-    fn map(vmo: u64, sq_event: u64, cq_event: u64, data_bytes: u32) -> Option<FakeRing> {
-        let me = sys::process_self().a1 as u64;
+    /// The ring's VMO made as `blkd` makes it, mapped here: the ring, and the handle the client gets.
+    fn make(sq_event: u64, cq_event: u64, data_bytes: u32) -> Option<(FakeRing, u64)> {
         let bytes = blk::ring::DATA_OFFSET + data_bytes as usize;
+        let v = sys::vmo_create((bytes / 4096) as u64);
+        if v.status != 0 || data_bytes != FAKE_DATA {
+            return None;
+        }
+        let vmo = v.a1 as u64;
+        let me = sys::process_self().a1 as u64;
         let r = sys::process_map_anywhere(me, vmo, 0, bytes as u64, PF_R | PF_W);
-        sys::handle_close(vmo);
         sys::handle_close(me);
-        if r.status != 0 || data_bytes != FAKE_DATA {
+        let rights = Rights::READ.0 | Rights::WRITE.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0;
+        let theirs = sys::handle_duplicate(vmo, rights);
+        sys::handle_close(vmo);
+        if r.status != 0 || theirs.status != 0 {
             return None;
         }
         let va = r.a1 as u64;
@@ -16126,18 +16137,24 @@ impl FakeRing {
                 Mapping::new(va as usize + blk::ring::CQ_OFFSET, blk::ring::CQ_OFFSET),
             )
         };
-        let sq = rt::ring::Consumer::attach(sq, rt::blk::sq_shape()?).ok()?;
+        let (sq_shape, cq_shape) = (rt::blk::sq_shape()?, rt::blk::cq_shape()?);
+        sq_shape.create(&sq).ok()?;
+        cq_shape.create(&cq).ok()?;
+        let sq = rt::ring::Consumer::attach(sq, sq_shape).ok()?;
         let cq_words = cq;
-        let cq = rt::ring::Producer::attach(cq, rt::blk::cq_shape()?).ok()?;
+        let cq = rt::ring::Producer::attach(cq, cq_shape).ok()?;
         let _ = sq.announce();
-        Some(FakeRing {
-            cq_words,
-            sq,
-            cq,
-            sq_event,
-            cq_event,
-            va,
-        })
+        Some((
+            FakeRing {
+                cq_words,
+                sq,
+                cq,
+                sq_event,
+                cq_event,
+                va,
+            },
+            theirs.a1 as u64,
+        ))
     }
 }
 
@@ -31770,40 +31787,10 @@ fn blk_ring_round_trip(ch: u64) -> Outcome {
     blk_ring_by_hand(ch)
 }
 
-/// The submissions `rt::blk` does not make (it writes and flushes by calls): a write, a flush and a read past the disk, put on a
-/// ring by hand, and the written block read back by the channel.
-fn blk_ring_by_hand(ch: u64) -> Outcome {
-    let bytes = blk::ring::DATA_OFFSET + fsfmt::BLOCK;
-    let v = vmo((bytes / 4096) as u64)?;
-    let va = map_anywhere(me()?, v, bytes as u64, PF_R | PF_W, "a ring by hand")?;
-    // SAFETY: the mapping made just above, read-write, unmapped at the end of this function after the last use.
-    let (sq_map, cq_map) = unsafe {
-        (
-            Mapping::new(va as usize, blk::ring::CQ_OFFSET),
-            Mapping::new(va as usize + blk::ring::CQ_OFFSET, blk::ring::CQ_OFFSET),
-        )
-    };
-    let sq_shape = rt::blk::sq_shape().ok_or_else(|| msg_at(line!()))?;
-    let cq_shape = rt::blk::cq_shape().ok_or_else(|| msg_at(line!()))?;
-    ensure!(sq_shape.create(&sq_map).is_ok(), "the submission ring");
-    ensure!(cq_shape.create(&cq_map).is_ok(), "the completion ring");
-    let (sq_event, cq_event) = (event()?, event()?);
-    let event_rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
-    let vmo_rights = Rights::TRANSFER.0
-        | Rights::READ.0
-        | Rights::WRITE.0
-        | Rights::INSPECT.0
-        | VmoRights::MAP.bits();
-    let mut hs = [0u64; blk::ATTACH_HANDLES];
-    for (h, (of, rights)) in hs.iter_mut().zip([
-        (v, vmo_rights),
-        (sq_event, event_rights),
-        (cq_event, event_rights),
-    ]) {
-        *h = ok(sys::handle_duplicate(of, rights), "a handle for the driver")?.a1 as u64;
-    }
+/// Send an attach with `hs` on `ch` and read the answer: its status, and the handle that came with it (0: none).
+fn blk_attach_by_hand(ch: u64, txid: u32, hs: &[u64]) -> Result<(blk::Status, u64), Detail> {
     let req = blk::Request {
-        txid: 20,
+        txid,
         op: blk::Op::Attach {
             data_bytes: fsfmt::BLOCK as u32,
         },
@@ -31823,13 +31810,66 @@ fn blk_ring_by_hand(ch: u64) -> Outcome {
     let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000);
     ensure_eq!(st(w), Some(S::Ok), "the driver answers the attach");
     let mut rb = [0u8; 64];
-    let r = sys::channel_read(ch, rb.as_mut_ptr(), rb.len(), core::ptr::null_mut(), 0);
+    let mut got = [0u64; 1];
+    let r = sys::channel_read(ch, rb.as_mut_ptr(), rb.len(), got.as_mut_ptr(), 1);
     ensure_eq!(st(r), Some(S::Ok), "read the answer");
+    let (t, status, _) = blk::decode_reply(&rb[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(t, txid, "the answer to this attach");
+    Ok((status, if r.a2 == 1 { got[0] } else { 0 }))
+}
+
+/// The submissions `rt::blk` does not make (it writes and flushes by calls): a write, a flush and a read past the disk, put on a
+/// ring by hand, and the written block read back by the channel. The ring's VMO is the driver's (OD383): a client cannot give one, and the handle
+/// it gets cannot take a page from under the driver.
+fn blk_ring_by_hand(ch: u64) -> Outcome {
+    let bytes = blk::ring::DATA_OFFSET + fsfmt::BLOCK;
+    let (sq_event, cq_event) = (event()?, event()?);
+    let event_rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
+    let dup = |of, rights| -> Result<u64, Detail> {
+        Ok(ok(sys::handle_duplicate(of, rights), "a handle for the driver")?.a1 as u64)
+    };
+    // an attach that brings a VMO of the client's own is refused
+    let mine = vmo((bytes / 4096) as u64)?;
+    let hs = [
+        dup(mine, Rights::VMO.0)?,
+        dup(sq_event, event_rights)?,
+        dup(cq_event, event_rights)?,
+    ];
     ensure_eq!(
-        blk::decode_reply(&rb[..r.a1]).map(|(t, s, _)| (t, s)),
-        Some((20, blk::Status::Ok)),
-        "the ring is taken"
+        blk_attach_by_hand(ch, 19, &hs)?,
+        (blk::Status::BadRequest, 0),
+        "a client's VMO is not taken"
     );
+    sys::handle_close(mine);
+    let hs = [dup(sq_event, event_rights)?, dup(cq_event, event_rights)?];
+    let (status, v) = blk_attach_by_hand(ch, 20, &hs)?;
+    ensure_eq!(status, blk::Status::Ok, "the ring is made");
+    ensure!(v != 0, "with its VMO");
+    let rights = rt::sys::handle_basic(v)
+        .map_err(|x| detail_of("HANDLE_BASIC", x))?
+        .rights;
+    let want = Rights::READ.0 | Rights::WRITE.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0;
+    ensure_eq!(rights as u32, want, "read, write, map and pass on: no more");
+    for (what, r) in [
+        ("decommit", sys::vmo_decommit(v, 0, 4096)),
+        ("cut", sys::vmo_set_size(v, 4096)),
+        (
+            "snapshot (its pages would be copied under the driver)",
+            sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+        ),
+    ] {
+        ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
+    }
+    let va = map_anywhere(me()?, v, bytes as u64, PF_R | PF_W, "the driver's ring")?;
+    // SAFETY: the mapping made just above, read-write, unmapped at the end of this function after the last use.
+    let (sq_map, cq_map) = unsafe {
+        (
+            Mapping::new(va as usize, blk::ring::CQ_OFFSET),
+            Mapping::new(va as usize + blk::ring::CQ_OFFSET, blk::ring::CQ_OFFSET),
+        )
+    };
+    let sq_shape = rt::blk::sq_shape().ok_or_else(|| msg_at(line!()))?;
+    let cq_shape = rt::blk::cq_shape().ok_or_else(|| msg_at(line!()))?;
     let mut sq = Producer::attach(sq_map, sq_shape).map_err(|_| msg_at(line!()))?;
     let mut cq = Consumer::attach(cq_map, cq_shape).map_err(|_| msg_at(line!()))?;
     let bell = rt::ring::EventBell::ringer(sq_event);
@@ -31892,6 +31932,13 @@ fn blk_ring_by_hand(ch: u64) -> Outcome {
         sys::handle_close(h);
     }
     ensure_eq!(st(sys::process_unmap(me()?, va)), Some(S::Ok), "unmap");
+    // a connection is given so many rings and no more (a client that kept them all would hold the driver's memory): three so far
+    let mut attached = 3;
+    while rt::blk::BlkDevice::open(ch).is_some() {
+        attached += 1;
+        ensure!(attached <= blk::MAX_ATTACHES, "the attaches are bounded");
+    }
+    ensure_eq!(attached, blk::MAX_ATTACHES, "and that many are given");
     Ok(())
 }
 
@@ -36776,6 +36823,218 @@ fn an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo() -> Outcome {
     ensure_eq!(again.size(), Ok(0), "a new file under the name");
     again.close();
     sys::handle_close(v);
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// SIO4 (OD383), the authority of a file's data handles: what an open may do is what its handle may do. A read-only open's handle has no WRITE and a
+/// write-only open's no READ; neither has MAP, RESIZE or COMMIT; the state page's cannot write it; and no duplicate widens one.
+fn a_read_only_open_cannot_write() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdro")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(2 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let rights_of = |h| -> Result<u32, Detail> {
+        Ok(rt::sys::handle_basic(h)
+            .map_err(|x| detail_of("HANDLE_BASIC", x))?
+            .rights as u32)
+    };
+    let pass = Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+    let mut ro = root
+        .open(b"f", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let v = ro.data_vmo(0).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        rights_of(v)?,
+        pass | Rights::READ.0,
+        "a read-only open's data"
+    );
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, b"x".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "vmo_write through it"
+    );
+    ensure_eq!(
+        st(sys::handle_duplicate(
+            v,
+            pass | Rights::READ.0 | Rights::WRITE.0
+        )),
+        Some(S::AccessDenied),
+        "no duplicate widens it"
+    );
+    ensure_eq!(
+        code(ro.write(0, b"x")),
+        Some(S::AccessDenied.code()),
+        "nor does the protocol"
+    );
+    let mut wo = root
+        .open(b"f", 0, prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let w = wo.data_vmo(0).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        rights_of(w)?,
+        pass | Rights::WRITE.0,
+        "a write-only open's data"
+    );
+    let mut byte = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(w, 0, byte.as_mut_ptr(), 1)),
+        Some(S::AccessDenied),
+        "vmo_read through it"
+    );
+    for (what, r) in [
+        ("COMMIT", sys::vmo_commit(w, 0, 4096)),
+        ("RESIZE: no decommit", sys::vmo_decommit(w, 0, 4096)),
+        ("RESIZE: no cut", sys::vmo_set_size(w, 4096)),
+        (
+            "MAP",
+            sys::process_map_anywhere(me()?, w, 0, 4096, PF_R | PF_W),
+        ),
+    ] {
+        ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
+    }
+    let page = ro.data_vmo(1).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        rights_of(page)?,
+        Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+        "the state page"
+    );
+    ensure_eq!(
+        st(sys::process_map_anywhere(me()?, page, 0, 4096, PF_R | PF_W)),
+        Some(S::AccessDenied),
+        "it is not mapped writable"
+    );
+    let mut dir = root.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    ensure!(dir.data_vmo(0).is_err(), "a directory has no data");
+    for h in [v, w, page] {
+        sys::handle_close(h);
+    }
+    for c in [f, ro, wo, dir] {
+        c.close();
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// SIO4 (OD383): through `rt::direct` (which is what the C library reads and writes with), a read of 4 KiB of a cached file is one system call and
+/// no message; a write inside the size is seen by the protocol's `read` and one past it is left to the protocol; a cut and a growth by another
+/// connection are seen at once; and when the last connection that holds a file's data closes, `fsd` lets the VMO go.
+fn a_cached_read_of_a_file_is_one_system_call() -> Outcome {
+    /// The entries of system call `number` so far, the whole machine's (`debug_stat` 353; `u64::MAX`: the census is off).
+    fn entries(number: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 353, number, 0, 0, 0],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    const READS: u64 = 64;
+    let Some(mut rig) = DiskRig::start("fsdone")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut data = fsd_pattern(4 * 4096 + 100);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let mut a = root
+        .open(b"f", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let direct = rt::direct::Direct::attach(&mut a).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(direct.state().size(), data.len() as u64, "the size it says");
+    let read = |d: &rt::direct::Direct, off: u64, out: &mut [u8]| -> Result<usize, Detail> {
+        match d.read(off, out) {
+            Ok(Some(n)) => Ok(n),
+            _ => Err(msg_at(line!())),
+        }
+    };
+    let mut all = alloc::vec![0u8; data.len()];
+    let mut done = 0;
+    while done < all.len() {
+        let n = read(&direct, done as u64, &mut all[done..])?;
+        ensure!(n > 0, "the file ends early");
+        done += n;
+    }
+    ensure!(all == data, "the file's bytes");
+    let mut page = [0u8; 4096];
+    let (vmo_read, call) = (rt::abi::syscall::VMO_READ, rt::abi::syscall::CHANNEL_CALL);
+    if entries(vmo_read) != u64::MAX {
+        let before = (entries(vmo_read), entries(call));
+        for i in 0..READS {
+            ensure_eq!(
+                read(&direct, (i % 4) * 4096, &mut page)?,
+                4096,
+                "a page of the cached file"
+            );
+        }
+        let rose = (entries(vmo_read) - before.0, entries(call) - before.1);
+        ensure_eq!(rose, (READS, 0), "vmo_read and channel_call entries");
+    }
+    // a write inside the size, and one that is not
+    ensure_eq!(direct.write(5000, &[0xab; 300]).ok(), Some(300), "inside");
+    data[5000..5300].fill(0xab);
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "the protocol's read sees it"
+    );
+    ensure_eq!(
+        direct.write(data.len() as u64 - 2, b"past").ok(),
+        Some(0),
+        "past the size is the protocol's"
+    );
+    // another connection cuts it and grows it
+    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        (direct.state().size(), direct.state().cuts()),
+        (100, 1),
+        "the cut is said"
+    );
+    ensure_eq!(read(&direct, 4096, &mut page)?, 0, "past the new end");
+    ensure_eq!(read(&direct, 0, &mut page)?, 100, "across it");
+    f.set_size(8192).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(read(&direct, 100, &mut page)?, 4096, "grown");
+    ensure!(page.iter().all(|&b| b == 0), "zeros where it was cut");
+    let at = f.append(b"tail").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(at, (4, 8192), "an append, at the end");
+    ensure_eq!(direct.state().size(), 8196, "and it is said");
+    // the last holder goes: the VMO is let go, whoever kept a handle holding a page of nothing
+    let kept = ok(
+        sys::handle_duplicate(direct.handle(), Rights::SAME.0),
+        "keep a handle",
+    )?
+    .a1 as u64;
+    drop(direct);
+    ensure_eq!(
+        sys::vmo_size(kept).a1,
+        3 * 4096,
+        "held while the connection is"
+    );
+    a.close();
+    let until = sys::clock_get() + 3000;
+    while sys::vmo_size(kept).a1 != 4096 {
+        ensure!(sys::clock_get() < until, "the VMO was not let go");
+        nap(1)?;
+    }
+    ensure_eq!(
+        f.read(8192, 16).map_err(|e| msg_e(e, line!()))?,
+        b"tail",
+        "the file's bytes stay"
+    );
+    sys::handle_close(kept);
+    f.close();
     root.close();
     rig.fsd_gone(p, fj)?;
     rig.finish()
@@ -55729,6 +55988,14 @@ pub fn app_main() -> i32 {
         (
             "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo",
             an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo,
+        ),
+        (
+            "a_read_only_open_cannot_write",
+            a_read_only_open_cannot_write,
+        ),
+        (
+            "a_cached_read_of_a_file_is_one_system_call",
+            a_cached_read_of_a_file_is_one_system_call,
         ),
         (
             "fsd_cache_stays_within_its_limit",

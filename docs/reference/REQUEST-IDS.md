@@ -88,6 +88,8 @@ sectors, on a channel with one client) is idempotent.
 | `file::SYMLINK` | id | The second one is `EXISTS`. |
 | `file::READLINK` | read-only | Reads a target. |
 | `file::SYNC` | idempotent | Makes what is written durable; doing it again makes the same (or more) durable, and nothing visible changes. At `fsd` it first writes the dirty pages of every file's mapped VMO back to the file (T317: the stores of shared writable mappings; the C library's `msync(MS_SYNC)` sends it on a connection the mapping keeps), then commits; writing a page back twice writes the same bytes. |
+| `file::DATA_VMO` | read-only | Hands out a handle to the file's data or its state page. At `fsd` the first one on a connection counts it as a holder of the file's data (SIO4); a second one on the same connection counts nothing, so doing it again changes nothing. |
+| `file::APPEND` | id | Writes at the file's end as it is then: a second one would append the bytes twice. |
 
 ## The network protocol (S8, NET-SPEC section 7): netd
 

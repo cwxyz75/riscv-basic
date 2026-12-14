@@ -870,6 +870,11 @@ def main():
     # the descriptor table under threads (LSC2): a thread inside a read blocks nothing of another's, descriptors share a description, the table grows; the host's transcript
     ft = [l.encode() for l in posix_tests.fdthreads_c_expected()]
     step(b"ctest fdthreads\n", [b"$ ctest fdthreads"] + ft, "the fd table under threads: open, stat, dup and close while another thread is inside a read; 2000 descriptors; writers on one description")
+    # a file's data as two processes see it (SIO4): on the disk volume a read and a write inside the size are calls on the file's pages (no message); in
+    # /tmp they are the protocol's. The host's transcript (`files.expected`) both times.
+    fl = [l.encode() for l in posix_tests.files_c_expected()]
+    for where in ("/mnt/store", "/tmp"):
+        step(f"ctest files {where}\n".encode(), [f"$ ctest files {where}".encode()] + fl, f"two processes and one file in {where}: writes seen at once, appends whole, truncation, mtime, open modes")
     # who has a read-write lock next (LSC3): writers are preferred unless the attribute says readers; a Linux host's transcript (`rwlock.expected`)
     rw = [l.encode() for l in posix_tests.rwlock_c_expected()]
     step(b"ctest rwlock\n", [b"$ ctest rwlock"] + rw, "read-write locks: writer preference, reader preference, the wakes of an unlock and of a writer that gives up")

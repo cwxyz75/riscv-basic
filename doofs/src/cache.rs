@@ -314,6 +314,24 @@ impl Cache {
         Ok(())
     }
 
+    /// Forget `node`'s VMO: its pages are dropped and it is cut to one page (somebody who kept a handle keeps nothing). The caller has written the
+    /// dirty pages back, and closes its handle after. Nothing for a file with no VMO.
+    pub fn close<P: Pages>(&mut self, p: &mut P, node: NodeId) {
+        let Some(e) = self.files.remove(&node) else {
+            return;
+        };
+        self.writable.remove(&node);
+        // (refused under a private child: the pages are then dropped one by one below, and the VMO keeps its length)
+        let cut = e.vmo_pages > 1 && p.resize(node, 1).is_ok();
+        for (page, stamp) in e.held {
+            if !cut || page == 0 {
+                let _ = p.decommit(node, page, 1);
+            }
+            self.lru.remove(&stamp);
+            self.resident -= 1;
+        }
+    }
+
     /// After the file system changed the bytes `[from, to)` of `node` (a write, a truncate, a growth: `from` is the old end of the file when the
     /// file grew, so that the page that held the old tail, zero past it, is supplied again) and left the file `new_len` long: size the VMO to the
     /// file, drop the pages the range touches so the next touch asks and is served the new bytes, and note how many pages the file has. A page the

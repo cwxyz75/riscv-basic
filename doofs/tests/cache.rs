@@ -1394,3 +1394,47 @@ fn a_failed_invalidation_is_reported_and_leaves_the_page_listed() {
     assert_eq!(c.write(&mut k, &mut f, id, 1, b"y"), Ok(1));
     assert_eq!(c.held(id), Vec::<u64>::new());
 }
+
+/// SIO4: a file nobody holds any more is let go: its pages are dropped, its VMO is cut to a page, its place in the file limit is free.
+#[test]
+fn closing_a_file_drops_its_pages_and_frees_its_place() {
+    let (mut fs, id, _) = setup(3 * PAGE as usize);
+    let (mut k, mut c) = (Kernel::default(), Cache::new(64, 1));
+    c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
+    for page in 0..3 {
+        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+    }
+    c.set_writable(id);
+    assert_eq!(c.resident(), 3);
+    c.close(&mut k, id);
+    assert_eq!((c.resident(), c.files()), (0, 0));
+    assert!(!c.has(id) && !c.is_writable(id));
+    assert_eq!(k.vmos[&id].pages, 1);
+    assert!(
+        k.vmos[&id].data.is_empty(),
+        "somebody who kept a handle keeps nothing"
+    );
+    assert_eq!(
+        c.open(&mut k, id, 3 * PAGE, QUOTA),
+        Ok(()),
+        "the place is free"
+    );
+    c.close(&mut k, id);
+    c.close(&mut k, id);
+}
+
+/// SIO4: a child of the VMO stops the cut; the pages go all the same.
+#[test]
+fn closing_a_file_with_a_child_drops_its_pages_one_by_one() {
+    let (mut fs, id, _) = setup(3 * PAGE as usize);
+    let (mut k, mut c) = (Kernel::default(), Cache::new(64, 4));
+    c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
+    for page in 0..3 {
+        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+    }
+    k.has_child = true;
+    c.close(&mut k, id);
+    assert_eq!(c.resident(), 0);
+    assert_eq!(k.vmos[&id].pages, 3);
+    assert!(k.vmos[&id].data.is_empty());
+}
