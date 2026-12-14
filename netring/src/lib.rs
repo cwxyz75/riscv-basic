@@ -4,6 +4,9 @@
 //! the tests), so the ring logic, the validation of everything read from shared memory and the ownership rules are
 //! host-tested, with loom and shuttle for the doorbell handshake. `no_std`, no `unsafe`.
 //!
+//! The indices and the waiting-flag protocol are `rt::ring`'s (`kcore::ring`, SIO1); what is netring's own is the
+//! layout of NET-SPEC 5.3 (two waiting flags, each over two rings), the entry, its validation and the slot states.
+//!
 //! **Nothing read from shared memory is trusted**: a slot number must be below [`SLOTS`], a length at most
 //! [`FRAME_MAX`] (and at least 14 for a received frame), and the slot must be in the state the reader's table says is
 //! legal for that ring; anything else is a [`Violation`], counted by the caller and answered by a restart (5.4).
@@ -70,17 +73,8 @@ pub mod stat {
     pub const COUNT: usize = 11;
 }
 
-/// Shared memory as the ring code sees it: aligned 32-bit words with acquire/release ordering, and byte access for
-/// entry payloads. Offsets are bytes from the start of the ring VMO.
-pub trait Mem {
-    /// An acquire load of the word at `off` (a multiple of 4).
-    fn load(&self, off: usize) -> u32;
-    /// A release store.
-    fn store(&self, off: usize, v: u32);
-    /// A full (sequentially consistent) fence: the doorbell handshake is a store-then-load pattern on both sides
-    /// (publish, then read the peer's waiting flag; set my waiting flag, then re-read the ring) and is lost without it.
-    fn fence(&self);
-}
+pub use kcore::ring::Mem;
+use kcore::ring::{self, Indices};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RingId {
@@ -97,14 +91,15 @@ impl RingId {
         RingId::TxReady,
         RingId::TxDone,
     ];
-    fn prod(self) -> usize {
-        ctl::INDICES + self as usize * 128
-    }
-    fn cons(self) -> usize {
-        self.prod() + 64
-    }
-    fn entries(self) -> usize {
-        RINGS_BASE + self as usize * CAPACITY * ENTRY_BYTES
+    fn indices(self) -> Indices {
+        let tail = ctl::INDICES + self as usize * 128;
+        Indices {
+            tail,
+            head: tail + 64,
+            records: RINGS_BASE + self as usize * CAPACITY * ENTRY_BYTES,
+            capacity: CAPACITY as u32,
+            words: ENTRY_BYTES / 4,
+        }
     }
 }
 
@@ -142,82 +137,57 @@ impl<'a, M: Mem> Ring<'a, M> {
 
     /// Entries waiting (producer less consumer), or `BadIndices` if the peer's index is nonsense.
     pub fn len(&self) -> Result<usize, Violation> {
-        let n = self
-            .mem
-            .load(self.id.prod())
-            .wrapping_sub(self.mem.load(self.id.cons()));
-        if n as usize > CAPACITY {
-            Err(Violation::BadIndices)
-        } else {
-            Ok(n as usize)
-        }
+        let ix = self.id.indices();
+        ix.used(self.mem.load(ix.tail), self.mem.load(ix.head))
+            .map(|n| n as usize)
+            .map_err(|_| Violation::BadIndices)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == Ok(0)
     }
 
-    /// Publish an entry (the producer). The entry words are written before the index (release).
+    /// Publish an entry (the producer).
     pub fn push(&self, e: Entry) -> Result<(), Violation> {
-        let prod = self.mem.load(self.id.prod());
-        if prod.wrapping_sub(self.mem.load(self.id.cons())) as usize >= CAPACITY {
-            return Err(Violation::RingOverflow);
+        let ix = self.id.indices();
+        match ix.put(
+            self.mem,
+            self.mem.load(ix.tail),
+            &[e.slot, u32::from(e.len)],
+        ) {
+            Ok(true) => Ok(()),
+            _ => Err(Violation::RingOverflow),
         }
-        let at = self.id.entries() + (prod as usize % CAPACITY) * ENTRY_BYTES;
-        self.mem.store(at, e.slot);
-        self.mem.store(at + 4, u32::from(e.len));
-        self.mem.store(self.id.prod(), prod.wrapping_add(1));
-        Ok(())
     }
 
     /// Take the next entry (the consumer), without validating it: the caller does (`validate`).
     pub fn pop(&self) -> Result<Option<Entry>, Violation> {
-        let cons = self.mem.load(self.id.cons());
-        let n = self.mem.load(self.id.prod()).wrapping_sub(cons);
-        if n == 0 {
-            return Ok(None);
+        let ix = self.id.indices();
+        let mut w = [0u32; 2];
+        match ix.take(self.mem, self.mem.load(ix.head), &mut w) {
+            Ok(true) => Ok(Some(Entry {
+                slot: w[0],
+                len: w[1].min(u32::from(u16::MAX)) as u16,
+            })),
+            Ok(false) => Ok(None),
+            Err(_) => Err(Violation::BadIndices),
         }
-        if n as usize > CAPACITY {
-            return Err(Violation::BadIndices);
-        }
-        let at = self.id.entries() + (cons as usize % CAPACITY) * ENTRY_BYTES;
-        let slot = self.mem.load(at);
-        let len = self.mem.load(at + 4);
-        self.mem.store(self.id.cons(), cons.wrapping_add(1));
-        Ok(Some(Entry {
-            slot,
-            len: len.min(u32::from(u16::MAX)) as u16,
-        }))
     }
 
     /// Reset both indices to zero (attach: the rings start empty). Only legal when the peer is not running.
     pub fn reset(&self) {
-        self.mem.store(self.id.prod(), 0);
-        self.mem.store(self.id.cons(), 0);
+        let ix = self.id.indices();
+        self.mem.store(ix.tail, 0);
+        self.mem.store(ix.head, 0);
     }
 }
 
 /// The producer's half of the doorbell (5.5), **after** `Ring::push`: must the consumer be signalled? Only if the ring
-/// consumer's waiting flag (at `waiting_off`) is set (whatever the ring held before). The fence orders the publish
-/// before the flag read; with the consumer's fence in [`announce_waiting`] one of the two sees the other.
-pub fn must_signal<M: Mem>(mem: &M, waiting_off: usize, _was_empty: bool) -> bool {
-    // (an earlier draft also required the ring to have been empty before the publish; the shuttle model of the review of S8
-    // showed that rule loses a wakeup when the ring already holds an entry the consumer has not seen)
-    mem.fence();
-    mem.load(waiting_off) == 1
-}
-
-/// The consumer's half (5.5), after draining: set the waiting flag, fence, and re-check the ring. True: the ring is
-/// not empty after all (the flag was cleared again; drain and repeat). False: it is safe to sleep.
-pub fn announce_waiting<M: Mem>(mem: &M, waiting_off: usize, ring: RingId) -> bool {
-    mem.store(waiting_off, 1);
-    mem.fence();
-    if Ring::new(mem, ring).is_empty() {
-        false
-    } else {
-        mem.store(waiting_off, 0);
-        true
-    }
+/// consumer's waiting flag (at `waiting_off`) is set, whatever the ring held before (an earlier rule, "and only if the
+/// ring was empty", loses a wakeup when it holds an entry the consumer has not seen). The doorbell is an event, which
+/// latches, and the flag is the consumer's to clear.
+pub fn must_signal<M: Mem>(mem: &M, waiting_off: usize) -> bool {
+    ring::rung(mem, waiting_off)
 }
 
 /// Validate an entry read from `ring` (5.4): the slot in range, the length plausible.

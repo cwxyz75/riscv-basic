@@ -33933,6 +33933,165 @@ static SUM: AtomicU64 = AtomicU64::new(0);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 const ITEMS: u64 = 2500;
 
+// ---- rt::ring (SIO1): the VMO mapping and the two doorbells, which only the machine shows (the protocol is kcore::ring's host tests) ----
+
+use rt::ring::{self, Bell, Consumer, FutexBell, Mapping, PortBell, Producer, Shape};
+
+const RING_RECORDS: u32 = 3000;
+static RING_MAP: AtomicU64 = AtomicU64::new(0);
+static RING_BYTES: AtomicU64 = AtomicU64::new(0);
+static RING_DATA_PORT: AtomicU64 = AtomicU64::new(0);
+static RING_ROOM_PORT: AtomicU64 = AtomicU64::new(0);
+static RING_FAILED: AtomicU32 = AtomicU32::new(0);
+
+fn ring_shape(kind: ring::Kind) -> Shape {
+    // (four records: the producers wait for room most of the time)
+    match Shape::new(kind, 4, 2) {
+        Some(s) => s,
+        None => unreachable!(),
+    }
+}
+
+fn ring_mapping() -> Mapping {
+    // SAFETY: the test mapped the ring's VMO there, read-write, and unmaps it after the threads have ended.
+    unsafe {
+        Mapping::new(
+            RING_MAP.load(Ordering::SeqCst) as usize,
+            RING_BYTES.load(Ordering::SeqCst) as usize,
+        )
+    }
+}
+
+fn ring_send_all<B: Bell>(kind: ring::Kind, id: u32, n: u32, bell: &B) {
+    let until = sys::clock_ns() + SLOW_MS * 1_000_000;
+    let sent = Producer::attach(ring_mapping(), ring_shape(kind))
+        .ok()
+        .is_some_and(|mut p| (0..n).all(|i| p.send(&[id, i], bell, until).is_ok()));
+    if !sent {
+        RING_FAILED.store(1, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn ring_futex_spsc(_: usize) -> ! {
+    ring_send_all(
+        ring::Kind::Spsc,
+        0,
+        RING_RECORDS,
+        &FutexBell(ring_mapping()),
+    );
+    sys::thread_exit(0)
+}
+
+extern "C" fn ring_futex_mpsc(id: usize) -> ! {
+    let bell = FutexBell(ring_mapping());
+    ring_send_all(ring::Kind::Mpsc, id as u32, RING_RECORDS / 2, &bell);
+    sys::thread_exit(0)
+}
+
+extern "C" fn ring_port_producer(_: usize) -> ! {
+    let bell = PortBell {
+        peer: RING_DATA_PORT.load(Ordering::SeqCst),
+        key: 1,
+        own: RING_ROOM_PORT.load(Ordering::SeqCst),
+    };
+    ring_send_all(ring::Kind::Spsc, 0, RING_RECORDS, &bell);
+    sys::thread_exit(0)
+}
+
+/// Take what `producers` send (`RING_RECORDS` records in all), each producer's in order.
+fn ring_take_all<B: Bell<Error = S>>(
+    c: &mut Consumer<Mapping>,
+    bell: &B,
+    producers: u32,
+) -> Outcome {
+    let until = sys::clock_ns() + SLOW_MS * 1_000_000;
+    let mut next = [0u32; 2];
+    for _ in 0..RING_RECORDS {
+        let mut r = [0u32; 2];
+        ensure!(
+            c.recv(&mut r, bell, until).is_ok(),
+            "a record did not come: a lost doorbell"
+        );
+        ensure!(r[0] < producers, "a record nobody sent");
+        ensure_eq!(r[1], next[r[0] as usize], "lost, doubled or out of order");
+        next[r[0] as usize] += 1;
+    }
+    Ok(())
+}
+
+/// A ring in one VMO mapped twice (the consumer's mapping and the producers' are different addresses, so the futex is the VMO's): through a
+/// ring of four records with a producer thread and futex doorbells, with two producers, and with port packets as the doorbells; and an empty
+/// ring's receive ends at its deadline.
+fn rt_ring_carries_records_over_futex_and_port_doorbells() -> Outcome {
+    let bytes = 4096u64;
+    let vmo = ok(sys::vmo_create(1), "vmo")?.a1 as u64;
+    let mine = map_anywhere(me()?, vmo, bytes, PF_R | PF_W, "ring, consumer")?;
+    let theirs = map_anywhere(me()?, vmo, bytes, PF_R | PF_W, "ring, producers")?;
+    RING_MAP.store(theirs, Ordering::SeqCst);
+    RING_BYTES.store(bytes, Ordering::SeqCst);
+    RING_FAILED.store(0, Ordering::SeqCst);
+    // SAFETY: mapped just above, read-write, until the end of the test.
+    let map = unsafe { Mapping::new(mine as usize, bytes as usize) };
+    let data = ok(sys::port_create(), "port")?.a1 as u64;
+    let room = ok(sys::port_create(), "port")?.a1 as u64;
+    RING_DATA_PORT.store(data, Ordering::SeqCst);
+    RING_ROOM_PORT.store(room, Ordering::SeqCst);
+    let futex = FutexBell(map);
+    let port = PortBell {
+        peer: room,
+        key: 2,
+        own: data,
+    };
+
+    type Body = extern "C" fn(usize) -> !;
+    let run = |kind, bodies: &[Body], ports: bool| -> Outcome {
+        let shape = ring_shape(kind);
+        ensure!(shape.create(&map).is_ok(), "create");
+        let Ok(mut c) = Consumer::attach(map, shape) else {
+            ensure!(false, "attach");
+            return Ok(());
+        };
+        let mut threads = [0u64; 2];
+        for (i, &body) in bodies.iter().enumerate() {
+            threads[i] = new_thread(body, i)?;
+        }
+        if ports {
+            ring_take_all(&mut c, &port, bodies.len() as u32)?;
+        } else {
+            ring_take_all(&mut c, &futex, bodies.len() as u32)?;
+        }
+        for &t in &threads[..bodies.len()] {
+            wait_signal(t, sig::TERMINATED, SLOW_MS, "a ring producer ended")?;
+            sys::handle_close(t);
+        }
+        ensure_eq!(RING_FAILED.load(Ordering::SeqCst), 0, "a send failed");
+        ensure!(c.is_empty(), "records left over");
+        let mut r = [0u32; 2];
+        let soon = sys::clock_ns() + 20_000_000;
+        let got = if ports {
+            c.recv(&mut r, &port, soon)
+        } else {
+            c.recv(&mut r, &futex, soon)
+        };
+        ensure!(
+            got == Err(ring::Error::TimedOut),
+            "an empty ring's receive ends at its deadline"
+        );
+        ensure!(sys::clock_ns() >= soon, "and not before it");
+        Ok(())
+    };
+    run(ring::Kind::Spsc, &[ring_futex_spsc], false)?;
+    run(ring::Kind::Mpsc, &[ring_futex_mpsc, ring_futex_mpsc], false)?;
+    run(ring::Kind::Spsc, &[ring_port_producer], true)?;
+    sys::handle_close(data);
+    sys::handle_close(room);
+    for va in [mine, theirs] {
+        ensure_eq!(st(sys::process_unmap(me()?, va)), Some(S::Ok), "unmap");
+    }
+    sys::handle_close(vmo);
+    Ok(())
+}
+
 extern "C" fn consumer(_: usize) -> ! {
     let deadline = sys::clock_get() + 60_000;
     loop {
@@ -53345,6 +53504,10 @@ pub fn app_main() -> i32 {
         ("kill_a_futex_waiter", kill_a_futex_waiter),
         ("mutex_excludes_across_harts", mutex_excludes_across_harts),
         ("condvar_producer_consumer", condvar_producer_consumer),
+        (
+            "rt_ring_carries_records_over_futex_and_port_doorbells",
+            rt_ring_carries_records_over_futex_and_port_doorbells,
+        ),
         ("once_and_semaphore", once_and_semaphore),
         (
             "basic_golden_corpus_on_the_target",

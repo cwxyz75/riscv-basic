@@ -259,6 +259,11 @@ os-models-loom-core:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-publish-first was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-publish-first --test hview_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-no-fence was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-no-fence --test hview_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p netring --release --test doorbell_concurrency --target-dir target/loom
+	# SIO1: `rt::ring`'s doorbells under loom (no lost doorbell, no record lost or doubled, backpressure), and its two negative controls (the flag read before
+	# the publish; a sleeper that does not look again)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ring_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (loom)' cargo test -p kcore --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (loom)' cargo test -p kcore --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	# JBO1: a job's direct count and its object's structure reference (creations racing ends and the last closes), and its negative control (the 0 -> 1 step that looks, adds, and retains after)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test job_head_concurrency --target-dir target/loom
@@ -547,6 +552,11 @@ os-models-shuttle-runs:
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ttab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency (shuttle)' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency --target-dir target/shuttle
+	# SIO1: `rt::ring`'s doorbells under shuttle (no lost doorbell, no record lost or doubled, backpressure), and its two negative controls (the flag read before
+	# the publish; a sleeper that does not look again)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ring_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
 	# JBO1: the job heads' direct count under shuttle, and its negative control
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_head_concurrency --target-dir target/shuttle

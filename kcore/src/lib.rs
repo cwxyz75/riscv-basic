@@ -96,6 +96,7 @@ pub mod procstate;
 pub mod quiesce;
 pub mod ranon;
 pub mod reclaim;
+pub mod ring;
 pub mod runcache;
 pub mod sched;
 pub mod sched2;

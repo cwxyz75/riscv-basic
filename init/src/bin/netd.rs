@@ -34,6 +34,7 @@ use proto::net::{self as pn, Class, EpRequest, Request};
 use proto::startup::Role;
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
+use rt::ring;
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -210,7 +211,6 @@ struct TxDev<'a> {
     free: &'a mut Vec<u32>,
     view: &'a mut Pool,
     published: bool,
-    was_empty: bool,
 }
 
 impl Device for TxDev<'_> {
@@ -220,9 +220,6 @@ impl Device for TxDev<'_> {
             return false;
         };
         let ring = Ring::new(&self.shm, RingId::TxReady);
-        if self.was_empty && !self.published {
-            self.was_empty = ring.is_empty();
-        }
         let base = slot as usize * SLOT_SIZE;
         for i in 0..HDR_LEN {
             tx_write(base + i, 0); // the virtio-net header is all zero: no offloads were negotiated
@@ -374,7 +371,7 @@ impl Netd {
             self.more = moved;
             return;
         }
-        netring::Mem::store(&self.shm, ctl::NET_WAITING, 0);
+        ring::withdraw(&self.shm, ctl::NET_WAITING);
         self.refresh_accept_gates();
         let mut moved = false;
         let now = now_ns();
@@ -400,7 +397,6 @@ impl Netd {
         }
         // received frames, at most N per pass
         let mut returned = false;
-        let rx_free_was_empty = self.ring(RingId::RxFree).is_empty();
         for _ in 0..N_RX {
             let e = match self.ring(RingId::RxUsed).pop() {
                 Ok(Some(e)) => e,
@@ -453,14 +449,12 @@ impl Netd {
             moved = true;
         }
         // frames to send, at most M per pass
-        let was_empty = self.ring(RingId::TxReady).is_empty();
         let (published, ev) = {
             let mut dev = TxDev {
                 shm: self.shm,
                 free: &mut self.tx_free,
                 view: &mut self.tx,
                 published: false,
-                was_empty,
             };
             let (_, ev) = self.net.egress(&mut dev, now, M_TX);
             (dev.published, ev)
@@ -470,9 +464,7 @@ impl Netd {
         if published {
             moved = true;
         }
-        if (published && must_signal(&self.shm, ctl::DRV_WAITING, was_empty))
-            || (returned && must_signal(&self.shm, ctl::DRV_WAITING, rx_free_was_empty))
-        {
+        if (published || returned) && must_signal(&self.shm, ctl::DRV_WAITING) {
             if !self.fault_no_doorbell {
                 let _ = sys::event_signal(self.to_driver, 0, 1 << 24);
             }
@@ -482,10 +474,11 @@ impl Netd {
         }
         // announce, fence, re-check (5.5): only then may the runtime sleep
         let again = moved
-            || netring::announce_waiting(&self.shm, ctl::NET_WAITING, RingId::RxUsed)
-            || !self.ring(RingId::TxDone).is_empty();
-        if again && netring::Mem::load(&self.shm, ctl::NET_WAITING) == 1 {
-            netring::Mem::store(&self.shm, ctl::NET_WAITING, 0);
+            || !ring::announce(&self.shm, ctl::NET_WAITING, || {
+                self.ring(RingId::RxUsed).is_empty() && self.ring(RingId::TxDone).is_empty()
+            });
+        if again {
+            ring::withdraw(&self.shm, ctl::NET_WAITING);
         }
         self.more = again;
     }
@@ -1894,9 +1887,7 @@ pub fn app_main() -> i32 {
             30_000,
         ),
         net: Net::new([0; 6]),
-        shm: Shm {
-            base: RING_VA as usize,
-        },
+        shm: Shm::at(RING_VA as usize),
         to_driver,
         to_stack,
         ctl: Some(ctl_ch),

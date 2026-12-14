@@ -273,9 +273,7 @@ fn start_stack() -> Result<Option<Net>, Detail> {
     )?;
     sys::handle_close(parent);
     Ok(Some(Net {
-        shm: Shm {
-            base: RING_VA as usize,
-        },
+        shm: Shm::at(RING_VA as usize),
         ring,
         rx: hs[1],
         tx: hs[2],
