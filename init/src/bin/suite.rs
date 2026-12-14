@@ -37629,6 +37629,159 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     Ok(())
 }
 
+/// The fake `random` service's side of `devd`'s channel to it: the next request (its transaction id and how many bytes it asks).
+fn urandom_asked(random: u64) -> Result<(u32, usize), Detail> {
+    let w = sys::object_wait(random, signals::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(w.status, 0, "devd asks the random service");
+    let mut b = [0u8; 16];
+    let r = sys::channel_read(random, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "the request");
+    proto::random::decode_request(&b[..r.a1]).map_err(|_| msg_at(line!()))
+}
+
+fn urandom_answer(random: u64, asked: (u32, usize), byte: u8) -> Result<(), Detail> {
+    let m = proto::random::encode_reply(asked.0, proto::random::status::OK, &vec![byte; asked.1]);
+    let w = sys::channel_write(random, m.as_ptr(), m.len(), core::ptr::null(), 0);
+    ensure_eq!(w.status, 0, "the fake's answer");
+    Ok(())
+}
+
+/// Send a `READ` of `len` bytes on a file connection without waiting for its reply.
+fn file_read_send(ch: u64, txid: u32, len: usize) -> Result<(), Detail> {
+    let m = proto::file::Request {
+        txid,
+        op: pop::READ,
+        flags: 0,
+        rights: 0,
+        a: 0,
+        b: len as u64,
+        payload: &[],
+    }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    let w = sys::channel_write(ch, m.as_ptr(), m.len(), core::ptr::null(), 0);
+    ensure_eq!(w.status, 0, "the read is sent");
+    Ok(())
+}
+
+/// The reply to such a `READ`: its status and bytes.
+fn file_read_reply(ch: u64, txid: u32) -> Result<(i32, Vec<u8>), Detail> {
+    let w = sys::object_wait(ch, signals::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(w.status, 0, "a reply to the read");
+    let mut b = vec![0u8; proto::file::MAX_MESSAGE];
+    let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "the reply");
+    let reply = proto::file::decode_reply(&b[..r.a1]).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(reply.txid, txid, "the reply's own id");
+    Ok((reply.status, reply.payload.to_vec()))
+}
+
+fn no_reply_yet(ch: u64) -> bool {
+    sys::object_wait(ch, signals::READABLE, 0).status != 0
+}
+
+/// SIO2 (OD280 D7): `devd`'s reads of `urandom` are pipelined calls to the random service (here the suite's fake): two are
+/// outstanding at once, `devd` serves its other clients meanwhile, the answers arrive out of order and each reaches its own
+/// reader, and a service that dies fails what is outstanding.
+fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/devd")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (mine, theirs) = channel()?;
+    let (registry, devds_registry) = channel()?;
+    let s = Startup {
+        args: vec![b"devd".to_vec()],
+        roles: vec![(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
+        ..Startup::default()
+    };
+    let p = rt::spawn::spawn(
+        &image,
+        &s.encode().map_err(|_| msg_at(line!()))?,
+        &[theirs, devds_registry],
+    )
+    .map(track)
+    .map_err(|_| msg_at(line!()))?;
+    // the fake registry: `devd` opens `random`, and the endpoint it sends is the fake service's end
+    let random = {
+        let w = sys::object_wait(registry, signals::READABLE, sys::clock_get() + 5000);
+        ensure_eq!(w.status, 0, "devd opens random");
+        let mut b = [0u8; 256];
+        let mut h = [0u64; 1];
+        let r = sys::channel_read(registry, b.as_mut_ptr(), b.len(), h.as_mut_ptr(), 1);
+        ensure_eq!((r.status, r.a2), (0, 1), "the open and its endpoint");
+        let ok = proto::file::Reply {
+            txid: proto::file::peek_txid(&b[..r.a1]).ok_or_else(|| msg_at(line!()))?,
+            status: 0,
+            a: 1,
+            payload: &[],
+        }
+        .encode()
+        .map_err(|_| msg_at(line!()))?;
+        let w = sys::channel_write(registry, ok.as_ptr(), ok.len(), core::ptr::null(), 0);
+        ensure_eq!(w.status, 0, "the registry's answer");
+        h[0]
+    };
+    let mut root = Fs::new(mine);
+    let mut open = |name: &[u8]| root.open(name, 0, prt::READ).map_err(|e| msg_e(e, line!()));
+    let (a, b) = (open(b"urandom")?, open(b"urandom")?);
+    let mut zero = open(b"zero")?;
+    file_read_send(a.ch, 71, 8)?;
+    let first = urandom_asked(random)?;
+    file_read_send(b.ch, 72, 6000)?;
+    let second = urandom_asked(random)?;
+    ensure_eq!(
+        (first.1, second.1),
+        (8, 4096),
+        "a long read is asked for in pieces"
+    );
+    ensure!(first.0 != second.0, "each request has its own id");
+    ensure!(no_reply_yet(a.ch) && no_reply_yet(b.ch), "both wait");
+    ensure_eq!(zero.read(0, 100), Ok(vec![0u8; 100]), "served meanwhile");
+    // out of order: the second reader's two pieces first
+    urandom_answer(random, second, 0xbb)?;
+    let rest = urandom_asked(random)?;
+    ensure_eq!(rest.1, 6000 - 4096, "the rest of the long read");
+    urandom_answer(random, rest, 0xbc)?;
+    let (st, data) = file_read_reply(b.ch, 72)?;
+    ensure_eq!(st, 0, "the long read");
+    ensure!(
+        data.len() == 6000 && data[..4096] == [0xbb; 4096] && data[4096..] == [0xbc; 1904],
+        "the long read has its own bytes"
+    );
+    ensure!(no_reply_yet(a.ch), "the first still waits");
+    urandom_answer(random, first, 0xaa)?;
+    ensure_eq!(
+        file_read_reply(a.ch, 71)?,
+        (0, vec![0xaa; 8]),
+        "the short read has its own bytes"
+    );
+    // a connection is read again once its request is answered
+    file_read_send(a.ch, 73, 4)?;
+    let third = urandom_asked(random)?;
+    // the service dies with that one outstanding
+    sys::handle_close(random);
+    ensure_eq!(
+        file_read_reply(a.ch, 73)?.0,
+        pst::IO_ERROR,
+        "outstanding at the death"
+    );
+    ensure!(third.1 == 4, "the third request");
+    file_read_send(b.ch, 74, 4)?;
+    ensure_eq!(
+        file_read_reply(b.ch, 74)?.0,
+        pst::IO_ERROR,
+        "after the death"
+    );
+    ensure_eq!(zero.read(0, 3), Ok(vec![0u8; 3]), "devd goes on");
+    a.close();
+    b.close();
+    zero.close();
+    root.close();
+    wait_ended(p, 3000)?;
+    sys::handle_close(p);
+    Ok(())
+}
+
 /// `/dev` (USER-VIEW-SPEC section 8, UV2): `null` and `zero` are files that behave like their Unix namesakes, and nothing can
 /// be created in the directory.
 fn devd_serves_null_and_zero() -> Outcome {
@@ -54918,6 +55071,10 @@ pub fn app_main() -> i32 {
             volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes,
         ),
         ("devd_serves_null_and_zero", devd_serves_null_and_zero),
+        (
+            "devd_urandom_does_not_stall_its_other_clients",
+            devd_urandom_does_not_stall_its_other_clients,
+        ),
         (
             "symlinks_are_followed_by_the_client_not_the_server",
             symlinks_are_followed_by_the_client_not_the_server,

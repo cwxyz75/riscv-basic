@@ -36,6 +36,10 @@ pub trait Service {
     /// An event on something that is not a connection (a key the server bound itself on the port, for example
     /// a listener it watches). Keys the runtime hands out count up from 1; use keys with the top bit set.
     fn other_event(&mut self, _key: u64, _observed: u32) {}
+    /// A back-end channel watched with [`Core::watch_backend`] has something to take: a reply, or its end. The server takes what
+    /// its `pipeline::Backend` has until there is nothing, answers the connections that waited (`send`, then [`Core::resume`]),
+    /// and unwatches a back end that has died (its channel would be reported for ever).
+    fn backend(&mut self, _key: u64) {}
 
     /// The request key of `msg`, a request that arrived on connection `key`: the id the server remembers its outcome by (the
     /// transaction id) and whether it is a retry (OD189, `proto::retry`). A server returns `proto::<protocol>::request_key(msg)`
@@ -107,6 +111,10 @@ pub struct Core<C> {
     pending: Option<Pending>,
     /// Set by `run` around a request: `send` keeps its reply in `pending`.
     defer: bool,
+    /// The port keys of the back-end channels (`watch_backend`).
+    backends: BTreeSet<u64>,
+    /// Connections whose request waits on a back end (`park`): not watched, so not read.
+    parked: BTreeSet<u64>,
 }
 
 /// A reply not yet written: the connection, its channel, the bytes and the handle that goes with them.
@@ -153,6 +161,53 @@ impl<C> Core<C> {
             next_retry: 0,
             pending: None,
             defer: false,
+            backends: BTreeSet::new(),
+            parked: BTreeSet::new(),
+        }
+    }
+
+    /// Watch the back-end channel `ch` under `key` (top bit set, as every key that is not a connection's): its events go to
+    /// [`Service::backend`]. `false` if the port cannot watch it.
+    pub fn watch_backend(&mut self, ch: u64, key: u64) -> bool {
+        let mask = signals::READABLE | signals::PEER_CLOSED;
+        let ok = sys::port_bind(self.port, ch, mask, key).status() == Some(Status::Ok);
+        if ok {
+            self.backends.insert(key);
+        }
+        ok
+    }
+
+    pub fn unwatch_backend(&mut self, key: u64) {
+        if self.backends.remove(&key) {
+            sys::port_unbind(self.port, key);
+        }
+    }
+
+    /// The request just read from `key` waits on a back end: the connection is not read until [`Core::resume`], so its replies
+    /// keep their order, a client has one request waiting at a time, and every other connection is served meanwhile. A client
+    /// that leaves meanwhile is seen at the resume (or by the admission check of a full account).
+    pub fn park(&mut self, key: u64) {
+        if self.conns.get(key).is_some() && self.parked.insert(key) {
+            sys::port_unbind(self.port, key);
+        }
+    }
+
+    pub fn is_parked(&self, key: u64) -> bool {
+        self.parked.contains(&key)
+    }
+
+    /// The parked request of `key` has been answered (call it after the `send`): read the connection again. Nothing if the
+    /// connection has ended, or if the reply is held for room (its binding reads the connection again when it has gone).
+    pub fn resume(&mut self, key: u64) {
+        if !self.parked.remove(&key) || self.conns.is_held(key) {
+            return;
+        }
+        let Some(ch) = self.conns.get(key).map(|s| s.ch) else {
+            return;
+        };
+        if !self.bind(key, ch, Watch::Requests) {
+            // (a connection the port cannot watch cannot be served)
+            self.close_conn(key);
         }
     }
 
@@ -378,6 +433,7 @@ impl<C> Core<C> {
             }
         }
         self.refused.remove(&key);
+        self.parked.remove(&key);
         let account = self.conns.account(key);
         if let Some(slot) = self.conns.remove(&mut self.accounts, key) {
             sys::port_unbind(self.port, key);
@@ -851,7 +907,11 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
 
 /// One packet of the port.
 fn event<S: Service>(service: &mut S, key: u64, observed: u32) {
-    if !service.core().has_conn(key) {
+    if service.core().backends.contains(&key) {
+        service.backend(key);
+    } else if service.core().is_parked(key) {
+        // (a packet taken in the same wait as the one whose handling parked the connection)
+    } else if !service.core().has_conn(key) {
         service.other_event(key, observed);
     } else if service.core().conns.is_held(key) {
         // a reply is held: the connection waits for the client's room (WRITABLE) or for the client to leave
@@ -878,7 +938,7 @@ fn event<S: Service>(service: &mut S, key: u64, observed: u32) {
                 }
                 Read::Nothing | Read::Ended => break,
             }
-            if service.core().exit.is_some() {
+            if service.core().exit.is_some() || service.core().is_parked(key) {
                 break;
             }
         }

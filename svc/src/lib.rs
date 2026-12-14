@@ -18,6 +18,7 @@ pub mod conns;
 pub mod cookies;
 pub mod directory;
 pub mod ids;
+pub mod pipeline;
 
 pub use accounts::{AccountId, Accounts, Limits, DEFAULT_LIMITS, ROOT};
 pub use conns::{ConnTable, Held};

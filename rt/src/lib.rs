@@ -27,6 +27,8 @@ pub mod launch;
 pub mod name;
 #[cfg(feature = "heap")]
 pub mod net;
+#[cfg(feature = "heap")]
+pub mod pipeline;
 pub mod random;
 pub mod resolve;
 pub mod ring;

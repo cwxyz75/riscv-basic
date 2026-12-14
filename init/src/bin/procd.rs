@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
+use rt::pipeline::{Backend, Event};
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -44,6 +45,8 @@ const POOL: Limits = Limits {
     file_bytes: u32::MAX,
 };
 const CTL_KEY: u64 = 1 << 63;
+/// The port key of the channel to `memd` (a back end of the loop).
+const MEMD_KEY: u64 = 1 << 63 | 1;
 const PAGE_KB: u64 = 4;
 const MAX_ENTRIES: usize = 256;
 
@@ -102,10 +105,14 @@ struct Conn {
 struct Procd {
     core: Core<Conn>,
     job: Option<u64>,
-    /// A connection to `memd` (the session's scope), asked synchronously for the cache and swap lines.
-    memd: Option<u64>,
-    /// The id of the last request to `memd` (a reply to an earlier one is never taken for the current).
-    memd_txid: core::cell::Cell<u32>,
+    /// A connection to `memd` (the session's scope), asked for the cache and swap lines of `meminfo`: a pipelined call (OD280
+    /// D7), so the other requests are served while it is out.
+    memd: Option<Backend<()>>,
+    /// `memd`'s figures while the requests that waited for them are being answered (`None` outside that, or no `memd`).
+    memd_figures: Option<proto::memd::Stat>,
+    /// Who waits for `memd`'s figures: the connection and its request, handled again when they come. One request to `memd` is
+    /// outstanding for all of them.
+    memd_waiters: Vec<(u64, Vec<u8>)>,
     ctl: u64,
     entries: Vec<Entry>,
 }
@@ -125,37 +132,54 @@ fn parse_pid(name: &[u8]) -> Option<u32> {
 }
 
 impl Procd {
-    /// `memd`'s figures for this session, asked and answered on the spot (memd answers at once; a memd that does not within 200 ms is no memd).
-    fn memd_stat(&self) -> Option<proto::memd::Stat> {
-        let ch = self.memd?;
-        // (a late answer to an earlier call is read and dropped)
-        let mut buf = [0u8; 256];
-        while sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0).status
-            == 0
-        {}
-        let txid = self.memd_txid.get().wrapping_add(1).max(1);
-        self.memd_txid.set(txid);
-        let req = proto::memd::encode_request(txid, proto::memd::OP_STAT, &[]);
-        if sys::channel_write(ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
-            return None;
-        }
-        let until = sys::clock_get() + 200;
-        for _ in 0..8 {
-            let w = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, until);
-            if w.status != 0 {
-                return None;
-            }
-            let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
-            if r.status != 0 {
-                return None;
-            }
-            if let Some(rep) = proto::memd::decode_reply(&buf[..r.a1]) {
-                if rep.txid == txid && rep.status == proto::memd::status::OK {
-                    return proto::memd::Stat::decode(rep.payload);
+    /// Is `msg`, from connection `key`, a request whose answer holds `meminfo`'s figures (its bytes or its size)?
+    fn reads_meminfo(&self, key: u64, msg: &[u8]) -> bool {
+        let (Ok(req), Some(c)) = (file::decode_request(msg), self.core.conn(key)) else {
+            return false;
+        };
+        let target = match req.op {
+            op::READ | op::GETSIZE | op::FSTAT => Some(c.node),
+            op::STAT if req.payload.is_empty() => Some(c.node),
+            op::STAT => self.resolve(c.node, req.payload),
+            _ => None,
+        };
+        matches!(target, Some(Node::Sys(SysFile::Meminfo)))
+    }
+
+    /// Have `memd`'s figures on their way. `false`: there is no `memd` to ask. A `memd` that is alive answers; one that dies
+    /// ends the wait (no deadline).
+    fn ask_memd(&mut self) -> bool {
+        let Some(m) = self.memd.as_mut() else {
+            return false;
+        };
+        m.outstanding() > 0
+            || m.submit((), |txid| {
+                proto::memd::encode_request(txid, proto::memd::OP_STAT, &[])
+            })
+            .is_ok()
+    }
+
+    /// `memd` answered, or died: handle the requests that waited.
+    fn memd_answered(&mut self, e: Event<()>) {
+        self.memd_figures = match e {
+            Event::Reply { bytes, handles, .. } => {
+                for h in handles {
+                    sys::handle_close(h);
                 }
+                proto::memd::decode_reply(&bytes)
+                    .filter(|r| r.status == proto::memd::status::OK)
+                    .and_then(|r| proto::memd::Stat::decode(r.payload))
+            }
+            Event::Unavailable { .. } => None,
+        };
+        for (key, msg) in core::mem::take(&mut self.memd_waiters) {
+            // (the client may have gone meanwhile)
+            if self.core.has_conn(key) {
+                self.answer(key, &msg, None);
+                self.core.resume(key);
             }
         }
-        None
+        self.memd_figures = None;
     }
 
     fn entry(&self, pid: u32) -> Option<&Entry> {
@@ -257,7 +281,7 @@ impl Procd {
                     None => (0, 0, 0),
                 };
                 // the cache and swap lines: the session's pagers' pages and the swap, from memd (none held, none: 0)
-                let (cached, swap_total, swap_free) = match self.memd_stat() {
+                let (cached, swap_total, swap_free) = match self.memd_figures {
                     Some(st) => (
                         st.cache_pages.saturating_mul(PAGE_KB),
                         st.swap_total.saturating_mul(PAGE_KB),
@@ -426,7 +450,31 @@ impl Service for Procd {
     fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
         // take what the shell has told us first: a program may ask before the port reported the shell's message
         self.control();
-        let ep = handles.first().copied();
+        // (these requests carry no handle: one that does is refused at once)
+        if handles.is_empty() && self.reads_meminfo(key, msg) && self.ask_memd() {
+            self.core.park(key);
+            self.memd_waiters.push((key, msg.to_vec()));
+            return;
+        }
+        self.answer(key, msg, handles.first().copied());
+    }
+
+    fn backend(&mut self, _key: u64) {
+        while let Some(e) = self.memd.as_mut().and_then(|m| m.next()) {
+            self.memd_answered(e);
+        }
+        if let Some(m) = self.memd.take_if(|m| m.is_dead()) {
+            self.core.unwatch_backend(MEMD_KEY);
+            sys::handle_close(m.channel());
+        }
+    }
+
+    fn closed(&mut self, _conn: Conn) {}
+}
+
+impl Procd {
+    /// Answer one request.
+    fn answer(&mut self, key: u64, msg: &[u8], ep: Option<u64>) {
         let close_ep = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);
@@ -575,8 +623,6 @@ impl Service for Procd {
             }
         }
     }
-
-    fn closed(&mut self, _conn: Conn) {}
 }
 
 #[no_mangle]
@@ -598,8 +644,11 @@ pub fn app_main() -> i32 {
     let mut d = Procd {
         core: Core::new(port, POOL, file::MAX_MESSAGE, 1, 30_000),
         job: env.handle(Role::Job),
-        memd: env.handle(Role::ServiceMemd),
-        memd_txid: core::cell::Cell::new(0),
+        memd: env
+            .handle(Role::ServiceMemd)
+            .map(|ch| Backend::new(ch, 1, 256)),
+        memd_figures: None,
+        memd_waiters: Vec::new(),
         ctl,
         entries: Vec::new(),
     };
@@ -616,6 +665,11 @@ pub fn app_main() -> i32 {
         .is_none()
     {
         return 5;
+    }
+    if let Some(ch) = d.memd.as_ref().map(|m| m.channel()) {
+        if !d.core.watch_backend(ch, MEMD_KEY) {
+            d.memd = None;
+        }
     }
     service::run(&mut d)
 }
