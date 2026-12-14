@@ -44,3 +44,7 @@ pthread_cond_broadcast/4-2 not comparable with a host's transcript: it prints ho
 pthread_cond_signal/4-2 not comparable with a host's transcript: it prints how many signals were sent and waits ended, which differ per run
 pthread_cond_timedwait/4-3 not comparable with a host's transcript: it prints how many signals were sent and waits ended, which differ per run
 pthread_cond_wait/4-1 not comparable with a host's transcript: it prints how many signals were sent and waits ended, which differ per run
+pthread_rwlock_unlock/4-1 no host verdict to compare: the case is built to PTS_UNSUPPORTED on Linux (unlocking another thread's lock is undefined there)
+pthread_rwlock_unlock/4-2 no host verdict to compare: the case is built to PTS_UNSUPPORTED on Linux (unlocking another thread's lock is undefined there)
+pthread_rwlock_destroy/3-1 the OS answers EBUSY to the destroy of a held lock, which POSIX recommends, where glibc answers 0: the case passes on both with a different note
+pthread_cond_init/4-1 deferred: libc's setrlimit refuses the limit the case sets (EPERM), so the case ends UNRESOLVED before it tries the call
