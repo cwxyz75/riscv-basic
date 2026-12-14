@@ -16,7 +16,7 @@ use crate::sys;
 use abi::signals;
 use abi::status::Status;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use proto::net::{self as pn, EpEvent, Info, Request};
 
 /// The registry's "the service behind this name is gone, try again" (`proto::file::status::UNAVAILABLE`).
@@ -28,15 +28,23 @@ const MIN_HALF: u64 = 50;
 /// The largest reply of the stack's service channel.
 const REPLY_MAX: usize = 4096;
 
-/// How many requests that were given up (or sent twice) are remembered, to drop their late replies.
-const LATE: usize = 4;
+/// How many requests with replies still to come (given up, or sent twice) are remembered, to drop those replies.
+const LATE: usize = 16;
+
+/// A retry is sent only while fewer than this many other requests that need an id have gone on the connection since the one it
+/// repeats: the stack remembers a connection's 16 last (`svc::ids::MAX_IDS`), and would do a forgotten one again. The threads of a
+/// process share a connection, so there can be that many; the call then ends as timed out.
+const RETRY_WINDOW: u32 = 8;
 
 /// A request/reply connection to the stack.
 pub struct Net {
     ch: u64,
     txid: AtomicU32,
-    /// Ids of requests whose reply (or second reply) may still arrive; 0 is a free slot.
-    late: [AtomicU32; LATE],
+    /// Requests that need an id sent so far.
+    tracked: AtomicU32,
+    /// Replies that may still arrive for requests nobody waits for: the id in the low half and how many above it; 0 is a free
+    /// slot.
+    late: [AtomicU64; LATE],
     next_late: AtomicU32,
 }
 
@@ -75,7 +83,8 @@ impl Net {
         Net {
             ch,
             txid: AtomicU32::new(0),
-            late: [const { AtomicU32::new(0) }; LATE],
+            tracked: AtomicU32::new(0),
+            late: [const { AtomicU64::new(0) }; LATE],
             next_late: AtomicU32::new(0),
         }
     }
@@ -135,6 +144,11 @@ impl Net {
         // does nothing twice (OD189). Any other is waited for once.
         let now = sys::clock_get();
         let tracked = pn::request_key(&req).is_some_and(|k| k.track);
+        let mine = if tracked {
+            self.tracked.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
         let first = if tracked && deadline > now + 2 * MIN_HALF {
             now + (deadline - now) / 2
         } else {
@@ -143,7 +157,13 @@ impl Net {
         let mut rep = alloc::vec![0u8; REPLY_MAX];
         let mut got = rpc::call(self.ch, &req, send, &mut rep, &mut [], first);
         let mut twice = false;
-        if got == Err(Status::TimedOut.code()) && first < deadline {
+        let since = || {
+            self.tracked
+                .load(Ordering::Relaxed)
+                .wrapping_sub(mine)
+                .wrapping_sub(1)
+        };
+        if got == Err(Status::TimedOut.code()) && first < deadline && since() < RETRY_WINDOW {
             twice = true;
             let again = proto::retry::marked(&req);
             got = rpc::call(self.ch, &again, &[], &mut rep, &mut [], deadline);
@@ -151,7 +171,7 @@ impl Net {
         match got {
             Ok((len, _)) => {
                 if twice {
-                    self.give_up_on(txid); // (the other copy's reply)
+                    self.expect_late(txid, 1); // (the other copy's reply)
                 }
                 let Some((_, status, body)) = pn::decode_reply(&rep[..len]) else {
                     return Err(NetError::Garbled);
@@ -163,10 +183,10 @@ impl Net {
                     sys::handle_close(h);
                 }
                 if rpc::gave_up(s) {
-                    self.give_up_on(txid);
+                    self.expect_late(txid, 1 + u32::from(twice));
                     Err(NetError::TimedOut)
-                } else if s == Status::PeerClosed.code() {
-                    Err(NetError::Closed)
+                } else if s == Status::PeerClosed.code() || s == Status::BadHandle.code() {
+                    Err(NetError::Closed) // (BAD_HANDLE: `hang_up` by another thread)
                 } else {
                     Err(NetError::Sys(s))
                 }
@@ -174,21 +194,32 @@ impl Net {
         }
     }
 
-    fn give_up_on(&self, txid: u32) {
+    fn expect_late(&self, txid: u32, replies: u32) {
+        let entry = u64::from(txid) | u64::from(replies) << 32;
+        for slot in &self.late {
+            if slot
+                .compare_exchange(0, entry, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        // (all in use: the stack has left that many unanswered; one is forgotten)
         let i = self.next_late.fetch_add(1, Ordering::Relaxed) as usize % LATE;
-        self.late[i].store(txid, Ordering::Relaxed);
+        self.late[i].store(entry, Ordering::Relaxed);
     }
 
     /// Take the replies that nobody waits for any more out of the channel (they count against its queue).
     fn drop_late_replies(&self) {
         for slot in &self.late {
-            let id = slot.load(Ordering::Relaxed);
-            if id == 0 {
+            let entry = slot.load(Ordering::Relaxed);
+            if entry == 0 {
                 continue;
             }
+            let (id, expected) = (entry as u32, (entry >> 32) as u32);
             let mut buf = alloc::vec![0u8; REPLY_MAX];
-            let mut seen = false;
-            loop {
+            let mut seen = 0;
+            while seen < expected {
                 let r = sys::channel_read_txid(
                     self.ch,
                     id,
@@ -198,15 +229,25 @@ impl Net {
                     0,
                 );
                 match r.status {
-                    0 => seen = true,
+                    0 => seen += 1,
                     s if s == Status::Retry.code() => {}
                     _ => break,
                 }
             }
-            if seen {
-                let _ = slot.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
+            if seen > 0 {
+                let left = if seen >= expected {
+                    0
+                } else {
+                    u64::from(id) | u64::from(expected - seen) << 32
+                };
+                let _ = slot.compare_exchange(entry, left, Ordering::Relaxed, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Give the connection up: the handle is closed, and a call of another thread on it ends with `Closed`.
+    pub fn hang_up(&self) {
+        sys::handle_close(self.ch);
     }
 
     fn ok(&self, r: &Request, send: Option<u64>, deadline: u64) -> Result<Vec<u8>, NetError> {
@@ -295,6 +336,7 @@ impl Net {
             ch,
             port,
             cookie: AtomicU32::new(0),
+            reading: Mutex::new(()),
         })
     }
 
@@ -364,6 +406,9 @@ pub struct Udp {
     ch: u64,
     pub port: u16,
     cookie: AtomicU32,
+    /// Held over one nonblocking read of the channel: a message another thread's read holds out leaves the channel readable, and
+    /// a second reader would go round between the wait and the read until that copy ends.
+    reading: Mutex<()>,
 }
 
 impl Udp {
@@ -376,7 +421,17 @@ impl Udp {
     /// The next datagram; notices are returned as `Err(Stack(code))` is not used: they are skipped here (`recv_event` sees them).
     pub fn recv(&self, deadline: u64) -> Result<Datagram, NetError> {
         loop {
-            let b = next_event(self.ch, deadline)?;
+            let closed = wait_event(self.ch, deadline)?;
+            let taken = {
+                let _one = self.reading.lock();
+                try_event(self.ch)?
+            };
+            let Some(b) = taken else {
+                if closed {
+                    return Err(NetError::Closed);
+                }
+                continue;
+            };
             match pn::decode_ep_event(&b) {
                 Some(EpEvent::Recv {
                     dropped,
@@ -645,7 +700,7 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        for (_, c, s, _, _) in self.posted.lock().list.drain(..) {
+        for (_, c, s, _, _) in self.posted.get_mut().list.drain(..) {
             sys::handle_close(c);
             sys::handle_close(s);
         }
@@ -770,6 +825,7 @@ impl Stream {
     fn read_notices(&self) -> MutexGuard<'_, Notes> {
         let mut n = self.notes.lock();
         let mut buf = [0u8; 256];
+        let mut gone = false;
         loop {
             let rd = sys::channel_read(
                 self.ch,
@@ -782,9 +838,12 @@ impl Stream {
                 continue; // (AC6: nothing was taken: read again)
             }
             if rd.status == Status::ShouldWait.code() {
-                if sys::object_signals(self.ch).a1 as u32 & signals::PEER_CLOSED != 0 {
-                    n.chan_closed = true;
+                if !gone && sys::object_signals(self.ch).a1 as u32 & signals::PEER_CLOSED != 0 {
+                    // the peer may have written its last notice between the read and the look: read again
+                    gone = true;
+                    continue;
                 }
+                n.chan_closed |= gone;
                 break;
             }
             if rd.status != 0 {
@@ -1008,7 +1067,7 @@ impl Drop for Stream {
     fn drop(&mut self) {
         sys::handle_close(self.sock);
         sys::handle_close(self.ch);
-        let event = self.notes.lock().event;
+        let event = self.notes.get_mut().event;
         if event != 0 {
             sys::handle_close(event);
         }

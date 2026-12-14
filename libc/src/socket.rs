@@ -7,7 +7,8 @@
 //!
 //! **Threads (LSC4).** A blocking call holds no lock while it waits: it takes a reference to the socket's endpoint and waits on the
 //! endpoint's own objects, so that a `send`, a `recv`, an `accept` and a `poll` of one socket from several threads never wait for one
-//! another. A socket's locks, none of which is held while another is taken:
+//! another. A socket's locks (only `ctl` is ever held while another is taken: `ctl`, then one of `shared`, `rx`, `tx`, or a
+//! stream's own lock in `rt::net`):
 //! * `rx`, the receive half (its endpoint, the peer a datagram socket takes from, the receive timeout): copied out by `recv` and
 //!   `accept` at their start;
 //! * `tx`, the send half (its endpoint, the peer it sends to, the send timeout): copied out by `send` and `connect`;
@@ -17,10 +18,11 @@
 //!   both open an endpoint, never over the wait for a connection, and by no call that only moves data or asks for readiness.
 
 use crate::errno;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use rt::abi::signals as sig;
 use rt::fs::Fs;
 use rt::net::{Listener, Net, NetError, Stream, Udp};
@@ -31,8 +33,11 @@ use sockshim::{opt, SetOpt};
 /// The `/svc` directory of the namespace (0 if the program has no network view).
 pub static SVC: AtomicU64 = AtomicU64::new(0);
 
-/// The process's connection to the stack. The lock is held to take a reference to it (and over its opening), not over a request.
-static NET: Mutex<Option<Arc<Net>>> = Mutex::new(None);
+/// The process's connection to the stack (null: not open). A call reads it with no lock; an opened `Net` is never freed, so the
+/// reference stays good, and a dead one only has its handle closed (a restart of the stack costs a process a few bytes).
+static NET: AtomicPtr<Net> = AtomicPtr::new(core::ptr::null_mut());
+/// Held to open the connection, so that it is opened once.
+static NET_OPEN: Mutex<()> = Mutex::new(());
 static NET_TXIDS: AtomicU32 = AtomicU32::new(1 << 20);
 
 const NEVER: u64 = u64::MAX;
@@ -51,38 +56,56 @@ fn failn(e: c_int) -> isize {
     -1
 }
 
-/// Run `f` with the process's connection to `/svc/net`, opening it on first use. `EACCES` if the program has no such name.
-fn with_net<R>(f: impl FnOnce(&Net) -> Result<R, NetError>) -> Result<R, c_int> {
-    let net = {
-        let mut g = NET.lock();
-        match &*g {
-            Some(n) => n.clone(),
-            None => {
-                let h = SVC.load(Ordering::Relaxed);
-                if h == 0 {
-                    return Err(EACCES);
-                }
-                let mut svc = Fs::new_at(
-                    h,
-                    NET_TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed),
-                );
-                match Net::connect(&mut svc, b"net", now() + 10_000) {
-                    Ok(n) => g.insert(Arc::new(n)).clone(),
-                    Err(NetError::Sys(_)) => return Err(ENETDOWN),
-                    Err(e) => return Err(errno_of_net(e)),
-                }
-            }
+/// The process's connection to `/svc/net`, opened on first use. `EACCES` if the program has no such name.
+fn net_connection() -> Result<&'static Net, c_int> {
+    let p = NET.load(Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: a published `Net` is never freed while the process has threads (`NET`).
+        return Ok(unsafe { &*p });
+    }
+    let _open = NET_OPEN.lock();
+    let p = NET.load(Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: as above.
+        return Ok(unsafe { &*p });
+    }
+    let h = SVC.load(Ordering::Relaxed);
+    if h == 0 {
+        return Err(EACCES);
+    }
+    let mut svc = Fs::new_at(
+        h,
+        NET_TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed),
+    );
+    match Net::connect(&mut svc, b"net", now() + 10_000) {
+        Ok(n) => {
+            let n: &'static Net = Box::leak(Box::new(n));
+            NET.store(core::ptr::from_ref(n).cast_mut(), Ordering::Release);
+            Ok(n)
         }
-    };
-    match f(&net) {
+        Err(NetError::Sys(_)) => Err(ENETDOWN),
+        Err(e) => Err(errno_of_net(e)),
+    }
+}
+
+/// Run `f` with the process's connection to the stack.
+fn with_net<R>(f: impl FnOnce(&Net) -> Result<R, NetError>) -> Result<R, c_int> {
+    let net = net_connection()?;
+    match f(net) {
         Ok(r) => Ok(r),
         Err(e) => {
-            if e == NetError::Closed {
-                // the stack died: the next call opens a new connection (unless another thread has done so already)
-                let mut g = NET.lock();
-                if g.as_ref().is_some_and(|n| Arc::ptr_eq(n, &net)) {
-                    *g = None;
-                }
+            // the stack died: the next call opens a new connection (one thread of those that saw it closes this one)
+            if e == NetError::Closed
+                && NET
+                    .compare_exchange(
+                        core::ptr::from_ref(net).cast_mut(),
+                        core::ptr::null_mut(),
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                net.hang_up();
             }
             Err(errno_of_net(e))
         }
@@ -98,7 +121,11 @@ pub(crate) fn with_net_pub<R>(f: impl FnOnce(&Net) -> Result<R, NetError>) -> Re
 pub(crate) fn fork_child() {
     crate::fd::forget_sockets();
     // (dropping an endpoint closes this process's handles to it and says nothing to the stack: the parent's connections go on)
-    drop(NET.lock().take());
+    let net = NET.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if !net.is_null() {
+        // SAFETY: it came from `Box::into_raw`, and the child has this one thread, which holds no reference to it here.
+        drop(unsafe { Box::from_raw(net) });
+    }
 }
 
 fn errno_of_net(e: NetError) -> c_int {
@@ -147,6 +174,12 @@ struct Shared {
     linger_abort: bool,
     /// A pending asynchronous error for `SO_ERROR` (a failed nonblocking connect).
     err: c_int,
+}
+
+impl Shared {
+    fn is_on(&self, ep: &Arc<Ep>) -> bool {
+        self.ep.as_ref().is_some_and(|now| Arc::ptr_eq(now, ep))
+    }
 }
 
 /// A socket's description: what the descriptors that share it point to. The last reference closes it.
@@ -204,6 +237,29 @@ impl SockObj {
         self.tx.lock().ep = ep;
     }
 
+    /// Give up the endpoint of a connect that failed, if it is still the socket's, and the error noted for it. The caller holds
+    /// `ctl`.
+    fn give_up_connect(&self, ep: &Arc<Ep>) {
+        {
+            let mut s = self.shared.lock();
+            if !s.is_on(ep) {
+                return;
+            }
+            s.ep = None;
+            s.err = 0;
+        }
+        self.rx.lock().ep = None;
+        self.tx.lock().ep = None;
+    }
+
+    /// Note an error that came from `ep` for `SO_ERROR`, unless the socket has given that endpoint up meanwhile.
+    fn note_error(&self, ep: &Arc<Ep>, e: c_int) {
+        let mut s = self.shared.lock();
+        if s.is_on(ep) {
+            s.err = e;
+        }
+    }
+
     /// In a `fork` child: the description is given up without a word to the stack (the connection is the parent's).
     pub fn forget(&self) {
         self.shared.lock().linger_abort = false;
@@ -214,7 +270,8 @@ impl Drop for SockObj {
     fn drop(&mut self) {
         // (no call can be under way: each holds a reference. The endpoint's channel and socket are closed as its last reference goes,
         // a `poll` that still looks at them included)
-        let s = self.shared.lock();
+        // (no lock: `&mut self`, which in a `fork` child matters)
+        let s = self.shared.get_mut();
         if s.linger_abort {
             if let Some(Ep::Stream(st)) = s.ep.as_deref() {
                 st.abort();
@@ -340,20 +397,21 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         return 0;
     }
     let ctl = sock.ctl.lock();
+    match sock.endpoint().as_deref() {
+        None => {}
+        Some(Ep::Stream(st)) => {
+            // (a connection that is up, or one still under way or failed)
+            return fail(if st.connect_outcome() == Some(Ok(())) {
+                EISCONN
+            } else {
+                EALREADY
+            });
+        }
+        Some(_) => return fail(EINVAL),
+    }
     let (snd, rcv, nodelay) = {
         let s = sock.shared.lock();
-        match s.ep.as_deref() {
-            None => (s.snd_buf, s.rcv_buf, s.nodelay),
-            Some(Ep::Stream(st)) => {
-                // (a connection that is up, or one still under way or failed)
-                return fail(if st.connect_outcome() == Some(Ok(())) {
-                    EISCONN
-                } else {
-                    EALREADY
-                });
-            }
-            Some(_) => return fail(EINVAL),
-        }
+        (s.snd_buf, s.rcv_buf, s.nodelay)
     };
     let begun = with_net(|n| {
         n.begin_connect(
@@ -388,9 +446,7 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         Err(e) => {
             // the socket is as it was before the call
             let _ctl = sock.ctl.lock();
-            if sock.endpoint().is_some_and(|now| Arc::ptr_eq(&now, &ep)) {
-                sock.publish(None);
-            }
+            sock.give_up_connect(&ep);
             fail(errno_of_net(e))
         }
     }
@@ -854,18 +910,14 @@ pub unsafe extern "C" fn getsockopt(
         }
         (opt::SOL_SOCKET, opt::SO_ERROR) => {
             // the outcome of a nonblocking connect, once known; an error is reported once
-            let failed = match sock.endpoint().as_deref() {
-                Some(Ep::Stream(st)) => match st.connect_outcome() {
-                    Some(Err(e)) => Some(sockshim::errno_of_status(e)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let mut s = sock.shared.lock();
-            if let Some(e) = failed {
-                s.err = e;
+            if let Some(ep) = sock.endpoint() {
+                if let Ep::Stream(st) = &*ep {
+                    if let Some(Err(e)) = st.connect_outcome() {
+                        sock.note_error(&ep, sockshim::errno_of_status(e));
+                    }
+                }
             }
-            core::mem::take(&mut s.err)
+            core::mem::take(&mut sock.shared.lock().err)
         }
         (opt::SOL_SOCKET, opt::SO_REUSEADDR) => 1,
         (opt::SOL_SOCKET, opt::SO_SNDBUF) => sock.shared.lock().snd_buf as i32,
@@ -939,8 +991,8 @@ fn sock_ready(sock: &SockObj, events: i16) -> Result<(i16, Vec<(u64, u32)>), c_i
             } else {
                 watch.push((st.channel(), sig::READABLE | sig::PEER_CLOSED));
                 watch.extend(told);
-                if let Some(Err(e)) = outcome {
-                    sock.shared.lock().err = sockshim::errno_of_status(e);
+                if let (Some(Err(e)), Some(ep)) = (outcome, &ep) {
+                    sock.note_error(ep, sockshim::errno_of_status(e));
                 }
                 sockshim::poll_connecting(events, outcome.is_some(), outcome.is_some())
             }

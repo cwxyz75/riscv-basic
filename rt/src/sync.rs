@@ -51,6 +51,11 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// The value, with no lock: `&mut self` says that nothing else can reach it.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
+
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         kcore::usync::try_lock(&self.state).then(|| MutexGuard { lock: self })
     }

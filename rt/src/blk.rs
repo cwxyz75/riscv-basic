@@ -20,8 +20,9 @@ pub struct BlkDevice {
     txid: u32,
     blocks: u64,
     read_only: bool,
-    /// A call gave up, so its reply may arrive and must be taken out of the channel.
-    late: bool,
+    /// Calls that failed and whose reply has not been seen: it may arrive at any time, and is taken out of the channel before a
+    /// later call.
+    late: u32,
 }
 
 /// The largest reply of the driver.
@@ -35,7 +36,7 @@ impl BlkDevice {
             txid: 0,
             blocks: 0,
             read_only: false,
-            late: false,
+            late: 0,
         };
         let (st, body) = d.call(Op::Info).ok()?;
         if st != Status::Ok {
@@ -67,15 +68,17 @@ impl BlkDevice {
         }
         .encode();
         let mut buf = vec![0u8; REPLY_MAX];
-        if self.late {
-            rpc::discard_queued(self.ch, &mut buf);
-            self.late = false;
+        if self.late > 0 {
+            self.late = self
+                .late
+                .saturating_sub(rpc::discard_queued(self.ch, &mut buf));
         }
         let deadline = crate::sys::clock_get() + REPLY_TIMEOUT;
         let len = match rpc::call(self.ch, &req, &[], &mut buf, &mut [], deadline) {
             Ok((len, _)) => len,
-            Err(s) => {
-                self.late = rpc::gave_up(s);
+            Err(_) => {
+                // (some errors come before the request is sent: counting those too only costs one empty read per later call)
+                self.late = self.late.saturating_add(1);
                 return Err(DevError::Io);
             }
         };

@@ -34,23 +34,26 @@ pub(crate) fn call(
     Ok((r.a1, r.a2))
 }
 
-/// Whether a failed call is one whose reply may still arrive (the request went and the wait gave up).
+/// Whether a failed call gave up its wait: the request went and the reply may still arrive.
 pub(crate) fn gave_up(status: i32) -> bool {
     status == Status::TimedOut.code() || status == Status::Interrupted.code()
 }
 
 /// Read and drop every message queued on a channel that has one user and no call under way, so that whatever is there is a late
 /// reply to a call that gave up; the handles that came with it are closed. `buf` is at least as large as the largest reply.
-pub(crate) fn discard_queued(ch: u64, buf: &mut [u8]) {
+/// Returns how many messages it dropped.
+pub(crate) fn discard_queued(ch: u64, buf: &mut [u8]) -> u32 {
     let mut hs = [0u64; 4];
+    let mut dropped = 0;
     loop {
         let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
         if r.status == Status::Retry.code() {
             continue; // (AC6: nothing was taken: read again)
         }
         if r.status != 0 {
-            return;
+            return dropped;
         }
+        dropped += 1;
         for &h in &hs[..r.a2.min(hs.len())] {
             sys::handle_close(h);
         }
