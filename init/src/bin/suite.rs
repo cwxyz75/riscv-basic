@@ -2560,6 +2560,11 @@ fn a_refused_job_channel_install_changes_nothing() -> Outcome {
     COVER_GO.store(1, Ordering::SeqCst);
     wait_signal(a, sig::TERMINATED, SLOW_MS, "the spawner ended")?;
     sys::handle_close(a);
+    // (each spawned thread starts the program and says it is ready, as the first did: a limit pinned while one is still starting refuses a charge of
+    // its start-up, which kills the process, and its memory then goes back in the middle of the tries)
+    for _ in 0..8 {
+        child_ready(p, mine)?;
+    }
     let mut used = pin_kernel_bytes(j)?;
     let objects = job_use(j, R::Objects)?.0;
     let mut refused = 0u64;
@@ -41941,8 +41946,9 @@ fn msi_settle() {
 }
 
 /// The leak oracle of a vector test: once the handles are closed, no vector is live and every interrupt identity is free again (the
-/// retirements are the harts' work: waited for, briefly).
+/// closes' work is the device worker's, waited for first; the last retirements are the harts': waited for, briefly).
 fn vectors_at_baseline(live: u64, ids: u64) -> Outcome {
+    let _ = device_worker_idle(SLOW_MS);
     let t0 = sys::clock_get();
     while (sys::debug_stat(146), sys::debug_stat(141)) != (live, ids)
         && sys::clock_get() < t0 + 1000
