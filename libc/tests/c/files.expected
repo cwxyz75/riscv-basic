@@ -17,6 +17,11 @@ ok: this side appends its records
 ok: no append was written over another
 ok: each record is whole, and each process's are in its order
 ok: an append leaves the offset after it
+ok: empty it for the long records
+ok: the other appends its long records
+ok: this side appends its long records
+ok: each long record is whole
+ok: a very long append says how much of it went
 ok: empty it again
 ok: two pages
 ok: cut to 10 bytes

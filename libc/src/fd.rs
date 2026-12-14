@@ -26,7 +26,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use fdtable::Table;
-use proto::file::{flags as pf, rights, status as ps};
+use proto::file::{flags as pf, rights, status as ps, MAX_IO};
 use rt::direct::Direct;
 use rt::fs::Fs;
 use rt::sync::Mutex;
@@ -743,8 +743,10 @@ fn conn(ch: u64) -> Fs {
 /// What is queued with the servers for file data calls (a write's request, a read's reply, a directory's page) is charged to the
 /// program's job, whose allowance for queued bytes (192 KiB, which also pays for its pipes and sockets) refuses what is over it. So
 /// a data message is sized by what else is in flight: it takes what is free of [`DATA_BUDGET`], and never less than
-/// [`DATA_FLOOR`]. No call waits or is refused for another's sake, and with the job's 128 threads all inside one the sum is about
-/// 160 KiB. A call that was given less than it asked for is made again for the rest ([`read_at`], [`write_at`]).
+/// [`DATA_FLOOR`]. No call waits for another's sake, and with the job's 128 threads all inside one the sum is about
+/// 160 KiB. A call that was given less than it asked for is made again for the rest ([`read_at`], [`write_at`]). An append is
+/// the exception: it cannot be made again for the rest, so it is never cut ([`append_at_end`]), and many long ones at once
+/// can be over the job's allowance and be refused.
 const DATA_BUDGET: usize = 64 * 1024;
 const DATA_FLOOR: usize = 512;
 /// What a message in flight costs beside its data (the kernel's and the protocol's headers, both ways).
@@ -784,7 +786,7 @@ fn transfer<R>(want: usize, floor: usize, call: impl FnOnce(usize) -> R) -> (R, 
     let mut used = queued.load(Ordering::Relaxed);
     let (take, cost) = loop {
         let free = DATA_BUDGET.saturating_sub(used as usize + DATA_OVERHEAD);
-        let take = want.min(free.max(floor)).min(CHUNK);
+        let take = want.min(free.max(floor)).min(CHUNK.max(floor));
         let cost = (take + DATA_OVERHEAD) as u64;
         match queued.compare_exchange_weak(used, used + cost, Ordering::Relaxed, Ordering::Relaxed)
         {
@@ -1164,39 +1166,29 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
     }
 }
 
-/// An append's piece is never smaller than this, however much else is in flight: a write of up to this many bytes is one `APPEND`, whole among the
-/// appends of other processes (a larger one is while nothing else is in flight, up to [`CHUNK`]).
-const APPEND_FLOOR: usize = 1024;
+/// Is `fd` a file that is written at its end (where one call must be one write: `writev` gathers for it)?
+pub(crate) fn appends_to_a_file(fd: c_int) -> bool {
+    matches!(lookup(fd), Some(Entry::File(f)) if f.appends())
+}
 
-/// `O_APPEND`: the server writes at the end as it finds it, so that no other process's write falls between. (how much, the offset after it). A
-/// server with no `APPEND` is asked for the size and written to (two requests).
+/// `O_APPEND`: the server writes at the end as it finds it, so that no other process's write falls between. (how much, the offset after it).
+/// One `write` is one `APPEND`, whatever else is in flight: the piece is never cut to fit [`DATA_BUDGET`], and a second piece is never sent, so
+/// nobody's append lands inside it. A message holds [`MAX_IO`] bytes: a longer write says that many went (a short count). What the job's
+/// allowance for queued bytes will not take is refused, and nothing is written. A server with no `APPEND` is asked for the size and written to
+/// (two requests).
 fn append_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
-    let (mut done, mut end) = (0, 0);
-    loop {
-        let rest = &data[done..];
-        // (an empty write moves the offset to the end too)
-        let (r, sent) = transfer(rest.len(), APPEND_FLOOR, |n| conn(ch).append(&rest[..n]));
-        match r {
-            Ok((k, at)) => {
-                let k = k.min(sent).min(rest.len());
-                done += k;
-                end = at + k as u64;
-                if k == 0 || done == data.len() {
-                    return Ok((done, end));
-                }
-            }
-            Err(e)
-                if done == 0
-                    && (e == ps::BAD_REQUEST
-                        || e == rt::abi::status::Status::NotSupported.code()) =>
-            {
-                let at = conn(ch).size()?;
-                let k = write_at(ch, at, data)?;
-                return Ok((k, at + k as u64));
-            }
-            Err(e) if done == 0 => return Err(e),
-            Err(_) => return Ok((done, end)),
+    let n = data.len().min(MAX_IO);
+    // (an empty write moves the offset to the end too)
+    let (r, _) = transfer(n, n, |n| conn(ch).append(&data[..n]));
+    match r {
+        // (never more than was sent: a server's count is not trusted)
+        Ok((k, at)) => Ok((k.min(n), at.saturating_add(k.min(n) as u64))),
+        Err(e) if e == ps::BAD_REQUEST || e == rt::abi::status::Status::NotSupported.code() => {
+            let at = conn(ch).size()?;
+            let k = write_at(ch, at, data)?;
+            Ok((k, at + k as u64))
         }
+        Err(e) => Err(e),
     }
 }
 
