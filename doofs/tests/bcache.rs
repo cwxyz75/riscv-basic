@@ -1,0 +1,373 @@
+//! `doofs::bcache` (SIO3): the block cache under the filesystem and the continuation of a request that misses, against the same
+//! filesystem on a plain memory disk as the reference: the same bytes and the same errors, whatever order the reads end in, with
+//! writes in between. The disk here takes its bytes when a read is **started** (as a device does that serves in order), so a read
+//! that a later write overtakes carries the old bytes.
+
+use doofs::bcache::{CachedDevice, Disk, Sink, Suspended, MAX_RUN};
+use doofs::{Fs, NodeId, ROOT};
+use fsfmt::{mkfs, mount, DevError, Device, MemDevice, BLOCK};
+use memfs::Limits;
+use std::collections::BTreeSet;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// A read started and not yet ended: its first block and the bytes of each, taken at the start.
+struct Flight {
+    addr: u64,
+    data: Vec<Result<Box<[u8; BLOCK]>, DevError>>,
+}
+
+struct Scripted {
+    mem: MemDevice,
+    flights: Vec<Flight>,
+    rng: Rng,
+    room: usize,
+    bad: BTreeSet<u64>,
+    /// Reads do not end unless waited for.
+    hold: bool,
+    started: u64,
+    longest: usize,
+    waits: u64,
+}
+
+impl Scripted {
+    fn new(mem: MemDevice, seed: u64, room: usize) -> Scripted {
+        Scripted {
+            mem,
+            flights: Vec::new(),
+            rng: Rng(seed * 2 + 1),
+            room,
+            bad: BTreeSet::new(),
+            hold: false,
+            started: 0,
+            longest: 0,
+            waits: 0,
+        }
+    }
+}
+
+impl Disk for Scripted {
+    fn blocks(&self) -> u64 {
+        Device::blocks(&self.mem)
+    }
+
+    fn start_read(&mut self, addr: u64, count: usize) -> Result<bool, DevError> {
+        assert!((1..=MAX_RUN).contains(&count) && addr + count as u64 <= Disk::blocks(self));
+        for f in &self.flights {
+            let end = f.addr + f.data.len() as u64;
+            assert!(
+                addr + count as u64 <= f.addr || addr >= end,
+                "a block is read once at a time"
+            );
+        }
+        if self.flights.len() >= self.room {
+            return Ok(false);
+        }
+        let data = (addr..addr + count as u64)
+            .map(|a| {
+                if self.bad.contains(&a) {
+                    return Err(DevError::Io);
+                }
+                let mut b = Box::new([0; BLOCK]);
+                self.mem.read(a, &mut b).map(|()| b)
+            })
+            .collect();
+        self.flights.push(Flight { addr, data });
+        self.started += 1;
+        self.longest = self.longest.max(count);
+        Ok(true)
+    }
+
+    fn completion(&mut self, wait: bool, block: &mut Sink<'_>) -> bool {
+        if self.flights.is_empty() || (!wait && (self.hold || self.rng.below(3) != 0)) {
+            return false;
+        }
+        self.waits += u64::from(wait);
+        let i = self.rng.below(self.flights.len() as u64) as usize;
+        let f = self.flights.swap_remove(i);
+        for (addr, d) in (f.addr..).zip(&f.data) {
+            block(addr, d.as_deref().map_err(|e| *e));
+        }
+        true
+    }
+
+    fn write(&mut self, addr: u64, data: &[u8; BLOCK]) -> Result<(), DevError> {
+        self.mem.write(addr, data)
+    }
+
+    fn flush(&mut self) -> Result<(), DevError> {
+        self.mem.flush()
+    }
+}
+
+fn limits() -> Limits {
+    Limits {
+        max_nodes: 100_000,
+        max_bytes: 1 << 30,
+        max_file: 1 << 30,
+        max_meta: 1 << 30,
+    }
+}
+
+const FILES: usize = 6;
+
+fn contents(file: usize, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (file * 37 + i * 7 + i / 4096) as u8)
+        .collect()
+}
+
+/// A volume with `FILES` files (and enough names that the tree has some height), and its device.
+fn volume() -> (MemDevice, Vec<NodeId>) {
+    let mut d = MemDevice::new(4096);
+    mkfs(&mut d, [3; 16], "bcache").unwrap();
+    let mut fs = Fs::open(mount(d).unwrap(), limits()).unwrap();
+    let ids = (0..FILES)
+        .map(|f| {
+            let id = fs.create_file(ROOT, format!("f{f}").as_bytes()).unwrap();
+            fs.write(id, 0, &contents(f, 1000 + f * 9000)).unwrap();
+            id
+        })
+        .collect();
+    for i in 0..200 {
+        fs.create_file(ROOT, format!("other-file-number-{i}").as_bytes())
+            .unwrap();
+    }
+    fs.commit().unwrap();
+    (fs.into_volume().into_device(), ids)
+}
+
+fn open(disk: Scripted, cap: usize) -> Fs<CachedDevice<Scripted>> {
+    Fs::open(mount(CachedDevice::new(disk, cap)).unwrap(), limits()).unwrap()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Req {
+    Read(usize, u64, usize),
+    Stat(usize),
+    Missing,
+    Write(usize, u64, usize, u8),
+    Truncate(usize, u64),
+}
+
+fn request(rng: &mut Rng) -> Req {
+    let f = rng.below(FILES as u64) as usize;
+    match rng.below(10) {
+        0 => Req::Write(
+            f,
+            rng.below(30_000),
+            rng.below(9000) as usize + 1,
+            rng.below(255) as u8,
+        ),
+        1 => Req::Truncate(f, rng.below(40_000)),
+        2 => Req::Stat(f),
+        3 => Req::Missing,
+        _ => Req::Read(f, rng.below(48_000), rng.below(16_384) as usize),
+    }
+}
+
+/// Run `r` on `fs`: what it answers, as bytes.
+fn run<D: Device>(fs: &mut Fs<D>, ids: &[NodeId], r: Req) -> Result<Vec<u8>, String> {
+    let s = |e: doofs::FsError| format!("{e:?}");
+    match r {
+        Req::Read(f, at, len) => fs.read(ids[f], at, len).map_err(s),
+        Req::Stat(f) => {
+            let id = fs.lookup(ROOT, format!("f{f}").as_bytes()).map_err(s)?;
+            assert_eq!(id, ids[f]);
+            Ok(fs.size(id).map_err(s)?.to_le_bytes().to_vec())
+        }
+        Req::Missing => fs.lookup(ROOT, b"nobody").map(|_| Vec::new()).map_err(s),
+        Req::Write(f, at, len, byte) => fs
+            .write(ids[f], at, &vec![byte; len])
+            .map(|n| (n as u64).to_le_bytes().to_vec())
+            .map_err(s),
+        Req::Truncate(f, to) => fs.set_size(ids[f], to).map(|()| Vec::new()).map_err(s),
+    }
+}
+
+/// Many requests at once on a cache of `cap` blocks: each is run, parked on a miss and run again when its block is here; every
+/// answer is the reference's at the moment the request completes.
+fn differential(seed: u64, cap: usize, room: usize) -> (u64, u64) {
+    let (dev, ids) = volume();
+    let mut reference = Fs::open(mount(dev.clone()).unwrap(), limits()).unwrap();
+    let mut fs = open(Scripted::new(dev, seed, room), cap);
+    let mut rng = Rng(seed * 2 + 7);
+    let mut parked: Suspended<Req> = Suspended::default();
+    let (mut done, mut parks, mut started) = (0u64, 0u64, 0u64);
+    for turn in 0..200_000 {
+        if done >= 400 {
+            break;
+        }
+        let ready = parked.take_ready(&fs.vol.pool.dev);
+        let (runs, r) = match ready {
+            Some((w, r)) => (w.runs, r),
+            None if parked.len() < 8 && started < 400 => {
+                started += 1;
+                (0, request(&mut rng))
+            }
+            None => {
+                // nothing to run: a read ends (as the loop's doorbell would say)
+                fs.vol.pool.dev.drain();
+                assert!(
+                    parked.is_empty() || fs.vol.pool.dev.reading() > 0 || turn > 0,
+                    "a parked request that nothing will wake"
+                );
+                continue;
+            }
+        };
+        fs.vol.pool.dev.begin(runs);
+        let got = run(&mut fs, &ids, r);
+        match fs.vol.pool.dev.end(runs) {
+            Some(w) => {
+                parks += 1;
+                parked.push(w, r);
+            }
+            None => {
+                assert_eq!(got, run(&mut reference, &ids, r), "seed {seed}: {r:?}");
+                done += 1;
+            }
+        }
+        if turn % 97 == 96 {
+            fs.commit().unwrap();
+        }
+    }
+    assert_eq!(done, 400, "seed {seed}: the requests did not all end");
+    // the volume the cache left behind is the reference's, byte for byte as files
+    fs.commit().unwrap();
+    let disk = fs.into_volume().into_device().disk().mem.clone();
+    let mut back = Fs::open(mount(disk).unwrap(), limits()).unwrap();
+    for (f, &id) in ids.iter().enumerate() {
+        assert_eq!(
+            back.read(id, 0, 1 << 20).unwrap(),
+            reference.read(id, 0, 1 << 20).unwrap(),
+            "seed {seed}: file {f}"
+        );
+    }
+    (parks, done)
+}
+
+#[test]
+fn requests_parked_on_misses_answer_as_the_synchronous_filesystem_does() {
+    let mut parks = 0;
+    for seed in 0..12 {
+        parks += differential(seed, 16, 4).0;
+    }
+    assert!(parks > 100, "the cache was missed: {parks}");
+    // a cache too small for one request's blocks, and a disk with room for one read
+    for seed in 0..4 {
+        differential(seed + 100, 2, 1);
+    }
+    differential(200, 1024, 32);
+}
+
+#[test]
+fn a_cached_read_is_answered_while_another_waits() {
+    let (dev, ids) = volume();
+    let mut fs = open(Scripted::new(dev, 1, 8), 1024);
+    let a = Req::Read(5, 0, 16_384);
+    let b = Req::Read(4, 0, 16_384);
+    let want_b = run(&mut fs, &ids, b);
+    fs.vol.pool.dev.disk_mut().hold = true;
+    fs.vol.pool.dev.begin(0);
+    let _ = run(&mut fs, &ids, a);
+    let w = fs.vol.pool.dev.end(0).expect("file 5 was not cached");
+    for _ in 0..100 {
+        fs.vol.pool.dev.begin(0);
+        assert_eq!(run(&mut fs, &ids, b), want_b);
+        assert!(fs.vol.pool.dev.end(0).is_none(), "a cached read missed");
+    }
+    assert!(!fs.vol.pool.dev.ready(&w), "and file 5 still waits");
+}
+
+#[test]
+fn a_read_is_one_request_of_the_disk_for_neighbouring_blocks() {
+    let (dev, ids) = volume();
+    let mut d = dev;
+    // a file written in one go has neighbouring blocks
+    let mut fs = Fs::open(mount(d.clone()).unwrap(), limits()).unwrap();
+    let id = fs.create_file(ROOT, b"long").unwrap();
+    fs.write(id, 0, &contents(1, 64 * BLOCK)).unwrap();
+    fs.commit().unwrap();
+    d = fs.into_volume().into_device();
+    let mut fs = open(Scripted::new(d, 1, 32), 1024);
+    let _ = ids;
+    let before = fs.vol.pool.dev.disk().started;
+    assert_eq!(fs.read(id, 0, 16 * BLOCK).unwrap(), contents(1, 16 * BLOCK));
+    let disk = fs.vol.pool.dev.disk();
+    assert!(disk.longest > 1, "a run of blocks in one read");
+    assert!(
+        disk.started - before < 16,
+        "{} reads for 16 blocks",
+        disk.started - before
+    );
+}
+
+#[test]
+fn a_read_that_a_write_overtook_is_thrown_away() {
+    let (dev, _) = volume();
+    let mut c = CachedDevice::new(Scripted::new(dev, 1, 8), 64);
+    c.disk_mut().hold = true;
+    let addr = 3000;
+    c.prefetch(&[addr]);
+    assert_eq!(c.reading(), 1);
+    let new = [0x5a; BLOCK];
+    c.write(addr, &new).unwrap();
+    c.drop_cache();
+    c.disk_mut().hold = false;
+    let mut got = [0; BLOCK];
+    c.read(addr, &mut got).unwrap();
+    assert!(got == new, "the old bytes came back");
+}
+
+#[test]
+fn a_failed_read_reaches_the_request_that_waited() {
+    let (dev, _) = volume();
+    let mut c = CachedDevice::new(Scripted::new(dev, 1, 8), 64);
+    c.disk_mut().bad.insert(3000);
+    let mut buf = [0; BLOCK];
+    c.begin(0);
+    assert_eq!(c.read(3000, &mut buf), Err(DevError::Io));
+    let w = c.end(0).expect("a miss");
+    while !c.ready(&w) {
+        c.drain();
+    }
+    c.begin(w.runs);
+    assert_eq!(c.read(3000, &mut buf), Err(DevError::Io));
+    assert!(c.end(w.runs).is_none(), "it is told, not parked again");
+}
+
+#[test]
+fn after_a_commit_point_a_miss_waits_and_after_a_miss_nothing_is_done() {
+    let (dev, _) = volume();
+    let mut c = CachedDevice::new(Scripted::new(dev, 1, 8), 64);
+    let mut buf = [0; BLOCK];
+    c.begin(0);
+    assert!(c.commit_point());
+    c.read(3000, &mut buf).unwrap();
+    assert!(c.end(0).is_none());
+    c.begin(0);
+    assert!(c.read(3001, &mut buf).is_err());
+    assert!(c.missed() && !c.commit_point());
+    assert!(c.write(3002, &buf).is_err() && c.flush().is_err());
+    assert!(c.read(3000, &mut buf).is_err(), "not even a cached block");
+    assert!(c.end(0).is_some());
+}
+
+#[test]
+fn a_request_run_too_often_waits() {
+    let (dev, _) = volume();
+    let mut c = CachedDevice::new(Scripted::new(dev, 1, 8), 64);
+    let mut buf = [0; BLOCK];
+    c.begin(doofs::bcache::MAX_RESTARTS);
+    c.read(3000, &mut buf).unwrap();
+    assert!(c.end(doofs::bcache::MAX_RESTARTS).is_none());
+}

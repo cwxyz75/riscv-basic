@@ -1,5 +1,7 @@
-//! `rt::ring` (OD278 D4, SIO1): a ring of fixed-size records in a VMO that two processes (or threads) map, with a futex or a port packet as the
-//! doorbell. The indices, the flag protocol and the blocking loops are `kcore::ring`, host-tested under loom and shuttle; here are the mapping (the
+//! `rt::ring` (OD278 D4, SIO1): a ring of fixed-size records in a VMO that two processes (or threads) map, with an event, a futex or a port
+//! packet as the doorbell. **Between processes the doorbell is an event** ([`EventBell`], OD380): a ring is a VMO plus a channel, and the
+//! side that sleeps has its event and the channel's `PEER_CLOSED` bound to one port. The futex doorbell is for the threads of one process
+//! (its futexes are private), and the port packet for two sides that trust each other with their ports. The indices, the flag protocol and the blocking loops are `kcore::ring`, host-tested under loom and shuttle; here are the mapping (the
 //! thin unsafe layer) and the two doorbells.
 //!
 //! The creator makes the VMO with [`Shape::bytes`] bytes (committed, if another job maps it), maps it and calls [`Shape::create`]; each side then
@@ -10,8 +12,7 @@
 //! never publishes, stops the ring at that slot: the consumer finds it empty from then on, with nothing to report. Processes that do not trust each
 //! other get a ring each.
 //!
-//! **A futex does not say that the other process died.** A side that must notice its peer's death sleeps on a port that also has the peer's channel
-//! bound ([`PortBell`], or [`Consumer::announce`] and the side's own events), or waits with a deadline its caller asked for.
+//! **A ring lends no priority**, and only the channel says that the other process died ([`EventBell::bind`]).
 
 use crate::{sys, Ret};
 use abi::status::Status;
@@ -77,8 +78,9 @@ fn expired(deadline: u64) -> bool {
     deadline != u64::MAX && sys::clock_ns() >= deadline
 }
 
-/// Both doorbells as SHARED futexes on the bell words (OF4). Deadlines are nanoseconds on the `clock_ns` clock. A wake needs the mapping
-/// writable, which the ring's indices need anyway.
+/// Both doorbells as **private** futexes on the bell words, for the threads of one process (OD380): every side uses the same mapping, a
+/// futex's address being its key. Deadlines are nanoseconds on the `clock_ns` clock. A wake needs the mapping writable, which the ring's
+/// indices need anyway.
 #[derive(Clone, Copy)]
 pub struct FutexBell(pub Mapping);
 
@@ -87,7 +89,7 @@ impl Bell for FutexBell {
 
     fn wake(&self, word: usize) -> Result<(), Status> {
         let addr = self.0.word(word).as_ptr();
-        match sys::futex_wake_ext(addr, u32::MAX, abi::futex_flags::SHARED, 0).status() {
+        match sys::futex_wake_ext(addr, u32::MAX, 0, 0).status() {
             Some(Status::Ok) => Ok(()),
             s => Err(s.unwrap_or(Status::BadSyscall)),
         }
@@ -95,7 +97,7 @@ impl Bell for FutexBell {
 
     fn wait(&self, word: usize, seen: u32, deadline: u64) -> Result<Wait, Status> {
         let addr = self.0.word(word).as_ptr();
-        let r = sys::futex_wait_ext_ns(addr, seen, deadline, abi::futex_flags::SHARED, 0);
+        let r = sys::futex_wait_ext_ns(addr, seen, deadline, 0, 0);
         match r.status() {
             // (a peer that keeps waking, or keeps moving the word, must not keep us past the deadline)
             Some(Status::Ok | Status::ShouldWait | Status::Retry) if expired(deadline) => {
@@ -138,6 +140,95 @@ impl Bell for PortBell {
             Some(Status::TimedOut) => Ok(Wait::TimedOut),
             s => Err(s.unwrap_or(Status::BadSyscall)),
         }
+    }
+}
+
+/// The signal an [`EventBell`] raises on an event.
+pub const DOORBELL: u32 = 1 << 24;
+/// The keys of an [`EventBell`]'s own port.
+const KEY_BELL: u64 = 1;
+const KEY_PEER: u64 = 2;
+
+/// The doorbell of a ring between processes (OD380): each side has an event of its own, which the other raises ([`DOORBELL`], a
+/// level: a ring before the sleep is not lost). The handles are the caller's; the port is this value's.
+pub struct EventBell {
+    peer: u64,
+    own: u64,
+    port: u64,
+}
+
+impl EventBell {
+    /// The half that only rings `peer`'s event (SIGNAL): a side whose own wake-ups come to a loop's port.
+    pub const fn ringer(peer: u64) -> EventBell {
+        EventBell {
+            peer,
+            own: 0,
+            port: 0,
+        }
+    }
+
+    /// Both halves: ring `peer`, and sleep on a new port with `own` (WAIT and SIGNAL) and `channel`'s `PEER_CLOSED` bound, so that
+    /// the other process's death ends the sleep with `PeerClosed`.
+    pub fn bind(peer: u64, own: u64, channel: u64) -> Result<EventBell, Status> {
+        let p = sys::port_create();
+        status(p)?;
+        let bell = EventBell {
+            peer,
+            own,
+            port: p.a1 as u64,
+        };
+        status(sys::port_bind(bell.port, own, DOORBELL, KEY_BELL))?;
+        status(sys::port_bind(
+            bell.port,
+            channel,
+            abi::signals::PEER_CLOSED,
+            KEY_PEER,
+        ))?;
+        Ok(bell)
+    }
+
+    /// Lower this side's own signal: before it looks at the ring again.
+    pub fn clear(&self) {
+        let _ = sys::event_signal(self.own, DOORBELL, 0);
+    }
+
+    /// Sleep until this side's event is raised (it is lowered again before the return) or the peer has gone.
+    pub fn sleep(&self, deadline: u64) -> Result<Wait, Status> {
+        let mut p = [crate::PortPacket::default()];
+        let r = sys::port_wait_many_ns(self.port, &mut p, deadline);
+        match r.status() {
+            Some(Status::Ok) if p[0].key == KEY_PEER => Err(Status::PeerClosed),
+            // (a peer that keeps ringing must not keep us past the deadline)
+            Some(Status::Ok) if expired(deadline) => Ok(Wait::TimedOut),
+            Some(Status::Ok) => {
+                self.clear();
+                Ok(Wait::Woken)
+            }
+            Some(Status::TimedOut) => Ok(Wait::TimedOut),
+            s => Err(s.unwrap_or(Status::BadSyscall)),
+        }
+    }
+}
+
+impl Drop for EventBell {
+    fn drop(&mut self) {
+        if self.port != 0 {
+            sys::handle_close(self.port);
+        }
+    }
+}
+
+impl Bell for EventBell {
+    type Error = Status;
+    // (one event per side: of two sleeping producers, one could lower the signal the other waits for)
+    const ONE_SLEEPER: bool = true;
+
+    fn wake(&self, _word: usize) -> Result<(), Status> {
+        status(sys::event_signal(self.peer, 0, DOORBELL))
+    }
+
+    fn wait(&self, _word: usize, _seen: u32, deadline: u64) -> Result<Wait, Status> {
+        self.sleep(deadline)
     }
 }
 

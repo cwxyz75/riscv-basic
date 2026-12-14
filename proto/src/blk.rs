@@ -2,6 +2,10 @@
 //! call. All integers are little-endian.
 //!
 //! Request: `txid u32 | op u16 | flags u16 (0) | sector u64 | count u32 | data`.
+//!
+//! **Two transports** (OD278 D4, SIO3). The channel carries control (`Info`, `Attach`) and, for a client that wants no shared memory, `Read`,
+//! `Write` and `Flush` of at most [`CHANNEL_IO_SECTORS`]. After [`Op::Attach`] the same requests go through [`ring`]: fixed records in two
+//! rings of a VMO the client owns, data in the rest of it, up to [`MAX_IO_SECTORS`] a request.
 //! Reply:   `txid u32 | status i32 | body`.
 //! `Info` has no data and its reply body is `sectors u64 | sector_size u32 | flags u32 | max_io u32`
 //! (flags bit 0: read only). `Read`'s reply body is `count * 512` bytes. `Write` carries
@@ -12,8 +16,10 @@ use crate::{rd_u16, rd_u32, rd_u64};
 use alloc::vec::Vec;
 
 pub const SECTOR: usize = 512;
-/// Most sectors one `Read` or `Write` moves (8 KiB).
-pub const MAX_IO_SECTORS: u32 = 16;
+/// Most sectors one request moves, through the ring (128 KiB, OD382).
+pub const MAX_IO_SECTORS: u32 = 256;
+/// Most sectors one `Read` or `Write` message on the channel moves (8 KiB, S6-SPEC section 5): what `Info` reports.
+pub const CHANNEL_IO_SECTORS: u32 = 16;
 pub const REQ_HEADER: usize = 20;
 pub const REPLY_HEADER: usize = 8;
 pub const INFO_BODY: usize = 20;
@@ -22,6 +28,12 @@ pub const OP_INFO: u16 = 1;
 pub const OP_READ: u16 = 2;
 pub const OP_WRITE: u16 = 3;
 pub const OP_FLUSH: u16 = 4;
+/// Set up the ring transport on this channel (it replaces an earlier one): data `data_bytes u32`; handles, in order, the ring's VMO
+/// (READ, WRITE, MAP, INSPECT; not RESIZABLE), the event the client signals for submissions and the event the server signals for
+/// completions (both WAIT and SIGNAL). Reply body: `max_io_sectors u32`.
+pub const OP_ATTACH: u16 = 5;
+/// The handles of an `Attach`.
+pub const ATTACH_HANDLES: usize = 3;
 
 /// Every request of the block protocol and how it is made safe to repeat after a timeout (OD189, OD193). A write names its sectors
 /// and the block channel has one client, so it is idempotent.
@@ -30,6 +42,7 @@ pub const REQUESTS: &[(&str, u16, Retry)] = &[
     ("blk::OP_READ", OP_READ, Retry::ReadOnly),
     ("blk::OP_WRITE", OP_WRITE, Retry::Idempotent),
     ("blk::OP_FLUSH", OP_FLUSH, Retry::Idempotent),
+    ("blk::OP_ATTACH", OP_ATTACH, Retry::Idempotent),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +85,9 @@ pub enum Op<'a> {
         data: &'a [u8],
     },
     Flush,
+    Attach {
+        data_bytes: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +114,7 @@ pub struct Malformed {
 
 impl Request<'_> {
     pub fn encode(&self) -> Vec<u8> {
+        let attach;
         let (code, sector, count, data): (u16, u64, u32, &[u8]) = match &self.op {
             Op::Info => (OP_INFO, 0, 0, &[]),
             Op::Read { sector, count } => (OP_READ, *sector, *count, &[]),
@@ -107,6 +124,10 @@ impl Request<'_> {
                 data,
             } => (OP_WRITE, *sector, *count, data),
             Op::Flush => (OP_FLUSH, 0, 0, &[]),
+            Op::Attach { data_bytes } => {
+                attach = data_bytes.to_le_bytes();
+                (OP_ATTACH, 0, 0, &attach)
+            }
         };
         let mut out = Vec::with_capacity(REQ_HEADER + data.len());
         out.extend_from_slice(&self.txid.to_le_bytes());
@@ -144,6 +165,9 @@ pub fn decode_request(b: &[u8]) -> Result<Request<'_>, Malformed> {
         OP_INFO if data.is_empty() && sector == 0 && count == 0 => Op::Info,
         OP_FLUSH if data.is_empty() && sector == 0 && count == 0 => Op::Flush,
         OP_READ if data.is_empty() => Op::Read { sector, count },
+        OP_ATTACH if data.len() == 4 && sector == 0 && count == 0 => Op::Attach {
+            data_bytes: rd_u32(data, 0).ok_or(bad)?,
+        },
         OP_WRITE if data.len() as u64 == u64::from(count) * SECTOR as u64 => Op::Write {
             sector,
             count,
@@ -154,12 +178,20 @@ pub fn decode_request(b: &[u8]) -> Result<Request<'_>, Malformed> {
     Ok(Request { txid, op })
 }
 
-/// The status an I/O of `count` sectors at `sector` gets on a disk of `sectors` sectors.
-pub fn check(sectors: u64, read_only: bool, writing: bool, sector: u64, count: u32) -> Status {
+/// The status an I/O of `count` sectors at `sector` gets on a disk of `sectors` sectors, over a transport whose requests move at most
+/// `limit` sectors.
+pub fn check(
+    sectors: u64,
+    read_only: bool,
+    writing: bool,
+    sector: u64,
+    count: u32,
+    limit: u32,
+) -> Status {
     if count == 0 {
         return Status::BadRequest;
     }
-    if count > MAX_IO_SECTORS {
+    if count > limit {
         return Status::TooBig;
     }
     if writing && read_only {
@@ -204,6 +236,99 @@ pub fn decode_info(body: &[u8]) -> Option<Info> {
         read_only: rd_u32(body, 12)? & 1 != 0,
         max_io: rd_u32(body, 16)?,
     })
+}
+
+/// The ring transport (SIO3): what both sides agree on. The VMO holds the submission ring at byte 0, the completion ring at
+/// [`ring::CQ_OFFSET`] (both `kcore::ring` single-producer shapes of [`ring::ENTRIES`] records) and the data at [`ring::DATA_OFFSET`].
+/// The client has at most [`ring::ENTRIES`] requests outstanding, so the completion ring of an honest client never fills. Completions
+/// may come in any order; the `id` says which request.
+pub mod ring {
+    use super::{check, Status, MAX_IO_SECTORS, OP_FLUSH, OP_READ, OP_WRITE, SECTOR};
+
+    pub const ENTRIES: u32 = 32;
+    pub const REQ_WORDS: usize = 8;
+    pub const CPL_WORDS: usize = 4;
+    pub const CQ_OFFSET: usize = 4096;
+    pub const DATA_OFFSET: usize = 8192;
+    /// The most data bytes a ring may have.
+    pub const MAX_DATA: u32 = 1 << 20;
+
+    /// A submission.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Entry {
+        pub id: u32,
+        pub op: u16,
+        pub sector: u64,
+        pub count: u32,
+        /// Where in the data area the request's `count * 512` bytes are (a multiple of 512); 0 for a flush.
+        pub data_off: u32,
+    }
+
+    impl Entry {
+        pub fn words(&self) -> [u32; REQ_WORDS] {
+            [
+                self.id,
+                u32::from(self.op),
+                self.sector as u32,
+                (self.sector >> 32) as u32,
+                self.count,
+                self.data_off,
+                0,
+                0,
+            ]
+        }
+
+        pub fn from_words(w: &[u32; REQ_WORDS]) -> Entry {
+            Entry {
+                id: w[0],
+                op: w[1] as u16,
+                sector: u64::from(w[2]) | u64::from(w[3]) << 32,
+                count: w[4],
+                data_off: w[5],
+            }
+        }
+
+        /// The status the server gives this submission before it touches the device (`Ok`: go on). Nothing in it is trusted.
+        pub fn judge(&self, sectors: u64, read_only: bool, data_bytes: u32) -> Status {
+            let writing = match self.op {
+                OP_FLUSH if self.count == 0 && self.sector == 0 && self.data_off == 0 => {
+                    return if read_only {
+                        Status::ReadOnly
+                    } else {
+                        Status::Ok
+                    };
+                }
+                OP_READ => false,
+                OP_WRITE => true,
+                _ => return Status::BadRequest,
+            };
+            let st = check(
+                sectors,
+                read_only,
+                writing,
+                self.sector,
+                self.count,
+                MAX_IO_SECTORS,
+            );
+            if st != Status::Ok {
+                return st;
+            }
+            let end = u64::from(self.data_off) + u64::from(self.count) * SECTOR as u64;
+            if !(self.data_off as usize).is_multiple_of(SECTOR) || end > u64::from(data_bytes) {
+                return Status::BadRequest;
+            }
+            Status::Ok
+        }
+    }
+
+    /// A completion: the request's id and its status.
+    pub fn completion(id: u32, status: Status) -> [u32; CPL_WORDS] {
+        [id, status as i32 as u32, 0, 0]
+    }
+
+    pub fn decode_completion(w: &[u32; CPL_WORDS]) -> Option<(u32, Status)> {
+        Some((w[0], Status::from_i32(w[1] as i32)?))
+    }
 }
 
 #[cfg(test)]
@@ -329,21 +454,48 @@ mod tests {
 
     #[test]
     fn check_judges_ranges_and_sizes() {
-        assert_eq!(check(100, false, false, 0, 0), Status::BadRequest);
-        assert_eq!(check(100, false, false, 0, 17), Status::TooBig);
-        assert_eq!(check(100, false, false, 0, 16), Status::Ok);
-        assert_eq!(check(100, false, false, 84, 16), Status::Ok);
-        assert_eq!(check(100, false, false, 85, 16), Status::BadRange);
-        assert_eq!(check(100, false, false, 100, 1), Status::BadRange);
         assert_eq!(
-            check(100, false, false, u64::MAX, 2),
+            check(100, false, false, 0, 0, CHANNEL_IO_SECTORS),
+            Status::BadRequest
+        );
+        assert_eq!(
+            check(100, false, false, 0, 17, CHANNEL_IO_SECTORS),
+            Status::TooBig
+        );
+        assert_eq!(
+            check(100, false, false, 0, 16, CHANNEL_IO_SECTORS),
+            Status::Ok
+        );
+        assert_eq!(
+            check(100, false, false, 84, 16, CHANNEL_IO_SECTORS),
+            Status::Ok
+        );
+        assert_eq!(
+            check(100, false, false, 85, 16, CHANNEL_IO_SECTORS),
+            Status::BadRange
+        );
+        assert_eq!(
+            check(100, false, false, 100, 1, CHANNEL_IO_SECTORS),
+            Status::BadRange
+        );
+        assert_eq!(
+            check(100, false, false, u64::MAX, 2, CHANNEL_IO_SECTORS),
             Status::BadRange,
             "no wraparound"
         );
-        assert_eq!(check(100, true, true, 0, 1), Status::ReadOnly);
-        assert_eq!(check(100, true, false, 0, 1), Status::Ok);
+        assert_eq!(
+            check(100, true, true, 0, 1, CHANNEL_IO_SECTORS),
+            Status::ReadOnly
+        );
+        assert_eq!(
+            check(100, true, false, 0, 1, CHANNEL_IO_SECTORS),
+            Status::Ok
+        );
         // too big is reported before read-only and range, count 0 before everything
-        assert_eq!(check(100, true, true, 1000, 99), Status::TooBig);
+        assert_eq!(
+            check(100, true, true, 1000, 99, CHANNEL_IO_SECTORS),
+            Status::TooBig
+        );
     }
 
     #[test]
@@ -362,5 +514,80 @@ mod tests {
             let _ = decode_reply(&b);
             let _ = decode_info(&b);
         }
+    }
+
+    #[test]
+    fn attach_round_trips_and_is_strict() {
+        let r = Request {
+            txid: 3,
+            op: Op::Attach {
+                data_bytes: 0x4_0000,
+            },
+        };
+        assert_eq!(decode_request(&r.encode()), Ok(r.clone()));
+        let mut long = r.encode();
+        long.push(0);
+        assert!(decode_request(&long).is_err());
+    }
+
+    #[test]
+    fn a_ring_entry_round_trips_and_is_judged_like_a_channel_request() {
+        use ring::Entry;
+        let data = 64 * 4096;
+        let e = Entry {
+            id: 7,
+            op: OP_READ,
+            sector: 0x1_0000_0002,
+            count: 256,
+            data_off: 4096,
+        };
+        assert_eq!(Entry::from_words(&e.words()), e);
+        let j = |e: Entry| e.judge(u64::MAX, false, data);
+        assert_eq!(j(e), Status::Ok, "128 KiB in one request");
+        assert_eq!(j(Entry { count: 257, ..e }), Status::TooBig);
+        assert_eq!(j(Entry { count: 0, ..e }), Status::BadRequest);
+        assert_eq!(j(Entry { op: OP_INFO, ..e }), Status::BadRequest);
+        assert_eq!(
+            j(Entry {
+                data_off: 4097,
+                ..e
+            }),
+            Status::BadRequest
+        );
+        assert_eq!(
+            j(Entry {
+                data_off: data - 512 * 255,
+                ..e
+            }),
+            Status::BadRequest,
+            "past the data area"
+        );
+        assert_eq!(
+            j(Entry {
+                data_off: u32::MAX - 511,
+                ..e
+            }),
+            Status::BadRequest
+        );
+        let w = Entry { op: OP_WRITE, ..e };
+        assert_eq!(w.judge(u64::MAX, true, data), Status::ReadOnly);
+        assert_eq!(e.judge(100, false, data), Status::BadRange);
+        let f = Entry {
+            id: 1,
+            op: OP_FLUSH,
+            sector: 0,
+            count: 0,
+            data_off: 0,
+        };
+        assert_eq!(j(f), Status::Ok);
+        assert_eq!(f.judge(10, true, data), Status::ReadOnly);
+        assert_eq!(j(Entry { count: 1, ..f }), Status::BadRequest);
+        for st in [Status::Ok, Status::IoError, Status::Timeout] {
+            assert_eq!(
+                ring::decode_completion(&ring::completion(9, st)),
+                Some((9, st))
+            );
+        }
+        assert_eq!(ring::decode_completion(&[1, 99, 0, 0]), None);
     }
 }
