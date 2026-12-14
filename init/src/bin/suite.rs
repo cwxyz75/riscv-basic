@@ -15628,8 +15628,9 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     let crit = sys::debug_stat(283);
     let want = sys::debug_stat(285).saturating_sub(crit);
     let (a_pages, b_pages) = (want * 35 / 100, want * 55 / 100);
+    // (beside the band: the hog may hold up to 64 pages less than asked, and the climb below may end a commit batch and its index below the mark)
     ensure!(
-        a_pages > crit / 4 + 64,
+        a_pages > crit / 4 + 64 + 2 * kcore::commit::BATCH,
         "the marked hog's pages ({a_pages}) bring the level out of CRITICAL (a band of {})",
         crit / 4
     );
