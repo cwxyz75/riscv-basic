@@ -70,63 +70,110 @@ pub fn windows_hold_what_their_formulas_say() -> Outcome {
     }
 }
 
-/// Set while the auditor runs: the negative-control kernel (`fault-loader-irq-on`) loads with interrupts on only then, so that its boot reaches the test.
+/// Set while the auditors live: the negative-control kernel (`fault-loader-irq-on`) loads with interrupts on only then, so that its boot reaches the test.
 #[cfg(feature = "fault-loader-irq-on")]
 pub(crate) static AUDITING: AtomicBool = AtomicBool::new(false);
-/// Stops the auditing thread of `audit_while_the_loader_builds`.
-static AUDIT_STOP: AtomicBool = AtomicBool::new(false);
-/// The audits that found an identity broken, and the audits made.
-static AUDITS_BROKEN: AtomicU64 = AtomicU64::new(0);
-static AUDITS_MADE: AtomicU64 = AtomicU64::new(0);
-
-/// The most audits the auditor makes: a loader that has not finished by then gets no CPU between them (the check says so, where it would hang the boot).
-const AUDIT_TURNS_MAX: u32 = 5_000;
-/// The auditor reached [`AUDIT_TURNS_MAX`] and stopped by itself.
-static AUDIT_GAVE_UP: AtomicBool = AtomicBool::new(false);
-
-/// Audit the books over and over, while the loader works. `shares` is 1 where the auditor runs above the loader on its hart. There, a pause shorter than
-/// the switch back to the loader is over before the loader runs one instruction, and on a slow enough machine the boot hangs (a CI runner, 2026-12-13;
-/// `OS_ICOUNT=shift=4` at one hart shows it every time), so it pauses for as long as the last audit took (`MS / 10` at least): the audit's time grows with
-/// the machine's slowness as the switch's does (under shift 4, 1.2 ms an audit against 0.6 ms for the two switches; measured, not guaranteed, hence the
-/// cap). From another hart the pause is `MS / 10`: the loader runs while the auditor goes to sleep and wakes, and an audit's time there is mostly its wait
-/// for the loader's hart.
-fn auditor(shares: usize) {
-    for _ in 0..AUDIT_TURNS_MAX {
-        if AUDIT_STOP.load(Ordering::Acquire) {
-            return;
-        }
-        let began = thread::now_ns();
-        let r = crate::ledger::audit();
-        if r != Err(4) {
-            // (4: no still moment, which says nothing about the books)
-            AUDITS_MADE.fetch_add(1, Ordering::Relaxed);
-            if r.is_err() {
-                AUDITS_BROKEN.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let took = thread::now_ns().saturating_sub(began);
-        thread::sleep_ns(if shares == 1 {
-            took.max(MS / 10)
-        } else {
-            MS / 10
-        });
+/// An auditing thread of `audit_while_the_loader_builds`: its id (0: none), and whether an audit is asked of it.
+struct Auditor {
+    tid: AtomicU64,
+    wanted: AtomicBool,
+}
+/// The auditor on the loader's hart ([`NEAR`]), and, where there is more than one hart, one on another ([`FAR`]).
+static AUDITORS: [Auditor; 2] = [const {
+    Auditor {
+        tid: AtomicU64::new(0),
+        wanted: AtomicBool::new(false),
     }
-    AUDIT_GAVE_UP.store(true, Ordering::Release);
+}; 2];
+const NEAR: usize = 0;
+const FAR: usize = 1;
+static AUDIT_STOP: AtomicBool = AtomicBool::new(false);
+/// The points of the loader reached while the auditors lived; the near auditor's audits made and those that got no reading; and the audits of
+/// either that found an identity broken.
+static LOADER_POINTS: AtomicU64 = AtomicU64::new(0);
+static AUDITS_MADE: AtomicU64 = AtomicU64::new(0);
+static AUDITS_UNREAD: AtomicU64 = AtomicU64::new(0);
+static AUDITS_BROKEN: AtomicU64 = AtomicU64::new(0);
+
+/// A point of the boot loader (`user::loader`: before it builds, and twice where the new process's tables are built and it is not in the table): ask
+/// each auditor for one audit.
+///
+/// The near auditor runs above the loader **on the loader's hart**. Where interrupts are on, the wake switches to it here and now; where they are off,
+/// as they must be, the switch stays pending until the loader reaches a preempt point, which must be after the process is in the table. So what it
+/// finds depends on the loader alone, never on a timer or the machine's speed, and the pass or fail of the check rests on it.
+///
+/// The far auditor's stop lands at whatever instant the loader's hart next has interrupts on: by chance, so it only adds to what can be caught (a
+/// stretch with interrupts on that has no preempt point), and a broken reading of its own is all it reports. One audit an ask: it cannot starve
+/// the loader.
+pub(crate) fn loader_point() {
+    if AUDITORS[NEAR].tid.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    LOADER_POINTS.fetch_add(1, Ordering::Relaxed);
+    for a in [&AUDITORS[FAR], &AUDITORS[NEAR]] {
+        let tid = a.tid.load(Ordering::Acquire);
+        if tid != 0 {
+            a.wanted.store(true, Ordering::Release);
+            thread::wake(tid);
+        }
+    }
 }
 
-/// The books are exact at every moment an audit can stop the boot loader (MLK1: a reading stops a hart, and preempts its thread, only where its interrupts are
-/// on): a new process's page tables are no term of the books until the process is in the table, so the loader is never stopped between.
+/// Audit the books once each time the loader's points ask, until told to end. `which`: [`NEAR`] or [`FAR`].
+fn auditor(which: usize) {
+    let wanted = &AUDITORS[which].wanted;
+    loop {
+        // (prepared before the look, so a wake between the two is not lost)
+        let _ = thread::wait_prepared(
+            || wanted.load(Ordering::Acquire) || AUDIT_STOP.load(Ordering::Acquire),
+            || thread::Registered::Yes,
+            u64::MAX,
+        );
+        if !wanted.swap(false, Ordering::AcqRel) {
+            if AUDIT_STOP.load(Ordering::Acquire) {
+                return;
+            }
+            continue;
+        }
+        // (4: no still reading within the audit's own bound, which says nothing about the books)
+        let r = crate::ledger::audit();
+        if r.is_err() && r != Err(4) {
+            AUDITS_BROKEN.fetch_add(1, Ordering::Relaxed);
+        }
+        if which == NEAR {
+            if r == Err(4) {
+                AUDITS_UNREAD.fetch_add(1, Ordering::Relaxed);
+            } else {
+                AUDITS_MADE.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The books are exact wherever an audit can stop the boot loader (MLK1: a reading stops a hart, and preempts its thread, only where its interrupts are
+/// on): a new process's page tables are no term of the books until the process is in the table, so the loader is never stopped between. The loader's own
+/// points ask for the audits (`loader_point`), so the check needs no timing.
 fn audit_while_the_loader_builds() -> Outcome {
-    // (on another hart where there is one: its stop of this hart is taken at the first instant interrupts are on here, which is what the idle hart's audit
-    // does; above this thread's priority, so that at one hart it preempts the loader at such an instant too)
-    let other = usize::from(crate::smp::started() > 1);
+    // (the near auditor's hart is this thread's, which the boot thread does not leave)
+    let here = crate::irq::off(|| crate::percpu::this().index.load(Ordering::Relaxed));
     #[cfg(feature = "fault-loader-irq-on")]
     AUDITING.store(true, Ordering::Release);
-    let shares = usize::from(other == 0);
-    let auditor = thread::spawn_on("auditor", crate::MAIN_PRIO + 1, auditor, shares, other);
+    let spawn = |which: usize, hart: usize| {
+        let tid = thread::spawn_on("auditor", crate::MAIN_PRIO + 1, auditor, which, hart);
+        AUDITORS[which].tid.store(tid, Ordering::Release);
+        tid
+    };
+    let near = spawn(NEAR, here);
+    let far = (crate::smp::started() > 1).then(|| spawn(FAR, usize::from(here == 0)));
     let ran = load_twenty_programs();
+    for a in &AUDITORS {
+        a.tid.store(0, Ordering::Release);
+    }
     AUDIT_STOP.store(true, Ordering::Release);
-    thread::join(auditor);
+    for tid in [Some(near), far].into_iter().flatten() {
+        thread::wake(tid);
+        thread::join(tid);
+    }
     ran?;
     audits_found_the_books_exact()
 }
@@ -146,20 +193,23 @@ fn load_twenty_programs() -> Outcome {
 /// What the auditor counted, after it ended. A frame of its own (KT13).
 #[inline(never)]
 fn audits_found_the_books_exact() -> Outcome {
-    let (broken, made) = (
-        AUDITS_BROKEN.load(Ordering::Relaxed),
+    let (points, made, broken, unread) = (
+        LOADER_POINTS.load(Ordering::Relaxed),
         AUDITS_MADE.load(Ordering::Relaxed),
+        AUDITS_BROKEN.load(Ordering::Relaxed),
+        AUDITS_UNREAD.load(Ordering::Relaxed),
     );
     if broken != 0 {
-        return Err(format!("{broken} of {made} audits found the books broken"));
-    }
-    if AUDIT_GAVE_UP.load(Ordering::Acquire) {
         return Err(format!(
-            "the loader was starved: {made} audits and it had not finished"
+            "{broken} audits found the books broken ({made} made on the loader's hart)"
         ));
     }
-    if made < 20 {
-        return Err(format!("only {made} audits were made"));
+    if unread != 0 {
+        return Err(format!("{unread} audits got no still reading"));
+    }
+    // (three points a program, and at least the one audit that follows each program's)
+    if points != 60 || made < 20 {
+        return Err(format!("{points} points of the loader and {made} audits"));
     }
     Ok(())
 }

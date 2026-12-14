@@ -65,6 +65,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         });
     }
     let mut copies = copies.iter_mut().map(Option::as_mut);
+    loader_point(); // (nothing is built yet: an ask made here is pending, or taken, for the whole build)
     let shared = super::shared();
     let mut mem = crate::vmofam::Session::call();
     super::syslib::ensure(&mut mem);
@@ -162,6 +163,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
     // (CNT1) or at the process backstop no process is started)
     // (the memory section ends first, and the object's charge enters the ledger's gate around itself alone: OBJ comes before the ledger's gate, OSP4 part 2)
     kcore::vmofam::MemAccess::end(&mut mem);
+    loader_point();
     let (hold, clock) = crate::irq::off(|| {
         let counted = built.is_ok() && shared.reserve_process();
         let hold = counted
@@ -277,6 +279,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
     );
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the objects' locks come before them)
     drop(mem);
+    loader_point();
     // (the root job's index of its processes, which `put_process` below puts in the table, under the root job's lock with no memory lock held
     // (LGS3: `JOB` comes before `FRAME`): boot, so no room is a failure to start, T335 F)
     let jobs = crate::kmem::ledger();
@@ -287,6 +290,12 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
     jobs.add_member(JobId::ROOT, pid);
     let tid = crate::irq::off(|| spawn_first(cx, pid, process, stack_top, lib.base));
     Ok((pid, tid))
+}
+
+/// A point of the build with no lock held, where the boot test of the frame ledger asks for an audit (`user_tests::loader_point`).
+fn loader_point() {
+    #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+    crate::user_tests::loader_point();
 }
 
 /// Make the new process's bootstrap channel: the kernel keeps one end, the other is the process's handle 1, the first insert of its own table. `false`: no
