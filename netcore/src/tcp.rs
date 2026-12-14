@@ -543,10 +543,20 @@ impl Core {
                 } else {
                     let (t, snd, rcv) = {
                         let r = &mut self.tcp.time_wait[pos];
-                        r.until = now + nettcp::conn::TIME_WAIT;
+                        // a retransmitted FIN starts the wait again (RFC 9293 3.10.7.4, S9-SPEC 5.8)
+                        if seg.has(netwire::tcp::FIN) {
+                            r.until = now + nettcp::conn::TIME_WAIT;
+                        }
                         (r.tuple, r.snd_nxt, r.rcv_nxt)
                     };
-                    self.tcp_send_raw(t.local, t.remote, t.lport, t.rport, snd, rcv, ACK, now);
+                    // What takes sequence space (that FIN, a probe's byte, a SYN) is answered. A pure ACK where one is
+                    // expected is not: two records, after a close from both ends at once, would answer each other for ever.
+                    // One that is somewhere else is answered, a limited number of times.
+                    if seg.seg_len() > 0
+                        || (seg.seq != rcv && self.tcp.challenge_limiter.allow(now))
+                    {
+                        self.tcp_send_raw(t.local, t.remote, t.lport, t.rport, snd, rcv, ACK, now);
+                    }
                 }
                 return;
             }

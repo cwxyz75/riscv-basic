@@ -18,7 +18,7 @@ exits with pass or fail. Its switches are environment variables:
 | `OS_MACHINE` | the machine; default `virt,aia=aplic-imsic,iommu-sys=on` (the AIA and the platform IOMMU, both required by the kernel); only `os-boot-test-iommu-neg` sets it, to the machine without the IOMMU |
 | `OS_PCI_TEST` | `0` leaves off the virtio-pci function behind the IOMMU (`virtio-rng-pci` at `00:04.0`, `iommu_platform=on`) that the suite's `iommu_*` tests drive by hand |
 | `OS_CPU` | the CPU model; always `rva23s64` (the kernel refuses to boot below the profile); only `os-boot-test-cpu-neg` sets it, to `rv64` |
-| `OS_BOOT_STALL` | seconds without output before a boot is called stalled (default 180) |
+| `OS_BOOT_STALL` | seconds without output before a boot is called stalled (default 180). A stalled boot reports each hart (mode, `pc`, `satp`, registers) three times, the guest stopped for each look, and for a hart in U mode the code around its `pc` and its stack: programs are placed at random, so find the program by its instruction bytes in the built binaries (their symbols: a side build without `--strip-all`, which leaves `.text` as it is) |
 | `OS_BOOT_TIMEOUT` | the runaway ceiling in seconds (default 1800) |
 | `OS_PROFILE=<file>` | append host seconds and guest ticks per test to a TSV |
 | `OS_RECORD=<dir>`, `OS_REPLAY=<file>`, `OS_GDB=1` | record and replay (below) |

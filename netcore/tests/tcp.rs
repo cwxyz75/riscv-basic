@@ -379,6 +379,142 @@ fn loopback_connects_to_our_own_address_and_to_127_0_0_1_without_touching_the_de
     }
 }
 
+/// What `h` sends when polled now.
+fn frames(h: &mut Host, now: Instant) -> Vec<Vec<u8>> {
+    h.core.egress(&mut h.dev, now, 64);
+    std::mem::take(&mut h.dev.out)
+}
+
+fn deliver(h: &mut Host, frames: &[Vec<u8>], now: Instant) {
+    for f in frames {
+        h.core.ingress(f, now);
+        h.events.extend(h.core.take_tcp_events());
+    }
+}
+
+#[test]
+fn both_ends_closing_at_once_on_loopback_leaves_time_wait_records_that_say_nothing_more() {
+    // Simultaneous close: each end's FIN crosses the other's, so both ends go to TIME-WAIT and both keep a record. The ACK one record
+    // is owed arrives at the other record; a record that answered it would be answered in turn, for ever (netd then spins on a loopback
+    // queue that never empties, and no other loopback connection gets a segment out).
+    let mut n = Net::clean();
+    let l = n.a.core.tcp_listen(None, 8080).unwrap();
+    for round in 0..40 {
+        n.a.core.tcp_post_accept(l, round, cfg()).unwrap();
+        let c =
+            n.a.core
+                .tcp_connect(IP_A, 8080, None, cfg(), n.now)
+                .unwrap();
+        n.run_until("loopback connected", |n| {
+            has_event(&n.a, |e| matches!(e, TcpEvent::Connected { .. }))
+                && has_event(&n.a, |e| matches!(e, TcpEvent::Accepted { .. }))
+        });
+        let srv =
+            n.a.events
+                .iter()
+                .find_map(|e| match e {
+                    TcpEvent::Accepted { conn, .. } => Some(*conn),
+                    _ => None,
+                })
+                .unwrap();
+        n.a.events.clear();
+        // (both released before either FIN is delivered)
+        n.a.core.tcp_release(c, n.now);
+        n.a.core.tcp_release(srv, n.now);
+        // well inside TIME-WAIT, with no timer of the stack's left to run at once
+        for _ in 0..20 {
+            n.step();
+            n.now += MS;
+        }
+        assert!(
+            n.a.core.next_deadline().is_none_or(|t| t > n.now),
+            "round {round}: the stack still has something to do at once: loopback segments are going round"
+        );
+    }
+    assert_eq!(n.a.core.tcp_conn_count(), 0);
+    // and every record ends
+    n.run_for(11_000 * MS);
+    assert_eq!(n.a.core.tcp_time_wait_count(), 0);
+}
+
+#[test]
+fn both_ends_in_time_wait_with_unread_data_do_not_answer_each_others_acks() {
+    // The same crossing close, with data neither owner has read yet: both connections stay in the table in TIME-WAIT, and the pure ACK
+    // one sends must not be answered by the other.
+    let mut n = Net::clean();
+    let (a, b) = connected(&mut n);
+    n.a.core.tcp_write(a, b"unread by b");
+    n.b.core.tcp_write(b, b"unread by a");
+    n.run_until("both have data", |n| {
+        n.a.core.tcp_readable(a) == 11 && n.b.core.tcp_readable(b) == 11
+    });
+    n.run_for(500 * MS); // (the delayed ACKs)
+    n.a.core.tcp_shutdown_write(a);
+    n.b.core.tcp_shutdown_write(b);
+    // the two FINs cross, then the two ACKs; a copy of a's ACK is kept
+    let (fin_a, fin_b) = (frames(&mut n.a, n.now), frames(&mut n.b, n.now));
+    deliver(&mut n.b, &fin_a, n.now);
+    deliver(&mut n.a, &fin_b, n.now);
+    let (ack_a, ack_b) = (frames(&mut n.a, n.now), frames(&mut n.b, n.now));
+    deliver(&mut n.b, &ack_a, n.now);
+    deliver(&mut n.a, &ack_b, n.now);
+    assert_eq!(
+        (n.a.core.tcp_conn_count(), n.b.core.tcp_conn_count()),
+        (1, 1),
+        "both stay in the table for their unread data"
+    );
+    assert!(frames(&mut n.a, n.now).is_empty() && frames(&mut n.b, n.now).is_empty());
+    // the network delivers one ACK a second time
+    deliver(&mut n.b, &ack_a, n.now);
+    for round in 0.. {
+        let from_b = frames(&mut n.b, n.now);
+        deliver(&mut n.a, &from_b, n.now);
+        let from_a = frames(&mut n.a, n.now);
+        deliver(&mut n.b, &from_a, n.now);
+        if from_a.is_empty() && from_b.is_empty() {
+            break;
+        }
+        assert!(
+            round < 4,
+            "two connections in TIME-WAIT answer each other's ACKs for ever"
+        );
+    }
+}
+
+#[test]
+fn a_time_wait_record_answers_a_retransmitted_fin_and_waits_again() {
+    let mut n = Net::clean();
+    let (a, b) = connected(&mut n);
+    n.a.core.tcp_shutdown_write(a);
+    n.run_until("b sees the FIN", |n| n.b.core.tcp_eof(b));
+    // (b's FIN, kept off the link so that it can be shown to the record again)
+    n.b.core.tcp_shutdown_write(b);
+    let mut dev = Dev::default();
+    n.b.core.egress(&mut dev, n.now, 64);
+    let fin = dev.out.pop().expect("b's FIN");
+    n.a.core.ingress(&fin, n.now);
+    assert_eq!(n.a.core.tcp_time_wait_count(), 1);
+    let mut dev = Dev::default();
+    n.a.core.egress(&mut dev, n.now, 64);
+    assert_eq!(dev.out.len(), 1, "the last ACK");
+    // the FIN again: acknowledged, and the wait starts again
+    n.now += 6_000 * MS;
+    n.a.core.ingress(&fin, n.now);
+    dev.out.clear();
+    n.a.core.egress(&mut dev, n.now, 64);
+    assert_eq!(dev.out.len(), 1, "a retransmitted FIN is re-ACKed");
+    n.now += 6_000 * MS;
+    n.a.core.egress(&mut dev, n.now, 64);
+    assert_eq!(
+        n.a.core.tcp_time_wait_count(),
+        1,
+        "the FIN restarted the wait"
+    );
+    n.now += 5_000 * MS;
+    n.a.core.egress(&mut dev, n.now, 64);
+    assert_eq!(n.a.core.tcp_time_wait_count(), 0);
+}
+
 #[test]
 fn a_restarted_stack_resets_the_peer_and_isns_never_go_backwards() {
     let mut n = Net::clean();

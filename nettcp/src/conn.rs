@@ -602,9 +602,14 @@ impl Conn {
 
     fn input_synchronised(&mut self, s: &Tcp<'_>, now: Instant, challenge: &mut RateLimit) {
         if self.state == State::TimeWait {
-            // nothing but a retransmitted FIN matters: acknowledge it and wait again
+            // nothing but a retransmitted FIN matters: acknowledge it and wait again. A pure ACK where one is expected is not
+            // answered (two ends both in TIME-WAIT would answer each other for ever); one somewhere else is, rate-limited.
             if !s.has(tcp::RST) {
-                self.ack_now = true;
+                if s.seg_len() > 0 {
+                    self.ack_now = true;
+                } else if s.seq != self.rcv_nxt {
+                    self.challenge(now, challenge);
+                }
                 if s.has(tcp::FIN) {
                     self.timewait_deadline = Some(now + TIME_WAIT);
                 }
