@@ -79,9 +79,21 @@ static AUDIT_STOP: AtomicBool = AtomicBool::new(false);
 static AUDITS_BROKEN: AtomicU64 = AtomicU64::new(0);
 static AUDITS_MADE: AtomicU64 = AtomicU64::new(0);
 
-/// Audit the books over and over, while the loader works.
+/// The most audits the auditor makes: a loader that has not finished by then gets no CPU between them (the check says so, where it would hang the boot).
+const AUDIT_TURNS_MAX: u32 = 5_000;
+/// The auditor reached [`AUDIT_TURNS_MAX`] and stopped by itself.
+static AUDIT_GAVE_UP: AtomicBool = AtomicBool::new(false);
+
+/// Audit the books over and over, while the loader works. Between two audits it pauses for as long as the last one took (`MS / 10` at least): an audit
+/// preempts the loader (at one hart) or stops its hart, so on a slow enough machine a fixed pause is over before the loader is back on its hart, the
+/// loader runs no instruction at all and the boot hangs (a CI runner, 2026-12-13; `OS_ICOUNT=shift=4` shows it every time). The audit's time grows
+/// with the machine's slowness as the switch's does, so the pause stays longer than the switch.
 fn auditor(_: usize) {
-    while !AUDIT_STOP.load(Ordering::Acquire) {
+    for _ in 0..AUDIT_TURNS_MAX {
+        if AUDIT_STOP.load(Ordering::Acquire) {
+            return;
+        }
+        let began = thread::now_ns();
         let r = crate::ledger::audit();
         if r != Err(4) {
             // (4: no still moment, which says nothing about the books)
@@ -90,8 +102,9 @@ fn auditor(_: usize) {
                 AUDITS_BROKEN.fetch_add(1, Ordering::Relaxed);
             }
         }
-        thread::sleep_ns(MS / 10);
+        thread::sleep_ns(thread::now_ns().saturating_sub(began).max(MS / 10));
     }
+    AUDIT_GAVE_UP.store(true, Ordering::Release);
 }
 
 /// The books are exact at every moment an audit can stop the boot loader (MLK1: a reading stops a hart, and preempts its thread, only where its interrupts are
@@ -131,6 +144,11 @@ fn audits_found_the_books_exact() -> Outcome {
     );
     if broken != 0 {
         return Err(format!("{broken} of {made} audits found the books broken"));
+    }
+    if AUDIT_GAVE_UP.load(Ordering::Acquire) {
+        return Err(format!(
+            "the loader was starved: {made} audits and it had not finished"
+        ));
     }
     if made < 20 {
         return Err(format!("only {made} audits were made"));
