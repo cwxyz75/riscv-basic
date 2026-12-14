@@ -5,9 +5,9 @@
  * still runs adds a link to the parent's copy-on-write chain, which the kernel holds to 64, INVARIANTS COW3.)
  *
  * On the OS it also counts the system calls of one blocking pipe read (the C library's own counter): the same number with 200
- * live children as with none, 9 (measured). (The read blocks for certain: nothing is ever written to its pipe, and `alarm` ends
- * it, so the count holds the whole path: the read, the signal checks around it, the bind, the looks at the port, the sleep, the
- * signal's own message and the unbind.) */
+ * live children as with none, 7 (measured). (The read blocks for certain: nothing is ever written to its pipe, and `alarm` ends
+ * it, so the count holds the whole path: the read, the signal check before it, the bind, the sleep, the look after it and the
+ * unbind, and the alarm's handler's end.) */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -24,7 +24,7 @@
 #define CHILDREN 200
 #define EXITERS 50
 #define READS_PER_EXIT 20
-#define BLOCKED_READ_CALLS 9
+#define BLOCKED_READ_CALLS 7
 
 extern char **environ;
 
