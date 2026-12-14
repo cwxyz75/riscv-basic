@@ -41946,8 +41946,9 @@ fn msi_settle() {
 }
 
 /// The leak oracle of a vector test: once the handles are closed, no vector is live and every interrupt identity is free again (the
-/// retirements are the harts' work: waited for, briefly).
+/// closes' work is the device worker's, waited for first; the last retirements are the harts': waited for, briefly).
 fn vectors_at_baseline(live: u64, ids: u64) -> Outcome {
+    let _ = device_worker_idle(SLOW_MS);
     let t0 = sys::clock_get();
     while (sys::debug_stat(146), sys::debug_stat(141)) != (live, ids)
         && sys::clock_get() < t0 + 1000
