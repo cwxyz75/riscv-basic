@@ -15053,26 +15053,35 @@ fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
     Ok((p, got))
 }
 
+/// The pages one step of a climb towards the pressure level of `mark` asks for, with `avail` pages available: down to one page below the mark, and never
+/// less than a commit batch. A smaller charge is served from the hart's stock of commit, which the level's input does not see until the stock is next
+/// counted (INVARIANTS J9): a climb that came to rest a page or a few above the mark (memory given back beside it) would ask for those few pages step
+/// after step, and see nothing move.
+fn pressure_step_pages(avail: u64, mark: u64) -> u64 {
+    (avail.saturating_sub(mark) + 1).max(kcore::commit::BATCH)
+}
+
+/// One step of that climb: commit a VMO of [`pressure_step_pages`] in `job` (half as much while it is refused) and return its handle.
+fn pressure_step(job: u64, mark: u64) -> Result<u64, Detail> {
+    let mut pages = pressure_step_pages(sys::debug_stat(285), mark);
+    loop {
+        let v = sys::vmo_create_in(pages, job);
+        match st(v) {
+            Some(S::Ok) => return Ok(v.a1 as u64),
+            Some(_) if pages > 1 => pages /= 2,
+            other => ensure!(false, "a create of {pages} pages: {other:?}"),
+        }
+    }
+}
+
 /// Commit memory in `job` (VMOs the caller holds, pushed on `held`) until the pressure level is `want` (1 LOW, 2 CRITICAL): each step takes the available
-/// memory down to one page below `mark` (a VMO costs a little more than its pages: its index is committed with it).
+/// memory below `mark` ([`pressure_step`]; a VMO costs a little more than its pages: its index is committed with it).
 fn memd_climb(job: u64, held: &mut Vec<u64>, want: u64, mark: u64) -> Outcome {
     for _ in 0..64 {
         if sys::debug_stat(280) >= want {
             return Ok(());
         }
-        let avail = sys::debug_stat(285);
-        let mut pages = avail.saturating_sub(mark) + 1;
-        loop {
-            let v = sys::vmo_create_in(pages, job);
-            match st(v) {
-                Some(S::Ok) => {
-                    held.push(v.a1 as u64);
-                    break;
-                }
-                Some(s) if s != S::Ok && pages > 1 => pages /= 2,
-                other => ensure!(false, "a create of {pages} pages: {other:?}"),
-            }
-        }
+        held.push(pressure_step(job, mark)?);
     }
     ensure!(false, "the level did not reach {want}");
     Ok(())
@@ -15619,8 +15628,9 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     let crit = sys::debug_stat(283);
     let want = sys::debug_stat(285).saturating_sub(crit);
     let (a_pages, b_pages) = (want * 35 / 100, want * 55 / 100);
+    // (beside the band: the hog may hold up to 64 pages less than asked, and the climb below may end a commit batch and its index below the mark)
     ensure!(
-        a_pages > crit / 4 + 64,
+        a_pages > crit / 4 + 64 + 2 * kcore::commit::BATCH,
         "the marked hog's pages ({a_pages}) bring the level out of CRITICAL (a band of {})",
         crit / 4
     );
@@ -16177,30 +16187,6 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
         sys::debug_stat(284),
     );
     let mut vmos: Vec<Vec<u64>> = vec![Vec::new(), Vec::new()];
-    // commit until the level is `want` (1 LOW, 2 CRITICAL): each step takes the available memory down to one page below the level's mark (or less: a VMO
-    // costs a little more than its pages, its index is committed with it)
-    let climb = |vmos: &mut Vec<Vec<u64>>, want: u64, mark: u64, into: usize| -> Outcome {
-        for _ in 0..64 {
-            if sys::debug_stat(280) >= want {
-                return Ok(());
-            }
-            let avail = sys::debug_stat(285);
-            let mut pages = avail.saturating_sub(mark) + 1;
-            loop {
-                let v = sys::vmo_create_in(pages, hog);
-                match st(v) {
-                    Some(S::Ok) => {
-                        vmos[into].push(v.a1 as u64);
-                        break;
-                    }
-                    Some(s) if s != S::Ok && pages > 1 => pages /= 2,
-                    other => ensure!(false, "a create of {pages} pages: {other:?}"),
-                }
-            }
-        }
-        ensure!(false, "the level did not reach {want}");
-        Ok(())
-    };
     let wait_wakes = |n: u32| -> Outcome {
         let until = sys::clock_get() + 2000;
         while PRESSURE_WAKES.load(Ordering::SeqCst) < n && sys::clock_get() < until {
@@ -16228,7 +16214,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
             marks.3 < low_at && low_at < marks.0,
             "room between the marks: {marks:?}"
         );
-        climb(&mut vmos, 1, low_at, 0)?;
+        memd_climb(hog, &mut vmos[0], 1, low_at)?;
         ensure_eq!(
             (sys::debug_stat(280), settled(p, sig::PRESSURE_LOW)),
             (1, sig::PRESSURE_LOW),
@@ -16248,7 +16234,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
             "a new object is at the level"
         );
         sys::handle_close(p2);
-        climb(&mut vmos, 2, marks.2, 1)?;
+        memd_climb(hog, &mut vmos[1], 2, marks.2)?;
         ensure_eq!(
             (sys::debug_stat(280), settled(p, sig::PRESSURE_CRITICAL)),
             (2, sig::PRESSURE_CRITICAL),
@@ -42172,18 +42158,7 @@ fn collector_is_not_starved() -> Outcome {
             if sys::debug_stat(280) >= 1 {
                 break;
             }
-            let mut pages = sys::debug_stat(285).saturating_sub(low_at) + 1;
-            loop {
-                let v = sys::vmo_create_in(pages, hogjob);
-                match st(v) {
-                    Some(S::Ok) => {
-                        vmos.push(v.a1 as u64);
-                        break;
-                    }
-                    Some(_) if pages > 1 => pages /= 2,
-                    other => ensure!(false, "a create of {pages} pages: {other:?}"),
-                }
-            }
+            vmos.push(pressure_step(hogjob, low_at)?);
         }
         ensure!(sys::debug_stat(280) >= 1, "the level did not reach LOW");
         let t1 = sys::clock_get();
