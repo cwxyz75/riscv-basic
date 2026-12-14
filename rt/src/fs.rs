@@ -728,13 +728,19 @@ impl Fs {
         let mut all: Vec<DirEntry> = Vec::new();
         loop {
             let cookie: Vec<u8> = all.last().map(|e| e.name.clone()).unwrap_or_default();
-            let a = self.simple(file::op::READDIR, 0, 0, &cookie)?;
-            let page = file::decode_entries(&a.payload).map_err(|_| -4)?;
+            let page = self.read_dir_page(&cookie, 0)?;
             if page.is_empty() {
                 return Ok(all);
             }
             all.extend(page);
         }
+    }
+
+    /// The entries after `cookie` (the last name seen; empty for the start) that fit `max` bytes of reply (0: the most a reply
+    /// holds); none at the end.
+    pub fn read_dir_page(&mut self, cookie: &[u8], max: usize) -> Result<Vec<DirEntry>, i32> {
+        let a = self.simple(file::op::READDIR, 0, max as u64, cookie)?;
+        file::decode_entries(&a.payload).map_err(|_| -4)
     }
 
     /// The file's VMO (read-only; a boot-image file's own pages, T307) and the `(offset, length)` of the file in it (the offset is 0 from memfsd).

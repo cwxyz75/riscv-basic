@@ -521,11 +521,8 @@ impl Service for Procd {
                 if !need(pr::ENUMERATE) {
                     return self.send(key, txid, denied, 0, &[]);
                 }
-                if !req.payload.is_empty() {
-                    return self.send(key, txid, 0, 0, &[]);
-                }
-                let entries = self.dir_entries(node);
-                let (bytes, n) = file::encode_entries(&entries, file::MAX_IO);
+                let entries = file::entries_after(self.dir_entries(node), req.payload);
+                let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
                 self.send(key, txid, 0, n as u64, &bytes);
             }
             op::STAT | op::FSTAT => {

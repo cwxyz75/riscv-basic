@@ -957,7 +957,7 @@ impl Server {
                                 name,
                             })
                             .collect();
-                        let (bytes, n) = file::encode_entries(&entries, file::MAX_IO);
+                        let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
                         self.send(key, txid, 0, n as u64, &bytes, None);
                     }
                     Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),

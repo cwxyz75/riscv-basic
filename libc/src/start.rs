@@ -128,6 +128,9 @@ pub fn run_main() -> i32 {
             crate::fd::init_file_std(i as c_int, h, mode, off);
         }
     }
+    if let Some(v) = env.var(crate::fd::LIMITS_ENV.as_bytes()) {
+        crate::fd::inherit_limits(v);
+    }
     crate::file::init_std_buffering();
     let argv = leak_array(&env.startup.args);
     // (the program's name, for `error` and friends: the last component of `argv[0]`)
@@ -149,7 +152,16 @@ pub fn run_main() -> i32 {
         }
     }
     // SAFETY: single-threaded start-up; the array is leaked and NULL-terminated.
-    unsafe { crate::stdlib::ENVIRON = leak_array(&env.startup.env) };
+    unsafe {
+        let shown: alloc::vec::Vec<_> = env
+            .startup
+            .env
+            .iter()
+            .filter(|v| !crate::spawn::is_limits(v))
+            .cloned()
+            .collect();
+        crate::stdlib::ENVIRON = leak_array(&shown)
+    };
     crate::thread::init_main_thread();
     // main runs on a 1 MiB stack (the loader's is 256 KiB)
     let code = crate::thread::on_big_stack(

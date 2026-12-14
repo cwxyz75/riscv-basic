@@ -213,7 +213,7 @@ impl Service for Registry {
                         name,
                     })
                     .collect();
-                let (bytes, n) = file::encode_entries(&entries, file::MAX_IO);
+                let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
                 self.send(key, txid, 0, n as u64, &bytes);
             }
             op::CLONE => {
