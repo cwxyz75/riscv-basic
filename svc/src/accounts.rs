@@ -275,6 +275,32 @@ impl Accounts {
         true
     }
 
+    /// The highest account along the chain of `id` that is at its connection limit: the one whose connections, its own and
+    /// those of the accounts below it, stand in the way of another. `None` if none is (or there is no such account).
+    pub fn full_for_conn(&self, id: AccountId) -> Option<AccountId> {
+        let (mut cur, mut full) = (Some(id), None);
+        while let Some(c) = cur {
+            let a = self.rec(c).ok()?;
+            if a.conns >= a.limits.conns {
+                full = Some(c);
+            }
+            cur = a.parent;
+        }
+        full
+    }
+
+    /// Is `id` the account `top` or one below it?
+    pub fn is_within(&self, id: AccountId, top: AccountId) -> bool {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if c == top {
+                return true;
+            }
+            cur = self.parent(c);
+        }
+        false
+    }
+
     pub fn charge_conn(&mut self, id: AccountId) -> Result<(), Refuse> {
         self.charge(id, 1, |a| (&mut a.conns, a.limits.conns))
     }

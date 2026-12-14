@@ -253,19 +253,22 @@ impl<C> Core<C> {
     /// anything for an open that will be refused asks first.) Before the answer is no, the connections whose
     /// clients have closed them are ended: a client that closes one and then opens another has room for it,
     /// whichever of the two the port reports first (its requests may be on a connection already waiting
-    /// there). That costs a system call a connection, on a refusal only.
+    /// there). On a refusal only, and only the connections that count against the full account are asked.
     pub fn would_admit(&mut self, account: AccountId) -> bool {
-        if self.accounts.would_admit_conn(account) {
-            return true;
+        if let Some(full) = self.accounts.full_for_conn(account) {
+            self.reap_closed(full);
         }
-        self.reap_closed();
         self.accounts.would_admit_conn(account)
     }
 
-    /// End the connections whose peer is closed and that have nothing left to read.
-    fn reap_closed(&mut self) {
+    /// End the connections of `top` and the accounts below it whose peer is closed and that have nothing left to read.
+    fn reap_closed(&mut self, top: AccountId) {
         for key in self.conns.keys() {
-            let Some(slot) = self.conns.get(key) else {
+            let within = self
+                .conns
+                .account(key)
+                .is_some_and(|a| self.accounts.is_within(a, top));
+            let Some(slot) = self.conns.get(key).filter(|_| within) else {
                 continue;
             };
             let r = sys::object_signals(slot.ch);
