@@ -13040,6 +13040,27 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     Ok(())
 }
 
+/// Commit 64 MiB and give it back, so that the frames next handed out held no code. The frame caches and the free lists are stacks, so the frames on
+/// top are those that the last teardowns freed, programs' code among them; under QEMU such a frame keeps its translated blocks until it is written,
+/// and the emulator takes microseconds to discard each (OD226, OD371): a 64-page slice of them is tens of milliseconds with interrupts off, which
+/// says nothing about how the kernel chunks its work (it failed this test now and then, on `main` too, OD371). The frames given back here go on top,
+/// written and with no code. (Code frames in another hart's cache stay there: a few dozen at most.)
+fn take_recycled_frames() -> Outcome {
+    const PAGES: u64 = 16_384;
+    let root = root_job()?;
+    let before = job_use(root, R::Pages)?.0;
+    let v = vmo(PAGES)?;
+    for first in (0..PAGES).step_by(64) {
+        ensure_eq!(
+            st(sys::vmo_commit(v, first * 4096, 64 * 4096)),
+            Some(S::Ok),
+            "commit at page {first}"
+        );
+    }
+    sys::handle_close(v);
+    usage_settles(root, R::Pages, before, 20_000)
+}
+
 /// One run of the sequence of `a_two_gib_vmo_committed_whole_stays_within_the_latency_bound`: whether a span over the bound was one a pause of the host
 /// covered (a span over the bound with no pause fails here).
 fn two_gib_vmo_run() -> Result<bool, Detail> {
@@ -13048,6 +13069,7 @@ fn two_gib_vmo_run() -> Result<bool, Detail> {
     // what T207 chunked)
     const SLICE: u64 = 64 * 4096;
     let bound_ns = 20_000_000u64;
+    take_recycled_frames()?; // (before the window opens: what an emulator charges for a frame that held code is not the kernel's chunking)
     let at_start = sys::debug_stat(14); // (the boot's own figures are not this test's: the window starts again here)
     let mut since = sys::clock_ns();
     let mut covered = false;
