@@ -65,6 +65,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         });
     }
     let mut copies = copies.iter_mut().map(Option::as_mut);
+    loader_point(); // (nothing is built yet: an ask made here is pending, or taken, for the whole build)
     let shared = super::shared();
     let mut mem = crate::vmofam::Session::call();
     super::syslib::ensure(&mut mem);
@@ -291,7 +292,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
     Ok((pid, tid))
 }
 
-/// A point at which the books are not exact and no lock is held: the boot test of the frame ledger audits there if interrupts are on (`user_tests`).
+/// A point of the build with no lock held, where the boot test of the frame ledger asks for an audit (`user_tests::loader_point`).
 fn loader_point() {
     #[cfg(any(not(feature = "release"), feature = "release-suite"))]
     crate::user_tests::loader_point();
