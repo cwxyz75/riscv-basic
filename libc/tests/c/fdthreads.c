@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -358,6 +359,52 @@ static void beside_a_vfork(void) {
     check(ok && opened, "another thread opens and reads while children are vforked");
 }
 
+/* what another thread does while a child is vforked is that thread's: its signal handler stays, it is not the child, and
+ * its descriptor is the process's */
+static int to_thread[2], to_child[2];
+
+static void on_usr1(int sig) { (void)sig; }
+
+static void *thread_beside(void *arg) {
+    int *ok = arg;
+    char c;
+    struct sigaction sa, old;
+    pid_t parent = getppid();
+    *ok = read(to_thread[0], &c, 1) == 1;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    int fd = open("fdt-small", O_RDONLY);
+    *ok = *ok && sigaction(SIGUSR1, &sa, &old) == 0 && getppid() == parent && fd >= 0;
+    *ok = write(to_child[1], &fd, sizeof fd) == sizeof fd && *ok;
+    return NULL;
+}
+
+static void during_a_vfork(void) {
+    pthread_t t;
+    int did = 0, fd = -1;
+    int ok = pipe(to_thread) == 0 && pipe(to_child) == 0 && pthread_create(&t, NULL, thread_beside, &did) == 0;
+    pid_t p = ok ? vfork() : -1;
+    if (p == 0) {
+        static int got;
+        if (write(to_thread[1], "g", 1) != 1 || read(to_child[0], &got, sizeof got) != sizeof got) _exit(1);
+        _exit(0);
+    }
+    int st = -1;
+    ok = ok && p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    pthread_join(t, NULL);
+    struct sigaction now;
+    ok = ok && did && sigaction(SIGUSR1, NULL, &now) == 0 && now.sa_handler == on_usr1;
+    check(ok, "a handler another thread sets while a child is vforked stays");
+    /* the other thread opened the lowest free number while the child was running: it is open here */
+    fd = open("fdt-small", O_RDONLY);
+    unsigned char b = 1;
+    check(fd >= 0 && read(fd - 1, &b, 1) == 1 && b == 0, "and so does a descriptor it opens");
+    close(fd);
+    close(fd - 1);
+    close(to_thread[0]), close(to_thread[1]), close(to_child[0]), close(to_child[1]);
+    signal(SIGUSR1, SIG_DFL);
+}
+
 /* after the threads are joined: a process with a second thread is not forked */
 static void forked(void) {
     int fd = open("fdt-log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -391,6 +438,7 @@ int fdthreads_test(void) {
     writers();
     at_once();
     beside_a_vfork();
+    during_a_vfork();
     forked();
     unlink("fdt-big");
     unlink("fdt-small");

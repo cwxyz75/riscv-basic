@@ -11,11 +11,12 @@
 use crate::errno;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void, CStr};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use proto::file::status as ps;
 use rt::abi::rights::Rights;
 use rt::abi::signals;
 use rt::sync::Mutex;
+use rt::sync::Semaphore;
 use rt::sys;
 
 static SPAWN_CH: AtomicU64 = AtomicU64::new(0);
@@ -78,6 +79,10 @@ pub fn fork_child(prefix: u32) {
         }
     }
     VFORK_ACTIVE.store(0, Ordering::Relaxed);
+    // (a `fork` from inside a `vfork` child: the new process is no one's `vfork` child)
+    if VFORK_TURN.available() == 0 {
+        VFORK_TURN.post();
+    }
     FORWARD_TO.store(0, Ordering::Relaxed);
     rebase_tx(prefix);
 }
@@ -137,9 +142,9 @@ pub fn live_child_handles() -> Vec<u64> {
         .collect()
 }
 
-/// Is a `vfork` child running (in this process)?
+/// Is the calling thread a `vfork` child?
 pub fn in_vfork_child() -> bool {
-    VFORK_ACTIVE.load(Ordering::Relaxed) != 0
+    VFORK_ACTIVE.load(Ordering::Relaxed) == crate::thread::owner_id()
 }
 
 /// The wait status of a child: exited with `code`, or killed. Killed is the shell's Ctrl-C (-130: SIGINT), a kill (-1:
@@ -511,11 +516,14 @@ unsafe fn current_env() -> Vec<Vec<u8>> {
 
 // ---- vfork ----
 
-/// Where `vfork` was called (the `setjmp` layout), and whether a `vfork` child is running.
+/// Where `vfork` was called (the `setjmp` layout), and which thread is a `vfork` child now (its owner id; 0 for none).
 #[no_mangle]
 pub static mut VFORK_BUF: [u64; 26] = [0; 26];
 #[no_mangle]
-pub static VFORK_ACTIVE: AtomicU8 = AtomicU8::new(0);
+pub static VFORK_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// One `vfork` child at a time in a process: where it comes back to and what its end restores are single. Held from `vfork` until
+/// the child has started a program or ended; another thread's `vfork` meanwhile waits for that.
+static VFORK_TURN: Semaphore = Semaphore::new(1);
 
 core::arch::global_asm!(
     r#"
@@ -536,9 +544,15 @@ vfork:
 /// dispositions and the mask is its own, not its parent's.
 #[no_mangle]
 extern "C" fn vfork_prepare() {
+    // (undefined in POSIX; waiting for the turn this thread holds would hang it for good)
+    assert!(!in_vfork_child(), "vfork called in a vfork child");
+    assert!(
+        VFORK_TURN.wait_until(u64::MAX),
+        "the wait for the vfork turn failed"
+    );
     crate::sig::vfork_save();
     crate::fd::vfork_enter();
-    VFORK_ACTIVE.store(1, Ordering::Relaxed);
+    VFORK_ACTIVE.store(crate::thread::owner_id(), Ordering::Relaxed);
 }
 
 extern "C" {
@@ -551,13 +565,17 @@ fn vfork_return(spid: c_int, h: u64, done: Option<i32>) -> ! {
     crate::sig::vfork_restore();
     crate::fd::vfork_leave();
     let pid = register(spid, h, done);
-    // SAFETY: `VFORK_BUF` was filled by `vfork` and the frame it describes is still live: the child may not return from it.
-    unsafe { longjmp(core::ptr::addr_of_mut!(VFORK_BUF) as *mut u64, pid) }
+    // SAFETY: `VFORK_BUF` was filled by this thread's `vfork`, and no other writes it while this one holds the turn.
+    let mut back = unsafe { core::ptr::addr_of!(VFORK_BUF).read() };
+    VFORK_TURN.post();
+    // SAFETY: the frame `back` describes is still live (the child may not return from it), and nothing runs between the copy
+    // on this thread's stack and `longjmp`'s reading of it.
+    unsafe { longjmp(back.as_mut_ptr(), pid) }
 }
 
 /// `_exit` in a `vfork` child: the child ended with `code`; the caller of `vfork` resumes.
 pub fn vfork_child_exit(code: c_int) {
-    if VFORK_ACTIVE.load(Ordering::Relaxed) != 0 {
+    if in_vfork_child() {
         vfork_return(0, 0, Some(code));
     }
 }
@@ -593,7 +611,7 @@ unsafe fn exec_with(
             -1
         }
         Ok((h, pid)) => {
-            if VFORK_ACTIVE.load(Ordering::Relaxed) != 0 {
+            if in_vfork_child() {
                 vfork_return(pid, h, None)
             }
             // not a `vfork` child: this process becomes the program (it runs, and this one ends with its status); what is

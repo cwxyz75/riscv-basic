@@ -601,9 +601,17 @@ fn conn(ch: u64) -> Fs {
 const DATA_IN_FLIGHT: u32 = 2;
 static DATA_CALLS: Semaphore = Semaphore::new(DATA_IN_FLIGHT);
 
+/// One gate for the whole process (CONCURRENCY rule 7's single instance on a per-call path, taken knowingly): what it keeps is
+/// single, the job's allowance. A thread waits for another's call to end, which a server that does not answer makes long (the
+/// call's own timeout).
+///
 /// Make a call that carries file data: one of the [`DATA_IN_FLIGHT`]. Nothing is locked inside `call`.
 fn data_call<R>(call: impl FnOnce() -> R) -> R {
-    DATA_CALLS.wait();
+    // (without a permit taken, the `post` below would add one for good)
+    assert!(
+        DATA_CALLS.wait_until(u64::MAX),
+        "the wait for a data call's turn failed"
+    );
     let r = call();
     DATA_CALLS.post();
     r
@@ -1098,7 +1106,8 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
 pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
     match open_path(path, pf::DIRECTORY, rights::READ | rights::ENUMERATE) {
         Ok((mut fs, _)) => {
-            let r = fs.read_dir();
+            // (a page of entries is a reply as large as a read's)
+            let r = data_call(|| fs.read_dir());
             fs.close();
             match r {
                 Ok(v) => Ok(v
