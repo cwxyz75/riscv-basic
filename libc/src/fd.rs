@@ -650,7 +650,9 @@ fn data_queued() -> &'static AtomicU64 {
 /// Before a `fork` (the process has one thread, so nothing of its own is in flight): move the count into a slot the child shares.
 fn share_the_count() -> Result<(), c_int> {
     if DATA_SHARED.load(Ordering::Acquire) == 0 {
-        let i = claim_slot(DATA_LOCAL.load(Ordering::Relaxed)).ok_or(12)?;
+        // (from nothing: a call still counting in this process's word, a `fork` from a signal's handler inside it, gives its
+        // share back to that word and must not be in the shared one)
+        let i = claim_slot(0).ok_or(12)?;
         DATA_SHARED.store(
             &shared_slot(i).off as *const AtomicU64 as usize,
             Ordering::Release,

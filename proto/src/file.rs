@@ -24,6 +24,24 @@ pub fn dir_page(b: u64) -> usize {
     }
 }
 
+/// What a listing has after `cookie` (the last name the client saw; empty: all of it), for a server whose whole directory is at
+/// hand in a fixed order (procd, devd). A cookie that has left the list is followed by the larger numbers and every other name, if
+/// it was a number (a process that has ended), and by nothing otherwise.
+pub fn entries_after(mut entries: Vec<DirEntry>, cookie: &[u8]) -> Vec<DirEntry> {
+    if cookie.is_empty() {
+        return entries;
+    }
+    if let Some(i) = entries.iter().position(|e| e.name == cookie) {
+        return entries.split_off(i + 1);
+    }
+    let number = |name: &[u8]| core::str::from_utf8(name).ok()?.parse::<u64>().ok();
+    match number(cookie) {
+        Some(n) => entries.retain(|e| number(&e.name).is_none_or(|m| m > n)),
+        None => entries.clear(),
+    }
+    entries
+}
+
 /// Protocol rights (not kernel rights).
 pub mod rights {
     pub const READ: u32 = 1;

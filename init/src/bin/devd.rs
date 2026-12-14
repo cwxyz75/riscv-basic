@@ -192,10 +192,6 @@ impl Service for Devd {
                 if !need(pr::ENUMERATE) {
                     return self.send(key, txid, denied, 0, &[]);
                 }
-                if !req.payload.is_empty() {
-                    // (the directory is short: one page always holds it, so a continuation has nothing more)
-                    return self.send(key, txid, 0, 0, &[]);
-                }
                 let entries: Vec<file::DirEntry> = self
                     .names()
                     .into_iter()
@@ -205,6 +201,7 @@ impl Service for Devd {
                         name: n.to_vec(),
                     })
                     .collect();
+                let entries = file::entries_after(entries, req.payload);
                 let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
                 self.send(key, txid, 0, n as u64, &bytes);
             }
