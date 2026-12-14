@@ -539,7 +539,10 @@ impl Core {
                 self.tcp.time_wait.remove(pos);
             } else {
                 if seg.has(RST) {
-                    self.tcp.time_wait.remove(pos);
+                    // RFC 5961 (S9-SPEC 5.2): only a reset at exactly RCV.NXT is acted on; the record's window is empty
+                    if seg.seq == rec_rcv {
+                        self.tcp.time_wait.remove(pos);
+                    }
                 } else {
                     let (t, snd, rcv) = {
                         let r = &mut self.tcp.time_wait[pos];
@@ -549,12 +552,15 @@ impl Core {
                         }
                         (r.tuple, r.snd_nxt, r.rcv_nxt)
                     };
-                    // What takes sequence space (that FIN, a probe's byte, a SYN) is answered. A pure ACK where one is
-                    // expected is not: two records, after a close from both ends at once, would answer each other for ever.
-                    // One that is somewhere else is answered, a limited number of times.
-                    if seg.seg_len() > 0
-                        || (seg.seq != rcv && self.tcp.challenge_limiter.allow(now))
-                    {
+                    // What takes sequence space (that FIN, a probe's byte) is answered. A pure ACK where one is expected is
+                    // not: two records, after a close from both ends at once, would answer each other for ever. A SYN, and
+                    // an ACK that is somewhere else, are answered a limited number of times (the challenge ACK).
+                    let answer = if seg.has(SYN) || (seg.seg_len() == 0 && seg.seq != rcv) {
+                        self.tcp.challenge_limiter.allow(now)
+                    } else {
+                        seg.seg_len() > 0
+                    };
+                    if answer {
                         self.tcp_send_raw(t.local, t.remote, t.lport, t.rport, snd, rcv, ACK, now);
                     }
                 }

@@ -515,6 +515,84 @@ fn a_time_wait_record_answers_a_retransmitted_fin_and_waits_again() {
     assert_eq!(n.a.core.tcp_time_wait_count(), 0);
 }
 
+/// The segment `f` (b to a) again with another sequence number and other flags, and no payload.
+fn forged(f: &[u8], seq: u32, flags: u8) -> Vec<u8> {
+    use netwire::{eth, ipv4, tcp};
+    let e = eth::parse(f).unwrap();
+    let ip = ipv4::parse(e.payload).unwrap();
+    let t = tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
+    let h = tcp::Header {
+        src_port: t.src_port,
+        dst_port: t.dst_port,
+        seq,
+        ack: t.ack,
+        flags,
+        window: 0,
+    };
+    let mut seg = [0u8; tcp::HEADER];
+    let n = tcp::write(&mut seg, ip.header.src, ip.header.dst, &h, &[], &[]).unwrap();
+    let mut out = f[..eth::HEADER + ipv4::HEADER].to_vec();
+    ipv4::write_header(&mut out[eth::HEADER..], &ip.header, n).unwrap();
+    out.extend_from_slice(&seg[..n]);
+    out
+}
+
+/// a in TIME-WAIT with b's FIN in hand: (the net, the FIN's frame, the sequence number a expects next).
+fn a_record_and_the_fin() -> (Net, Vec<u8>, u32) {
+    let mut n = Net::clean();
+    let (a, b) = connected(&mut n);
+    n.a.core.tcp_shutdown_write(a);
+    n.run_until("b sees the FIN", |n| n.b.core.tcp_eof(b));
+    n.b.core.tcp_shutdown_write(b);
+    let fin = frames(&mut n.b, n.now).pop().expect("b's FIN");
+    n.a.core.ingress(&fin, n.now);
+    assert_eq!(n.a.core.tcp_time_wait_count(), 1);
+    assert_eq!(frames(&mut n.a, n.now).len(), 1, "the last ACK");
+    let e = netwire::eth::parse(&fin).unwrap();
+    let ip = netwire::ipv4::parse(e.payload).unwrap();
+    let t = netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
+    let next = t.seq.wrapping_add(t.seg_len());
+    (n, fin, next)
+}
+
+#[test]
+fn a_time_wait_record_is_silent_for_the_ack_it_expects_and_limits_the_others() {
+    use netwire::tcp::{ACK, RST, SYN};
+    let (mut n, fin, next) = a_record_and_the_fin();
+    n.now += 6_000 * MS;
+    deliver(&mut n.a, &[forged(&fin, next, ACK)], n.now);
+    assert!(frames(&mut n.a, n.now).is_empty(), "the expected pure ACK");
+    // one somewhere else is answered, and so is a SYN that may not reuse the tuple, up to the limit
+    for (what, f) in [
+        ("an ACK elsewhere", forged(&fin, next.wrapping_add(7), ACK)),
+        ("an old SYN", forged(&fin, next.wrapping_sub(100), SYN)),
+    ] {
+        n.now += 1_000 * MS;
+        deliver(&mut n.a, std::slice::from_ref(&f), n.now);
+        assert_eq!(frames(&mut n.a, n.now).len(), 1, "{what} is answered");
+        let mut answered = 0;
+        for _ in 0..300 {
+            deliver(&mut n.a, std::slice::from_ref(&f), n.now);
+            answered += frames(&mut n.a, n.now).len();
+        }
+        assert!(answered < 100, "{what}: {answered} answers in one instant");
+    }
+    // a reset anywhere but at RCV.NXT does nothing
+    deliver(&mut n.a, &[forged(&fin, next.wrapping_add(7), RST)], n.now);
+    assert_eq!(n.a.core.tcp_time_wait_count(), 1);
+    // none of them started the wait again: it ends 10 s after it began
+    n.now += 2_500 * MS;
+    n.a.core.egress(&mut n.a.dev, n.now, 64);
+    assert_eq!(n.a.core.tcp_time_wait_count(), 0);
+}
+
+#[test]
+fn a_reset_at_rcv_nxt_ends_a_time_wait_record() {
+    let (mut n, fin, next) = a_record_and_the_fin();
+    deliver(&mut n.a, &[forged(&fin, next, netwire::tcp::RST)], n.now);
+    assert_eq!(n.a.core.tcp_time_wait_count(), 0);
+}
+
 #[test]
 fn a_restarted_stack_resets_the_peer_and_isns_never_go_backwards() {
     let mut n = Net::clean();
