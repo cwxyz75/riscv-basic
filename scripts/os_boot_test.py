@@ -1434,22 +1434,62 @@ def guest_monitor_args():
 
 
 def stall_diagnosis():
-    """What the monitor says about the harts of a stalled guest (empty if it cannot be asked): each hart's privilege mode, program counter and the
-    registers `ra` and `sp` (a hart in M-mode is in the firmware's idle: a halted one; kernel addresses are slid, so `ra - pc` shows nothing and the
-    kernel prints its slide at boot)."""
+    """What the monitor says about the harts of a stalled guest (empty if it cannot be asked): each hart's privilege mode, program counter, `satp`
+    and integer registers (a hart in M-mode is in the firmware's idle: a halted one), and for each hart found in U-mode the instructions around its
+    program counter and the words at its stack pointer, read through that hart's own page tables. A program that loops with no system call shows in
+    nothing else: no line is printed, the kernel's stall dump wants every hart idle, and programs are placed at random, so a bare address names no
+    function (the code and the stack do)."""
     if not GUEST_MONITOR[0]:
         return ""
+
+    def ask(command):
+        return qemu_monitor.monitor_command(GUEST_MONITOR[0], command, wait=3.0).split("\n")
+
     # (three looks, half a second apart: a hart that is at the same pc each time is parked or spins in one place, one that moves is running)
     out = ""
     for n in range(3):
         try:
-            text = qemu_monitor.monitor_command(GUEST_MONITOR[0], "info registers -a", wait=3.0)
+            # (stopped while it is read: a running hart's `pc` is stale under TCG, which writes it only where one translated block does not jump
+            # straight into the next; a stop brings the harts out of their blocks)
+            ask("stop")
+            text = ask("info registers -a")
         except Exception as e:  # (the monitor unreachable or silent)
             return out + f"\n  (the harts could not be asked: {e})"
-        keep = [l.strip() for l in text.split("\n") if re.match(r"^\s*(CPU#\d+|priv\b|pc\b)", l) or "x1/ra" in l]
+        keep = [l.strip() for l in text if re.match(r"^\s*(CPU#\d+|priv\b|pc\b|satp\b)", l) or re.match(r"^\s*x\d+/", l)]
         out += f"\n  look {n + 1}:" + "".join("\n  " + l for l in keep)
+        if n == 0:
+            out += user_hart_diagnosis(keep, ask)
+        try:
+            ask("cont")
+        except Exception as e:
+            return out + f"\n  (the guest could not be continued: {e})"
         if n < 2:
             time.sleep(0.5)
+    return out
+
+
+def user_hart_diagnosis(registers, ask):
+    """For each hart of `registers` (the kept lines of `info registers -a`) in U-mode: the code around its pc and its stack (`stall_diagnosis`)."""
+    harts, hart = {}, None
+    for line in registers:
+        if line.startswith("CPU#"):
+            hart = int(line[4:])
+            harts[hart] = {}
+        elif hart is not None:
+            harts[hart].update(re.findall(r"(priv|pc|x2/sp)\s+([0-9a-zA-Z]+)", line))
+    out = ""
+    for hart, r in harts.items():
+        if r.get("priv") != "U" or "pc" not in r or "x2/sp" not in r:
+            continue
+        try:
+            ask(f"cpu {hart}")
+            # (from 128 bytes before: compressed instructions make the first few lines of a disassembly from a guess unreliable)
+            code = ask(f"x /96i 0x{int(r['pc'], 16) - 128:x}")
+            stack = ask(f"x /96gx 0x{int(r['x2/sp'], 16):x}")
+        except Exception as e:
+            return out + f"\n  (hart {hart}'s memory could not be read: {e})"
+        out += f"\n  hart {hart} code:" + "".join("\n  " + l.strip() for l in code[1:] if l.strip())
+        out += f"\n  hart {hart} stack:" + "".join("\n  " + l.strip() for l in stack[1:] if l.strip())
     return out
 
 
@@ -1806,6 +1846,9 @@ def main() -> int:
         for name, value, unit in LAST_BENCH:
             if name.startswith("pair_scaling_"):
                 print(f"scaling: smp{os.environ.get('OS_SMP', '1')} {name} {value} {unit}")
+            # (LOCKWAIT: the latency figures, B1 to B3 of SCHED-SMP-SPEC 3.12, in the job's log, for the record after the epic gate)
+            elif name.startswith(("lock_wait_max_", "rt_")) or name == "irq_off_max":
+                print(f"latency-figure: smp{os.environ.get('OS_SMP', '1')} {name} {value} {unit}")
         if os.environ.get("OS_BENCH") and not found:
             bench_label = f"smp{os.environ.get('OS_SMP', '1')}"
             with open(os.environ["OS_BENCH"], "a") as f:

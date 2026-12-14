@@ -971,6 +971,8 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
 fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
     match a[1] {
         310..=318 | 349..=353 => Some(lock_stat_value(a)),
+        // (LOCKWAIT, B2) 385: the longest wait of any hart for a lock of class `a2`, in the `time` counter's units; 0 unless built with `latency-trace`
+        385 => Some(klock::stats::class_of(a[2]).map_or(u64::MAX, crate::latency::lock_wait_max)),
         // (OMM4) 376: 1 while a drain of dying VMOs is pending (`DRAIN_PENDING`), 377 the units of the drain begun since boot (by the memory worker, a helper or an idle
         // hart's scrub), 378 the items the memory worker has run since boot
         376..=378 => Some(drain_stat(a[1])),

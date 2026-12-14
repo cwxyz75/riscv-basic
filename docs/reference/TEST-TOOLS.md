@@ -18,7 +18,7 @@ exits with pass or fail. Its switches are environment variables:
 | `OS_MACHINE` | the machine; default `virt,aia=aplic-imsic,iommu-sys=on` (the AIA and the platform IOMMU, both required by the kernel); only `os-boot-test-iommu-neg` sets it, to the machine without the IOMMU |
 | `OS_PCI_TEST` | `0` leaves off the virtio-pci function behind the IOMMU (`virtio-rng-pci` at `00:04.0`, `iommu_platform=on`) that the suite's `iommu_*` tests drive by hand |
 | `OS_CPU` | the CPU model; always `rva23s64` (the kernel refuses to boot below the profile); only `os-boot-test-cpu-neg` sets it, to `rv64` |
-| `OS_BOOT_STALL` | seconds without output before a boot is called stalled (default 180) |
+| `OS_BOOT_STALL` | seconds without output before a boot is called stalled (default 180). A stalled boot reports each hart (mode, `pc`, `satp`, registers) three times, the guest stopped for each look, and for a hart in U mode the code around its `pc` and its stack: programs are placed at random, so find the program by its instruction bytes in the built binaries (their symbols: a side build without `--strip-all`, which leaves `.text` as it is) |
 | `OS_BOOT_TIMEOUT` | the runaway ceiling in seconds (default 1800) |
 | `OS_PROFILE=<file>` | append host seconds and guest ticks per test to a TSV |
 | `OS_RECORD=<dir>`, `OS_REPLAY=<file>`, `OS_GDB=1` | record and replay (below) |
@@ -401,7 +401,11 @@ real-time probe's lateness, printed by the kernel's scheduler test.
 four harts and prints the longest interrupts-off span of any hart with where it ended, and the calls with the most time in all. The 4 GiB
 kernel-only boot (`make os-ktest-big`) uses the same feature: `a_two_gib_vmo_committed_whole_stays_within_the_latency_bound` fails when an interrupts-off
 span of any hart passes 20 ms during one of its operations (`debug_stat` 14; a span a pause of the host covered makes it run again, T284), the kernel
-threads' teardown and drain chunks included, and the harness fails a boot whose windows were not printed. The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported. The run also
+threads' teardown and drain chunks included, and the harness fails a boot whose windows were not printed. The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported.
+Such a kernel also records the longest wait for a lock of each class (B2, `klock::stats::Longest`, `debug_stat` 385) and ends the run with a
+`##BENCH lock_wait_max_<Class> <ns> ns` line per class (no bound is asserted; B2's target is 200 us). The kernel test
+`the_longest_lock_wait_is_recorded_per_class` (run after those lines, it starts the figures again) holds a lock for 5 ms under a waiter on
+another hart. The harness prints the `irq_off_max`, `lock_wait_max_*` and `rt_*` lines into the job's log as `latency-figure:` lines. The run also
 prints `##BENCH irq_off_max` and compares it with `bench/latency.tsv` (`bench_compare.py`).
 `make lint-target` (the `build` job) lints this feature's code (`cargo clippy --features latency-trace`) on every pull request.
 

@@ -3473,6 +3473,20 @@ fn lock_takes_are_counted_per_class() -> Outcome {
             );
         }
     }
+    // (LOCKWAIT: the longest wait of a class is read by its number, on every kernel: 0 without `latency-trace`, and all ones for a number
+    // that is no class)
+    for (class, is_a_class) in [(0, false), (1, true), (200, false)] {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 385, class, 0, 0, 0],
+        );
+        ensure_eq!(r.status, 0, "debug_stat 385");
+        ensure_eq!(
+            r.a1 as u64 != u64::MAX,
+            is_a_class,
+            "debug_stat 385 by class"
+        );
+    }
     let r = rt::syscall(
         rt::abi::syscall::DEBUG_STAT,
         [rt::debug::handle() as usize, 347, 0, 0, 0, 0],
@@ -13026,6 +13040,80 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     Ok(())
 }
 
+/// Commit and give back 16 MiB on every hart, so that the frames the run is handed next held no code. A frame that held code keeps its translated
+/// blocks under QEMU until it is written, and the emulator takes microseconds to discard each (OD226, OD371): a 64-page slice of such frames is tens
+/// of milliseconds with interrupts off, which says nothing about how the kernel chunks its work (it failed this test now and then, on `main` too).
+/// The frames a teardown freed last are in the harts' frame caches and in the small free blocks, which are handed out first. A thread takes from its
+/// own hart's cache, hence as many threads as harts, held until all have started, so that they most likely run one a hart (nothing pins them).
+/// (Code frames merged into large free blocks may stay: 64 MiB is what met the ones seen, not a proof.)
+fn take_recycled_frames() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    TAKERS_WAITING.store(harts as u32, Ordering::SeqCst);
+    TAKERS_FAILED.store(0, Ordering::SeqCst);
+    let me = me()?;
+    let mut takers = alloc::vec::Vec::new();
+    let mut refused = None;
+    for _ in 0..harts {
+        let t = sys::thread_spawn(me, &spawn_rec(frame_taker));
+        if t.status != 0 {
+            refused = Some(detail_of("a frame taker", t));
+            // (the takers already running wait for the ones that never will: let them go)
+            TAKERS_WAITING.store(0, Ordering::SeqCst);
+            break;
+        }
+        takers.push(t.a1 as u64);
+    }
+    sys::handle_close(me);
+    let mut ended = Ok(());
+    for t in takers {
+        let r = wait_signal(t, sig::TERMINATED, 60_000, "a frame taker ended");
+        ended = ended.and(r.map(|_| ()));
+        sys::handle_close(t);
+    }
+    if let Some(d) = refused {
+        return Err(d);
+    }
+    ended?;
+    ensure_eq!(
+        TAKERS_FAILED.load(Ordering::SeqCst),
+        0,
+        "frame takers failed"
+    );
+    // (the VMOs closed and the takers' stacks are given back in the kernel's own time, and the caller reads the job's pages next: wait until they
+    // have stopped moving)
+    let root = root_job()?;
+    let r = usage_quiet(root, R::Pages, 20_000);
+    sys::handle_close(root);
+    r
+}
+
+/// The takers of `take_recycled_frames` not yet running, and those whose calls were refused.
+static TAKERS_WAITING: AtomicU32 = AtomicU32::new(0);
+static TAKERS_FAILED: AtomicU32 = AtomicU32::new(0);
+
+/// One taker of `take_recycled_frames`: once every taker has started, 16 MiB committed and given back.
+extern "C" fn frame_taker(_: u64, _: u64) -> ! {
+    TAKERS_WAITING.fetch_sub(1, Ordering::SeqCst);
+    // (below zero, as wrapped: a taker that starts after a failed spawn let the others go. A yield, not a spin, so that two takers on one hart
+    // both arrive whatever their priority)
+    while (TAKERS_WAITING.load(Ordering::SeqCst) as i32) > 0 {
+        sys::thread_yield();
+    }
+    const PAGES: u64 = 4096;
+    let v = sys::vmo_create(PAGES);
+    let mut refused = v.status != 0;
+    for first in (0..PAGES).step_by(64) {
+        refused |= sys::vmo_commit(v.a1 as u64, first * 4096, 64 * 4096).status != 0;
+    }
+    refused |= sys::handle_close(v.a1 as u64).status != 0;
+    if refused {
+        TAKERS_FAILED.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
 /// One run of the sequence of `a_two_gib_vmo_committed_whole_stays_within_the_latency_bound`: whether a span over the bound was one a pause of the host
 /// covered (a span over the bound with no pause fails here).
 fn two_gib_vmo_run() -> Result<bool, Detail> {
@@ -13034,6 +13122,7 @@ fn two_gib_vmo_run() -> Result<bool, Detail> {
     // what T207 chunked)
     const SLICE: u64 = 64 * 4096;
     let bound_ns = 20_000_000u64;
+    take_recycled_frames()?; // (before the window opens: what an emulator charges for a frame that held code is not the kernel's chunking)
     let at_start = sys::debug_stat(14); // (the boot's own figures are not this test's: the window starts again here)
     let mut since = sys::clock_ns();
     let mut covered = false;
@@ -14964,26 +15053,35 @@ fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
     Ok((p, got))
 }
 
+/// The pages one step of a climb towards the pressure level of `mark` asks for, with `avail` pages available: down to one page below the mark, and never
+/// less than a commit batch. A smaller charge is served from the hart's stock of commit, which the level's input does not see until the stock is next
+/// counted (INVARIANTS J9): a climb that came to rest a page or a few above the mark (memory given back beside it) would ask for those few pages step
+/// after step, and see nothing move.
+fn pressure_step_pages(avail: u64, mark: u64) -> u64 {
+    (avail.saturating_sub(mark) + 1).max(kcore::commit::BATCH)
+}
+
+/// One step of that climb: commit a VMO of [`pressure_step_pages`] in `job` (half as much while it is refused) and return its handle.
+fn pressure_step(job: u64, mark: u64) -> Result<u64, Detail> {
+    let mut pages = pressure_step_pages(sys::debug_stat(285), mark);
+    loop {
+        let v = sys::vmo_create_in(pages, job);
+        match st(v) {
+            Some(S::Ok) => return Ok(v.a1 as u64),
+            Some(_) if pages > 1 => pages /= 2,
+            other => ensure!(false, "a create of {pages} pages: {other:?}"),
+        }
+    }
+}
+
 /// Commit memory in `job` (VMOs the caller holds, pushed on `held`) until the pressure level is `want` (1 LOW, 2 CRITICAL): each step takes the available
-/// memory down to one page below `mark` (a VMO costs a little more than its pages: its index is committed with it).
+/// memory below `mark` ([`pressure_step`]; a VMO costs a little more than its pages: its index is committed with it).
 fn memd_climb(job: u64, held: &mut Vec<u64>, want: u64, mark: u64) -> Outcome {
     for _ in 0..64 {
         if sys::debug_stat(280) >= want {
             return Ok(());
         }
-        let avail = sys::debug_stat(285);
-        let mut pages = avail.saturating_sub(mark) + 1;
-        loop {
-            let v = sys::vmo_create_in(pages, job);
-            match st(v) {
-                Some(S::Ok) => {
-                    held.push(v.a1 as u64);
-                    break;
-                }
-                Some(s) if s != S::Ok && pages > 1 => pages /= 2,
-                other => ensure!(false, "a create of {pages} pages: {other:?}"),
-            }
-        }
+        held.push(pressure_step(job, mark)?);
     }
     ensure!(false, "the level did not reach {want}");
     Ok(())
@@ -15530,8 +15628,9 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     let crit = sys::debug_stat(283);
     let want = sys::debug_stat(285).saturating_sub(crit);
     let (a_pages, b_pages) = (want * 35 / 100, want * 55 / 100);
+    // (beside the band: the hog may hold up to 64 pages less than asked, and the climb below may end a commit batch and its index below the mark)
     ensure!(
-        a_pages > crit / 4 + 64,
+        a_pages > crit / 4 + 64 + 2 * kcore::commit::BATCH,
         "the marked hog's pages ({a_pages}) bring the level out of CRITICAL (a band of {})",
         crit / 4
     );
@@ -16088,30 +16187,6 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
         sys::debug_stat(284),
     );
     let mut vmos: Vec<Vec<u64>> = vec![Vec::new(), Vec::new()];
-    // commit until the level is `want` (1 LOW, 2 CRITICAL): each step takes the available memory down to one page below the level's mark (or less: a VMO
-    // costs a little more than its pages, its index is committed with it)
-    let climb = |vmos: &mut Vec<Vec<u64>>, want: u64, mark: u64, into: usize| -> Outcome {
-        for _ in 0..64 {
-            if sys::debug_stat(280) >= want {
-                return Ok(());
-            }
-            let avail = sys::debug_stat(285);
-            let mut pages = avail.saturating_sub(mark) + 1;
-            loop {
-                let v = sys::vmo_create_in(pages, hog);
-                match st(v) {
-                    Some(S::Ok) => {
-                        vmos[into].push(v.a1 as u64);
-                        break;
-                    }
-                    Some(s) if s != S::Ok && pages > 1 => pages /= 2,
-                    other => ensure!(false, "a create of {pages} pages: {other:?}"),
-                }
-            }
-        }
-        ensure!(false, "the level did not reach {want}");
-        Ok(())
-    };
     let wait_wakes = |n: u32| -> Outcome {
         let until = sys::clock_get() + 2000;
         while PRESSURE_WAKES.load(Ordering::SeqCst) < n && sys::clock_get() < until {
@@ -16139,7 +16214,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
             marks.3 < low_at && low_at < marks.0,
             "room between the marks: {marks:?}"
         );
-        climb(&mut vmos, 1, low_at, 0)?;
+        memd_climb(hog, &mut vmos[0], 1, low_at)?;
         ensure_eq!(
             (sys::debug_stat(280), settled(p, sig::PRESSURE_LOW)),
             (1, sig::PRESSURE_LOW),
@@ -16159,7 +16234,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
             "a new object is at the level"
         );
         sys::handle_close(p2);
-        climb(&mut vmos, 2, marks.2, 1)?;
+        memd_climb(hog, &mut vmos[1], 2, marks.2)?;
         ensure_eq!(
             (sys::debug_stat(280), settled(p, sig::PRESSURE_CRITICAL)),
             (2, sig::PRESSURE_CRITICAL),
@@ -42083,18 +42158,7 @@ fn collector_is_not_starved() -> Outcome {
             if sys::debug_stat(280) >= 1 {
                 break;
             }
-            let mut pages = sys::debug_stat(285).saturating_sub(low_at) + 1;
-            loop {
-                let v = sys::vmo_create_in(pages, hogjob);
-                match st(v) {
-                    Some(S::Ok) => {
-                        vmos.push(v.a1 as u64);
-                        break;
-                    }
-                    Some(_) if pages > 1 => pages /= 2,
-                    other => ensure!(false, "a create of {pages} pages: {other:?}"),
-                }
-            }
+            vmos.push(pressure_step(hogjob, low_at)?);
         }
         ensure!(sys::debug_stat(280) >= 1, "the level did not reach LOW");
         let t1 = sys::clock_get();

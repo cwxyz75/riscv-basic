@@ -178,6 +178,33 @@ fn figure_13_simultaneous_close() {
     assert_eq!((a.state(), b.state()), (State::TimeWait, State::TimeWait));
 }
 
+/// In TIME-WAIT the pure ACK that is expected is not answered (two ends in TIME-WAIT would answer each other for ever); one somewhere else,
+/// and a SYN, are, and only as often as the limiter allows.
+#[test]
+fn time_wait_is_silent_for_the_ack_it_expects_and_limits_the_others() {
+    let mut lim = limiter();
+    let (mut a, _b) = established(cfg(), 100, 300);
+    a.close();
+    out_segs(&mut a, 0);
+    feed(&mut a, &seg(FIN | ACK, 301, 102, 8000, b""), 0, &mut lim);
+    assert_eq!(a.state(), State::TimeWait);
+    out_segs(&mut a, 0);
+    feed(&mut a, &seg(ACK, 302, 102, 8000, b""), 0, &mut lim);
+    assert!(out_segs(&mut a, 0).is_empty(), "the expected pure ACK");
+    for s in [seg(ACK, 309, 102, 8000, b""), seg(SYN, 200, 0, 8000, b"")] {
+        let mut answered = 0;
+        for i in 0..300u64 {
+            feed(&mut a, &s, (i / 300 + 1) * 2_000 * MS, &mut lim);
+            answered += out_segs(&mut a, 2_000 * MS).len();
+        }
+        assert!(
+            (1..=100).contains(&answered),
+            "{answered} answers in one instant"
+        );
+        lim = limiter();
+    }
+}
+
 /// A FIN that arrives together with the ACK of ours goes straight to TIME-WAIT.
 #[test]
 fn a_fin_with_the_ack_of_ours_goes_straight_to_time_wait() {
