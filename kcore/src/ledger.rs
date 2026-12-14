@@ -1267,7 +1267,7 @@ impl Ledger {
     /// What `id` and everything below it use (the JOB topic): each counter less the stock held for them, so exact when nothing runs at the same time.
     /// The counter and the cells are read one after the other, and "nothing runs" includes another hart emptying one of these cells (another job's
     /// charge that evicts it, an ancestor's drain): what it moves between the two reads is counted as usage, and a cell filled between them (a
-    /// miss's batch) is taken off usage it is no part of. Not a figure to assert on while other harts charge or drain.
+    /// miss's batch) is subtracted from a counter reading that does not include it. Not a figure to assert on while other harts charge or drain.
     pub fn usage(&self, id: JobId) -> Option<Usage> {
         let rec = self.live_rec(id)?;
         let mut v = [0u64; RESOURCES.len()];

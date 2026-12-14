@@ -15761,7 +15761,7 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     );
     ensure!(memd_alive(memd.proc), "memd itself is up");
     drop(held);
-    let _ = sys::job_kill(jb, -1);
+    kill_job_and_wait(jb);
     for h in [me, scope.listener, pa, pb, ja, jb, root] {
         sys::handle_close(h);
     }
@@ -30730,7 +30730,7 @@ fn blk_rig() -> Result<Option<BlkRig>, Detail> {
 impl Drop for BlkDriver {
     fn drop(&mut self) {
         if self.p != 0 {
-            let _ = sys::process_kill(self.p, 57);
+            kill_process_and_wait(self.p, 57);
         }
         for h in [self.p, self.ch, self.conn, self.job] {
             if h != 0 {
@@ -37311,6 +37311,17 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Kill process `p` and wait (bounded) for its TERMINATED, at which its memory is freed (`kill_job_and_wait`, for a process).
+fn kill_process_and_wait(p: u64, code: i32) {
+    let _ = sys::process_kill(p, code);
+    if let Err(d) = wait_ended(p, 5000) {
+        println!(
+            "kill_process_and_wait: {}",
+            core::str::from_utf8(d.as_bytes()).unwrap_or("?")
+        );
+    }
+}
+
 /// Kill job `j` and wait (bounded) for its NO_PROCESSES: a kill only starts the teardown, and pages it credits afterwards move the root job's count
 /// under a later test's readings. A handle already closed is refused and waits for nothing.
 fn kill_job_and_wait(j: u64) {
@@ -37337,7 +37348,7 @@ impl KillProcsOnDrop {
 impl Drop for KillProcsOnDrop {
     fn drop(&mut self) {
         for &p in &self.0 {
-            let _ = sys::process_kill(p, -1);
+            kill_process_and_wait(p, -1);
             sys::handle_close(p);
         }
     }
