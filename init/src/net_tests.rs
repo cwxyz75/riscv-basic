@@ -3575,3 +3575,189 @@ pub fn net_stream_cookies() -> Outcome {
     f.close();
     r
 }
+
+// ---- SIO5: netd driven by readiness (T330) ----
+
+/// The value of `netd`'s own counter `id`.
+fn netd_counter(cfg: &mut rt::net::Net, id: u16) -> Result<u64, Detail> {
+    let stats = cfg
+        .stats(sys::clock_get() + 5000)
+        .map_err(|_| msg_at(line!()))?;
+    stats
+        .iter()
+        .find(|s| s.0 == id)
+        .map(|s| s.1)
+        .ok_or_else(|| msg_at(line!()))
+}
+
+/// Idle loopback connections through one stack: `PER_ACCOUNT` pairs on each client connection (an account holds 32 channels: the
+/// connection, its listener, the posted accept and 28 stream endpoints), the smallest buffers.
+#[derive(Default)]
+struct Idle {
+    nets: Vec<(rt::net::Net, rt::net::Listener)>,
+    pairs: Vec<(rt::net::Stream, rt::net::Stream)>,
+}
+
+const PER_ACCOUNT: usize = 14;
+
+impl Idle {
+    fn grow(&mut self, f: &mut Full, pairs: usize) -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        while self.pairs.len() < pairs {
+            let port = 7100 + (self.pairs.len() / PER_ACCOUNT) as u16;
+            if self.pairs.len().is_multiple_of(PER_ACCOUNT) {
+                let net = f.connect(b"net")?;
+                let l = net
+                    .listen_stream(port, 0, 0, t(3000))
+                    .map_err(|_| msg_at(line!()))?;
+                // (one accept posted: each `accept` posts another with the same buffers)
+                l.post(4096, 4096).map_err(|_| msg_at(line!()))?;
+                self.nets.push((net, l));
+            }
+            let (net, l) = self.nets.last().ok_or_else(|| msg_at(line!()))?;
+            let c = net
+                .connect_stream([10, 0, 2, 15], port, 0, 4096, 4096, t(5000))
+                .map_err(|e| {
+                    let mut d = Detail::new();
+                    let n = self.pairs.len();
+                    let _ = core::fmt::Write::write_fmt(&mut d, format_args!("pair {n}: {e:?}"));
+                    d
+                })?;
+            let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
+            self.pairs.push((c, s));
+        }
+        Ok(())
+    }
+
+    /// `netd`'s connection work for `rounds` one-byte round trips on the first pair.
+    fn work_of_exchanges(&mut self, cfg: &mut rt::net::Net, rounds: u32) -> Result<u64, Detail> {
+        let t = |n: u64| sys::clock_get() + n;
+        let (c, s) = self.pairs.first_mut().ok_or_else(|| msg_at(line!()))?;
+        let before = netd_counter(cfg, proto::net::netd_stat::CONN_WORK)?;
+        let mut b = [0u8; 1];
+        for _ in 0..rounds {
+            c.write_all(b"q", t(5000)).map_err(|_| msg_at(line!()))?;
+            read_exact(s, &mut b, t(5000)).map_err(|_| msg_at(line!()))?;
+            s.write_all(b"a", t(5000)).map_err(|_| msg_at(line!()))?;
+            read_exact(c, &mut b, t(5000)).map_err(|_| msg_at(line!()))?;
+        }
+        // (the delayed acknowledgements go out)
+        nap(600)?;
+        Ok(netd_counter(cfg, proto::net::netd_stat::CONN_WORK)? - before)
+    }
+}
+
+/// SIO5: with 100 idle connections and no traffic, `netd` wakes only for the timers that are due (and for whatever the network itself
+/// sends it, and for the two requests that ask it): it has no poll.
+pub fn idle_netd_does_not_wake() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        use proto::net::netd_stat::{TIMER_WAKES, WAKES};
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut idle = Idle::default();
+        idle.grow(&mut f, 50)?;
+        nap(1500)?;
+        let t = sys::clock_get() + 5000;
+        let value = |s: &[(u16, u64)], id: u16| s.iter().find(|x| x.0 == id).map_or(0, |x| x.1);
+        let rx = |s: &[(u16, u64)]| counter(s, "rx_frames");
+        let before = cfg.stats(t).map_err(|_| msg_at(line!()))?;
+        nap(3000)?;
+        let after = cfg
+            .stats(sys::clock_get() + 5000)
+            .map_err(|_| msg_at(line!()))?;
+        let (wakes, timers, frames) = (
+            value(&after, WAKES) - value(&before, WAKES),
+            value(&after, TIMER_WAKES) - value(&before, TIMER_WAKES),
+            rx(&after) - rx(&before),
+        );
+        println!("netd idle: {wakes} wakes in 3 s, {timers} for timers, {frames} frames from the network");
+        ensure!(value(&before, WAKES) > 0, "the counter counts");
+        ensure!(
+            wakes <= timers + frames + 4,
+            "{wakes} wakes in 3 s of no traffic, {timers} for timers and {frames} for frames"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SIO5: what a packet makes `netd` do does not grow with its idle connections: the same exchanges cost the same beside 16 of them
+/// and beside 224 (the pool's 256 channels hold no more stream endpoints than that).
+pub fn netd_work_per_packet_does_not_grow_with_idle_connections() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        const ROUNDS: u32 = 32;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut idle = Idle::default();
+        idle.grow(&mut f, 8)?;
+        nap(1500)?;
+        let few = idle.work_of_exchanges(&mut cfg, ROUNDS)?;
+        idle.grow(&mut f, 112)?;
+        nap(1500)?;
+        let many = idle.work_of_exchanges(&mut cfg, ROUNDS)?;
+        println!("netd work for {ROUNDS} round trips: {few} beside 16 idle connections, {many} beside 224");
+        ensure!(few >= u64::from(ROUNDS), "the counter counts ({few})");
+        ensure!(
+            many <= few + few / 2,
+            "{ROUNDS} round trips cost {few} beside 16 idle connections and {many} beside 224"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SIO5: a socket's end that netd hears of in the same wake as its channel's is not lost. A listener dropped with connections nobody
+/// accepted closes each one's channel and then its socket; the four here hold all of the account's `stream_bytes`, so the next four
+/// connect only when their reservations have come back, which must not wait for a drain to give up (20 s).
+pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let server = f.connect(b"net")?;
+        let client = f.connect(b"net")?;
+        for round in 0..6u16 {
+            let l = server
+                .listen_stream(7300 + round, 0, 0, t(3000))
+                .map_err(|_| msg_at(line!()))?;
+            for _ in 0..4 {
+                l.post(65536, 65535).map_err(|_| msg_at(line!()))?;
+            }
+            let mut held = Vec::new();
+            for i in 0..4 {
+                let c = client
+                    .connect_stream([10, 0, 2, 15], 7300 + round, 0, 4096, 4096, t(5000))
+                    .map_err(|e| {
+                        let mut d = Detail::new();
+                        let _ = core::fmt::Write::write_fmt(
+                            &mut d,
+                            format_args!("round {round} connect {i}: {e:?}"),
+                        );
+                        d
+                    })?;
+                held.push(c);
+            }
+            // (the handshakes are done at both ends before the listener goes)
+            nap(100)?;
+            drop(l);
+            drop(held);
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}

@@ -122,6 +122,16 @@ pub mod limits {
     pub const POSTED_ACCEPTS_MAX: usize = 16;
 }
 
+/// `netd`'s own counters in a `GetStats` answer (the core's are its `netcore::Counters`, numbered from 0, and the ring's follow them).
+pub mod netd_stat {
+    /// Times the stack's loop has run its pass: once for each time it woke, and once for each pass it made without sleeping.
+    pub const WAKES: u16 = 1000;
+    /// The passes that found a timer due (a TCP or ARP timer of the core, a stream's retry or the end of a drain).
+    pub const TIMER_WAKES: u16 = 1001;
+    /// Connections looked at: each stream pumped, each posted accept weighed, each connection the core ran a timer for or asked for segments.
+    pub const CONN_WORK: u16 = 1002;
+}
+
 /// Every request of the network protocol and how it is made safe to repeat after a timeout (OD189, OD193; the reasons are in
 /// `docs/reference/REQUEST-IDS.md`). The service connection's requests come first; the endpoint channel's messages (`ep`) are
 /// datagrams with no reply.

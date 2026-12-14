@@ -1075,7 +1075,7 @@ SHARD_B_STRESS = ["ten_thousand_threads_leak_nothing", "a_thread_hog_cannot_exha
 
 
 def is_shard_b_test(name):
-    return name.startswith("net_") or name == "c_sockets_over_the_stack" or name in SHARD_B_STRESS or name in LIFECYCLE_HEAVY
+    return is_net_test(name) or name in SHARD_B_STRESS or name in LIFECYCLE_HEAVY
 
 
 # Shard c (red smoke 47630980214 on the wake-observers epic: smoke a was cancelled at its 10 minutes with 577 of 607 tests done): the slowest tests of what was shard a,
@@ -1094,7 +1094,7 @@ def is_shard_c_test(name):
 
 
 def is_net_test(name):
-    return name.startswith("net_") or name == "c_sockets_over_the_stack"
+    return name.startswith(("net_", "netd_")) or name in ("c_sockets_over_the_stack", "idle_netd_does_not_wake")
 
 
 def shard_required(required):
