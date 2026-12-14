@@ -31737,8 +31737,8 @@ fn blk_round_trip() -> Outcome {
     Ok(())
 }
 
-/// SIO3: the driver's ring, on the real device: a block written and read back, the largest request (32 blocks, 128 KiB) read
-/// with a write of one of its blocks in front of it, and a second attach on the same channel in place of the first.
+/// SIO3: the driver's ring, on the real device: a block written by a call, then the largest request (32 blocks, 128 KiB) read
+/// through the ring with that block in it, and a second attach on the same channel in place of the first.
 fn blk_ring_round_trip(ch: u64) -> Outcome {
     use fsfmt::Device;
     let mut data = [0u8; fsfmt::BLOCK];
@@ -31747,9 +31747,9 @@ fn blk_ring_round_trip(ch: u64) -> Outcome {
     }
     for round in 0..2 {
         let mut dev = rt::blk::BlkDevice::open(ch).ok_or_else(|| msg_at(line!()))?;
-        ensure!(dev.write(1003, &data).is_ok(), "a write through the ring");
+        ensure!(dev.write(1003, &data).is_ok(), "a write by a call");
         let mut got = [0u8; fsfmt::BLOCK];
-        ensure!(dev.read(1003, &mut got).is_ok(), "a read through the ring");
+        ensure!(dev.read(1003, &mut got).is_ok(), "a read by a call");
         ensure!(got == data, "round {round}: the block that was written");
         ensure_eq!(
             dev.start_read(1000, 32).ok(),
@@ -31765,8 +31765,133 @@ fn blk_ring_round_trip(ch: u64) -> Outcome {
             }
         }) {}
         ensure_eq!((seen, bad), (32, 0), "every block of it");
-        ensure!(dev.flush().is_ok(), "a flush through the ring");
+        ensure!(dev.flush().is_ok(), "a flush by a call");
     }
+    blk_ring_by_hand(ch)
+}
+
+/// The submissions `rt::blk` does not make (it writes and flushes by calls): a write, a flush and a read past the disk, put on a
+/// ring by hand, and the written block read back by the channel.
+fn blk_ring_by_hand(ch: u64) -> Outcome {
+    let bytes = blk::ring::DATA_OFFSET + fsfmt::BLOCK;
+    let v = vmo((bytes / 4096) as u64)?;
+    let va = map_anywhere(me()?, v, bytes as u64, PF_R | PF_W, "a ring by hand")?;
+    // SAFETY: the mapping made just above, read-write, unmapped at the end of this function after the last use.
+    let (sq_map, cq_map) = unsafe {
+        (
+            Mapping::new(va as usize, blk::ring::CQ_OFFSET),
+            Mapping::new(va as usize + blk::ring::CQ_OFFSET, blk::ring::CQ_OFFSET),
+        )
+    };
+    let sq_shape = rt::blk::sq_shape().ok_or_else(|| msg_at(line!()))?;
+    let cq_shape = rt::blk::cq_shape().ok_or_else(|| msg_at(line!()))?;
+    ensure!(sq_shape.create(&sq_map).is_ok(), "the submission ring");
+    ensure!(cq_shape.create(&cq_map).is_ok(), "the completion ring");
+    let (sq_event, cq_event) = (event()?, event()?);
+    let event_rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
+    let vmo_rights = Rights::TRANSFER.0
+        | Rights::READ.0
+        | Rights::WRITE.0
+        | Rights::INSPECT.0
+        | VmoRights::MAP.bits();
+    let mut hs = [0u64; blk::ATTACH_HANDLES];
+    for (h, (of, rights)) in hs.iter_mut().zip([
+        (v, vmo_rights),
+        (sq_event, event_rights),
+        (cq_event, event_rights),
+    ]) {
+        *h = ok(sys::handle_duplicate(of, rights), "a handle for the driver")?.a1 as u64;
+    }
+    let req = blk::Request {
+        txid: 20,
+        op: blk::Op::Attach {
+            data_bytes: fsfmt::BLOCK as u32,
+        },
+    }
+    .encode();
+    ensure_eq!(
+        st(sys::channel_write(
+            ch,
+            req.as_ptr(),
+            req.len(),
+            hs.as_ptr(),
+            hs.len()
+        )),
+        Some(S::Ok),
+        "send the attach"
+    );
+    let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(st(w), Some(S::Ok), "the driver answers the attach");
+    let mut rb = [0u8; 64];
+    let r = sys::channel_read(ch, rb.as_mut_ptr(), rb.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::Ok), "read the answer");
+    ensure_eq!(
+        blk::decode_reply(&rb[..r.a1]).map(|(t, s, _)| (t, s)),
+        Some((20, blk::Status::Ok)),
+        "the ring is taken"
+    );
+    let mut sq = Producer::attach(sq_map, sq_shape).map_err(|_| msg_at(line!()))?;
+    let mut cq = Consumer::attach(cq_map, cq_shape).map_err(|_| msg_at(line!()))?;
+    let bell = rt::ring::EventBell::ringer(sq_event);
+
+    let data: [u8; fsfmt::BLOCK] = core::array::from_fn(|i| (i % 241) as u8);
+    let at = (va as usize + blk::ring::DATA_OFFSET) as *mut u8;
+    // SAFETY: the data area, one block, mapped above; nothing is submitted that uses it yet.
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len()) };
+    let entry = |id, op, sector, count| blk::ring::Entry {
+        id,
+        op,
+        sector,
+        count,
+        data_off: 0,
+    };
+    let mut one = |e: blk::ring::Entry| -> Result<blk::Status, Detail> {
+        ensure!(sq.try_send(&e.words(), &bell).is_ok(), "submit");
+        let mut words = [0u32; blk::ring::CPL_WORDS];
+        loop {
+            sys::event_signal(cq_event, rt::ring::DOORBELL, 0);
+            if matches!(cq.try_recv(&mut words, &bell), Ok(true)) {
+                break;
+            }
+            if !cq.announce() {
+                continue;
+            }
+            let w = sys::object_wait(cq_event, rt::ring::DOORBELL, sys::clock_get() + 5000);
+            cq.awake();
+            ensure_eq!(st(w), Some(S::Ok), "the driver rings");
+        }
+        let (id, status) = blk::ring::decode_completion(&words).ok_or_else(|| msg_at(line!()))?;
+        ensure_eq!(id, e.id, "the completion of this submission");
+        Ok(status)
+    };
+    ensure_eq!(
+        one(entry(1, blk::OP_WRITE, 1004 * 8, 8))?,
+        blk::Status::Ok,
+        "a write through the ring"
+    );
+    ensure_eq!(
+        one(entry(2, blk::OP_FLUSH, 0, 0))?,
+        blk::Status::Ok,
+        "a flush through the ring"
+    );
+    ensure!(
+        one(entry(3, blk::OP_READ, 1 << 40, 8))? != blk::Status::Ok,
+        "a read past the disk is refused"
+    );
+    let (status, body) = blk_call(
+        ch,
+        21,
+        blk::Op::Read {
+            sector: 1004 * 8,
+            count: 8,
+        },
+    )?;
+    ensure_eq!(status, blk::Status::Ok, "read the block back");
+    ensure!(body == data, "what the ring wrote");
+    for h in [v, sq_event, cq_event] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me()?, va)), Some(S::Ok), "unmap");
     Ok(())
 }
 

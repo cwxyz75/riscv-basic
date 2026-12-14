@@ -380,11 +380,33 @@ fn a_read_ahead_that_fails_fails_only_the_block_that_is_bad() {
             assert_eq!(first.is_err(), addr == 3002, "block {addr}");
         }
     }
-    // and the blocks of the failed run are not read ahead together again
+    // until the cache is dropped, which forgets that the run failed
     c.drop_cache();
     let before = c.disk().started;
     c.prefetch(&[3000, 3001]);
     assert!(c.disk().started > before);
+}
+
+#[test]
+fn a_failure_of_a_read_that_a_call_overtook_is_nobodys() {
+    let (dev, _) = volume();
+    let mut c = CachedDevice::new(Scripted::new(dev, 1, 8), 1);
+    let mut buf = [0; BLOCK];
+    c.disk_mut().hold = true;
+    c.disk_mut().bad.insert(3000);
+    c.begin(0);
+    assert!(c.read(3000, &mut buf).is_err());
+    assert!(c.end(0).is_some());
+    // the call reads it (the fault was a passing one) while the read is still out
+    c.disk_mut().bad.clear();
+    c.read(3000, &mut buf).unwrap();
+    c.disk_mut().hold = false;
+    while c.reading() > 0 {
+        c.drain();
+    }
+    // the block is dropped, and read again
+    c.read(3001, &mut buf).unwrap();
+    c.read(3000, &mut buf).unwrap();
 }
 
 #[test]

@@ -47,7 +47,7 @@ pub trait Disk {
     /// One read that has ended, if any, without waiting: `block` is called for each of its blocks in order, with the bytes or
     /// the failure, and the result is `true`. `false` also says that the disk will signal when one ends.
     fn completion(&mut self, block: &mut Sink<'_>) -> bool;
-    /// Write one block and wait for it: after every read started before.
+    /// Write one block and wait for it. It is not ordered against the reads outstanding.
     fn write(&mut self, addr: u64, data: &[u8; BLOCK]) -> Result<(), DevError>;
     /// Every write so far is durable.
     fn flush(&mut self) -> Result<(), DevError>;
@@ -181,7 +181,12 @@ impl<D: Disk> CachedDevice<D> {
             };
             match data {
                 _ if p.stale => {}
-                Ok(data) => insert(blocks, lru, tick, cap, addr, data),
+                Ok(data) => {
+                    alone.remove(&addr);
+                    insert(blocks, lru, tick, cap, addr, data);
+                }
+                // (read by a call meanwhile: its bytes are here, and the failure is nobody's)
+                Err(_) if blocks.contains_key(&addr) => {}
                 Err(_) if p.hint => {
                     alone.insert(addr);
                 }
