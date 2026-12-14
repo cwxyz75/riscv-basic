@@ -1878,6 +1878,10 @@ unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize) -> isize {
                     errno::set(4);
                     return -1;
                 }
+                crate::sig::Wait::NoRoom => {
+                    errno::set(12);
+                    return -1;
+                }
                 crate::sig::Wait::Ready(_) => {}
             }
         }

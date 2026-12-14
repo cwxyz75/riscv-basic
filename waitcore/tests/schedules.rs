@@ -2,7 +2,7 @@
 //! the objects ready, post changes and poll. **Every wait ends**: a wake that is lost leaves a thread asleep for good, which shuttle
 //! reports as a deadlock. The two negative controls drop a kick and an unpark, and the model must fail with each.
 
-use shuttle::sync::atomic::{AtomicU64, Ordering};
+use shuttle::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use shuttle::sync::{Arc, Condvar, Mutex};
 use shuttle::thread;
 use std::collections::{BTreeMap, VecDeque};
@@ -28,6 +28,8 @@ struct Sim {
     readable: Condvar,
     parks: Vec<(Mutex<bool>, Condvar)>,
     changed: AtomicU64,
+    /// A signal with a handler is pending.
+    urgent: AtomicBool,
     fault_no_kick: bool,
     fault_no_unpark: bool,
 }
@@ -44,6 +46,7 @@ impl Sim {
                 .map(|_| (Mutex::new(false), Condvar::new()))
                 .collect(),
             changed: AtomicU64::new(0),
+            urgent: AtomicBool::new(false),
             fault_no_kick,
             fault_no_unpark,
         }
@@ -114,6 +117,10 @@ impl Env for Sim {
     }
 
     fn source(&self, key: u64) -> bool {
+        if key == KEY_SIGNALS {
+            self.urgent.store(true, Ordering::SeqCst);
+            return true;
+        }
         assert_eq!(key, SOURCE);
         self.changed.fetch_add(1, Ordering::SeqCst);
         true
@@ -121,6 +128,10 @@ impl Env for Sim {
 
     fn recheck(&self) -> bool {
         false
+    }
+
+    fn urgent(&self) -> bool {
+        self.urgent.load(Ordering::SeqCst)
     }
 
     fn kick(&self, on: bool) {
@@ -242,4 +253,47 @@ fn a_leader_that_is_not_kicked_is_caught() {
 #[should_panic]
 fn a_waiter_that_is_not_unparked_is_caught() {
     shuttle::check_random(|| run(false, true), 20_000);
+}
+
+/// A signal with a handler ends a wait for an object that never gets ready, whoever takes it from the port; a child's end does not.
+fn interrupted(fault_no_kick: bool, fault_no_unpark: bool) {
+    let sim = Arc::new(Sim::new(fault_no_kick, fault_no_unpark));
+    let mut threads = Vec::new();
+    for i in 0..2 {
+        let sim = sim.clone();
+        threads.push(thread::spawn(move || loop {
+            let seen = changes(&*sim);
+            check(&*sim);
+            if sim.urgent() {
+                break;
+            }
+            match wait(&*sim, i, &[(100 + i as u64, 1)], u64::MAX, seen) {
+                Outcome::Changed => assert!(sim.urgent(), "woken for nothing"),
+                o => panic!("{o:?}"),
+            }
+        }));
+    }
+    let producer = {
+        let sim = sim.clone();
+        thread::spawn(move || {
+            sim.end_child();
+            let mut p = sim.port.lock().unwrap();
+            p.ready.push_back(KEY_SIGNALS);
+            sim.readable.notify_all();
+        })
+    };
+    let poller = {
+        let sim = sim.clone();
+        thread::spawn(move || check(&*sim))
+    };
+    for t in threads {
+        t.join().unwrap();
+    }
+    producer.join().unwrap();
+    poller.join().unwrap();
+}
+
+#[test]
+fn a_signal_ends_every_wait_for_an_object() {
+    shuttle::check_random(|| interrupted(false, false), 20_000);
 }

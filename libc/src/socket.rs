@@ -1083,12 +1083,10 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) ->
             return ready;
         }
         // nothing ready: wait for any of the objects (bound to the process's port for this wait), then look again
-        if !watch.is_empty() && !crate::reactor::available() {
-            return fail(ENOBUFS);
-        }
         // (no bindable object, such as a descriptor in the New state only: just sleep out the time)
         match crate::sig::wait_any(&watch, deadline.min(now() + 1000), false) {
             crate::sig::Wait::Interrupted => return fail(4),
+            crate::sig::Wait::NoRoom => return fail(12),
             crate::sig::Wait::Ready(_) | crate::sig::Wait::Timeout => {}
         }
     }

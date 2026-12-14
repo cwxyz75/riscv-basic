@@ -1,6 +1,11 @@
 //! The process's one port (LSC5, OD280, OD377): the machine under [`waitcore`]. The signal channel and every child's process handle are
 //! bound to it once; a waiting thread binds its own objects to it for the time of the wait. It is made when first needed and lives as
 //! long as the process; a `fork` child makes its own.
+//!
+//! **Locks.** `OPENING` (making the port, once) and `STATE` (the waiters and what was recorded for them: one per process, as the port
+//! is; taken by each signal check and each wait, for calls that do not block). The order is `STATE`, then `spawn`'s `CHILDREN`, then
+//! `sig`'s `TABLE`; `sig`'s `VFORK_SAVED` is held with none of the others taken before it, and only `TABLE` after it. Nothing that
+//! holds `CHILDREN` or `TABLE` calls into this module.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rt::abi::port_flags;
@@ -108,6 +113,10 @@ impl waitcore::Env for Libc {
         crate::spawn::continued_children()
     }
 
+    fn urgent(&self) -> bool {
+        crate::sig::urgent()
+    }
+
     fn kick(&self, on: bool) {
         let (clear, set) = if on { (0, KICKED) } else { (KICKED, 0) };
         sys::event_signal(KICK.load(Ordering::Relaxed), clear, set);
@@ -139,11 +148,6 @@ fn word<'a>(w: usize) -> &'a AtomicU32 {
     // SAFETY: `w` is the address of the word `wait` below keeps on its stack until `waitcore::wait` has taken its waiter off the
     // list; the word is used by that thread, and by others only under the state's lock while the waiter is on the list.
     unsafe { &*(w as *const AtomicU32) }
-}
-
-/// Is there a port to wait on (made now if need be)?
-pub fn available() -> bool {
-    open().is_some()
 }
 
 /// The count of changes recorded so far (read before looking at what a change would alter, then given to [`wait`]).
@@ -188,11 +192,12 @@ pub fn watch_child(h: u64, child: u64) -> bool {
     };
     let end = waitcore::child_key(waitcore::KIND_CHILD_END, child);
     let stop = waitcore::child_key(waitcore::KIND_CHILD_STOP, child);
-    if sys::port_bind_flags(env.port, h, sg::TERMINATED, end, port_flags::ONESHOT).status != 0 {
+    // (the stop first: nothing closes `h` before the end can be heard of, and another thread may hear of it as soon as it is bound)
+    if sys::port_bind_flags(env.port, h, sg::STOPPED, stop, port_flags::ONESHOT).status != 0 {
         return false;
     }
-    if sys::port_bind_flags(env.port, h, sg::STOPPED, stop, port_flags::ONESHOT).status != 0 {
-        sys::port_unbind(env.port, end);
+    if sys::port_bind_flags(env.port, h, sg::TERMINATED, end, port_flags::ONESHOT).status != 0 {
+        sys::port_unbind(env.port, stop);
         return false;
     }
     true

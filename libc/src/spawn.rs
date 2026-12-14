@@ -86,19 +86,35 @@ impl Children {
         serial
     }
 
-    /// The first child started with `pid`.
-    fn of(&self, pid: c_int) -> Option<u64> {
+    /// The children with `pid` (a pid of the shell's and one of a `fork` child may be the same number).
+    fn with(&self, pid: c_int) -> impl Iterator<Item = u64> + '_ {
         self.by_pid
             .range((pid, 0)..=(pid, u64::MAX))
-            .next()
             .map(|&(_, s)| s)
+    }
+
+    /// The child a signal to `pid` is for: one that still runs, if there is one.
+    fn of(&self, pid: c_int) -> Option<u64> {
+        self.with(pid)
+            .find(|s| self.all.get(s).is_some_and(|c| c.h != 0))
+            .or_else(|| self.with(pid).next())
+    }
+
+    fn hold(&mut self, serial: u64) {
+        self.held.insert(serial);
+        HELD.store(self.held.len(), Ordering::Release);
+    }
+
+    fn release(&mut self, serial: u64) {
+        self.held.remove(&serial);
+        HELD.store(self.held.len(), Ordering::Release);
     }
 
     fn remove(&mut self, serial: u64) -> Option<Child> {
         let c = self.all.remove(&serial)?;
         self.by_pid.remove(&(c.pid, serial));
         self.done.remove(&serial);
-        self.held.remove(&serial);
+        self.release(serial);
         Some(c)
     }
 
@@ -112,7 +128,15 @@ impl Children {
     }
 }
 
+/// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for, never per read
+/// (`HELD` spares the signal check it). Order: after `reactor`'s `STATE`, before `sig`'s `TABLE`.
 static CHILDREN: Mutex<Children> = Mutex::new(Children::new());
+/// How many are in `Children::held`: written under the lock, read without it.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+pub fn has_children() -> bool {
+    !CHILDREN.lock().all.is_empty()
+}
 
 /// A packet of the signal port about child `serial` (`waitcore::KIND_CHILD_*`): true if anything was recorded.
 pub fn child_event(kind: u64, serial: u64) -> bool {
@@ -129,37 +153,44 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
         sys::handle_close(c.h);
         c.h = 0;
         c.stopped = false;
-        g.held.remove(&serial);
+        g.release(serial);
         g.over(serial);
     } else {
         c.stopped = true;
-        g.held.insert(serial);
+        g.hold(serial);
         crate::sig::child_stopped_or_continued();
     }
     true
 }
 
-/// A stopped child that goes on raises nothing (its STOPPED signal only goes down), so the stopped ones, and only they, are
-/// looked at: true if one went on.
-pub fn continued_children() -> bool {
-    let mut g = CHILDREN.lock();
-    if g.held.is_empty() {
+/// A stopped child that goes on raises nothing (its STOPPED signal only goes down), so it is asked: true if it went on, which is
+/// recorded and its next stop listened for.
+fn went_on(serial: u64, c: &mut Child) -> bool {
+    if !c.stopped || sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0 {
         return false;
     }
+    c.stopped = false;
+    crate::reactor::rearm_stop(serial);
+    crate::sig::child_stopped_or_continued();
+    true
+}
+
+/// Ask the stopped children, and only them, whether one went on (someone else may have continued it): true if one did.
+pub fn continued_children() -> bool {
+    if HELD.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut g = CHILDREN.lock();
     let mut any = false;
     let Children { all, held, .. } = &mut *g;
     held.retain(|&serial| {
         let Some(c) = all.get_mut(&serial) else {
             return false;
         };
-        if c.stopped && sys::object_signals(c.h).a1 as u32 & signals::STOPPED == 0 {
-            c.stopped = false;
-            any = true;
-            crate::reactor::rearm_stop(serial);
-            crate::sig::child_stopped_or_continued();
-        }
+        any |= went_on(serial, c);
         c.stopped || c.stop_seen
     });
+    HELD.store(held.len(), Ordering::Release);
     any
 }
 
@@ -472,8 +503,9 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
     }
     // (the handle of a child is used under the lock: it is closed, under it, as soon as the child's end is heard of)
     let held = {
-        let g = CHILDREN.lock();
-        match g.of(pid).and_then(|serial| g.all.get(&serial)) {
+        let mut g = CHILDREN.lock();
+        let serial = g.of(pid);
+        match serial.and_then(|serial| g.all.get(&serial)) {
             // a child that is over and not yet waited for: a signal to it does nothing
             Some(c) if c.h == 0 => return 0,
             Some(c) => {
@@ -489,7 +521,14 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
                         sys::process_resume(c.h)
                     };
                     if r.status == 0 {
+                        // (a continue the library makes is recorded here, and whoever waits for it is told: nothing is polled)
+                        let resumed = sig == 18
+                            && serial
+                                .is_some_and(|s| g.all.get_mut(&s).is_some_and(|c| went_on(s, c)));
                         drop(g);
+                        if resumed {
+                            crate::reactor::changed();
+                        }
                         if sig == 18 {
                             let _ = signal_via_shell(pid, 18); // (a handler of SIGCONT runs where the child waits)
                         }
@@ -738,10 +777,17 @@ unsafe fn exec_with(
             // not a `vfork` child: this process becomes the program (it runs, and this one ends with its status); what is
             // sent to this process meanwhile is the program's, so it is passed on
             FORWARD_TO.store(pid as u32, Ordering::Relaxed);
-            while !matches!(
-                crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true),
-                crate::sig::Wait::Ready(_)
-            ) {}
+            loop {
+                match crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true) {
+                    crate::sig::Wait::Ready(_) => break,
+                    // (the program is this process now: without room to hear signals meanwhile, its end is all that is waited for)
+                    crate::sig::Wait::NoRoom => {
+                        sys::object_wait(h, signals::TERMINATED, u64::MAX);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             let code = sys::process_exit_code(h).a1 as i64 as i32;
             sys::handle_close(h);
             crate::compat::_exit(code)
@@ -914,17 +960,14 @@ enum Look {
 /// work whatever the number of children: the ended and the stopped ones are kept aside.
 fn look(pid: c_int, options: c_int) -> Look {
     let mut g = CHILDREN.lock();
-    let one = if pid > 0 {
-        match g.of(pid) {
-            Some(s) => Some(s),
-            None => return Look::None,
+    let over = if pid > 0 {
+        if g.with(pid).next().is_none() {
+            return Look::None;
         }
+        let over = g.with(pid).find(|s| g.done.contains(s));
+        over
     } else {
-        None
-    };
-    let over = match one {
-        Some(s) => g.done.contains(&s).then_some(s),
-        None => g.done.iter().next().copied(),
+        g.done.iter().next().copied()
     };
     if let Some(c) = over.and_then(|s| g.remove(s)) {
         return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
@@ -936,14 +979,13 @@ fn look(pid: c_int, options: c_int) -> Look {
     let mut watching_continue = false;
     let mut report = None;
     let Children { all, held, .. } = &mut *g;
-    let range = match one {
-        Some(s) => held.range(s..=s),
-        None => held.range(..),
-    };
-    for &serial in range {
+    for &serial in held.iter() {
         let Some(c) = all.get_mut(&serial) else {
             continue;
         };
+        if pid > 0 && c.pid != pid {
+            continue;
+        }
         if c.stopped && !c.stop_seen && options & WUNTRACED != 0 {
             c.stop_seen = true;
             report = Some((c.pid, (19 << 8) | 0x7f)); // stopped by SIGSTOP
@@ -988,7 +1030,7 @@ pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int)
             Look::Wait(_) if options & WNOHANG != 0 => return 0,
             Look::Wait(w) => w,
         };
-        // (the end of a stop is a level that goes away, which wakes nothing: look again soon when a continue is asked for)
+        // (a continue someone else makes is a level that goes away, which wakes nothing: look again soon when one is asked for)
         let deadline = if watching_continue {
             sys::clock_get() + 10
         } else {
