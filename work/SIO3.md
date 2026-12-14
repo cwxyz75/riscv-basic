@@ -36,3 +36,10 @@ refs: [SIO0, OD278, OD280, FS-SPEC, S4-SPEC, F5A, docs/prompts/sync-scale.md]
 - The existing fs suites, the crash harness and the SQLite port stay green.
 
 **Review.** Default. **PR.** One PR into `epic/server-io`.
+
+**2026-12-14 (OD380).** In this ticket too, as the first user of a ring between processes:
+- `rt::ring` between processes is a VMO plus a channel: the waiter's port has the doorbell (a new event doorbell) and the channel's PEER_CLOSED
+  bound. The futex doorbell cannot be used across processes, and the `port_queue` doorbell not across a trust boundary. Acceptance: a test in
+  which the peer dies while the other side sleeps, and the wait ends.
+- A ring lends no priority. Today fsd's `channel_call` lends the block driver the caller's priority (INVARIANTS DC1); SIO2's pipelining and this
+  ring end that. Say so in the PR, with what priority the driver runs at (T268).
