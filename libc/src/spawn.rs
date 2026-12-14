@@ -288,6 +288,13 @@ fn ended_child(code: i32) -> c_int {
 /// In a `fork` child: it has no children (the handles it copied of its parent's are closed here, in its own table), no `vfork` is running, and its
 /// requests to the shell are numbered from a range of its own (`prefix`), since the channel is the parent's too.
 pub fn fork_child(prefix: u32) {
+    // (the parent's stopped children are not this process's: left here, every signal check would ask about a closed handle)
+    for place in &STOPPED {
+        place.store(0, Ordering::Release);
+    }
+    STOPPED_COUNT.store(0, Ordering::Release);
+    NEXT_STOPPED.store(0, Ordering::Relaxed);
+    HELD.store(0, Ordering::Release);
     let old = core::mem::replace(&mut *CHILDREN.lock(), Children::new());
     for c in old.all.values() {
         if c.h != 0 {

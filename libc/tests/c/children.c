@@ -29,10 +29,12 @@
 extern char **environ;
 
 #ifdef STANDALONE
+#define HEARD_TRIES 100000
 #define VFORK fork /* (a real `vfork` child may only `exec`: the host's answers are a `fork` child's) */
 static unsigned long __os_syscall_count(void) { return 0; }
 #else
 #define VFORK vfork
+#define HEARD_TRIES 0x7fffffff
 unsigned long __os_syscall_count(void);
 #endif
 
@@ -286,8 +288,8 @@ int children_test(int argc, char **argv) {
         signal(SIGCHLD, SIG_IGN);
         sigset_t pend;
         if (write(gv[1], "g", 1) != 1) _exit(1);
-        /* (until the other one's end is heard of here; bounded, as the host's `fork` child never hears of it) */
-        for (int i = 0; i < 100000; i++) {
+        /* (until the other one's end is heard of here: certain on the OS; the host's `fork` child never hears of it) */
+        for (int i = 0; i < HEARD_TRIES; i++) {
             sigpending(&pend);
             if (sigismember(&pend, SIGCHLD)) break;
             sched_yield();
@@ -338,6 +340,18 @@ int children_test(int argc, char **argv) {
     kill(p, SIGSTOP);
     r = waitpid(p, &st, WUNTRACED) == p;
     printf("stopped: %d\n", r && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+    /* a `fork` child made now has no stopped child of its own: its signal checks cost what they did without one */
+    pid_t f = fork();
+    if (f == 0) {
+        pid_t q = fork();
+        if (q == 0) _exit(0);
+        if (q < 0 || waitpid(q, &st, 0) != q) _exit(1);
+        unsigned long n = blocked_read(quiet[0]);
+        if (n != none) printf("DEBUG calls: %lu in the fork child, %lu before\n", n, none);
+        fflush(stdout);
+        _exit(n == none ? 0 : 2);
+    }
+    printf("a fork child does not carry the parent's stopped child: %d\n", waitpid(f, &st, 0) == f && exited_with(st, 0));
     kill(p, SIGCONT);
     r = waitpid(p, &st, WCONTINUED) == p;
     printf("continued: %d\n", r && WIFCONTINUED(st));

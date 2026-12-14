@@ -246,14 +246,26 @@ fn pump<E: Env>(env: &E, s: &mut State<E::Waker>, me: Option<u64>) {
     env.set_taking(false);
 }
 
-enum Step {
-    Done(Outcome),
-    Lead,
-    Park,
+/// Take waiter `serial` off the list; if it led, the port goes to a waiter that stays.
+fn leave<E: Env>(env: &E, s: &mut State<E::Waker>, serial: u64) {
+    s.waiters.retain(|w| w.serial != serial);
+    if s.leader == Some(serial) {
+        s.leader = s.waiters.first().map(|w| w.serial);
+        if let Some(w) = s.waiters.first() {
+            env.unpark(w.waker);
+        } else if s.kicked {
+            // (nobody is left to look: a kick left up would have every check take the lock)
+            s.kicked = false;
+            env.kick(false);
+        }
+    }
 }
 
 /// Wait until one of `items` (object, signal mask) is ready, something is recorded after the count `seen`, or `deadline` passes.
 /// `waker` is this thread's, for as long as the call lasts.
+///
+/// The lock is taken to register and once after each sleep (the last of those also leaves): twice for a wait that is woken once.
+/// The caller has just looked ([`check`]) and the port is a level, so there is no look before the first sleep.
 pub fn wait<E: Env>(
     env: &E,
     waker: E::Waker,
@@ -261,82 +273,89 @@ pub fn wait<E: Env>(
     deadline: u64,
     seen: u64,
 ) -> Outcome {
-    let serial = env.locked(|s| {
+    let any = items.is_empty();
+    let news = |env: &E| env.changes() != seen && (any || env.urgent());
+    let start = env.locked(|s| {
+        if news(env) {
+            return None;
+        }
         let serial = s.next;
         s.next += 1;
         s.waiters.push(Waiter {
             serial,
             waker,
             ready: None,
-            any: items.is_empty(),
+            any,
         });
-        serial
+        let leads = *s.leader.get_or_insert(serial) == serial;
+        // (before the objects are bound: nothing can be recorded for them that does not unpark from here on)
+        if !leads {
+            env.prepare_park(waker);
+        }
+        Some((serial, leads))
     });
+    let Some((serial, mut leads)) = start else {
+        return Outcome::Changed;
+    };
     let mut bound = 0;
     let mut out = None;
     for (i, &(object, mask)) in items.iter().enumerate() {
         match env.bind(item_key(serial, i), object, mask) {
             Bound::Ok | Bound::Gone => bound = i + 1,
             Bound::NoRoom => {
+                env.locked(|s| leave(env, s, serial));
                 out = Some(Outcome::NoRoom);
                 break;
             }
         }
     }
-    // (the caller has just looked, and the port is a level: what is ready on it ends the sleep below at once)
-    let mut first = true;
+    // (a deadline that has passed is a poll: look without sleeping)
+    let mut sleep = !env.expired(deadline);
     let out = out.unwrap_or_else(|| loop {
-        let step = env.locked(|s| {
-            let leads = *s.leader.get_or_insert(serial) == serial;
-            if !first || env.expired(deadline) {
-                // (lowered before the look: what is recorded from here on raises it again)
-                if leads && s.kicked {
-                    s.kicked = false;
-                    env.kick(false);
-                }
-                pump(env, s, Some(serial));
+        if sleep {
+            if leads {
+                env.wait_port(deadline);
+            } else {
+                env.park(waker, deadline);
             }
-            first = false;
+        }
+        sleep = true;
+        let done = env.locked(|s| {
+            leads = *s.leader.get_or_insert(serial) == serial;
+            // (lowered before the look: what is recorded from here on raises it again)
+            if leads && s.kicked {
+                s.kicked = false;
+                env.kick(false);
+            }
+            pump(env, s, Some(serial));
             let ready = s
                 .waiters
                 .iter()
                 .find(|w| w.serial == serial)
                 .and_then(|w| w.ready);
-            if let Some(i) = ready {
-                Step::Done(Outcome::Ready(i))
-            } else if env.changes() != seen && (items.is_empty() || env.urgent()) {
-                Step::Done(Outcome::Changed)
+            let done = if let Some(i) = ready {
+                Some(Outcome::Ready(i))
+            } else if news(env) {
+                Some(Outcome::Changed)
             } else if env.expired(deadline) {
-                Step::Done(Outcome::Timeout)
-            } else if leads {
-                Step::Lead
+                Some(Outcome::Timeout)
             } else {
+                None
+            };
+            if done.is_some() {
+                leave(env, s, serial);
+            } else if !leads {
                 env.prepare_park(waker);
-                Step::Park
             }
+            done
         });
-        match step {
-            Step::Done(o) => break o,
-            Step::Lead => env.wait_port(deadline),
-            Step::Park => env.park(waker, deadline),
+        if let Some(o) = done {
+            break o;
         }
     });
+    // (a packet of one of these still on the port names a waiter that is gone, and is dropped by whoever takes it)
     for i in 0..bound {
         env.unbind(item_key(serial, i));
     }
-    env.locked(|s| {
-        s.waiters.retain(|w| w.serial != serial);
-        if s.leader == Some(serial) {
-            // the port goes to a waiter that stays
-            s.leader = s.waiters.first().map(|w| w.serial);
-            if let Some(w) = s.waiters.first() {
-                env.unpark(w.waker);
-            } else if s.kicked {
-                // (nobody is left to look: a kick left up would have every check take the lock)
-                s.kicked = false;
-                env.kick(false);
-            }
-        }
-    });
     out
 }

@@ -51,6 +51,8 @@ use cfmt::sigtab::SigTable as Table;
 /// [`OPEN`] is the pending signals that are not blocked, written by whoever changes the table before it lets go.
 static TABLE: Signals = Signals(Mutex::new(Table::new()));
 static OPEN: AtomicU64 = AtomicU64::new(0);
+/// All the pending signals, blocked ones too (what is passed on to an `exec`'d program), written like [`OPEN`].
+static PENDING: AtomicU64 = AtomicU64::new(0);
 
 struct Signals(Mutex<Table>);
 
@@ -79,6 +81,7 @@ impl Drop for Held<'_> {
     fn drop(&mut self) {
         // (before the lock goes: the guard inside is dropped after this)
         OPEN.store(self.0.open(), Ordering::SeqCst);
+        PENDING.store(self.0.pending, Ordering::SeqCst);
     }
 }
 
@@ -260,6 +263,9 @@ fn deliver_from(mut look: bool) -> Delivered {
         // a process waiting for the program it `exec`'d passes its signals on to it
         let fwd = crate::spawn::FORWARD_TO.load(Ordering::Relaxed);
         if fwd != 0 {
+            if PENDING.load(Ordering::SeqCst) == 0 {
+                return out;
+            }
             let all = core::mem::take(&mut TABLE.lock().pending);
             for sig in 1..=64 {
                 if all & bit(sig) != 0 {

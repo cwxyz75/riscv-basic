@@ -14,6 +14,7 @@ and the vfork child is waited for: 1
 threads: waitpid 1, read 1, reads beside them 100, this thread's waitpid 1
 a child waits for its own children: 1
 stopped: 1
+a fork child does not carry the parent's stopped child: 1
 continued: 1
 killed: 1
 the others: 150, codes 16175, then ECHILD 1
