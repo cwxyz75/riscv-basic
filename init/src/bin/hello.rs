@@ -30,7 +30,7 @@ fn child(args: &[Vec<u8>], stdin: u64, stdout: u64) -> i32 {
         }
         return 0;
     }
-    let want = usize::from(mode == b"exit");
+    let want = usize::from(mode.starts_with(b"exit"));
     match io::read(stdin, &mut c) {
         Ok(n) if n == want => code,
         _ => 124,

@@ -1845,8 +1845,8 @@ unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize) -> isize {
         // (nothing to keep back: straight into the caller's buffer, so that a pipe read allocates nothing)
         let out = core::slice::from_raw_parts_mut(buf, n.min(CHUNK));
         return match crate::sig::stream_read(h, out) {
-            Err(e) if e == 4 => {
-                errno::set(e); // EINTR
+            Err(e) if e == 4 || e == 12 => {
+                errno::set(e); // EINTR, or ENOMEM: no room to wait (never an end of file)
                 -1
             }
             Ok(got) => got as isize,
@@ -1887,8 +1887,8 @@ unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize) -> isize {
         }
         let mut tmp = alloc::vec![0u8; n.min(CHUNK)];
         match crate::sig::stream_read(h, &mut tmp) {
-            Err(e) if e == 4 => {
-                errno::set(e); // EINTR
+            Err(e) if e == 4 || e == 12 => {
+                errno::set(e); // EINTR or ENOMEM
                 return -1;
             }
             Ok(0) | Err(_) => return 0,

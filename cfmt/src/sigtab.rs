@@ -40,6 +40,25 @@ impl SigTable {
         }
     }
 
+    /// Before `sig`'s disposition changes: a signal that is pending, not blocked and ignored (by `SIG_IGN` or by its default) was
+    /// discarded when it came, and a handler installed now does not get it. A blocked one stays.
+    pub fn discard_ignored(&mut self, sig: i32) {
+        let ignored = match self.handler[sig as usize] {
+            SIG_IGN => true,
+            SIG_DFL => matches!(default_action(sig), Action::Ignore),
+            _ => false,
+        };
+        let bit = 1u64 << (sig - 1);
+        if ignored && self.blocked & bit == 0 {
+            self.pending &= !bit;
+        }
+    }
+
+    /// The pending signals that are not blocked.
+    pub fn open(&self) -> u64 {
+        self.pending & !self.blocked
+    }
+
     /// Take the lowest-numbered pending signal that is not blocked, if any. When it has a handler (neither default nor ignored),
     /// the blocked set grows by the handler's mask and, unless `nodefer` is set in its flags, the signal itself, and `resethand`
     /// makes the disposition the default again, as `sigaction` says; the caller runs the handler and then sets `blocked` back to
@@ -162,6 +181,34 @@ mod tests {
         for rt in 34..=64 {
             assert_eq!(default_action(rt), Terminate, "real-time {rt}");
         }
+    }
+
+    #[test]
+    fn a_handler_installed_later_does_not_get_a_signal_that_was_ignored() {
+        let (chld, term) = (17, 15);
+        let bit = |s: i32| 1u64 << (s - 1);
+        let mut t = SigTable::new();
+        // ignored by its default, and by SIG_IGN: discarded
+        t.pending = bit(chld) | bit(term);
+        t.handler[term as usize] = SIG_IGN;
+        t.discard_ignored(chld);
+        t.discard_ignored(term);
+        assert_eq!(t.pending, 0);
+        // blocked: it stays
+        t.pending = bit(chld);
+        t.blocked = bit(chld);
+        t.discard_ignored(chld);
+        assert_eq!(t.pending, bit(chld));
+        assert_eq!(t.open(), 0);
+        // a default that acts, and a handler: it stays
+        t.blocked = 0;
+        t.handler[term as usize] = SIG_DFL;
+        t.pending = bit(term);
+        t.discard_ignored(term);
+        t.handler[chld as usize] = 2;
+        t.pending |= bit(chld);
+        t.discard_ignored(chld);
+        assert_eq!(t.open(), bit(term) | bit(chld));
     }
 
     #[test]
