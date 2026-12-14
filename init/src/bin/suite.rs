@@ -13040,6 +13040,80 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     Ok(())
 }
 
+/// Commit and give back 16 MiB on every hart, so that the frames the run is handed next held no code. A frame that held code keeps its translated
+/// blocks under QEMU until it is written, and the emulator takes microseconds to discard each (OD226, OD371): a 64-page slice of such frames is tens
+/// of milliseconds with interrupts off, which says nothing about how the kernel chunks its work (it failed this test now and then, on `main` too).
+/// The frames a teardown freed last are in the harts' frame caches and in the small free blocks, which are handed out first. A thread takes from its
+/// own hart's cache, hence as many threads as harts, held until all have started, so that they most likely run one a hart (nothing pins them).
+/// (Code frames merged into large free blocks may stay: 64 MiB is what met the ones seen, not a proof.)
+fn take_recycled_frames() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    TAKERS_WAITING.store(harts as u32, Ordering::SeqCst);
+    TAKERS_FAILED.store(0, Ordering::SeqCst);
+    let me = me()?;
+    let mut takers = alloc::vec::Vec::new();
+    let mut refused = None;
+    for _ in 0..harts {
+        let t = sys::thread_spawn(me, &spawn_rec(frame_taker));
+        if t.status != 0 {
+            refused = Some(detail_of("a frame taker", t));
+            // (the takers already running wait for the ones that never will: let them go)
+            TAKERS_WAITING.store(0, Ordering::SeqCst);
+            break;
+        }
+        takers.push(t.a1 as u64);
+    }
+    sys::handle_close(me);
+    let mut ended = Ok(());
+    for t in takers {
+        let r = wait_signal(t, sig::TERMINATED, 60_000, "a frame taker ended");
+        ended = ended.and(r.map(|_| ()));
+        sys::handle_close(t);
+    }
+    if let Some(d) = refused {
+        return Err(d);
+    }
+    ended?;
+    ensure_eq!(
+        TAKERS_FAILED.load(Ordering::SeqCst),
+        0,
+        "frame takers failed"
+    );
+    // (the VMOs closed and the takers' stacks are given back in the kernel's own time, and the caller reads the job's pages next: wait until they
+    // have stopped moving)
+    let root = root_job()?;
+    let r = usage_quiet(root, R::Pages, 20_000);
+    sys::handle_close(root);
+    r
+}
+
+/// The takers of `take_recycled_frames` not yet running, and those whose calls were refused.
+static TAKERS_WAITING: AtomicU32 = AtomicU32::new(0);
+static TAKERS_FAILED: AtomicU32 = AtomicU32::new(0);
+
+/// One taker of `take_recycled_frames`: once every taker has started, 16 MiB committed and given back.
+extern "C" fn frame_taker(_: u64, _: u64) -> ! {
+    TAKERS_WAITING.fetch_sub(1, Ordering::SeqCst);
+    // (below zero, as wrapped: a taker that starts after a failed spawn let the others go. A yield, not a spin, so that two takers on one hart
+    // both arrive whatever their priority)
+    while (TAKERS_WAITING.load(Ordering::SeqCst) as i32) > 0 {
+        sys::thread_yield();
+    }
+    const PAGES: u64 = 4096;
+    let v = sys::vmo_create(PAGES);
+    let mut refused = v.status != 0;
+    for first in (0..PAGES).step_by(64) {
+        refused |= sys::vmo_commit(v.a1 as u64, first * 4096, 64 * 4096).status != 0;
+    }
+    refused |= sys::handle_close(v.a1 as u64).status != 0;
+    if refused {
+        TAKERS_FAILED.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
 /// One run of the sequence of `a_two_gib_vmo_committed_whole_stays_within_the_latency_bound`: whether a span over the bound was one a pause of the host
 /// covered (a span over the bound with no pause fails here).
 fn two_gib_vmo_run() -> Result<bool, Detail> {
@@ -13048,6 +13122,7 @@ fn two_gib_vmo_run() -> Result<bool, Detail> {
     // what T207 chunked)
     const SLICE: u64 = 64 * 4096;
     let bound_ns = 20_000_000u64;
+    take_recycled_frames()?; // (before the window opens: what an emulator charges for a frame that held code is not the kernel's chunking)
     let at_start = sys::debug_stat(14); // (the boot's own figures are not this test's: the window starts again here)
     let mut since = sys::clock_ns();
     let mut covered = false;
