@@ -264,7 +264,7 @@ impl KernelMachine {
     }
 }
 
-/// A live thread's base and effective priority and its flags (the THREAD topic, AC5), read under the object lock and before the memory locks, as
+/// A live thread's base and effective priority and its flags (the THREAD topic, AC5), read before the memory locks, as
 /// the THREAD topic read them; `None` for a thread the scheduler has forgotten.
 fn sched_of(s: &ksys::Shared, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
     let base = thread::priority_of(tid)?;
@@ -458,7 +458,7 @@ fn caller_killed(cx: &super::call::CallCx) -> bool {
 }
 
 /// `process_map_info` (T208): the record of the mapping at or after an address, with the count of its committed pages made in slices (KW1). Three kinds of section, each
-/// under the locks it needs and no lock between them, and none takes `OBJ0` (OMM3): the first resolves the handle and reads the target's space (its `AS` lock alone,
+/// under the locks it needs and no lock between them (OMM3): the first resolves the handle and reads the target's space (its `AS` lock alone,
 /// T335); each slice counts at most `MAP_INFO_SLICE_LEAVES` leaves of the VMO's page index under its family's lock alone (a memory-only section), and is followed by
 /// a switch point (`irq::window`); the last writes the record to the caller's buffer under the caller's space lock. A mapping unmapped between slices ends the count
 /// with what it had (the VMO's id is never valid again): the answer is a statistic and is not one instant's.
@@ -493,9 +493,8 @@ enum VisitKind {
 /// One visit of a walk over a VMO's mappings (T335 A, C, E; the reclaim and swap sweeps' aging and unmapping), with **no object lock** (OSP5 item 3,
 /// INVARIANTS PT2): the owner's cell found in the process table's index with no lock (`AsLocks::of`: a walker's share, which the owner's teardown waits
 /// for before it vacates the cell), its `AS` lock, then the family's (`f`'s memory session), asked once the `AS` lock is held whether the owner is still
-/// in the table (`super::Index`: a process removed before is skipped, as the object lock's look skipped it), the change and the shootdown of the harts
-/// that ran the space before the locks go (TLB2). Interrupts are off for the section, as they were under the object lock. Nothing else of the object
-/// lock's is read: the visit is the owner's space and the family's pages. A frame of its own (KT13).
+/// in the table (`super::Index`: a process removed before is skipped, as the lookup skips it), the change and the shootdown of the harts
+/// that ran the space before the locks go (TLB2). Interrupts are off for the whole section. Nothing else is read: the visit is the owner's space and the family's pages. A frame of its own (KT13).
 #[inline(never)]
 fn visit_section<R>(
     owner: u64,
@@ -525,7 +524,7 @@ fn visit_section<R>(
 /// held between them: **A** the frames leave the VMO's index (memory locks only; from here a fault sees zeros), **B** each process that maps the span
 /// has it cleared, one address space at a time, found by the VMO's list of mappings, **C** every hart drops its translations and the frames go back.
 /// There is a switch point between batches. The VMO is busy from the first part to the last (`Vmos::range_end`, always run); a failure in the middle
-/// leaves the batches before it done. No part takes `OBJ0` (OMM3): the begin resolves the handle with no lock and reads the mapping processes' jobs from their
+/// leaves the batches before it done. The begin resolves the handle with no lock and reads the mapping processes' jobs from their
 /// headers (P5); every later part is a memory-only section (P4).
 #[inline(never)] // (KT13: its batch of frames must not sit in the frame of a caller on every call's path)
 fn vmo_range_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
@@ -702,7 +701,7 @@ fn reclaim_step(between: Between) -> Option<u64> {
 /// The drop of a step's run: the kernel's own decommit of a pager VMO's pages, as `vmo_range_call` runs it for the call (A the pages leave the index, B
 /// every mapping goes and is shot down, C the frames go back, the pager VMO's job is credited), with no caller. Returns the pages dropped.
 ///
-/// **One stretch with interrupts off and no lock between its sections per `ksys::reclaim::reclaim_drop_hold`** (OMM4, LA5 O2; it was one hold of `OBJ0`,
+/// **One stretch with interrupts off and no lock between its sections per `ksys::reclaim::reclaim_drop_hold`** (OMM4, LA5 O2; it was one hold of the old global lock,
 /// whose only other effect, keeping other harts out of the lock, is not needed: the VMO's busy mark keeps them off the VMO), which is the whole run for a
 /// walk that fits its budget and ends at a `NotYet` of the walk or `DROP_HOLD_VISITS` visits (ASF1, KW1, OD290, OD291; the shootdowns of the visits ran with
 /// interrupts off inside the hold before, so their handshake is safe here): nothing inside the stretch is a switch point (a debug kernel checks it: the
@@ -801,11 +800,6 @@ fn enter_pass_path() -> u16 {
 /// comes between two steps (a system call's pass has a preemption point, a page fault's a switch point, the idle loop's nothing). Returns the pages
 /// dropped. Call with no lock held.
 pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
-    // (the passes take their own sections: a hart that holds the big lock here, a page fault's, would trip the lock's own assertion in the middle of a section; `bkl::released` releases it for them)
-    assert!(
-        !crate::bkl::holds(),
-        "reclaim_pass entered with the big lock held"
-    );
     let (mut dropped, mut steps) = (0u64, 0u64);
     kcore::reclaim::note_pass();
     let was = enter_pass_path();
@@ -905,10 +899,6 @@ fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
 /// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due.
 /// `between`: as `reclaim_pass`'s. Returns the pages queued. Call with no lock held.
 pub(crate) fn swap_pass(want: u64, max_steps: u64, between: Between) -> u64 {
-    assert!(
-        !crate::bkl::holds(),
-        "swap_pass entered with the big lock held"
-    );
     let (mut staged, mut steps) = (0u64, 0u64);
     let was = enter_pass_path();
     while staged < want && steps < max_steps {
@@ -934,10 +924,6 @@ pub(crate) const SWAP_RETRIES: u32 = 1 << 16;
 /// again: a write completed, or one was queued and had completed by the time the wait began. False when nothing can come of it: no swap, no page to write,
 /// nothing in flight, or the area died. Nothing is held.
 pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
-    assert!(
-        !crate::bkl::holds(),
-        "swap_make_room entered with the big lock held"
-    );
     if !kcore::swap::on() || super::lifecycle::killed_now().is_some() {
         return false;
     }
@@ -976,8 +962,7 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
 /// `vmo_create` with LARGE (T318, NT's `MEM_LARGE_PAGES`): the VMO is made and charged (its pages and its large pages, QUOTA when either limit is spent),
 /// then each 2 MiB block is taken from the allocator, zeroed and entered in the VMO's index under its own sections, with a switch point between two blocks
 /// (a 2 MiB zeroing is the unit of work the locks are held for, as `vmo_commit`'s chunk is), and the handle is made last. Nothing of the VMO is reachable
-/// until then. A failure, or a caller that was killed meanwhile (seen at the next block), gives the VMO back with every frame and every charge. No section
-/// takes `OBJ0` (OMM3): the begin and the finish are the call's sections (the finish's object made as `ipc::hot::vmo_object_create` makes one, under the caller's
+/// until then. A failure, or a caller that was killed meanwhile (seen at the next block), gives the VMO back with every frame and every charge. The begin and the finish are the call's sections (the finish's object made as `ipc::hot::vmo_object_create` makes one, under the caller's
 /// `HT` for the insert), each block's a memory-only section. A refusal asks the collector for a pass (SFU7).
 #[inline(never)]
 pub(super) fn vmo_create_large_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
@@ -1033,7 +1018,6 @@ fn large_asking<R>(r: Result<R, Status>) -> Result<R, Status> {
 /// slice at a time, each under the target's address-space lock and the memory locks with the switch point between two slices; the mapping itself is then
 /// made in one short section, and a failure of the call gives the slices back the same way. A sibling that maps into the range meanwhile adopts the tables
 /// it needs (a table belongs to no region, and the charge is per table). Small mappings go straight to `mem_table_call` (ORG4's `Attempt::Small`, OMM3).
-/// No section takes `OBJ0` (OMM3).
 #[inline(never)]
 fn process_map_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
     if n == nr::PROCESS_MAP && a[5] & abi::map_flags::REPLACE != 0 {
@@ -1208,8 +1192,7 @@ fn map_finish(
 const MAP_ATTEMPTS: u32 = 8;
 
 /// `process_map_call`'s first part: the plan, and the arguments the final call is made with (an ANYWHERE mapping names its place). The handles resolved first
-/// (the target's space, or a clone's source and target, T335), with no lock (OMM3). (The negative control `fault-omm3-resolve-locked` runs this section under
-/// the object lock: `memory_calls_take_no_obj0` must then fail on `PROCESS_MAP`.)
+/// (the target's space, or a clone's source and target, T335), with no lock (OMM3).
 #[inline(never)]
 fn map_plan(
     cx: &mut super::call::CallCx,
@@ -1222,9 +1205,6 @@ fn map_plan(
             Ok(ksys::tables_prepare(c, n, &mut a2)?.map(|p| (p, a2)))
         })
     };
-    #[cfg(feature = "fault-omm3-resolve-locked")]
-    return crate::bkl::section(|| plan(cx));
-    #[cfg(not(feature = "fault-omm3-resolve-locked"))]
     plan(cx)
 }
 
@@ -1264,7 +1244,7 @@ fn map_final(
 
 /// `process_unmap` (T207 PR 3b): the regions are marked dying under the locks of the call (every failure is there), then the mappings go a batch at a
 /// time, each batch under the target's address-space lock and the memory locks with a shootdown before they are let go, and the switch point between
-/// two batches. A sibling that touches the range meanwhile takes an exception (a dying region is no region). No section takes `OBJ0` (OMM3); a step finds the
+/// two batches. A sibling that touches the range meanwhile takes an exception (a dying region is no region). A step finds the
 /// target's end in its cell (P3), and a caller that was killed stops the steps (the end still runs).
 #[inline(never)] // (KT13: its batch of frames must not sit in the frame of a caller on every call's path)
 fn process_unmap_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
@@ -1309,7 +1289,7 @@ fn process_unmap_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
 
 /// `process_protect` (T207 PR 3b): the regions take their new permissions under the locks of the call (every failure is there), then the page-table
 /// entries follow a batch at a time under the target's address-space lock, with the switch point between batches; the shootdown and the
-/// instruction-cache sync come before the call returns (M9). No section takes `OBJ0` (OMM3); a step finds the target's end in its cell (P3), and a caller that
+/// instruction-cache sync come before the call returns (M9). A step finds the target's end in its cell (P3), and a caller that
 /// was killed stops the steps (the end still runs).
 #[inline(never)] // (KT13: its batch of frames must not sit in the frame of a caller on every call's path)
 fn process_protect_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
@@ -1452,7 +1432,7 @@ pub(crate) fn send_notice() -> bool {
 /// hart that ran the space (MM8), then, for each family it logged into (`kcore::cowsync::Owed`), each entry **it** logged is taken under the family's
 /// lock alone and walked over the node's mappings and every node's below it (`MapperWalk`, node-major, the bound read in the hold that took the entry),
 /// one space at a time: the owner's `AS` alone, then the family's, its translations of that node cleared and its harts shot down before the locks go
-/// (TLB2), with a point between sections (`copy_sync_point`: `between`'s, or with the big lock held the lock's release and a switch point). No other thread takes
+/// (TLB2), with a point between sections (`copy_sync_point`: `between`'s point). No other thread takes
 /// these entries, so when this returns nothing the thread logged is shown stale anywhere, and it may run on. Never more than one `AS` at a time; none is held by
 /// the caller. A frame of its own (KT13).
 #[inline(never)]
@@ -1522,32 +1502,11 @@ pub(super) fn look_abandon(vmo: u64, look: u64) {
 }
 
 /// The point between two sections of the copy sync (KW1, ASF1, OD290), its caller's (M37, M40, OMM3): in a call's tail a preemption point (`irq::window`); on a
-/// **page fault's path** a switch point with no lock held (`Between::Switch`: X7 keeps a window off it). Where the caller holds the big lock (the waits of
-/// `thread.rs` that sync before they look at their own state, `wait_deadline_registered`: LA6's), the lock is let go and a switch point is passed, then the lock
-/// is taken again. So no stretch of the sync under any lock is longer than one section, whatever the number of spaces that map what the thread copied.
+/// **page fault's path** a switch point with no lock held (`Between::Switch`: X7 keeps a window off it). So no stretch of the sync under any lock is longer than
+/// one section, whatever the number of spaces that map what the thread copied.
 #[inline(never)]
 fn copy_sync_point(between: Between) {
-    if crate::bkl::holds() {
-        // (the big lock is in the held stack itself: the check is made once it is let go)
-        crate::bkl::released(|| {
-            debug_assert!(
-                crate::percpu::this().held.with(|h| h.is_empty()),
-                "a copy sync's point with a lock held"
-            );
-            crate::bkl::section(|| {})
-        });
-    } else {
-        between.point();
-    }
-}
-
-/// The calling thread's process, with no lock (OSP5 item 3, `super::own_pid`): the hart's publication when it answers, the thread's own record
-/// otherwise; never the thread table. The state the caller holds is not read.
-pub(super) fn caller_pid(s: &UserState) -> Result<u64, Status> {
-    // (the hart's `cur_pid` with no lock; after a sleep the state already held answers, so the scheduler's thread table is not taken under `OBJ0`)
-    super::current_pid()
-        .or_else(|| s.pid_of(thread::current()))
-        .ok_or(Status::BadState)
+    between.point();
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
@@ -1610,7 +1569,7 @@ pub(super) fn pager_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
 ///
 /// Three parts (T335 C, `ksys::walks`): the first section checks everything and marks the source (from here a fault on it waits, and a call that would
 /// change it waits for the supply, lending, and is made again: OD284); the walk takes the source's pages out of every space that maps them, a space at a time with a switch point between; the
-/// last section moves the frames and takes the mark down, whatever became of the caller meanwhile. No part takes `OBJ0` (OMM3).
+/// last section moves the frames and takes the mark down, whatever became of the caller meanwhile.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_supply_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     let mut call = ksys::pager::SupplyCall::EMPTY;
@@ -1667,7 +1626,7 @@ pub(super) fn pager_query_dirty_call(cx: &mut super::call::CallCx, a: [u64; 6]) 
 
 /// `pager_writeback_begin(pager, vmo, offset, length) -> pages` (T317): the write permission goes off every mapping of the pages, and the harts that ran
 /// them drop their translations, before the call answers. The first section puts the pages in transit and marks the VMO; the walk takes the write
-/// permission away a space at a time, with a switch point between (T335 C, `ksys::walks`); its end takes the mark down. No part takes `OBJ0` (OMM3).
+/// permission away a space at a time, with a switch point between (T335 C, `ksys::walks`); its end takes the mark down.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_writeback_begin_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     let mut w = ksys::VmoWalk::EMPTY;
@@ -1724,7 +1683,7 @@ pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
 }
 
 /// `swap_attach(swap, pager, window, window_pages, slots, scope)` (T324, OD254): register a pager as a swap area. Every family is marked due for the swap-out
-/// sweep afterwards (the pages it already has are candidates now). No part takes `OBJ0` (OMM3).
+/// sweep afterwards (the pages it already has are candidates now).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn swap_attach_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     // (the caller's `HT` held from the handles' lookup to the area's making (OMM3): no thread of the caller closes the scope job's handle or the window's

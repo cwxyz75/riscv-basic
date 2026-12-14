@@ -46,3 +46,6 @@ smp4	pair_scaling_futex	2	smp1	2	1.2
 smp4	pair_scaling_futex	4	smp1	4	1.0
 smp4	pair_scaling_channel_call	2	smp1	2	0.5
 smp4	pair_scaling_channel_call	4	smp1	4	0.4
+# epic gate 49182224433 (obj0-delete, job `kernel (smoke c)`, smp4, debug, quick rounds, census on; recorded, not a floor):
+#   futex        n1 25902 ns, n2 430047 ns, n4 329232 ns
+#   channel_call n1 988444 ns, n2 683025 ns, n4 450125 ns

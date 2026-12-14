@@ -17,7 +17,7 @@
 //! thread pays for (`Jobs::stack_own`: free slots and kernel threads' stacks). The machine commits no more than its commit limit (RAM less the
 //! kernel's reserve, `init`, `kcore::limits::kernel_reserve_frames`), all of these together, so every page charged can be backed.
 //!
-//! Six identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks, the kernel
+//! Six identities, each exact (no retry of readings until some agree): a reading is taken under the memory locks, the kernel
 //! table's lock and the heap's lock (inside which the leaf's free count and the caches are read: a slab's frame moves between a cache and the
 //! heap only under `HEAP`, T271), with every other hart stopped (MLK1: `quiesce`; the frame operations and the families' published totals change with interrupts off and
 //! take no lock, so a hart stopped where it takes an interrupt is between them), a process on its way out (out of the process table, its tables and charges still on the books) is a term of
@@ -672,9 +672,9 @@ fn report_l3(t: &Terms) {
 }
 
 /// Audit: read the books and check the identities; 0 when they balance, else the number of the one that does not (the reading goes
-/// to the console). Exact: a reading is taken under the object lock, the memory locks and the heap's lock with the processes on their way out
+/// to the console). Exact: a reading is taken under the memory locks and the heap's lock with the processes on their way out
 /// among its terms, and kept only if no hart's frame cache was flushed and no move of the machine's ran meanwhile (a move whose mirror lags the leaf, or a heap transfer made with no lock, LGS2, that the reading waits
-/// out rather than averages away). Takes the object lock and stops the other harts first (`quiesce`), so it is called with no lock held and not inside a `with_state` closure.
+/// out rather than averages away). Stops the other harts first (`quiesce`), so it is called with no lock held.
 pub fn audit() -> Result<(), u64> {
     let mut tries = 0u32;
     let t = loop {
@@ -686,10 +686,8 @@ pub fn audit() -> Result<(), u64> {
             return Err(4); // (no still moment: not an identity that fails)
         }
         core::hint::spin_loop();
-        // (KW1: `debug_stat` 230 waits for a still moment with a preemption point between two readings; a caller inside a critical section cannot)
-        if !crate::bkl::holds() {
-            crate::irq::window();
-        }
+        // (KW1: `debug_stat` 230 waits for a still moment with a preemption point between two readings)
+        crate::irq::window();
     };
     match check(&t) {
         Ok(()) => Ok(()),
@@ -737,8 +735,8 @@ pub fn debug_audit_if_asked() -> bool {
     if !AUDIT_ASKED.swap(false, Ordering::AcqRel) {
         return false;
     }
-    // (`audit` takes the object lock for each reading itself, as `debug_stat` 230 does: no lock is held across its retries, so a hart that needs the lock to
-    // finish what the reading waits for, a swap write-out between its begin and its stage, can take it)
+    // (`audit` holds no lock across its retries, as `debug_stat` 230 does not, so a hart that needs a lock to finish what the reading waits for, a swap
+    // write-out between its begin and its stage, can take it)
     if let Err(code) = audit() {
         panic!("frame ledger: identity L{code} does not hold (audit asked for by a process teardown; L4 is no still moment)");
     }

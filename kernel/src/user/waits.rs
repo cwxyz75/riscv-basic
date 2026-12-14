@@ -123,9 +123,6 @@ fn sleep_on_object(
     (h, mask, deadline): (Handle, u32, u64),
 ) -> Result<Option<u32>, ReplyErr> {
     admit_caller(cx)?;
-    // (the negative control of the suite's `registry_calls_take_no_global_lock`: the sleep routed back through the object lock's section)
-    #[cfg(feature = "fault-registry-wait-section")]
-    let _ = super::backstops(); // (any look at the state takes the object lock)
     let me = thread::current();
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
@@ -237,7 +234,7 @@ fn wait_report(seen: Result<u32, Status>, w: &ksys::ObjectWait) -> Reply {
 /// lock's instance is the bucket's index, and the checker admits two of the class only in ascending order). The count of requeues that moved a sleeper
 /// is beside them: a sleeper that looks for itself after one reads it (`kcore::futex`).
 pub(super) struct KBuckets {
-    locks: &'static [klock::Spin<kcore::futex::Futexes, crate::bkl::Machine>],
+    locks: &'static [klock::Spin<kcore::futex::Futexes, crate::lockcheck::Machine>],
     epoch: kcore::sync::AtomicU64,
 }
 
@@ -807,7 +804,7 @@ fn requeue_step(
 
 /// Wait for a page of a pager's VMO (MM9, KERNEL-V1-SPEC 4.5, PG1), or for what a need that is not a pager's page asks: a bounded look that ran out of
 /// budget (a preemption point, then the call again), a walk's fence (sleep until a walk has ended). A pager's page is `pagers::pager_wait_page`'s, with no
-/// `OBJ0` (OMM1). `Ok` when the page was supplied or the wait was cut short by a kill or an interrupt; `Err` with the pager's status when the page cannot
+/// any lock (OMM1). `Ok` when the page was supplied or the wait was cut short by a kill or an interrupt; `Err` with the pager's status when the page cannot
 /// be had.
 pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
     // (ASF1, OD291: not a pager's page but a bounded look that ran out of budget: a preemption point, then try again)
@@ -884,9 +881,6 @@ fn port_block(
     deadline: u64,
 ) -> Result<bool, ReplyErr> {
     admit_caller(cx)?;
-    // (the negative control, as `sleep_on_object`'s)
-    #[cfg(feature = "fault-registry-wait-section")]
-    let _ = super::backstops(); // (any look at the state takes the object lock)
     let reg = super::registry().ok_or((Status::BadState, None, None))?;
     let me = thread::current();
     let (mut objs, caller) = cx.split();

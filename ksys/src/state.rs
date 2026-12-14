@@ -73,10 +73,10 @@ pub struct Shared {
     pub parts: &'static dyn PartDir,
 }
 
-/// Everything the syscall layer keeps about user mode: what every hart reaches ([`Shared`]), and what is the one holder's of `OBJ0`.
+/// Everything the syscall layer keeps about user mode: what every hart reaches ([`Shared`]), and what is its one holder's.
 pub struct UserState {
     pub shared: alloc::sync::Arc<Shared>,
-    /// The answer the sections under `OBJ0` collect in (ORG1, LA3 K22): one for the one holder of the lock, never the registry's. Reached with the registry as
+    /// The answer the full path's sections collect in (ORG1, LA3 K22): one for the state's one holder, never the registry's. Reached with the registry as
     /// `objs()`, an `ObjsCx` whose methods keep the registry's names; a converted call (ORG4) brings its own answer.
     pub sec: kcore::observe::Section,
     /// The root job's one object (JBO1, OD336 (1)): made once at boot (`crate::roots::make_root_job`), its creating reference the kernel's for good, and
@@ -114,6 +114,30 @@ impl core::ops::Deref for ProcCx<'_> {
 }
 
 impl ProcCx<'_> {
+    /// [`UserState::sweep_whole`] over a section of the caller's own, the root job's object named by the caller.
+    pub fn sweep_whole(
+        &mut self,
+        root_job: Option<kcore::object::ObjId>,
+        col: &mut kcore::collect::Collector,
+        budget: usize,
+    ) {
+        let Shared {
+            reg,
+            procs,
+            ktable,
+            job_heads,
+            ..
+        } = self.shared;
+        let k = crate::collect::KernelRoots {
+            ktable,
+            root_job,
+            job_heads,
+        };
+        let shared = procs.shared().clone();
+        kcore::ipc::Kobjs::new(reg, self.sec)
+            .collecting(|cx| crate::collect::sweep_whole(col, cx, &shared, &k, budget));
+    }
+
     /// The registry with the call's section.
     pub fn objs(&mut self) -> Kobjs<'_> {
         Kobjs::new(&self.shared.reg, self.sec)
@@ -289,21 +313,7 @@ impl UserState {
             root_job,
             ..
         } = self;
-        let Shared {
-            reg,
-            procs,
-            ktable,
-            job_heads,
-            ..
-        } = &**shared;
-        let k = crate::collect::KernelRoots {
-            ktable,
-            root_job: *root_job,
-            job_heads,
-        };
-        let shared = procs.shared().clone();
-        kcore::ipc::Kobjs::new(reg, sec)
-            .collecting(|cx| crate::collect::sweep_whole(col, cx, &shared, &k, budget));
+        ProcCx { shared, sec }.sweep_whole(*root_job, col, budget);
     }
 
     /// Every object something outside the registry can still reach: all processes' handles
@@ -470,7 +480,7 @@ impl Shared {
     }
 
     /// Run `f` on the live user thread `tid` with its `THREAD` lock held. Nothing before `THREAD` in the order may be taken inside `f` (`HT`, the collector,
-    /// another thread's lock); the caller may hold `OBJ0`.
+    /// another thread's lock); whatever else the caller holds.
     pub fn with_thread<R>(
         &self,
         tid: Tid,
@@ -719,7 +729,7 @@ pub enum Unit {
     Idle,
     /// A pass began.
     Began,
-    /// The sweep's roots reached the kernel's own table, which the caller must bring under `OBJ0` (`collect::unit` with no kernel roots).
+    /// The sweep's roots reached the kernel's own table, which the caller must bring on the full path (`collect::unit` with no kernel roots).
     NeedKernel,
     /// A slice of the running pass was run.
     Slice(kcore::object::SweepStep),

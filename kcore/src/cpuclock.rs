@@ -16,7 +16,7 @@
 //! process, `now + ceil((alarm - accrued) / k)` where `k` is the most threads of the process that can run at once (its live threads, at most the harts
 //! online), because the process's clock runs `k` times as fast as the wall clock when `k` of its threads run: the hart arms for the earliest the alarm
 //! can be reached, so the interrupt is never late for it and is, at worst, early (the hart then arms again for what is left, which shrinks at each
-//! step). Nothing periodic is added (OD131). The timer interrupt that finds the hit flag runs `timer::TimerSet::expire_cpu` under the object lock.
+//! step). Nothing periodic is added (OD131). The timer interrupt that finds the hit flag runs `timer::TimerSet::expire_cpu` under the timers' lock.
 //!
 //! **The bound.** A CPU timer fires at the first timer interrupt on or after the moment its clock reaches the deadline. That moment is when the alarm event
 //! the hart armed comes due, so the lateness is that of any timer interrupt (the interrupt latency: SCHED-SMP-SPEC 4.11's), plus, for a process, up to `k - 1`
@@ -304,7 +304,7 @@ impl ClockTable {
     }
 
     /// The process is gone: a tag of this use is stale for every call but the charges of scheduler records that still carry it, and the record is free again
-    /// once the last of them is reaped (now, if there is none). The timer table that sets the alarm runs under the object lock the caller holds.
+    /// once the last of them is reaped (now, if there is none). The timer table that sets the alarm runs under the timers' lock the caller holds.
     pub fn free(&self, tag: ClockTag) {
         let Some(r) = self.rec(tag) else { return };
         if r.alarm.swap(NEVER, sc()) != NEVER {
@@ -368,7 +368,7 @@ impl ClockTable {
             .map_or(NEVER, |r| r.alarm.load(Ordering::Relaxed))
     }
 
-    /// Set the alarm (the timer table, under the object lock, is the only writer). A charge adds to the total and then reads the alarm; this stores the alarm and
+    /// Set the alarm (the timer table, under its lock, is the only writer). A charge adds to the total and then reads the alarm; this stores the alarm and
     /// the caller then reads the total again ([`ClockTable::reached`]): with both pairs sequentially consistent, a charge that missed the new alarm is seen by that
     /// read, so a deadline crossed meanwhile is never lost (a store buffer would otherwise let both miss).
     pub fn set_alarm(&self, tag: ClockTag, at: u64) {
@@ -437,7 +437,7 @@ impl ClockTable {
 }
 
 /// What the timer table needs of the scheduler (implemented by `KSched`; the model tests implement it over theirs). Reads and alarm writes are lock-free or take only
-/// run-queue locks, which come after the object lock the table is under.
+/// run-queue locks, which come after the timers' lock the table is under.
 pub trait CpuSource: Sync {
     /// Bring the accounts of every running thread up to now (a reader of a CPU clock calls it first: a tickless hart with one runnable thread has no event that would).
     fn sync(&self);

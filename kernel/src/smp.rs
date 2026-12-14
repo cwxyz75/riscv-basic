@@ -1,7 +1,7 @@
 //! Secondary harts (S5a, spec section 3): discovery through the SBI hart-state-management
 //! extension, the entry code they start in, and the IPI. In S5a the secondaries only idle: each
 //! takes its own timer interrupts and inter-hart interrupts and counts them; the scheduler and every
-//! piece of shared kernel state stay on the boot hart (the big kernel lock arrives in S5b).
+//! piece of shared kernel state stay on the boot hart.
 
 use crate::arch::sbi::*;
 use crate::console::Console;
@@ -94,9 +94,6 @@ pub fn ipi_interrupt() -> u32 {
     if reasons & percpu::IPI_PAUSE != 0 {
         // (MLK1: the frame ledger's audit stops every other hart where it takes an interrupt, which is outside every section and frame operation)
         crate::quiesce::park();
-    }
-    if reasons & percpu::IPI_WORK != 0 {
-        do_work(me);
     }
     if reasons & percpu::IPI_RESCHED != 0 {
         me.resched_ipis.fetch_add(1, Ordering::SeqCst);
@@ -312,108 +309,10 @@ pub fn online_word(i: usize) -> u64 {
 #[allow(dead_code)]
 pub const RESCHED: u32 = IPI_RESCHED;
 
-// ---- work run in a hart's IPI handler (the big-lock tests) ----
-
-pub const WORK_BKL_COUNT: u32 = 1;
-pub const WORK_BKL_PROBE: u32 = 2;
-
-/// The shared counter of the lock-exclusion test: incremented with a deliberately non-atomic
-/// read-modify-write, so only mutual exclusion keeps it exact.
-pub static LOCK_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// When the lock-exclusion test's harts may stop (`time` counter cycles; `WORK_BKL_COUNT` and the boot hart's loop both read it;
-/// `u64::MAX` outside the test): the test is bounded in time as well as in count. On a host with fewer cores than emulated harts a
-/// hand-over of the big lock (a FIFO ticket lock) waits until the host runs the hart whose turn it is: the test's 160,000 hand-overs
-/// at eight harts on a four-core runner took more than 180 s, every secondary hart with its interrupts off and nothing printed (the
-/// overnight checked boot of 2026-11-28, run 46098760953).
-pub static BKL_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
-
-/// The increments each hart makes in the exclusion test whatever the time bound says (so a cut-short run still has every hart
-/// contending for the lock at once, and a hart that took its interrupt after the bound still counts).
-pub const BKL_MIN: u64 = 200;
-
-/// Add one to `LOCK_COUNTER` the racy way (a pause between the load and the store).
-pub fn racy_increment() {
-    let v = LOCK_COUNTER.load(Ordering::Relaxed);
-    core::hint::spin_loop();
-    LOCK_COUNTER.store(v + 1, Ordering::Relaxed);
-}
-
-/// Whether the exclusion test's loop is done after `done` of `max` increments (`BKL_MIN` at least, then until `BKL_UNTIL`).
-pub fn bkl_count_done(done: u64, max: u64, until: u64) -> bool {
-    done >= max || (done >= BKL_MIN && timer::now() >= until)
-}
-
-fn do_work(me: &percpu::PerHart) {
-    // (the self-tests' own work, run from the inter-hart interrupt: its takes of the big lock are the tests', not the interrupt's, ODV2: counted on the path of the
-    // kernel's own threads, not `device_interrupt`)
-    let was = crate::census::enter_off(crate::census::path::OTHER_THREAD);
-    do_work_in(me);
-    crate::census::set_path_off(was);
-}
-
-fn do_work_in(me: &percpu::PerHart) {
-    let arg = me.work_arg.load(Ordering::SeqCst);
-    match me.work_kind.load(Ordering::SeqCst) {
-        WORK_BKL_COUNT => {
-            // up to `arg` increments, `BKL_MIN` at least and then until `BKL_UNTIL`; the result is how many were made (the test sums them)
-            let until = BKL_UNTIL.load(Ordering::SeqCst);
-            let mut done = 0;
-            while !bkl_count_done(done, arg, until) {
-                crate::bkl::lock();
-                racy_increment();
-                crate::bkl::unlock();
-                done += 1;
-            }
-            me.work_result.store(done, Ordering::SeqCst);
-        }
-        WORK_BKL_PROBE => {
-            // for `arg` timer cycles, try the lock over and over; report successes and failures
-            let end = timer::now() + arg;
-            let (mut ok, mut fail) = (0u64, 0u64);
-            while timer::now() < end {
-                if crate::bkl::try_lock() {
-                    ok += 1;
-                    // (the release of a section that touched no object: the end of a section looks for the wakes it owes, which costs the probe more than a failed
-                    // try, and `ok` against `fail` is the test's measure of how often the lock is free, so the probe's own cost must not weigh on it)
-                    crate::bkl::unlock_quiet();
-                } else {
-                    fail += 1;
-                }
-            }
-            me.work_result.store(ok | (fail << 32), Ordering::SeqCst);
-        }
-        _ => {}
-    }
-    me.work_done.store(true, Ordering::Release);
-}
-
-/// Start `kind`/`arg` on hart `index` (not the caller) through an IPI.
-pub fn start_work(index: usize, kind: u32, arg: u64) {
-    let h = percpu::hart(index);
-    h.work_done.store(false, Ordering::SeqCst);
-    h.work_kind.store(kind, Ordering::SeqCst);
-    h.work_arg.store(arg, Ordering::SeqCst);
-    send_ipi(index, percpu::IPI_WORK);
-}
-
-/// Wait (bounded, in timer cycles) for the work on hart `index`; returns its result.
-pub fn wait_work(index: usize, timeout_cycles: u64) -> Option<u64> {
-    let h = percpu::hart(index);
-    let end = timer::now() + timeout_cycles;
-    while !h.work_done.load(Ordering::Acquire) {
-        if timer::now() > end {
-            return None;
-        }
-        core::hint::spin_loop();
-    }
-    Some(h.work_result.load(Ordering::SeqCst))
-}
-
 /// Make every other hart forget its cached translations (S5d, spec section 5): the caller has just changed or removed a mapping **of the kernel's own half**
 /// (a trimmed kernel stack, a freed kernel table: global mappings, which every hart has), and frames or page tables may be freed and reused as soon as the
-/// big kernel lock is released. SBI RFENCE is performed in M-mode and is synchronous, so it works on a hart that is spinning on the lock with interrupts
-/// off. Call it inside the locked region that made the change. A user space's changes go through [`flush_space`], by ASID and range.
+/// lock the change was made under is released. SBI RFENCE is performed in M-mode and is synchronous, so it works on a hart that is spinning on a lock with
+/// interrupts off. Call it inside the locked region that made the change. A user space's changes go through [`flush_space`], by ASID and range.
 pub fn shootdown() {
     if cfg!(feature = "fault-skip-shootdown") {
         return; // negative control: the test that guards this must fail
@@ -569,7 +468,7 @@ pub fn kick_others() {
     }
 }
 
-/// KSC2 (K6): raise the attention of process `pid`, whose word is `word`: run `mark` (the kill, stop or suspend marks, under the object lock), bump the
+/// KSC2 (K6): raise the attention of process `pid`, whose word is `word`: run `mark` (the kill, stop or suspend marks, under their own locks), bump the
 /// word, and tell the harts that run a thread of the process (`cur_pid`, published at every return to user mode) to look at their run state. No other hart
 /// is sent anything, and no other process's word moves (`kcore::attention::raise` has the protocol). `kick` false is the fault build's kill without its
 /// IPI (`fault-skip-kill-ipi`): the word moves and nobody is told.

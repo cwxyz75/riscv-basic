@@ -7,6 +7,7 @@ use crate::{kmem, thread, user};
 use abi::status::Status;
 use alloc::format;
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kcore::sched2::MS;
 
 use crate::report::Outcome;
@@ -18,13 +19,13 @@ use abi::arch::fault::{exit_code, ILLEGAL, PAGE_FAULT};
 /// Free frames, plus the device directory's (IOMMU6): the first domain of a device id grows the directory for good (its device stays
 /// quarantined after the domain goes), which is the kernel's structure, not a leak.
 fn free_frames() -> usize {
-    crate::bkl::section(kmem::free_frames_accounted) + crate::iommu::directory_frames()
+    crate::irq::off(kmem::free_frames_accounted) + crate::iommu::directory_frames()
 }
 
 /// The four terms of `free_frames_accounted`, for a leak report: (the leaf's free frames, per-hart caches, kernel stacks, heap); the first, second
 /// and fourth read under one take of the heap's lock (a slab's frame moves between a cache and the heap only under it, T271).
 fn frame_terms() -> (usize, usize, usize, usize) {
-    let (free, cached, heap) = crate::bkl::section(|| {
+    let (free, cached, heap) = crate::irq::off(|| {
         let mut f = kmem::frame_ops();
         crate::heap::locked(|h| (f.mm().db.free_count(), kmem::cached_frames(), h.frames_held))
     });
@@ -55,7 +56,7 @@ fn frame_extras() -> String {
 /// T227's walk oracle: `(walked, formula)` for the kernel-stack window, with interrupts off (`kstack::frames_walked`). (The heap had a window
 /// of its own until T271 PR B; its frames are slabs and runs now, counted by the heap.)
 pub fn windows_walked() -> (usize, usize) {
-    crate::bkl::section(crate::kstack::frames_walked)
+    crate::irq::off(crate::kstack::frames_walked)
 }
 
 /// The walk oracle as a check: the stack window holds exactly what its formula says (the leak oracle counts the formula, so a frame a path
@@ -67,6 +68,150 @@ pub fn windows_hold_what_their_formulas_say() -> Outcome {
     } else {
         Err(format!("walked and formula: stack window {stacks:?}"))
     }
+}
+
+/// Set while the auditors live: the negative-control kernel (`fault-loader-irq-on`) loads with interrupts on only then, so that its boot reaches the test.
+#[cfg(feature = "fault-loader-irq-on")]
+pub(crate) static AUDITING: AtomicBool = AtomicBool::new(false);
+/// An auditing thread of `audit_while_the_loader_builds`: its id (0: none), and whether an audit is asked of it.
+struct Auditor {
+    tid: AtomicU64,
+    wanted: AtomicBool,
+}
+/// The auditor on the loader's hart ([`NEAR`]), and, where there is more than one hart, one on another ([`FAR`]).
+static AUDITORS: [Auditor; 2] = [const {
+    Auditor {
+        tid: AtomicU64::new(0),
+        wanted: AtomicBool::new(false),
+    }
+}; 2];
+const NEAR: usize = 0;
+const FAR: usize = 1;
+static AUDIT_STOP: AtomicBool = AtomicBool::new(false);
+/// The points of the loader reached while the auditors lived; the near auditor's audits made and those that got no reading; and the audits of
+/// either that found an identity broken.
+static LOADER_POINTS: AtomicU64 = AtomicU64::new(0);
+static AUDITS_MADE: AtomicU64 = AtomicU64::new(0);
+static AUDITS_UNREAD: AtomicU64 = AtomicU64::new(0);
+static AUDITS_BROKEN: AtomicU64 = AtomicU64::new(0);
+
+/// A point of the boot loader (`user::loader`: before it builds, and twice where the new process's tables are built and it is not in the table): ask
+/// each auditor for one audit.
+///
+/// The near auditor runs above the loader **on the loader's hart**. Where interrupts are on, the wake switches to it here and now; where they are off,
+/// as they must be, the switch stays pending until the loader reaches a preempt point, which must be after the process is in the table. So what it
+/// finds depends on the loader alone, never on a timer or the machine's speed, and the pass or fail of the check rests on it.
+///
+/// The far auditor's stop lands at whatever instant the loader's hart next has interrupts on: by chance, so it only adds to what can be caught (a
+/// stretch with interrupts on that has no preempt point), and a broken reading of its own is all it reports. One audit an ask: it cannot starve
+/// the loader.
+pub(crate) fn loader_point() {
+    if AUDITORS[NEAR].tid.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    LOADER_POINTS.fetch_add(1, Ordering::Relaxed);
+    for a in [&AUDITORS[FAR], &AUDITORS[NEAR]] {
+        let tid = a.tid.load(Ordering::Acquire);
+        if tid != 0 {
+            a.wanted.store(true, Ordering::Release);
+            thread::wake(tid);
+        }
+    }
+}
+
+/// Audit the books once each time the loader's points ask, until told to end. `which`: [`NEAR`] or [`FAR`].
+fn auditor(which: usize) {
+    let wanted = &AUDITORS[which].wanted;
+    loop {
+        // (prepared before the look, so a wake between the two is not lost)
+        let _ = thread::wait_prepared(
+            || wanted.load(Ordering::Acquire) || AUDIT_STOP.load(Ordering::Acquire),
+            || thread::Registered::Yes,
+            u64::MAX,
+        );
+        if !wanted.swap(false, Ordering::AcqRel) {
+            if AUDIT_STOP.load(Ordering::Acquire) {
+                return;
+            }
+            continue;
+        }
+        // (4: no still reading within the audit's own bound, which says nothing about the books)
+        let r = crate::ledger::audit();
+        if r.is_err() && r != Err(4) {
+            AUDITS_BROKEN.fetch_add(1, Ordering::Relaxed);
+        }
+        if which == NEAR {
+            if r == Err(4) {
+                AUDITS_UNREAD.fetch_add(1, Ordering::Relaxed);
+            } else {
+                AUDITS_MADE.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The books are exact wherever an audit can stop the boot loader (MLK1: a reading stops a hart, and preempts its thread, only where its interrupts are
+/// on): a new process's page tables are no term of the books until the process is in the table, so the loader is never stopped between. The loader's own
+/// points ask for the audits (`loader_point`), so the check needs no timing.
+fn audit_while_the_loader_builds() -> Outcome {
+    // (the near auditor's hart is this thread's, which the boot thread does not leave)
+    let here = crate::irq::off(|| crate::percpu::this().index.load(Ordering::Relaxed));
+    #[cfg(feature = "fault-loader-irq-on")]
+    AUDITING.store(true, Ordering::Release);
+    let spawn = |which: usize, hart: usize| {
+        let tid = thread::spawn_on("auditor", crate::MAIN_PRIO + 1, auditor, which, hart);
+        AUDITORS[which].tid.store(tid, Ordering::Release);
+        tid
+    };
+    let near = spawn(NEAR, here);
+    let far = (crate::smp::started() > 1).then(|| spawn(FAR, usize::from(here == 0)));
+    let ran = load_twenty_programs();
+    for a in &AUDITORS {
+        a.tid.store(0, Ordering::Release);
+    }
+    AUDIT_STOP.store(true, Ordering::Release);
+    for tid in [Some(near), far].into_iter().flatten() {
+        thread::wake(tid);
+        thread::join(tid);
+    }
+    ran?;
+    audits_found_the_books_exact()
+}
+
+/// The loader's work under the auditor. A frame of its own (KT13).
+#[inline(never)]
+fn load_twenty_programs() -> Outcome {
+    for _ in 0..20 {
+        match run(user::CRASH_ELF, 8) {
+            Ok(42) => {}
+            r => return Err(format!("the program: {r:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// What the auditor counted, after it ended. A frame of its own (KT13).
+#[inline(never)]
+fn audits_found_the_books_exact() -> Outcome {
+    let (points, made, broken, unread) = (
+        LOADER_POINTS.load(Ordering::Relaxed),
+        AUDITS_MADE.load(Ordering::Relaxed),
+        AUDITS_BROKEN.load(Ordering::Relaxed),
+        AUDITS_UNREAD.load(Ordering::Relaxed),
+    );
+    if broken != 0 {
+        return Err(format!(
+            "{broken} audits found the books broken ({made} made on the loader's hart)"
+        ));
+    }
+    if unread != 0 {
+        return Err(format!("{unread} audits got no still reading"));
+    }
+    // (three points a program, and at least the one audit that follows each program's)
+    if points != 60 || made < 20 {
+        return Err(format!("{points} points of the loader and {made} audits"));
+    }
+    Ok(())
 }
 
 fn run(image: &[u8], arg: u64) -> Result<i32, String> {
@@ -151,58 +296,18 @@ fn helper_main(_: usize) {
     end.close();
 }
 
-/// While user code runs on the boot hart, and while it idles, another hart must be able to take
-/// the big kernel lock (the lock is released on every path that leaves kernel code). With one
-/// hart there is nobody to ask, and the check passes without observing anything.
-fn bkl_is_released() -> Outcome {
-    use crate::smp;
-    if smp::started() < 2 {
-        return Ok(());
-    }
-    let probe_cycles = crate::timer::cycles_from_ns(40_000_000); // 40 ms of the counter
-    let probe = |phase: &str| -> Outcome {
-        smp::start_work(1, smp::WORK_BKL_PROBE, probe_cycles);
-        thread::sleep_ns(60 * MS);
-        let r = smp::wait_work(1, 10 * crate::timer::timebase())
-            .ok_or_else(|| format!("{phase}: no answer"))?;
-        let (ok, fail) = (r & 0xffff_ffff, r >> 32);
-        // A lock held by user-mode execution would be found held almost always (ok near 0). Timer
-        // ticks and a host that preempts a vCPU inside a locked region (CI, a busy laptop) make
-        // "held" common without being a bug, so the bar is only that it is free at least as often
-        // as it is held.
-        if ok < 100 || ok < fail {
-            return Err(format!(
-                "{phase}: the other hart took the lock {ok} times and found it held {fail} times"
-            ));
-        }
-        Ok(())
-    };
-    // phase 1: a user thread spinning in U-mode on this hart
-    let (pid, tid) = user::start(user::CRASH_ELF, 15).map_err(|e| format!("{e:?}"))?;
-    let a = probe("user mode");
-    user::end_process(pid, -7);
-    user::finish(pid, tid);
-    a?;
-    // phase 2: this hart idle (every thread blocked)
-    probe("idle")
-}
-
-/// SCHED-SMP-SPEC task 12, acceptance: a hart whose only events are its timer ticks does not take the big kernel lock for
-/// them. Hart 1 is idle while this thread sleeps on hart 0 (the sleep takes the lock, on hart 0); hart 1's count of
-/// big-lock takes must hardly move over 80 ticks (it took one per tick when every trap took the lock).
-fn idle_harts_take_no_big_lock_for_their_ticks() -> Outcome {
+/// L13, acceptance: an idle hart takes no timer interrupt over a second: there is no tick, and nothing is armed on it. Hart 1 is idle while this thread sleeps
+/// on hart 0.
+fn idle_harts_take_no_timer_ticks() -> Outcome {
     use crate::smp;
     if smp::started() < 2 {
         return Ok(());
     }
     thread::sleep_ns(20 * MS); // let the previous test's work on hart 1 drain
-    let before = thread::wake_stat(17);
     let ticks0 = crate::percpu::hart(1)
         .timer_ticks
         .load(core::sync::atomic::Ordering::Relaxed);
-    // (L13, acceptance: an idle hart takes no timer interrupt over a second: there is no tick, and nothing is armed on it)
     thread::sleep_ns(1000 * MS);
-    let takes = thread::wake_stat(17) - before;
     let ticks = crate::percpu::hart(1)
         .timer_ticks
         .load(core::sync::atomic::Ordering::Relaxed)
@@ -210,11 +315,6 @@ fn idle_harts_take_no_big_lock_for_their_ticks() -> Outcome {
     if ticks > 2 {
         return Err(format!(
             "idle hart 1 took {ticks} timer interrupts in a second: it should take none"
-        ));
-    }
-    if takes > 4 {
-        return Err(format!(
-            "hart 1 took the big kernel lock {takes} times for {ticks} timer interrupts in a second of nothing"
         ));
     }
     Ok(())
@@ -238,17 +338,19 @@ pub fn run_all() -> Report {
         },
     );
 
-    push("bkl_is_released_on_user_entry_and_idle", bkl_is_released());
     push(
-        "idle_harts_take_no_big_lock_for_their_ticks",
-        idle_harts_take_no_big_lock_for_their_ticks(),
+        "idle_harts_take_no_timer_ticks",
+        idle_harts_take_no_timer_ticks(),
     );
 
+    // (the system library's two VMOs are made at the first program start and kept for good: built before the baselines, so that they are not counted as
+    // init's leak on a boot whose earlier tests started no program, the release content's)
+    user::build_system_library();
     // The user-level suite, as a process.
     let frames = free_frames();
     let frames_terms = frame_terms();
     let frames_extras = frame_extras();
-    let vmos_before = crate::bkl::section(|| crate::vmofam::vmo_count() as usize);
+    let vmos_before = crate::irq::off(|| crate::vmofam::vmo_count() as usize);
     let threads_before = thread::thread_count();
     let tids_before = thread::tids();
     // (T278: whether a failing leak check below has printed the leak report already)
@@ -371,7 +473,7 @@ pub fn run_all() -> Report {
             && user::futex_sleepers() == 0
             && pager_parts == (0, 0, 0)
             && crate::fp::entry_count() == 0
-            && crate::bkl::section(|| crate::vmofam::vmo_count() as usize) == vmos_before
+            && crate::irq::off(|| crate::vmofam::vmo_count() as usize) == vmos_before
             && user::job_ledger() == (1, 0, 0, 0, 0, 0)
             // (IOMMU6) no device domain, no I/O-mapped page and no leaked mapping record is left
             && (159..=161).all(|w| crate::iommu::stat(w) == 0)
@@ -389,7 +491,7 @@ pub fn run_all() -> Report {
                 "{} processes and {} VMOs left (wanted 0 and {vmos_before}), {} futex sleepers, {} pager waiters or pagers (waiting threads, live pager objects, pager table entries: {:?}); (jobs, \
                  processes, threads) {:?}, wanted (1, 0, 0, 0, 0, 0); device domains, I/O-mapped pages, leaked holds {:?}; vectors live and leaked {:?}; (workers' items, device work, collector) owed when read {:?}",
                 user::process_count(),
-                crate::bkl::section(|| crate::vmofam::vmo_count() as usize),
+                crate::irq::off(|| crate::vmofam::vmo_count() as usize),
                 user::futex_sleepers(),
                 pager_parts.0 + pager_parts.1 + pager_parts.2,
                 (pager_parts, &pager_text),
@@ -679,6 +781,10 @@ pub fn run_all() -> Report {
         } else {
             Err(other_abi)
         },
+    );
+    push(
+        "the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program",
+        audit_while_the_loader_builds(),
     );
     Report {
         tests,

@@ -525,7 +525,8 @@ fn enter_trap_path(frame: &TrapFrame) -> u16 {
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
     // (a trap runs with interrupts off from entry to return, except where a thread sleeps inside it: the latency
     // trace closes the span at every context switch, so only the stretches really spent with interrupts off count)
-    let span = crate::latency::off_begin(true);
+    // (a fault taken where interrupts were off already (SPIE clear) begins none: the span under way goes on)
+    let span = crate::latency::off_begin(frame.sstatus & (1 << 5) != 0);
     // (LA1: the trap's id in the lock census, set first, before anything takes a lock: a system call's is its number, read from the frame; the tag of the
     // code the trap interrupted is put back before the return, so an interrupt over kernel code counts as the interrupt and leaves that path's tag as it was)
     let interrupted = enter_trap_path(frame);
@@ -538,7 +539,7 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     crate::latency::off_end(span, core::panic::Location::caller());
 }
 
-/// `thread_yield` (L12c), `futex_wake` (L14) and `futex_wait` (L19) from user mode without the big kernel lock (`clock_get` makes no kernel entry:
+/// `thread_yield` (L12c), `futex_wake` (L14) and `futex_wait` (L19) from user mode with no lock over the kernel's state (`clock_get` makes no kernel entry:
 /// the system library computes it, and the kernel answers its old number BAD_SYSCALL, OD158 (3)). False: not one of those, or the return is not
 /// quiet (a kill or stop to look for) or dirty FP or vector registers could not be saved without the lock (`fp::light_save`): the full path.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: sepc + 4 steps past an ecall
@@ -599,8 +600,8 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // SAFETY: clears sstatus.FS and sstatus.VS (bits 14:13 and 10:9) only, turning the FP and vector units off for the kernel; the user's values stay in the frame.
         unsafe { core::arch::asm!("csrc sstatus, {}", in(reg) (3usize << 13) | (3usize << 9)) };
     }
-    // No trap from user mode takes the object lock (OSP7, OLF2; INVARIANTS K6): a syscall's sections take it where the call still has them. A trap from
-    // kernel mode that is not one of the quiet ones keeps the pair until ODL1. Interrupts are off (the trap cleared SIE).
+    // No trap takes a lock over all harts (OSP7, OLF2, ODL1; INVARIANTS K6), from user mode or from kernel mode
+    // does either: there is no object lock. Interrupts are off (the trap cleared SIE).
     //
     let cause = frame.scause;
     let ready = crate::thread::scheduler_ready();
@@ -629,16 +630,16 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // L17 part c: a page fault resolved under the process's AS lock and the memory locks, with no big lock; anything else takes the full path
     } else if cause == (1 << 63) | 5 && ready {
         // The scheduler's tick (SCHED-SMP-SPEC task 12). Its work is done under the scheduler's own lock. A tick that
-        // interrupted **kernel code** (an idle hart, a kernel thread) takes the big kernel lock only if the hart has to
-        // switch threads. A tick that interrupted **user mode** takes it only when something needs it (L12b, below): the return
-        // to user mode is where a killed process dies (`activate_current`), which needs the lock, so a kill moves the process's attention word, which the tick looks at (KSC2).
+        // interrupted **kernel code** (an idle hart, a kernel thread) switches threads only if the hart has to. A tick that
+        // interrupted **user mode** takes the full return only when something needs it (L12b, below): that return is where a
+        // killed process dies (`activate_current`), so a kill moves the process's attention word, which the tick looks at (KSC2).
         // (A thread whose state is in this hart's FP or vector registers returns with no lock: `fp::return_to_user`, T166.)
         crate::percpu::this()
             .timer_ticks
             .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         // (T284: how late this hart took its timer, measured before any lock is waited for)
         crate::pause::timer_taken();
-        // L12b: a tick that interrupted user mode takes the big lock only when something needs it: the user's FP registers are dirty
+        // L12b: a tick that interrupted user mode does more only when something needs it: the user's FP registers are dirty
         // (saving them touches the FP tables), the hart must switch threads, a kill or stop was recorded since this hart last
         // returned to user mode, or the heap is low. Otherwise the thread resumes with no lock at all.
         if from_user && crate::fp::light_save(frame) {
@@ -661,7 +662,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             crate::user::return_tail_after(frame, crate::thread::switch_if_designated);
         } else if crate::thread::timer_interrupt() && !crate::thread::idle_interrupted() {
             // (over the idle thread the switch is its loop's, with no lock: `thread::idle_interrupted`; over any other kernel code the switch takes
-            // no lock either, OSP7: the interrupted thread's lock depth, if it holds the object lock, goes with it, `thread::reschedule`)
+            // no lock either: the interrupted code holds none, or interrupts would be off, `thread::reschedule`)
             crate::thread::switch_if_designated();
             crate::heap::service();
         }
@@ -670,8 +671,8 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
     } else if light {
         trap_body(frame);
     } else if from_user && cause == 8 && ready {
-        // L20: a syscall runs with **no big kernel lock** across the call: every section of it that touches shared state takes the lock itself
-        // (`bkl::section`). OSP7 (OD316): the FP save at entry and the tail take none either in the steady state (`fp::entry_save`,
+        // L20: a syscall takes each lock where it touches the state the lock covers (there is no big kernel
+        // lock, ODL1). OSP7 (OD316): the FP save at entry and the tail take none either in the steady state (`fp::entry_save`,
         // `user::return_tail`)
         crate::fp::entry_save(frame);
         // (KSC2: a `futex_wait` that began on the quiet path may have slept and woken on another hart, whose `cur_as` and `attention_seen` belong to another
@@ -690,7 +691,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::deferred::kick_owed();
         // The tail takes the lock only when there is something to do under it: a switch a wake asked for, the heap below its mark, or a return that is
         // not quiet (a kill, a stop or a suspend recorded, the thread's space not installed on this hart). What the call touched was committed to the
-        // waiters at the end of its own critical sections (`bkl::section`, W1'), so there is nothing to commit here.
+        // waiters at the end of the call (`call::call_end`), so there is nothing to commit here.
         if crate::thread::need_resched_pending()
             || crate::heap::needs_service()
             || !crate::user::return_to_user_is_quiet(entry_epoch)
@@ -726,11 +727,10 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::deferred::kick_owed();
         crate::user::return_tail(frame);
     } else {
-        // (a trap from kernel mode: the pair until ODL1)
-        crate::bkl::lock();
+        // (a trap from kernel mode, ODL1: no lock; the `AS` fault of the kernel's own space takes its own, and anything else is a panic)
+        // (and no safe point: a fault is met at any instruction, inside a per-hart cache's or a frame operation's own stretch too (`stale_entry`), where
+        // `heap::service` would open the same cache again)
         trap_body(frame);
-        crate::heap::service(); // (a safe point: headroom for the next allocations, see heap.rs)
-        crate::bkl::unlock();
     }
     // (the trap exit returns to user mode if this frame came from it)
     if from_user {
@@ -788,7 +788,7 @@ fn ipi_trap(frame: &mut TrapFrame) {
         if frame.sstatus & (1 << 8) == 0 {
             // interrupted user mode (L12b): no big lock when the hart need not switch and no kill or stop was recorded (the
             // kill IPI follows the epoch bump, so it takes the full path, where a killed process dies at the return to user mode)
-            // (and, as for the tick, a heap below its mark is a reason for the lock: these are the safe points of K6, L12 step 1 review finding 8, T150)
+            // (and, as for the tick, a heap below its mark is a reason for the lock: these are the safe points of HP1, L12 step 1 review finding 8, T150)
             if crate::fp::light_save(frame)
                 && !crate::thread::reschedule_fast()
                 && crate::user::user_return_is_quiet()
@@ -802,7 +802,7 @@ fn ipi_trap(frame: &mut TrapFrame) {
             crate::user::return_tail_after(frame, crate::thread::reschedule_this_hart);
         } else if crate::thread::reschedule_fast() && !crate::thread::idle_interrupted() {
             // interrupted kernel code and the hart must switch (not over the idle thread, whose loop makes the switch with no lock as soon as this
-            // returns: `thread::idle_interrupted`): with no lock either, OSP7 (the interrupted thread's lock depth goes with it, `thread::reschedule`)
+            // returns: `thread::idle_interrupted`): with no lock either, OSP7 (`thread::reschedule`)
             crate::thread::switch_if_designated();
             crate::heap::service();
         }
@@ -910,7 +910,10 @@ fn trap_body(frame: &mut TrapFrame) {
         return;
     }
     // (a fault taken while a lock of class VMO or later is held cannot be handled: the handler would take them again. Say what it was.)
-    if crate::bkl::violates(crate::bkl::Class::Vmo) {
+    if crate::percpu::this()
+        .held
+        .with(|h| h.violates(klock::Class::Vmo))
+    {
         fatal(
             frame,
             format_args!("kernel page fault with a memory lock held"),

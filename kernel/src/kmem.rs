@@ -70,8 +70,8 @@ pub struct PhysWord(pub u64);
 impl kcore::pifutex::Word for PhysWord {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: crate::kmem::direct_base() + pa: pa is a physical address inside RAM, which the direct map covers
     fn load(&self) -> u64 {
-        // SAFETY: `self.0` is the physical address of a resident, 8-aligned user word that the caller keeps from going (the big kernel lock and
-        // the address-space lock were held when it was resolved, and the caller holds the big lock still); the direct map covers it.
+        // SAFETY: `self.0` is the physical address of a resident, 8-aligned user word that the caller keeps from going (it holds the address-space lock
+        // of the space the word was resolved in, or an equal hold of the page, for as long as this value lives); the direct map covers it.
         unsafe {
             core::sync::atomic::AtomicU64::from_ptr(
                 (crate::kmem::direct_base() + self.0) as *mut u64,
@@ -97,10 +97,10 @@ impl kcore::pifutex::Word for PhysWord {
 }
 
 /// The kernel's memory state in locks of their own (L16, T305 B): the VMO families (`VMO`, one per family, and `VMOSTORE`: `crate::vmofam`), the
-/// job ledger's gate (`ledger_gate`, LGS3: no lock) and the frame database (no lock since MLK1: `FRAME` is the audit's), nested in that order after the object lock; and the leaf frame allocator (`PALLOC`,
+/// job ledger's gate (`ledger_gate`, LGS3: no lock) and the frame database (no lock since MLK1: `FRAME` is the audit's), nested in that order; and the leaf frame allocator (`PALLOC`,
 /// after `HEAP`: T271, OD224).
-type Cell<T> = klock::Spin<Option<T>, crate::bkl::Machine>;
-pub(crate) type Held<'a, T> = klock::Guard<'a, Option<T>, crate::bkl::Machine>;
+type Cell<T> = klock::Spin<Option<T>, crate::lockcheck::Machine>;
+pub(crate) type Held<'a, T> = klock::Guard<'a, Option<T>, crate::lockcheck::Machine>;
 
 /// The leaf frame allocator and the frame database's records, which the per-hart caches' refill and drain set and clear (`palloc::CacheLeaf`:
 /// a cached frame has reference count 1, held by the cache).
@@ -205,7 +205,7 @@ pub fn run_take(order: usize, class: Class) -> Option<Pfn> {
 /// Returns how many; the rest of `out` is untouched. A refusal (class R at the floor, no block) ends the batch.
 #[inline(never)]
 pub fn run_take_many(order: usize, class: Class, out: &mut [Pfn]) -> usize {
-    crate::bkl::check_use(klock::Class::Palloc);
+    crate::lockcheck::check_use(klock::Class::Palloc);
     with_leaf(|l| {
         let mut run = RunLeaf {
             palloc: &mut l.palloc,
@@ -230,7 +230,7 @@ pub fn run_take_many(order: usize, class: Class, out: &mut [Pfn]) -> usize {
 /// refuses (not a run of that order, a stray or double free) is left out and not counted.
 #[inline(never)]
 pub fn run_give_many(order: usize, runs: &[Pfn]) -> usize {
-    crate::bkl::check_use(klock::Class::Palloc);
+    crate::lockcheck::check_use(klock::Class::Palloc);
     with_leaf(|l| {
         let mut run = RunLeaf {
             palloc: &mut l.palloc,
@@ -612,7 +612,7 @@ pub fn ledger_gate(fault: bool) -> Gate {
         while AUDIT.load(Ordering::SeqCst) {
             waited = true;
             core::hint::spin_loop();
-            crate::bkl::gate_watchdog(
+            crate::lockcheck::gate_watchdog(
                 &mut spins,
                 "the ledger's gate, shut by the frame ledger's audit",
             );
@@ -626,7 +626,7 @@ pub fn ledger_gate(fault: bool) -> Gate {
     if waited {
         note_wait(false, fault);
     }
-    crate::bkl::count_ledger_entry();
+    crate::lockcheck::count_ledger_entry();
     crate::heap::at_jobs();
     Gate { was }
 }
@@ -661,7 +661,7 @@ pub(crate) fn audit_gate() -> AuditGate {
         let mut spins = 0u64;
         while h.ledger_open.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
-            crate::bkl::gate_watchdog(
+            crate::lockcheck::gate_watchdog(
                 &mut spins,
                 "the ledger's audit, for a hart inside the ledger's gate",
             );
@@ -761,7 +761,7 @@ static KERNEL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 
 /// The lock of the kernel page table's edits (class `KSTACK`, instance 1: the stack slots, instance 0, come first): the stack window is mapped under
 /// it, before the frame lock (T224).
-pub static KPT: klock::Spin<(), crate::bkl::Machine> =
+pub static KPT: klock::Spin<(), crate::lockcheck::Machine> =
     klock::Spin::new(klock::Class::Kstack, 1, ());
 
 /// A view of the kernel's page table (for the creation of a process, which copies its upper half, and for the edits made under `KPT`). Do not `destroy` it.
@@ -839,7 +839,7 @@ pub fn frame_alloc() -> Option<u64> {
 /// A frame (reference count 1, **not zeroed**) from this hart's cache: the order-0 path of the frame database ([`KernelLeaf`]) and of [`frame_alloc`]. Callable
 /// under any lock but `PALLOC` itself.
 fn cache_take() -> Option<u64> {
-    crate::bkl::check_use(klock::Class::Palloc); // (the order checker sees every call, not only the ones that refill)
+    crate::lockcheck::check_use(klock::Class::Palloc); // (the order checker sees every call, not only the ones that refill)
     if frames_tight() {
         // (straight to the leaf, the cache emptied first: a flush, which the ledger's audit waits out)
         tight_op(|c, s| c.alloc_tight(s))
@@ -919,7 +919,7 @@ pub fn cache_flushes() -> (u64, u64) {
 
 /// Give every frame in this hart's cache back to the leaf (a hart going offline, PM1).
 pub fn flush_frame_cache() {
-    crate::bkl::check_use(klock::Class::Palloc);
+    crate::lockcheck::check_use(klock::Class::Palloc);
     let was = crate::irq::save_and_disable();
     flush_begin();
     with_cache(|c, s| c.flush(s));
@@ -935,7 +935,7 @@ pub fn frame_free_sole(pfn: u64) {
 
 /// Give a frame at count 1, its only reference the giver's, to this hart's cache ([`frame_free_sole`]; the frame database's order-0 free, [`KernelLeaf`]).
 fn cache_give(pfn: u64) {
-    crate::bkl::check_use(klock::Class::Palloc);
+    crate::lockcheck::check_use(klock::Class::Palloc);
     if frames_tight() {
         tight_op(|c, s| c.free_tight(pfn, s));
         return;
@@ -1081,7 +1081,7 @@ pub fn ledger() -> &'static kcore::job::Jobs {
 /// The per-job locks (LGS3, OD342, `kcore::job::JobLocks`): a `klock` spin lock of class `JOB` per job slot, the instance the job's index, and a count
 /// of the takes of each (`debug_stat` 355: the suite's process churn below a job takes no lock of the jobs above it).
 struct KernelJobLocks {
-    locks: alloc::boxed::Box<[klock::Spin<kcore::job::JobBody, crate::bkl::Machine>]>,
+    locks: alloc::boxed::Box<[klock::Spin<kcore::job::JobBody, crate::lockcheck::Machine>]>,
 }
 
 /// Takes of each job's lock since boot (`debug_stat` 355), by job index.
@@ -1287,7 +1287,7 @@ pub fn frame_ops() -> Frames {
     }
 }
 
-/// This hart is inside a frame operation, a whole-run hold or a frame guard (MLK1: what `FRAME` held was before): the switch-point check (`bkl::switch_point`, which
+/// This hart is inside a frame operation, a whole-run hold or a frame guard (MLK1: what `FRAME` held was before): the switch-point check (`lockcheck::switch_point`, which
 /// `irq::window` calls) refuses a switch there: it would leave this hart's slot marked. The caller's interrupts are off (the hart is its own).
 pub(crate) fn frame_ops_held() -> bool {
     op_slot().depth.load(Ordering::Relaxed) != 0 || plain_slot().claimed.load(Ordering::Relaxed)

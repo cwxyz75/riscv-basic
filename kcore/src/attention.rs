@@ -5,7 +5,7 @@
 //! and the value of that process's word it saw when it last returned to user mode (`seen`). The protocol is a store-buffering (Dekker) shape
 //! with a fence on each side, as `ranon` is:
 //!
-//! * **The marker** (a kill, a stop, a suspend) **marks** the state first (`killed`, `stopped`, the suspend count, under the object lock), then
+//! * **The marker** (a kill, a stop, a suspend) **marks** the state first (`killed`, `stopped`, the suspend count, under their own locks), then
 //!   **bumps** the process's word, then, behind a full fence, **kicks** every hart whose published `pid` is the process: [`raise`].
 //! * **A hart returning to user mode** with a thread of the process **publishes** the process, behind a full fence reads the word (`seen`),
 //!   and only then looks at the marks: [`enter`]. A quiet return (no lock: a call that slept and came back) publishes, fences and compares the word
@@ -20,7 +20,7 @@
 //!
 //! **The orderings are the least that the rules need, and the model checks those** (SFU3): the accesses are `Relaxed` or `Acquire`/`Release` and the two
 //! store-buffering sides are ordered by a `SeqCst` fence each, as the kernel uses them (the kernel calls these functions; the loom model calls these
-//! functions, with the marks as plain `Relaxed` accesses, which is what the object lock's data is to this protocol). Rule 1 is the release of the bump
+//! functions, with the marks as plain `Relaxed` accesses, which is what lock-protected data is to this protocol). Rule 1 is the release of the bump
 //! (`fetch_add`) and the acquire of the word's load; rule 2 is the two fences, the one in [`kick_running`] and the one in [`enter`] and [`quiet_return`]
 //! (each a mutation the model's tests catch: `fault-attention-weak-fence-scan` and `fault-attention-weak-fence-publish` make one a `Release`).
 //!

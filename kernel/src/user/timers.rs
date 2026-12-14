@@ -5,13 +5,13 @@
 
 use super::*;
 
-/// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart), seen by the order checker (`crate::bkl::Machine`): after a timer's `OBJ`,
+/// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart), seen by the order checker (`crate::lockcheck::Machine`): after a timer's `OBJ`,
 /// before the ledger's gate (a timer's room in the queues is reserved before its charge, and its object taken after it: OSP4 part 2).
-type KQueue = klock::Spin<kcore::timer::HartQueue, crate::bkl::Machine>;
+type KQueue = klock::Spin<kcore::timer::HartQueue, crate::lockcheck::Machine>;
 
 /// One bucket of the CPU-clock timer list under its `CPUTIMERS` (class `Cputimers`, instance = bucket; K19): after a timer's `OBJ` and its hart's `TIMERQ`,
 /// before `AS`; under it the scheduler's alarm (`TT`, `RQ`) is written. Never two held.
-type KCpuBucket = klock::Spin<kcore::timer::CpuBucket, crate::bkl::Machine>;
+type KCpuBucket = klock::Spin<kcore::timer::CpuBucket, crate::lockcheck::Machine>;
 
 /// The CPU list's buckets (K19), each reserved at boot for the cap spread over them.
 struct KCpuLocks(alloc::boxed::Box<[KCpuBucket]>);
@@ -119,7 +119,7 @@ pub fn tick(hart: usize, now: u64) {
     // `need_resched`: this runs inside the timer interrupt, which must reach its own scheduler step on this hart and, in a window's nested trap, never
     // switches.)
     let popped = popped.get(..k).unwrap_or(&[]);
-    // (no view: the hart's interrupt answer missing, a defect `with_irq_view` asserts in a debug build: F1, the fallback that raised under `OBJ0` is gone)
+    // (no view: the hart's interrupt answer missing, a defect `with_irq_view` asserts in a debug build: F1, there is no fallback)
     let n = super::wake::with_irq_view(|v| ipc::timers_raise_in(v, popped, now)).unwrap_or(0);
     if n > 0 {
         TICK_RAISES.fetch_add(n as u64, Ordering::Relaxed);
@@ -179,16 +179,11 @@ pub mod probe {
     /// A timer for the kernel's own table (charged to the root).
     pub fn make() -> Result<Handle, abi::status::Status> {
         let env = crate::thread::timer_env(abi::syscall::TIMER_CREATE);
-        locked_state(|s| {
+        kernel_call(|objs, kt| {
             with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
-                ipc::timer_create_in(
-                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
-                    &mut s.shared.ktable.lock(),
-                    &env,
-                    q,
-                )
+                ipc::timer_create_in(objs, &mut kt.lock(), &env, q)
             })
-        })
+        })?
     }
 
     /// Arm `t` for the absolute `deadline` (ns) on the calling hart, which is the hart it fires on; returns that hart.
@@ -198,26 +193,21 @@ pub mod probe {
 
     /// `arm`, with a period.
     pub fn arm_every(t: Handle, deadline: u64, period: u64) -> Result<usize, abi::status::Status> {
-        crate::irq::off(|| {
-            let env = crate::thread::timer_env(abi::syscall::TIMER_SET);
-            let spec = kcore::timer::Spec {
-                clock: abi::timer::CLOCK_MONOTONIC,
-                deadline,
-                period,
-                slack: Some(0),
-            };
-            locked_state(|s| {
-                ipc::timer_set_in(
-                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
-                    &s.shared.ktable,
-                    t,
-                    &env,
-                    (spec, 0),
-                )
-            })?;
-            crate::thread::program_timer();
-            Ok(env.hart)
-        })
+        kernel_call(|objs, kt| {
+            // (the hart the timer is homed on is the one whose hardware timer is re-armed)
+            crate::irq::off(|| {
+                let env = crate::thread::timer_env(abi::syscall::TIMER_SET);
+                let spec = kcore::timer::Spec {
+                    clock: abi::timer::CLOCK_MONOTONIC,
+                    deadline,
+                    period,
+                    slack: Some(0),
+                };
+                ipc::timer_set_in(objs, kt, t, &env, (spec, 0))?;
+                crate::thread::program_timer();
+                Ok(env.hart)
+            })
+        })?
     }
 
     /// Arm `t` on a CPU clock (OF2: `CLOCK_THREAD_CPU` with a thread's id, or `CLOCK_PROCESS_CPU` with a process clock's tag) for the absolute CPU time
@@ -231,50 +221,40 @@ pub mod probe {
             kcore::timer::CpuSubject::Process(_) => abi::timer::CLOCK_PROCESS_CPU,
             _ => abi::timer::CLOCK_THREAD_CPU,
         };
-        crate::irq::off(|| {
-            let spec = kcore::timer::Spec {
-                clock,
-                deadline,
-                period: 0,
-                slack: Some(0),
-            };
-            locked_state(|s| {
-                ipc::timer_set_cpu_in(
-                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
-                    &s.shared.ktable,
-                    t,
-                    spec,
-                    subject,
-                )
-            })?;
-            crate::thread::timer_call_done();
-            Ok(())
-        })
+        kernel_call(|objs, kt| {
+            crate::irq::off(|| {
+                let spec = kcore::timer::Spec {
+                    clock,
+                    deadline,
+                    period: 0,
+                    slack: Some(0),
+                };
+                ipc::timer_set_cpu_in(objs, kt, t, spec, subject)?;
+                crate::thread::timer_call_done();
+                Ok(())
+            })
+        })?
     }
 
     /// `timer_take` on the calling hart, with the same re-arming of its hardware timer as the call.
     pub fn take(t: Handle) -> Result<u64, abi::status::Status> {
-        crate::irq::off(|| {
-            let env = crate::thread::timer_env(abi::syscall::TIMER_TAKE);
-            let n = locked_state(|s| {
-                ipc::timer_take_in(
-                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
-                    &s.shared.ktable,
-                    t,
-                    &env,
-                )
-            })?;
-            crate::thread::program_timer();
-            Ok(n)
-        })
+        kernel_call(|objs, kt| {
+            crate::irq::off(|| {
+                let env = crate::thread::timer_env(abi::syscall::TIMER_TAKE);
+                let n = ipc::timer_take_in(objs, kt, t, &env)?;
+                crate::thread::program_timer();
+                Ok(n)
+            })
+        })?
     }
 
     /// The hart `t` is homed on (where it will fire).
     pub fn homed_on(t: Handle) -> Option<usize> {
-        locked_state(|s| {
+        // (the lookup pins an epoch: preemption off)
+        crate::irq::off(|| {
             let (_, hart) = ipc::resolve_with(
-                &s.shared.reg,
-                &s.shared.ktable,
+                registry()?,
+                ktable(),
                 t,
                 Some(abi::info::kind::TIMER),
                 abi::rights::Rights::NONE,
@@ -290,9 +270,10 @@ pub mod probe {
 
     /// Is `t` signalled?
     pub fn signalled(t: Handle) -> bool {
-        locked_state(|s| {
-            ipc::signals_of(&s.shared.reg, &s.shared.ktable, t)
-                .is_ok_and(|v| v & abi::signals::SIGNALED != 0)
+        crate::irq::off(|| {
+            registry().is_some_and(|reg| {
+                ipc::signals_of(reg, ktable(), t).is_ok_and(|v| v & abi::signals::SIGNALED != 0)
+            })
         })
     }
 

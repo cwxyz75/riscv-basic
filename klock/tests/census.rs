@@ -7,19 +7,19 @@ use klock::Class;
 #[test]
 fn a_take_lands_in_the_cell_of_its_path_class_and_column() {
     let c = Census::new();
-    c.take(11, Class::Obj0, false);
-    c.take(11, Class::Obj0, false);
-    c.take(11, Class::Obj0, true);
+    c.take(11, Class::Collector, false);
+    c.take(11, Class::Collector, false);
+    c.take(11, Class::Collector, true);
     c.take(11, Class::Heap, false);
-    c.take(128, Class::Obj0, false);
+    c.take(128, Class::Collector, false);
     c.enter(11);
     c.enter(11);
-    assert_eq!(c.takes(11, Class::Obj0 as usize, false), 2);
-    assert_eq!(c.takes(11, Class::Obj0 as usize, true), 1);
+    assert_eq!(c.takes(11, Class::Collector as usize, false), 2);
+    assert_eq!(c.takes(11, Class::Collector as usize, true), 1);
     assert_eq!(c.takes(11, Class::Heap as usize, false), 1);
     assert_eq!(c.takes(11, Class::Heap as usize, true), 0);
-    assert_eq!(c.takes(128, Class::Obj0 as usize, false), 1);
-    assert_eq!(c.takes(12, Class::Obj0 as usize, false), 0);
+    assert_eq!(c.takes(128, Class::Collector as usize, false), 1);
+    assert_eq!(c.takes(12, Class::Collector as usize, false), 0);
     assert_eq!(c.entries(11), 2);
     assert_eq!(c.entries(128), 0);
 }

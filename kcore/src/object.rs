@@ -444,7 +444,7 @@ pub trait SlotCells<T: Object>: Send + Sync {
 
 /// What a slot keeps under its second lock (class `Portq`): [`Object::Q`], stamped with the generation of the live object that owns it (OSP4 review,
 /// finding 3). The stamp is set when the object's state is put there (`Registry::q_open`, the port's creation) and cleared when the object's
-/// destruction takes it out, both under the lock, so a user of the second lock checks liveness under the lock it works under: after `OBJ0` goes, a
+/// destruction takes it out, both under the lock, so a user of the second lock checks liveness under the lock it works under: with no global lock, a
 /// port destroyed (or its slot used again) between a caller's look at the published generation and its take of `PORTQ` is not touched.
 #[derive(Default)]
 pub struct QCell<Q> {
@@ -610,7 +610,7 @@ pub const fn pub_gen(word: u64) -> Option<u64> {
 pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>() + core::mem::size_of::<u64>(); // (the mark, kept in the cell since OSP4)
 
 /// What a handle table's moves need of the registry (the sweep's barrier, SW1, and the note of a removed handle, L21c): the registry itself (its `&mut`
-/// paths, under `OBJ0`: the object marked black and put on the marker's list) or a view over a caller's answer (`kcore::observe::View`: the object
+/// paths, on the full path: the object marked black and put on the marker's list) or a view over a caller's answer (`kcore::observe::View`: the object
 /// shaded grey, and the removal's wakes and binding notes collected in the answer). `HandleTable::insert`, `detach_for_transfer`, `finish_transfer`,
 /// `take_back` and `remove_for_transfer` take either.
 pub trait Barrier {
@@ -822,7 +822,7 @@ pub const CAND: u64 = 1 << 62;
 /// `HT` after it; between the two it is in neither place. The take-out shades it (grey) before the channel's lock is let go, so while a sweep runs the
 /// marker cannot miss it: a grey object is never freed, and a pass does not leave marking while a grey slot remains. A take-out made before the pass
 /// began needs no shade: the pass's roots are shaded from the tables after it began, and the kernel runs the take-out and the insert in one
-/// section with respect to the start of a pass (today: under `OBJ0`; with no `OBJ0`, inside an epoch pin that the pass's start waits out).
+/// section with respect to the start of a pass (today: on the full path; with no `OBJ0`, inside an epoch pin that the pass's start waits out).
 pub struct Shared<T: Object> {
     cells: alloc::sync::Arc<dyn SlotCells<T>>,
     /// Sum of `meter()` over live objects (kept as data is queued and dequeued, and by destruction).
@@ -1105,7 +1105,7 @@ impl<T: Object> Shared<T> {
             .saturating_sub(self.promised.load(SeqCst))
     }
 
-    /// A promise given back or used (the full path's, under `OBJ0`).
+    /// A promise given back or used (the full path's, on the full path).
     fn unpromise(&self) {
         let _ = update_usize(&self.promised, |p| Some(p.saturating_sub(1)));
     }
@@ -1992,7 +1992,7 @@ impl<T: Object> Shared<T> {
 
 /// What a creating call that was refused for want of room waits for (KSC6): the drops (`Registry::room_step`) a pass must have covered before the refusal may stand.
 /// One per call, made fresh for each call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoomWait {
     /// The events the pass this call waits for must have covered (`NONE`: the call has not waited yet).
     covered_by: u64,
@@ -2005,6 +2005,14 @@ pub struct RoomWait {
     started: bool,
     /// The decision of the last refused attempt, made in the section that refused it: wait for a pass and make the call again (the kernel's `room_decide`).
     pub wait: bool,
+}
+
+/// The wait of a call that has not waited ([`RoomWait::new`]). Not derived: a zeroed `covered_by` says "covered by events 0", so the first refusal would be
+/// judged as one whose pass had ended, and answered at once whenever the last pass freed nothing.
+impl Default for RoomWait {
+    fn default() -> Self {
+        RoomWait::new()
+    }
 }
 
 /// The covering passes a creating call waits through before its refusal stands (a job's own limit, or a thief that takes every freed slot, would otherwise
@@ -3583,7 +3591,7 @@ fn destroy_taken<T: Object>(
 }
 
 /// The registry with the answer its section collects in (ORG1, LA3 K22): what a call over the registry holds. The registry keeps no answer of its own; the
-/// holder of `OBJ0` brings the section's ([`Section`]), a converted call its own. The methods that settle or destroy (and so wake, note a removed handle or
+/// full path brings the section's ([`Section`]), a converted call its own. The methods that settle or destroy (and so wake, note a removed handle or
 /// owe a reference) are this type's; the rest are the registry's, reached by deref.
 pub struct ObjsCx<'a, T: Object> {
     pub(crate) reg: &'a Registry<T>,
@@ -3779,7 +3787,7 @@ impl<'a, T: Object> core::ops::Deref for ObjsCx<'a, T> {
     }
 }
 
-/// A registry with its section answer, owned together: what a holder of `OBJ0` keeps (the kernel's user state) and what a host test's world is (ORG1, K22). It
+/// A registry with its section answer, owned together: what a holder of the whole state keeps (the kernel's user state) and what a host test's world is (ORG1, K22). It
 /// observes from the start (WOB2). [`Owned::cx`] is the registry with the answer, for the calls.
 pub struct Owned<T: Object> {
     pub reg: Registry<T>,

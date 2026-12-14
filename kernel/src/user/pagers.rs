@@ -82,7 +82,6 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
         ipc::hot::kernel_write(&mut v, end, data, &mut kmem::lazy_jobs())
     };
     if !ans.is_empty() {
-        // (`wake_ids`: a caller that holds the object lock, a quiet fault's tail sending notices under `bkl::in_trap`, lets it go for the wakes)
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);
             if ans.owed() {
@@ -128,18 +127,9 @@ const TICK_NS: u64 = 10_000_000;
 /// Wait for a page of a pager's VMO (MM9, KERNEL-V1-SPEC 4.5, PG1): link a node on this stack into the pager's list (the request goes to the pager once per
 /// page), flush, and sleep until the pager supplies the page, fails it, dies, or this thread is killed or interrupted. `Ok` when the page was supplied
 /// (the caller tries again) or the wait was cut short by a kill or an interrupt (the return to user mode ends the process, or the access is tried again);
-/// `Err` with the pager's status when the page cannot be had. **No `OBJ0`**: a page fault, which holds it, lets it go for the wait.
-pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
-    if crate::bkl::holds() {
-        crate::bkl::released(|| pager_wait_free(need, in_call))
-    } else {
-        pager_wait_free(need, in_call)
-    }
-}
-
-/// `pager_wait_page` with no lock held.
+/// `Err` with the pager's status when the page cannot be had. The wait holds no lock.
 #[inline(never)]
-fn pager_wait_free(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
+pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {
         return Err(Status::BadState);
     };
@@ -236,6 +226,11 @@ fn pager_wait_leave(
 /// The memory worker's unit `PAGER_DEATHS` (OMM1, `deferred::queue_pager_deaths`): the walk for the pagers whose request channel lost its reader
 /// (`ksys::pager::pager_deaths_run`), with no `OBJ0`.
 pub(crate) fn pager_deaths_unit() -> bool {
+    // (no call's end pays another's cleanup: the walk is the memory worker's alone, INVARIANTS and the suite's `pager_death_runs_off_the_call_tail`)
+    debug_assert!(
+        crate::deferred::on_memory_worker(),
+        "the walk for dead pagers ran off the memory worker"
+    );
     let Some(mut env) = KernelEnv::new() else {
         return false;
     };
@@ -259,7 +254,7 @@ pub(crate) fn pager_describe() -> alloc::string::String {
 
 /// `swap_flush_all` with no `OBJ0` (the swap pass's step that queued writes), with interrupts off for the whole step: the pass is run by an idle hart
 /// with them on (`thread::idle_main`); the channel write's epoch read section asserts them off, and `ksys::pager::flush_once` ends the family section it
-/// opened under a pager's `OBJ` after that take is let go, whose guard would turn them back on with the family's lock held (the big lock's section had
+/// opened under a pager's `OBJ` after that take is let go, whose guard would turn them back on with the family's lock held (the old global lock's section had
 /// them off before OMM1: the panic of smoke 48891454581). A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn swap_flush_all() {

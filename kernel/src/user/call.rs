@@ -292,6 +292,17 @@ pub(super) fn call_end(mut cx: CallCx) {
     };
     if let Some(reg) = registry() {
         settle(reg, &mut sec);
+        // (`wait-audit`: on a one-hart boot, at the end of every full call, no registered observer has a true predicate. Nothing
+        // keeps another hart from being half way through a change while the audit walks the registry, so it is not made then)
+        #[cfg(feature = "wait-audit")]
+        #[allow(clippy::panic)]
+        // INVARIANT: a debug feature (wait-audit): a wait with no observer is a defect
+        if crate::smp::started() == 1 {
+            let audit = crate::irq::off(|| ipc::Kobjs::new(reg, &mut sec).obs_audit_waiting());
+            if let Err(e) = audit {
+                panic!("wait-audit: {e}");
+            }
+        }
     }
     if crate::ledger::PRESSURE.moved() {
         super::collector::kick();
@@ -299,7 +310,7 @@ pub(super) fn call_end(mut cx: CallCx) {
     let _ = pay(&mut sec, false);
     give_section(sec);
     // (the reaps of the deaths of watched peers and the teardowns kills left: no call does the work another call left, WOB2; and the heap's safe point. Not on a
-    // page fault's path (OMM3, X7: a pager wait's tick that closed a dead pager's end): that work takes windows and the object lock, and is left to the next call's
+    // page fault's path (OMM3, X7: a pager wait's tick that closed a dead pager's end): that work takes windows and locks, and is left to the next call's
     // tail)
     if !super::calls::on_fault_path() {
         notify();

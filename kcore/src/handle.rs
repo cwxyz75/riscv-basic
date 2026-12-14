@@ -257,7 +257,7 @@ impl HandleTable {
     /// call's insertions (per thread: threads of one process that each have an unsettled call add up, bounded by the thread limit). Called after the calls that can insert, never in the middle of one.
     pub fn settle_growth(&mut self, charge: impl FnOnce(u64) -> bool) {
         use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-        // (the growth the record counts now is the growth this settle sees: a slot is added only in a section that holds the object lock, as this runs)
+        // (the growth the record counts now is the growth this settle sees: a slot is added only in a section that holds the table's lock, as this runs)
         let seen = self.growth.events.load(Acquire);
         let have = self.slot_bytes();
         let pending = have.saturating_sub(self.charged);

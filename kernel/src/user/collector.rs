@@ -21,10 +21,8 @@
 //!   and freed nothing. So a busy system cannot starve the collection that a refusal waits for (the work is lent to the waiter, as the fence lends its waiter's
 //!   priority to a walker), and an idle one runs the passes that nothing waits for.
 //! * **One lock of its own** ([`COLLECTOR`], class `Collector`, exception 2 of OD316): the pass's, the whole-graph sweep's and the thread's priority state. A unit
-//!   takes it alone: the pass runs over the registry's shared part (`kcore::object::Cx`), the thread's own dying list and an answer of its own, with **no
-//!   `OBJ0`**; the wakes the answer collected are made after the lock. Calls never take it except a creating call short of room (`help`, one unit on that call's
-//!   thread). What is left under `OBJ0` until ORG4: the kernel's own handle table, which the sweep's roots read in a step of its own (`OBJ0`, then `COLLECTOR`), and
-//!   the payment of the dying list's bodies (`wake::pay_dying`).
+//!   takes it alone: the pass runs over the registry's shared part (`kcore::object::Cx`), the thread's own dying list and an answer of its own; the wakes the answer collected are made after the lock. Calls never take it except a creating call short of room (`help`, one unit on that call's
+//!   thread). The kernel's own handle table is read by the sweep's roots in a step of its own.
 //! * **The lift is asked by atomics and applied by the thread** (P11): a refusal or CRITICAL memory adds to the registry's count of lifts asked
 //!   (`Words::ask_lift`); the collector thread, at the start and the end of each unit, decides its own lift from `Shared::lift_wanted` ([`LIFTED`]). A helper (a
 //!   creating call's round) never sets a priority.
@@ -191,9 +189,9 @@ struct State {
     ans: Option<kcore::fbox::FBox<kcore::observe::Answer>>,
 }
 
-/// The collector's state (OSP6, ORG3): its own lock, class `Collector` (after `OBJ0`, before `HT` and `OBJ`: a unit takes tables and objects under it), taken by
-/// the collector thread and by a creating call short of room (`help`), never on a hot path and never with `OBJ0` held except for the sweep's kernel-roots step.
-static COLLECTOR: klock::Spin<State, crate::bkl::Machine> = klock::Spin::new(
+/// The collector's state (OSP6, ORG3): its own lock, class `Collector` (before `HT` and `OBJ`: a unit takes tables and objects under it), taken by
+/// the collector thread and by a creating call short of room (`help`), never on a hot path.
+static COLLECTOR: klock::Spin<State, crate::lockcheck::Machine> = klock::Spin::new(
     klock::Class::Collector,
     0,
     State {
@@ -409,7 +407,7 @@ fn deliver(
     }
 }
 
-/// One unit as `role`, under the collector's lock alone (`OBJ0` not held): the registry's shared part, the process table's index, the thread's own dying list and
+/// One unit as `role`, under the collector's lock alone: the registry's shared part, the process table's index, the thread's own dying list and
 /// the unit's answer. `NeedKernel` when the sweep's roots reached the kernel's table (`kernel_step` does it). The wakes the unit's destructions collected are made
 /// after the lock. `Idle` when the machine is not up yet or memory is short.
 fn run_unit(role: Role) -> ksys::Unit {
@@ -556,8 +554,7 @@ fn main(_: usize) {
             );
         }
         // (ORG1: what the unit destroyed is on the collector's own dying list: its references paid in slices, the cleanups (the pages of a VMO, a process whose
-        // last handle was in a cycle) done with no lock held, the reaps of the peers it closed; the answer the observers gave is taken at the end of the section,
-        // `bkl::unlock`)
+        // last handle was in a cycle) done with no lock held, the reaps of the peers it closed; the answer the observers gave is taken at the end of the call)
         off_path(super::wake::pay_dying());
         notify();
         end_wait();
@@ -585,7 +582,7 @@ fn end_wait() {
 }
 
 /// One round of a creating call that is short of room (`trap::room_restart`): begin the pass if none runs, or run one slice of it, on this thread with no
-/// object lock (the registry's `room_step`, asked in the section that refused the call, decides when the call answers). Sets no priority.
+/// registry's section (its `room_step`, asked in the section that refused the call, decides when the call answers). Sets no priority.
 pub fn help() {
     UNITS_UNCOUNTED.fetch_add(1, Ordering::SeqCst);
     let u = unit(Role::Helper);
@@ -597,12 +594,14 @@ pub fn help() {
     kick();
 }
 
-/// Run a whole reachability sweep now (`debug_stat` 205), the section's registry, answer and dying list being the caller's (`OBJ0` held: its order is before the
-/// collector's lock).
+/// Run a whole reachability sweep now (`debug_stat` 205), over a section of its own (the collector's lock is taken in it, and no other is held).
 #[cfg(feature = "fault-alloc")]
-pub(super) fn sweep_whole(s: &mut UserState) {
-    let mut g = COLLECTOR.lock();
-    s.sweep_whole(&mut g.col, SLICE_BUDGET);
+pub(super) fn sweep_whole() {
+    let root = super::root_job();
+    super::call::with_section(|s| {
+        let mut g = COLLECTOR.lock();
+        s.sweep_whole(root, &mut g.col, SLICE_BUDGET);
+    });
 }
 
 /// A per-hart counter summed over every started hart (no lock: plain words written by their own hart).

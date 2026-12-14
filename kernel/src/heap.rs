@@ -313,7 +313,7 @@ fn in_direct_map(addr: usize) -> bool {
 }
 
 /// The heap lock: a `klock` spinlock of class `Heap` (interrupts off while held; the order checker sees every take).
-static HEAPS: klock::Spin<Heaps, crate::bkl::Machine> = klock::Spin::new(
+static HEAPS: klock::Spin<Heaps, crate::lockcheck::Machine> = klock::Spin::new(
     klock::Class::Heap,
     0,
     Heaps {
@@ -383,7 +383,7 @@ struct IrqSafeHeap;
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the batch is at most MAGAZINE_SIZE
 fn small_alloc(class: usize) -> Option<*mut u8> {
     let was = irq::save_and_disable();
-    crate::bkl::check_use(klock::Class::Heap); // (the order checker sees every allocation, not only the ones that reach the lock)
+    crate::lockcheck::check_use(klock::Class::Heap); // (the order checker sees every allocation, not only the ones that reach the lock)
     let mag = &crate::percpu::this().magazines;
     // SAFETY: this hart's own magazines, interrupts off (the allocator is reached from interrupt handlers too, and they are masked here).
     let mut got = unsafe { mag.pop(class) };
@@ -528,7 +528,7 @@ fn promise_free(addr: usize, class: usize) {
 /// Give every object in this hart's magazines back to the slabs (a hart going offline, PM1).
 pub fn return_magazines() {
     let was = irq::save_and_disable();
-    crate::bkl::check_use(klock::Class::Heap);
+    crate::lockcheck::check_use(klock::Class::Heap);
     let mag = &crate::percpu::this().magazines;
     let promise_mag = &crate::percpu::this().promise_mags;
     crate::census::refill_begin(); // (LA1: a drain of this hart's magazines)
@@ -576,7 +576,7 @@ pub fn return_magazines() {
 /// Return a small object: into this hart's magazine, draining half of it to the slabs when it is full.
 fn small_free(addr: usize) {
     let was = irq::save_and_disable();
-    crate::bkl::check_use(klock::Class::Heap);
+    crate::lockcheck::check_use(klock::Class::Heap);
     let mag = &crate::percpu::this().magazines;
     let slab_of = in_direct_map(addr)
         .then(|| slab::pool_of_addr(&DirectMem, addr as u64))
@@ -813,7 +813,7 @@ fn large_alloc(layout: Layout) -> *mut u8 {
     }
     let n = 1u64 << order;
     let was = irq::save_and_disable();
-    crate::bkl::check_use(klock::Class::Heap);
+    crate::lockcheck::check_use(klock::Class::Heap);
     let class = class_here();
     let promised = promised_here();
     // (KT9, T177: what must not fail is small; a run under a scheduler lock or in `nofail` is a design error a debug kernel stops at)
@@ -853,7 +853,7 @@ fn large_free(ptr: *mut u8, layout: Layout) {
     };
     let pfn = (addr as u64 - crate::kmem::direct_base()) >> 12;
     let was = irq::save_and_disable();
-    crate::bkl::check_use(klock::Class::Heap);
+    crate::lockcheck::check_use(klock::Class::Heap);
     let mut side = RunSide { class: Class::R };
     if order >= CACHED_ORDERS {
         side.release(order, pfn);
@@ -881,7 +881,7 @@ fn large_free(ptr: *mut u8, layout: Layout) {
 /// Give every run in this hart's cache back to the leaf (frames are tight, a hart going idle for long while they are, or offline).
 pub fn flush_run_cache() {
     let was = irq::save_and_disable();
-    crate::bkl::check_use(klock::Class::Heap);
+    crate::lockcheck::check_use(klock::Class::Heap);
     let mut side = RunSide { class: Class::R };
     // SAFETY: this hart's own cache, interrupts off.
     unsafe { crate::percpu::this().run_cache.with(|c| c.flush(&mut side)) };
@@ -1259,7 +1259,7 @@ fn headroom_backing_off() -> bool {
     at != 0 && crate::thread::now_ns().saturating_sub(at) < RETRY_NS
 }
 
-/// Does the heap want a safe point? A lock-free check, so an idle hart can look without taking the big kernel lock for nothing.
+/// Does the heap want a safe point? A lock-free check, so an idle hart can look without taking a lock for nothing.
 pub fn needs_service() -> bool {
     headroom_wants_service()
         || crate::kmem::cache_wants_flush()
@@ -1471,7 +1471,7 @@ pub fn top_up_headroom() {
 /// The frame allocator and the job ledger exist (`kmem::init`): the heap's first headroom is charged and from here every allocation is a slab
 /// object or a run; the early-boot arena serves no more.
 pub fn init_frames() {
-    crate::bkl::section(|| {
+    crate::irq::off(|| {
         rebalance(true); // (the slabs' first frames are paid for)
         READY.store(true, Ordering::Release);
     });

@@ -13,7 +13,7 @@ use rngcore::pool::{self, Inputs};
 use rngcore::Drbg;
 
 /// The generator, behind a spinlock of its own class (`Entropy`, after `Heap`): taken for a draw and never held across a call out.
-static POOL: klock::Spin<Option<Drbg>, crate::bkl::Machine> =
+static POOL: klock::Spin<Option<Drbg>, crate::lockcheck::Machine> =
     klock::Spin::new(klock::Class::Entropy, 0, None);
 static SEEDED: AtomicBool = AtomicBool::new(false);
 /// Test builds only (`aslr=off` on the kernel line, HD2): every placement the kernel makes at random is first-fit instead, so a test can see

@@ -3,7 +3,7 @@
 //! (OS-ARCHITECTURE.md, 8).
 //!
 //! All scheduler state lives in one `Kernel` value that is only touched with
-//! interrupts disabled (`irq::off`; `bkl::section` adds the object lock for the few that read user state). The core decides
+//! interrupts disabled (`irq::off`). The core decides
 //! which thread *should* run; [`reschedule`] compares that with the thread that *is*
 //! running and switches stacks if they differ. A switch can happen
 //!   * voluntarily (block, sleep, yield, exit, or waking something better), from
@@ -48,15 +48,15 @@ type KSched = Sched2<Class, KRqs>;
 /// no lock, written under a lock per shard of class `TT` by the code that inserts a thread (`register_kthread_inner`, `init`, `join_scheduler`) or removes one
 /// (`reap_thread`). `Sched2` takes at most two `RQ` locks, in ascending hart order, and never a table lock: a switch, a wake and a lookup take none.
 struct KRqs {
-    rq: Vec<klock::Spin<HartRq<Class>, crate::bkl::Machine>>,
+    rq: Vec<klock::Spin<HartRq<Class>, crate::lockcheck::Machine>>,
     tab: &'static ThreadTable,
 }
 
 /// The kernel's thread table (class `TT`, one instance per shard).
-type ThreadTable = Table<ThreadRec, crate::bkl::Machine, KernelRetire>;
+type ThreadTable = Table<ThreadRec, crate::lockcheck::Machine, KernelRetire>;
 
 impl Rqs<Class> for KRqs {
-    type Guard<'a> = klock::Guard<'a, HartRq<Class>, crate::bkl::Machine>;
+    type Guard<'a> = klock::Guard<'a, HartRq<Class>, crate::lockcheck::Machine>;
     fn len(&self) -> usize {
         self.rq.len()
     }
@@ -133,7 +133,7 @@ fn word(stack: &[u64], i: usize) -> u64 {
 
 /// What a user thread's return to user mode needs, kept in the thread's own record so that the common return reads it with no big lock (L19):
 /// the process, its address-space tag and token, and its address-space cell (as an address: it lives as long as the process, which is torn down
-/// only when its last thread has gone). Set under the big lock whenever the full path installs the thread's space.
+/// only when its last thread has gone). Set whenever the full path installs the thread's space.
 #[derive(Clone, Copy)]
 pub struct UserBinding {
     pub pid: u64,
@@ -180,7 +180,7 @@ pub struct ThreadRec {
     /// after the thread can make no call.
     obs_rec: AtomicU32,
     /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
-    /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::with_state`),
+    /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
     dying: [AtomicU32; 3],
     /// The thread is inside `user::wake::pay_dying` (its cleanups run with no lock: one that pays again is a no-op, and the outer loop pays what it left).
@@ -205,7 +205,8 @@ pub struct ThreadRec {
 }
 
 /// A thread's slot in the donation graph.
-type PiSlot = kcore::donate::Slot<klock::Spin<kcore::donate::DonateNode, crate::bkl::Machine>>;
+type PiSlot =
+    kcore::donate::Slot<klock::Spin<kcore::donate::DonateNode, crate::lockcheck::Machine>>;
 
 /// A slot for a thread at base priority `base` whose id is `tid`, made **in place** on the heap, a part at a time (the slot is 416 bytes: built whole by value it
 /// would be on the stack three times over, and a thread record is made on the spawn paths, KT13).
@@ -699,7 +700,7 @@ pub fn user_binding() -> Option<UserBinding> {
 /// The job accounting table.
 #[allow(clippy::expect_used)] // INVARIANT: set by `init` before any user thread exists
 pub fn job_sched() -> &'static kcore::jobsched::JobSchedTable {
-    // SAFETY: written once, by `init` (never again), so after that only shared references exist. The write is not before the other harts start: the other harts are already online and parked, but none of them calls `sched()` or `job_sched()` before it observes `SCHEDULER_READY` (stored with Release after both writes) or has entered the scheduler itself (`in_sched`): a parked hart's timer takes the light path, its IPI work uses only the lock, and every scheduler branch of the trap handler is gated on `scheduler_ready()`; no reader can see it
+    // SAFETY: written once, by `init` (never again), so after that only shared references exist. The write is not before the other harts start: the other harts are already online and parked, but none of them calls `sched()` or `job_sched()` before it observes `SCHEDULER_READY` (stored with Release after both writes) or has entered the scheduler itself (`in_sched`): a parked hart's timer takes the light path, its IPI handler touches no scheduler state, and every scheduler branch of the trap handler is gated on `scheduler_ready()`; no reader can see it
     // half-written (T242).
     unsafe {
         (*core::ptr::addr_of!(JOB_SCHED))
@@ -733,7 +734,7 @@ pub fn charge_running() {
     irq::restore(was);
 }
 
-/// The user thread `tid` belongs to job `job` from now on: its CPU time is charged there (needs interrupts off and the big lock, like the rest).
+/// The user thread `tid` belongs to job `job` from now on: its CPU time is charged there (needs interrupts off, like the rest).
 pub fn set_job(tid: Tid, job: u32) {
     let _ = sched().set_job(tid, job);
 }
@@ -761,7 +762,7 @@ pub fn cpu_source() -> &'static dyn kcore::cpuclock::CpuSource {
 #[allow(clippy::expect_used)] // INVARIANT: SCHED is set by `init` before any other hart starts or any scheduler call is made
 fn sched() -> &'static KSched {
     // SAFETY: written once, by `init` (called once, from `kmain`), and never again; after that it is only read through a shared reference (`KSched` is internally locked). The
-    // write is not before the other harts start: the other harts are already online and parked, but none of them calls `sched()` or `job_sched()` before it observes `SCHEDULER_READY` (stored with Release after both writes) or has entered the scheduler itself (`in_sched`): a parked hart's timer takes the light path, its IPI work uses only the lock, and every scheduler branch of the trap handler is gated on `scheduler_ready()` (T242).
+    // write is not before the other harts start: the other harts are already online and parked, but none of them calls `sched()` or `job_sched()` before it observes `SCHEDULER_READY` (stored with Release after both writes) or has entered the scheduler itself (`in_sched`): a parked hart's timer takes the light path, its IPI handler touches no scheduler state, and every scheduler branch of the trap handler is gated on `scheduler_ready()` (T242).
     unsafe {
         (*core::ptr::addr_of!(SCHED))
             .as_ref()
@@ -926,7 +927,7 @@ pub fn joined() -> usize {
 /// and it never returns.
 #[allow(clippy::unreachable)] // INVARIANT: a secondary hart that cannot join the scheduler cannot run; the loop never returns
 pub fn join_scheduler() -> ! {
-    crate::bkl::section(|| {
+    irq::off(|| {
         let h = hart();
         // the hart's boot context becomes its idle thread (the scheduler made the id and its cell when it was built)
         let tid = sched().idle(h);
@@ -1027,7 +1028,7 @@ fn idle_main(_: usize) {
         // (ODV1: a wake this hart owes a deferred-work worker, made where no lock is held: idle entry is one of the points, and before the looks below, so the worker it wakes is seen)
         crate::deferred::kick_owed();
         // (a switch that a tick or a reschedule IPI over this thread found owed and left to this loop, `idle_interrupted`: made here, with no lock;
-        // the interrupt's handler made it itself before, under the big lock, OD322)
+        // the interrupt's handler makes it itself, OD322)
         if sched().current_on(hart()) != running_here() {
             irq::restore(was);
             irq::off(reschedule);
@@ -1169,12 +1170,15 @@ fn idle_main(_: usize) {
             }
         }
         crate::stalldiag::before_halt(hart(), idle_from, ev);
+        // (the latency trace: the span ends before the halt, which an interrupt ends at once, and another begins after it)
+        crate::latency::interrupts_on();
         if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
             me.idle_suspend.fetch_add(1, Ordering::Relaxed);
         } else {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
             crate::arch::cpu_idle();
         }
+        crate::latency::switch_in();
         crate::stalldiag::after_halt(hart(), now_ns(), || sched().idle_has_work(hart()));
         me.idle_ns
             .fetch_add(now_ns().saturating_sub(idle_from), Ordering::Relaxed);
@@ -1345,7 +1349,7 @@ pub fn hart_state_of(v: u64) -> Option<u64> {
 extern "C" fn thread_bootstrap(entry: usize, arg: usize, path: usize) -> ! {
     // (LA1: the thread's id in the lock census, before anything takes a lock: it was carried here in a saved register of its first context)
     let _ = crate::census::enter(path as u16);
-    // A new thread starts inside a context switch, with interrupts off and the object lock released by the thread that switched here (G4); its first
+    // A new thread starts inside a context switch, with interrupts off and no lock held by the thread that switched here (G4); its first
     // run takes no object lock (OSP7): the switch's finish and the reap of the thread before it take the scheduler's and the thread table's own locks.
     crate::latency::switch_in();
     switch_done();
@@ -1443,7 +1447,7 @@ pub fn spawn_free_clocked(
 }
 
 /// (self-test) Create a thread that runs only on hart `hart`.
-#[cfg(not(feature = "release"))]
+#[cfg(any(not(feature = "release"), feature = "release-suite"))]
 pub fn spawn_on(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, hart: usize) -> Tid {
     spawn_with_affinity(name, prio, entry, arg, false, Some(hart))
 }
@@ -1770,7 +1774,7 @@ fn finish_switch() {
 }
 
 /// The switch on this hart is complete: the thread it left is available to every hart, and the pokes that owes are sent. Needs no
-/// lock but the scheduler's own (interrupts off), so the resumed thread runs it before it waits for the big kernel lock.
+/// lock but the scheduler's own (interrupts off), so the resumed thread runs it before anything else.
 fn switch_done() {
     let h = hart();
     // (LA1: the switch's own take of the thread table, `home_of`, is the switch's, not the resumed thread's call's)
@@ -1793,7 +1797,7 @@ fn switch_done() {
 
 /// The thread this hart replaced, if it has exited and nobody will join it, is dead now: its context is saved, so its stack is in
 /// nobody's use (SCHED-SMP-SPEC 3.6: `Dead`, then reap by the hart; the reaper thread this replaced needed a wake and a switch for
-/// every thread that ended). Called after the switch, with the object lock held or not (the depth the thread had is taken again first, and may be 0); the thread table is
+/// every thread that ended). Called after the switch, the thread table is
 /// locked inside, and what the reap frees is dropped after it is let go.
 #[inline(never)]
 fn reap_prev() {
@@ -1807,7 +1811,7 @@ fn reap_prev() {
     }
 }
 
-/// Free `tid` if it is an exited detached thread (a joined one is freed by its joiner). The caller has completed the switch away from it; the object lock is
+/// Free `tid` if it is an exited detached thread (a joined one is freed by its joiner). The caller has completed the switch away from it; no lock is
 /// held or not. **The look is lock-free** (TTB1: an epoch read of the record, the scheduler's state): every switch asks it of the thread it replaced, and only a
 /// dead detached thread goes on to take its shard's lock (`reap_thread`).
 #[inline(never)]
@@ -1869,9 +1873,9 @@ fn drop_reaped(tid: Tid, rec: &ThreadRec, stack: Option<crate::kstack::KStack>) 
 
 /// A wake (or a priority change, or a new thread) may have designated another thread for this hart: send the pokes it owes, and if
 /// the designation is no longer the thread that is running, remember it (`need_resched`). **A wake never switches** (SCHED-SMP-SPEC
-/// X7): the switch happens at the next defined point, `preempt_point`: the end of the outermost critical section (`bkl::section`),
-/// the return to user mode, or the thread's own block, yield or exit. Interrupts are off. The wakes a section owes (an observer's) are made
-/// with the object lock **not** held (`bkl::unlock`, WOB2; K4, `debug_assert_no_object_lock` in `wake`, `wake_counted`, `wake_many`, `wake_many_sync`); the futex's quiet path (L14) wakes under a bucket lock only, and the other callers (priority changes, a PI hand-off) are not held to it.
+/// X7): the switch happens at the next defined point, `preempt_point`: the end of the outermost critical section (`irq::off`),
+/// the return to user mode, or the thread's own block, yield or exit. Interrupts are off. The wakes a section owes (an observer's) are made after its locks
+/// are let go (WOB2, K4); the futex's quiet path (L14) wakes under a bucket lock only.
 fn note_resched() {
     let h = hart();
     let switch = sched().resched_pending(h);
@@ -1889,10 +1893,8 @@ pub fn need_resched_pending() -> bool {
     crate::percpu::this().need_resched.load(Ordering::Relaxed)
 }
 
-/// A defined point at which a thread may be replaced (X7): switch if a wake asked for it. Cheap when nothing did. Interrupts off. The object lock is held or
-/// not: `bkl::section` calls it after the outermost section let the lock go (and after the section's wakes were delivered, `bkl::unlock`), `irq::off` holds none,
-/// and `irq::window` and the trap exits call it with none (OSP7); the switch (`reschedule`) delivers any wakes still owed (`bkl::flush_wakes`) and
-/// lets the lock go completely for the switch itself.
+/// A defined point at which a thread may be replaced (X7): switch if a wake asked for it. Cheap when nothing did. Interrupts off. No lock is held: `irq::off`
+/// calls it at the end of the outermost critical section, and `irq::window` and the trap exits call it too.
 #[inline]
 pub fn preempt_point() {
     // (OMM4: never inside a reclaim drop's stretch with no switch point; read with interrupts off, the hart's own flag)
@@ -1965,16 +1967,10 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
 /// Interrupts must be off.
 #[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the thread table holds (every scheduler thread has a record: the same insert)
 fn reschedule() {
-    crate::bkl::switch_point("schedule");
+    crate::lockcheck::switch_point("schedule");
     debug_assert!(
         !crate::percpu::this().stopping.load(Ordering::Relaxed),
         "a switch while this hart holds the others stopped"
-    );
-    // (the work of no thread, `bkl::in_trap_uncharged`, never switches: its depth would follow the hart to the next thread)
-    debug_assert_eq!(
-        crate::percpu::this().uncharged.load(Ordering::Relaxed),
-        0,
-        "a switch inside work of no thread"
     );
     // (a class-N scope, `heap::nofail`, never switches: its count is the hart's, and would follow it to the next thread, smoke 4)
     debug_assert_eq!(
@@ -1983,9 +1979,6 @@ fn reschedule() {
         "a switch inside a `nofail` scope"
     );
     crate::chaos::point(crate::chaos::Point::Schedule);
-    // (WOB2: wakes the section that brought this thread here still owes are made before it goes: the threads they name run before this one sleeps, and no wake is
-    // made inside the switch below)
-    crate::bkl::flush_wakes();
     crate::percpu::this()
         .need_resched
         .store(false, Ordering::Relaxed);
@@ -2005,13 +1998,9 @@ fn reschedule() {
     // and reads the process's marks after that; a kick that is over-sent is harmless, and none is lost)
     kcore::attention::leave(&crate::percpu::this().cur_pid);
     crate::latency::switch_out();
-    // The lock does not follow the thread (SCHED-SMP-SPEC G4): this thread's depth stays on its stack, the lock is released here, and
-    // the thread takes it back when it resumes. The thread it leaves is in transit (`Sched2::displaced`: any state) until the
-    // incoming thread's `switch_done`, so no other hart can wake-and-run it, pull it or reap it before its context is saved.
-    let depth = crate::bkl::release_all_quiet();
-    // (SFU2: the call this thread serves goes with it, as its lock depth does; the section of it that ended in the release just above is booked to it)
-    let call = crate::latency::park_call();
-    // (AC6: the window counts of this thread's call stay with the thread, on its stack, as its lock depth does; the hart starts the next thread at 0)
+    // The thread it leaves is in transit (`Sched2::displaced`: any state) until the incoming thread's `switch_done`, so no other hart can wake-and-run it, pull
+    // it or reap it before its context is saved.
+    // (AC6: the window counts of this thread's call stay with the thread, on its stack; the hart starts the next thread at 0)
     let windows = {
         let me = crate::percpu::this();
         (
@@ -2021,19 +2010,18 @@ fn reschedule() {
     };
     // (T335 slice E: what the thread owes before it runs on, its copies to sync, goes with it too; moved, nothing allocated)
     let owed = crate::percpu::owed(|_, o| core::mem::take(o));
-    // (LA1: the thread's lock-census path tag goes with it, on its own stack, as its lock depth does)
+    // (LA1: the thread's lock-census path tag goes with it, on its own stack)
     let path = crate::census::path_now();
     // SAFETY: `old` and `new` point into boxed contexts that stay alive and in
     // place (threads are only reaped once exited and switched away from); the
     // switch saves this thread's state and resumes the other's, as `context_switch`
-    // documents. Interrupts are off, the big kernel lock was released just above, and no
+    // documents. Interrupts are off, no lock is held (`switch_point` above checks it in debug builds), and no
     // reference to KERNEL is live.
     unsafe { crate::arch::switch(old, new) };
     // (LA1: the thread's path tag came back with it, onto whichever hart it runs on now, before anything takes a lock)
     crate::census::set_path(path);
     // (resumed: on whichever hart now runs this thread, the switch that brought it here has finished saving the one before)
     switch_done();
-    crate::latency::resume_call(call);
     {
         let me = crate::percpu::this();
         me.call_windows.store(windows.0, Ordering::Relaxed);
@@ -2043,12 +2031,11 @@ fn reschedule() {
             *o = owed;
         });
     }
-    crate::bkl::reacquire(depth);
     reap_prev();
     crate::latency::switch_in();
 }
 
-/// Switch threads if the scheduler core has designated another one for this hart (the object lock held or not: a trap's tail holds none, OSP7).
+/// Switch threads if the scheduler core has designated another one for this hart (no lock held, OSP7).
 pub fn switch_if_designated() {
     reschedule();
 }
@@ -2080,8 +2067,7 @@ fn send_pokes(me: usize) {
 }
 
 /// The reschedule IPI (or any other reason to look again): this hart makes its own designation
-/// right, then switches if needed. Interrupts off; the object lock is held or not, as for `preempt_point` (`reschedule` owes the wakes of a held section and
-/// lets the lock go for the switch).
+/// right, then switches if needed. Interrupts off and no lock held.
 pub fn reschedule_this_hart() {
     let h = hart();
     sched().reschedule_on(h);
@@ -2090,7 +2076,7 @@ pub fn reschedule_this_hart() {
 
 /// The reschedule IPI's scheduler work **without the big kernel lock** (SCHED-SMP-SPEC task 12): the hart makes its own
 /// designation right under the scheduler lock and sends the pokes that owes. Returns whether it must now switch threads
-/// (the caller then takes the big lock and calls `reschedule`); most of the time it need not.
+/// (the caller then calls `reschedule`); most of the time it need not.
 pub fn reschedule_fast() -> bool {
     let h = hart();
     let switch = {
@@ -2115,7 +2101,7 @@ pub fn idle_interrupted() -> bool {
     sched().idle(hart()) == running_here()
 }
 
-/// Print what the scheduler knows (for `debug_stat` 132: `user::trap::debug_stat_call`, which also prints the user state its call holds).
+/// Print what the scheduler knows (for `debug_stat` 132: `user::trap::debug_stat_call`, which prints the user state too).
 /// Interrupts off (`sched()` requires it).
 #[cfg(debug_assertions)]
 pub(crate) fn dump_sched() {
@@ -2389,7 +2375,7 @@ pub fn program_timer() -> Option<u64> {
 
 /// The timer interrupt's scheduler work **without the big kernel lock** (SCHED-SMP-SPEC task 12, 13): read the clock, expire the due
 /// timers, account the running thread's slice, make the designation right, arm the next event. Returns whether the hart must now switch
-/// threads (a rotation, a timer wake that outranks the running thread, a mark served): the caller then takes the big lock and calls
+/// threads (a rotation, a timer wake that outranks the running thread, a mark served): the caller then calls
 /// `reschedule`. An interrupt that changes nothing needs no lock but the scheduler's own.
 pub fn timer_interrupt() -> bool {
     let h = hart();
@@ -2397,7 +2383,7 @@ pub fn timer_interrupt() -> bool {
     #[cfg(debug_assertions)]
     starvation_watchdog(h, now);
     // (OF1) expire the kernel timer objects due on this hart first: their waiters are woken before the designation below is made. One look at the hint, and
-    // the object lock only when something is due.
+    // more only when something is due.
     if crate::user::timers::due(h, now) {
         crate::user::timers::tick(h, now);
     }
@@ -2406,7 +2392,7 @@ pub fn timer_interrupt() -> bool {
     crate::deferred::kick_owed();
     let _ = crate::deferred::tick();
     // (OF2) a CPU clock at its alarm: `cpu_poll` charges the running thread up to now, and if that, or a switch since the last interrupt, found a thread's or a process's
-    // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one take of its
+    // clock at its alarm, the CPU timers are expired the same way (in one batch). A thread with no CPU timer costs this one take of its
     // own hart's queue lock and a flag test.
     let hits = sched().cpu_poll(h);
     if hits.any() {
@@ -2483,7 +2469,7 @@ pub fn yield_now() {
 }
 
 /// `yield_now` for a trap from user mode without the big lock (L12b/L12c): the scheduler's own locks make the designation; the
-/// big lock is needed only to switch. Returns whether the hart must now switch (the caller then takes the lock and calls
+/// big lock is needed only to switch. Returns whether the hart must now switch (the caller then calls
 /// `switch_if_designated`). Interrupts off.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn yield_fast() -> bool {
@@ -2532,23 +2518,10 @@ pub fn block() -> bool {
     })
 }
 
-/// No thread is woken while the object lock is held (W-SPEC amendment of 2026-12-04, item 5; K4): the ids a section collects are woken after it is let go
-/// (`bkl::unlock`), and a caller that holds the lock lets it go first (`user::wake_ids`). Debug builds check it at every wake of a thread by id (`wake`,
-/// `wake_counted`, `wake_many`, `wake_many_sync`); interrupts are off. (`wake_many_quiet` is the futex family's, made under a bucket lock and, for a PI futex's
-/// hand-off, inside the section that translated the word: not an observer's wake, and not checked.)
-#[inline(always)]
-fn debug_assert_no_object_lock() {
-    debug_assert!(
-        !crate::bkl::holds(),
-        "a thread was woken with the object lock held (K4)"
-    );
-}
-
 /// Wake a thread: a blocked one runs again; one that has prepared to wait will not block; otherwise nothing happens
 /// (a wake is never remembered).
 pub fn wake(tid: Tid) {
     irq::off(|| {
-        debug_assert_no_object_lock();
         let _ = sched().wake_on(hart(), tid);
         note_resched();
     });
@@ -2558,7 +2531,6 @@ pub fn wake(tid: Tid) {
 /// (`wake_before_block_is_not_lost`: a waker that repeats only the wakes that found nobody waiting).
 pub fn wake_counted(tid: Tid) -> bool {
     irq::off(|| {
-        debug_assert_no_object_lock();
         let counted = sched().wake_counted_on(hart(), tid) == Ok(true);
         note_resched();
         counted
@@ -2632,7 +2604,7 @@ impl KGraph {
 }
 
 impl kcore::donate::Graph for KGraph {
-    type M = klock::Spin<kcore::donate::DonateNode, crate::bkl::Machine>;
+    type M = klock::Spin<kcore::donate::DonateNode, crate::lockcheck::Machine>;
     fn slot(&self, tid: Tid) -> Option<&PiSlot> {
         tab().get(tid, &self.pin).map(|r| &*r.pi)
     }
@@ -2670,7 +2642,7 @@ pub fn waiter_priority(tid: Tid) -> Prio {
 }
 
 /// Run `f` on the donation graph; `f` hands each priority change it makes to the sink, which applies it to the run queues once the changed thread's lock is let
-/// go. Interrupts must be off, and the big lock need not be held (the PI futex calls this with a futex bucket's lock held: `FUTEX` is before `PI`). Nothing is
+/// go. Interrupts must be off, and no other lock is needed (the PI futex calls this with a futex bucket's lock held: `FUTEX` is before `PI`). Nothing is
 /// collected and nothing allocated.
 pub fn pi_op<R>(f: impl FnOnce(&KGraph, &mut dyn FnMut(kcore::donate::Change)) -> R) -> R {
     let g = KGraph::new();
@@ -2924,14 +2896,6 @@ pub fn join(tid: Tid) -> bool {
     }
 }
 
-/// Sleep until `ready()` holds or `deadline` (absolute nanoseconds on `now_ns`'s clock), **not queued anywhere**: only
-/// `wake_blocked(tid)` or the deadline ends the sleep early (slice W step 2: futex sleepers and
-/// other waiters that are woken by id). `ready` runs with interrupts off with the big lock held, so
-/// checking and sleeping are one step against any waker. Returns whether `ready()` held.
-pub fn wait_deadline_private(ready: impl FnMut() -> bool, deadline: u64) -> bool {
-    wait_deadline_registered_held(ready, || Registered::Yes, deadline)
-}
-
 /// What a `wait_deadline_registered` registration did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Registered {
@@ -2971,83 +2935,12 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
     }
 }
 
-/// The wait of a caller that holds `OBJ0` (ORG4: the calls that run with none wait with [`wait_prepared`], the one prepare-first sleep): `wait_deadline_private`,
-/// calling `register` (in the same interrupts-off region, with the lock held)
-/// just before each sleep, after `ready` was false and the thread prepared to block (PK1): the waiter's registration as an observer of the object, so that the
-/// mutation that makes its condition true wakes exactly it, in its own section. The caller removes the registration after the wait returns.
-/// `register` says what it did ([`Registered`]): a registration that could not be made for want of memory (a `channel_call`'s map entry) is not waited for:
-/// the thread sleeps for a millisecond at most and looks again, as a poll; one that found the predicate already true is not slept on at all.
-#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
-pub fn wait_deadline_registered_held(
-    mut ready: impl FnMut() -> bool,
-    mut register: impl FnMut() -> Registered,
-    deadline: u64,
-) -> bool {
-    let mut slept = false;
-    let mut met_run = 0u32;
-    loop {
-        let result = crate::bkl::ensure(|| {
-            // (MM8) the translations a copy made stale are dropped before it sleeps (one load when nothing is pending). **Before the look at
-            // `ready`**: the sync's points let go of the big lock between its sections (ASF1, OD290), and what the look found must still hold when the
-            // thread registers and sleeps. (No stop for a suspended thread here: only kernel threads wait this way, and a user thread stops at
-            // `wait_prepared`'s head.)
-            crate::user::cow_sync();
-            // (**prepared before the look**, the order of SCHED-SMP-SPEC 3.7: the big lock does not hold off a waker that takes none (`thread_resume`'s hot path, a
-            // `thread_interrupt`, a kill's kick), and a wake is never remembered: one that comes between the look and the preparation finds the thread running and
-            // unprepared, and is lost. Smoke 4: the first park of a thread made suspended, resumed by its creator on another hart in that window, slept for good,
-            // with its whole chain of joiners behind it)
-            let _ = sched().prepare_block_on(hart());
-            if ready() {
-                let _ = sched().cancel_block_on(hart()); // (a wake that came after the look is spent: nothing stays prepared)
-                return Some(true);
-            }
-            if now_ns() >= deadline {
-                let _ = sched().cancel_block_on(hart());
-                return Some(false);
-            }
-            let mut registered = register();
-            if registered == Registered::Met {
-                WAIT_MET.fetch_add(1, Ordering::Relaxed);
-                met_run = met_run.saturating_add(1);
-                if met_run < MET_RUN {
-                    // (the predicate became true between the look and the registration, which saw it under the list's lock: look again, no sleep)
-                    let _ = sched().cancel_block_on(hart());
-                    return None;
-                }
-                // (a run of them: true at each registration and false at each look. Back off to a poll of a millisecond, as a registration that could
-                // not be made does)
-                WAIT_MET_POLLS.fetch_add(1, Ordering::Relaxed);
-                met_run = 0;
-                registered = Registered::Poll;
-            } else {
-                met_run = 0;
-            }
-            count_sleep(&mut slept);
-            let until = if registered == Registered::Yes {
-                deadline
-            } else {
-                deadline.min(now_ns().saturating_add(MS))
-            };
-            if sched()
-                .sleep_until_on(hart(), until)
-                .expect("running thread")
-            {
-                reschedule();
-            }
-            None
-        });
-        if let Some(r) = result {
-            return r;
-        }
-    }
-}
-
 /// The plan's one **prepare-first** sleep (ODV1, SCHED-SMP-SPEC 3.7), for a waiter whose condition and waker take **no object lock** (the deferred-work workers' idle
 /// sleep and a caller's wait for their completions; lock-free waiters of later items use it too): the thread prepares to block, **then** looks at `ready`, then
 /// registers (`register`, as `wait_deadline_registered`'s: `Met` looks again, `Poll` sleeps a millisecond at most), then sleeps until woken or `deadline`. A wake that
 /// dequeues the thread after the look finds it prepared and is not lost. A thread that leaves cancels the preparation.
 ///
-/// `ready` and `register` run with interrupts off and **no lock held by this function** (not the object lock: the point of it). A user thread first syncs what it owes
+/// `ready` and `register` run with interrupts off and **no lock held by this function**. A user thread first syncs what it owes
 /// (the copies' translations: `cow_sync`; and a `thread_suspend`: `suspend_blocks`, where it **stops and sleeps until resumed**, OLF4; with interrupts on,
 /// before it prepares: they can block it); a kernel thread has none to sync. Returns whether `ready` held.
 pub fn wait_prepared(
@@ -3175,7 +3068,6 @@ fn wait_at(
 /// re-check).
 pub fn wake_many(tids: &[Tid]) {
     irq::off(|| {
-        debug_assert_no_object_lock();
         for &tid in tids {
             if sched().state(tid) == Some(State::Blocked) {
                 WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -3201,10 +3093,9 @@ pub fn wake_many_quiet(tids: &[Tid]) {
 
 /// `wake_many` by a thread that is about to block (a `channel_call` that queued its request, L24): each woken thread is placed on this hart with no IPI
 /// and runs here when the caller blocks. The section that queued the request set the hart's `wake_sync` flag, and the delivery that follows the section
-/// (`user::deliver_wakes`, after the object lock is let go, WOB2) calls this instead of `wake_many`; like it, it is made with the object lock **not** held (K4).
+/// (`user::call::wake_answer`, WOB2) calls this instead of `wake_many`; like it, it is made with no lock held (K4).
 pub fn wake_many_sync(tids: &[Tid]) {
     irq::off(|| {
-        debug_assert_no_object_lock();
         for &tid in tids {
             if sched().state(tid) == Some(State::Blocked) {
                 WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -3238,9 +3129,9 @@ fn count_sleep(slept: &mut bool) {
 }
 
 /// `debug_stat` 337 to 339 and 341 (OSP4 part 3): the lock-free returns that loaded a thread's FP or vector copy, the returns from a lock-free path that
-/// took the big lock for that state, the hot calls that fell back to the full path, and those that ended on the full return; 342 (OSP5): the chunks of
+/// went the slow way for that state, the hot calls that fell back to the full path, and those that ended on the full return; 342 (OSP5): the chunks of
 /// the object slot table made since boot (each one take of `SLOTGROW`); 343 and 344 (OSP7): the trap entries whose FP or vector state could not be saved with
-/// no lock (`fp::entry_save`), and the returns to user mode that took the object lock (`user::activate_current`'s slow way); 356 (MLK follow-up): the calls the
+/// no lock (`fp::entry_save`), and the returns to user mode that went `user::activate_current`'s slow way; 356 (MLK follow-up): the calls the
 /// full path made again after a hot call slept and fell back.
 #[inline(never)]
 fn lock_path_stat(which: u64) -> u64 {
@@ -3269,8 +3160,8 @@ pub fn wake_stat(which: u64) -> u64 {
         // 335 and 336: the registrations of waits that found the predicate already true, and the runs of them that fell back to a poll (OSP4)
         335 => WAIT_MET.load(Relaxed),
         336 => WAIT_MET_POLLS.load(Relaxed),
-        // 337 to 339 and 341: what sends a quiet path to the big lock (OSP4 part 3; a frame of its own, KT13); 342: the slot table's chunks (OSP5)
-        // 343 and 344: the trap entries and the returns that took the object lock; 345: the calls' notifies that took none; 346: the timers the tick
+        // 337 to 339 and 341: what sends a quiet path the slow way (OSP4 part 3; a frame of its own, KT13); 342: the slot table's chunks (OSP5)
+        // 343 and 344: the trap entries and the returns that went the slow way; 345: the calls' notifies that needed none; 346: the timers the tick
         // raised with no object lock (OSP7)
         337..=339 | 341..=346 | 356 => lock_path_stat(which),
         // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages
@@ -3290,7 +3181,7 @@ pub fn wake_stat(which: u64) -> u64 {
         131 => crate::user::unknown_calls(),
         // (KT9: 1 when this kernel has the allocation-failure hooks, `debug_stat` 200 to 202)
         203 => u64::from(cfg!(feature = "fault-alloc")),
-        // (132, the T243 report, is answered by `user::trap::debug_stat_call` itself: it prints the user state its closure holds)
+        // (132, the T243 report, is answered by `user::trap::debug_stat_call` itself: it prints the user state too)
         // (T213 M2: sums over every hart of the counters a benchmark reads before and after: 209 reschedule IPIs received, 210 retentive suspends,
         // 211 `wfi` idles, 212 nanoseconds idle; 213 the idle policy a boot argument asked for: 0 normal, 1 `idle=nosuspend`, 2 `idle=spin`)
         209..=215 => idle_stat(which),
@@ -3307,7 +3198,7 @@ pub fn wake_stat(which: u64) -> u64 {
         // 8: the longest interrupts-off span seen (cycles; 0 unless built with `latency-trace`)
         8 => crate::latency::irq_off_max().0,
         7 => u64::from(crate::dtb::boot_arg_present("bench=full")),
-        // 14: the longest big-lock hold so far (in the units of 8), and the trace starts again from zero (the log says both figures) (T207 PR 4: a test measures what it does alone; 0 unless built with `latency-trace`)
+        // 14: the longest interrupts-off span since the last reading (in the units of 8), and the trace starts again from zero (the log says where the span ended) (T207 PR 4: a test measures what it does; 0 unless built with `latency-trace`)
         14 => crate::latency::take_window(),
         // 9: 1 if the kernel command line has `net=lossy` (the harness runs the guest behind the lossy relay, S9-SPEC Q30)
         9 => u64::from(crate::dtb::boot_arg_present("net=lossy")),
@@ -3374,10 +3265,6 @@ pub fn wake_stat(which: u64) -> u64 {
         106 => crate::arch::sbi::ipi_calls() as u64,
         // 10 to 12: scheduler statistics (pulls, settles, marks)
         10..=12 => sched_stat(which),
-        // 16 + h: how often hart h took the big kernel lock from free
-        16..=23 => crate::percpu::hart((which - 16) as usize)
-            .bkl_takes
-            .load(Relaxed),
         _ => 0,
     }
 }

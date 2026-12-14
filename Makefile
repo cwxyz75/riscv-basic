@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -107,11 +107,8 @@ OS_NOKILL_ELF  := target/os-fault-killipi/$(KERNEL_TARGET)/debug/kernel
 OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
 OS_NOCBZE_ELF := target/os-fault-cbze/$(KERNEL_TARGET)/debug/kernel
 OS_NOTHREADEND_ELF := target/os-fault-thread-end/$(KERNEL_TARGET)/debug/kernel
-OS_NOREGSECTION_ELF := target/os-fault-registry-section/$(KERNEL_TARGET)/debug/kernel
-OS_OMM3LOCKED_ELF := target/os-fault-omm3-resolve-locked/$(KERNEL_TARGET)/debug/kernel
 OS_OMM4NOHELP_ELF := target/os-fault-omm4-no-help/$(KERNEL_TARGET)/debug/kernel
 OS_OMM4POINT_ELF := target/os-fault-omm4-point-in-drop/$(KERNEL_TARGET)/debug/kernel
-OS_NOREGWAIT_ELF := target/os-fault-registry-wait-section/$(KERNEL_TARGET)/debug/kernel
 OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
 OS_LATESTART_ELF := target/os-fault-start-after-wake/$(KERNEL_TARGET)/debug/kernel
 OS_NODRAIN_ELF := target/os-fault-backstop-no-drain/$(KERNEL_TARGET)/debug/kernel
@@ -689,7 +686,7 @@ os-ktest-4-swap: kernel-main
 	OS_KPART=swap OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_ELF)
 
 # The kernel-only boot at 4 GiB of RAM (T207 PR 4, B1): the Kernel tests at four harts on a kernel built with `latency-trace`; the first test commits a
-# 2 GiB VMO whole, unmaps, decommits and kills its last holder, and fails when the longest big-lock hold (debug_stat 14) is over B1's smoke bound (20 ms). The test covers the holds of the calls; the teardown chunks and the drain run under the memory locks without it.
+# 2 GiB VMO whole, unmaps, decommits and kills its last holder, and fails when an interrupts-off span (debug_stat 14) is over B1's smoke bound (20 ms): a call whose chunks no longer have a window between them.
 OS_KBIG_ELF := target/os-kbig/$(KERNEL_TARGET)/debug/kernel
 os-ktest-big: os-user
 	cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig
@@ -740,6 +737,13 @@ OS_WINDOW_ELF := target/os-fault-window/$(KERNEL_TARGET)/debug/kernel
 os-ktest-window-neg: os-user
 	cd kernel && cargo build --features fault-window-irq-on --target-dir ../target/os-fault-window
 	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py --expect-panic "read with interrupts on" $(OS_WINDOW_ELF)
+
+# The negative control of `the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program` (ODL1's red smoke): a kernel whose boot loader builds with
+# interrupts on while that test audits must fail it. At one hart: at more, an idle hart's own audit panics first, inside `run_all`, which reports its tests only at its end. A targeted boot, run by hand: in neither smoke nor soak (only the owner adds it to a tier).
+OS_LOADER_IRQ_ELF := target/os-fault-loader/$(KERNEL_TARGET)/debug/kernel
+os-ktest-loader-neg: os-user
+	cd kernel && cargo build --features fault-loader-irq-on --target-dir ../target/os-fault-loader
+	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_LOADER_IRQ_ELF) the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program
 
 # The exhaustion boot (T255, OD216): a machine of 128 MiB at two harts, the kernel's own tests and then the one suite test that fills the machine's
 # commit (`user_memory_is_refused_before_the_kernel_runs_dry`, shard `x`). A targeted boot, run by hand: it is in neither smoke nor soak (only
@@ -864,15 +868,9 @@ os-boot-test-smp-neg: kernel os-interactive
 	OS_SMP=4 python3 scripts/os_boot_test.py --neg $(OS_NOKILL_ELF) user_threads_run_in_parallel,kill_a_spinner_on_another_hart
 	cd kernel && cargo build --features fault-skip-fp-save --target-dir ../target/os-fault-fpsave
 	OS_SMP=2 python3 scripts/os_boot_test.py --neg $(OS_NOFPSAVE_ELF) user_threads_run_in_parallel,fp_state_is_private_to_each_thread_and_process
-	# ORG5: `leave` without its census path: the ends of the noise's processes are not on `thread_end`, whose takes of `OBJ0` fall below one per ended process
+	# ORG5: `leave` without its census path: the ends of the noise's processes are not entries of `thread_end`, which fall below one per ended process
 	cd kernel && cargo build --features fault-census-no-thread-end --target-dir ../target/os-fault-thread-end
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOTHREADEND_ELF) incidental_work_has_its_own_paths
-	# ORG4: one converted call (`object_signals`) routed back through the object lock's section: the takes of `OBJ0` on it rise above zero
-	cd kernel && cargo build --features fault-registry-section --target-dir ../target/os-fault-registry-section
-	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGSECTION_ELF) registry_calls_take_no_global_lock
-	# OMM3: `process_map`'s pinned resolve run under the object lock again: the takes of `OBJ0` on `PROCESS_MAP` rise above zero
-	cd kernel && cargo build --features fault-omm3-resolve-locked --target-dir ../target/os-fault-omm3-resolve-locked
-	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_OMM3LOCKED_ELF) memory_calls_take_no_obj0
 	# OMM4: a call refused for room does not help the drain: the create right after the close of a 32 MiB VMO at the job's quota answers QUOTA
 	cd kernel && cargo build --features fault-omm4-no-help --target-dir ../target/os-fault-omm4-no-help
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_OMM4NOHELP_ELF) refused_commit_helps_the_drain
@@ -881,9 +879,6 @@ os-boot-test-smp-neg: kernel os-interactive
 	# OMM4 (LA5 O2): a switch point inside a reclaim drop's stretch with interrupts off: the debug kernel panics in the reclaim suite
 	cd kernel && cargo build --features fault-omm4-point-in-drop --target-dir ../target/os-fault-omm4-point-in-drop
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "a switch point inside a reclaim drop's stretch" $(OS_OMM4POINT_ELF)
-	# ORG4 (review): the full path's sleeps (`sleep_on_object`, `port_block`) take the section again: the first waits of the suite's threads then take `OBJ0` on `OBJECT_WAIT` and `PORT_WAIT_MANY`
-	cd kernel && cargo build --features fault-registry-wait-section --target-dir ../target/os-fault-registry-wait-section
-	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOREGWAIT_ELF) registry_calls_take_no_global_lock
 	# OLF1: a thread's start written into its record after the thread is runnable: the kernel stops in the first run of a thread of `a_thread_runs_only_after_its_record_is_complete`
 	cd kernel && cargo build --features fault-start-after-wake --target-dir ../target/os-fault-start-after-wake
 	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "a thread start in the record" $(OS_LATESTART_ELF)
@@ -976,10 +971,10 @@ os-boot-test-lossy: kernel-main
 	done; done
 
 # The latency trace (slice B task 2; soak tier): a kernel built with `latency-trace` runs the suite at four harts and
-# prints the longest interrupts-off span (with its site) and the big-lock holds and waits per syscall; the test
+# prints the longest interrupts-off span (with its site) and the calls with the most time; the test
 # `the_latency_trace_can_see_a_long_section` proves the instrumentation sees a 5 ms section within 20%.
 OS_LATENCY_ELF := target/os-latency/$(KERNEL_TARGET)/debug/kernel
-# (also the benchmarks of SCHED-SMP-SPEC 6.1 that need the trace: `irq_off_max`, `bkl_profile` and the `rt_latency` probe, as `##BENCH`
+# (also the benchmarks of SCHED-SMP-SPEC 6.1 that need the trace: `irq_off_max` and the `rt_latency` probe, as `##BENCH`
 # lines at one and four harts, and the suite's `pair_scaling`, compared with `bench/latency.tsv`; the numbers are the machine's, so the
 # threshold is generous like `os-bench`'s)
 os-latency: kernel-main

@@ -1,17 +1,32 @@
-//! The program loader: `start` and its locked body (S3b).
+//! The program loader: `start` (S3b).
 
+use super::call::{call_end, CallCx};
 use super::*;
 
 /// Load `image` into a new process and start it with start argument `arg`. Returns the
-/// process id and the id of its thread.
-/// Build a process from `image` and start its first thread. The whole construction runs under the
-/// big kernel lock (it touches the frame database, the VMO store and the process table).
+/// process id and the id of its thread. It takes the locks of what it touches, each where it touches it: the memory locks, the objects and the kernel's
+/// table through a call with no process (`CallCx::kernel`), the process's `PROC` over its first thread's registration. A kernel thread's work at boot (and
+/// the self-tests'), never a user thread's. The whole of it runs with interrupts off, as a user's call does (the lookups pin an epoch, and the frame
+/// ledger's audit must not see the process half built).
 pub fn start(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadError> {
-    crate::bkl::section(|| start_locked(image, arg))
+    let mut cx = CallCx::kernel().map_err(|_| LoadError::NoMemory)?;
+    // Interrupts off for the whole construction (MLK1, K5): until the process is in the table its page tables are in no term of the frame ledger, and the
+    // ledger's audit stops a hart at the first instant its interrupts are on.
+    #[cfg(not(feature = "fault-loader-irq-on"))]
+    let started = crate::irq::off(|| build_and_start(&mut cx, image, arg));
+    // (the negative control, `make os-ktest-loader-neg`: interrupts on while the test audits, as before the fix)
+    #[cfg(feature = "fault-loader-irq-on")]
+    let started = if crate::user_tests::AUDITING.load(core::sync::atomic::Ordering::Acquire) {
+        build_and_start(&mut cx, image, arg)
+    } else {
+        crate::irq::off(|| build_and_start(&mut cx, image, arg))
+    };
+    crate::irq::off(|| call_end(cx));
+    // (a deferred-work worker kicked while the program was built has its wake owed until now, when no lock is held)
+    crate::deferred::kick_owed();
+    started
 }
 
-#[allow(clippy::redundant_closure_call)]
-// (the closures stand for the critical sections `bkl::section` made: the caller holds the big lock, which must not be taken again after the memory locks)
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
@@ -19,7 +34,7 @@ pub fn start(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadError> {
 )]
 // INVARIANT: boot-time process start: the segments were checked by `elf::parse` (offsets and sizes inside the file, addresses in the user half); a pid is a u64 counter that never wraps (a start at its end is refused)
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the boot thread's start of `init`, or an SMP test's program)
-pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadError> {
+fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid), LoadError> {
     if image.is_empty() {
         return Err(LoadError::NoProgram);
     }
@@ -50,7 +65,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         });
     }
     let mut copies = copies.iter_mut().map(Option::as_mut);
-    // (the caller took the big kernel lock: the closures below run under it, and must not take it again after the memory locks `k` holds)
+    loader_point(); // (nothing is built yet: an ask made here is pending, or taken, for the whole build)
+    let shared = super::shared();
     let mut mem = crate::vmofam::Session::call();
     super::syslib::ensure(&mut mem);
     let table = PageTable::new_with_kernel_half(mem.mm(), &kmem::kernel_table())
@@ -147,13 +163,14 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // (CNT1) or at the process backstop no process is started)
     // (the memory section ends first, and the object's charge enters the ledger's gate around itself alone: OBJ comes before the ledger's gate, OSP4 part 2)
     kcore::vmofam::MemAccess::end(&mut mem);
-    let (hold, tag, first_gen, clock) = with_state(|s| {
-        let counted = built.is_ok() && s.reserve_process();
-        let made = counted
+    loader_point();
+    let (hold, clock) = crate::irq::off(|| {
+        let counted = built.is_ok() && shared.reserve_process();
+        let hold = counted
             .then(|| {
                 ipc::process_object_create_own_in(
-                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
-                    &mut s.shared.ktable.lock(),
+                    &mut cx.objs(),
+                    &mut shared.ktable.lock(),
                     false,
                     &mut ipc::Quota::new(
                         &mut crate::kmem::lazy_jobs(),
@@ -163,27 +180,28 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 .ok()
             })
             .flatten();
-        if counted && made.is_none() {
+        if counted && hold.is_none() {
             // (the unit taken for it, if any, goes back: the object was not made)
-            s.release_process();
+            shared.release_process();
         }
         // (OF2: the process's CPU clock, shared by its object and its threads)
-        let clock = s
+        let clock = shared
             .clocks
             .alloc()
             .expect("a CPU clock record for the first process");
-        if let Some((handle, obj, _)) = made {
-            ipc::process_set_kernel_hold(&mut s.objs(), obj, handle);
-            ipc::process_set_clock(&mut s.objs(), obj, clock);
+        if let Some((handle, obj, _)) = hold {
+            ipc::process_set_kernel_hold(&mut cx.objs(), obj, handle);
+            ipc::process_set_clock(&mut cx.objs(), obj, clock);
         }
-        (made, s.asids.alloc(), s.first_handle_gen, clock)
+        (hold, clock)
     });
+    let tag = shared.asids.alloc();
     let built = built.and_then(|()| hold.map(|_| ()).ok_or(LoadError::NoMemory));
     let pid = hold.map_or(0, |(_, _, pid)| pid);
     // (T207 PR 3d: the lists of mappings name processes: the space's owner id is the process id)
     aspace.set_owner_in(&mut mem, pid);
     if let Err(e) = built {
-        with_state(|s| s.clocks.free(clock));
+        shared.clocks.free(clock);
         // (the tables it was charged for go with it)
         mem.jobs().credit_frames(JobId::ROOT, aspace.table_pages());
         aspace.destroy_user_in(&mut mem);
@@ -192,7 +210,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             let _ = f.vmos.release(f.mm, f.jobs, id);
         }
         if hold.is_some() {
-            with_state(|s| s.release_process());
+            shared.release_process();
         }
         return Err(e);
     }
@@ -227,63 +245,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     let mut process = process;
     // (as the process object's: the section ends, and the ledger's gate is held around each charge alone)
     kcore::vmofam::MemAccess::end(&mut mem);
-    let made = with_state(|s| -> bool {
-        let Ok((kernel_end, process_end)) = ipc::channel_create_in(
-            &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
-            &mut s.shared.ktable.lock(),
-            &mut ipc::Quota::new(
-                &mut crate::kmem::lazy_jobs(),
-                kcore::job::Payer::unpoliced(JobId::ROOT),
-            ),
-        ) else {
-            // (the process will not start: the kernel's hold on its object goes, and the object with it)
-            if let Some(obj) = process.obj() {
-                if let Some(h) = ipc::process_take_kernel_hold(
-                    &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
-                    obj,
-                ) {
-                    let _ = s
-                        .shared
-                        .ktable
-                        .lock()
-                        .close(&mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec), h);
-                }
-            }
-            return false;
-        };
-        // (the kernel's table stays locked across the move: the collector's root step cannot pass between the removal and the insert; the removal shades the object, SW1)
-        let mut kt = s.shared.ktable.lock();
-        let entry = kt
-            .remove_for_transfer(
-                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
-                process_end,
-            )
-            .expect("a fresh handle can be transferred");
-        // (the table is the process's own, a local no one else can reach yet: no lock)
-        process.lock().kernel_end = Some(kernel_end);
-        let table = process.handles.owned_table();
-        let first = table
-            .insert(
-                &mut kcore::ipc::Kobjs::new(&s.shared.reg, &mut s.sec),
-                entry.obj,
-                entry.rights,
-            )
-            .expect("an empty table has room");
-        drop(kt);
-        assert_eq!(
-            first,
-            abi::BOOTSTRAP_HANDLE,
-            "the bootstrap channel must be handle 1"
-        );
-        // (AB3, test builds: the generations the later handles start at; the bootstrap handle above is value 1 by the ABI)
-        table.set_first_generation(first_gen);
-        true
-    });
+    let made = crate::irq::off(|| bootstrap_channel(cx, &mut process, shared.first_handle_gen));
     if !made {
-        with_state(|s| {
-            s.clocks.free(clock);
-            s.release_process();
-        });
+        shared.clocks.free(clock);
+        shared.release_process();
         let vmos = core::mem::take(&mut process.lock().vmos);
         let aspace = klock::aslock::AsCell::take(process.aspace);
         mem.jobs().credit_frames(JobId::ROOT, aspace.table_pages());
@@ -312,8 +277,9 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         charged,
         "boot: the commit has no room for the first process's root table and kernel stack"
     );
-    // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
+    // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the objects' locks come before them)
     drop(mem);
+    loader_point();
     // (the root job's index of its processes, which `put_process` below puts in the table, under the root job's lock with no memory lock held
     // (LGS3: `JOB` comes before `FRAME`): boot, so no room is a failure to start, T335 F)
     let jobs = crate::kmem::ledger();
@@ -322,51 +288,113 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         "boot: no memory for the root job's index of its processes"
     );
     jobs.add_member(JobId::ROOT, pid);
-    // One critical section: the process goes in, the thread is spawned (user threads may run on any hart; kernel threads stay on the boot hart by
-    // default) and registered, as `thread_spawn` does (its first act is to take the object lock). Boot: running out of memory here is a failure to start.
-    let tid = with_state(|s| {
-        let (entry, arg) = (process.entry(), process.arg());
-        // (JBO1: the process counts in the root job's `direct`; the kernel's permanent reference keeps the root's object for the structure reference)
-        debug_assert!(
-            kmem::job_heads().obj(JobId::ROOT).is_some(),
-            "the root job's object is made in `fresh_state`"
-        );
-        kcore::ipc::job_direct_up(&mut s.objs(), kmem::job_heads(), JobId::ROOT)
-            .expect("the root job's object is the kernel's for good");
-        ksys::put_process(&s.shared.procs, pid, process);
-        // (the root job has a process now: its object's NO_PROCESSES falls, T308)
-        kcore::ipc::sync_job_signals(&mut s.objs(), &mut kmem::lazy_jobs(), JobId::ROOT);
-        let room = s
-            .reserve_part()
-            .expect("memory for the first thread's record");
-        #[allow(clippy::expect_used)] // INVARIANT: the process was put in the table just above
-        let p = s.shared.procs.get(&pid).expect("the first process");
-        p.lock()
-            .reserve_thread()
+    let tid = crate::irq::off(|| spawn_first(cx, pid, process, stack_top, lib.base));
+    Ok((pid, tid))
+}
+
+/// A point of the build with no lock held, where the boot test of the frame ledger asks for an audit (`user_tests::loader_point`).
+fn loader_point() {
+    #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+    crate::user_tests::loader_point();
+}
+
+/// Make the new process's bootstrap channel: the kernel keeps one end, the other is the process's handle 1, the first insert of its own table. `false`: no
+/// memory for the channel; the kernel's hold on the process object is let go (the process will not start).
+#[allow(clippy::expect_used)] // INVARIANT: a fresh handle transfers, and an empty table has room
+#[allow(clippy::large_stack_frames)]
+// KT13: boot or test only, on a stack nothing else is under (the boot thread's start of `init`, or an SMP test's program)
+#[inline(never)]
+fn bootstrap_channel(cx: &mut CallCx, process: &mut Process, first_gen: u64) -> bool {
+    let kt_cell = ktable();
+    let Ok((kernel_end, process_end)) = ipc::channel_create_in(
+        &mut cx.objs(),
+        &mut kt_cell.lock(),
+        &mut ipc::Quota::new(
+            &mut crate::kmem::lazy_jobs(),
+            kcore::job::Payer::unpoliced(JobId::ROOT),
+        ),
+    ) else {
+        // (the process will not start: the kernel's hold on its object goes, and the object with it)
+        if let Some(obj) = process.obj() {
+            if let Some(h) = ipc::process_take_kernel_hold(&mut cx.objs(), obj) {
+                let _ = kt_cell.lock().close(&mut cx.objs(), h);
+            }
+        }
+        return false;
+    };
+    // (the kernel's table stays locked across the move: the collector's root step cannot pass between the removal and the insert; the removal shades the object, SW1)
+    let mut kt = kt_cell.lock();
+    let entry = kt
+        .remove_for_transfer(&mut cx.objs(), process_end)
+        .expect("a fresh handle can be transferred");
+    // (the table is the process's own, a local no one else can reach yet: no lock)
+    process.lock().kernel_end = Some(kernel_end);
+    let table = process.handles.owned_table();
+    let first = table
+        .insert(&mut cx.objs(), entry.obj, entry.rights)
+        .expect("an empty table has room");
+    drop(kt);
+    assert_eq!(
+        first,
+        abi::BOOTSTRAP_HANDLE,
+        "the bootstrap channel must be handle 1"
+    );
+    // (AB3, test builds: the generations the later handles start at; the bootstrap handle above is value 1 by the ABI)
+    table.set_first_generation(first_gen);
+    true
+}
+
+/// The process goes in the table and its first thread is spawned (user threads may run on any hart; kernel threads stay on the boot hart by default) and
+/// registered, as `thread_spawn` does: under the process's `PROC`, which the new thread's first act takes, so it does nothing before it is in its
+/// process's set and has its room. Boot: running out of memory here is a failure to start.
+#[allow(clippy::expect_used, clippy::indexing_slicing)] // INVARIANT: boot: no memory is a failure to start; the image has more than 11 words
+#[allow(clippy::large_stack_frames)]
+// KT13: boot or test only, on a stack nothing else is under (the boot thread's start of `init`, or an SMP test's program)
+#[inline(never)]
+fn spawn_first(cx: &mut CallCx, pid: u64, process: Process, stack_top: u64, lib_base: u64) -> Tid {
+    let shared = super::shared();
+    let (entry, arg) = (process.entry(), process.arg());
+    let clock = process.clock;
+    // (JBO1: the process counts in the root job's `direct`; the kernel's permanent reference keeps the root's object for the structure reference)
+    debug_assert!(
+        kmem::job_heads().obj(JobId::ROOT).is_some(),
+        "the root job's object is made in `fresh_state`"
+    );
+    kcore::ipc::job_direct_up(&mut cx.objs(), kmem::job_heads(), JobId::ROOT)
+        .expect("the root job's object is the kernel's for good");
+    ksys::put_process(&shared.procs, pid, process);
+    // (the root job has a process now: its object's NO_PROCESSES falls, T308)
+    kcore::ipc::sync_job_signals(&mut cx.objs(), &mut kmem::lazy_jobs(), JobId::ROOT);
+    let room = shared
+        .reserve_part()
+        .expect("memory for the first thread's record");
+    assert!(
+        shared.reserve_thread_slot(),
+        "boot: the thread backstop has no room for the first thread"
+    );
+    let mut image = kcore::fbox::FBox::try_new(ksys::initial_general(entry, stack_top, arg, 0, 0))
+        .expect("memory for the first thread's registers");
+    image[11] = lib_base; // (`a2`: the system library's base, AB7)
+    let mut spawn = ksys::Spawn {
+        first: None,
+        handle: 0,
+        prio: 10,
+        suspended: false,
+        pid,
+        obj: None,
+        stack: None,
+        rr: false,
+        spawned: false,
+        image: Some(image),
+        room: Some(room),
+        exc_room: None, // (nothing covers a process the boot loader makes)
+    };
+    let part = spawn.take_part();
+    // (the record is looked at in an epoch read section with interrupts off, as `with_process`; nothing else can end a process with no thread and no handle)
+    with_process(pid, |p| {
+        let mut g = p.lock();
+        g.reserve_thread()
             .expect("memory for the first thread's place in its process");
-        assert!(
-            s.reserve_thread_slot(),
-            "boot: the thread backstop has no room for the first thread"
-        );
-        let mut image =
-            kcore::fbox::FBox::try_new(ksys::initial_general(entry, stack_top, arg, 0, 0))
-                .expect("memory for the first thread's registers");
-        image[11] = lib.base; // (`a2`: the system library's base, AB7)
-        let mut spawn = ksys::Spawn {
-            first: None,
-            handle: 0,
-            prio: 10,
-            suspended: false,
-            pid,
-            obj: None,
-            stack: None,
-            rr: false,
-            spawned: false,
-            image: Some(image),
-            room: Some(room),
-            exc_room: None, // (nothing covers a process the boot loader makes)
-        };
-        let part = spawn.take_part();
         let tid = thread::spawn_boot_clocked(
             kcore::kwindow::BootKthread::FirstUser,
             "user",
@@ -376,9 +404,17 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             clock,
             part,
         );
-        s.clocks.thread_started(clock);
-        ksys::thread_registered_by_spawner(s, tid, &mut spawn);
+        shared.clocks.thread_started(clock);
+        ksys::thread_registered_locked(
+            &mut ksys::ProcCx {
+                shared,
+                sec: cx.sec(),
+            },
+            tid,
+            &mut spawn,
+            Some((p, &mut g)),
+        );
         tid
-    });
-    Ok((pid, tid))
+    })
+    .expect("the first process")
 }

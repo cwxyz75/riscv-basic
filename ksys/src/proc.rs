@@ -3071,7 +3071,7 @@ fn process_clone_region<M: PhysMem, X: Machine>(
 /// same object in the target as in the source (as NT's inherited handles do). CLONE_FROM on the source and START on the target (resolved in the caller's table), both running,
 /// both in the same job (ACCESS_DENIED otherwise: the copies are charged to the target's job, and a stranger's authority is not moved into it) and the
 /// target's table empty (BAD_STATE otherwise). The bytes of the target's table are charged to its job as any handle growth is (kernel bytes: QUOTA, or
-/// NO_MEMORY); each copy takes a new reference of its object. All or nothing: on an error the target's table is as it was. Needs the object lock (the
+/// NO_MEMORY); each copy takes a new reference of its object. All or nothing: on an error the target's table is as it was. Needs both tables (the
 /// two tables and the registry) and the job ledger, like `handle_duplicate` and a transfer; no address space.
 #[inline(never)]
 fn process_clone_handles<M: PhysMem, X: Machine>(

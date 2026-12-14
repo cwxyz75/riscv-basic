@@ -1,10 +1,10 @@
-//! The ticket lock and depth hand-over behind the big kernel lock (S5b, K3), as pure logic the
+//! The ticket lock and depth count under `klock`'s spin locks (first built for the old big kernel lock, S5b), as pure logic the
 //! concurrency checkers can explore (T38).
 //!
 //! A [`Ticket`] is a fair lock: callers take a ticket and are served in order. It is
 //! **reentrant per owner** (a depth count, kept by the caller in a per-hart cell) and **the lock
 //! follows the thread**: [`Ticket::swap_depth`] gives the held lock to an incoming thread with
-//! its own saved depth without releasing it. The kernel's `bkl` module wraps this with the hart
+//! its own saved depth without releasing it. `klock` wraps this with the hart
 //! identity, interrupts and the lock-order checker; the protocol itself lives here.
 
 use crate::sync::{AtomicU32, Ordering};

@@ -8,7 +8,7 @@
 //! (`channel_write_from` → `enqueue_staged`), `event_signal`, `socket_write_in`, `socket_shutdown`, `socket_commit`, `port_queue_in`, the reads
 //! (`channel_read_in` / `channel_read_txid_in`, and the full path's held read: `channel_take`, `channel_abort`, `channel_finish_with` over
 //! [`HeldRead`]) and the polls (`port_poll_with`, `port_poll_many_in`, over [`port_poll`]). The registry's view may allocate under a lock (it is the
-//! full path, under `OBJ0`) and applies the credits first (`settle`, and a port's dead bindings are pruned before its poll), so it never needs the
+//! full path, on the full path) and applies the credits first (`settle`, and a port's dead bindings are pruned before its poll), so it never needs the
 //! full path.
 //!
 //! **No allocation and no user copy under an object lock (K6), and none of the bytes under the reader's table.** Bytes come in staged (a `Vec` the
@@ -289,7 +289,7 @@ fn call_enqueue(
 /// A channel read between its take ([`read_begin`]) and its end ([`HeldRead::commit`] or [`HeldRead::abort`]): the message is held (every other
 /// read skips it) and its **bytes** are out, here, for the caller to copy with no lock held; its handle entries stay in the message (the sweep traces
 /// them there, SW1) until [`HeldRead::move_handles`] moves them into the reader's table, in one epoch section, after the copy. One implementation for
-/// the hot read and the full path's (`ipc::channel_take`, which the kernel's deferred read finishes after it let `OBJ0` go).
+/// the hot read and the full path's (`ipc::channel_take`, which the kernel's deferred read finishes after its copy).
 #[must_use]
 pub struct HeldRead {
     me: ObjId,
@@ -2541,7 +2541,7 @@ pub fn pressure_allows(level: crate::pressure::Level) -> bool {
 /// for one it does not hold) and its removal told (the observers registered through it woken; its bindings noted in the answer when the object has any,
 /// for the full path to end, `Answer::gone`), then its reference dropped (`object::release_hot`): a count that stays above zero, or the object
 /// destroyed here when it is a kind and a state that need nothing of the full path. **The cold cases** hand the reference to the full path in the
-/// same call (`Answer::release`, released under `OBJ0` by the kernel's `finish_full` before the call returns, bounded as `close_bounded` is, then the
+/// same call (`Answer::release`, released on the full path by the kernel's `finish_full` before the call returns, bounded as `close_bounded` is, then the
 /// reap of closed job channels): an object that holds references (a channel end with queued handles: their release is a cascade the full path pays in
 /// slices, T206), one watched for its peer's close or whose peer is (KSC4: the log of watches is the registry's, and the reap of job exception
 /// channels reads it), a timer on a CPU clock (the CPU list is the registry's), and every other kind (a process, a job, a thread, an interrupt, a

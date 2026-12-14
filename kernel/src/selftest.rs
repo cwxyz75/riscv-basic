@@ -417,7 +417,7 @@ fn the_image_is_where_the_loader_put_it() -> Outcome {
 }
 
 fn k_total_frames() -> u64 {
-    crate::bkl::section(|| kmem::frame_ops().mm().db.total() as u64)
+    crate::irq::off(|| kmem::frame_ops().mm().db.total() as u64)
 }
 
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
@@ -505,7 +505,7 @@ fn lazy_commit_on_read() -> Outcome {
 
 /// MLK4 (census G3): a page fault taken from supervisor mode keeps the path of the code it interrupted and counts no entry of a fault path. This thread reads a lazy
 /// kernel page under its own tag (a kernel thread's: `other_kernel_thread`, whose rows the allow-list has for the classes the fault takes; a stand-in tag such as 200 would
-/// need rows of its own for the fault's `OBJ0` and `KSTACK` takes, which the census gate would list): the fault's work is on that tag, the tag is the same after, and
+/// need rows of its own for the fault's `KSTACK` takes, which the census gate would list): the fault's work is on that tag, the tag is the same after, and
 /// neither fault path has an entry.
 fn kernel_fault_keeps_its_path() -> Outcome {
     if !crate::census::on() {
@@ -718,7 +718,7 @@ fn a_large_allocation_is_a_frame_run_that_comes_back_exactly() -> Outcome {
         crate::heap::headroom() < FRAMES,
         "the run is more than the headroom, so it charges itself",
     )?;
-    let leaf_free = || crate::bkl::section(|| kmem::frame_ops().mm().db.free_count());
+    let leaf_free = || crate::irq::off(|| kmem::frame_ops().mm().db.free_count());
     let runs = || crate::heap::locked(|h| h.run_frames);
     let charge = || kmem::jobs().jobs().own(kcore::job::Own::Heap);
     let (free0, runs0, refused0) = (leaf_free(), runs(), crate::heap::refusals().0);
@@ -972,7 +972,7 @@ fn kernel_frames_come_zeroed() -> Outcome {
         // the frame cache: a frame dirtied and given back comes out again, zeroed
         let a = kmem::frame_alloc().ok_or("a frame")?;
         dirty(a);
-        let again = crate::bkl::section(|| {
+        let again = crate::irq::off(|| {
             kmem::frame_free_sole(a);
             kmem::frame_alloc()
         })
@@ -996,7 +996,7 @@ fn kernel_frames_come_zeroed() -> Outcome {
         let first = core::hint::black_box(Box::<[u8; 2048]>::new_uninit());
         let b = kmem::frame_alloc().ok_or("a frame")?;
         dirty(b);
-        let (boxed, frame) = crate::bkl::section(|| {
+        let (boxed, frame) = crate::irq::off(|| {
             kmem::frame_free_sole(b);
             let boxed = Box::<[u8; 2048]>::new_uninit();
             let frame = (boxed.as_ptr() as u64 & !0xfff).wrapping_sub(base) >> 12;
@@ -1066,7 +1066,7 @@ fn a_heap_run_takes_zeroed_frames() -> Outcome {
     )
 }
 
-/// T271 PR B (OD227 point 7, INVARIANTS K6): a long-lived table that grows to megabytes asks the heap for no run above the stated order: a
+/// T271 PR B (OD227 point 7, INVARIANTS HP1): a long-lived table that grows to megabytes asks the heap for no run above the stated order: a
 /// `ChunkVec` of 16 MiB of words (two million) and a registry-sized reservation of slots of a third of a KiB take only runs of at most
 /// `chunkvec::BLOCK_ORDER` (the run counts above it stand still), where one `Vec` would have doubled to a run of 2048 frames. The debug
 /// kernel's allocator would panic at such a run outside `heap::transient`; this shows the tables need none.
@@ -1149,7 +1149,7 @@ fn slabs_refill_inline_without_a_pool() -> Outcome {
 }
 
 fn irq_service() {
-    crate::bkl::section(crate::heap::service);
+    crate::irq::off(crate::heap::service);
 }
 
 /// IOMMU5 (A11): QEMU's own walker, through the IOMMU's debug translation interface, agrees with `iommucore`'s tables; every frame

@@ -13,7 +13,7 @@
 //! slots (`OBJ`) and a port's in its `PORTQ`; the records are `Shared::recs`; the counts (`enabled`, `registered`, `lost`, the admitted threads and the
 //! live ports) are atomics of [`ObsCounters`] in [`crate::object::Shared`]; and the answer a section collects into is the **caller's** ([`Answer`]). So
 //! every one of these operations runs over a [`View`]: the slot cells, the shared part and the caller's answer, with no `&mut Registry`. The registry
-//! keeps an answer of its own for its `&mut` paths (the cold ones, under `OBJ0`), and every `Registry` method here is a thin wrapper that makes a view
+//! keeps an answer of its own for its `&mut` paths (the cold ones, on the full path), and every `Registry` method here is a thin wrapper that makes a view
 //! over it: one implementation.
 //!
 //! **Room is prepaid (KT9).** A thread is *admitted* once (`obs_admit`, an R point, under `&mut Registry`): that makes its wait record and the room in the
@@ -436,7 +436,7 @@ impl ObsCounters {
 }
 
 /// The answer a section collects into: the threads to wake and the ports that changed ([`Notify`]), and the handles removed from tables whose bindings must end (`gone`: ended later on the full path by
-/// `ipc::end_bindings_made_through`). The registry keeps one (`own`: its paths are the cold ones, under `OBJ0`); a hot call brings its own, fitted
+/// `ipc::end_bindings_made_through`). The registry keeps one (`own`: its paths are the cold ones, on the full path); a hot call brings its own, fitted
 /// before any lock ([`Answer::fit`]).
 pub struct Answer {
     pub(crate) notify: Notify,
@@ -623,9 +623,9 @@ impl Answer {
 /// The removed-handle notes a section's answer has room for: the handles one slice of a teardown closes (`TEARDOWN_HANDLES`, SCHED-SMP-SPEC X4).
 pub const SECTION_GONE: usize = 256;
 
-/// The answer of the sections that run under `OBJ0` (ORG1, LA3 K22): their wakes, their removed-handle notes and the references they could not give back,
+/// The answer of the full path's sections (ORG1, LA3 K22): their wakes, their removed-handle notes and the references they could not give back,
 /// collected in one answer and the emptied spares `take_notify` hands out in turn (so that a section that starts while another's answer is still being acted
-/// on has room). One per holder of `OBJ0`, owned by the user state (or by a test's world), never by the registry: a converted call (ORG4) brings its own
+/// on has room). One per holder of the full path's state, owned by the user state (or by a test's world), never by the registry: a converted call (ORG4) brings its own
 /// answer instead. At most `SPARES` answers are outstanding.
 pub struct Section {
     /// The section's own answer (its `&mut` paths collect here).
@@ -762,7 +762,7 @@ impl From<Refused> for NoMem {
 pub(crate) struct SettleCx<'a, T: Object> {
     pub timers: &'a crate::timer::TimerSet,
     pub shared: &'a Shared<T>,
-    /// The section may allocate under the lock (the registry's own paths, under `OBJ0`; a view over a caller's answer may not: K6).
+    /// The section may allocate under the lock (the registry's own paths, on the full path; a view over a caller's answer may not: K6).
     pub may_grow: bool,
 }
 
@@ -795,7 +795,7 @@ pub(crate) struct Obs<'a> {
 }
 
 /// A shared-reference view of a registry (OSP4 part 3): the slot cells (each slot under its own lock), the registry's shared part, its timers and a
-/// caller's answer. Everything a hot call needs of the observers runs here; nothing needs the registry's owner (`OBJ0`).
+/// caller's answer. Everything a hot call needs of the observers runs here; nothing needs the registry's owner.
 pub struct View<'a, T: Object> {
     shared: &'a Shared<T>,
     timers: &'a crate::timer::TimerSet,
@@ -815,7 +815,7 @@ impl<T: Object> crate::object::Barrier for View<'_, T> {
 }
 
 impl<'a, T: Object> View<'a, T> {
-    /// May the view allocate under an object's lock (the registry's own answer, under `OBJ0`)? A caller's view may not (K6): what would need it goes
+    /// May the view allocate under an object's lock (the registry's own answer, on the full path)? A caller's view may not (K6): what would need it goes
     /// to the full path.
     pub fn may_grow(&self) -> bool {
         self.ans.own
@@ -1353,7 +1353,7 @@ impl<'a, T: Object> View<'a, T> {
     }
 
     /// The word `id`'s state derives (`None`: not live), its locks (and its peer's) taken for the look: what the full path's `object_wait` decides and
-    /// reports by (OSP4 part 3, review n7: the stored word may lag it between a full-path mutation and its settle, two takes under `OBJ0`, which a hot call
+    /// reports by (OSP4 part 3, review n7: the stored word may lag it between a full-path mutation and its settle, two full-path takes, which a hot call
     /// does not hold; a wait registered in that gap is woken by the settle, PK1).
     pub fn derived_signals(&self, id: ObjId) -> Option<u32> {
         derived_word_in(self.cells(), id)
@@ -2525,7 +2525,7 @@ fn sat_dec(a: &AtomicUsize) {
 }
 
 /// The ports the registry's answers make room for beyond the live ones when the full path makes a port (OSP5): the next ports can be made with no
-/// `OBJ0` ([`ObsCounters::port_made`]).
+/// the full path ([`ObsCounters::port_made`]).
 const PORT_ROOM_AHEAD: usize = 32;
 
 /// Make `n` roomy enough for `threads` admitted threads and `ports` live ports (it allocates only to grow).
@@ -2712,7 +2712,7 @@ impl Obs<'_> {
 }
 
 impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
-    /// A view of this registry over its own answer (the `&mut` paths, under `OBJ0`).
+    /// A view of this registry over its own answer (the `&mut` paths, on the full path).
     pub fn view(&mut self) -> View<'_, T> {
         View {
             shared: &self.reg.shared,

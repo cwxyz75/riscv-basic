@@ -48,7 +48,7 @@ stack-overflow-demo = []
 # (`make os-boot-test-overflow`'s second boot, T150).
 fatal-trap-demo = []
 # The latency trace (slice B, SCHED-SMP-SPEC 3.12): per hart the longest interrupts-off span and its site, and per syscall
-# the big-lock hold and wait times; printed at the end of the run (`make os-latency`). Off: no code at all.
+# the calls and their time; printed at the end of the run (`make os-latency`). Off: no code at all.
 latency-trace = []
 # Boot with the plain round-robin scheduling class instead of fixed-priority (OD32).
 # The priority-specific self-tests are skipped; the generic ones must still pass.
@@ -61,20 +61,13 @@ fault-skip-shootdown = []
 # ORG5: `lifecycle::leave` does not enter the census path `thread_end`, so the end of a thread is counted on the path it found (the slow return's, for a killed thread); the suite's
 # `incidental_work_has_its_own_paths` must then fail on the takes of `thread_end` (`make os-boot-test-smp-neg`, soak tier).
 fault-census-no-thread-end = []
-# ODV1: `cow_sync` runs the device unit at the call's tail again (the work that moved to the device worker), so `device_teardown_is_off_other_calls` must fail (`make os-boot-test-smp-neg`, soak tier).
-# ORG4: `object_signals` is routed back through the object lock's section, so the suite's `registry_calls_take_no_global_lock` must fail (`make os-boot-test-smp-neg`, soak tier).
-fault-registry-section = []
-# OMM3: the pinned resolve of `process_map`'s plan (`calls::map_plan`) is wrapped in the object lock's section again, so the suite's `memory_calls_take_no_obj0` must fail on
-# `PROCESS_MAP` (`make os-boot-test-smp-neg`, soak tier).
-fault-omm3-resolve-locked = []
 # OMM4: a call refused for room while a drain is pending does not help it (`vmofam::help_drain` answers at once), so the suite's `refused_commit_helps_the_drain` must
 # fail: the create right after the close of a VMO at the job's quota answers QUOTA (`make os-boot-test-smp-neg`, soak tier).
 fault-omm4-no-help = []
 # OMM4 (LA5 O2): a switch point (`thread::preempt_point`) inside a reclaim drop's stretch with interrupts off (`calls::DropStretch::visit`): the debug kernel must panic
 # ("a switch point inside a reclaim drop's stretch") in the reclaim suite (`make os-boot-test-smp-neg`, soak tier).
 fault-omm4-point-in-drop = []
-# ORG4 (review): the full path's sleeps (`waits::sleep_on_object`, `port_block`) take the object lock's section again, so the suite's `registry_calls_take_no_global_lock` must fail on the first waits of its threads (`make os-boot-test-smp-neg`, soak tier).
-fault-registry-wait-section = []
+# ODV1: `cow_sync` runs the device unit at the call's tail again (the work that moved to the device worker), so `device_teardown_is_off_other_calls` must fail (`make os-boot-test-smp-neg`, soak tier).
 fault-deferred-on-tail = []
 fault-deferred-no-boost = []
 # ODV1 follow-up: the hart's timer is not armed for the starvation bound (`thread::program_timer` ignores `deferred::starve_deadline`): with a thread nothing preempts on every hart no tick looks at the worker, so `device_worker_is_not_starved` must fail (`make os-boot-test-smp-neg`, soak tier).
@@ -132,6 +125,9 @@ fault-skip-entry-check = []
 # SFU6 (red smoke 47539347817): `irq::window` reads the hart's lock record with the caller's interrupts on, as before #836: a thread that a tick moves
 # to another hart between the hart read and the record read sees that hart's locks. `HeldCell::with` must stop the boot (`make os-ktest-window-neg`).
 fault-window-irq-on = []
+# ODL1's red smoke: the boot loader builds a process with interrupts on while the ledger is audited, so an audit finds its page tables with no owner
+# (`make os-ktest-loader-neg`).
+fault-loader-irq-on = []
 # T188 item 5: `senvcfg.CBZE` is not set, so a user `cbo.zero` traps (`vector_state_is_private_to_each_thread_and_process` must fail)
 fault-skip-cbze = []
 fault-skip-pull = ["kcore/fault-skip-pull"]

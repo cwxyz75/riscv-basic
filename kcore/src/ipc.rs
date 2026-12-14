@@ -1948,7 +1948,7 @@ pub struct Received {
 }
 
 /// Why a hot call (`ipc::hot`, OSP4 part 3) needs the full path: each is found before the call changed anything (but `ReleaseLeft`, a clean-up the
-/// call hands over after it finished), and each is rare: the full path (under `OBJ0`, which may allocate under a lock and destroy) makes the room or
+/// call hands over after it finished), and each is rare: the full path (on the full path, which may allocate under a lock and destroy) makes the room or
 /// does the work, and the next hot call goes through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Full {
@@ -2457,7 +2457,7 @@ fn admit_put(
     put_message(cx.shared, p, m)
 }
 
-/// Room in the sender's end's call map for a `channel_call`'s entry (made on the registry's own path, under `OBJ0`; looked at on a hot one: no room is
+/// Room in the sender's end's call map for a `channel_call`'s entry (made on the registry's own path, on the full path; looked at on a hot one: no room is
 /// the full path's). The sender's end gone: its peer's write finds that itself.
 fn call_room(may_grow: bool, me: Option<&mut crate::object::Slot<KObj>>) -> Result<(), HotError> {
     let Some(map) = me.and_then(|s| s.obj.as_mut()).and_then(|o| o.call_map()) else {
@@ -2629,7 +2629,7 @@ fn pick_at(serial: Option<u64>, q: &VecDeque<Message>, txid: Option<u32>) -> Opt
 }
 
 /// The full path's channel read, its take (`hot::read_begin` over the registry's own view, the room the caller's table has): the message held, its
-/// bytes out for the caller's copy. The caller ends it with [`channel_abort`] or [`channel_finish_with`], with `OBJ0` let go between if it copies a
+/// bytes out for the caller's copy. The caller ends it with [`channel_abort`] or [`channel_finish_with`], with no lock held between if it copies a
 /// big message (OD161, T215: the kernel's deferred read).
 pub fn channel_take(
     reg: &mut Kobjs,
@@ -5387,7 +5387,7 @@ pub fn sync_pressure_signals(
 }
 
 /// [`sync_pressure_signals`] over a view of the registry's shared part and an answer of the caller's (ORG3: the collector thread's walk, which holds no
-/// `OBJ0` and no registry owner: its own answer collects the wakes, made after its lock).
+/// No registry owner: its own answer collects the wakes, made after its lock).
 pub fn sync_pressure_view(
     v: &mut crate::observe::View<'_, KObj>,
     jobs: &mut dyn JobsAt,

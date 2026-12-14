@@ -9,7 +9,7 @@
 //!   takes the whole queue, runs the items in the order they were queued, and puts an item that answers `More` back.
 //! * **A kick without loss.** A queue wakes the worker at once when no lock is held; when one is (the wake takes the scheduler's locks, which come after
 //!   every lock a queue can be made under), the kind's bit is set in this hart's `kicks` word, and [`kick_owed`] makes the wake at the next point where no lock
-//!   is held: the end of the outermost object-lock section (`bkl::unlock`), the end of an external interrupt's handling (`trap.rs`) and the worker's own windows.
+//!   is held: the end of an external interrupt's handling (`trap.rs`) and the worker's own windows.
 //!   The worker looks at its queue **after** it prepares to sleep (`thread::wait_prepared`), so a wake that arrives between the look and the sleep is not lost.
 //! * **A wait for the worker's completions** ([`Worker::wait_completion`]): the caller reads [`Worker::completions`] **before** it looks at what it waits for,
 //!   puts a node on the worker's list, and sleeps (prepare-first) until the count has moved or the node is woken. The caller lends the worker its priority
@@ -68,6 +68,11 @@ pub fn any_pending() -> bool {
 
 /// The device worker's one item (a static: it is queued by anything that leaves device work, and runs [`crate::iommu::device_unit`]).
 static DEVICE_UNIT: Item = Item::new(run_device_unit);
+
+/// Is the running thread the memory worker?
+pub fn on_memory_worker() -> bool {
+    crate::thread::current() == MEMORY.tid.load(Ordering::Acquire)
+}
 
 /// The memory worker's census entries, for the suite (`debug_stat` 378: items run by the memory worker).
 pub fn memory_ran() -> u64 {
@@ -329,9 +334,9 @@ impl Worker {
     }
 }
 
-/// No lock is held here (the big lock, and every lock of the hart's held set): a wake may be made. Interrupts must be off.
+/// No lock is held here (none of the hart's held set): a wake may be made. Interrupts must be off.
 pub(crate) fn lock_free_here() -> bool {
-    !crate::bkl::holds() && crate::percpu::this().held.with(|h| h.is_empty())
+    crate::percpu::this().held.with(|h| h.is_empty())
 }
 
 /// Make the wakes this hart owes (a queue made with a lock held): at a point where no lock is held, and a no-op anywhere else. One load when nothing is owed.

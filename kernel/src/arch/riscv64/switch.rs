@@ -97,7 +97,7 @@ impl Context {
 /// Save the current state in `old` and continue from `new`.
 ///
 /// # Safety
-/// Interrupts are off and the big lock is released; `old` is not live on another hart; `old` and `new` are valid contexts; `new` was saved by a switch or made by [`Context::new`], and its stack is live.
+/// Interrupts are off and no lock is held; `old` is not live on another hart; `old` and `new` are valid contexts; `new` was saved by a switch or made by [`Context::new`], and its stack is live.
 pub unsafe fn switch(old: *mut Context, new: *const Context) {
     // SAFETY: the caller guarantees both contexts.
     unsafe { context_switch(old, new) }

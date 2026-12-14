@@ -1,7 +1,7 @@
 //! The address spaces a section of a call holds (T335 slice B, SCHED-SMP-SPEC amendment of 2026-12-04 (a), T214 (1)). A call that names a process
-//! resolves its handle(s) to the process id(s) first, under the object lock and before any `AS` lock ([`call_spaces`], with the lookup and the rights
+//! resolves its handle(s) to the process id(s) first, before any `AS` lock ([`call_spaces`], with the lookup and the rights
 //! the call itself uses); then the spaces it needs are locked, the lower process id first ([`Spaces::lock`]); then the call runs (and resolves again: it
-//! cannot differ while the object lock is held), reaching each space through the holds it was given ([`Spaces::get_mut`], which hands the space out
+//! is checked again there), reaching each space through the holds it was given ([`Spaces::get_mut`], which hands the space out
 //! through `AsHold::get_mut(&mut self)`, so the borrow checker sees one holder per space). Nothing in `ksys` reaches a space through
 //! `AsCell::held_mut`.
 //!
@@ -33,7 +33,7 @@ pub enum SpaceNeed {
 }
 
 /// The spaces the section of call `n` (arguments `a`, caller `me`) that resolves its handles holds (T335 section 3 (2)): the process(es) its handle(s)
-/// name, resolved here with the call's own lookup and rights. Reads the handle tables and the process table only (the object lock is held; no `AS`).
+/// name, resolved here with the call's own lookup and rights. Reads the handle tables and the process table only (no `AS` is held).
 /// A handle that does not resolve holds the caller's space alone: the call refuses it with the same lookup, before it reaches a space.
 ///
 /// | Call | Spaces |
@@ -150,7 +150,7 @@ pub fn spawn_target(
 }
 
 /// Who says whether process `pid` is in the table, for a walk's visit (OSP5 item 3, INVARIANTS PT2): the full path's table (`ProcTable`, under the
-/// object lock), or the kernel's index read with no lock (`user::Index`). A visit asks after it took the owner's `AS` lock: a process the answer
+/// host tests), or the kernel's index read with no lock (`user::Index`). A visit asks after it took the owner's `AS` lock: a process the answer
 /// finds there is torn down only after that lock goes (its teardown's take holds the space after the remove).
 pub trait Owners {
     /// Is process `pid` in the table?
@@ -164,7 +164,7 @@ impl Owners for ProcTable {
 }
 
 /// What a memory call reads of a process other than through its handles (OMM3, OD276, PT2): whether it is in the table, its job (immutable: the process's
-/// header) and a walker's share of its address-space cell. The full path's table (`ProcTable`, under the object lock: the host tests), or the kernel's
+/// header) and a walker's share of its address-space cell. The full path's table (`ProcTable`: the host tests), or the kernel's
 /// index read with no lock (`user::Index`, each answer an epoch read of the process's header).
 pub trait Procs: Owners {
     /// The job process `pid` is charged to (`None`: not in the table).
