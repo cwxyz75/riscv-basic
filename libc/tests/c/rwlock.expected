@@ -1,0 +1,21 @@
+ok: while a writer waits, a reader that arrives is refused (EBUSY), though readers hold the lock
+ok: the writer has the lock before the readers that arrived after it
+ok: and the lock is destroyed
+ok: an attribute says it prefers readers
+ok: a kind that is not one is EINVAL
+ok: with that kind a reader is let in while a writer waits
+ok: the late readers go first and the writer last
+ok: a stream of overlapping readers ends when a writer waits, and the writer has the lock
+ok: a writer's unlock gives the lock to the waiting writer before the readers that waited longer
+ok: and then every waiting reader has it, all at once
+ok: a timed write lock that the readers outlast is ETIMEDOUT
+ok: and the reader it held back has the lock once it gave up, though a reader held it all along
+ok: a written lock refuses a try of either kind
+ok: and a timed lock of either kind times out
+ok: the writer lets go
+ok: no writer waits: two read locks are had
+ok: and no write lock
+ok: the readers gone, a write lock is had
+ok: preferring writers: four readers and three writers all finish, and no reader sees half a write
+ok: preferring readers: four readers and three writers all finish, and no reader sees half a write
+rwlock: 0 failures

@@ -9,7 +9,7 @@ use crate::sys;
 use abi::status::Status;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 const FOREVER: u64 = u64::MAX;
 
@@ -52,10 +52,7 @@ impl<T> Mutex<T> {
     }
 
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        self.state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| MutexGuard { lock: self })
+        kcore::usync::try_lock(&self.state).then(|| MutexGuard { lock: self })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, T> {
@@ -65,33 +62,14 @@ impl<T> Mutex<T> {
 
     /// Lock, giving up at `deadline` (an absolute tick).
     pub fn lock_until(&self, deadline: u64) -> Option<MutexGuard<'_, T>> {
-        if self
-            .state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            return Some(MutexGuard { lock: self });
-        }
-        loop {
-            // announce a sleeper (2), unless the lock just became free (then take it as contended)
-            if self.state.swap(2, Ordering::Acquire) == 0 {
-                return Some(MutexGuard { lock: self });
-            }
-            // Give up only on TIMED_OUT: the kernel reports that only for a sleeper that was still in
-            // its table, which therefore consumed no wake. An OK (woken) must retry the swap even
-            // past the deadline, or a wake meant for the lock's next owner would be lost.
-            if wait(&self.state, 2, deadline) == Status::TimedOut {
-                return None;
-            }
-        }
+        kcore::usync::lock_until(&self.state, deadline, &KernelFutex)
+            .then(|| MutexGuard { lock: self })
     }
 }
 
 impl<T> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
-        if self.lock.state.swap(0, Ordering::Release) == 2 {
-            wake(&self.lock.state, 1);
-        }
+        kcore::usync::unlock(&self.lock.state, &KernelFutex);
     }
 }
 
@@ -110,15 +88,22 @@ impl<T> DerefMut for MutexGuard<'_, T> {
     }
 }
 
-/// A condition variable: waiters sleep on a sequence number that `notify_*` bumps.
+/// A condition variable (the protocol is `kcore::usync`, LSC3): waiters sleep on a sequence number that `notify_*` bumps. A notify
+/// with no waiter makes no system call, and `notify_all` wakes one waiter and moves the others onto the mutex's word
+/// (`futex_requeue`), so that they wake one at a time as the lock is passed on. One condition variable is meant to go with one
+/// mutex: one that has been used with two still works, but its `notify_all` then wakes every waiter at once.
 pub struct Condvar {
     seq: AtomicU32,
+    waiters: AtomicU32,
+    mutex: AtomicUsize,
 }
 
 impl Condvar {
     pub const fn new() -> Condvar {
         Condvar {
             seq: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            mutex: AtomicUsize::new(0),
         }
     }
 
@@ -133,21 +118,26 @@ impl Condvar {
         guard: MutexGuard<'a, T>,
         deadline: u64,
     ) -> (MutexGuard<'a, T>, bool) {
-        let seq = self.seq.load(Ordering::Relaxed);
         let lock = guard.lock;
-        drop(guard); // unlock: a notify after this changes `seq`, so the sleep below returns at once
-        let timed_out = wait(&self.seq, seq, deadline) == Status::TimedOut;
-        (lock.lock(), timed_out)
+        // the protocol lets go of the mutex and takes it again itself
+        core::mem::forget(guard);
+        let timed_out = kcore::usync::cond_wait(
+            &self.seq,
+            &self.waiters,
+            &self.mutex,
+            &lock.state,
+            deadline,
+            &KernelFutex,
+        );
+        (MutexGuard { lock }, timed_out)
     }
 
     pub fn notify_one(&self) {
-        self.seq.fetch_add(1, Ordering::Release);
-        wake(&self.seq, 1);
+        kcore::usync::notify_one(&self.seq, &self.waiters, &KernelFutex);
     }
 
     pub fn notify_all(&self) {
-        self.seq.fetch_add(1, Ordering::Release);
-        wake(&self.seq, u32::MAX);
+        kcore::usync::notify_all(&self.seq, &self.waiters, &self.mutex, &KernelFutex);
     }
 }
 
@@ -213,13 +203,13 @@ struct KernelFutex;
 impl kcore::usync::Futex for KernelFutex {
     fn wait(&self, word: &AtomicU32, expected: u32, deadline: u64) -> kcore::usync::Wait {
         match wait(word, expected, deadline) {
-            Status::TimedOut => kcore::usync::Wait::TimedOut,
             // (RETRY, AC6: the word's page was a pager's and has arrived; nothing was done: the caller looks at the word again, as for a word that differed)
             Status::ShouldWait | Status::Retry => kcore::usync::Wait::Differed,
             // (OK: woken; INTERRUPTED: `thread_interrupt` ended the wait, look again)
             Status::Ok | Status::Interrupted => kcore::usync::Wait::Woken,
-            // (any other status is a broken call, not a wake: give up rather than spin, after the one last look a timeout gets)
-            _ => kcore::usync::Wait::TimedOut,
+            // (any other status says nothing about the word: a semaphore gives up rather than spin, a mutex looks again)
+            Status::TimedOut => kcore::usync::Wait::TimedOut,
+            _ => kcore::usync::Wait::Failed,
         }
     }
     fn wake(&self, word: &AtomicU32, count: u32) -> usize {
@@ -227,6 +217,13 @@ impl kcore::usync::Futex for KernelFutex {
     }
     fn expired(&self, deadline: u64) -> bool {
         expired(deadline)
+    }
+}
+
+impl kcore::usync::RequeueFutex for KernelFutex {
+    fn requeue(&self, from: &AtomicU32, to: usize, expected: u32) -> bool {
+        // (the kernel does not read the second word: it is a key)
+        sys::futex_requeue(from.as_ptr(), to as *const u32, 1, u32::MAX, expected, 0).status == 0
     }
 }
 
