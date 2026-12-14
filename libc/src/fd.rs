@@ -1166,9 +1166,61 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
     }
 }
 
-/// Is `fd` a file that is written at its end (where one call must be one write: `writev` gathers for it)?
-pub(crate) fn appends_to_a_file(fd: c_int) -> bool {
-    matches!(lookup(fd), Some(Entry::File(f)) if f.appends())
+/// `writev` to a file, at one hold of the position, so that the mode looked at is the mode written in (`None`: `fd` is not a file). Appending, the
+/// parts are one `write`, gathered so that nobody's append falls between them; else they are written one after the other.
+pub(crate) fn writev_file<'a>(
+    fd: c_int,
+    n: usize,
+    part: impl Fn(usize) -> &'a [u8],
+) -> Option<isize> {
+    let Some(Entry::File(f)) = lookup(fd) else {
+        return None;
+    };
+    if !f.writable {
+        errno::set(9);
+        return Some(-1);
+    }
+    Some(f.with_pos_append(|pos, append| {
+        if append {
+            let mut all = Vec::new();
+            for i in 0..n {
+                // (more than one write takes is not copied: the count says how much went)
+                let p = part(i);
+                let p = &p[..p.len().min(MAX_IO - all.len())];
+                if all.try_reserve(p.len()).is_err() {
+                    errno::set(12);
+                    return -1;
+                }
+                all.extend_from_slice(p);
+            }
+            return match append_at_end(f.ch, &all) {
+                Ok((k, end)) => {
+                    *pos = end;
+                    k as isize
+                }
+                Err(e) => fail(e) as isize,
+            };
+        }
+        let mut total = 0;
+        for i in 0..n {
+            let p = part(i);
+            if p.is_empty() {
+                continue;
+            }
+            match f.write_data(*pos, p) {
+                Ok(k) => {
+                    *pos += k as u64;
+                    total += k;
+                    if k < p.len() {
+                        break;
+                    }
+                }
+                Err(e) if total == 0 => return fail(e) as isize,
+                Err(_) => break,
+            }
+        }
+        total as isize
+    }))
 }
 
 /// `O_APPEND`: the server writes at the end as it finds it, so that no other process's write falls between. (how much, the offset after it).
@@ -1185,7 +1237,7 @@ fn append_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
         Ok((k, at)) => Ok((k.min(n), at.saturating_add(k.min(n) as u64))),
         Err(e) if e == ps::BAD_REQUEST || e == rt::abi::status::Status::NotSupported.code() => {
             let at = conn(ch).size()?;
-            let k = write_at(ch, at, data)?;
+            let k = write_at(ch, at, &data[..n])?;
             Ok((k, at + k as u64))
         }
         Err(e) => Err(e),

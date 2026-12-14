@@ -340,33 +340,23 @@ pub struct IoVec {
     len: usize,
 }
 
-/// `writev` to a file open for appending: the parts are one `write`, so that nobody's append falls between them.
-unsafe fn gathered(fd: c_int, iov: *const IoVec, n: usize) -> isize {
-    let mut all = Vec::new();
-    for i in 0..n {
-        let v = &*iov.add(i);
-        // (more than one write takes is not copied: the count says how much went)
-        let take = v.len.min(proto::file::MAX_IO - all.len());
-        if take == 0 {
-            continue;
-        }
-        if all.try_reserve(take).is_err() {
-            errno::set(12);
-            return -1;
-        }
-        all.extend_from_slice(core::slice::from_raw_parts(v.base as *const u8, take));
-    }
-    fd::write(fd, all.as_ptr() as *const c_void, all.len())
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn writev(fd: c_int, iov: *const IoVec, n: c_int) -> isize {
     if !(0..=1024).contains(&n) || (n > 0 && iov.is_null()) {
         errno::set(EINVAL);
         return -1;
     }
-    if n > 1 && fd::appends_to_a_file(fd) {
-        return gathered(fd, iov, n as usize);
+    // (a file is written under one hold of its position: `fd::writev_file`)
+    let part = |i: usize| {
+        let v = &*iov.add(i);
+        if v.len == 0 {
+            &[][..]
+        } else {
+            core::slice::from_raw_parts(v.base as *const u8, v.len)
+        }
+    };
+    if let Some(done) = fd::writev_file(fd, n as usize, part) {
+        return done;
     }
     let mut total: isize = 0;
     for i in 0..n as usize {

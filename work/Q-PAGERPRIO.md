@@ -15,7 +15,8 @@ know it is, so it lends nothing. Faults on mapped files have waited like this si
 **Priorities today (read in the code, not measured).** A process's first thread starts at 10, or the job's maximum if lower
 (`ksys/src/thread.rs`, `start_register`; `init` itself: `kernel/src/user/loader.rs`), and a new thread inherits its creator's. No server calls
 `thread_set_sched`: `fsd`, `blkd`, `memd` and an ordinary client all run at 10. `launcher` lets a program raise its own threads as far as 20
-(`PROGRAM_MAX_PRIO`). So with every thread at its default there is no inversion. It appears when a client has raised itself to 11..20 (or runs higher
+(`PROGRAM_MAX_PRIO`). The C library has no call for it (`setpriority` is declared in `sys/resource.h` and not implemented; no `nice`, no
+`pthread_setschedparam`), so today only a program that makes the system call itself, or a root job's thread, is above the default. So with every thread at its default there is no inversion. It appears when a client has raised itself to 11..20 (or runs higher
 from a root job) and other threads between 10 and that priority keep the harts busy: they run ahead of `fsd` while the client waits for it.
 
 **Which?**

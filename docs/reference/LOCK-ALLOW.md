@@ -44,7 +44,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   one file). They are the lock statics' own `.lock(` and `.try_lock(`, and every function that returns a guard or runs a closure under the lock. A function
   that is handed on as a value (`get_or_insert_with(jobs)`) is its own entry.
 - SLOTGROW, SLOTLIST (exception 1) and COLLECTOR (exception 2) also have rows for every creating call that the code already lets reach them, whether or not the checkpoint run did (`is_creating` in `trap.rs` for the collector's help; every call that allocates a slot for the others).
-- **The creating calls that had no `SLOTGROW` and `SLOTLIST` rows** (SIO4 follow-up, by the rule above). Seen once: `JOB_EXCEPTION_CHANNEL`, 1 take of each in 59,700 entries, in a local four-hart boot of the suite that made and closed job channels 150 times (`klock::slotpool::grow_one`: the object table took another chunk under the call that asked for the two channel ends). Read in the code, not seen: `PROCESS_EXCEPTION_CHANNEL` (the same code), `EXCEPTION_RESUME` (`room_refill` may make a thread's object), `IODOMAIN_GRANT_VECTOR` (`grant_attach`: the vector object), `RESOURCE_DTB` (`vmo_view_object`) and `RESOURCE_SWAP` (the swap object).
+- **The creating calls that had no `SLOTGROW` and `SLOTLIST` rows** (SIO4 follow-up, by the rule above). Seen once: `JOB_EXCEPTION_CHANNEL`, 1 take of each in 59,700 entries, in a local four-hart boot of the suite that made and closed job channels 150 times (`klock::slotpool::grow_one`: the object table took another chunk under the call that asked for the two channel ends). Read in the code, not seen: `PROCESS_EXCEPTION_CHANNEL` (the same code), `EXCEPTION_RESUME` (`room_refill` may make a thread's object), `IODOMAIN_GRANT_VECTOR` (`grant_attach`: the vector object), `RESOURCE_DTB` (`vmo_view_object`) `RESOURCE_SWAP` (the swap object), and the paths that make a thread's object for an exception room: `PROCESS_START` (`spawn_room`, in a covered job), `object_cleanup` (`exception_gone`) and the fault paths `page_fault_full` and `other_exception` (`offer`).
 - **`switch_reap`** (a path of its own, `census::path::SWITCH_REAP`): the work a context switch does after it, on whichever thread resumed: `thread::switch_done` (the scheduler's home lookup, `home_of`, a lock-free read since TTB1) and `thread::reap_prev`, which frees the detached thread the hart replaced (`reap_if_dead`, `drop_reaped`, the drop of its `KThread`). Run 47968164690 of the epic PR #910 charged the reap to the path of the resumed thread (`KSTACK` on `PROCESS_CREATE`, `PROCESS_UNMAP` and `PROCESS_EXIT` in three jobs), so a take of the switch looked like a take of a system call. Its takes, by reading the code: `TT`, one shard's lock, only where a detached thread that has exited is removed (`reap_thread`: the check that asks whether there is one is an epoch read of the thread's record and takes none, TTB1, OD315 (8)); since MLK4 `Drop for KStack` gives the slot to the hart's cache and takes no `KSTACK` (a drain of a full cache is the refill column). The blocks it frees are small (a thread's table node and context are under the heap's 2048-byte slab limit, `slab::MAX_SMALL`: `KERNEL_THREAD_BYTES` is 1024 for both), so they go to the hart's magazine and `HEAP` and `PALLOC` are taken only in a drain, which is the refill column. The `TT` row stays as the reap's own take (OD315 (8)); the `KSTACK` row went with `MLK4`.
 - **`call_tail_drain`** (**deleted in OMM4**: the drain and the notices are the memory worker's, below; the record of the path follows) (a path of its own, `census::path::CALL_TAIL_DRAIN`): the deferred work at the tail of a call or fault, which is other calls' work run on whichever call is current: since ODV1 only the memory's, in `calls::cow_sync` `drain_dying` (the pages of VMOs that other calls closed, `vmofam::drain_step`) and `send_notices` (the pagers' dirty hints). `copy_sync` is the thread's own copies and stays on the call's path. Run 47968164690 (the epic PR #910) found these takes on call paths (`IOMMU` and `AIA` on `VMO_READ`, `VMOSTORE` on `JOB_CREATE`; the `VMOSTORE` takes on `IODOMAIN_GRANT_VECTOR` are the call's own, below). Rows by class, with the site: `OBJ0` (gone with ODV3: `Kenv`'s sections in `iommu.rs` run over the call's context, `user::DevCx`, and take the caller's table and each object's own lock), `AIA` (`Kenv::irq`, `irq_iommu`: `aia::with_irq`), `IOMMU` (`Kenv::locked`, `LazyIommu`, the `STATE.lock()` that ends `drain`), `VMOSTORE` (`Kenv::obj`, `mem`: `vmofam::Session::call`; `vmofam::drain_step`'s `STORE.lock()`), `FRAME` (`Kenv::frame`, `iommu`, the sessions' tails: its rows went with MLK1, which made the frame operations a lock-free view, `kmem::frame_ops`), `HEAP` (`heap::at_jobs` under every `kmem::jobs` and `heap::at_section_end` at a session's end: since LGS2, OD341, neither takes `HEAP`, `debug_stat` 354; the rows went with `MLK4`), `PALLOC` (the frames those and the drain give back: `kmem::set_heap_drawn`, `frame_free_sole`), and `TT` (`thread::pick_next`: a switch inside the drain, at the end of the outermost `bkl::section` of a legacy call or at `Kenv::relax`'s `irq::window`). `HEAP`, `PALLOC` and `TT` were seen by a local one-hart kernel-only boot of this change (150, 625 and 46 takes on 237 entries) before the rows were written; the rest are from reading the code, as the epic's first list was not (so they are the first to prune in LA7). They go with OD326 (the drain under `OBJ0`) or the class's item. The take pre-dates the epic (IOMMU6, IOMMU7).
 - **`device_worker`** (a path of its own, `census::path::DEVICE_WORKER`, the kernel thread `device_worker` of `kernel/src/deferred.rs`; ODV1, obj0-registry, OD337 (2)): the work the device-domain side leaves for nobody to wait for, run on a kernel thread of its own instead of on the tail of whichever call is current: the destructions a handle close or a teardown began (steps 2 to 4 of IOMMU-SPEC 6.3), the moves a hart's evacuation began, the revokes a close began and the charges of freed vectors (`iommu::device_unit`, in units: 4 domains, 64 moves, 16 revokes). It takes `AIA` (`aia::with_irq`: the vector table), `IOMMU` (the store and the registers) and the frame and ledger gates inside them, and **never `OBJ0`** (its `IrqCtx` has no objects; TERMINATED is raised through the object slots' view, one take of the object's own lock). It replaces the rows of `AIA` and `IOMMU` on `call_tail_drain` (exception 3, as `iodomain_create` and the other device calls: an IOMMU's command queue). The memory worker (`memory_worker`) has its `VMOSTORE` row since OMM4 (below); the teardown worker (`teardown_worker`, OLF3) has its path and thread and no rows yet.
@@ -196,12 +196,16 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | SLOTGROW | `JOB_CREATE` | exception 1 |
 | SLOTGROW | `JOB_EXCEPTION_CHANNEL` | exception 1 |
 | SLOTGROW | `MEMORY_PRESSURE_CREATE` | exception 1 |
+| SLOTGROW | `object_cleanup` | exception 1 |
+| SLOTGROW | `other_exception` | exception 1 |
 | SLOTGROW | `PAGER_CREATE` | exception 1 |
 | SLOTGROW | `PAGER_CREATE_VMO` | exception 1 |
+| SLOTGROW | `page_fault_full` | exception 1 |
 | SLOTGROW | `PORT_CREATE` | exception 1 |
 | SLOTGROW | `PROCESS_CREATE` | exception 1 |
 | SLOTGROW | `PROCESS_EXCEPTION_CHANNEL` | exception 1 |
 | SLOTGROW | `PROCESS_SELF` | exception 1 |
+| SLOTGROW | `PROCESS_START` | exception 1 |
 | SLOTGROW | `RESOURCE_DTB` | exception 1 |
 | SLOTGROW | `RESOURCE_SWAP` | exception 1 |
 | SLOTGROW | `SOCKET_CREATE` | exception 1 |
@@ -240,12 +244,16 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | SLOTLIST | `JOB_CREATE` | exception 1 |
 | SLOTLIST | `JOB_EXCEPTION_CHANNEL` | exception 1 |
 | SLOTLIST | `MEMORY_PRESSURE_CREATE` | exception 1 |
+| SLOTLIST | `object_cleanup` | exception 1 |
+| SLOTLIST | `other_exception` | exception 1 |
 | SLOTLIST | `PAGER_CREATE` | exception 1 |
 | SLOTLIST | `PAGER_CREATE_VMO` | exception 1 |
+| SLOTLIST | `page_fault_full` | exception 1 |
 | SLOTLIST | `PORT_CREATE` | exception 1 |
 | SLOTLIST | `PROCESS_CREATE` | exception 1 |
 | SLOTLIST | `PROCESS_EXCEPTION_CHANNEL` | exception 1 |
 | SLOTLIST | `PROCESS_SELF` | exception 1 |
+| SLOTLIST | `PROCESS_START` | exception 1 |
 | SLOTLIST | `RESOURCE_DTB` | exception 1 |
 | SLOTLIST | `RESOURCE_SWAP` | exception 1 |
 | SLOTLIST | `SOCKET_CREATE` | exception 1 |

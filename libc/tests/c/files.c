@@ -53,6 +53,13 @@ static int zeros(const unsigned char *p, size_t n) {
 static unsigned char buf[BIG + 2 * PAGE];
 static char longrec[HUGE_APPEND];
 
+/* How much of a very long append goes at once: all of it on the host; on the OS one message's worth (OD384). */
+#ifdef STANDALONE
+enum { MOST = HUGE_APPEND };
+#else
+enum { MOST = 32 * 1024 };
+#endif
+
 /* `LONGS` records of `LONG` bytes, each one `write` (or one `writev` of two parts): 1 if each went whole. */
 static int append_long(int fd, char who, int vectored) {
     int ok = 1;
@@ -217,7 +224,7 @@ int files_test(const char *dir) {
     memset(longrec, 'h', HUGE_APPEND);
     ssize_t went = write(app, longrec, HUGE_APPEND);
     struct stat after_huge;
-    check(went > 0 && fstat(fd, &after_huge) == 0 && after_huge.st_size == st.st_size + went, "a very long append says how much of it went");
+    check(went == MOST && fstat(fd, &after_huge) == 0 && after_huge.st_size == st.st_size + went, "a very long append says how much of it went");
     close(app);
 
     check(ftruncate(fd, 0) == 0, "empty it again");
