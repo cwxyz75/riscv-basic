@@ -326,12 +326,27 @@ impl Core {
     #[doc(hidden)]
     pub fn tcp_check_indices(&self) -> Result<(), String> {
         let t = &self.tcp;
-        let timers: BTreeSet<(Instant, ConnId)> = t
-            .conns
-            .iter()
-            .filter_map(|(&id, e)| deadline_of(e).map(|d| (d, id)))
-            .collect();
-        if timers != t.timers || t.conns.values().any(|e| e.timer != deadline_of(e)) {
+        // (written out again, not by `deadline_of`, so that an error there shows)
+        let mut timers = BTreeSet::new();
+        for (&id, e) in &t.conns {
+            let mut first: Option<Instant> = None;
+            if e.conn.state() != State::Closed {
+                first = e.conn.next_deadline();
+            }
+            if let Some(since) = e.orphan_since {
+                if !e.orphan_reset && first.is_none_or(|d| since + ORPHAN_LIFE < d) {
+                    first = Some(since + ORPHAN_LIFE);
+                }
+            }
+            if e.timer != first {
+                return Err(alloc::format!(
+                    "connection {id} is filed under {:?}, its deadline is {first:?}",
+                    e.timer
+                ));
+            }
+            timers.extend(first.map(|d| (d, id)));
+        }
+        if timers != t.timers {
             return Err(alloc::format!("timers {:?}, a scan {timers:?}", t.timers));
         }
         let orphans: BTreeSet<(Instant, ConnId)> = t

@@ -55,6 +55,9 @@ const PF_RW: u64 = 3;
 const N_RX: usize = 32;
 const M_TX: usize = 32;
 
+/// The exit code of a stack that cannot watch something only an event would tell it of.
+const NO_WAKE: i32 = 7;
+
 /// Keys of events that are not connections (top bit set, so they never collide with a connection's).
 const KEY_DOORBELL: u64 = 1 << 63 | 1;
 const KEY_DRIVER: u64 = 1 << 63 | 2;
@@ -374,12 +377,17 @@ impl Netd {
                     sys::handle_close(old);
                 }
                 self.detach();
-                let _ = sys::port_bind(
+                let bound = sys::port_bind(
                     self.core.port(),
                     hs[0],
                     signals::READABLE | signals::PEER_CLOSED,
                     KEY_DRIVER,
                 );
+                // (nothing else would wake the stack for this driver: end, and be started again)
+                if bound.status != 0 {
+                    rt::println!("netd: cannot watch the driver's channel");
+                    self.core.exit_with(NO_WAKE);
+                }
             }
             for &h in hs.iter().take(r.a2).skip(1) {
                 sys::handle_close(h);
@@ -1661,13 +1669,22 @@ impl Netd {
         }
     }
 
-    /// A stream whose owner is gone: move what the client had written, then release the connection as an orphan.
+    /// A stream whose owner is gone: move what the client had written, then release the connection as an orphan. One that cannot
+    /// go on (its socket cannot be read or watched, or its 20 s are over before the client's end is seen) is reset, so the peer
+    /// does not take what it got for the whole stream (NET11).
     fn pump_draining(&mut self, id: ConnId, now: u64, piece: &mut [u8]) -> bool {
         let Some((key, sock, since)) = self.draining.get(&id).map(|d| (d.key, d.sock, d.since))
         else {
             return false;
         };
-        let mut done = self.net.tcp_info(id).is_none() || now.saturating_sub(since) > DRAIN_TICKS;
+        let mut done = self.net.tcp_info(id).is_none();
+        let mut lost = false;
+        if !done && now.saturating_sub(since) > DRAIN_TICKS {
+            // (with no room to send, an end that has been there for a while has not been looked for: one byte says)
+            let r = sys::socket_read(sock, piece.as_mut_ptr(), 1);
+            lost = r.status() != Some(Sys::PeerClosed);
+            done = true;
+        }
         let mut moved = false;
         // (it reads whenever it is pumped, and does not take over whether the binding was armed: the socket's end can be reported in the
         // same wake as the channel's, to a stream no longer in the table and not yet draining, and that report is not repeated)
@@ -1689,12 +1706,18 @@ impl Netd {
                     }
                     Some(Sys::ShouldWait) | Some(Sys::Retry) | Some(Sys::Ok) => {
                         // (harmless on a binding that is armed)
-                        done =
+                        lost =
                             sys::port_rearm(self.core.port(), sock_key(key, SOCK_RD)).status != 0;
+                        done = lost;
                         break;
                     }
-                    // the client's end is gone and empty (or the socket cannot be read)
+                    // the client's end is gone and empty
+                    Some(Sys::PeerClosed) => {
+                        done = true;
+                        break;
+                    }
                     _ => {
+                        lost = true;
                         done = true;
                         break;
                     }
@@ -1702,7 +1725,11 @@ impl Netd {
             }
         }
         if done {
-            self.net.tcp_release(id, now_ns());
+            if lost {
+                self.net.tcp_abort(id);
+            } else {
+                self.net.tcp_release(id, now_ns());
+            }
             self.end_drain(id);
             moved = true;
         }
@@ -2143,14 +2170,21 @@ pub fn app_main() -> i32 {
         rt::println!("netd: WARNING no TCP secret in the environment: initial sequence numbers are not secret");
     }
     let port = d.core.port();
-    let _ = sys::port_bind(port, to_stack, 1 << 24, KEY_DOORBELL);
-    let _ = sys::port_bind(
-        port,
-        ctl_ch,
-        signals::READABLE | signals::PEER_CLOSED,
-        KEY_DRIVER,
-    );
-    let _ = sys::port_bind(port, sup, signals::READABLE, KEY_SUP);
+    // (with no poll, a stack that cannot watch one of these would sleep through it)
+    let watched = [
+        sys::port_bind(port, to_stack, 1 << 24, KEY_DOORBELL),
+        sys::port_bind(
+            port,
+            ctl_ch,
+            signals::READABLE | signals::PEER_CLOSED,
+            KEY_DRIVER,
+        ),
+        sys::port_bind(port, sup, signals::READABLE, KEY_SUP),
+    ];
+    if watched.iter().any(|r| r.status != 0) {
+        rt::println!("netd: cannot watch its driver and supervisor");
+        return NO_WAKE;
+    }
     if !d.publish_all(registry) {
         return 6;
     }

@@ -3676,8 +3676,9 @@ pub fn idle_netd_does_not_wake() -> Outcome {
         );
         println!("netd idle: {wakes} wakes in 3 s, {timers} for timers, {frames} frames from the network");
         ensure!(value(&before, WAKES) > 0, "the counter counts");
+        // (idle connections have no timers: a stack that spins on an overdue one would count its passes as timers')
         ensure!(
-            wakes <= timers + frames + 4,
+            timers <= 2 && wakes <= timers + frames + 2,
             "{wakes} wakes in 3 s of no traffic, {timers} for timers and {frames} for frames"
         );
         Ok(())
