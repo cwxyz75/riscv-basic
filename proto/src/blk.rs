@@ -114,6 +114,13 @@ pub struct Malformed {
 
 impl Request<'_> {
     pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// [`Self::encode`] into a buffer the caller keeps (emptied first).
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
         let attach;
         let (code, sector, count, data): (u16, u64, u32, &[u8]) = match &self.op {
             Op::Info => (OP_INFO, 0, 0, &[]),
@@ -129,14 +136,14 @@ impl Request<'_> {
                 (OP_ATTACH, 0, 0, &attach)
             }
         };
-        let mut out = Vec::with_capacity(REQ_HEADER + data.len());
+        out.clear();
+        out.reserve(REQ_HEADER + data.len());
         out.extend_from_slice(&self.txid.to_le_bytes());
         out.extend_from_slice(&code.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&sector.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
         out.extend_from_slice(data);
-        out
     }
 }
 

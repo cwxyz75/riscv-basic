@@ -13,6 +13,12 @@
 //! A request that has been run [`MAX_RESTARTS`] times (a scan of many uncached blocks, or a cache too small for it) waits on its
 //! misses, so it always ends.
 //!
+//! **What waits, waits with a call** ([`Disk::read`]): the disk is then the one thing waited for and is lent the waiter's
+//! priority. Only the reads of a request that is set aside, and the reads ahead, are left outstanding.
+//!
+//! **A read ahead that fails says nothing**: its blocks are then read one at a time, when asked for, and only such a read
+//! reports the failure.
+//!
 //! **The cache** is write-through over whole blocks, the least recently used dropped first; every block of it is what the disk
 //! holds, so any can go. A read that a write overtook (the write is later in the disk's order) is thrown away when it arrives.
 //! Outside an attempt (the mount, a commit, a writeback) a miss waits, as a device without a cache does.
@@ -33,17 +39,27 @@ pub type Sink<'a> = dyn FnMut(u64, Result<&[u8; BLOCK], DevError>) + 'a;
 /// The device under the cache: reads that are started and end later, in any order.
 pub trait Disk {
     fn blocks(&self) -> u64;
+    /// Read one block and wait for it.
+    fn read(&mut self, addr: u64, buf: &mut [u8; BLOCK]) -> Result<(), DevError>;
     /// Start reading `count` blocks (1 to [`MAX_RUN`], inside the device) from `addr`. `Ok(false)`: no room for it until a read
     /// ends. `Err`: the device is gone.
     fn start_read(&mut self, addr: u64, count: usize) -> Result<bool, DevError>;
-    /// One read that has ended, if any: `block` is called for each of its blocks in order, with the bytes or the failure, and the
-    /// result is `true`. `wait`: sleep until one ends (`false` then only if none is outstanding). Without `wait`, `false` also
-    /// says that the disk will signal when one ends.
-    fn completion(&mut self, wait: bool, block: &mut Sink<'_>) -> bool;
+    /// One read that has ended, if any, without waiting: `block` is called for each of its blocks in order, with the bytes or
+    /// the failure, and the result is `true`. `false` also says that the disk will signal when one ends.
+    fn completion(&mut self, block: &mut Sink<'_>) -> bool;
     /// Write one block and wait for it: after every read started before.
     fn write(&mut self, addr: u64, data: &[u8; BLOCK]) -> Result<(), DevError>;
     /// Every write so far is durable.
     fn flush(&mut self) -> Result<(), DevError>;
+}
+
+/// A block being read.
+#[derive(Clone, Copy)]
+struct Pending {
+    /// Written since: what arrives is thrown away.
+    stale: bool,
+    /// Read ahead: nobody was told it would come, and its failure is nobody's.
+    hint: bool,
 }
 
 struct Cached {
@@ -69,8 +85,9 @@ pub struct CachedDevice<D: Disk> {
     /// Stamp to block: the least recently used first.
     lru: BTreeMap<u64, u64>,
     tick: u64,
-    /// The blocks being read; `true`: written since, so what arrives is thrown away.
-    pending: BTreeMap<u64, bool>,
+    pending: BTreeMap<u64, Pending>,
+    /// The blocks a read ahead failed on: not read ahead again.
+    alone: BTreeSet<u64>,
     /// The blocks whose read failed and whose reader has not been told.
     failed: BTreeSet<u64>,
     ended: u64,
@@ -88,6 +105,7 @@ impl<D: Disk> CachedDevice<D> {
             lru: BTreeMap::new(),
             tick: 0,
             pending: BTreeMap::new(),
+            alone: BTreeSet::new(),
             failed: BTreeSet::new(),
             ended: 0,
             may_miss: false,
@@ -117,6 +135,7 @@ impl<D: Disk> CachedDevice<D> {
     pub fn drop_cache(&mut self) {
         self.blocks.clear();
         self.lru.clear();
+        self.alone.clear();
     }
 
     /// Start an attempt at a request that has been run `runs` times before.
@@ -149,19 +168,23 @@ impl<D: Disk> CachedDevice<D> {
     /// Take every read that has ended.
     pub fn drain(&mut self) {
         // (each turn ends one outstanding read: at most as many turns as blocks pending, and one that finds none)
-        while self.complete(false) {}
+        while self.complete() {}
     }
 
-    fn complete(&mut self, wait: bool) -> bool {
+    fn complete(&mut self) -> bool {
         let (pending, failed) = (&mut self.pending, &mut self.failed);
+        let alone = &mut self.alone;
         let (blocks, lru, tick, cap) = (&mut self.blocks, &mut self.lru, &mut self.tick, self.cap);
-        let got = self.disk.completion(wait, &mut |addr, data| {
-            let Some(stale) = pending.remove(&addr) else {
+        let got = self.disk.completion(&mut |addr, data| {
+            let Some(p) = pending.remove(&addr) else {
                 return;
             };
             match data {
-                _ if stale => {}
+                _ if p.stale => {}
                 Ok(data) => insert(blocks, lru, tick, cap, addr, data),
+                Err(_) if p.hint => {
+                    alone.insert(addr);
+                }
                 Err(_) => {
                     failed.insert(addr);
                 }
@@ -171,11 +194,11 @@ impl<D: Disk> CachedDevice<D> {
         got
     }
 
-    fn start(&mut self, addr: u64, count: usize) -> Result<bool, DevError> {
+    fn start(&mut self, addr: u64, count: usize, hint: bool) -> Result<bool, DevError> {
         let started = self.disk.start_read(addr, count)?;
         if started {
             for a in addr..addr + count as u64 {
-                self.pending.insert(a, false);
+                self.pending.insert(a, Pending { stale: false, hint });
             }
         }
         Ok(started)
@@ -193,24 +216,19 @@ impl<D: Disk> CachedDevice<D> {
         true
     }
 
-    /// Read `addr`, waiting for it.
+    /// Read `addr`, waiting for it (with a read of it left outstanding or not: that one brings the same bytes, or is stale).
     fn wait_for(&mut self, addr: u64, buf: &mut [u8; BLOCK]) -> Result<(), DevError> {
-        // Each turn takes a completion, and a completion of `addr` puts it in the cache or among the failed (the newest of a
-        // cache of at least one is not dropped by its own insert). Only a read a write overtook is started again.
-        loop {
-            if self.hit(addr, buf) {
-                return Ok(());
-            }
-            if self.failed.remove(&addr) {
-                return Err(DevError::Io);
-            }
-            if !self.pending.contains_key(&addr) && !self.start(addr, 1)? && !self.complete(true) {
-                return Err(DevError::Io);
-            }
-            if self.pending.contains_key(&addr) && !self.complete(true) {
-                return Err(DevError::Io);
-            }
-        }
+        self.disk.read(addr, buf)?;
+        self.alone.remove(&addr);
+        insert(
+            &mut self.blocks,
+            &mut self.lru,
+            &mut self.tick,
+            self.cap,
+            addr,
+            buf,
+        );
+        Ok(())
     }
 }
 
@@ -268,7 +286,7 @@ impl<D: Disk> Device for CachedDevice<D> {
         if self.may_miss {
             if !self.pending.contains_key(&addr) {
                 // (no room: the request waits for another read to end and asks again)
-                self.start(addr, 1)?;
+                self.start(addr, 1, false)?;
             }
             self.missed = Some(addr);
             return Err(DevError::Io);
@@ -283,10 +301,11 @@ impl<D: Disk> Device for CachedDevice<D> {
             return Err(DevError::Io);
         }
         let r = self.disk.write(addr, data);
-        if let Some(stale) = self.pending.get_mut(&addr) {
-            *stale = true;
+        if let Some(p) = self.pending.get_mut(&addr) {
+            p.stale = true;
         }
         self.failed.remove(&addr);
+        self.alone.remove(&addr);
         match r {
             Ok(()) => insert(
                 &mut self.blocks,
@@ -330,6 +349,7 @@ impl<D: Disk> Device for CachedDevice<D> {
                 *a < self.disk.blocks()
                     && !self.blocks.contains_key(a)
                     && !self.pending.contains_key(a)
+                    && !self.alone.contains(a)
             })
             .take(most)
             .collect();
@@ -342,7 +362,7 @@ impl<D: Disk> Device for CachedDevice<D> {
             for a in &want[at..end] {
                 self.failed.remove(a);
             }
-            if !matches!(self.start(want[at], end - at), Ok(true)) {
+            if !matches!(self.start(want[at], end - at, true), Ok(true)) {
                 break;
             }
             at = end;

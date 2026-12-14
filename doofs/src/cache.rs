@@ -498,6 +498,8 @@ impl Cache {
     ) -> Served {
         let bytes = (n * PAGE) as usize;
         let mut buf = vec![0u8; bytes];
+        // (a run that reaches past what was asked: if it fails, what was asked is tried alone)
+        let ahead = page < asked_end && page + n > asked_end;
         let fail = |p: &mut P, status: i32| {
             for q in page..(page + n).min(asked_end) {
                 p.fail(node, q, status);
@@ -509,6 +511,9 @@ impl Cache {
                 buf[..len].copy_from_slice(&d[..len]);
             }
             Err(PENDING) => return Served::Pending,
+            Err(_) if ahead => {
+                return self.serve_pages(p, src, node, page, asked_end - page, asked_end)
+            }
             Err(status) => {
                 fail(p, status);
                 return Served::Done;
@@ -517,6 +522,9 @@ impl Cache {
         if let Err(err) = p.supply(node, page, &buf) {
             // (pages that did move stay moved: make sure none is left that the table does not list)
             let _ = p.decommit(node, page, n);
+            if ahead {
+                return self.serve_pages(p, src, node, page, asked_end - page, asked_end);
+            }
             fail(p, err.0);
             return Served::Done;
         }

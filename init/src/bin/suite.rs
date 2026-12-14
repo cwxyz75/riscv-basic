@@ -15879,6 +15879,8 @@ struct FakeDisk {
 }
 
 struct FakeRing {
+    /// The completion ring's words: where the reader says that it sleeps.
+    cq_words: Mapping,
     sq: rt::ring::Consumer<Mapping>,
     cq: rt::ring::Producer<Mapping>,
     sq_event: u64,
@@ -16026,10 +16028,13 @@ impl FakeDisk {
             }
             let e = blk::ring::Entry::from_words(&w);
             if e.op == blk::OP_READ && FAKE_DIE.load(Ordering::SeqCst) {
-                // (the reader is asleep by now: it submitted and has nothing else to do)
-                let gate = sys::event_create().a1 as u64;
-                sys::object_wait(gate, rt::ring::DOORBELL, sys::clock_get() + 50);
-                sys::handle_close(gate);
+                // (the reader says that it is about to sleep: its flag on the completion ring)
+                let until = sys::clock_get() + 10_000;
+                while rt::ring::Mem::load(&ring.cq_words, rt::ring::header::DATA_WAITING) == 0
+                    && sys::clock_get() < until
+                {
+                    sys::thread_yield();
+                }
                 return false;
             }
             if e.op == blk::OP_READ && FAKE_HOLD.load(Ordering::SeqCst) {
@@ -16122,9 +16127,11 @@ impl FakeRing {
             )
         };
         let sq = rt::ring::Consumer::attach(sq, rt::blk::sq_shape()?).ok()?;
+        let cq_words = cq;
         let cq = rt::ring::Producer::attach(cq, rt::blk::cq_shape()?).ok()?;
         let _ = sq.announce();
         Some(FakeRing {
+            cq_words,
             sq,
             cq,
             sq_event,
@@ -16274,13 +16281,16 @@ fn a_ring_wait_ends_when_the_peer_dies() -> Outcome {
         "a read while the server lives"
     );
     FAKE_DIE.store(true, Ordering::SeqCst);
+    ensure_eq!(dev.start_read(2, 1).ok(), Some(true), "a read by the ring");
+    let mut ended = None;
     ensure!(
-        dev.read(2, &mut buf) == Err(fsfmt::DevError::Io),
-        "the read ends with an I/O error"
+        dev.completion(true, &mut |addr, b| ended = Some((addr, b.is_err()))),
+        "the sleep ends"
     );
+    ensure_eq!(ended, Some((2, true)), "the read ends with an error");
     ensure!(
         dev.read(3, &mut buf) == Err(fsfmt::DevError::Io),
-        "and so does the next"
+        "and so does the next call"
     );
     drop(dev);
     sys::handle_close(ch);

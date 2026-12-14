@@ -32,7 +32,7 @@ struct Scripted {
     rng: Rng,
     room: usize,
     bad: BTreeSet<u64>,
-    /// Reads do not end unless waited for.
+    /// Reads left outstanding do not end.
     hold: bool,
     started: u64,
     longest: usize,
@@ -60,6 +60,14 @@ impl Disk for Scripted {
         Device::blocks(&self.mem)
     }
 
+    fn read(&mut self, addr: u64, buf: &mut [u8; BLOCK]) -> Result<(), DevError> {
+        self.waits += 1;
+        if self.bad.contains(&addr) {
+            return Err(DevError::Io);
+        }
+        self.mem.read(addr, buf)
+    }
+
     fn start_read(&mut self, addr: u64, count: usize) -> Result<bool, DevError> {
         assert!((1..=MAX_RUN).contains(&count) && addr + count as u64 <= Disk::blocks(self));
         for f in &self.flights {
@@ -72,9 +80,11 @@ impl Disk for Scripted {
         if self.flights.len() >= self.room {
             return Ok(false);
         }
+        // (a request of the ring has one status: a bad block fails the whole run)
+        let bad = (addr..addr + count as u64).any(|a| self.bad.contains(&a));
         let data = (addr..addr + count as u64)
             .map(|a| {
-                if self.bad.contains(&a) {
+                if bad {
                     return Err(DevError::Io);
                 }
                 let mut b = Box::new([0; BLOCK]);
@@ -87,11 +97,10 @@ impl Disk for Scripted {
         Ok(true)
     }
 
-    fn completion(&mut self, wait: bool, block: &mut Sink<'_>) -> bool {
-        if self.flights.is_empty() || (!wait && (self.hold || self.rng.below(3) != 0)) {
+    fn completion(&mut self, block: &mut Sink<'_>) -> bool {
+        if self.flights.is_empty() || self.hold || self.rng.below(3) != 0 {
             return false;
         }
-        self.waits += u64::from(wait);
         let i = self.rng.below(self.flights.len() as u64) as usize;
         let f = self.flights.swap_remove(i);
         for (addr, d) in (f.addr..).zip(&f.data) {
@@ -343,6 +352,39 @@ fn a_failed_read_reaches_the_request_that_waited() {
     c.begin(w.runs);
     assert_eq!(c.read(3000, &mut buf), Err(DevError::Io));
     assert!(c.end(w.runs).is_none(), "it is told, not parked again");
+}
+
+#[test]
+fn a_read_ahead_that_fails_fails_only_the_block_that_is_bad() {
+    let (dev, _) = volume();
+    let mut c = CachedDevice::new(Scripted::new(dev, 1, 8), 64);
+    c.disk_mut().bad.insert(3002);
+    c.prefetch(&[3000, 3001, 3002, 3003]);
+    while c.reading() > 0 {
+        c.drain();
+    }
+    let mut buf = [0; BLOCK];
+    for addr in [3000, 3001, 3003, 3002] {
+        // (asked for, a block is read alone: a miss, then its own answer)
+        c.begin(0);
+        let first = c.read(addr, &mut buf);
+        if let Some(w) = c.end(0) {
+            while !c.ready(&w) {
+                c.drain();
+            }
+            c.begin(w.runs);
+            let second = c.read(addr, &mut buf);
+            assert!(c.end(w.runs).is_none(), "block {addr} is not parked again");
+            assert_eq!(second.is_err(), addr == 3002, "block {addr}");
+        } else {
+            assert_eq!(first.is_err(), addr == 3002, "block {addr}");
+        }
+    }
+    // and the blocks of the failed run are not read ahead together again
+    c.drop_cache();
+    let before = c.disk().started;
+    c.prefetch(&[3000, 3001]);
+    assert!(c.disk().started > before);
 }
 
 #[test]

@@ -21,7 +21,8 @@
 //! client's, or the pager's) that needs a block that is not there starts the read, is set aside, and is run again from the start
 //! when the block is here; meanwhile every other connection is served. Its connection is not read (`Core::park`), so a client has
 //! one request under way. What would not bear a second run waits for the disk instead (`Device::commit_point`): a change once it
-//! is kept, a writeback, a commit, a `GetVmo`. A sequential `Read` starts the reading of what follows.
+//! is kept, a writeback, a commit, a `GetVmo`. A sequential `Read` starts the reading of what follows. The reads left
+//! outstanding go by the ring and lend the driver no priority; what waits is a call and does.
 #![no_std]
 #![no_main]
 
@@ -103,11 +104,14 @@ impl Disk for BlkDisk {
     fn blocks(&self) -> u64 {
         Device::blocks(&self.0)
     }
+    fn read(&mut self, addr: u64, buf: &mut [u8; BLOCK]) -> Result<(), DevError> {
+        Device::read(&mut self.0, addr, buf)
+    }
     fn start_read(&mut self, addr: u64, count: usize) -> Result<bool, DevError> {
         self.0.start_read(addr, count as u32)
     }
-    fn completion(&mut self, wait: bool, block: &mut Sink<'_>) -> bool {
-        self.0.completion(wait, block)
+    fn completion(&mut self, block: &mut Sink<'_>) -> bool {
+        self.0.completion(false, block)
     }
     fn write(&mut self, addr: u64, data: &[u8; BLOCK]) -> Result<(), DevError> {
         Device::write(&mut self.0, addr, data)
@@ -1012,6 +1016,8 @@ impl Server {
             }
         };
         let Ok(req) = file::decode_request(msg) else {
+            // (nothing was read; ending a connection is not done twice)
+            self.fs.device_mut().commit_point();
             close_ep(endpoint);
             match file::peek_txid(msg) {
                 Some(t) => self.send(key, t, status::BAD_REQUEST, 0, &[], None),

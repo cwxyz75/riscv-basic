@@ -786,6 +786,28 @@ fn a_file_read_in_order_is_supplied_ahead_in_runs() {
 }
 
 #[test]
+fn a_failure_ahead_of_what_was_asked_fails_nothing_that_was_asked() {
+    let (mut f, id, data) = setup(40 * 4096);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(256, 2).with_read_ahead(16);
+    c.open(&mut k, id, data.len() as u64, QUOTA).unwrap();
+    /// Reads of more than one page fail.
+    struct OnePage<'a>(&'a mut Fs<MemDevice>);
+    impl Source for OnePage<'_> {
+        fn read(&mut self, n: NodeId, at: u64, len: usize) -> Result<Vec<u8>, i32> {
+            if len > 4096 {
+                return Err(-5);
+            }
+            Source::read(self.0, n, at, len)
+        }
+    }
+    c.serve(&mut k, &mut OnePage(&mut f), id, 0);
+    c.serve(&mut k, &mut OnePage(&mut f), id, 1);
+    assert!(k.failed.is_empty(), "{:?}", k.failed);
+    assert_eq!(c.held(id), vec![0, 1]);
+}
+
+#[test]
 fn a_request_whose_bytes_are_on_their_way_is_neither_supplied_nor_failed() {
     let (mut f, id, _) = setup(4 * 4096);
     let mut k = Kernel::default();
