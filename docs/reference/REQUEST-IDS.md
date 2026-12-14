@@ -31,8 +31,9 @@ error (`scripts/request_ids.py`).
   answered together); a new one that does not fit forgets the oldest. **A retry is safe while at most 15 other state-changing
   requests of the same connection have come since the one it repeats.** The client libraries send their retry at the middle of their wait. Where a
   client has one request outstanding it is far inside the bound; the threads of a process share `rt::net`'s connection (LSC4),
-  so that client sends no retry once 8 or more other requests that need an id have gone since the one it would repeat, and
-  reports the time-out. A reply above 2 KiB (`MAX_OUTCOME`) is not remembered; no request that needs an id has a
+  so that client sends no retry once 8 or more other requests that need an id were under way when the one it would repeat started
+  or have gone since (half the table is margin for the ones that go between that count and the retry), and reports the time-out
+  at the middle of the wait. A reply above 2 KiB (`MAX_OUTCOME`) is not remembered; no request that needs an id has a
   reply that large.
 - **The charge.** An entry costs its account `ENTRY_BYTES` (32) plus a reserve for its reply (`RESERVE`, 64 bytes), as **held bytes**
   of the connection's account (all or nothing along the chain of accounts, as every charge), **charged when the request arrives,

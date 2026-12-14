@@ -28,22 +28,28 @@ const MIN_HALF: u64 = 50;
 /// The largest reply of the stack's service channel.
 const REPLY_MAX: usize = 4096;
 
-/// How many requests with replies still to come (given up, or sent twice) are remembered, to drop those replies.
+/// How many requests with replies that may still come (given up, or sent twice) are remembered, to drop those replies.
 const LATE: usize = 16;
 
-/// A retry is sent only while fewer than this many other requests that need an id have gone on the connection since the one it
-/// repeats: the stack remembers a connection's 16 last (`svc::ids::MAX_IDS`), and would do a forgotten one again. The threads of a
-/// process share a connection, so there can be that many; the call then ends as timed out.
+/// How long such a request is remembered (ms). There may be no reply at all (the stack drops a retry of a request it is still
+/// serving), so a slot is not kept until one comes.
+const LATE_FOR: u64 = 30_000;
+
+/// A retry is sent only while fewer than this many other requests that need an id can have reached the stack after the one it
+/// repeats (those under way when it started, and those started since): the stack remembers a connection's 16 last
+/// (`svc::ids::MAX_IDS`) and would do a forgotten one again. The threads of a process share a connection, so there can be that
+/// many. Half the table is the margin for requests that go between this count and the retry.
 const RETRY_WINDOW: u32 = 8;
 
 /// A request/reply connection to the stack.
 pub struct Net {
     ch: u64,
     txid: AtomicU32,
-    /// Requests that need an id sent so far.
+    /// Requests that need an id sent so far, and how many of them are under way.
     tracked: AtomicU32,
-    /// Replies that may still arrive for requests nobody waits for: the id in the low half and how many above it; 0 is a free
-    /// slot.
+    in_flight: AtomicU32,
+    /// Replies that may still arrive for requests nobody waits for: the id in the low half, above it when to stop looking
+    /// (`clock_get` / 1024); 0 is a free slot.
     late: [AtomicU64; LATE],
     next_late: AtomicU32,
 }
@@ -84,6 +90,7 @@ impl Net {
             ch,
             txid: AtomicU32::new(0),
             tracked: AtomicU32::new(0),
+            in_flight: AtomicU32::new(0),
             late: [const { AtomicU64::new(0) }; LATE],
             next_late: AtomicU32::new(0),
         }
@@ -144,12 +151,14 @@ impl Net {
         // does nothing twice (OD189). Any other is waited for once.
         let now = sys::clock_get();
         let tracked = pn::request_key(&req).is_some_and(|k| k.track);
-        let mine = if tracked {
-            self.tracked.fetch_add(1, Ordering::Relaxed)
+        let (mine, before) = if tracked {
+            let before = self.in_flight.fetch_add(1, Ordering::Relaxed);
+            (self.tracked.fetch_add(1, Ordering::Relaxed), before)
         } else {
-            0
+            (0, 0)
         };
-        let first = if tracked && deadline > now + 2 * MIN_HALF {
+        // (with that many under way already there will be no retry, so the whole deadline is waited for at once)
+        let first = if tracked && before < RETRY_WINDOW && deadline > now + 2 * MIN_HALF {
             now + (deadline - now) / 2
         } else {
             deadline
@@ -157,21 +166,27 @@ impl Net {
         let mut rep = alloc::vec![0u8; REPLY_MAX];
         let mut got = rpc::call(self.ch, &req, send, &mut rep, &mut [], first);
         let mut twice = false;
-        let since = || {
-            self.tracked
-                .load(Ordering::Relaxed)
-                .wrapping_sub(mine)
-                .wrapping_sub(1)
+        // (not sent: the call gives up at the middle of its wait; a wait with no send does not exist)
+        let after = || {
+            before
+                + self
+                    .tracked
+                    .load(Ordering::Relaxed)
+                    .wrapping_sub(mine)
+                    .wrapping_sub(1)
         };
-        if got == Err(Status::TimedOut.code()) && first < deadline && since() < RETRY_WINDOW {
+        if got == Err(Status::TimedOut.code()) && first < deadline && after() < RETRY_WINDOW {
             twice = true;
             let again = proto::retry::marked(&req);
             got = rpc::call(self.ch, &again, &[], &mut rep, &mut [], deadline);
         }
+        if tracked {
+            self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        }
         match got {
             Ok((len, _)) => {
                 if twice {
-                    self.expect_late(txid, 1); // (the other copy's reply)
+                    self.expect_late(txid); // (the other copy's reply, if there is one)
                 }
                 let Some((_, status, body)) = pn::decode_reply(&rep[..len]) else {
                     return Err(NetError::Garbled);
@@ -183,9 +198,11 @@ impl Net {
                     sys::handle_close(h);
                 }
                 if rpc::gave_up(s) {
-                    self.expect_late(txid, 1 + u32::from(twice));
+                    self.expect_late(txid);
                     Err(NetError::TimedOut)
-                } else if s == Status::PeerClosed.code() || s == Status::BadHandle.code() {
+                } else if s == Status::PeerClosed.code()
+                    || (s == Status::BadHandle.code() && self.is_gone())
+                {
                     Err(NetError::Closed) // (BAD_HANDLE: `hang_up` by another thread)
                 } else {
                     Err(NetError::Sys(s))
@@ -194,8 +211,9 @@ impl Net {
         }
     }
 
-    fn expect_late(&self, txid: u32, replies: u32) {
-        let entry = u64::from(txid) | u64::from(replies) << 32;
+    fn expect_late(&self, txid: u32) {
+        let until = (sys::clock_get() + LATE_FOR) >> 10;
+        let entry = u64::from(txid) | until << 32;
         for slot in &self.late {
             if slot
                 .compare_exchange(0, entry, Ordering::Relaxed, Ordering::Relaxed)
@@ -204,7 +222,7 @@ impl Net {
                 return;
             }
         }
-        // (all in use: the stack has left that many unanswered; one is forgotten)
+        // (all in use: one is forgotten)
         let i = self.next_late.fetch_add(1, Ordering::Relaxed) as usize % LATE;
         self.late[i].store(entry, Ordering::Relaxed);
     }
@@ -216,33 +234,31 @@ impl Net {
             if entry == 0 {
                 continue;
             }
-            let (id, expected) = (entry as u32, (entry >> 32) as u32);
+            let expired = sys::clock_get() >> 10 > entry >> 32;
             let mut buf = alloc::vec![0u8; REPLY_MAX];
-            let mut seen = 0;
-            while seen < expected {
+            loop {
                 let r = sys::channel_read_txid(
                     self.ch,
-                    id,
+                    entry as u32,
                     buf.as_mut_ptr(),
                     buf.len(),
                     core::ptr::null_mut(),
                     0,
                 );
-                match r.status {
-                    0 => seen += 1,
-                    s if s == Status::Retry.code() => {}
-                    _ => break,
+                if r.status != 0 && r.status != Status::Retry.code() {
+                    break;
                 }
             }
-            if seen > 0 {
-                let left = if seen >= expected {
-                    0
-                } else {
-                    u64::from(id) | u64::from(expected - seen) << 32
-                };
-                let _ = slot.compare_exchange(entry, left, Ordering::Relaxed, Ordering::Relaxed);
+            if expired {
+                let _ = slot.compare_exchange(entry, 0, Ordering::Relaxed, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Whether the connection is over: the stack is gone, or the handle has been closed (`hang_up`).
+    pub fn is_gone(&self) -> bool {
+        let r = sys::object_signals(self.ch);
+        r.status != 0 || r.a1 as u32 & signals::PEER_CLOSED != 0
     }
 
     /// Give the connection up: the handle is closed, and a call of another thread on it ends with `Closed`.

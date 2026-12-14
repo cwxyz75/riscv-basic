@@ -33,11 +33,9 @@ use sockshim::{opt, SetOpt};
 /// The `/svc` directory of the namespace (0 if the program has no network view).
 pub static SVC: AtomicU64 = AtomicU64::new(0);
 
-/// The process's connection to the stack (null: not open). A call reads it with no lock; an opened `Net` is never freed, so the
+/// The process's connection to the stack (null: not open). A call reads it with no lock; a published `Net` is never freed, so the
 /// reference stays good, and a dead one only has its handle closed (a restart of the stack costs a process a few bytes).
 static NET: AtomicPtr<Net> = AtomicPtr::new(core::ptr::null_mut());
-/// Held to open the connection, so that it is opened once.
-static NET_OPEN: Mutex<()> = Mutex::new(());
 static NET_TXIDS: AtomicU32 = AtomicU32::new(1 << 20);
 
 const NEVER: u64 = u64::MAX;
@@ -56,17 +54,12 @@ fn failn(e: c_int) -> isize {
     -1
 }
 
-/// The process's connection to `/svc/net`, opened on first use. `EACCES` if the program has no such name.
+/// The process's connection to `/svc/net`, opened on first use. `EACCES` if the program has no such name. Threads that find
+/// none open one each, the first to publish wins and the others close theirs.
 fn net_connection() -> Result<&'static Net, c_int> {
     let p = NET.load(Ordering::Acquire);
     if !p.is_null() {
-        // SAFETY: a published `Net` is never freed while the process has threads (`NET`).
-        return Ok(unsafe { &*p });
-    }
-    let _open = NET_OPEN.lock();
-    let p = NET.load(Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: as above.
+        // SAFETY: a published `Net` is never freed (`NET`).
         return Ok(unsafe { &*p });
     }
     let h = SVC.load(Ordering::Relaxed);
@@ -79,9 +72,22 @@ fn net_connection() -> Result<&'static Net, c_int> {
     );
     match Net::connect(&mut svc, b"net", now() + 10_000) {
         Ok(n) => {
-            let n: &'static Net = Box::leak(Box::new(n));
-            NET.store(core::ptr::from_ref(n).cast_mut(), Ordering::Release);
-            Ok(n)
+            let n = Box::into_raw(Box::new(n));
+            match NET.compare_exchange(
+                core::ptr::null_mut(),
+                n,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                // SAFETY: published, so never freed.
+                Ok(_) => Ok(unsafe { &*n }),
+                Err(theirs) => {
+                    // SAFETY: ours was never published: nothing else has seen it.
+                    drop(unsafe { Box::from_raw(n) });
+                    // SAFETY: as above for a published `Net`.
+                    Ok(unsafe { &*theirs })
+                }
+            }
         }
         Err(NetError::Sys(_)) => Err(ENETDOWN),
         Err(e) => Err(errno_of_net(e)),
@@ -96,6 +102,7 @@ fn with_net<R>(f: impl FnOnce(&Net) -> Result<R, NetError>) -> Result<R, c_int> 
         Err(e) => {
             // the stack died: the next call opens a new connection (one thread of those that saw it closes this one)
             if e == NetError::Closed
+                && net.is_gone()
                 && NET
                     .compare_exchange(
                         core::ptr::from_ref(net).cast_mut(),
@@ -123,8 +130,9 @@ pub(crate) fn fork_child() {
     // (dropping an endpoint closes this process's handles to it and says nothing to the stack: the parent's connections go on)
     let net = NET.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !net.is_null() {
-        // SAFETY: it came from `Box::into_raw`, and the child has this one thread, which holds no reference to it here.
-        drop(unsafe { Box::from_raw(net) });
+        // Closed and not freed: `fork` from a signal handler leaves the call it interrupted holding a reference.
+        // SAFETY: a published `Net` is never freed.
+        unsafe { &*net }.hang_up();
     }
 }
 
