@@ -3,12 +3,12 @@
 //! (`service::Core::watch_backend`), submits from a request handler, parks the connection that waits (`Core::park`) and takes the
 //! replies in `Service::backend`.
 //!
-//! These are plain writes and reads, not `channel_call`: the back end is **lent no priority** (OD380).
+//! `submit` is a plain write and `next` a plain read: the back end is **lent no priority** (OD380). A caller that cannot go on
+//! without the answer uses [`Backend::call`], a `channel_call`, which lends it (DC1; CONCURRENCY rule 3).
 
 extern crate alloc;
 
-use crate::sys;
-use abi::signals;
+use crate::{rpc, sys};
 use abi::status::Status;
 use alloc::vec::Vec;
 pub use svc::pipeline::{Event, Refused};
@@ -49,11 +49,6 @@ impl Link for ChannelLink {
 
     fn close(&mut self, handle: u64) {
         sys::handle_close(handle);
-    }
-
-    fn wait(&mut self) -> bool {
-        let r = sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, u64::MAX);
-        matches!(r.status(), Some(Status::Ok | Status::Interrupted))
     }
 }
 
@@ -104,8 +99,20 @@ impl<T> Backend<T> {
         self.pipe.next(&mut self.link)
     }
 
-    /// The next request that ends, waiting for it (a caller that cannot go on without it). `None`: nothing outstanding.
-    pub fn wait_next(&mut self) -> Option<Event<T>> {
-        self.pipe.wait_next(&mut self.link)
+    /// Send one request and wait for its reply, the whole message, in one `channel_call`: the back end runs it at the caller's
+    /// priority (DC1). It ends with the reply or the back end's death, not by a deadline. It is not counted against the limit, and
+    /// the replies of outstanding requests stay queued. A reply with handles is refused. `Err` is the status.
+    pub fn call(&mut self, encode: impl FnOnce(u32) -> Vec<u8>) -> Result<&[u8], i32> {
+        let id = self.pipe.call_id().map_err(|_| Status::PeerClosed.code())?;
+        let req = encode(id);
+        let (len, _) = rpc::call(
+            self.link.ch,
+            &req,
+            &[],
+            &mut self.link.rx,
+            &mut [],
+            u64::MAX,
+        )?;
+        Ok(&self.link.rx[..len])
     }
 }

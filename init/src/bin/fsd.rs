@@ -689,8 +689,13 @@ impl Server {
         for h in handles {
             sys::handle_close(h);
         }
+        self.set_offset(sent, &bytes);
+    }
+
+    /// The clock service's reply to a request sent at tick `sent`.
+    fn set_offset(&mut self, sent: u64, reply: &[u8]) {
         if let Some((_, proto::clock::status::OK, nanos, quality)) =
-            proto::clock::decode_reply(&bytes)
+            proto::clock::decode_reply(reply)
         {
             if quality != proto::clock::quality::UNSET {
                 self.wall_offset = nanos.saturating_sub(sent.saturating_mul(1_000_000));
@@ -1545,11 +1550,17 @@ pub fn app_main() -> i32 {
             pr::ALL
         },
     };
-    // The first time is waited for (nothing is being served yet, and the first changes are to carry it); later ones are events of
-    // the loop.
-    server.ask_time();
-    if let Some(e) = server.clock.as_mut().and_then(|c| c.wait_next()) {
-        server.time_answered(e);
+    // The first time is waited for, by a call (nothing is being served yet, and the first changes are to carry it); later ones are
+    // events of the loop.
+    let sent = sys::clock_get();
+    server.next_wall_sync = sent + WALL_RESYNC;
+    let first = server.clock.as_mut().and_then(|c| {
+        c.call(proto::clock::encode_now)
+            .ok()
+            .and_then(service::try_copy)
+    });
+    if let Some(reply) = first {
+        server.set_offset(sent, &reply);
     }
     if let Some(ch) = server.clock.as_ref().map(|c| c.channel()) {
         if !server.core.watch_backend(ch, CLOCK_KEY) {

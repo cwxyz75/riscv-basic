@@ -37631,8 +37631,12 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
 
 /// The fake `random` service's side of `devd`'s channel to it: the next request (its transaction id and how many bytes it asks).
 fn urandom_asked(random: u64) -> Result<(u32, usize), Detail> {
-    let w = sys::object_wait(random, signals::READABLE, sys::clock_get() + 5000);
-    ensure_eq!(w.status, 0, "devd asks the random service");
+    wait_signal(
+        random,
+        signals::READABLE,
+        5000,
+        "devd asks the random service",
+    )?;
     let mut b = [0u8; 16];
     let r = sys::channel_read(random, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
     ensure_eq!(r.status, 0, "the request");
@@ -37666,8 +37670,7 @@ fn file_read_send(ch: u64, txid: u32, len: usize) -> Result<(), Detail> {
 
 /// The reply to such a `READ`: its status and bytes.
 fn file_read_reply(ch: u64, txid: u32) -> Result<(i32, Vec<u8>), Detail> {
-    let w = sys::object_wait(ch, signals::READABLE, sys::clock_get() + 5000);
-    ensure_eq!(w.status, 0, "a reply to the read");
+    wait_signal(ch, signals::READABLE, 5000, "a reply to the read")?;
     let mut b = vec![0u8; proto::file::MAX_MESSAGE];
     let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
     ensure_eq!(r.status, 0, "the reply");
@@ -37703,8 +37706,7 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     .map_err(|_| msg_at(line!()))?;
     // the fake registry: `devd` opens `random`, and the endpoint it sends is the fake service's end
     let random = {
-        let w = sys::object_wait(registry, signals::READABLE, sys::clock_get() + 5000);
-        ensure_eq!(w.status, 0, "devd opens random");
+        wait_signal(registry, signals::READABLE, 5000, "devd opens random")?;
         let mut b = [0u8; 256];
         let mut h = [0u64; 1];
         let r = sys::channel_read(registry, b.as_mut_ptr(), b.len(), h.as_mut_ptr(), 1);
@@ -37773,6 +37775,7 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
         "after the death"
     );
     ensure_eq!(zero.read(0, 3), Ok(vec![0u8; 3]), "devd goes on");
+    sys::handle_close(registry);
     a.close();
     b.close();
     zero.close();

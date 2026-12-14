@@ -2,6 +2,9 @@
 //! single-threaded server does not stop for its back end. The caller gives each request a token (its continuation: a state its
 //! loop owns) and gets it back with the reply, in whatever order the back end answers.
 //!
+//! This is for a server that must not block: its requests lend the back end no priority (CONCURRENCY rule 3). A caller that
+//! cannot go on without the answer uses a call instead, under an id from the same sequence ([`Pipeline::call_id`]).
+//!
 //! **What ends an outstanding request:** its reply, or the back end's death (the channel says closed), which fails every one of
 //! them. There is no deadline (CONCURRENCY rule 2). **At the limit** a request is refused at once (rule 4): nothing is queued and
 //! nothing waits.
@@ -28,8 +31,6 @@ pub trait Link {
     fn recv(&mut self) -> Recv;
     /// Close a handle that came with a message nobody wants.
     fn close(&mut self, handle: u64);
-    /// Block until `recv` may have something to say. `false`: the channel cannot be waited on.
-    fn wait(&mut self) -> bool;
 }
 
 /// Why a request could not be written.
@@ -121,15 +122,7 @@ impl<T> Pipeline<T> {
         if self.waiting.len() >= self.limit {
             return Err((Refused::Full, token));
         }
-        // (ends within `limit` steps: fewer ids than that are taken)
-        let mut id = self.last;
-        loop {
-            id = id.wrapping_add(1) & ID_MASK;
-            if id != 0 && !self.waiting.contains_key(&id) {
-                break;
-            }
-        }
-        self.last = id;
+        let id = self.take_id();
         let msg = encode(id);
         debug_assert_eq!(msg.get(..4), Some(&id.to_le_bytes()[..]));
         match link.send(&msg) {
@@ -141,6 +134,28 @@ impl<T> Pipeline<T> {
             Err(SendError::Closed) => Err((Refused::Unavailable, token)),
             Err(SendError::Refused(s)) => Err((Refused::Send(s), token)),
         }
+    }
+
+    /// The id for a request the caller sends and waits for itself, as a call: it is no outstanding request's, and is not counted
+    /// against the limit.
+    pub fn call_id(&mut self) -> Result<u32, Refused> {
+        if self.dead {
+            return Err(Refused::Unavailable);
+        }
+        Ok(self.take_id())
+    }
+
+    /// (Ends within one step per outstanding request: there are fewer of those than ids.)
+    fn take_id(&mut self) -> u32 {
+        let mut id = self.last;
+        loop {
+            id = id.wrapping_add(1) & ID_MASK;
+            if id != 0 && !self.waiting.contains_key(&id) {
+                break;
+            }
+        }
+        self.last = id;
+        id
     }
 
     /// The next outstanding request that has ended, without waiting. Once the back end is gone, each call gives one of the rest.
@@ -175,20 +190,5 @@ impl<T> Pipeline<T> {
         self.waiting
             .pop_first()
             .map(|(_, token)| Event::Unavailable { token })
-    }
-
-    /// `next`, waiting for it: for a caller that cannot go on without the answer. `None` only when nothing is outstanding.
-    pub fn wait_next(&mut self, link: &mut impl Link) -> Option<Event<T>> {
-        loop {
-            if let Some(e) = self.next(link) {
-                return Some(e);
-            }
-            if self.waiting.is_empty() {
-                return None;
-            }
-            if !link.wait() {
-                self.dead = true;
-            }
-        }
     }
 }

@@ -18,8 +18,6 @@ struct Wire {
     /// Writes are refused with this status (no room).
     refuse: Option<i32>,
     closed_handles: Vec<u64>,
-    /// How many times the client waited.
-    waits: usize,
 }
 
 #[derive(Clone, Default)]
@@ -77,23 +75,6 @@ impl Link for Chan {
 
     fn close(&mut self, handle: u64) {
         self.0.borrow_mut().closed_handles.push(handle);
-    }
-
-    /// The fake back end acts while the client waits: it echoes the oldest request.
-    fn wait(&mut self) -> bool {
-        let next = {
-            let mut w = self.0.borrow_mut();
-            w.waits += 1;
-            assert!(w.waits < 1000, "the client waits for ever");
-            w.requests.pop_front()
-        };
-        match next {
-            Some(m) => {
-                self.0.borrow_mut().replies.push_back((m, vec![]));
-                true
-            }
-            None => false,
-        }
     }
 }
 
@@ -262,17 +243,19 @@ fn ids_keep_bit_31_clear_and_skip_the_outstanding_ones_at_the_wrap() {
 }
 
 #[test]
-fn a_blocking_wait_ends_on_the_reply_or_on_death() {
+fn a_call_takes_an_id_of_the_same_sequence_and_none_once_dead() {
     let mut c = Chan::default();
-    let mut p = Pipeline::new(4);
-    assert_eq!(p.wait_next(&mut c), None, "nothing outstanding");
-    submit(&mut p, &mut c, 1);
-    assert!(matches!(
-        p.wait_next(&mut c),
-        Some(Event::Reply { token: 1, .. })
-    ));
-    submit(&mut p, &mut c, 2);
-    c.take_requests();
-    // (the fake back end has nothing to answer: the wait fails, which is as a death)
-    assert_eq!(p.wait_next(&mut c), Some(Event::Unavailable { token: 2 }));
+    let mut p = Pipeline::new(1);
+    submit(&mut p, &mut c, 1); // id 1 is outstanding, and the limit is reached
+    p.set_last_id(0x7fff_ffff);
+    assert_eq!(
+        p.call_id(),
+        Ok(2),
+        "not the outstanding one; the limit is no bar"
+    );
+    assert_eq!(p.call_id(), Ok(3));
+    assert_eq!(p.outstanding(), 1);
+    c.die();
+    drain(&mut p, &mut c);
+    assert_eq!(p.call_id(), Err(Refused::Unavailable));
 }

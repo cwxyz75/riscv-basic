@@ -1,12 +1,12 @@
 //! A client of the block protocol (`proto::blk`) as an `fsfmt::Device`: a filesystem's 4 KiB blocks over one channel to a
-//! block driver, through the pipelined client (`rt::pipeline`). `Device` is synchronous, so one request is outstanding and each
-//! call waits for it: it ends with the reply or with the driver's death, never by a deadline (the driver bounds its own wait for
-//! the device). The driver is lent no priority (OD380). Any failure of the channel or the driver is an I/O error: the filesystem
+//! block driver, through `rt::pipeline`. `Device` is synchronous, so each request is a `Backend::call`: the driver is lent the
+//! caller's priority (DC1), and the call ends with the reply or with the driver's death, never by a deadline (the driver bounds
+//! its own wait for the device). Any failure of the channel or the driver is an I/O error: the filesystem
 //! above never retries (FS-SPEC section 3).
 
 extern crate alloc;
 
-use crate::pipeline::{Backend, Event};
+use crate::pipeline::Backend;
 use alloc::vec::Vec;
 use fsfmt::{DevError, Device, BLOCK};
 use proto::blk::{self, Op, Status, SECTOR};
@@ -54,17 +54,11 @@ impl BlkDevice {
     }
 
     fn call(&mut self, op: Op<'_>) -> Result<(Status, Vec<u8>), DevError> {
-        self.driver
-            .submit((), |txid| blk::Request { txid, op }.encode())
+        let bytes = self
+            .driver
+            .call(|txid| blk::Request { txid, op }.encode())
             .map_err(|_| DevError::Io)?;
-        let Some(Event::Reply { bytes, handles, .. }) = self.driver.wait_next() else {
-            return Err(DevError::Io);
-        };
-        // (the protocol has no handles)
-        for h in handles {
-            crate::sys::handle_close(h);
-        }
-        let Some((_, status, body)) = blk::decode_reply(&bytes) else {
+        let Some((_, status, body)) = blk::decode_reply(bytes) else {
             return Err(DevError::Io);
         };
         Ok((status, body.to_vec()))

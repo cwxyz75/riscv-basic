@@ -6,7 +6,8 @@
 //! Handles: `ServiceFs` (the root directory connection), optionally `ServiceRegistry` (a view that allows `random`).
 //!
 //! A read of `urandom` is a pipelined call to the random service (OD280 D7): the connection is parked until the bytes come, the
-//! others are served meanwhile. At [`RANDOM_DEPTH`] outstanding, or once the service has died, a read is an I/O error.
+//! others are served meanwhile. There is room for one outstanding read per connection ([`RANDOM_DEPTH`]); once the service has
+//! died a read is an I/O error.
 #![no_std]
 #![no_main]
 
@@ -29,8 +30,9 @@ const POOL: Limits = Limits {
     file_bytes: u32::MAX,
 };
 
-/// The most reads of the random service outstanding at once.
-const RANDOM_DEPTH: usize = 32;
+/// The most reads of the random service outstanding at once: a parked connection has one, so only clients that leave with a read
+/// out can use them up. (The channel holds this many requests.)
+const RANDOM_DEPTH: usize = POOL.conns as usize;
 /// The port key of the random service's channel.
 const RANDOM_KEY: u64 = 1 << 63;
 
@@ -319,12 +321,16 @@ impl Service for Devd {
                     }
                     Node::Urandom if len == 0 => self.send(key, txid, 0, 0, &[]),
                     Node::Urandom => {
+                        let mut bytes = Vec::new();
+                        if bytes.try_reserve_exact(len).is_err() {
+                            return self.send(key, txid, status::IO_ERROR, 0, &[]);
+                        }
                         self.core.park(key);
                         self.ask_random(Fill {
                             key,
                             txid,
                             len,
-                            bytes: Vec::with_capacity(len),
+                            bytes,
                         });
                     }
                     Node::Root => self.send(key, txid, status::IS_DIRECTORY, 0, &[]),

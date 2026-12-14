@@ -453,6 +453,9 @@ impl Service for Procd {
         // (these requests carry no handle: one that does is refused at once)
         if handles.is_empty() && self.reads_meminfo(key, msg) && self.ask_memd() {
             self.core.park(key);
+            // (a client that left while it waited: at most one entry per live connection)
+            let core = &self.core;
+            self.memd_waiters.retain(|(k, _)| core.has_conn(*k));
             self.memd_waiters.push((key, msg.to_vec()));
             return;
         }
