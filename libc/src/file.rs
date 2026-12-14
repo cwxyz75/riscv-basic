@@ -368,7 +368,7 @@ fn adopt(n: c_int, fl: u32) -> *mut File {
     match list.0.iter_mut().find(|s| s.is_null()) {
         Some(slot) => *slot = p,
         None => {
-            // more streams than the table holds: refuse (EMFILE), as the fd table would
+            // more streams than the table holds: refuse (EMFILE), as a full fd table does
             drop(list);
             fd::close(n);
             // SAFETY: `p` was allocated by `malloc` just above.

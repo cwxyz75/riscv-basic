@@ -33,6 +33,8 @@ pub struct UserHeap {
     central: crate::sync::Mutex<Central>,
     /// Our `process_self` handle, once fetched (0: not yet).
     me: AtomicU64,
+    /// How often the central lock has been taken (for tests: a steady path takes it at most once per cache batch).
+    takes: AtomicU64,
 }
 
 impl UserHeap {
@@ -40,6 +42,7 @@ impl UserHeap {
         UserHeap {
             central: crate::sync::Mutex::new(Central::new()),
             me: AtomicU64::new(0),
+            takes: AtomicU64::new(0),
         }
     }
 
@@ -55,6 +58,11 @@ impl UserHeap {
     /// Bytes the heap has mapped (for tests).
     pub fn mapped(&self) -> usize {
         self.central.lock().mapped()
+    }
+
+    /// How often [`heapcore`] has taken the central lock (for tests).
+    pub fn central_takes(&self) -> u64 {
+        self.takes.load(Ordering::Relaxed)
     }
 
     /// The handle to our own process (0: the kernel refused it).
@@ -108,7 +116,11 @@ fn pick_base() -> u64 {
 
 impl Env for UserHeap {
     fn locked<R>(&self, f: impl FnOnce(&mut Central) -> R) -> R {
-        f(&mut self.central.lock())
+        let mut central = self.central.lock();
+        // (under the lock: no atomic read-modify-write is needed to count)
+        self.takes
+            .store(self.takes.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        f(&mut central)
     }
 
     fn read(&self, addr: usize) -> usize {
@@ -149,8 +161,8 @@ impl Env for UserHeap {
     }
 }
 
-/// The calling thread's cache, if `tp` points to a thread block.
-fn cache<'a>() -> Option<&'a mut ThreadCache> {
+/// The calling thread's block, if `tp` points to one.
+fn block<'a>() -> Option<&'a ThreadBlock> {
     let tp = crate::thread_pointer();
     if tp == 0 {
         return None;
@@ -164,12 +176,35 @@ fn cache<'a>() -> Option<&'a mut ThreadCache> {
         if core::ptr::read(core::ptr::addr_of!((*block).magic)) != THREAD_BLOCK_MAGIC {
             return None;
         }
-        Some(&mut *(*block).cache.get())
+        Some(&*block)
     }
 }
 
-/// The calling thread is ending, or is about to leave its thread block for another: its cache goes back to the central part.
+/// The calling thread's cache, if it has a block.
+fn cache<'a>() -> Option<&'a mut ThreadCache> {
+    // SAFETY: as in `block`: the cache of a block is touched only by its thread, which is in one allocator call at a time.
+    block().map(|b| unsafe { &mut *b.cache.get() })
+}
+
+/// The calling thread's file message buffers (`fs`), out of its block; `None` if it keeps none yet, or has no block, or they are
+/// in use by a call further up its stack.
+pub(crate) fn take_buffers() -> Option<alloc::boxed::Box<crate::fs::Buffers>> {
+    // SAFETY: only the block's own thread reaches its `buffers`, and holds no reference to them across this.
+    block().and_then(|b| unsafe { (*b.buffers.get()).take() })
+}
+
+/// Keep `buffers` for the calling thread's next call (dropped if it has no block to keep them in).
+pub(crate) fn put_buffers(buffers: alloc::boxed::Box<crate::fs::Buffers>) {
+    if let Some(b) = block() {
+        // SAFETY: as in `take_buffers`.
+        unsafe { *b.buffers.get() = Some(buffers) };
+    }
+}
+
+/// The calling thread is ending, or is about to leave its thread block for another: its message buffers are freed and its cache
+/// goes back to the central part.
 pub fn retire_thread() {
+    drop(take_buffers());
     if let Some(cache) = cache() {
         heapcore::retire(&HEAP, cache);
     }

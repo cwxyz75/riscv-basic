@@ -240,10 +240,18 @@ pub enum FrameError {
 
 impl Request<'_> {
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// [`Request::encode`] into a buffer the caller keeps (cleared first; it grows only if it is too small).
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
         if self.payload.len() > MAX_IO {
             return Err(FrameError::TooBig);
         }
-        let mut out = Vec::with_capacity(REQUEST_HEADER + self.payload.len());
+        out.clear();
+        out.reserve_exact(REQUEST_HEADER + self.payload.len());
         out.extend_from_slice(&self.txid.to_le_bytes());
         out.extend_from_slice(&self.op.to_le_bytes());
         out.extend_from_slice(&self.flags.to_le_bytes());
@@ -252,7 +260,7 @@ impl Request<'_> {
         out.extend_from_slice(&self.b.to_le_bytes());
         out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
         out.extend_from_slice(self.payload);
-        Ok(out)
+        Ok(())
     }
 }
 

@@ -10,7 +10,7 @@
 
 use crate::errno;
 use core::ffi::{c_int, c_long};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use rt::abi::port_flags;
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
@@ -53,17 +53,45 @@ static TABLE: Mutex<Table> = Mutex::new(Table::new());
 /// (the signals that arrived meanwhile stay pending).
 static VFORK_SAVED: Mutex<Option<Table>> = Mutex::new(None);
 
+/// The dispositions the `vfork` child has set (a bit a signal), and whether it has set the mask: only those are put back, so that
+/// what another thread sets meanwhile stays.
+static CHILD_SET: AtomicU64 = AtomicU64::new(0);
+static CHILD_MASKED: AtomicBool = AtomicBool::new(false);
+
+fn child_sets(sig: c_int) {
+    if crate::spawn::in_vfork_child() {
+        CHILD_SET.fetch_or(bit(sig), Ordering::Relaxed);
+    }
+}
+
+fn child_masks() {
+    if crate::spawn::in_vfork_child() {
+        CHILD_MASKED.store(true, Ordering::Relaxed);
+    }
+}
+
 pub fn vfork_save() {
+    CHILD_SET.store(0, Ordering::Relaxed);
+    CHILD_MASKED.store(false, Ordering::Relaxed);
     let now = *TABLE.lock();
     *VFORK_SAVED.lock() = Some(now);
 }
 
 pub fn vfork_restore() {
     if let Some(saved) = VFORK_SAVED.lock().take() {
+        let set = CHILD_SET.swap(0, Ordering::Relaxed);
         let mut t = TABLE.lock();
-        let pending = t.pending;
-        *t = saved;
-        t.pending |= pending;
+        for s in 1..=64 {
+            if set & bit(s) != 0 {
+                let s = s as usize;
+                t.handler[s] = saved.handler[s];
+                t.mask[s] = saved.mask[s];
+                t.flags[s] = saved.flags[s];
+            }
+        }
+        if CHILD_MASKED.swap(false, Ordering::Relaxed) {
+            t.blocked = saved.blocked;
+        }
         let handled = t.handler[2] != SIG_DFL;
         drop(t);
         notify_int(handled);
@@ -208,6 +236,11 @@ pub fn deliver() -> Delivered {
         else {
             return out;
         };
+        // (a `vfork` child that takes a signal has changed the mask, and its handler may `_exit` before the mask is put back)
+        child_masks();
+        if flags & SA_RESETHAND != 0 {
+            child_sets(sig); // (a `vfork` child that took it has reset the disposition)
+        }
         if sig == SIGSTOP {
             // SIGSTOP cannot be caught, blocked or ignored (a blocked one never gets here: `take_ready` leaves it pending)
             crate::spawn::stop_self();
@@ -416,6 +449,7 @@ impl SigInfo {
 pub fn abort_signal() -> ! {
     {
         let mut t = TABLE.lock();
+        child_masks();
         t.blocked &= !bit(6);
     }
     post(6);
@@ -463,6 +497,7 @@ pub unsafe extern "C" fn sigaction(
         };
     }
     if !act.is_null() {
+        child_sets(sig);
         t.handler[sig as usize] = (*act).handler;
         t.mask[sig as usize] = (*act).mask;
         t.flags[sig as usize] = (*act).flags;
@@ -483,6 +518,7 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     }
     let mut t = TABLE.lock();
     let old = t.handler[sig as usize];
+    child_sets(sig);
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
@@ -515,6 +551,7 @@ pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u64, old: *mut u64)
     }
     if !set.is_null() {
         let s = *set & !(bit(SIGKILL) | bit(SIGSTOP));
+        child_masks();
         match how {
             SIG_BLOCK => t.blocked |= s,
             SIG_UNBLOCK => t.blocked &= !s,
@@ -544,6 +581,7 @@ pub unsafe extern "C" fn sigsuspend(mask: *const u64) -> c_int {
     let old = {
         let mut t = TABLE.lock();
         let old = t.blocked;
+        child_masks();
         t.blocked = *mask & !(bit(SIGKILL) | bit(SIGSTOP));
         old
     };

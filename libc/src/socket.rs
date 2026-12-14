@@ -121,7 +121,34 @@ pub struct Sock {
     err: c_int,
 }
 
-pub type SockRef = Arc<Mutex<Sock>>;
+/// A socket's description: what the descriptors that share it point to. The last reference closes it.
+pub struct SockObj(Mutex<Sock>);
+
+impl SockObj {
+    fn new(s: Sock) -> SockRef {
+        Arc::new(SockObj(Mutex::new(s)))
+    }
+
+    /// In a `fork` child: the description is given up without a word to the stack (the connection is the parent's).
+    pub fn forget(&self) {
+        self.0.lock().linger_abort = false;
+    }
+}
+
+impl core::ops::Deref for SockObj {
+    type Target = Mutex<Sock>;
+    fn deref(&self) -> &Mutex<Sock> {
+        &self.0
+    }
+}
+
+impl Drop for SockObj {
+    fn drop(&mut self) {
+        sock_close(&mut self.0.lock());
+    }
+}
+
+pub type SockRef = Arc<SockObj>;
 
 fn deadline_of(ms: u64) -> u64 {
     if ms == 0 {
@@ -153,7 +180,7 @@ pub extern "C" fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
         shut_rd: false,
         err: 0,
     };
-    match crate::fd::install_socket(Arc::new(Mutex::new(s))) {
+    match crate::fd::install_socket(SockObj::new(s)) {
         Some(fd) => fd,
         None => fail(EMFILE),
     }
@@ -375,7 +402,7 @@ pub unsafe extern "C" fn accept4(
         shut_rd: false,
         err: 0,
     };
-    match crate::fd::install_socket(Arc::new(Mutex::new(new))) {
+    match crate::fd::install_socket(SockObj::new(new)) {
         Some(nfd) => {
             if let Some(r) = remote {
                 put_addr(addr, len, r);
@@ -432,17 +459,20 @@ pub fn sock_recv(
 }
 
 /// Send on a socket descriptor (`write`, `send`, `sendto`). `to` is the destination of a datagram.
-/// `sock_send` as `write` and `send` have it: a send on a closed stream raises SIGPIPE (the lock is not held then) unless
-/// `nosignal` (`MSG_NOSIGNAL`), and fails with `EPIPE` either way.
+/// `sock_send` as `write` and `send` have it: a send on a closed stream raises SIGPIPE (neither the lock nor the description is
+/// held then: the handler may `longjmp`, and a held description would never close) unless `nosignal` (`MSG_NOSIGNAL`), and fails
+/// with `EPIPE` either way.
 pub fn send_signalling(
-    sock: &SockRef,
+    sock: SockRef,
     data: &[u8],
     dontwait: bool,
     to: Option<([u8; 4], u16)>,
     nosignal: bool,
 ) -> isize {
-    let r = sock_send(sock, data, dontwait, to);
-    if r < 0 && !nosignal && errno::get() == EPIPE {
+    let r = sock_send(&sock, data, dontwait, to);
+    let broken = r < 0 && errno::get() == EPIPE;
+    drop(sock);
+    if broken && !nosignal {
         crate::sig::sigpipe();
         errno::set(EPIPE);
     }
@@ -555,7 +585,7 @@ pub unsafe extern "C" fn sendto(
         core::slice::from_raw_parts(buf as *const u8, n)
     };
     send_signalling(
-        &sock,
+        sock,
         data,
         flags & MSG_DONTWAIT != 0,
         dest,
@@ -628,8 +658,7 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     0
 }
 
-pub fn sock_close(sock: SockRef) {
-    let mut s = sock.lock();
+fn sock_close(s: &mut Sock) {
     let abort = s.linger_abort;
     if let St::Stream(st) = &mut s.st {
         if abort {
