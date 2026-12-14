@@ -225,6 +225,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "heapcore"
+version = "0.1.0"
+
+[[package]]
 name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -692,9 +696,9 @@ dependencies = [
  "abi",
  "dns",
  "fsfmt",
+ "heapcore",
  "kcore",
  "libsys",
- "linked_list_allocator",
  "proto",
  "svc",
 ]

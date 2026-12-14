@@ -1,0 +1,7 @@
+[package]
+name = "heapcore"
+version = "0.1.0"
+edition = "2021"
+description = "OS track: the pure part of the userland allocator (LSC1, OD280): size classes, per-thread caches, the central spans, page runs and large runs over a `Env` trait (the lock, the words of memory, map and unmap). Pure, no_std, host-tested; `rt::heap` supplies the machine."
+
+[dependencies]

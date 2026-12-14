@@ -9,6 +9,8 @@ void *malloc(size_t n);
 void *calloc(size_t count, size_t size);
 void *realloc(void *p, size_t n);
 void free(void *p);
+void *aligned_alloc(size_t align, size_t n);
+int posix_memalign(void **out, size_t align, size_t n);
 int abs(int x);
 long labs(long x);
 long long llabs(long long x);

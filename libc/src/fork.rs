@@ -10,7 +10,7 @@
 //! 3. `process_clone_handles`: the child's handles are the parent's, at the same values (OD235 (5));
 //! 4. every region of the parent but the system library's is made the child's at the same address: a piece of the C library's table by its kind
 //!    (anonymous private: the child's own VMO, mapped with `process_map`; shared, anonymous or of a file, and the description page: `SHARE`; a
-//!    hole: `SHARE`), any other region (the image, the heap's arenas, the stacks) with `process_clone_region`: `SNAPSHOT` when it can be written
+//!    hole: `SHARE`), any other region (the image, the heap's chunks and large runs, the stacks) with `process_clone_region`: `SNAPSHOT` when it can be written
 //!    and `SHARE` when it cannot (a read-only region is the same memory for both for good, and costs nobody a copy);
 //!    a mapping of a LARGE VMO (large pages, T318) has no snapshot: a shared one (`MAP_SHARED`) is cloned `SHARE` as any, a private one fails the
 //!    `fork` with `ENOMEM` (the kernel's NOT_SUPPORTED for a SNAPSHOT of it; nothing is left behind, the child is torn down as for any refusal);
@@ -379,7 +379,7 @@ unsafe fn build(
     let ppid = crate::sig::getpid() as u32;
 
     // ---- the plan: everything that allocates ----
-    // (the list of regions is taken last: an allocation can make the heap map a new arena, which the child would lack)
+    // (the list of regions is taken last: an allocation can make the heap map a new chunk or run, which the child would lack)
     crate::fd::fork_prepare()?;
     let aborted = |e: c_int| -> c_int {
         crate::fd::fork_abort();

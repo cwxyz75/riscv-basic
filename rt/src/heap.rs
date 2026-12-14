@@ -1,106 +1,83 @@
-//! The user heap (S4-SPEC section 9): a `#[global_allocator]` over `linked_list_allocator` that grows by mapping **arenas**, each its own
-//! VMO and its own `Heap`, into one reserved range, and gives an arena back (`process_unmap`, which frees its pages and credits the job) when
-//! nothing in it is live any more (T207 PR 5, MM6). Memory is charged when an arena is made (`vmo_create` charges the whole size, OD192), so exhaustion (the job's page limit, the
-//! machine's commit limit, the cap) is a null return from the allocator and never a fault on first touch; and what a trim gave back is simply made
-//! again by the next growth. The arena that empties last is kept (up to [`KEEP_MAX`] bytes) so that a loop of allocate and free does not
-//! make and unmake a VMO every time. Growth is capped at [`HEAP_LIMIT`], and failure is a null return (the caller sees an allocation error),
-//! never a hang.
+//! The user heap (S4-SPEC section 9; LSC1, OD280, OD372): the `#[global_allocator]` of every program with the `heap` feature, Rust
+//! and C alike (libc's `malloc` calls it). The logic is `heapcore` (pure, host-tested): size classes served from the calling
+//! thread's cache with no lock and no atomic, a central part under a futex mutex that is never held across a system call, and
+//! large sizes as mapped runs of their own, in one reserved range of [`HEAP_LIMIT`] bytes. This file is the machine under it:
+//! the lock, the words of memory, `vmo_create` with `process_map`, and where a thread's cache is.
+//!
+//! **A thread's cache** is in its [`ThreadBlock`] (T244), which `tp` points to: the block `rt_start` makes for the first thread,
+//! or the C library's thread control block. A thread with no block (one started with `thread_spawn` and no `tp`, or a `tp` of its
+//! creator's own) allocates from the central part, under the lock.
+//!
+//! **Memory is charged when it is mapped** (`vmo_create` charges the whole size, OD192), so exhaustion (the job's page limit, the
+//! machine's commit limit, the range) is a null return from the allocator and never a fault on first touch. A chunk or a large
+//! run with nothing live in it goes back (`process_unmap`), except one of each, kept for the next request.
+
+use crate::{sys, ThreadBlock, THREAD_BLOCK_MAGIC};
+use alloc::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+pub use heapcore::ThreadCache;
+use heapcore::{Central, Env};
 
 extern crate alloc;
 
-use crate::sys;
-use alloc::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
-use linked_list_allocator::Heap;
-
 /// Start of the reserved range (below `STACK_TOP`, away from the program image).
 pub const HEAP_BASE: u64 = 0x08_0000_0000;
-/// Largest heap: 128 MiB of address space (the arenas are charged to the job when made). Lua's
-/// stack-overflow test alone needs about 70 MiB here (S7e).
-pub const HEAP_LIMIT: usize = 128 * 1024 * 1024;
-/// Smallest arena: 256 KiB (64 pages, charged when it is made).
-const CHUNK: usize = 256 * 1024;
+/// Largest heap: 128 MiB of address space (memory is charged to the job when mapped). Lua's stack-overflow test alone needs about
+/// 70 MiB here (S7e).
+pub const HEAP_LIMIT: usize = heapcore::RANGE;
 
 const PROT_RW: u64 = 1 | 2;
 
-/// An arena: `len` bytes at `HEAP_BASE`-relative offset `at`, with its own allocator.
-struct Arena {
-    at: usize,
-    len: usize,
-    heap: Heap,
-}
-
-/// Most arenas at once (the range over the smallest arena).
-const MAX_ARENAS: usize = HEAP_LIMIT / CHUNK;
-/// An emptied arena up to this size (8 MiB) is kept, one at a time, for the next allocation, so a loop of allocate and free of a big buffer does not make and unmake a VMO each time; a bigger one goes back at once.
-const KEEP_MAX: usize = 32 * CHUNK;
-
-struct State {
-    arenas: [Option<Arena>; MAX_ARENAS],
-    /// Bytes mapped now, in all arenas.
-    mapped: usize,
-    /// Where the range starts (0 until the first growth): `HEAP_BASE` for a program linked at a fixed address, else a place in the 4 GiB window that
-    /// starts there, derived from where the kernel put this process's stack and image (HD2).
-    base: u64,
-    /// Our `process_self` handle, once fetched (0: not yet).
-    me: u64,
-    /// The arena that served the last allocation (tried first).
-    hint: usize,
-}
-
 pub struct UserHeap {
-    lock: AtomicBool,
-    state: UnsafeCell<State>,
+    /// Held for the bookkeeping only, never across a system call (`heapcore`); the last in any order, as nothing is taken under it.
+    central: crate::sync::Mutex<Central>,
+    /// Our `process_self` handle, once fetched (0: not yet).
+    me: AtomicU64,
 }
-
-// SAFETY: every access to `state` holds `lock` (a spin lock below).
-unsafe impl Sync for UserHeap {}
 
 impl UserHeap {
     pub const fn new() -> UserHeap {
         UserHeap {
-            lock: AtomicBool::new(false),
-            state: UnsafeCell::new(State {
-                arenas: [const { None }; MAX_ARENAS],
-                mapped: 0,
-                base: 0,
-                me: 0,
-                hint: 0,
-            }),
+            central: crate::sync::Mutex::new(Central::new()),
+            me: AtomicU64::new(0),
         }
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        while self
-            .lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            // Give the CPU to the holder (it may have been preempted inside `grow`).
-            sys::thread_yield();
-        }
-        // SAFETY: the lock is held, so no other reference to the state exists.
-        let r = f(unsafe { &mut *self.state.get() });
-        self.lock.store(false, Ordering::Release);
-        r
-    }
-
-    /// In a `fork` child (S11-FORK): the process handle the heap cached names the parent, and is closed in this table; the next growth fetches the
-    /// child's own.
+    /// In a `fork` child (S11-FORK): the process handle the heap cached names the parent, and is closed in this table; the next
+    /// mapping fetches the child's own. (The lock is free: `fork` is made by the only thread there is, outside the allocator.)
     pub fn after_fork(&self) {
-        self.lock.store(false, Ordering::Release);
-        self.with(|s| {
-            if s.me != 0 {
-                sys::handle_close(s.me);
-                s.me = 0;
-            }
-        });
+        let h = self.me.swap(0, Ordering::Relaxed);
+        if h != 0 {
+            sys::handle_close(h);
+        }
     }
 
     /// Bytes the heap has mapped (for tests).
     pub fn mapped(&self) -> usize {
-        self.with(|s| s.mapped)
+        self.central.lock().mapped()
+    }
+
+    /// The handle to our own process (0: the kernel refused it).
+    fn me(&self) -> u64 {
+        let h = self.me.load(Ordering::Relaxed);
+        if h != 0 {
+            return h;
+        }
+        let r = sys::process_self();
+        if r.status != 0 {
+            return 0;
+        }
+        match self
+            .me
+            .compare_exchange(0, r.a1 as u64, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => r.a1 as u64,
+            // (another thread fetched it at the same time: one is enough)
+            Err(first) => {
+                sys::handle_close(r.a1 as u64);
+                first
+            }
+        }
     }
 }
 
@@ -129,167 +106,103 @@ fn pick_base() -> u64 {
     HEAP_BASE + (x % slots) * 4096
 }
 
-impl State {
-    /// The offset of the first gap of `by` bytes in the range, if there is one.
-    fn find_gap(&self, by: usize) -> Option<usize> {
-        let fits = |at: usize| {
-            at + by <= HEAP_LIMIT
-                && self
-                    .arenas
-                    .iter()
-                    .flatten()
-                    .all(|a| at + by <= a.at || a.at + a.len <= at)
-        };
-        if fits(0) {
-            return Some(0);
-        }
-        self.arenas
-            .iter()
-            .flatten()
-            .map(|a| a.at + a.len)
-            .filter(|&at| fits(at))
-            .min()
+impl Env for UserHeap {
+    fn locked<R>(&self, f: impl FnOnce(&mut Central) -> R) -> R {
+        f(&mut self.central.lock())
     }
 
-    /// Make an arena of at least `want` bytes; false if the limit is reached or the kernel refuses. It is charged whole when made, so using it cannot fail.
-    fn grow(&mut self, want: usize) -> bool {
-        let by = want.max(CHUNK).div_ceil(4096) * 4096;
-        let Some(slot) = self.arenas.iter().position(|a| a.is_none()) else {
+    fn read(&self, addr: usize) -> usize {
+        // SAFETY: `heapcore` reads only 8-aligned words of memory it had `map` make and has not unmapped, outside every block
+        // that is handed out (`Env`'s contract, checked on every access by the host model).
+        unsafe { core::ptr::read(addr as *const usize) }
+    }
+
+    fn write(&self, addr: usize, v: usize) {
+        // SAFETY: as in `read`; the memory is mapped read-write.
+        unsafe { core::ptr::write(addr as *mut usize, v) }
+    }
+
+    fn map(&self, addr: usize, len: usize) -> bool {
+        let me = self.me();
+        if me == 0 {
             return false;
-        };
-        let Some(off) = self.find_gap(by) else {
-            return false;
-        };
-        if self.me == 0 {
-            let r = sys::process_self();
-            if r.status != 0 {
-                return false;
-            }
-            self.me = r.a1 as u64;
         }
-        let v = sys::vmo_create((by / 4096) as u64);
+        let v = sys::vmo_create((len / 4096) as u64);
         if v.status != 0 {
             return false;
         }
         let vmo = v.a1 as u64;
-        // (the arena was charged whole by `vmo_create` (OD192): exhaustion, the job's page limit or the machine's commit limit, is a refusal there and
-        // so a failed allocation here, and a touch of its pages never fails for want of a frame)
-        if self.base == 0 {
-            self.base = pick_base();
-        }
-        let at = self.base + off as u64;
-        let m = sys::process_map(self.me, vmo, at, 0, by as u64, PROT_RW);
+        // (charged whole by `vmo_create` (OD192): exhaustion is a refusal there, so a failed allocation here, and a touch of the
+        // pages never fails for want of a frame)
+        let m = sys::process_map(me, vmo, addr as u64, 0, len as u64, PROT_RW);
         // The mapping holds the memory; our handle is not needed any more.
         sys::handle_close(vmo);
-        if m.status != 0 {
-            return false;
-        }
-        let mut heap = Heap::empty();
-        // SAFETY: the range [at, at + by) was just mapped read-write for this arena alone, and no other arena overlaps it.
-        unsafe { heap.init(at as *mut u8, by) };
-        self.arenas[slot] = Some(Arena {
-            at: off,
-            len: by,
-            heap,
-        });
-        self.mapped += by;
-        self.hint = slot;
-        true
+        m.status == 0
     }
 
-    /// Give an arena back: unmap it (its VMO, held by the mapping alone, goes with it, and the job is credited).
-    fn release(&mut self, slot: usize) {
-        let Some(a) = self.arenas[slot].take() else {
-            return;
-        };
-        if sys::process_unmap_range(self.me, self.base + a.at as u64, a.len as u64).status != 0 {
-            // (cannot happen: the range is ours; keep the arena rather than hand its memory out as free)
-            self.arenas[slot] = Some(a);
-            return;
-        }
-        self.mapped -= a.len;
+    fn unmap(&self, addr: usize, len: usize) -> bool {
+        sys::process_unmap_range(self.me(), addr as u64, len as u64).status == 0
     }
 
-    /// The slot of the arena holding `p`.
-    fn slot_of(&self, p: u64) -> Option<usize> {
-        let off = p.checked_sub(self.base)? as usize;
-        let near = |i: usize| {
-            self.arenas[i]
-                .as_ref()
-                .is_some_and(|a| off >= a.at && off < a.at + a.len)
-        };
-        if near(self.hint) {
-            return Some(self.hint);
-        }
-        (0..MAX_ARENAS).find(|&i| near(i))
-    }
-
-    fn alloc_in(&mut self, layout: Layout) -> Option<*mut u8> {
-        let start = self.hint;
-        for k in 0..MAX_ARENAS {
-            let i = (start + k) % MAX_ARENAS;
-            if let Some(a) = self.arenas[i].as_mut() {
-                if a.heap.free() < layout.size() {
-                    continue;
-                }
-                if let Ok(p) = a.heap.allocate_first_fit(layout) {
-                    self.hint = i;
-                    return Some(p.as_ptr());
-                }
-            }
-        }
-        None
-    }
-
-    /// After a free: an arena with nothing live goes back, except one small spare.
-    fn trim(&mut self, slot: usize) {
-        let Some(a) = self.arenas[slot].as_ref() else {
-            return;
-        };
-        if a.heap.used() != 0 {
-            return;
-        }
-        let spare = self
-            .arenas
-            .iter()
-            .enumerate()
-            .any(|(i, o)| i != slot && o.as_ref().is_some_and(|o| o.heap.used() == 0));
-        if spare || a.len > KEEP_MAX {
-            self.release(slot);
-        }
+    fn base(&self) -> usize {
+        pick_base() as usize
     }
 }
 
-// SAFETY: allocations come from the linked-list heap of one arena, all under one lock; memory is mapped
-// before it is handed out; `dealloc` returns blocks to the same heap.
+/// The calling thread's cache, if `tp` points to a thread block.
+fn cache<'a>() -> Option<&'a mut ThreadCache> {
+    let tp = crate::thread_pointer();
+    if tp == 0 {
+        return None;
+    }
+    // SAFETY: a `tp` that is not 0 is a thread block of this thread's (`rt_start`'s, on its stack, or a C library's control block,
+    // which begins with one) or memory of the thread's own that its creator chose (the contract of `ThreadBlock`); the magic word
+    // says which. The cache in a block is touched only by its thread, which is in one allocator call at a time: the allocator does
+    // not call itself and no signal handler runs inside it (handlers run where a program waits or calls the library, OD119).
+    unsafe {
+        let block = tp as *const ThreadBlock;
+        if core::ptr::read(core::ptr::addr_of!((*block).magic)) != THREAD_BLOCK_MAGIC {
+            return None;
+        }
+        Some(&mut *(*block).cache.get())
+    }
+}
+
+/// The calling thread is ending, or is about to leave its thread block for another: its cache goes back to the central part.
+pub fn retire_thread() {
+    if let Some(cache) = cache() {
+        heapcore::retire(&HEAP, cache);
+    }
+}
+
+/// The thread block `rt_start` made (0 before): the one `sys::thread_exit` retires.
+pub(crate) static ENTRY_BLOCK: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: blocks come from `heapcore`, which hands out each byte of the mapped range at most once until it is freed, aligned as
+// asked; memory is mapped before it is handed out. The host model checks both.
 unsafe impl GlobalAlloc for UserHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.with(|s| {
-            if let Some(p) = s.alloc_in(layout) {
-                return p;
-            }
-            // Headroom for the allocator's own bookkeeping and alignment padding.
-            let need = layout.size() + layout.align() + 64;
-            if !s.grow(need) {
-                return core::ptr::null_mut();
-            }
-            s.alloc_in(layout).unwrap_or(core::ptr::null_mut())
-        })
+        heapcore::alloc(self, cache(), layout.size(), layout.align()) as *mut u8
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        self.with(|s| {
-            if let Some(p) = core::ptr::NonNull::new(ptr) {
-                if let Some(slot) = s.slot_of(ptr as u64) {
-                    if let Some(a) = s.arenas[slot].as_mut() {
-                        // SAFETY: `ptr` came from `alloc` with this layout (the GlobalAlloc contract), from this arena.
-                        unsafe { a.heap.deallocate(p, layout) };
-                    }
-                    s.hint = slot;
-                    s.trim(slot);
-                }
-            }
-        })
+        if !ptr.is_null() {
+            heapcore::free(self, cache(), ptr as usize, layout.size(), layout.align());
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if heapcore::same_block(layout.size(), layout.align(), new_size) {
+            return ptr;
+        }
+        let new = heapcore::alloc(self, cache(), new_size, layout.align()) as *mut u8;
+        if !new.is_null() {
+            // SAFETY: both blocks are live, distinct and at least this long (the `GlobalAlloc` contract for `ptr`).
+            unsafe { core::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size)) };
+            // SAFETY: `ptr` came from this allocator with `layout`.
+            unsafe { self.dealloc(ptr, layout) };
+        }
+        new
     }
 }
 

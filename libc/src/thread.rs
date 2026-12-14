@@ -96,10 +96,7 @@ pub fn errno_ptr() -> *mut c_int {
 
 fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
     Box::into_raw(Box::new(Tcb {
-        block: rt::ThreadBlock {
-            magic: rt::THREAD_BLOCK_MAGIC,
-            start_arg: 0,
-        },
+        block: rt::ThreadBlock::new(0),
         tid: AtomicU64::new(0),
         me: core::ptr::null_mut(),
         errno: 0,
@@ -121,6 +118,8 @@ pub fn init_main_thread() {
         (*t).me = t;
         (*t).block.start_arg = rt::start_arg();
     }
+    // (the entry's block is left behind: what it cached goes back)
+    rt::heap::retire_thread();
     set_tcb(t);
 }
 
@@ -199,6 +198,9 @@ extern "C" fn thread_main(tcb_addr: usize, tid: usize) -> ! {
 /// End the calling thread. Whoever sets the second of EXITED and DETACHED owns the TCB's memory: the thread (if it was
 /// already detached) or `pthread_detach` (if the thread had already exited). The kernel frees the stack.
 unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
+    // The thread's cached blocks go back (LSC1), and `tp` lets go of the block before anyone else may free it (a detacher or a joiner, once EXITED is set).
+    rt::heap::retire_thread();
+    set_tcb(core::ptr::null_mut());
     (*t).retval = ret;
     let word = (*t).state.as_ptr();
     let old = (*t).state.fetch_or(EXITED, Ordering::SeqCst);

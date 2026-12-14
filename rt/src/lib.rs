@@ -1717,6 +1717,13 @@ pub mod sys {
         syscall(THREAD_INTERRUPT, [thread as usize, 0, 0, 0, 0, 0])
     }
     pub fn thread_exit(code: i32) -> ! {
+        // (the entry thread's cached blocks go back, LSC1; the C library retires its own threads' caches itself)
+        #[cfg(feature = "heap")]
+        if crate::thread_pointer()
+            == crate::heap::ENTRY_BLOCK.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            crate::heap::retire_thread();
+        }
         syscall(THREAD_EXIT, [code as usize, 0, 0, 0, 0, 0]);
         loop {
             core::hint::spin_loop();
@@ -1956,12 +1963,14 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
         }
     }
     // (T244: the argument is the thread's own: kept in a block on its stack, which `tp` points to unless the creator gave the thread a `tp` of its own)
-    let block = ThreadBlock {
-        magic: THREAD_BLOCK_MAGIC,
-        start_arg: arg,
-    };
+    let block = ThreadBlock::new(arg);
     if thread_pointer() == 0 {
         set_thread_pointer(&block as *const ThreadBlock as usize);
+        #[cfg(feature = "heap")]
+        heap::ENTRY_BLOCK.store(
+            &block as *const ThreadBlock as usize,
+            core::sync::atomic::Ordering::Relaxed,
+        );
     }
     core::hint::black_box(&block);
     // SAFETY: `app_main` is defined by the program being linked, with this signature.
@@ -1970,13 +1979,29 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
 }
 
 /// What `tp` points to in a thread that entered at `rt_start` (T244): the start argument the kernel passed in `a0`, per thread. A C library that takes `tp` over for its
-/// own thread control block begins that block with these two words (`oslibc`'s `Tcb`), so `start_arg` goes on answering for the thread that was started at the entry.
+/// own thread control block begins that block with one (`oslibc`'s `Tcb`), so `start_arg` goes on answering for the thread that was started at the entry, and the
+/// allocator finds the thread's cache (LSC1). A creator that gives a thread a `tp` of its own points it at memory of its own (the first word of which is read), or
+/// the thread neither allocates nor asks for its start argument.
 #[repr(C)]
 pub struct ThreadBlock {
     /// [`THREAD_BLOCK_MAGIC`]: what says the block is one (a `tp` a creator chose for its own purposes is not read).
     pub magic: usize,
     /// The start argument.
     pub start_arg: usize,
+    /// The thread's cache of small blocks (`heap`).
+    #[cfg(feature = "heap")]
+    pub cache: core::cell::UnsafeCell<heap::ThreadCache>,
+}
+
+impl ThreadBlock {
+    pub const fn new(start_arg: usize) -> ThreadBlock {
+        ThreadBlock {
+            magic: THREAD_BLOCK_MAGIC,
+            start_arg,
+            #[cfg(feature = "heap")]
+            cache: core::cell::UnsafeCell::new(heap::ThreadCache::new()),
+        }
+    }
 }
 
 /// The first word of a [`ThreadBlock`].
