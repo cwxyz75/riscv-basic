@@ -20,7 +20,11 @@
 //!   in from an anonymous VMO), decommit, fail and resize, none of which touches a page; the one exception is a dirty page, which the kernel
 //!   never drops (`read_page` for the writeback, `write_bytes` to keep a page that went dirty during an invalidation).
 //! * **A page is supplied when it is asked for, once per request** (the kernel asks once however many threads wait), zero padded past the end
-//!   of the file. A request for a page this table thinks is resident means the kernel dropped it: it is supplied again.
+//!   of the file. A request for a page this table thinks is resident means the kernel dropped it: it is supplied again. Neighbours go in **runs**
+//!   of one supply (SIO3): all the pages a request names, and, for a file read in order, up to [`Cache::with_read_ahead`]'s pages that are not
+//!   yet resident.
+//! * **A request whose bytes are still on their way is not answered** (SIO3, [`Served::Pending`]): nothing is supplied or failed, and the caller
+//!   asks again.
 //! * **The VMO follows the file's length** (OD248: a pager's VMO may be RESIZABLE): it is the file's pages rounded up, at least one (a VMO cannot
 //!   be empty), grown by a write or a truncate that lengthens the file and shrunk by one that cuts it (the pages past the end go, whatever their
 //!   state: the bytes past the end of a file are not the file's). A VMO with a child (a private mapping of the file) cannot shrink, the kernel
@@ -42,6 +46,21 @@ use fsfmt::Device;
 /// A page, as the kernel counts them.
 pub const PAGE: u64 = 4096;
 
+/// The most pages one supply moves.
+pub const MAX_SUPPLY: u64 = 32;
+
+/// A [`Source`]'s answer for bytes that are not here yet: not a failure, the request is made again.
+pub const PENDING: i32 = i32::MIN;
+
+/// What became of a request for pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Served {
+    /// Supplied, or failed: nothing waits for it.
+    Done,
+    /// The file's bytes are not here yet ([`PENDING`]): serve it again.
+    Pending,
+}
+
 /// The status a request for a page past the end of the file is failed with (the kernel's `INVALID_ARGS`).
 pub const OUT_OF_RANGE: i32 = -4;
 
@@ -61,7 +80,7 @@ pub trait Pages {
     fn create(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError>;
     /// Make the VMO `pages` pages (`vmo_set_size`): the pages past the new end are dropped whatever their state.
     fn resize(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError>;
-    /// Move `data` (exactly one page) in as page `page` (`pager_supply`).
+    /// Move `data` (whole pages, at least one) in as the pages from `page` on (`pager_supply`, one call for the run).
     fn supply(&mut self, node: NodeId, page: u64, data: &[u8]) -> Result<(), PagerError>;
     /// The pager cannot supply `page`: its waiters fail with `status` (`pager_fail`).
     fn fail(&mut self, node: NodeId, page: u64, status: i32);
@@ -94,7 +113,13 @@ pub trait Source {
 
 impl<D: Device> Source for Fs<D> {
     fn read(&mut self, node: NodeId, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
-        Fs::read(self, node, offset, len).map_err(|_| proto::file::status::IO_ERROR)
+        Fs::read(self, node, offset, len).map_err(|_| {
+            if self.vol.pool.dev.missed() {
+                PENDING
+            } else {
+                proto::file::status::IO_ERROR
+            }
+        })
     }
 }
 
@@ -129,6 +154,8 @@ struct Entry {
     vmo_pages: u64,
     /// The pages supplied (or possibly supplied), each with the stamp of its supply.
     held: BTreeMap<u64, u64>,
+    /// The page after the last run served: a request there reads ahead.
+    next: u64,
 }
 
 /// The pages a file of `len` bytes has: its length rounded up (an empty file has none).
@@ -168,6 +195,7 @@ impl Patch<'_> {
 pub struct Cache {
     cap: usize,
     max_files: usize,
+    read_ahead: u64,
     tick: u64,
     resident: usize,
     files: BTreeMap<NodeId, Entry>,
@@ -184,6 +212,7 @@ impl Cache {
         Cache {
             cap,
             max_files,
+            read_ahead: 0,
             tick: 0,
             resident: 0,
             files: BTreeMap::new(),
@@ -191,6 +220,12 @@ impl Cache {
             lru: BTreeMap::new(),
             stats: Stats::default(),
         }
+    }
+
+    /// Read `pages` ahead of a mapper that goes through a file in order (at most a quarter of the cap).
+    pub fn with_read_ahead(mut self, pages: u64) -> Cache {
+        self.read_ahead = pages.min(self.cap as u64 / 4).min(MAX_SUPPLY);
+        self
     }
 
     pub fn stats(&self) -> Stats {
@@ -273,6 +308,7 @@ impl Cache {
                 pages: pages_for(len),
                 vmo_pages,
                 held: BTreeMap::new(),
+                next: 0,
             },
         );
         Ok(())
@@ -396,48 +432,118 @@ impl Cache {
         }
     }
 
-    /// A request for `page` of `node` arrived: read the file's page and supply it, then keep the cache within its cap. A page past the end of the
-    /// file, or one the file cannot read, fails its waiters.
-    pub fn serve<P: Pages, S: Source>(&mut self, p: &mut P, src: &mut S, node: NodeId, page: u64) {
-        self.stats.requests += 1;
-        let Some(e) = self.files.get_mut(&node) else {
-            return;
+    /// A request for `page` of `node` arrived: [`Self::serve_run`] of one page.
+    pub fn serve<P: Pages, S: Source>(
+        &mut self,
+        p: &mut P,
+        src: &mut S,
+        node: NodeId,
+        page: u64,
+    ) -> Served {
+        self.serve_run(p, src, node, page, 1)
+    }
+
+    /// A request for `count` pages of `node` from `page` on: read them from the file and supply them, then keep the cache within its
+    /// cap. A page past the end of the file, or one the file cannot read, fails its waiters. A file read in order gets the pages
+    /// ahead too. [`Served::Pending`]: the bytes are on their way; what was not yet supplied is served when asked again.
+    pub fn serve_run<P: Pages, S: Source>(
+        &mut self,
+        p: &mut P,
+        src: &mut S,
+        node: NodeId,
+        page: u64,
+        count: u64,
+    ) -> Served {
+        let Some(e) = self.files.get(&node) else {
+            return Served::Done;
         };
-        if page >= e.pages {
-            p.fail(node, page, OUT_OF_RANGE);
-            return;
+        let count = count.max(1);
+        let asked_end = page.saturating_add(count);
+        let mut end = asked_end.min(e.pages);
+        if end == asked_end && self.read_ahead > 0 && page == e.next && page > 0 {
+            let most = e.pages.min(page.saturating_add(self.read_ahead));
+            while end < most && !e.held.contains_key(&end) {
+                end += 1;
+            }
         }
-        let mut buf = vec![0u8; PAGE as usize];
-        match src.read(node, page * PAGE, PAGE as usize) {
+        let mut at = page;
+        while at < end {
+            let n = (end - at).min(MAX_SUPPLY);
+            if self.serve_pages(p, src, node, at, n, asked_end) == Served::Pending {
+                return Served::Pending;
+            }
+            at += n;
+        }
+        self.stats.requests += 1;
+        // (the pages asked for past the end of the file: at most a supply's worth of them is failed one by one, and the kernel asks
+        // for no range past the VMO's end)
+        for past in at.max(page)..asked_end.min(at.max(page).saturating_add(MAX_SUPPLY)) {
+            p.fail(node, past, OUT_OF_RANGE);
+        }
+        if let Some(e) = self.files.get_mut(&node) {
+            e.next = at;
+        }
+        Served::Done
+    }
+
+    /// One run of a request: `n` pages of the file from `page` on, one supply. A failure fails those of them before `asked_end`.
+    fn serve_pages<P: Pages, S: Source>(
+        &mut self,
+        p: &mut P,
+        src: &mut S,
+        node: NodeId,
+        page: u64,
+        n: u64,
+        asked_end: u64,
+    ) -> Served {
+        let bytes = (n * PAGE) as usize;
+        let mut buf = vec![0u8; bytes];
+        // (a run that reaches past what was asked: if it fails, what was asked is tried alone)
+        let ahead = page < asked_end && page + n > asked_end;
+        let fail = |p: &mut P, status: i32| {
+            for q in page..(page + n).min(asked_end) {
+                p.fail(node, q, status);
+            }
+        };
+        match src.read(node, page * PAGE, bytes) {
             Ok(d) => {
-                let n = d.len().min(buf.len());
-                buf[..n].copy_from_slice(&d[..n]);
+                let len = d.len().min(bytes);
+                buf[..len].copy_from_slice(&d[..len]);
+            }
+            Err(PENDING) => return Served::Pending,
+            Err(_) if ahead => {
+                return self.serve_pages(p, src, node, page, asked_end - page, asked_end)
             }
             Err(status) => {
-                p.fail(node, page, status);
-                return;
+                fail(p, status);
+                return Served::Done;
             }
         }
-        match p.supply(node, page, &buf) {
-            Ok(()) => {
-                self.stats.supplies += 1;
-                self.tick += 1;
-                let stamp = self.tick;
-                if let Some(old) = e.held.insert(page, stamp) {
-                    // (the kernel had dropped it)
-                    self.lru.remove(&old);
-                } else {
-                    self.resident += 1;
-                }
-                self.lru.insert(stamp, (node, page));
-                self.trim(p, Some((node, page)));
+        if let Err(err) = p.supply(node, page, &buf) {
+            // (pages that did move stay moved: make sure none is left that the table does not list)
+            let _ = p.decommit(node, page, n);
+            if ahead {
+                return self.serve_pages(p, src, node, page, asked_end - page, asked_end);
             }
-            Err(err) => {
-                // (a page that did move stays moved: make sure none is left that the table does not list)
-                let _ = p.decommit(node, page, 1);
-                p.fail(node, page, err.0);
-            }
+            fail(p, err.0);
+            return Served::Done;
         }
+        let Some(e) = self.files.get_mut(&node) else {
+            return Served::Done;
+        };
+        for q in page..page + n {
+            self.stats.supplies += 1;
+            self.tick += 1;
+            if let Some(old) = e.held.insert(q, self.tick) {
+                // (the kernel had dropped it)
+                self.lru.remove(&old);
+            } else {
+                self.resident += 1;
+            }
+            self.lru.insert(self.tick, (node, q));
+        }
+        self.trim(p, Some((node, page)));
+        Served::Done
     }
 
     /// Decommit the oldest pages until the cache is within its cap, never `keep` (the page just supplied: dropping it would leave its reader to ask
@@ -507,6 +613,10 @@ impl Cache {
             return Ok(0);
         }
         let len = fs.size(node).map_err(OpError::Fs)?;
+        // (from here the kernel's page states change: an operation that has missed a block must not start)
+        if !fs.vol.pool.dev.commit_point() {
+            return Err(OpError::Fs(FsError::Io));
+        }
         let mut cleaned = 0;
         let mut failure = None;
         for (page, count) in runs {

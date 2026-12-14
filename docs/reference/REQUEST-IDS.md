@@ -129,6 +129,7 @@ cookie; a client that does must.
 | `blk::OP_READ` | read-only | Reads sectors. |
 | `blk::OP_WRITE` | idempotent | Names its sectors and carries all their bytes; the channel has one client (the driver is opened afresh for each), so nothing can write between a request and its repeat. |
 | `blk::OP_FLUSH` | idempotent | Makes what is written durable; again, the same. |
+| `blk::OP_ATTACH` | idempotent | Puts the ring it carries in place of the connection's; again, the same. Its handles travel once, so a repeat carries new ones. |
 
 ## The device manager's protocol (S6c, IOMMU-SPEC section 9): devmgr
 

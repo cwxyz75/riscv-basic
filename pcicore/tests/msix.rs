@@ -798,7 +798,7 @@ fn the_class_table() {
         (0, 1, 2)
     );
     for (p, pages, vectors, table) in [
-        (&claim::BLOCK, 5 + claim::IO_MARGIN_PAGES, 2, 2),
+        (&claim::BLOCK, 34 + claim::IO_MARGIN_PAGES, 2, 2),
         (&claim::NET, 130 + claim::IO_MARGIN_PAGES, 3, 3),
         (&claim::ENTROPY, 2 + claim::IO_MARGIN_PAGES, 1, 2),
     ] {
