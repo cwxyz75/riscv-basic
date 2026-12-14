@@ -1452,11 +1452,16 @@ fn closing_a_file_keeps_a_dirty_page_until_it_is_given_up() {
     c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
     c.set_writable(id);
     assert_eq!(c.serve(&mut k, &mut fs, id, 0), Served::Done);
-    k.store(id, 0, 1, 0x5a);
-    assert!(!c.close(&mut k, id));
-    assert!(c.has(id));
-    assert_eq!((c.resident(), k.vmos[&id].pages), (1, 3));
-    c.discard(&mut k, id);
-    assert!(c.close(&mut k, id));
-    assert!(k.vmos[&id].data.is_empty());
+    for page in [0, 1] {
+        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+        k.store(id, page, 1, 0x5a);
+        assert!(!c.close(&mut k, id), "page {page}");
+        assert!(c.has(id));
+        assert_eq!(k.vmos[&id].pages, 3);
+        assert_eq!(k.vmos[&id].data[&page][1], 0x5a, "nothing was dropped");
+        c.discard(&mut k, id);
+        assert!(c.close(&mut k, id));
+        assert!(k.vmos[&id].data.is_empty());
+        assert_eq!(c.open(&mut k, id, 3 * PAGE, QUOTA), Ok(()));
+    }
 }

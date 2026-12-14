@@ -323,6 +323,10 @@ impl Cache {
             return true;
         };
         let was = e.vmo_pages;
+        // (a shrink drops a page whatever its state, so what was stored to since the writeback is looked for first)
+        if !p.dirty_runs(node, 0, was).is_ok_and(|runs| runs.is_empty()) {
+            return false;
+        }
         // (the kernel is asked about children by a shrink, so a VMO of one page is grown first)
         if was == 1 {
             if p.resize(node, 2).is_err() {
