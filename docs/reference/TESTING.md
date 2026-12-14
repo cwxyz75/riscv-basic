@@ -262,6 +262,10 @@ scope. The exception is for building a tool into the cache and nothing else: the
 make target, no test and no boot, and every job that boots restores the entry and fails on a miss rather than building it. No rule
 about tests or boots changes.
 
+SIO1 (2026-12-14): the shuttle run of `ring_concurrency` and its two controls are in `models (machine)` (`make os-models-machine`, 295 s on #1086's
+first run), not in `models (shuttle, runs)` beside the other `rt::ring` and netring runs: that job ran 465 s there and has reached 532 s. The loom
+run and controls are in `models` (400 s with them).
+
 ## What enforces this
 
 `scripts/check_docs.py` (part of the commit hook and of tier 0) refuses:

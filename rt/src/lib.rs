@@ -29,6 +29,7 @@ pub mod name;
 pub mod net;
 pub mod random;
 pub mod resolve;
+pub mod ring;
 mod rpc;
 #[cfg(feature = "heap")]
 pub mod service;
@@ -1015,12 +1016,22 @@ pub mod sys {
         flags: u64,
         bitset: u32,
     ) -> Ret {
+        futex_wait_ext_ns(addr, expected, deadline_ns(deadline), flags, bitset)
+    }
+    /// [`futex_wait_ext`] with the deadline in nanoseconds.
+    pub fn futex_wait_ext_ns(
+        addr: *const u32,
+        expected: u32,
+        deadline: u64,
+        flags: u64,
+        bitset: u32,
+    ) -> Ret {
         syscall(
             FUTEX_WAIT,
             [
                 addr as usize,
                 expected as usize,
-                deadline_ns(deadline) as usize,
+                deadline as usize,
                 flags as usize,
                 bitset as usize,
                 0,
@@ -1462,13 +1473,17 @@ pub mod sys {
     /// Wait for something to be ready (a binding, or a user packet) and take up to `buf.len()` (1 to 64) items at once, oldest first, as 48-byte records
     /// (`PortPacket`); `deadline` as for `port_wait`. `a1` of the result is how many records were written.
     pub fn port_wait_many(port: u64, buf: &mut [super::PortPacket], deadline: u64) -> Ret {
+        port_wait_many_ns(port, buf, deadline_ns(deadline))
+    }
+    /// [`port_wait_many`] with the deadline in nanoseconds.
+    pub fn port_wait_many_ns(port: u64, buf: &mut [super::PortPacket], deadline: u64) -> Ret {
         syscall(
             PORT_WAIT_MANY,
             [
                 port as usize,
                 buf.as_mut_ptr() as usize,
                 buf.len(),
-                deadline_ns(deadline) as usize,
+                deadline as usize,
                 core::mem::size_of::<super::PortPacket>(),
                 0,
             ],
