@@ -250,9 +250,33 @@ impl<C> Core<C> {
     }
 
     /// Would a new connection be admitted to `account` now? (A server that must not create or change
-    /// anything for an open that will be refused asks first.)
-    pub fn would_admit(&self, account: AccountId) -> bool {
+    /// anything for an open that will be refused asks first.) Before the answer is no, the connections whose
+    /// clients have closed them are ended: a client that closes one and then opens another has room for it,
+    /// whichever of the two the port reports first (its requests may be on a connection already waiting
+    /// there). On a refusal only, and only the connections that count against the full account are asked.
+    pub fn would_admit(&mut self, account: AccountId) -> bool {
+        if let Some(full) = self.accounts.full_for_conn(account) {
+            self.reap_closed(full);
+        }
         self.accounts.would_admit_conn(account)
+    }
+
+    /// End the connections of `top` and the accounts below it whose peer is closed and that have nothing left to read.
+    fn reap_closed(&mut self, top: AccountId) {
+        for key in self.conns.keys() {
+            let within = self
+                .conns
+                .account(key)
+                .is_some_and(|a| self.accounts.is_within(a, top));
+            let Some(slot) = self.conns.get(key).filter(|_| within) else {
+                continue;
+            };
+            let r = sys::object_signals(slot.ch);
+            let pending = r.a1 as u32 & (signals::PEER_CLOSED | signals::READABLE);
+            if r.status == 0 && pending == signals::PEER_CLOSED {
+                self.close_conn(key);
+            }
+        }
     }
 
     /// The port (a server may bind its own objects on it, with keys that have the top bit set).
@@ -325,6 +349,8 @@ impl<C> Core<C> {
             return None;
         }
         let koid = info.a1 as u64;
+        // (ends the closed ones first if the account is full)
+        self.would_admit(account);
         let key = self
             .conns
             .insert(&mut self.accounts, account, Slot { ch, koid, state })

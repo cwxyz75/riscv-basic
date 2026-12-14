@@ -172,17 +172,45 @@ impl File {
             | (if self.writable { rights::WRITE } else { 0 })
     }
 
+    /// Is every write made at the file's end (`O_APPEND`, or since a program was started with this description)?
+    fn appends(&self) -> bool {
+        // (held while the slot is looked at, so that it stays this description's: `release_all` skips a description in use)
+        let p = self.pos.lock();
+        self.append.load(Ordering::Relaxed)
+            || (p.shared != OWN && shared_slot(p.shared).append.load(Ordering::SeqCst) != 0)
+    }
+
+    /// From now on every write is made at the file's end, by every process that shares the description: a `fork` child that
+    /// starts a program with it says so for its parent too ([`stdio_for_child`]).
+    fn set_append(&self) {
+        let p = self.pos.lock();
+        self.append.store(true, Ordering::Relaxed);
+        if p.shared != OWN {
+            let slot = shared_slot(p.shared);
+            // (under the slot's lock: a sharer's write that is under way keeps the mode it began with)
+            slot.lock();
+            slot.append.store(1, Ordering::SeqCst);
+            slot.unlock();
+        }
+    }
+
     /// Run `f` on the offset, atomically with respect to every other use of it: by this process's threads, and by the
     /// processes that share the description.
     fn with_pos<R>(&self, f: impl FnOnce(&mut u64) -> R) -> R {
+        self.with_pos_append(|off, _| f(off))
+    }
+
+    /// [`File::with_pos`], with whether the description appends ([`File::appends`]) as of the same moment.
+    fn with_pos_append<R>(&self, f: impl FnOnce(&mut u64, bool) -> R) -> R {
         let mut p = self.pos.lock();
+        let append = self.append.load(Ordering::Relaxed);
         if p.shared == OWN {
-            return f(&mut p.off);
+            return f(&mut p.off, append);
         }
         let slot = shared_slot(p.shared);
         slot.lock();
         let mut off = slot.off.load(Ordering::SeqCst);
-        let r = f(&mut off);
+        let r = f(&mut off, append || slot.append.load(Ordering::SeqCst) != 0);
         slot.off.store(off, Ordering::SeqCst);
         slot.unlock();
         r
@@ -404,7 +432,8 @@ const CHUNKS: usize = HARD_LIMIT as usize / PER_CHUNK;
 #[repr(C)]
 struct Slot {
     refs: AtomicU32,
-    _pad: u32,
+    /// Not 0 once a sharer started a program with the description: every write is at the end from then on ([`File::set_append`]).
+    append: AtomicU32,
     off: AtomicU64,
     /// A robust process-shared mutex: a process that dies holding it does not strand the others.
     lock: UnsafeCell<crate::thread::Mutex_>,
@@ -491,6 +520,7 @@ fn claim_slot(off: u64) -> Option<u32> {
     })? as u32;
     let s = shared_slot(i);
     s.off.store(off, Ordering::SeqCst);
+    s.append.store(0, Ordering::SeqCst);
     // SAFETY: the slot was free and is ours; nobody else knows its index before the `fork` this is for. The attribute is a
     // local made by its own calls.
     unsafe {
@@ -563,6 +593,9 @@ pub fn release_all() {
             if p.shared != OWN {
                 let slot = shared_slot(p.shared);
                 p.off = slot.off.load(Ordering::SeqCst);
+                if slot.append.load(Ordering::SeqCst) != 0 {
+                    f.append.store(true, Ordering::Relaxed);
+                }
                 p.shared = OWN;
                 slot.refs.fetch_sub(1, Ordering::SeqCst);
             }
@@ -1028,8 +1061,8 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 errno::set(9);
                 return -1;
             }
-            f.with_pos(|pos| {
-                if f.append.load(Ordering::Relaxed) {
+            f.with_pos_append(|pos, append| {
+                if append {
                     match conn(f.ch).size() {
                         Ok(s) => *pos = s,
                         Err(e) => return fail(e) as isize,
@@ -1231,7 +1264,7 @@ pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>)
             let mode =
                 u8::from(f.readable) << 1 | u8::from(f.writable) << 2 | u8::from(f.writable) << 3;
             if f.writable {
-                f.append.store(true, Ordering::Relaxed);
+                f.set_append();
             }
             let off = f.with_pos(|p| *p);
             Some((c.ch, Some(alloc::format!("file:{mode}:{off}"))))
@@ -1580,7 +1613,7 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
     if !f.readable {
         return Err(13);
     }
-    let writable = f.writable && !f.append.load(Ordering::Relaxed);
+    let writable = f.writable && !f.appends();
     match conn(f.ch).get_vmo() {
         Ok((vmo, off, len)) => {
             let mut sync = 0;
