@@ -1717,13 +1717,9 @@ pub mod sys {
         syscall(THREAD_INTERRUPT, [thread as usize, 0, 0, 0, 0, 0])
     }
     pub fn thread_exit(code: i32) -> ! {
-        // (the entry thread's cached blocks go back, LSC1; the C library retires its own threads' caches itself)
+        // (the cached blocks of a thread that entered at `rt_start` go back, LSC1; the C library retires its own threads' caches itself)
         #[cfg(feature = "heap")]
-        if crate::thread_pointer()
-            == crate::heap::ENTRY_BLOCK.load(core::sync::atomic::Ordering::Relaxed)
-        {
-            crate::heap::retire_thread();
-        }
+        crate::heap::retire_entry_thread();
         syscall(THREAD_EXIT, [code as usize, 0, 0, 0, 0, 0]);
         loop {
             core::hint::spin_loop();
@@ -1966,11 +1962,6 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
     let block = ThreadBlock::new(arg);
     if thread_pointer() == 0 {
         set_thread_pointer(&block as *const ThreadBlock as usize);
-        #[cfg(feature = "heap")]
-        heap::ENTRY_BLOCK.store(
-            &block as *const ThreadBlock as usize,
-            core::sync::atomic::Ordering::Relaxed,
-        );
     }
     core::hint::black_box(&block);
     // SAFETY: `app_main` is defined by the program being linked, with this signature.

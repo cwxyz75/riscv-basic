@@ -14,7 +14,7 @@
 
 use crate::{sys, ThreadBlock, THREAD_BLOCK_MAGIC};
 use alloc::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 pub use heapcore::ThreadCache;
 use heapcore::{Central, Env};
 
@@ -175,8 +175,17 @@ pub fn retire_thread() {
     }
 }
 
-/// The thread block `rt_start` made (0 before): the one `sys::thread_exit` retires.
-pub(crate) static ENTRY_BLOCK: AtomicUsize = AtomicUsize::new(0);
+/// `sys::thread_exit` of a thread whose block is the one `rt_start` made, on its own stack above the caller. Any other `tp` is not
+/// looked into: a creator's value that is no address is left alone, and a C library's block is in the heap, below every stack (the
+/// library retires it itself).
+pub(crate) fn retire_entry_thread() {
+    let probe = 0u8;
+    let sp = core::ptr::addr_of!(probe) as usize;
+    let tp = crate::thread_pointer();
+    if tp > sp && tp - sp < abi::spawn::MAX_STACK as usize {
+        retire_thread();
+    }
+}
 
 // SAFETY: blocks come from `heapcore`, which hands out each byte of the mapped range at most once until it is freed, aligned as
 // asked; memory is mapped before it is handed out. The host model checks both.

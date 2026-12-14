@@ -119,7 +119,7 @@ pub fn kind(size: usize, align: usize) -> Option<Kind> {
         if size <= SMALL_MAX {
             let mut c = BY_SIZE[size.max(align).div_ceil(16)] as usize;
             // (a span starts on a page, so block `i` of a class is aligned as its size is)
-            while !SIZES[c].is_multiple_of(align) {
+            while SIZES[c] & (align - 1) != 0 {
                 c += 1;
             }
             return Some(Kind::Small(c));
@@ -567,11 +567,17 @@ fn with_room<E: Env, R>(
     loop {
         if let Some(chunk) = env.locked(|c| c.reserve_chunk(env)) {
             if env.map(chunk, CHUNK) {
-                // (published and used in one section, so another thread cannot take all of it first)
-                return env.locked(|c| {
+                // Published and used in one section, so another thread cannot take all of it first. If `f` was served elsewhere (room
+                // was freed while the chunk was being mapped), the new chunk is empty: it is the one kept, or it goes back.
+                let (r, idle) = env.locked(|c| {
                     c.publish_chunk(env, chunk);
-                    f(c)
+                    let r = f(c);
+                    (r, c.free_pages(env, chunk, 0))
                 });
+                if let Some(idle) = idle {
+                    give_back(env, idle, CHUNK_PAGES);
+                }
+                return r;
             }
             env.locked(|c| c.release(chunk, CHUNK_PAGES));
         }
