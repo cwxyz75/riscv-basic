@@ -28,12 +28,15 @@ pub const OP_INFO: u16 = 1;
 pub const OP_READ: u16 = 2;
 pub const OP_WRITE: u16 = 3;
 pub const OP_FLUSH: u16 = 4;
-/// Set up the ring transport on this channel (it replaces an earlier one): data `data_bytes u32`; handles, in order, the ring's VMO
-/// (READ, WRITE, MAP, INSPECT; not RESIZABLE), the event the client signals for submissions and the event the server signals for
-/// completions (both WAIT and SIGNAL). Reply body: `max_io_sectors u32`.
+/// Set up the ring transport on this channel (it replaces an earlier one): data `data_bytes u32`; handles, in order, the event the client signals
+/// for submissions and the event the server signals for completions (both WAIT and SIGNAL). Reply body: `max_io_sectors u32`; reply handle: the
+/// ring's VMO, which the **server** makes, both rings' headers written and every page committed, with READ, WRITE, MAP and TRANSFER alone (no
+/// RESIZE: the holder cannot take a page from under the server; OD383). The server refuses a client after [`MAX_ATTACHES`] of them.
 pub const OP_ATTACH: u16 = 5;
-/// The handles of an `Attach`.
-pub const ATTACH_HANDLES: usize = 3;
+/// The handles of an `Attach` request (the reply carries one, the VMO).
+pub const ATTACH_HANDLES: usize = 2;
+/// The `Attach`es one connection may make. A client that keeps the VMOs of earlier ones keeps their pages charged to the server.
+pub const MAX_ATTACHES: u32 = 32;
 
 /// Every request of the block protocol and how it is made safe to repeat after a timeout (OD189, OD193). A write names its sectors
 /// and the block channel has one client, so it is idempotent.

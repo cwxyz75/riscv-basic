@@ -762,6 +762,19 @@ impl Fs {
         Ok((h, a.a, u64::from_le_bytes(len)))
     }
 
+    /// A handle to the file's data (`which` 0) or to its state page (1): [`crate::direct::Direct`] is what uses them.
+    pub fn data_vmo(&mut self, which: u64) -> Result<u64, i32> {
+        let r = self.simple(file::op::DATA_VMO, which, 0, &[])?;
+        r.handle.ok_or(-4)
+    }
+
+    /// Write at most [`file::MAX_IO`] bytes at the file's end as the server finds it: (how many, the offset they went to).
+    pub fn append(&mut self, data: &[u8]) -> Result<(usize, u64), i32> {
+        let r = self.simple(file::op::APPEND, 0, 0, data)?;
+        let at: [u8; 8] = r.payload.as_slice().try_into().map_err(|_| -4)?;
+        Ok((r.a as usize, u64::from_le_bytes(at)))
+    }
+
     pub fn close(self) {
         sys::handle_close(self.ch);
     }

@@ -38,3 +38,6 @@ refs: [SIO0, OD280, FS-SPEC, S4-SPEC, OD212, PG2, docs/prompts/sync-scale.md]
 - The SQLite port's tests with the host's answers, the mmap disk tests and the crash harness stay green.
 
 **Review.** **Fable** (authority: rights on file VMOs), in this PR. **PR.** One PR into `epic/server-io`.
+
+**Spec note (2026-12-14, for the owner; the spec is not changed).** S4-SPEC section 7 lists the file protocol's operations. SIO4 adds two it does
+not name, `DATA_VMO` (29) and `APPEND` (30) (OD383; `proto::file::op`, REQUEST-IDS.md). An amendment there needs the owner's permission.

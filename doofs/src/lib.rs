@@ -453,6 +453,11 @@ impl<D: Device> Fs<D> {
         Ok(self.inode(id)?.size)
     }
 
+    /// The names `id` has: 0 for an unlinked node that is still held.
+    pub fn links(&mut self, id: NodeId) -> R<u8> {
+        Ok(self.inode(id)?.links)
+    }
+
     pub fn is_readonly(&mut self, id: NodeId) -> R<bool> {
         Ok(self.inode(id)?.readonly)
     }

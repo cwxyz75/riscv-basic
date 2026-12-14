@@ -1,0 +1,45 @@
+ok: create the file
+ok: write it
+ok: read it back
+ok: a second process
+ok: the other process reads what was written
+ok: a write inside the size, across a page
+ok: a pwrite is seen by the other's read at once
+ok: and through a descriptor made before the write
+ok: the other writes inside
+ok: and this side sees the other's
+ok: a write at the end
+ok: a write past the end is seen: the file is longer
+ok: empty it
+ok: open for appending
+ok: the other appends its records
+ok: this side appends its records
+ok: no append was written over another
+ok: each record is whole, and each process's are in its order
+ok: an append leaves the offset after it
+ok: empty it again
+ok: two pages
+ok: cut to 10 bytes
+ok: after a truncate a read past the end returns 0
+ok: and a read across it stops at it
+ok: the size is 10
+ok: grow it again
+ok: grown again it reads zeros where it was cut
+ok: open with O_TRUNC
+ok: after O_TRUNC by the other a read returns 0
+ok: the other process found nothing wrong
+ok: a file of 100 bytes
+ok: open it write-only and read-only
+ok: a write-only descriptor writes inside
+ok: and does not read
+ok: a read-only one reads it
+ok: and does not write
+ok: stat
+ok: write inside
+ok: stat again
+ok: stat after a write shows a newer mtime
+ok: fsync
+ok: unlink it
+ok: an unlinked file is written and read
+ok: forty files made, read, closed and removed
+files: 0 failures

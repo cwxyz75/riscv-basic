@@ -1027,7 +1027,12 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
     );
     assert_eq!(file::status::IO_ERROR, -114);
     assert_eq!(file::status::NO_SPACE, -117);
-    assert_eq!(op::handles(29), None, "29 is not defined");
+    assert_eq!((op::DATA_VMO, op::APPEND), (29, 30));
+    for o in [op::DATA_VMO, op::APPEND] {
+        assert_eq!(op::handles(o), Some(0));
+        assert!(!op::is_directory_op(o));
+    }
+    assert_eq!(op::handles(31), None, "31 is not defined");
     assert_eq!(
         [
             file::status::NO_ATTR,
@@ -1506,4 +1511,18 @@ fn account_file_bytes_payload_is_empty_or_eight_bytes() {
     assert_eq!(c(&4096u64.to_le_bytes()), Some(4096));
     assert_eq!(c(&[1; 7]), None);
     assert_eq!(c(&[1; 9]), None);
+}
+
+#[test]
+fn a_file_state_counts_cuts_and_keeps_the_size() {
+    use proto::file::FileState;
+    let s = FileState::new(0, 0).resized(10_000);
+    assert_eq!((s.cuts(), s.size()), (0, 10_000));
+    let s = s.resized(10_000);
+    assert_eq!((s.cuts(), s.size()), (0, 10_000));
+    let s = s.resized(3);
+    assert_eq!((s.cuts(), s.size()), (1, 3));
+    // a cut and a growth back to the old size is not the old state
+    assert_ne!(s.resized(10_000), FileState::new(0, 10_000));
+    assert_eq!(s.resized(10_000).cuts(), 1);
 }

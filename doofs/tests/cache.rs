@@ -1394,3 +1394,74 @@ fn a_failed_invalidation_is_reported_and_leaves_the_page_listed() {
     assert_eq!(c.write(&mut k, &mut f, id, 1, b"y"), Ok(1));
     assert_eq!(c.held(id), Vec::<u64>::new());
 }
+
+/// SIO4: a file nobody holds any more is let go: its pages are dropped, its VMO is cut to a page, its place in the file limit is free.
+#[test]
+fn closing_a_file_drops_its_pages_and_frees_its_place() {
+    let (mut fs, id, _) = setup(3 * PAGE as usize);
+    let (mut k, mut c) = (Kernel::default(), Cache::new(64, 1));
+    c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
+    for page in 0..3 {
+        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+    }
+    c.set_writable(id);
+    assert_eq!(c.resident(), 3);
+    assert!(c.close(&mut k, id));
+    assert_eq!((c.resident(), c.files()), (0, 0));
+    assert!(!c.has(id) && !c.is_writable(id));
+    assert_eq!(k.vmos[&id].pages, 1);
+    assert!(
+        k.vmos[&id].data.is_empty(),
+        "somebody who kept a handle keeps nothing"
+    );
+    assert_eq!(
+        c.open(&mut k, id, 3 * PAGE, QUOTA),
+        Ok(()),
+        "the place is free"
+    );
+    c.close(&mut k, id);
+    c.close(&mut k, id);
+}
+
+/// SIO4: a child of the VMO keeps it: a private mapping's faults ask this pager, so nothing goes while the child lives, a VMO of one page included.
+#[test]
+fn closing_a_file_with_a_child_keeps_it() {
+    for pages in [1, 3] {
+        let (mut fs, id, _) = setup((pages * PAGE) as usize);
+        let (mut k, mut c) = (Kernel::default(), Cache::new(64, 4));
+        c.open(&mut k, id, pages * PAGE, QUOTA).unwrap();
+        for page in 0..pages {
+            assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+        }
+        k.has_child = true;
+        assert!(!c.close(&mut k, id), "{pages} pages");
+        assert!(c.has(id));
+        assert_eq!(c.resident(), pages as usize);
+        assert_eq!(k.vmos[&id].data.len(), pages as usize);
+        k.has_child = false;
+        assert!(c.close(&mut k, id));
+        assert_eq!((c.resident(), c.files()), (0, 0));
+    }
+}
+
+/// SIO4: a page stored to since the writeback keeps the VMO, at its length; an unlinked file's dirty pages may be given up.
+#[test]
+fn closing_a_file_keeps_a_dirty_page_until_it_is_given_up() {
+    let (mut fs, id, _) = setup(3 * PAGE as usize);
+    let (mut k, mut c) = (Kernel::default(), Cache::new(64, 4));
+    c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
+    c.set_writable(id);
+    assert_eq!(c.serve(&mut k, &mut fs, id, 0), Served::Done);
+    for page in [0, 1] {
+        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+        k.store(id, page, 1, 0x5a);
+        assert!(!c.close(&mut k, id), "page {page}");
+        assert!(c.has(id));
+        assert_eq!(k.vmos[&id].pages, 3);
+        assert_eq!(k.vmos[&id].data[&page][1], 0x5a, "nothing was dropped");
+        c.discard(&mut k, id);
+        assert!(c.close(&mut k, id));
+        assert!(k.vmos[&id].data.is_empty());
+        assert_eq!(c.open(&mut k, id, 3 * PAGE, QUOTA), Ok(()));
+    }
+}

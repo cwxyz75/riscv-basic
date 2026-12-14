@@ -13,8 +13,13 @@
 //! not use the position take no lock: each is a request of its own, with its own transaction id ([`conn`]). The lock order is
 //! the table, or the description and then its shared slot; neither is taken while the other is held, but by `release_all`,
 //! which only tries.
+//!
+//! **A file's data (SIO4, OD383).** At the first `read` or `write` a description asks its server for the file's VMO and state page
+//! ([`Direct`]; one without them, `memfsd`'s files and every other server's, goes on by the protocol). From then a read, and a write inside the file's
+//! size, are a system call on the VMO and no message; a write past the size, an append (`APPEND`, one message) and a truncate are the server's.
 
 use crate::errno;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -22,6 +27,7 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use fdtable::Table;
 use proto::file::{flags as pf, rights, status as ps};
+use rt::direct::Direct;
 use rt::fs::Fs;
 use rt::sync::Mutex;
 
@@ -133,7 +139,13 @@ pub struct File {
     writable: bool,
     append: AtomicBool,
     pos: Mutex<Pos>,
+    /// The file's data: [`UNASKED`], [`NONE`], or the address of a boxed [`Direct`], set once.
+    direct: AtomicUsize,
 }
+
+/// [`File::direct`]: not asked for yet, and the server has none to give.
+const UNASKED: usize = 0;
+const NONE: usize = 1;
 
 /// Where a description's offset is.
 struct Pos {
@@ -163,6 +175,73 @@ impl File {
             writable,
             append: AtomicBool::new(append),
             pos: Mutex::new(Pos { off, shared: OWN }),
+            direct: AtomicUsize::new(UNASKED),
+        }
+    }
+
+    /// The file's data, asked for at the first use. Two threads may ask at once: one answer is kept and the other dropped (no lock).
+    fn direct(&self) -> Option<&Direct> {
+        let mut at = self.direct.load(Ordering::Acquire);
+        if at == UNASKED {
+            let got = Direct::attach(&mut conn(self.ch))
+                .map_or(NONE, |d| Box::into_raw(Box::new(d)) as usize);
+            at = match self.direct.compare_exchange(
+                UNASKED,
+                got,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => got,
+                Err(theirs) => {
+                    if got != NONE {
+                        // SAFETY: the box just made, which nobody else was told of.
+                        drop(unsafe { Box::from_raw(got as *mut Direct) });
+                    }
+                    theirs
+                }
+            };
+        }
+        // SAFETY: a value that is neither is a box leaked into the word, freed only by `drop` (which has the only reference to the file).
+        (at != NONE).then(|| unsafe { &*(at as *const Direct) })
+    }
+
+    /// Fill `out` from `off`: how much was read, short only at the file's end (`Err` only if nothing was read).
+    fn read_data(&self, off: u64, out: &mut [u8]) -> Result<usize, i32> {
+        let mut done = 0;
+        if let Some(d) = self.direct() {
+            while done < out.len() {
+                match d.read(off + done as u64, &mut out[done..]) {
+                    Ok(Some(0)) => return Ok(done),
+                    Ok(Some(k)) => done += k,
+                    Ok(None) => break,
+                    Err(e) if done == 0 => return Err(e),
+                    Err(_) => return Ok(done),
+                }
+            }
+            if done == out.len() {
+                return Ok(done);
+            }
+        }
+        match read_at(self.ch, off + done as u64, &mut out[done..]) {
+            Ok(k) => Ok(done + k),
+            Err(e) if done == 0 => Err(e),
+            Err(_) => Ok(done),
+        }
+    }
+
+    /// Write `data` at `off`: how much was written (`Err` only if nothing was).
+    fn write_data(&self, off: u64, data: &[u8]) -> Result<usize, i32> {
+        let done = match self.direct() {
+            Some(d) if !data.is_empty() => d.write(off, data)?,
+            _ => 0,
+        };
+        if done == data.len() {
+            return Ok(done);
+        }
+        match write_at(self.ch, off + done as u64, &data[done..]) {
+            Ok(k) => Ok(done + k),
+            Err(e) if done == 0 => Err(e),
+            Err(_) => Ok(done),
         }
     }
 
@@ -223,6 +302,11 @@ impl Drop for File {
         let shared = self.pos.lock().shared;
         if shared != OWN {
             shared_slot(shared).refs.fetch_sub(1, Ordering::SeqCst);
+        }
+        let d = *self.direct.get_mut();
+        if d != UNASKED && d != NONE {
+            // SAFETY: the box `direct` leaked into the word; nothing refers to the file any more.
+            drop(unsafe { Box::from_raw(d as *mut Direct) });
         }
         rt::sys::handle_close(self.ch);
     }
@@ -694,13 +778,13 @@ fn share_the_count() -> Result<(), c_int> {
     Ok(())
 }
 
-/// Make one data message of at most `want` bytes: `call` is told how many, which is returned with its answer.
-fn transfer<R>(want: usize, call: impl FnOnce(usize) -> R) -> (R, usize) {
+/// Make one data message of at most `want` bytes, never cut below `floor` of them: `call` is told how many, which is returned with its answer.
+fn transfer<R>(want: usize, floor: usize, call: impl FnOnce(usize) -> R) -> (R, usize) {
     let queued = data_queued();
     let mut used = queued.load(Ordering::Relaxed);
     let (take, cost) = loop {
         let free = DATA_BUDGET.saturating_sub(used as usize + DATA_OVERHEAD);
-        let take = want.min(free.max(DATA_FLOOR)).min(CHUNK);
+        let take = want.min(free.max(floor)).min(CHUNK);
         let cost = (take + DATA_OVERHEAD) as u64;
         match queued.compare_exchange_weak(used, used + cost, Ordering::Relaxed, Ordering::Relaxed)
         {
@@ -718,7 +802,7 @@ fn read_at(ch: u64, off: u64, out: &mut [u8]) -> Result<usize, i32> {
     let mut done = 0;
     while done < out.len() {
         let rest = &mut out[done..];
-        let (r, asked) = transfer(rest.len(), |n| {
+        let (r, asked) = transfer(rest.len(), DATA_FLOOR, |n| {
             conn(ch).read_into(off + done as u64, &mut rest[..n])
         });
         match r {
@@ -1001,8 +1085,9 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
                 errno::set(9);
                 return -1;
             }
-            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
-            f.with_pos(|pos| match read_at(f.ch, *pos, out) {
+            // (all that was asked, up to the file's end, as on Linux: `read_data` makes as many calls as that takes)
+            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
+            f.with_pos(|pos| match f.read_data(*pos, out) {
                 Ok(k) => {
                     *pos += k as u64;
                     read_probe();
@@ -1018,7 +1103,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
 fn write_at(ch: u64, off: u64, data: &[u8]) -> Result<usize, i32> {
     let mut done = 0;
     while done < data.len() {
-        let (r, sent) = transfer(data.len() - done, |n| {
+        let (r, sent) = transfer(data.len() - done, DATA_FLOOR, |n| {
             conn(ch).write(off + done as u64, &data[done..done + n])
         });
         match r {
@@ -1062,20 +1147,55 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 return -1;
             }
             f.with_pos_append(|pos, append| {
-                if append {
-                    match conn(f.ch).size() {
-                        Ok(s) => *pos = s,
-                        Err(e) => return fail(e) as isize,
-                    }
-                }
-                match write_at(f.ch, *pos, data) {
-                    Ok(k) => {
-                        *pos += k as u64;
+                let written = if append {
+                    append_at_end(f.ch, data)
+                } else {
+                    f.write_data(*pos, data).map(|k| (k, *pos + k as u64))
+                };
+                match written {
+                    Ok((k, end)) => {
+                        *pos = end;
                         k as isize
                     }
                     Err(e) => fail(e) as isize,
                 }
             })
+        }
+    }
+}
+
+/// An append's piece is never smaller than this, however much else is in flight: a write of up to this many bytes is one `APPEND`, whole among the
+/// appends of other processes (a larger one is while nothing else is in flight, up to [`CHUNK`]).
+const APPEND_FLOOR: usize = 1024;
+
+/// `O_APPEND`: the server writes at the end as it finds it, so that no other process's write falls between. (how much, the offset after it). A
+/// server with no `APPEND` is asked for the size and written to (two requests).
+fn append_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
+    let (mut done, mut end) = (0, 0);
+    loop {
+        let rest = &data[done..];
+        // (an empty write moves the offset to the end too)
+        let (r, sent) = transfer(rest.len(), APPEND_FLOOR, |n| conn(ch).append(&rest[..n]));
+        match r {
+            Ok((k, at)) => {
+                let k = k.min(sent).min(rest.len());
+                done += k;
+                end = at + k as u64;
+                if k == 0 || done == data.len() {
+                    return Ok((done, end));
+                }
+            }
+            Err(e)
+                if done == 0
+                    && (e == ps::BAD_REQUEST
+                        || e == rt::abi::status::Status::NotSupported.code()) =>
+            {
+                let at = conn(ch).size()?;
+                let k = write_at(ch, at, data)?;
+                return Ok((k, at + k as u64));
+            }
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => return Ok((done, end)),
         }
     }
 }
@@ -1096,8 +1216,8 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
             if n == 0 {
                 return 0;
             }
-            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
-            match read_at(f.ch, off as u64, out) {
+            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
+            match f.read_data(off as u64, out) {
                 Ok(k) => k as isize,
                 Err(e) => fail(e) as isize,
             }
@@ -1131,7 +1251,7 @@ pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, off: c_
                 errno::set(9);
                 return -1;
             }
-            match write_at(f.ch, off as u64, data) {
+            match f.write_data(off as u64, data) {
                 Ok(k) => k as isize,
                 Err(e) => fail(e) as isize,
             }
@@ -1230,7 +1350,7 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
             let r = loop {
                 let cookie = all.last().map(|e| e.0.clone()).unwrap_or_default();
                 // (a page is a reply like a read's, and is sized like one)
-                match transfer(CHUNK, |n| fs.read_dir_page(&cookie, n)).0 {
+                match transfer(CHUNK, DATA_FLOOR, |n| fs.read_dir_page(&cookie, n)).0 {
                     Ok(page) if page.is_empty() => break Ok(()),
                     Ok(page) => all.extend(page.into_iter().map(|e| (e.name, e.is_dir, e.is_link))),
                     Err(e) => break Err(errno_of(e)),
