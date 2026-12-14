@@ -63,6 +63,11 @@ mod on {
             .unwrap_or(0)
     }
 
+    /// Hart `h`'s own figure for `class`.
+    pub fn lock_wait_on(h: usize, class: Class) -> u64 {
+        LOCK_WAIT.get(h).get(class)
+    }
+
     pub fn reset_lock_waits() {
         for h in 0..crate::percpu::count() {
             LOCK_WAIT.get(h).reset();
