@@ -4,6 +4,10 @@
 //! connection to its root at `/dev` in its namespace table. Hardware stays behind services (`devmgr`), not `/dev` nodes.
 //!
 //! Handles: `ServiceFs` (the root directory connection), optionally `ServiceRegistry` (a view that allows `random`).
+//!
+//! A read of `urandom` is a pipelined call to the random service (OD280 D7): the connection is parked until the bytes come, the
+//! others are served meanwhile. There is room for one outstanding read per connection ([`RANDOM_DEPTH`]); once the service has
+//! died a read is an I/O error.
 #![no_std]
 #![no_main]
 
@@ -12,6 +16,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
+use rt::pipeline::{Backend, Event};
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -24,6 +29,21 @@ const POOL: Limits = Limits {
     stream_bytes: 0,
     file_bytes: u32::MAX,
 };
+
+/// The most reads of the random service outstanding at once: a parked connection has one, so only clients that leave with a read
+/// out can use them up. (The channel holds this many requests.)
+const RANDOM_DEPTH: usize = POOL.conns as usize;
+/// The port key of the random service's channel.
+const RANDOM_KEY: u64 = 1 << 63;
+
+/// A read of `urandom` that waits for the random service: who asked, and the bytes so far (the service gives at most
+/// `proto::random::MAX_READ` at a time).
+struct Fill {
+    key: u64,
+    txid: u32,
+    len: usize,
+    bytes: Vec<u8>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Node {
@@ -40,10 +60,58 @@ struct Conn {
 
 struct Devd {
     core: Core<Conn>,
-    random: Option<rt::random::Random>,
+    random: Option<Backend<Fill>>,
 }
 
 impl Devd {
+    /// Ask the random service for the next piece of a read; an error reply if it cannot be asked.
+    fn ask_random(&mut self, fill: Fill) {
+        let n = (fill.len - fill.bytes.len()).min(proto::random::MAX_READ) as u16;
+        let refused = match self.random.as_mut() {
+            Some(r) => r.submit(fill, |txid| proto::random::encode_read(txid, n)),
+            None => return,
+        };
+        match refused {
+            Ok(()) => {}
+            Err((_, fill)) => self.answer_read(fill.key, fill.txid, status::IO_ERROR, &[]),
+        }
+    }
+
+    /// Reply to a read that may have been parked, and read the connection again.
+    fn answer_read(&mut self, key: u64, txid: u32, st: i32, bytes: &[u8]) {
+        self.send(key, txid, st, bytes.len() as u64, bytes);
+        self.core.resume(key);
+    }
+
+    /// What became of one request of the random service.
+    fn filled(&mut self, e: Event<Fill>) {
+        let (mut fill, reply) = match e {
+            Event::Reply {
+                token,
+                bytes,
+                handles,
+            } => {
+                for h in handles {
+                    sys::handle_close(h);
+                }
+                (token, Some(bytes))
+            }
+            Event::Unavailable { token } => (token, None),
+        };
+        let want = (fill.len - fill.bytes.len()).min(proto::random::MAX_READ);
+        match reply.as_deref().and_then(proto::random::decode_reply) {
+            Some((_, proto::random::status::OK, body)) if body.len() == want => {
+                fill.bytes.extend_from_slice(body);
+                if fill.bytes.len() < fill.len {
+                    self.ask_random(fill);
+                } else {
+                    self.answer_read(fill.key, fill.txid, 0, &fill.bytes);
+                }
+            }
+            _ => self.answer_read(fill.key, fill.txid, status::IO_ERROR, &[]),
+        }
+    }
+
     fn names(&self) -> Vec<(&'static [u8], Node)> {
         let mut v = alloc::vec![(&b"null"[..], Node::Null), (&b"zero"[..], Node::Zero)];
         if self.random.is_some() {
@@ -251,17 +319,19 @@ impl Service for Devd {
                         let z = alloc::vec![0u8; len];
                         self.send(key, txid, 0, len as u64, &z);
                     }
+                    Node::Urandom if len == 0 => self.send(key, txid, 0, 0, &[]),
                     Node::Urandom => {
-                        let mut buf = alloc::vec![0u8; len];
-                        let ok = match self.random.as_mut() {
-                            Some(r) => r.fill(&mut buf, sys::clock_get() + 500).is_ok(),
-                            None => false,
-                        };
-                        if ok {
-                            self.send(key, txid, 0, len as u64, &buf);
-                        } else {
-                            self.send(key, txid, status::IO_ERROR, 0, &[]);
+                        let mut bytes = Vec::new();
+                        if bytes.try_reserve_exact(len).is_err() {
+                            return self.send(key, txid, status::IO_ERROR, 0, &[]);
                         }
+                        self.core.park(key);
+                        self.ask_random(Fill {
+                            key,
+                            txid,
+                            len,
+                            bytes,
+                        });
                     }
                     Node::Root => self.send(key, txid, status::IS_DIRECTORY, 0, &[]),
                 }
@@ -286,6 +356,16 @@ impl Service for Devd {
     }
 
     fn closed(&mut self, _conn: Conn) {}
+
+    fn backend(&mut self, _key: u64) {
+        while let Some(e) = self.random.as_mut().and_then(|r| r.next()) {
+            self.filled(e);
+        }
+        // (the backend stays, dead: `urandom` stays in the directory and its reads fail)
+        if self.random.as_ref().is_some_and(|r| r.is_dead()) {
+            self.core.unwatch_backend(RANDOM_KEY);
+        }
+    }
 }
 
 #[no_mangle]
@@ -301,7 +381,9 @@ pub fn app_main() -> i32 {
     // `urandom` exists only if the random service answers
     let random = env.handle(Role::ServiceRegistry).and_then(|h| {
         let mut v = rt::fs::Fs::new(h);
-        rt::random::Random::connect(&mut v, sys::clock_get() + 300).ok()
+        rt::random::Random::connect(&mut v, sys::clock_get() + 300)
+            .ok()
+            .map(|r| Backend::new(r.into_channel(), RANDOM_DEPTH, 8 + proto::random::MAX_READ))
     });
     let p = sys::port_create();
     if p.status != 0 {
@@ -323,6 +405,11 @@ pub fn app_main() -> i32 {
         .is_none()
     {
         return 5;
+    }
+    if let Some(ch) = d.random.as_ref().map(|r| r.channel()) {
+        if !d.core.watch_backend(ch, RANDOM_KEY) {
+            return 6;
+        }
     }
     service::run(&mut d)
 }

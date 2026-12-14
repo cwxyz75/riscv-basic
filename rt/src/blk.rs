@@ -1,28 +1,23 @@
 //! A client of the block protocol (`proto::blk`) as an `fsfmt::Device`: a filesystem's 4 KiB blocks over one channel to a
-//! block driver. Calls are synchronous (one `channel_call`: the request and its reply). Any failure of the channel or the driver is an I/O
-//! error: the filesystem above never retries (FS-SPEC section 3).
+//! block driver, through `rt::pipeline`. `Device` is synchronous, so each request is a `Backend::call`: the driver is lent the
+//! caller's priority (DC1), and the call ends with the reply or with the driver's death, never by a deadline (the driver bounds
+//! its own wait for the device). Any failure of the channel or the driver is an I/O error: the filesystem
+//! above never retries (FS-SPEC section 3).
 
 extern crate alloc;
 
-use crate::rpc;
-use alloc::vec;
+use crate::pipeline::Backend;
 use alloc::vec::Vec;
 use fsfmt::{DevError, Device, BLOCK};
 use proto::blk::{self, Op, Status, SECTOR};
 
-/// How long to wait for the driver to answer one request (ticks).
-const REPLY_TIMEOUT: u64 = 10_000;
 /// Sectors in one filesystem block.
 const PER_BLOCK: u32 = (BLOCK / SECTOR) as u32;
 
 pub struct BlkDevice {
-    ch: u64,
-    txid: u32,
+    driver: Backend<()>,
     blocks: u64,
     read_only: bool,
-    /// Calls that failed and whose reply has not been seen: it may arrive at any time, and is taken out of the channel before a
-    /// later call.
-    late: u32,
 }
 
 /// The largest reply of the driver.
@@ -32,11 +27,9 @@ impl BlkDevice {
     /// Ask the driver on `ch` for its size and take the device over (the channel is the caller's no longer).
     pub fn open(ch: u64) -> Option<BlkDevice> {
         let mut d = BlkDevice {
-            ch,
-            txid: 0,
+            driver: Backend::new(ch, 1, REPLY_MAX),
             blocks: 0,
             read_only: false,
-            late: 0,
         };
         let (st, body) = d.call(Op::Info).ok()?;
         if st != Status::Ok {
@@ -57,32 +50,15 @@ impl BlkDevice {
 
     /// The channel, to hand the device back (or close it).
     pub fn channel(&self) -> u64 {
-        self.ch
+        self.driver.channel()
     }
 
     fn call(&mut self, op: Op<'_>) -> Result<(Status, Vec<u8>), DevError> {
-        self.txid = self.txid.wrapping_add(1);
-        let req = blk::Request {
-            txid: self.txid,
-            op,
-        }
-        .encode();
-        let mut buf = vec![0u8; REPLY_MAX];
-        if self.late > 0 {
-            self.late = self
-                .late
-                .saturating_sub(rpc::discard_queued(self.ch, &mut buf));
-        }
-        let deadline = crate::sys::clock_get() + REPLY_TIMEOUT;
-        let len = match rpc::call(self.ch, &req, &[], &mut buf, &mut [], deadline) {
-            Ok((len, _)) => len,
-            Err(_) => {
-                // (some errors come before the request is sent: counting those too only costs one empty read per later call)
-                self.late = self.late.saturating_add(1);
-                return Err(DevError::Io);
-            }
-        };
-        let Some((_, status, body)) = blk::decode_reply(&buf[..len]) else {
+        let bytes = self
+            .driver
+            .call(|txid| blk::Request { txid, op }.encode())
+            .map_err(|_| DevError::Io)?;
+        let Some((_, status, body)) = blk::decode_reply(bytes) else {
             return Err(DevError::Io);
         };
         Ok((status, body.to_vec()))

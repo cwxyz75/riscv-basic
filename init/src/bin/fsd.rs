@@ -41,6 +41,7 @@ use proto::startup::Role;
 use rt::abi::rights::{Rights, VmoRights};
 use rt::abi::status::Status;
 use rt::blk::BlkDevice;
+use rt::pipeline::{Backend, Event};
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -64,6 +65,8 @@ const CACHE_PAGES: usize = 4096;
 const CACHE_FILES: usize = 1024;
 /// The key `fsd` binds its pager's request channel on the port with (the top bit: the runtime's keys count up from 1).
 const PAGER_KEY: u64 = 1 << 63;
+/// The key of the clock service's channel (a back end of the loop).
+const CLOCK_KEY: u64 = 1 << 63 | 1;
 /// The rights of the handle `GetVmo` gives a read-only connection: read and map the file's pages, pass the handle on. Never COMMIT or RESIZE (a
 /// pager's handle has RESIZE and the server keeps its own).
 const FILE_VMO_RIGHTS: u32 = Rights::READ.0
@@ -315,7 +318,8 @@ struct Server {
     allowed: u32,
     /// The wall clock (`/svc/clock`), if the volume manager gave a view of it: file times are the service's time, kept as an
     /// offset to the monotonic clock and re-read every `WALL_RESYNC` ticks. Without it they are nanoseconds since boot.
-    clock: Option<rt::clock::Clock>,
+    /// One request outstanding at most; its token is the tick it was sent at.
+    clock: Option<Backend<u64>>,
     /// A walk met a symlink: (components consumed, target text) for the reply (`status::SYMLINK`).
     link_stop: Option<(usize, Vec<u8>)>,
     wall_offset: u64,
@@ -399,6 +403,16 @@ impl Service for Server {
         }
         // (the runtime reads at most one handle: more is a protocol violation it has already ended)
         self.handle_request(key, msg, handles.first().copied());
+    }
+
+    fn backend(&mut self, _key: u64) {
+        while let Some(e) = self.clock.as_mut().and_then(|c| c.next()) {
+            self.time_answered(e);
+        }
+        if let Some(c) = self.clock.take_if(|c| c.is_dead()) {
+            self.core.unwatch_backend(CLOCK_KEY);
+            sys::handle_close(c.channel());
+        }
     }
 
     fn closed(&mut self, conn: Conn) {
@@ -650,19 +664,49 @@ impl Server {
         self.send(key, txid, st, 0, &[], None);
     }
 
-    /// File times: wall time if the clock service gave it, else nanoseconds since boot.
-    fn stamp(&mut self) {
+    /// Ask the clock service for the time, if it is time to; the answer is an event of the loop (`Service::backend`).
+    fn ask_time(&mut self) {
         let now = sys::clock_get();
         if now >= self.next_wall_sync {
             self.next_wall_sync = now + WALL_RESYNC;
             if let Some(c) = self.clock.as_mut() {
-                if let Ok(n) = c.now(now + 300) {
-                    if n.quality != proto::clock::quality::UNSET {
-                        self.wall_offset = n.nanos.saturating_sub(now.saturating_mul(1_000_000));
-                    }
-                }
+                // (refused: the last one is still outstanding, or the service has gone: the old offset stays)
+                let _ = c.submit(now, proto::clock::encode_now);
             }
         }
+    }
+
+    /// An answer of the clock service: the offset of the wall clock from the monotonic one.
+    fn time_answered(&mut self, e: Event<u64>) {
+        let Event::Reply {
+            token: sent,
+            bytes,
+            handles,
+        } = e
+        else {
+            return;
+        };
+        for h in handles {
+            sys::handle_close(h);
+        }
+        self.set_offset(sent, &bytes);
+    }
+
+    /// The clock service's reply to a request sent at tick `sent`.
+    fn set_offset(&mut self, sent: u64, reply: &[u8]) {
+        if let Some((_, proto::clock::status::OK, nanos, quality)) =
+            proto::clock::decode_reply(reply)
+        {
+            if quality != proto::clock::quality::UNSET {
+                self.wall_offset = nanos.saturating_sub(sent.saturating_mul(1_000_000));
+            }
+        }
+    }
+
+    /// File times: wall time if the clock service gave it, else nanoseconds since boot.
+    fn stamp(&mut self) {
+        self.ask_time();
+        let now = sys::clock_get();
         self.fs.set_time(
             now.saturating_mul(1_000_000)
                 .saturating_add(self.wall_offset),
@@ -1442,7 +1486,9 @@ pub fn app_main() -> i32 {
     // a view of the registry that allows `clock` (the volume manager gives one): the wall clock for file times
     let clock = env.handle(Role::ServiceRegistry).and_then(|h| {
         let mut v = rt::fs::Fs::new(h);
-        rt::clock::Clock::connect(&mut v, sys::clock_get() + 400).ok()
+        rt::clock::Clock::connect(&mut v, sys::clock_get() + 400)
+            .ok()
+            .map(|c| Backend::new(c.into_channel(), 1, proto::clock::REPLY_LEN))
     });
     let listeners = [
         env.handle(Role::ServiceListener),
@@ -1504,6 +1550,24 @@ pub fn app_main() -> i32 {
             pr::ALL
         },
     };
+    // The first time is waited for, by a call (nothing is being served yet, and the first changes are to carry it); later ones are
+    // events of the loop.
+    let sent = sys::clock_get();
+    server.next_wall_sync = sent + WALL_RESYNC;
+    let first = server.clock.as_mut().and_then(|c| {
+        c.call(proto::clock::encode_now)
+            .ok()
+            .and_then(service::try_copy)
+    });
+    if let Some(reply) = first {
+        server.set_offset(sent, &reply);
+    }
+    if let Some(ch) = server.clock.as_ref().map(|c| c.channel()) {
+        if !server.core.watch_backend(ch, CLOCK_KEY) {
+            server.clock = None;
+            sys::handle_close(ch);
+        }
+    }
     if let Some(path) = sub {
         let Ok(comps) = file::split_path(&path) else {
             return 10;

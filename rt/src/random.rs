@@ -45,6 +45,11 @@ impl Random {
         Random { ch, txid: 0 }
     }
 
+    /// Give up the channel, open: for a server that talks to the service with a `pipeline::Backend` of its own.
+    pub fn into_channel(self) -> u64 {
+        core::mem::ManuallyDrop::new(self).ch
+    }
+
     /// Fill `out` (any length) with random bytes, until `deadline` (an absolute tick).
     pub fn fill(&mut self, out: &mut [u8], deadline: u64) -> Result<(), RandomError> {
         for chunk in out.chunks_mut(pr::MAX_READ) {

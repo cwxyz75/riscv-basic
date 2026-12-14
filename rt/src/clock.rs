@@ -55,6 +55,11 @@ impl Clock {
         Clock { ch, txid: 0 }
     }
 
+    /// Give up the channel, open: for a server that talks to the service with a `pipeline::Backend` of its own.
+    pub fn into_channel(self) -> u64 {
+        core::mem::ManuallyDrop::new(self).ch
+    }
+
     /// Ask for the time, until `deadline` (an absolute tick).
     pub fn now(&mut self, deadline: u64) -> Result<Now, ClockError> {
         self.txid = self.txid.wrapping_add(1);
