@@ -1341,14 +1341,9 @@ impl Jobs {
         if let Some(ph) = parent.and_then(|p| self.hot(p)) {
             ph.remove_child(id.0);
         }
-        debug_assert_eq!(
-            self.0.ledger.usage(id).unwrap_or_default(),
-            Usage {
-                jobs: 0,
-                ..Usage::default()
-            },
-            "a freed job still has usage"
-        );
+        // (that the job has no usage left is checked by `Ledger::free` below, once the stock is drained, on the counters themselves. A report made
+        // here, each counter less the stock read after it, is not exact: another hart may be moving the job's stock back, by an eviction or a
+        // drain, and what it moves between the two reads counts as usage, T355)
         debug_assert!(
             [IoResource::MappedPages, IoResource::Vectors]
                 .iter()
@@ -1852,7 +1847,7 @@ impl Jobs {
     }
 
     /// What `id` and everything below it use: each counter less the stock held for them on every hart (the JOB topic; exact when nothing runs at the
-    /// same time, OD313). No lock.
+    /// same time, OD313; see `Ledger::usage` for what counts as running). No lock.
     pub fn usage(&self, id: JobId) -> Option<Usage> {
         self.0.ledger.usage(id)
     }
@@ -2329,6 +2324,29 @@ mod tests {
         j.release(JobId::ROOT); // (the kernel's own use is permanent: nothing changes it)
         assert!(j.exists(JobId::ROOT));
         assert_eq!(j.live(), 1);
+    }
+
+    /// A job freed while something is still charged to it is a bug of the caller, and the death's check finds it (T355: the check is made on the
+    /// counters once the stock is drained, so a stock cell that holds a batch beside the leaked amount does not hide it). A stocked resource.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a freed job still has usage: 1 on counter")]
+    fn a_stocked_charge_never_credited_is_caught_at_the_jobs_death() {
+        let j = Jobs::new();
+        let a = j.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        j.charge(a, Resource::Objects, 1).unwrap();
+        j.release(a);
+    }
+
+    /// The same for a resource charged exactly, which has no stock.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a freed job still has usage: 1 on counter")]
+    fn an_exact_charge_never_credited_is_caught_at_the_jobs_death() {
+        let j = Jobs::new();
+        let a = j.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        j.charge(a, Resource::Processes, 1).unwrap();
+        j.release(a);
     }
 
     #[test]

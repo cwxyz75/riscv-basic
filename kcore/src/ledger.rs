@@ -1187,7 +1187,7 @@ impl Ledger {
 
     /// Job `id`'s last use is gone (no charge to it can start): its cells are emptied on every hart (waiting out any another hart is crediting),
     /// its record freed, one job credited to its parent and every ancestor, and its head reset (JBO1) in the same step. Its usage is 0 by then
-    /// (debug-asserted, as `Jobs::release` does). The root is never freed.
+    /// (debug-asserted on the counters once the cells are drained: the one check of it, for `Jobs::release` too). The root is never freed.
     pub fn free(&self, hart: usize, id: JobId, heads: Option<&crate::jobhead::JobHeads>) {
         if id == JobId::ROOT {
             return;
@@ -1195,8 +1195,14 @@ impl Ledger {
         let i = id.index();
         let Some(rec) = self.live_rec(id) else { return };
         self.drain(hart, Scope::Job(i));
-        for u in &rec.counts.used {
-            model_assert!(u.load(Ordering::SeqCst) == 0, "a freed job still has usage");
+        // (the check that the job uses nothing, exact here and only here: its stock is on the counters and nothing more can reach them, as `drain`
+        // waited out every cell that named it; `usage` before the drain could count stock in motion as usage, T355)
+        for (k, u) in rec.counts.used.iter().enumerate() {
+            let left = u.load(Ordering::SeqCst);
+            model_assert!(
+                left == 0,
+                "a freed job still has usage: {left} on counter {k}"
+            );
         }
         model_assert!(
             rec.counts.held.load(Ordering::SeqCst) == 0,
@@ -1259,6 +1265,9 @@ impl Ledger {
     }
 
     /// What `id` and everything below it use (the JOB topic): each counter less the stock held for them, so exact when nothing runs at the same time.
+    /// The counter and the cells are read one after the other, and "nothing runs" includes another hart emptying one of these cells (another job's
+    /// charge that evicts it, an ancestor's drain): what it moves between the two reads is counted as usage. Not a figure to assert on while other
+    /// harts run.
     pub fn usage(&self, id: JobId) -> Option<Usage> {
         let rec = self.live_rec(id)?;
         let mut v = [0u64; RESOURCES.len()];
