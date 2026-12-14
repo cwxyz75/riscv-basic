@@ -1,46 +1,19 @@
 ---
-id: Q-CALLABANDON
-kind: decision
-title: Should the kernel dispose of the reply to a channel_call its caller gave up, and should local IPC clients stop resending
+id: CALL1
+kind: slice
+title: "channel_call: kernel-stamped ids, marked replies, resumable interrupted calls, withdraw; local clients stop resending (OD379)"
 area: ipc
 horizon: long
-refs: [OD189, OD364, OD376]
+complexity: H
+change_risk: H
+refs: [OD379, OD189, OD364, OD376, FZ1, T142, SYSCALLS]
 ---
-**Raised** by the owner, 2026-12-14, on PR #1072 (LSC4): local IPC has the semantics of a network protocol, "and that's not correct".
 
-**Today.**
-- `channel_call` matches a reply by its transaction id. When the call ends as TIMED_OUT, "the reply may still arrive and can be read with
-  `channel_read_txid`" (SYSCALLS.md, `channel_call`): the kernel keeps no record that the caller left, and the reply stays queued on the
-  caller's end.
-- So each client of a shared channel cleans up after itself. The net client (`rt/src/net.rs`, LSC4) remembers up to 16 abandoned ids for
-  30 s and drains their replies before later requests; a reply later than that stays queued.
-- A net request that changes state is resent once, half way to its deadline, with the same id; the server remembers a connection's 16 last
-  ids (OD189, `svc::ids::MAX_IDS`). With many threads on one connection the client gives up instead of resending (OD376: a margin, not a
-  proof). On a reliable local channel a request is not lost, so the resend helps only if the server dropped it or is slow.
+**What.** The owner's decision OD379 on what was Q-CALLABANDON (the question and the other options: git history of `work/Q-CALLABANDON.md`).
+Local IPC behaves like a local system call: a call either did not happen or has one outcome. Lands before FZ1.
 
-**Other systems** (from general knowledge, not surveyed for this item): QNX and seL4 tie a reply to the one caller waiting for it, so
-a reply to a caller that gave up has nowhere to go; QNX can also tell the server that the caller wants to unblock. Resending with a
-remembered id is what RPC over a network does (NFS).
+## The design
 
-**Questions.**
-1. Where does a late reply go?
-   - (a) As today: it stays queued and every client drains its own.
-   - (b) The kernel remembers the abandoned call's id on the caller's end (bounded) and discards the reply, handles included.
-   - (c) A one-shot reply right per call, as seL4 and QNX: the reply to an abandoned call fails at the server. A larger change to the IPC
-     interface.
-2. Should a server be told that a caller gave up, so that it can stop the work?
-3. Should local IPC clients stop resending? A timeout would then mean "outcome unknown", which OD189 already says a client must assume.
-   OD189 was the owner's decision and S4-SPEC, R-SPEC and SD-SPEC were amended for it, so changing it needs dated amendments the owner
-   approves.
-
-**Bears on.** SIO2 (server-io: a pipelined client with outstanding requests by transaction id) builds on today's behaviour, so an answer
-before it saves rework. The kernel freeze (FZ1) fixes `channel_call`'s contract. Callers that read a late reply with `channel_read_txid`
-would need checking under (b) or (c).
-
-**Recommendation** (agent, 2026-12-14, revised twice the same day after the owner's reviews; the decision is the owner's). Local IPC
-should behave like a local system call: a call either did not happen or has one outcome. It should not behave like a lossy network.
-The first revision replaced a bounded record of abandoned ids, which one stuck server or careless thread could fill for everyone sharing
-an end. The second fixed resuming after a signal, how a server learns a caller has gone, and relays.
 1. **Between (b) and (c): the kernel stamps call ids and drops replies nobody waits for.**
    - **Stamped ids.** `channel_call` writes the request's transaction id itself, from a counter per end with a reserved bit set (bit
      31, say). An id with that bit cannot be reused while its call is live, so a reply cannot reach the wrong caller.
@@ -88,3 +61,25 @@ an end. The second fixed resuming after a signal, how a server learns a caller h
 6. **Costs and timing.** The late-reply drain in `rt/src/net.rs` goes away. The suite tests that read a late reply after a timeout need
    rewriting. This changes `channel_call`'s contract (including the first 4 bytes of a request) and `channel_write`'s (the REPLY
    flag, and the refusal), so it lands before FZ1.
+
+## Two points added by the owner's decision
+
+- **The audit covers every plain `channel_write` on a channel**, not only callers that pick ids and servers that relay: the kernel judges a
+  message by its first four bytes, so any message that starts with something else (raw data, a negative number) is refused if it has the
+  reserved bit set. Every writer is checked, and the rule for a message's first word is written into SYSCALLS.
+- **A grant's handle comes with every grant**, or the server has another way to learn that a later one was lost. A change to an existing grant
+  (an `fcntl` lock upgraded or extended) under one handle per owner sends no handle, so a dropped reply would go unnoticed. The cost against a
+  program's object quota is part of T142's design.
+
+## Needs the owner
+
+Item 5 (stop resending) changes OD189, which S4-SPEC, R-SPEC and SD-SPEC record: the dated amendments need the owner's permission before
+they are written. Ask before starting that part.
+
+**Acceptance, written first.** Suite tests, each failing on today's kernel: a reply to a timed-out call is not queued and its handles are closed;
+an interrupted call is resumed and gets its reply after a signal handler has done IPC of its own; a fifth interrupted call abandons the oldest; a
+caller killed mid-call leaves nothing queued; an unread request is withdrawn with its handles; a plain `channel_write` of a stamped id is
+refused; a server replying to an abandoned call is told. Model checks for the races of reply, abandon and withdraw, with negative controls. The
+counted hot path of `channel_call` (`bench/counts.tsv`) is measured before and after.
+
+**Review.** Fable (kernel, IPC).
