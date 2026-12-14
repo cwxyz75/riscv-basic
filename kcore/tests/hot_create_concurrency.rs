@@ -225,6 +225,17 @@ fn makers_and_a_looker_never_share_a_slot_or_a_koid_and_the_ledger_returns_to_ze
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // The payer of a hot creation held across the call (review of OSP5, finding 1).
 
+/// How the maker spends the window between resolving the payer and creating: `Raced`, it yields and the scheduler decides how far the closer gets;
+/// `Ordered` (T356), the closer starts once the payer is held, and the maker goes on once the closer is done, so that every schedule has the whole close,
+/// destruction and new job inside the window.
+enum Window {
+    Raced,
+    Ordered {
+        held: shuttle::sync::mpsc::Sender<()>,
+        done: shuttle::sync::mpsc::Receiver<()>,
+    },
+}
+
 /// A hot `channel_create(hJ)` as the kernel makes it (`user::hot::create_hot`): the payer resolved and held under the caller's `HT`
 /// (`hot::payer_take`), the lock let go, the creation under `HT` again, the use given back (`hot::payer_give`). The job charged, or the call's
 /// answer when the handle was gone (BAD_HANDLE); `None` when the creation went to the full path (`Full`: a credit owed by the close, nothing
@@ -235,6 +246,7 @@ fn hot_create_payer(
     jobs: &Arc<Mutex<Jobs>>,
     heads: &Shares,
     hj: Handle,
+    window: Window,
 ) -> Result<Option<JobId>, abi::status::Status> {
     let timers = TimerSet::new();
     // (the heads passed in, not read under the ledger's lock: the model's schedule has no take the kernel's does not)
@@ -249,11 +261,19 @@ fn hot_create_payer(
         )?
         .expect("the policy admits channels")
     };
-    // (the window the review found: the handle may be closed and the job's slot reused here; held open for many steps, since the close, the job
-    // object's destruction (JBO1: its head cleared, its parent's count down) and the new job are many scheduling points, each of which the random
-    // scheduler could give back to this thread, and the negative control needs the whole of them inside the window)
-    for _ in 0..64 {
-        thread::yield_now();
+    // (the window the review found: the handle may be closed and the job's slot reused here. The close, the job object's destruction (JBO1: its
+    // head cleared, its parent's count down) and the new job are many scheduling points, so yields alone put the whole of them inside the window in
+    // few schedules: `Window::Ordered` puts them there in every one)
+    match window {
+        Window::Raced => {
+            for _ in 0..64 {
+                thread::yield_now();
+            }
+        }
+        Window::Ordered { held, done } => {
+            held.send(()).unwrap();
+            done.recv().unwrap();
+        }
     }
     let made = {
         let mut room = CreateRoom::channel(shared).unwrap();
@@ -309,7 +329,7 @@ fn close_job_and_make_another(
         .unwrap()
 }
 
-fn payer_model() {
+fn payer_model(ordered: bool) {
     let mut reg = kcore::ipc::KOwned::new();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
@@ -330,13 +350,29 @@ fn payer_model() {
     let table = Arc::new(Mutex::new(t));
     let heads: Shares = (jobs.heads_shared().clone(), jobs.machine_shared().clone());
     let jobs = Arc::new(Mutex::new(jobs));
+    let (window, turn) = if ordered {
+        let (held, held_rx) = shuttle::sync::mpsc::channel();
+        let (done_tx, done) = shuttle::sync::mpsc::channel();
+        (Window::Ordered { held, done }, Some((held_rx, done_tx)))
+    } else {
+        (Window::Raced, None)
+    };
     let maker = {
         let (s, t, j, h) = (shared.clone(), table.clone(), jobs.clone(), heads.clone());
-        thread::spawn(move || hot_create_payer(&s, &t, &j, &h, hj))
+        thread::spawn(move || hot_create_payer(&s, &t, &j, &h, hj, window))
     };
     let closer = {
         let (r, t, j, h) = (reg.clone(), table.clone(), jobs.clone(), heads.clone());
-        thread::spawn(move || close_job_and_make_another(&r, &t, &j, &h, hj))
+        thread::spawn(move || {
+            if let Some((held, _)) = &turn {
+                held.recv().unwrap();
+            }
+            let other = close_job_and_make_another(&r, &t, &j, &h, hj);
+            if let Some((_, done)) = &turn {
+                done.send(()).unwrap();
+            }
+            other
+        })
     };
     let made = maker.join().unwrap();
     let other = closer.join().unwrap();
@@ -375,8 +411,9 @@ fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
 #[test]
 fn a_hot_creation_charges_the_job_its_handle_named_or_answers_bad_handle() {
     // (`fault-hot-payer-unheld`)
-    known_schedules(payer_model, &[18295957836353000023, 17587156672586604641]);
-    shuttle::check_random(payer_model, 3000);
+    // (T356: the window the control needs, in every schedule; then the search over the orders the two threads can take)
+    shuttle::check_random(|| payer_model(true), 100);
+    shuttle::check_random(|| payer_model(false), 3000);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------

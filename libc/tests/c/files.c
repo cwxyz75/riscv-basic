@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -19,7 +20,7 @@
 #define st_mtim st_mtimespec
 #endif
 
-enum { PAGE = 4096, BIG = 5 * PAGE + 123, RECORD = 64, RECORDS = 100 };
+enum { PAGE = 4096, BIG = 5 * PAGE + 123, RECORD = 64, RECORDS = 100, LONG = 17000, LONGS = 8, HUGE_APPEND = 40000 };
 
 static int failures;
 static char path[256];
@@ -50,6 +51,26 @@ static int zeros(const unsigned char *p, size_t n) {
 }
 
 static unsigned char buf[BIG + 2 * PAGE];
+static char longrec[HUGE_APPEND];
+
+/* How much of a very long append goes at once: all of it on the host; on the OS one message's worth (OD384). */
+#ifdef STANDALONE
+enum { MOST = HUGE_APPEND };
+#else
+enum { MOST = 32 * 1024 };
+#endif
+
+/* `LONGS` records of `LONG` bytes, each one `write` (or one `writev` of two parts): 1 if each went whole. */
+static int append_long(int fd, char who, int vectored) {
+    int ok = 1;
+    for (int i = 0; i < LONGS; i++) {
+        memset(longrec, who, LONG);
+        longrec[0] = (char)i;
+        struct iovec two[2] = {{longrec, LONG / 3}, {longrec + LONG / 3, LONG - LONG / 3}};
+        ok &= (vectored ? writev(fd, two, 2) : write(fd, longrec, LONG)) == LONG;
+    }
+    return ok;
+}
 
 /* One turn: tell the other side, or wait for it. A side that has gone ends the test. */
 static void tell(int fd) {
@@ -91,6 +112,10 @@ static int child(int inherited) {
         ok &= write(app, rec, RECORD) == RECORD;
     }
     check(ok, "the other appends its records");
+    tell(up[1]);
+    /* the long appends: both at once */
+    await_turn(down[0]);
+    check(append_long(app, 'c', 1), "the other appends its long records");
     tell(up[1]);
     /* turn 4: the parent has cut it to 10 bytes */
     await_turn(down[0]);
@@ -173,6 +198,33 @@ int files_test(const char *dir) {
     }
     check(whole && next_p == RECORDS && next_c == RECORDS, "each record is whole, and each process's are in its order");
     check(lseek(app, 0, SEEK_CUR) > 0 && lseek(app, 0, SEEK_CUR) % RECORD == 0, "an append leaves the offset after it");
+
+    /* long appends from each, at once: one call lands as one piece */
+    check(ftruncate(fd, 0) == 0, "empty it for the long records");
+    fflush(stdout);
+    tell(down[1]);
+    int mine = append_long(app, 'p', 0);
+    await_turn(up[0]);
+    check(mine, "this side appends its long records");
+    next_p = next_c = 0;
+    whole = fstat(fd, &st) == 0 && st.st_size == 2 * LONGS * LONG;
+    for (int i = 0; whole && i < 2 * LONGS; i++) {
+        if (pread(fd, longrec, LONG, (off_t)i * LONG) != LONG) {
+            whole = 0;
+            break;
+        }
+        char who = longrec[1];
+        int *next = who == 'p' ? &next_p : &next_c;
+        whole &= (who == 'p' || who == 'c') && longrec[0] == (char)(*next);
+        for (int k = 1; k < LONG; k++) whole &= longrec[k] == who;
+        (*next)++;
+    }
+    check(whole && next_p == LONGS && next_c == LONGS, "each long record is whole");
+    /* one longer than a system takes at once says how much went */
+    memset(longrec, 'h', HUGE_APPEND);
+    ssize_t went = write(app, longrec, HUGE_APPEND);
+    struct stat after_huge;
+    check(went == MOST && fstat(fd, &after_huge) == 0 && after_huge.st_size == st.st_size + went, "a very long append says how much of it went");
     close(app);
 
     check(ftruncate(fd, 0) == 0, "empty it again");

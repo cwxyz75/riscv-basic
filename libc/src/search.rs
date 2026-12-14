@@ -346,6 +346,18 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const IoVec, n: c_int) -> isize
         errno::set(EINVAL);
         return -1;
     }
+    // (a file is written under one hold of its position: `fd::writev_file`)
+    let part = |i: usize| {
+        let v = &*iov.add(i);
+        if v.len == 0 {
+            &[][..]
+        } else {
+            core::slice::from_raw_parts(v.base as *const u8, v.len)
+        }
+    };
+    if let Some(done) = fd::writev_file(fd, n as usize, part) {
+        return done;
+    }
     let mut total: isize = 0;
     for i in 0..n as usize {
         let v = &*iov.add(i);
