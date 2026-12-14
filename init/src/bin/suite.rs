@@ -44166,6 +44166,8 @@ static CD_ABORT: AtomicU32 = AtomicU32::new(0);
 static CD_WORK: AtomicU32 = AtomicU32::new(0);
 static CD_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
 static CD_MS: AtomicU64 = AtomicU64::new(0);
+/// The run is the network client's (LSC4): the request is `rt::net::Net::info` and the server answers it as `netd` would.
+static CD_NET: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn cd_server(_: usize) -> ! {
     sys::thread_set_sched(0, 5, 0);
@@ -44186,7 +44188,24 @@ extern "C" fn cd_server(_: usize) -> ! {
         for _ in 0..200_000 {
             CD_WORK.fetch_add(1, Ordering::Relaxed);
         }
-        sys::channel_write(b, req.as_ptr(), 4, core::ptr::null(), 0);
+        if CD_NET.load(Ordering::SeqCst) != 0 {
+            let txid = u32::from_le_bytes([req[0], req[1], req[2], req[3]]);
+            let info = proto::net::Info {
+                addr: [10, 0, 2, 15],
+                mask: [255, 255, 255, 0],
+                gateway: [10, 0, 2, 2],
+                dns: [10, 0, 2, 3],
+                mac: [2; 6],
+                mtu: 1500,
+                link: true,
+                configured: true,
+            };
+            let body = proto::net::encode_info(&info);
+            let reply = proto::net::encode_reply(txid, 0, &body);
+            sys::channel_write(b, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+        } else {
+            sys::channel_write(b, req.as_ptr(), 4, core::ptr::null(), 0);
+        }
     }
     sys::thread_exit(0)
 }
@@ -44207,8 +44226,19 @@ extern "C" fn cd_client(_: usize) -> ! {
         rep_max_handles: 0,
         deadline: t0 + 1_500,
     };
-    let r = sys::channel_call(CD_A.load(Ordering::SeqCst), &args);
-    CD_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    let status = if CD_NET.load(Ordering::SeqCst) != 0 {
+        // (the channel stays the test's: the client is never dropped)
+        #[allow(unused_mut)]
+        let mut net = core::mem::ManuallyDrop::new(rt::net::Net::new(CD_A.load(Ordering::SeqCst)));
+        match net.info(t0 + 1_500) {
+            Ok(i) if i.configured => 0,
+            Err(rt::net::NetError::TimedOut) => S::TimedOut.code() as i64,
+            _ => 1,
+        }
+    } else {
+        sys::channel_call(CD_A.load(Ordering::SeqCst), &args).status as i64
+    };
+    CD_STATUS.store(status as u64, Ordering::SeqCst);
     CD_MS.store(sys::clock_get() - t0, Ordering::SeqCst);
     sys::thread_exit(0)
 }
@@ -44274,6 +44304,36 @@ fn donation_run(client_prio: u32) -> Result<(u64, u64, u32), Detail> {
         CD_MS.load(Ordering::SeqCst),
         work_under_hogs,
     ))
+}
+
+/// LSC4: a request of the network client (`rt::net`) lends its caller's priority to the thread of the stack that reads it (DC1), so a stack
+/// starved by mid-priority work answers a high-priority caller. The server here is a stand-in for `netd` on the client's own channel: the pattern
+/// needs the server to have read the request before the hogs start, which only the test can order.
+fn a_net_request_lends_its_priority_to_the_stack() -> Outcome {
+    if sys::debug_stat(127) == 1 {
+        return Ok(()); // (round-robin starves nobody)
+    }
+    CD_NET.store(1, Ordering::SeqCst);
+    let r = (|| -> Outcome {
+        let (status, _, work) = donation_run(5)?;
+        ensure_eq!(
+            status as i64,
+            S::TimedOut.code() as i64,
+            "without a higher-priority caller the starved stack answered: the hogs do not load the harts, so the test shows nothing"
+        );
+        ensure_eq!(work, 0, "the starved stack made progress under the hogs");
+        let (status, ms, work) = donation_run(25)?;
+        ensure_eq!(
+            status,
+            0,
+            "the net request of a priority-25 caller did not get its reply"
+        );
+        ensure!(ms < 1_400, "the reply took {ms} ms");
+        ensure_eq!(work, 200_000, "the stack did not finish its work");
+        Ok(())
+    })();
+    CD_NET.store(0, Ordering::SeqCst);
+    r
 }
 
 /// A call lends its priority to the thread that reads its request: a server of priority 5 answers a priority-25 caller under hogs of priority 15; a
@@ -53061,6 +53121,10 @@ pub fn app_main() -> i32 {
         ("several_waiters_on_one_port_are_woken_in_turn", several_waiters_on_one_port_are_woken_in_turn),
         ("a_binding_ends_with_the_handle_it_was_made_through", a_binding_ends_with_the_handle_it_was_made_through),
         ("a_call_lends_its_priority_to_the_server", a_call_lends_its_priority_to_the_server),
+        (
+            "a_net_request_lends_its_priority_to_the_stack",
+            a_net_request_lends_its_priority_to_the_stack,
+        ),
         ("a_call_takes_no_global_lock", a_call_takes_no_global_lock),
         ("pi_futex_bounds_inversion", pi_futex_bounds_inversion),
         ("pi_futex_owner_death_poisons", pi_futex_owner_death_poisons),

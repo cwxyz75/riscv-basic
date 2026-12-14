@@ -2990,6 +2990,12 @@ pub fn c_sockets_over_the_stack() -> Outcome {
         ensure_eq!(failed, 0, "no C socket check failed");
         ensure_eq!(code, 0, "ctest sockets exits 0");
         ensure!(got.windows(8).any(|w| w == b"ok: bind"), "the checks ran");
+        // LSC4: the threaded part prints what the host's build of it prints
+        let want: &[u8] = include_bytes!("../../libc/tests/c/sockets_threads.expected");
+        ensure!(
+            got.windows(want.len()).any(|w| w == want),
+            "the threaded socket checks print the host's transcript"
+        );
         Ok(())
     })();
     f.close();
