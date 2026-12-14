@@ -25,11 +25,13 @@ ok: the limit is put back
 ok: threads writing to one description lose nothing
 ok: 24 threads read and write one descriptor at once
 ok: and 12, each through a descriptor of its own
+ok: 12 threads list a large directory at once
 ok: another thread opens and reads while children are vforked
 ok: a handler another thread sets while a child is vforked stays
 ok: and so does a descriptor it opens
 ok: a handler that ends a vforked child does not leave the signal blocked
 ok: a parent and its forked child writing to one description lose nothing
+ok: forked processes write and read from several threads at once
 ok: select sees a descriptor numbered 900
 ok: and refuses more than a set can name
 ok: a spawned program gets the limit on descriptors

@@ -15,6 +15,15 @@ pub const MAX_COMPONENT: usize = 255;
 pub const MAX_COMPONENTS: usize = 32;
 pub const MAX_PATH: usize = 1024;
 
+/// The most bytes of entries a `READDIR` reply may carry: what the request names in `b` (0: [`MAX_IO`]), never under one entry
+/// of the longest name, so that a page is empty only at the directory's end.
+pub fn dir_page(b: u64) -> usize {
+    match usize::try_from(b) {
+        Ok(0) | Err(_) => MAX_IO,
+        Ok(n) => n.clamp(3 + MAX_COMPONENT, MAX_IO),
+    }
+}
+
 /// Protocol rights (not kernel rights).
 pub mod rights {
     pub const READ: u32 = 1;

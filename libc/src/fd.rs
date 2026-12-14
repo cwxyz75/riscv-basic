@@ -90,7 +90,8 @@ pub fn inherit_limits(v: &[u8]) {
     }
 }
 
-pub const LIMITS_ENV: &str = "RLIMIT_NOFILE";
+/// (a name of the library's own, so that no program's variable is taken for it)
+pub const LIMITS_ENV: &str = "__OS_RLIMIT_NOFILE";
 
 /// The soft limit: one past the highest number a new descriptor may take.
 fn limit() -> usize {
@@ -528,6 +529,7 @@ fn files() -> Vec<Arc<File>> {
 /// Before a `fork` takes its snapshot: every open file's offset moves into a shared description (chunks are made as needed), and the child's hold
 /// on each is counted. `Err(errno)` with nothing the child needs undone; `fork_abort` takes the counts back if the child is not made after this.
 pub fn fork_prepare() -> Result<(), c_int> {
+    share_the_count()?;
     let files = files();
     for f in &files {
         let mut p = f.pos.lock();
@@ -593,8 +595,6 @@ pub fn forget_sockets() {
 
 /// In the child: its requests on every connection it shares with its parent are numbered from a range of its own (`prefix`).
 pub fn fork_child(prefix: u32) {
-    // (the calls the parent's other threads had in flight are not this process's; it has one thread)
-    DATA_QUEUED.store(0, Ordering::Relaxed);
     // (forked from inside a `vfork` child: its table is this process's only one. The other is forgotten and not dropped: its
     // descriptions were not passed to this process)
     let mut t = FDS.lock();
@@ -623,34 +623,58 @@ fn conn(ch: u64) -> Fs {
     Fs::new_at(ch, TXIDS.fetch_add(FILE_IDS, Ordering::Relaxed))
 }
 
-/// What is queued with the servers for a process's file data calls (a write's request, a read's reply) is charged to the program's
-/// job, whose allowance for queued bytes (192 KiB, which also pays for its pipes and sockets) refuses what is over it. So a data
-/// message is sized by what else is in flight: it takes what is free of [`DATA_BUDGET`], and never less than [`DATA_FLOOR`]. No
-/// call waits or is refused for another's sake, and with the job's 128 threads all inside one the sum stays under 192 KiB. A call
-/// that was given less than it asked for is made again for the rest ([`read_at`], [`write_at`]).
+/// What is queued with the servers for file data calls (a write's request, a read's reply, a directory's page) is charged to the
+/// program's job, whose allowance for queued bytes (192 KiB, which also pays for its pipes and sockets) refuses what is over it. So
+/// a data message is sized by what else is in flight: it takes what is free of [`DATA_BUDGET`], and never less than
+/// [`DATA_FLOOR`]. No call waits or is refused for another's sake, and with the job's 128 threads all inside one the sum is about
+/// 160 KiB. A call that was given less than it asked for is made again for the rest ([`read_at`], [`write_at`]).
 const DATA_BUDGET: usize = 64 * 1024;
-const DATA_FLOOR: usize = 1024;
-/// The bytes of the data messages in flight (a count, not a lock).
-static DATA_QUEUED: AtomicUsize = AtomicUsize::new(0);
+const DATA_FLOOR: usize = 512;
+/// What a message in flight costs beside its data (the kernel's and the protocol's headers, both ways).
+const DATA_OVERHEAD: usize = 256;
+
+/// The bytes in flight (a count, not a lock): this process's own word until it first forks, and from then on a word it shares with
+/// every process forked from it, which are all in one job ([`share_the_count`]). A process killed inside a call leaves its share
+/// counted: the others' messages get smaller, down to the floor.
+static DATA_LOCAL: AtomicU64 = AtomicU64::new(0);
+static DATA_SHARED: AtomicUsize = AtomicUsize::new(0);
+
+fn data_queued() -> &'static AtomicU64 {
+    match DATA_SHARED.load(Ordering::Acquire) {
+        0 => &DATA_LOCAL,
+        // SAFETY: the address of a word in a chunk of shared slots, which is never unmapped.
+        p => unsafe { &*(p as *const AtomicU64) },
+    }
+}
+
+/// Before a `fork` (the process has one thread, so nothing of its own is in flight): move the count into a slot the child shares.
+fn share_the_count() -> Result<(), c_int> {
+    if DATA_SHARED.load(Ordering::Acquire) == 0 {
+        let i = claim_slot(DATA_LOCAL.load(Ordering::Relaxed)).ok_or(12)?;
+        DATA_SHARED.store(
+            &shared_slot(i).off as *const AtomicU64 as usize,
+            Ordering::Release,
+        );
+    }
+    Ok(())
+}
 
 /// Make one data message of at most `want` bytes: `call` is told how many, which is returned with its answer.
 fn transfer<R>(want: usize, call: impl FnOnce(usize) -> R) -> (R, usize) {
-    let mut used = DATA_QUEUED.load(Ordering::Relaxed);
-    let take = loop {
-        let free = DATA_BUDGET.saturating_sub(used).max(DATA_FLOOR);
-        let take = want.min(free).min(CHUNK);
-        match DATA_QUEUED.compare_exchange_weak(
-            used,
-            used + take,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break take,
+    let queued = data_queued();
+    let mut used = queued.load(Ordering::Relaxed);
+    let (take, cost) = loop {
+        let free = DATA_BUDGET.saturating_sub(used as usize + DATA_OVERHEAD);
+        let take = want.min(free.max(DATA_FLOOR)).min(CHUNK);
+        let cost = (take + DATA_OVERHEAD) as u64;
+        match queued.compare_exchange_weak(used, used + cost, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => break (take, cost),
             Err(now) => used = now,
         }
     };
     let r = call(take);
-    DATA_QUEUED.fetch_sub(take, Ordering::Relaxed);
+    queued.fetch_sub(cost, Ordering::Relaxed);
     (r, take)
 }
 
@@ -1167,15 +1191,18 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
 pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
     match open_path(path, pf::DIRECTORY, rights::READ | rights::ENUMERATE) {
         Ok((mut fs, _)) => {
-            let r = fs.read_dir();
+            let mut all: Vec<(Vec<u8>, bool, bool)> = Vec::new();
+            let r = loop {
+                let cookie = all.last().map(|e| e.0.clone()).unwrap_or_default();
+                // (a page is a reply like a read's, and is sized like one)
+                match transfer(CHUNK, |n| fs.read_dir_page(&cookie, n)).0 {
+                    Ok(page) if page.is_empty() => break Ok(()),
+                    Ok(page) => all.extend(page.into_iter().map(|e| (e.name, e.is_dir, e.is_link))),
+                    Err(e) => break Err(errno_of(e)),
+                }
+            };
             fs.close();
-            match r {
-                Ok(v) => Ok(v
-                    .into_iter()
-                    .map(|e| (e.name, e.is_dir, e.is_link))
-                    .collect()),
-                Err(e) => Err(errno_of(e)),
-            }
+            r.map(|()| all)
         }
         Err(e) => Err(errno_of(e)),
     }

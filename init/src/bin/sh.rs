@@ -1695,7 +1695,8 @@ impl Os {
         // `getcwd`, and `..` that climbs, start from it
         for (k, v) in env {
             // (the program's pid and its parent's are the shell's to say)
-            if k != b"PID" && k != b"PPID" {
+            // (the working directory is added below: the startup message holds few strings, and one said twice costs one)
+            if k != b"PID" && k != b"PPID" && k != b"PWD" {
                 startup.env.push([&k[..], b"=", &v[..]].concat());
             }
         }

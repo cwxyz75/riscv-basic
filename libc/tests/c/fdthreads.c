@@ -7,6 +7,7 @@
  * "Inside a read" is shown by a handshake, not by time: on the OS the library calls a probe from inside `read`, while it holds
  * whatever a read holds, and the probe waits there for the other thread to finish its operations. The host has no probe: the
  * handshake is made after the first read returns. */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -337,6 +338,103 @@ static void at_once(int threads, int own, const char *what) {
     unlink("fdt-many");
 }
 
+/* ---- forked processes with threads of their own, and listings ---- */
+
+enum { WORKERS = 4, THREADS = 5, LISTERS = 12, NAMES = 100 };
+
+struct worker {
+    int fd, block, ok;
+};
+
+/* writes, which stay queued until the server takes them, and reads of what was written */
+static void *thread_works(void *arg) {
+    struct worker *w = arg;
+    unsigned char *mine = malloc(CHUNK), *back = malloc(CHUNK);
+    off_t off = (off_t)w->block * CHUNK;
+    w->ok = mine != NULL && back != NULL;
+    if (w->ok) memset(mine, 'A' + w->block, CHUNK);
+    for (int r = 0; w->ok && r < 4 * ROUNDS; r++)
+        w->ok = pwrite(w->fd, mine, CHUNK, off) == CHUNK && pread(w->fd, back, CHUNK, off) == CHUNK && memcmp(mine, back, CHUNK) == 0;
+    free(mine);
+    free(back);
+    return NULL;
+}
+
+static int workers(int process) {
+    pthread_t t[THREADS];
+    struct worker w[THREADS];
+    /* one connection a process: a program's account has few */
+    int fd = open("fdt-shared", O_RDWR), all = fd >= 0, made = 0;
+    for (; all && made < THREADS; made++) {
+        w[made].fd = fd;
+        w[made].block = process * THREADS + made;
+        all = pthread_create(&t[made], NULL, thread_works, &w[made]) == 0;
+    }
+    for (int i = 0; i < made; i++) {
+        pthread_join(t[i], NULL);
+        all = all && w[i].ok;
+    }
+    if (fd >= 0) close(fd);
+    return all;
+}
+
+/* the processes a fork made are in one job: their calls together stay within what it may have queued */
+static void forked_workers(void) {
+    int made = 0, go[2];
+    int fd = open("fdt-shared", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int ok = fd >= 0 && close(fd) == 0 && pipe(go) == 0;
+    pid_t p[WORKERS];
+    char g = 'g';
+    for (; ok && made < WORKERS; made++) {
+        p[made] = fork();
+        if (p[made] == 0) _exit(read(go[0], &g, 1) == 1 && workers(made) ? 0 : 1);
+        ok = p[made] > 0;
+    }
+    for (int i = 0; i < made; i++) ok = write(go[1], "g", 1) == 1 && ok;
+    for (int i = 0; i < made; i++) {
+        int st = -1;
+        ok = waitpid(p[i], &st, 0) == p[i] && WIFEXITED(st) && WEXITSTATUS(st) == 0 && ok;
+    }
+    check(ok, "forked processes write and read from several threads at once");
+    close(go[0]), close(go[1]);
+    unlink("fdt-shared");
+}
+
+static void *thread_lists(void *arg) {
+    int *ok = arg;
+    *ok = 1;
+    for (int r = 0; *ok && r < 3; r++) {
+        DIR *d = opendir("fdt-dir");
+        int n = 0;
+        for (struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) n += e->d_name[0] == 'n';
+        *ok = d != NULL && n == NAMES && closedir(d) == 0;
+    }
+    return NULL;
+}
+
+static void listings(void) {
+    char name[220];
+    int ok = mkdir("fdt-dir", 0755) == 0;
+    for (int i = 0; ok && i < NAMES; i++) {
+        snprintf(name, sizeof name, "fdt-dir/n%03d%0190d", i, 0);
+        int fd = open(name, O_WRONLY | O_CREAT, 0644);
+        ok = fd >= 0 && close(fd) == 0;
+    }
+    pthread_t t[LISTERS];
+    int each[LISTERS], made = 0;
+    for (; ok && made < LISTERS; made++) ok = pthread_create(&t[made], NULL, thread_lists, &each[made]) == 0;
+    for (int i = 0; i < made; i++) {
+        pthread_join(t[i], NULL);
+        ok = ok && each[i];
+    }
+    check(ok, "12 threads list a large directory at once");
+    for (int i = 0; i < NAMES; i++) {
+        snprintf(name, sizeof name, "fdt-dir/n%03d%0190d", i, 0);
+        unlink(name);
+    }
+    rmdir("fdt-dir");
+}
+
 /* ---- vfork beside another thread ---- */
 
 static void *thread_opener(void *arg) {
@@ -453,6 +551,11 @@ static void forked(void) {
 /* ---- select past 255, and the limit a started program gets ---- */
 
 static void selects(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 1024) { /* (a host may start with fewer) */
+        rl.rlim_cur = 1024;
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
     int a = open("fdt-small", O_RDONLY), high = a < 0 ? -1 : dup2(a, 900);
     struct timeval now = {0, 0};
     fd_set r;
@@ -478,7 +581,7 @@ static int child_limits(void) {
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur != 1500) return 2;
     if (dup2(1, 1400) != 1400) return 3;
-    if (getenv("RLIMIT_NOFILE") != NULL) return 4;
+    if (getenv("__OS_RLIMIT_NOFILE") != NULL) return 4;
     return 0;
 }
 
@@ -518,10 +621,12 @@ int fdthreads_test(int argc, char **argv) {
     writers();
     at_once(MANY, 0, "24 threads read and write one descriptor at once");
     at_once(OWN, 1, "and 12, each through a descriptor of its own");
+    listings();
     beside_a_vfork();
     during_a_vfork();
     handler_ends_the_child();
     forked();
+    forked_workers();
     selects();
     limits_inherited(argv[0]);
     unlink("fdt-big");
