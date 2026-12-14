@@ -573,6 +573,13 @@ pub fn fork_child(prefix: u32) {
     while DATA_CALLS.available() < DATA_IN_FLIGHT {
         DATA_CALLS.post();
     }
+    // (forked from inside a `vfork` child: its table is this process's only one. The other is forgotten and not dropped: its
+    // descriptions were not passed to this process)
+    let mut t = FDS.lock();
+    if let Some((_, child)) = t.vfork.take() {
+        core::mem::forget(core::mem::replace(&mut t.own, child));
+    }
+    drop(t);
     TXIDS.store((prefix << 16) | 1, Ordering::Relaxed);
 }
 

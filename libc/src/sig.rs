@@ -236,6 +236,8 @@ pub fn deliver() -> Delivered {
         else {
             return out;
         };
+        // (a `vfork` child that takes a signal has changed the mask, and its handler may `_exit` before the mask is put back)
+        child_masks();
         if flags & SA_RESETHAND != 0 {
             child_sets(sig); // (a `vfork` child that took it has reset the disposition)
         }
@@ -447,6 +449,7 @@ impl SigInfo {
 pub fn abort_signal() -> ! {
     {
         let mut t = TABLE.lock();
+        child_masks();
         t.blocked &= !bit(6);
     }
     post(6);
@@ -578,6 +581,7 @@ pub unsafe extern "C" fn sigsuspend(mask: *const u64) -> c_int {
     let old = {
         let mut t = TABLE.lock();
         let old = t.blocked;
+        child_masks();
         t.blocked = *mask & !(bit(SIGKILL) | bit(SIGSTOP));
         old
     };

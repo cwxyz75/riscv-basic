@@ -379,6 +379,27 @@ static void *thread_beside(void *arg) {
     return NULL;
 }
 
+static void exit_child(int sig) {
+    (void)sig;
+    _exit(0);
+}
+
+/* a handler that ends the child leaves the parent's mask as it was */
+static void handler_ends_the_child(void) {
+    signal(SIGUSR2, exit_child);
+    pid_t p = vfork();
+    if (p == 0) {
+        raise(SIGUSR2);
+        _exit(1);
+    }
+    int st = -1;
+    sigset_t now;
+    int ok = p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    ok = ok && sigprocmask(SIG_BLOCK, NULL, &now) == 0 && !sigismember(&now, SIGUSR2);
+    check(ok, "a handler that ends a vforked child does not leave the signal blocked");
+    signal(SIGUSR2, SIG_DFL);
+}
+
 static void during_a_vfork(void) {
     pthread_t t;
     int did = 0, fd = -1;
@@ -439,6 +460,7 @@ int fdthreads_test(void) {
     at_once();
     beside_a_vfork();
     during_a_vfork();
+    handler_ends_the_child();
     forked();
     unlink("fdt-big");
     unlink("fdt-small");
