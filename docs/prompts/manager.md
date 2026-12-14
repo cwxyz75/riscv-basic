@@ -44,7 +44,7 @@ of `blocked_by`. If you are not given a name and an umbrella, ask the user once,
 
 1. Merge `main` into `epic/<name>` if `main` moved (resolve conflicts yourself; run no test as a routine).
 2. Do **not** start a smoke by hand just before opening the pull request into `main`: that pull request's gate is the same
-   smoke, and running both wastes a cycle. Open the pull request into `main` (step 3) and treat its gate as the epic gate. (A
+   smoke, and running both wastes a cycle. Open the pull request into `main` (step 4) and treat its gate as the epic gate. (A
    hand-started smoke, `gh workflow run ci.yml --ref epic/<name>`, is only a mid-epic checkpoint after a risky slice, as the
    umbrella ticket says.) Never start a soak or long run (only the owner does), and do not put one on a schedule or a label.
 3. **Before** opening the pull request into `main`, make the closing commit on the epic (`work/` and `docs/` only; it goes
