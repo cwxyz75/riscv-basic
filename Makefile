@@ -377,7 +377,8 @@ os-models-ledger:
 	@scripts/neg_control.sh 'fault-ledger-no-drain was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-no-drain --test ledger_model --target-dir target/neg-ledger
 	@scripts/neg_control.sh 'fault-ledger-report-no-stock was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-report-no-stock --test ledger_model --target-dir target/neg-ledger
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ledger_concurrency --test no_processes_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ledger_concurrency --target-dir target/shuttle
+	# (with the debug assertions on, so the kernel's own checks in `kcore::job` run in the models too: T355's was one, and compiled out it was not seen)
+	RUSTFLAGS="--cfg shuttle -C debug-assertions=on" cargo test -p kcore --release --test ledger_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-check-then-add was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-check-then-add --test ledger_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-take-store was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-take-store --test ledger_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-take-no-busy was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-take-no-busy --test ledger_concurrency --target-dir target/neg-loom
