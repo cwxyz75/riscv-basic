@@ -676,13 +676,18 @@ fn report_l3(t: &Terms) {
 /// among its terms, and kept only if no hart's frame cache was flushed and no move of the machine's ran meanwhile (a move whose mirror lags the leaf, or a heap transfer made with no lock, LGS2, that the reading waits
 /// out rather than averages away). Stops the other harts first (`quiesce`), so it is called with no lock held.
 pub fn audit() -> Result<(), u64> {
+    audit_within(10_000_000)
+}
+
+/// [`audit`] giving up after `most` readings that were not still (a boot test's bound: a reading that never comes is a failure it reports, not a wait).
+pub fn audit_within(most: u32) -> Result<(), u64> {
     let mut tries = 0u32;
     let t = loop {
         if let Some(t) = read() {
             break t;
         }
         tries += 1;
-        if tries >= 10_000_000 {
+        if tries >= most {
             return Err(4); // (no still moment: not an identity that fails)
         }
         core::hint::spin_loop();
