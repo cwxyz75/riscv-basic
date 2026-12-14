@@ -551,6 +551,7 @@ dependencies = [
  "proto",
  "rt",
  "sockshim",
+ "waitcore",
 ]
 
 [[package]]
@@ -951,6 +952,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "virtio"
 version = "0.1.0"
+
+[[package]]
+name = "waitcore"
+version = "0.1.0"
+dependencies = [
+ "shuttle",
+]
 
 [[package]]
 name = "wasi"

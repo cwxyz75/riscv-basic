@@ -13,6 +13,7 @@ cfmt = { path = "../cfmt" }
 proto = { path = "../proto" }
 rt = { path = "../rt", features = ["heap"] }
 kcore = { path = "../kcore" }
+waitcore = { path = "../waitcore" }
 libm = "0.2"
 sockshim = { path = "../sockshim" }
 pathres = { path = "../pathres" }

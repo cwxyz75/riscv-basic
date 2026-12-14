@@ -46689,6 +46689,126 @@ fn image_footprint(bytes: &[u8]) -> Result<u64, Detail> {
     Ok(pages)
 }
 
+/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (`hello`, standing for the
+/// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
+fn serve_spawns(ch: u64, image: &[u8], j: u64) -> Result<u32, Detail> {
+    let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
+    let mut served = 0;
+    loop {
+        let w = sys::object_wait(
+            ch,
+            signals::READABLE | signals::PEER_CLOSED,
+            sys::clock_get() + 120_000_000_000,
+        );
+        ensure_eq!(w.status, 0, "a spawn request or the end of the program");
+        let mut hs = [0u64; proto::spawn::HANDLES + 1];
+        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
+        match r.status() {
+            Some(S::Ok) => {}
+            Some(S::ShouldWait) => continue,
+            Some(S::PeerClosed) => return Ok(served),
+            s => {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn channel: {s:?}"));
+                return Err(d);
+            }
+        }
+        let req = match proto::spawn::decode_message(&buf[..r.a1]) {
+            Ok(proto::spawn::Message::Spawn(req)) => req,
+            // (`kill(SIGCONT)` of a child also asks the shell to run its handler: none here has one)
+            Ok(proto::spawn::Message::Signal { txid, .. }) => {
+                let m = proto::spawn::encode_reply(txid, proto::file::status::NOT_FOUND, 0);
+                ensure_eq!(
+                    sys::channel_write(ch, m.as_ptr(), m.len(), core::ptr::null(), 0).status,
+                    0,
+                    "the signal reply"
+                );
+                continue;
+            }
+            _ => return Err(msg_at(line!())),
+        };
+        ensure_eq!(r.a2, proto::spawn::HANDLES, "three streams");
+        let s = Startup {
+            args: req.args.iter().map(|a| a.to_vec()).collect(),
+            env: req.env.iter().map(|a| a.to_vec()).collect(),
+            roles: vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
+            ..Startup::default()
+        };
+        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let p =
+            rt::spawn::spawn_in(image, &bytes, &hs[..proto::spawn::HANDLES], j).map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
+                d
+            })?;
+        let pid = sys::koids(p).a1 as u32;
+        let m = proto::spawn::encode_reply(req.txid, 0, pid);
+        ensure_eq!(
+            sys::channel_write(ch, m.as_ptr(), m.len(), &p, 1).status,
+            0,
+            "the spawn reply"
+        );
+        served += 1;
+    }
+}
+
+/// LSC5 (OD280, OD377): `ctest children` (`libc/tests/c/children.c`): 200 `posix_spawn` children bound once to the C library's signal port,
+/// 50 ended in a known order with 1000 pipe reads in between and each waited for, `WNOHANG`, `SIGCHLD`, threads, grandchildren and
+/// stop and continue. Its transcript must be the host's (`children.expected`, which `posix_tests.py --self-test` holds to the host's
+/// own run), with the line that a blocked read makes the same system calls with 200 children as with none. In a job of its own with
+/// no limit of processes: the shell's session allows 16.
+fn a_c_program_waits_for_200_children_by_events() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/children.expected");
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let kid = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (out_mine, out_theirs) = socket()?;
+    let (spawn_mine, spawn_theirs) = channel()?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"children".to_vec()],
+        roles: vec![(Role::Stdout, 0), (Role::ServiceSpawn, 1)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[out_theirs, spawn_theirs], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    // (its output is a few hundred bytes, which the socket holds while the spawns are served)
+    let spawned = serve_spawns(spawn_mine, &kid, j)?;
+    sys::handle_close(spawn_mine);
+    let got = read_to_end(out_mine)?;
+    wait_ended(p, 30_000_000_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    job_settled(j, R::Processes, 0)?;
+    job_is(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let mut l = b"c|".to_vec();
+        l.extend_from_slice(&line[..line.len().min(200)]);
+        sys::debug_write(&l);
+    }
+    ensure!(
+        got == WANT.as_bytes(),
+        "ctest children printed something other than the host (the c| lines)"
+    );
+    ensure_eq!(spawned, 200, "the programs ctest started");
+    ensure_eq!(code, 0, "ctest children exits 0");
+    Ok(())
+}
+
 /// T297 (OD188, OD192, the C library): a C program whose job has no pages left is told so by `malloc` (NULL, `ENOMEM`), and is not ended by a fault on a
 /// page its job could not pay for: the heap is charged when an arena is made. The program is `ctest memlimit` (`memlimit_test` in `posix2.c`), started
 /// in a job of its own footprint and 8 MiB; it exits 0 when `malloc` returned NULL with ENOMEM at the limit, every block it got was there to be written,
@@ -53807,6 +53927,10 @@ pub fn app_main() -> i32 {
         (
             "fork_in_a_threaded_process_is_refused",
             fork_in_a_threaded_process_is_refused,
+        ),
+        (
+            "a_c_program_waits_for_200_children_by_events",
+            a_c_program_waits_for_200_children_by_events,
         ),
         (
             "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing",
