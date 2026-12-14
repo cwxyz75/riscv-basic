@@ -3,13 +3,14 @@
 //! Every object has a `flags` word: 0 for the default **private** one, whose calls are the plain futex calls of this process, and `PTHREAD_PROCESS_SHARED` (1) for a shared
 //! one, whose calls name the futex by the VMO and the offset of the word (`futex_flags::SHARED`), so that the processes that map the memory (a `MAP_SHARED` mapping, a file's,
 //! what a `fork` child inherits) wait and wake on one word. A read-write lock waits on its one state word with a **bitset**: readers and writers sleep on the same word and
-//! each wake names the kind it wants.
+//! each wake names the kind it wants (the protocol is `kcore::usync`'s).
 
 use crate::errno;
 use crate::thread::{deadline_of_ptr, wait_on, wake_on, Timespec};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use kcore::usync;
 use rt::abi::futex_flags::SHARED;
 use rt::abi::status::Status;
 use rt::sync::Mutex;
@@ -38,10 +39,6 @@ fn wait_bits(w: &AtomicU32, expected: u32, deadline: u64, flags: u64, bits: u32)
     crate::thread::wait_flags(w, expected, deadline, flags, bits)
 }
 
-fn wake_bits(w: &AtomicU32, count: u32, flags: u64, bits: u32) {
-    crate::thread::wake_flags(w, count, flags, bits);
-}
-
 // ---- attributes (the same for barriers and read-write locks: the one question is whether the object is shared) ----
 
 #[repr(C)]
@@ -49,11 +46,18 @@ pub struct PsAttr {
     pshared: c_uint,
 }
 
+/// The bits of an attribute's word, and of the `flags` of a barrier or read-write lock made from it: process-shared, and (a read-write lock's) its kind,
+/// stored as `kind ^ PREFER_WRITER_NONRECURSIVE` so that zero, which the static initialiser gives, is the writer-preferring default.
+const ATTR_SHARED: c_uint = 1;
+const ATTR_KIND_SHIFT: u32 = 1;
+const ATTR_KIND: c_uint = 3 << ATTR_KIND_SHIFT;
+const PREFER_WRITER_NONRECURSIVE: c_int = 2;
+
 fn attr_set(a: *mut PsAttr, shared: c_int) -> c_int {
     match shared {
         0 | 1 => {
             // SAFETY: the caller's attribute object.
-            unsafe { (*a).pshared = shared as c_uint };
+            unsafe { (*a).pshared = ((*a).pshared & !ATTR_SHARED) | shared as c_uint };
             0
         }
         _ => EINVAL,
@@ -64,7 +68,7 @@ macro_rules! attr_calls {
     ($init:ident, $destroy:ident, $set:ident, $get:ident) => {
         #[no_mangle]
         pub unsafe extern "C" fn $init(a: *mut PsAttr) -> c_int {
-            (*a).pshared = 0;
+            (*a).pshared = 0; // (private; of a read-write lock also: the default kind)
             0
         }
         #[no_mangle]
@@ -77,7 +81,7 @@ macro_rules! attr_calls {
         }
         #[no_mangle]
         pub unsafe extern "C" fn $get(a: *const PsAttr, shared: *mut c_int) -> c_int {
-            *shared = (*a).pshared as c_int;
+            *shared = ((*a).pshared & ATTR_SHARED) as c_int;
             0
         }
     };
@@ -95,6 +99,24 @@ attr_calls!(
     pthread_rwlockattr_setpshared,
     pthread_rwlockattr_getpshared
 );
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_rwlockattr_setkind_np(a: *mut PsAttr, kind: c_int) -> c_int {
+    if !(0..=PREFER_WRITER_NONRECURSIVE).contains(&kind) {
+        return EINVAL;
+    }
+    let stored = (kind ^ PREFER_WRITER_NONRECURSIVE) as c_uint;
+    (*a).pshared = ((*a).pshared & !ATTR_KIND) | (stored << ATTR_KIND_SHIFT);
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_rwlockattr_getkind_np(
+    a: *const PsAttr,
+    kind: *mut c_int,
+) -> c_int {
+    *kind = (((*a).pshared & ATTR_KIND) >> ATTR_KIND_SHIFT) as c_int ^ PREFER_WRITER_NONRECURSIVE;
+    0
+}
 
 // ---- barriers ----
 
@@ -130,7 +152,11 @@ pub unsafe extern "C" fn pthread_barrier_init(
     (*b).arrived = 0;
     (*b).count = count;
     (*b).gen.store(0, Ordering::Relaxed);
-    (*b).flags = if attr.is_null() { 0 } else { (*attr).pshared };
+    (*b).flags = if attr.is_null() {
+        0
+    } else {
+        (*attr).pshared & ATTR_SHARED
+    };
     (*b).reserved = 0;
     0
 }
@@ -207,11 +233,10 @@ fn unlock(w: &AtomicU32, flags: u64) {
 
 // ---- read-write locks ----
 
-/// A read-write lock (`pthread_rwlock_t`, 16 bytes), one 64-bit word and the flags. The low half is the futex word: bit 31 a writer holds it, the rest the readers that do. The high
-/// half counts the sleepers, readers (bits 32 to 47, sleeping with bitset 1) and writers (bits 48 to 63, bitset 2), so that an unlock is one atomic step whose result says who to wake
-/// (and touches nothing after it: the lock may be destroyed and its memory reused as soon as the last holder has let go) and one that finds nobody asleep makes no call. Readers are
-/// preferred (a reader gets in while no writer holds it), as glibc's default is: a thread that holds a read lock may take another without waiting for a writer that waits behind
-/// the first.
+/// A read-write lock (`pthread_rwlock_t`, 16 bytes): one 64-bit word and the flags. The protocol and the word's layout are `kcore::usync`'s (LSC3, OD375),
+/// which the host model-checks. Writers are preferred (a reader waits while a writer holds the lock or waits for it) unless the lock's attribute said
+/// `PTHREAD_RWLOCK_PREFER_READER_NP`. `flags` is the attribute's word: bit 0 process-shared, bits 1 and 2 the kind (zero, as the static initialiser leaves it,
+/// is writer preference).
 #[repr(C)]
 pub struct RwLock {
     word: AtomicU64,
@@ -219,20 +244,29 @@ pub struct RwLock {
     reserved: u32,
 }
 
-const WRITER: u32 = 1 << 31;
-const READER_BITS: u32 = 1;
-const WRITER_BITS: u32 = 2;
-const MAX_READERS: u32 = WRITER - 2;
-const RWAIT: u64 = 1 << 32;
-const WWAIT: u64 = 1 << 48;
-
 // (the futex word is the low half of `word`)
 const _: () = assert!(cfg!(target_endian = "little"));
 
-impl RwLock {
-    fn futex(&self) -> &AtomicU32 {
+fn prefers_readers(flags: u32) -> bool {
+    ((flags & ATTR_KIND) >> ATTR_KIND_SHIFT) as c_int ^ PREFER_WRITER_NONRECURSIVE == 0
+}
+
+/// The futex calls of a lock with these flags, on the low half of its word.
+struct RwFutex(u64);
+
+impl usync::RwFutex for RwFutex {
+    fn rw_wait(&self, word: &AtomicU64, expected: u32, deadline: u64, bits: u32) -> usync::Wait {
         // SAFETY: the low half of an 8-byte aligned word, on a little-endian machine.
-        unsafe { &*(self.word.as_ptr() as *const AtomicU32) }
+        let low = unsafe { &*(word.as_ptr() as *const AtomicU32) };
+        match wait_bits(low, expected, deadline, self.0, bits).status() {
+            Some(Status::TimedOut) => usync::Wait::TimedOut,
+            // (woken, the word differed, or a refusal: the protocol looks at the word again)
+            _ => usync::Wait::Woken,
+        }
+    }
+    fn rw_wake(&self, word: *const AtomicU64, count: u32, bits: u32) {
+        // (the address only, never a reference: the lock may be gone already; the kernel does not read the word to wake)
+        crate::thread::wake_at(word as *const u32, count, self.0, bits);
     }
 }
 
@@ -246,7 +280,7 @@ pub unsafe extern "C" fn pthread_rwlock_init(l: *mut RwLock, attr: *const PsAttr
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_destroy(l: *mut RwLock) -> c_int {
-    if (*l).word.load(Ordering::SeqCst) as u32 != 0 {
+    if (*l).word.load(Ordering::SeqCst) as u32 & usync::RW_HOLDERS != 0 {
         return EBUSY;
     }
     0
@@ -259,75 +293,41 @@ enum Wait {
     Until(u64),
 }
 
-unsafe fn rd_lock(l: *mut RwLock, wait: Wait) -> c_int {
-    let flags = futex_flags((*l).flags);
-    loop {
-        let w = (*l).word.load(Ordering::SeqCst);
-        let s = w as u32;
-        if s & WRITER == 0 {
-            if s >= MAX_READERS {
-                return EAGAIN;
-            }
-            if (*l)
-                .word
-                .compare_exchange(w, w + 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return 0;
-            }
-            continue;
-        }
-        let deadline = match wait {
-            Wait::Never => return EBUSY,
-            Wait::Forever => u64::MAX,
-            Wait::Until(ms) => ms,
-        };
-        (*l).word.fetch_add(RWAIT, Ordering::SeqCst);
-        let r = wait_bits((*l).futex(), s, deadline, flags, READER_BITS);
-        (*l).word.fetch_sub(RWAIT, Ordering::SeqCst);
-        if r.status() == Some(Status::TimedOut) {
-            return ETIMEDOUT;
-        }
+/// What `kcore::usync` says of a lock not had, as the pthread calls say it.
+fn rw_result(r: Result<(), usync::RwError>) -> c_int {
+    match r {
+        Ok(()) => 0,
+        Err(usync::RwError::Busy) => EBUSY,
+        Err(usync::RwError::TimedOut) => ETIMEDOUT,
+        Err(usync::RwError::Again) => EAGAIN,
     }
 }
 
-unsafe fn wr_lock(l: *mut RwLock, wait: Wait) -> c_int {
-    let flags = futex_flags((*l).flags);
-    loop {
-        let w = (*l).word.load(Ordering::SeqCst);
-        if w as u32 == 0 {
-            if (*l)
-                .word
-                .compare_exchange(
-                    w,
-                    w | u64::from(WRITER),
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                return 0;
-            }
-            continue;
-        }
-        let deadline = match wait {
-            Wait::Never => return EBUSY,
-            Wait::Forever => u64::MAX,
-            Wait::Until(ms) => ms,
-        };
-        // (counted before the value is looked at for the last time: an unlock that does not see the count has changed the value)
-        (*l).word.fetch_add(WWAIT, Ordering::SeqCst);
-        let s = (*l).word.load(Ordering::SeqCst) as u32;
-        let mut timed_out = false;
-        if s != 0 {
-            timed_out = wait_bits((*l).futex(), s, deadline, flags, WRITER_BITS).status()
-                == Some(Status::TimedOut);
-        }
-        (*l).word.fetch_sub(WWAIT, Ordering::SeqCst);
-        if timed_out {
-            return ETIMEDOUT;
-        }
+fn rw_deadline(wait: Wait) -> Option<u64> {
+    match wait {
+        Wait::Never => None,
+        Wait::Forever => Some(u64::MAX),
+        Wait::Until(ms) => Some(ms),
     }
+}
+
+unsafe fn rd_lock(l: *mut RwLock, wait: Wait) -> c_int {
+    let flags = (*l).flags;
+    rw_result(usync::rw_read(
+        &(*l).word,
+        prefers_readers(flags),
+        rw_deadline(wait),
+        &RwFutex(futex_flags(flags)),
+    ))
+}
+
+unsafe fn wr_lock(l: *mut RwLock, wait: Wait) -> c_int {
+    let flags = (*l).flags;
+    rw_result(usync::rw_write(
+        &(*l).word,
+        rw_deadline(wait),
+        &RwFutex(futex_flags(flags)),
+    ))
 }
 
 #[no_mangle]
@@ -358,30 +358,16 @@ pub unsafe extern "C" fn pthread_rwlock_timedwrlock(l: *mut RwLock, abs: *const 
 /// Let go of a read lock or the write lock, whichever the caller holds (the lock does not know the thread). One atomic step; the wakes use the address alone.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_unlock(l: *mut RwLock) -> c_int {
-    let flags = futex_flags((*l).flags);
-    let w = (*l).word.load(Ordering::SeqCst);
-    if w as u32 == 0 {
-        return EINVAL; // (not held)
-    }
-    let futex = (*l).futex() as *const AtomicU32;
-    if w as u32 & WRITER != 0 {
-        let old = (*l).word.fetch_sub(u64::from(WRITER), Ordering::SeqCst);
-        // every sleeping reader, and one writer: they compete for it
-        // SAFETY: the address only (the lock may be gone already).
-        if (old >> 32) & 0xffff != 0 {
-            wake_bits(&*futex, u32::MAX, flags, READER_BITS);
-        }
-        if old >> 48 != 0 {
-            wake_bits(&*futex, 1, flags, WRITER_BITS);
-        }
+    let flags = (*l).flags;
+    if usync::rw_unlock(
+        &(*l).word,
+        prefers_readers(flags),
+        &RwFutex(futex_flags(flags)),
+    ) {
+        0
     } else {
-        let old = (*l).word.fetch_sub(1, Ordering::SeqCst);
-        if old as u32 == 1 && old >> 48 != 0 {
-            // SAFETY: as above.
-            wake_bits(&*futex, 1, flags, WRITER_BITS);
-        }
+        EINVAL // (not held)
     }
-    0
 }
 
 // ---- semaphores ----

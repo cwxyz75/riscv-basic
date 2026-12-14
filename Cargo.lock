@@ -543,6 +543,7 @@ dependencies = [
  "abi",
  "cfmt",
  "fdtable",
+ "kcore",
  "libm",
  "mapcore",
  "pathres",
