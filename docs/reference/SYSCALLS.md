@@ -1816,8 +1816,8 @@ Tests: `channel_txid`, `a_txid_read_on_a_closed_channel_does_not_wait_forever`.
 ### channel_call (planned, S3b)
 
 `channel_write` then wait for a reply with the same transaction id, in one call. The
-point of a distinct call is priority donation (OS-ARCHITECTURE 5.3): not implemented, the
-hook is.
+point of a distinct call is priority donation (OS-ARCHITECTURE 5.3): the thread that reads the
+request is lent the caller's effective priority while the caller is in the call (INVARIANTS DC1).
 
 ## Events
 
