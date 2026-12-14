@@ -1034,3 +1034,147 @@ fn a_datagram_to_our_own_address_or_127_is_delivered_without_touching_the_device
     n.a.core.poll(n.now);
     assert_eq!(n.a.core.counters().udp_no_port, 1);
 }
+
+// ---- SIO5: the cost of a pass, and the indices against the scans they replace (T330) ----
+
+/// `n` connections a -> b:80, established and then left alone; returns (a's id, b's id) of each.
+fn many_connected(net: &mut Net, n: usize) -> Vec<(ConnId, ConnId)> {
+    let l = net.b.core.tcp_listen(None, 80).unwrap();
+    let mut out = Vec::new();
+    for i in 0..n {
+        net.b.core.tcp_post_accept(l, i as u32 + 1, cfg()).unwrap();
+        net.a.events.clear();
+        net.b.events.clear();
+        let a = net
+            .a
+            .core
+            .tcp_connect(IP_B, 80, None, cfg(), net.now)
+            .unwrap();
+        net.run_until("established", |n| {
+            has_event(&n.a, |e| matches!(e, TcpEvent::Connected { .. }))
+                && has_event(&n.b, |e| matches!(e, TcpEvent::Accepted { .. }))
+        });
+        let b = net
+            .b
+            .events
+            .iter()
+            .find_map(|e| match e {
+                TcpEvent::Accepted { conn, .. } => Some(*conn),
+                _ => None,
+            })
+            .unwrap();
+        out.push((a, b));
+    }
+    // (the last delayed ACKs go out)
+    net.run_for(2_000 * MS);
+    out
+}
+
+/// The visits both cores make while one connection of `idle + 1` carries 20 messages each way.
+fn visits_of_an_exchange(idle: usize) -> u64 {
+    let mut n = Net::clean();
+    let conns = many_connected(&mut n, idle + 1);
+    let (a, b) = conns[idle / 2];
+    let before = n.a.core.tcp_visits() + n.b.core.tcp_visits();
+    let mut buf = [0u8; 64];
+    for _ in 0..20 {
+        assert_eq!(n.a.core.tcp_write(a, b"question"), 8);
+        n.run_until("asked", |n| n.b.core.tcp_readable(b) == 8);
+        n.b.core.tcp_read(b, &mut buf);
+        assert_eq!(n.b.core.tcp_write(b, b"answer"), 6);
+        n.run_until("answered", |n| n.a.core.tcp_readable(a) == 6);
+        n.a.core.tcp_read(a, &mut buf);
+    }
+    n.run_for(1_000 * MS);
+    n.a.core.tcp_visits() + n.b.core.tcp_visits() - before
+}
+
+#[test]
+fn the_work_of_a_packet_does_not_grow_with_idle_connections() {
+    let (few, many) = (visits_of_an_exchange(16), visits_of_an_exchange(256));
+    assert!(few > 0, "the exchange visits its connections");
+    assert_eq!(many, few, "with 256 idle connections as with 16");
+}
+
+/// The timer index, the orphan set and the work queue against the scans they replace: random application calls on many
+/// connections over a link that loses, duplicates, reorders and corrupts. After every step the index says what a scan of
+/// every connection says, and a pass over every connection sends nothing that the queue had not already sent.
+#[test]
+fn the_indices_say_what_the_scans_say_and_the_queue_leaves_nothing_unsent() {
+    for seed in 0..40u64 {
+        let faults = Faults {
+            loss_pct: seed % 7,
+            dup_pct: seed % 3,
+            reorder_pct: seed % 5,
+            corrupt_pct: seed % 2,
+            min_delay: MS / 4,
+            max_delay: 3 * MS,
+            ..Faults::NONE
+        };
+        let mut n = Net::new(faults, seed);
+        let mut rng = netsim::Rng::new(seed + 1);
+        let l = n.b.core.tcp_listen(None, 80).unwrap();
+        let mut ids: [Vec<ConnId>; 2] = [Vec::new(), Vec::new()];
+        let mut cookie = 0;
+        for step in 0..600 {
+            n.a.events.clear();
+            n.b.events.clear();
+            let side = (rng.next_u64() % 2) as usize;
+            let pick = rng.next_u64();
+            let now = n.now;
+            let host = if side == 0 { &mut n.a } else { &mut n.b };
+            let id = (!ids[side].is_empty()).then(|| ids[side][pick as usize % ids[side].len()]);
+            let what = rng.next_u64() % 16;
+            if what < 2 && ids[0].len() < 40 {
+                cookie += 1;
+                let _ = n.b.core.tcp_post_accept(l, cookie, cfg());
+                ids[0].extend(n.a.core.tcp_connect(IP_B, 80, None, cfg(), now).ok());
+            } else if let Some(i) = id.filter(|_| (2..12).contains(&what)) {
+                let mut buf = [0u8; 2048];
+                match what {
+                    2..=5 => {
+                        host.core.tcp_write(i, &vec![7u8; pick as usize % 3000]);
+                    }
+                    6 | 7 => {
+                        host.core.tcp_read(i, &mut buf);
+                    }
+                    // (the other way of reading, which `netd` uses: look, then take)
+                    8 => {
+                        let n = host.core.tcp_peek(i, &mut buf);
+                        host.core.tcp_consume(i, n);
+                    }
+                    9 => host.core.tcp_shutdown_write(i),
+                    10 => host.core.tcp_release(i, now),
+                    _ if pick.is_multiple_of(3) => host.core.tcp_abort(i),
+                    _ => {}
+                }
+            } else if what == 12 && pick.is_multiple_of(20) {
+                n.now += 25_000 * MS;
+            } else if !n.advance() {
+                n.now += MS;
+            }
+            n.step();
+            for (i, h) in [&mut n.a, &mut n.b].into_iter().enumerate() {
+                for e in &h.events {
+                    if let TcpEvent::Accepted { conn, .. } = e {
+                        ids[i].push(*conn);
+                    }
+                }
+                ids[i].retain(|&c| h.core.tcp_info(c).is_some());
+                if let Err(what) = h.core.tcp_check_indices() {
+                    panic!("seed {seed} step {step} side {i}: {what}");
+                }
+                // a pass that looks at every connection finds nothing to send
+                let sent = h.core.counters().tx_frames;
+                h.core.tcp_queue_all();
+                let now = n.now;
+                h.core.egress(&mut h.dev, now, 64);
+                assert_eq!(
+                    (h.core.counters().tx_frames, h.dev.out.len()),
+                    (sent, 0),
+                    "seed {seed} step {step} side {i}: the queue had left a segment unsent"
+                );
+            }
+        }
+    }
+}

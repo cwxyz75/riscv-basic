@@ -2,8 +2,13 @@
 //! records, orphans, the loopback queue, initial sequence numbers and ephemeral ports. Each connection is a `nettcp::Conn`;
 //! this module is what dispatches segments to it, wraps its segments in IP and gives the application side (`netd`) a small
 //! API: bytes in and out, time as an argument. It makes no kernel call and knows nothing about sockets.
+//!
+//! **A pass costs what has something to do** (T330), never the number of connections: the deadlines of the connections (and of the TIME-WAIT
+//! records) are kept in order, so a pass looks at those that are due and the next deadline is the first; the connections a segment, the
+//! application or a timer has touched since they last sent are in a queue, and only those are asked for segments; orphans are a set of their own.
 use super::*;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
 use nettcp::conn::{Conn, Event as CEvent, RateLimit, Reason, State, Tuple};
 use nettcp::siphash;
 
@@ -111,6 +116,42 @@ struct Entry {
     closed_pending: bool,
     /// The buffers of the posted accept this passive connection took, to put the accept back if it dies half-open.
     accept_cfg: Option<TcpConfig>,
+    /// The deadline this connection is filed under in `Tcp::timers`.
+    timer: Option<Instant>,
+    /// It is in `Tcp::work`.
+    queued: bool,
+    /// The orphan has been reset (its life is over, its data will never be read, or there were too many): it is not reset again.
+    orphan_reset: bool,
+}
+
+/// The entry of a connection that has just been made.
+fn entry(conn: Conn, from: Option<(ListenerId, u32)>, accept_cfg: Option<TcpConfig>) -> Entry {
+    Entry {
+        conn,
+        from,
+        established: false,
+        orphan_since: None,
+        soft_unreach: false,
+        closed_pending: false,
+        accept_cfg,
+        timer: None,
+        queued: false,
+        orphan_reset: false,
+    }
+}
+
+/// The next time `e` needs a pass for itself: a timer of its connection, or the end of its life as an orphan.
+fn deadline_of(e: &Entry) -> Option<Instant> {
+    let conn = if e.conn.is_closed() {
+        None
+    } else {
+        e.conn.next_deadline()
+    };
+    let orphan = e
+        .orphan_since
+        .filter(|_| !e.orphan_reset)
+        .map(|t| t + ORPHAN_LIFE);
+    [conn, orphan].into_iter().flatten().min()
 }
 
 struct Listener {
@@ -120,6 +161,13 @@ struct Listener {
     /// taken by a SYN. `tcp_post_accept` admits by default.
     posted: VecDeque<(u32, TcpConfig, bool)>,
     last_starved: Option<Instant>,
+}
+
+/// `(local, local port, remote, remote port)`: a connection, or what remains of it.
+type Four = (Ip, u16, Ip, u16);
+
+fn four(t: Tuple) -> Four {
+    (t.local, t.lport, t.remote, t.rport)
 }
 
 struct TimeWaitRec {
@@ -133,7 +181,19 @@ pub struct Tcp {
     conns: BTreeMap<ConnId, Entry>,
     by_tuple: BTreeMap<(Ip, u16, Ip, u16), ConnId>,
     listeners: BTreeMap<ListenerId, Listener>,
+    /// The listener of a port.
+    listen_ports: BTreeMap<u16, ListenerId>,
     time_wait: VecDeque<TimeWaitRec>,
+    /// The TIME-WAIT records by the time they end.
+    time_wait_timers: BTreeSet<(Instant, Four)>,
+    /// The connections by their deadline (`deadline_of`).
+    timers: BTreeSet<(Instant, ConnId)>,
+    /// Connections that may have something to send or to report, in the order they were touched; each once.
+    work: VecDeque<ConnId>,
+    /// The orphans, oldest first.
+    orphans: BTreeSet<(Instant, ConnId)>,
+    /// The connections a segment has arrived for since `take_tcp_ready`.
+    arrived: BTreeSet<ConnId>,
     secret: [u8; 16],
     next_id: u32,
     rst_limiter: RateLimit,
@@ -144,7 +204,8 @@ pub struct Tcp {
     /// UDP datagrams to ourselves: `(src, dst, udp bytes)`, delivered on the next poll, never through the device.
     pub(crate) udp_loop: VecDeque<(Ip, Ip, Vec<u8>)>,
     port_counter: u32,
-    rr: usize,
+    /// Per-connection visits made (timers run, segments polled): what the cost of a pass is counted in (T330).
+    visits: u64,
 }
 
 impl Tcp {
@@ -153,7 +214,13 @@ impl Tcp {
             conns: BTreeMap::new(),
             by_tuple: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            listen_ports: BTreeMap::new(),
             time_wait: VecDeque::new(),
+            time_wait_timers: BTreeSet::new(),
+            timers: BTreeSet::new(),
+            work: VecDeque::new(),
+            orphans: BTreeSet::new(),
+            arrived: BTreeSet::new(),
             secret: [0; 16],
             next_id: 1,
             rst_limiter: RateLimit::new(AMOUNT_RST_PER_SEC),
@@ -162,7 +229,7 @@ impl Tcp {
             loopback: VecDeque::new(),
             udp_loop: VecDeque::new(),
             port_counter: 0,
-            rr: 0,
+            visits: 0,
         }
     }
 }
@@ -200,6 +267,10 @@ impl Core {
     pub fn tcp_conn_count(&self) -> usize {
         self.tcp.conns.len()
     }
+    /// How many times a connection has been looked at by the passes so far.
+    pub fn tcp_visits(&self) -> u64 {
+        self.tcp.visits
+    }
     pub fn tcp_listener_count(&self) -> usize {
         self.tcp.listeners.len()
     }
@@ -207,11 +278,7 @@ impl Core {
         self.tcp.time_wait.len()
     }
     pub fn tcp_orphan_count(&self) -> usize {
-        self.tcp
-            .conns
-            .values()
-            .filter(|e| e.orphan_since.is_some())
-            .count()
+        self.tcp.orphans.len()
     }
     pub fn tcp_posted_accepts(&self, l: ListenerId) -> usize {
         self.tcp.listeners.get(&l).map_or(0, |l| l.posted.len())
@@ -220,6 +287,115 @@ impl Core {
     /// Everything that happened to connections since the last call.
     pub fn take_tcp_events(&mut self) -> Vec<TcpEvent> {
         core::mem::take(&mut self.tcp.events)
+    }
+
+    /// The connections a segment has arrived for since the last call: those whose bytes, room or end of stream may be new to the application.
+    pub fn take_tcp_ready(&mut self) -> Vec<ConnId> {
+        core::mem::take(&mut self.tcp.arrived).into_iter().collect()
+    }
+
+    /// File `id` under its deadline as it is now.
+    fn tcp_reindex(&mut self, id: ConnId) {
+        let Some(e) = self.tcp.conns.get_mut(&id) else {
+            return;
+        };
+        let d = deadline_of(e);
+        if d != e.timer {
+            if let Some(t) = e.timer {
+                self.tcp.timers.remove(&(t, id));
+            }
+            if let Some(t) = d {
+                self.tcp.timers.insert((t, id));
+            }
+            e.timer = d;
+        }
+    }
+
+    /// Something has happened to `id` (a segment, a call, a timer): file its deadline, and have the next pass ask it for segments.
+    fn tcp_touch(&mut self, id: ConnId) {
+        self.tcp_reindex(id);
+        if let Some(e) = self.tcp.conns.get_mut(&id) {
+            if !e.queued {
+                e.queued = true;
+                self.tcp.work.push_back(id);
+            }
+        }
+    }
+
+    /// Every index against a scan of what it indexes (a test's oracle).
+    #[doc(hidden)]
+    pub fn tcp_check_indices(&self) -> Result<(), String> {
+        let t = &self.tcp;
+        // (written out again, not by `deadline_of`, so that an error there shows)
+        let mut timers = BTreeSet::new();
+        for (&id, e) in &t.conns {
+            let mut first: Option<Instant> = None;
+            if e.conn.state() != State::Closed {
+                first = e.conn.next_deadline();
+            }
+            if let Some(since) = e.orphan_since {
+                if !e.orphan_reset && first.is_none_or(|d| since + ORPHAN_LIFE < d) {
+                    first = Some(since + ORPHAN_LIFE);
+                }
+            }
+            if e.timer != first {
+                return Err(alloc::format!(
+                    "connection {id} is filed under {:?}, its deadline is {first:?}",
+                    e.timer
+                ));
+            }
+            timers.extend(first.map(|d| (d, id)));
+        }
+        if timers != t.timers {
+            return Err(alloc::format!("timers {:?}, a scan {timers:?}", t.timers));
+        }
+        let orphans: BTreeSet<(Instant, ConnId)> = t
+            .conns
+            .iter()
+            .filter_map(|(&id, e)| e.orphan_since.map(|d| (d, id)))
+            .collect();
+        if orphans != t.orphans {
+            return Err(alloc::format!(
+                "orphans {:?}, a scan {orphans:?}",
+                t.orphans
+            ));
+        }
+        let wait: BTreeSet<(Instant, Four)> = t
+            .time_wait
+            .iter()
+            .map(|r| (r.until, four(r.tuple)))
+            .collect();
+        if wait != t.time_wait_timers {
+            return Err(String::from("the TIME-WAIT timers"));
+        }
+        let queued = t.conns.values().filter(|e| e.queued).count();
+        let in_work = t
+            .work
+            .iter()
+            .filter(|id| t.conns.get(id).is_some_and(|e| e.queued))
+            .count();
+        if queued != in_work {
+            return Err(alloc::format!(
+                "{queued} marked queued, {in_work} in the queue"
+            ));
+        }
+        let ports: BTreeMap<u16, ListenerId> =
+            t.listeners.iter().map(|(&id, l)| (l.port, id)).collect();
+        if ports != t.listen_ports {
+            return Err(String::from("the listeners' ports"));
+        }
+        Ok(())
+    }
+
+    /// Put every connection in the queue (a test's oracle: a pass over all of them must send nothing the queue had not).
+    #[doc(hidden)]
+    pub fn tcp_queue_all(&mut self) {
+        for (&id, e) in &mut self.tcp.conns {
+            if !e.queued {
+                e.queued = true;
+                self.tcp.work.push_back(id);
+            }
+        }
     }
 
     pub fn tcp_info(&self, id: ConnId) -> Option<ConnInfo> {
@@ -239,7 +415,7 @@ impl Core {
         self.tcp
             .by_tuple
             .contains_key(&(local, port, remote, rport))
-            || self.tcp.listeners.values().any(|l| l.port == port)
+            || self.tcp.listen_ports.contains_key(&port)
             || self.tcp.time_wait.iter().any(|t| {
                 t.tuple.lport == port && t.tuple.remote == remote && t.tuple.rport == rport
             })
@@ -249,7 +425,7 @@ impl Core {
 
     /// Open a listener on `port` (and `addr`, or any address). A port already listened on is `AddrInUse`.
     pub fn tcp_listen(&mut self, addr: Option<Ip>, port: u16) -> Result<ListenerId, ListenError> {
-        if self.tcp.listeners.values().any(|l| l.port == port) {
+        if self.tcp.listen_ports.contains_key(&port) {
             return Err(ListenError::AddrInUse);
         }
         let id = self.tcp.next_id;
@@ -263,6 +439,7 @@ impl Core {
                 last_starved: None,
             },
         );
+        self.tcp.listen_ports.insert(port, id);
         Ok(id)
     }
 
@@ -287,9 +464,10 @@ impl Core {
 
     /// Close a listener: posted accepts vanish, half-open connections it took are dropped silently, established ones stay.
     pub fn tcp_close_listener(&mut self, l: ListenerId) {
-        if self.tcp.listeners.remove(&l).is_none() {
+        let Some(gone) = self.tcp.listeners.remove(&l) else {
             return;
-        }
+        };
+        self.tcp.listen_ports.remove(&gone.port);
         let drop: Vec<ConnId> = self
             .tcp
             .conns
@@ -350,18 +528,10 @@ impl Core {
         let id = self.tcp.next_id;
         self.tcp.next_id += 1;
         self.tcp.by_tuple.insert((local, lport, remote, rport), id);
-        self.tcp.conns.insert(
-            id,
-            Entry {
-                conn: Conn::connect(tuple, iss, cfg, now),
-                from: None,
-                established: false,
-                orphan_since: None,
-                soft_unreach: false,
-                closed_pending: false,
-                accept_cfg: None,
-            },
-        );
+        self.tcp
+            .conns
+            .insert(id, entry(Conn::connect(tuple, iss, cfg, now), None, None));
+        self.tcp_touch(id);
         Ok(id)
     }
 
@@ -370,10 +540,15 @@ impl Core {
         self.tcp.conns.get(&id).map_or(0, |e| e.conn.send_space())
     }
     pub fn tcp_write(&mut self, id: ConnId, data: &[u8]) -> usize {
-        self.tcp
+        let n = self
+            .tcp
             .conns
             .get_mut(&id)
-            .map_or(0, |e| e.conn.write(data))
+            .map_or(0, |e| e.conn.write(data));
+        if n > 0 {
+            self.tcp_touch(id);
+        }
+        n
     }
     pub fn tcp_readable(&self, id: ConnId) -> usize {
         self.tcp.conns.get(&id).map_or(0, |e| e.conn.readable())
@@ -385,10 +560,16 @@ impl Core {
     pub fn tcp_consume(&mut self, id: ConnId, n: usize) {
         if let Some(e) = self.tcp.conns.get_mut(&id) {
             e.conn.consume(n);
+            // (a window update may be owed, and a connection that was only kept for these bytes may go)
+            self.tcp_touch(id);
         }
     }
     pub fn tcp_read(&mut self, id: ConnId, out: &mut [u8]) -> usize {
-        self.tcp.conns.get_mut(&id).map_or(0, |e| e.conn.read(out))
+        let n = self.tcp.conns.get_mut(&id).map_or(0, |e| e.conn.read(out));
+        if n > 0 {
+            self.tcp_touch(id);
+        }
+        n
     }
     /// The peer's FIN has arrived and everything before it has been read.
     pub fn tcp_eof(&self, id: ConnId) -> bool {
@@ -397,11 +578,13 @@ impl Core {
     pub fn tcp_shutdown_write(&mut self, id: ConnId) {
         if let Some(e) = self.tcp.conns.get_mut(&id) {
             e.conn.shutdown_write();
+            self.tcp_touch(id);
         }
     }
     pub fn tcp_set_nodelay(&mut self, id: ConnId, on: bool) {
         if let Some(e) = self.tcp.conns.get_mut(&id) {
             e.conn.set_nodelay(on);
+            self.tcp_touch(id);
         }
     }
 
@@ -444,6 +627,7 @@ impl Core {
     pub fn tcp_abort(&mut self, id: ConnId) {
         if let Some(e) = self.tcp.conns.get_mut(&id) {
             e.conn.abort();
+            self.tcp_touch(id);
         }
     }
 
@@ -459,24 +643,38 @@ impl Core {
                 || matches!(e.conn.state(), State::Established | State::CloseWait));
         if !draining {
             e.conn.abort();
+            self.tcp_touch(id);
             return;
         }
         e.conn.shutdown_write();
-        e.orphan_since = Some(now);
-        // too many orphans: reset the oldest
-        let orphans = || {
-            self.tcp
-                .conns
+        if let Some(t) = e.orphan_since.replace(now) {
+            self.tcp.orphans.remove(&(t, id));
+        }
+        self.tcp.orphans.insert((now, id));
+        self.tcp_touch(id);
+        // too many orphans: reset the oldest (of those not reset already)
+        if self.tcp.orphans.len() > ORPHAN_MAX {
+            let oldest = self
+                .tcp
+                .orphans
                 .iter()
-                .filter_map(|(&i, e)| e.orphan_since.map(|t| (t, i)))
-        };
-        if orphans().count() > ORPHAN_MAX {
-            let oldest = orphans().min().map(|(_, i)| i);
-            if let Some(e) = oldest.and_then(|i| self.tcp.conns.get_mut(&i)) {
-                e.conn.abort();
-                self.counters.tcp_orphan_reset += 1;
+                .map(|&(_, i)| i)
+                .find(|i| self.tcp.conns.get(i).is_some_and(|e| !e.orphan_reset));
+            if let Some(i) = oldest {
+                self.tcp_reset_orphan(i);
             }
         }
+    }
+
+    /// Reset an orphan, once.
+    fn tcp_reset_orphan(&mut self, id: ConnId) {
+        let Some(e) = self.tcp.conns.get_mut(&id) else {
+            return;
+        };
+        e.orphan_reset = true;
+        e.conn.abort();
+        self.counters.tcp_orphan_reset += 1;
+        self.tcp_touch(id);
     }
 
     fn tcp_remove(&mut self, id: ConnId) {
@@ -490,10 +688,14 @@ impl Core {
                     }
                 }
             }
-            let t = e.conn.tuple;
-            self.tcp
-                .by_tuple
-                .remove(&(t.local, t.lport, t.remote, t.rport));
+            self.tcp.by_tuple.remove(&four(e.conn.tuple));
+            if let Some(t) = e.timer {
+                self.tcp.timers.remove(&(t, id));
+            }
+            if let Some(t) = e.orphan_since {
+                self.tcp.orphans.remove(&(t, id));
+            }
+            self.tcp.arrived.remove(&id);
             self.tcp.events.push(TcpEvent::Released { conn: id });
         }
     }
@@ -522,8 +724,10 @@ impl Core {
         if let Some(&id) = self.tcp.by_tuple.get(&key) {
             if let Some(e) = self.tcp.conns.get_mut(&id) {
                 e.conn.on_segment(seg, now, &mut self.tcp.challenge_limiter);
+                self.tcp.arrived.insert(id);
             }
             self.tcp_collect(id, now);
+            self.tcp_touch(id);
             return;
         }
         // a connection in TIME-WAIT
@@ -536,19 +740,22 @@ impl Core {
             let rec_rcv = self.tcp.time_wait[pos].rcv_nxt;
             let reuse = seg.has(SYN) && !seg.has(ACK) && nettcp::seq::gt(seg.seq, rec_rcv);
             if reuse {
-                self.tcp.time_wait.remove(pos);
+                self.tcp_forget_time_wait(pos);
             } else {
                 if seg.has(RST) {
                     // RFC 5961 (S9-SPEC 5.2): only a reset at exactly RCV.NXT is acted on; the record's window is empty
                     if seg.seq == rec_rcv {
-                        self.tcp.time_wait.remove(pos);
+                        self.tcp_forget_time_wait(pos);
                     }
                 } else {
                     let (t, snd, rcv) = {
                         let r = &mut self.tcp.time_wait[pos];
                         // a retransmitted FIN starts the wait again (RFC 9293 3.10.7.4, S9-SPEC 5.8)
                         if seg.has(netwire::tcp::FIN) {
+                            let key = four(r.tuple);
+                            self.tcp.time_wait_timers.remove(&(r.until, key));
                             r.until = now + nettcp::conn::TIME_WAIT;
+                            self.tcp.time_wait_timers.insert((r.until, key));
                         }
                         (r.tuple, r.snd_nxt, r.rcv_nxt)
                     };
@@ -571,10 +778,15 @@ impl Core {
         if seg.has(SYN) && !seg.has(ACK) && !seg.has(RST) {
             let lid = self
                 .tcp
-                .listeners
-                .iter()
-                .find(|(_, l)| l.port == seg.dst_port && l.addr.is_none_or(|a| a == dst))
-                .map(|(&id, _)| id);
+                .listen_ports
+                .get(&seg.dst_port)
+                .copied()
+                .filter(|l| {
+                    self.tcp
+                        .listeners
+                        .get(l)
+                        .is_some_and(|l| l.addr.is_none_or(|a| a == dst))
+                });
             if let Some(lid) = lid {
                 let taken = self.tcp.listeners.get_mut(&lid).and_then(|l| {
                     let i = l.posted.iter().position(|p| p.2)?;
@@ -618,16 +830,13 @@ impl Core {
                         self.tcp.by_tuple.insert(key, id);
                         self.tcp.conns.insert(
                             id,
-                            Entry {
-                                conn: Conn::accept(tuple, seg, iss, cfg, now),
-                                from: Some((lid, cookie)),
-                                established: false,
-                                orphan_since: None,
-                                soft_unreach: false,
-                                closed_pending: false,
-                                accept_cfg: Some(cfg),
-                            },
+                            entry(
+                                Conn::accept(tuple, seg, iss, cfg, now),
+                                Some((lid, cookie)),
+                                Some(cfg),
+                            ),
                         );
+                        self.tcp_touch(id);
                         self.tcp.events.push(TcpEvent::AcceptTaken {
                             listener: lid,
                             cookie,
@@ -839,8 +1048,9 @@ impl Core {
                 // the port stays reserved through the record; the connection's own entry goes
                 self.tcp_remove(id);
                 if self.tcp.time_wait.len() >= TIME_WAIT_RECORDS {
-                    self.tcp.time_wait.pop_front();
+                    self.tcp_forget_time_wait(0);
                 }
+                self.tcp.time_wait_timers.insert((rec.until, four(t)));
                 self.tcp.time_wait.push_back(rec);
             } else if e.conn.state() == State::Closed && !e.closed_pending {
                 self.tcp_remove(id);
@@ -885,38 +1095,63 @@ impl Core {
             }
         }
         // TIME-WAIT expiry
-        self.tcp.time_wait.retain(|t| t.until > now);
-        // orphans out of time or holding data nobody will read
-        let stale: Vec<ConnId> = self
-            .tcp
-            .conns
-            .iter()
-            .filter(|(_, e)| {
-                e.orphan_since
-                    .is_some_and(|t| now.saturating_sub(t) >= ORPHAN_LIFE)
-                    || (e.orphan_since.is_some() && e.conn.readable() > 0)
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        for id in stale {
-            if let Some(e) = self.tcp.conns.get_mut(&id) {
-                e.conn.abort();
-                self.counters.tcp_orphan_reset += 1;
+        while let Some(&(t, key)) = self.tcp.time_wait_timers.first() {
+            if t > now {
+                break;
+            }
+            match self.tcp.time_wait.iter().position(|r| four(r.tuple) == key) {
+                Some(pos) => self.tcp_forget_time_wait(pos),
+                None => {
+                    self.tcp.time_wait_timers.pop_first();
+                }
             }
         }
-        // each connection: its timers, then up to 8 segments while the transmit queue has room
-        let ids: Vec<ConnId> = self.tcp.conns.keys().copied().collect();
-        let len = ids.len();
-        if len == 0 {
-            return events;
+        // the connections whose timer is due (all taken first: one that sets a timer in the past waits for the next pass)
+        let mut due = Vec::new();
+        while let Some(&(t, id)) = self.tcp.timers.first() {
+            if t > now {
+                break;
+            }
+            self.tcp.timers.pop_first();
+            if let Some(e) = self.tcp.conns.get_mut(&id) {
+                e.timer = None;
+                due.push(id);
+            }
         }
-        let start = self.tcp.rr % len;
-        self.tcp.rr = self.tcp.rr.wrapping_add(1);
-        for k in 0..len {
-            let id = ids[(start + k) % len];
+        for id in due {
+            self.tcp.visits += 1;
+            let Some(e) = self.tcp.conns.get_mut(&id) else {
+                continue;
+            };
+            // an orphan out of time
+            if !e.orphan_reset
+                && e.orphan_since
+                    .is_some_and(|t| now.saturating_sub(t) >= ORPHAN_LIFE)
+            {
+                self.tcp_reset_orphan(id);
+            }
             if let Some(e) = self.tcp.conns.get_mut(&id) {
                 e.conn.on_timer(now);
             }
+            self.tcp_touch(id);
+        }
+        // each connection that was touched: up to 8 segments while the transmit queue has room; one with more to send goes to the back
+        for _ in 0..self.tcp.work.len() {
+            let Some(id) = self.tcp.work.pop_front() else {
+                break;
+            };
+            let Some(e) = self.tcp.conns.get_mut(&id) else {
+                continue; // (gone since it was queued)
+            };
+            e.queued = false;
+            self.tcp.visits += 1;
+            // an orphan holding data nobody will read
+            if !e.orphan_reset && e.orphan_since.is_some() && e.conn.readable() > 0 {
+                e.orphan_reset = true;
+                e.conn.abort();
+                self.counters.tcp_orphan_reset += 1;
+            }
+            let mut more = true;
             for _ in 0..SEGMENTS_PER_CONN {
                 if self.outq.len() >= TX_QUEUE_MAX || self.tcp.loopback.len() >= LOOPBACK_QUEUE {
                     self.counters.tx_queue_full += 1;
@@ -927,34 +1162,48 @@ impl Core {
                 };
                 let mut buf = [0u8; 1500];
                 let Some(n) = e.conn.poll(now, &mut buf) else {
+                    more = false;
                     break;
                 };
                 let t = e.conn.tuple;
                 self.tcp_emit(t.local, t.remote, buf[..n].to_vec(), now);
             }
             self.tcp_collect(id, now);
+            if more {
+                self.tcp_touch(id);
+            } else {
+                self.tcp_reindex(id);
+            }
         }
         events
     }
 
-    /// The earliest TCP deadline (connection timers, TIME-WAIT, orphans), or `now` when loopback packets wait.
+    fn tcp_forget_time_wait(&mut self, pos: usize) {
+        if let Some(r) = self.tcp.time_wait.remove(pos) {
+            self.tcp.time_wait_timers.remove(&(r.until, four(r.tuple)));
+        }
+    }
+
+    /// The earliest TCP deadline (connection timers, TIME-WAIT, orphans), or `now` when something waits for a pass that can act on it:
+    /// a loopback packet, or a queued connection while the transmit queue has room (with no room, the next pass is the one that finds some).
     pub(crate) fn tcp_next_deadline(&self) -> Option<Instant> {
-        let mut d: Option<Instant> = None;
-        let mut take = |t: Instant| d = Some(d.map_or(t, |x| x.min(t)));
-        if !self.tcp.loopback.is_empty() || !self.tcp.udp_loop.is_empty() {
-            take(0);
+        if !self.tcp.loopback.is_empty()
+            || !self.tcp.udp_loop.is_empty()
+            || (!self.tcp.work.is_empty() && self.outq.len() < TX_QUEUE_MAX)
+        {
+            return Some(0);
         }
-        for e in self.tcp.conns.values() {
-            if let Some(t) = e.conn.next_deadline() {
-                take(t);
-            }
-            if let Some(t) = e.orphan_since {
-                take(t + ORPHAN_LIFE);
-            }
-        }
-        for t in &self.tcp.time_wait {
-            take(t.until);
-        }
-        d
+        self.tcp_next_timer()
+    }
+
+    /// The first of the timers alone.
+    pub(crate) fn tcp_next_timer(&self) -> Option<Instant> {
+        [
+            self.tcp.timers.first().map(|t| t.0),
+            self.tcp.time_wait_timers.first().map(|t| t.0),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }

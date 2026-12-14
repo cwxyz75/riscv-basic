@@ -11,7 +11,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 use netwire::{arp, dhcp, eth, icmp, ipv4, udp, Ip, Mac, WireError, BROADCAST_IP, BROADCAST_MAC};
@@ -153,7 +153,6 @@ enum Kind {
 }
 
 struct Endpoint {
-    id: EpId,
     kind: Kind,
     /// May send the limited broadcast and (while unconfigured) from 0.0.0.0.
     privileged: bool,
@@ -212,11 +211,13 @@ pub struct Core {
     link: bool,
     arp: Vec<ArpEntry>,
     resolving: Vec<Resolving>,
-    endpoints: Vec<Endpoint>,
+    endpoints: BTreeMap<EpId, Endpoint>,
+    /// The UDP endpoint of a port, and the echo endpoint of an ICMP identifier: a datagram finds its endpoint in one look (T332).
+    udp_ports: BTreeMap<u16, EpId>,
+    idents: BTreeMap<u16, EpId>,
     next_ep: EpId,
     next_port: u16,
     next_ident: u16,
-    idents: BTreeSet<u16>,
     ip_id: u16,
     outq: VecDeque<Vec<u8>>,
     echo_bucket: Bucket,
@@ -233,11 +234,12 @@ impl Core {
             link: false,
             arp: Vec::new(),
             resolving: Vec::new(),
-            endpoints: Vec::new(),
+            endpoints: BTreeMap::new(),
+            udp_ports: BTreeMap::new(),
+            idents: BTreeMap::new(),
             next_ep: 1,
             next_port: EPHEMERAL.0,
             next_ident: 1,
-            idents: BTreeSet::new(),
             ip_id: 1,
             outq: VecDeque::new(),
             echo_bucket: Bucket::new(ECHO_REPLIES_PER_SEC),
@@ -328,9 +330,9 @@ impl Core {
             notice::LINK_DOWN
         };
         self.endpoints
-            .iter()
-            .map(|e| Event::Notice {
-                ep: e.id,
+            .keys()
+            .map(|&ep| Event::Notice {
+                ep,
                 code,
                 cookie: 0,
                 detail: 0,
@@ -341,9 +343,7 @@ impl Core {
     // ---- endpoints ----
 
     fn port_in_use(&self, port: u16) -> bool {
-        self.endpoints
-            .iter()
-            .any(|e| matches!(e.kind, Kind::Udp { port: p, .. } if p == port))
+        self.udp_ports.contains_key(&port)
     }
 
     /// Bind a UDP endpoint. Port 0 allocates an ephemeral port (scanning from a rotating start so a freed port is not
@@ -374,11 +374,14 @@ impl Core {
             port
         };
         let id = self.fresh_id();
-        self.endpoints.push(Endpoint {
+        self.endpoints.insert(
             id,
-            kind: Kind::Udp { port, addr },
-            privileged,
-        });
+            Endpoint {
+                kind: Kind::Udp { port, addr },
+                privileged,
+            },
+        );
+        self.udp_ports.insert(port, id);
         Ok((id, port))
     }
 
@@ -388,18 +391,21 @@ impl Core {
         for _ in 0..=u16::MAX {
             let c = self.next_ident;
             self.next_ident = self.next_ident.wrapping_add(1).max(1);
-            if self.idents.insert(c) {
+            if !self.idents.contains_key(&c) {
                 ident = Some(c);
                 break;
             }
         }
         let ident = ident.ok_or(BindError::NoPorts)?;
         let id = self.fresh_id();
-        self.endpoints.push(Endpoint {
+        self.endpoints.insert(
             id,
-            kind: Kind::Echo { ident },
-            privileged,
-        });
+            Endpoint {
+                kind: Kind::Echo { ident },
+                privileged,
+            },
+        );
+        self.idents.insert(ident, id);
         Ok((id, ident))
     }
 
@@ -407,7 +413,7 @@ impl Core {
         loop {
             let id = self.next_ep;
             self.next_ep = self.next_ep.wrapping_add(1).max(1);
-            if !self.endpoints.iter().any(|e| e.id == id) {
+            if !self.endpoints.contains_key(&id) {
                 return id;
             }
         }
@@ -415,10 +421,15 @@ impl Core {
 
     /// Close an endpoint: the port or identifier is free at once and any send still waiting for ARP is forgotten.
     pub fn close(&mut self, ep: EpId) {
-        if let Some(Kind::Echo { ident }) = self.endpoint(ep).map(|e| e.kind) {
-            self.idents.remove(&ident);
+        match self.endpoints.remove(&ep).map(|e| e.kind) {
+            Some(Kind::Udp { port, .. }) => {
+                self.udp_ports.remove(&port);
+            }
+            Some(Kind::Echo { ident }) => {
+                self.idents.remove(&ident);
+            }
+            None => {}
         }
-        self.endpoints.retain(|e| e.id != ep);
         for r in &mut self.resolving {
             r.queue.retain(|p| p.cookie.is_none_or(|(e, _)| e != ep));
         }
@@ -426,7 +437,7 @@ impl Core {
     }
 
     fn endpoint(&self, ep: EpId) -> Option<&Endpoint> {
-        self.endpoints.iter().find(|e| e.id == ep)
+        self.endpoints.get(&ep)
     }
 
     // ---- sending ----
@@ -696,15 +707,21 @@ impl Core {
 
     // ---- timers and egress ----
 
-    /// The earliest time something needs the core again (an ARP retry), if any.
+    /// The earliest time something needs the core again (a timer, or work that waits for a pass), if any.
     pub fn next_deadline(&self) -> Option<Instant> {
-        [
-            self.resolving.iter().map(|r| r.next).min(),
-            self.tcp_next_deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        self.earliest_with(self.tcp_next_deadline())
+    }
+
+    /// The earliest timer (an ARP retry, a TCP timer): what `next_deadline` says when no work waits.
+    pub fn next_timer(&self) -> Option<Instant> {
+        self.earliest_with(self.tcp_next_timer())
+    }
+
+    fn earliest_with(&self, tcp: Option<Instant>) -> Option<Instant> {
+        [self.resolving.iter().map(|r| r.next).min(), tcp]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Run the timers due at `now` (ARP retries; after the third unanswered request the queue is dropped and each
@@ -946,11 +963,7 @@ impl Core {
                 Vec::new()
             }
             icmp::TYPE_ECHO_REPLY => {
-                let ep = self
-                    .endpoints
-                    .iter()
-                    .find(|e| e.kind == Kind::Echo { ident: m.id })
-                    .map(|e| e.id);
+                let ep = self.idents.get(&m.id).copied();
                 match ep {
                     Some(ep) => vec![Event::EchoReply {
                         ep,
@@ -992,9 +1005,8 @@ impl Core {
                 return Vec::new();
             }
         };
-        let ep = self.endpoints.iter().find(|e| match e.kind {
-            Kind::Udp { port, addr } => port == u.dst_port && addr.is_none_or(|a| a == h.dst),
-            _ => false,
+        let ep = self.udp_ports.get(&u.dst_port).copied().filter(|&ep| {
+            matches!(self.endpoint(ep).map(|e| e.kind), Some(Kind::Udp { addr, .. }) if addr.is_none_or(|a| a == h.dst))
         });
         if let Some(ep) = ep {
             if u.payload.len() > UDP_MAX {
@@ -1003,7 +1015,7 @@ impl Core {
             }
             self.counters.udp_delivered += 1;
             return vec![Event::Deliver {
-                ep: ep.id,
+                ep,
                 src: h.src,
                 src_port: u.src_port,
                 payload: u.payload.to_vec(),

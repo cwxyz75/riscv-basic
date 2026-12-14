@@ -55916,6 +55916,15 @@ pub fn app_main() -> i32 {
             net_tests::net_fetch_from_a_host_server,
         ),
         ("net_httpd_for_the_host", net_tests::net_httpd_for_the_host),
+        ("idle_netd_does_not_wake", net_tests::idle_netd_does_not_wake),
+        (
+            "net_dropped_streams_give_their_reservations_back",
+            net_tests::net_dropped_streams_give_their_reservations_back,
+        ),
+        (
+            "netd_work_per_packet_does_not_grow_with_idle_connections",
+            net_tests::netd_work_per_packet_does_not_grow_with_idle_connections,
+        ),
         (
             "net_streams_over_loopback",
             net_tests::net_streams_over_loopback,
@@ -56272,6 +56281,8 @@ pub fn app_main() -> i32 {
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
     let in_b = |n: &str| {
         n.starts_with("net_")
+            || n.starts_with("netd_")
+            || n == "idle_netd_does_not_wake"
             || [
                 "c_sockets_over_the_stack",
                 "ten_thousand_threads_leak_nothing",

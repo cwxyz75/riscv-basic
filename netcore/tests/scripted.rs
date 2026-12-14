@@ -887,3 +887,109 @@ fn echo_identifiers_are_never_shared_by_live_endpoints() {
         "all 65535 are taken"
     );
 }
+
+// ---- SIO5: the endpoint maps against the scans they replace (T332) ----
+
+/// The endpoints as a list scanned from end to end, which is what the core did.
+#[derive(Default)]
+struct Scan {
+    udp: Vec<(EpId, u16, Option<[u8; 4]>)>,
+    echo: Vec<(EpId, u16)>,
+    next_port: u16,
+}
+
+#[test]
+fn the_endpoint_maps_say_what_the_scans_said() {
+    for seed in 0..50u64 {
+        let mut rng = netsim::Rng::new(seed);
+        let mut c = up();
+        let mut s = Scan {
+            next_port: 49152,
+            ..Scan::default()
+        };
+        for step in 0..400u64 {
+            let now = step * 100 * MS;
+            match rng.below(6) {
+                0 | 1 => {
+                    let port = match rng.below(3) {
+                        0 => 0,
+                        1 => 49152 + rng.below(12) as u16,
+                        _ => 2000 + rng.below(6) as u16,
+                    };
+                    let addr = [None, Some(MY_IP), Some(PEER)][rng.below(3) as usize];
+                    let used = |p: u16| s.udp.iter().any(|e| e.1 == p);
+                    let want = if port == 0 {
+                        let mut p = s.next_port;
+                        while used(p) {
+                            p = if p == 65535 { 49152 } else { p + 1 };
+                        }
+                        s.next_port = if p == 65535 { 49152 } else { p + 1 };
+                        Ok(p)
+                    } else if used(port) {
+                        Err(BindError::AddrInUse)
+                    } else {
+                        Ok(port)
+                    };
+                    let got = c.open_udp(port, addr, false);
+                    assert_eq!(got.map(|x| x.1), want, "seed {seed} step {step}");
+                    if let Ok((ep, p)) = got {
+                        s.udp.push((ep, p, addr));
+                    }
+                }
+                2 => {
+                    let (ep, ident) = c.open_echo(false).unwrap();
+                    assert!(s.echo.iter().all(|e| e.1 != ident), "a live identifier");
+                    s.echo.push((ep, ident));
+                }
+                3 => {
+                    let n = s.udp.len() + s.echo.len();
+                    if n > 0 {
+                        let i = rng.below(n as u64) as usize;
+                        let ep = if i < s.udp.len() {
+                            s.udp.remove(i).0
+                        } else {
+                            s.echo.remove(i - s.udp.len()).0
+                        };
+                        c.close(ep);
+                        assert_eq!(
+                            c.send_udp(ep, PEER, 1, b"x", 0, now),
+                            Err(SendError::NoSuchEndpoint)
+                        );
+                    }
+                }
+                4 => {
+                    let port = match rng.below(2) {
+                        0 => 49152 + rng.below(12) as u16,
+                        _ => 2000 + rng.below(6) as u16,
+                    };
+                    let want = s
+                        .udp
+                        .iter()
+                        .find(|e| e.1 == port && e.2.is_none_or(|a| a == MY_IP))
+                        .map(|e| e.0);
+                    let got = c.ingress(&udp_frame(PEER, MY_IP, 9, port, b"d"), now);
+                    let got = got.iter().find_map(|e| match e {
+                        Event::Deliver { ep, .. } => Some(*ep),
+                        _ => None,
+                    });
+                    assert_eq!(got, want, "seed {seed} step {step}: port {port}");
+                }
+                _ => {
+                    let ident = s
+                        .echo
+                        .get(rng.below(s.echo.len() as u64 + 1) as usize)
+                        .map_or(60000, |e| e.1);
+                    let want = s.echo.iter().find(|e| e.1 == ident).map(|e| e.0);
+                    let got = c.ingress(&echo_frame(PEER, MY_IP, true, ident, 1, b"e"), now);
+                    let got = got.iter().find_map(|e| match e {
+                        Event::EchoReply { ep, .. } => Some(*ep),
+                        _ => None,
+                    });
+                    assert_eq!(got, want, "seed {seed} step {step}: identifier {ident}");
+                }
+            }
+            drain(&mut c, now);
+            assert_eq!(c.endpoint_count(), s.udp.len() + s.echo.len());
+        }
+    }
+}
