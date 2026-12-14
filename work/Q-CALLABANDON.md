@@ -37,37 +37,54 @@ remembered id is what RPC over a network does (NFS).
 before it saves rework. The kernel freeze (FZ1) fixes `channel_call`'s contract. Callers that read a late reply with `channel_read_txid`
 would need checking under (b) or (c).
 
-**Recommendation** (agent, 2026-12-14, revised the same day after the owner's review; the decision is the owner's). Local IPC should
-behave like a local system call: a call either did not happen or has one outcome. It should not behave like a lossy network. The
-revision replaces a bounded record of abandoned ids, which one stuck server or careless thread could fill for everyone sharing an end.
+**Recommendation** (agent, 2026-12-14, revised twice the same day after the owner's reviews; the decision is the owner's). Local IPC
+should behave like a local system call: a call either did not happen or has one outcome. It should not behave like a lossy network.
+The first revision replaced a bounded record of abandoned ids, which one stuck server or careless thread could fill for everyone sharing
+an end. The second fixed resuming after a signal, how a server learns a caller has gone, and relays.
 1. **Between (b) and (c): the kernel stamps call ids and drops replies nobody waits for.**
    - **Stamped ids.** `channel_call` writes the request's transaction id itself, from a counter per end with a reserved bit set (bit
-     31, say). An id with that bit cannot be reused while its call is live, so a reply cannot reach the wrong caller. Messages without
-     the bit (notices, and SIO2's pipelined `channel_write` plus `channel_read_txid`) are untouched. Servers already echo the id they
-     are given; every caller that picks its own id needs checking.
-   - **A stamped reply that no caller waits for is dropped** when it is written, handles closed. There is no record to bound or fill.
-   - **The waiting call belongs to the thread.** After TIMED_OUT the call is abandoned. After INTERRUPTED it stays registered and its
-     reply is kept, so libc can run the handler and then resume waiting for the same id without sending again. The thread's next
-     call of any other kind, or the thread's exit, abandons it. A handler that leaves with `siglongjmp` therefore leaks nothing, a
-     thread has at most one such call, and a caller that dies mid-call (including a process that dies while another holds the end, as
-     with sockets inherited across `fork`) leaves no stray reply. Today a killed caller's reply stays queued.
-   - **Withdraw.** When a call is abandoned or interrupted before the server has read the request, the kernel takes the request back
-     from the server's queue, returns its handles, and reports a distinct status meaning "not delivered". Then `EINTR` is clean and
-     `SA_RESTART` can restart safely, which matters once SIG4 makes interrupted calls common. The table slots that a request's handles
-     left stay reserved until the call ends, so the handles can always go back; only calls that carry handles pay for this.
-   - **Not (c).** One-shot reply rights would change every server's reply path and the tuned hot path (IPF1, OD364). Stamped ids and
-     the check on write give callers the same behaviour.
-   - **What goes away.** The late-reply drain in `rt/src/net.rs`. The suite tests that read a late reply after a timeout need
-     rewriting.
-   - **Timing.** This changes `channel_call`'s contract, including the first 4 bytes of a request, so it lands before FZ1.
-2. **The server is told, when it replies.** A reply to a call that was abandoned returns a status to the server saying the caller is
-   gone (as QNX's `MsgReply` does), and the server undoes what it did. This comes from the same check as the drop in 1.
-   - **Why.** A scan of today's servers found none that holds a call open across a long wait (console input is a socket, `waitpid`
-     does not wait in a server call, netd's long waits are notices), but the scan was not exhaustive. More to the point, `F_SETLKW` and
-     `flock` do nothing today (T142). Real record locks make `F_SETLKW` a held call, and a lock granted to an abandoned call would be
-     held by nobody unless the server learns of it.
+     31, say). An id with that bit cannot be reused while its call is live, so a reply cannot reach the wrong caller.
+   - **Replies are marked.** A server sends a reply with a REPLY flag on `channel_write` or through `channel_reply_wait`. Most servers
+     reply through `rt::service`'s `send` and `send_handles`, so the change is mostly in one place.
+   - **A marked reply with a stamped id that no caller waits for is dropped** when it is written, handles closed. There is no record to
+     bound or fill.
+   - **A plain `channel_write` carrying a stamped id is refused** (INVALID_ARGS). A relay that passes a caller's id through would
+     otherwise have its forwarded request or reply dropped. With the refusal it fails loudly the first time it runs. Relays map ids,
+     as any proxy does; one that uses `channel_call` downstream gets a fresh stamp and puts the original id back on its reply.
+   - **Unmarked traffic is untouched.** Notices, and SIO2's pipelined `channel_write` plus `channel_read_txid`, use ids without the bit.
+   - **The audit.** Every caller that picks its own id, and every server that relays one, needs checking. A grep for "relay" and
+     "forward" names clockd, fsd, launcher, registryd, netd, memd and rngd; which of them actually pass ids through is not yet checked.
+   - **Not (c).** One-shot reply rights would change every server's reply path and the tuned hot path (IPF1, OD364). Stamped ids,
+     the reply mark and the check on write give callers the same behaviour.
+2. **Waiting calls belong to the thread, and a thread keeps up to four interrupted calls.**
+   - **After TIMED_OUT** the call is abandoned.
+   - **After INTERRUPTED** it stays registered and its reply is kept, so libc can run the handler and then resume waiting for the same
+     id without sending again. Other system calls, including IPC inside the handler (a `write()` to a file is allowed there), leave it
+     alone. It ends only by being resumed, explicitly abandoned, or the thread exiting.
+   - **A fifth interrupted call** abandons the oldest. A handler that leaves with `siglongjmp` therefore leaves at most four behind, and
+     running out means one old call is abandoned.
+   - **A caller that dies mid-call** leaves no stray reply: thread exit abandons its calls. This covers a process that dies while
+     another holds the end, as with sockets inherited across `fork`. Today a killed caller's reply stays queued.
+3. **Withdraw.** When a call is abandoned or interrupted before the server has read the request, the kernel takes the request back from
+   the server's queue, returns its handles, and reports a distinct status meaning "not delivered". Then `EINTR` is clean and
+   `SA_RESTART` can restart safely, which matters once SIG4 makes interrupted calls common. The table slots that a request's handles
+   left stay reserved until the call ends, so the handles can always go back; only calls that carry handles pay for this.
+4. **How a server learns that a caller has gone.**
+   - **A quick hint.** A reply to a call that was already abandoned returns a status to the server saying the caller is gone (as QNX's
+     `MsgReply` does). It misses the case where a reply arrives while the call is interrupted and is dropped later, and it cannot be
+     made complete without the kernel writing into a server's queue.
+   - **The guarantee: state a server grants comes back as a handle in the reply.** A record lock, for example, is a token whose peer
+     end the server keeps. If the reply is dropped at any point, its handles are closed, the server sees PEER_CLOSED on the token's
+     peer and undoes the grant. The same covers a caller's process dying after it took the state, which a lock server must handle
+     anyway (POSIX releases `fcntl` locks when the process exits or closes the file).
+   - **Why it matters.** A scan of today's servers found none that holds a call open across a long wait (console input is a socket,
+     `waitpid` does not wait in a server call, netd's long waits are notices); the scan was not exhaustive. But `F_SETLKW` and `flock`
+     do nothing today (T142). Real record locks make `F_SETLKW` a held call, so T142's design must follow this rule.
    - **Later, if a server needs it.** A QNX-style early "caller wants to unblock" notice can be added after the freeze.
-3. **Local clients stop resending.** Drop the halfway resend and OD376's margin. OD189's rule that a timeout means "outcome unknown"
+5. **Local clients stop resending.** Drop the halfway resend and OD376's margin. OD189's rule that a timeout means "outcome unknown"
    stays. POSIX retries (for example `connect` after `EINTR` giving `EALREADY` or `EISCONN`) come from the server's state, not a
    remembered id. Then check whether any local protocol still needs the server-side id table. The resend is part of OD189, so this
    needs owner-approved dated amendments to S4-SPEC, R-SPEC and SD-SPEC.
+6. **Costs and timing.** The late-reply drain in `rt/src/net.rs` goes away. The suite tests that read a late reply after a timeout need
+   rewriting. This changes `channel_call`'s contract (including the first 4 bytes of a request) and `channel_write`'s (the REPLY
+   flag, and the refusal), so it lands before FZ1.
