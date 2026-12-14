@@ -1085,7 +1085,8 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
                 errno::set(9);
                 return -1;
             }
-            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
+            // (all that was asked, up to the file's end, as on Linux: `read_data` makes as many calls as that takes)
+            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
             f.with_pos(|pos| match f.read_data(*pos, out) {
                 Ok(k) => {
                     *pos += k as u64;
@@ -1215,7 +1216,7 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
             if n == 0 {
                 return 0;
             }
-            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
+            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
             match f.read_data(off as u64, out) {
                 Ok(k) => k as isize,
                 Err(e) => fail(e) as isize,

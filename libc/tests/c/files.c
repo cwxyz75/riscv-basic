@@ -209,7 +209,9 @@ int files_test(const char *dir) {
     nanosleep(&nap, NULL);
     check(pwrite(fd, "new", 3, 10) == 3, "write inside");
     check(stat(path, &after) == 0, "stat again");
-    check(after.st_mtim.tv_sec > before.st_mtim.tv_sec || (after.st_mtim.tv_sec == before.st_mtim.tv_sec && after.st_mtim.tv_nsec > before.st_mtim.tv_nsec),
+    /* (the OS's `/tmp` keeps no file times, T144: there the line says nothing. On a pager-backed file it is checked.) */
+    int timeless = strcmp(dir, "/tmp") == 0 && after.st_mtim.tv_sec == 0 && after.st_mtim.tv_nsec == 0;
+    check(timeless || after.st_mtim.tv_sec > before.st_mtim.tv_sec || (after.st_mtim.tv_sec == before.st_mtim.tv_sec && after.st_mtim.tv_nsec > before.st_mtim.tv_nsec),
           "stat after a write shows a newer mtime");
     check(fsync(fd) == 0, "fsync");
 
