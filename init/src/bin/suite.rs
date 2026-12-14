@@ -13040,25 +13040,62 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     Ok(())
 }
 
-/// Commit 64 MiB and give it back, so that the frames next handed out held no code. The frame caches and the free lists are stacks, so the frames on
-/// top are those that the last teardowns freed, programs' code among them; under QEMU such a frame keeps its translated blocks until it is written,
-/// and the emulator takes microseconds to discard each (OD226, OD371): a 64-page slice of them is tens of milliseconds with interrupts off, which
-/// says nothing about how the kernel chunks its work (it failed this test now and then, on `main` too, OD371). The frames given back here go on top,
-/// written and with no code. (Code frames in another hart's cache stay there: a few dozen at most.)
+/// Commit and give back 16 MiB on every hart, so that the frames the run is handed next held no code. A frame that held code keeps its translated
+/// blocks under QEMU until it is written, and the emulator takes microseconds to discard each (OD226, OD371): a 64-page slice of such frames is tens
+/// of milliseconds with interrupts off, which says nothing about how the kernel chunks its work (it failed this test now and then, on `main` too).
+/// The frames a teardown freed last are in the harts' frame caches and in the small free blocks, which are handed out first. A thread takes from its
+/// own hart's cache, hence one a hart, all held until each is running. (Code frames merged into large free blocks may stay: 64 MiB is what met the
+/// ones seen, not a proof.)
 fn take_recycled_frames() -> Outcome {
-    const PAGES: u64 = 16_384;
-    let root = root_job()?;
-    let before = job_use(root, R::Pages)?.0;
-    let v = vmo(PAGES)?;
-    for first in (0..PAGES).step_by(64) {
-        ensure_eq!(
-            st(sys::vmo_commit(v, first * 4096, 64 * 4096)),
-            Some(S::Ok),
-            "commit at page {first}"
-        );
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    TAKERS_WAITING.store(harts as u32, Ordering::SeqCst);
+    TAKERS_FAILED.store(0, Ordering::SeqCst);
+    let me = me()?;
+    let mut takers = alloc::vec::Vec::new();
+    for _ in 0..harts {
+        let t = ok(
+            sys::thread_spawn(me, &spawn_rec(frame_taker)),
+            "a frame taker",
+        )?;
+        takers.push(t.a1 as u64);
     }
-    sys::handle_close(v);
-    usage_settles(root, R::Pages, before, 20_000)
+    for t in takers {
+        wait_signal(t, sig::TERMINATED, 60_000, "a frame taker ended")?;
+        sys::handle_close(t);
+    }
+    ensure_eq!(
+        TAKERS_FAILED.load(Ordering::SeqCst),
+        0,
+        "frame takers failed"
+    );
+    // (`job_use` waits for the drain of the VMOs closed: their frames are back and their charge gone before the caller reads the job)
+    job_use(root_job()?, R::Pages)?;
+    Ok(())
+}
+
+/// The takers of `take_recycled_frames` not yet running, and those whose calls were refused.
+static TAKERS_WAITING: AtomicU32 = AtomicU32::new(0);
+static TAKERS_FAILED: AtomicU32 = AtomicU32::new(0);
+
+/// One hart's share of `take_recycled_frames`: once every taker runs (so each on a hart of its own), 16 MiB committed and given back.
+extern "C" fn frame_taker(_: u64, _: u64) -> ! {
+    TAKERS_WAITING.fetch_sub(1, Ordering::SeqCst);
+    while TAKERS_WAITING.load(Ordering::SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+    const PAGES: u64 = 4096;
+    let v = sys::vmo_create(PAGES);
+    let mut refused = v.status != 0;
+    for first in (0..PAGES).step_by(64) {
+        refused |= sys::vmo_commit(v.a1 as u64, first * 4096, 64 * 4096).status != 0;
+    }
+    refused |= sys::handle_close(v.a1 as u64).status != 0;
+    if refused {
+        TAKERS_FAILED.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
 }
 
 /// One run of the sequence of `a_two_gib_vmo_committed_whole_stays_within_the_latency_bound`: whether a span over the bound was one a pause of the host
