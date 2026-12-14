@@ -84,11 +84,13 @@ const AUDIT_TURNS_MAX: u32 = 5_000;
 /// The auditor reached [`AUDIT_TURNS_MAX`] and stopped by itself.
 static AUDIT_GAVE_UP: AtomicBool = AtomicBool::new(false);
 
-/// Audit the books over and over, while the loader works. Between two audits it pauses for as long as the last one took (`MS / 10` at least): an audit
-/// preempts the loader (at one hart) or stops its hart, so on a slow enough machine a fixed pause is over before the loader is back on its hart, the
-/// loader runs no instruction at all and the boot hangs (a CI runner, 2026-12-13; `OS_ICOUNT=shift=4` shows it every time). The audit's time grows
-/// with the machine's slowness as the switch's does, so the pause stays longer than the switch.
-fn auditor(_: usize) {
+/// Audit the books over and over, while the loader works. `shares` is 1 where the auditor runs above the loader on its hart. There, a pause shorter than
+/// the switch back to the loader is over before the loader runs one instruction, and on a slow enough machine the boot hangs (a CI runner, 2026-12-13;
+/// `OS_ICOUNT=shift=4` at one hart shows it every time), so it pauses for as long as the last audit took (`MS / 10` at least): the audit's time grows with
+/// the machine's slowness as the switch's does (under shift 4, 1.2 ms an audit against 0.6 ms for the two switches; measured, not guaranteed, hence the
+/// cap). From another hart the pause is `MS / 10`: the loader runs while the auditor goes to sleep and wakes, and an audit's time there is mostly its wait
+/// for the loader's hart.
+fn auditor(shares: usize) {
     for _ in 0..AUDIT_TURNS_MAX {
         if AUDIT_STOP.load(Ordering::Acquire) {
             return;
@@ -102,7 +104,12 @@ fn auditor(_: usize) {
                 AUDITS_BROKEN.fetch_add(1, Ordering::Relaxed);
             }
         }
-        thread::sleep_ns(thread::now_ns().saturating_sub(began).max(MS / 10));
+        let took = thread::now_ns().saturating_sub(began);
+        thread::sleep_ns(if shares == 1 {
+            took.max(MS / 10)
+        } else {
+            MS / 10
+        });
     }
     AUDIT_GAVE_UP.store(true, Ordering::Release);
 }
@@ -115,7 +122,8 @@ fn audit_while_the_loader_builds() -> Outcome {
     let other = usize::from(crate::smp::started() > 1);
     #[cfg(feature = "fault-loader-irq-on")]
     AUDITING.store(true, Ordering::Release);
-    let auditor = thread::spawn_on("auditor", crate::MAIN_PRIO + 1, auditor, 0, other);
+    let shares = usize::from(other == 0);
+    let auditor = thread::spawn_on("auditor", crate::MAIN_PRIO + 1, auditor, shares, other);
     let ran = load_twenty_programs();
     AUDIT_STOP.store(true, Ordering::Release);
     thread::join(auditor);
