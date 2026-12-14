@@ -13,6 +13,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --pshared-write    write that transcript to `pts.pshared.expected` (once, with the sources fetched and the output read: it is what the shell test then requires)
     posix_tests.py --pshared-c        print the host's transcript of `libc/tests/c/pshared.c` (`ctest pshared`)
     posix_tests.py --malloc-c         print the host's transcript of `libc/tests/c/malloc.c` (`ctest malloc`)
+    posix_tests.py --fdthreads-c      print the host's transcript of `libc/tests/c/fdthreads.c` (`ctest fdthreads`)
     posix_tests.py --self-test
 """
 import os
@@ -201,6 +202,28 @@ def malloc_c_expected():
     return want
 
 
+def host_fdthreads_c_transcript():
+    """`libc/tests/c/fdthreads.c` built and run on the host: the transcript `ctest fdthreads` must print (LSC2)."""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "fdthreads_host")
+        cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "fdthreads.c"), "-lpthread"], capture_output=True, text=True)
+        if cc.returncode != 0:
+            raise SystemExit("could not build the host fdthreads program: " + cc.stderr[-600:])
+        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        if run.returncode != 0:
+            raise SystemExit(f"the host fdthreads program exited {run.returncode}: {run.stdout[-600:]}")
+        return run.stdout.splitlines()
+
+
+def fdthreads_c_expected():
+    """What `ctest fdthreads` must print: `fdthreads.expected`, which the host's run must still agree with."""
+    want = committed("fdthreads.expected")
+    live = host_fdthreads_c_transcript()
+    if live != want:
+        raise SystemExit("fdthreads.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    return want
+
+
 def pshared_expected():
     """The transcript `ctest pts pshared` must print, or None while there is none: it is the host's, written once by `--pshared-write` against the fetched suite (the cases are
     `pts.pshared.list`'s directories, minus `pts.pshared.skipped`). On a Linux host it is built live and must equal the committed `pts.pshared.expected`."""
@@ -255,6 +278,7 @@ def self_test():
         k, _, t = n.partition("/")
         assert k in ("mmap", "munmap", "fork", "pthread_atfork") and t, n
     malloc_c_expected()
+    fdthreads_c_expected()
     if linux():
         pshared_c_expected()
     if not fetched():
@@ -286,6 +310,8 @@ if __name__ == "__main__":
         self_test()
     elif "--malloc-c" in sys.argv:
         print("\n".join(host_malloc_c_transcript()))
+    elif "--fdthreads-c" in sys.argv:
+        print("\n".join(host_fdthreads_c_transcript()))
     elif "--pshared-c" in sys.argv:
         print("\n".join(host_pshared_c_transcript()))
     elif "--pshared" in sys.argv or "--pshared-write" in sys.argv:

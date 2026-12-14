@@ -16,4 +16,5 @@ libm = "0.2"
 sockshim = { path = "../sockshim" }
 pathres = { path = "../pathres" }
 mapcore = { path = "../mapcore" }
+fdtable = { path = "../fdtable" }
 pregex = { path = "../pregex" }

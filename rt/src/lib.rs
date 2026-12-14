@@ -1982,6 +1982,9 @@ pub struct ThreadBlock {
     /// The thread's cache of small blocks (`heap`).
     #[cfg(feature = "heap")]
     pub cache: core::cell::UnsafeCell<heap::ThreadCache>,
+    /// The thread's file message buffers (`fs`), kept from call to call (LSC2).
+    #[cfg(feature = "heap")]
+    pub(crate) buffers: core::cell::UnsafeCell<fs::BufferSlot>,
 }
 
 impl ThreadBlock {
@@ -1991,6 +1994,8 @@ impl ThreadBlock {
             start_arg,
             #[cfg(feature = "heap")]
             cache: core::cell::UnsafeCell::new(heap::ThreadCache::new()),
+            #[cfg(feature = "heap")]
+            buffers: core::cell::UnsafeCell::new(None),
         }
     }
 }

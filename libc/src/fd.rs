@@ -3,11 +3,24 @@
 //! program was started with: absolute paths against the `/` entry, relative ones against `.`; `..` is
 //! refused by the server (a directory handle is a sandbox boundary). fds 0-2 are the standard streams
 //! (sockets); a file fd is a connection to the file's server with an offset kept here.
+//!
+//! **The table and the descriptions (LSC2, OD373).** A descriptor is a reference to an open file description ([`Entry`]: a
+//! stream, a [`File`] or a socket), counted; `dup`, `vfork` and `fork` share it. **[`FDS`] is taken only to look an entry up,
+//! clone it, insert or remove it**: never across a system call that can block or a request to a server, and an entry is never
+//! dropped under it (the last drop closes handles and may talk to a server). A file's position is under the description's own
+//! lock, held across the server's answer (a `read` or `write` is atomic with respect to the offset); after a `fork` it is in a
+//! page the processes share, under a robust process-shared mutex there. `pread`, `pwrite`, `fstat` and the other calls that do
+//! not use the position take no lock: each is a request of its own, with its own transaction id ([`conn`]). The lock order is
+//! the table, or the description and then its shared slot; neither is taken while the other is held, but by `release_all`,
+//! which only tries.
 
 use crate::errno;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use fdtable::Table;
 use proto::file::{flags as pf, rights, status as ps};
 use rt::fs::Fs;
 use rt::sync::Mutex;
@@ -20,72 +33,176 @@ pub const O_EXCL: c_int = 0x80;
 pub const O_TRUNC: c_int = 0x200;
 pub const O_APPEND: c_int = 0x400;
 
-pub const MAX_FDS: usize = 256;
+/// The soft limit of RLIMIT_NOFILE a program starts with, and the hard one (OD373). The table itself has no size: it grows.
+const DEFAULT_SOFT: u32 = 1024;
+const HARD_LIMIT: u32 = 65536;
+static SOFT: AtomicU32 = AtomicU32::new(DEFAULT_SOFT);
+static HARD: AtomicU32 = AtomicU32::new(HARD_LIMIT);
 const CHUNK: usize = 16 * 1024;
 
-pub struct OpenFile {
-    fs: Fs,
-    /// The offset when it is this descriptor's own; once the table has been through a `fork` it is the slot of the shared description (`share_offset`,
-    /// S11-FORK) in `DESCRIPTIONS`, and `shared` says so.
-    shared: u32,
+/// RLIMIT_NOFILE: the soft and hard limits.
+pub fn limits() -> (u64, u64) {
+    (
+        u64::from(SOFT.load(Ordering::Relaxed)),
+        u64::from(HARD.load(Ordering::Relaxed)),
+    )
+}
+
+/// `setrlimit(RLIMIT_NOFILE)`: the soft limit moves below the hard one; the hard one only goes down. The errno of a refusal.
+pub fn set_limits(soft: u64, hard: u64) -> Result<(), c_int> {
+    if soft > hard {
+        return Err(22);
+    }
+    if hard > u64::from(HARD.load(Ordering::Relaxed)) {
+        return Err(1);
+    }
+    // (both at most `HARD_LIMIT` now)
+    SOFT.store(soft as u32, Ordering::Relaxed);
+    HARD.store(hard as u32, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The soft limit: one past the highest number a new descriptor may take.
+fn limit() -> usize {
+    SOFT.load(Ordering::Relaxed) as usize
+}
+
+fn table_errno(e: fdtable::Error) -> c_int {
+    match e {
+        fdtable::Error::Full => 24,      // EMFILE
+        fdtable::Error::OutOfRange => 9, // EBADF
+        fdtable::Error::Busy => 16,      // EBUSY
+        fdtable::Error::NoMemory => 12,  // ENOMEM
+    }
+}
+
+/// A standard stream or a pipe's end: the handle of a socket, closed with the last descriptor if `owned` (a `pipe` end; the
+/// startup message's own streams are not).
+pub struct Stream {
+    h: u64,
+    owned: bool,
+    tty: bool,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if self.owned {
+            rt::sys::handle_close(self.h);
+        }
+    }
+}
+
+/// An open file: a connection to its server, and what `open` said.
+pub struct File {
+    ch: u64,
     /// The absolute components of the path this was opened by: `openat` resolves relative to it, `..` included (a descriptor
     /// with no path cannot be the base of a path that climbs).
     path: Option<pathres::Comps>,
-    off: u64,
-    append: bool,
     readable: bool,
     writable: bool,
+    append: AtomicBool,
+    pos: Mutex<Pos>,
+}
+
+/// Where a description's offset is.
+struct Pos {
+    /// The offset, while it is this process's own.
+    off: u64,
+    /// Once the description has been through a `fork`: the slot of the shared description that holds the offset (S11-FORK);
+    /// [`OWN`] before.
+    shared: u32,
 }
 
 /// Not a slot of the shared descriptions.
 const OWN: u32 = u32::MAX;
 
-impl OpenFile {
-    /// The offset, from the shared description if there is one.
-    fn pos(&self) -> u64 {
-        match descriptions().filter(|_| self.shared != OWN) {
-            Some(d) => d.slot(self.shared).off.load(Ordering::SeqCst),
-            None => self.off,
+impl File {
+    fn new(
+        ch: u64,
+        path: Option<pathres::Comps>,
+        off: u64,
+        append: bool,
+        readable: bool,
+        writable: bool,
+    ) -> File {
+        File {
+            ch,
+            path,
+            readable,
+            writable,
+            append: AtomicBool::new(append),
+            pos: Mutex::new(Pos { off, shared: OWN }),
         }
     }
 
-    fn set_pos(&mut self, v: u64) {
-        match descriptions().filter(|_| self.shared != OWN) {
-            Some(d) => d.slot(self.shared).off.store(v, Ordering::SeqCst),
-            None => self.off = v,
-        }
+    /// The rights this description was opened with.
+    fn rights(&self) -> u32 {
+        (if self.readable { rights::READ } else { 0 })
+            | (if self.writable { rights::WRITE } else { 0 })
     }
 
-    /// This descriptor goes: its hold on the shared description is given up (the slot is free at the last), then its connection closes.
-    fn release(self) {
-        if self.shared != OWN {
-            if let Some(d) = descriptions() {
-                d.release(self.shared);
-            }
+    /// Run `f` on the offset, atomically with respect to every other use of it: by this process's threads, and by the
+    /// processes that share the description.
+    fn with_pos<R>(&self, f: impl FnOnce(&mut u64) -> R) -> R {
+        let mut p = self.pos.lock();
+        if p.shared == OWN {
+            return f(&mut p.off);
         }
-        self.fs.close();
+        let slot = shared_slot(p.shared);
+        slot.lock();
+        let mut off = slot.off.load(Ordering::SeqCst);
+        let r = f(&mut off);
+        slot.off.store(off, Ordering::SeqCst);
+        slot.unlock();
+        r
     }
 }
 
+impl Drop for File {
+    /// The description goes: its hold on the shared description is given up (the slot is free at the last), then its connection closes.
+    fn drop(&mut self) {
+        let shared = self.pos.lock().shared;
+        if shared != OWN {
+            shared_slot(shared).refs.fetch_sub(1, Ordering::SeqCst);
+        }
+        rt::sys::handle_close(self.ch);
+    }
+}
+
+/// An open file description, as a descriptor holds it: a clone shares it.
+#[derive(Clone)]
 enum Entry {
-    /// A stream: the handle of a socket, and whether this table owns it (a `pipe` end or a `dup`: closed with the descriptor;
-    /// the startup message's own streams are not).
-    Stream(u64, bool, bool),
-    File(OpenFile),
-    /// A socket (S9 step 6): shared, so a blocking call does not hold the descriptor table.
+    Stream(Arc<Stream>),
+    File(Arc<File>),
+    /// A socket (S9 step 6).
     Socket(crate::socket::SockRef),
 }
 
-struct Table {
-    fds: [Option<Entry>; MAX_FDS],
+static FDS: Mutex<Table<Entry>> = Mutex::new(Table::new());
+
+/// The description behind `fd`, held for as long as the caller keeps it.
+fn lookup(fd: c_int) -> Option<Entry> {
+    FDS.lock().get(usize::try_from(fd).ok()?).cloned()
 }
 
-static FDS: Mutex<Table> = Mutex::new(Table {
-    fds: [const { None }; MAX_FDS],
-});
+/// The open file behind `fd`.
+fn file(fd: c_int) -> Option<Arc<File>> {
+    match lookup(fd) {
+        Some(Entry::File(f)) => Some(f),
+        _ => None,
+    }
+}
 
-/// The process's namespace table (`pathres`): absolute prefixes to handles (the startup message owns them), and the cwd as a
-/// path string plus its handle (USER-VIEW-SPEC section 5).
+fn stream(h: u64, owned: bool, tty: bool) -> Entry {
+    Entry::Stream(Arc::new(Stream { h, owned, tty }))
+}
+
+/// Put `e` at `fd`, whatever the limit (start-up).
+fn install_at(fd: usize, e: Entry) {
+    let old = FDS.lock().replace(fd, usize::MAX, e);
+    drop(old);
+}
+
 static TABLE: Mutex<pathres::Table> = Mutex::new(pathres::Table {
     mounts: Vec::new(),
     cwd: None,
@@ -104,91 +221,85 @@ const LOOP: i32 = -999;
 
 /// Install the three standard streams (handles 0 = absent).
 pub fn init_std(stdin: u64, stdout: u64, stderr: u64, tty_in: bool, tty_out: bool) {
-    let mut t = FDS.lock();
     for (i, h) in [stdin, stdout, stderr].into_iter().enumerate() {
         if h != 0 {
             // (the terminal: input on descriptor 0 when the shell said `STDIN=tty`, output on 1 and 2 for `STDOUT=tty`; the flag goes with
             // a duplicate)
             let tty = if i == 0 { tty_in } else { tty_out };
-            t.fds[i] = Some(Entry::Stream(h, false, tty));
+            install_at(i, stream(h, false, tty));
         }
     }
 }
 
 /// The handle of a standard stream (descriptors 0-2 and what `dup` made of them), if `fd` is one.
 pub fn stream_handle(fd: c_int) -> Option<u64> {
-    match FDS.lock().fds.get(usize::try_from(fd).ok()?)?.as_ref()? {
-        Entry::Stream(h, _, _) => Some(*h),
+    match lookup(fd)? {
+        Entry::Stream(s) => Some(s.h),
         _ => None,
     }
 }
 
-/// Put a socket in the lowest free descriptor slot (3 and up).
+/// Put a socket in the lowest free descriptor.
 pub fn install_socket(s: crate::socket::SockRef) -> Option<c_int> {
-    let mut t = FDS.lock();
-    let slot = (0..MAX_FDS).find(|&i| t.fds[i].is_none())?;
-    t.fds[slot] = Some(Entry::Socket(s));
-    Some(slot as c_int)
+    // (the guard is gone before a refused entry is dropped: the drop talks to the stack)
+    let r = FDS.lock().insert(0, limit(), Entry::Socket(s));
+    r.ok().map(|fd| fd as c_int)
 }
 
-/// `dup` for a standard stream: the lowest free descriptor (3 and up) becomes a duplicate.
-pub fn dup_lowest(from: c_int) -> c_int {
-    let slot = {
-        let t = FDS.lock();
-        (0..MAX_FDS).find(|&i| t.fds[i].is_none())
+/// `dup` and `F_DUPFD`: the lowest free descriptor from `min` shares `fd`'s description.
+pub fn dup_from(fd: c_int, min: usize) -> c_int {
+    let mut t = FDS.lock();
+    let Some(e) = usize::try_from(fd).ok().and_then(|i| t.get(i)).cloned() else {
+        drop(t);
+        errno::set(9);
+        return -1;
     };
-    match slot {
-        Some(s) => dup_stream(from, s as c_int),
-        None => {
-            errno::set(24);
+    let r = t.insert(min, limit(), e);
+    drop(t);
+    match r {
+        Ok(n) => n as c_int,
+        Err((why, e)) => {
+            drop(e);
+            errno::set(table_errno(why));
             -1
         }
     }
 }
 
-/// `dup2` for a standard stream: `to` becomes a duplicate of the stream's handle (what was there is closed). `ENOSYS` for any
-/// other kind of descriptor, `EBADF` for one that is not open.
-pub fn dup_stream(from: c_int, to: c_int) -> c_int {
-    if to < 0 || to as usize >= MAX_FDS {
+/// `dup2`: `to` shares `from`'s description (what was there is closed).
+pub fn dup_to(from: c_int, to: c_int) -> c_int {
+    let mut t = FDS.lock();
+    let Some(e) = usize::try_from(from).ok().and_then(|i| t.get(i)).cloned() else {
+        drop(t);
         errno::set(9);
         return -1;
-    }
-    let mut t = FDS.lock();
-    if matches!(
-        t.fds.get(from as usize).and_then(Option::as_ref),
-        Some(Entry::File(_))
-    ) {
-        drop(t);
-        return dup_file(from, to);
-    }
-    let (h, tty) = match t.fds.get(from as usize).and_then(Option::as_ref) {
-        Some(Entry::Stream(h, _, tty)) => (*h, *tty),
-        Some(_) => {
-            errno::set(38);
-            return -1;
-        }
-        None => {
-            errno::set(9);
-            return -1;
-        }
     };
-    let d = rt::sys::handle_duplicate(h, rt::abi::rights::Rights::SAME.0);
-    if d.status != 0 {
-        errno::set(24);
-        return -1;
+    if from == to {
+        drop(t);
+        return to;
     }
-    if let Some(Entry::Stream(old, true, _)) = t.fds[to as usize].take() {
-        rt::sys::handle_close(old);
+    let r = match usize::try_from(to) {
+        Ok(to) => t.replace(to, limit(), e),
+        Err(_) => Err((fdtable::Error::OutOfRange, e)),
+    };
+    drop(t);
+    match r {
+        Ok(old) => {
+            drop(old);
+            to
+        }
+        Err((why, e)) => {
+            drop(e);
+            errno::set(table_errno(why));
+            -1
+        }
     }
-    t.fds[to as usize] = Some(Entry::Stream(d.a1 as u64, true, tty));
-    to
 }
 
 /// The socket behind `fd`: `Ok(None)` for a descriptor that is not a socket, `Err(())` for one that is not open.
 pub fn socket_of(fd: c_int) -> Result<Option<crate::socket::SockRef>, ()> {
-    let t = FDS.lock();
-    match t.fds.get(fd as usize).and_then(Option::as_ref) {
-        Some(Entry::Socket(s)) => Ok(Some(s.clone())),
+    match lookup(fd) {
+        Some(Entry::Socket(s)) => Ok(Some(s)),
         Some(_) => Ok(None),
         None => Err(()),
     }
@@ -224,119 +335,164 @@ fn fail(status: i32) -> c_int {
 
 // ---- open file descriptions shared by a `fork` (S11-FORK) ----
 
-/// Slots of the shared descriptions.
-const SLOTS: usize = 256;
+/// Slots in one chunk of shared descriptions, and chunks (together: as many as the hard limit on descriptors).
+const PER_CHUNK: usize = 256;
+const CHUNKS: usize = HARD_LIMIT as usize / PER_CHUNK;
 
-/// One open file description's state that a `fork` parent and child share: its offset, and how many descriptors (in any process) hold it (0: the
-/// slot is free).
+/// One open file description's state that a `fork` parent and child share: its offset and the lock that makes a use of it
+/// atomic, and how many processes hold it (0: the slot is free).
 #[repr(C)]
 struct Slot {
     refs: AtomicU32,
     _pad: u32,
     off: AtomicU64,
+    /// A robust process-shared mutex: a process that dies holding it does not strand the others.
+    lock: UnsafeCell<crate::thread::Mutex_>,
 }
 
-/// The page of slots (an anonymous mapping that `fork` maps into the child shared, not copied), or 0 before the first `fork`.
-static DESC_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+// SAFETY: `lock` is reached only through the `pthread_mutex_*` calls, which are made for concurrent use; the rest is atomic.
+unsafe impl Sync for Slot {}
 
-struct Descs(*mut Slot);
+const CHUNK_BYTES: usize = (PER_CHUNK * core::mem::size_of::<Slot>()).next_multiple_of(4096);
 
-impl Descs {
-    fn slot(&self, i: u32) -> &Slot {
-        // SAFETY: `i` is a slot `alloc` returned, below `SLOTS`, in a page this process has mapped for good (it is never unmapped).
-        unsafe { &*self.0.add(i as usize) }
-    }
+/// The chunks of slots: anonymous mappings that `fork` maps into the child shared, not copied; 0 for one not made. A child has
+/// every chunk its parent had, and what either makes later is its own (and its children's).
+static DESC: [AtomicUsize; CHUNKS] = [const { AtomicUsize::new(0) }; CHUNKS];
 
-    fn alloc(&self, off: u64) -> Option<u32> {
-        (0..SLOTS as u32).find(|&i| {
-            let s = self.slot(i);
-            if s.refs
-                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                s.off.store(off, Ordering::SeqCst);
-                true
-            } else {
-                false
+impl Slot {
+    fn lock(&self) {
+        // SAFETY: the mutex was made by `claim_slot` before the slot's index was stored anywhere.
+        unsafe {
+            if crate::thread::pthread_mutex_lock(self.lock.get()) == 130 {
+                // (EOWNERDEAD: a process was killed inside a call; the offset is one word, so there is nothing to repair)
+                crate::thread::pthread_mutex_consistent(self.lock.get());
             }
-        })
+        }
     }
 
-    fn release(&self, i: u32) {
-        self.slot(i).refs.fetch_sub(1, Ordering::SeqCst);
+    fn unlock(&self) {
+        // SAFETY: as in `lock`; the caller holds it.
+        unsafe {
+            crate::thread::pthread_mutex_unlock(self.lock.get());
+        }
     }
 }
 
-fn descriptions() -> Option<Descs> {
-    match DESC_BASE.load(Ordering::Acquire) {
+fn chunk(c: usize) -> Option<&'static [Slot]> {
+    match DESC[c].load(Ordering::Acquire) {
         0 => None,
-        b => Some(Descs(b as *mut Slot)),
+        // SAFETY: a chunk is a mapping of `CHUNK_BYTES` zeroed bytes (a valid `Slot` array) that is never unmapped.
+        b => Some(unsafe { core::slice::from_raw_parts(b as *const Slot, PER_CHUNK) }),
     }
 }
 
-/// The address of the page of shared descriptions (0 before the first `fork`): `fork` maps it into the child as the same memory.
-pub fn descriptions_base() -> usize {
-    DESC_BASE.load(Ordering::Acquire)
+fn shared_slot(i: u32) -> &'static Slot {
+    let i = i as usize;
+    let chunk = chunk(i / PER_CHUNK).expect("a slot is in a chunk that was made");
+    &chunk[i % PER_CHUNK]
 }
 
-/// Before a `fork` takes its snapshot: every open file's offset moves into a shared description (the page is made at the first), and the child's hold
+/// Chunk `c`, made if it is not there.
+fn make_chunk(c: usize) -> Option<&'static [Slot]> {
+    if let Some(s) = chunk(c) {
+        return Some(s);
+    }
+    let me = crate::compat::my_process()?;
+    let v = rt::sys::vmo_create((CHUNK_BYTES / 4096) as u64);
+    if v.status != 0 {
+        return None;
+    }
+    let m = rt::sys::process_map_anywhere(me, v.a1 as u64, 0, CHUNK_BYTES as u64, 3);
+    rt::sys::handle_close(v.a1 as u64);
+    if m.status != 0 {
+        return None;
+    }
+    DESC[c].store(m.a1, Ordering::Release);
+    chunk(c)
+}
+
+/// A free slot, taken (one hold: the caller's), its offset `off` and its lock new.
+fn claim_slot(off: u64) -> Option<u32> {
+    let i = fdtable::claim(CHUNKS, PER_CHUNK, make_chunk, |s: &Slot| {
+        s.refs
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    })? as u32;
+    let s = shared_slot(i);
+    s.off.store(off, Ordering::SeqCst);
+    // SAFETY: the slot was free and is ours; nobody else knows its index before the `fork` this is for. The attribute is a
+    // local made by its own calls.
+    unsafe {
+        let mut a = core::mem::MaybeUninit::<crate::thread::MutexAttr>::uninit();
+        crate::thread::pthread_mutexattr_init(a.as_mut_ptr());
+        crate::thread::pthread_mutexattr_setpshared(a.as_mut_ptr(), 1);
+        crate::thread::pthread_mutexattr_setrobust(a.as_mut_ptr(), 1);
+        crate::thread::pthread_mutex_init(s.lock.get(), a.as_ptr());
+    }
+    Some(i)
+}
+
+/// Is the mapping at `base` a chunk of shared descriptions? (`fork` maps those into the child as the same memory.)
+pub fn is_descriptions(base: u64) -> bool {
+    base != 0
+        && DESC
+            .iter()
+            .any(|c| c.load(Ordering::Acquire) as u64 == base)
+}
+
+/// Every open file description, each once however many descriptors share it.
+fn files() -> Vec<Arc<File>> {
+    let mut all: Vec<Arc<File>> = FDS
+        .lock()
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Entry::File(f) => Some(f.clone()),
+            _ => None,
+        })
+        .collect();
+    all.sort_unstable_by_key(|f| Arc::as_ptr(f) as usize);
+    all.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    all
+}
+
+/// Before a `fork` takes its snapshot: every open file's offset moves into a shared description (chunks are made as needed), and the child's hold
 /// on each is counted. `Err(errno)` with nothing the child needs undone; `fork_abort` takes the counts back if the child is not made after this.
 pub fn fork_prepare() -> Result<(), c_int> {
-    if DESC_BASE.load(Ordering::Acquire) == 0 {
-        let me = crate::compat::my_process().ok_or(12)?;
-        let v = rt::sys::vmo_create(1);
-        if v.status != 0 {
-            return Err(12);
-        }
-        let m = rt::sys::process_map_anywhere(me, v.a1 as u64, 0, 4096, 3);
-        rt::sys::handle_close(v.a1 as u64);
-        if m.status != 0 {
-            return Err(12);
-        }
-        DESC_BASE.store(m.a1, Ordering::Release);
-    }
-    let d = descriptions().ok_or(12)?;
-    let mut t = FDS.lock();
-    for e in t.fds.iter_mut().flatten() {
-        if let Entry::File(f) = e {
-            if f.shared == OWN {
-                let Some(i) = d.alloc(f.off) else {
-                    return Err(12);
-                };
-                f.shared = i;
-            }
+    let files = files();
+    for f in &files {
+        let mut p = f.pos.lock();
+        if p.shared == OWN {
+            p.shared = claim_slot(p.off).ok_or(12)?;
         }
     }
-    for e in t.fds.iter().flatten() {
-        if let Entry::File(f) = e {
-            d.slot(f.shared).refs.fetch_add(1, Ordering::SeqCst);
-        }
+    for f in &files {
+        shared_slot(f.pos.lock().shared)
+            .refs
+            .fetch_add(1, Ordering::SeqCst);
     }
     Ok(())
 }
 
 /// The child was not made: the counts `fork_prepare` took for it go back.
 pub fn fork_abort() {
-    let (Some(d), t) = (descriptions(), FDS.lock()) else {
-        return;
-    };
-    for e in t.fds.iter().flatten() {
-        if let Entry::File(f) = e {
-            d.release(f.shared);
+    for f in files() {
+        let shared = f.pos.lock().shared;
+        if shared != OWN {
+            shared_slot(shared).refs.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
 
-/// The process ends: its hold on every shared description is given up (the slots are free at the last holder; a process that is killed leaks its
-/// holds, which costs a slot of 256 and nothing else).
+/// The process ends: its hold on every shared description is given up (the slots are free at the last holder; a process that is killed, or
+/// that ends while another of its threads is inside a call on the description, leaks its holds, which costs a slot and nothing else).
 pub fn release_all() {
-    let Some(d) = descriptions() else {
-        return;
-    };
-    for e in FDS.lock().fds.iter().flatten() {
-        if let Entry::File(f) = e {
-            if f.shared != OWN {
-                d.release(f.shared);
+    for f in files() {
+        if let Some(mut p) = f.pos.try_lock() {
+            if p.shared != OWN {
+                let slot = shared_slot(p.shared);
+                p.off = slot.off.load(Ordering::SeqCst);
+                p.shared = OWN;
+                slot.refs.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -345,21 +501,29 @@ pub fn release_all() {
 /// In a `fork` child: sockets are not inherited (their state is a connection to the stack with buffers of this process's own); the descriptors go and
 /// the child's handles to them are closed (dropping an endpoint only closes the closing process's handles, so the parent's connections go on).
 pub fn forget_sockets() {
-    for e in FDS.lock().fds.iter_mut() {
-        if matches!(e, Some(Entry::Socket(_))) {
-            drop(e.take());
+    let mut gone = Vec::new();
+    {
+        let mut t = FDS.lock();
+        let sockets: Vec<usize> = t
+            .iter()
+            .filter_map(|(i, e)| matches!(e, Entry::Socket(_)).then_some(i))
+            .collect();
+        for i in sockets {
+            gone.extend(t.take(i));
         }
     }
+    for e in &gone {
+        if let Entry::Socket(s) = e {
+            // (not an abort: that would tell the stack, over the parent's connection)
+            s.forget();
+        }
+    }
+    drop(gone);
 }
 
 /// In the child: its requests on every connection it shares with its parent are numbered from a range of its own (`prefix`).
 pub fn fork_child(prefix: u32) {
     TXIDS.store((prefix << 16) | 1, Ordering::Relaxed);
-    for e in FDS.lock().fds.iter_mut().flatten() {
-        if let Entry::File(f) = e {
-            f.fs.rebase_txid(prefix);
-        }
-    }
 }
 
 /// A txid range per view of a shared directory connection (see `Fs::new_at`).
@@ -367,6 +531,15 @@ static TXIDS: AtomicU32 = AtomicU32::new(1);
 
 pub(crate) fn dir_view(h: u64) -> Fs {
     Fs::new_at(h, TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed))
+}
+
+/// Ids of a file connection one call may use (a `fchown` sends two requests; a resend keeps its id).
+const FILE_IDS: u32 = 16;
+
+/// A view of a file's connection for one call: its requests have ids no other call in flight has, so that threads use one
+/// description at once, each getting its own replies (`channel_call`), with no lock.
+fn conn(ch: u64) -> Fs {
+    Fs::new_at(ch, TXIDS.fetch_add(FILE_IDS, Ordering::Relaxed))
 }
 
 fn stop_of(s: rt::fs::Stopped) -> pathres::Stop {
@@ -432,10 +605,14 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
         f |= pf::DIRECTORY;
         r |= rights::ENUMERATE;
     }
-    let mut t = FDS.lock();
-    let Some(slot) = (0..MAX_FDS).find(|&i| t.fds[i].is_none()) else {
-        errno::set(24); // EMFILE
-        return -1;
+    // The number first, so that a full table refuses with nothing made or truncated; the server is asked with no lock held.
+    let reserved = FDS.lock().reserve(limit());
+    let slot = match reserved {
+        Ok(s) => s,
+        Err(e) => {
+            errno::set(table_errno(e));
+            return -1;
+        }
     };
     match open_path(path, f, r) {
         Ok((mut fs, abs)) => {
@@ -445,18 +622,21 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
             } else {
                 0
             };
-            t.fds[slot] = Some(Entry::File(OpenFile {
-                fs,
-                path: Some(abs),
+            let file = File::new(
+                fs.ch,
+                Some(abs),
                 off,
-                shared: OWN,
-                append: flags & O_APPEND != 0,
-                readable: access != O_WRONLY,
-                writable: access != O_RDONLY,
-            }));
+                flags & O_APPEND != 0,
+                access != O_WRONLY,
+                access != O_RDONLY,
+            );
+            FDS.lock().fill(slot, Entry::File(Arc::new(file)));
             slot as c_int
         }
-        Err(e) => fail(e),
+        Err(e) => {
+            FDS.lock().cancel(slot);
+            fail(e)
+        }
     }
 }
 
@@ -468,13 +648,10 @@ pub unsafe fn resolve_at(dirfd: c_int, path: *const c_char) -> Result<alloc::vec
     if p.first() == Some(&b'/') || dirfd == AT_FDCWD {
         out.extend_from_slice(p);
     } else {
-        let base = {
-            let t = FDS.lock();
-            match t.fds.get(dirfd as usize).and_then(Option::as_ref) {
-                Some(Entry::File(f)) => f.path.clone(),
-                _ => return Err(9), // EBADF
-            }
+        let Some(f) = file(dirfd) else {
+            return Err(9); // EBADF
         };
+        let base = f.path.clone();
         let Some(base) = base else {
             return Err(13); // EACCES: no path to resolve from
         };
@@ -497,16 +674,11 @@ pub unsafe extern "C" fn openat(
     if p.first() == Some(&b'/') || dirfd == AT_FDCWD {
         return open_bytes(p, flags);
     }
-    let base = {
-        let t = FDS.lock();
-        match t.fds.get(dirfd as usize).and_then(Option::as_ref) {
-            Some(Entry::File(f)) => f.path.clone(),
-            _ => {
-                errno::set(9); // EBADF
-                return -1;
-            }
-        }
+    let Some(f) = file(dirfd) else {
+        errno::set(9); // EBADF
+        return -1;
     };
+    let base = f.path.clone();
     let Some(base) = base else {
         errno::set(13); // EACCES: no path to resolve from
         return -1;
@@ -568,21 +740,12 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn close(fd: c_int) -> c_int {
-    let mut t = FDS.lock();
-    match t.fds.get_mut(fd as usize).and_then(Option::take) {
-        Some(Entry::File(f)) => {
-            f.release();
-            0
-        }
-        Some(Entry::Stream(h, owned, _)) => {
-            if owned {
-                rt::sys::handle_close(h); // (a pipe end, or a duplicate; the startup message's own streams stay open)
-            }
-            0
-        }
-        Some(Entry::Socket(s)) => {
-            drop(t);
-            crate::socket::sock_close(s);
+    let e = usize::try_from(fd).ok().and_then(|i| FDS.lock().take(i));
+    match e {
+        // (dropped with no lock held: the last descriptor of a description closes it; a call another thread is inside holds it
+        // until that call ends)
+        Some(e) => {
+            drop(e);
             0
         }
         None => {
@@ -592,10 +755,36 @@ pub extern "C" fn close(fd: c_int) -> c_int {
     }
 }
 
+/// A test's probe, called from inside `read` of a file, after the server's answer and while the call still holds what it holds
+/// (LSC2: `ctest fdthreads` waits there for another thread's operations; null: no probe).
+static READ_PROBE: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+#[no_mangle]
+pub extern "C" fn __os_fd_read_probe(f: Option<extern "C" fn()>) {
+    READ_PROBE.store(
+        f.map_or(core::ptr::null_mut(), |f| f as *mut ()),
+        Ordering::SeqCst,
+    );
+}
+
+fn read_probe() {
+    let p = READ_PROBE.load(Ordering::Relaxed);
+    if !p.is_null() {
+        // SAFETY: only `__os_fd_read_probe` stores here, and only a `extern "C" fn()`.
+        unsafe { core::mem::transmute::<*mut (), extern "C" fn()>(p)() }
+    }
+}
+
+/// How often this process has taken the allocator's central lock (a test reads it).
+#[no_mangle]
+pub extern "C" fn __os_heap_central_takes() -> core::ffi::c_ulong {
+    rt::heap::HEAP.central_takes() as core::ffi::c_ulong
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
-    let mut t = FDS.lock();
-    let Some(entry) = t.fds.get_mut(fd as usize).and_then(Option::as_mut) else {
+    let Some(entry) = lookup(fd) else {
         errno::set(9);
         return -1;
     };
@@ -603,14 +792,14 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
         return 0;
     }
     match entry {
-        Entry::Stream(h, _, _) => {
-            let h = *h;
-            drop(t); // a blocking read must not hold the table
+        Entry::Stream(s) => {
+            let h = s.h;
+            // A blocking stream read holds the handle, not the description: a signal's handler may `longjmp` out of it, which
+            // would leave a held description open for good (a pipe whose end never closes).
+            drop(s);
             read_stream(fd, h, buf as *mut u8, n)
         }
         Entry::Socket(s) => {
-            let s = s.clone();
-            drop(t); // a blocking read must not hold the table
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
             crate::socket::sock_recv(&s, out, false, None)
         }
@@ -619,17 +808,33 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
                 errno::set(9);
                 return -1;
             }
-            match f.fs.read(f.pos(), n.min(CHUNK)) {
-                Ok(data) => {
-                    let k = data.len().min(n);
-                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, k);
-                    f.set_pos(f.pos() + k as u64);
+            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
+            f.with_pos(|pos| match conn(f.ch).read_into(*pos, out) {
+                Ok(k) => {
+                    *pos += k as u64;
+                    read_probe();
                     k as isize
                 }
                 Err(e) => fail(e) as isize,
-            }
+            })
         }
     }
+}
+
+/// Write `data` at `off`, in pieces: how much was written (`Err` only if nothing was).
+fn write_at(ch: u64, off: u64, data: &[u8]) -> Result<usize, i32> {
+    let mut done = 0;
+    while done < data.len() {
+        let end = (done + CHUNK).min(data.len());
+        match conn(ch).write(off + done as u64, &data[done..end]) {
+            Ok(0) => break,
+            // (never more than was sent: a server's count is not trusted)
+            Ok(k) => done += k.min(end - done),
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
 }
 
 #[no_mangle]
@@ -639,15 +844,14 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
     } else {
         core::slice::from_raw_parts(buf as *const u8, n)
     };
-    let mut t = FDS.lock();
-    let Some(entry) = t.fds.get_mut(fd as usize).and_then(Option::as_mut) else {
+    let Some(entry) = lookup(fd) else {
         errno::set(9);
         return -1;
     };
     match entry {
-        Entry::Stream(h, _, _) => {
-            let h = *h;
-            drop(t);
+        Entry::Stream(s) => {
+            let h = s.h;
+            drop(s); // (as in `read`)
             match crate::sig::stream_write(h, data) {
                 Ok(w) => w as isize,
                 Err(e) => {
@@ -656,40 +860,27 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 }
             }
         }
-        Entry::Socket(s) => {
-            let s = s.clone();
-            drop(t);
-            crate::socket::send_signalling(&s, data, false, None, false)
-        }
+        Entry::Socket(s) => crate::socket::send_signalling(&s, data, false, None, false),
         Entry::File(f) => {
             if !f.writable {
                 errno::set(9);
                 return -1;
             }
-            if f.append {
-                match f.fs.size() {
-                    Ok(s) => f.set_pos(s),
-                    Err(e) => return fail(e) as isize,
+            f.with_pos(|pos| {
+                if f.append.load(Ordering::Relaxed) {
+                    match conn(f.ch).size() {
+                        Ok(s) => *pos = s,
+                        Err(e) => return fail(e) as isize,
+                    }
                 }
-            }
-            let mut done = 0;
-            while done < data.len() {
-                let end = (done + CHUNK).min(data.len());
-                match f.fs.write(f.pos(), &data[done..end]) {
-                    Ok(0) => break,
+                match write_at(f.ch, *pos, data) {
                     Ok(k) => {
-                        f.set_pos(f.pos() + k as u64);
-                        done += k;
+                        *pos += k as u64;
+                        k as isize
                     }
-                    Err(e) => {
-                        if done > 0 {
-                            break;
-                        }
-                        return fail(e) as isize;
-                    }
+                    Err(e) => fail(e) as isize,
                 }
-            }
-            done as isize
+            })
         }
     }
 }
@@ -701,12 +892,7 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
         errno::set(22);
         return -1;
     }
-    let mut t = FDS.lock();
-    match usize::try_from(fd)
-        .ok()
-        .and_then(|i| t.fds.get_mut(i))
-        .and_then(Option::as_mut)
-    {
+    match lookup(fd) {
         Some(Entry::File(f)) => {
             if !f.readable {
                 errno::set(9);
@@ -715,13 +901,9 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
             if n == 0 {
                 return 0;
             }
-            match f.fs.read(off as u64, n.min(CHUNK)) {
-                Ok(data) => {
-                    // (never more than was asked: a server's reply is not trusted to fit the caller's buffer)
-                    let k = data.len().min(n);
-                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, k);
-                    k as isize
-                }
+            let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
+            match conn(f.ch).read_into(off as u64, out) {
+                Ok(k) => k as isize,
                 Err(e) => fail(e) as isize,
             }
         }
@@ -748,32 +930,16 @@ pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, off: c_
     } else {
         core::slice::from_raw_parts(buf as *const u8, n)
     };
-    let mut t = FDS.lock();
-    match usize::try_from(fd)
-        .ok()
-        .and_then(|i| t.fds.get_mut(i))
-        .and_then(Option::as_mut)
-    {
+    match lookup(fd) {
         Some(Entry::File(f)) => {
             if !f.writable {
                 errno::set(9);
                 return -1;
             }
-            let mut done = 0;
-            while done < data.len() {
-                let end = (done + CHUNK).min(data.len());
-                match f.fs.write(off as u64 + done as u64, &data[done..end]) {
-                    Ok(0) => break,
-                    Ok(k) => done += k,
-                    Err(e) => {
-                        if done > 0 {
-                            break;
-                        }
-                        return fail(e) as isize;
-                    }
-                }
+            match write_at(f.ch, off as u64, data) {
+                Ok(k) => k as isize,
+                Err(e) => fail(e) as isize,
             }
-            done as isize
         }
         Some(_) => {
             errno::set(29); // ESPIPE
@@ -792,40 +958,40 @@ pub const SEEK_END: c_int = 2;
 
 #[no_mangle]
 pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
-    let mut t = FDS.lock();
-    let Some(Entry::File(f)) = t.fds.get_mut(fd as usize).and_then(Option::as_mut) else {
+    let Some(f) = file(fd) else {
         errno::set(if fd < 3 { 29 } else { 9 }); // ESPIPE / EBADF
         return -1;
     };
-    let base = match whence {
-        SEEK_SET => 0,
-        SEEK_CUR => f.pos() as i64,
-        SEEK_END => match f.fs.size() {
-            Ok(s) => s as i64,
-            Err(e) => return fail(e) as c_long,
-        },
-        _ => {
-            errno::set(22);
-            return -1;
+    f.with_pos(|pos| {
+        let base = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => *pos as i64,
+            SEEK_END => match conn(f.ch).size() {
+                Ok(s) => s as i64,
+                Err(e) => return fail(e) as c_long,
+            },
+            _ => {
+                errno::set(22);
+                return -1;
+            }
+        };
+        match base.checked_add(off).filter(|p| *p >= 0) {
+            Some(p) => {
+                *pos = p as u64;
+                p as c_long
+            }
+            None => {
+                errno::set(22);
+                -1
+            }
         }
-    };
-    match base.checked_add(off).filter(|p| *p >= 0) {
-        Some(p) => {
-            f.set_pos(p as u64);
-            p as c_long
-        }
-        None => {
-            errno::set(22);
-            -1
-        }
-    }
+    })
 }
 
 /// `ftruncate`: set the size of an open file (the server grows with zeros or cuts).
 #[no_mangle]
 pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
-    let mut t = FDS.lock();
-    let Some(Entry::File(f)) = t.fds.get_mut(fd as usize).and_then(Option::as_mut) else {
+    let Some(f) = file(fd) else {
         errno::set(22);
         return -1;
     };
@@ -833,7 +999,7 @@ pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
         errno::set(22);
         return -1;
     }
-    match f.fs.set_size(len as u64) {
+    match conn(f.ch).set_size(len as u64) {
         Ok(()) => 0,
         Err(e) => fail(e),
     }
@@ -843,13 +1009,8 @@ pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
 /// a socket has nothing to commit.
 #[no_mangle]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
-    let mut t = FDS.lock();
-    match t
-        .fds
-        .get_mut(usize::try_from(fd).unwrap_or(usize::MAX))
-        .and_then(Option::as_mut)
-    {
-        Some(Entry::File(f)) => match f.fs.sync() {
+    match lookup(fd) {
+        Some(Entry::File(f)) => match conn(f.ch).sync() {
             Ok(()) => 0,
             Err(e) => fail(e),
         },
@@ -868,7 +1029,6 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
 
 /// The entries of a directory, read whole when it is opened: `(name, is_dir, is_link)`. `Err` is an errno.
 pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
-    let _guard = FDS.lock();
     match open_path(path, pf::DIRECTORY, rights::READ | rights::ENUMERATE) {
         Ok((mut fs, _)) => {
             let r = fs.read_dir();
@@ -890,27 +1050,26 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
 /// program gets a connection of its own to it: mode bit 1 readable, 2 writable, 3 append), nothing for a socket. A file that is
 /// shared this way is written at its end from then on, by both sides: a writer's position is not shared, and an append is.
 pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>)> {
-    let mut t = FDS.lock();
-    let entry = t.fds.get_mut(usize::try_from(fd).ok()?)?.as_mut()?;
-    match entry {
-        Entry::Stream(h, _, tty) => {
-            let d = rt::sys::handle_duplicate(*h, rt::abi::rights::Rights::SAME.0);
+    match lookup(fd)? {
+        Entry::Stream(s) => {
+            let d = rt::sys::handle_duplicate(s.h, rt::abi::rights::Rights::SAME.0);
             if d.status != 0 {
                 return None;
             }
-            Some((d.a1 as u64, tty.then(|| alloc::string::String::from("tty"))))
+            Some((
+                d.a1 as u64,
+                s.tty.then(|| alloc::string::String::from("tty")),
+            ))
         }
         Entry::File(f) => {
-            let want = (if f.readable { rights::READ } else { 0 })
-                | (if f.writable { rights::WRITE } else { 0 });
-            let c = f.fs.clone_conn(want).ok()?;
+            let c = conn(f.ch).clone_conn(f.rights()).ok()?;
             let mode =
                 u8::from(f.readable) << 1 | u8::from(f.writable) << 2 | u8::from(f.writable) << 3;
             if f.writable {
-                f.append = true;
+                f.append.store(true, Ordering::Relaxed);
             }
-            let h = c.ch;
-            Some((h, Some(alloc::format!("file:{mode}:{}", f.pos()))))
+            let off = f.with_pos(|p| *p);
+            Some((c.ch, Some(alloc::format!("file:{mode}:{off}"))))
         }
         _ => None,
     }
@@ -921,56 +1080,15 @@ pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64) {
     let Some(slot) = usize::try_from(fd).ok().filter(|&i| i < 3) else {
         return;
     };
-    FDS.lock().fds[slot] = Some(Entry::File(OpenFile {
-        fs: Fs::new(handle),
-        path: None,
+    let file = File::new(
+        handle,
+        None,
         off,
-        shared: OWN,
-        append: mode & 8 != 0,
-        readable: mode & 2 != 0,
-        writable: mode & 4 != 0,
-    }));
-}
-
-/// `dup2` of an open file: the new descriptor has a connection of its own to the same node and the same flags; both are appended
-/// to from then on (the position is not shared).
-fn dup_file(from: c_int, to: c_int) -> c_int {
-    let mut t = FDS.lock();
-    let copy = match t.fds.get_mut(from as usize).and_then(Option::as_mut) {
-        Some(Entry::File(f)) => {
-            let want = (if f.readable { rights::READ } else { 0 })
-                | (if f.writable { rights::WRITE } else { 0 });
-            let Ok(c) = f.fs.clone_conn(want) else {
-                errno::set(24);
-                return -1;
-            };
-            if f.writable {
-                f.append = true;
-            }
-            OpenFile {
-                fs: c,
-                path: f.path.clone(),
-                off: f.pos(),
-                shared: OWN,
-                append: f.append,
-                readable: f.readable,
-                writable: f.writable,
-            }
-        }
-        _ => {
-            errno::set(9);
-            return -1;
-        }
-    };
-    match t.fds[to as usize].take() {
-        Some(Entry::Stream(old, true, _)) => {
-            rt::sys::handle_close(old);
-        }
-        Some(Entry::File(old)) => old.release(),
-        _ => {}
-    }
-    t.fds[to as usize] = Some(Entry::File(copy));
-    to
+        mode & 8 != 0,
+        mode & 2 != 0,
+        mode & 4 != 0,
+    );
+    install_at(slot, Entry::File(Arc::new(file)));
 }
 
 /// `pipe`: a connected pair of stream sockets; `fds[0]` is the end to read and `fds[1]` the end to write (the kernel's sockets are
@@ -982,104 +1100,57 @@ pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
         errno::set(24);
         return -1;
     }
-    let (a, b) = (c.a1 as u64, c.a2 as u64);
+    let (a, b) = (
+        stream(c.a1 as u64, true, false),
+        stream(c.a2 as u64, true, false),
+    );
     let mut t = FDS.lock();
-    let mut free = (0..MAX_FDS).filter(|&i| t.fds[i].is_none());
-    let (Some(r), Some(w)) = (free.next(), free.next()) else {
-        drop(t);
-        rt::sys::handle_close(a);
-        rt::sys::handle_close(b);
-        errno::set(24);
-        return -1;
+    let r = match t.insert(0, limit(), a) {
+        Ok(r) => r,
+        Err((why, a)) => {
+            drop(t);
+            drop((a, b));
+            errno::set(table_errno(why));
+            return -1;
+        }
     };
-    t.fds[r] = Some(Entry::Stream(a, true, false));
-    t.fds[w] = Some(Entry::Stream(b, true, false));
-    *fds = r as c_int;
-    *fds.add(1) = w as c_int;
-    0
-}
-
-/// While a `vfork` child runs (`spawn.rs`), it has a descriptor table of its own: duplicates of the streams, so what it closes or
-/// redirects (`dup2` of a pipe onto 1, the usual step before `exec`) does not touch its parent's: duplicates of the streams and
-/// connections of its own to the open files. Sockets are not in it.
-static VFORK_PARENT: Mutex<Option<alloc::boxed::Box<Table>>> = Mutex::new(None);
-
-pub fn vfork_enter() {
-    let mut child = alloc::boxed::Box::new(Table {
-        fds: [const { None }; MAX_FDS],
-    });
-    let mut t = FDS.lock();
-    for i in 0..MAX_FDS {
-        match &mut t.fds[i] {
-            Some(Entry::Stream(h, _, tty)) => {
-                let d = rt::sys::handle_duplicate(*h, rt::abi::rights::Rights::SAME.0);
-                if d.status == 0 {
-                    child.fds[i] = Some(Entry::Stream(d.a1 as u64, true, *tty));
-                }
-            }
-            // an open file: a connection of its own (the child redirects, and starts programs with it as a standard stream)
-            Some(Entry::File(f)) => {
-                let want = (if f.readable { rights::READ } else { 0 })
-                    | (if f.writable { rights::WRITE } else { 0 });
-                if let Ok(c) = f.fs.clone_conn(want) {
-                    // (the child appends, so that what it writes does not overwrite what the parent wrote; the parent keeps its own
-                    // mode and is moved past the child's writes when the child ends: `vfork_leave`)
-                    if f.writable {
-                        if let Ok(size) = f.fs.size() {
-                            VFORK_SIZES.lock().push((i, size));
-                        }
-                    }
-                    child.fds[i] = Some(Entry::File(OpenFile {
-                        fs: c,
-                        path: f.path.clone(),
-                        off: f.pos(),
-                        shared: OWN,
-                        append: f.append || f.writable,
-                        readable: f.readable,
-                        writable: f.writable,
-                    }));
-                }
-            }
-            _ => {}
+    match t.insert(0, limit(), b) {
+        Ok(w) => {
+            drop(t);
+            *fds = r as c_int;
+            *fds.add(1) = w as c_int;
+            0
+        }
+        Err((why, b)) => {
+            let a = t.take(r);
+            drop(t);
+            drop((a, b));
+            errno::set(table_errno(why));
+            -1
         }
     }
-    let parent = core::mem::replace(&mut *t, *child);
-    drop(t);
-    *VFORK_PARENT.lock() = Some(alloc::boxed::Box::new(parent));
 }
 
-/// The size each shared writable file had when a `vfork` began, by descriptor: if it grew, the child wrote to it, and the parent's
-/// offset moves to the end (a shared file offset would have).
-static VFORK_SIZES: Mutex<alloc::vec::Vec<(usize, u64)>> = Mutex::new(alloc::vec::Vec::new());
+/// While a `vfork` child runs (`spawn.rs`), it has a descriptor table of its own, whose descriptors share its parent's
+/// descriptions (POSIX): what it closes or redirects (`dup2` of a pipe onto 1, the usual step before `exec`) does not touch its
+/// parent's table.
+static VFORK_PARENT: Mutex<Option<Table<Entry>>> = Mutex::new(None);
+
+pub fn vfork_enter() {
+    let mut t = FDS.lock();
+    // (with no room for a copy the child has no descriptors but what it opens; its parent's table is safe either way)
+    let child = t.duplicate().unwrap_or_default();
+    let parent = core::mem::replace(&mut *t, child);
+    drop(t);
+    *VFORK_PARENT.lock() = Some(parent);
+}
 
 pub fn vfork_leave() {
     let Some(parent) = VFORK_PARENT.lock().take() else {
         return;
     };
-    let mut child = core::mem::replace(&mut *FDS.lock(), *parent);
-    {
-        let sizes = core::mem::take(&mut *VFORK_SIZES.lock());
-        let mut t = FDS.lock();
-        for (i, before) in sizes {
-            if let Some(Entry::File(f)) = t.fds.get_mut(i).and_then(Option::as_mut) {
-                if let Ok(now) = f.fs.size() {
-                    if now > before && !f.append {
-                        f.set_pos(now);
-                    }
-                }
-            }
-        }
-    }
-    let _ = &mut child;
-    for e in child.fds.into_iter().flatten() {
-        match e {
-            Entry::Stream(h, true, _) => {
-                rt::sys::handle_close(h);
-            }
-            Entry::File(f) => f.release(),
-            _ => {}
-        }
-    }
+    let child = core::mem::replace(&mut *FDS.lock(), parent);
+    drop(child);
 }
 
 /// `fcntl`: `F_DUPFD` on a stream; the descriptor flags a socket supports (`O_NONBLOCK`); other descriptors answer the harmless
@@ -1097,14 +1168,12 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
     }
     if cmd == 0 || cmd == 1030 {
         // F_DUPFD, F_DUPFD_CLOEXEC: the lowest free descriptor from `arg`
-        let slot = {
-            let t = FDS.lock();
-            ((arg as c_int).max(0) as usize..MAX_FDS).find(|&i| t.fds[i].is_none())
-        };
-        return match slot {
-            Some(s) => dup_stream(fd, s as c_int),
-            None => fail(-5),
-        };
+        let min = arg as c_int;
+        if min < 0 || min as usize >= limit() {
+            errno::set(if lookup(fd).is_some() { 22 } else { 9 });
+            return -1;
+        }
+        return dup_from(fd, min as usize);
     }
     match socket_of(fd) {
         Ok(Some(s)) => crate::socket::sock_fcntl(&s, cmd, arg as c_int),
@@ -1121,13 +1190,7 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 
 /// Is `fd` a terminal (the one this program was started on, or a duplicate of it)?
 pub fn is_tty(fd: c_int) -> bool {
-    matches!(
-        FDS.lock()
-            .fds
-            .get(usize::try_from(fd).unwrap_or(usize::MAX))
-            .and_then(Option::as_ref),
-        Some(Entry::Stream(_, _, true))
-    )
+    matches!(lookup(fd), Some(Entry::Stream(s)) if s.tty)
 }
 
 #[no_mangle]
@@ -1167,7 +1230,6 @@ fn with_parent<R>(
 
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
-    let _guard = FDS.lock();
     match with_parent(path_bytes(path), rights::READ | rights::WRITE, |d, name| {
         d.unlink(name)
     }) {
@@ -1183,7 +1245,6 @@ pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn mkdir(path: *const c_char, _mode: c_int) -> c_int {
-    let _guard = FDS.lock();
     let r = with_parent(path_bytes(path), rights::READ | rights::WRITE, |d, name| {
         d.mkdir(name)
     });
@@ -1303,7 +1364,6 @@ unsafe fn fill_stat(out: *mut Stat, info: &proto::file::StatInfo, dev: u64, abs:
 
 /// `stat` and `lstat`: one round trip to the server (`STAT` carries the attributes). `nofollow` describes a final symlink itself.
 unsafe fn stat_path(path: *const c_char, out: *mut Stat, nofollow: bool) -> c_int {
-    let _guard = FDS.lock();
     let table = TABLE.lock().clone();
     let fl = if nofollow { pf::NOFOLLOW } else { 0 };
     let r = pathres::open_following(&table, path_bytes(path), |h, rel| {
@@ -1352,26 +1412,20 @@ pub struct MapSource {
 /// The VMO behind descriptor `fd`, or the `errno` of `mmap`: `EBADF`; `EACCES` for a descriptor not open for reading; `ENODEV` for one that is
 /// not a regular file or whose server has no VMO to give (every file server has one since T316).
 pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
-    let mut t = FDS.lock();
-    let Some(e) = usize::try_from(fd)
-        .ok()
-        .and_then(|i| t.fds.get_mut(i))
-        .and_then(Option::as_mut)
-    else {
-        return Err(9);
-    };
-    let Entry::File(f) = e else {
-        return Err(19); // ENODEV: a stream or a socket
+    let f = match lookup(fd) {
+        Some(Entry::File(f)) => f,
+        Some(_) => return Err(19), // ENODEV: a stream or a socket
+        None => return Err(9),
     };
     if !f.readable {
         return Err(13);
     }
-    let writable = f.writable && !f.append;
-    match f.fs.get_vmo() {
+    let writable = f.writable && !f.append.load(Ordering::Relaxed);
+    match conn(f.ch).get_vmo() {
         Ok((vmo, off, len)) => {
             let mut sync = 0;
             if shared && writable {
-                match f.fs.clone_conn(rights::READ) {
+                match conn(f.ch).clone_conn(rights::READ) {
                     Ok(c) => sync = c.ch,
                     Err(s) => {
                         rt::sys::handle_close(vmo);
@@ -1394,9 +1448,8 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
 
 #[no_mangle]
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
-    let mut t = FDS.lock();
-    match t.fds.get_mut(fd as usize).and_then(Option::as_mut) {
-        Some(Entry::File(f)) => match f.fs.fstat() {
+    match lookup(fd) {
+        Some(Entry::File(f)) => match conn(f.ch).fstat() {
             Ok(s) => {
                 let abs = f.path.clone().unwrap_or_default();
                 fill_stat(out, &s.info, 0, &abs);
@@ -1404,9 +1457,8 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
             }
             Err(e) => fail(e),
         },
-        Some(Entry::Stream(_, _, tty)) => {
-            // (the flag from the entry: `is_tty` would lock the table again, which is held here)
-            let tty = *tty;
+        Some(Entry::Stream(s)) => {
+            let tty = s.tty;
             let info = proto::file::StatInfo {
                 kind: 1,
                 size: 0,
@@ -1463,7 +1515,6 @@ fn set_posix(path: &[u8], name: &[u8], value: u64) -> Result<(), i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
-    let _guard = FDS.lock();
     match set_posix(
         path_bytes(path),
         proto::file::ATTR_POSIX_MODE,
@@ -1476,7 +1527,6 @@ pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn chown(path: *const c_char, uid: c_int, gid: c_int) -> c_int {
-    let _guard = FDS.lock();
     let p = path_bytes(path);
     for (v, name) in [
         (uid, proto::file::ATTR_POSIX_UID),
@@ -1494,9 +1544,8 @@ pub unsafe extern "C" fn chown(path: *const c_char, uid: c_int, gid: c_int) -> c
 /// `fchmod`: the descriptor's own connection is used, so it needs write access (a read-only descriptor gets `EACCES`).
 #[no_mangle]
 pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
-    let mut t = FDS.lock();
-    match t.fds.get_mut(fd as usize).and_then(Option::as_mut) {
-        Some(Entry::File(f)) => match f.fs.attr_set(
+    match lookup(fd) {
+        Some(Entry::File(f)) => match conn(f.ch).attr_set(
             2,
             proto::file::ATTR_POSIX_MODE,
             &u64::from(mode & 0o7777).to_le_bytes(),
@@ -1513,15 +1562,15 @@ pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn fchown(fd: c_int, uid: c_int, gid: c_int) -> c_int {
-    let mut t = FDS.lock();
-    match t.fds.get_mut(fd as usize).and_then(Option::as_mut) {
+    match lookup(fd) {
         Some(Entry::File(f)) => {
+            let mut c = conn(f.ch);
             for (v, name) in [
                 (uid, proto::file::ATTR_POSIX_UID),
                 (gid, proto::file::ATTR_POSIX_GID),
             ] {
                 if v != -1 {
-                    if let Err(e) = f.fs.attr_set(2, name, &(v as u32 as u64).to_le_bytes()) {
+                    if let Err(e) = c.attr_set(2, name, &(v as u32 as u64).to_le_bytes()) {
                         return fail(e);
                     }
                 }
@@ -1561,7 +1610,6 @@ pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
 /// `readlink`: the target text of a symlink, not NUL-terminated, truncated to `size`.
 #[no_mangle]
 pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: usize) -> isize {
-    let _guard = FDS.lock();
     match with_parent(path_bytes(path), rights::READ, |d, name| d.readlink(name)) {
         Ok(t) => {
             let n = t.len().min(size);
@@ -1575,7 +1623,6 @@ pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: u
 /// `symlink`: the server refuses a target that is absolute or climbs above the connection root (`EINVAL`).
 #[no_mangle]
 pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
-    let _guard = FDS.lock();
     let t = path_bytes(target);
     match with_parent(
         path_bytes(linkpath),
@@ -1596,7 +1643,6 @@ pub extern "C" fn link(_old: *const c_char, _new: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
-    let _guard = FDS.lock();
     let table = TABLE.lock().clone();
     let place = |p: &[u8]| {
         table
@@ -1635,6 +1681,18 @@ static PENDING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// and what follows is kept for the read after that.
 unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize) -> isize {
     let tty = fd == 0 && is_tty(0);
+    if !tty {
+        // (nothing to keep back: straight into the caller's buffer, so that a pipe read allocates nothing)
+        let out = core::slice::from_raw_parts_mut(buf, n.min(CHUNK));
+        return match crate::sig::stream_read(h, out) {
+            Err(e) if e == 4 => {
+                errno::set(e); // EINTR
+                -1
+            }
+            Ok(got) => got as isize,
+            Err(_) => 0,
+        };
+    }
     let mut data: Vec<u8> = if tty {
         core::mem::take(&mut *PENDING.lock())
     } else {

@@ -1,0 +1,331 @@
+/* LSC2: the descriptor table under threads. A thread inside a file read must not stop another thread's `open`, `stat`, `dup`,
+ * `close`, `poll`, `pread` or `fstat`; descriptors made by `dup` share one open file description (offset included) across threads and
+ * across `fork`; the table grows to the soft limit of RLIMIT_NOFILE; and a steady file read or write takes no lock the whole process
+ * shares in the allocator. The same program is built and run on the host (STANDALONE, `scripts/posix_tests.py --fdthreads-c`) and on
+ * the OS (`ctest fdthreads`): both print the lines of `fdthreads.expected`.
+ *
+ * "Inside a read" is shown by a handshake, not by time: on the OS the library calls a probe from inside `read`, while it holds
+ * whatever a read holds, and the probe waits there for the other thread to finish its operations. The host has no probe: the
+ * handshake is made after the first read returns. */
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifdef STANDALONE
+static unsigned long heap_takes(void) { return 0; }
+static void set_probe(void (*f)(void)) { (void)f; }
+#else
+unsigned long __os_heap_central_takes(void);
+void __os_fd_read_probe(void (*f)(void));
+static unsigned long heap_takes(void) { return __os_heap_central_takes(); }
+static void set_probe(void (*f)(void)) { __os_fd_read_probe(f); }
+#endif
+
+enum { CHUNK = 16384, CHUNKS = 32, SIZE = CHUNK * CHUNKS, RECORD = 16, RECORDS = 100 };
+
+static int failures;
+
+static void check(int ok, const char *what) {
+    printf("%s: %s\n", ok ? "ok" : "FAIL", what);
+    fflush(stdout);
+    if (!ok) failures++;
+}
+
+static unsigned char at(size_t i) { return (unsigned char)(i * 7 + i / CHUNK); }
+
+static int intact(const unsigned char *p, size_t off, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != at(off + i)) return 0;
+    return 1;
+}
+
+/* ---- the handshake ---- */
+
+static int to_b[2], from_b[2], ready_pipe[2];
+static int a_fd, new_fd = -1;
+static int shaken;
+
+/* A, inside its read: tell B, and wait for B to have done its operations (it sends the duplicate it made of A's descriptor). */
+static void handshake(void) {
+    if (shaken) return;
+    shaken = 1;
+    set_probe(NULL);
+    char c = 'a';
+    if (write(to_b[1], &c, 1) != 1) return;
+    int got = -1;
+    if (read(from_b[0], &got, sizeof got) == (ssize_t)sizeof got) new_fd = got;
+}
+
+struct b_result {
+    int small, info, dups, made, polled, pread_same, fstat_same, closed_under;
+};
+
+static void *thread_b(void *arg) {
+    struct b_result *r = arg;
+    char c;
+    if (read(to_b[0], &c, 1) != 1) return NULL; /* A is inside a read now */
+    int small = open("fdt-small", O_RDONLY);
+    r->small = small >= 0;
+    struct stat st;
+    r->info = stat("fdt-small", &st) == 0 && st.st_size == 64;
+    int d = dup(small);
+    r->dups = d >= 0 && d != small && close(d) == 0 && close(small) == 0;
+    int f = open("fdt-new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    r->made = f >= 0 && write(f, "new", 3) == 3 && close(f) == 0 && unlink("fdt-new") == 0;
+    struct pollfd p = {ready_pipe[0], POLLIN, 0};
+    r->polled = poll(&p, 1, -1) == 1 && (p.revents & POLLIN);
+    unsigned char b[64];
+    r->pread_same = pread(a_fd, b, sizeof b, 0) == (ssize_t)sizeof b && intact(b, 0, sizeof b);
+    r->fstat_same = fstat(a_fd, &st) == 0 && st.st_size == SIZE;
+    int n = dup(a_fd);
+    r->closed_under = n >= 0 && close(a_fd) == 0;
+    if (write(from_b[1], &n, sizeof n) != (ssize_t)sizeof n) return NULL;
+    return NULL;
+}
+
+static unsigned char buf[CHUNK];
+
+static void *thread_a(void *arg) {
+    int *ok = arg;
+    set_probe(handshake);
+    ssize_t n = read(a_fd, buf, CHUNK);
+#ifdef STANDALONE
+    handshake();
+#endif
+    int first = n == CHUNK && intact(buf, 0, CHUNK);
+    /* B closed the descriptor the first read was made on: the duplicate goes on where that read ended */
+    size_t off = CHUNK;
+    while (first && new_fd >= 0 && (n = read(new_fd, buf, CHUNK)) > 0) {
+        if (!intact(buf, off, (size_t)n)) break;
+        off += (size_t)n;
+    }
+    errno = 0;
+    ok[0] = first;
+    ok[1] = off == SIZE;
+    ok[2] = read(a_fd, buf, 1) == -1 && errno == EBADF;
+    return NULL;
+}
+
+/* ---- writers on one description ---- */
+
+static void write_records(int fd, char tag) {
+    char rec[RECORD];
+    memset(rec, tag, sizeof rec);
+    for (int i = 0; i < RECORDS; i++)
+        if (write(fd, rec, sizeof rec) != (ssize_t)sizeof rec) return;
+}
+
+struct writer {
+    int fd;
+    char tag;
+};
+
+static void *thread_writer(void *arg) {
+    struct writer *w = arg;
+    write_records(w->fd, w->tag);
+    return NULL;
+}
+
+/* every record whole, and as many of each tag as it wrote */
+static int records_whole(const char *path, const char *tags) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    int count[256] = {0}, ok = 1;
+    char rec[RECORD];
+    ssize_t n;
+    while ((n = read(fd, rec, sizeof rec)) > 0) {
+        if (n != RECORD) ok = 0;
+        for (int i = 1; i < n; i++)
+            if (rec[i] != rec[0]) ok = 0;
+        count[(unsigned char)rec[0]]++;
+    }
+    close(fd);
+    for (const char *t = tags; *t; t++)
+        if (count[(unsigned char)*t] != RECORDS) ok = 0;
+    return ok;
+}
+
+static void make_files(void) {
+    int fd = open("fdt-big", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int ok = fd >= 0;
+    for (int c = 0; ok && c < CHUNKS; c++) {
+        for (size_t i = 0; i < CHUNK; i++) buf[i] = at((size_t)c * CHUNK + i);
+        ok = write(fd, buf, CHUNK) == CHUNK;
+    }
+    ok = ok && close(fd) == 0;
+    int s = open("fdt-small", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    unsigned char small[64];
+    for (size_t i = 0; i < sizeof small; i++) small[i] = (unsigned char)i;
+    ok = ok && s >= 0 && write(s, small, sizeof small) == (ssize_t)sizeof small && close(s) == 0;
+    check(ok, "the files are made");
+}
+
+/* one round of each of the four calls, on the same 32 KiB */
+static int round_trip(int f) {
+    return lseek(f, 0, SEEK_SET) == 0 && read(f, buf, CHUNK) == CHUNK && lseek(f, 0, SEEK_SET) == 0 && write(f, buf, CHUNK) == CHUNK &&
+           pread(f, buf, CHUNK, CHUNK) == CHUNK && pwrite(f, buf, CHUNK, CHUNK) == CHUNK;
+}
+
+static void steady_path(void) {
+    int f = open("fdt-big", O_RDWR);
+    int ok = f >= 0 && round_trip(f) && round_trip(f);
+    unsigned long before = heap_takes();
+    for (int i = 0; ok && i < 50; i++) ok = round_trip(f);
+    unsigned long took = heap_takes() - before;
+    check(ok, "reads and writes at and from an offset");
+    check(took == 0, "a steady read or write takes no lock of the allocator that the process shares");
+    close(f);
+}
+
+static void inside_a_read(void) {
+    struct b_result r;
+    memset(&r, 0, sizeof r);
+    int a_ok[3] = {0};
+    int ok = pipe(to_b) == 0 && pipe(from_b) == 0 && pipe(ready_pipe) == 0 && write(ready_pipe[1], "x", 1) == 1;
+    a_fd = open("fdt-big", O_RDONLY);
+    pthread_t a, b;
+    ok = ok && a_fd >= 0 && pthread_create(&b, NULL, thread_b, &r) == 0 && pthread_create(&a, NULL, thread_a, a_ok) == 0;
+    if (!ok) {
+        check(0, "the two threads start");
+        return;
+    }
+    pthread_join(a, NULL);
+    pthread_join(b, NULL);
+    check(r.small && r.info && r.dups, "open, stat, dup and close while another thread is inside a read");
+    check(r.made, "a file is made, written and removed meanwhile");
+    check(r.polled, "a pipe is polled meanwhile");
+    check(r.pread_same && r.fstat_same, "pread and fstat of the file being read");
+    check(r.closed_under, "the descriptor being read is duplicated and closed");
+    check(a_ok[0], "the read it was inside got its bytes");
+    check(a_ok[1], "the duplicate shares the offset and reads the rest");
+    check(a_ok[2], "the closed descriptor is EBADF");
+    close(new_fd);
+    for (int i = 0; i < 2; i++) close(to_b[i]), close(from_b[i]), close(ready_pipe[i]);
+}
+
+static void descriptions(void) {
+    int a = open("fdt-small", O_RDONLY);
+    int b = dup(a);
+    unsigned char x[3], y[3];
+    check(read(a, x, 3) == 3 && read(b, y, 3) == 3 && x[0] == 0 && y[0] == 3, "dup shares the offset");
+    int c = dup2(a, 100);
+    check(c == 100 && lseek(c, 0, SEEK_CUR) == 6 && lseek(c, 20, SEEK_SET) == 20 && lseek(b, 0, SEEK_CUR) == 20, "dup2 shares it too");
+    check(dup2(a, a) == a && dup2(200, a) == -1 && errno == EBADF && lseek(a, 0, SEEK_CUR) == 20, "dup2 onto itself and from a closed descriptor");
+    check(close(a) == 0 && read(b, x, 1) == 1 && x[0] == 20 && close(b) == 0 && close(c) == 0, "the description lives while one descriptor holds it");
+    int p[2];
+    char ch = 0;
+    int ok = pipe(p) == 0;
+    int w = ok ? dup(p[1]) : -1;
+    ok = ok && close(p[1]) == 0 && write(w, "z", 1) == 1 && read(p[0], &ch, 1) == 1 && ch == 'z' && close(w) == 0 && read(p[0], &ch, 1) == 0;
+    check(ok && close(p[0]) == 0, "a pipe ends when the last descriptor of its write end is closed");
+}
+
+static void many(void) {
+    static int fds[2000];
+    struct rlimit saved, rl;
+    int ok = getrlimit(RLIMIT_NOFILE, &saved) == 0;
+    rl = saved;
+    rl.rlim_cur = 4096;
+    ok = ok && setrlimit(RLIMIT_NOFILE, &rl) == 0 && getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur == 4096 && sysconf(_SC_OPEN_MAX) == 4096;
+    check(ok, "the soft limit on descriptors is raised");
+    int a = open("fdt-small", O_RDONLY);
+    ok = a >= 0;
+    for (int i = 0; ok && i < 2000; i++) {
+        fds[i] = dup(a);
+        ok = fds[i] >= 0 && (i == 0 || fds[i] == fds[i - 1] + 1);
+    }
+    check(ok, "2000 descriptors are open at once");
+    unsigned char x;
+    ok = ok && lseek(fds[0], 5, SEEK_SET) == 5 && lseek(fds[1999], 0, SEEK_CUR) == 5 && read(fds[1000], &x, 1) == 1 && x == 5;
+    check(ok, "and they are one description");
+    int lowest = fds[0];
+    for (int i = 0; i < 2000; i++)
+        if (fds[i] >= 0) close(fds[i]);
+    int again = dup(a);
+    check(again == lowest && close(again) == 0, "closing them frees the lowest numbers again");
+
+    rl.rlim_cur = 64;
+    ok = setrlimit(RLIMIT_NOFILE, &rl) == 0;
+    int n = 0, last = -1;
+    while (n < 2000) {
+        int d = dup(a);
+        if (d < 0) break;
+        fds[n++] = last = d;
+    }
+    ok = ok && errno == EMFILE && last == 63;
+    check(ok, "at the soft limit dup is EMFILE");
+    errno = 0;
+    ok = open("fdt-over", O_WRONLY | O_CREAT, 0644) == -1 && errno == EMFILE && access("fdt-over", F_OK) != 0;
+    check(ok, "and open is EMFILE and creates nothing");
+    errno = 0;
+    ok = fcntl(a, F_DUPFD, 100) == -1 && errno == EINVAL;
+    errno = 0;
+    ok = ok && dup2(a, 100) == -1 && errno == EBADF;
+    check(ok, "nothing is made above it");
+    for (int i = 0; i < n; i++) close(fds[i]);
+    close(a);
+    check(setrlimit(RLIMIT_NOFILE, &saved) == 0, "the limit is put back");
+}
+
+static void writers(void) {
+    int fd = open("fdt-log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    static struct writer w[4] = {{0, 'a'}, {0, 'b'}, {0, 'c'}, {0, 'd'}};
+    pthread_t t[4];
+    int ok = fd >= 0;
+    for (int i = 0; i < 4; i++) {
+        w[i].fd = fd;
+        ok = ok && pthread_create(&t[i], NULL, thread_writer, &w[i]) == 0;
+    }
+    for (int i = 0; ok && i < 4; i++) pthread_join(t[i], NULL);
+    ok = ok && close(fd) == 0 && records_whole("fdt-log", "abcd");
+    check(ok, "threads writing to one description lose nothing");
+}
+
+/* after the threads are joined: a process with a second thread is not forked */
+static void forked(void) {
+    int fd = open("fdt-log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int ok = fd >= 0;
+    pid_t p = ok ? fork() : -1;
+    if (p == 0) {
+        write_records(fd, 'c');
+        _exit(0);
+    }
+    int st = -1;
+    if (p > 0) write_records(fd, 'p');
+    ok = p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    ok = ok && lseek(fd, 0, SEEK_CUR) == 2 * RECORD * RECORDS && close(fd) == 0 && records_whole("fdt-log", "cp");
+    check(ok, "a parent and its forked child writing to one description lose nothing");
+}
+
+int fdthreads_test(void) {
+    failures = 0;
+#ifndef STANDALONE
+    if (chdir("/tmp") != 0) return 1; /* the program's writable place (the host works in a directory of its own) */
+#endif
+    make_files();
+    steady_path();
+    inside_a_read();
+    descriptions();
+    many();
+    writers();
+    forked();
+    unlink("fdt-big");
+    unlink("fdt-small");
+    unlink("fdt-log");
+    printf("fdthreads: %d failures\n", failures);
+    return failures != 0;
+}
+
+#ifdef STANDALONE
+int main(void) { return fdthreads_test(); }
+#endif

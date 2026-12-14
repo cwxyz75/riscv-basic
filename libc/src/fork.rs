@@ -428,7 +428,6 @@ unsafe fn build(
     }
     drop(counted);
     regions(me, &mut regs).map_err(aborted)?;
-    let desc = crate::fd::descriptions_base() as u64;
     let find = |at: u64| {
         pieces
             .iter()
@@ -442,7 +441,7 @@ unsafe fn build(
     }
     for g in &regs {
         let share = |why: u64| sys::process_clone_region(me, child, g.base, why);
-        let r = if g.base == desc && desc != 0 {
+        let r = if crate::fd::is_descriptions(g.base) {
             share(clone_mode::SHARE)
         } else if let Some(p) = find(g.base) {
             match p.kind {

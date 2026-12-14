@@ -456,9 +456,9 @@ pub extern "C" fn getpagesize() -> c_int {
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
     match name {
-        4 => crate::fd::MAX_FDS as core::ffi::c_long, // _SC_OPEN_MAX
-        30 => 4096,                                   // _SC_PAGESIZE
-        2 => CLK_TCK as core::ffi::c_long,            // _SC_CLK_TCK
+        4 => crate::fd::limits().0 as core::ffi::c_long, // _SC_OPEN_MAX
+        30 => 4096,                                      // _SC_PAGESIZE
+        2 => CLK_TCK as core::ffi::c_long,               // _SC_CLK_TCK
         32 => -1, // _SC_SEM_NSEMS_MAX: no limit (the result is -1 with errno untouched, which POSIX says of an indeterminate limit)
         33 => 0x7fff_ffff, // _SC_SEM_VALUE_MAX
         _ => {
@@ -1519,19 +1519,15 @@ pub unsafe extern "C" fn fnmatch(
 
 // ---- descriptors ----
 
-/// `dup2` for descriptors that are standard streams (a handle is duplicated); anything else is `ENOSYS`: duplicating a file
-/// connection with its offset is not built (work/).
+/// `dup2`: `to` shares `from`'s open file description.
 #[no_mangle]
 pub extern "C" fn dup2(from: c_int, to: c_int) -> c_int {
-    if from == to {
-        return to;
-    }
-    crate::fd::dup_stream(from, to)
+    crate::fd::dup_to(from, to)
 }
 
 #[no_mangle]
 pub extern "C" fn dup(fd: c_int) -> c_int {
-    crate::fd::dup_lowest(fd)
+    crate::fd::dup_from(fd, 0)
 }
 
 #[no_mangle]
@@ -2105,15 +2101,21 @@ pub unsafe extern "C" fn times(buf: *mut Tms) -> i64 {
     (rt::sys::clock_get() * CLK_TCK / 1000) as i64
 }
 
-/// `getrlimit`: a process's limits are its job's, set by whoever made the job (`job_create`), not by the process: the descriptor table's size and
-/// the stack of the main thread are what they are, a core file is never written, everything else has no limit of the process's own.
+/// `getrlimit`: a process's limits are its job's, set by whoever made the job (`job_create`), not by the process: the stack of the main thread is
+/// what it is, a core file is never written, everything else has no limit of the process's own, but the descriptor table (RLIMIT_NOFILE, which
+/// the library itself holds: OD373).
 #[no_mangle]
 pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut [u64; 2]) -> c_int {
     let v = match resource {
-        4 => 0,                         // RLIMIT_CORE
-        7 => crate::fd::MAX_FDS as u64, // RLIMIT_NOFILE
-        3 => 1024 * 1024,               // RLIMIT_STACK (the main thread's stack)
-        0 | 1 | 2 | 9 => u64::MAX,      // CPU, FSIZE, DATA, AS
+        4 => 0, // RLIMIT_CORE
+        7 => {
+            // RLIMIT_NOFILE
+            let (soft, hard) = crate::fd::limits();
+            *rlim = [soft, hard];
+            return 0;
+        }
+        3 => 1024 * 1024,          // RLIMIT_STACK (the main thread's stack)
+        0 | 1 | 2 | 9 => u64::MAX, // CPU, FSIZE, DATA, AS
         _ => {
             crate::errno::set(22);
             return -1;
@@ -2123,12 +2125,22 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut [u64; 2]) -> c_in
     0
 }
 
-/// `setrlimit`: asking for what `getrlimit` says is accepted (nothing changes); any other value is `EPERM`: only the job's maker can change a limit.
+/// `setrlimit`: RLIMIT_NOFILE is the library's to change (the soft limit below the hard one, the hard one only down). For the others, asking for
+/// what `getrlimit` says is accepted (nothing changes) and any other value is `EPERM`: only the job's maker can change a limit.
 #[no_mangle]
 pub unsafe extern "C" fn setrlimit(resource: c_int, rlim: *const [u64; 2]) -> c_int {
     let mut cur = [0u64; 2];
     if getrlimit(resource, &mut cur) != 0 {
         return -1;
+    }
+    if resource == 7 {
+        return match crate::fd::set_limits((*rlim)[0], (*rlim)[1]) {
+            Ok(()) => 0,
+            Err(e) => {
+                crate::errno::set(e);
+                -1
+            }
+        };
     }
     if (*rlim)[0] == cur[0] && (*rlim)[1] == cur[1] {
         return 0;
