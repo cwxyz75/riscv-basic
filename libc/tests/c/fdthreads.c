@@ -12,11 +12,13 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -294,7 +296,7 @@ static void writers(void) {
 
 /* ---- many calls at once on one description ---- */
 
-enum { MANY = 24, ROUNDS = 8 };
+enum { MANY = 24, OWN = 12, ROUNDS = 8 };
 
 struct positional {
     int fd, me, ok;
@@ -313,22 +315,24 @@ static void *thread_positional(void *arg) {
     return NULL;
 }
 
-/* more 16 KiB requests at once than the connection's queue holds: they wait for room */
-static void at_once(void) {
+/* More 16 KiB calls at once than the program's job may have queued: none of them is refused, or short. On one descriptor (one
+ * connection), then on descriptors of their own (as many as a program's account on a file server has connections for). */
+static void at_once(int threads, int own, const char *what) {
     int fd = open("fdt-many", O_RDWR | O_CREAT | O_TRUNC, 0644);
     static struct positional w[MANY];
     pthread_t t[MANY];
     int ok = fd >= 0, made = 0;
-    for (; ok && made < MANY; made++) {
-        w[made].fd = fd;
+    for (; ok && made < threads; made++) {
+        w[made].fd = own ? open("fdt-many", O_RDWR) : fd;
         w[made].me = made;
         ok = pthread_create(&t[made], NULL, thread_positional, &w[made]) == 0;
     }
     for (int i = 0; i < made; i++) {
         pthread_join(t[i], NULL);
         ok = ok && w[i].ok;
+        if (own) close(w[i].fd);
     }
-    check(ok, "24 threads read and write one descriptor at once");
+    check(ok, what);
     close(fd);
     unlink("fdt-many");
 }
@@ -446,7 +450,62 @@ static void forked(void) {
     check(ok, "a parent and its forked child writing to one description lose nothing");
 }
 
-int fdthreads_test(void) {
+/* ---- select past 255, and the limit a started program gets ---- */
+
+static void selects(void) {
+    int a = open("fdt-small", O_RDONLY), high = a < 0 ? -1 : dup2(a, 900);
+    struct timeval now = {0, 0};
+    fd_set r;
+    FD_ZERO(&r);
+    if (high == 900) FD_SET(high, &r);
+    check(high == 900 && select(901, &r, NULL, NULL, &now) == 1 && FD_ISSET(900, &r), "select sees a descriptor numbered 900");
+    FD_ZERO(&r);
+    errno = 0;
+#ifdef STANDALONE
+    int refused = 1; /* (hosts differ: the OS refuses, since its sets hold no descriptor past FD_SETSIZE) */
+#else
+    int refused = select(FD_SETSIZE + 1, &r, NULL, NULL, &now) == -1 && errno == EINVAL;
+#endif
+    check(FD_SETSIZE >= 1024 && refused, "and refuses more than a set can name");
+    close(a);
+    close(high);
+}
+
+extern char **environ;
+
+/* what the started program sees: the limit its parent set, room for a descriptor under it, and no trace of how it was told */
+static int child_limits(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur != 1500) return 2;
+    if (dup2(1, 1400) != 1400) return 3;
+    if (getenv("RLIMIT_NOFILE") != NULL) return 4;
+    return 0;
+}
+
+static void limits_inherited(const char *self) {
+    struct rlimit saved, rl;
+    int ok = getrlimit(RLIMIT_NOFILE, &saved) == 0;
+    rl = saved;
+    rl.rlim_cur = 1500;
+    ok = ok && setrlimit(RLIMIT_NOFILE, &rl) == 0;
+    char *argv[] = {(char *)self, "fdthreads", "limits", NULL};
+    pid_t p;
+    int st = -1;
+    ok = ok && posix_spawn(&p, self, NULL, NULL, argv, environ) == 0 && waitpid(p, &st, 0) == p;
+    check(ok && WIFEXITED(st) && WEXITSTATUS(st) == 0, "a spawned program gets the limit on descriptors");
+    st = -1;
+    p = ok ? vfork() : -1;
+    if (p == 0) {
+        execv(self, argv);
+        _exit(9);
+    }
+    ok = ok && p > 0 && waitpid(p, &st, 0) == p;
+    check(ok && WIFEXITED(st) && WEXITSTATUS(st) == 0, "and so does one that is exec'd");
+    setrlimit(RLIMIT_NOFILE, &saved);
+}
+
+int fdthreads_test(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[argc - 1], "limits") == 0) return child_limits();
     failures = 0;
 #ifndef STANDALONE
     if (chdir("/tmp") != 0) return 1; /* the program's writable place (the host works in a directory of its own) */
@@ -457,11 +516,14 @@ int fdthreads_test(void) {
     descriptions();
     many();
     writers();
-    at_once();
+    at_once(MANY, 0, "24 threads read and write one descriptor at once");
+    at_once(OWN, 1, "and 12, each through a descriptor of its own");
     beside_a_vfork();
     during_a_vfork();
     handler_ends_the_child();
     forked();
+    selects();
+    limits_inherited(argv[0]);
     unlink("fdt-big");
     unlink("fdt-small");
     unlink("fdt-log");
@@ -470,5 +532,5 @@ int fdthreads_test(void) {
 }
 
 #ifdef STANDALONE
-int main(void) { return fdthreads_test(); }
+int main(int argc, char **argv) { return fdthreads_test(argc, argv); }
 #endif

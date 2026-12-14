@@ -789,7 +789,7 @@ int pshared_test(void);
 #define RUN_PSHARED(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pshared") == 0)
 int malloc_test(void);
 #define RUN_MALLOC(argc, argv) ((argc) > 1 && strcmp((argv)[1], "malloc") == 0)
-int fdthreads_test(void);
+int fdthreads_test(int argc, char **argv);
 #define RUN_FDTHREADS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "fdthreads") == 0)
 #else
 static int sockets_test(void) { return 0; }
@@ -817,7 +817,7 @@ static int fork_test(const char *which) { (void)which; return 0; }
 static int pshared_test(void) { return 0; }
 #define RUN_PSHARED(argc, argv) 0
 static int malloc_test(void) { return 0; }
-static int fdthreads_test(void) { return 0; }
+static int fdthreads_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_FDTHREADS(argc, argv) 0
 #define RUN_MALLOC(argc, argv) 0
 #endif
@@ -882,7 +882,7 @@ int main(int argc, char **argv) {
     if (RUN_FORK(argc, argv)) return fork_test(argv[2]);
     if (RUN_PSHARED(argc, argv)) return pshared_test();
     if (RUN_MALLOC(argc, argv)) return malloc_test();
-    if (RUN_FDTHREADS(argc, argv)) return fdthreads_test();
+    if (RUN_FDTHREADS(argc, argv)) return fdthreads_test(argc, argv);
     atexit(tail);
     printf("argc %d\n", argc);
     formats();

@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use fdtable::Table;
 use proto::file::{flags as pf, rights, status as ps};
 use rt::fs::Fs;
-use rt::sync::{Mutex, Semaphore};
+use rt::sync::Mutex;
 
 pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;
@@ -67,6 +67,30 @@ pub fn set_limits(soft: u64, hard: u64) -> Result<(), c_int> {
         }
     }
 }
+
+/// The environment string that tells a started program the limits, which are a process's to inherit; `None` for the defaults,
+/// which it starts with anyway. (Taken out of the environment again by the started program's start-up.)
+pub fn limits_env() -> Option<Vec<u8>> {
+    let (soft, hard) = limits();
+    if (soft, hard) == (DEFAULT_SOFT as u64, HARD_LIMIT as u64) {
+        return None;
+    }
+    Some(alloc::format!("{LIMITS_ENV}={soft}:{hard}").into_bytes())
+}
+
+/// Take the limits a parent passed on (`soft:hard`); anything else leaves the defaults.
+pub fn inherit_limits(v: &[u8]) {
+    let parsed = core::str::from_utf8(v).ok().and_then(|v| {
+        let (soft, hard) = v.split_once(':')?;
+        Some((soft.parse::<u64>().ok()?, hard.parse::<u64>().ok()?))
+    });
+    if let Some((soft, hard)) = parsed {
+        // (a hard limit above the library's own is not one: `set_limits` refuses it)
+        let _ = set_limits(soft, hard);
+    }
+}
+
+pub const LIMITS_ENV: &str = "RLIMIT_NOFILE";
 
 /// The soft limit: one past the highest number a new descriptor may take.
 fn limit() -> usize {
@@ -570,9 +594,7 @@ pub fn forget_sockets() {
 /// In the child: its requests on every connection it shares with its parent are numbered from a range of its own (`prefix`).
 pub fn fork_child(prefix: u32) {
     // (the calls the parent's other threads had in flight are not this process's; it has one thread)
-    while DATA_CALLS.available() < DATA_IN_FLIGHT {
-        DATA_CALLS.post();
-    }
+    DATA_QUEUED.store(0, Ordering::Relaxed);
     // (forked from inside a `vfork` child: its table is this process's only one. The other is forgotten and not dropped: its
     // descriptions were not passed to this process)
     let mut t = FDS.lock();
@@ -601,27 +623,57 @@ fn conn(ch: u64) -> Fs {
     Fs::new_at(ch, TXIDS.fetch_add(FILE_IDS, Ordering::Relaxed))
 }
 
-/// How many calls that carry file data a process has with its servers at once. What is queued for them (16 KiB a call) is charged
-/// to the program's job, whose allowance for queued bytes (192 KiB) also pays for its pipes and sockets; past it a call fails with
-/// ENOMEM and a server that cannot queue a reply may end the connection. Two keeps a process well under it however many threads it
-/// has; a thread past them waits for one of those calls to end.
-const DATA_IN_FLIGHT: u32 = 2;
-static DATA_CALLS: Semaphore = Semaphore::new(DATA_IN_FLIGHT);
+/// What is queued with the servers for a process's file data calls (a write's request, a read's reply) is charged to the program's
+/// job, whose allowance for queued bytes (192 KiB, which also pays for its pipes and sockets) refuses what is over it. So a data
+/// message is sized by what else is in flight: it takes what is free of [`DATA_BUDGET`], and never less than [`DATA_FLOOR`]. No
+/// call waits or is refused for another's sake, and with the job's 128 threads all inside one the sum stays under 192 KiB. A call
+/// that was given less than it asked for is made again for the rest ([`read_at`], [`write_at`]).
+const DATA_BUDGET: usize = 64 * 1024;
+const DATA_FLOOR: usize = 1024;
+/// The bytes of the data messages in flight (a count, not a lock).
+static DATA_QUEUED: AtomicUsize = AtomicUsize::new(0);
 
-/// One gate for the whole process (CONCURRENCY rule 7's single instance on a per-call path, taken knowingly): what it keeps is
-/// single, the job's allowance. A thread waits for another's call to end, which a server that does not answer makes long (the
-/// call's own timeout).
-///
-/// Make a call that carries file data: one of the [`DATA_IN_FLIGHT`]. Nothing is locked inside `call`.
-fn data_call<R>(call: impl FnOnce() -> R) -> R {
-    // (without a permit taken, the `post` below would add one for good)
-    assert!(
-        DATA_CALLS.wait_until(u64::MAX),
-        "the wait for a data call's turn failed"
-    );
-    let r = call();
-    DATA_CALLS.post();
-    r
+/// Make one data message of at most `want` bytes: `call` is told how many, which is returned with its answer.
+fn transfer<R>(want: usize, call: impl FnOnce(usize) -> R) -> (R, usize) {
+    let mut used = DATA_QUEUED.load(Ordering::Relaxed);
+    let take = loop {
+        let free = DATA_BUDGET.saturating_sub(used).max(DATA_FLOOR);
+        let take = want.min(free).min(CHUNK);
+        match DATA_QUEUED.compare_exchange_weak(
+            used,
+            used + take,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break take,
+            Err(now) => used = now,
+        }
+    };
+    let r = call(take);
+    DATA_QUEUED.fetch_sub(take, Ordering::Relaxed);
+    (r, take)
+}
+
+/// Fill `out` from `off`: how much was read, short only at the file's end (`Err` only if nothing was read).
+fn read_at(ch: u64, off: u64, out: &mut [u8]) -> Result<usize, i32> {
+    let mut done = 0;
+    while done < out.len() {
+        let rest = &mut out[done..];
+        let (r, asked) = transfer(rest.len(), |n| {
+            conn(ch).read_into(off + done as u64, &mut rest[..n])
+        });
+        match r {
+            Ok(k) => {
+                done += k.min(asked);
+                if k < asked {
+                    break;
+                }
+            }
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
 }
 
 fn stop_of(s: rt::fs::Stopped) -> pathres::Stop {
@@ -891,7 +943,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
                 return -1;
             }
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
-            f.with_pos(|pos| match data_call(|| conn(f.ch).read_into(*pos, out)) {
+            f.with_pos(|pos| match read_at(f.ch, *pos, out) {
                 Ok(k) => {
                     *pos += k as u64;
                     read_probe();
@@ -907,11 +959,13 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
 fn write_at(ch: u64, off: u64, data: &[u8]) -> Result<usize, i32> {
     let mut done = 0;
     while done < data.len() {
-        let end = (done + CHUNK).min(data.len());
-        match data_call(|| conn(ch).write(off + done as u64, &data[done..end])) {
+        let (r, sent) = transfer(data.len() - done, |n| {
+            conn(ch).write(off + done as u64, &data[done..done + n])
+        });
+        match r {
             Ok(0) => break,
             // (never more than was sent: a server's count is not trusted)
-            Ok(k) => done += k.min(end - done),
+            Ok(k) => done += k.min(sent),
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
         }
@@ -984,7 +1038,7 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
                 return 0;
             }
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
-            match data_call(|| conn(f.ch).read_into(off as u64, out)) {
+            match read_at(f.ch, off as u64, out) {
                 Ok(k) => k as isize,
                 Err(e) => fail(e) as isize,
             }
@@ -1113,8 +1167,7 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
 pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
     match open_path(path, pf::DIRECTORY, rights::READ | rights::ENUMERATE) {
         Ok((mut fs, _)) => {
-            // (a page of entries is a reply as large as a read's)
-            let r = data_call(|| fs.read_dir());
+            let r = fs.read_dir();
             fs.close();
             match r {
                 Ok(v) => Ok(v

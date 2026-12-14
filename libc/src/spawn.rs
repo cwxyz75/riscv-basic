@@ -234,6 +234,12 @@ fn shell_call(
 }
 
 /// Ask the shell to start `argv` with `env` and the three standard streams from `fds`; the process handle, or an `errno`.
+/// Is `v` the environment string that carries the descriptor limits (the library's own, not the program's)?
+pub fn is_limits(v: &[u8]) -> bool {
+    v.strip_prefix(crate::fd::LIMITS_ENV.as_bytes())
+        .is_some_and(|rest| rest.first() == Some(&b'='))
+}
+
 fn start(
     prog: &[u8],
     argv: &[Vec<u8>],
@@ -252,10 +258,14 @@ fn start(
     let mut env2: Vec<Vec<u8>> = env
         .iter()
         .filter(|v| {
-            !(v.starts_with(b"STDIN=") || v.starts_with(b"STDOUT=") || v.starts_with(b"STDERR="))
+            !(v.starts_with(b"STDIN=")
+                || v.starts_with(b"STDOUT=")
+                || v.starts_with(b"STDERR=")
+                || is_limits(v))
         })
         .cloned()
         .collect();
+    env2.extend(crate::fd::limits_env());
     let mut hs = [0u64; 3];
     for (i, fd) in fds.iter().enumerate() {
         let got = match crate::fd::stdio_for_child(*fd) {

@@ -978,9 +978,12 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) ->
     }
 }
 
+/// `<sys/select.h>`'s `FD_SETSIZE`: the descriptors an `fd_set` can name.
+const FD_SETSIZE: usize = 1024;
+
 #[repr(C)]
 pub struct FdSet {
-    bits: [u64; 4],
+    bits: [u64; FD_SETSIZE / 64],
 }
 
 #[no_mangle]
@@ -991,7 +994,11 @@ pub unsafe extern "C" fn select(
     e: *mut FdSet,
     tv: *const [i64; 2],
 ) -> c_int {
-    let n = (n.max(0) as usize).min(256);
+    // (a set holds no descriptor past FD_SETSIZE, so a larger `n` cannot be honoured: refused, not cut short)
+    let n = match usize::try_from(n) {
+        Ok(n) if n <= FD_SETSIZE => n,
+        _ => return failn(EINVAL) as c_int,
+    };
     let test = |s: *mut FdSet, i: usize| !s.is_null() && (*s).bits[i / 64] >> (i % 64) & 1 != 0;
     let mut fds = Vec::new();
     for i in 0..n {
@@ -1021,7 +1028,8 @@ pub unsafe extern "C" fn select(
     }
     for s in [r, w, e] {
         if !s.is_null() {
-            (*s).bits = [0; 4];
+            // (the words `n` reaches: a caller's set may be no longer than that)
+            (&mut (*s).bits)[..n.div_ceil(64)].fill(0);
         }
     }
     let mut count = 0;
