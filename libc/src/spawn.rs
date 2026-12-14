@@ -129,7 +129,7 @@ impl Children {
 }
 
 /// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for, never per read
-/// (`HELD` spares the signal check it). Order: after `reactor`'s `STATE`, before `sig`'s `TABLE`.
+/// (`HELD` spares the signal check it). Order: after `reactor`'s `STATE`, before `sig`'s `VFORK_SAVED` and `TABLE`.
 static CHILDREN: Mutex<Children> = Mutex::new(Children::new());
 /// How many are in `Children::held`: written under the lock, read without it.
 static HELD: AtomicUsize = AtomicUsize::new(0);

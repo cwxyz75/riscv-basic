@@ -4,7 +4,7 @@
 //!
 //! **Locks.** `OPENING` (making the port, once) and `STATE` (the waiters and what was recorded for them: one per process, as the port
 //! is; taken by each signal check and each wait, for calls that do not block). The order is `STATE`, then `spawn`'s `CHILDREN`, then
-//! `sig`'s `TABLE`; `sig`'s `VFORK_SAVED` is held with none of the others taken before it, and only `TABLE` after it. Nothing that
+//! `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none with one after it). Nothing that
 //! holds `CHILDREN` or `TABLE` calls into this module.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};

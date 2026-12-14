@@ -387,8 +387,8 @@ fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: 
             deadline
         };
         if let (&[(h, m)], true) = (items, crate::reactor::nothing_else(items)) {
-            if sys::object_wait(h, m, until).status == 0 {
-                return Wait::Ready(0);
+            if let Some(w) = sleep_on(h, m, until) {
+                return w;
             }
             looked = false;
             continue;
@@ -408,14 +408,24 @@ fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: 
                         sys::futex_wait(never.as_ptr(), 0, until);
                     }
                     &[(h, m)] if ch == 0 && !crate::spawn::has_children() => {
-                        if sys::object_wait(h, m, until).status == 0 {
-                            return Wait::Ready(0);
+                        if let Some(w) = sleep_on(h, m, until) {
+                            return w;
                         }
                     }
                     _ => return Wait::NoRoom,
                 }
             }
         }
+    }
+}
+
+/// Sleep on one object: `None` to look again (the deadline passed, or the sleep was interrupted).
+fn sleep_on(h: u64, mask: u32, until: u64) -> Option<Wait> {
+    match sys::object_wait(h, mask, until).status() {
+        Some(Status::TimedOut | Status::Interrupted) => None,
+        Some(Status::NoMemory | Status::Quota) => Some(Wait::NoRoom),
+        // (ready, or a handle that cannot be waited on: the caller's own call then says what is wrong with it)
+        _ => Some(Wait::Ready(0)),
     }
 }
 
@@ -559,6 +569,20 @@ fn before_disposition(sig: c_int) {
     }
 }
 
+/// A signal that is pending, not blocked and ignored (by `SIG_IGN` or by its default) was discarded when it came: a handler
+/// installed now does not get it. (It can still be marked here: a wait for objects is not woken to take it.)
+fn discard_ignored(t: &mut Table, sig: c_int) {
+    use cfmt::sigtab::Action;
+    let ignored = match t.handler[sig as usize] {
+        SIG_IGN => true,
+        SIG_DFL => matches!(cfmt::sigtab::default_action(sig), Action::Ignore),
+        _ => false,
+    };
+    if ignored && t.blocked & bit(sig) == 0 {
+        t.pending &= !bit(sig);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn sigaction(
     sig: c_int,
@@ -580,6 +604,7 @@ pub unsafe extern "C" fn sigaction(
     }
     if !act.is_null() {
         child_sets(sig);
+        discard_ignored(&mut t, sig);
         t.handler[sig as usize] = (*act).handler;
         t.mask[sig as usize] = (*act).mask;
         t.flags[sig as usize] = (*act).flags;
@@ -602,6 +627,7 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
     let mut t = TABLE.lock();
     let old = t.handler[sig as usize];
     child_sets(sig);
+    discard_ignored(&mut t, sig);
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
