@@ -13,7 +13,10 @@ amends it: say so, and do not edit the spec.
 2. **Wait for a thing, never for time.** A wait ends because a condition changed: a lock was acquired, a named piece of work
    finished. No sleeps, polling or back-off, and no timeout as a backstop for a wakeup that might be missed. A timeout the program
    asked for (a sleep, a timed wait) is a different thing.
-3. **What you wait for is certain to happen**, and whoever does it inherits the waiter's priority.
+3. **What you wait for is certain to happen, and where one known thread will do it, that thread inherits the waiter's priority** (a call, a PI
+   lock, a walk). A wait on a ring, a port or an event names no such thread and inherits none: there "certain to happen" means that it happens
+   or that the peer's death ends the wait. A waiter that blocks on one known thread alone uses a call or a PI lock, not a ring or an event (a
+   server that must not block sends pipelined requests, OD280, and gets no inheritance). No deadline as a backstop (rule 2). (OD380)
 4. **A shortage now is a failure now.** A call refused for memory or quota returns NO_MEMORY or QUOTA. It does not wait in case
    some turns up.
 
