@@ -36,3 +36,32 @@ remembered id is what RPC over a network does (NFS).
 **Bears on.** SIO2 (server-io: a pipelined client with outstanding requests by transaction id) builds on today's behaviour, so an answer
 before it saves rework. The kernel freeze (FZ1) fixes `channel_call`'s contract. Callers that read a late reply with `channel_read_txid`
 would need checking under (b) or (c).
+
+**Recommendation** (agent, 2026-12-14; the decision is the owner's). Local IPC should behave like a local system call: a call either did
+not happen or has one outcome. It should not behave like a lossy network.
+1. **(b), plus a withdraw.** When a `channel_call` ends early (TIMED_OUT or INTERRUPTED):
+   - **The server has not read the request yet.** The kernel takes the request back from the server's queue, returns its handles to the
+     caller's table, and reports a distinct status meaning "not delivered". Then `EINTR` is clean, and `SA_RESTART` can restart the call
+     safely. This matters once SIG4 makes interrupted calls common.
+   - **The server has already read it.** The kernel records the txid on the caller's end and discards the reply when it arrives, closing
+     its handles. The server's reply still succeeds, so it sees no error (as Zircon does).
+     - The record is bounded per end and charged to the caller's quota. It is cleared by the reply or by the peer closing. When it is
+       full, a new `channel_call` on that end fails.
+     - A `channel_call` that reuses a txid still in the record is refused, because txids are chosen by user code.
+   - **Interrupted, as opposed to timed out, after the server read the request.** The caller should be able to resume waiting for the
+     same txid without sending it again (for example a flag on `channel_call`), so libc can run the handler and go back to waiting. Only
+     a deadline passing, or an explicit choice by the caller, abandons the call.
+   - **Not (c).** Reply rights change every server's reply path and the tuned hot path (IPF1, OD364). Callers would see the same
+     behaviour as under (b).
+   - **`channel_read_txid` stays.** It serves clients that pair `channel_write` with it (SIO2). Such a client owns its end of the
+     channel and drops replies it does not recognise.
+   - **What goes away.** The late-reply drain in `rt/src/net.rs`. The suite tests that read a late reply after a timeout need
+     rewriting.
+   - **Timing.** This changes `channel_call`'s contract, so it lands before FZ1.
+2. **No kernel notice to the server.** The rule is that a server never holds a call open across a long wait (connect, accept, data):
+   such waits are notices and signals, as in netd. A protocol that must hold a call is cancelled by a message carrying the txid. A QNX-style
+   unblock notice can be added after the freeze if a server ever needs one.
+3. **Local clients stop resending.** Drop the halfway resend and OD376's margin. OD189's rule that a timeout means "outcome unknown"
+   stays. POSIX retries (for example `connect` after `EINTR` giving `EALREADY` or `EISCONN`) come from the server's state, not a
+   remembered id. Then check whether any local protocol still needs the server-side id table. The resend is part of OD189, so this needs
+   owner-approved dated amendments to S4-SPEC, R-SPEC and SD-SPEC.
