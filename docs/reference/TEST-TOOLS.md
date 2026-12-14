@@ -401,7 +401,11 @@ real-time probe's lateness, printed by the kernel's scheduler test.
 four harts and prints the longest interrupts-off span of any hart with where it ended, and the calls with the most time in all. The 4 GiB
 kernel-only boot (`make os-ktest-big`) uses the same feature: `a_two_gib_vmo_committed_whole_stays_within_the_latency_bound` fails when an interrupts-off
 span of any hart passes 20 ms during one of its operations (`debug_stat` 14; a span a pause of the host covered makes it run again, T284), the kernel
-threads' teardown and drain chunks included, and the harness fails a boot whose windows were not printed. The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported. The run also
+threads' teardown and drain chunks included, and the harness fails a boot whose windows were not printed. The test `the_latency_trace_can_see_a_long_section` proves a planted section is reported.
+Such a kernel also records the longest wait for a lock of each class (B2, `klock::stats::Longest`, `debug_stat` 385) and ends the run with a
+`##BENCH lock_wait_max_<Class> <ns> ns` line per class (no bound is asserted; B2's target is 200 us). The kernel test
+`the_longest_lock_wait_is_recorded_per_class` (run after those lines, it starts the figures again) holds a lock for 5 ms under a waiter on
+another hart. The harness prints the `irq_off_max`, `lock_wait_max_*` and `rt_*` lines into the job's log as `latency-figure:` lines. The run also
 prints `##BENCH irq_off_max` and compares it with `bench/latency.tsv` (`bench_compare.py`).
 `make lint-target` (the `build` job) lints this feature's code (`cargo clippy --features latency-trace`) on every pull request.
 

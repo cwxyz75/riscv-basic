@@ -2208,3 +2208,105 @@ fn smp_churn_stress() -> Result<(), String> {
     }
     Ok(())
 }
+
+// ---- the latency trace's longest lock wait (LOCKWAIT, B2) ----
+
+/// A lock of the self-test's alone (class `JOB`: under it nothing is taken, and the lock census does not cover it).
+#[cfg(feature = "latency-trace")]
+static WAIT_LOCK: klock::Spin<(), crate::lockcheck::Machine> =
+    klock::Spin::new(klock::Class::Job, u32::MAX, ());
+#[cfg(feature = "latency-trace")]
+static WAIT_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The taker's hart plus one, said as it goes to take the lock (0: not yet).
+#[cfg(feature = "latency-trace")]
+static WAIT_TAKER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "latency-trace")]
+static WAIT_GAVE_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Spin until `done`, for two seconds at the most (then the test fails).
+#[cfg(feature = "latency-trace")]
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    let limit = crate::timer::now() + crate::timer::cycles_from_ns(2_000_000_000);
+    while !done() {
+        if crate::timer::now() > limit {
+            WAIT_GAVE_UP.store(true, Ordering::SeqCst);
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+#[cfg(feature = "latency-trace")]
+fn wait_holder(known: usize) {
+    let held = WAIT_LOCK.lock();
+    WAIT_HELD.store(true, Ordering::SeqCst);
+    // (the taker zeroed its spin count before it said who it is, and `relax` counts after the wait's first clock reading: from here the whole
+    // of `known` is inside the taker's wait)
+    let waiting = wait_until(|| {
+        let t = WAIT_TAKER.load(Ordering::SeqCst);
+        t != 0 && percpu::hart(t - 1).spins.load(Ordering::Relaxed) > 0
+    });
+    if waiting {
+        let start = crate::timer::now();
+        while crate::timer::now() < start + known as u64 {
+            core::hint::spin_loop();
+        }
+    }
+    drop(held);
+}
+
+#[cfg(feature = "latency-trace")]
+fn wait_taker(_: usize) {
+    if !wait_until(|| WAIT_HELD.load(Ordering::SeqCst)) {
+        return;
+    }
+    crate::irq::off(|| {
+        let me = percpu::this();
+        me.spins.store(0, Ordering::Relaxed);
+        WAIT_TAKER.store(me.index.load(Ordering::Relaxed) + 1, Ordering::SeqCst);
+        drop(WAIT_LOCK.lock());
+    });
+}
+
+/// One hart holds a lock for 5 ms while another takes it: the longest wait read for that class is at least that, and no other class's figure
+/// is raised to it. Run after the boot's report (it starts the figures again). One hart alone cannot wait for itself: nothing to check.
+#[cfg(feature = "latency-trace")]
+pub fn the_longest_lock_wait_is_recorded_per_class() -> Result<(), String> {
+    if smp::started() < 2 {
+        return Ok(());
+    }
+    let known = crate::timer::cycles_from_ns(5_000_000);
+    WAIT_HELD.store(false, Ordering::SeqCst);
+    WAIT_TAKER.store(0, Ordering::SeqCst);
+    WAIT_GAVE_UP.store(false, Ordering::SeqCst);
+    crate::latency::reset_lock_waits();
+    let prio = crate::sched_tests::MAIN_PRIO + 10;
+    // (both in one critical section: the first may preempt this thread at once and it waits for the second)
+    let (holder, taker) = crate::irq::off(|| {
+        (
+            thread::spawn_on("wait_holder", prio, wait_holder, known as usize, 0),
+            thread::spawn_on("wait_taker", prio, wait_taker, 0, 1),
+        )
+    });
+    thread::join(holder);
+    thread::join(taker);
+    if WAIT_GAVE_UP.load(Ordering::SeqCst) {
+        return Err("the holder or the taker waited two seconds for the other".into());
+    }
+    let got = crate::latency::lock_wait_max(klock::Class::Job);
+    if got < known {
+        return Err(format!(
+            "a lock held {known} cycles under a waiter: the longest wait reads {got} cycles"
+        ));
+    }
+    for class in klock::Class::ALL {
+        let other = crate::latency::lock_wait_max(class);
+        if class != klock::Class::Job && other >= known {
+            return Err(format!(
+                "{class:?}, which the test did not take, reads {other} cycles"
+            ));
+        }
+    }
+    Ok(())
+}

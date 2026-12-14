@@ -10,17 +10,22 @@
 //! kernel thread's chunk), until they are turned on again, a switch, or the idle hart's halt. A window in a long call (`irq::window`) ends one and begins
 //! the next, so a span is the longest stretch with no preemption point. The site is the `Location` where the span ended (`irq::off`: where it was
 //! entered; a lock's section names the lock hook's release in `lockcheck.rs`, as a guard's drop has no caller to name).
+//! The longest wait for a lock of each class, per hart, is kept too (B2, `klock::stats::Longest`; every contended take reports it through
+//! `lockcheck`'s take count, the console's included): `debug_stat` 385, and `##BENCH lock_wait_max_<Class>` lines in the report.
+//!
 //! The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
 
 #![allow(dead_code)]
 
 use core::panic::Location;
+use klock::Class;
 
 #[cfg(feature = "latency-trace")]
 mod on {
     use super::*;
     use crate::percpu::Table;
     use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+    use klock::stats::Longest;
 
     pub const SYSCALLS: usize = 128;
 
@@ -34,12 +39,36 @@ mod on {
             AtomicPtr::new(core::ptr::null_mut())
         });
 
+    /// The longest lock wait per class of each hart (LOCKWAIT, B2): written by its hart, with interrupts off (a take's).
+    static LOCK_WAIT: Table<Longest> = Table::new(Longest::new(), Longest::new);
+
     /// Size the per-hart tables (OD279).
     pub fn size_for(harts: usize) {
         OFF_MAX.init(harts);
         OFF_START.init(harts);
         OFF_SITE.init(harts);
+        LOCK_WAIT.init(harts);
     }
+    /// The hart waited `waited` cycles for a lock of `class` (a contended take; interrupts are off).
+    #[inline(always)]
+    pub fn lock_waited(class: Class, waited: u64) {
+        LOCK_WAIT.get(hart()).record(class, waited);
+    }
+
+    /// The longest wait of any hart for a lock of `class` since the last reset, in cycles.
+    pub fn lock_wait_max(class: Class) -> u64 {
+        (0..crate::percpu::count())
+            .map(|h| LOCK_WAIT.get(h).get(class))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn reset_lock_waits() {
+        for h in 0..crate::percpu::count() {
+            LOCK_WAIT.get(h).reset();
+        }
+    }
+
     /// The per-syscall tables: calls that returned and the time they took from entry to return (KSC1); `kcore::latrace`.
     static TRACE: kcore::latrace::SyscallTrace<SYSCALLS> = kcore::latrace::SyscallTrace::new();
 
@@ -170,6 +199,19 @@ mod on {
         );
     }
 
+    /// The longest wait per lock class as `##BENCH` lines (B2; every class, so that a 0 is said). A frame of its own (KT13).
+    #[inline(never)]
+    fn lock_wait_lines() {
+        use core::fmt::Write;
+        for class in Class::ALL {
+            let _ = writeln!(
+                crate::console::Console,
+                "##BENCH lock_wait_max_{class:?} {} ns",
+                lock_wait_max(class) * 100
+            );
+        }
+    }
+
     /// Where a span began, for a report line ("?": nowhere).
     #[inline(never)]
     fn site_text(site: Option<&'static Location<'static>>) -> alloc::string::String {
@@ -207,6 +249,7 @@ mod on {
             .collect();
         most.sort_unstable_by(|a, b| b.cmp(a));
         bench_lines(m);
+        lock_wait_lines();
         for (_, n) in most.into_iter().take(10) {
             syscall_line(n);
         }
@@ -241,6 +284,11 @@ mod off {
         (0, None)
     }
     pub fn take_window() -> u64 {
+        0
+    }
+    #[inline(always)]
+    pub fn lock_waited(_class: Class, _waited: u64) {}
+    pub fn lock_wait_max(_class: Class) -> u64 {
         0
     }
     pub fn reset() {}
