@@ -139,6 +139,8 @@ store runs on the host against the simulated IOMMU of `iommucore::sim`, with its
 | RG3 | **A busy ring makes no system call**, and a sleeper is rung once per sleep | `ring_model.rs` (`a_busy_producer_and_consumer_make_no_system_call`, `a_sleeper_is_rung_once`) |
 | RG4 | **The other side of a ring is not trusted:** every offset comes from the shape the caller states, a side keeps its own index to itself, what no honest peer writes is a `Violation`, and no loop is unbounded (`ring::SPINS`) | `ring_model.rs` (`a_hostile_peer_breaks_nothing`, over a region that panics on an access outside it; `what_no_honest_peer_writes_is_a_violation`) |
 
+The producers of a multi-producer ring trust each other: one that takes a slot and does not publish stops the ring, with no violation to report. A port doorbell wakes one sleeper, so several producers do not sleep behind it (`Error::OneSleeper`).
+
 A futex doorbell has no peer-death wake: a side that must notice its peer's death sleeps on a port that also has the peer's channel bound, or waits with a deadline its caller asked for. A ring wait lends the peer no priority.
 
 ### Hart rules (S5a)

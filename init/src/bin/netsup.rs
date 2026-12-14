@@ -513,7 +513,8 @@ pub fn app_main() -> i32 {
     if sys::process_map(me, ring, RING_VA, 0, 2 * 4096, PF_RW).status != 0 {
         return 17;
     }
-    let shm = Shm::at(RING_VA as usize);
+    // SAFETY: the ring VMO was mapped read-write at `RING_VA` above, and stays mapped while the process runs.
+    let shm = unsafe { Shm::at(RING_VA as usize) };
     netring::Mem::store(&shm, ctl::MAGIC, ctl::MAGIC_VALUE);
     netring::Mem::store(&shm, ctl::VERSION, ctl::VERSION_VALUE);
     netring::Mem::store(&shm, ctl::SLOTS, netring::SLOTS as u32);

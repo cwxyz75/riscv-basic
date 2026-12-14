@@ -1887,7 +1887,8 @@ pub fn app_main() -> i32 {
             30_000,
         ),
         net: Net::new([0; 6]),
-        shm: Shm::at(RING_VA as usize),
+        // SAFETY: the ring VMO was mapped read-write at `RING_VA` above, and stays mapped while the process runs.
+        shm: unsafe { Shm::at(RING_VA as usize) },
         to_driver,
         to_stack,
         ctl: Some(ctl_ch),

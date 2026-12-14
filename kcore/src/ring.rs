@@ -330,6 +330,9 @@ pub enum Wait {
 /// One side's doorbells: how it wakes the other side and how it sleeps. A futex on the bell word, or a packet on a port.
 pub trait Bell {
     type Error;
+    /// A wake reaches one sleeper only (a packet on one port): such a doorbell cannot be what several producers sleep behind, so the blocking
+    /// send of an MPSC ring refuses it.
+    const ONE_SLEEPER: bool = false;
     /// Wake whoever sleeps on the bell word at `word` (the bump has been made).
     fn wake(&self, word: usize) -> Result<(), Self::Error>;
     /// Sleep while the bell word at `word` still reads `seen` (a port's waits for its packet), until `deadline` (the implementation's
@@ -343,6 +346,9 @@ pub enum Error<E> {
     /// `try_send`: no room.
     Full,
     TimedOut,
+    /// A blocking send of an MPSC ring with a doorbell that wakes one sleeper ([`Bell::ONE_SLEEPER`]): one of two sleeping producers would
+    /// never be rung. Nothing was sent.
+    OneSleeper,
     Violation(Violation),
     /// The doorbell's wait failed; nothing was sent or received.
     Bell(E),
@@ -458,6 +464,9 @@ impl<M: AtomicMem> Producer<M> {
         bell: &B,
         deadline: u64,
     ) -> Result<(), Error<B::Error>> {
+        if B::ONE_SLEEPER && self.shape.kind == Kind::Mpsc {
+            return Err(Error::OneSleeper);
+        }
         for _ in 0..SPINS {
             match self.try_send(rec, bell) {
                 Err(Error::Full) => {}

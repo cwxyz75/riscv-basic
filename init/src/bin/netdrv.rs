@@ -597,7 +597,8 @@ pub fn app_main() -> i32 {
         }
     }
     let mut t = transport(&claim);
-    let shm = Shm::at(RING_VA as usize);
+    // SAFETY: the ring VMO was mapped read-write at `RING_VA` above, and stays mapped while the process runs.
+    let shm = unsafe { Shm::at(RING_VA as usize) };
     // the stack must stop reading the rings before anything below changes them
     netring::Mem::store(&shm, ctl::STATE, netring::state::NONE);
     // the queue memory may hold a dead driver's queues: reset the device first (the supervisor did at the re-claim, and a driver

@@ -6,6 +6,10 @@
 //! maps it and attaches a [`Producer`] or a [`Consumer`] with the shape it expects. Nothing read from the VMO is trusted (`kcore::ring`), but a
 //! peer that is given the VMO's handle with `RESIZE` could shrink it and make the other side fault: hand it over without.
 //!
+//! **The producers of an MPSC ring trust each other.** One takes its slot before it writes it, so one that dies or stops between the two, or that
+//! never publishes, stops the ring at that slot: the consumer finds it empty from then on, with nothing to report. Processes that do not trust each
+//! other get a ring each.
+//!
 //! **A futex does not say that the other process died.** A side that must notice its peer's death sleeps on a port that also has the peer's channel
 //! bound ([`PortBell`], or [`Consumer::announce`] and the side's own events), or waits with a deadline its caller asked for.
 
@@ -93,8 +97,10 @@ impl Bell for FutexBell {
         let addr = self.0.word(word).as_ptr();
         let r = sys::futex_wait_ext_ns(addr, seen, deadline, abi::futex_flags::SHARED, 0);
         match r.status() {
-            // (the word had moved: a peer that keeps moving it must not keep us past the deadline)
-            Some(Status::ShouldWait | Status::Retry) if expired(deadline) => Ok(Wait::TimedOut),
+            // (a peer that keeps waking, or keeps moving the word, must not keep us past the deadline)
+            Some(Status::Ok | Status::ShouldWait | Status::Retry) if expired(deadline) => {
+                Ok(Wait::TimedOut)
+            }
             Some(Status::Ok | Status::ShouldWait | Status::Retry) => Ok(Wait::Woken),
             Some(Status::TimedOut) => Ok(Wait::TimedOut),
             s => Err(s.unwrap_or(Status::BadSyscall)),
@@ -106,6 +112,7 @@ impl Bell for FutexBell {
 /// right to spend that port's job's queued-data quota: give it only to a peer trusted with that), and this side sleeps on its own port `own`,
 /// which is the ring's alone (the wait takes whatever is there). A side with a loop of its own on its port does not call the blocking forms: it
 /// takes the packet there and uses [`Consumer::announce`] and [`Consumer::awake`]. A side that only rings, or only sleeps, leaves the other 0.
+/// A wake is one packet to one port, so it is not a doorbell for several producers to sleep behind: an MPSC ring's blocking send refuses it.
 #[derive(Clone, Copy)]
 pub struct PortBell {
     pub peer: u64,
@@ -115,6 +122,7 @@ pub struct PortBell {
 
 impl Bell for PortBell {
     type Error = Status;
+    const ONE_SLEEPER: bool = true;
 
     fn wake(&self, _word: usize) -> Result<(), Status> {
         status(sys::port_queue(self.peer, self.key, [0; 4]))
@@ -124,6 +132,8 @@ impl Bell for PortBell {
         let mut p = [crate::PortPacket::default()];
         let r = sys::port_wait_many_ns(self.own, &mut p, deadline);
         match r.status() {
+            // (a peer that floods the port must not keep us past the deadline)
+            Some(Status::Ok) if expired(deadline) => Ok(Wait::TimedOut),
             Some(Status::Ok) => Ok(Wait::Woken),
             Some(Status::TimedOut) => Ok(Wait::TimedOut),
             s => Err(s.unwrap_or(Status::BadSyscall)),

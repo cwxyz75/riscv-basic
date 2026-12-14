@@ -273,7 +273,8 @@ fn start_stack() -> Result<Option<Net>, Detail> {
     )?;
     sys::handle_close(parent);
     Ok(Some(Net {
-        shm: Shm::at(RING_VA as usize),
+        // SAFETY: the ring VMO was mapped read-write at `RING_VA` above, and stays mapped while the process runs.
+        shm: unsafe { Shm::at(RING_VA as usize) },
         ring,
         rx: hs[1],
         tx: hs[2],

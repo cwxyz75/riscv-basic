@@ -14,9 +14,12 @@ pub struct Shm {
 }
 
 impl Shm {
-    /// The ring VMO that is mapped read-write at `base`.
-    pub fn at(base: usize) -> Shm {
-        // SAFETY: every caller has mapped the two-page ring VMO at `base`, read-write, for the life of the process.
+    /// The ring VMO that is mapped at `base`.
+    ///
+    /// # Safety
+    /// The two-page ring VMO is mapped read-write at `base` for as long as the value or a copy of it is used.
+    pub unsafe fn at(base: usize) -> Shm {
+        // SAFETY: the caller's contract is `Mapping::new`'s.
         let map = unsafe { Mapping::new(base, RING_BYTES) };
         Shm { map }
     }

@@ -145,5 +145,5 @@ fn two_producers_share_a_ring() {
 /// Both producers may find the ring full: the consumer's ring of the room doorbell must reach each.
 #[test]
 fn two_producers_wait_for_room() {
-    explore(Kind::Mpsc, 2, &[2, 1], 2);
+    explore(Kind::Mpsc, 2, &[2, 2], 2);
 }

@@ -165,6 +165,33 @@ fn a_doorbell_that_fails_is_said_and_rung_again() {
     assert_eq!(bell.wakes.get(), 2);
 }
 
+/// A doorbell that wakes one sleeper.
+struct One(Count);
+
+impl Bell for One {
+    type Error = ();
+    const ONE_SLEEPER: bool = true;
+    fn wake(&self, word: usize) -> Result<(), ()> {
+        self.0.wake(word)
+    }
+    fn wait(&self, word: usize, seen: u32, deadline: u64) -> Result<Wait, ()> {
+        self.0.wait(word, seen, deadline)
+    }
+}
+
+#[test]
+fn several_producers_cannot_sleep_behind_a_doorbell_that_wakes_one() {
+    for (kind, want) in [(Kind::Spsc, Ok(())), (Kind::Mpsc, Err(Error::OneSleeper))] {
+        let s = shape(kind, 2);
+        let m = Shm::of(s);
+        let mut p = Producer::attach(&m, s).unwrap();
+        let bell = One(Count::default());
+        assert_eq!(p.send(&[0, 0], &bell, 5), want, "{kind:?}");
+        // (and a send that never sleeps is not refused)
+        assert_eq!(p.try_send(&[1, 1], &bell), Ok(()));
+    }
+}
+
 /// An empty ring whose indices stand at `start`.
 fn start_at(s: Shape, kind: Kind, start: u32) -> Shm {
     let m = Shm::of(s);
