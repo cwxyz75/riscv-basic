@@ -12,6 +12,31 @@ use proto::startup::Role;
 use rt::io;
 use rt::startup::{self, EnvError, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 
+/// `echo` sends back what it reads until the end; `exit` ends with `code` once it has read a byte; `stay` ends with `code` at the end of
+/// its input.
+fn child(args: &[Vec<u8>], stdin: u64, stdout: u64) -> i32 {
+    let mode = args.get(2).map_or(&b""[..], |a| a.as_slice());
+    let code: i32 = args
+        .get(3)
+        .and_then(|a| core::str::from_utf8(a).ok())
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(0);
+    let mut c = [0u8; 1];
+    if mode == b"echo" {
+        while let Ok(1) = io::read(stdin, &mut c) {
+            if io::write_all(stdout, &c).is_err() {
+                return 125;
+            }
+        }
+        return 0;
+    }
+    let want = usize::from(mode == b"exit");
+    match io::read(stdin, &mut c) {
+        Ok(n) if n == want => code,
+        _ => 124,
+    }
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let env = match startup::read() {
@@ -22,6 +47,11 @@ pub fn app_main() -> i32 {
     let (Some(stdin), Some(stdout)) = (env.handle(Role::Stdin), env.handle(Role::Stdout)) else {
         return 3;
     };
+    // (LSC5) `hello children <mode> <code>`: what `libc/tests/c/children.c`'s `child_main` does, for the suite, which starts this program
+    // (a seventh of `ctest`'s size) for the 200 children: two hundred copies of `ctest` do not fit the test machine
+    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"children") {
+        return child(&env.startup.args, stdin, stdout);
+    }
     // Force the heap to grow well past its first chunk, and check what we stored.
     let big: Vec<u8> = (0..524_288u32).map(|i| i as u8).collect();
     let sum: u64 = big.iter().map(|&b| u64::from(b)).sum();

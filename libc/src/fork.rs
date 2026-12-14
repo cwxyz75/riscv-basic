@@ -325,8 +325,16 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
         return -1;
     }
     let child = created.a1 as u64;
+    // the child is bound to the signal port before it runs, and before the memory it is a copy of is taken
+    let watched = pid_of(child)
+        .ok_or(11)
+        .and_then(|pid| crate::spawn::adopt_child(pid as c_int, child));
     let mut made: Vec<(u64, u64)> = Vec::new();
-    match build(me, child, ctx, &mut made) {
+    let built = match watched {
+        Ok(_) => build(me, child, ctx, &mut made),
+        Err(e) => Err(e),
+    };
+    match built {
         Ok(pid) => {
             // (the child holds its own handles to what it was given; ours are closed)
             for &(_, new) in &made {
@@ -340,11 +348,13 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
                     core::ptr::slice_from_raw_parts_mut(p as *mut (u64, u64), made.len()),
                 ));
             }
-            crate::spawn::adopt_child(pid as c_int, child);
             pid as c_int
         }
         Err(e) => {
             // nothing of the child is left: it never ran, and its process ends with its handle
+            if let Ok((_, serial)) = watched {
+                crate::spawn::forget_child(serial);
+            }
             sys::process_kill(child, -1);
             sys::handle_close(child);
             for &(_, new) in &made {
@@ -516,6 +526,7 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::thread::forget_tid();
     crate::compat::fork_child_fix(remap);
     crate::sig::fork_child(pid, ppid);
+    crate::reactor::fork_child();
     let prefix = prefix_of(pid);
     rt::fs::TXID_PREFIX.store(prefix, Ordering::Relaxed);
     crate::spawn::fork_child(prefix);

@@ -8,6 +8,7 @@
 use abi::status::Status;
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use abi;
 
@@ -146,7 +147,21 @@ impl Ret {
 /// in `a2` of the first thread; `_start` reads the library's `.dynsym` into a table of entry points (`library::init`), and this calls the wrapper the table
 /// names for `number` (or the library's raw entry for a number it has no wrapper for). The program has no `ecall` of its own.
 pub fn syscall(number: usize, args: [usize; 6]) -> Ret {
+    // (a load of a word that is written once, unless a test asked for the count)
+    if COUNTING.load(Ordering::Relaxed) {
+        SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    }
     call(library::entry(number), number, args)
+}
+
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static SYSCALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The system calls this process has made through [`syscall`] since the first call of this function, which starts the count: a test
+/// takes two readings and subtracts.
+pub fn count_syscalls() -> u64 {
+    COUNTING.store(true, Ordering::Relaxed);
+    SYSCALLS.load(Ordering::Relaxed)
 }
 
 /// Call the library's entry point `f` (a wrapper, or `sys_raw`, which takes `number` in `a6`).

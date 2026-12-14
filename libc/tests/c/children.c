@@ -1,0 +1,288 @@
+/* LSC5: a process with many children. 200 `posix_spawn` children (this program again), of which 50 end one at a time in a known
+ * order with 1000 blocking pipe reads in between, each waited for in turn; `WNOHANG`; `SIGCHLD` caught and ignored; waiting
+ * threads beside reading ones; a child with children; stop and continue. The same program is built and run on the host, whose
+ * transcript (`children.expected`) is what the OS must print. (`posix_spawn` and not `fork` for the 200: every `fork` whose child
+ * still runs adds a link to the parent's copy-on-write chain, which the kernel holds to 64, INVARIANTS COW3.)
+ *
+ * On the OS it also counts the system calls of one blocking pipe read (the C library's own counter): the same number with 200
+ * live children as with none, 7 (measured). (The read blocks for certain: nothing is ever written to its pipe, and `alarm` ends
+ * it, so the count holds the whole path: the read, the signal check before it, the bind, the sleep, the look after it and the
+ * unbind, and the alarm's handler's end.) */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHILDREN 200
+#define EXITERS 50
+#define READS_PER_EXIT 20
+#define BLOCKED_READ_CALLS 7
+
+extern char **environ;
+
+#ifdef STANDALONE
+static unsigned long __os_syscall_count(void) { return 0; }
+#else
+unsigned long __os_syscall_count(void);
+#endif
+
+static volatile sig_atomic_t alarms, chlds;
+static void on_alarm(int s) { (void)s; alarms++; }
+static void on_chld(int s) { (void)s; chlds++; }
+
+static int catch(int sig, void (*f)(int)) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = f;
+    sigemptyset(&sa.sa_mask);
+    return sigaction(sig, &sa, NULL);
+}
+
+/* one read that blocks until SIGALRM's handler ends it: the system calls it made */
+static unsigned long blocked_read(int fd) {
+    char c;
+    alarm(1);
+    unsigned long before = __os_syscall_count();
+    ssize_t r = read(fd, &c, 1);
+    unsigned long n = __os_syscall_count() - before;
+    if (!(r == -1 && errno == EINTR)) printf("DEBUG the read was not interrupted: %d %d\n", (int)r, errno);
+    return n;
+}
+
+static int req[2], rep[2], stay[2];
+
+/* a blocking pipe read: the reply of the child that echoes */
+static int echo(char c) {
+    char got = 0;
+    return write(req[1], &c, 1) == 1 && read(rep[0], &got, 1) == 1 && got == c;
+}
+
+/* a pipe whose ends a program started does not keep (but for those it is given as its standard streams) */
+static int mkpipe(int p[2]) {
+    if (pipe(p)) return -1;
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+}
+
+/* this program again as `children <mode> <code>`, its standard input `in` and, when not negative, its output `out` (put in
+ * place of ours around the start: the library's file actions only move the standard streams) */
+static pid_t spawn_child(const char *self, const char *mode, int code, int in, int out) {
+    char num[16];
+    snprintf(num, sizeof num, "%d", code);
+    char *av[] = {(char *)self, "children", (char *)mode, num, NULL};
+    fflush(stdout);
+    int was_in = dup(0), was_out = dup(1); /* (we may have no standard input at all) */
+    if (dup2(in, 0) != 0 || (out >= 0 && dup2(out, 1) != 1)) return -1;
+    pid_t p = -1;
+    int r = posix_spawn(&p, self, NULL, NULL, av, environ);
+    if (was_in >= 0) {
+        dup2(was_in, 0);
+        close(was_in);
+    } else {
+        close(0);
+    }
+    dup2(was_out, 1);
+    close(was_out);
+    errno = r;
+    return r ? -1 : p;
+}
+
+/* what the program does as one of the 200: `echo` sends back what it reads until the end; `exit` ends with `code` once it has read
+ * a byte; `stay` ends with `code` at the end of its input */
+static int child_main(const char *mode, int code) {
+    char c;
+    if (strcmp(mode, "echo") == 0) {
+        while (read(0, &c, 1) == 1) {
+            if (write(1, &c, 1) != 1) return 125;
+        }
+        return 0;
+    }
+    int r = (int)read(0, &c, 1);
+    return r == (strcmp(mode, "exit") == 0 ? 1 : 0) ? code : 124;
+}
+
+/* a `fork` child that ends with `code` once a byte is written to `go` */
+static pid_t waiting_child(int go[2], int code) {
+    if (mkpipe(go) != 0) return -1;
+    pid_t p = fork();
+    if (p == 0) {
+        close(req[1]);
+        close(stay[1]);
+        char c;
+        _exit(read(go[0], &c, 1) == 1 ? code : 126);
+    }
+    return p;
+}
+
+static int exited_with(int st, int code) { return WIFEXITED(st) && WEXITSTATUS(st) == code; }
+
+static void *wait_thread(void *arg) {
+    int st = 0;
+    pid_t p = (pid_t)(long)arg;
+    return (void *)(long)(waitpid(p, &st, 0) == p && exited_with(st, 7));
+}
+
+static void *read_thread(void *arg) {
+    char c = 0;
+    return (void *)(long)(read(*(int *)arg, &c, 1) == 1 && c == 'z');
+}
+
+int children_test(int argc, char **argv) {
+    if (argc > 3) return child_main(argv[2], atoi(argv[3]));
+    const char *self = argv[0];
+    static pid_t kids[CHILDREN];
+    static int go[CHILDREN][2];
+    int quiet[2], st = 0;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    catch(SIGALRM, on_alarm);
+    if (mkpipe(quiet) || mkpipe(req) || mkpipe(rep) || mkpipe(stay)) return 1;
+    /* "none": a process that has had a child and has none now (one that never had a child waits on the pipe alone) */
+    pid_t first = fork();
+    if (first == 0) _exit(0);
+    if (first < 0 || waitpid(first, &st, 0) != first) return 1;
+    blocked_read(quiet[0]); /* (the first one makes what a process makes once) */
+    unsigned long none = blocked_read(quiet[0]);
+
+    /* child 0 echoes, the exiters are every third from 1, the rest end when `stay` is closed */
+    for (int i = 0; i < CHILDREN; i++) {
+        if (i == 0) {
+            kids[i] = spawn_child(self, "echo", 0, req[0], rep[1]);
+        } else if (i % 3 == 1 && i / 3 < EXITERS) {
+            if (mkpipe(go[i])) return 1;
+            kids[i] = spawn_child(self, "exit", i, go[i][0], -1);
+        } else {
+            kids[i] = spawn_child(self, "stay", i, stay[0], -1);
+        }
+        if (kids[i] < 0) {
+            printf("spawn %d failed: %d\n", i, errno);
+            return 1;
+        }
+    }
+    printf("children started: %d\n", CHILDREN);
+    printf("WNOHANG with all of them running: %d %d\n", (int)waitpid(-1, &st, WNOHANG), (int)waitpid(kids[4], &st, WNOHANG));
+
+    unsigned long many = blocked_read(quiet[0]);
+    printf("a blocked read makes the same system calls with %d children as with none: %d\n", CHILDREN, many == none);
+    printf("and no more than it needs: %d\n", many <= BLOCKED_READ_CALLS);
+    if (many != none || many > BLOCKED_READ_CALLS) printf("DEBUG calls: %lu with none, %lu with %d\n", none, many, CHILDREN);
+
+    int reads = 0, waited = 0, gone = 0;
+    for (int k = 0; k < EXITERS; k++) {
+        int i = 1 + 3 * ((k * 17) % EXITERS); /* (the known order) */
+        for (int j = 0; j < READS_PER_EXIT; j++) reads += echo((char)('a' + j));
+        if (write(go[i][1], "g", 1) != 1) return 1;
+        pid_t p = 0;
+        if (k % 3 == 0) {
+            p = waitpid(kids[i], &st, 0);
+        } else if (k % 3 == 1) {
+            p = waitpid(-1, &st, 0); /* (only this one has been told to end) */
+        } else {
+            while ((p = waitpid(kids[i], &st, WNOHANG)) == 0) sched_yield();
+        }
+        waited += p == kids[i] && exited_with(st, i);
+        gone += waitpid(kids[i], &st, WNOHANG) == -1 && errno == ECHILD;
+        close(go[i][0]);
+        close(go[i][1]);
+    }
+    printf("pipe reads in between: %d\n", reads);
+    printf("waited for in turn, each with its status: %d\n", waited);
+    printf("and then no longer a child: %d\n", gone);
+    printf("WNOHANG with the others running: %d\n", (int)waitpid(-1, &st, WNOHANG));
+
+    /* SIGCHLD caught: a child's end ends a sigsuspend */
+    sigset_t block, was, open;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &block, &was);
+    catch(SIGCHLD, on_chld);
+    pid_t p = fork();
+    if (p == 0) _exit(3);
+    sigemptyset(&open);
+    int r = sigsuspend(&open);
+    printf("SIGCHLD ends a sigsuspend: %d, handler ran %d\n", r == -1 && errno == EINTR, (int)chlds);
+    sigprocmask(SIG_SETMASK, &was, NULL);
+    printf("and the child is waited for: %d\n", waitpid(p, &st, 0) == p && exited_with(st, 3));
+    signal(SIGCHLD, SIG_DFL);
+
+    /* SIGCHLD ignored: an ended child is not kept (in a process whose only child it is: POSIX lets waitpid wait for all) */
+    p = fork();
+    if (p == 0) {
+        signal(SIGCHLD, SIG_IGN);
+        pid_t q = fork();
+        if (q == 0) _exit(0);
+        _exit(q > 0 && waitpid(q, &st, 0) == -1 && errno == ECHILD ? 4 : 5);
+    }
+    printf("with SIGCHLD ignored waitpid says ECHILD: %d\n", waitpid(p, &st, 0) == p && exited_with(st, 4));
+
+    /* one thread waits for a child and one reads a pipe while this one reads another */
+    int g[2], g2[2], tp[2];
+    pid_t a = waiting_child(g, 7), b = waiting_child(g2, 9);
+    if (a < 0 || b < 0 || mkpipe(tp)) return 1;
+    pthread_t t1, t2;
+    void *v1 = NULL, *v2 = NULL;
+    pthread_create(&t1, NULL, wait_thread, (void *)(long)a);
+    pthread_create(&t2, NULL, read_thread, &tp[0]);
+    int meanwhile = 0;
+    for (int j = 0; j < 50; j++) meanwhile += echo((char)('A' + j % 26));
+    if (write(g[1], "g", 1) != 1) return 1;
+    pthread_join(t1, &v1);
+    for (int j = 0; j < 50; j++) meanwhile += echo((char)('A' + j % 26));
+    if (write(g2[1], "g", 1) != 1) return 1;
+    r = waitpid(b, &st, 0) == b && exited_with(st, 9);
+    if (write(tp[1], "z", 1) != 1) return 1;
+    pthread_join(t2, &v2);
+    printf("threads: waitpid %d, read %d, reads beside them %d, this thread's waitpid %d\n", (int)(long)v1, (int)(long)v2, meanwhile, r);
+
+    /* a child has children of its own */
+    p = fork();
+    if (p == 0) {
+        int n = 0;
+        for (int i = 0; i < 3; i++) {
+            pid_t q = fork();
+            if (q == 0) _exit(20 + i);
+            if (q < 0) _exit(100);
+        }
+        for (int i = 0; i < 3; i++) n += waitpid(-1, &st, 0) > 0 && WIFEXITED(st) && WEXITSTATUS(st) >= 20;
+        _exit(waitpid(-1, &st, 0) == -1 && errno == ECHILD ? n : 101);
+    }
+    printf("a child waits for its own children: %d\n", waitpid(p, &st, 0) == p && exited_with(st, 3));
+
+    /* stop and continue */
+    int g3[2];
+    p = waiting_child(g3, 0);
+    if (p < 0) return 1;
+    kill(p, SIGSTOP);
+    r = waitpid(p, &st, WUNTRACED) == p;
+    printf("stopped: %d\n", r && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+    kill(p, SIGCONT);
+    r = waitpid(p, &st, WCONTINUED) == p;
+    printf("continued: %d\n", r && WIFCONTINUED(st));
+    kill(p, SIGKILL);
+    r = waitpid(p, &st, 0) == p;
+    printf("killed: %d\n", r && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+
+    /* the rest end; any of them is waited for until there is none */
+    close(req[1]);
+    close(stay[1]);
+    int n = 0, sum = 0;
+    while ((p = waitpid(-1, &st, 0)) > 0) {
+        n++;
+        sum += WIFEXITED(st) ? WEXITSTATUS(st) : 1000;
+    }
+    printf("the others: %d, codes %d, then ECHILD %d\n", n, sum, p == -1 && errno == ECHILD);
+    printf("WNOHANG with no children: %d\n", waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+    return 0;
+}
+
+#ifdef STANDALONE
+int main(int argc, char **argv) { return children_test(argc, argv); }
+#endif

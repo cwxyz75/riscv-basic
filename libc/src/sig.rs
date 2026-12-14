@@ -11,11 +11,11 @@
 use crate::errno;
 use core::ffi::{c_int, c_long};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use rt::abi::port_flags;
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
 use rt::sync::Mutex;
 use rt::sys;
+use waitcore::Outcome;
 
 pub type Handler = usize;
 pub const SIG_DFL: Handler = 0;
@@ -79,7 +79,7 @@ pub fn vfork_save() {
 
 pub fn vfork_restore() {
     if let Some(saved) = VFORK_SAVED.lock().take() {
-        let set = CHILD_SET.swap(0, Ordering::Relaxed);
+        let set = CHILD_SET.load(Ordering::Relaxed);
         let mut t = TABLE.lock();
         for s in 1..=64 {
             if set & bit(s) != 0 {
@@ -94,6 +94,8 @@ pub fn vfork_restore() {
         }
         let handled = t.handler[2] != SIG_DFL;
         drop(t);
+        // (only now: until the table is the parent's again, `sigchld_action` reads what was saved)
+        CHILD_SET.store(0, Ordering::Release);
         notify_int(handled);
     }
 }
@@ -153,26 +155,29 @@ pub fn channel() -> u64 {
     CHAN.load(Ordering::Relaxed)
 }
 
-fn post(sig: c_int) {
+/// Make `sig` pending (it is delivered at the next check of a thread that does not block it).
+pub fn post(sig: c_int) {
     if (1..=64).contains(&sig) {
         TABLE.lock().pending |= bit(sig);
     }
 }
 
-/// Move what the shell has sent into the pending set.
-fn drain() {
+/// Move what the shell has sent into the pending set: true if it sent anything.
+pub fn drain_channel() -> bool {
     let ch = channel();
     if ch == 0 {
-        return;
+        return false;
     }
+    let mut any = false;
     loop {
         let mut b = [0u8; 8];
         let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
         if r.status != 0 {
-            return;
+            return any;
         }
         if r.a1 == 1 {
             post(c_int::from(b[0]));
+            any = true;
         }
     }
 }
@@ -203,19 +208,22 @@ fn terminate(sig: c_int) -> ! {
 /// Run the handlers of the pending signals that are not blocked (lowest number first), apply default actions, and say whether
 /// a handler ran. Called with no lock held.
 pub fn deliver() -> Delivered {
+    deliver_from(true)
+}
+
+/// [`deliver`]; without `look` the port is not looked at first (the caller's wait just did).
+fn deliver_from(mut look: bool) -> Delivered {
     let mut out = Delivered {
         ran: false,
         restart: true,
     };
     loop {
-        drain();
+        // (what the shell has sent and what the children have done: a poll of the process's port, whatever their number)
+        if look {
+            crate::reactor::check();
+        }
+        look = true;
         check_alarm();
-        if crate::spawn::newly_exited() {
-            post(17); // SIGCHLD (its default is to do nothing; hush's `wait` and `sigsuspend` callers wait for it)
-        }
-        if crate::spawn::newly_stopped() && TABLE.lock().flags[17] & SA_NOCLDSTOP == 0 {
-            post(17); // a child stopped or went on
-        }
         // a process waiting for the program it `exec`'d passes its signals on to it
         let fwd = crate::spawn::FORWARD_TO.load(Ordering::Relaxed);
         if fwd != 0 {
@@ -279,8 +287,57 @@ pub fn deliver() -> Delivered {
     }
 }
 
-/// Port keys from here up are children's ends (`wait_any`'s own objects count up from 0).
-const CHILD_KEY: u64 = 1 << 32;
+const SIGCHLD: c_int = 17;
+
+/// A child ended. False when `SIGCHLD` is ignored: no signal, and the child is not kept for `waitpid` (POSIX).
+pub fn child_ended() -> bool {
+    let ignored = sigchld_action().0 == SIG_IGN;
+    if !ignored {
+        post(SIGCHLD); // (its default is to do nothing; hush's `wait` and `sigsuspend` callers wait for it)
+    }
+    !ignored
+}
+
+/// A child stopped or went on.
+pub fn child_stopped_or_continued() {
+    if sigchld_action().1 & SA_NOCLDSTOP == 0 {
+        post(SIGCHLD);
+    }
+}
+
+/// The process's handler and flags for `SIGCHLD`: the parent's, not those a `vfork` child has set on its way to `exec`.
+fn sigchld_action() -> (usize, c_int) {
+    let s = SIGCHLD as usize;
+    if CHILD_SET.load(Ordering::Acquire) & bit(SIGCHLD) != 0 {
+        if let Some(saved) = VFORK_SAVED.lock().as_ref() {
+            return (saved.handler[s], saved.flags[s]);
+        }
+    }
+    let t = TABLE.lock();
+    (t.handler[s], t.flags[s])
+}
+
+/// Is a signal pending that `deliver` would act on: a handler to run, a default that ends or stops the process, or one to pass on?
+pub fn urgent() -> bool {
+    use cfmt::sigtab::Action;
+    let forwarding = crate::spawn::FORWARD_TO.load(Ordering::Relaxed) != 0;
+    let t = TABLE.lock();
+    if forwarding {
+        return t.pending != 0;
+    }
+    let open = t.pending & !t.blocked | t.pending & bit(SIGSTOP);
+    (1..=64).any(|s| {
+        open & bit(s) != 0
+            && match t.handler[s as usize] {
+                SIG_IGN => false,
+                SIG_DFL => matches!(
+                    cfmt::sigtab::default_action(s),
+                    Action::Terminate | Action::Abort | Action::Stop
+                ),
+                _ => true,
+            }
+    })
+}
 
 /// How a wait ended.
 #[allow(dead_code)]
@@ -290,15 +347,34 @@ pub enum Wait {
     Timeout,
     /// A handler ran: the call returns `EINTR`.
     Interrupted,
+    /// There is no room to wait for these objects and the process's signals at once: the call fails with `ENOMEM`.
+    NoRoom,
 }
 
 /// Wait until one of `items` (object, signal mask) is ready, `deadline` (absolute ms; `u64::MAX` for never) passes, or a
 /// signal's handler has run. With `restart`, a handler installed with `SA_RESTART` does not end the wait.
 pub fn wait_any(items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
+    wait_from(None, items, deadline, restart)
+}
+
+/// Wait until something was recorded after the count `seen` (`reactor::changes`, read before the caller looked at its
+/// children): then `Wait::Ready(0)`. Otherwise as [`wait_any`].
+pub fn wait_change(seen: u64, deadline: u64, restart: bool) -> Wait {
+    wait_from(Some(seen), &[], deadline, restart)
+}
+
+fn wait_from(change: Option<u64>, items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
+    let mut looked = false;
     loop {
-        let d = deliver();
+        // (read before the signals are looked at: one recorded after this ends the sleep below)
+        let seen = crate::reactor::changes();
+        let d = deliver_from(!looked);
+        looked = false;
         if d.ran && !(restart && d.restart) {
             return Wait::Interrupted;
+        }
+        if change.is_some_and(|c| crate::reactor::changes() != c) {
+            return Wait::Ready(0);
         }
         let now = sys::clock_get();
         if now >= deadline {
@@ -310,41 +386,46 @@ pub fn wait_any(items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
         } else {
             deadline
         };
-        let p = sys::port_create();
-        if p.status != 0 {
-            // no port: look again soon (a signal still gets through)
-            if let Some(&(h, m)) = items.first() {
-                if sys::object_wait(h, m, now + 5).status == 0 {
-                    return Wait::Ready(0);
-                }
-            } else {
-                rt::io::nap(5);
+        if let (&[(h, m)], true) = (items, crate::reactor::nothing_else(items)) {
+            if let Some(w) = sleep_on(h, m, until) {
+                return w;
             }
+            looked = false;
             continue;
         }
-        let port = p.a1 as u64;
-        for (i, &(h, m)) in items.iter().enumerate() {
-            sys::port_bind_flags(port, h, m, i as u64, port_flags::ONESHOT);
+        match crate::reactor::wait(items, until, seen) {
+            Some(Outcome::Ready(i)) => return Wait::Ready(i),
+            Some(Outcome::Changed | Outcome::Timeout) => looked = true,
+            Some(Outcome::NoRoom) | None => {
+                // no port, or no room on it: one thing can still be slept on, when there is only one that can end the wait
+                let ch = channel();
+                match items {
+                    [] if ch != 0 => {
+                        sys::object_wait(ch, sg::READABLE, until);
+                    }
+                    [] => {
+                        let never = AtomicU32::new(0);
+                        sys::futex_wait(never.as_ptr(), 0, until);
+                    }
+                    &[(h, m)] if ch == 0 && !crate::spawn::has_children() => {
+                        if let Some(w) = sleep_on(h, m, until) {
+                            return w;
+                        }
+                    }
+                    _ => return Wait::NoRoom,
+                }
+            }
         }
-        let ch = channel();
-        if ch != 0 {
-            sys::port_bind_flags(port, ch, sg::READABLE, u64::MAX, port_flags::ONESHOT);
-        }
-        // a child's end wakes the wait too (SIGCHLD is posted at the top of the loop)
-        for (k, h) in crate::spawn::live_child_handles().into_iter().enumerate() {
-            sys::port_bind_flags(
-                port,
-                h,
-                sg::TERMINATED,
-                CHILD_KEY + k as u64,
-                port_flags::ONESHOT,
-            );
-        }
-        let r = sys::port_wait(port, until);
-        sys::handle_close(port);
-        if r.status == 0 && r.a1 != u64::MAX as usize && (r.a1 as u64) < CHILD_KEY {
-            return Wait::Ready(r.a1);
-        }
+    }
+}
+
+/// Sleep on one object: `None` to look again (the deadline passed, or the sleep was interrupted).
+fn sleep_on(h: u64, mask: u32, until: u64) -> Option<Wait> {
+    match sys::object_wait(h, mask, until).status() {
+        Some(Status::TimedOut | Status::Interrupted) => None,
+        Some(Status::NoMemory | Status::Quota) => Some(Wait::NoRoom),
+        // (ready, or a handle that cannot be waited on: the caller's own call then says what is wrong with it)
+        _ => Some(Wait::Ready(0)),
     }
 }
 
@@ -363,12 +444,14 @@ pub fn stream_read(h: u64, buf: &mut [u8]) -> Result<usize, c_int> {
             // (AC6: nothing was taken: call again now)
             Some(Status::Retry) => {}
             Some(Status::ShouldWait) => {
-                if let Wait::Interrupted = wait_any(
+                match wait_any(
                     &[(h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED)],
                     u64::MAX,
                     true,
                 ) {
-                    return Err(EINTR);
+                    Wait::Interrupted => return Err(EINTR),
+                    Wait::NoRoom => return Err(12),
+                    _ => {}
                 }
             }
             _ => return Err(5),
@@ -396,11 +479,12 @@ pub fn stream_write(h: u64, data: &[u8]) -> Result<usize, c_int> {
             // (AC6: nothing was written: call again now)
             Some(Status::Retry) => {}
             Some(Status::ShouldWait) => {
-                if let Wait::Interrupted =
-                    wait_any(&[(h, sg::WRITABLE | sg::PEER_CLOSED)], u64::MAX, true)
-                {
-                    return if done > 0 { Ok(done) } else { Err(EINTR) };
-                }
+                let e = match wait_any(&[(h, sg::WRITABLE | sg::PEER_CLOSED)], u64::MAX, true) {
+                    Wait::Interrupted => EINTR,
+                    Wait::NoRoom => 12,
+                    _ => continue,
+                };
+                return if done > 0 { Ok(done) } else { Err(e) };
             }
             Some(Status::NoMemory) | Some(Status::Quota) => {
                 let now = sys::clock_get();
@@ -478,6 +562,27 @@ fn valid(sig: c_int) -> bool {
     (1..=64).contains(&sig)
 }
 
+/// The children that have ended are recorded under the disposition of `SIGCHLD` they ended under, before it changes.
+fn before_disposition(sig: c_int) {
+    if sig == SIGCHLD {
+        crate::reactor::check();
+    }
+}
+
+/// A signal that is pending, not blocked and ignored (by `SIG_IGN` or by its default) was discarded when it came: a handler
+/// installed now does not get it. (It can still be marked here: a wait for objects is not woken to take it.)
+fn discard_ignored(t: &mut Table, sig: c_int) {
+    use cfmt::sigtab::Action;
+    let ignored = match t.handler[sig as usize] {
+        SIG_IGN => true,
+        SIG_DFL => matches!(cfmt::sigtab::default_action(sig), Action::Ignore),
+        _ => false,
+    };
+    if ignored && t.blocked & bit(sig) == 0 {
+        t.pending &= !bit(sig);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn sigaction(
     sig: c_int,
@@ -488,6 +593,7 @@ pub unsafe extern "C" fn sigaction(
         errno::set(22);
         return -1;
     }
+    before_disposition(sig);
     let mut t = TABLE.lock();
     if !old.is_null() {
         *old = SigAction {
@@ -498,6 +604,7 @@ pub unsafe extern "C" fn sigaction(
     }
     if !act.is_null() {
         child_sets(sig);
+        discard_ignored(&mut t, sig);
         t.handler[sig as usize] = (*act).handler;
         t.mask[sig as usize] = (*act).mask;
         t.flags[sig as usize] = (*act).flags;
@@ -516,9 +623,11 @@ pub extern "C" fn signal(sig: c_int, h: Handler) -> Handler {
         errno::set(22);
         return SIG_ERR;
     }
+    before_disposition(sig);
     let mut t = TABLE.lock();
     let old = t.handler[sig as usize];
     child_sets(sig);
+    discard_ignored(&mut t, sig);
     t.handler[sig as usize] = h;
     t.mask[sig as usize] = 0;
     t.flags[sig as usize] = SA_RESTART;
@@ -569,7 +678,7 @@ pub unsafe extern "C" fn sigprocmask(how: c_int, set: *const u64, old: *mut u64)
 
 #[no_mangle]
 pub unsafe extern "C" fn sigpending(set: *mut u64) -> c_int {
-    drain();
+    crate::reactor::check();
     check_alarm();
     let t = TABLE.lock();
     *set = t.pending & t.blocked;
@@ -757,7 +866,7 @@ pub extern "C" fn getppid() -> c_int {
 fn wait_for(set: u64, deadline: u64) -> Option<c_int> {
     let wanted = set & !(bit(SIGKILL) | bit(SIGSTOP));
     loop {
-        drain();
+        crate::reactor::check();
         check_alarm();
         {
             let mut t = TABLE.lock();

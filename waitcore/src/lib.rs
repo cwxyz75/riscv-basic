@@ -1,0 +1,308 @@
+//! The pure part of the C library's waiting (LSC5, OD280, OD377): **one port per process**, to which the things every wait must hear
+//! of (the signal channel, the children) are bound once, and which every waiting thread of the process shares.
+//!
+//! A thread waits for objects of its own by binding them to that port under keys of its own ([`item_key`]), one-shot, for the time of
+//! the wait. A port cannot be bound to a port, so this is the only way to wait for a thread's own objects and the process's at once.
+//! A wait for objects of its own is told of a change only when there is a signal to act on ([`Env::urgent`]): the rest is not its
+//! business, and a child's end does not wake every blocked reader. A wait for no object is a wait for changes and is told of all.
+//!
+//! Whoever takes a packet from the port takes it **under the lock** and records what it says: a waiter's object is ready, or a child
+//! or the signal channel has something ([`Env::source`], which counts as a *change*).
+//!
+//! **Who sleeps where.** One waiter, the *leader*, sleeps on the port (its READABLE signal); the others are parked, each on a word of
+//! its own. A packet the leader is woken for may be another's: that one is unparked. A packet another thread took may be the leader's,
+//! or change something: the leader is *kicked* ([`Env::kick`], a level on the same port), so it cannot sleep past what was recorded
+//! for it between its look and its sleep. A leader that leaves passes the port to a waiter that stays.
+//!
+//! **The lock** ([`Env::locked`]) guards [`State`]. Nothing that blocks is called with it held: [`Env::take`] is a poll, and both
+//! sleeps ([`Env::wait_port`], [`Env::park`]) are outside it.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+/// A key's two top bits say what it is.
+const KIND_SHIFT: u32 = 62;
+const KIND_ITEM: u64 = 0;
+/// A child's end (the low bits are the child's number).
+pub const KIND_CHILD_END: u64 = 1;
+/// A child's stop.
+pub const KIND_CHILD_STOP: u64 = 2;
+const KIND_SPECIAL: u64 = 3;
+/// The kick: a level on the port that keeps it readable until the leader has looked.
+pub const KEY_KICK: u64 = KIND_SPECIAL << KIND_SHIFT;
+/// The signal channel.
+pub const KEY_SIGNALS: u64 = KEY_KICK | 1;
+/// The bits of an item's key that say which of the wait's objects it is.
+const INDEX_BITS: u32 = 24;
+/// The packets one [`Env::take`] gives at most.
+pub const BATCH: usize = 16;
+
+/// The key of kind `kind` for child number `n`.
+pub const fn child_key(kind: u64, n: u64) -> u64 {
+    kind << KIND_SHIFT | n
+}
+
+/// What a key is: its kind and the rest.
+pub const fn split_key(key: u64) -> (u64, u64) {
+    (key >> KIND_SHIFT, key & ((1 << KIND_SHIFT) - 1))
+}
+
+/// The key of the `i`th object of the wait numbered `serial`.
+pub const fn item_key(serial: u64, i: usize) -> u64 {
+    KIND_ITEM << KIND_SHIFT | serial << INDEX_BITS | i as u64
+}
+
+struct Waiter<W> {
+    serial: u64,
+    waker: W,
+    ready: Option<usize>,
+    /// Waits for no object: every change is its business.
+    any: bool,
+}
+
+/// What the lock guards.
+pub struct State<W> {
+    waiters: Vec<Waiter<W>>,
+    /// The waiter that sleeps on the port.
+    leader: Option<u64>,
+    next: u64,
+    /// Counts the changes recorded (a child's, a signal's): a wait made since an older count does not sleep.
+    changes: u64,
+    kicked: bool,
+}
+
+impl<W> State<W> {
+    pub const fn new() -> Self {
+        State {
+            waiters: Vec::new(),
+            leader: None,
+            next: 1,
+            changes: 0,
+            kicked: false,
+        }
+    }
+}
+
+impl<W> Default for State<W> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How binding an object to the port went.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bound {
+    Ok,
+    /// The object cannot be bound (its handle is gone, say): the wait goes on without it.
+    Gone,
+    /// No room for the binding.
+    NoRoom,
+}
+
+/// How a wait ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// The `i`th object had one of its signals.
+    Ready(usize),
+    /// Something was recorded since the count the caller gave: look again.
+    Changed,
+    Timeout,
+    /// An object could not be bound for want of room; nothing was waited for.
+    NoRoom,
+}
+
+/// The machine under the waiting.
+pub trait Env {
+    /// What a parked thread is woken by.
+    type Waker: Copy;
+    /// Run `f` on the state, under its lock.
+    fn locked<R>(&self, f: impl FnOnce(&mut State<Self::Waker>) -> R) -> R;
+    /// Bind `object` to the port under `key`, one-shot.
+    fn bind(&self, key: u64, object: u64, mask: u32) -> Bound;
+    fn unbind(&self, key: u64);
+    /// Take what is ready on the port, without blocking: how many keys were written. Locked.
+    fn take(&self, keys: &mut [u64; BATCH]) -> usize;
+    /// A packet of the signal channel or of a child: record it. True if a waiter may care. Locked.
+    fn source(&self, key: u64) -> bool;
+    /// Look at what no packet tells of (a stopped child going on). True if something changed. Locked.
+    fn recheck(&self) -> bool;
+    /// Is there a signal a waiting call must run or act on? Locked.
+    fn urgent(&self) -> bool;
+    /// Raise or lower the kick. Locked.
+    fn kick(&self, on: bool);
+    /// Sleep until the port is readable or `deadline` passes. May return early.
+    fn wait_port(&self, deadline: u64);
+    /// Make `w` sleep at its next [`Env::park`] unless it is unparked from now on. Locked.
+    fn prepare_park(&self, w: Self::Waker);
+    /// Sleep until unparked or `deadline` passes. May return early.
+    fn park(&self, w: Self::Waker, deadline: u64);
+    /// Locked.
+    fn unpark(&self, w: Self::Waker);
+    fn expired(&self, deadline: u64) -> bool;
+}
+
+/// The count of changes recorded so far. Read it before looking at what a change would alter, and give it to [`wait`].
+pub fn changes<E: Env>(env: &E) -> u64 {
+    env.locked(|s| s.changes)
+}
+
+/// Take and record what is on the port: a signal check. A poll, never a sleep.
+pub fn check<E: Env>(env: &E) {
+    env.locked(|s| pump(env, s, None));
+}
+
+/// A change that did not come through the port (a child that was over before it began).
+pub fn changed<E: Env>(env: &E) {
+    env.locked(|s| record_change(env, s, None));
+}
+
+fn wake<E: Env>(env: &E, leader: Option<u64>, kicked: &mut bool, w: &Waiter<E::Waker>) {
+    if leader != Some(w.serial) {
+        env.unpark(w.waker);
+    } else if !*kicked {
+        *kicked = true;
+        env.kick(true);
+    }
+}
+
+fn record_change<E: Env>(env: &E, s: &mut State<E::Waker>, me: Option<u64>) {
+    s.changes += 1;
+    let urgent = env.urgent();
+    for w in s
+        .waiters
+        .iter()
+        .filter(|w| Some(w.serial) != me && (w.any || urgent))
+    {
+        wake(env, s.leader, &mut s.kicked, w);
+    }
+}
+
+/// Take everything that is ready and record it. `me` is the waiter that is looking, which needs no waking.
+fn pump<E: Env>(env: &E, s: &mut State<E::Waker>, me: Option<u64>) {
+    let mut keys = [0u64; BATCH];
+    let mut change = false;
+    loop {
+        let n = env.take(&mut keys).min(BATCH);
+        for &key in &keys[..n] {
+            let (kind, rest) = split_key(key);
+            if kind == KIND_ITEM {
+                let serial = rest >> INDEX_BITS;
+                // (a wait that has ended since: nothing to tell)
+                let Some(w) = s.waiters.iter_mut().find(|w| w.serial == serial) else {
+                    continue;
+                };
+                if w.ready.is_none() {
+                    w.ready = Some((rest & ((1 << INDEX_BITS) - 1)) as usize);
+                    if me != Some(serial) {
+                        wake(env, s.leader, &mut s.kicked, w);
+                    }
+                }
+            } else if key != KEY_KICK {
+                change |= env.source(key);
+            }
+        }
+        // (a level is given once a take, so a take that is not full has everything)
+        if n < BATCH {
+            break;
+        }
+    }
+    change |= env.recheck();
+    if change {
+        record_change(env, s, me);
+    }
+}
+
+enum Step {
+    Done(Outcome),
+    Lead,
+    Park,
+}
+
+/// Wait until one of `items` (object, signal mask) is ready, something is recorded after the count `seen`, or `deadline` passes.
+/// `waker` is this thread's, for as long as the call lasts.
+pub fn wait<E: Env>(
+    env: &E,
+    waker: E::Waker,
+    items: &[(u64, u32)],
+    deadline: u64,
+    seen: u64,
+) -> Outcome {
+    let serial = env.locked(|s| {
+        let serial = s.next;
+        s.next += 1;
+        s.waiters.push(Waiter {
+            serial,
+            waker,
+            ready: None,
+            any: items.is_empty(),
+        });
+        serial
+    });
+    let mut bound = 0;
+    let mut out = None;
+    for (i, &(object, mask)) in items.iter().enumerate() {
+        match env.bind(item_key(serial, i), object, mask) {
+            Bound::Ok | Bound::Gone => bound = i + 1,
+            Bound::NoRoom => {
+                out = Some(Outcome::NoRoom);
+                break;
+            }
+        }
+    }
+    // (the caller has just looked, and the port is a level: what is ready on it ends the sleep below at once)
+    let mut first = true;
+    let out = out.unwrap_or_else(|| loop {
+        let step = env.locked(|s| {
+            let leads = *s.leader.get_or_insert(serial) == serial;
+            if !first || env.expired(deadline) {
+                // (lowered before the look: what is recorded from here on raises it again)
+                if leads && s.kicked {
+                    s.kicked = false;
+                    env.kick(false);
+                }
+                pump(env, s, Some(serial));
+            }
+            first = false;
+            let ready = s
+                .waiters
+                .iter()
+                .find(|w| w.serial == serial)
+                .and_then(|w| w.ready);
+            if let Some(i) = ready {
+                Step::Done(Outcome::Ready(i))
+            } else if s.changes != seen && (items.is_empty() || env.urgent()) {
+                Step::Done(Outcome::Changed)
+            } else if env.expired(deadline) {
+                Step::Done(Outcome::Timeout)
+            } else if leads {
+                Step::Lead
+            } else {
+                env.prepare_park(waker);
+                Step::Park
+            }
+        });
+        match step {
+            Step::Done(o) => break o,
+            Step::Lead => env.wait_port(deadline),
+            Step::Park => env.park(waker, deadline),
+        }
+    });
+    for i in 0..bound {
+        env.unbind(item_key(serial, i));
+    }
+    env.locked(|s| {
+        s.waiters.retain(|w| w.serial != serial);
+        if s.leader == Some(serial) {
+            // the port goes to a waiter that stays
+            s.leader = s.waiters.first().map(|w| w.serial);
+            if let Some(w) = s.waiters.first() {
+                env.unpark(w.waker);
+            }
+        }
+    });
+    out
+}

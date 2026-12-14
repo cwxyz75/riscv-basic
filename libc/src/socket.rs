@@ -1052,13 +1052,9 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) ->
     } else {
         now() + timeout_ms as u64
     };
-    let mut port = 0u64;
     loop {
         // a signal's handler that ran ends the call (`EINTR`), before and while it waits
         if crate::sig::deliver().ran {
-            if port != 0 {
-                rt::sys::handle_close(port);
-            }
             return fail(4);
         }
         let mut ready = 0;
@@ -1075,9 +1071,6 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) ->
                         watch.extend(w);
                     }
                     Err(e) => {
-                        if port != 0 {
-                            rt::sys::handle_close(port);
-                        }
                         return fail(e);
                     }
                 },
@@ -1087,36 +1080,15 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) ->
             ready += i32::from(p.revents != 0);
         }
         if ready > 0 || timeout_ms == 0 || now() >= deadline {
-            if port != 0 {
-                rt::sys::handle_close(port);
-            }
             return ready;
         }
-        // nothing ready: wait for any of the objects (one-shot bindings on a fresh port), then look again
-        if port != 0 {
-            rt::sys::handle_close(port);
-        }
-        let p = rt::sys::port_create();
-        if p.status != 0 {
-            return fail(ENOBUFS);
-        }
-        port = p.a1 as u64;
-        for (i, (h, mask)) in watch.iter().enumerate() {
-            let _ =
-                rt::sys::port_bind_flags(port, *h, *mask, i as u64, rt::abi::port_flags::ONESHOT);
-        }
-        let sigch = crate::sig::channel();
-        if sigch != 0 {
-            let _ = rt::sys::port_bind_flags(
-                port,
-                sigch,
-                rt::abi::signals::READABLE,
-                u64::MAX,
-                rt::abi::port_flags::ONESHOT,
-            );
-        }
+        // nothing ready: wait for any of the objects (bound to the process's port for this wait), then look again
         // (no bindable object, such as a descriptor in the New state only: just sleep out the time)
-        let _ = rt::sys::port_wait(port, deadline.min(now() + 1000));
+        match crate::sig::wait_any(&watch, deadline.min(now() + 1000), false) {
+            crate::sig::Wait::Interrupted => return fail(4),
+            crate::sig::Wait::NoRoom => return fail(12),
+            crate::sig::Wait::Ready(_) | crate::sig::Wait::Timeout => {}
+        }
     }
 }
 
