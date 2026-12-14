@@ -221,9 +221,10 @@ impl kcore::usync::Futex for KernelFutex {
 }
 
 impl kcore::usync::RequeueFutex for KernelFutex {
-    fn requeue(&self, from: &AtomicU32, to: usize, expected: u32) -> bool {
+    fn requeue(&self, from: &AtomicU32, to: usize, expected: u32) -> Option<usize> {
         // (the kernel does not read the second word: it is a key)
-        sys::futex_requeue(from.as_ptr(), to as *const u32, 1, u32::MAX, expected, 0).status == 0
+        let r = sys::futex_requeue(from.as_ptr(), to as *const u32, 1, u32::MAX, expected, 0);
+        (r.status == 0).then(|| r.a1 + r.a2)
     }
 }
 

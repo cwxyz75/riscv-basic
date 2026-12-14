@@ -39,10 +39,6 @@ fn wait_bits(w: &AtomicU32, expected: u32, deadline: u64, flags: u64, bits: u32)
     crate::thread::wait_flags(w, expected, deadline, flags, bits)
 }
 
-fn wake_bits(w: &AtomicU32, count: u32, flags: u64, bits: u32) {
-    crate::thread::wake_flags(w, count, flags, bits);
-}
-
 // ---- attributes (the same for barriers and read-write locks: the one question is whether the object is shared) ----
 
 #[repr(C)]
@@ -269,9 +265,8 @@ impl usync::RwFutex for RwFutex {
         }
     }
     fn rw_wake(&self, word: *const AtomicU64, count: u32, bits: u32) {
-        // SAFETY: the address only: the kernel does not read the word to wake, and the lock may be gone already.
-        let low = unsafe { &*(word as *const AtomicU32) };
-        wake_bits(low, count, self.0, bits);
+        // (the address only, never a reference: the lock may be gone already; the kernel does not read the word to wake)
+        crate::thread::wake_at(word as *const u32, count, self.0, bits);
     }
 }
 

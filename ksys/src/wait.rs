@@ -925,8 +925,8 @@ pub fn futex_requeue_resolve_in<M: PhysMem>(
 
 /// Second half: with both buckets locked (in key order), if the first word still holds `expected`, wake up to `wake` sleepers of the first futex and move
 /// up to `requeue` of the rest to the second (they keep their bitsets and their places in line). Returns `(woken, requeued)`; SHOULD_WAIT when the word
-/// has changed (nothing is done: the caller's view of the futex is out of date); NO_MEMORY when the destination could not take them (those that did
-/// move stay moved, and the call's count says how many: nothing is lost).
+/// has changed (nothing is done: the caller's view of the futex is out of date). When the destination has no room the call ends early: it succeeds
+/// with the counts of what it did (the caller compares them with what it expected), and NO_MEMORY only when it woke nobody and moved nobody.
 pub fn futex_requeue<M: PhysMem, B: Buckets>(
     table: &FutexTable<B>,
     mem: &M,

@@ -564,22 +564,27 @@ pub(crate) fn wake_on(w: &AtomicU32, count: u32, flags: u64) {
 
 /// `wake_on` with a bitset (`bits` 0: none).
 pub(crate) fn wake_flags(w: &AtomicU32, count: u32, flags: u64, bits: u32) {
+    wake_at(w.as_ptr(), count, flags, bits);
+}
+
+/// `wake_flags` by address alone, for a word whose memory may be gone already (a lock destroyed by the thread that took it next).
+pub(crate) fn wake_at(w: *const u32, count: u32, flags: u64, bits: u32) {
     let bitset = if bits != 0 {
         rt::abi::futex_flags::BITSET
     } else {
         0
     };
     if flags == 0 && bits == 0 {
-        rt::sys::futex_wake(w.as_ptr(), count);
+        rt::sys::futex_wake(w, count);
         return;
     }
-    let r = rt::sys::futex_wake_ext(w.as_ptr(), count, flags | bitset, bits);
+    let r = rt::sys::futex_wake_ext(w, count, flags | bitset, bits);
     // (a sleeper that fell back to the private key: a waiter sets the flag before it sleeps, so a wake that reads it clear follows a change the waiter's own check saw)
     if flags & rt::abi::futex_flags::SHARED != 0
         && SHARED_REFUSED.load(Ordering::SeqCst)
         && (r.status != 0 || (r.a1 as u64) < u64::from(count))
     {
-        rt::sys::futex_wake_ext(w.as_ptr(), count, bitset, bits);
+        rt::sys::futex_wake_ext(w, count, bitset, bits);
     }
 }
 
@@ -1158,7 +1163,7 @@ pub unsafe extern "C" fn pthread_cond_signal(c: *mut Cond) -> c_int {
 
 /// Wake every waiter: one is woken and the rest are moved to the mutex's word (`futex_requeue`, with the SHARED flag for a shared condition variable), and each wakes in turn as the
 /// one before it unlocks. A waiter whose mutex cannot be a requeue target (a priority-inheritance one, one of another sharing than the condition variable, or one the two do
-/// not share a region with), or a requeue that finds the word changed, wake everyone.
+/// not share a region with), a requeue that finds the word changed, or one that reaches fewer than are counted as waiting, wake everyone.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_broadcast(c: *mut Cond) -> c_int {
     let new = (*c).seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
@@ -1189,7 +1194,9 @@ pub unsafe extern "C" fn pthread_cond_broadcast(c: *mut Cond) -> c_int {
                 // SAFETY: the word of a mutex that sleepers are queued on, which exists while they wait.
                 mark_contended(&*(word as *const AtomicU32), flags);
             }
-            if r.status == 0 {
+            // (a kernel short of memory moves fewer than there are and still answers OK: the waiters counted after the change of `seq` are all who can
+            // be left on it, and one that is woken or moved by no count here is woken below)
+            if r.status == 0 && r.a1 + r.a2 >= (state / C_WAITER) as usize {
                 return 0;
             }
         }

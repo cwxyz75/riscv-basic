@@ -151,8 +151,9 @@ const MIXED: usize = 1;
 /// The futex a condition variable sleeps on.
 pub trait RequeueFutex: Futex {
     /// `futex_requeue`: if `from` still holds `expected`, wake one of its sleepers and move the others to the word at address `to`,
-    /// in one step. False if it did not do all of that.
-    fn requeue(&self, from: &AtomicU32, to: usize, expected: u32) -> bool;
+    /// in one step. How many it woke and moved together, or `None` if it was refused. A kernel short of memory moves fewer than
+    /// there are (none, or the first few) and still succeeds, so the count is the only sign.
+    fn requeue(&self, from: &AtomicU32, to: usize, expected: u32) -> Option<usize>;
 }
 
 /// Wait, **with the mutex `mutex` held**: let go of it, sleep until notified (spurious wakeups are possible) or `deadline`, and take
@@ -205,9 +206,16 @@ pub fn notify_all<F: RequeueFutex>(
         return;
     }
     let new = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    let to = bound.load(Ordering::SeqCst); // (after the change of `seq`: see above)
-                                           // (the sleepers moved are woken by unlocks of the mutex: the one woken here takes it as contended, so its unlock wakes the next)
-    if to > MIXED && futex.requeue(seq, to, new) {
+    // (both read after the change of `seq`. `bound`: see above. The count: everyone who can be asleep on the old value counted
+    // itself before it read it, so fewer woken and moved than this may mean that some are still on `seq`)
+    let to = bound.load(Ordering::SeqCst);
+    let waiting = waiters.load(Ordering::SeqCst) as usize;
+    // (the sleepers moved are woken by unlocks of the mutex: the one woken here takes it as contended, so its unlock wakes the next)
+    if to > MIXED
+        && futex
+            .requeue(seq, to, new)
+            .is_some_and(|reached| reached >= waiting)
+    {
         return;
     }
     futex.wake(seq, u32::MAX);

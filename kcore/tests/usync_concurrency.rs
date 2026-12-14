@@ -46,6 +46,8 @@ struct Model {
     /// Who has slept on a condition variable's sequence word, oldest first, with the mutex it waits with (`Taker::mutex`): what a
     /// requeue is checked against.
     on_seq: Mutex<Vec<(u64, usize)>>,
+    /// The kernel is out of memory for a requeue's destination.
+    no_room: AtomicBool,
 }
 
 /// One taker's view of the model futex: its sleeper id, and its deadline (`passed`: the timer has fired; set by a timer thread at any
@@ -55,6 +57,8 @@ struct Taker {
     who: u64,
     passed: Arc<AtomicBool>,
     timed_out: AtomicBool,
+    /// The sleep it is in has a deadline: only such a one can time out.
+    timed: AtomicBool,
     /// The address of the mutex this thread waits on a condition variable with (0: it does not).
     mutex: AtomicUsize,
 }
@@ -68,6 +72,7 @@ impl Futex for Taker {
         if deadline != u64::MAX && self.passed.load(Ordering::SeqCst) {
             return Wait::TimedOut; // (a deadline already past: the kernel does not sleep)
         }
+        self.timed.store(deadline != u64::MAX, Ordering::SeqCst);
         t.wait(key32(word), self.who).unwrap();
         let mutex = self.mutex.load(Ordering::SeqCst);
         if mutex != 0 && !self.m.mutexes.iter().any(|w| core::ptr::eq(w, word)) {
@@ -102,10 +107,10 @@ impl Futex for Taker {
 }
 
 impl RequeueFutex for Taker {
-    fn requeue(&self, from: &AtomicU32, to: usize, expected: u32) -> bool {
+    fn requeue(&self, from: &AtomicU32, to: usize, expected: u32) -> Option<usize> {
         let mut t = self.m.table.lock().unwrap();
         if from.load(Ordering::SeqCst) != expected {
-            return false;
+            return None;
         }
         // one is woken and the rest move: none of those may wait with another mutex than the one they are moved onto, where
         // nothing would wake them
@@ -125,10 +130,17 @@ impl RequeueFutex for Taker {
             );
         }
         let keys = (key32(from).into(), key(to as *const u8).into());
-        Futexes::requeue(&mut t, None, keys, (1, u64::MAX), &mut |_| {}, &|| {}).unwrap();
+        // (a kernel with no room at the destination wakes and moves nothing more, and still succeeds)
+        let room = if self.m.no_room.load(Ordering::SeqCst) {
+            0
+        } else {
+            u64::MAX
+        };
+        let (woken, moved) =
+            Futexes::requeue(&mut t, None, keys, (1, room), &mut |_| {}, &|| {}).unwrap();
         drop(t);
         self.m.cv.notify_all();
-        true
+        Some(woken + moved)
     }
 }
 
@@ -142,6 +154,7 @@ impl RwFutex for Taker {
             return Wait::TimedOut;
         }
         let k = key((word as *const AtomicU64).cast());
+        self.timed.store(deadline != u64::MAX, Ordering::SeqCst);
         t.wait_masked(k.into(), 1, bits, self.who, None).unwrap();
         while t.contains(self.who) {
             t = self.m.cv.wait(t).unwrap();
@@ -170,6 +183,7 @@ fn poster(m: &Arc<Model>) -> Taker {
         who: 0,
         passed: Arc::new(AtomicBool::new(false)),
         timed_out: AtomicBool::new(false),
+        timed: AtomicBool::new(false),
         mutex: AtomicUsize::new(0),
     }
 }
@@ -180,6 +194,7 @@ fn taker(m: &Arc<Model>, who: u64) -> Arc<Taker> {
         who,
         passed: Arc::new(AtomicBool::new(false)),
         timed_out: AtomicBool::new(false),
+        timed: AtomicBool::new(false),
         mutex: AtomicUsize::new(0),
     })
 }
@@ -188,7 +203,7 @@ fn taker(m: &Arc<Model>, who: u64) -> Arc<Taker> {
 fn fire(t: &Taker) {
     let mut table = t.m.table.lock().unwrap();
     t.passed.store(true, Ordering::SeqCst);
-    if table.forget(t.who) {
+    if t.timed.load(Ordering::SeqCst) && table.forget(t.who) {
         t.timed_out.store(true, Ordering::SeqCst);
     }
     drop(table);
@@ -201,6 +216,7 @@ fn model() -> Arc<Model> {
         cv: Condvar::new(),
         mutexes: [AtomicU32::new(0), AtomicU32::new(0)],
         on_seq: Mutex::new(Vec::new()),
+        no_room: AtomicBool::new(false),
     })
 }
 
@@ -411,6 +427,47 @@ fn a_broadcast_after_the_unlock_wakes_both() {
     a_broadcast_wakes_both(false);
 }
 
+/// The requeue runs out of room: it wakes one, moves none and reports success. The broadcast must see the short count and wake the
+/// rest.
+fn a_broadcast_whose_requeue_runs_short_wakes_everyone() {
+    let (m, c) = (model(), cv());
+    m.no_room.store(true, Ordering::SeqCst);
+    let hs = [cond_waiter(&m, &c, 1, 0, 0), cond_waiter(&m, &c, 2, 0, 0)];
+    make_ready(&m, &c, 0, 0);
+    usync::notify_all(&c.seq, &c.waiters, &c.bound, &poster(&m));
+    for h in hs {
+        h.join().unwrap();
+    }
+}
+
+/// A deadline that passes at any moment, also after the waiter has been moved onto the mutex's word, races a broadcast to two
+/// waiters: both finish and the mutex ends free.
+fn a_timed_waiter_races_a_broadcast() {
+    let (m, c) = (model(), cv());
+    let timed = taker(&m, 1);
+    let (t2, c2) = (timed.clone(), c.clone());
+    let a = thread::spawn(move || {
+        let word = &t2.m.mutexes[0];
+        t2.mutex
+            .store(word as *const AtomicU32 as usize, Ordering::SeqCst);
+        assert!(usync::lock_until(word, u64::MAX, &*t2));
+        while !c2.ready[0].load(Ordering::Relaxed) {
+            if usync::cond_wait(&c2.seq, &c2.waiters, &c2.bound, word, 1_000, &*t2) {
+                break;
+            }
+        }
+        usync::unlock(word, &*t2);
+    });
+    let b = cond_waiter(&m, &c, 2, 0, 0);
+    let timer = thread::spawn(move || fire(&timed));
+    make_ready(&m, &c, 0, 0);
+    usync::notify_all(&c.seq, &c.waiters, &c.bound, &poster(&m));
+    a.join().unwrap();
+    b.join().unwrap();
+    timer.join().unwrap();
+    assert_eq!(m.mutexes[0].load(Ordering::SeqCst), 0, "the mutex is free");
+}
+
 /// A second mutex arrives on the condition variable while a broadcast to the first one's waiter is under way: that waiter must not
 /// be moved onto the first mutex's word, which nothing would wake it from.
 fn a_second_mutex_is_never_moved_onto_the_first() {
@@ -609,6 +666,16 @@ fn loom_a_broadcast_after_the_unlock_wakes_both() {
 }
 #[cfg(loom)]
 #[test]
+fn loom_a_broadcast_whose_requeue_runs_short_wakes_everyone() {
+    bounded(3).check(a_broadcast_whose_requeue_runs_short_wakes_everyone);
+}
+#[cfg(loom)]
+#[test]
+fn loom_a_timed_waiter_races_a_broadcast() {
+    bounded(2).check(a_timed_waiter_races_a_broadcast);
+}
+#[cfg(loom)]
+#[test]
 fn loom_a_second_mutex_is_never_moved_onto_the_first() {
     bounded(2).check(a_second_mutex_is_never_moved_onto_the_first);
 }
@@ -687,6 +754,22 @@ fn shuttle_a_broadcast_holding_the_mutex_wakes_both() {
 fn shuttle_a_broadcast_after_the_unlock_wakes_both() {
     shuttle::check_random(a_broadcast_after_the_unlock_wakes_both, ITERS);
     shuttle::check_pct(a_broadcast_after_the_unlock_wakes_both, ITERS, 3);
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_broadcast_whose_requeue_runs_short_wakes_everyone() {
+    shuttle::check_random(a_broadcast_whose_requeue_runs_short_wakes_everyone, ITERS);
+    shuttle::check_pct(
+        a_broadcast_whose_requeue_runs_short_wakes_everyone,
+        ITERS,
+        3,
+    );
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_timed_waiter_races_a_broadcast() {
+    shuttle::check_random(a_timed_waiter_races_a_broadcast, ITERS);
+    shuttle::check_pct(a_timed_waiter_races_a_broadcast, ITERS, 3);
 }
 #[cfg(shuttle)]
 #[test]
