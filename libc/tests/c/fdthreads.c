@@ -291,17 +291,88 @@ static void writers(void) {
     check(ok, "threads writing to one description lose nothing");
 }
 
+/* ---- many calls at once on one description ---- */
+
+enum { MANY = 24, ROUNDS = 8 };
+
+struct positional {
+    int fd, me, ok;
+};
+
+static void *thread_positional(void *arg) {
+    struct positional *w = arg;
+    unsigned char *mine = malloc(CHUNK), *back = malloc(CHUNK);
+    w->ok = mine != NULL && back != NULL;
+    if (w->ok) memset(mine, 'A' + w->me, CHUNK);
+    for (int r = 0; w->ok && r < ROUNDS; r++)
+        w->ok = pwrite(w->fd, mine, CHUNK, (off_t)w->me * CHUNK) == CHUNK && pread(w->fd, back, CHUNK, (off_t)w->me * CHUNK) == CHUNK &&
+                memcmp(mine, back, CHUNK) == 0;
+    free(mine);
+    free(back);
+    return NULL;
+}
+
+/* more 16 KiB requests at once than the connection's queue holds: they wait for room */
+static void at_once(void) {
+    int fd = open("fdt-many", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    static struct positional w[MANY];
+    pthread_t t[MANY];
+    int ok = fd >= 0, made = 0;
+    for (; ok && made < MANY; made++) {
+        w[made].fd = fd;
+        w[made].me = made;
+        ok = pthread_create(&t[made], NULL, thread_positional, &w[made]) == 0;
+    }
+    for (int i = 0; i < made; i++) {
+        pthread_join(t[i], NULL);
+        ok = ok && w[i].ok;
+    }
+    check(ok, "24 threads read and write one descriptor at once");
+    close(fd);
+    unlink("fdt-many");
+}
+
+/* ---- vfork beside another thread ---- */
+
+static void *thread_opener(void *arg) {
+    int *ok = arg;
+    *ok = 1;
+    for (int i = 0; *ok && i < 100; i++) {
+        unsigned char b = 1;
+        int fd = open("fdt-small", O_RDONLY);
+        *ok = fd >= 0 && read(fd, &b, 1) == 1 && b == 0 && close(fd) == 0;
+    }
+    return NULL;
+}
+
+static void beside_a_vfork(void) {
+    pthread_t t;
+    int opened = 0, ok = pthread_create(&t, NULL, thread_opener, &opened) == 0;
+    for (int i = 0; ok && i < 20; i++) {
+        pid_t p = vfork();
+        if (p == 0) _exit(0);
+        int st;
+        ok = p > 0 && waitpid(p, &st, 0) == p;
+    }
+    pthread_join(t, NULL);
+    check(ok && opened, "another thread opens and reads while children are vforked");
+}
+
 /* after the threads are joined: a process with a second thread is not forked */
 static void forked(void) {
     int fd = open("fdt-log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     int ok = fd >= 0;
+    int go[2];
+    ok = ok && pipe(go) == 0;
     pid_t p = ok ? fork() : -1;
+    char g = 'g';
     if (p == 0) {
-        write_records(fd, 'c');
+        if (write(go[1], &g, 1) == 1) write_records(fd, 'c'); /* the two write at the same time */
         _exit(0);
     }
     int st = -1;
-    if (p > 0) write_records(fd, 'p');
+    if (p > 0 && read(go[0], &g, 1) == 1) write_records(fd, 'p');
+    if (ok) close(go[0]), close(go[1]);
     ok = p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0;
     ok = ok && lseek(fd, 0, SEEK_CUR) == 2 * RECORD * RECORDS && close(fd) == 0 && records_whole("fdt-log", "cp");
     check(ok, "a parent and its forked child writing to one description lose nothing");
@@ -318,6 +389,8 @@ int fdthreads_test(void) {
     descriptions();
     many();
     writers();
+    at_once();
+    beside_a_vfork();
     forked();
     unlink("fdt-big");
     unlink("fdt-small");

@@ -459,17 +459,20 @@ pub fn sock_recv(
 }
 
 /// Send on a socket descriptor (`write`, `send`, `sendto`). `to` is the destination of a datagram.
-/// `sock_send` as `write` and `send` have it: a send on a closed stream raises SIGPIPE (the lock is not held then) unless
-/// `nosignal` (`MSG_NOSIGNAL`), and fails with `EPIPE` either way.
+/// `sock_send` as `write` and `send` have it: a send on a closed stream raises SIGPIPE (neither the lock nor the description is
+/// held then: the handler may `longjmp`, and a held description would never close) unless `nosignal` (`MSG_NOSIGNAL`), and fails
+/// with `EPIPE` either way.
 pub fn send_signalling(
-    sock: &SockRef,
+    sock: SockRef,
     data: &[u8],
     dontwait: bool,
     to: Option<([u8; 4], u16)>,
     nosignal: bool,
 ) -> isize {
-    let r = sock_send(sock, data, dontwait, to);
-    if r < 0 && !nosignal && errno::get() == EPIPE {
+    let r = sock_send(&sock, data, dontwait, to);
+    let broken = r < 0 && errno::get() == EPIPE;
+    drop(sock);
+    if broken && !nosignal {
         crate::sig::sigpipe();
         errno::set(EPIPE);
     }
@@ -582,7 +585,7 @@ pub unsafe extern "C" fn sendto(
         core::slice::from_raw_parts(buf as *const u8, n)
     };
     send_signalling(
-        &sock,
+        sock,
         data,
         flags & MSG_DONTWAIT != 0,
         dest,

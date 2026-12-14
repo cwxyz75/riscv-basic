@@ -61,7 +61,7 @@ pub struct Tcb {
 
 /// Who owns a lock: the thread's TCB address, or 1 for a thread without one (never 0, which means
 /// "unowned").
-fn owner_id() -> usize {
+pub(crate) fn owner_id() -> usize {
     match tcb() as usize {
         0 => 1,
         p => p,

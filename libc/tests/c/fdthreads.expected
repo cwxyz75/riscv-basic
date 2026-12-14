@@ -23,5 +23,7 @@ ok: and open is EMFILE and creates nothing
 ok: nothing is made above it
 ok: the limit is put back
 ok: threads writing to one description lose nothing
+ok: 24 threads read and write one descriptor at once
+ok: another thread opens and reads while children are vforked
 ok: a parent and its forked child writing to one description lose nothing
 fdthreads: 0 failures

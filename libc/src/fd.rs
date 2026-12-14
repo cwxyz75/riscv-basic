@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use fdtable::Table;
 use proto::file::{flags as pf, rights, status as ps};
 use rt::fs::Fs;
-use rt::sync::Mutex;
+use rt::sync::{Mutex, Semaphore};
 
 pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;
@@ -36,16 +36,14 @@ pub const O_APPEND: c_int = 0x400;
 /// The soft limit of RLIMIT_NOFILE a program starts with, and the hard one (OD373). The table itself has no size: it grows.
 const DEFAULT_SOFT: u32 = 1024;
 const HARD_LIMIT: u32 = 65536;
-static SOFT: AtomicU32 = AtomicU32::new(DEFAULT_SOFT);
-static HARD: AtomicU32 = AtomicU32::new(HARD_LIMIT);
+/// The hard limit in the upper half and the soft one in the lower, changed together.
+static LIMITS: AtomicU64 = AtomicU64::new((HARD_LIMIT as u64) << 32 | DEFAULT_SOFT as u64);
 const CHUNK: usize = 16 * 1024;
 
 /// RLIMIT_NOFILE: the soft and hard limits.
 pub fn limits() -> (u64, u64) {
-    (
-        u64::from(SOFT.load(Ordering::Relaxed)),
-        u64::from(HARD.load(Ordering::Relaxed)),
-    )
+    let l = LIMITS.load(Ordering::Relaxed);
+    (l & 0xffff_ffff, l >> 32)
 }
 
 /// `setrlimit(RLIMIT_NOFILE)`: the soft limit moves below the hard one; the hard one only goes down. The errno of a refusal.
@@ -53,18 +51,26 @@ pub fn set_limits(soft: u64, hard: u64) -> Result<(), c_int> {
     if soft > hard {
         return Err(22);
     }
-    if hard > u64::from(HARD.load(Ordering::Relaxed)) {
-        return Err(1);
+    let mut old = LIMITS.load(Ordering::Relaxed);
+    loop {
+        if hard > old >> 32 {
+            return Err(1);
+        }
+        match LIMITS.compare_exchange_weak(
+            old,
+            hard << 32 | soft,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(now) => old = now,
+        }
     }
-    // (both at most `HARD_LIMIT` now)
-    SOFT.store(soft as u32, Ordering::Relaxed);
-    HARD.store(hard as u32, Ordering::Relaxed);
-    Ok(())
 }
 
 /// The soft limit: one past the highest number a new descriptor may take.
 fn limit() -> usize {
-    SOFT.load(Ordering::Relaxed) as usize
+    limits().0 as usize
 }
 
 fn table_errno(e: fdtable::Error) -> c_int {
@@ -178,7 +184,36 @@ enum Entry {
     Socket(crate::socket::SockRef),
 }
 
-static FDS: Mutex<Table<Entry>> = Mutex::new(Table::new());
+/// The process's table, and while a `vfork` child runs, the child's: the child is the thread that called `vfork`, which alone
+/// sees it; every other thread goes on with the process's own.
+struct Tables {
+    own: Table<Entry>,
+    vfork: Option<(usize, Table<Entry>)>,
+}
+
+impl core::ops::Deref for Tables {
+    type Target = Table<Entry>;
+    fn deref(&self) -> &Table<Entry> {
+        match &self.vfork {
+            Some((thread, child)) if *thread == crate::thread::owner_id() => child,
+            _ => &self.own,
+        }
+    }
+}
+
+impl core::ops::DerefMut for Tables {
+    fn deref_mut(&mut self) -> &mut Table<Entry> {
+        match &mut self.vfork {
+            Some((thread, child)) if *thread == crate::thread::owner_id() => child,
+            _ => &mut self.own,
+        }
+    }
+}
+
+static FDS: Mutex<Tables> = Mutex::new(Tables {
+    own: Table::new(),
+    vfork: None,
+});
 
 /// The description behind `fd`, held for as long as the caller keeps it.
 fn lookup(fd: c_int) -> Option<Entry> {
@@ -363,9 +398,14 @@ impl Slot {
     fn lock(&self) {
         // SAFETY: the mutex was made by `claim_slot` before the slot's index was stored anywhere.
         unsafe {
-            if crate::thread::pthread_mutex_lock(self.lock.get()) == 130 {
+            match crate::thread::pthread_mutex_lock(self.lock.get()) {
+                0 => {}
                 // (EOWNERDEAD: a process was killed inside a call; the offset is one word, so there is nothing to repair)
-                crate::thread::pthread_mutex_consistent(self.lock.get());
+                130 => {
+                    crate::thread::pthread_mutex_consistent(self.lock.get());
+                }
+                // (going on without the lock would let two processes' calls run over each other with nobody told)
+                e => panic!("a shared file offset's lock was refused: errno {e}"),
             }
         }
     }
@@ -407,7 +447,13 @@ fn make_chunk(c: usize) -> Option<&'static [Slot]> {
     if m.status != 0 {
         return None;
     }
-    DESC[c].store(m.a1, Ordering::Release);
+    if DESC[c]
+        .compare_exchange(0, m.a1, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // (another thread made it meanwhile: theirs is the chunk)
+        rt::sys::process_unmap_range(me, m.a1 as u64, CHUNK_BYTES as u64);
+    }
     chunk(c)
 }
 
@@ -523,6 +569,10 @@ pub fn forget_sockets() {
 
 /// In the child: its requests on every connection it shares with its parent are numbered from a range of its own (`prefix`).
 pub fn fork_child(prefix: u32) {
+    // (the calls the parent's other threads had in flight are not this process's; it has one thread)
+    while DATA_CALLS.available() < DATA_IN_FLIGHT {
+        DATA_CALLS.post();
+    }
     TXIDS.store((prefix << 16) | 1, Ordering::Relaxed);
 }
 
@@ -533,13 +583,30 @@ pub(crate) fn dir_view(h: u64) -> Fs {
     Fs::new_at(h, TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed))
 }
 
-/// Ids of a file connection one call may use (a `fchown` sends two requests; a resend keeps its id).
-const FILE_IDS: u32 = 16;
+/// Ids of a file connection one call may use (a `fchown` sends two requests; a resend keeps its id). Few, because a process
+/// that has forked numbers in 16 bits: an id comes back after 32,768 calls, and a server answers one connection's requests in
+/// the order they arrive.
+const FILE_IDS: u32 = 2;
 
 /// A view of a file's connection for one call: its requests have ids no other call in flight has, so that threads use one
 /// description at once, each getting its own replies (`channel_call`), with no lock.
 fn conn(ch: u64) -> Fs {
     Fs::new_at(ch, TXIDS.fetch_add(FILE_IDS, Ordering::Relaxed))
+}
+
+/// How many calls that carry file data a process has with its servers at once. What is queued for them (16 KiB a call) is charged
+/// to the program's job, whose allowance for queued bytes (192 KiB) also pays for its pipes and sockets; past it a call fails with
+/// ENOMEM and a server that cannot queue a reply may end the connection. Two keeps a process well under it however many threads it
+/// has; a thread past them waits for one of those calls to end.
+const DATA_IN_FLIGHT: u32 = 2;
+static DATA_CALLS: Semaphore = Semaphore::new(DATA_IN_FLIGHT);
+
+/// Make a call that carries file data: one of the [`DATA_IN_FLIGHT`]. Nothing is locked inside `call`.
+fn data_call<R>(call: impl FnOnce() -> R) -> R {
+    DATA_CALLS.wait();
+    let r = call();
+    DATA_CALLS.post();
+    r
 }
 
 fn stop_of(s: rt::fs::Stopped) -> pathres::Stop {
@@ -809,7 +876,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
                 return -1;
             }
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
-            f.with_pos(|pos| match conn(f.ch).read_into(*pos, out) {
+            f.with_pos(|pos| match data_call(|| conn(f.ch).read_into(*pos, out)) {
                 Ok(k) => {
                     *pos += k as u64;
                     read_probe();
@@ -826,7 +893,7 @@ fn write_at(ch: u64, off: u64, data: &[u8]) -> Result<usize, i32> {
     let mut done = 0;
     while done < data.len() {
         let end = (done + CHUNK).min(data.len());
-        match conn(ch).write(off + done as u64, &data[done..end]) {
+        match data_call(|| conn(ch).write(off + done as u64, &data[done..end])) {
             Ok(0) => break,
             // (never more than was sent: a server's count is not trusted)
             Ok(k) => done += k.min(end - done),
@@ -860,7 +927,7 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 }
             }
         }
-        Entry::Socket(s) => crate::socket::send_signalling(&s, data, false, None, false),
+        Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
         Entry::File(f) => {
             if !f.writable {
                 errno::set(9);
@@ -902,7 +969,7 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
                 return 0;
             }
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n.min(CHUNK));
-            match conn(f.ch).read_into(off as u64, out) {
+            match data_call(|| conn(f.ch).read_into(off as u64, out)) {
                 Ok(k) => k as isize,
                 Err(e) => fail(e) as isize,
             }
@@ -1133,23 +1200,18 @@ pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
 
 /// While a `vfork` child runs (`spawn.rs`), it has a descriptor table of its own, whose descriptors share its parent's
 /// descriptions (POSIX): what it closes or redirects (`dup2` of a pipe onto 1, the usual step before `exec`) does not touch its
-/// parent's table.
-static VFORK_PARENT: Mutex<Option<Table<Entry>>> = Mutex::new(None);
-
+/// parent's table ([`Tables`]).
 pub fn vfork_enter() {
     let mut t = FDS.lock();
     // (with no room for a copy the child has no descriptors but what it opens; its parent's table is safe either way)
-    let child = t.duplicate().unwrap_or_default();
-    let parent = core::mem::replace(&mut *t, child);
+    let child = t.own.duplicate().unwrap_or_default();
+    let old = t.vfork.replace((crate::thread::owner_id(), child));
     drop(t);
-    *VFORK_PARENT.lock() = Some(parent);
+    drop(old);
 }
 
 pub fn vfork_leave() {
-    let Some(parent) = VFORK_PARENT.lock().take() else {
-        return;
-    };
-    let child = core::mem::replace(&mut *FDS.lock(), parent);
+    let child = FDS.lock().vfork.take();
     drop(child);
 }
 

@@ -90,6 +90,11 @@ impl<T> Table<T> {
         while matches!(self.slots.get(fd), Some(Slot::Open(_) | Slot::Reserved)) {
             fd += 1;
         }
+        // (a scan from the hint found everything below `fd` in use: the next one starts there, so that a low number reused does not
+        // make every later insert walk the table again)
+        if start == self.first_free {
+            self.first_free = fd;
+        }
         if fd >= limit {
             return Err(Error::Full);
         }
@@ -212,4 +217,23 @@ pub fn claim<S: 'static>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Table;
+
+    #[test]
+    fn the_scan_is_not_made_twice() {
+        let mut t: Table<u32> = Table::new();
+        for i in 0..100 {
+            assert!(t.insert(0, 1000, i).is_ok());
+        }
+        t.take(5);
+        assert_eq!(t.first_free, 5);
+        assert_eq!(t.insert(0, 1000, 0).ok(), Some(5));
+        // one insert more walks up to the end, once
+        assert_eq!(t.insert(0, 1000, 0).ok(), Some(100));
+        assert_eq!(t.first_free, 101);
+    }
 }
