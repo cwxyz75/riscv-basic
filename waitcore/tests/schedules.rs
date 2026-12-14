@@ -40,6 +40,8 @@ struct Sim {
 const SOURCE: u64 = child_key(KIND_CHILD_END, 7);
 /// The child's process handle, which recording its end closes.
 const CHILD: u64 = 500;
+/// An object there is no room to bind.
+const FULL: u64 = 501;
 
 impl Sim {
     fn new(fault_no_kick: bool, fault_no_unpark: bool) -> Sim {
@@ -94,6 +96,9 @@ impl Env for Sim {
 
     fn bind(&self, key: u64, object: u64, _mask: u32) -> Bound {
         let mut p = self.port.lock().unwrap();
+        if object == FULL {
+            return Bound::NoRoom;
+        }
         if object == CHILD && self.changed.load(Ordering::SeqCst) != 0 {
             return Bound::Gone;
         }
@@ -207,8 +212,8 @@ impl Env for Sim {
         self.parks[w].1.notify_all();
     }
 
-    fn expired(&self, _deadline: u64) -> bool {
-        false
+    fn expired(&self, deadline: u64) -> bool {
+        deadline == 0
     }
 }
 
@@ -415,4 +420,43 @@ fn a_child_that_ends_at_once_is_still_taken() {
 #[should_panic]
 fn binding_the_end_first_is_caught() {
     shuttle::check_random(|| adopted(true), 20_000);
+}
+
+/// A wait with no room for its objects and a poll (a deadline that has passed, which `park` and `wait_port` here would sleep
+/// through) beside a wait that sleeps: whichever of them leads hands the lead on as it goes.
+#[test]
+fn a_wait_that_leaves_without_sleeping_hands_the_lead_on() {
+    shuttle::check_random(
+        || {
+            let sim = Arc::new(Sim::new(false, false));
+            let full = {
+                let sim = sim.clone();
+                thread::spawn(move || {
+                    let out = wait(&*sim, 0, &[(10, 1), (FULL, 1)], u64::MAX, 0);
+                    assert_eq!(out, Outcome::NoRoom);
+                })
+            };
+            let polls = {
+                let sim = sim.clone();
+                thread::spawn(move || {
+                    assert_eq!(wait(&*sim, 1, &[(11, 1)], 0, 0), Outcome::Timeout);
+                })
+            };
+            let sleeps = {
+                let sim = sim.clone();
+                thread::spawn(move || {
+                    assert_eq!(wait(&*sim, 2, &[(12, 1)], u64::MAX, 0), Outcome::Ready(0));
+                })
+            };
+            sim.signal(12);
+            full.join().unwrap();
+            polls.join().unwrap();
+            sleeps.join().unwrap();
+            assert!(
+                sim.port.lock().unwrap().bound.is_empty(),
+                "a wait left a binding behind"
+            );
+        },
+        20_000,
+    );
 }
