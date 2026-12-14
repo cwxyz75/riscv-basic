@@ -135,6 +135,30 @@ static int child(int inherited) {
     return failures ? 1 : 0;
 }
 
+/* SIO4's acceptance, through the C library: `ONECALL_READS` calls of `read`, 4 KiB each, of a cached file. The suite counts the machine's
+ * system calls between the first line of output and the second, with this process waiting on its input on both sides of them. */
+enum { ONECALL_READS = 256 };
+
+int onecall_test(const char *dir) {
+    snprintf(path, sizeof path, "%s/onecall", dir);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    fill(buf, 0, 4 * PAGE, 6);
+    if (fd < 0 || write(fd, buf, 4 * PAGE) != 4 * PAGE) return 2;
+    /* (the first read gets the file's data) */
+    if (pread(fd, buf, 4 * PAGE, 0) != 4 * PAGE || !holds(buf, 0, 4 * PAGE, 6)) return 3;
+    tell(1);
+    await_turn(0);
+    for (int i = 0; i < ONECALL_READS; i++) {
+        if (i % 4 == 0 && lseek(fd, 0, SEEK_SET) != 0) return 4;
+        if (read(fd, buf, PAGE) != PAGE || buf[1] != at((size_t)(i % 4) * PAGE + 1, 6)) return 5;
+    }
+    tell(1);
+    await_turn(0);
+    close(fd);
+    unlink(path);
+    return 0;
+}
+
 int files_test(const char *dir) {
     failures = 0;
     snprintf(path, sizeof path, "%s/sio4-file", dir);

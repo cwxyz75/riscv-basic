@@ -36964,6 +36964,100 @@ fn a_read_only_open_cannot_write() -> Outcome {
     rig.finish()
 }
 
+/// SIO4's acceptance through the C library (`ctest onecall`, `libc/tests/c/files.c`): a program's `read` of 4 KiB of a cached file is one system call.
+/// Every call the machine takes while the program reads is counted, so a second call a `read`, of any number, is seen.
+fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
+    /// The reads the program makes (`ONECALL_READS`).
+    const READS: u64 = 256;
+    /// The entries of every system call so far, the whole machine's, but the one that asks (`debug_stat` 353; `None`: the census is off).
+    fn entries() -> Option<u64> {
+        let mut all = 0;
+        for nr in 0..rt::abi::syscall::LIMIT {
+            if nr == rt::abi::syscall::DEBUG_STAT {
+                continue;
+            }
+            let r = rt::syscall(
+                rt::abi::syscall::DEBUG_STAT,
+                [rt::debug::handle() as usize, 353, nr, 0, 0, 0],
+            );
+            if r.status != 0 || r.a1 as u64 == u64::MAX {
+                return None;
+            }
+            all += r.a1 as u64;
+        }
+        Some(all)
+    }
+    let Some(mut rig) = DiskRig::start("fsdone")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let (in_mine, in_theirs) = socket()?;
+    let dot = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"onecall".to_vec(), b".".to_vec()],
+        namespace: vec![(b".".to_vec(), 0)],
+        roles: vec![(Role::Stdout, 1), (Role::Stdin, 2)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let c = rt::spawn::spawn(&image, &bytes, &[dot.ch, out_theirs, in_theirs]).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    // (the program says it is ready, or that it is done, and waits to be told to go on)
+    let turn = || -> Outcome {
+        let mut b = [0u8; 1];
+        match rt::io::read(out_mine, &mut b) {
+            Ok(1) => Ok(()),
+            _ => Err(msg_at(line!())),
+        }
+    };
+    let go = || -> Outcome {
+        let w = sys::socket_write(in_mine, b"g".as_ptr(), 1);
+        ensure_eq!((w.status, w.a1), (0, 1), "tell ctest to go on");
+        Ok(())
+    };
+    let mut counted = None;
+    if turn().is_ok() {
+        let before = entries();
+        go()?;
+        turn()?;
+        counted = before.zip(entries()).map(|(a, b)| b - a);
+        go()?;
+    }
+    wait_ended(c, 30_000)?;
+    let code = sys::process_exit_code(c).a1 as i64;
+    sys::handle_close(c);
+    sys::handle_close(out_mine);
+    sys::handle_close(in_mine);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(code, 0, "ctest onecall exits 0");
+    match counted {
+        // (the program's own two lines and waits, the suite's, and the servers' fall in the window too)
+        Some(rose) => {
+            println!("a C program's {READS} reads of 4 KiB: {rose} system calls on the machine");
+            ensure!(
+                (READS..READS + READS / 4).contains(&rose),
+                "{READS} reads of 4 KiB made {rose} system calls"
+            );
+        }
+        None => println!(
+            "a_cached_read_of_a_file_by_the_c_library_is_one_system_call: not counted, the census is off"
+        ),
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
 /// SIO4 (OD383): through `rt::direct` (which is what the C library reads and writes with), a read of 4 KiB of a cached file is one system call and
 /// no message; a write inside the size is seen by the protocol's `read` and one past it is left to the protocol; a cut and a growth by another
 /// connection are seen at once; and when the last connection that holds a file's data closes, `fsd` lets the VMO go.
@@ -56040,6 +56134,10 @@ pub fn app_main() -> i32 {
         (
             "a_cached_read_of_a_file_is_one_system_call",
             a_cached_read_of_a_file_is_one_system_call,
+        ),
+        (
+            "a_cached_read_of_a_file_by_the_c_library_is_one_system_call",
+            a_cached_read_of_a_file_by_the_c_library_is_one_system_call,
         ),
         (
             "fsd_cache_stays_within_its_limit",
