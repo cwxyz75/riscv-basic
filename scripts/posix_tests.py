@@ -14,6 +14,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --pshared-c        print the host's transcript of `libc/tests/c/pshared.c` (`ctest pshared`)
     posix_tests.py --malloc-c         print the host's transcript of `libc/tests/c/malloc.c` (`ctest malloc`)
     posix_tests.py --fdthreads-c      print the host's transcript of `libc/tests/c/fdthreads.c` (`ctest fdthreads`)
+    posix_tests.py --sockets-c        print the host's transcript of `libc/tests/c/sockets_threads.c` (the threaded part of `ctest sockets`)
     posix_tests.py --rwlock-c         print the host's transcript of `libc/tests/c/rwlock.c` (`ctest rwlock`; a Linux host's: `rwlock.expected`)
     posix_tests.py --self-test
 """
@@ -225,6 +226,28 @@ def fdthreads_c_expected():
     return want
 
 
+def host_sockets_c_transcript():
+    """`libc/tests/c/sockets_threads.c` built and run on the host: what that part of `ctest sockets` must print (LSC4)."""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "sockets_host")
+        cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "sockets_threads.c"), "-lpthread"], capture_output=True, text=True)
+        if cc.returncode != 0:
+            raise SystemExit("could not build the host sockets program: " + cc.stderr[-600:])
+        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        if run.returncode != 0:
+            raise SystemExit(f"the host sockets program exited {run.returncode}: {run.stdout[-600:]}")
+        return run.stdout.splitlines()
+
+
+def sockets_c_expected():
+    """`sockets_threads.expected`, which the suite compares `ctest sockets` with and which the host's run must still agree with."""
+    want = committed("sockets_threads.expected")
+    live = host_sockets_c_transcript()
+    if live != want:
+        raise SystemExit("sockets_threads.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    return want
+
+
 def host_rwlock_c_transcript():
     """`libc/tests/c/rwlock.c` built and run on a Linux host: the transcript `ctest rwlock` must print (LSC3)."""
     with tempfile.TemporaryDirectory() as d:
@@ -304,6 +327,7 @@ def self_test():
         assert k in ("mmap", "munmap", "fork", "pthread_atfork") and t, n
     malloc_c_expected()
     fdthreads_c_expected()
+    sockets_c_expected()
     rwlock_c_expected()
     if linux():
         pshared_c_expected()
@@ -336,6 +360,8 @@ if __name__ == "__main__":
         self_test()
     elif "--malloc-c" in sys.argv:
         print("\n".join(host_malloc_c_transcript()))
+    elif "--sockets-c" in sys.argv:
+        print("\n".join(host_sockets_c_transcript()))
     elif "--rwlock-c" in sys.argv:
         print("\n".join(host_rwlock_c_transcript()))
     elif "--fdthreads-c" in sys.argv:

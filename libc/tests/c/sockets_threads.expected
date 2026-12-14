@@ -1,0 +1,12 @@
+ok: threads: a listener
+ok: threads: connected
+ok: threads: accepted
+ok: threads: send returned while another thread is in recv
+ok: threads: poll returned while another thread is in recv: writable, nothing to read
+ok: threads: the recv is still waiting
+ok: threads: the peer got what was sent past the blocked recv
+ok: threads: and the blocked recv got the peer's echo
+ok: threads: poll of a listener returned while another thread is in accept: nothing yet
+ok: threads: a second connection
+ok: threads: and the blocked accept took it
+sockets threads: 0 failures

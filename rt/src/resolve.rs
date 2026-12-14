@@ -43,7 +43,7 @@ fn parse_quad(s: &[u8]) -> Option<[u8; 4]> {
 /// Resolve `name` to an IPv4 address by `give_up` (an absolute tick). A dotted quad is parsed locally and `localhost` is
 /// 127.0.0.1. `server` replaces the configured DNS server (the test hook). Positive answers are cached for the process.
 pub fn resolve(
-    net: &mut Net,
+    net: &Net,
     name: &[u8],
     server: Option<([u8; 4], u16)>,
     give_up: u64,
@@ -73,7 +73,7 @@ pub fn resolve(
             (info.dns, 53)
         }
     };
-    let mut ep = net.open_udp(0, 0, give_up).map_err(ResolveError::Net)?;
+    let ep = net.open_udp(0, 0, give_up).map_err(ResolveError::Net)?;
     let seed = (sys::clock_get() as u32)
         .wrapping_mul(2_654_435_761)
         .wrapping_add(COUNTER.fetch_add(0x9e37, core::sync::atomic::Ordering::Relaxed))

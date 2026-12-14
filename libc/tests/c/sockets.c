@@ -280,6 +280,8 @@ static void udp(void) {
     close(v);
 }
 
+int sockets_threads_test(void); /* sockets_threads.c */
+
 int sockets_test(void) {
     refusals();
     tcp_loopback();
@@ -287,6 +289,7 @@ int sockets_test(void) {
     abort_and_reset();
     names();
     udp();
+    failures += sockets_threads_test();
     printf("sockets: %d failures\n", failures);
     return failures;
 }

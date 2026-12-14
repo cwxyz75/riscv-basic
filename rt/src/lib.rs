@@ -28,6 +28,7 @@ pub mod name;
 pub mod net;
 pub mod random;
 pub mod resolve;
+mod rpc;
 #[cfg(feature = "heap")]
 pub mod service;
 #[cfg(feature = "heap")]
