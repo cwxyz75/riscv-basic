@@ -1537,8 +1537,9 @@ impl Jobs {
             if first == UNLINK_NIL {
                 return None;
             }
-            let h = self.hot(JobId(first))?; // (a pushed slot's chunk is made and never freed)
-                                             // (read before the proof that `first` is still the head: if it was popped meanwhile the count moved and the compare-and-swap fails)
+            // (a pushed slot's chunk is made and never freed)
+            let h = self.hot(JobId(first))?;
+            // (read before the proof that `first` is still the head: if it was popped meanwhile the count moved and the compare-and-swap fails)
             let next = h.unlink_next.load(Ordering::Relaxed);
             let new = ((top >> 32).wrapping_add(1) << 32) | u64::from(next);
             if cfg!(feature = "fault-unlink-shared-consume") {

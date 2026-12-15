@@ -3,7 +3,7 @@
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_unlink_consumers
 //! (`make os-models-ledger` runs it, and the negative control `fault-unlink-shared-consume`: the pop moves the head on by a store, so two consumers meet one slot). Without the cfg this file is empty.
 //!
-//! The models: dead jobs' slots on the stack, two consumers (and in the second model a thread that frees more jobs meanwhile) racing. Every slot is
+//! The models: dead jobs' slots on the stack, two consumers (in the second model a thread that frees more jobs meanwhile, in the third one that makes and frees jobs in the slots the consumers gave back: the ABA case of a pop, which only the pop count guards) racing. Every slot is
 //! unlinked exactly once: the consumers' counts and a final drain sum to the number of dead jobs (a slot met twice counts twice), nothing is left on the
 //! stack, the ledger's count of live jobs is back to the root's, and the slots given back are all different (a slot given twice would be taken twice).
 #![cfg(shuttle)]
@@ -30,7 +30,7 @@ fn consume(jobs: &Jobs) -> usize {
     }
 }
 
-/// After all consumers are done: the rest (a consumer that met an empty stack while the other held a chain stops early) is drained, and the sums and the
+/// After all consumers are done: the rest (a consumer that met an empty stack while the other held its last slot stops early) is drained, and the sums and the
 /// slots given back are as they should be.
 fn check_exactly_once(jobs: &Jobs, unlinked: usize, expected: usize) {
     let rest = jobs.unlink_pending(usize::MAX);
@@ -69,7 +69,7 @@ fn thousand() {
     check_exactly_once(&jobs, got, N);
 }
 
-/// Few slots, many schedules, and a third thread that frees jobs while the two consume (pushes racing the swaps and the push-backs).
+/// Few slots, many schedules, and a third thread that frees jobs while the two consume (pushes racing the pops).
 fn with_a_producer() {
     const N: usize = 6;
     let jobs = Jobs::new();
