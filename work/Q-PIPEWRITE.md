@@ -4,7 +4,7 @@ kind: decision
 title: "A pipe write of at most PIPE_BUF is not atomic: the kernel's socket_write takes short writes"
 area: libc
 horizon: long
-refs: [EPL1, OD388, docs/reference/SYSCALLS.md]
+refs: [EPL1, OD401, docs/reference/SYSCALLS.md]
 ---
 Raised by the review of the EPL1 follow-up. POSIX writes at most `PIPE_BUF` bytes to a pipe all at once: a nonblocking writer with less
 room gets `EAGAIN` and writes nothing, and two writers' records never interleave. A pipe here is a kernel socket, `socket_write` writes

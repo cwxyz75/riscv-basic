@@ -4,7 +4,7 @@ kind: decision
 title: "`poll` and `select` of an epoll descriptor are refused (EINVAL); Linux answers when the set has events"
 area: libc
 horizon: long
-refs: [EPL1, OD277, OD387, docs/reference/SYSCALLS.md]
+refs: [EPL1, OD277, OD400, docs/reference/SYSCALLS.md]
 ---
 Raised by the review of EPL1. On Linux an epoll descriptor is itself pollable (readable while events wait), which a program uses to put
 one event loop inside another's `poll`. Here an epoll set is a port, and a port cannot be bound to a port (OD277), so a `poll` that has

@@ -63,6 +63,7 @@ dated; a later record may correct an earlier one, which stays as written.
 | `records/testing-2026-11-20.md` | The testing reference as it stood before it became a policy document: measurements, profiles, first findings. |
 | `records/UV0-GAP-SURVEY.md`, `records/LIBC-GAPS.md` | The libc gap measurements of 2026-11-15 and 2026-11-17. |
 | `records/S9-STEP1-RESULT.md` | The S9 data-path prototype's result. |
+| `records/ipc-libc-rationalization-2026-12-14.md` | The IPC and libc rationalization: the proposal and the owner's answers (OD387 to OD399), the basis of the plan that follows. |
 | `records/lock-wait-2026-12-14.md` | The first longest-lock-wait figures per class (LOCKWAIT). |
 | `records/S8-FOLLOWUP-SPEC.md`, `records/S9-STEP0-SPEC.md` | Briefs for single slices, as given. |
 | `records/SHELL-CORPUS.md` | The design probe that shaped the shell's syntax. |
