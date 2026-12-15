@@ -18,8 +18,9 @@
 //!   both open an endpoint, never over the wait for a connection, and by no call that only moves data or asks for readiness.
 
 use crate::errno;
+use crate::poll::{Look, Watchers};
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -28,7 +29,8 @@ use rt::fs::Fs;
 use rt::net::{Listener, Net, NetError, Stream, Udp};
 use rt::sync::Mutex;
 use sockshim::errno::*;
-use sockshim::{opt, SetOpt};
+use sockshim::{opt, Kind, Local, SetOpt};
+use waitcore::bindset::Watch;
 
 /// The `/svc` directory of the namespace (0 if the program has no network view).
 pub static SVC: AtomicU64 = AtomicU64::new(0);
@@ -182,6 +184,8 @@ struct Shared {
     linger_abort: bool,
     /// A pending asynchronous error for `SO_ERROR` (a failed nonblocking connect).
     err: c_int,
+    /// The sets to tell of what no signal says (another endpoint, a `shutdown`).
+    watchers: Watchers,
 }
 
 impl Shared {
@@ -195,6 +199,9 @@ pub struct SockObj {
     stream: bool,
     nonblock: AtomicBool,
     shut_rd: AtomicBool,
+    shut_wr: AtomicBool,
+    /// Its number among the open descriptions ([`crate::poll::next_uid`]).
+    uid: u64,
     ctl: Mutex<()>,
     rx: Mutex<Half>,
     tx: Mutex<Half>,
@@ -213,6 +220,8 @@ impl SockObj {
             stream,
             nonblock: AtomicBool::new(nonblock),
             shut_rd: AtomicBool::new(false),
+            shut_wr: AtomicBool::new(false),
+            uid: crate::poll::next_uid(),
             ctl: Mutex::new(()),
             rx: half(),
             tx: half(),
@@ -221,6 +230,20 @@ impl SockObj {
                 ..Shared::default()
             }),
         })
+    }
+
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+
+    pub fn watch(&self, set: &Weak<crate::poll::Set>) {
+        self.shared.lock().watchers.add(set);
+    }
+
+    /// Tell the sets that watch the socket to look again. Called with none of its locks held but `ctl`.
+    fn changed(&self) {
+        let sets = self.shared.lock().watchers.list();
+        crate::poll::tell(sets, self.uid);
     }
 
     fn nonblocking(&self) -> bool {
@@ -243,6 +266,7 @@ impl SockObj {
         self.shared.lock().ep = ep.clone();
         self.rx.lock().ep = ep.clone();
         self.tx.lock().ep = ep;
+        self.changed();
     }
 
     /// Give up the endpoint of a connect that failed, if it is still the socket's, and the error noted for it. The caller holds
@@ -258,6 +282,7 @@ impl SockObj {
         }
         self.rx.lock().ep = None;
         self.tx.lock().ep = None;
+        self.changed();
     }
 
     /// Note an error that came from `ep` for `SO_ERROR`, unless the socket has given that endpoint up meanwhile.
@@ -712,6 +737,23 @@ pub unsafe extern "C" fn sendto(
     to: *const c_void,
     tolen: u32,
 ) -> isize {
+    if crate::fd::is_pair(fd) {
+        // (a stream: no address, and no call that does not wait)
+        if flags & !MSG_NOSIGNAL != 0 {
+            return failn(EOPNOTSUPP);
+        }
+        if !to.is_null() && tolen != 0 {
+            return failn(106); // EISCONN
+        }
+        let data: &[u8] = if n == 0 {
+            &[]
+        } else {
+            core::slice::from_raw_parts(buf as *const u8, n)
+        };
+        if let Some(r) = crate::fd::pair_send(fd, data, flags & MSG_NOSIGNAL != 0) {
+            return r;
+        }
+    }
     let sock = match get(fd) {
         Ok(s) => s,
         Err(e) => return failn(e),
@@ -762,6 +804,12 @@ pub unsafe extern "C" fn recvfrom(
     from: *mut c_void,
     fromlen: *mut u32,
 ) -> isize {
+    if crate::fd::is_pair(fd) {
+        if flags != 0 {
+            return failn(EOPNOTSUPP);
+        }
+        return crate::fd::read(fd, buf, n);
+    }
     let sock = match get(fd) {
         Ok(s) => s,
         Err(e) => return failn(e),
@@ -785,6 +833,9 @@ pub unsafe extern "C" fn recvfrom(
 
 #[no_mangle]
 pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
+    if let Some(r) = crate::fd::pair_shutdown(fd, how) {
+        return r;
+    }
     let sock = match get(fd) {
         Ok(s) => s,
         Err(e) => return fail(e),
@@ -801,7 +852,9 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
             Some(Ep::Udp(_)) => {}
             _ => return fail(ENOTCONN),
         }
+        sock.shut_wr.store(true, Ordering::Relaxed);
     }
+    sock.changed();
     0
 }
 
@@ -956,25 +1009,43 @@ pub fn sock_fcntl(sock: &SockRef, cmd: c_int, arg: c_int) -> c_int {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------- poll and select
+// ---------------------------------------------------------------------------------------------------- readiness
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PollFd {
-    pub fd: c_int,
-    pub events: i16,
-    pub revents: i16,
-}
-
-/// The current readiness of a socket and the objects whose signals can change it: `(revents, [(handle, mask)])`. It takes neither
-/// half's lock, so that no call in progress holds it up (LSC4).
-fn sock_ready(sock: &SockObj, events: i16) -> Result<(i16, Vec<(u64, u32)>), c_int> {
-    let mut watch = Vec::new();
+/// What `poll` and epoll are told of a socket, asked for `want`, and what to watch. It takes neither half's lock, so that no call in
+/// progress holds it up (LSC4).
+pub fn look(sock: &SockObj, want: i16) -> Result<Look, c_int> {
+    let mut local = Local {
+        shut_rd: sock.shut_rd.load(Ordering::Relaxed),
+        shut_wr: sock.shut_wr.load(Ordering::Relaxed),
+        ..Local::default()
+    };
+    let mut out = Look::default();
     let ep = sock.endpoint();
-    let ev = match ep.as_deref() {
+    // one object whose signals are the answer
+    let of = |kind: Kind, object: u64, local: Local| {
+        let signals = rt::sys::object_signals(object).a1 as u32;
+        Look {
+            now: sockshim::events(kind, signals, local),
+            always: sockshim::events(kind, 0, local),
+            watch: alloc::vec![Watch {
+                object,
+                mask: sockshim::signals_to_watch(kind, want, local),
+            }],
+        }
+    };
+    // the channel's notices, unless it is closed (it would be ready for ever)
+    let notices = |channel: u64, watch: &mut Vec<Watch>| {
+        if rt::sys::object_signals(channel).a1 as u32 & sig::PEER_CLOSED == 0 {
+            watch.push(Watch {
+                object: channel,
+                mask: sig::READABLE | sig::PEER_CLOSED,
+            });
+        }
+    };
+    match ep.as_deref() {
         Some(Ep::Stream(st)) => {
             // Another thread (in `connect`, or a `poll`) may read the notice that says how the connect ended before this one is
-            // woken for it: the watch for that is taken first, so that an outcome after the look below still wakes this `poll`.
+            // woken for it: the watch for that is taken first, so that an outcome after the look below still wakes this wait.
             let told = if st.is_connected() {
                 None
             } else {
@@ -986,187 +1057,26 @@ fn sock_ready(sock: &SockObj, events: i16) -> Result<(i16, Vec<(u64, u32)>), c_i
                 st.connect_outcome()
             };
             if outcome == Some(Ok(())) {
-                let sigs = rt::sys::object_signals(st.socket()).a1 as u32;
-                let readable = sigs & (sig::READABLE | sig::PEER_CLOSED | sig::WRITE_CLOSED) != 0;
-                let writable = sigs & sig::WRITABLE != 0;
-                let failed = st.failed();
-                watch.push((
-                    st.socket(),
-                    sig::READABLE | sig::PEER_CLOSED | sig::WRITE_CLOSED | sig::WRITABLE,
-                ));
-                watch.push((st.channel(), sig::READABLE | sig::PEER_CLOSED));
-                sockshim::poll_stream(events, readable, writable, failed)
+                local.failed = st.failed();
+                out = of(Kind::Duplex, st.socket(), local);
+                notices(st.channel(), &mut out.watch);
             } else {
-                watch.push((st.channel(), sig::READABLE | sig::PEER_CLOSED));
-                watch.extend(told);
+                out.now = sockshim::poll_connecting(want, outcome.is_some(), outcome.is_some());
                 if let (Some(Err(e)), Some(ep)) = (outcome, &ep) {
                     sock.note_error(ep, sockshim::errno_of_status(e));
+                    out.always = out.now;
+                } else {
+                    notices(st.channel(), &mut out.watch);
+                    out.watch
+                        .extend(told.map(|(object, mask)| Watch { object, mask }));
                 }
-                sockshim::poll_connecting(events, outcome.is_some(), outcome.is_some())
             }
         }
-        Some(Ep::Listener(l)) => {
-            watch.push((l.channel(), sig::READABLE | sig::PEER_CLOSED));
-            let sigs = rt::sys::object_signals(l.channel()).a1 as u32;
-            let mut r = 0;
-            if sigs & sig::READABLE != 0 {
-                r |= sockshim::POLLIN;
-            }
-            if sigs & sig::PEER_CLOSED != 0 {
-                r |= sockshim::POLLHUP;
-            }
-            r & (events | sockshim::POLLHUP)
-        }
-        Some(Ep::Udp(u)) => {
-            watch.push((u.channel(), sig::READABLE | sig::PEER_CLOSED));
-            let sigs = rt::sys::object_signals(u.channel()).a1 as u32;
-            let mut r = sockshim::POLLOUT;
-            if sigs & sig::READABLE != 0 {
-                r |= sockshim::POLLIN;
-            }
-            if sigs & sig::PEER_CLOSED != 0 {
-                r |= sockshim::POLLHUP;
-            }
-            r & (events | sockshim::POLLHUP)
-        }
-        None => 0,
-    };
-    Ok((ev, watch))
-}
-
-/// `poll`: sockets are checked now, and if none is ready the objects behind them are bound to a port and waited on.
-/// Descriptors that are not sockets (files, standard streams) are always ready.
-#[no_mangle]
-pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) -> c_int {
-    if fds.is_null() && nfds > 0 {
-        return fail(EINVAL);
+        Some(Ep::Listener(l)) => out = of(Kind::Listener, l.channel(), local),
+        Some(Ep::Udp(u)) => out = of(Kind::Udp, u.channel(), local),
+        None => {}
     }
-    // (no descriptors is a plain timed wait, and a null pointer is not a slice)
-    let list: &mut [PollFd] = if nfds == 0 {
-        &mut []
-    } else {
-        core::slice::from_raw_parts_mut(fds, nfds as usize)
-    };
-    let deadline = if timeout_ms < 0 {
-        NEVER
-    } else {
-        now() + timeout_ms as u64
-    };
-    loop {
-        // a signal's handler that ran ends the call (`EINTR`), before and while it waits
-        if crate::sig::deliver().ran {
-            return fail(4);
-        }
-        let mut ready = 0;
-        let mut watch: Vec<(u64, u32)> = Vec::new();
-        for p in list.iter_mut() {
-            p.revents = 0;
-            if p.fd < 0 {
-                continue;
-            }
-            match crate::fd::socket_of(p.fd) {
-                Ok(Some(sock)) => match sock_ready(&sock, p.events) {
-                    Ok((r, w)) => {
-                        p.revents = r;
-                        watch.extend(w);
-                    }
-                    Err(e) => {
-                        return fail(e);
-                    }
-                },
-                Ok(None) => p.revents = p.events & (sockshim::POLLIN | sockshim::POLLOUT),
-                Err(()) => p.revents = sockshim::POLLNVAL,
-            }
-            ready += i32::from(p.revents != 0);
-        }
-        if ready > 0 || timeout_ms == 0 || now() >= deadline {
-            return ready;
-        }
-        // nothing ready: wait for any of the objects (bound to the process's port for this wait), then look again
-        // (no bindable object, such as a descriptor in the New state only: just sleep out the time)
-        match crate::sig::wait_any(&watch, deadline.min(now() + 1000), false) {
-            crate::sig::Wait::Interrupted => return fail(4),
-            crate::sig::Wait::NoRoom => return fail(12),
-            crate::sig::Wait::Ready(_) | crate::sig::Wait::Timeout => {}
-        }
-    }
-}
-
-/// `<sys/select.h>`'s `FD_SETSIZE`: the descriptors an `fd_set` can name.
-const FD_SETSIZE: usize = 256;
-
-#[repr(C)]
-pub struct FdSet {
-    bits: [u64; FD_SETSIZE / 64],
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn select(
-    n: c_int,
-    r: *mut FdSet,
-    w: *mut FdSet,
-    e: *mut FdSet,
-    tv: *const [i64; 2],
-) -> c_int {
-    // (a set holds no descriptor past FD_SETSIZE, so a larger `n` cannot be honoured: refused, not cut short)
-    let n = match usize::try_from(n) {
-        Ok(n) if n <= FD_SETSIZE => n,
-        _ => return failn(EINVAL) as c_int,
-    };
-    let test = |s: *mut FdSet, i: usize| !s.is_null() && (*s).bits[i / 64] >> (i % 64) & 1 != 0;
-    let mut fds = Vec::new();
-    for i in 0..n {
-        let mut ev = 0;
-        if test(r, i) {
-            ev |= sockshim::POLLIN;
-        }
-        if test(w, i) {
-            ev |= sockshim::POLLOUT;
-        }
-        if ev != 0 || test(e, i) {
-            fds.push(PollFd {
-                fd: i as c_int,
-                events: ev,
-                revents: 0,
-            });
-        }
-    }
-    let timeout = if tv.is_null() {
-        -1
-    } else {
-        (((*tv)[0] * 1000 + (*tv)[1] / 1000).clamp(0, i32::MAX as i64)) as c_int
-    };
-    let res = poll(fds.as_mut_ptr(), fds.len() as u64, timeout);
-    if res < 0 {
-        return res;
-    }
-    for s in [r, w, e] {
-        if !s.is_null() {
-            // (the words `n` reaches: a caller's set may be no longer than that)
-            (&mut (*s).bits)[..n.div_ceil(64)].fill(0);
-        }
-    }
-    let mut count = 0;
-    for p in &fds {
-        let i = p.fd as usize;
-        let mut hit = false;
-        if p.revents & (sockshim::POLLIN | sockshim::POLLHUP | sockshim::POLLERR) != 0
-            && p.events & sockshim::POLLIN != 0
-            && !r.is_null()
-        {
-            (*r).bits[i / 64] |= 1 << (i % 64);
-            hit = true;
-        }
-        if p.revents & (sockshim::POLLOUT | sockshim::POLLERR) != 0
-            && p.events & sockshim::POLLOUT != 0
-            && !w.is_null()
-        {
-            (*w).bits[i / 64] |= 1 << (i % 64);
-            hit = true;
-        }
-        count += i32::from(hit);
-    }
-    count
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------------- inet

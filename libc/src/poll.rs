@@ -1,0 +1,1107 @@
+//! `poll`, `select` and Linux's epoll (EPL1, OD280) over a port that outlives the call.
+//!
+//! **A [`Set`]** is a port, what is registered in it and the bindings that watch it. An epoll descriptor owns one; a thread that calls
+//! `poll` keeps one in its control block. A registration names an open descriptor (by a weak reference: the last `close` ends it) and
+//! what is asked of it; its bindings are level-triggered, so a look at the set is one `port_wait_many`, whatever the number registered.
+//! `poll` binds and unbinds only the difference from its last call ([`waitcore::bindset`]). Which signals are bound and what they mean
+//! is `sockshim`'s: never one that would be ready with nothing to report.
+//!
+//! **What no signal tells** (a socket gets or gives up its endpoint, `shutdown`, the terminal's read-ahead) is told by the object to
+//! the sets that watch it ([`Watchers`]): a mark in the set and a ring of the set's own event, which its port binds (no memory is
+//! needed to ring it, so a change is never lost for want of some). What is true with no signal at all (a reset
+//! connection, a datagram socket's room) is kept in `State::always` and reported without one.
+//!
+//! **Signals.** A set's port also binds, edge-triggered, what the process's own port hears from (the signal channel, the children) and
+//! a bell for `alarm` set by another thread: a thread asleep on its set is woken, records what happened as a reader of the process's
+//! port would ([`crate::reactor::hear_child`]) and runs the handler.
+//!
+//! **Locks.** `Set::state`, one per set: the registrations and bindings; held over binds and looks, never over a wait, a handler or a
+//! request to a server. Taken before it: nothing. Taken while it is held: a socket's `shared` lock and its stream's notes, the
+//! terminal's read-ahead, `spawn`'s `CHILDREN` (to bind a new child), `Set::dirty`. `Set::dirty`, one per set, a leaf: the marks, taken
+//! by whoever changes a watched object.
+
+use crate::errno;
+use crate::fd::{Entry, Stream};
+use crate::socket::{SockObj, SockRef};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::ffi::c_int;
+use core::mem::ManuallyDrop;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rt::abi::port_flags;
+use rt::abi::signals as sg;
+use rt::abi::status::Status;
+use rt::sync::Mutex;
+use rt::sys;
+use sockshim::errno::*;
+use sockshim::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, POLLWRNORM};
+use waitcore::bindset::{Bindings, Watch, OWN_KEYS};
+use waitcore::Bound;
+
+const EPERM: c_int = 1;
+const EEXIST: c_int = 17;
+const ENOENT: c_int = 2;
+const EFAULT: c_int = 14;
+
+const NEVER: u64 = u64::MAX;
+
+/// The port keys a set uses for itself (the bindings' keys are below [`OWN_KEYS`]).
+const KEY_DIRTY: u64 = OWN_KEYS;
+/// The bit of a set's event that says something was marked.
+const MARKED: u32 = 1 << 24;
+const KEY_CHANNEL: u64 = OWN_KEYS | 1;
+const KEY_BELL: u64 = OWN_KEYS | 2;
+/// A child's handle: the low bits are its number.
+const KEY_CHILD: u64 = 1 << 63;
+
+/// A number no other open description of this process has had.
+pub fn next_uid() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What an open descriptor is to a look: what is true of it now, what of that is true with no signal at all, and what to watch.
+#[derive(Default)]
+pub struct Look {
+    pub now: i16,
+    pub always: i16,
+    pub watch: Vec<Watch>,
+}
+
+/// The sets to tell of a change no signal tells of. Lives in the object, under a lock of the object's.
+#[derive(Default)]
+pub struct Watchers(Vec<Weak<Set>>);
+
+impl Watchers {
+    pub const fn new() -> Self {
+        Watchers(Vec::new())
+    }
+
+    pub fn add(&mut self, set: &Weak<Set>) {
+        self.0.retain(|w| w.strong_count() > 0);
+        if !self.0.iter().any(|w| w.ptr_eq(set)) {
+            self.0.push(set.clone());
+        }
+    }
+
+    /// The sets as they are, to be told with no lock of the object's held ([`tell`]).
+    pub fn list(&self) -> Vec<Weak<Set>> {
+        self.0.clone()
+    }
+}
+
+/// Tell each of `sets` that the object `uid` changed.
+pub fn tell(sets: Vec<Weak<Set>>, uid: u64) {
+    for s in sets.iter().filter_map(Weak::upgrade) {
+        s.mark(uid);
+    }
+}
+
+#[derive(Clone)]
+enum Desc {
+    Stream(Weak<Stream>),
+    Socket(Weak<SockObj>),
+}
+
+/// A description held for the length of a look.
+enum Held {
+    Stream(Arc<Stream>),
+    Socket(SockRef),
+}
+
+impl Desc {
+    fn hold(&self) -> Option<Held> {
+        match self {
+            Desc::Stream(s) => s.upgrade().map(Held::Stream),
+            Desc::Socket(s) => s.upgrade().map(Held::Socket),
+        }
+    }
+}
+
+impl Held {
+    fn look(&self, want: i16) -> Result<Look, c_int> {
+        match self {
+            Held::Stream(s) => Ok(s.look(want)),
+            Held::Socket(s) => crate::socket::look(s, want),
+        }
+    }
+
+    fn watched_by(&self, set: &Weak<Set>) {
+        match self {
+            Held::Stream(s) => s.watch(set),
+            Held::Socket(s) => s.watch(set),
+        }
+    }
+}
+
+/// The description's number and, in an epoll set, the descriptor it was added as (`poll`'s: -1).
+type Id = (u64, c_int);
+
+struct Reg {
+    desc: Desc,
+    /// What is asked: `poll`'s bits, or epoll's with its flags.
+    events: u32,
+    data: u64,
+    /// False once a `EPOLLONESHOT` registration has reported, until it is modified.
+    armed: bool,
+}
+
+impl Reg {
+    fn want(&self) -> i16 {
+        let w = (self.events & 0xffff) as i16;
+        let mut n = w;
+        if w & POLLRDNORM != 0 {
+            n |= POLLIN;
+        }
+        if w & POLLWRNORM != 0 {
+            n |= POLLOUT;
+        }
+        n
+    }
+}
+
+struct State {
+    regs: BTreeMap<Id, Reg>,
+    binds: Bindings<Id>,
+    /// Those with something to report that no binding will say.
+    always: BTreeSet<Id>,
+    /// Where the next pass over `always` begins.
+    after: Id,
+    channel: bool,
+    bell: bool,
+    /// The children below this number are bound.
+    children: u64,
+    /// Dead registrations are looked for when this many are reached.
+    prune_at: usize,
+    /// Descriptions taken hold of during a look, to be let go with no lock held (the last reference closes a socket, which talks to
+    /// the stack).
+    garbage: Vec<Held>,
+}
+
+impl State {
+    const fn new() -> State {
+        State {
+            regs: BTreeMap::new(),
+            binds: Bindings::new(),
+            always: BTreeSet::new(),
+            after: (0, 0),
+            channel: false,
+            bell: false,
+            children: 0,
+            prune_at: 8,
+            garbage: Vec::new(),
+        }
+    }
+
+    fn remove(&mut self, port: u64, id: Id) -> bool {
+        self.binds.remove(id, |key| {
+            sys::port_unbind(port, key);
+        });
+        self.always.remove(&id);
+        self.regs.remove(&id).is_some()
+    }
+
+    /// Look at registration `id` and make its bindings and its place in `always` what it needs now: what is true of it, or `None` if
+    /// it is not armed or its descriptor is gone (then so is it).
+    fn refresh(&mut self, port: u64, id: Id) -> Result<Option<i16>, c_int> {
+        let Some(reg) = self.regs.get(&id) else {
+            return Ok(None);
+        };
+        if !reg.armed {
+            return Ok(None);
+        }
+        let want = reg.want();
+        let Some(held) = reg.desc.hold() else {
+            self.remove(port, id);
+            return Ok(None);
+        };
+        let look = held.look(want);
+        self.garbage.push(held);
+        let look = look?;
+        self.binds
+            .set(
+                id,
+                &look.watch,
+                |key, w| bound(sys::port_bind(port, w.object, w.mask, key).status()),
+                |key| {
+                    sys::port_unbind(port, key);
+                },
+            )
+            .map_err(|_| ENOMEM)?;
+        if sockshim::reported(look.always, want) != 0 {
+            self.always.insert(id);
+        } else {
+            self.always.remove(&id);
+        }
+        Ok(Some(look.now))
+    }
+
+    fn prune(&mut self, port: u64) {
+        if self.regs.len() < self.prune_at {
+            return;
+        }
+        let dead: Vec<Id> = self
+            .regs
+            .iter()
+            .filter(|(_, r)| match &r.desc {
+                Desc::Stream(s) => s.strong_count() == 0,
+                Desc::Socket(s) => s.strong_count() == 0,
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in dead {
+            self.remove(port, id);
+        }
+        self.prune_at = 2 * self.regs.len() + 8;
+    }
+}
+
+fn bound(status: Option<Status>) -> Bound {
+    match status {
+        Some(Status::Ok) => Bound::Ok,
+        Some(Status::NoMemory | Status::Quota) => Bound::NoRoom,
+        _ => Bound::Gone,
+    }
+}
+
+pub struct Set {
+    /// 0: there is none (a `fork` child that could not make one again).
+    port: AtomicU64,
+    /// The event rung when something is marked, bound in the port edge-triggered.
+    event: AtomicU64,
+    /// [`FORKS`] when the port was made: the port of another generation is the parent's, and nothing is queued to it.
+    forks: AtomicU64,
+    state: Mutex<State>,
+    /// The descriptions that changed with no signal to say so.
+    dirty: Mutex<BTreeSet<u64>>,
+}
+
+/// A port and the event bound in it for the marks.
+fn open() -> Result<(u64, u64), c_int> {
+    let p = sys::port_create();
+    if p.status != 0 {
+        return Err(ENOMEM);
+    }
+    let port = p.a1 as u64;
+    let e = sys::event_create();
+    if e.status != 0 {
+        sys::handle_close(port);
+        return Err(ENOMEM);
+    }
+    let event = e.a1 as u64;
+    if sys::port_bind_flags(port, event, MARKED, KEY_DIRTY, port_flags::EDGE).status != 0 {
+        sys::handle_close(event);
+        sys::handle_close(port);
+        return Err(ENOMEM);
+    }
+    Ok((port, event))
+}
+
+impl Set {
+    fn new() -> Result<Arc<Set>, c_int> {
+        let (port, event) = open()?;
+        Ok(Arc::new(Set {
+            port: AtomicU64::new(port),
+            event: AtomicU64::new(event),
+            forks: AtomicU64::new(FORKS.load(Ordering::Relaxed)),
+            state: Mutex::new(State::new()),
+            dirty: Mutex::new(BTreeSet::new()),
+        }))
+    }
+
+    fn port(&self) -> u64 {
+        self.port.load(Ordering::Acquire)
+    }
+
+    fn mark(&self, uid: u64) {
+        if self.forks.load(Ordering::Relaxed) != FORKS.load(Ordering::Relaxed) {
+            return;
+        }
+        self.dirty.lock().insert(uid);
+        sys::event_signal(self.event.load(Ordering::Acquire), 0, MARKED);
+    }
+
+    /// Look again at what was marked. Under the state's lock. What could not be looked at stays marked.
+    fn take_marks(&self, st: &mut State) -> Result<(), c_int> {
+        let mut uids = core::mem::take(&mut *self.dirty.lock());
+        while let Some(&uid) = uids.first() {
+            let ids: Vec<Id> = st
+                .regs
+                .range((uid, c_int::MIN)..=(uid, c_int::MAX))
+                .map(|(&id, _)| id)
+                .collect();
+            for id in ids {
+                if let Err(e) = st.refresh(self.port(), id) {
+                    self.dirty.lock().append(&mut uids);
+                    return Err(e);
+                }
+            }
+            uids.remove(&uid);
+        }
+        Ok(())
+    }
+
+    /// Bind what a sleeping thread must hear of beside its descriptors, if it is not bound yet. Costs no system call once it is.
+    fn bind_sources(&self) -> Result<(), c_int> {
+        let port = self.port();
+        let channel = crate::sig::channel();
+        let edge = |object: u64, mask: u32, key: u64| match bound(
+            sys::port_bind_flags(port, object, mask, key, port_flags::EDGE).status(),
+        ) {
+            Bound::NoRoom => Err(ENOMEM),
+            Bound::Ok | Bound::Gone => Ok(()),
+        };
+        let mut st = self.state.lock();
+        if !st.channel && channel != 0 {
+            edge(channel, sg::READABLE, KEY_CHANNEL)?;
+            st.channel = true;
+        }
+        // (with one thread, nobody sets an alarm while it sleeps)
+        if !st.bell && !crate::thread::single_threaded() {
+            let bell = crate::reactor::bell().ok_or(ENOMEM)?;
+            edge(bell, crate::reactor::BELL, KEY_BELL)?;
+            st.bell = true;
+        }
+        let next = crate::spawn::next_child();
+        if st.children < next {
+            let mut result = Ok(());
+            crate::spawn::running_children(st.children, |child, h| {
+                if result.is_ok() {
+                    result = edge(h, sg::TERMINATED | sg::STOPPED, KEY_CHILD | child);
+                }
+            });
+            result?;
+            st.children = next;
+        }
+        Ok(())
+    }
+
+    /// One sleep, until `deadline` at the latest, and one look: what has something to report (at most `max` of them), each with what
+    /// is true of it. `ONESHOT` registrations reported are disarmed. Empty: nothing, or what woke it was not a descriptor.
+    fn collect(&self, deadline: u64, max: usize) -> Result<Vec<(u64, i16)>, c_int> {
+        let port = self.port();
+        let mut wait_until = deadline;
+        let mut found = Vec::new();
+        {
+            let mut st = self.state.lock();
+            let r = self.take_marks(&mut st);
+            if !st.always.is_empty() {
+                wait_until = 0;
+            }
+            let garbage = core::mem::take(&mut st.garbage);
+            drop(st);
+            drop(garbage);
+            r?;
+        }
+        // the port's ready bindings, in batches until one comes round again (a level one goes to the back as it is told)
+        let mut keys: Vec<u64> = Vec::new();
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
+        let mut signals = false;
+        let mut children: Vec<(u64, u64)> = Vec::new();
+        loop {
+            let mut packets = [rt::PortPacket::default(); rt::abi::limits::PORT_PACKETS_MAX];
+            let cap = max.saturating_sub(keys.len()).min(packets.len()).max(1);
+            let r = sys::port_wait_many(port, &mut packets[..cap], wait_until);
+            match r.status() {
+                Some(Status::Ok) => {}
+                Some(Status::TimedOut | Status::Interrupted) => break,
+                Some(Status::NoMemory | Status::Quota) => return Err(ENOMEM),
+                _ => return Err(EBADF),
+            }
+            wait_until = 0;
+            // (a packet of the set's own takes a place in the batch but names no descriptor)
+            let (mut fresh, mut own) = (false, false);
+            for p in &packets[..r.a1] {
+                own |= p.key >= OWN_KEYS;
+                match p.key {
+                    KEY_DIRTY | KEY_BELL => {}
+                    KEY_CHANNEL => signals = true,
+                    k if k & KEY_CHILD != 0 => {
+                        let kind = if p.observed & sg::TERMINATED != 0 {
+                            waitcore::KIND_CHILD_END
+                        } else {
+                            waitcore::KIND_CHILD_STOP
+                        };
+                        children.push((kind, k & !KEY_CHILD));
+                    }
+                    k => {
+                        if seen.insert(k) {
+                            keys.push(k);
+                            fresh = true;
+                        }
+                    }
+                }
+            }
+            // (all of them are edge-triggered, so each comes once: a batch that had one is followed by another)
+            if r.a1 < cap || !(fresh || own) || keys.len() >= max {
+                break;
+            }
+        }
+        // (with no lock of the set's: recording takes the reactor's)
+        if signals {
+            crate::reactor::hear_signals();
+        }
+        for (kind, child) in children {
+            crate::reactor::hear_child(kind, child);
+        }
+        let mut st = self.state.lock();
+        let r = self.report(&mut st, &keys, max, &mut found);
+        let garbage = core::mem::take(&mut st.garbage);
+        drop(st);
+        drop(garbage);
+        r.map(|()| found)
+    }
+
+    /// The report of a look: the owners of `keys`, then what is true with no signal. Under the state's lock.
+    fn report(
+        &self,
+        st: &mut State,
+        keys: &[u64],
+        max: usize,
+        found: &mut Vec<(u64, i16)>,
+    ) -> Result<(), c_int> {
+        let port = self.port();
+        // (an error is the look's answer only if it found nothing: what it has found is not thrown away)
+        let mut result = self.take_marks(st);
+        let mut ids: Vec<Id> = Vec::new();
+        let mut taken: BTreeSet<Id> = BTreeSet::new();
+        for &k in keys {
+            if let Some(id) = st.binds.owner(k) {
+                if taken.insert(id) {
+                    ids.push(id);
+                }
+            }
+        }
+        let after = st.after;
+        let later = st
+            .always
+            .range((
+                core::ops::Bound::Excluded(after),
+                core::ops::Bound::Unbounded,
+            ))
+            .chain(st.always.range(..=after));
+        ids.extend(later.copied().filter(|id| !taken.contains(id)));
+        for id in ids {
+            if found.len() >= max {
+                break;
+            }
+            let now = match st.refresh(port, id) {
+                Ok(Some(now)) => now,
+                Ok(None) => continue,
+                Err(e) => {
+                    result = Err(e);
+                    continue;
+                }
+            };
+            let Some(reg) = st.regs.get_mut(&id) else {
+                continue;
+            };
+            let told = sockshim::reported(now, reg.want());
+            if told == 0 {
+                continue;
+            }
+            // (`poll` filters what is true by each entry's own request; an epoll set by the registration's)
+            let out = if id.1 < 0 {
+                (id.0, now)
+            } else {
+                (reg.data, told)
+            };
+            let oneshot = id.1 >= 0 && reg.events & EPOLLONESHOT != 0;
+            if st.always.contains(&id) {
+                st.after = id;
+            }
+            if oneshot {
+                reg.armed = false;
+                st.binds.remove(id, |key| {
+                    sys::port_unbind(port, key);
+                });
+                st.always.remove(&id);
+            }
+            found.push(out);
+        }
+        if found.is_empty() {
+            result
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Wait until something is to be told, a handler has run (`EINTR`) or `deadline` passes (0: look once). `interest` is run before
+    /// each look, after the signals' handlers (which may use this set themselves).
+    fn wait(
+        &self,
+        deadline: u64,
+        max: usize,
+        mut interest: impl FnMut(&Set) -> Result<(), c_int>,
+    ) -> Result<Vec<(u64, i16)>, c_int> {
+        loop {
+            self.bind_sources()?;
+            if crate::sig::deliver().ran {
+                return Err(EINTR);
+            }
+            interest(self)?;
+            let alarm = crate::sig::alarm_deadline();
+            let until = if alarm != 0 {
+                deadline.min(alarm)
+            } else {
+                deadline
+            };
+            let found = self.collect(until, max)?;
+            if !found.is_empty()
+                || deadline == 0
+                || (deadline != NEVER && sys::clock_get() >= deadline)
+            {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// In a `fork` child: the port and its bindings are the parent's. A port of the child's own takes the registrations (those of
+    /// sockets are gone with the sockets).
+    fn rebuild(&self) {
+        self.forks
+            .store(FORKS.load(Ordering::Relaxed), Ordering::Relaxed);
+        sys::handle_close(self.port());
+        sys::handle_close(self.event.load(Ordering::Acquire));
+        let (port, event) = open().unwrap_or((0, 0));
+        self.port.store(port, Ordering::Release);
+        self.event.store(event, Ordering::Release);
+        self.dirty.lock().clear();
+        let mut st = self.state.lock();
+        st.binds.forget();
+        st.always.clear();
+        st.channel = false;
+        st.bell = false;
+        st.children = 0;
+        let ids: Vec<Id> = st.regs.keys().copied().collect();
+        for id in ids {
+            let _ = st.refresh(port, id);
+        }
+        let garbage = core::mem::take(&mut st.garbage);
+        drop(st);
+        drop(garbage);
+    }
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        sys::handle_close(*self.port.get_mut());
+        sys::handle_close(*self.event.get_mut());
+    }
+}
+
+fn now_ms() -> u64 {
+    sys::clock_get()
+}
+
+fn deadline_of(timeout_ms: c_int) -> u64 {
+    match timeout_ms {
+        0 => 0,
+        t if t < 0 => NEVER,
+        t => now_ms() + t as u64,
+    }
+}
+
+fn fail(e: c_int) -> c_int {
+    errno::set(e);
+    -1
+}
+
+// ---------------------------------------------------------------------------------------------------- poll and select
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: c_int,
+    pub events: i16,
+    pub revents: i16,
+}
+
+/// The calling thread's set: made at its first `poll` that has something to watch, kept in its control block until it ends.
+/// `ManuallyDrop`: the block's reference stays the only one counted, so a `longjmp` out of a handler that ran during a `poll`
+/// leaks nothing of the set.
+fn mine() -> Result<ManuallyDrop<Arc<Set>>, c_int> {
+    let slot = crate::thread::poll_slot().ok_or(ENOMEM)?;
+    // SAFETY: the calling thread's own word, holding 0 or what `Arc::into_raw` gave here.
+    unsafe {
+        if *slot == 0 {
+            *slot = Arc::into_raw(Set::new()?) as usize;
+        }
+        Ok(ManuallyDrop::new(Arc::from_raw(*slot as *const Set)))
+    }
+}
+
+/// The calling thread ends: its set goes.
+pub fn retire_thread() {
+    let Some(slot) = crate::thread::poll_slot() else {
+        return;
+    };
+    // SAFETY: the calling thread's own word, holding 0 or what `Arc::into_raw` gave.
+    let p = unsafe { core::mem::take(&mut *slot) };
+    if p != 0 {
+        // SAFETY: the control block's reference.
+        drop(unsafe { Arc::from_raw(p as *const Set) });
+    }
+}
+
+/// How many `fork`s are between this process and the one the program started as.
+static FORKS: AtomicU64 = AtomicU64::new(0);
+
+/// In a `fork` child: the forking thread's set is the parent's port, and is dropped; no set made before is told of anything.
+pub fn fork_child() {
+    FORKS.fetch_add(1, Ordering::Relaxed);
+    retire_thread();
+}
+
+/// Give each of a `fork` child's epoll sets a port of its own.
+pub fn rebuild(sets: Vec<Arc<Set>>) {
+    for s in sets {
+        s.rebuild();
+    }
+}
+
+/// What a `poll`'s entries ask of one description.
+struct Ask {
+    desc: Desc,
+    held: Held,
+    events: i16,
+}
+
+/// A `poll`'s entries looked up: the descriptions to watch, each entry's (0: none), and how many are answered already.
+struct Sorted {
+    asks: BTreeMap<u64, Ask>,
+    uids: Vec<u64>,
+    at_once: usize,
+}
+
+/// Fill in what needs no set (closed descriptors, files) and gather the rest by description.
+fn sort_out(list: &mut [PollFd]) -> Result<Sorted, c_int> {
+    let mut asks: BTreeMap<u64, Ask> = BTreeMap::new();
+    let mut uids = Vec::with_capacity(list.len());
+    let mut at_once = 0;
+    for p in list.iter_mut() {
+        p.revents = 0;
+        let mut uid = 0;
+        if p.fd >= 0 {
+            match crate::fd::lookup(p.fd) {
+                None => p.revents = POLLNVAL,
+                // (a regular file is always ready, as on Linux)
+                Some(Entry::File(_)) => {
+                    p.revents = sockshim::reported(POLLIN | POLLOUT, p.events);
+                }
+                // (a port cannot bind a port, OD277)
+                Some(Entry::Epoll(_)) => return Err(EINVAL),
+                Some(Entry::Stream(s)) => {
+                    uid = s.uid();
+                    asks.entry(uid)
+                        .or_insert_with(|| Ask {
+                            desc: Desc::Stream(Arc::downgrade(&s)),
+                            held: Held::Stream(s),
+                            events: 0,
+                        })
+                        .events |= p.events;
+                }
+                Some(Entry::Socket(s)) => {
+                    uid = s.uid();
+                    asks.entry(uid)
+                        .or_insert_with(|| Ask {
+                            desc: Desc::Socket(Arc::downgrade(&s)),
+                            held: Held::Socket(s),
+                            events: 0,
+                        })
+                        .events |= p.events;
+                }
+            }
+        }
+        at_once += usize::from(p.revents != 0);
+        uids.push(uid);
+    }
+    Ok(Sorted {
+        asks,
+        uids,
+        at_once,
+    })
+}
+
+/// Make the set's registrations what `asks` says, touching only what differs.
+fn ask(set: &Set, weak: &Weak<Set>, asks: &BTreeMap<u64, Ask>) -> Result<(), c_int> {
+    let port = set.port();
+    let mut st = set.state.lock();
+    let gone: Vec<Id> = st
+        .regs
+        .keys()
+        .copied()
+        .filter(|id| !asks.contains_key(&id.0))
+        .collect();
+    for id in gone {
+        st.remove(port, id);
+    }
+    let mut result = Ok(());
+    for (&uid, a) in asks {
+        let id = (uid, -1);
+        let events = a.events as u16 as u32;
+        match st.regs.get_mut(&id) {
+            Some(r) if r.events == events => continue,
+            Some(r) => r.events = events,
+            None => {
+                // (told first, looked at second: a change between is heard)
+                a.held.watched_by(weak);
+                st.regs.insert(
+                    id,
+                    Reg {
+                        desc: a.desc.clone(),
+                        events,
+                        data: 0,
+                        armed: true,
+                    },
+                );
+            }
+        }
+        if let Err(e) = st.refresh(port, id) {
+            st.remove(port, id);
+            result = Err(e);
+            break;
+        }
+    }
+    let garbage = core::mem::take(&mut st.garbage);
+    drop(st);
+    drop(garbage);
+    result
+}
+
+fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
+    let deadline = deadline_of(timeout_ms);
+    let Sorted { asks, at_once, .. } = sort_out(list)?;
+    if asks.is_empty() {
+        // nothing to watch: what is known, or a plain timed wait that a signal ends
+        loop {
+            if crate::sig::deliver().ran {
+                return Err(EINTR);
+            }
+            if at_once > 0 || deadline == 0 || (deadline != NEVER && now_ms() >= deadline) {
+                return Ok(at_once as c_int);
+            }
+            match crate::sig::wait_any(&[], deadline, false) {
+                crate::sig::Wait::Interrupted => return Err(EINTR),
+                crate::sig::Wait::NoRoom => return Err(ENOMEM),
+                crate::sig::Wait::Ready(_) | crate::sig::Wait::Timeout => {}
+            }
+        }
+    }
+    drop(asks);
+    let set = mine()?;
+    let weak = Arc::downgrade(&set);
+    // (the descriptors are looked up again at each round: a handler, or another thread, may have changed them)
+    let mut uids = Vec::new();
+    let found = {
+        let list = &mut *list;
+        let uids = &mut uids;
+        set.wait(
+            if at_once > 0 { 0 } else { deadline },
+            usize::MAX,
+            move |set| {
+                let sorted = sort_out(list)?;
+                *uids = sorted.uids;
+                ask(set, &weak, &sorted.asks)
+            },
+        )?
+    };
+    let found: BTreeMap<u64, i16> = found.into_iter().collect();
+    for (p, uid) in list.iter_mut().zip(uids) {
+        if uid != 0 {
+            p.revents = found
+                .get(&uid)
+                .map_or(0, |&now| sockshim::reported(now, p.events));
+        }
+    }
+    let ready = list.iter().filter(|p| p.revents != 0).count();
+    Ok(ready as c_int)
+}
+
+/// `poll`: descriptors are registered in the calling thread's set, which keeps them from call to call, so that a call with nothing
+/// changed costs a few system calls whatever their number.
+#[no_mangle]
+pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) -> c_int {
+    if fds.is_null() && nfds > 0 {
+        return fail(EFAULT);
+    }
+    if nfds > crate::fd::limits().0 {
+        return fail(EINVAL);
+    }
+    // (no descriptors is a plain timed wait, and a null pointer is not a slice)
+    let list: &mut [PollFd] = if nfds == 0 {
+        &mut []
+    } else {
+        core::slice::from_raw_parts_mut(fds, nfds as usize)
+    };
+    poll_list(list, timeout_ms).unwrap_or_else(fail)
+}
+
+/// `<sys/select.h>`'s `FD_SETSIZE`: the descriptors an `fd_set` can name.
+const FD_SETSIZE: usize = 256;
+
+#[repr(C)]
+pub struct FdSet {
+    bits: [u64; FD_SETSIZE / 64],
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn select(
+    n: c_int,
+    r: *mut FdSet,
+    w: *mut FdSet,
+    e: *mut FdSet,
+    tv: *const [i64; 2],
+) -> c_int {
+    // (a set holds no descriptor past FD_SETSIZE, so a larger `n` cannot be honoured: refused, not cut short)
+    let n = match usize::try_from(n) {
+        Ok(n) if n <= FD_SETSIZE => n,
+        _ => return fail(EINVAL),
+    };
+    let test = |s: *mut FdSet, i: usize| !s.is_null() && (*s).bits[i / 64] >> (i % 64) & 1 != 0;
+    let mut fds = Vec::new();
+    for i in 0..n {
+        let mut ev = 0;
+        if test(r, i) {
+            ev |= POLLIN;
+        }
+        if test(w, i) {
+            ev |= POLLOUT;
+        }
+        if ev != 0 || test(e, i) {
+            fds.push(PollFd {
+                fd: i as c_int,
+                events: ev,
+                revents: 0,
+            });
+        }
+    }
+    let timeout = if tv.is_null() {
+        -1
+    } else {
+        (((*tv)[0] * 1000 + (*tv)[1] / 1000).clamp(0, i32::MAX as i64)) as c_int
+    };
+    if let Err(e) = poll_list(&mut fds, timeout) {
+        return fail(e);
+    }
+    if fds.iter().any(|p| p.revents & POLLNVAL != 0) {
+        return fail(EBADF);
+    }
+    for s in [r, w, e] {
+        if !s.is_null() {
+            // (the words `n` reaches: a caller's set may be no longer than that)
+            (&mut (*s).bits)[..n.div_ceil(64)].fill(0);
+        }
+    }
+    let mut count = 0;
+    for p in &fds {
+        let i = p.fd as usize;
+        if p.revents & (POLLIN | POLLHUP | POLLERR) != 0 && p.events & POLLIN != 0 {
+            (*r).bits[i / 64] |= 1 << (i % 64);
+            count += 1;
+        }
+        if p.revents & (POLLOUT | POLLERR) != 0 && p.events & POLLOUT != 0 {
+            (*w).bits[i / 64] |= 1 << (i % 64);
+            count += 1;
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------------------------------- epoll
+
+const EPOLL_CLOEXEC: c_int = 0o2000000;
+const EPOLL_CTL_ADD: c_int = 1;
+const EPOLL_CTL_DEL: c_int = 2;
+const EPOLL_CTL_MOD: c_int = 3;
+const EPOLLEXCLUSIVE: u32 = 1 << 28;
+const EPOLLWAKEUP: u32 = 1 << 29;
+const EPOLLONESHOT: u32 = 1 << 30;
+const EPOLLET: u32 = 1 << 31;
+/// What may go with `EPOLLEXCLUSIVE` (Linux's list).
+const EXCLUSIVE_OK: u32 =
+    (POLLIN | POLLOUT | POLLERR | POLLHUP) as u32 | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE;
+
+/// `struct epoll_event` as riscv64 lays it out (not packed).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+#[no_mangle]
+pub extern "C" fn epoll_create1(flags: c_int) -> c_int {
+    // (`EPOLL_CLOEXEC` says what is so anyway: no descriptor but the standard ones reaches a started program)
+    if flags & !EPOLL_CLOEXEC != 0 {
+        return fail(EINVAL);
+    }
+    match Set::new() {
+        Ok(set) => crate::fd::install(Entry::Epoll(set)).unwrap_or_else(fail),
+        Err(e) => fail(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn epoll_create(size: c_int) -> c_int {
+    if size <= 0 {
+        return fail(EINVAL);
+    }
+    epoll_create1(0)
+}
+
+#[allow(clippy::map_entry)] // (the insert is one arm of several, after the look)
+fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Result<(), c_int> {
+    let (uid, desc) = match &held {
+        Held::Stream(s) => (s.uid(), Desc::Stream(Arc::downgrade(s))),
+        Held::Socket(s) => (s.uid(), Desc::Socket(Arc::downgrade(s))),
+    };
+    let id = (uid, fd);
+    let port = set.port();
+    let mut st = set.state.lock();
+    let r = match op {
+        EPOLL_CTL_ADD => {
+            st.prune(port);
+            if st.regs.contains_key(&id) {
+                Err(EEXIST)
+            } else if ev.events & EPOLLEXCLUSIVE != 0 && ev.events & !EXCLUSIVE_OK != 0 {
+                Err(EINVAL)
+            } else {
+                held.watched_by(&Arc::downgrade(set));
+                st.regs.insert(
+                    id,
+                    Reg {
+                        desc,
+                        events: ev.events | (POLLERR | POLLHUP) as u32,
+                        data: ev.data,
+                        armed: true,
+                    },
+                );
+                st.refresh(port, id).map(drop).inspect_err(|_| {
+                    st.remove(port, id);
+                })
+            }
+        }
+        EPOLL_CTL_MOD => match st.regs.get_mut(&id) {
+            None => Err(ENOENT),
+            Some(r) if r.events & EPOLLEXCLUSIVE != 0 => Err(EINVAL),
+            Some(r) => {
+                r.events = ev.events | (POLLERR | POLLHUP) as u32;
+                r.data = ev.data;
+                r.armed = true;
+                st.refresh(port, id).map(drop)
+            }
+        },
+        _ => {
+            if st.remove(port, id) {
+                Ok(())
+            } else {
+                Err(ENOENT)
+            }
+        }
+    };
+    // (what no binding will say must still wake a thread that already waits)
+    let wake = r.is_ok() && st.always.contains(&id);
+    let garbage = core::mem::take(&mut st.garbage);
+    drop(st);
+    drop(garbage);
+    drop(held);
+    if wake {
+        set.mark(uid);
+    }
+    r
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn epoll_ctl(
+    epfd: c_int,
+    op: c_int,
+    fd: c_int,
+    event: *mut EpollEvent,
+) -> c_int {
+    let ev = if op == EPOLL_CTL_DEL {
+        EpollEvent { events: 0, data: 0 }
+    } else if event.is_null() {
+        return fail(EFAULT);
+    } else {
+        *event
+    };
+    let (Some(ep), Some(target)) = (crate::fd::lookup(epfd), crate::fd::lookup(fd)) else {
+        return fail(EBADF);
+    };
+    let held = match target {
+        Entry::File(_) => return fail(EPERM),
+        // (a port cannot bind a port, OD277)
+        Entry::Epoll(_) => return fail(EINVAL),
+        Entry::Stream(s) => Held::Stream(s),
+        Entry::Socket(s) => Held::Socket(s),
+    };
+    let Entry::Epoll(set) = ep else {
+        return fail(EINVAL);
+    };
+    if !matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_DEL | EPOLL_CTL_MOD)
+        // (edge triggering is EPL3's)
+        || ev.events & EPOLLET != 0
+        || (op == EPOLL_CTL_MOD && ev.events & EPOLLEXCLUSIVE != 0)
+    {
+        return fail(EINVAL);
+    }
+    match ctl(&set, op, fd, held, ev) {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn epoll_wait(
+    epfd: c_int,
+    events: *mut EpollEvent,
+    maxevents: c_int,
+    timeout_ms: c_int,
+) -> c_int {
+    if maxevents <= 0 {
+        return fail(EINVAL);
+    }
+    if events.is_null() {
+        return fail(EFAULT);
+    }
+    let set = match crate::fd::lookup(epfd) {
+        Some(Entry::Epoll(set)) => set,
+        Some(_) => return fail(EINVAL),
+        None => return fail(EBADF),
+    };
+    // (held for the call, as Linux holds the file: a `longjmp` out of a handler leaks this reference, and the set with it)
+    let found = set.wait(deadline_of(timeout_ms), maxevents as usize, |_| Ok(()));
+    match found {
+        Ok(found) => {
+            for (i, &(data, told)) in found.iter().enumerate() {
+                events.add(i).write(EpollEvent {
+                    events: u32::from(told as u16),
+                    data,
+                });
+            }
+            found.len() as c_int
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// `epoll_wait` with the signal mask `sigmask` for the length of the call. (Signals are delivered at the calls that wait, so setting
+/// the mask and waiting are one step.)
+#[no_mangle]
+pub unsafe extern "C" fn epoll_pwait(
+    epfd: c_int,
+    events: *mut EpollEvent,
+    maxevents: c_int,
+    timeout_ms: c_int,
+    sigmask: *const u64,
+) -> c_int {
+    if sigmask.is_null() {
+        return epoll_wait(epfd, events, maxevents, timeout_ms);
+    }
+    let old = crate::sig::swap_blocked(*sigmask);
+    let r = epoll_wait(epfd, events, maxevents, timeout_ms);
+    crate::sig::swap_blocked(old);
+    r
+}

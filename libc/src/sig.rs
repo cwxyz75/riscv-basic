@@ -229,6 +229,20 @@ fn check_alarm() {
     post(SIGALRM);
 }
 
+/// When the alarm that is set expires, in milliseconds of `clock_get` (0: none).
+pub fn alarm_deadline() -> u64 {
+    ALARM_AT.load(Ordering::SeqCst)
+}
+
+/// Block exactly `mask` (`SIGKILL` and `SIGSTOP` never): the mask that was.
+pub fn swap_blocked(mask: u64) -> u64 {
+    let mut t = TABLE.lock();
+    let old = t.blocked;
+    child_masks();
+    t.blocked = mask & !(bit(SIGKILL) | bit(SIGSTOP));
+    old
+}
+
 /// What `deliver` did.
 pub struct Delivered {
     /// At least one handler ran.
@@ -503,7 +517,8 @@ pub fn stream_read(h: u64, buf: &mut [u8]) -> Result<usize, c_int> {
 
 /// Write to a stream socket, waiting for room: the number written, which is less than `data.len()` only if a signal's handler
 /// interrupted after something was written; `Err(EPIPE)` for a closed stream, `Err(EINTR)` if nothing was written.
-pub fn stream_write(h: u64, data: &[u8]) -> Result<usize, c_int> {
+/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`.
+pub fn stream_write(h: u64, data: &[u8], nosignal: bool) -> Result<usize, c_int> {
     let mut done = 0;
     let mut nomem_since: Option<u64> = None;
     while done < data.len() {
@@ -514,8 +529,11 @@ pub fn stream_write(h: u64, data: &[u8]) -> Result<usize, c_int> {
                 nomem_since = None;
                 done += r.a1;
             }
-            Some(Status::PeerClosed) => {
-                sigpipe();
+            // (`BadState`: this end was shut for writing, by another process that holds it: the flag here does not say)
+            Some(Status::PeerClosed | Status::BadState) => {
+                if !nosignal {
+                    sigpipe();
+                }
                 return Err(32);
             }
             // (AC6: nothing was written: call again now)
@@ -799,8 +817,9 @@ pub extern "C" fn alarm(seconds: u32) -> u32 {
         } else {
             sys::clock_get() + u64::from(seconds) * 1000
         },
-        Ordering::Relaxed,
+        Ordering::SeqCst,
     );
+    crate::reactor::ring();
     left
 }
 
@@ -849,8 +868,9 @@ pub unsafe extern "C" fn setitimer(
         ALARM_EVERY.store(tv_ms(&(*new).interval), Ordering::Relaxed);
         ALARM_AT.store(
             if v == 0 { 0 } else { sys::clock_get() + v },
-            Ordering::Relaxed,
+            Ordering::SeqCst,
         );
+        crate::reactor::ring();
     }
     0
 }

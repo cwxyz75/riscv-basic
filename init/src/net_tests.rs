@@ -3001,6 +3001,52 @@ pub fn c_sockets_over_the_stack() -> Outcome {
     r
 }
 
+/// EPL1: `ctest epoll` (`libc/tests/c/epoll.c`), epoll over pipes, socketpairs, TCP and UDP over loopback, its timer and a signal,
+/// prints what the host's build of it prints (`epoll.expected`) and exits 0.
+pub fn net_epoll_is_the_hosts_in_a_c_program() -> Outcome {
+    const WANT: &[u8] = include_bytes!("../../libc/tests/c/epoll.expected");
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"epl1: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        // (a directory of its own to work in: the program makes a regular file)
+        let (_fsd, mut root, _bi) = start_memfsd()?;
+        let tmp = root
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let (code, got) = run_with_svc(
+            &mut f,
+            b"bin/ctest",
+            &[b"ctest", b"epoll"],
+            vec![(b".".to_vec(), tmp.ch)],
+            40_000,
+        )?;
+        ensure!(
+            code != 99,
+            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        );
+        if got != WANT || code != 0 {
+            for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let mut l = b"epl1: c|".to_vec();
+                l.extend_from_slice(&line[..line.len().min(200)]);
+                sys::debug_write(&l);
+            }
+        }
+        ensure!(
+            got == WANT,
+            "ctest epoll printed something other than the host (the c| lines)"
+        );
+        ensure_eq!(code, 0, "ctest epoll exits 0");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
 // ---------------------------------------------------------------------------------------------------- S9 step 7b
 
 /// Run a program from the boot image with `/svc` = a view of `net` (and extra namespace entries), collect its standard output

@@ -532,6 +532,9 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::spawn::fork_child(prefix);
     crate::fd::fork_child(prefix);
     crate::socket::fork_child();
+    // (after the sockets are gone: what an epoll set still has is bound to a port of the child's own)
+    crate::poll::fork_child();
+    crate::fd::rebuild_sets();
     let hs = handlers();
     run(hs.iter().map(|h| h.2));
     ctx

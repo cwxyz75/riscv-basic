@@ -7,5 +7,11 @@ typedef unsigned long nfds_t;
 #define POLLERR 8
 #define POLLHUP 16
 #define POLLNVAL 32
+#define POLLPRI 2
+#define POLLRDNORM 0x40
+#define POLLRDBAND 0x80
+#define POLLWRNORM 0x100
+#define POLLWRBAND 0x200
+#define POLLRDHUP 0x2000
 int poll(struct pollfd *fds, nfds_t nfds, int timeout);
 #endif

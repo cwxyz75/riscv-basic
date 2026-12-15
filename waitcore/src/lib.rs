@@ -27,6 +27,8 @@
 
 extern crate alloc;
 
+pub mod bindset;
+
 use alloc::vec::Vec;
 
 /// A key's two top bits say what it is.
@@ -181,6 +183,21 @@ pub fn watch<E: Env>(env: &E, object: u64, end: (u64, u32), stop: (u64, u32)) ->
         return false;
     }
     true
+}
+
+/// A source's event that a port of the caller's own heard of (a thread waiting on one, EPL1): record it and tell the others, as if it
+/// had come through the shared port.
+pub fn hear<E: Env>(env: &E, key: u64) {
+    env.locked(|s| {
+        env.set_taking(true);
+        // (what no packet tells of first: a child that went on, before its next stop is recorded)
+        let mut change = env.recheck();
+        change |= env.source(key);
+        if change {
+            record_change(env, s, None);
+        }
+        env.set_taking(false);
+    });
 }
 
 /// A change that did not come through the port (a child that was over before it began).

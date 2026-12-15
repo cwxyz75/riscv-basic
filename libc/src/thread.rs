@@ -57,6 +57,8 @@ pub struct Tcb {
     arg: *mut c_void,
     keys: [*mut c_void; KEYS],
     main: bool,
+    /// The thread's `poll` set (`poll.rs`; 0: none yet).
+    poll: usize,
 }
 
 /// Who owns a lock: the thread's TCB address, or 1 for a thread without one (never 0, which means
@@ -66,6 +68,13 @@ pub(crate) fn owner_id() -> usize {
         0 => 1,
         p => p,
     }
+}
+
+/// The calling thread's word for its `poll` set (`poll.rs`); `None` for a thread with no control block.
+pub(crate) fn poll_slot() -> Option<*mut usize> {
+    let t = tcb();
+    // SAFETY: the thread's own block, which lives until the thread's end; only the field's address is taken.
+    (!t.is_null()).then(|| unsafe { core::ptr::addr_of_mut!((*t).poll) })
 }
 
 fn tcb() -> *mut Tcb {
@@ -107,6 +116,7 @@ fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
         arg: core::ptr::null_mut(),
         keys: [core::ptr::null_mut(); KEYS],
         main,
+        poll: 0,
     }))
 }
 
@@ -198,6 +208,7 @@ extern "C" fn thread_main(tcb_addr: usize, tid: usize) -> ! {
 /// End the calling thread. Whoever sets the second of EXITED and DETACHED owns the TCB's memory: the thread (if it was
 /// already detached) or `pthread_detach` (if the thread had already exited). The kernel frees the stack.
 unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
+    crate::poll::retire_thread();
     // The thread's cached blocks go back (LSC1), and `tp` lets go of the block before anyone else may free it (a detacher or a joiner, once EXITED is set).
     rt::heap::retire_thread();
     set_tcb(core::ptr::null_mut());

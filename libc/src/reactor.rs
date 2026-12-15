@@ -204,6 +204,60 @@ pub fn check() {
     }
 }
 
+/// The signal channel was heard of by a port of the caller's own (a set's, `poll.rs`).
+pub fn hear_signals() {
+    match made() {
+        Some(env) => waitcore::hear(&env, waitcore::KEY_SIGNALS),
+        None => {
+            crate::sig::drain_channel();
+        }
+    }
+}
+
+/// So was child `child` (`kind` is `waitcore::KIND_CHILD_*`).
+pub fn hear_child(kind: u64, child: u64) {
+    match made() {
+        Some(env) => waitcore::hear(&env, waitcore::child_key(kind, child)),
+        None => {
+            crate::spawn::child_event(kind, child);
+        }
+    }
+}
+
+/// The event that says what a set's port binds has changed (a child was started, an alarm was set): each set of a process with
+/// threads binds it, edge-triggered. 0: not made.
+static BELL_EVENT: AtomicU64 = AtomicU64::new(0);
+pub const BELL: u32 = 1 << 24; // (a user bit of the event)
+
+/// The bell, made at the first asking (no lock: two that ask at once keep one).
+pub fn bell() -> Option<u64> {
+    let h = BELL_EVENT.load(Ordering::SeqCst);
+    if h != 0 {
+        return Some(h);
+    }
+    let e = sys::event_create();
+    if e.status != 0 {
+        return None;
+    }
+    match BELL_EVENT.compare_exchange(0, e.a1 as u64, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => Some(e.a1 as u64),
+        Err(theirs) => {
+            sys::handle_close(e.a1 as u64);
+            Some(theirs)
+        }
+    }
+}
+
+/// Ring it: after the change is stored (`SeqCst`, as the bell's maker reads it after), so that a sleeper either sees the change
+/// or is woken.
+pub fn ring() {
+    let h = BELL_EVENT.load(Ordering::SeqCst);
+    if h != 0 {
+        // (an edge binding hears every `event_signal`, whether the bit was up or not)
+        sys::event_signal(h, 0, BELL);
+    }
+}
+
 /// Tell the waiters of a change that did not come through the port.
 pub fn changed() {
     if let Some(env) = made() {
@@ -250,6 +304,10 @@ pub fn fork_child() {
     if port != 0 {
         sys::handle_close(port);
         sys::handle_close(KICK.swap(0, Ordering::Relaxed));
+    }
+    let bell = BELL_EVENT.swap(0, Ordering::SeqCst);
+    if bell != 0 {
+        sys::handle_close(bell);
     }
     *STATE.lock() = State::new();
     TAKING.store(false, Ordering::SeqCst);
