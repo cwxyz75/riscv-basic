@@ -803,6 +803,8 @@ int epoll_test(int argc, char **argv);
 #define RUN_EPOLL(argc, argv) ((argc) > 1 && strcmp((argv)[1], "epoll") == 0)
 int pollmany_test(int argc, char **argv);
 #define RUN_POLLMANY(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pollmany") == 0)
+int fdkinds_test(int argc, char **argv);
+#define RUN_FDKINDS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "fdkinds") == 0)
 #else
 static int sockets_test(void) { return 0; }
 #define RUN_SOCKETS(argc, argv) 0
@@ -844,6 +846,8 @@ static int epoll_test(int argc, char **argv) { (void)argc; (void)argv; return 0;
 #define RUN_EPOLL(argc, argv) 0
 static int pollmany_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_POLLMANY(argc, argv) 0
+static int fdkinds_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_FDKINDS(argc, argv) 0
 #endif
 
 /* PL3: the user build is RVA23U64, so a vector loop and `cbo.zero` run here when the compiler was told so (`__riscv_vector`,
@@ -913,6 +917,7 @@ int main(int argc, char **argv) {
     if (RUN_CHILDREN(argc, argv)) return children_test(argc, argv);
     if (RUN_EPOLL(argc, argv)) return epoll_test(argc, argv);
     if (RUN_POLLMANY(argc, argv)) return pollmany_test(argc, argv);
+    if (RUN_FDKINDS(argc, argv)) return fdkinds_test(argc, argv);
     atexit(tail);
     printf("argc %d\n", argc);
     formats();

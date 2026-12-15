@@ -119,7 +119,16 @@ impl Children {
 
     /// Child `serial` is over: kept for `waitpid`, unless `SIGCHLD` is ignored.
     fn over(&mut self, serial: u64) {
-        if crate::sig::child_ended() {
+        let from = self.all.get(&serial).map_or_else(Default::default, |c| {
+            let status = wait_status(c.done.unwrap_or(0));
+            let (code, status) = if status & 0x7f == 0 {
+                (CLD_EXITED, status >> 8)
+            } else {
+                (CLD_KILLED, status & 0x7f)
+            };
+            child_sender(c, code, status as u8)
+        });
+        if crate::sig::child_ended(from) {
             self.done.insert(serial);
         } else {
             self.remove(serial);
@@ -228,10 +237,30 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
         if !was && c.stops.stopped() {
             now_stopped(c.h);
         }
+        let from = if c.stops.stopped() {
+            child_sender(c, CLD_STOPPED, crate::sig::SIGSTOP as u8)
+        } else {
+            child_sender(c, CLD_CONTINUED, SIGCONT)
+        };
         g.hold(serial);
-        crate::sig::child_stopped_or_continued();
+        crate::sig::child_stopped_or_continued(from);
     }
     recorded
+}
+
+const CLD_EXITED: u8 = 1;
+const CLD_KILLED: u8 = 2;
+const CLD_STOPPED: u8 = 5;
+const CLD_CONTINUED: u8 = 6;
+const SIGCONT: u8 = 18;
+
+/// What `SIGCHLD` says of child `c`.
+fn child_sender(c: &Child, code: u8, status: u8) -> crate::sig::Sender {
+    crate::sig::Sender {
+        pid: c.pid as u32,
+        code,
+        status,
+    }
 }
 
 /// A stopped child that goes on raises nothing (its STOPPED signal only goes down), so it is asked: true if it went on, which is
@@ -245,7 +274,7 @@ fn went_on(c: &mut Child) -> bool {
         return false;
     }
     no_longer_stopped(c.h);
-    crate::sig::child_stopped_or_continued();
+    crate::sig::child_stopped_or_continued(child_sender(c, CLD_CONTINUED, SIGCONT));
     true
 }
 

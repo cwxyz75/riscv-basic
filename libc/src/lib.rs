@@ -23,6 +23,7 @@ mod compat;
 mod ctype;
 mod errno;
 mod fd;
+mod fdkinds;
 mod file;
 mod fork;
 mod glob;

@@ -81,7 +81,9 @@ impl Drop for Held<'_> {
     fn drop(&mut self) {
         // (before the lock goes: the guard inside is dropped after this)
         OPEN.store(self.0.open(), Ordering::SeqCst);
-        PENDING.store(self.0.pending, Ordering::SeqCst);
+        if PENDING.swap(self.0.pending, Ordering::SeqCst) != self.0.pending {
+            crate::fdkinds::pending_changed(self.0.pending);
+        }
     }
 }
 
@@ -191,11 +193,83 @@ pub fn channel() -> u64 {
     CHAN.load(Ordering::Relaxed)
 }
 
+/// Who sent a pending signal, for `signalfd`: the sender's process (0: the system, or passed on by the shell) and, for `SIGCHLD`,
+/// why (`CLD_*`) and the child's status.
+#[derive(Clone, Copy, Default)]
+pub struct Sender {
+    pub pid: u32,
+    pub code: u8,
+    pub status: u8,
+}
+
+/// The sender of each pending signal, packed; written under the table's lock as the signal becomes pending (a signal that is
+/// pending already keeps its first, as on Linux).
+static SENDERS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
 /// Make `sig` pending (it is delivered at the next check of a thread that does not block it).
 pub fn post(sig: c_int) {
+    post_from(sig, Sender::default());
+}
+
+/// [`post`], with who sent it.
+pub fn post_from(sig: c_int, from: Sender) {
     if (1..=64).contains(&sig) {
-        TABLE.lock().pending |= bit(sig);
+        let mut t = TABLE.lock();
+        if t.pending & bit(sig) == 0 {
+            let packed =
+                u64::from(from.pid) | u64::from(from.code) << 32 | u64::from(from.status) << 40;
+            SENDERS[sig as usize - 1].store(packed, Ordering::Relaxed);
+        }
+        t.pending |= bit(sig);
     }
+}
+
+/// A signal this process makes for itself.
+fn post_own(sig: c_int) {
+    let pid = match own_pid() {
+        0 => getpid() as u32,
+        p => p,
+    };
+    post_from(
+        sig,
+        Sender {
+            pid,
+            ..Sender::default()
+        },
+    );
+}
+
+/// The pending signals, blocked ones too.
+pub fn pending() -> u64 {
+    PENDING.load(Ordering::SeqCst)
+}
+
+/// Run `f` with what is pending, which does not change meanwhile.
+pub fn with_pending(f: impl FnOnce(u64)) {
+    let t = TABLE.lock();
+    f(t.pending);
+}
+
+/// Take the lowest pending signal of `mask`, if there is one (`signalfd`'s read).
+pub fn take_pending(mask: u64) -> Option<(c_int, Sender)> {
+    crate::reactor::check();
+    check_alarm();
+    let mut t = TABLE.lock();
+    let m = t.pending & mask;
+    if m == 0 {
+        return None;
+    }
+    let sig = m.trailing_zeros() as c_int + 1;
+    t.pending &= !bit(sig);
+    let packed = SENDERS[sig as usize - 1].load(Ordering::Relaxed);
+    Some((
+        sig,
+        Sender {
+            pid: packed as u32,
+            code: (packed >> 32) as u8,
+            status: (packed >> 40) as u8,
+        },
+    ))
 }
 
 /// Move what the shell has sent into the pending set: true if it sent anything.
@@ -346,18 +420,18 @@ fn deliver_from(mut look: bool) -> Delivered {
 const SIGCHLD: c_int = 17;
 
 /// A child ended. False when `SIGCHLD` is ignored: no signal, and the child is not kept for `waitpid` (POSIX).
-pub fn child_ended() -> bool {
+pub fn child_ended(from: Sender) -> bool {
     let ignored = sigchld_action().0 == SIG_IGN;
     if !ignored {
-        post(SIGCHLD); // (its default is to do nothing; hush's `wait` and `sigsuspend` callers wait for it)
+        post_from(SIGCHLD, from); // (its default is to do nothing; hush's `wait` and `sigsuspend` callers wait for it)
     }
     !ignored
 }
 
 /// A child stopped or went on.
-pub fn child_stopped_or_continued() {
+pub fn child_stopped_or_continued(from: Sender) {
     if sigchld_action().1 & SA_NOCLDSTOP == 0 {
-        post(SIGCHLD);
+        post_from(SIGCHLD, from);
     }
 }
 
@@ -606,7 +680,7 @@ pub fn abort_signal() -> ! {
         child_masks();
         t.blocked &= !bit(6);
     }
-    post(6);
+    post_own(6);
     deliver();
     TABLE.lock().handler[6] = SIG_DFL;
     terminate(6)
@@ -615,7 +689,7 @@ pub fn abort_signal() -> ! {
 /// A write to a stream or socket nobody reads: SIGPIPE is generated for the writing program (POSIX `write`, `send` without
 /// `MSG_NOSIGNAL`). Its default action ends the program; when it is caught, blocked or ignored the write fails with `EPIPE`.
 pub fn sigpipe() {
-    post(13);
+    post_own(13);
     deliver();
 }
 
@@ -703,7 +777,7 @@ pub extern "C" fn raise(sig: c_int) -> c_int {
         errno::set(22);
         return -1;
     }
-    post(sig);
+    post_own(sig);
     deliver();
     0
 }

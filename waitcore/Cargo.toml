@@ -9,3 +9,10 @@ description = "OS track: the pure part of the C library's waiting (LSC5, OD280):
 [dev-dependencies]
 # (every wait ends whatever order the threads run in, `tests/schedules.rs`; in the ordinary host tests, a few seconds)
 shuttle = "0.8"
+
+[target.'cfg(loom)'.dependencies]
+# (`evcount`'s protocol, `tests/evcount_loom.rs`)
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
