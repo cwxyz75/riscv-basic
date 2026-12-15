@@ -29,7 +29,7 @@ use crate::sync::{fence, AtomicU32, AtomicU64, Ordering};
 pub const NEVER: u64 = u64::MAX;
 
 /// What a timer is set on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Subject {
     /// The monotonic clock: no subject.
     None,
@@ -40,12 +40,14 @@ pub enum Subject {
 }
 
 /// Whose alarm a hart's charge found passed (K19, P17): at most two subjects (the running thread and its process), and `all` when a third came or when the
-/// cause is not a charge (a batch that was full, an alarm set past an already reached clock, a hart going offline): the timer interrupt then takes every
-/// bucket of the CPU list rather than the ones the subjects hash to. No allocation: two words and a flag.
+/// cause is not a charge (an alarm set past an already reached clock, a hart going offline): the timer interrupt then walks the CPU list's subjects from the
+/// start (KLIM2: at most `timer::SCAN_SUBJECTS` of them in one interrupt, so no interrupt's work grows with the timers), and `walk` says the walk an earlier
+/// interrupt began is to go on from where it stopped. No allocation: two words and two flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuHits {
     subs: [Option<Subject>; 2],
     all: bool,
+    walk: bool,
 }
 
 impl CpuHits {
@@ -53,24 +55,45 @@ impl CpuHits {
     pub const NONE: CpuHits = CpuHits {
         subs: [None; 2],
         all: false,
+        walk: false,
     };
+
+    /// The walk of the CPU list's subjects goes on from where it stopped (no new cause: the cursor is not rewound).
+    pub const fn walk_on() -> CpuHits {
+        CpuHits {
+            subs: [None; 2],
+            all: false,
+            walk: true,
+        }
+    }
 
     /// A hit of no subject in particular: every bucket is looked at.
     pub const fn all() -> CpuHits {
         CpuHits {
             subs: [None; 2],
             all: true,
+            walk: false,
         }
     }
 
     /// Is there a hit at all?
     pub fn any(&self) -> bool {
-        self.all || self.subs.iter().any(Option::is_some)
+        self.all || self.walk || self.subs.iter().any(Option::is_some)
     }
 
-    /// Does the hit name no subject, so that every bucket must be looked at?
+    /// Does the hit name no subject, so that every subject must be looked at (a new cause: the walk starts again from the first subject)?
     pub fn scan_all(&self) -> bool {
         self.all
+    }
+
+    /// Is an earlier walk of the subjects to go on?
+    pub fn walking(&self) -> bool {
+        self.walk
+    }
+
+    /// Say the walk goes on.
+    pub fn set_walk(&mut self) {
+        self.walk = true;
     }
 
     /// The subjects named (at most two).
@@ -92,6 +115,7 @@ impl CpuHits {
     /// Fold another hart's hit in.
     pub fn merge(&mut self, o: CpuHits) {
         self.all |= o.all;
+        self.walk |= o.walk;
         for s in o.subs.into_iter().flatten() {
             self.add(s);
         }

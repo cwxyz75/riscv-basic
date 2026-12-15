@@ -447,14 +447,10 @@ impl crate::timer::QueueLocks for StdQueues {
 pub struct StdCpuLocks(Vec<Mutex<crate::timer::CpuBucket>>);
 
 impl StdCpuLocks {
-    /// The buckets, each with the room the kernel makes at boot.
+    /// The buckets, empty: each makes its room as timers promise places (KLIM2).
     pub fn new() -> StdCpuLocks {
         let locks: Vec<Mutex<crate::timer::CpuBucket>> = (0..crate::timer::CPU_BUCKETS)
-            .map(|_| {
-                Mutex::new(crate::timer::CpuBucket::with_room(
-                    crate::timer::CPU_BUCKET_ROOM,
-                ))
-            })
+            .map(|_| Mutex::new(crate::timer::CpuBucket::new()))
             .collect();
         // (a plain host mutex may allocate its system lock at its first take, on macOS: made here, so a take allocates nothing, as the kernel's spin lock does not)
         #[cfg(not(any(loom, shuttle)))]

@@ -2415,9 +2415,10 @@ pub fn timer_interrupt() -> bool {
     switch
 }
 
-/// The CPU timers of this hart had more due than one interrupt fires: its next event is now (OF2).
-pub fn raise_cpu_hit(h: usize) {
-    sched().raise_cpu_hit(h);
+/// The CPU timers of this hart had more due than one interrupt fires (a full batch of a subject's, or a walk of the subjects not finished: KLIM2): `again` is put
+/// on the hart, whose next event is now (OF2).
+pub fn raise_cpu_hits(h: usize, again: kcore::cpuclock::CpuHits) {
+    sched().raise_cpu_hits(h, again);
 }
 
 /// A timer call that may have changed what the harts must be armed for (`timer_set`, `timer_take`) is over: send the pokes it owes (a CPU timer's alarm changed:

@@ -120,6 +120,14 @@ impl PairTo {
 }
 
 impl ObjId {
+    /// The least id in the order of the derive (a bound for a range over ids, never a live object's).
+    pub const MIN: ObjId = ObjId { index: 0, gen: 0 };
+    /// The greatest id in that order.
+    pub const MAX: ObjId = ObjId {
+        index: u32::MAX,
+        gen: u64::MAX,
+    };
+
     /// An id that names no object ever (no slot has the last index): a placeholder in a batch's array.
     pub const NONE: ObjId = ObjId {
         index: u32::MAX,

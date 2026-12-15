@@ -945,6 +945,12 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         self.lq(h).raise_cpu_hit();
     }
 
+    /// Put `hits` on hart `h` (the CPU timers' interrupt had more due than one fires: the subjects that still have timers due, and a walk of the subjects to go
+    /// on): its next event is now.
+    pub fn raise_cpu_hits(&self, h: usize, hits: crate::cpuclock::CpuHits) {
+        self.lq(h).merge_cpu_hit(hits);
+    }
+
     /// Give thread `tid` the CPU time at which a timer on its clock waits (`NEVER`: none) and make its hart look at its alarm again (marked: one poke is owed).
     /// The record's home is looked at again under the lock (a pull or a migrating wake moves it).
     pub fn set_cpu_alarm(&self, tid: Tid, at: Time) -> Result<(), Error> {

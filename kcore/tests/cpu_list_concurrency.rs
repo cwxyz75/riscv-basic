@@ -3,7 +3,7 @@
 //! and four processes') at once, with the timer bodies under a lock of their own as the objects' `OBJ`s are. What must hold:
 //!
 //! * a timer fires at most once per arming (TM1: the generation), however the list's sync and the expiry's raise interleave;
-//! * the cap is exact: of any number of concurrent arms past [`MAX_CPU_TIMERS`], exactly that many succeed (the rest are QUOTA), and the count equals the
+//! * there is no cap (KLIM2): concurrent arms past the old 256 all succeed, and the count equals the
 //!   entries;
 //! * at rest the list holds nothing a disarmed timer left (a record that raced a cancel is taken out by the next expiry of its subject), the audit is clean,
 //!   and the count is 0;
@@ -13,7 +13,6 @@ use kcore::cpuclock::CpuHits;
 use kcore::object::ObjId;
 use kcore::timer::{
     CpuPlan, CpuSource, CpuSubject, Popped, Queues, Spec, Subject, Timer, TimerSet, BATCH,
-    MAX_CPU_TIMERS,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -85,8 +84,7 @@ fn arm(
     sp: Spec,
     sub: CpuSubject,
 ) -> Result<bool, abi::status::Status> {
-    let listed = b.lock().unwrap().cpu_wait().is_some();
-    let plan: CpuPlan = ts.cpu_plan(id(s), sp, sub, listed)?;
+    let plan: CpuPlan = ts.cpu_plan(id(s), sp, sub)?;
     let mut t = b.lock().unwrap();
     let was = t.cpu_wait().map(|w| w.subject);
     let mut c = t.set_cpu(qs, id(s), sp, plan);
@@ -150,31 +148,24 @@ fn set_clock(src: &Src, i: usize, v: u64) {
     }
 }
 
+/// Four threads arm more timers than the old system-wide cap of 256 allowed (KLIM2): none is refused, the count is exact and the maps agree.
 #[test]
-fn the_cap_is_exact_under_concurrent_arms() {
+fn concurrent_arms_past_the_old_cap_all_succeed() {
     let src = src();
     let (ts, qs) = set(src);
-    let n = MAX_CPU_TIMERS * 2;
+    let n = 1024usize;
     let bodies: Arc<Vec<Mutex<Timer>>> =
         Arc::new((0..n as u32).map(|s| body(&ts, &qs, s)).collect());
     let ok = Arc::new(AtomicU64::new(0));
-    let quota = Arc::new(AtomicU64::new(0));
     let hs: Vec<_> = (0..4usize)
         .map(|k| {
-            let (ts, qs, bodies, ok, quota) = (
-                ts.clone(),
-                qs.clone(),
-                bodies.clone(),
-                ok.clone(),
-                quota.clone(),
-            );
+            let (ts, qs, bodies, ok) = (ts.clone(), qs.clone(), bodies.clone(), ok.clone());
             std::thread::spawn(move || {
                 for s in (k..n).step_by(4) {
                     // (every timer on its own subject's clock: spread over the buckets, and a few subjects share one)
                     let (_, cs, clock) = subject(s % 8);
                     match arm(&ts, &qs, s as u32, &bodies[s], spec(clock, 1000), cs) {
                         Ok(_) => ok.fetch_add(1, Ordering::SeqCst),
-                        Err(abi::status::Status::Quota) => quota.fetch_add(1, Ordering::SeqCst),
                         Err(e) => panic!("{e:?}"),
                     };
                 }
@@ -184,9 +175,8 @@ fn the_cap_is_exact_under_concurrent_arms() {
     for h in hs {
         h.join().unwrap();
     }
-    assert_eq!(ok.load(Ordering::SeqCst), MAX_CPU_TIMERS as u64, "the cap");
-    assert_eq!(quota.load(Ordering::SeqCst), (n - MAX_CPU_TIMERS) as u64);
-    assert_eq!(ts.cpu_armed(), MAX_CPU_TIMERS);
+    assert_eq!(ok.load(Ordering::SeqCst), n as u64);
+    assert_eq!(ts.cpu_armed(), n);
     ts.audit().unwrap();
 }
 
