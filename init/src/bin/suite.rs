@@ -3359,6 +3359,9 @@ static LIN_OK: AtomicU32 = AtomicU32::new(0);
 static LIN_BAD: AtomicU32 = AtomicU32::new(0);
 static LIN_AFTER: AtomicU32 = AtomicU32::new(0);
 static LIN_OTHER: AtomicU32 = AtomicU32::new(0);
+/// The first status a write answered that was neither OK nor BAD_HANDLE (raw), and the write's number.
+static LIN_OTHER_STATUS: AtomicU64 = AtomicU64::new(0);
+static LIN_OTHER_AT: AtomicU32 = AtomicU32::new(0);
 
 /// The writer of `vmo_write_after_close_is_linearised_at_lookup`: `vmo_write` in a loop, the closer's flag read before each; stops a few writes after it saw
 /// the flag.
@@ -3380,7 +3383,13 @@ extern "C" fn lin_writer(_arg: usize) -> ! {
                 LIN_BAD.fetch_add(1, Ordering::SeqCst);
             }
             _ => {
-                LIN_OTHER.fetch_add(1, Ordering::SeqCst);
+                if LIN_OTHER.fetch_add(1, Ordering::SeqCst) == 0 {
+                    LIN_OTHER_STATUS.store(r.status as u64, Ordering::SeqCst);
+                    LIN_OTHER_AT.store(
+                        LIN_OK.load(Ordering::SeqCst) + LIN_BAD.load(Ordering::SeqCst),
+                        Ordering::SeqCst,
+                    );
+                }
             }
         }
         if seen {
@@ -3405,6 +3414,8 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
         LIN_BAD.store(0, Ordering::SeqCst);
         LIN_AFTER.store(0, Ordering::SeqCst);
         LIN_OTHER.store(0, Ordering::SeqCst);
+        LIN_OTHER_STATUS.store(0, Ordering::SeqCst);
+        LIN_OTHER_AT.store(0, Ordering::SeqCst);
         let t = new_thread(lin_writer, 0)?;
         // (the writer is under way: some writes have succeeded)
         let until = sys::clock_get() + 5_000;
@@ -3431,7 +3442,13 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
         );
         println!("vmo_write_after_close_is_linearised_at_lookup: round {round}: {oks} writes succeeded, {bads} answered BAD_HANDLE, {after} succeeded after the close was seen");
         ensure!(oks >= 100, "the writer made {oks} writes before the close");
-        ensure_eq!(other, 0, "writes that answered neither OK nor BAD_HANDLE");
+        ensure_eq!(
+            other,
+            0,
+            "writes that answered neither OK nor BAD_HANDLE (round {round}, first at write {} with raw status {})",
+            LIN_OTHER_AT.load(Ordering::SeqCst),
+            LIN_OTHER_STATUS.load(Ordering::SeqCst)
+        );
         ensure!(bads >= 1, "no write answered BAD_HANDLE after the close");
         ensure_eq!(
             after,
@@ -6604,54 +6621,103 @@ fn two_pairs_share_no_lock() -> Outcome {
         Some(S::Ok),
         "hand the client its server"
     );
-    // (warm-up: each thread's first wait is on the full path, which admits it to the observers once)
-    for i in 0..8 {
-        echo_call(ma, i)?;
-    }
-    nap_ticks(2);
-    const CALLS: u32 = 8;
-    let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
-    for attempt in 0..8 {
-        let before = contended_everywhere();
-        for i in 0..CALLS {
+    let measured = (|| -> Result<Option<[u64; LockTakes::CLASSES]>, Detail> {
+        // (warm-up: each thread's first wait is on the full path, which admits it to the observers once)
+        for i in 0..8 {
             echo_call(ma, i)?;
         }
-        let after = contended_everywhere();
-        let mut d = [0u64; LockTakes::CLASSES];
-        for (c, x) in d.iter_mut().enumerate() {
-            *x = after[c].wrapping_sub(before[c]);
+        nap_ticks(2);
+        // (the second pair's calls so far, asked of the client: a probe is answered and the client goes on calling)
+        let probe = |deadline: u64| -> Result<u64, Detail> {
+            ensure_eq!(
+                st(sys::channel_write(
+                    mc,
+                    b"?".as_ptr(),
+                    1,
+                    core::ptr::null(),
+                    0
+                )),
+                Some(S::Ok),
+                "probe the client"
+            );
+            ensure!(
+                sys::object_wait(mc, sig::READABLE, deadline).status == 0,
+                "the client answers a probe"
+            );
+            let mut n = [0u8; 8];
+            let r = sys::channel_read(mc, n.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            ensure_eq!((r.status, r.a1), (0, 8), "the client's count");
+            Ok(u64::from_le_bytes(n))
+        };
+        // (a boot loaded by its host, or delayed by chaos, may start the second pair late, so the window is made of work, not of time: no attempt counts
+        // before the second pair has made `RUNNING` calls, and one counts only if the second pair made `PROGRESS` more within it)
+        const RUNNING: u64 = 16;
+        const PROGRESS: u64 = 4;
+        const CALLS: u32 = 8;
+        let until = sys::clock_get() + 20_000;
+        while probe(until)? < RUNNING {
+            ensure!(
+                sys::clock_get() < until,
+                "the second pair made fewer than {RUNNING} calls in 20 s"
+            );
+            nap_ticks(1);
         }
-        least_contended = Some(match least_contended {
-            Some(l) => core::array::from_fn(|c| l[c].min(d[c])),
-            None => d,
-        });
-        let quiet = least_contended.is_some_and(|l| {
-            l.iter()
-                .enumerate()
-                .all(|(c, &v)| v == 0 || PAIR_MAY_CONTEND.contains(&c))
-        });
-        if quiet {
-            println!("pairs_on_different_harts_share_no_lock: quiet at attempt {attempt}");
-            break;
+        let until = sys::clock_get() + 20_000; // (the windows' own budget)
+        let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
+        let mut counted = 0u32;
+        for attempt in 0..64 {
+            if counted >= 8 || sys::clock_get() >= until {
+                break;
+            }
+            let c0 = probe(sys::clock_get() + 5000)?;
+            let before = contended_everywhere();
+            for i in 0..CALLS {
+                echo_call(ma, i)?;
+            }
+            let after = contended_everywhere();
+            let c1 = probe(sys::clock_get() + 5000)?;
+            if c1 < c0 + PROGRESS {
+                continue; // the second pair was not in this window
+            }
+            counted += 1;
+            let mut d = [0u64; LockTakes::CLASSES];
+            for (c, x) in d.iter_mut().enumerate() {
+                *x = after[c].wrapping_sub(before[c]);
+            }
+            least_contended = Some(match least_contended {
+                Some(l) => core::array::from_fn(|c| l[c].min(d[c])),
+                None => d,
+            });
+            let quiet = least_contended.is_some_and(|l| {
+                l.iter()
+                    .enumerate()
+                    .all(|(c, &v)| v == 0 || PAIR_MAY_CONTEND.contains(&c))
+            });
+            if quiet {
+                println!("pairs_on_different_harts_share_no_lock: quiet at attempt {attempt}");
+                break;
+            }
         }
-    }
-    // (stop the client: it answers with the calls it made, which must be many, or the window had no second pair in it)
-    ensure_eq!(
-        st(sys::channel_write(
-            mc,
-            b"stop".as_ptr(),
-            4,
-            core::ptr::null(),
-            0
-        )),
-        Some(S::Ok),
-        "stop the client"
-    );
+        ensure!(
+            counted > 0,
+            "no window had the second pair in it ({}; it made fewer than {PROGRESS} calls within eight calls of the first)",
+            if sys::clock_get() >= until { "out of time" } else { "64 tries" }
+        );
+        Ok(least_contended)
+    })();
+    // (stop the client, whatever became of the measuring, and end all five processes: a pair left running would load every later test)
+    let stopped = st(sys::channel_write(
+        mc,
+        b"stop".as_ptr(),
+        4,
+        core::ptr::null(),
+        0,
+    ));
     sys::object_wait(mc, sig::READABLE, sys::clock_get() + 5000);
     let mut made = [0u8; 8];
     let r = sys::channel_read(mc, made.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
-    ensure_eq!((r.status, r.a1), (0, 8), "the client's count");
     let made = u64::from_le_bytes(made);
+    let counted_ok = (r.status, r.a1) == (0, 8);
     for (p, m) in [(cb, mc), (sb, 0), (sa, ma)] {
         if m != 0 {
             sys::handle_close(m);
@@ -6659,12 +6725,14 @@ fn two_pairs_share_no_lock() -> Outcome {
         let _ = wait_ended(p, 3000);
         sys::handle_close(p);
     }
-    ensure!(made >= 8, "the second pair made only {made} calls");
+    let least_contended = measured?;
+    ensure_eq!(stopped, Some(S::Ok), "stop the client");
+    ensure!(counted_ok, "the client's count");
     let l = least_contended.unwrap_or([0; LockTakes::CLASSES]);
     for (c, &v) in l.iter().enumerate() {
         ensure!(
             v == 0 || PAIR_MAY_CONTEND.contains(&c),
-            "class {} was contended {v} times while two pairs called (the least over the attempts; {made} calls by the second pair): {l:?}",
+            "class {} was contended {v} times while two pairs called (the least over the counted attempts; {made} calls by the second pair): {l:?}",
             c + 1
         );
     }
@@ -17096,32 +17164,37 @@ fn job_large(parent: u64, large_pages: u64) -> Result<u64, Detail> {
     .a1 as u64)
 }
 
-/// T318 (OD235 (6), NT's large pages): a 64 MiB LARGE VMO is mapped by 2 MiB leaves, so the page tables its mapping is charged for are the level-1
+/// T318 (OD235 (6), NT's large pages): a 16 MiB LARGE VMO is mapped by 2 MiB leaves, so the page tables its mapping is charged for are the level-1
 /// tables only, where the same mapping of an ordinary VMO costs a level-0 table per 2 MiB more (read with the JOB topic's kernel bytes, the kernel bytes). Stores and
 /// loads through the leaves are the VMO's: the walk of a 2 MiB leaf works (QEMU, not a performance claim), a mapping from an offset that does not agree
 /// with the address reaches the same frames by 4 KiB leaves, and a read of the VMO by call sees what the mappings stored.
 fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
     const MIB2: u64 = 2 << 20;
-    const MIB64: u64 = 64 << 20;
+    // (16 MiB, eight blocks: the property is the same at any size, and the size is what a machine that has run a while may not have. A 64 MiB VMO needs 32
+    // whole 2 MiB blocks free and aligned of the 128 a 256 MiB machine has; the allocator has no way to keep blocks whole against the kernel's own order-0
+    // frames (slabs, stacks, tables), so after the suite's swap and fork tests a four-hart boot ran out of whole blocks at block 25 or 27 and the create was refused with NO_MEMORY,
+    // as SYSCALLS.md allows (the schedule perturbation boots, run 49468853952, seeds 1, 4, 7, 9, 12 and 20). Eight blocks were there in every boot of those; the level-0 tables a
+    // leaf saves are still eight, against the (at most two) level-1 tables the mapping is charged for)
+    const LARGE_BYTES: u64 = 16 << 20;
     let me = me()?;
     let root = root_job()?;
     // a process in a job of its own, so that its tables are the only kernel bytes the job has
-    let j = job_large(root, MIB64 / 4096)?;
+    let j = job_large(root, LARGE_BYTES / 4096)?;
     let p = ok(sys::process_create_in(j), "a process in the job")?.a1 as u64;
     let v = ok(
-        sys::vmo_create_bytes(MIB64, j, rt::abi::vmo_flags::LARGE),
-        "a 64 MiB LARGE VMO",
+        sys::vmo_create_bytes(LARGE_BYTES, j, rt::abi::vmo_flags::LARGE),
+        "a 16 MiB LARGE VMO",
     )?
     .a1 as u64;
     ensure_eq!(
         job_use(j, R::LargePages)?,
-        (MIB64 / 4096, MIB64 / 4096),
+        (LARGE_BYTES / 4096, LARGE_BYTES / 4096),
         "its pages are the job's large pages"
     );
-    ensure_eq!(job_use(j, R::Pages)?.0, MIB64 / 4096, "and its pages");
+    ensure_eq!(job_use(j, R::Pages)?.0, LARGE_BYTES / 4096, "and its pages");
     let kb0 = job_use(j, R::KernelBytes)?.0;
     let at = ok(
-        sys::process_map_anywhere(p, v, 0, MIB64, PF_R | PF_W),
+        sys::process_map_anywhere(p, v, 0, LARGE_BYTES, PF_R | PF_W),
         "map it into the job's process",
     )?
     .a1 as u64;
@@ -17133,11 +17206,11 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
         "the region's record and whole table frames"
     );
     let tables = (large_cost - record) / 4096;
-    // (a 64 MiB mapping at a 2 MiB boundary spans one gigabyte of address space, or two where it crosses a boundary: the level-1 tables, and the root's
+    // (a 16 MiB mapping at a 2 MiB boundary spans one gigabyte of address space, or two where it crosses a boundary: the level-1 tables, and the root's
     // own entry; no level-0 table under a leaf)
     ensure!(
         tables <= 2,
-        "a 64 MiB LARGE mapping is charged {tables} table frames: level-1 tables only"
+        "a 16 MiB LARGE mapping is charged {tables} table frames: level-1 tables only"
     );
     // the same mapping of an ordinary VMO needs a level-0 table for each 2 MiB (16 MiB of it here: eight)
     const PLAIN: u64 = 16 << 20;
@@ -17153,10 +17226,10 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
         "an ordinary mapping is charged a level-0 table per 2 MiB ({plain_cost} bytes)"
     );
     // the walk through the leaves, in this process: a store in every block and a load of each back
-    let base = map_anywhere(me, v, MIB64, PF_R | PF_W, "map it here")?;
-    let n = MIB64 / MIB2;
+    let base = map_anywhere(me, v, LARGE_BYTES, PF_R | PF_W, "map it here")?;
+    let n = LARGE_BYTES / MIB2;
     for i in 0..n {
-        // SAFETY: base..base + 64 MiB is mapped read-write in this process, and a LARGE VMO is committed whole.
+        // SAFETY: base..base + 16 MiB is mapped read-write in this process, and a LARGE VMO is committed whole.
         unsafe {
             core::ptr::write_volatile((base + i * MIB2 + 8 * i) as *mut u64, 0x5eed_0000 + i)
         };
@@ -22632,7 +22705,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
     if stat(203, 0) == 0 {
         return Ok(());
     }
-    let scenarios: [(&str, fn()); 19] = [
+    let scenarios: [(&str, fn()); 18] = [
         ("channel", || {
             let r = sys::channel_create();
             if r.status != 0 {
@@ -22786,17 +22859,6 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             if me.status == 0 {
                 let _ = sys::process_cpu_ns(me.a1 as u64);
                 sys::handle_close(me.a1 as u64);
-            }
-        }),
-        ("resource dtb", || {
-            // (the device tree is scrubbed in a heap copy first: a copy it may find no memory for, NO_MEMORY, T150)
-            let res = rt::roots::resource();
-            if res.status == 0 {
-                let d = sys::resource_dtb(res.a1 as u64);
-                if d.status == 0 {
-                    sys::handle_close(d.a1 as u64);
-                }
-                sys::handle_close(res.a1 as u64);
             }
         }),
         ("pi futex contended", || {

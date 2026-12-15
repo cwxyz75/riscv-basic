@@ -2977,7 +2977,25 @@ fn child_attach_in<M: PhysMem>(
         return Err(match x {
             kcore::aspace::VmoError::Quota => Status::Quota,
             kcore::aspace::VmoError::Busy => Status::Retry,
-            _ => Status::BadState,
+            // (the source went in the window the section was ended for: the child's object is made with no family held, and another thread of the caller's
+            // process can close the source's last handle meanwhile; `child_attach_paid` checks it first, in either mode, and a VMO that is gone answers
+            // BAD_HANDLE, SYSCALLS "Where the call takes effect")
+            kcore::aspace::VmoError::Gone => Status::BadHandle,
+            // (not reached: the other refusals of `child_attach_paid` are those above)
+            kcore::aspace::VmoError::OutOfRange
+            | kcore::aspace::VmoError::NoMemory
+            | kcore::aspace::VmoError::Device
+            | kcore::aspace::VmoError::Fixed
+            | kcore::aspace::VmoError::NotResizable
+            | kcore::aspace::VmoError::TooDeep
+            | kcore::aspace::VmoError::JobMismatch
+            | kcore::aspace::VmoError::HasChildren
+            | kcore::aspace::VmoError::NeedPager
+            | kcore::aspace::VmoError::NotSuppliable
+            | kcore::aspace::VmoError::NotCopyable
+            | kcore::aspace::VmoError::NotCommitted
+            | kcore::aspace::VmoError::ReadOnly
+            | kcore::aspace::VmoError::Unclean => Status::BadState,
         });
     }
     if mode == kcore::aspace::ChildMode::Snapshot {

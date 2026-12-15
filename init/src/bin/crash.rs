@@ -3449,8 +3449,9 @@ fn reply_and_wait_for_ever() -> i32 {
     1
 }
 
-/// Mode 154: read the server's channel from the bootstrap channel, then `channel_call` it in a loop, looking (a read that does not wait) for the stop
-/// on the bootstrap channel between calls; answer the stop with the number of calls made (eight bytes) and exit 0. Exit 1: no server channel; 2: a
+/// Mode 154: read the server's channel from the bootstrap channel, then `channel_call` it in a loop, looking (a read that does not wait) for a message
+/// on the bootstrap channel between calls: `?` is answered with the number of calls made so far (eight bytes) and the calls go on; any other message is
+/// answered likewise and the client exits 0. Exit 1: no server channel; 2: a
 /// call failed.
 fn call_client() -> i32 {
     use rt::abi::signals as sig;
@@ -3479,7 +3480,10 @@ fn call_client() -> i32 {
                 core::ptr::null(),
                 0,
             );
-            return 0;
+            // (`?` is a probe: the count so far is answered and the calls go on; anything else stops the client)
+            if buf[0] != b'?' {
+                return 0;
+            }
         }
         let mut req = [0u8; 8];
         req[..4].copy_from_slice(&((calls as u32) | 1).to_le_bytes());

@@ -141,6 +141,8 @@ jobs:
           key: overnight-chaos
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: Fetch the Open POSIX Test Suite (the suite's fork cases are built from it)
+        uses: ./.github/actions/fetch-posixtest
       - run: make os-chaos
       - name: Summary
         if: always()
@@ -261,6 +263,8 @@ jobs:
       # (the guest half of the sweep boots a kernel: CI's QEMU, and clang for the boot image's C programs)
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: Fetch the Open POSIX Test Suite (the suite's fork cases are built from it)
+        uses: ./.github/actions/fetch-posixtest
       - run: make os-allocfail
       - name: Summary
         if: always()
