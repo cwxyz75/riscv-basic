@@ -188,7 +188,10 @@ pub(crate) fn teardown(pid: u64) -> i32 {
         // does the teardown.
         return i32::MIN;
     };
-    dying::note(pid, dying::Stage::Taken);
+    // (KLIM8: the process holds its address-space cell until `teardown_memory` gives it back, so the cell's index is its slot in the tables of the
+    // processes on their way out)
+    let index = process.aspace.index();
+    dying::note(index, pid, dying::Stage::Taken);
     // A process that vanished without a recorded code is not mistaken for `exit(-1)`.
     let code = process.exit_code().or(process.killed()).unwrap_or(i32::MIN);
     let (obj, job) = (process.obj(), process.job);
@@ -197,11 +200,10 @@ pub(crate) fn teardown(pid: u64) -> i32 {
     // (IOMMU6, IOMMU-SPEC 10.2) the device domains whose last handle was the process's are quarantined now, before its memory goes: the cleanup begins each
     // destruction (step 1: the device is blocked at once, its mappings' holds keep the VMOs' pages); the device worker ends it (ODV1)
     crate::chaos::point(crate::chaos::Point::Teardown);
-    dying::note(pid, dying::Stage::Iommu);
+    dying::note(index, pid, dying::Stage::Iommu);
     super::wake::pay_dying();
-    dying::note(pid, dying::Stage::Memory);
-    teardown_memory(pid, process);
-    dying::done(pid);
+    dying::note(index, pid, dying::Stage::Memory);
+    teardown_memory(pid, process); // (ends the record of the process, `dying::done`, before the cell goes back)
     #[cfg(debug_assertions)]
     crate::ledger::debug_check();
     kmem::flush_tlb();
@@ -363,7 +365,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
                 futex_index = a.futex_index_if_any().cloned();
                 (a.table_pages().saturating_add(1), a.regions_paid())
             };
-            crate::ledger::dying_begin(pid, p.aspace.root(), (charge, regions));
+            crate::ledger::dying_begin(p.aspace.index(), pid, p.aspace.root(), (charge, regions));
             if p.threads_alive() != 0 {
                 thread::charge_running(); // (the threads that end with the process may be running on any hart)
             }
@@ -532,7 +534,7 @@ pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
     {
         let ran = process.aspace.ran_on().after_change();
-        teardown_mappings(pid, aspace, &ran, &asids);
+        teardown_mappings(process.aspace.index(), aspace, &ran, &asids);
     }
     // (OMM4: a big VMO's pages go back in batches on the memory worker, whose `DRAIN_WORK` each release's section end queued: the teardown does not drain on
     // its own path, so its pages come back when the worker has drained them, as a close's do)
@@ -542,7 +544,13 @@ pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     }
     // 3. what the process was charged
     crate::chaos::point(crate::chaos::Point::Teardown);
-    teardown_credits(pid, &process);
+    teardown_credits(&process);
+    give_back_cell(process);
+}
+
+/// The end of `teardown_memory`: the process's cell goes back to the pool. A frame of its own (KT13).
+#[inline(never)]
+fn give_back_cell(process: kcore::fbox::FBox<Process>) {
     // (the cell is taken by a reference of its own, and the record is dropped in its box: `into_inner` would copy the whole record onto this
     // stack, KT13; once the box is gone the pool's cell has this one holder again)
     let cell = alloc::sync::Arc::clone(&process.aspace);
@@ -550,6 +558,8 @@ pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     // (OSP3: the cells the process's table published are taken out of the pooled cell and retired through the epoch, so that the next process to use the
     // cell starts with none: a reader that began before this has finished with them before they are freed)
     cell.reset_handle_dir();
+    // (KLIM8: the process's record ends before its cell is back in the pool, so the next holder finds the slot free)
+    dying::done(cell.index());
     super::shared().as_pool.give(cell);
 }
 
@@ -619,7 +629,7 @@ fn wait_walkers(pid: u64, cell: &alloc::sync::Arc<klock::aslock::AsCell>) {
 /// `teardown_memory`, part 1.
 #[inline(never)]
 fn teardown_mappings(
-    pid: u64,
+    index: usize,
     mut aspace: kcore::aspace::AddressSpace,
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
@@ -636,7 +646,7 @@ fn teardown_mappings(
         }
         irq::window();
     }
-    crate::ledger::dying_tables_freeing(pid);
+    crate::ledger::dying_tables_freeing(index);
     loop {
         // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
@@ -650,7 +660,7 @@ fn teardown_mappings(
     {
         // the root, and what is left, go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
-        teardown_finish(pid, aspace, ran, asids);
+        teardown_finish(index, aspace, ran, asids);
         irq::restore(was);
     }
 }
@@ -693,7 +703,7 @@ fn teardown_tables_chunk(
 /// The root and what is left of a dying space (interrupts off), with the flush of each ASID whole. A frame of its own (KT13).
 #[inline(never)]
 fn teardown_finish(
-    pid: u64,
+    index: usize,
     mut aspace: kcore::aspace::AddressSpace,
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
@@ -702,7 +712,7 @@ fn teardown_finish(
     let mut batch = aspace.take_batch();
     batch.note_tables();
     aspace.finish_destroy_user(f_g.mm());
-    crate::ledger::dying_tables_freed(pid); // (in this section, interrupts off: the audit stops the other harts where they take interrupts, so it never reads between the frames and this count)
+    crate::ledger::dying_tables_freed(index); // (in this section, interrupts off: the audit stops the other harts where they take interrupts, so it never reads between the frames and this count)
     crate::smp::flush_gone_space(ran, asids, &batch);
 }
 
@@ -767,13 +777,15 @@ fn teardown_vmo_release(id: u64) {
 
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
-fn teardown_credits(pid: u64, process: &Process) {
+fn teardown_credits(process: &Process) {
+    // (the process holds its cell: its index is its slot in the dying tables)
+    let index = process.aspace.index();
     // (the table's charge is read before the ledger's gate is taken: `HT` comes first)
     let table_charge = process.handles.with_table(|t| t.charged());
     let mut j_g = kmem::jobs();
     let k = j_g.parts();
     // (the root and the tables of its regions, as `teardown_take` counted them)
-    let (tables, regions) = crate::ledger::dying_charge(pid);
+    let (tables, regions) = crate::ledger::dying_charge(index);
     k.jobs.credit_frames(process.job, tables);
     // (the records of the regions it still had: T297)
     k.jobs.credit(
@@ -790,7 +802,7 @@ fn teardown_credits(pid: u64, process: &Process) {
     );
     // (the process itself is credited in `teardown_end`, with the sync of its job's signals and the release of its use of the job, in one section:
     // a process count of 0 then means every job record a process held is let go too)
-    crate::ledger::dying_end(pid); // (in this section, inside the ledger's gate: the audit reads with the gate shut)
+    crate::ledger::dying_end(index); // (in this section, inside the ledger's gate: the audit reads with the gate shut)
 }
 
 /// Unmap and free the stack `thread_spawn` gave thread `tid`, if it has one. The thread is in the kernel, on its
@@ -950,7 +962,7 @@ fn mark_whole_exit(p: &ksys::Process, pid: u64, code: i32) {
         || {
             // (the mark is the cell's word, the first code wins: before the bump)
             cell.set_killed(code);
-            dying::note(pid, dying::Stage::Ending);
+            dying::note(p.aspace.index(), pid, dying::Stage::Ending);
         },
     );
 }

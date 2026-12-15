@@ -21366,6 +21366,48 @@ fn many_children_do_not_leak() -> Outcome {
     Ok(())
 }
 
+/// KLIM8 (OD407): a job of 200 processes, each blocked in a wait, is killed at once, and every teardown ends. The table of the processes on their way out
+/// had 128 slots and the kernel panicked when more overlapped; it has a slot for each address-space cell now. The leak report (T278, `debug_stat` 387)
+/// lists more than the 64 processes the diagnostic record held, when the kill has put them all on it.
+fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
+    const KIDS: usize = 200;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard = KillOnDrop(j);
+    let mut kids = Vec::new();
+    for _ in 0..KIDS {
+        // (crash mode 16: the only thread blocks in a wait for ever)
+        let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
+        sys::handle_close(m);
+        kids.push(p);
+    }
+    ensure_eq!(st(sys::job_kill(j, -1)), Some(S::Ok), "kill the job");
+    // (the report is read at once and while the teardowns run: the most it listed at one time)
+    let mut most = sys::debug_stat(387);
+    let until = sys::clock_get() + 60_000;
+    loop {
+        let r = sys::object_wait(j, sig::NO_PROCESSES, sys::clock_get() + 1);
+        if r.status == 0 {
+            break;
+        }
+        most = most.max(sys::debug_stat(387));
+        ensure!(
+            sys::clock_get() < until,
+            "the job's processes did not all end"
+        );
+    }
+    for p in kids {
+        sys::handle_close(p);
+    }
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        most > 64,
+        "the leak report listed at most {most} of the processes ending at once"
+    );
+    Ok(())
+}
+
 // --- Threads (S3c-2b) -----------------------------------------------------------------------
 
 // (in the fixed window above the stack arena, where nothing the kernel places lands: T272)
@@ -54722,6 +54764,10 @@ pub fn app_main() -> i32 {
             vmo_closed_while_mapped_keeps_its_pages,
         ),
         ("many_children_do_not_leak", many_children_do_not_leak),
+        (
+            "killing_a_job_of_200_processes_tears_them_all_down",
+            killing_a_job_of_200_processes_tears_them_all_down,
+        ),
         ("caller_stack_argument_checks", caller_stack_argument_checks),
         (
             "threads_share_memory_and_report_exit_codes",

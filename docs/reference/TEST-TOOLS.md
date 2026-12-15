@@ -184,7 +184,7 @@ there before init started, with its scheduler state and the kernel-text words on
 slide taken off), so `resolve_trace.py <ELF> 0x...` names them directly. `OS_SHOW=leak:` prints such lines from a passing run too.
 `leak: dying <pid>` lines (T265) name every process on its way out, in the table or already out of it (a process the job still counts after
 `teardown_take`): its stage (ending, closing handles, draining devices, freeing memory), the thread that noted it, and how long it has
-been ending and out of the table (`kernel/src/user/dying.rs`). When `process_teardown_returns_every_frame` fails, it prints the per-hart
+been ending and out of the table (`kernel/src/user/dying.rs`). The record has a slot for each address-space cell of the pool (the process backstop), indexed by the cell, so every process ending is listed (KLIM8; `debug_stat` 387 is how many the report lists now, read by `killing_a_job_of_200_processes_tears_them_all_down`). When `process_teardown_returns_every_frame` fails, it prints the per-hart
 frame-cache fill, the heap's headroom, what it drew from the class-N reserve and its inline slab refills, the live kernel stacks, the
 exited threads not yet reaped, the FP and vector records, and the **walk oracle** for the kernel-stack window: what a walk of the kernel's page
 table finds under the window (`PageTable::frames_in_range`) against what the leak oracle's formula counts (`kcore::kwindow`, proved by Kani;
