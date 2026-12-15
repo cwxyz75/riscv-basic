@@ -660,14 +660,62 @@ fn vmo_write_bytes<M: PhysMem>(
     let f = mem.fam(id);
     f.vmos
         .write(f.mm, f.jobs, id, offset, data)
-        .map_err(|e| match e {
-            kcore::aspace::VmoError::NeedPager => Status::Retry,
-            kcore::aspace::VmoError::Quota => Status::Quota,
-            kcore::aspace::VmoError::NotCommitted => Status::BadState,
-            // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
-            kcore::aspace::VmoError::ReadOnly => Status::AccessDenied,
-            _ => Status::NoMemory,
-        })
+        .map_err(write_status)
+}
+
+/// The status a `vmo_write` answers for the store's refusal. The handle's lookup and the write take the memory locks separately, so the VMO can go (its last
+/// handle closed on another hart), or be shrunk, in between: SYSCALLS "Where the call takes effect" answers BAD_HANDLE for a VMO that went meanwhile (it was
+/// NO_MEMORY, a status no write of a VMO that goes can have) and INVALID_ARGS for a range a shrink has taken. `Busy` is the SNAPSHOT fence (`FaultError::Fenced`:
+/// a SNAPSHOT's walk, or a `pager_supply`'s source, is under way): RETRY, and the trap path sleeps on the fence and makes the call again (`fence_restart`); it
+/// was NO_MEMORY too. Every variant is named, so a new one must be given its status here.
+pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
+    use kcore::aspace::VmoError as E;
+    match e {
+        E::Gone => Status::BadHandle,
+        E::OutOfRange => Status::InvalidArgs,
+        E::Device => Status::NotSupported,
+        E::Busy | E::NeedPager => Status::Retry,
+        E::Quota => Status::Quota,
+        E::NotCommitted => Status::BadState,
+        // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
+        E::ReadOnly => Status::AccessDenied,
+        E::NoMemory => Status::NoMemory,
+        // (not reached: the store's write returns none of these; NO_MEMORY as before)
+        E::Fixed
+        | E::NotResizable
+        | E::TooDeep
+        | E::JobMismatch
+        | E::HasChildren
+        | E::NotSuppliable
+        | E::NotCopyable
+        | E::Unclean => Status::NoMemory,
+    }
+}
+
+/// The status a `vmo_read` answers for the store's refusal (every variant named). The VMO that went between the lookup and the read is BAD_HANDLE, as for a write.
+/// `Device` is NOT_SUPPORTED as for a write (`vmo_rw_in` answers it before the read is made, so it is not reached here).
+pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
+    use kcore::aspace::VmoError as E;
+    match e {
+        E::Gone => Status::BadHandle,
+        E::NeedPager => Status::Retry,
+        E::OutOfRange => Status::InvalidArgs,
+        E::Device => Status::NotSupported,
+        // (not reached: the store's read returns none of these; INVALID_ARGS as before)
+        E::NoMemory
+        | E::Quota
+        | E::Fixed
+        | E::NotResizable
+        | E::TooDeep
+        | E::JobMismatch
+        | E::HasChildren
+        | E::NotSuppliable
+        | E::NotCopyable
+        | E::Busy
+        | E::NotCommitted
+        | E::ReadOnly
+        | E::Unclean => Status::InvalidArgs,
+    }
 }
 
 /// `vmo_read`'s copy: the destination checked, the bytes read into a buffer (allocated first), then copied out.
@@ -685,10 +733,7 @@ fn vmo_read_out<M: PhysMem>(
         let f = mem.fam(id);
         f.vmos
             .read(f.mm, id, offset, &mut data)
-            .map_err(|e| match e {
-                kcore::aspace::VmoError::NeedPager => Status::Retry,
-                _ => Status::InvalidArgs,
-            })?;
+            .map_err(read_status)?;
     }
     kcore::usercopy::copy_to_user_verified_in(aspace, mem, buf, &data)
 }

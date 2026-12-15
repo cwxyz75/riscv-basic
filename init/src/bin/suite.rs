@@ -3359,6 +3359,9 @@ static LIN_OK: AtomicU32 = AtomicU32::new(0);
 static LIN_BAD: AtomicU32 = AtomicU32::new(0);
 static LIN_AFTER: AtomicU32 = AtomicU32::new(0);
 static LIN_OTHER: AtomicU32 = AtomicU32::new(0);
+/// The first status a write answered that was neither OK nor BAD_HANDLE (raw), and the write's number.
+static LIN_OTHER_STATUS: AtomicU64 = AtomicU64::new(0);
+static LIN_OTHER_AT: AtomicU32 = AtomicU32::new(0);
 
 /// The writer of `vmo_write_after_close_is_linearised_at_lookup`: `vmo_write` in a loop, the closer's flag read before each; stops a few writes after it saw
 /// the flag.
@@ -3380,7 +3383,13 @@ extern "C" fn lin_writer(_arg: usize) -> ! {
                 LIN_BAD.fetch_add(1, Ordering::SeqCst);
             }
             _ => {
-                LIN_OTHER.fetch_add(1, Ordering::SeqCst);
+                if LIN_OTHER.fetch_add(1, Ordering::SeqCst) == 0 {
+                    LIN_OTHER_STATUS.store(r.status as u64, Ordering::SeqCst);
+                    LIN_OTHER_AT.store(
+                        LIN_OK.load(Ordering::SeqCst) + LIN_BAD.load(Ordering::SeqCst),
+                        Ordering::SeqCst,
+                    );
+                }
             }
         }
         if seen {
@@ -3405,6 +3414,8 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
         LIN_BAD.store(0, Ordering::SeqCst);
         LIN_AFTER.store(0, Ordering::SeqCst);
         LIN_OTHER.store(0, Ordering::SeqCst);
+        LIN_OTHER_STATUS.store(0, Ordering::SeqCst);
+        LIN_OTHER_AT.store(0, Ordering::SeqCst);
         let t = new_thread(lin_writer, 0)?;
         // (the writer is under way: some writes have succeeded)
         let until = sys::clock_get() + 5_000;
@@ -3431,7 +3442,13 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
         );
         println!("vmo_write_after_close_is_linearised_at_lookup: round {round}: {oks} writes succeeded, {bads} answered BAD_HANDLE, {after} succeeded after the close was seen");
         ensure!(oks >= 100, "the writer made {oks} writes before the close");
-        ensure_eq!(other, 0, "writes that answered neither OK nor BAD_HANDLE");
+        ensure_eq!(
+            other,
+            0,
+            "writes that answered neither OK nor BAD_HANDLE (round {round}, first at write {} with raw status {})",
+            LIN_OTHER_AT.load(Ordering::SeqCst),
+            LIN_OTHER_STATUS.load(Ordering::SeqCst)
+        );
         ensure!(bads >= 1, "no write answered BAD_HANDLE after the close");
         ensure_eq!(
             after,
