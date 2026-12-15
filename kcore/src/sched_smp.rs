@@ -762,7 +762,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                 r.state,
                 r.park,
                 r.deadline,
-                r.job,
+                r.job(),
                 r.cpu / 1_000_000
             )
         })
@@ -1005,7 +1005,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     }
 
     /// The job a thread's time is charged to (default 0: the root's, which is where kernel threads stay).
-    pub fn set_job(&self, tid: Tid, job: u32) -> Result<(), Error> {
+    pub fn set_job(&self, tid: Tid, job: u64) -> Result<(), Error> {
         let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
         self.lq(home).set_job(tid, job)
     }
@@ -1492,8 +1492,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             cpu: 0,
             cpu_alarm: crate::cpuclock::NEVER,
             pclock: 0,
-            group: 0,
-            job: 0,
+            job_words: [0; 2],
             class_words: [0; 4],
             park: crate::park::ParkState::Idle,
         };

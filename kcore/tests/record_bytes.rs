@@ -14,7 +14,8 @@ use common::{FakeMem, EXEMPT};
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{
-    btree_entry_bytes, charged_bytes, JobId, Jobs, Resource, REGION_RECORD_BYTES, VMO_RECORD_BYTES,
+    btree_entry_bytes, charged_bytes, JobId, Jobs, Limits, Resource, JOB_RECORD_BYTES,
+    REGION_RECORD_BYTES, VMO_RECORD_BYTES,
 };
 use kcore::pagemap::LEAF_BYTES;
 use kcore::pagetable::{PageTable, Perms};
@@ -89,6 +90,40 @@ const READ: Perms = Perms {
     exec: false,
     user: true,
 };
+
+/// KLIM1: jobs made below the root, in fans of 50 (so that the parents' child lists grow too): what the directory's chunks, each job's place in its parent's list and
+/// the lists' spare room hold is at most `JOB_RECORD_BYTES` for each job (charged with the job's object, which this test's ledger does not make: the figure is added).
+#[test]
+fn a_jobs_slot_and_place_in_its_parents_list_are_paid_for() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for n in [8u64, 64, 700, 3000] {
+        let jobs = Jobs::with_capacity(4096);
+        // (the first chunk and the root's list's first room are the table's, before the count)
+        let warm = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let mut ids = vec![warm];
+        let mut parents = vec![JobId::ROOT];
+        ids.reserve(n as usize);
+        let h0 = held();
+        for i in 0..n {
+            let parent = parents[(i / 50) as usize % parents.len()];
+            let id = jobs.create(parent, Limits::UNLIMITED).unwrap();
+            if i % 50 == 0 && parents.len() < 8 {
+                parents.push(id);
+            }
+            ids.push(id);
+        }
+        let heap = held() - h0;
+        let paid = (n * JOB_RECORD_BYTES) as i64;
+        println!(
+            "{n} jobs: heap {heap}, charged {paid} ({} each)",
+            heap / n as i64
+        );
+        assert!(
+            heap <= paid,
+            "{n} jobs hold {heap} heap bytes and are charged {paid} (JOB_RECORD_BYTES {JOB_RECORD_BYTES})"
+        );
+    }
+}
 
 /// VMOs of one page, each committed and mapped once into a process's space (the space's own map of regions is the process's record, not the
 /// VMO's: it is made before the count starts), and one VMO of 64 leaves: what the store, the indexes and the lists of mappings hold is at most the

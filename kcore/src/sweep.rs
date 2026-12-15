@@ -41,6 +41,9 @@ pub struct Sweep {
     pub root_next: u64,
     /// The slot of that process's table (or of the kernel's) the walk has reached.
     pub root_slot: usize,
+    /// KLIM1: where the walk of the job heads (the job objects the ledger's structure holds, the last roots) has reached, a slot at a time like the tables;
+    /// `None` until the kernel's own table is done.
+    pub root_heads: Option<u32>,
     /// SW1: the grace period the running sweep's start began (`klock::kdomain::grace_begin`, whose value is the caller's), until it has ended: the roots are read
     /// only after it.
     pub grace: Option<Option<u64>>,
@@ -66,6 +69,7 @@ impl Sweep {
             slices: 0,
             root_next: 0,
             root_slot: 0,
+            root_heads: None,
             grace: None,
         }
     }

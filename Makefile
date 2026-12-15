@@ -406,7 +406,7 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-charge-no-remark was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-charge-no-remark --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-np-no-reread was not caught by no_processes_concurrency (loom)' cargo test -p kcore --release --features fault-np-no-reread --test no_processes_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_walk_concurrency --target-dir target/shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-job-walk-no-recheck was not caught by job_walk_concurrency (shuttle)' cargo test -p kcore --release --features fault-job-walk-no-recheck --test job_walk_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-job-unlink-early was not caught by job_walk_concurrency (shuttle)' cargo test -p kcore --release --features fault-job-unlink-early --test job_walk_concurrency --target-dir target/neg-shuttle
 	# (moved from `os-models-loom-core` on 2026-12-12: that job took 584 s on a slow runner; TESTING.md, Budgets)
 	# ODV3: the source's word between two creators and the burial of an older owner, and the DMA backstop's one reservation (sub-second runs; the controls' rebuilds are the time, about 30 s)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test irqown_claim --test dma_budget --target-dir target/loom

@@ -230,6 +230,10 @@ fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::J
             }
         });
     });
+    // (KLIM1: the release of the process's use of its job may have freed the job's record, whose slot waits for the collector's unlink: no payment follows here)
+    if super::collector::unlinks_pending() {
+        super::collector::kick();
+    }
     teardown_settled();
 }
 

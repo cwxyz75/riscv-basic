@@ -1150,7 +1150,7 @@ pub fn pager_deaths_run<M: PhysMem, E: Env + ?Sized>(
                 }
             }
         }
-        if n == 0 {
+        if n == 0 && cursor.ended() {
             return true;
         }
     }
@@ -1163,7 +1163,7 @@ pub fn pager_leftovers<E: Env + ?Sized>(env: &mut E) -> (usize, usize) {
     loop {
         let mut batch = [NO_OBJ; 16];
         let n = next_pagers(env.jobs(), &mut cursor, &mut batch);
-        if n == 0 {
+        if n == 0 && cursor.ended() {
             return (waits, pagers);
         }
         for &o in batch.iter().take(n) {
@@ -1186,7 +1186,7 @@ pub fn describe<E: Env + ?Sized>(env: &mut E) -> alloc::string::String {
     loop {
         let mut batch = [NO_OBJ; 16];
         let n = next_pagers(env.jobs(), &mut cursor, &mut batch);
-        if n == 0 {
+        if n == 0 && cursor.ended() {
             return out;
         }
         for &o in batch.iter().take(n) {

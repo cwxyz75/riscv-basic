@@ -1102,6 +1102,8 @@ impl Object for KObj {
     fn record_bytes(&self) -> u64 {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
+            // (KLIM1: the job's slot of the directory, twice over, and its place in its parent's list, charged with the job's object)
+            KObj::Job(j) => job_record_bytes(j.id),
             KObj::Timer(_) => crate::timer::record_bytes(),
             KObj::Port(_) => port_record_bytes(),
             KObj::Channel(c) => c.reserved,
@@ -5026,6 +5028,16 @@ pub fn job_object_make(
     job_object_body(reg, id, q, name)
 }
 
+/// The kernel bytes a job object is charged (KLIM1): [`crate::job::JOB_RECORD_BYTES`], the job's slot and its place in its parent's list; the root job's slot is the
+/// table's first, made at boot with the table, so its object pays none (and is credited none).
+fn job_record_bytes(id: JobId) -> u64 {
+    if id == JobId::ROOT {
+        0
+    } else {
+        crate::job::JOB_RECORD_BYTES
+    }
+}
+
 /// The object of [`job_object_create`] and [`job_object_make`]: charged, made, and named by its job's head (`Jobs::object_made`, a take of the ledger
 /// of its own after the object is made and before its first handle exists).
 ///
@@ -5041,7 +5053,7 @@ fn job_object_body(
         // (a job has one object, JBO1: a second is refused before anything is taken)
         return Err(Status::BadState);
     }
-    q.objects(reg, 1, abi::deny::JOB)?;
+    q.objects_with(reg, 1, job_record_bytes(id), abi::deny::JOB)?;
     let no_processes = q.jobs.at(|j| j.usage(id).is_none_or(|u| u.processes == 0));
     let obj = q.make(
         reg,
@@ -5319,7 +5331,7 @@ pub fn sync_job_signals(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
             true
         });
         steps = steps.saturating_add(1);
-        cur = if steps > crate::job::MAX_JOBS {
+        cur = if steps >= crate::job::JOB_DEPTH_MAX as usize {
             None
         } else {
             heads.parent(id)
@@ -5397,7 +5409,7 @@ pub fn sync_pressure_view(
     loop {
         let mut batch = [ObjId::from_parts(0, 0); PRESSURE_BATCH];
         let n = jobs.at(|j| j.pressure_next(&mut cursor, &mut batch));
-        if n == 0 {
+        if n == 0 && cursor.ended() {
             return;
         }
         for &o in batch.iter().take(n) {

@@ -84,6 +84,7 @@ fn a_parents_limit_binds_a_child_and_a_grandchild_with_nothing_charged_on_refusa
         jobs.release(grandchild);
         jobs.release(child);
         jobs.release(parent);
+        jobs.unlink_pending(usize::MAX); // (the collector's step: the dead jobs leave their parents' lists, and the parents' uses go)
         assert!(!jobs.exists(parent));
     }
 }

@@ -91,6 +91,7 @@ fn the_walk_agrees_with_a_scan_of_every_process() {
             }
             procs.retain(|p| p.1 != id);
             jobs.release(id);
+            jobs.unlink_pending(usize::MAX); // (the collector's step: a dead child's hold on its parent goes)
             assert!(!jobs.exists(id), "seed {seed}: a walk kept a use of {id:?}");
         }
         assert_eq!(jobs.live(), 1);

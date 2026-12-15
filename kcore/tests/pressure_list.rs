@@ -24,7 +24,7 @@ fn listed(jobs: &Jobs) -> Vec<ObjId> {
     loop {
         let mut batch = [ObjId::from_words([0, 0]).unwrap(); 5];
         let n = jobs.pressure_next(&mut cursor, &mut batch);
-        if n == 0 {
+        if n == 0 && cursor.ended() {
             return all;
         }
         all.extend_from_slice(&batch[..n]);

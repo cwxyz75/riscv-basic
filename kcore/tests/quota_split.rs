@@ -1,6 +1,6 @@
 //! OD188 (KERNEL-V1-SPEC 4.7, amendment 2026-11-29): a refusal because the caller's job, or a job above it, is at one of its limits is
 //! QUOTA; a refusal because the machine has no memory to give (frames, the kernel's object cap, the system-wide queued-data budget, the
-//! job-count backstop) is NO_MEMORY. One test per ledger kind, each with both sides: the same call, in a job at its limit and on a
+//! job-slot backstop) is NO_MEMORY. One test per ledger kind, each with both sides: the same call, in a job at its limit and on a
 //! machine that has run out, says the right one and changes nothing.
 //!
 //! Mutation check (by hand, T295): make `JobError::status` return NO_MEMORY for `Exceeded` and every "job" side here fails.
@@ -11,7 +11,7 @@ use kcore::aspace::{AddressSpace, RegionError, VmoError, Vmos};
 use kcore::frame::FrameDb;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Quota};
-use kcore::job::{JobError, JobId, Jobs, Limits, Resource, MAX_JOBS};
+use kcore::job::{JobError, JobId, Jobs, Limits, Resource};
 use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
 
@@ -53,18 +53,22 @@ fn every_ledger_kind_over_its_limit_is_quota_and_the_job_count_backstop_is_no_me
             assert_eq!(jobs.usage(who).unwrap(), used, "{r:?}: nothing charged");
         }
     }
-    // the system-wide backstop on the number of jobs is the machine's, not a job's
-    let jobs = Jobs::new();
+    // the system-wide backstop on the job slots (the directory's capacity: the objects backstop, KLIM1) is the machine's, not a job's
+    let jobs = Jobs::with_capacity(300);
     let mut made = 0;
     let e = loop {
         match jobs.create(JobId::ROOT, Limits::UNLIMITED) {
             Ok(_) => made += 1,
             Err(e) => break e,
         }
-        assert!(made <= MAX_JOBS);
+        assert!(made <= jobs.capacity());
     };
     assert_eq!(e, JobError::TooManyJobs);
-    assert_eq!(e.status(), Status::NoMemory, "MAX_JOBS is NO_MEMORY");
+    assert_eq!(
+        e.status(),
+        Status::NoMemory,
+        "a full job table is NO_MEMORY"
+    );
     // and a job that is gone is neither
     assert_eq!(JobError::NoSuchJob.status(), Status::BadState);
 }

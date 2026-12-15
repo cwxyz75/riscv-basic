@@ -52356,6 +52356,108 @@ fn job_create_sees_the_credit_of_a_job_closed_just_before() -> Outcome {
     Ok(())
 }
 
+/// KLIM1 (OD407 (1)): the job table is chunked and has no count of its own below the objects backstop. 2,000 jobs live at once below one job (40 children, each with 49
+/// of its own: levels 2 to 4 of the tree), where the old table stopped at 256, and 100 of the leaves each hold a process; then every handle is closed and the jobs
+/// are gone (the collector unlinks them from their parents' lists and gives the slots back). The creation of the whole tree takes no ancestor's lock above its
+/// own parent: the root job's own lock (`debug_stat` 355, instance 0) is not taken once for each of the 2,000 creations (other work under the root may take it a few times).
+fn a_job_tree_of_thousands_is_made_and_freed() -> Outcome {
+    const FAN: usize = 40;
+    const LEAVES: usize = 49;
+    const WITH_PROCESS: usize = 100;
+    let root = root_job()?;
+    let top = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut mids: Vec<u64> = Vec::new();
+    let mut leaves: Vec<u64> = Vec::new();
+    let mut procs: Vec<u64> = Vec::new();
+    let root_before = job_lock_takes_of(0);
+    let r = (|| -> Outcome {
+        for _ in 0..FAN {
+            let m = job(top, u64::MAX, u64::MAX, u64::MAX)?;
+            mids.push(m);
+            for _ in 0..LEAVES {
+                leaves.push(job(m, u64::MAX, u64::MAX, u64::MAX)?);
+            }
+        }
+        let root_takes = job_lock_takes_of(0).wrapping_sub(root_before);
+        ensure!(
+            root_takes < 100,
+            "the root job's lock was taken {root_takes} times by the creation of {} jobs below its child",
+            FAN * (LEAVES + 1)
+        );
+        ensure_eq!(
+            job_use(top, R::Jobs)?.0,
+            (FAN * (LEAVES + 1)) as u64,
+            "the jobs below the top job"
+        );
+        for &l in leaves.iter().take(WITH_PROCESS) {
+            procs.push(proc_create_in(l)?);
+        }
+        ensure_eq!(
+            job_use(top, R::Processes)?.0,
+            WITH_PROCESS as u64,
+            "the processes made"
+        );
+        Ok(())
+    })();
+    for p in procs.drain(..) {
+        let _ = end_unstarted(p);
+    }
+    for h in leaves.drain(..) {
+        sys::handle_close(h);
+    }
+    for h in mids.drain(..) {
+        sys::handle_close(h);
+    }
+    // (a leaf's record is freed by its last close; a middle job's by its last child's unlink, the collector's (KLIM1: a slot is out of its parent's list before it
+    // is reused, and the parent's use goes with it), so the count of jobs reaches 0 when the collector has run, not at the call)
+    let gone = job_quiet(top)
+        .and(usage_settles(top, R::Jobs, 0, 20_000))
+        .and(job_is(top, R::Processes, 0));
+    sys::handle_close(top);
+    sys::handle_close(root);
+    r.and(gone)
+}
+
+/// KLIM1 (OD407 (1)): a job tree is 16 levels deep at most, the root being level 1. The jobs are made down from the root, one below the other, until the level
+/// read from the JOB topic's `depth` word is 16; the next `job_create` is NO_MEMORY, and a sibling at a shallower level is still made. Then the chain is freed.
+fn job_create_past_depth_16_is_no_memory() -> Outcome {
+    let root = root_job()?;
+    let level = |h: u64| -> Result<u64, Detail> {
+        Ok(sys::job_record(h).map_err(|r| detail_of("JOB", r))?.depth)
+    };
+    let mut chain: Vec<u64> = Vec::new();
+    let r = (|| -> Outcome {
+        let mut at = root;
+        ensure_eq!(level(root)?, 1, "the root job is level 1");
+        for want in 2..=16u64 {
+            let c = job(at, u64::MAX, u64::MAX, u64::MAX)?;
+            chain.push(c);
+            ensure_eq!(
+                level(c)?,
+                want,
+                "the level of the job made below level {}",
+                want - 1
+            );
+            at = c;
+        }
+        ensure_eq!(
+            st(sys::job_create(at, &OPEN_LIMITS)),
+            Some(S::NoMemory),
+            "a job below level 16"
+        );
+        // (the refusal changed nothing: a sibling higher up is made, and the level-16 job is still there)
+        let sib = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        chain.push(sib);
+        ensure_eq!(level(sib)?, 2, "a sibling of the chain's first job");
+        Ok(())
+    })();
+    for h in chain.drain(..).rev() {
+        sys::handle_close(h);
+    }
+    sys::handle_close(root);
+    r
+}
+
 // --- Benchmarks (slice B, SCHED-SMP-SPEC 6.1) ------------------------------------------------------------------
 
 /// The `time` counter (its rate is `debug_stat(105)`, from the device tree: 10 MHz on QEMU `virt`).
@@ -54388,7 +54490,7 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
     scaling_row("mappings", sizes, scale_mappings, false, exact, &mut bad)?;
     scaling_row("bindings", sizes, scale_bindings, false, exact, &mut bad)?;
     scaling_row("packets", sizes, scale_packets, false, exact, &mut bad)?;
-    // (jobs and processes are bounded by the machine: the ledger holds 256 jobs at once, the process backstop is its megabytes of RAM)
+    // (jobs are bounded by the objects backstop, KLIM1, and processes by the process backstop, its megabytes of RAM)
     scaling_row(
         "child_jobs",
         (16, 128),
@@ -56440,6 +56542,14 @@ pub fn app_main() -> i32 {
         (
             "job_create_sees_the_credit_of_a_job_closed_just_before",
             job_create_sees_the_credit_of_a_job_closed_just_before,
+        ),
+        (
+            "a_job_tree_of_thousands_is_made_and_freed",
+            a_job_tree_of_thousands_is_made_and_freed,
+        ),
+        (
+            "job_create_past_depth_16_is_no_memory",
+            job_create_past_depth_16_is_no_memory,
         ),
         (
             "fsd_keeps_files_across_a_restart",

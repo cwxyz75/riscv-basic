@@ -62,13 +62,27 @@ pub(super) fn job_set_sched(cx: &mut CallCx, a: [u64; 6]) -> Reply {
     let me = cx.pid;
     let job = pinned(|| {
         let shared = shared();
-        let job = ksys::job_set_sched(&shared.reg, &shared.procs, &mut kmem::lazy_jobs(), me, a)?;
-        thread::job_sched().sync_budgets(kmem::jobs().jobs());
-        Ok(job)
+        ksys::job_set_sched(&shared.reg, &shared.procs, &mut kmem::lazy_jobs(), me, a)
     })
     .map_err(|e: Status| (e, None, None))?;
+    sync_budgets();
     cap_priorities(job);
     Ok((None, None))
+}
+
+/// Every live job's real-time budget mirrored from its limits (the CPU accounting table's copy), `kcore::job::JOB_WALK_BUDGET` slots a step with a preemption
+/// point between two steps (KLIM1, KW1), each step in a pin of its own.
+#[inline(never)]
+fn sync_budgets() {
+    let mut cursor = 0u32;
+    loop {
+        let more =
+            pinned(|| thread::job_sched().sync_budgets_step(kmem::jobs().jobs(), &mut cursor));
+        if !more {
+            return;
+        }
+        irq::window();
+    }
 }
 
 /// The threads of `job` and everything below it held to the maximum their own job now allows: the thread table a shard at a time under a pin, with

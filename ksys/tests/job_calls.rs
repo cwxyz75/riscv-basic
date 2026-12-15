@@ -775,10 +775,9 @@ fn a_child_job_object_keeps_its_parent_object() {
     process_ends(&mut w, cid);
     assert!(!w.objs.is_alive(co), "C's object goes with its process");
     assert!(!w.objs.is_alive(po), "and P's with C's");
-    assert!(
-        w.jobs.usage(cid).is_none() && w.jobs.usage(pid).is_none(),
-        "both records freed"
-    );
+    assert!(w.jobs.usage(cid).is_none(), "C's record is freed at once");
+    w.jobs.unlink_pending(usize::MAX); // (the collector's step: C leaves P's list, and C's hold on P goes)
+    assert!(w.jobs.usage(pid).is_none(), "P's record freed in turn");
     assert_eq!(w.jobs.heads().direct(gid), 0, "G's count is back");
     assert!(w.objs.is_alive(obj_of(&w, g)), "G keeps its handle");
 }

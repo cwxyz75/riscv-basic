@@ -266,6 +266,8 @@ pub(super) fn triggers(n: usize, creating: bool, status: Option<abi::status::Sta
         return false;
     };
     let mut wake = false;
+    // (KLIM1: dead jobs wait for the unlink: asked by one atomic load, as the others)
+    wake |= unlinks_pending();
     // (OSP6: the trigger counts the objects in flight, which any call that moves handles changes (a write, a call, a read, a close that destroys a
     // channel), so every call of the full path looks; a hot write past it comes here (`Full::Collect`). Under KSC6's live trigger, the negative
     // control, only the creating calls did)
@@ -305,6 +307,8 @@ pub fn busy() -> bool {
         .is_some_and(|sh| sh.sweep_active() || sh.pass_wanted() || sh.dying_owed() != (0, 0))
         // (a payer that has taken a body out runs its owner's cleanup with no lock held, and the body is counted ended from the taking out)
         || crate::thread::payers_active()
+        // (a dead job's slot waits for the collector's unlink: nothing is idle while one does, KLIM1)
+        || unlinks_pending()
         // (and the reaps the payers left: a pager whose channel's user end a cleanup closed is found by the memory worker's `PAGER_DEATHS`, which swaps its counter. Read after the payers: a
         // payer that is gone has marked its reaps already, and one that is not shows in the count above)
         || obj_shared().is_some_and(|sh| {
@@ -520,11 +524,47 @@ fn sync_pressure() -> bool {
     true
 }
 
-/// Does the collector thread have work: a pass or a sweep runs or is asked for, or the pressure level moved (atomics: the look of the prepare-first sleep).
+/// Does the collector thread have work: a pass or a sweep runs or is asked for, the pressure level moved, or dead jobs wait for the unlink (atomics: the look of
+/// the prepare-first sleep).
 fn ready() -> bool {
     obj_shared().is_some_and(|sh| sh.sweep_active() || sh.pass_wanted())
         || crate::ledger::PRESSURE.moved()
+        || unlinks_pending()
 }
+
+/// Do dead jobs wait for the unlink (KLIM1)? One atomic load of the ledger's unlink stack.
+pub(super) fn unlinks_pending() -> bool {
+    kmem::ledger_if_made().is_some_and(kcore::job::Jobs::unlinks_pending)
+}
+
+/// The jobs unlinked at a time by one step of the thread: a slice's budget (KW1), with a preemption point after it.
+const UNLINK_BUDGET: usize = SLICE_BUDGET;
+
+/// Take the dead jobs' slots out of their parents' child lists and give the slots back (KLIM1, OD407 (1): the collector's one consumer of the ledger's unlink
+/// stack), a slice at a time, with no lock held. Each slot takes its parent's `JOB` lock alone. Freeing a parent's record may push it on the stack for the next slice.
+fn unlink_jobs() {
+    let Some(jobs) = kmem::ledger_if_made() else {
+        return;
+    };
+    // (inside the ledger's gate, as every release of a job's last use: the frame ledger's audit reads between none of its steps (`kmem::audit_gate`); a few slots a
+    // gate, the gate holding interrupts off, with a preemption point between: KW1)
+    let mut left = UNLINK_BUDGET;
+    while left > 0 && jobs.unlinks_pending() {
+        let n = UNLINK_STEP.min(left);
+        let done = {
+            let mut lazy = kmem::lazy_jobs();
+            kcore::job::JobsAt::ledger(&mut lazy).unlink_pending(n)
+        };
+        if done == 0 {
+            break;
+        }
+        left = left.saturating_sub(done);
+        irq::window();
+    }
+}
+
+/// The slots one hold of the ledger's gate unlinks.
+const UNLINK_STEP: usize = 16;
 
 /// The thread: sleep until a pass runs or is asked for or the level moved, then do one unit, clean up what it destroyed and pass a preemption point.
 fn main(_: usize) {
@@ -545,7 +585,9 @@ fn main(_: usize) {
         );
         count(u, false);
         UNITS_UNCOUNTED.fetch_sub(1, Ordering::SeqCst);
-        if !synced || u == ksys::Unit::Idle && ready() {
+        // (KLIM1: the jobs that died since the last round leave their parents' lists, a slice of them, before the unit's own preemption point)
+        unlink_jobs();
+        if !synced || u == ksys::Unit::Idle && ready() && !unlinks_pending() {
             // (no memory for an answer: sleep a while, not a busy loop, and try again; the wait ends early at once for nothing: `ready` is not asked)
             let _ = thread::wait_prepared(
                 || false,
