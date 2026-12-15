@@ -1575,7 +1575,7 @@ impl CpuTimers {
             }
         }
         if hits.scan_all() {
-            // (a new cause: the walk of every subject begins again from the first)
+            // (a new cause: a walk is wanted again, and follows the one that is going on)
             let mut at = self.walk.load(Ordering::SeqCst);
             loop {
                 let next = if at & WALK_BUCKET_MASK >= CPU_BUCKETS as u64 {

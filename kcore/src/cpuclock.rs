@@ -40,8 +40,7 @@ pub enum Subject {
 }
 
 /// Whose alarm a hart's charge found passed (K19, P17): at most two subjects (the running thread and its process), and `all` when a third came or when the
-/// cause is not a charge (an alarm set past an already reached clock, a hart going offline): the timer interrupt then walks the CPU list's subjects from the
-/// start (KLIM2: at most `timer::SCAN_SUBJECTS` of them in one interrupt, so no interrupt's work grows with the timers), and `walk` says the walk an earlier
+/// cause is not a charge (an alarm set past an already reached clock, a hart going offline): the timer interrupt then walks the CPU list's subjects (KLIM2: at most `timer::SCAN_SUBJECTS` of them in one interrupt, so no interrupt's work grows with the timers), and `walk` says the walk an earlier
 /// interrupt began is to go on from where it stopped. No allocation: two words and two flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuHits {
@@ -81,7 +80,7 @@ impl CpuHits {
         self.all || self.walk || self.subs.iter().any(Option::is_some)
     }
 
-    /// Does the hit name no subject, so that every subject must be looked at (a new cause: the walk starts again from the first subject)?
+    /// Does the hit name no subject, so that every subject must be looked at (a new cause: a walk of every subject is wanted after the one going on)?
     pub fn scan_all(&self) -> bool {
         self.all
     }

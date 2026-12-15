@@ -266,7 +266,10 @@ pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
 #[inline(never)]
 fn cpu_subject_gone(objs: &mut kcore::ipc::Kobjs, subject: kcore::timer::Subject) {
     // (a subject can have as many timers as its job's memory pays for: a preemption point between the batches of 16, KW1)
-    ipc::cpu_subject_gone_with(objs, subject, &mut || crate::irq::window());
+    ipc::cpu_subject_gone_with(objs, subject, &mut || {
+        crate::irq::window();
+        true
+    });
 }
 
 /// The set of the live threads of a process that left the table, moved out from under its `PROC` (a frame of its own: KT13).
@@ -862,6 +865,13 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
     // of what it replaced: nobody else can take its entries. COW1's second clause)
     super::calls::cow_sync();
     let me = super::call::with_section(|s| leave_record(s, code, whole));
+    if me.is_some() {
+        // (the rest of this thread's CPU timers, past the first batch of `leave_record`, with a preemption point between batches: KW1)
+        let tid = thread::current();
+        super::call::with_section(|s| {
+            cpu_subject_gone(&mut s.objs(), kcore::timer::Subject::Thread(tid))
+        });
+    }
     match me {
         Some((pid, _, alive, first)) if alive > 0 => {
             // (the siblings first: this leave is now the only one that will wake them; the mark is set before the wakes, which go 16 at a time with a
@@ -936,7 +946,9 @@ fn account_leave(
     let cpu = thread::charge_and_cpu_ns(); // (this thread's last interval counts; it runs here)
     let objs = &mut s.objs();
     ipc::thread_cpu_final(objs, tobj, p.obj(), cpu);
-    cpu_subject_gone(objs, kcore::timer::Subject::Thread(tid)); // (OF2: see `teardown_take`)
+    // (OF2: see `teardown_take`; one batch only: this is inside the epoch pin of `leave_record`, where no switch point may come, and the rest are fired by
+    // the thread's exit once the pin is released)
+    ipc::cpu_subject_gone_with(objs, kcore::timer::Subject::Thread(tid), &mut || false);
     shared.clocks.thread_ended(p.clock);
     credit_thread(&mut kmem::lazy_jobs(), p.job);
     if whole {

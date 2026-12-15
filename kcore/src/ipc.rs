@@ -5975,15 +5975,16 @@ fn cpu_timer_raise_in(v: &mut View<'_, KObj>, p: crate::timer::Popped) {
 
 /// A thread or a process has ended (OF2): every timer set on its CPU clock fires once now and is disarmed, and is touched (`timer::TimerSet::subject_gone`).
 pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
-    cpu_subject_gone_with(reg, subject, &mut || {});
+    cpu_subject_gone_with(reg, subject, &mut || true);
 }
 
 /// [`cpu_subject_gone`] with `between` run after each full batch, where no timer's lock is held: a subject can have as many timers as its job's memory pays
-/// for, so the caller puts its preemption point there (KW1: the work of one step is one batch of 16).
+/// for, so the caller puts its preemption point there (KW1: the work of one step is one batch of 16). `between` says whether to go on: a caller that cannot
+/// reach a preemption point where it is stops after one batch and finishes later, where it can (the call is idempotent).
 pub fn cpu_subject_gone_with(
     reg: &mut Kobjs,
     subject: crate::timer::Subject,
-    between: &mut dyn FnMut(),
+    between: &mut dyn FnMut() -> bool,
 ) {
     loop {
         let mut out = [None; crate::timer::BATCH];
@@ -5998,7 +5999,9 @@ pub fn cpu_subject_gone_with(
         if n < crate::timer::BATCH {
             break;
         }
-        between();
+        if !between() {
+            break;
+        }
     }
 }
 
