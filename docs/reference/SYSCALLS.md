@@ -1251,7 +1251,7 @@ Tests: `process_map_*` in `init`, `prot_none_is_a_guard_page`.
 modulo 2 MiB (`vaddr` and `vmo_offset` have the same remainder), are mapped by **one level-1 leaf each** (a block of the VMO is 512 contiguous frames aligned
 to 2 MiB, so a slot's frames are one block); every other slot, and every slot of a mapping whose address and offset do not agree, is mapped by 4 KiB leaves
 over the same frames, and behaves as any mapping. The page tables are charged accordingly (`kcore::aspace::LargeGeo`): a leaf's slot needs the tables down to level 1
-and no level-0 table, so a 64 MiB mapping at a 2 MiB boundary is charged the level-1 table, not 32 level-0 tables more (`a_large_vmo_maps_with_no_level_zero_tables`).
+and no level-0 table, so a 16 MiB mapping at a 2 MiB boundary is charged the level-1 table, not eight level-0 tables more (`a_large_vmo_maps_with_no_level_zero_tables`).
 ANYWHERE places a mapping of a LARGE VMO at an address that agrees with its offset (the arena search looks for the gap a block longer and takes the first agreeing
 address in it), so that its whole blocks are leaves; any other VMO is placed as before. A touch of any page of a leaf's slot maps the whole leaf (one
 fault, and one entry in a shootdown: a single `sfence.vma` of any of its addresses drops a superpage, TLB2), and the frames' counts are one reference for the VMO

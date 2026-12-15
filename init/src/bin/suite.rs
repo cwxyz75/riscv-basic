@@ -17096,32 +17096,37 @@ fn job_large(parent: u64, large_pages: u64) -> Result<u64, Detail> {
     .a1 as u64)
 }
 
-/// T318 (OD235 (6), NT's large pages): a 64 MiB LARGE VMO is mapped by 2 MiB leaves, so the page tables its mapping is charged for are the level-1
+/// T318 (OD235 (6), NT's large pages): a 16 MiB LARGE VMO is mapped by 2 MiB leaves, so the page tables its mapping is charged for are the level-1
 /// tables only, where the same mapping of an ordinary VMO costs a level-0 table per 2 MiB more (read with the JOB topic's kernel bytes, the kernel bytes). Stores and
 /// loads through the leaves are the VMO's: the walk of a 2 MiB leaf works (QEMU, not a performance claim), a mapping from an offset that does not agree
 /// with the address reaches the same frames by 4 KiB leaves, and a read of the VMO by call sees what the mappings stored.
 fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
     const MIB2: u64 = 2 << 20;
-    const MIB64: u64 = 64 << 20;
+    // (16 MiB, eight blocks: the property is the same at any size, and the size is what a machine that has run a while may not have. A 64 MiB VMO needs 32
+    // whole 2 MiB blocks free and aligned of the 128 a 256 MiB machine has; the allocator has no way to keep blocks whole against the kernel's own order-0
+    // frames (slabs, stacks, tables), so after the suite's swap and fork tests a four-hart boot had 25 or 27 blocks left and the create was refused with NO_MEMORY,
+    // as SYSCALLS.md allows (the schedule perturbation boots, run 49468853952, seeds 1, 4, 7, 9, 12 and 20). Eight blocks were there in every boot of those; the level-0 tables a
+    // leaf saves are still eight, against the two level-1 tables the mapping is charged for)
+    const LARGE_BYTES: u64 = 16 << 20;
     let me = me()?;
     let root = root_job()?;
     // a process in a job of its own, so that its tables are the only kernel bytes the job has
-    let j = job_large(root, MIB64 / 4096)?;
+    let j = job_large(root, LARGE_BYTES / 4096)?;
     let p = ok(sys::process_create_in(j), "a process in the job")?.a1 as u64;
     let v = ok(
-        sys::vmo_create_bytes(MIB64, j, rt::abi::vmo_flags::LARGE),
-        "a 64 MiB LARGE VMO",
+        sys::vmo_create_bytes(LARGE_BYTES, j, rt::abi::vmo_flags::LARGE),
+        "a 16 MiB LARGE VMO",
     )?
     .a1 as u64;
     ensure_eq!(
         job_use(j, R::LargePages)?,
-        (MIB64 / 4096, MIB64 / 4096),
+        (LARGE_BYTES / 4096, LARGE_BYTES / 4096),
         "its pages are the job's large pages"
     );
-    ensure_eq!(job_use(j, R::Pages)?.0, MIB64 / 4096, "and its pages");
+    ensure_eq!(job_use(j, R::Pages)?.0, LARGE_BYTES / 4096, "and its pages");
     let kb0 = job_use(j, R::KernelBytes)?.0;
     let at = ok(
-        sys::process_map_anywhere(p, v, 0, MIB64, PF_R | PF_W),
+        sys::process_map_anywhere(p, v, 0, LARGE_BYTES, PF_R | PF_W),
         "map it into the job's process",
     )?
     .a1 as u64;
@@ -17133,11 +17138,11 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
         "the region's record and whole table frames"
     );
     let tables = (large_cost - record) / 4096;
-    // (a 64 MiB mapping at a 2 MiB boundary spans one gigabyte of address space, or two where it crosses a boundary: the level-1 tables, and the root's
+    // (a 16 MiB mapping at a 2 MiB boundary spans one gigabyte of address space, or two where it crosses a boundary: the level-1 tables, and the root's
     // own entry; no level-0 table under a leaf)
     ensure!(
         tables <= 2,
-        "a 64 MiB LARGE mapping is charged {tables} table frames: level-1 tables only"
+        "a 16 MiB LARGE mapping is charged {tables} table frames: level-1 tables only"
     );
     // the same mapping of an ordinary VMO needs a level-0 table for each 2 MiB (16 MiB of it here: eight)
     const PLAIN: u64 = 16 << 20;
@@ -17153,10 +17158,10 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
         "an ordinary mapping is charged a level-0 table per 2 MiB ({plain_cost} bytes)"
     );
     // the walk through the leaves, in this process: a store in every block and a load of each back
-    let base = map_anywhere(me, v, MIB64, PF_R | PF_W, "map it here")?;
-    let n = MIB64 / MIB2;
+    let base = map_anywhere(me, v, LARGE_BYTES, PF_R | PF_W, "map it here")?;
+    let n = LARGE_BYTES / MIB2;
     for i in 0..n {
-        // SAFETY: base..base + 64 MiB is mapped read-write in this process, and a LARGE VMO is committed whole.
+        // SAFETY: base..base + 16 MiB is mapped read-write in this process, and a LARGE VMO is committed whole.
         unsafe {
             core::ptr::write_volatile((base + i * MIB2 + 8 * i) as *mut u64, 0x5eed_0000 + i)
         };
