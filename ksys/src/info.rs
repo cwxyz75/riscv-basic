@@ -129,6 +129,17 @@ fn build<M: PhysMem, X: Machine>(
         current_thread(c.machine, &mut w);
         return Ok(w.len());
     }
+    // (KLIM9: the machine's figures, handle 0 only, no right: nothing here belongs to an object; atomics only, no lock)
+    if topic == info::MACHINE {
+        if h.0 != 0 {
+            return Err(Status::InvalidArgs);
+        }
+        w.push(c.machine.ram_pages());
+        w.push(c.machine.commit_limit());
+        w.push(c.machine.commit_room());
+        w.push(c.machine.harts_online());
+        return Ok(w.len());
+    }
     // (the topics that read the memory locks' state, the VMO store and the ledger, after the others)
     match checked(h, topic, c, &mut w)? {
         Target::Done => {}
@@ -370,6 +381,10 @@ fn job_words<X: Machine>(
     w.push(u64::from(jobs.is_nonpaged_own(id)));
     w.push(own_deny(jobs, id));
     w.push(jobs.effective_deny(id));
+    // (KLIM9: the limit in force and the room under it, never past the machine's commit, and the level)
+    w.push(jobs.pages_in_force(id).min(machine.commit_limit()));
+    w.push(jobs.pages_room(id).min(machine.commit_room()));
+    w.push(jobs.depth(id));
     Ok(())
 }
 

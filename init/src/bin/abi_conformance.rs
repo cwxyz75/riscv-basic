@@ -1291,6 +1291,37 @@ fn topics(lib: &Lib, r: &mut Report) {
             "handle 0 is no handle for any other topic",
         );
     }
+    // KLIM9: MACHINE is handle 0 only and needs no right; the JOB record ends with the limit in force, its room and the depth
+    let m = info(lib, 0, info::MACHINE, &mut buf);
+    let mi = abi::info::MachineInfo::from_bytes(&buf);
+    r.expect(
+        lib,
+        m.status == 0
+            && m.a1 == abi::info::MachineInfo::BYTES
+            && mi.ram_pages != 0
+            && mi.commit_limit != 0
+            && mi.commit_room <= mi.commit_limit
+            && mi.harts_online >= 1,
+        "handle 0 reads the machine for MACHINE",
+    );
+    for h in [vmo, process, event, thread, job[0] as usize] {
+        r.expect(
+            lib,
+            info(lib, h, info::MACHINE, &mut buf).status == Status::InvalidArgs.code(),
+            "MACHINE takes no handle but 0",
+        );
+    }
+    let jr = info(lib, job[0] as usize, info::JOB, &mut buf);
+    let ji = JobInfo::from_bytes(&buf);
+    r.expect(
+        lib,
+        jr.status == 0
+            && ji.depth >= 1
+            && ji.pages_in_force <= mi.commit_limit
+            && ji.pages_in_force <= ji.pages_limit
+            && ji.pages_room <= ji.pages_in_force,
+        "JOB reads the page limit in force, its room and the depth",
+    );
     for h in [vmo, process, event, thread, own_process, job[0] as usize] {
         lib.call("sys_handle_close", [h, 0, 0, 0, 0, 0]);
     }

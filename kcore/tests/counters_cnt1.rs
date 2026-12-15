@@ -243,11 +243,17 @@ fn a_family_vmo_slot_starts_at_most_at_its_last_generation_and_retires() {
 }
 
 /// T261 A1 (CNT1, OD219): a family tag's generation retires its slot at the end (`ff=vmotag`), and no tag of a family that has gone is
-/// valid again; the slots made before the first generation was moved keep counting from where they were.
+/// valid again; the slots made before the first generation was moved keep counting from where they were. At both ends of the split a boot can
+/// choose (KLIM3): 20 bits of slot and 12 of generation, 26 and 6.
 #[test]
 fn a_family_tag_slot_retires_at_the_end_of_its_generations() {
-    use kcore::vmofam::FamSlots;
-    let mut f = FamSlots::new();
+    retirement(kcore::vmofam::MIN_INDEX_BITS);
+    retirement(kcore::vmofam::MAX_INDEX_BITS);
+}
+
+fn retirement(bits: u32) {
+    use kcore::vmofam::{tag_gen_max, FamSlots};
+    let mut f = FamSlots::new(bits);
     f.set_first_generation(u32::MAX); // (clamped to the last generation)
     f.reserve().unwrap();
     let a = f.alloc();
@@ -261,8 +267,8 @@ fn a_family_tag_slot_retires_at_the_end_of_its_generations() {
     assert!(f.index_of(a).is_none(), "the old tag stays dead");
     assert_ne!(a, b);
     // a first generation a few short of the end: the slot cycles through them, each tag distinct, then retires
-    let mut f = FamSlots::new();
-    f.set_first_generation(4093);
+    let mut f = FamSlots::new(bits);
+    f.set_first_generation(tag_gen_max(bits) - 2);
     let mut tags = std::collections::BTreeSet::new();
     for _ in 0..3 {
         f.reserve().unwrap();

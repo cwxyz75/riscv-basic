@@ -102,10 +102,10 @@ impl CpuHits {
 /// call that takes one answers as for a process that is gone.
 pub type ClockTag = u32;
 
-/// The bits of a tag that are the slot (the rest is the generation: 12 bits); a tag is 32 bits to keep the scheduler's per-thread record small (KT13). 2^20 slots:
-/// the process backstop's most (`limits::Backstops`, T335 F). A slot is held while any scheduler record or the process carries its tag, so a generation wrapping
-/// after 4096 uses of one slot cannot meet a tag of an earlier use.
-const SLOT_BITS: u32 = 20;
+/// The bits of a tag that are the slot (the rest is the generation: 10 bits); a tag is 32 bits to keep the scheduler's per-thread record small (KT13). 2^22 slots:
+/// the process backstop's most (`limits::Backstops`, T335 F, KLIM3). A slot is held while any scheduler record or the process carries its tag, so a generation wrapping
+/// after 1024 uses of one slot cannot meet a tag of an earlier use.
+const SLOT_BITS: u32 = 22;
 /// The mask of a tag's slot.
 pub const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
 /// The generation's mask (the bits above the slot).
@@ -117,7 +117,7 @@ pub const MIN_STEP: u64 = 20_000;
 /// The most records a table holds: one for each slot a tag can name.
 pub const MAX_PROC_CLOCKS: usize = 1 << SLOT_BITS;
 /// The tag a process object carries once its clock was freed (the record is gone while the object lives on until its teardown ends): never issued, since no table
-/// has the slot it would name (`ClockTable::new` stops one short of 2^20 records), so it names nothing.
+/// has the slot it would name (`ClockTable::new` stops one short of 2^22 records), so it names nothing.
 pub const RELEASED: ClockTag = u32::MAX;
 /// The end of the free list.
 const NONE: u32 = u32::MAX;
@@ -190,7 +190,7 @@ impl Default for ClockTable {
 
 impl ClockTable {
     /// A table of `n` records (at most [`MAX_PROC_CLOCKS`]), all free, on the free list in order.
-    #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // INVARIANT: n is at most 2^20, so an index plus one fits 32 bits
+    #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // INVARIANT: n is at most 2^22, so an index plus one fits 32 bits
     pub fn new(n: usize) -> ClockTable {
         let n = n.min(MAX_PROC_CLOCKS - 1);
         let mut recs = crate::chunkvec::ChunkVec::with_capacity(n);
@@ -287,7 +287,7 @@ impl ClockTable {
 
     /// Hand out a free record, at zero with no alarm and no threads (`None` when every record is in use: that process has no CPU clock; the table is sized so
     /// that this is not so while the process backstop holds). The tag is never 0.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the generation is masked to 12 bits and the slot index is below 2^20 (see `MAX_PROC_CLOCKS`)
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the generation is masked to 10 bits and the slot index is below 2^22 (see `MAX_PROC_CLOCKS`)
     pub fn alloc(&self) -> Option<ClockTag> {
         // (the slot popped is this caller's alone until its record is shown LIVE: nobody reads a record that is not LIVE, so the fields are set before it is)
         let i = self.pop_free()?;

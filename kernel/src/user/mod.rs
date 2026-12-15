@@ -325,7 +325,13 @@ fn fresh_state() {
     // (OSP4) the registry's slots in the kernel's store (the registry's shared part holds them; its share kept for good below, `obj_shared`, keeps
     // them for good)
     // (OSP5: a cache of free slots for each hart the kernel was sized for)
-    let cells = alloc::sync::Arc::new(ObjCells::with_harts(crate::percpu::count()));
+    // (KLIM3: the store's top array is sized from the objects backstop, RAM / 4096, the same figure the registry's cap and the VMO families' tags come from)
+    let objects = kcore::limits::Backstops::for_ram(
+        kmem::stats().memory_frames.saturating_mul(4096),
+        crate::kstack::max_slots() as usize,
+    )
+    .objects;
+    let cells = alloc::sync::Arc::new(ObjCells::with_capacity(crate::percpu::count(), objects));
     // (TTB3: the user threads' parts are in their records in the thread table)
     let mut s = UserState::with_cells(cells, crate::aia::slots(), &thread::KERNEL_PARTS);
     // (OSP5 item 3: the process table sharded for the harts there are, `ksys::PROC_SHARDS_PER_HART` each, before any process is in it; one share of its

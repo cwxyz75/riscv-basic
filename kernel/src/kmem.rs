@@ -1599,11 +1599,11 @@ pub fn init() {
         mm.mem.zero_frame(pfn);
     }
     // (PL8) the DMA backstop is derived from RAM, like the others
-    let dma_cap = kcore::limits::Backstops::for_ram(
+    let backstops = kcore::limits::Backstops::for_ram(
         (memory_frames as u64).saturating_mul(PAGE_SIZE),
         kcore::kwindow::user_slots((memory_frames as u64).saturating_mul(PAGE_SIZE)) as usize,
-    )
-    .dma_total_pages;
+    );
+    let dma_cap = backstops.dma_total_pages;
     // (LGS2, OD341: the machine's state, one share kept for good for the paths that take no ledger lock, `machine`; the pressure input is
     // noted in the frame ledger's cell from here, as UNLIMITED until the limit is set at the end of boot)
     let machine = alloc::sync::Arc::new(kcore::machine::Machine::new(
@@ -1641,7 +1641,7 @@ pub fn init() {
     make_views(&PLAIN_MM, 0, &mm, false);
     *FRAMES.lock() = Some(mm);
     // the families' store and the kernel's own family (T305 B), once the ledger and the frames are there
-    crate::vmofam::init(zero, dma_cap);
+    crate::vmofam::init(zero, dma_cap, backstops.objects);
     let token = crate::arch::aspace_token(root);
     KERNEL_ASPACE.store(token, core::sync::atomic::Ordering::SeqCst);
     // SAFETY: the new table maps everything the kernel is executing from and

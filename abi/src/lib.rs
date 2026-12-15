@@ -657,8 +657,10 @@ pub mod info {
     pub const TIMER: u64 = 5;
     /// The display name of a process, thread, VMO, job, channel, port or timer (OF6): [`NameInfo`]. **For display only (NM1, [`crate::name`]).**
     pub const NAME: u64 = 6;
+    /// The machine (KLIM9, OD407 (9)): [`MachineInfo`]. Handle 0 is the only handle it takes, and it needs no right: these are machine-wide figures.
+    pub const MACHINE: u64 = 7;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 7;
+    pub const TOPICS: u64 = 8;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -858,6 +860,27 @@ pub mod info {
             deny_own,
             /// The effective one: its own OR every ancestor's.
             deny_effective,
+            /// The page limit in force (KLIM9): the smallest `pages_limit` along the job and its ancestors, at most the machine's commit limit
+            /// (`MachineInfo::commit_limit`). A job with no limit of its own reads its ancestors' or the machine's.
+            pages_in_force,
+            /// The pages the job may still commit: the smallest `limit - usage` along the chain, at most the machine's `commit_room`.
+            pages_room,
+            /// The job's level in the tree: the root is 1.
+            depth,
+        }
+    }
+
+    record! {
+        /// MACHINE (KLIM9, OD407 (9); handle 0 only, no right needed): the machine's size, read with no lock. A page is 4096 bytes.
+        MachineInfo {
+            /// The RAM pages the kernel manages: the figure the backstops are derived from.
+            ram_pages,
+            /// The commit limit in pages: RAM less the kernel's reserve, plus the slots of the live swap areas.
+            commit_limit,
+            /// The pages of the commit limit not yet promised.
+            commit_room,
+            /// The harts online (the JOB topic's `processors`).
+            harts_online,
         }
     }
 
@@ -1140,8 +1163,8 @@ pub mod limits {
     pub const MAX_QUEUED_MSGS: usize = 128;
     /// Bytes a channel endpoint may have queued (so 128 large messages cannot pile up).
     pub const MAX_QUEUED_BYTES: usize = 256 * 1024;
-    /// Kernel objects in existence at once; creating more is NO_MEMORY. A stand-in for
-    /// per-job quotas (OS-ARCHITECTURE Q9).
+    /// Kernel objects in existence at once; creating more is NO_MEMORY. The floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`,
+    /// KERNEL-V1-SPEC 2.5); a job's quota is what a program meets first.
     pub const MAX_OBJECTS: usize = 16384;
     /// Largest device tree the kernel reads at boot and keeps for `resource_dtb` to share (T342, OD279: a `MAX_HARTS`-hart tree is about 3 MB, and a
     /// host test holds the bound over it). `kcore::fdt::MAX_BOOT_DTB_BYTES` is this number.
@@ -1151,13 +1174,13 @@ pub mod limits {
     pub const MAX_DMA_TOTAL_PAGES: u64 = 1024;
     /// Most pages one `vmo_commit` call may commit (the kernel zeroes them inside the one call).
     pub const MAX_COMMIT_PAGES: u64 = 1024;
-    /// Live processes at once on a machine with little memory: the floor of the process backstop, which is RAM / 1 MiB, at most 2^20 (`kcore::limits::Backstops`).
+    /// Live processes at once on a machine with little memory: the floor of the process backstop, which is RAM / 1 MiB, at most 2^22 (`kcore::limits::Backstops`).
     pub const MAX_PROCESSES: usize = 64;
-    /// Live user threads in the whole system (each costs a 32 KiB kernel stack from the
-    /// kernel heap (an 8 MiB boot heap that grows from the frame database); a stand-in for per-job quotas, OS-ARCHITECTURE Q9).
+    /// Live user threads in the whole system (each costs a 32 KiB kernel stack). The floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`,
+    /// KERNEL-V1-SPEC 2.5); a job's quota is what a program meets first.
     pub const MAX_USER_THREADS: usize = 4096;
-    /// Bytes buffered in all channels and sockets together (another stand-in for per-job
-    /// quotas, Q9): a write that would exceed it fails with NO_MEMORY.
+    /// Bytes buffered in all channels and sockets together: the floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`, KERNEL-V1-SPEC 2.5; a
+    /// job's quota is what a program meets first); a write that would exceed it fails with NO_MEMORY.
     pub const MAX_IPC_BYTES: usize = 2 * 1024 * 1024;
     /// Bytes buffered per socket endpoint.
     pub const SOCKET_BUFFER: usize = 65536;
@@ -1171,8 +1194,9 @@ pub mod limits {
     /// source and of the plan in one section, so a larger table is TOO_BIG, before any effect (a `fork` of a program whose table has grown past it is
     /// refused, as Linux's `fork` is when the descriptor table cannot be copied).
     pub const CLONE_HANDLE_SLOTS: usize = 65536;
-    /// Mapped regions in one address space: the hard backstop; a job's regions limit (`job_create`, `job_set_limits`) lowers it for its processes (PL8).
-    pub const MAX_REGIONS: usize = 16384;
+    /// Mapped regions in one address space: the hard backstop, Linux's `vm.max_map_count` (65,530; KLIM3, OD407 (3)); a job's regions limit (`job_create`,
+    /// `job_set_limits`) lowers it for its processes (PL8). The records are charged to the job as kernel bytes, so the job's kernel bytes refuse first.
+    pub const MAX_REGIONS: usize = 65_530;
 }
 
 /// Display names (OF6; KERNEL-V1-SPEC, the amendment of 2026-12-03, item 4; INVARIANTS NM1, SYSCALLS.md `object_set_name`).

@@ -377,6 +377,8 @@ pub mod sys {
         IoVectors,
         /// NONPAGED (the job's or an ancestor's), and the job's own flag.
         Nonpaged,
+        /// The page limit in force along the job's chain (at most the machine's commit limit) and the room under it (KLIM9).
+        PagesInForce,
     }
 
     impl Reading {
@@ -399,6 +401,7 @@ pub mod sys {
                 Reading::IoPages => (r.io_pages_used, r.io_pages_limit),
                 Reading::IoVectors => (r.io_vectors_used, r.io_vectors_limit),
                 Reading::Nonpaged => (r.nonpaged, r.nonpaged_own),
+                Reading::PagesInForce => (r.pages_in_force, r.pages_room),
             }
         }
     }
@@ -716,6 +719,10 @@ pub mod sys {
     /// HANDLE_BASIC: the object's koid, its peer's, its kind and the handle's rights (no right needed).
     pub fn handle_basic(h: u64) -> Result<abi::info::HandleBasic, Ret> {
         record(h, abi::info::HANDLE_BASIC).map(|b| abi::info::HandleBasic::from_bytes(&b))
+    }
+    /// The MACHINE topic (KLIM9; handle 0, no right): the RAM pages, the commit limit and its room, and the harts online.
+    pub fn machine() -> Result<abi::info::MachineInfo, Ret> {
+        record(0, abi::info::MACHINE).map(|b| abi::info::MachineInfo::from_bytes(&b))
     }
     /// The VMO topic (INSPECT).
     pub fn vmo_record(h: u64) -> Result<abi::info::VmoInfo, Ret> {

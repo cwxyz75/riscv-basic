@@ -26213,7 +26213,9 @@ fn mappings_per_process_are_bounded() -> Outcome {
     let base = FIXED_WINDOW; // (free in a fresh child, T272)
     let mut n = 0u64;
     let mut refused = None;
-    while n < 20_000 {
+    // (KLIM3: the backstop is Linux's 65,530; the loop runs a little past it)
+    let most = rt::abi::limits::MAX_REGIONS as u64;
+    while n < most + 1000 {
         let r = sys::process_map(p, v, base + n * 8192, 0, 4096, PF_R);
         if r.status != 0 {
             refused = st(r);
@@ -26226,7 +26228,10 @@ fn mappings_per_process_are_bounded() -> Outcome {
         Some(S::NoMemory),
         "a limit on regions (reached at {n})"
     );
-    ensure!(n >= 512, "the limit is not absurdly low ({n})");
+    ensure!(
+        n <= most && n + 16 >= most,
+        "the limit is the backstop of {most} regions less the few the process holds ({n})"
+    );
     ok(sys::process_unmap(p, base), "unmap one")?;
     ensure_eq!(
         st(sys::process_map(p, v, base, 0, 4096, PF_R)),
@@ -50160,6 +50165,87 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
     Ok(())
 }
 
+/// KLIM9: the MACHINE topic reads the RAM the kernel manages (the figure `debug_stat` 102 gives and the backstops derive from), the commit limit and its
+/// room, and the harts online (the JOB topic's `processors`).
+fn the_machine_topic_reads_ram_and_the_commit() -> Outcome {
+    let m = ok_machine()?;
+    ensure!(m.ram_pages > 0, "ram_pages is {}", m.ram_pages);
+    ensure_eq!(
+        m.ram_pages,
+        sys::debug_stat(102),
+        "the pages the boot gave the kernel (<= -m)"
+    );
+    ensure_eq!(
+        m.ram_pages / 16,
+        sys::debug_stat(124),
+        "the DMA backstop is RAM / 16"
+    );
+    ensure!(
+        m.commit_limit > 0 && m.commit_limit <= m.ram_pages,
+        "the commit limit {} against RAM {} (a boot with no swap)",
+        m.commit_limit,
+        m.ram_pages
+    );
+    ensure!(
+        m.commit_room <= m.commit_limit,
+        "room {} within the limit",
+        m.commit_room
+    );
+    let root = root_job()?;
+    ensure_eq!(
+        m.harts_online,
+        job_use(root, R::Processors)?.0,
+        "harts online, as the JOB topic's processors"
+    );
+    // handle 0 only: a real handle is INVALID_ARGS
+    let r = sys::object_get_info(root, rt::abi::info::MACHINE, &mut [0u8; 64]);
+    ensure_eq!(st(r), Some(S::InvalidArgs), "MACHINE with a job handle");
+    Ok(())
+}
+
+/// KLIM9: a job with no limit anywhere above it reads the machine's commit limit as its page limit in force, and its room falls and comes back with
+/// what it commits.
+fn a_job_without_a_page_limit_reads_the_machines_commit() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let m = ok_machine()?;
+    let (force, room0) = job_use(j, R::PagesInForce)?;
+    ensure_eq!(
+        force,
+        m.commit_limit,
+        "the limit in force of a job with no limit"
+    );
+    ensure!(room0 <= m.commit_limit, "room {room0}");
+    let reserve = rt::abi::vmo_flags::RESERVE;
+    let v = ok(sys::vmo_create_flags(256, j, reserve), "a VMO of 256 pages")?.a1 as u64;
+    ok(sys::vmo_commit(v, 0, 1 << 20), "commit 1 MiB")?;
+    let (_, room1) = job_use(j, R::PagesInForce)?;
+    ensure!(
+        room1 + 192 <= room0,
+        "the room fell by about 256 pages (at least 192: other credits may land meanwhile): {room0} then {room1}"
+    );
+    sys::handle_close(v);
+    job_settled(j, R::Pages, 0)?;
+    let (_, room2) = job_use(j, R::PagesInForce)?;
+    ensure!(
+        room2 >= room1 + 192,
+        "the room came back with the VMO: {room1} then {room2}"
+    );
+    sys::handle_close(j);
+    Ok(())
+}
+
+fn ok_machine() -> Result<rt::abi::info::MachineInfo, Detail> {
+    sys::machine().map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut d,
+            format_args!("the MACHINE topic: status {}", e.status),
+        );
+        d
+    })
+}
+
 /// MM2, IOMMU12 (IOMMU-SPEC 4.7): DMA VMOs (`vmo_create_dma_in`, not promised contiguous and with no per-object limit) are made and
 /// closed many times, at sizes above the old call's 64 pages, several live at once up to the system's DMA backstop (`debug_stat` 124:
 /// then NO_MEMORY), and odd sizes. Each is zeroed; every page comes back (what was taken can be taken again, as one object, after the
@@ -55910,6 +55996,14 @@ pub fn app_main() -> i32 {
         ),
         ("jobs_do_not_leak", jobs_do_not_leak),
         ("the_page_index_is_charged_to_the_job", the_page_index_is_charged_to_the_job),
+        (
+            "the_machine_topic_reads_ram_and_the_commit",
+            the_machine_topic_reads_ram_and_the_commit,
+        ),
+        (
+            "a_job_without_a_page_limit_reads_the_machines_commit",
+            a_job_without_a_page_limit_reads_the_machines_commit,
+        ),
         (
             "dma_runs_are_allocated_and_freed_repeatedly",
             dma_runs_are_allocated_and_freed_repeatedly,

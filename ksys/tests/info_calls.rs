@@ -18,6 +18,11 @@ use ksys::{proc_call, Machine, PCtx, Process, Reply, SchedReading};
 mod common;
 use common::FakeMem;
 
+/// The test machine's figures (KLIM9): RAM, the commit limit and the room under it, in pages.
+const MACHINE_RAM: u64 = 1 << 20;
+const MACHINE_COMMIT: u64 = 1 << 19;
+const MACHINE_ROOM: u64 = 1 << 18;
+
 /// The calling thread's id in these tests.
 const ME: Tid = 77;
 
@@ -79,6 +84,15 @@ impl Machine for Sched {
     }
     fn harts_online(&self) -> u64 {
         3
+    }
+    fn ram_pages(&self) -> u64 {
+        MACHINE_RAM
+    }
+    fn commit_limit(&self) -> u64 {
+        MACHINE_COMMIT
+    }
+    fn commit_room(&self) -> u64 {
+        MACHINE_ROOM
     }
     fn job_cpu_ns(&self, job: JobId) -> u64 {
         u64::from(job.index()) * 1_000_000 + 1
@@ -823,6 +837,91 @@ fn the_job_topic_is_every_reading_of_the_job_in_one_record() {
     let root = w.job_handle(JobId::ROOT);
     let r = JobInfo::from_bytes(&w.record(root, info::JOB));
     assert_eq!(r.regions_limit, abi::limits::MAX_REGIONS as u64);
+}
+
+/// KLIM9: the page limit in force, the room under it and the depth follow the chain of ancestors, and no limit anywhere reads the machine's.
+#[test]
+fn the_job_topic_reads_the_page_limit_in_force_the_room_and_the_depth() {
+    let mut w = world();
+    let mut limits = Limits::UNLIMITED;
+    limits.pages = 1000;
+    let a = w.jobs.create(JobId::ROOT, limits).unwrap();
+    let b = w.jobs.create(a, Limits::UNLIMITED).unwrap();
+    w.jobs.charge(b, Resource::Pages, 12).unwrap();
+    let read = |w: &mut W, id: JobId| {
+        let h = w.job_handle(id);
+        JobInfo::from_bytes(&w.record(h, info::JOB))
+    };
+    let r = read(&mut w, b);
+    assert_eq!(r.pages_limit, u64::MAX, "B has no limit of its own");
+    assert_eq!(r.pages_in_force, 1000, "A's");
+    assert_eq!(r.pages_room, 1000 - w.jobs.usage(a).unwrap().pages);
+    assert_eq!(r.pages_room, 988);
+    let r = read(&mut w, a);
+    assert_eq!((r.pages_in_force, r.pages_room), (1000, 988));
+    // no limit on the chain: the machine's commit limit and room
+    let r = read(&mut w, JobId::ROOT);
+    assert_eq!(
+        (r.pages_in_force, r.pages_room),
+        (MACHINE_COMMIT, MACHINE_ROOM)
+    );
+    // a limit above the machine's is the machine's
+    let mut big = Limits::UNLIMITED;
+    big.pages = MACHINE_COMMIT * 2;
+    let c = w.jobs.create(JobId::ROOT, big).unwrap();
+    let r = read(&mut w, c);
+    assert_eq!(
+        (r.pages_in_force, r.pages_room),
+        (MACHINE_COMMIT, MACHINE_ROOM)
+    );
+    // the depth: the root is 1
+    let depths: Vec<u64> = [JobId::ROOT, a, b]
+        .into_iter()
+        .map(|id| read(&mut w, id).depth)
+        .collect();
+    assert_eq!(depths, [1, 2, 3]);
+    // a limit set lower down and used up: the room is the smallest along the chain
+    let mut tight = Limits::UNLIMITED;
+    tight.pages = 5;
+    let d = w.jobs.create(b, tight).unwrap();
+    w.jobs.charge(d, Resource::Pages, 5).unwrap();
+    let r = read(&mut w, d);
+    assert_eq!((r.pages_in_force, r.pages_room, r.depth), (5, 0, 4));
+}
+
+/// KLIM9: the MACHINE topic is handle 0 only, needs no right, and reads the machine's four figures.
+#[test]
+fn the_machine_topic_is_handle_zero_and_the_machines_four_figures() {
+    let mut w = world();
+    let r = abi::info::MachineInfo::from_bytes(&w.record(0, info::MACHINE));
+    assert_eq!(
+        r,
+        abi::info::MachineInfo {
+            ram_pages: MACHINE_RAM,
+            commit_limit: MACHINE_COMMIT,
+            commit_room: MACHINE_ROOM,
+            harts_online: 3,
+        }
+    );
+    assert_eq!(
+        w.record(0, info::MACHINE).len(),
+        abi::info::MachineInfo::BYTES
+    );
+    // any other handle is INVALID_ARGS, whatever it names (or does not)
+    let o = objects(&mut w);
+    for h in [o.vmo, o.process, o.thread, o.job, o.channel, o.event, 0x999] {
+        assert_eq!(
+            w.info(h, info::MACHINE, 4096).unwrap_err(),
+            Status::InvalidArgs,
+            "handle {h}"
+        );
+    }
+    // a handle with no right at all still reads topics of the others as before (the MACHINE check is on the handle, not its rights)
+    let bare = w.narrowed(o.job, Rights::NONE);
+    assert_eq!(
+        w.info(bare, info::MACHINE, 4096).unwrap_err(),
+        Status::InvalidArgs
+    );
 }
 
 /// J1: reading charges nothing, and a reading settles the credits owed first (the objects closed before it are not counted).
