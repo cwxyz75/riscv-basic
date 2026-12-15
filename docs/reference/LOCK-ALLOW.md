@@ -137,12 +137,17 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   `other_kernel_thread` (the auditor thread of `the_frame_ledger_is_exact_while_the_boot_loader_builds_a_program`, added after the last of those runs, reads
   the books under all of them), `UART` on `other_kernel_thread` (the pause report, when a host stall covers a probe's window: run 48346991268) and the creating
   calls' `SLOTGROW`, `SLOTLIST` and `COLLECTOR` rows (by design, OD328).
+- **`COLLECTOR` on `DEBUG_STAT`** (overnight run 49468853952, job `allocation failure`: 109 takes, one for each run of the sweep's scenarios up to
+  where it stopped): `debug_stat` 205 runs a whole reachability sweep (`collector::sweep_whole`, built with `fault-alloc` alone), which takes the
+  collector's lock. The take is older than the list: only the fault-alloc kernel has it, and no run with the census had booted that kernel (`make os-allocfail`
+  is an overnight target). `debug_stat` is administrative (exception 4, OD330 (2)). No code takes the lock anywhere new and the Sites row is unchanged.
 
 ## Allowed takes
 
 | Class | Path | Allowed by |
 |---|---|---|
 | COLLECTOR | `CHANNEL_CREATE` | exception 2 |
+| COLLECTOR | `DEBUG_STAT` | exception 4 |
 | COLLECTOR | `EVENT_CREATE` | exception 2 |
 | COLLECTOR | `INTERRUPT_CREATE` | exception 2 |
 | COLLECTOR | `PORT_CREATE` | exception 2 |
