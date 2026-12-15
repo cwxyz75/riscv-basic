@@ -100,6 +100,19 @@ def check_ci_qemu(wf, text, rules):
     return out
 
 
+def check_suite_sources(wf, text):
+    """A soak or overnight job that boots (it installs CI's QEMU and runs `make`) fetches the Open POSIX Test Suite first: without the sources the boot
+    image has a stub and the suite's `open_posix_fork_cases_match_the_host` fails (overnight run 49468853952, the allocation-failure job)."""
+    out = []
+    for job in re.split(r"^  (?=[a-z][\w-]*:\s*$)", text.split("\njobs:\n", 1)[-1], flags=re.M):
+        name = job.split(":", 1)[0].strip()
+        boots_here = "uses: ./.github/actions/install-qemu" in job and re.search(r"^\s*(?:- )?(?:run: )?(?:[A-Z_]+=\S+ )*make [a-z$]", job, re.M)
+        fetches = "uses: ./.github/actions/fetch-posixtest" in job or re.search(r'FETCH_ONLY="[^"]*\bposixtest\b[^"]*" make fetch-third-party', job)
+        if boots_here and not fetches:
+            out.append(f"{wf}: job {name} boots but does not fetch the Open POSIX Test Suite (the fetch-posixtest action)")
+    return out
+
+
 # T283 (STAB0): the soak and overnight workflows take dispatch inputs that run one target as a piece of at most two hours. The only
 # trigger is a manual dispatch; the inputs are these, strings that default to empty; the `piece` job runs only when `target` is set,
 # within PIECE_BUDGET_MINUTES, and only `make <tier>-piece`, which refuses a target outside the tier; every other job (but the tool-build
@@ -337,6 +350,15 @@ jobs:
     for wf in ("soak.yml", "overnight.yml"):
         found = check_dispatch(wf, read(f".github/workflows/{wf}"))
         assert found == [], found
+        assert check_suite_sources(wf, read(f".github/workflows/{wf}")) == [], check_suite_sources(wf, read(f".github/workflows/{wf}"))
+    # a booting job without the suite's sources is refused: each job of overnight.yml with its fetch step taken out
+    nightly = read(".github/workflows/overnight.yml")
+    action = "uses: ./.github/actions/fetch-posixtest\n"
+    assert nightly.count(action) == 2, "overnight.yml: the chaos and allocation-failure jobs use the fetch-posixtest action"
+    for k, job in enumerate(("chaos", "allocfail")):
+        at = [m.start() for m in re.finditer(re.escape(action), nightly)][k]
+        found = check_suite_sources("overnight.yml", nightly[:at] + "run: true\n" + nightly[at + len(action):])
+        assert len(found) == 1 and f"job {job} " in found[0], f"not refused: {job} without the sources: {found}"
     makefile = read("Makefile")
     assert check_pieces(makefile, make_rules(makefile)) == [], check_pieces(makefile, make_rules(makefile))
     planted = makefile.replace("SOAK_PIECES := $(SOAK_TARGETS)", "SOAK_PIECES := os-ktest-4 $(SOAK_TARGETS)")
@@ -457,6 +479,7 @@ def check_tiers():
             if re.search(r"^\s*schedule\s*:", text, re.M) or re.search(r"^\s*pull_request(_target)?\s*:", text, re.M) or re.search(r"^\s*push\s*:", text, re.M):
                 out.append(f"{name}: a schedule, push or pull_request trigger is forbidden; the owner starts it by hand (OD142)")
             out += check_dispatch(name, text)
+            out += check_suite_sources(name, text)
         out += check_pieces(makefile, rules)
     if not os.path.exists(os.path.join(ROOT, "docs", "reference", "TESTING.md")):
         out.append("docs/reference/TESTING.md is missing")

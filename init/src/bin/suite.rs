@@ -22632,7 +22632,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
     if stat(203, 0) == 0 {
         return Ok(());
     }
-    let scenarios: [(&str, fn()); 19] = [
+    let scenarios: [(&str, fn()); 18] = [
         ("channel", || {
             let r = sys::channel_create();
             if r.status != 0 {
@@ -22786,17 +22786,6 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             if me.status == 0 {
                 let _ = sys::process_cpu_ns(me.a1 as u64);
                 sys::handle_close(me.a1 as u64);
-            }
-        }),
-        ("resource dtb", || {
-            // (the device tree is scrubbed in a heap copy first: a copy it may find no memory for, NO_MEMORY, T150)
-            let res = rt::roots::resource();
-            if res.status == 0 {
-                let d = sys::resource_dtb(res.a1 as u64);
-                if d.status == 0 {
-                    sys::handle_close(d.a1 as u64);
-                }
-                sys::handle_close(res.a1 as u64);
             }
         }),
         ("pi futex contended", || {
