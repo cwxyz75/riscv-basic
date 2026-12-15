@@ -26,6 +26,10 @@ class in the job table's code, and leaves the whole-codebase review for the owne
    lock across steps) and say why a scan is the only way. **Keep the collector's sweep as it is** (a full graph walk; the
    owner has accepted it): it is sliced and runs in the background.
 4. For the audits and tests, the whole-table form stays and says so in its name.
+5. **The JOB topic's `cpu_ns` pass** (`ksys/src/info.rs`) is known to be one pass over every published slot in a single call, with no
+   preemption point (KLIM1's follow-up, PR #1123, left it and said so in SYSCALLS.md). It is in scope: the fix is a per-job subtree
+   CPU total kept as the jobs charge (read in O(1)), or an answer the caller asks for in slices. Decide by CONCURRENCY.md.
+6. The concurrency model KLIM1 left open: a loom or shuttle case for concurrent pushes against the budgeted `unlink_pending`.
 
 **Acceptance check (written first).** A host test that fails when a call-path walk grows with the job count: the kernel's walk
 counters (a debug counter of slots visited per call) over 10,000 jobs against 10 jobs, for each call in the inventory, with a bound
