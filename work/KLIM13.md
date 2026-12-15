@@ -1,26 +1,44 @@
 ---
 id: KLIM13
-kind: decision
-title: "KLIM1's `consuming` flag (a try-only busy bit that keeps the inline unlink and the collector from running together) is a lock by CONCURRENCY rule 5: name it, or replace it"
+kind: slice
+title: "The unlink stack's consumers take private batches (swap-all, process 16, push the rest back as one chain): no `consuming` flag"
 area: kernel
 horizon: long
+complexity: H
+change_risk: H
 epic: kernel-limits
 blocked_by: []
 refs: [KLIM0, KLIM1, CONCURRENCY]
 ---
 
-**The question for the owner.** KLIM1's follow-up (PR #1123, merged into `epic/kernel-limits`) added `Jobs::consuming`, a flag taken by a
-try-only compare-and-swap so that `unlink_inline` (a creator's bounded inline unlink after a refusal, 16 slots) and the collector's
-`unlink_pending` never consume the unlink stack together (the `held` list has one consumer). A loser skips and does not wait. The
-engineer reported it as a policy point: CONCURRENCY rule 5 says "a hand-rolled spin flag or busy bit is a lock", and "Add no lock the
-design does not name."
+**Owner decision (2026-12-15): option A.** KLIM1's follow-up (PR #1123) added `Jobs::consuming`, a try-only busy bit that keeps a creator's
+inline unlink (`unlink_inline`, 16 slots) and the collector's `unlink_pending` from consuming the unlink stack together. CONCURRENCY rule 5:
+a hand-rolled busy bit is a lock. Remove it without adding a lock.
 
-**Options.**
-1. Name it: a lock class with its place in the lock order, what it protects (the unlink stack's consumer side and the `held` list) and
-   the paths that take it, entered in CONCURRENCY.md's tables and `LOCK-ALLOW.md`, taken by try-lock only.
-2. Remove it: give each consumer its own list (the creator pops from the stack into its own bounded local batch and no `held` is shared),
-   or make the creator's inline step the only consumer and the collector a producer-side kick only.
-3. Remove the inline unlink: restore KLIM1's single consumer and make the transient QUOTA go another way (the creator is charged the dead
-   child's use at once, so the parent's credit does not lag).
+**The design.** Producers push dead slots on the lock-free stack, as today (`free_record`). A consumer **detaches the whole stack with one
+atomic swap to empty** (Linux's `llist_del_all`: no ABA, since no node is popped singly), then owns that chain privately. It unlinks up to
+its budget (16), taking each slot's parent lock in turn, and pushes the **remainder back as one pre-linked chain** (a single
+compare-and-swap loop on the head, the chain's tail pointed at the current head). Two consumers therefore never hold the same slot, so
+the collector and a creator may run at once. The `held` list (the shared leftover) and `consuming` both go. `unlinks_pending()` stays
+a read of the head.
 
-The manager's lean is 3 or 2, so that no new lock is made, but the owner decides. Whichever is chosen is a ticket in `kernel-limits`.
+Points the engineer settles and states in the PR:
+- Order: slots come back in any order; nothing relies on order (say how you checked).
+- A consumer that is preempted or dies holding a private chain: the chain is owned by one thread that runs to the push-back; no step
+  waits. State the bound on the time a slot is out of the stack (the budget, 16) and what `unlinks_pending()` reports meanwhile.
+  `unlinks_pending()` must not read false while a consumer holds an unprocessed remainder that has not been pushed back; the
+  creator's retry (KLIM1: a refusal runs `unlink_inline` and retries once) must still see the slots that matter. If it cannot, say how
+  the refusal is reconciled (the consumer pushes the remainder back **before** it unlinks the first slot's parent, or processes in
+  windows of 16 and pushes back the rest at once, so the out-of-stack interval is one slot's unlink).
+- The transient QUOTA of SYSCALLS.md (KLIM1: "a creator that finds the collector mid-unlink still sees the refusal") should shrink to
+  the one slot's unlink; update the text to what is true.
+- Read `docs/reference/CONCURRENCY.md` first; no lock, flag or busy bit is added. Update INVARIANTS (J12/J13), TEST-TOOLS.md and the
+  audit rows.
+
+**Acceptance check (written first).** Host, `kcore/tests/`: two consumers racing over a stack of 1,000 dead slots under loom or
+shuttle: every slot is unlinked exactly once, none retained, none lost, and the remainder push-back keeps the stack consistent; a
+control `fault-unlink-shared-consume` (two consumers given the same chain, or the swap replaced by a read) fails on the exactly-once
+invariant. The existing KLIM1 tests (`a_create_right_after_a_nested_close_is_not_refused_for_the_unlinks_lag`, slot reuse only after
+unlink) pass unchanged or are tightened.
+
+**Review and gates.** Fable (concurrency). Lock census: yes (one `make os-ktest-4` with `OS_CENSUS_OUT` on the final code).
