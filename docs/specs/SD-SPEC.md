@@ -106,3 +106,16 @@ Every request of the protocols this document defines follows one rule. A client 
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering Q-OBJ with D1 (a), D2 (a), D3 (a) and "Approve all six"); an agent may not amend a spec without it.**
 
 The "deliberately undecided (with Q-OS10)" question of this document's introduction is answered (OD264): capability revocation is by proxy, and passing a service connection on is an ordinary handle transfer; a program that must keep the power to cut a connection off passes a proxy connection, not the service's own. The registry needs no revocation mechanism of its own.
+
+## Amendment 2026-12-15: service names are up to 255 bytes and the directory has no count (OD409) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 2 (line ~24), "1 to 64 printable ASCII bytes, no `/` and no space (`valid_name`). The directory holds at most 256".**
+   - A name is 1 to 255 printable ASCII bytes, no `/` and no space.
+   - The directory keeps any number of names. Each published name is charged to the publishing connection's account as held bytes (its
+     length plus 64) for as long as it is published. A republish of a stale name moves the charge to the new publisher.
+2. **Section 2 (line ~38), views.** A view is charged to the connection that asked for it, as held bytes: the length of its names plus 64 a
+   name, for as long as the view's connection lives.
+3. **Section 2 (line ~43), "the accounts mechanism of slice R bounds a hostile publisher (names, connections) and a hostile client".** The
+   accounts bound a hostile publisher by the bytes its names and views cost, and a hostile client by its account; neither is a count.

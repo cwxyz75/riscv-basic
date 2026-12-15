@@ -1821,3 +1821,21 @@ Rows that change:
 - **`THREAD`** may be taken at the entry of a timer or device interrupt **from user mode** (the FP and vector slow save of the interrupted thread's own record). The interrupted code is user code and holds no lock. It is taken nowhere else in interrupt context.
 - **A family's `VMO` may be taken under a pager's or a swap area's `OBJ`** (a pager's supply and its waits). The sentence of 3.3 "`OBJ` and `VMO` never nest" holds for every other object.
 - **`AIA` also orders a hart's going offline** against route changes, on `hart_set_online`, an administrative call (exception 4).
+
+## Amendment 2026-12-15: the job tree's depth is enforced, the tree has no count, thread stacks have no maximum (OD406, OD407) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 3.11 (line ~473), "which this document caps at 16 (`job_create` beyond it is NO_MEMORY; today the depth is unbounded and the tree at most 256 jobs)"**: the job tree is at most 16 deep, and a `job_create` whose new job would be the 17th level is NO_MEMORY. The tree has no count of its own. Its jobs are kernel objects, bounded by the live-objects backstop (KERNEL-V1-SPEC 2.5). Each job's structure is under its own lock (OD342), not one `JOBS` lock.
+2. **Section 5.3 (line ~933), "an anonymous VMO of `stack_bytes` (default 256 KiB, at most 64 MiB)"**: the default stays 256 KiB. There is no maximum beyond the stack arena's size, and the job's quota pays for the stack. A stack or guard larger than the arena is NO_MEMORY, as a request that finds no gap is.
+3. **`thread_spawn`'s argument record, offset 24 (line ~1283), "(0: 256 KiB; rounded up to a page; at most 64 MiB)"**: (0: 256 KiB; rounded up to a page; at most the stack arena's size).
+
+## Amendment 2026-12-15: a program's job has no thread limit of its own (OD409) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Q5 (line ~1383), "the launcher default is 128 threads per program", and task 9's row (line ~1124), "launcher default 128 threads
+   (Q5)".** A program's job has no thread limit of its own. The limits of the jobs above it apply: a session's quota, and the system
+   backstop as section 5.3 states it (16 live threads per MiB of RAM).
+2. **Section 4.9.** Unchanged: a program's threads run in the normal band, at most priority 20, with no real-time budget, and a session's
+   programs stay at or below 31.

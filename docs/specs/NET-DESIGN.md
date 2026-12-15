@@ -637,3 +637,9 @@ Line numbers are those of this file as it stood on 2026-11-25.
    right; does not map it". Superseded for `netdrv`: it holds the `DMA` right on both pools and maps them **into the device's domain**, the
    receive pool read-write for the device and the transmit pool **read-only for the device** (its handle to that pool has no WRITE, so it cannot
    map it otherwise: IOMMU-SPEC 4.3, 9). It knows I/O addresses, never physical ones. `netd`'s column stands.
+
+## Amendment 2026-12-15: a channel end's queue is a byte capacity (OD406, OD407) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 1 (line ~20), "messages up to 64 KiB and 64 handles; 128 queued messages and a byte cap per endpoint"**: messages carry up to 64 KiB and 253 handles. Each endpoint's queue is a byte capacity its reader sets (`channel_set_capacity`, default 212,992 bytes), counting each message's bytes, handles and overhead. There is no message count.

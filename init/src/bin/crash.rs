@@ -2280,10 +2280,13 @@ fn vec_round(
     yield_after: bool,
 ) -> (u64, u64, u64, u64) {
     let (vl_set, c, vl, vt): (u64, u64, u64, u64);
-    // SAFETY: reads and writes `32 * vlenb` bytes at `want` and `got` (the caller's buffers); every vector register is declared clobbered; the
+    // SAFETY: reads and writes `32 * vlenb` bytes at `want` and `got` (the caller's buffers); the vector registers are not declared
+    // clobbered: rustc takes no `vreg` operand without the V target feature, and code built without it (OD405) keeps nothing in them; the
     // system call preserves all registers but a0-a2 (declared clobbered).
     unsafe {
         asm!(
+            ".option push",
+            ".option arch, +v", // the program is built without the V target feature (OD405): the assembler is told here
             "vsetvl {vl_set}, {avl}, {vtype}",
             "mv {p}, {want}",
             "vl8re8.v v0, ({p})", "add {p}, {p}, {s}",
@@ -2305,6 +2308,7 @@ fn vec_round(
             "csrr {c}, vcsr",
             "csrr {vl}, vl",
             "csrr {vt}, vtype",
+            ".option pop",
             want = in(reg) want,
             got = in(reg) got,
             s = in(reg) vlenb * 8,
@@ -2321,7 +2325,6 @@ fn vec_round(
             lib = in(reg) rt::library::entry(rt::abi::syscall::THREAD_YIELD),
             out("ra") _, out("a7") _,
             out("a0") _, out("a1") _, out("a2") _,
-            out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _
         );
     }
     (vl_set, c, vl, vt)
@@ -2430,6 +2433,8 @@ extern "C" {
 }
 
 core::arch::global_asm!(
+    ".option push",
+    ".option arch, +v", // the program is built without the V target feature (OD405): the assembler is told here
     ".section .text.vec_fresh_thread,\"ax\",@progbits",
     ".globl vec_fresh_thread",
     "vec_fresh_thread:",
@@ -2458,6 +2463,7 @@ core::arch::global_asm!(
     "la t0, VFRESH_EXIT",
     "ld t0, 0(t0)",
     "jr t0",
+    ".option pop",
 );
 
 /// The library's `thread_exit` entry, for the fresh thread above (which has no registers to spare for it).
@@ -2472,9 +2478,12 @@ fn vec_edges() -> i32 {
     // SAFETY: only changes `vl` and `vtype` (the first vector instruction is `vsetvli`); the system call preserves all registers but a0-a2.
     unsafe {
         asm!(
+            ".option push",
+            ".option arch, +v", // the program is built without the V target feature (OD405): the assembler is told here
             "vsetvl {t}, {avl}, {vtype}",
             "csrr {vl}, vl",
             "csrr {vt}, vtype",
+            ".option pop",
             t = out(reg) _,
             avl = in(reg) 3usize,
             vtype = in(reg) (2u64 << 3) | 0xc0,
@@ -2490,12 +2499,15 @@ fn vec_edges() -> i32 {
     // hart) and the state is read again.
     unsafe {
         asm!(
+            ".option push",
+            ".option arch, +v", // the program is built without the V target feature (OD405): the assembler is told here
             "vsetvl zero, zero, {bad}",
             "csrr {vl}, vl",
             "csrr {vt}, vtype",
             "jalr {lib}",
             "csrr {vl2}, vl",
             "csrr {vt2}, vtype",
+            ".option pop",
             bad = in(reg) 1u64 << 8,
             vl = out(reg) vl,
             vt = out(reg) vt,
@@ -2516,12 +2528,15 @@ fn vec_edges() -> i32 {
     // SAFETY: writes `vstart` (the element a trapped vector instruction resumes at), yields, and reads it back; clears it again.
     unsafe {
         asm!(
+            ".option push",
+            ".option arch, +v", // the program is built without the V target feature (OD405): the assembler is told here
             "csrw vstart, {two}",
             "jalr {lib}",
             "csrr {v1}, vstart",
             "jalr {lib}",
             "csrr {v2}, vstart",
             "csrw vstart, zero",
+            ".option pop",
             two = in(reg) 2u64,
             v1 = out(reg) v1,
             v2 = out(reg) v2,
@@ -2560,6 +2575,8 @@ fn rva23_loop_and_cbo() -> i32 {
     // SAFETY: reads `a` and `b` and writes `c`, 100 words each, in strips of `vl` words; the vector unit is enabled by the first instruction.
     unsafe {
         asm!(
+            ".option push",
+            ".option arch, +v", // the program is built without the V target feature (OD405): the assembler is told here
             "1:",
             "vsetvli {vl}, {n}, e32, m1, ta, ma",
             "vle32.v v0, ({a})",
@@ -2572,9 +2589,9 @@ fn rva23_loop_and_cbo() -> i32 {
             "add {c}, {c}, {t}",
             "sub {n}, {n}, {vl}",
             "bnez {n}, 1b",
+            ".option pop",
             a = inout(reg) pa, b = inout(reg) pb, c = inout(reg) pc, n = inout(reg) n,
             vl = out(reg) _, t = out(reg) _,
-            out("v0") _, out("v1") _, out("v2") _,
         );
     }
     let _ = (pa, pb, pc, n);

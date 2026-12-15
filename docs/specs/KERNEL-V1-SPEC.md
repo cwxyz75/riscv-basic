@@ -913,3 +913,35 @@ of the reclaim and swap amendment; nothing else in either changes.
    - **The ledger lock.** "The ledger lock is taken once per batch" no longer applies: there is no ledger lock.
 2. **Section 4.2 (the kernel allocator).** Requests larger than 2 KiB and up to 64 KiB (runs of orders 0 to 4) are served from a per-hart cache of runs per order. The buddy allocator is reached only to refill or drain a cache.
 3. **Section 6 (locking after v1).** The split of the amendment of 2026-12-04 item 2 has no residual global lock: SCHED-SMP-SPEC's amendment of 2026-12-06 (e). No lock with one instance is taken on a hot path.
+
+## Amendment 2026-12-15: the kernel's limits are memory quotas, not counts (OD406, OD407) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 2.5 (line ~106), the table row "Processes | RAM / 1 MiB, at most 2^20"**: the process backstop is RAM / 1 MiB, at most 2^22 (Linux's `PID_MAX_LIMIT`). The table also has these rows:
+   - **Jobs:** no ceiling of their own. A job is a kernel object, and the job table grows in chunks up to the live-objects backstop; the job tree is at most 16 deep (SCHED-SMP-SPEC 3.11).
+   - **Swap areas:** 32 (Linux's `MAX_SWAPFILES`), each of at most 2^34 slots. An area's slot map is charged to the job that attaches it.
+   - **Live VMO families and live objects:** the directories that find them are sized at boot from the live-objects backstop. No fixed directory caps them below it.
+2. **Section 2.5 (line ~111), "Per-object limits that are part of the contract stay constants: 64 KiB and 64 handles per message, 128 messages and 256 KiB queued per channel end, 64 KiB per socket buffer."** The section now says the following.
+   - **What may stay fixed.** A fixed figure remains only where it is hardware, a wire or ABI format, or a bound on the work one call does, and it is then Linux's figure where Linux has one. The kernel's are:
+     - 64 KiB and 253 handles per message (Linux's `SCM_MAX_FD`);
+     - 65,530 regions per address space (Linux's `vm.max_map_count`);
+     - 32 swap areas;
+     - a job tree 16 deep;
+     - a program header table of at most 64 KiB (Linux's ELF loader).
+   - **A channel end's queue** is a byte capacity that the end's reader sets (`channel_set_capacity`). The default is 212,992 bytes (Linux's `net.core.rmem_default`), and the capacity counts each message's bytes, its handles and its fixed overhead. Every message is charged to the receiving end's job as IPC bytes while it is queued, so a channel end has no message count of its own.
+   - **A socket's buffer** is its capacity, charged when the socket is made (OD388).
+   - **CPU-clock timers** have no system-wide count. Each timer pays for its place in the kernel's lists, as kernel bytes of its job, from its creation.
+   - **Images, stacks and handle tables** have no fixed size. A program image, a thread's stack, the main stack's growth and a table of handles that `process_clone_handles` copies are bounded by the job's quota and the address space alone.
+   - Per-process ceilings (handles, regions, threads, CPU-clock timers) are the job's quota, with no constant below it beyond the figures listed above.
+3. **The amendment of 2026-11-29 (commit accounting), the bullet "Touching an uncommitted page of a RESERVE VMO is a fault that ends the process"**: this rule has one exception, the **grow-down stack**.
+   - A RESERVE VMO mapped with the GROWSDOWN mapping flag is a stack that grows. A program's main stack is one: 8 MiB reserved (Linux's default `RLIMIT_STACK`), with its top 256 KiB committed at start.
+   - A fault on an uncommitted page of a GROWSDOWN region commits the 16 pages around it, aligned down to 16 pages and within the region, above its guard page. That commit charges the VMO's job, as `vmo_commit` does.
+   - When the commit is refused (QUOTA or NO_MEMORY), the process ends with the stack-overflow exception kind, as Linux sends SIGSEGV when a stack cannot grow.
+   - This is the one touch that charges. Every other touch charges nothing, and every other uncommitted touch of a RESERVE VMO ends the process as before.
+4. **Section 3.5, the `process_clone_handles` row (as amended 2026-12-01 and 2026-12-03).** The call copies a source table of any size:
+   - The room and the whole charge are taken first, all or nothing.
+   - The slots are then copied in slices of 256, with a preemption point between slices.
+   - Each slot is copied as it was at some instant during the call. Slots the source makes after the call began are not copied.
+   - A target whose copy is under way can neither be started nor given handles; both are BAD_STATE.
+   - There is no TOO_BIG for a large table.

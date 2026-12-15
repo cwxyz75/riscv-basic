@@ -244,3 +244,9 @@ A new child of the root resource, the **swap resource**: the right to register a
 2. **Section 2, the slice S6a (line ~22), "`vmo_create_dma` and `vmo_phys_addr` (DMA)"**, and **section 7, check 2 (line ~146),
    "`vmo_phys_addr` refuses a handle without DMA"**, name two calls that are gone with their numbers (IOMMU-SPEC's AC1 amendment): the slice's
    DMA call is `vmo_create_dma_in` (IOMMU-SPEC 4.7), and no call returns a physical address, so the check has no such case.
+
+## Amendment 2026-12-15: a block queue is the device's size when that is smaller (OD410) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 4 (line ~97), "one virtqueue with a fixed small size (`QUEUE_SIZE` 8)"**: one virtqueue of 8 entries, or of the device's maximum if that is smaller (a power of two, at least 4: one request takes three descriptors). The non-goal of one request in flight (line ~15) stands.

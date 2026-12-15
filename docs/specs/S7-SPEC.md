@@ -403,3 +403,16 @@ compiler, and neither `gcc` cross, `zig` nor `tcc` is installed. Options:
 *Recommendation: option 1.* Installing it is a change to this machine, so it is the one action I will
 ask you to approve or perform when work reaches the C side of S7c; S7a, S7b and the Rust cores of S7c
 do not need it.
+
+## Amendment 2026-12-15: the C library runs on the 8 MiB main stack; no per-program image cap (OD406, OD407) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 5 (line ~278), "switches to a **1 MiB main stack** it maps itself … the loader's fixed 256 KiB is too tight"**: the C library runs `main` on the program's main stack, which is 8 MiB and grows down (S4-SPEC 6 as amended 2026-12-15). `getrlimit(RLIMIT_STACK)` reports 8 MiB.
+2. **Section 9 (line ~379), "The 4 MiB per-program cap is not at risk"**: there is no per-program image cap. A program's image is bounded by its job's quota.
+
+## Amendment 2026-12-15: a program's heap has no ceiling of its own (OD408) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section on the Lua tests (line ~355), "a program's heap 128 MiB"**: a program's heap has no ceiling of its own (S4-SPEC section 9 as amended 2026-12-15): it grows until its job's page limit or the machine's commit refuses, and the refusal is a failed allocation. (The job's figure in the same sentence is OD409's amendment.)

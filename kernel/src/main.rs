@@ -6,6 +6,9 @@
 
 #![no_std]
 #![cfg_attr(feature = "interactive", allow(dead_code))]
+// AR1 (OD143): the AArch64 build is a compile check of the architecture boundary against a stub that calls almost nothing, so most of the
+// kernel is unused there; dead code is reported for the RISC-V build only (OD405: warnings are errors in CI).
+#![cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #![no_main]
 #![deny(clippy::undocumented_unsafe_blocks)] // KT3: every unsafe block says why it holds
 #![deny(clippy::large_stack_frames)] // KT13: no frame over 1 KiB (kernel/clippy.toml) on a 16 KiB kernel stack

@@ -1,10 +1,12 @@
 # Applies when cargo is run from inside init/ (the Makefile does this): user programs
 # are built for the RVA23U64 profile (OD127; PL3; OD76's "vector stays off" is closed): hardware floating point (lp64d) and the profile's
-# mandatory extensions beyond rv64gc that rustc/LLVM have features for: V (with Zvbb), the bit-manipulation set, Zicond, Zcb, Zfa, the cache-block
+# mandatory extensions beyond rv64gc that stable rustc takes as target features: the bit-manipulation set, Zicond, Zcb, the cache-block
 # management and zero instructions, the pause hint, Zkt (data-independent latency), the may-be-operations (Zimop, Zcmop) and Zawrs. As static
-# executables. The cache-block instructions work because the kernel sets `senvcfg` on every hart.
+# executables. V, Zvbb and Zfa are not passed (OD405): stable rustc calls them unstable, warns in every crate, and will refuse them; Rust code
+# that uses the vector unit says `.option arch, +v` in its assembly, and the C code is built for the whole profile (`init/build.rs`). They
+# come back here when rustc stabilises them. The cache-block instructions work because the kernel sets `senvcfg` on every hart.
 [build]
 target = "riscv64gc-unknown-none-elf"
 
 [target.riscv64gc-unknown-none-elf]
-rustflags = ["-C", "target-feature=+v,+zvbb,+zba,+zbb,+zbs,+zicond,+zcb,+zfa,+zicbom,+zicboz,+zihintpause,+zkt,+zimop,+zcmop,+zawrs", "-C", "relocation-model=pic"]
+rustflags = ["-C", "target-feature=+zba,+zbb,+zbs,+zicond,+zcb,+zicbom,+zicboz,+zihintpause,+zkt,+zimop,+zcmop,+zawrs", "-C", "relocation-model=pic"]

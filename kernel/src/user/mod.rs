@@ -892,6 +892,8 @@ pub use loader::*;
 pub use syslib::build_system_library;
 pub use syslib::publish_harts_online;
 pub use trap::*;
+#[cfg_attr(target_arch = "aarch64", allow(unused_imports))]
+// (`with_irq_view` has its callers in the RISC-V interrupt paths only)
 pub(crate) use wake::{drain_port_work, port_priority_changed, with_irq_view};
 
 #[allow(unused_imports)]

@@ -853,3 +853,18 @@ stub that returns NOT_SUPPORTED" reads "there is no `vmo_phys_addr`", and **item
 2. **Section 8.1, step 6**: wait on the port with the deadline `core.next_deadline()`, and none if there is no timer.
 3. **Section 12, Q17**: the 10 ms bound is `netdrv`'s poll, and the check covers the direction it is built for, a `netd` that never signals.
 4. **Section 14**: the remark that no check asserts a latency bound tighter than the safety poll applies to what passes through `netdrv`'s poll.
+
+## Amendment 2026-12-15: a network queue is the device's size when that is smaller (OD410) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 5.1 (lines ~185 and ~204), "128 entries each"**: each virtqueue has 128 entries, or the device's maximum if that is smaller (a power of two). The pools stay 128 slots of 2 KiB; a slot that is not on the device's ring waits in its pool.
+
+## Amendment 2026-12-15: endpoints are charged in bytes, and the neighbour table and frame queues are Linux's (OD411, OD406) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 7.4 (line ~483), "`netd` sets **32 connections per account** (one is the service connection) and a pool of **256** ... `stream_bytes` (default 512 KiB per account, 4 MiB in the pool"**: every connection (the service connection's endpoints, streams, listeners, posted accepts) is charged to the account of the service connection that opened it **in bytes** (the stack's records for it, and a stream's buffers), not as a count. An account has no limit of its own: what the pool allows. The pool is S9-SPEC 7.3's (as amended 2026-12-15): the smaller of 3/32 of RAM and three quarters of the room `netd`'s job has. One account can use the whole pool; isolation between programs is their jobs', which pay for every endpoint's channel and every stream's socket pair.
+2. **Section 10, the row "ARP cache, pending packets" (line ~602), "64 entries; 4 per entry, 16 total"**: at most 1024 neighbours, resolving ones included (Linux's `gc_thresh3`), the one that expires soonest evicted; while a neighbour resolves, at most 212,992 bytes of packets wait for it (Linux's `unres_qlen_bytes`), the oldest dropped; there is no total of its own. Every frame the core holds (waiting for a neighbour, for the transmit ring, on loopback) is bounded together by a **frame budget** of one eighth of the pool, charged to the pool.
+3. **Section 10, the row "Endpoints" (line ~603), "32 connections per account, 256 in the pool"**: charged in bytes to the account, bounded by the pool (7.4).
+4. **Section 10, new row "Transmit queue, loopback queue"**: 1000 frames each (Linux's `txqueuelen` and `netdev_max_backlog`), within the frame budget.

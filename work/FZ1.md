@@ -4,7 +4,7 @@ kind: slice
 title: The freeze: the last review, three green soak and long runs started by the owner, the declaration
 area: kernel
 horizon: long
-blocked_by: [CALL1]
+blocked_by: [CALL1, KLIM0, T360, T361, T364]
 
 refs: [KERNEL-V1-SPEC, OD126, AC0]
 ---
@@ -18,3 +18,5 @@ refs: [KERNEL-V1-SPEC, OD126, AC0]
 **2026-12-04 (the IPC and synchronisation program, OD275).** The owner answered Q-ASFREEZE with (a) and put all five kernel epics of the program before the freeze: `as-scale` (T335), `kernel-scans` (KSC0), `wake-observers` (WOB0), `obj-split` (OSP0) and `ipc-fast` (IPF0). Each epic's manager removes its umbrella from `blocked_by` when the epic lands.
 
 **2026-12-06 (OD312).** Three more kernel epics come before the freeze: `ledger-scale` (LGS0), `mem-locks` (MLK0) and `thread-tables` (TTB0), between `obj-split` and `ipc-fast`.
+
+**2026-12-15 (OD406, OD407).** The kernel-limits epic (KLIM0) and the tidy items T360, T361 and T364 come before the freeze; each is removed from `blocked_by` when it closes. T362 (priority-donation chains stop at 8 hops) blocks the freeze only if the freeze is to certify priority inheritance for any service graph; if it does, add it here.
