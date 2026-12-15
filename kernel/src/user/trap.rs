@@ -980,6 +980,11 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)
         387 => Some(super::dying::listed() as u64),
+        // (KLIM8) 388: the most processes on the dying record at once; 389: the processes recorded since boot
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        388 => Some(super::dying::peak()),
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        389 => Some(super::dying::claims()),
         _ => collector_stat_of(objs, a),
     }
 }
