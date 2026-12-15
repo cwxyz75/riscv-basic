@@ -1729,8 +1729,9 @@ impl Jobs {
         self.chain(id)
             .filter_map(|c| {
                 let limit = self.0.ledger.limit(c, Resource::Pages);
-                (limit != UNLIMITED)
-                    .then(|| limit.saturating_sub(self.0.ledger.usage(c).map_or(0, |u| u.pages)))
+                (limit != UNLIMITED).then(|| {
+                    limit.saturating_sub(self.0.ledger.used(c, Resource::Pages).unwrap_or(0))
+                })
             })
             .fold(UNLIMITED, u64::min)
     }

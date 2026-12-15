@@ -265,14 +265,14 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
 pub const FAMILY_CELL_BYTES: usize = 640;
 
 /// The fewest bits of a tag that name the slot (`index + 1`); the rest are the slot's generation. The split is chosen at boot from RAM (KLIM3,
-/// OD407 (3)): [`index_bits_for`] gives the table's, 20 (a generation of 12 bits) up to 4 GiB of RAM and up to [`MAX_INDEX_BITS`] above.
+/// OD407 (3)): [`index_bits_for`] gives the table's, 20 (a generation of 12 bits) below 4 GiB of RAM and up to [`MAX_INDEX_BITS`] above.
 pub const MIN_INDEX_BITS: u32 = 20;
 /// The most bits of a tag that name the slot: 2^26 families at a generation of 6 bits, the bound of the object cells (`klock::objcells`).
 pub const MAX_INDEX_BITS: u32 = 26;
 
 /// The bits of a tag that name the slot (`index + 1`) in a table made for `objects` live objects (the objects backstop, RAM / 4096): the smallest
 /// number whose slots (less the one that means "no slot") number at least the objects, between [`MIN_INDEX_BITS`] and [`MAX_INDEX_BITS`], so the
-/// live ceiling of families follows the objects backstop. 4 GiB of RAM is today's 20 / 12; 256 GiB is 26 / 6.
+/// live ceiling of families follows the objects backstop. Up to 4 GiB less a page of RAM is today's 20 / 12 (4 GiB itself, 2^20 objects, is 21 / 11); 256 GiB is 26 / 6.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `leading_zeros` is at most `usize::BITS`, so the difference does not underflow
 pub fn index_bits_for(objects: usize) -> u32 {
     let n = objects.saturating_add(1);

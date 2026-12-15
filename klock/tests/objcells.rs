@@ -3,7 +3,7 @@
 
 use kcore::object::{ObjId, Object, SlotCells};
 use klock::aslock::HookMachine;
-use klock::objcells::{top_words_for, SpinCells, BLOCK, MID, TOP};
+use klock::objcells::{top_words_for, SpinCells, BLOCK, HART_SLACK, MID, TOP};
 
 struct Plain;
 
@@ -168,13 +168,24 @@ fn a_store_is_sized_for_the_objects_it_was_made_for() {
         big.capacity()
     );
     assert!(big.capacity() >= 1 << 27);
-    assert_eq!(big.capacity(), top_words_for(1 << 27) * MID * BLOCK);
-    // 8 TiB of RAM (2^31 objects): the top array stops at what a 32-bit slot index names
+    assert_eq!(
+        big.capacity(),
+        top_words_for((1 << 27) + HART_SLACK) * MID * BLOCK
+    );
+    // a huge machine: the top array stops one block short of what a 32-bit slot index names (`u32::MAX` is the pool's NIL)
     let huge = SpinCells::<Plain, HookMachine>::with_capacity(1, usize::MAX);
-    assert_eq!(huge.capacity(), 1usize << 32);
-    // a small machine: one word and one more for the caches
+    assert_eq!(huge.capacity(), (1usize << 32) - BLOCK * MID);
+    // a small machine: the objects, the harts' slack and one more word
     let small = SpinCells::<Plain, HookMachine>::with_capacity(1, 65_536);
-    assert_eq!(small.capacity(), 2 * MID * BLOCK);
+    assert_eq!(
+        small.capacity(),
+        top_words_for(65_536 + HART_SLACK) * MID * BLOCK
+    );
+    let more_harts = SpinCells::<Plain, HookMachine>::with_capacity(16, 65_536);
+    assert!(
+        more_harts.capacity() > small.capacity(),
+        "every hart's slack is room"
+    );
 }
 
 /// KLIM3: the refusal of a block reads the stored size, not a constant.
@@ -182,7 +193,7 @@ fn a_store_is_sized_for_the_objects_it_was_made_for() {
 fn a_store_made_for_few_objects_refuses_a_block_past_its_top_array() {
     let c = SpinCells::<Plain, HookMachine>::with_capacity(1, 1);
     let room = c.capacity();
-    assert_eq!(room, 2 * MID * BLOCK);
+    assert_eq!(room, top_words_for(1 + HART_SLACK) * MID * BLOCK);
     let mut last = 0;
     for _ in 0..room {
         last = c.take_free().expect("a slot within the capacity");

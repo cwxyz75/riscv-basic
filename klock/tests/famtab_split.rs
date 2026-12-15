@@ -1,5 +1,5 @@
 //! KLIM3 (OD407 (3)): the split of a VMO family's tag between its slot and its generation is chosen when the table is made, from the objects backstop
-//! (`kcore::vmofam::index_bits_for`), between 20 bits of slot and 12 of generation (4 GiB of RAM) and 26 and 6 (256 GiB). Plain threads of control, one at
+//! (`kcore::vmofam::index_bits_for`), between 20 bits of slot and 12 of generation (below 4 GiB of RAM) and 26 and 6 (256 GiB). Plain threads of control, one at
 //! a time (the model checks of the table's races are `famtab_concurrency.rs`).
 #![cfg(not(any(loom, shuttle)))]
 use kcore::vmofam::{index_bits_for, max_families, tag_gen_max, MAX_INDEX_BITS, MIN_INDEX_BITS};

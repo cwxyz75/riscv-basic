@@ -1294,6 +1294,13 @@ impl Ledger {
         })
     }
 
+    /// What `id` and everything below it use of `r`: the counter less the stock held for it (the one resource of [`Ledger::usage`], for a caller that reads
+    /// one: `None` for a job that is not live).
+    pub fn used(&self, id: JobId, r: Resource) -> Option<u64> {
+        self.live_rec(id)?;
+        Some(self.counted(id, r).saturating_sub(self.stocked(id, r)))
+    }
+
     /// What `id` and everything below it use of device resource `r`.
     pub fn io_usage(&self, id: JobId, r: IoResource) -> Option<u64> {
         let k = io_counter(r);

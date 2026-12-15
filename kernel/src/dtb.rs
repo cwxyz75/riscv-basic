@@ -258,7 +258,7 @@ pub fn boot_arg_value(name: &str) -> Option<alloc::string::String> {
 
 /// Test builds only (`ff=<name>:<value>,...` on the kernel line, AB3): the value a counter starts at, so a boundary is crossed in a few steps.
 /// Names: `tid`, `koid`, `objgen`, `handlegen`, `fptoken`, `vmogen` (the first generation of every VMO family's slots, 16 bits: a larger value is the last) and `vmotag` (the
-/// first generation of the family tags' slots, 12 bits: a larger value is the last). Values are decimal or `0x` hex, with `_` allowed.
+/// first generation of the family tags' slots, 12 bits at the 256 MiB boot, fewer on a bigger machine (KLIM3): a larger value is the last). Values are decimal or `0x` hex, with `_` allowed.
 pub fn ff_value(name: &str) -> Option<u64> {
     if crate::RELEASE {
         return None;

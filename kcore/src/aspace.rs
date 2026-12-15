@@ -1540,7 +1540,8 @@ struct SubtreeNext {
     best: Option<(usize, u64, u64)>,
 }
 
-/// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`).
+/// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`). An encoding
+/// figure, the low half of a VMO id that only the kernel sees (KLIM3: it stays; a family's VMOs are bounded by `MAX_FAMILY_DEPTH` and the job's quota).
 pub const FAMILY_MAX_VMOS: usize = 0xffff;
 const FAMILY_GEN_MAX: u32 = 0xffff;
 

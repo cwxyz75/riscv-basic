@@ -40,6 +40,10 @@ pub const MID: usize = 1024;
 /// The middle arrays a top array has by default (the host's worlds, [`SpinCells::with_harts`]): 2^26 slots.
 pub const TOP: usize = 1024;
 
+/// Slots a hart can hold that the registry's live count does not see (KLIM3 review): its cache of free slots (32) and the destroyed slots waiting in its epoch
+/// bag (4096), rounded up. [`SpinCells::with_capacity`] adds this for every hart to the objects it is made for.
+pub const HART_SLACK: usize = 8192;
+
 /// The words of a top array that holds `objects` live objects and the slots the harts' caches of free slots hold besides (KLIM3, OD407 (3)): one word for
 /// every `BLOCK * MID` objects, rounded up, and one more for the caches, so a store made for the objects backstop never refuses a block before the registry's
 /// own cap does. The kernel's is made at boot from RAM (`Backstops::objects`, RAM / 4096): one word of 8 bytes up to 256 MiB.
@@ -132,12 +136,16 @@ impl<T: Object, M: Machine> SpinCells<T, M> {
     /// An empty store for `harts` harts that can hold `objects` live objects (the kernel: the objects backstop, KLIM3): its top array has
     /// [`top_words_for`] words.
     pub fn with_capacity(harts: usize, objects: usize) -> SpinCells<T, M> {
-        Self::with_top(harts, top_words_for(objects))
+        Self::with_top(
+            harts,
+            top_words_for(objects.saturating_add(harts.saturating_mul(HART_SLACK))),
+        )
     }
 
     /// An empty store with a top array of `words` words (`BLOCK * MID` slots each, at most as many as a 32-bit slot index can name).
     fn with_top(harts: usize, words: usize) -> SpinCells<T, M> {
-        let words = words.clamp(1, (1usize << 32) / (BLOCK * MID));
+        // (one block short of 2^32 slots: the index `u32::MAX` is the pool's NIL)
+        let words = words.clamp(1, (1usize << 32) / (BLOCK * MID) - 1);
         let mut top = Vec::with_capacity(words);
         for _ in 0..words {
             top.push(AtomicUsize::new(0));
