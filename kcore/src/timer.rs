@@ -1977,8 +1977,8 @@ impl TimerSet {
         }
     }
 
-    /// The timer `obj` is gone (its object was destroyed while an expiry had popped it): its record, if the list still has it, is taken out, looking in every bucket
-    /// (a rare path: a destruction's own sync usually did it).
+    /// The timer `obj` is gone (its object was destroyed while an expiry had popped it): its record, if the list still has it, is taken out of `bucket` (the one the pop found it
+    /// in: `Popped::bucket`; a rare path, a destruction's own sync usually did it).
     pub fn cpu_forget(&self, obj: ObjId, bucket: u8) {
         let Some(c) = &self.cpu else { return };
         // (one bucket, the one the pop found it in: a search)

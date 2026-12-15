@@ -33,6 +33,9 @@ use std::cell::Cell;
 thread_local! {
     /// The allocations made by this thread (the counting allocator below).
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    /// The bytes this thread's allocations hold now (allocated less freed: another thread's free of this one's block makes it drift, so a test reads it
+    /// only around work it does alone).
+    static LIVE: Cell<i64> = const { Cell::new(0) };
 }
 
 struct Counting;
@@ -40,18 +43,25 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.with(|c| c.set(c.get() + 1));
+        LIVE.with(|c| c.set(c.get() + l.size() as i64));
         System.alloc(l)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        LIVE.with(|c| c.set(c.get() - l.size() as i64));
         System.dealloc(p, l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         ALLOCS.with(|c| c.set(c.get() + 1));
+        LIVE.with(|c| c.set(c.get() + n as i64 - l.size() as i64));
         System.realloc(p, l, n)
     }
 }
 #[global_allocator]
 static COUNTING: Counting = Counting;
+
+fn live() -> i64 {
+    LIVE.with(Cell::get)
+}
 
 fn allocs() -> u64 {
     ALLOCS.with(Cell::get)
@@ -969,6 +979,145 @@ fn the_alarm_follows_the_earliest_deadline_through_the_index() {
     t.audit().unwrap();
 }
 
+/// The core of KLIM2: every timer is charged to its job for the heap its three places in the CPU list hold, and the heap the buckets hold grows by no more
+/// than that. The marginal bytes of the second 10,000 timers (the fixed first chunks of the 64 buckets cancel) are at most their charge, and not a small
+/// part of it (the charge is not a figure out of the air), and the bytes the buckets hold after every timer is cancelled are the fixed floor again.
+#[test]
+fn the_heap_the_buckets_hold_is_what_the_charge_pays_for() {
+    let _g = TURN.lock().unwrap();
+    const N: usize = 10_000;
+    let (mut t, _f) = fake_tab(256, 1);
+    let slots: Vec<u32> = (0..2 * N).map(|_| t.alloc(0, 0).unwrap()).collect();
+    let arm = |t: &mut Tab, range: std::ops::Range<usize>| {
+        for i in range {
+            let (spec, cs) = cpu_spec(Subject::Thread(1 + (i % 256) as u64), 1_000 + i as u64);
+            t.set_cpu(slots[i], spec, cs).unwrap();
+        }
+    };
+    let base = live();
+    arm(&mut t, 0..N);
+    let first = live() - base;
+    arm(&mut t, N..2 * N);
+    let second = live() - base - first;
+    let charge = (N as u64 * kcore::timer::cpu_list_bytes()) as i64;
+    assert!(
+        second <= charge,
+        "10,000 timers held {second} bytes of the heap but pay for {charge}"
+    );
+    assert!(
+        second * 4 >= charge,
+        "10,000 timers hold {second} bytes of the heap but are charged {charge}: the charge is far above what they hold"
+    );
+    t.audit().unwrap();
+    // every one cancelled: the room their places held goes back (the maps keep their floor, which the first timers' charge paid)
+    for &s in &slots {
+        t.cancel(s);
+    }
+    let left = live() - base;
+    assert!(
+        left <= first.max(charge / 4),
+        "after every timer was cancelled the buckets still hold {left} bytes (first 10,000 held {first})"
+    );
+    assert_eq!(t.ts.cpu_armed(), 0);
+    t.audit().unwrap();
+}
+
+/// Two harts' interrupts walk every subject at once (a racing `walk` cursor): every due timer is raised exactly once between them, and both stop.
+#[test]
+fn two_walkers_racing_on_the_cursor_raise_every_due_timer_once() {
+    let _g = TURN.lock().unwrap();
+    for round in 0..20u64 {
+        let (mut t, f) = fake_tab(300, 1);
+        let mut want = std::collections::BTreeSet::new();
+        for i in 0..1_500u64 {
+            let s = t.alloc(0, 0).unwrap();
+            let (spec, cs) = cpu_spec(Subject::Thread(1 + i % 300), 100 + i);
+            t.set_cpu(s, spec, cs).unwrap();
+            want.insert(s);
+        }
+        for c in f.thread.iter().skip(1) {
+            c.store(10_000 + round, Ordering::SeqCst);
+        }
+        let ts = &t.ts;
+        let (a, b) = std::thread::scope(|sc| {
+            let walk = || {
+                let mut got = Vec::new();
+                let mut hits = kcore::cpuclock::CpuHits::all();
+                for _ in 0..10_000 {
+                    let mut out = [None; BATCH];
+                    let (n, again) = ts.expire_cpu_again(hits, &mut out);
+                    got.extend(out[..n].iter().flatten().map(|p| p.obj));
+                    if !again.any() {
+                        return got;
+                    }
+                    hits = again;
+                }
+                panic!("a walker did not stop");
+            };
+            let ha = sc.spawn(walk);
+            let hb = sc.spawn(walk);
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        // (a walker that found the pass finished by the other returns with what it had: a late hit then picks up what is left)
+        let mut all: Vec<ObjId> = a.into_iter().chain(b).collect();
+        let mut rest = vec![];
+        let mut hits = kcore::cpuclock::CpuHits::all();
+        for _ in 0..10_000 {
+            let mut out = [None; BATCH];
+            let (n, again) = ts.expire_cpu_again(hits, &mut out);
+            rest.extend(out[..n].iter().flatten().map(|p| p.obj));
+            if !again.any() {
+                break;
+            }
+            hits = again;
+        }
+        all.extend(rest);
+        let mut seen = std::collections::BTreeSet::new();
+        for o in &all {
+            assert!(
+                seen.insert(o.to_words()[0] as u32),
+                "round {round}: raised twice"
+            );
+        }
+        assert_eq!(seen, want, "round {round}: some due timer was never raised");
+    }
+}
+
+/// A timer destroyed while an expiry had popped it is taken out of the bucket the pop found it in: a look in another bucket changes nothing.
+#[test]
+fn a_destroyed_popped_timer_is_forgotten_from_its_bucket_alone() {
+    let _g = TURN.lock().unwrap();
+    let (mut t, f) = fake_tab(8, 1);
+    let s = t.alloc(0, 0).unwrap();
+    let (spec, cs) = cpu_spec(Subject::Thread(5), 100);
+    t.set_cpu(s, spec, cs).unwrap();
+    let other = t.alloc(0, 0).unwrap();
+    let (spec, cs) = cpu_spec(Subject::Thread(6), 1_000_000);
+    t.set_cpu(other, spec, cs).unwrap();
+    assert_eq!(t.ts.cpu_armed(), 2);
+    f.thread[5].store(500, Ordering::SeqCst);
+    let mut hit = kcore::cpuclock::CpuHits::NONE;
+    hit.add(Subject::Thread(5));
+    let mut out = [None; BATCH];
+    let (n, _) = t.ts.expire_cpu_again(hit, &mut out);
+    assert_eq!(n, 1);
+    let p = out[0].unwrap();
+    // (popped, then its object is destroyed before the raise)
+    t.ts.cpu_forget(p.obj, p.bucket.wrapping_add(1) % 64);
+    assert_eq!(t.ts.cpu_armed(), 2, "another bucket's look took something");
+    t.ts.cpu_forget(p.obj, p.bucket);
+    assert_eq!(t.ts.cpu_armed(), 1, "its own bucket's look took it out");
+    t.ts.cpu_forget(p.obj, p.bucket);
+    assert_eq!(t.ts.cpu_armed(), 1, "a second forget finds nothing");
+    // (the other subject's timer is untouched, and later fires)
+    f.thread[6].store(2_000_000, Ordering::SeqCst);
+    let mut hit = kcore::cpuclock::CpuHits::NONE;
+    hit.add(Subject::Thread(6));
+    let mut out = [None; BATCH];
+    let (n, _) = t.ts.expire_cpu_again(hit, &mut out);
+    assert_eq!(n, 1);
+}
+
 /// A timer is charged its places in the CPU list as kernel bytes of its job when it is made, so the CPU timers a job can arm are the objects its kernel bytes
 /// pay for: a job with a small limit makes timers until QUOTA, and every one of them arms on a CPU clock (there is no other count to refuse the arm).
 #[test]
@@ -1032,6 +1181,8 @@ fn timer_create_is_quota_at_the_jobs_kernel_bytes() {
     }
     assert_eq!(reg.timers.cpu_armed(), 0);
     reg.timers.audit().unwrap();
+    // (exactly what they took: the job's kernel bytes are back at zero)
+    assert_eq!(jobs.usage(job).unwrap().get(Resource::KernelBytes), 0);
 }
 
 #[test]
