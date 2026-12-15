@@ -27,6 +27,11 @@
 
 extern crate alloc;
 
+pub mod bindset;
+pub mod evcount;
+pub mod sigfd;
+pub mod stops;
+
 use alloc::vec::Vec;
 
 /// A key's two top bits say what it is.
@@ -36,6 +41,9 @@ const KIND_ITEM: u64 = 0;
 pub const KIND_CHILD_END: u64 = 1;
 /// A child's stop.
 pub const KIND_CHILD_STOP: u64 = 2;
+/// Set in the child's number for a stop that a port of the caller's own heard of ([`hear`]), not the shared one
+/// ([`stops::Stops`] tells the two apart).
+pub const STOP_HEARD: u64 = 1 << 61;
 const KIND_SPECIAL: u64 = 3;
 /// The kick: a level on the port that keeps it readable until the leader has looked.
 pub const KEY_KICK: u64 = KIND_SPECIAL << KIND_SHIFT;
@@ -125,6 +133,8 @@ pub trait Env {
     fn locked<R>(&self, f: impl FnOnce(&mut State<Self::Waker>) -> R) -> R;
     /// Bind `object` to the port under `key`, one-shot.
     fn bind(&self, key: u64, object: u64, mask: u32) -> Bound;
+    /// Bind it edge-triggered: a packet for every time a signal of `mask` comes up, for as long as the binding stays.
+    fn bind_edge(&self, key: u64, object: u64, mask: u32) -> Bound;
     fn unbind(&self, key: u64);
     /// Take what is ready on the port, without blocking: how many keys were written. Locked.
     fn take(&self, keys: &mut [u64; BATCH]) -> usize;
@@ -170,10 +180,10 @@ pub fn check<E: Env>(env: &E) {
     env.locked(|s| pump(env, s, None));
 }
 
-/// Bind a child's process handle: its stops under `stop`, then its end under `end`. In that order: the end may be heard of by
+/// Bind a child's process handle: its stops under `stop` (edge-triggered: every one of them), then its end under `end`. In that order: the end may be heard of by
 /// another thread as soon as it is bound, and whoever hears it closes the handle. False (nothing left bound) if either could not be.
 pub fn watch<E: Env>(env: &E, object: u64, end: (u64, u32), stop: (u64, u32)) -> bool {
-    if env.bind(stop.0, object, stop.1) != Bound::Ok {
+    if env.bind_edge(stop.0, object, stop.1) != Bound::Ok {
         return false;
     }
     if env.bind(end.0, object, end.1) != Bound::Ok {
@@ -181,6 +191,21 @@ pub fn watch<E: Env>(env: &E, object: u64, end: (u64, u32), stop: (u64, u32)) ->
         return false;
     }
     true
+}
+
+/// A source's event that a port of the caller's own heard of (a thread waiting on one, EPL1): record it and tell the others, as if it
+/// had come through the shared port.
+pub fn hear<E: Env>(env: &E, key: u64) {
+    env.locked(|s| {
+        env.set_taking(true);
+        // (what no packet tells of first: a child that went on, before its next stop is recorded)
+        let mut change = env.recheck();
+        change |= env.source(key);
+        if change {
+            record_change(env, s, None);
+        }
+        env.set_taking(false);
+    });
 }
 
 /// A change that did not come through the port (a child that was over before it began).

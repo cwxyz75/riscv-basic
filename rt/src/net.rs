@@ -1059,6 +1059,26 @@ impl Stream {
         }
     }
 
+    /// One write of what fits now, never waiting. No room is `TimedOut`; a refusal for memory or quota is the kernel's own status
+    /// (the socket stays writable, so a caller that took it for no room would wait for a rise that never comes).
+    pub fn try_write(&self, data: &[u8]) -> Result<usize, NetError> {
+        let n = data.len().min(abi::limits::SOCKET_BUFFER);
+        loop {
+            let w = sys::socket_write(self.sock, data.as_ptr(), n);
+            match w.status() {
+                // (AC6: nothing was written: call again now)
+                Some(Status::Retry) => {}
+                Some(Status::Ok) if w.a1 > 0 => return Ok(w.a1),
+                Some(Status::Ok) | Some(Status::ShouldWait) => return Err(NetError::TimedOut),
+                Some(Status::PeerClosed) => {
+                    drop(self.read_notices());
+                    return Err(NetError::Stack(pn::status::CONN_RESET));
+                }
+                _ => return Err(NetError::Sys(w.status)),
+            }
+        }
+    }
+
     /// Write all of `data` (until `deadline`).
     pub fn write_all(&self, mut data: &[u8], deadline: u64) -> Result<(), NetError> {
         while !data.is_empty() {

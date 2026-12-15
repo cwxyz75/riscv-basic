@@ -1,0 +1,202 @@
+ok: an epoll set and a pipe
+ok: add the read end: nothing is ready
+ok: a write makes it readable, with the caller's data
+ok: level: it is reported again while it is readable
+ok: level: and with one byte left
+ok: drained: nothing
+ok: add twice is EEXIST
+ok: modify what was not added is ENOENT
+ok: delete what was not added is ENOENT
+ok: the write end has room
+ok: deleted: no more reports
+ok: oneshot reports once
+ok: oneshot: then not again, though it is still readable
+ok: oneshot: not for another write either
+ok: oneshot: modify arms it once more
+ok: and modify makes it level again
+ok: delete stops the reports of a readable pipe
+ok: added when already readable: reported
+ok: drain
+ok: closed but dup'ed: still reported
+ok: the other descriptor is not the one that was added
+ok: the last close removes a ready descriptor
+ok: a second pipe
+ok: writer gone with data left: in and hangup
+ok: writer gone, drained: hangup alone
+ok: closed
+ok: reader gone: out and error on the write end
+ok: an error is reported though nothing was asked
+ok: add of a closed descriptor is EBADF
+ok: a closed epoll descriptor is EBADF
+ok: epoll_ctl on a pipe is EINVAL
+ok: epoll_wait on a pipe is EINVAL
+ok: maxevents 0 is EINVAL
+ok: epoll_create(0) is EINVAL
+ok: epoll_create1 with an unknown flag is EINVAL
+ok: an epoll set cannot be added to itself
+ok: modify cannot ask for exclusive
+ok: an exclusive registration reports
+ok: an exclusive registration cannot be modified
+ok: but can be deleted
+ok: a regular file is EPERM
+ok: close the set
+ok: a socketpair
+ok: nothing to read
+ok: writable
+ok: readable
+ok: read
+ok: the peer shut down writing: rdhup, no hangup
+ok: rdhup is reported only when asked for
+ok: the peer closed: in, rdhup and hangup
+ok: a send to a closed peer is EPIPE, with no signal
+ok: another, with a byte queued
+ok: what was queued is read after SHUT_RD, then the end
+ok: a send after SHUT_WR is EPIPE, with no signal
+ok: shutdown with an unknown how is EINVAL
+ok: a send with an address is EISCONN
+ok: three pipes
+ok: all readable
+ok: all added
+ok: maxevents 2 gives 2
+ok: and the next call gives the third
+ok: a set for two threads
+ok: added
+ok: one event, one thread returns
+ok: the other returns when told to
+ok: two threads and one event: one woke for it
+ok: a readable pipe not yet added
+ok: added while a thread waits
+ok: and the waiting thread is told
+ok: a quiet pipe
+ok: a wait with a timeout ends with nothing
+ok: a handler for SIGALRM
+ok: a signal interrupts a wait with no timeout
+ok: a blocked signal does not interrupt
+ok: epoll_pwait lets it in
+ok: and puts the mask back
+ok: a listener
+ok: no connection yet
+ok: a socket that does not block
+ok: added before connect
+ok: connect
+ok: connected: writable
+ok: the listener is readable
+ok: accepted: the listener is quiet
+ok: the server's side has nothing to read
+ok: data arrives
+ok: level over TCP
+ok: drained
+ok: nothing for the client yet
+ok: the client shut down writing: rdhup at the server
+ok: end of stream
+ok: the server closed: in, rdhup, hangup at the client
+ok: a closed socket is gone from its set
+ok: added, then connected
+ok: writable at once
+ok: and a closed listener from its
+ok: a UDP socket
+ok: no datagram yet
+ok: a datagram arrives
+ok: received
+ok: a UDP socket is writable
+ok: edge: two pipes and two sets
+ok: edge: add, nothing is ready
+ok: edge: two writes before a wait give one report
+ok: edge: not again while it stays readable
+ok: edge: another set is told on its own
+ok: edge: a third write gives another, though the pipe never emptied
+ok: edge: a partial read is no event
+ok: edge: drained to EAGAIN
+ok: edge: and then the next write is told
+ok: edge: modify tells what is true again, once
+ok: edge: added when already readable: once
+ok: edge: modified to level: every time
+ok: edge oneshot: once
+ok: edge oneshot: not for another write
+ok: edge oneshot: modify arms it, and tells what is there
+ok: edge: armed
+ok: edge: the writer gone: one hangup
+ok: edge: closed
+ok: edge: a write end has room, told once
+ok: edge: room that was never gone is no event
+ok: edge: filled to EAGAIN
+ok: edge: and drained: room again, told once
+ok: edge: the reader gone: told once
+ok: edge: closed
+ok: edge: three readable pipes
+ok: edge: one at a time, each once
+ok: edge: socketpairs
+ok: edge: writable, told once
+ok: edge: bytes arrive: what is true, once
+ok: edge: more bytes, never drained: once more
+ok: edge: a read and a send of its own are no event
+ok: edge: deleted
+ok: edge: asked for room alone
+ok: edge: bytes that arrive are not told to who asked for room
+ok: edge: filled to EAGAIN
+ok: edge: the peer drained it: room again
+ok: edge: deleted
+ok: edge: a quiet end
+ok: edge: the peer shut down writing: once
+ok: edge: deleted
+ok: edge: another
+ok: edge: its own SHUT_RD, told once
+ok: edge: and SHUT_WR: hangup, once
+ok: edge: modify tells it again, once
+ok: edge: deleted
+ok: edge: a set for a thread
+ok: edge: SHUT_RD while it waits
+ok: edge: the waiting thread is told, once
+ok: edge: another pair
+ok: edge: a byte
+ok: edge: and the peer closed: once
+ok: edge: an eventfd at 0
+ok: edge: a write, told once
+ok: edge: another write, though never read
+ok: edge: a read is nothing to who asked for reading
+ok: edge: modify, once
+ok: edge: an eventfd with room, told once
+ok: edge: a write is nothing to who asked for room
+ok: edge: a read is
+ok: edge: a read that finds nothing is no event
+ok: edge: a semaphore eventfd, both asked
+ok: edge: a write: what is true, once
+ok: edge: one taken: room was made
+ok: edge: a timer not set
+ok: edge: it expires: once
+ok: edge: set again and expired again, never read
+ok: edge: a periodic timer
+ok: edge: periods that pass unread are no event
+ok: edge: read, and the next period is told
+ok: edge: a signalfd with nothing pending
+ok: edge: a signal, told once
+ok: edge: the same one again, still pending, is no event
+ok: edge: another signal, though never drained
+ok: edge: both read
+ok: edge: and the next is told
+ok: edge: read
+ok: edge: a listener
+ok: edge: no connection yet
+ok: edge: a connection, told once
+ok: edge: another, though the first was not accepted
+ok: edge: both accepted, to EAGAIN
+ok: edge: a connection with nothing to read
+ok: edge: data arrives, told once
+ok: edge: more data, never drained
+ok: edge: drained to EAGAIN
+ok: edge: and the next data is told
+ok: edge: read
+ok: edge: a connection with room, told once
+ok: edge: sent until EAGAIN
+ok: edge: the peer drained it: room again is told
+ok: edge: the peer shut down writing
+ok: edge: a connect to a closed port
+ok: edge: refused
+ok: edge: added after the refusal: told once
+ok: edge: a UDP socket
+ok: edge: a datagram, told once
+ok: edge: another, unread
+ok: edge: drained
+ok: edge: and the next is told
+ok: edge: a UDP socket is always writable, told once
+epoll: 0 failures

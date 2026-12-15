@@ -19,6 +19,7 @@ use rt::abi::signals;
 use rt::sync::Mutex;
 use rt::sync::Semaphore;
 use rt::sys;
+use waitcore::stops::{Report, Stops};
 
 static SPAWN_CH: AtomicU64 = AtomicU64::new(0);
 /// Requests and replies on the spawn channel are one exchange at a time.
@@ -39,10 +40,8 @@ struct Child {
     /// whose `exec` failed).
     h: u64,
     done: Option<i32>,
-    /// A stop was reported to `waitpid(WUNTRACED)` (so a continue can be reported to `WCONTINUED`).
-    stop_seen: bool,
-    /// The child is stopped, as the signal port last told.
-    stopped: bool,
+    /// Its stops, as the ports told and `waitpid` was told.
+    stops: Stops,
 }
 
 /// The children, by a number of their own (the order they were started in, and their key on the signal port: a pid of the
@@ -55,7 +54,6 @@ struct Children {
     done: BTreeSet<u64>,
     /// Those that are stopped, or whose stop was reported and whose going on was not yet.
     held: BTreeSet<u64>,
-    next: u64,
 }
 
 impl Children {
@@ -65,21 +63,19 @@ impl Children {
             by_pid: BTreeSet::new(),
             done: BTreeSet::new(),
             held: BTreeSet::new(),
-            next: 1,
         }
     }
 
     fn insert(&mut self, pid: c_int, h: u64, done: Option<i32>) -> u64 {
-        let serial = self.next;
-        self.next += 1;
+        // (under the table's lock, so that who reads it and then takes the lock finds every child below it)
+        let serial = NEXT_SERIAL.fetch_add(1, Ordering::SeqCst);
         self.all.insert(
             serial,
             Child {
                 pid,
                 h,
                 done,
-                stop_seen: false,
-                stopped: false,
+                stops: Stops::default(),
             },
         );
         self.by_pid.insert((pid, serial));
@@ -112,7 +108,7 @@ impl Children {
 
     fn remove(&mut self, serial: u64) -> Option<Child> {
         let c = self.all.remove(&serial)?;
-        if c.stopped {
+        if c.stops.stopped() {
             no_longer_stopped(c.h);
         }
         self.by_pid.remove(&(c.pid, serial));
@@ -123,7 +119,16 @@ impl Children {
 
     /// Child `serial` is over: kept for `waitpid`, unless `SIGCHLD` is ignored.
     fn over(&mut self, serial: u64) {
-        if crate::sig::child_ended() {
+        let from = self.all.get(&serial).map_or_else(Default::default, |c| {
+            let status = wait_status(c.done.unwrap_or(0));
+            let (code, status) = if status & 0x7f == 0 {
+                (CLD_EXITED, status >> 8)
+            } else {
+                (CLD_KILLED, status & 0x7f)
+            };
+            child_sender(c, code, status as u8)
+        });
+        if crate::sig::child_ended(from) {
             self.done.insert(serial);
         } else {
             self.remove(serial);
@@ -134,6 +139,8 @@ impl Children {
 /// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for. A signal check
 /// does not take it (the stopped children it asks about are kept in `STOPPED`, read with no lock). Order: after `reactor`'s `STATE`, before `sig`'s `VFORK_SAVED` and `TABLE`.
 static CHILDREN: Mutex<Children> = Mutex::new(Children::new());
+/// The next child's number: never given twice, read with no lock.
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 /// How many are in `Children::held`: written under the lock, read without it.
 static HELD: AtomicUsize = AtomicUsize::new(0);
 /// The handles of the stopped children, for [`one_went_on`]: written under the lock, read without it (0: a free place). One beyond
@@ -175,12 +182,30 @@ pub fn one_went_on() -> bool {
     })
 }
 
+/// The number the next child will have.
+pub fn next_child() -> u64 {
+    NEXT_SERIAL.load(Ordering::SeqCst)
+}
+
+/// Call `f` with the number and process handle of every child from number `from` on that has not ended. Under the table's lock,
+/// so that no handle goes while it is bound.
+pub fn running_children(from: u64, mut f: impl FnMut(u64, u64)) {
+    for (&serial, c) in CHILDREN.lock().all.range(from..) {
+        if c.h != 0 {
+            f(serial, c.h);
+        }
+    }
+}
+
 pub fn has_children() -> bool {
     !CHILDREN.lock().all.is_empty()
 }
 
-/// A packet of the signal port about child `serial` (`waitcore::KIND_CHILD_*`): true if anything was recorded.
+/// A packet of a port about child `serial` (`waitcore::KIND_CHILD_*`; a stop a set's own port heard of has
+/// `waitcore::STOP_HEARD` in the number): true if anything was recorded.
 pub fn child_event(kind: u64, serial: u64) -> bool {
+    let by_set = serial & waitcore::STOP_HEARD != 0;
+    let serial = serial & !waitcore::STOP_HEARD;
     let mut g = CHILDREN.lock();
     let Some(c) = g.all.get_mut(&serial) else {
         return false;
@@ -191,35 +216,65 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
     if kind == waitcore::KIND_CHILD_END {
         // (its handle goes now, and the bindings made through it with it: all that is kept of it is its status)
         c.done = Some(sys::process_exit_code(c.h).a1 as i64 as i32);
-        if c.stopped {
+        if c.stops.stopped() {
             no_longer_stopped(c.h);
         }
         sys::handle_close(c.h);
         c.h = 0;
-        c.stopped = false;
+        c.stops = Stops::default();
         g.release(serial);
         g.over(serial);
+        return true;
+    }
+    let was = c.stops.stopped();
+    let up = sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0;
+    let recorded = if by_set {
+        c.stops.heard_by_set(up)
     } else {
-        if !c.stopped {
+        c.stops.heard_by_process(up)
+    };
+    if recorded {
+        if !was && c.stops.stopped() {
             now_stopped(c.h);
         }
-        c.stopped = true;
+        let from = if c.stops.stopped() {
+            child_sender(c, CLD_STOPPED, crate::sig::SIGSTOP as u8)
+        } else {
+            child_sender(c, CLD_CONTINUED, SIGCONT)
+        };
         g.hold(serial);
-        crate::sig::child_stopped_or_continued();
+        crate::sig::child_stopped_or_continued(from);
     }
-    true
+    recorded
+}
+
+const CLD_EXITED: i8 = 1;
+const CLD_KILLED: i8 = 2;
+const CLD_STOPPED: i8 = 5;
+const CLD_CONTINUED: i8 = 6;
+const SIGCONT: u8 = 18;
+
+/// What `SIGCHLD` says of child `c`.
+fn child_sender(c: &Child, code: i8, status: u8) -> crate::sig::Sender {
+    crate::sig::Sender {
+        pid: c.pid as u32,
+        code,
+        status,
+    }
 }
 
 /// A stopped child that goes on raises nothing (its STOPPED signal only goes down), so it is asked: true if it went on, which is
-/// recorded and its next stop listened for.
-fn went_on(serial: u64, c: &mut Child) -> bool {
-    if !c.stopped || sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0 {
+/// recorded. Its next stop is heard by the edge binding that heard this one.
+fn went_on(c: &mut Child) -> bool {
+    if !c.stops.stopped()
+        || !c
+            .stops
+            .look(sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0)
+    {
         return false;
     }
-    c.stopped = false;
     no_longer_stopped(c.h);
-    crate::reactor::rearm_stop(serial);
-    crate::sig::child_stopped_or_continued();
+    crate::sig::child_stopped_or_continued(child_sender(c, CLD_CONTINUED, SIGCONT));
     true
 }
 
@@ -235,8 +290,8 @@ pub fn continued_children() -> bool {
         let Some(c) = all.get_mut(&serial) else {
             return false;
         };
-        any |= went_on(serial, c);
-        c.stopped || c.stop_seen
+        any |= went_on(c);
+        c.stops.held()
     });
     HELD.store(held.len(), Ordering::Release);
     any
@@ -261,6 +316,8 @@ pub fn adopt_child(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
         CHILDREN.lock().remove(serial);
         return Err(11); // EAGAIN
     }
+    // (a thread asleep in a `poll` or an `epoll_wait` binds the new child too)
+    crate::reactor::ring();
     Ok((pid, serial))
 }
 
@@ -578,8 +635,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
                     if r.status == 0 {
                         // (a continue the library makes is recorded here, and whoever waits for it is told: nothing is polled)
                         let resumed = sig == 18
-                            && serial
-                                .is_some_and(|s| g.all.get_mut(&s).is_some_and(|c| went_on(s, c)));
+                            && serial.is_some_and(|s| g.all.get_mut(&s).is_some_and(went_on));
                         drop(g);
                         if resumed {
                             crate::reactor::changed();
@@ -1041,19 +1097,23 @@ fn look(pid: c_int, options: c_int) -> Look {
         if pid > 0 && c.pid != pid {
             continue;
         }
-        if c.stopped && !c.stop_seen && options & WUNTRACED != 0 {
-            c.stop_seen = true;
-            report = Some((c.pid, (19 << 8) | 0x7f)); // stopped by SIGSTOP
-            break;
+        // (without `WUNTRACED` a stop is left to be told; the going on after one that was told is taken either way)
+        if c.stops.stopped() && options & WUNTRACED == 0 {
+            watching_continue |= c.stops.seen();
+            continue;
         }
-        if !c.stopped && c.stop_seen {
-            c.stop_seen = false;
-            if options & WCONTINUED != 0 {
+        match c.stops.report(options & WCONTINUED != 0) {
+            Some(Report::Stopped) => {
+                report = Some((c.pid, (19 << 8) | 0x7f)); // stopped by SIGSTOP
+                break;
+            }
+            Some(Report::Continued) => {
                 report = Some((c.pid, 0xffff));
                 break;
             }
+            None => {}
         }
-        watching_continue |= c.stop_seen;
+        watching_continue |= c.stops.seen();
     }
     match report {
         Some((pid, status)) => Look::Found(pid, status),

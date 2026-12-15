@@ -525,6 +525,8 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     // (the thread control block is the parent's copy, with the parent's thread's kernel id in it)
     crate::thread::forget_tid();
     crate::compat::fork_child_fix(remap);
+    // (before the pending signals are cleared: a signalfd's event is shared with the parent until this)
+    crate::sig::renew_signalfds();
     crate::sig::fork_child(pid, ppid);
     crate::reactor::fork_child();
     let prefix = prefix_of(pid);
@@ -532,6 +534,9 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::spawn::fork_child(prefix);
     crate::fd::fork_child(prefix);
     crate::socket::fork_child();
+    // (after the sockets are gone: what an epoll set still has is bound to a port of the child's own)
+    crate::poll::fork_child();
+    crate::fd::rebuild_sets();
     let hs = handlers();
     run(hs.iter().map(|h| h.2));
     ctx

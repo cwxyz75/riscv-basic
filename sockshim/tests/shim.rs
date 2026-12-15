@@ -240,3 +240,77 @@ fn poll_reports_what_the_table_says() {
     assert_eq!(poll_connecting(POLLOUT, true, true), POLLOUT | POLLERR);
     assert_eq!(poll_connecting(POLLIN, true, false), 0);
 }
+
+/// EPL1: the signals bound are exactly those a wait needs. For every kind, request, local state and set of signals: something to
+/// report beyond what was true with no signal at all appears exactly when one of the bound signals is up. A bound signal with nothing
+/// to report would make a level-triggered wait spin; a report with no bound signal would be a lost wake.
+#[test]
+fn the_watched_signals_are_neither_too_many_nor_too_few() {
+    use abi::signals as s;
+    let kinds = [
+        Kind::PipeRead,
+        Kind::PipeWrite,
+        Kind::Duplex,
+        Kind::Listener,
+        Kind::Udp,
+    ];
+    let asks = [POLLIN, POLLOUT, POLLRDHUP, POLLPRI, POLLRDNORM, POLLWRNORM];
+    let bits = [s::READABLE, s::WRITABLE, s::PEER_CLOSED, s::WRITE_CLOSED];
+    for kind in kinds {
+        for a in 0..1 << asks.len() {
+            let want = (0..asks.len())
+                .filter(|i| a >> i & 1 != 0)
+                .fold(0, |w, i| w | asks[i]);
+            for l in 0..8 {
+                let local = Local {
+                    shut_rd: l & 1 != 0,
+                    shut_wr: l & 2 != 0,
+                    failed: l & 4 != 0,
+                    pending: false,
+                };
+                let mask = signals_to_watch(kind, want, local);
+                let base = reported(events(kind, 0, local), want);
+                for set in 0..1 << bits.len() {
+                    let sig = (0..bits.len())
+                        .filter(|i| set >> i & 1 != 0)
+                        .fold(0, |m, i| m | bits[i]);
+                    let got = reported(events(kind, sig, local), want);
+                    assert_eq!(got & base, base, "signals only add");
+                    assert_eq!(
+                        got != base,
+                        sig & mask != 0,
+                        "{kind:?} want {want:#x} {local:?} signals {sig:#x} mask {mask:#x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// EPL1: Linux's answers for the cases `ctest epoll` and `ctest pollmany` compare with a host.
+#[test]
+fn the_events_are_linuxs() {
+    use abi::signals as s;
+    let l = Local::default();
+    let all = POLLIN | POLLOUT | POLLRDHUP;
+    let of = |k, sig, local| reported(events(k, sig, local), all);
+    assert_eq!(of(Kind::PipeRead, s::PEER_CLOSED, l), POLLHUP);
+    assert_eq!(
+        of(Kind::PipeRead, s::PEER_CLOSED | s::READABLE, l),
+        POLLIN | POLLHUP
+    );
+    assert_eq!(of(Kind::PipeWrite, s::PEER_CLOSED, l), POLLOUT | POLLERR);
+    // the peer shut down writing: no hangup; the peer closed: all of them
+    assert_eq!(
+        reported(events(Kind::Duplex, s::WRITE_CLOSED, l), POLLIN | POLLRDHUP),
+        POLLIN | POLLRDHUP
+    );
+    assert_eq!(
+        reported(events(Kind::Duplex, s::PEER_CLOSED, l), POLLIN | POLLRDHUP),
+        POLLIN | POLLRDHUP | POLLHUP
+    );
+    // ours shut down too: a hangup
+    let shut = Local { shut_wr: true, ..l };
+    assert_eq!(of(Kind::Duplex, s::WRITE_CLOSED, shut), all | POLLHUP);
+    assert_eq!(reported(events(Kind::Udp, 0, l), POLLWRNORM), POLLWRNORM);
+}

@@ -19,17 +19,22 @@
 //! size, are a system call on the VMO and no message; a write past the size, an append (`APPEND`, one message) and a truncate are the server's.
 
 use crate::errno;
+use crate::poll::{Look, Watchers};
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use fdtable::Table;
 use proto::file::{flags as pf, rights, status as ps, MAX_IO};
+use rt::abi::rights::Rights;
+use rt::abi::status::Status;
 use rt::direct::Direct;
 use rt::fs::Fs;
 use rt::sync::Mutex;
+use sockshim::{Kind, Local};
+use waitcore::bindset::Watch;
 
 pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;
@@ -119,6 +124,53 @@ pub struct Stream {
     h: u64,
     owned: bool,
     tty: bool,
+    /// What `poll` and epoll see it as, and whether it is an end of a `socketpair`.
+    kind: Kind,
+    pair: bool,
+    /// Its number among the open descriptions ([`crate::poll::next_uid`]).
+    uid: u64,
+    /// `O_NONBLOCK`.
+    nonblock: AtomicBool,
+    /// `shutdown` of a `socketpair`'s end.
+    shut_rd: AtomicBool,
+    shut_wr: AtomicBool,
+    /// The sets to tell of what no signal says (the terminal's read-ahead, `shutdown`).
+    watchers: Mutex<Watchers>,
+}
+
+impl Stream {
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+
+    pub fn watch(&self, set: &Weak<crate::poll::Set>) {
+        self.watchers.lock().add(set);
+    }
+
+    /// `news`: an `EPOLLET` registration is told ([`crate::poll::tell`]).
+    fn changed(&self, news: bool) {
+        let sets = self.watchers.lock().list();
+        crate::poll::tell(sets, self.uid, news);
+    }
+
+    /// What `poll` and epoll are told of it, asked for `want`.
+    pub fn look(&self, want: i16) -> Look {
+        let local = Local {
+            shut_rd: self.shut_rd.load(Ordering::Relaxed),
+            shut_wr: self.shut_wr.load(Ordering::Relaxed),
+            failed: false,
+            pending: self.tty && !PENDING.lock().is_empty(),
+        };
+        let signals = rt::sys::object_signals(self.h).a1 as u32;
+        Look {
+            now: sockshim::events(self.kind, signals, local),
+            always: sockshim::events(self.kind, 0, local),
+            watch: alloc::vec![Watch {
+                object: self.h,
+                mask: sockshim::signals_to_watch(self.kind, want, local),
+            }],
+        }
+    }
 }
 
 impl Drop for Stream {
@@ -314,11 +366,15 @@ impl Drop for File {
 
 /// An open file description, as a descriptor holds it: a clone shares it.
 #[derive(Clone)]
-enum Entry {
+pub(crate) enum Entry {
     Stream(Arc<Stream>),
     File(Arc<File>),
     /// A socket (S9 step 6).
     Socket(crate::socket::SockRef),
+    /// An epoll set (EPL1).
+    Epoll(Arc<crate::poll::Set>),
+    /// An eventfd, a timerfd or a signalfd (EPL2).
+    Special(Arc<crate::fdkinds::Special>),
 }
 
 /// The process's table, and while a `vfork` child runs, the child's: the child is the thread that called `vfork`, which alone
@@ -353,7 +409,7 @@ static FDS: Mutex<Tables> = Mutex::new(Tables {
 });
 
 /// The description behind `fd`, held for as long as the caller keeps it.
-fn lookup(fd: c_int) -> Option<Entry> {
+pub(crate) fn lookup(fd: c_int) -> Option<Entry> {
     FDS.lock().get(usize::try_from(fd).ok()?).cloned()
 }
 
@@ -365,8 +421,32 @@ fn file(fd: c_int) -> Option<Arc<File>> {
     }
 }
 
-fn stream(h: u64, owned: bool, tty: bool) -> Entry {
-    Entry::Stream(Arc::new(Stream { h, owned, tty }))
+fn stream(h: u64, owned: bool, tty: bool, kind: Kind, pair: bool) -> Entry {
+    Entry::Stream(Arc::new(Stream {
+        h,
+        owned,
+        tty,
+        kind,
+        pair,
+        uid: crate::poll::next_uid(),
+        nonblock: AtomicBool::new(false),
+        shut_rd: AtomicBool::new(false),
+        shut_wr: AtomicBool::new(false),
+        watchers: Mutex::new(Watchers::new()),
+    }))
+}
+
+/// Put `e` in the lowest free descriptor: its number, or the errno.
+pub(crate) fn install(e: Entry) -> Result<c_int, c_int> {
+    // (the guard is gone before a refused entry is dropped: a drop may talk to a server)
+    let r = FDS.lock().insert(0, limit(), e);
+    match r {
+        Ok(fd) => Ok(fd as c_int),
+        Err((why, e)) => {
+            drop(e);
+            Err(table_errno(why))
+        }
+    }
 }
 
 /// Put `e` at `fd`, whatever the limit (start-up).
@@ -391,6 +471,26 @@ pub fn set_table(t: pathres::Table) {
 /// `ELOOP`, as a status of this layer (too many symlinks).
 const LOOP: i32 = -999;
 
+/// What a standard stream is, from the rights of the handle it came as.
+fn kind_of(have: u32) -> Kind {
+    match (have & Rights::READ.0 != 0, have & Rights::WRITE.0 != 0) {
+        (true, false) => Kind::PipeRead,
+        (false, true) => Kind::PipeWrite,
+        _ => Kind::Duplex,
+    }
+}
+
+/// The rights a started program gets for the stream `h` of `kind`: all of this handle's, but for a pipe's end only those of
+/// its way.
+fn rights_for_child(h: u64, kind: Kind) -> u32 {
+    let other_way = match kind {
+        Kind::PipeRead => Rights::WRITE.0,
+        Kind::PipeWrite => Rights::READ.0,
+        _ => return Rights::SAME.0,
+    };
+    rt::sys::handle_basic(h).map_or(Rights::SAME.0, |b| b.rights as u32 & !other_way)
+}
+
 /// Install the three standard streams (handles 0 = absent).
 pub fn init_std(stdin: u64, stdout: u64, stderr: u64, tty_in: bool, tty_out: bool) {
     for (i, h) in [stdin, stdout, stderr].into_iter().enumerate() {
@@ -398,7 +498,12 @@ pub fn init_std(stdin: u64, stdout: u64, stderr: u64, tty_in: bool, tty_out: boo
             // (the terminal: input on descriptor 0 when the shell said `STDIN=tty`, output on 1 and 2 for `STDOUT=tty`; the flag goes with
             // a duplicate)
             let tty = if i == 0 { tty_in } else { tty_out };
-            install_at(i, stream(h, false, tty));
+            // (a pipe's end is given with the right to read or to write, not both: the shell's pipelines, `stdio_for_child`)
+            let kind = match rt::sys::handle_basic(h) {
+                Ok(b) if !tty => kind_of(b.rights as u32),
+                _ => Kind::Duplex,
+            };
+            install_at(i, stream(h, false, tty, kind, false));
         }
     }
 }
@@ -466,6 +571,80 @@ pub fn dup_to(from: c_int, to: c_int) -> c_int {
             -1
         }
     }
+}
+
+/// In a `fork` child: every epoll set is given a port of its own.
+pub fn rebuild_sets() {
+    let sets: Vec<Arc<crate::poll::Set>> = FDS
+        .lock()
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Entry::Epoll(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::poll::rebuild(sets);
+}
+
+/// The `socketpair` end behind `fd`, if it is one.
+fn pair_of(fd: c_int) -> Option<Arc<Stream>> {
+    match lookup(fd)? {
+        Entry::Stream(s) if s.pair => Some(s),
+        _ => None,
+    }
+}
+
+/// `shutdown` of a `socketpair`'s end (`None`: `fd` is not one). `how` is one of `SHUT_RD`, `SHUT_WR`, `SHUT_RDWR`.
+pub fn pair_shutdown(fd: c_int, how: c_int) -> Option<c_int> {
+    let s = pair_of(fd)?;
+    if !(0..=2).contains(&how) {
+        errno::set(22);
+        return Some(-1);
+    }
+    if how == 0 || how == 2 {
+        s.shut_rd.store(true, Ordering::Relaxed);
+    }
+    if how >= 1 {
+        rt::sys::socket_shutdown(s.h);
+        s.shut_wr.store(true, Ordering::Relaxed);
+    }
+    s.changed(true);
+    Some(0)
+}
+
+/// Is `fd` a `socketpair`'s end? (`send` and `recv` on one are `write` and `read`.)
+pub fn is_pair(fd: c_int) -> bool {
+    pair_of(fd).is_some()
+}
+
+/// `socketpair(AF_UNIX, SOCK_STREAM)`: the kernel's two-way socket, both ends. (`SOCK_CLOEXEC` says what is so anyway.)
+#[no_mangle]
+pub unsafe extern "C" fn socketpair(
+    domain: c_int,
+    kind: c_int,
+    protocol: c_int,
+    fds: *mut c_int,
+) -> c_int {
+    const AF_UNIX: c_int = 1;
+    if domain != AF_UNIX {
+        errno::set(97); // EAFNOSUPPORT
+        return -1;
+    }
+    if kind & !(sockshim::SOCK_CLOEXEC | sockshim::SOCK_NONBLOCK) != sockshim::SOCK_STREAM
+        || protocol != 0
+    {
+        errno::set(22);
+        return -1;
+    }
+    let nonblock = kind & sockshim::SOCK_NONBLOCK != 0;
+    let end = |h| {
+        let e = stream(h, true, false, Kind::Duplex, true);
+        if let Entry::Stream(s) = &e {
+            s.nonblock.store(nonblock, Ordering::Relaxed);
+        }
+        e
+    };
+    two(fds, |a, b| (end(a), end(b)))
 }
 
 /// The socket behind `fd`: `Ok(None)` for a descriptor that is not a socket, `Err(())` for one that is not open.
@@ -1067,21 +1246,42 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
         errno::set(9);
         return -1;
     };
-    if n == 0 {
+    // (0 bytes of what can be read is 0; the wrong end of a pipe is refused first, and so are an eventfd, a timerfd and a signalfd,
+    // which have no room for one record)
+    let readable = match &entry {
+        Entry::Stream(s) => s.kind != Kind::PipeWrite,
+        Entry::Socket(_) => true,
+        Entry::File(f) => f.readable,
+        Entry::Epoll(_) | Entry::Special(_) => false,
+    };
+    if n == 0 && readable {
         return 0;
     }
     match entry {
+        Entry::Epoll(_) => {
+            errno::set(22);
+            -1
+        }
         Entry::Stream(s) => {
+            if s.kind == Kind::PipeWrite {
+                errno::set(9);
+                return -1;
+            }
             let h = s.h;
+            if s.shut_rd.load(Ordering::Relaxed) {
+                return read_shut(h, buf as *mut u8, n);
+            }
             // A blocking stream read holds the handle, not the description: a signal's handler may `longjmp` out of it, which
             // would leave a held description open for good (a pipe whose end never closes).
+            let dontwait = s.nonblock.load(Ordering::Relaxed);
             drop(s);
-            read_stream(fd, h, buf as *mut u8, n)
+            read_stream(fd, h, buf as *mut u8, n, dontwait)
         }
         Entry::Socket(s) => {
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
             crate::socket::sock_recv(&s, out, false, None)
         }
+        Entry::Special(s) => s.read(buf as *mut u8, n),
         Entry::File(f) => {
             if !f.readable {
                 errno::set(9);
@@ -1131,18 +1331,22 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
         return -1;
     };
     match entry {
+        Entry::Epoll(_) => {
+            errno::set(22);
+            -1
+        }
         Entry::Stream(s) => {
-            let h = s.h;
-            drop(s); // (as in `read`)
-            match crate::sig::stream_write(h, data) {
-                Ok(w) => w as isize,
-                Err(e) => {
-                    errno::set(e); // EPIPE, or EINTR when a signal's handler ran
-                    -1
-                }
+            if s.kind == Kind::PipeRead {
+                errno::set(9);
+                return -1;
             }
+            let (h, shut) = (s.h, s.shut_wr.load(Ordering::Relaxed));
+            let dontwait = s.nonblock.load(Ordering::Relaxed);
+            drop(s); // (as in `read`)
+            write_stream(h, shut, data, false, dontwait)
         }
         Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
+        Entry::Special(s) => s.write(data),
         Entry::File(f) => {
             if !f.writable {
                 errno::set(9);
@@ -1164,6 +1368,67 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
             })
         }
     }
+}
+
+/// A read after `SHUT_RD`: what is queued, then the end; nothing is waited for (one call, so that two readers cannot both see the
+/// last byte and one then sleep).
+unsafe fn read_shut(h: u64, buf: *mut u8, n: usize) -> isize {
+    loop {
+        let r = rt::sys::socket_read(h, buf, n.min(CHUNK));
+        match r.status() {
+            Some(Status::Ok) => return r.a1 as isize,
+            // (nothing was taken: call again now)
+            Some(Status::Retry) => {}
+            Some(Status::NoMemory) => {
+                errno::set(12);
+                return -1;
+            }
+            _ => return 0,
+        }
+    }
+}
+
+/// Write to a stream's handle; `shut` is that `shutdown` was made here, `nosignal` is `MSG_NOSIGNAL`.
+fn write_stream(h: u64, shut: bool, data: &[u8], nosignal: bool, dontwait: bool) -> isize {
+    let r = if shut {
+        if !nosignal {
+            crate::sig::sigpipe();
+        }
+        Err(32) // EPIPE
+    } else {
+        crate::sig::stream_write(h, data, nosignal, dontwait)
+    };
+    match r {
+        Ok(w) => w as isize,
+        Err(e) => {
+            errno::set(e); // EPIPE, or EINTR when a signal's handler ran
+            -1
+        }
+    }
+}
+
+/// `send` on a `socketpair`'s end (`None`: `fd` is not one).
+pub fn pair_send(fd: c_int, data: &[u8], nosignal: bool, dontwait: bool) -> Option<isize> {
+    let s = pair_of(fd)?;
+    let (h, shut) = (s.h, s.shut_wr.load(Ordering::Relaxed));
+    let dontwait = dontwait || s.nonblock.load(Ordering::Relaxed);
+    drop(s); // (as in `read`)
+    Some(write_stream(h, shut, data, nosignal, dontwait))
+}
+
+/// `recv` on a `socketpair`'s end (`None`: `fd` is not one).
+pub unsafe fn pair_recv(fd: c_int, buf: *mut u8, n: usize, dontwait: bool) -> Option<isize> {
+    let s = pair_of(fd)?;
+    if n == 0 {
+        return Some(0);
+    }
+    let h = s.h;
+    if s.shut_rd.load(Ordering::Relaxed) {
+        return Some(read_shut(h, buf, n));
+    }
+    let dontwait = dontwait || s.nonblock.load(Ordering::Relaxed);
+    drop(s); // (as in `read`)
+    Some(read_stream(fd, h, buf, n, dontwait))
 }
 
 /// `writev` to a file, at one hold of the position, so that the mode looked at is the mode written in (`None`: `fd` is not a file). Appending, the
@@ -1414,7 +1679,7 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
 pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>)> {
     match lookup(fd)? {
         Entry::Stream(s) => {
-            let d = rt::sys::handle_duplicate(s.h, rt::abi::rights::Rights::SAME.0);
+            let d = rt::sys::handle_duplicate(s.h, rights_for_child(s.h, s.kind));
             if d.status != 0 {
                 return None;
             }
@@ -1457,15 +1722,22 @@ pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64) {
 /// two-way, so a pipe is one used one way).
 #[no_mangle]
 pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
+    two(fds, |a, b| {
+        (
+            stream(a, true, false, Kind::PipeRead, false),
+            stream(b, true, false, Kind::PipeWrite, false),
+        )
+    })
+}
+
+/// A connected pair of the kernel's sockets, each end made a description by `make`, in the two lowest free descriptors.
+unsafe fn two(fds: *mut c_int, make: impl FnOnce(u64, u64) -> (Entry, Entry)) -> c_int {
     let c = rt::sys::socket_create();
     if c.status != 0 {
         errno::set(24);
         return -1;
     }
-    let (a, b) = (
-        stream(c.a1 as u64, true, false),
-        stream(c.a2 as u64, true, false),
-    );
+    let (a, b) = make(c.a1 as u64, c.a2 as u64);
     let mut t = FDS.lock();
     let r = match t.insert(0, limit(), a) {
         Ok(r) => r,
@@ -1532,16 +1804,40 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
         }
         return dup_from(fd, min as usize);
     }
-    match socket_of(fd) {
-        Ok(Some(s)) => crate::socket::sock_fcntl(&s, cmd, arg as c_int),
-        Ok(None) => match cmd {
+    match lookup(fd) {
+        Some(Entry::Socket(s)) => crate::socket::sock_fcntl(&s, cmd, arg as c_int),
+        Some(Entry::Stream(s)) => stream_fcntl(&s, cmd, arg as c_int),
+        Some(Entry::Special(s)) => s.fcntl(cmd, arg as c_int),
+        Some(_) => match cmd {
             1..=4 => 0,
             _ => fail(-4),
         },
-        Err(()) => {
+        None => {
             errno::set(9);
             -1
         }
+    }
+}
+
+/// `fcntl` on a standard stream, a pipe's end or a `socketpair`'s: the access mode and `O_NONBLOCK`.
+fn stream_fcntl(s: &Stream, cmd: c_int, arg: c_int) -> c_int {
+    const O_NONBLOCK: c_int = 0o4000;
+    match cmd {
+        3 => {
+            let mode = match s.kind {
+                Kind::PipeRead => O_RDONLY,
+                Kind::PipeWrite => O_WRONLY,
+                _ => O_RDWR,
+            };
+            let nonblock = s.nonblock.load(Ordering::Relaxed);
+            mode | if nonblock { O_NONBLOCK } else { 0 }
+        }
+        4 => {
+            s.nonblock.store(arg & O_NONBLOCK != 0, Ordering::Relaxed);
+            0
+        }
+        1 | 2 => 0, // F_GETFD / F_SETFD
+        _ => fail(-4),
     }
 }
 
@@ -1815,7 +2111,7 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
             Err(e) => fail(e),
         },
         Some(Entry::Stream(s)) => {
-            let tty = s.tty;
+            let (tty, pair) = (s.tty, s.pair);
             let info = proto::file::StatInfo {
                 kind: 1,
                 size: 0,
@@ -1825,11 +2121,26 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
                 gid: proto::file::ABSENT,
             };
             fill_stat(out, &info, 0, &[]);
-            (*out).st_mode = if tty {
+            (*out).st_mode = if pair {
+                S_IFSOCK | 0o777
+            } else if tty {
                 S_IFCHR | 0o620
             } else {
                 S_IFIFO | 0o600
             };
+            0
+        }
+        Some(Entry::Epoll(_) | Entry::Special(_)) => {
+            let info = proto::file::StatInfo {
+                kind: 1,
+                size: 0,
+                mtime: 0,
+                mode: 0o600,
+                uid: proto::file::ABSENT,
+                gid: proto::file::ABSENT,
+            };
+            fill_stat(out, &info, 0, &[]);
+            (*out).st_mode = 0o600;
             0
         }
         Some(Entry::Socket(_)) => {
@@ -2036,14 +2347,14 @@ static PENDING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// Read from a standard stream. On a terminal the end of input is the byte `0x04`, delivered in the
 /// stream like any other: the bytes before it come out first, then a read returns 0 (end of input),
 /// and what follows is kept for the read after that.
-unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize) -> isize {
+unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize, dontwait: bool) -> isize {
     let tty = fd == 0 && is_tty(0);
     if !tty {
         // (nothing to keep back: straight into the caller's buffer, so that a pipe read allocates nothing)
         let out = core::slice::from_raw_parts_mut(buf, n.min(CHUNK));
-        return match crate::sig::stream_read(h, out) {
-            Err(e) if e == 4 || e == 12 => {
-                errno::set(e); // EINTR, or ENOMEM: no room to wait (never an end of file)
+        return match crate::sig::stream_read(h, out, dontwait) {
+            Err(e) if e == 4 || e == 11 || e == 12 => {
+                errno::set(e); // EINTR, EAGAIN, or ENOMEM: no room to wait (never an end of file)
                 -1
             }
             Ok(got) => got as isize,
@@ -2058,6 +2369,7 @@ unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize) -> isize {
     if data.is_empty() {
         // a terminal in non-canonical mode with VMIN = 0: the read gives up after VTIME tenths of a second (at once for 0)
         if tty
+            && !dontwait
             && crate::term::TERM_RAWISH.load(Ordering::Relaxed) != 0
             && crate::term::TERM_VMIN.load(Ordering::Relaxed) == 0
         {
@@ -2083,9 +2395,9 @@ unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize) -> isize {
             }
         }
         let mut tmp = alloc::vec![0u8; n.min(CHUNK)];
-        match crate::sig::stream_read(h, &mut tmp) {
-            Err(e) if e == 4 || e == 12 => {
-                errno::set(e); // EINTR or ENOMEM
+        match crate::sig::stream_read(h, &mut tmp, dontwait) {
+            Err(e) if e == 4 || e == 11 || e == 12 => {
+                errno::set(e); // EINTR, EAGAIN or ENOMEM
                 return -1;
             }
             Ok(0) | Err(_) => return 0,
@@ -2111,6 +2423,10 @@ unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize) -> isize {
     core::ptr::copy_nonoverlapping(data.as_ptr(), buf, give);
     if tty && give < data.len() {
         *PENDING.lock() = data.split_off(give);
+        // (no signal says that there is still something to read)
+        if let Some(Entry::Stream(s)) = lookup(fd) {
+            s.changed(false);
+        }
     }
     if eof {
         0

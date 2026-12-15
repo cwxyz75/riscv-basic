@@ -1,0 +1,45 @@
+ok: 1000 pipes
+ok: nothing is ready
+ok: 100 rounds: each poll told exactly the pipes written so far
+polls: 401
+ok: a poll with nothing changed makes the same few system calls for 1000 pipes as for 10
+ok: a wait past a second makes no more system calls than a short one
+ok: epoll_wait with 3 ready costs the same among 1000 as among 10
+ok: and edge-triggered
+ok: 4 of 500 that are always ready cost what 4 of 10 do
+ok: and each of the 500 has its turn
+ok: a write from another thread ends a wait on 1000
+ok: a closed descriptor is POLLNVAL
+ok: a new pipe takes the number
+ok: and is watched afresh: nothing to read
+ok: then readable
+ok: one pipe under two numbers, twice over: each entry hears what it asked for
+ok: drained
+ok: the other end gone: hangup for a reader, error for a writer
+ok: a regular file is always ready
+ok: select: the readable pipe and the writable end
+ok: drained
+ok: select of a closed descriptor is EBADF
+ok: a signal interrupts a poll with no timeout
+ok: a pipe for the handler
+ok: a child's end is heard while polling
+ok: and it is waited for
+ok: a socketpair that does not block
+ok: nothing to read is EAGAIN
+ok: and says so
+ok: a byte crosses
+ok: a full socket is EAGAIN, and not writable
+ok: drained: writable again
+ok: a socketpair that blocks
+ok: MSG_DONTWAIT on a recv
+ok: and on a send and a recv
+ok: fcntl makes it not block
+ok: and block again
+ok: the peer closed: the end, not EAGAIN
+ok: a pipe's ends are one way each
+ok: each the wrong way is EBADF
+ok: an empty pipe that does not block
+ok: a full one
+ok: drained
+ok: the writer gone: the end
+pollmany: 0 failures

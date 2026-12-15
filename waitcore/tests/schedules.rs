@@ -112,6 +112,11 @@ impl Env for Sim {
         Bound::Ok
     }
 
+    // (the one edge binding the library makes is a child's stop, which this child never does)
+    fn bind_edge(&self, key: u64, object: u64, mask: u32) -> Bound {
+        self.bind(key, object, mask)
+    }
+
     fn unbind(&self, key: u64) {
         let mut p = self.port.lock().unwrap();
         p.bound.remove(&key);
