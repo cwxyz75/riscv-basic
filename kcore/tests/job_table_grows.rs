@@ -78,15 +78,17 @@ fn a_slot_is_reused_only_after_unlink() {
     assert_eq!(d.index(), a.index(), "after the unlink the slot comes back");
     let _ = b;
 
-    // (with the pool otherwise empty, the refusal is at once, and the unlink is what ends it)
+    // (with the pool otherwise empty, the refusal is at once, unless a dead slot waits: the call's own bounded unlink then ends it)
     let jobs = Jobs::with_capacity(3);
     let a = make(&jobs, JobId::ROOT).unwrap();
     let _b = make(&jobs, JobId::ROOT).unwrap();
     assert_eq!(make(&jobs, JobId::ROOT), Err(JobError::TooManyJobs));
     jobs.release(a);
-    assert_eq!(make(&jobs, JobId::ROOT), Err(JobError::TooManyJobs));
-    assert_eq!(jobs.unlink_pending(usize::MAX), 1);
+    assert!(jobs.unlinks_pending());
+    // (the refused creation unlinks the dead slot itself, a bounded pass, and has it)
     assert_eq!(make(&jobs, JobId::ROOT).unwrap().index(), a.index());
+    assert!(!jobs.unlinks_pending());
+    assert_eq!(make(&jobs, JobId::ROOT), Err(JobError::TooManyJobs));
 }
 
 /// The unlink goes up a chain of dead jobs in one call (each parent is freed when its last child's use goes), and gives no more slots back than its budget.

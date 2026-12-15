@@ -23,6 +23,8 @@ pub const JOB_DEPTH_MAX: u32 = 16;
 /// The job slots one chunk of the table holds (the directory's growth: [`JobDir`]).
 pub const JOB_CHUNK: u32 = 64;
 
+/// The dead jobs' slots a refused creating call unlinks itself before it tries once more (KLIM1).
+pub const JOB_INLINE_UNLINK: usize = 16;
 /// The slots, heads or objects one step of a walk over the job table looks at (KW1: a bound on one call's work; OD407): a walk keeps its cursor and goes
 /// on in the next step.
 pub const JOB_WALK_BUDGET: usize = 256;
@@ -647,6 +649,8 @@ struct Tree {
     unlink: AtomicU32,
     /// The collector's own part of the unlink list: what a call of [`Jobs::unlink_pending`] left past its budget (read by `unlinks_pending`).
     held: AtomicU32,
+    /// Set while a call of [`Jobs::unlink_pending`] runs: the one consumer of `held` and of the shared stack.
+    consuming: AtomicBool,
 }
 
 pub use crate::swapmap::SWAP_AREAS_MAX;
@@ -672,6 +676,9 @@ pub enum SwapAttach {
 pub trait JobsAt {
     /// The ledger.
     fn ledger(&mut self) -> &Jobs;
+    /// A preemption point between two steps of a walk over the job table (KLIM1, KW1: a step looks at [`JOB_WALK_BUDGET`] slots): the kernel's lets go of the
+    /// ledger's gate if this holds it and passes `irq::window()`; the caller holds no lock and no gate of its own. The default does nothing (the host).
+    fn step_point(&mut self) {}
     /// Run `f` on the ledger (one bracket of the frame ledger's audit around it in the kernel, when the caller is not in one already). `f` takes no
     /// object's lock.
     fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
@@ -879,6 +886,7 @@ impl Jobs {
             heads,
             unlink: AtomicU32::new(UNLINK_NIL),
             held: AtomicU32::new(UNLINK_NIL),
+            consuming: AtomicBool::new(false),
         }))
     }
 
@@ -1317,16 +1325,37 @@ impl Jobs {
             b.children.reserve(1).map_err(|_| JobError::NoCommit)
         })
         .unwrap_or(Err(JobError::NoSuchJob))?;
-        let Some(i) = self.0.dir.take() else {
-            return Err(JobError::TooManyJobs);
-        };
-        let id = JobId(i);
-        let r = self.create_in(id, parent, limits);
-        if r.is_err() {
-            // (never reachable: no use was ever stored, no list holds it)
-            self.0.dir.give(i);
+        // (KLIM1: a refusal that dead jobs waiting for the collector's unlink may cause (a slot not yet given back; a job count not yet credited, the parent of a dead
+        // job being freed by the unlink) is tried once more after a bounded unlink of the caller's own: no waiting, at most `JOB_INLINE_UNLINK` slots)
+        let mut again = true;
+        loop {
+            let Some(i) = self.0.dir.take() else {
+                if again && self.unlink_inline() {
+                    again = false;
+                    continue;
+                }
+                return Err(JobError::TooManyJobs);
+            };
+            let id = JobId(i);
+            match self.create_in(id, parent, limits) {
+                Ok(()) => return Ok(id),
+                Err(e) => {
+                    // (never reachable past `create_in`'s own undo: no use was ever stored, no list holds the slot)
+                    self.0.dir.give(i);
+                    if e == JobError::Exceeded && again && self.unlink_inline() {
+                        again = false;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
         }
-        r.map(|()| id)
+    }
+
+    /// A bounded part of the collector's work done by a creating call that was refused: true if it gave back at least one slot (it is skipped, with nothing
+    /// done, while another call or the collector is in [`Jobs::unlink_pending`]: a call waits for no one).
+    fn unlink_inline(&self) -> bool {
+        self.unlinks_pending() && self.unlink_pending(JOB_INLINE_UNLINK) > 0
     }
 
     /// `create`'s steps, slot `id` taken (a frame of its own: a `Limits` is a hundred bytes, KT13).
@@ -1513,8 +1542,24 @@ impl Jobs {
     /// taken alone (`children.remove` never allocates), let go, and only then is the slot given back (so it is never free while a parent's list holds it)
     /// and the parent released, which may free the parent in turn: it is pushed on the stack and handled in this call's next round, so a chain of dead jobs
     /// goes in one call. The caller holds no lock and passes its preemption point between calls; the rest of a stack past the budget is kept
-    /// as the consumer's own list (`held`), so a call costs its budget, not the backlog. **One consumer at a time**: two concurrent calls could overwrite each other's `held`.
+    /// as the consumer's own list (`held`), so a call costs its budget, not the backlog. One consumer at a time, by `consuming`.
     pub fn unlink_pending(&self, budget: usize) -> usize {
+        // (one consumer at a time: the collector's, or a refused creating call's. A caller that finds another in it does nothing and waits for no one; the
+        // entries stay where they are, and `unlinks_pending` stays true)
+        if self
+            .0
+            .consuming
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
+        let done = self.unlink_locked(budget);
+        self.0.consuming.store(false, Ordering::Release);
+        done
+    }
+
+    fn unlink_locked(&self, budget: usize) -> usize {
         let mut done = 0usize;
         while done < budget {
             // (the part of an earlier call's stack left over, then the shared stack taken whole: the consumer is single, so neither has an ABA to fear)
@@ -2751,6 +2796,81 @@ mod tests {
         assert!(!j.is_within(a, b) && !j.is_within(c, a) && !j.is_within(b, c));
     }
 
+    /// KLIM1 (review): `create`'s late failure. The room reserved for the child in its parent's list was used by a racing sibling and could not be made
+    /// again (the kernel short of memory at that moment), after the child's charge was made: `undo_create` takes the charge back, and the slot is as a
+    /// free one is. Driven by the steps `create_in` takes up to that point (a scripted interleave: the race and the shortage cannot be made on the host).
+    #[test]
+    fn an_undone_creation_leaves_no_charge_no_use_and_no_list_entry() {
+        let jobs = Jobs::new();
+        let parent = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let before = jobs.usage(JobId::ROOT).unwrap();
+        let live = jobs.live();
+        let uses = jobs.hot(parent).unwrap().uses.load(Ordering::Acquire);
+        // the creation up to its charge, as `create_in` makes it
+        let i = jobs.0.dir.take().unwrap();
+        let id = JobId(i);
+        let hot = jobs.hot(id).unwrap();
+        jobs.0.heads.set_parent(id, Some(parent));
+        jobs.on_hart(|h| jobs.0.ledger.create(h, id, parent, &Limits::UNLIMITED))
+            .unwrap();
+        assert_eq!(
+            jobs.usage(JobId::ROOT).unwrap().get(Resource::Jobs),
+            before.get(Resource::Jobs) + 1,
+            "the charge is made"
+        );
+        // the place in the parent's list is refused: the charge goes back
+        assert_eq!(
+            jobs.undo_create(id, hot, JobError::NoCommit),
+            Err(JobError::NoCommit)
+        );
+        assert_eq!(
+            jobs.usage(JobId::ROOT).unwrap().get(Resource::Jobs),
+            before.get(Resource::Jobs),
+            "the job count is back"
+        );
+        assert!(!jobs.exists(id), "the record is freed");
+        assert_eq!(jobs.live(), live, "no live job was added");
+        assert_eq!(
+            jobs.hot(parent).unwrap().uses.load(Ordering::Acquire),
+            uses,
+            "the parent holds no use for it"
+        );
+        assert!(
+            jobs.locked(parent, |b| !b.children.contains(&id.0))
+                .unwrap(),
+            "no list holds it"
+        );
+        // the slot is as a free one: given back, it is the next job
+        jobs.0.dir.give(i);
+        assert_eq!(jobs.create(parent, Limits::UNLIMITED).unwrap(), id);
+    }
+
+    /// KLIM1 (follow-up): a `create` refused for what dead jobs still hold is tried once more after a bounded unlink of its own. A parent kept alive only by a
+    /// dead child is freed, and its job count credited, by the unlink: with room for one job below `top`, a nested job closed (its last use, then its child's)
+    /// leaves the count at 1 until the unlink, and the next `create` below `top` is not refused.
+    #[test]
+    fn a_create_right_after_a_nested_close_is_not_refused_for_the_unlinks_lag() {
+        let jobs = Jobs::new();
+        let top = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let mid = jobs.create(top, Limits::UNLIMITED).unwrap();
+        let leaf = jobs.create(mid, Limits::UNLIMITED).unwrap();
+        let mut l = Limits::UNLIMITED;
+        l.jobs = 1; // room for one job below `top`
+        jobs.set_limits(top, l).unwrap();
+        assert_eq!(
+            jobs.create(top, Limits::UNLIMITED),
+            Err(JobError::Exceeded),
+            "the limit binds"
+        );
+        jobs.release(mid); // (the creator's use: the leaf's keeps the record)
+        jobs.release(leaf); // (the leaf is freed at once; the mid, kept by it, waits for the unlink)
+        assert!(jobs.unlinks_pending());
+        let again = jobs.create(top, Limits::UNLIMITED);
+        assert!(again.is_ok(), "refused for the lag: {again:?}");
+        // a limit that really binds is still a refusal, after one bounded pass
+        assert_eq!(jobs.create(top, Limits::UNLIMITED), Err(JobError::Exceeded));
+    }
+
     #[test]
     fn the_number_of_jobs_is_bounded_by_the_directory() {
         let j = Jobs::with_capacity(70);
@@ -2765,14 +2885,17 @@ mod tests {
             }
         }
         assert_eq!(j.live(), 70);
-        // (the freed job's slot is used again after the collector's unlink, not before)
-        j.release(made.pop().unwrap());
+        // (the freed job's slot is used again after the unlink, not before: the refused creation does it itself, once, and then has the slot)
+        let gone = made.pop().unwrap();
+        j.release(gone);
+        assert!(j.unlinks_pending());
+        let again = j.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        assert_eq!(again.index(), gone.index());
+        assert!(!j.unlinks_pending());
         assert_eq!(
             j.create(JobId::ROOT, Limits::UNLIMITED),
             Err(JobError::TooManyJobs)
         );
-        assert_eq!(j.unlink_pending(usize::MAX), 1);
-        assert!(j.create(JobId::ROOT, Limits::UNLIMITED).is_ok());
     }
 
     /// An independent model: each job's usage is recomputed from per-job *own* charges by

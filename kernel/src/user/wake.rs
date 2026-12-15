@@ -142,10 +142,20 @@ pub(super) fn reap_dead_peers() {
 #[inline(never)]
 fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
     if shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) != 0 {
-        super::call::with_section(|s| {
-            let _pin = klock::kdomain::pin();
-            ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
-        });
+        // (KLIM1, KW1: one step of 256 slots to a section and a pin, a preemption point between two: none is held there)
+        if super::call::with_section(|s| ksys::exception::reap_job_channels_begin(s)) {
+            let mut from = 0u32;
+            loop {
+                let more = super::call::with_section(|s| {
+                    let _pin = klock::kdomain::pin();
+                    ksys::exception::reap_job_channels_step(s, &mut kmem::lazy_jobs(), &mut from)
+                });
+                if !more {
+                    break;
+                }
+                crate::irq::window();
+            }
+        }
     }
     // (the reaps close kernel ends: what they freed is on this thread's list)
     pay_dying();

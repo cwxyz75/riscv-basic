@@ -1992,43 +1992,55 @@ fn closed_channel_of(
 /// installed dying list (ORG1, KW1). The registry counts the deaths of watched peers (`Shared::dead_peers_take`): one swap when none died, a look at
 /// every job with a channel when some did.
 pub fn reap_closed_job_channels(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt) {
-    let us = &mut us.proc_cx();
-    if us
+    if !reap_job_channels_begin(us) {
+        return;
+    }
+    let mut from = 0u32;
+    while reap_job_channels_step(us, jobs, &mut from) {}
+}
+
+/// The start of a reap (KLIM1, KW1): swaps the count of deaths of watched job channels; false when none died (nothing to look at).
+pub fn reap_job_channels_begin(us: &mut impl AsProcCx) -> bool {
+    us.proc_cx()
         .objs()
         .shared()
         .dead_peers_take(kcore::object::CLOSE_JOB_EXC)
-        == 0
+        != 0
+}
+
+/// One step of a reap: the heads from `from` on, [`kcore::job::JOB_WALK_BUDGET`] of them at most, up to the first job whose channel's user end closed, whose
+/// kernel end is closed (one job at a time, so that no list is made: this runs where nothing may be refused). `from` moves on; false when the walk is done.
+/// The kernel runs each step in a section and a pin of its own and passes a preemption point between two (no lock is held between steps).
+pub fn reap_job_channels_step(
+    us: &mut impl AsProcCx,
+    jobs: &mut dyn JobsAt,
+    from: &mut u32,
+) -> bool {
+    let us = &mut us.proc_cx();
+    let j = match jobs
+        .heads()
+        .next_with_channel(*from, kcore::job::JOB_WALK_BUDGET)
     {
-        return;
-    }
-    // (one job at a time, so that no list is made: this runs where nothing may be refused)
-    // (KLIM1, KW1: the heads are looked at `JOB_WALK_BUDGET` at a time; a step that found none goes on from where its budget ended)
-    let mut from = 0u32;
-    loop {
-        let j = match jobs
-            .heads()
-            .next_with_channel(from, kcore::job::JOB_WALK_BUDGET)
-        {
-            ChannelStep::Found(j) => j,
-            ChannelStep::More(next) => {
-                from = next;
-                continue;
-            }
-            ChannelStep::End => return,
-        };
-        from = j.index().saturating_add(1);
-        let Some((obj, h)) = closed_channel_of(us, jobs, j) else {
-            continue;
-        };
-        let shared = us.shared;
-        let mut ktable_g = shared.ktable.lock();
-        let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
-        let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
-        // (JBO2: the end taken out of the job's object under its `OBJ` only if it is still the end whose peer closed (a replaced end is left), the head's
-        // bit with it; closed after that lock is let go: the close takes the channel's own and credits the job)
-        if ipc::job_take_exc(objs, jobs.heads(), obj, h) {
-            // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays: the installed list)
-            let _ = ktable.close_bounded(objs, h);
+        ChannelStep::Found(j) => j,
+        ChannelStep::More(next) => {
+            *from = next;
+            return true;
         }
+        ChannelStep::End => return false,
+    };
+    *from = j.index().saturating_add(1);
+    let Some((obj, h)) = closed_channel_of(us, jobs, j) else {
+        return true;
+    };
+    let shared = us.shared;
+    let mut ktable_g = shared.ktable.lock();
+    let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
+    // (JBO2: the end taken out of the job's object under its `OBJ` only if it is still the end whose peer closed (a replaced end is left), the head's
+    // bit with it; closed after that lock is let go: the close takes the channel's own and credits the job)
+    if ipc::job_take_exc(objs, jobs.heads(), obj, h) {
+        // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays: the installed list)
+        let _ = ktable.close_bounded(objs, h);
     }
+    true
 }
