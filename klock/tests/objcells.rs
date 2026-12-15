@@ -3,7 +3,7 @@
 
 use kcore::object::{ObjId, Object, SlotCells};
 use klock::aslock::HookMachine;
-use klock::objcells::{SpinCells, BLOCK};
+use klock::objcells::{top_words_for, SpinCells, BLOCK, MID, TOP};
 
 struct Plain;
 
@@ -150,4 +150,44 @@ fn an_objects_charge_covers_its_whole_cell() {
         "a cell of {cell} bytes, an object charged {}",
         kcore::ipc::OBJECT_BYTES
     );
+}
+
+/// KLIM3: the top array is sized from the objects backstop, so a store made for more than 2^26 objects accepts an index above 2^26 (the fixed 1024-word
+/// array was the bound), and one made for few holds only what the backstop and the caches' slack need.
+#[test]
+fn a_store_is_sized_for_the_objects_it_was_made_for() {
+    assert_eq!(
+        SpinCells::<Plain, HookMachine>::new().capacity(),
+        BLOCK * MID * TOP,
+        "the host's default is 2^26"
+    );
+    let big = SpinCells::<Plain, HookMachine>::with_capacity(1, 1 << 27);
+    assert!(
+        big.capacity() > 1 << 26,
+        "2^27 objects fit: {}",
+        big.capacity()
+    );
+    assert!(big.capacity() >= 1 << 27);
+    assert_eq!(big.capacity(), top_words_for(1 << 27) * MID * BLOCK);
+    // 8 TiB of RAM (2^31 objects): the top array stops at what a 32-bit slot index names
+    let huge = SpinCells::<Plain, HookMachine>::with_capacity(1, usize::MAX);
+    assert_eq!(huge.capacity(), 1usize << 32);
+    // a small machine: one word and one more for the caches
+    let small = SpinCells::<Plain, HookMachine>::with_capacity(1, 65_536);
+    assert_eq!(small.capacity(), 2 * MID * BLOCK);
+}
+
+/// KLIM3: the refusal of a block reads the stored size, not a constant.
+#[test]
+fn a_store_made_for_few_objects_refuses_a_block_past_its_top_array() {
+    let c = SpinCells::<Plain, HookMachine>::with_capacity(1, 1);
+    let room = c.capacity();
+    assert_eq!(room, 2 * MID * BLOCK);
+    let mut last = 0;
+    for _ in 0..room {
+        last = c.take_free().expect("a slot within the capacity");
+    }
+    assert_eq!(last as usize, room - 1);
+    assert_eq!(c.take_free(), None, "no block past the top array");
+    assert_eq!(c.published(room as u32), None);
 }

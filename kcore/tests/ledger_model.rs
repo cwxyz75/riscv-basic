@@ -275,6 +275,37 @@ impl World {
         }
     }
 
+    /// KLIM9: `pages_in_force`, `pages_room` and `depth` of `j` against a naive walk of this world's own parent list.
+    fn check_chain(&self, j: JobId, step: u64) {
+        let (mut in_force, mut room, mut depth) = (UNLIMITED, UNLIMITED, 0u64);
+        let mut cur = Some(j);
+        while let Some(c) = cur {
+            depth += 1;
+            let limit = self.reference.limits(c).unwrap().pages;
+            in_force = in_force.min(limit);
+            if limit != UNLIMITED {
+                let used = self.reference.usage(c).unwrap().pages;
+                room = room.min(limit.saturating_sub(used));
+            }
+            cur = self.jobs.iter().find(|(id, _)| *id == c).map(|(_, p)| *p);
+        }
+        assert_eq!(
+            self.reference.pages_in_force(j),
+            in_force,
+            "step {step}: pages in force for {j:?}"
+        );
+        assert_eq!(
+            self.reference.pages_room(j),
+            room,
+            "step {step}: pages room for {j:?}"
+        );
+        assert_eq!(
+            self.reference.depth(j),
+            depth,
+            "step {step}: depth of {j:?}"
+        );
+    }
+
     /// The report equals the reference's for every live job; no counter is above its limit while stock is held below it.
     fn check(&self, step: u64) {
         for j in self.live() {
@@ -290,6 +321,7 @@ impl World {
                     "step {step}: device usage {r:?} of {j:?}"
                 );
             }
+            self.check_chain(j, step);
             let limits = self.reference.limits(j).unwrap();
             for r in ALL {
                 let counted = self.ledger.counted(j, r);

@@ -16,7 +16,7 @@ pub struct Backstops {
     pub objects: usize,
     /// Bytes queued in all channels and sockets: RAM / 32.
     pub ipc_bytes: usize,
-    /// Live processes: RAM / 1 MiB, at most 2^20 (no call takes every process's address space: T335). The processes that have a thread are bounded by
+    /// Live processes: RAM / 1 MiB, at most 2^22 (Linux's `PID_MAX_LIMIT`; no call takes every process's address space: T335). The processes that have a thread are bounded by
     /// the user-thread backstop as well (`user_threads`).
     pub processes: usize,
     /// Live user threads: RAM / 64 KiB. The kernel-stack window is sized to hold a slot for each (`kwindow::user_slots`, OD294), so there is no second cap.
@@ -44,7 +44,7 @@ impl Backstops {
         let d = Backstops::DEFAULT;
         let objects = (ram / 4096) as usize;
         let ipc_bytes = (ram / 32) as usize;
-        let processes = ((ram >> 20) as usize).min(1 << 20);
+        let processes = ((ram >> 20) as usize).min(1 << 22);
         let user_threads = ((ram >> 16) as usize).min(stack_slots);
         let dma_total_pages = ram / 16 / PAGE;
         Backstops {

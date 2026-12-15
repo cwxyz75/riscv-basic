@@ -7541,7 +7541,7 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// Translations a copy-on-write fault replaced since the last `take_replaced` (MM8): other harts may still cache the old, read-only ones.
     replaced: u64,
     /// Most regions this space may hold: the job's quota as the caller last set it (`set_region_limit`), never above `MAX_REGIONS` (PL8).
-    region_limit: u16,
+    region_limit: u32,
     /// The id the VMOs' lists of mappings know this space by (T207 ML1): unique among spaces, never reused (a counter), so a walker that has gone
     /// past one owner cannot meet it again.
     owner: u64,
@@ -7556,7 +7556,7 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     meter: Option<JobId>,
     /// The region records charged so far (at least `regions.len()`): a call that can make regions first `reserve_regions`, and `settle_regions` gives
     /// back what it did not use.
-    region_paid: u16,
+    region_paid: u32,
     /// Counts the times `release_tables` freed a table: a large mapping that builds its tables in slices with the lock let go between them (`ksys::tables_step`)
     /// finds out that some may be gone again.
     prune_gen: u32,
@@ -7615,7 +7615,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             regions: crate::fmap::FMap::new(),
             next_gen: 1,
             replaced: 0,
-            region_limit: abi::limits::MAX_REGIONS as u16,
+            region_limit: abi::limits::MAX_REGIONS as u32,
             owner: NEXT_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             tables,
             meter: None,
@@ -7675,7 +7675,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             regions: crate::fmap::FMap::new(),
             next_gen: 1,
             replaced: 0,
-            region_limit: abi::limits::MAX_REGIONS as u16,
+            region_limit: abi::limits::MAX_REGIONS as u32,
             owner,
             tables,
             meter: None,
@@ -7744,9 +7744,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// Set the most regions this space may hold (the job's quota: `Jobs::region_limit`); the hard backstop `MAX_REGIONS` caps it. A space already over it keeps its
     /// regions and can add none.
     pub fn set_region_limit(&mut self, limit: u64) {
-        self.region_limit = u16::try_from(limit)
-            .unwrap_or(u16::MAX)
-            .min(abi::limits::MAX_REGIONS as u16);
+        self.region_limit = u32::try_from(limit)
+            .unwrap_or(u32::MAX)
+            .min(abi::limits::MAX_REGIONS as u32);
     }
 
     /// The changes made to the space's translations since the last call, and forget them: the caller flushes them (`unmapbatch`) on every hart that
@@ -8211,7 +8211,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     RegionError::TooMany
                 }
             })?;
-        self.region_paid = u16::try_from(want).unwrap_or(u16::MAX);
+        self.region_paid = u32::try_from(want).unwrap_or(u32::MAX);
         Ok(())
     }
 
@@ -8220,7 +8220,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let Some(job) = self.meter else {
             return;
         };
-        let have = u16::try_from(self.regions.len()).unwrap_or(u16::MAX);
+        let have = u32::try_from(self.regions.len()).unwrap_or(u32::MAX);
         if self.region_paid > have {
             // (the room the map's vectors kept for the regions that went goes with their records, T254)
             self.regions.trim();

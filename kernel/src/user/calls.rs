@@ -358,6 +358,15 @@ impl ksys::Machine for KernelMachine {
     fn harts_online(&self) -> u64 {
         crate::smp::online() as u64
     }
+    fn ram_pages(&self) -> u64 {
+        crate::kmem::machine().ram_pages()
+    }
+    fn commit_limit(&self) -> u64 {
+        crate::kmem::machine().commit_limit()
+    }
+    fn commit_room(&self) -> u64 {
+        crate::kmem::machine().commit_room()
+    }
     fn job_cpu_ns(&self, job: kcore::job::JobId) -> u64 {
         thread::job_sched().cpu(job.index())
     }

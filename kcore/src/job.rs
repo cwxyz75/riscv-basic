@@ -1715,6 +1715,31 @@ impl Jobs {
             .fold(UNLIMITED, u64::min)
     }
 
+    /// The page limit in force for job `id` (KLIM9): the smallest `pages` limit set on the job and its ancestors (`UNLIMITED` if none). A walk of the
+    /// ancestors like [`Jobs::region_limit`]: no lock, no allocation. The machine's commit limit is not in it (`ksys` takes the lesser).
+    pub fn pages_in_force(&self, id: JobId) -> u64 {
+        self.chain(id)
+            .map(|c| self.0.ledger.limit(c, Resource::Pages))
+            .fold(UNLIMITED, u64::min)
+    }
+
+    /// The pages job `id` may still commit under its own limit and its ancestors' (KLIM9): the smallest `limit - usage` along the chain, saturating,
+    /// `UNLIMITED` where no job on it has a limit. No lock, no allocation.
+    pub fn pages_room(&self, id: JobId) -> u64 {
+        self.chain(id)
+            .filter_map(|c| {
+                let limit = self.0.ledger.limit(c, Resource::Pages);
+                (limit != UNLIMITED)
+                    .then(|| limit.saturating_sub(self.0.ledger.usage(c).map_or(0, |u| u.pages)))
+            })
+            .fold(UNLIMITED, u64::min)
+    }
+
+    /// The job's level in the tree (KLIM9): the root is 1, its children 2, and so on; 0 for a job that is gone. A walk of the parents, no lock.
+    pub fn depth(&self, id: JobId) -> u64 {
+        self.chain(id).count() as u64
+    }
+
     /// Is the job NONPAGED (T323): is the flag set on it or on any ancestor? The pages of the VMOs charged to such a job are never chosen for reclaim or swap.
     /// A walk of the ancestors (at most the depth of the job tree), no lock, no allocation; a job that is gone is not NONPAGED.
     pub fn is_nonpaged(&self, id: JobId) -> bool {

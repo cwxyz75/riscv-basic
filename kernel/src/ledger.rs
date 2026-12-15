@@ -490,6 +490,8 @@ fn set_commit_limit(t: &Terms) {
     PRESSURE.set_thresholds(kcore::pressure::Thresholds::for_ram(total));
     // (the machine notes its input in the cell since it was made, `kmem::init`: UNLIMITED until now)
     kmem::machine().set_commit_limit(t.committed + room);
+    // (KLIM9: the RAM the backstops are derived from, kept for the MACHINE topic: `kmem::stats().memory_frames`, the figure `user::fresh_state` and `kmem::init` use)
+    kmem::machine().set_ram_pages(kmem::stats().memory_frames);
     kmem::set_tight_marks(reserve, harts);
     kmem::set_class_n_reserve(kcore::limits::class_n_reserve_frames(slots));
 }

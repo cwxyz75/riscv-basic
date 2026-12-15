@@ -1106,7 +1106,7 @@ fn a_periodic_cpu_timer_whose_deadline_is_reached_fires_and_stays_armed() {
 }
 
 /// T335 F (review): the tag a process object keeps after its clock was freed names nothing, whatever uses the slots since, and a generation that wraps
-/// (12 bits) on one slot still never matches a tag handed out before the wrap while that tag's holder keeps its slot.
+/// (10 bits) on one slot still never matches a tag handed out before the wrap while that tag's holder keeps its slot.
 #[test]
 fn a_released_tag_names_nothing_and_a_wrapped_generation_is_a_new_use() {
     use kcore::cpuclock::{ClockTable, RELEASED};
@@ -1120,4 +1120,44 @@ fn a_released_tag_names_nothing_and_a_wrapped_generation_is_a_new_use() {
     }
     assert_eq!(t.alarm(RELEASED), kcore::cpuclock::NEVER);
     assert!(t.slots() < kcore::cpuclock::MAX_PROC_CLOCKS);
+}
+
+/// KLIM3: a clock's tag has 22 bits of slot and 10 of generation. The table's last slot (2^22 - 2: one short of the end, so that no tag is `RELEASED`) names its
+/// record and no other, and a generation that wraps after 1023 uses is a new use.
+#[test]
+fn tags_round_trip_at_the_last_slot_of_a_table_of_two_to_the_twenty_second() {
+    use kcore::cpuclock::{ClockTable, MAX_PROC_CLOCKS, RELEASED, SLOT_MASK};
+    assert_eq!(MAX_PROC_CLOCKS, 1 << 22);
+    assert_eq!(SLOT_MASK, (1 << 22) - 1);
+    let t = ClockTable::new(MAX_PROC_CLOCKS);
+    assert_eq!(t.slots(), MAX_PROC_CLOCKS - 1, "one short of 2^22 records");
+    let mut last = 0;
+    for _ in 0..t.slots() {
+        last = t.alloc().expect("a record");
+    }
+    assert!(t.alloc().is_none(), "every record is in use");
+    assert_eq!(last & SLOT_MASK, (1 << 22) - 2, "the last slot");
+    assert_eq!(last >> 22, 1, "the first use of it");
+    assert_ne!(last, RELEASED);
+    t.charge(last, 7);
+    assert_eq!(t.accrued(last), Some(7));
+    // the slot's generation is 10 bits and skips 0: the next use is a new one (the old tag is stale), and the 1023rd use after is generation 1 again
+    t.free(last);
+    let second = t.alloc().expect("the freed record");
+    assert_eq!(second & SLOT_MASK, (1 << 22) - 2);
+    assert_eq!(second >> 22, 2);
+    assert!(
+        t.accrued(last).is_none(),
+        "a tag of an earlier use is stale"
+    );
+    let mut tag = second;
+    for _ in 0..1021 {
+        t.free(tag);
+        tag = t.alloc().expect("the freed record");
+    }
+    assert_eq!(tag >> 22, 1023, "the last generation");
+    t.free(tag);
+    tag = t.alloc().expect("the freed record");
+    assert_eq!(tag >> 22, 1, "it wraps to 1, never 0 (no tag is 0)");
+    assert_ne!(tag, 0);
 }

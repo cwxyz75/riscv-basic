@@ -127,6 +127,19 @@ pub trait Machine {
     fn harts_online(&self) -> u64 {
         1
     }
+    /// The RAM pages the kernel manages (the MACHINE topic's `ram_pages`, KLIM9); 0 where there is no machine.
+    fn ram_pages(&self) -> u64 {
+        0
+    }
+    /// The machine's commit limit in pages (the MACHINE topic; the JOB topic's page limit in force is never above it); `u64::MAX` (none) where there is
+    /// no machine.
+    fn commit_limit(&self) -> u64 {
+        u64::MAX
+    }
+    /// The pages of the commit limit not yet promised (the MACHINE topic and the JOB topic's room); `u64::MAX` (none) where there is no machine.
+    fn commit_room(&self) -> u64 {
+        u64::MAX
+    }
     /// CPU nanoseconds the threads of job `job` itself have run (SCHED-SMP-SPEC 4.10; the JOB topic sums them over the job's subtree).
     fn job_cpu_ns(&self, _job: JobId) -> u64 {
         0

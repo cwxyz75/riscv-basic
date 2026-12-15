@@ -8,8 +8,8 @@
 //!
 //! **Layout.** Cells are made in blocks of [`BLOCK`] and **never move** once made: a `&Cell` found by any hart stays good for as long as the store
 //! lives. A block's address is published into a middle array of [`MID`] block addresses with a `Release` store, and a middle array's into the top array
-//! (made with the store, [`TOP`] of them) the same way; a reader finds them with `Acquire` loads. `BLOCK * MID * TOP` is 2^26 slots, past any
-//! registry the kernel can hold. A block is one chunk of the pool of free slots ([`crate::slotpool::SlotPool`], OSP5): it is made by a take that finds
+//! (made with the store, sized at boot from the objects backstop: [`top_words_for`]; [`TOP`] by default) the same way; a reader finds them with `Acquire` loads. `BLOCK * MID` slots to a word of it: 2^26 at [`TOP`], and more (up to the 2^32 a slot index holds)
+//! where the objects backstop passes that. A block is one chunk of the pool of free slots ([`crate::slotpool::SlotPool`], OSP5): it is made by a take that finds
 //! its hart's cache and the shared list empty, under the growth lock ([`Class::SlotGrow`], once per block), so one writer at a time; blocks are freed
 //! only when the store is dropped (the kernel's store lives for ever).
 //!
@@ -37,8 +37,16 @@ use kcore::sync::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 pub const BLOCK: usize = 64;
 /// Block addresses per middle array.
 pub const MID: usize = 1024;
-/// Middle arrays in the top array.
+/// The middle arrays a top array has by default (the host's worlds, [`SpinCells::with_harts`]): 2^26 slots.
 pub const TOP: usize = 1024;
+
+/// The words of a top array that holds `objects` live objects and the slots the harts' caches of free slots hold besides (KLIM3, OD407 (3)): one word for
+/// every `BLOCK * MID` objects, rounded up, and one more for the caches, so a store made for the objects backstop never refuses a block before the registry's
+/// own cap does. The kernel's is made at boot from RAM (`Backstops::objects`, RAM / 4096): one word of 8 bytes up to 256 MiB.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: BLOCK * MID is a nonzero constant; the quotient plus one cannot overflow
+pub const fn top_words_for(objects: usize) -> usize {
+    objects.div_ceil(BLOCK * MID) + 1
+}
 
 /// One slot's cell (see the module comment).
 struct Cell<T: Object, M: Machine> {
@@ -55,7 +63,7 @@ struct Cell<T: Object, M: Machine> {
 
 /// The store (see the module comment).
 pub struct SpinCells<T: Object, M: Machine> {
-    /// Addresses of the middle arrays (0: not made); boxed, so that the store is small wherever it is built (KT13).
+    /// Addresses of the middle arrays (0: not made), as many as the store was sized for (KLIM3); boxed, so that the store is small wherever it is built (KT13).
     top: Box<[AtomicUsize]>,
     /// The free slots: per-hart caches, the shared list, the growth (its chunks are the blocks: the next block made is number `pool.chunks()`).
     pool: SlotPool<M>,
@@ -115,11 +123,23 @@ impl<T: Object, M: Machine> SpinCells<T, M> {
         Self::with_harts(1)
     }
 
-    /// An empty store whose pool has a cache of free slots for each of `harts` harts (the kernel: the harts it was sized for); allocates its top
-    /// array (TOP words) and the caches, and no cell.
+    /// An empty store whose pool has a cache of free slots for each of `harts` harts and a top array of [`TOP`] words (2^26 slots: the host's worlds);
+    /// allocates the top array and the caches, and no cell.
     pub fn with_harts(harts: usize) -> SpinCells<T, M> {
-        let mut top = Vec::with_capacity(TOP);
-        for _ in 0..TOP {
+        Self::with_top(harts, TOP)
+    }
+
+    /// An empty store for `harts` harts that can hold `objects` live objects (the kernel: the objects backstop, KLIM3): its top array has
+    /// [`top_words_for`] words.
+    pub fn with_capacity(harts: usize, objects: usize) -> SpinCells<T, M> {
+        Self::with_top(harts, top_words_for(objects))
+    }
+
+    /// An empty store with a top array of `words` words (`BLOCK * MID` slots each, at most as many as a 32-bit slot index can name).
+    fn with_top(harts: usize, words: usize) -> SpinCells<T, M> {
+        let words = words.clamp(1, (1usize << 32) / (BLOCK * MID));
+        let mut top = Vec::with_capacity(words);
+        for _ in 0..words {
             top.push(AtomicUsize::new(0));
         }
         SpinCells {
@@ -133,6 +153,11 @@ impl<T: Object, M: Machine> SpinCells<T, M> {
             ),
             _cells: PhantomData,
         }
+    }
+
+    /// The most slots the store can ever hold: its top array's words, each of `MID` blocks of `BLOCK` cells (KLIM3: sized when the store was made).
+    pub fn capacity(&self) -> usize {
+        self.top.len().saturating_mul(MID).saturating_mul(BLOCK)
     }
 
     /// The middle array `m`'s word `w`.
@@ -162,9 +187,9 @@ impl<T: Object, M: Machine> SpinCells<T, M> {
 
     /// Make block number `n` (cells `n * BLOCK` up), and its middle array if it is the first of one. The pool's growth (under its growth lock: one
     /// writer at a time).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: n < TOP * MID (checked first), so the products fit and the indices are in range
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: n < top.len() * MID (checked first), so the products fit and the indices are in range
     fn make_block(&self, n: usize) -> Result<(), kcore::fmap::NoMem> {
-        if n >= TOP * MID {
+        if n >= self.top.len().saturating_mul(MID) {
             return Err(kcore::fmap::NoMem);
         }
         let (mi, w) = (n / MID, n % MID);
@@ -240,7 +265,7 @@ unsafe impl<T: Object, M: Machine> Send for SpinCells<T, M> {}
 unsafe impl<T: Object, M: Machine> Sync for SpinCells<T, M> {}
 
 impl<T: Object, M: Machine + 'static> SlotCells<T> for SpinCells<T, M> {
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunks <= TOP * MID, so the product is at most 2^26
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunks <= top.len() * MID, so the product is at most 2^32
     fn len(&self) -> usize {
         self.pool.chunks() * BLOCK
     }

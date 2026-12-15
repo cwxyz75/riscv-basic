@@ -2,7 +2,7 @@
 //! VMO id, pinned, unpinned and queued for the background consumers, with no lock on any of it.
 //!
 //! * **The table.** A slot per family: the address of its cell, a generation and a link word for the pool of free slots. A tag is the slot's index
-//!   (plus one) and its generation ([`tag_of`]); a family's death moves the generation on, so a tag (and every VMO id it is the high half of) is
+//!   (plus one) and its generation ([`Famtab::tag_of`]; the split between them is chosen when the table is made); a family's death moves the generation on, so a tag (and every VMO id it is the high half of) is
 //!   never valid again (CNT1), and a slot at the end of its generations is retired, never reused. The free slots are a [`SlotPool`]: a family's tag
 //!   comes from the hart's own cache, refilled in batches, so a create takes no shared lock but once a batch.
 //! * **A lookup** ([`Famtab::lookup`]) reads the slot inside an epoch read section ([`Epoch::read`]), checks that the cell found has the tag asked for,
@@ -24,7 +24,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use kcore::fmap::NoMem;
 use kcore::sync::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use kcore::vmofam::{MAX_FAMILIES, TAG_GEN_MAX, TAG_INDEX_BITS};
+use kcore::vmofam::{max_families, tag_gen_max, MAX_INDEX_BITS};
 
 /// The state word's dead bit: no pin can be taken once it is set.
 pub const DEAD: u32 = 1 << 31;
@@ -150,23 +150,14 @@ struct Slot {
     link: AtomicU32,
 }
 
-/// The tag of slot `i` at generation `gen`.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < MAX_FAMILIES and gen <= TAG_GEN_MAX: the sum fits 32 bits
-pub fn tag_of(i: u32, gen: u32) -> u32 {
-    (gen << TAG_INDEX_BITS) | (i + 1)
-}
-
-/// The slot a tag names (`None` for a tag with no index).
-pub fn index_of(tag: u32) -> Option<u32> {
-    (tag & ((1 << TAG_INDEX_BITS) - 1)).checked_sub(1)
-}
-
 /// The table.
 pub struct Famtab<M: Machine> {
     /// The chunks of slots, by number: the address of a leaked boxed slice of `chunk` slots, 0 until made (never freed before the table).
     dir: Box<[AtomicUsize]>,
     chunk: usize,
     max_slots: usize,
+    /// Bits of a tag that name the slot (`kcore::vmofam::index_bits_for`, chosen at boot from RAM: KLIM3); the rest are the generation.
+    index_bits: u32,
     /// The generation slots made from now on start at (test builds: `ff=vmotag`).
     first_gen: AtomicU32,
     pool: SlotPool<M>,
@@ -190,14 +181,22 @@ impl<M: Machine> Links for Famtab<M> {
 
 impl<M: Machine> Famtab<M> {
     /// An empty table for `harts` harts (a cache of free slots each), with room for `chunks` chunks of `chunk` slots, at most `max_slots` slots in all
-    /// (the kernel: [`MAX_FAMILIES`]).
-    pub fn new(harts: usize, chunk: usize, chunks: usize, max_slots: usize) -> Famtab<M> {
+    /// (the kernel: the table's [`max_families`]), and tags of `index_bits` bits of slot (`kcore::vmofam::index_bits_for`).
+    pub fn new(
+        harts: usize,
+        chunk: usize,
+        chunks: usize,
+        max_slots: usize,
+        index_bits: u32,
+    ) -> Famtab<M> {
+        let index_bits = index_bits.clamp(kcore::vmofam::MIN_INDEX_BITS, MAX_INDEX_BITS);
         let mut dir = Vec::with_capacity(chunks);
         dir.resize_with(chunks, || AtomicUsize::new(0));
         Famtab {
             dir: dir.into_boxed_slice(),
             chunk: chunk.max(1),
-            max_slots: max_slots.min(MAX_FAMILIES),
+            max_slots: max_slots.min(max_families(index_bits)),
+            index_bits,
             first_gen: AtomicU32::new(0),
             pool: SlotPool::new(
                 harts,
@@ -209,6 +208,31 @@ impl<M: Machine> Famtab<M> {
             live: AtomicUsize::new(0),
             retired: AtomicUsize::new(0),
         }
+    }
+
+    /// The bits of a tag that name the slot.
+    pub fn index_bits(&self) -> u32 {
+        self.index_bits
+    }
+
+    /// The most families at once: the slots a tag's index can name, or fewer if the table was made for fewer.
+    pub fn max_families(&self) -> usize {
+        self.max_slots
+    }
+
+    /// The last generation of a slot: it is retired after it (CNT1).
+    pub fn gen_max(&self) -> u32 {
+        tag_gen_max(self.index_bits)
+    }
+
+    /// The tag of slot `i` at generation `gen`.
+    pub fn tag_of(&self, i: u32, gen: u32) -> u32 {
+        kcore::vmofam::make_tag(self.index_bits, i, gen)
+    }
+
+    /// The slot a tag names (`None` for a tag with no index).
+    pub fn index_of(&self, tag: u32) -> Option<u32> {
+        kcore::vmofam::tag_slot(self.index_bits, tag)
     }
 
     /// A cache of free slots for each of `harts` harts (the table was made before the machine's hart count was known: boot, one hart, `&mut self`).
@@ -224,7 +248,7 @@ impl<M: Machine> Famtab<M> {
     /// Slots made from now on start at generation `gen` (at most the last one): a test build reaches the end of the generations in a few reuses.
     pub fn set_first_generation(&self, gen: u32) {
         self.first_gen
-            .store(gen.min(TAG_GEN_MAX), Ordering::Relaxed);
+            .store(gen.min(self.gen_max()), Ordering::Relaxed);
     }
 
     /// Slot `i`, if its chunk is made.
@@ -267,7 +291,7 @@ impl<M: Machine> Famtab<M> {
     pub fn reserve(&self) -> Option<(u32, u32)> {
         let i = self.pool.take(self, |n| self.make_chunk(n))?;
         let gen = self.slot(i)?.gen.load(Ordering::Relaxed);
-        Some((i, tag_of(i, gen)))
+        Some((i, self.tag_of(i, gen)))
     }
 
     /// A reserved slot that was never published goes back as it was.
@@ -286,7 +310,7 @@ impl<M: Machine> Famtab<M> {
     /// The family of `tag`'s cell, pinned, or `None` when no family has that tag now. No lock: the slot is read inside an epoch read section, and the pin
     /// is what holds the cell after it.
     pub fn lookup<T: Fam, E: Epoch>(&self, ep: &E, tag: u32) -> Option<usize> {
-        let i = index_of(tag)?;
+        let i = self.index_of(tag)?;
         ep.read(|| {
             let a = self.slot(i)?.cell.load(Ordering::Acquire);
             if a == 0 {
@@ -317,7 +341,7 @@ impl<M: Machine> Famtab<M> {
     /// takes one more pin, for the caller to give back with [`Famtab::release`] when it has let the family's lock go.
     pub fn remove_family<T: Fam>(&self, c: &T) {
         c.hdr().kill();
-        let Some(i) = index_of(c.hdr().tag()) else {
+        let Some(i) = self.index_of(c.hdr().tag()) else {
             return;
         };
         let Some(s) = self.slot(i) else {
@@ -326,7 +350,7 @@ impl<M: Machine> Famtab<M> {
         s.cell.store(0, Ordering::Release);
         self.live.fetch_sub(1, Ordering::Relaxed);
         let gen = s.gen.load(Ordering::Relaxed);
-        if gen >= TAG_GEN_MAX {
+        if gen >= self.gen_max() {
             // (retired: its tags stay invalid for ever)
             self.retired.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -571,7 +595,7 @@ impl Private {
         let mut last = 0usize;
         let mut count = 0usize;
         // (bounded: a chain longer than the most families is a cycle, which only a family queued twice makes)
-        while n != 0 && count <= MAX_FAMILIES {
+        while n != 0 && count <= max_families(MAX_INDEX_BITS) {
             // SAFETY: the caller's promise; the cell holds a pin for its place on the queue.
             let c = unsafe { &*(n as *const T) };
             let Some(next) = c.hdr().next.get(q) else {
