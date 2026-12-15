@@ -253,8 +253,7 @@ pub fn bell() -> Option<u64> {
 pub fn ring() {
     let h = BELL_EVENT.load(Ordering::SeqCst);
     if h != 0 {
-        // (a signal is reported as it comes up)
-        sys::event_signal(h, BELL, 0);
+        // (an edge binding hears every `event_signal`, whether the bit was up or not)
         sys::event_signal(h, 0, BELL);
     }
 }

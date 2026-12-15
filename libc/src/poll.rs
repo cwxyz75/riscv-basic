@@ -7,7 +7,8 @@
 //! is `sockshim`'s: never one that would be ready with nothing to report.
 //!
 //! **What no signal tells** (a socket gets or gives up its endpoint, `shutdown`, the terminal's read-ahead) is told by the object to
-//! the sets that watch it ([`Watchers`]): a mark in the set and one packet in its port. What is true with no signal at all (a reset
+//! the sets that watch it ([`Watchers`]): a mark in the set and a ring of the set's own event, which its port binds (no memory is
+//! needed to ring it, so a change is never lost for want of some). What is true with no signal at all (a reset
 //! connection, a datagram socket's room) is kept in `State::always` and reported without one.
 //!
 //! **Signals.** A set's port also binds, edge-triggered, what the process's own port hears from (the signal channel, the children) and
@@ -47,6 +48,8 @@ const NEVER: u64 = u64::MAX;
 
 /// The port keys a set uses for itself (the bindings' keys are below [`OWN_KEYS`]).
 const KEY_DIRTY: u64 = OWN_KEYS;
+/// The bit of a set's event that says something was marked.
+const MARKED: u32 = 1 << 24;
 const KEY_CHANNEL: u64 = OWN_KEYS | 1;
 const KEY_BELL: u64 = OWN_KEYS | 2;
 /// A child's handle: the low bits are its number.
@@ -262,33 +265,48 @@ fn bound(status: Option<Status>) -> Bound {
     }
 }
 
-#[derive(Default)]
-struct Dirty {
-    uids: Vec<u64>,
-    /// A packet for them is in the port.
-    queued: bool,
-}
-
 pub struct Set {
     /// 0: there is none (a `fork` child that could not make one again).
     port: AtomicU64,
+    /// The event rung when something is marked, bound in the port edge-triggered.
+    event: AtomicU64,
     /// [`FORKS`] when the port was made: the port of another generation is the parent's, and nothing is queued to it.
     forks: AtomicU64,
     state: Mutex<State>,
-    dirty: Mutex<Dirty>,
+    /// The descriptions that changed with no signal to say so.
+    dirty: Mutex<BTreeSet<u64>>,
+}
+
+/// A port and the event bound in it for the marks.
+fn open() -> Result<(u64, u64), c_int> {
+    let p = sys::port_create();
+    if p.status != 0 {
+        return Err(ENOMEM);
+    }
+    let port = p.a1 as u64;
+    let e = sys::event_create();
+    if e.status != 0 {
+        sys::handle_close(port);
+        return Err(ENOMEM);
+    }
+    let event = e.a1 as u64;
+    if sys::port_bind_flags(port, event, MARKED, KEY_DIRTY, port_flags::EDGE).status != 0 {
+        sys::handle_close(event);
+        sys::handle_close(port);
+        return Err(ENOMEM);
+    }
+    Ok((port, event))
 }
 
 impl Set {
     fn new() -> Result<Arc<Set>, c_int> {
-        let p = sys::port_create();
-        if p.status != 0 {
-            return Err(ENOMEM);
-        }
+        let (port, event) = open()?;
         Ok(Arc::new(Set {
-            port: AtomicU64::new(p.a1 as u64),
+            port: AtomicU64::new(port),
+            event: AtomicU64::new(event),
             forks: AtomicU64::new(FORKS.load(Ordering::Relaxed)),
             state: Mutex::new(State::new()),
-            dirty: Mutex::new(Dirty::default()),
+            dirty: Mutex::new(BTreeSet::new()),
         }))
     }
 
@@ -300,29 +318,26 @@ impl Set {
         if self.forks.load(Ordering::Relaxed) != FORKS.load(Ordering::Relaxed) {
             return;
         }
-        let mut d = self.dirty.lock();
-        d.uids.push(uid);
-        if !d.queued {
-            d.queued = sys::port_queue(self.port(), KEY_DIRTY, [0; 4]).status == 0;
-        }
+        self.dirty.lock().insert(uid);
+        sys::event_signal(self.event.load(Ordering::Acquire), 0, MARKED);
     }
 
-    /// Look again at what was marked. Under the state's lock.
+    /// Look again at what was marked. Under the state's lock. What could not be looked at stays marked.
     fn take_marks(&self, st: &mut State) -> Result<(), c_int> {
-        let uids = {
-            let mut d = self.dirty.lock();
-            d.queued = false;
-            core::mem::take(&mut d.uids)
-        };
-        for uid in uids {
+        let mut uids = core::mem::take(&mut *self.dirty.lock());
+        while let Some(&uid) = uids.first() {
             let ids: Vec<Id> = st
                 .regs
                 .range((uid, c_int::MIN)..=(uid, c_int::MAX))
                 .map(|(&id, _)| id)
                 .collect();
             for id in ids {
-                st.refresh(self.port(), id)?;
+                if let Err(e) = st.refresh(self.port(), id) {
+                    self.dirty.lock().append(&mut uids);
+                    return Err(e);
+                }
             }
+            uids.remove(&uid);
         }
         Ok(())
     }
@@ -395,8 +410,10 @@ impl Set {
                 _ => return Err(EBADF),
             }
             wait_until = 0;
-            let mut fresh = false;
+            // (a packet of the set's own takes a place in the batch but names no descriptor)
+            let (mut fresh, mut own) = (false, false);
             for p in &packets[..r.a1] {
+                own |= p.key >= OWN_KEYS;
                 match p.key {
                     KEY_DIRTY | KEY_BELL => {}
                     KEY_CHANNEL => signals = true,
@@ -416,7 +433,8 @@ impl Set {
                     }
                 }
             }
-            if r.a1 < cap || !fresh || keys.len() >= max {
+            // (all of them are edge-triggered, so each comes once: a batch that had one is followed by another)
+            if r.a1 < cap || !(fresh || own) || keys.len() >= max {
                 break;
             }
         }
@@ -535,10 +553,11 @@ impl Set {
         self.forks
             .store(FORKS.load(Ordering::Relaxed), Ordering::Relaxed);
         sys::handle_close(self.port());
-        let p = sys::port_create();
-        let port = if p.status == 0 { p.a1 as u64 } else { 0 };
+        sys::handle_close(self.event.load(Ordering::Acquire));
+        let (port, event) = open().unwrap_or((0, 0));
         self.port.store(port, Ordering::Release);
-        *self.dirty.lock() = Dirty::default();
+        self.event.store(event, Ordering::Release);
+        self.dirty.lock().clear();
         let mut st = self.state.lock();
         st.binds.forget();
         st.always.clear();
@@ -558,6 +577,7 @@ impl Set {
 impl Drop for Set {
     fn drop(&mut self) {
         sys::handle_close(*self.port.get_mut());
+        sys::handle_close(*self.event.get_mut());
     }
 }
 
@@ -796,7 +816,7 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) ->
     if fds.is_null() && nfds > 0 {
         return fail(EFAULT);
     }
-    if nfds > crate::fd::limits().1 {
+    if nfds > crate::fd::limits().0 {
         return fail(EINVAL);
     }
     // (no descriptors is a plain timed wait, and a null pointer is not a slice)

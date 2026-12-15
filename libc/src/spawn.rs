@@ -55,7 +55,6 @@ struct Children {
     done: BTreeSet<u64>,
     /// Those that are stopped, or whose stop was reported and whose going on was not yet.
     held: BTreeSet<u64>,
-    next: u64,
 }
 
 impl Children {
@@ -65,13 +64,12 @@ impl Children {
             by_pid: BTreeSet::new(),
             done: BTreeSet::new(),
             held: BTreeSet::new(),
-            next: 1,
         }
     }
 
     fn insert(&mut self, pid: c_int, h: u64, done: Option<i32>) -> u64 {
-        let serial = self.next;
-        self.next += 1;
+        // (under the table's lock, so that who reads it and then takes the lock finds every child below it)
+        let serial = NEXT_SERIAL.fetch_add(1, Ordering::SeqCst);
         self.all.insert(
             serial,
             Child {
@@ -134,6 +132,8 @@ impl Children {
 /// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for. A signal check
 /// does not take it (the stopped children it asks about are kept in `STOPPED`, read with no lock). Order: after `reactor`'s `STATE`, before `sig`'s `VFORK_SAVED` and `TABLE`.
 static CHILDREN: Mutex<Children> = Mutex::new(Children::new());
+/// The next child's number: never given twice, read with no lock.
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 /// How many are in `Children::held`: written under the lock, read without it.
 static HELD: AtomicUsize = AtomicUsize::new(0);
 /// The handles of the stopped children, for [`one_went_on`]: written under the lock, read without it (0: a free place). One beyond
@@ -177,7 +177,7 @@ pub fn one_went_on() -> bool {
 
 /// The number the next child will have.
 pub fn next_child() -> u64 {
-    CHILDREN.lock().next
+    NEXT_SERIAL.load(Ordering::SeqCst)
 }
 
 /// Call `f` with the number and process handle of every child from number `from` on that has not ended. Under the table's lock,

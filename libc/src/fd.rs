@@ -564,6 +564,10 @@ fn pair_of(fd: c_int) -> Option<Arc<Stream>> {
 /// `shutdown` of a `socketpair`'s end (`None`: `fd` is not one). `how` is one of `SHUT_RD`, `SHUT_WR`, `SHUT_RDWR`.
 pub fn pair_shutdown(fd: c_int, how: c_int) -> Option<c_int> {
     let s = pair_of(fd)?;
+    if !(0..=2).contains(&how) {
+        errno::set(22);
+        return Some(-1);
+    }
     if how == 0 || how == 2 {
         s.shut_rd.store(true, Ordering::Relaxed);
     }
@@ -1215,10 +1219,13 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
             -1
         }
         Entry::Stream(s) => {
-            if s.shut_rd.load(Ordering::Relaxed) {
+            let h = s.h;
+            // (after `SHUT_RD` what is queued is still read, and then nothing is waited for)
+            if s.shut_rd.load(Ordering::Relaxed)
+                && rt::sys::object_signals(h).a1 as u32 & rt::abi::signals::READABLE == 0
+            {
                 return 0;
             }
-            let h = s.h;
             // A blocking stream read holds the handle, not the description: a signal's handler may `longjmp` out of it, which
             // would leave a held description open for good (a pipe whose end never closes).
             drop(s);
@@ -1284,18 +1291,7 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
         Entry::Stream(s) => {
             let (h, shut) = (s.h, s.shut_wr.load(Ordering::Relaxed));
             drop(s); // (as in `read`)
-            if shut {
-                crate::sig::sigpipe();
-                errno::set(32); // EPIPE
-                return -1;
-            }
-            match crate::sig::stream_write(h, data) {
-                Ok(w) => w as isize,
-                Err(e) => {
-                    errno::set(e); // EPIPE, or EINTR when a signal's handler ran
-                    -1
-                }
-            }
+            write_stream(h, shut, data, false)
         }
         Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
         Entry::File(f) => {
@@ -1319,6 +1315,33 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
             })
         }
     }
+}
+
+/// Write to a stream's handle; `shut` is that `shutdown` was made here, `nosignal` is `MSG_NOSIGNAL`.
+fn write_stream(h: u64, shut: bool, data: &[u8], nosignal: bool) -> isize {
+    let r = if shut {
+        if !nosignal {
+            crate::sig::sigpipe();
+        }
+        Err(32) // EPIPE
+    } else {
+        crate::sig::stream_write(h, data, nosignal)
+    };
+    match r {
+        Ok(w) => w as isize,
+        Err(e) => {
+            errno::set(e); // EPIPE, or EINTR when a signal's handler ran
+            -1
+        }
+    }
+}
+
+/// `send` on a `socketpair`'s end (`None`: `fd` is not one).
+pub fn pair_send(fd: c_int, data: &[u8], nosignal: bool) -> Option<isize> {
+    let s = pair_of(fd)?;
+    let (h, shut) = (s.h, s.shut_wr.load(Ordering::Relaxed));
+    drop(s); // (as in `read`)
+    Some(write_stream(h, shut, data, nosignal))
 }
 
 /// `writev` to a file, at one hold of the position, so that the mode looked at is the mode written in (`None`: `fd` is not a file). Appending, the

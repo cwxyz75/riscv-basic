@@ -48,6 +48,12 @@ ok: read
 ok: the peer shut down writing: rdhup, no hangup
 ok: rdhup is reported only when asked for
 ok: the peer closed: in, rdhup and hangup
+ok: a send to a closed peer is EPIPE, with no signal
+ok: another, with a byte queued
+ok: what was queued is read after SHUT_RD, then the end
+ok: a send after SHUT_WR is EPIPE, with no signal
+ok: shutdown with an unknown how is EINVAL
+ok: a send with an address is EISCONN
 ok: three pipes
 ok: all readable
 ok: all added
@@ -85,6 +91,8 @@ ok: the client shut down writing: rdhup at the server
 ok: end of stream
 ok: the server closed: in, rdhup, hangup at the client
 ok: a closed socket is gone from its set
+ok: added, then connected
+ok: writable at once
 ok: and a closed listener from its
 ok: a UDP socket
 ok: no datagram yet

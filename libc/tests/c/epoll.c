@@ -181,7 +181,19 @@ static void socketpairs(void) {
     CHECK(MOD(ep, s[0], EPOLLIN, 1) == 0 && only(ep, 1, EPOLLIN), "rdhup is reported only when asked for");
     CHECK(MOD(ep, s[0], EPOLLIN | EPOLLRDHUP, 1) == 0 && close(s[1]) == 0 && only(ep, 1, EPOLLIN | EPOLLRDHUP | EPOLLHUP),
           "the peer closed: in, rdhup and hangup");
+    CHECK(send(s[0], "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "a send to a closed peer is EPIPE, with no signal");
     close(s[0]);
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0 && send(s[1], "q", 1, 0) == 1, "another, with a byte queued");
+    CHECK(shutdown(s[0], SHUT_RD) == 0 && read(s[0], b, 8) == 1 && read(s[0], b, 8) == 0, "what was queued is read after SHUT_RD, then the end");
+    CHECK(shutdown(s[0], SHUT_WR) == 0 && send(s[0], "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "a send after SHUT_WR is EPIPE, with no signal");
+    CHECK(shutdown(s[0], 3) < 0 && errno == EINVAL, "shutdown with an unknown how is EINVAL");
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    CHECK(sendto(s[1], "x", 1, MSG_NOSIGNAL, (struct sockaddr *)&to, sizeof to) < 0 && errno == EISCONN, "a send with an address is EISCONN");
+    close(s[0]);
+    close(s[1]);
 
     /* maxevents: what did not fit is reported by the next call */
     int a[2], c[2], d[2];
@@ -340,6 +352,15 @@ static void tcp(void) {
     CHECK(close(s) == 0 && until(cep, 4, EPOLLIN | EPOLLRDHUP | EPOLLHUP), "the server closed: in, rdhup, hangup at the client");
     CHECK(close(c) == 0 && none(cep), "a closed socket is gone from its set");
     close(cep);
+
+    /* a look that does not wait, one event at a time, right after a connect changed what the socket is */
+    int one_ep = epoll_create1(0);
+    int c2 = socket(AF_INET, SOCK_STREAM, 0);
+    struct epoll_event ev;
+    CHECK(ADD(one_ep, c2, EPOLLOUT, 7) == 0 && connect(c2, (struct sockaddr *)&a, sizeof a) == 0, "added, then connected");
+    CHECK(epoll_wait(one_ep, &ev, 1, 0) == 1 && ev.data.u64 == 7 && ev.events == EPOLLOUT, "writable at once");
+    close(c2);
+    close(one_ep);
     close(l);
     CHECK(none(ep), "and a closed listener from its");
 

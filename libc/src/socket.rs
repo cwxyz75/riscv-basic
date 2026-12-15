@@ -742,7 +742,17 @@ pub unsafe extern "C" fn sendto(
         if flags & !MSG_NOSIGNAL != 0 {
             return failn(EOPNOTSUPP);
         }
-        return crate::fd::write(fd, buf, n);
+        if !to.is_null() {
+            return failn(106); // EISCONN
+        }
+        let data: &[u8] = if n == 0 {
+            &[]
+        } else {
+            core::slice::from_raw_parts(buf as *const u8, n)
+        };
+        if let Some(r) = crate::fd::pair_send(fd, data, flags & MSG_NOSIGNAL != 0) {
+            return r;
+        }
     }
     let sock = match get(fd) {
         Ok(s) => s,
@@ -823,10 +833,8 @@ pub unsafe extern "C" fn recvfrom(
 
 #[no_mangle]
 pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
-    if (0..=2).contains(&how) {
-        if let Some(r) = crate::fd::pair_shutdown(fd, how) {
-            return r;
-        }
+    if let Some(r) = crate::fd::pair_shutdown(fd, how) {
+        return r;
     }
     let sock = match get(fd) {
         Ok(s) => s,

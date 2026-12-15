@@ -517,7 +517,8 @@ pub fn stream_read(h: u64, buf: &mut [u8]) -> Result<usize, c_int> {
 
 /// Write to a stream socket, waiting for room: the number written, which is less than `data.len()` only if a signal's handler
 /// interrupted after something was written; `Err(EPIPE)` for a closed stream, `Err(EINTR)` if nothing was written.
-pub fn stream_write(h: u64, data: &[u8]) -> Result<usize, c_int> {
+/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`.
+pub fn stream_write(h: u64, data: &[u8], nosignal: bool) -> Result<usize, c_int> {
     let mut done = 0;
     let mut nomem_since: Option<u64> = None;
     while done < data.len() {
@@ -528,8 +529,11 @@ pub fn stream_write(h: u64, data: &[u8]) -> Result<usize, c_int> {
                 nomem_since = None;
                 done += r.a1;
             }
-            Some(Status::PeerClosed) => {
-                sigpipe();
+            // (`BadState`: this end was shut for writing, by another process that holds it: the flag here does not say)
+            Some(Status::PeerClosed | Status::BadState) => {
+                if !nosignal {
+                    sigpipe();
+                }
                 return Err(32);
             }
             // (AC6: nothing was written: call again now)
