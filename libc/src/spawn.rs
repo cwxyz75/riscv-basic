@@ -248,14 +248,14 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
     recorded
 }
 
-const CLD_EXITED: u8 = 1;
-const CLD_KILLED: u8 = 2;
-const CLD_STOPPED: u8 = 5;
-const CLD_CONTINUED: u8 = 6;
+const CLD_EXITED: i8 = 1;
+const CLD_KILLED: i8 = 2;
+const CLD_STOPPED: i8 = 5;
+const CLD_CONTINUED: i8 = 6;
 const SIGCONT: u8 = 18;
 
 /// What `SIGCHLD` says of child `c`.
-fn child_sender(c: &Child, code: u8, status: u8) -> crate::sig::Sender {
+fn child_sender(c: &Child, code: i8, status: u8) -> crate::sig::Sender {
     crate::sig::Sender {
         pid: c.pid as u32,
         code,

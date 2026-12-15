@@ -45,18 +45,31 @@ static PARENT_PID: AtomicU32 = AtomicU32::new(0);
 static ALARM_AT: AtomicU64 = AtomicU64::new(0);
 static ALARM_EVERY: AtomicU64 = AtomicU64::new(0);
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use cfmt::sigtab::SigTable as Table;
+
+use crate::fdkinds::SignalSet;
 
 /// The signal table. Its lock is one per process, so the delivery check does not take it when there is nothing to deliver:
 /// [`OPEN`] is the pending signals that are not blocked, written by whoever changes the table before it lets go.
-static TABLE: Signals = Signals(Mutex::new(Table::new()));
+static TABLE: Signals = Signals(Mutex::new(State {
+    table: Table::new(),
+    signalfds: Vec::new(),
+}));
 static OPEN: AtomicU64 = AtomicU64::new(0);
 /// All the pending signals, blocked ones too (what is passed on to an `exec`'d program), written like [`OPEN`].
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
-struct Signals(Mutex<Table>);
+/// What the lock holds: the table, and the signalfds that say what is pending in it (`fdkinds.rs`).
+struct State {
+    table: Table,
+    signalfds: Vec<Arc<SignalSet>>,
+}
 
-struct Held<'a>(rt::sync::MutexGuard<'a, Table>);
+struct Signals(Mutex<State>);
+
+struct Held<'a>(rt::sync::MutexGuard<'a, State>);
 
 impl Signals {
     fn lock(&self) -> Held<'_> {
@@ -67,22 +80,24 @@ impl Signals {
 impl core::ops::Deref for Held<'_> {
     type Target = Table;
     fn deref(&self) -> &Table {
-        &self.0
+        &self.0.table
     }
 }
 
 impl core::ops::DerefMut for Held<'_> {
     fn deref_mut(&mut self) -> &mut Table {
-        &mut self.0
+        &mut self.0.table
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         // (before the lock goes: the guard inside is dropped after this)
-        OPEN.store(self.0.open(), Ordering::SeqCst);
-        if PENDING.swap(self.0.pending, Ordering::SeqCst) != self.0.pending {
-            crate::fdkinds::pending_changed(self.0.pending);
+        OPEN.store(self.0.table.open(), Ordering::SeqCst);
+        let pending = self.0.table.pending;
+        PENDING.store(pending, Ordering::SeqCst);
+        for s in &self.0.signalfds {
+            s.publish(pending);
         }
     }
 }
@@ -198,7 +213,7 @@ pub fn channel() -> u64 {
 #[derive(Clone, Copy, Default)]
 pub struct Sender {
     pub pid: u32,
-    pub code: u8,
+    pub code: i8,
     pub status: u8,
 }
 
@@ -216,16 +231,21 @@ pub fn post_from(sig: c_int, from: Sender) {
     if (1..=64).contains(&sig) {
         let mut t = TABLE.lock();
         if t.pending & bit(sig) == 0 {
-            let packed =
-                u64::from(from.pid) | u64::from(from.code) << 32 | u64::from(from.status) << 40;
+            let packed = u64::from(from.pid)
+                | u64::from(from.code as u8) << 32
+                | u64::from(from.status) << 40;
             SENDERS[sig as usize - 1].store(packed, Ordering::Relaxed);
         }
         t.pending |= bit(sig);
     }
 }
 
+/// `si_code`s of a signal a process makes for itself.
+const SI_USER: i8 = 0;
+const SI_TKILL: i8 = -6;
+
 /// A signal this process makes for itself.
-fn post_own(sig: c_int) {
+fn post_own(sig: c_int, code: i8) {
     let pid = match own_pid() {
         0 => getpid() as u32,
         p => p,
@@ -234,7 +254,8 @@ fn post_own(sig: c_int) {
         sig,
         Sender {
             pid,
-            ..Sender::default()
+            code,
+            status: 0,
         },
     );
 }
@@ -244,10 +265,26 @@ pub fn pending() -> u64 {
     PENDING.load(Ordering::SeqCst)
 }
 
-/// Run `f` with what is pending, which does not change meanwhile.
-pub fn with_pending(f: impl FnOnce(u64)) {
-    let t = TABLE.lock();
-    f(t.pending);
+/// A signalfd's set is told of every change of what is pending from now on, and of what is pending now.
+pub fn watch_signals(s: Arc<SignalSet>) {
+    TABLE.lock().0.signalfds.push(s);
+}
+
+/// A signalfd has been closed.
+pub fn unwatch_signals(s: &Arc<SignalSet>) {
+    TABLE.lock().0.signalfds.retain(|x| !Arc::ptr_eq(x, s));
+}
+
+/// A signalfd's mask has changed: publish again (the lock's release does).
+pub fn publish_signals() {
+    drop(TABLE.lock());
+}
+
+/// In a `fork` child, before its pending signals are cleared: each signalfd gets an event of this process's own.
+pub fn renew_signalfds() {
+    for s in &TABLE.lock().0.signalfds {
+        s.renew();
+    }
 }
 
 /// Take the lowest pending signal of `mask`, if there is one (`signalfd`'s read).
@@ -266,7 +303,7 @@ pub fn take_pending(mask: u64) -> Option<(c_int, Sender)> {
         sig,
         Sender {
             pid: packed as u32,
-            code: (packed >> 32) as u8,
+            code: (packed >> 32) as u8 as i8,
             status: (packed >> 40) as u8,
         },
     ))
@@ -680,7 +717,7 @@ pub fn abort_signal() -> ! {
         child_masks();
         t.blocked &= !bit(6);
     }
-    post_own(6);
+    post_own(6, SI_TKILL);
     deliver();
     TABLE.lock().handler[6] = SIG_DFL;
     terminate(6)
@@ -689,7 +726,7 @@ pub fn abort_signal() -> ! {
 /// A write to a stream or socket nobody reads: SIGPIPE is generated for the writing program (POSIX `write`, `send` without
 /// `MSG_NOSIGNAL`). Its default action ends the program; when it is caught, blocked or ignored the write fails with `EPIPE`.
 pub fn sigpipe() {
-    post_own(13);
+    post_own(13, SI_USER);
     deliver();
 }
 
@@ -777,7 +814,7 @@ pub extern "C" fn raise(sig: c_int) -> c_int {
         errno::set(22);
         return -1;
     }
-    post_own(sig);
+    post_own(sig, SI_TKILL);
     deliver();
     0
 }

@@ -3,6 +3,7 @@ ok: a signal that was pending already is readable
 ok: and read, with who sent it
 ok: once
 ok: a read of 64 bytes is EINVAL
+ok: and of none
 ok: in an epoll set, nothing pending
 ok: raised twice, pending once
 ok: a signal outside the mask is not told
@@ -21,6 +22,7 @@ ok: an unknown flag is EINVAL
 ok: a timer that is not set has nothing
 ok: and no time left
 ok: a read of 4 bytes is EINVAL
+ok: and of none
 ok: a nanosecond count of a second is EINVAL
 ok: in an epoll set, not readable
 ok: a one-shot expires
@@ -47,6 +49,7 @@ ok: a counter at 0 is writable only
 ok: written: readable and writable
 ok: a read takes the whole sum
 ok: a read of 4 bytes is EINVAL
+ok: and of none
 ok: a write of 4 bytes is EINVAL
 ok: the value of all ones is EINVAL
 ok: a full counter is readable only

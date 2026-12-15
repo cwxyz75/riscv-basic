@@ -1245,7 +1245,8 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
         errno::set(9);
         return -1;
     };
-    if n == 0 {
+    // (an eventfd, a timerfd and a signalfd refuse a read with no room for one record, 0 bytes too)
+    if n == 0 && !matches!(entry, Entry::Special(_)) {
         return 0;
     }
     match entry {

@@ -127,6 +127,7 @@ static void eventfds(void) {
     CHECK(takes(fd, 7) && empty(fd), "a read takes the whole sum");
     uint32_t small = 1;
     CHECK(read(fd, &small, sizeof small) < 0 && errno == EINVAL, "a read of 4 bytes is EINVAL");
+    CHECK(read(fd, &small, 0) < 0 && errno == EINVAL, "and of none");
     CHECK(write(fd, &small, sizeof small) < 0 && errno == EINVAL, "a write of 4 bytes is EINVAL");
     uint64_t all = ~0ULL;
     CHECK(write(fd, &all, sizeof all) < 0 && errno == EINVAL, "the value of all ones is EINVAL");
@@ -184,10 +185,12 @@ static void eventfds(void) {
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_alarm;
     sigaction(SIGALRM, &sa, NULL);
-    struct itimerval it = {{0, 0}, {0, 50000}};
+    struct itimerval it = {{0, 50000}, {0, 50000}}; /* (periodic: one that fired before the read does not leave it for ever) */
     setitimer(ITIMER_REAL, &it, NULL);
     uint64_t v;
-    CHECK(read(blocking, &v, sizeof v) < 0 && errno == EINTR && alarms == 1, "a signal interrupts a blocked read");
+    CHECK(read(blocking, &v, sizeof v) < 0 && errno == EINTR && alarms >= 1, "a signal interrupts a blocked read");
+    memset(&it, 0, sizeof it);
+    setitimer(ITIMER_REAL, &it, NULL);
     signal(SIGALRM, SIG_DFL);
 
     /* a writer and a reader racing: no readiness is lost and nothing is counted twice */
@@ -254,6 +257,7 @@ static void timerfds(void) {
     CHECK(timerfd_gettime(fd, &s) == 0 && ns_of(s.it_value) == 0 && ns_of(s.it_interval) == 0, "and no time left");
     uint32_t small;
     CHECK(read(fd, &small, sizeof small) < 0 && errno == EINVAL, "a read of 4 bytes is EINVAL");
+    CHECK(read(fd, &small, 0) < 0 && errno == EINVAL, "and of none");
     s = spec(1, 0);
     s.it_value.tv_nsec = NS;
     CHECK(timerfd_settime(fd, 0, &s, NULL) < 0 && errno == EINVAL, "a nanosecond count of a second is EINVAL");
@@ -276,7 +280,7 @@ static void timerfds(void) {
     CHECK(takes(fd, 3), "and a periodic timer counts the periods that passed");
     CHECK(timerfd_gettime(fd, &s) == 0 && ns_of(s.it_interval) == NS && ns_of(s.it_value) > 0 && ns_of(s.it_value) <= NS / 2,
           "the next is on the same grid");
-    CHECK(set(fd, TFD_TIMER_ABSTIME, at(CLOCK_MONOTONIC, -NS), 0) == 0 && ready(fd) == POLLIN && set(fd, 0, 100 * NS, 0) == 0 &&
+    CHECK(set(fd, TFD_TIMER_ABSTIME, at(CLOCK_MONOTONIC, -NS), 0) == 0 && waited(ep, LONG_WAIT) == EPOLLIN && set(fd, 0, 100 * NS, 0) == 0 &&
               ready(fd) == 0 && empty(fd),
           "setting a timer forgets what had expired");
 
@@ -302,7 +306,8 @@ static void timerfds(void) {
     CHECK(wall >= 0 && add(ep, wall, EPOLLIN) == 0 && set(wall, TFD_TIMER_ABSTIME, at(CLOCK_REALTIME, 10000000), 0) == 0 &&
               waited(ep, LONG_WAIT) == EPOLLIN && takes(wall, 1),
           "a time of day in the future");
-    CHECK(set(wall, TFD_TIMER_ABSTIME, at(CLOCK_REALTIME, -NS), 0) == 0 && takes(wall, 1), "and one in the past");
+    CHECK(set(wall, TFD_TIMER_ABSTIME, at(CLOCK_REALTIME, -NS), 0) == 0 && waited(ep, LONG_WAIT) == EPOLLIN && takes(wall, 1),
+          "and one in the past");
     close(wall);
     int boot = timerfd_create(CLOCK_BOOTTIME, 0);
     CHECK(boot >= 0 && set(boot, TFD_TIMER_ABSTIME, at(CLOCK_BOOTTIME, 10000000), 0) == 0 && takes(boot, 1), "the time since boot");
@@ -344,11 +349,13 @@ static void signalfds(void) {
     int fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
     struct signalfd_siginfo s;
     CHECK(fd >= 0 && ready(fd) == POLLIN, "a signal that was pending already is readable");
-    CHECK(signalled(fd, SIGUSR1, &s) && s.ssi_pid == (uint32_t)getpid() && s.ssi_uid == getuid() && s.ssi_status == 0,
+    CHECK(signalled(fd, SIGUSR1, &s) && s.ssi_pid == (uint32_t)getpid() && s.ssi_uid == getuid() && s.ssi_status == 0 &&
+              s.ssi_code == -6 /* SI_TKILL */,
           "and read, with who sent it");
     CHECK(read(fd, &s, sizeof s) < 0 && errno == EAGAIN && ready(fd) == 0, "once");
     char half[64];
     CHECK(read(fd, half, sizeof half) < 0 && errno == EINVAL, "a read of 64 bytes is EINVAL");
+    CHECK(read(fd, half, 0) < 0 && errno == EINVAL, "and of none");
 
     int ep = epoll_create1(0);
     CHECK(add(ep, fd, EPOLLIN) == 0 && waited(ep, 0) == 0, "in an epoll set, nothing pending");

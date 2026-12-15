@@ -5,13 +5,13 @@
 //! whether a signal of its mask is pending; whoever changes the signal table publishes it (`sig.rs`), and a `fork` child takes an
 //! event of its own, as what is pending is each process's.
 //!
-//! **Locks.** `SIGNALFDS` (the signalfds to publish to) is taken inside the signal table's lock and nothing is taken inside it.
-//! It is taken on a change of what is pending, only in a process that has a signalfd.
+//! **Locks.** No lock of its own. The signalfds to publish to are in the signal table, under its lock (`sig.rs`): that orders each
+//! publication with the change it tells of. A change costs a look per signalfd, and a system call only where its readiness turns.
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rt::abi::signals as sg;
 use rt::sync::Mutex;
@@ -117,15 +117,42 @@ impl Drop for EventCount {
 }
 
 pub struct SignalSet {
-    /// This process's event (a `fork` child is given another).
+    /// This process's event (a `fork` child is given another); 0: there was no room for one.
     event: AtomicU64,
     mask: AtomicU64,
+    /// Whether the event says readable.
+    level: AtomicBool,
+}
+
+impl SignalSet {
+    /// Say on the event whether a signal of the mask is in `pending` (the signal table's lock is held).
+    pub fn publish(&self, pending: u64) {
+        let readable = pending & self.mask.load(Ordering::SeqCst) != 0;
+        if self.level.swap(readable, Ordering::SeqCst) != readable {
+            let set = if readable { READABLE } else { 0 };
+            sys::event_signal(self.event.load(Ordering::Acquire), READABLE, set);
+        }
+    }
+
+    /// In a `fork` child (the signal table's lock is held). One that cannot have an event keeps none, and is never ready.
+    pub fn renew(&self) {
+        let e = sys::event_create();
+        let new = if e.status == 0 { e.a1 as u64 } else { 0 };
+        sys::handle_close(self.event.swap(new, Ordering::AcqRel));
+        self.level.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for SignalSet {
+    fn drop(&mut self) {
+        sys::handle_close(*self.event.get_mut());
+    }
 }
 
 pub enum Kind {
     Event(EventCount),
     Timer(u64),
-    Signal(SignalSet),
+    Signal(Arc<SignalSet>),
 }
 
 /// An open description of one of the three.
@@ -138,59 +165,13 @@ pub struct Special {
 
 impl Drop for Special {
     fn drop(&mut self) {
-        // (an eventfd's own `Drop` closes what it holds)
+        // (an eventfd's own `Drop`, and a signal set's, close what they hold)
         match &self.kind {
             Kind::Event(_) => {}
             Kind::Timer(h) => {
                 sys::handle_close(*h);
             }
-            Kind::Signal(s) => {
-                sys::handle_close(s.event.load(Ordering::Acquire));
-                COUNT.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-    }
-}
-
-static SIGNALFDS: Mutex<Vec<Weak<Special>>> = Mutex::new(Vec::new());
-/// How many signalfds there are: none, and a change of what is pending costs one load.
-static COUNT: AtomicUsize = AtomicUsize::new(0);
-
-fn publish_signal(s: &SignalSet, pending: u64) {
-    let set = if pending & s.mask.load(Ordering::SeqCst) != 0 {
-        READABLE
-    } else {
-        0
-    };
-    sys::event_signal(s.event.load(Ordering::Acquire), READABLE, set);
-}
-
-fn signalfds() -> Vec<Arc<Special>> {
-    let mut list = SIGNALFDS.lock();
-    list.retain(|w| w.strong_count() > 0);
-    list.iter().filter_map(Weak::upgrade).collect()
-}
-
-/// What is pending has changed (called with the signal table's lock held).
-pub fn pending_changed(pending: u64) {
-    if COUNT.load(Ordering::SeqCst) == 0 {
-        return;
-    }
-    for f in signalfds() {
-        if let Kind::Signal(s) = &f.kind {
-            publish_signal(s, pending);
-        }
-    }
-}
-
-/// In a `fork` child, before its pending signals are cleared: each signalfd gets an event of this process's own. One that cannot
-/// have it keeps none, and is never ready.
-pub fn fork_child() {
-    for f in signalfds() {
-        if let Kind::Signal(s) = &f.kind {
-            let e = sys::event_create();
-            let new = if e.status == 0 { e.a1 as u64 } else { 0 };
-            sys::handle_close(s.event.swap(new, Ordering::AcqRel));
+            Kind::Signal(s) => crate::sig::unwatch_signals(s),
         }
     }
 }
@@ -428,7 +409,11 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, nonblock: bool) ->
         if nonblock {
             return fail(EAGAIN);
         }
-        if let Err(e) = Special::sleep(s.event.load(Ordering::Acquire), READABLE) {
+        let event = s.event.load(Ordering::Acquire);
+        if event == 0 {
+            return fail(ENOMEM); // (no room for one in this `fork` child)
+        }
+        if let Err(e) = Special::sleep(event, READABLE) {
             return fail(e);
         }
     }
@@ -650,26 +635,19 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
             return fail(EINVAL) as c_int;
         };
         s.mask.store(mask, Ordering::SeqCst);
-        crate::sig::with_pending(|pending| publish_signal(s, pending));
+        crate::sig::publish_signals();
         return fd;
     }
     let e = sys::event_create();
     if e.status != 0 {
         return fail(ENOMEM) as c_int;
     }
-    let f = Special::new(
-        Kind::Signal(SignalSet {
-            event: AtomicU64::new(e.a1 as u64),
-            mask: AtomicU64::new(mask),
-        }),
-        flags & O_NONBLOCK != 0,
-    );
-    crate::sig::with_pending(|pending| {
-        COUNT.fetch_add(1, Ordering::SeqCst);
-        SIGNALFDS.lock().push(Arc::downgrade(&f));
-        if let Kind::Signal(s) = &f.kind {
-            publish_signal(s, pending);
-        }
+    let set = Arc::new(SignalSet {
+        event: AtomicU64::new(e.a1 as u64),
+        mask: AtomicU64::new(mask),
+        level: AtomicBool::new(false),
     });
+    crate::sig::watch_signals(set.clone());
+    let f = Special::new(Kind::Signal(set), flags & O_NONBLOCK != 0);
     install(f)
 }
