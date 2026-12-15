@@ -495,3 +495,22 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
         "the refused view gave its reference back"
     );
 }
+
+/// SYSCALLS "Where the call takes effect": a `vmo_read` or `vmo_write` whose VMO went between the handle's lookup and the store's work (the user copy is a
+/// section of its own, so another hart's `handle_close` of the last handle fits in it) answers BAD_HANDLE. It was NO_MEMORY for a write (a catch-all) and
+/// INVALID_ARGS for a read: the suite's `vmo_write_after_close_is_linearised_at_lookup`, intermittent at four harts.
+#[test]
+fn a_vmo_that_goes_between_the_lookup_and_the_copy_answers_bad_handle() {
+    for writing in [true, false] {
+        let mut w = world();
+        let id = w.vmos.create(&mut w.jobs, 1);
+        w.poke(BASE, b"bytes");
+        let mut mem = Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, id);
+        let r = ksys::vmo_rw_resolved(writing, &mut w.aspace, &mut mem, id, [0, 0, BASE, 5, 0, 0]);
+        assert_eq!(
+            r.expect_err("the VMO went").0,
+            Status::BadHandle,
+            "writing: {writing}"
+        );
+    }
+}

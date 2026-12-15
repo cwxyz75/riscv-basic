@@ -3415,6 +3415,7 @@ fn vmo_write_after_close_is_linearised_at_lookup() -> Outcome {
         LIN_AFTER.store(0, Ordering::SeqCst);
         LIN_OTHER.store(0, Ordering::SeqCst);
         LIN_OTHER_STATUS.store(0, Ordering::SeqCst);
+        LIN_OTHER_AT.store(0, Ordering::SeqCst);
         let t = new_thread(lin_writer, 0)?;
         // (the writer is under way: some writes have succeeded)
         let until = sys::clock_get() + 5_000;
