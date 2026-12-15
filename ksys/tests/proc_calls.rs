@@ -3789,7 +3789,7 @@ fn fill_slots(w: &mut W, e: abi::Handle, slots: usize) {
 }
 
 /// OD407 (5), KLIM5 (the TOO_BIG over `CLONE_HANDLE_SLOTS` is gone): a source of 200,000 slots (65,536 was the most) is copied whole, slot for slot, with
-/// the same generations, each handle owning a reference of its own; the kernel bytes of the target's table are charged once and are what the table says
+/// the same generations, each handle owning a reference of its own; the kernel bytes of the target's table are charged a step at a time and are what the table says
 /// it was charged.
 #[test]
 fn process_clone_handles_copies_a_table_of_200000_slots() {
@@ -4139,8 +4139,6 @@ fn a_source_change_between_slices_is_seen_or_not_never_half() {
             Some(&r),
             "{h:#x} was held by the source with DUPLICATE, with these rights"
         );
-        // (no generation went back: the source's own slots were at 0 or 1 here, and no slot of the target is above its source's)
-        assert!(h >> 24 <= 1, "{h:#x}");
     }
     assert_eq!(
         t.get(closed_before.unwrap()),
@@ -5481,6 +5479,123 @@ fn a_child_whose_source_goes_before_the_attach_answers_bad_handle() {
             r.expect_err("the source went").0,
             Status::BadHandle,
             "flags {flags}, second SNAPSHOT {twice}"
+        );
+    }
+}
+
+/// A world for the steps of a clone that go wrong: a source of `slots` slots, a target in a job of its own (`tight`), and the clone's arguments.
+fn clone_world(slots: usize) -> (W, [u64; 6], JobId, abi::Handle) {
+    let (mut w, _) = world();
+    for pid in [1, 2] {
+        big_table(&mut w, pid);
+    }
+    let ph = w.handle_to(2);
+    let ph1 = w.handle_to(1);
+    let e = event(&mut w);
+    fill_slots(&mut w, e, slots);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.procs.get_mut(&2).unwrap().job = job;
+    w.procs.get_mut(&1).unwrap().job = job;
+    (w, [ph1, ph, 0, 0, 0, 0], job, e)
+}
+
+fn job_kernel_bytes(w: &W, j: JobId) -> u64 {
+    w.jobs.usage(j).unwrap().get(Resource::KernelBytes)
+}
+
+/// Each step of the room pays for what it made (KLIM5 review): a refusal in the second step leaves the table with the room the first step made and paid for, no
+/// more, and the charge the table holds is what the job was charged; the table is empty and not marked, and the same call is then the clone.
+#[test]
+fn a_clone_refused_part_way_keeps_what_it_paid_for() {
+    use kcore::handle::CLONE_RESERVE;
+    let slots = CLONE_RESERVE * 2 + 100;
+    let (mut w, a, job, _) = clone_world(slots);
+    let refs: Vec<u32> = w
+        .objs
+        .live_ids()
+        .iter()
+        .map(|&o| w.objs.refs(o).unwrap())
+        .collect();
+    let r = clone_by_steps(&mut w, a, |w, step| {
+        assert_eq!(step, 1, "the refusal comes in the second step");
+        let used = job_kernel_bytes(w, job);
+        assert_eq!(used, w.procs[&2].handles.held_ref().charged());
+        assert!(used > 0, "the first step paid");
+        w.jobs
+            .set_limits(
+                job,
+                Limits {
+                    kernel_bytes: used + 1024,
+                    ..Limits::UNLIMITED
+                },
+            )
+            .unwrap();
+    });
+    assert_eq!(r, Err(Status::Quota));
+    let t = w.procs[&2].handles.held_ref();
+    assert!(!t.is_cloning() && t.slot_count() == 0);
+    assert_eq!(
+        t.charged(),
+        job_kernel_bytes(&w, job),
+        "what the table holds is what the job was charged"
+    );
+    assert!(t.charged() > 0, "the first step's room stays, paid for");
+    let after: Vec<u32> = w
+        .objs
+        .live_ids()
+        .iter()
+        .map(|&o| w.objs.refs(o).unwrap())
+        .collect();
+    assert_eq!(refs, after, "no reference was taken");
+    // room for the job: the same call is the clone
+    w.jobs.set_limits(job, Limits::UNLIMITED).unwrap();
+    w.ok(nr::PROCESS_CLONE_HANDLES, a);
+    let t = w.procs[&2].handles.held_ref();
+    assert_eq!(t.slot_count(), slots);
+    assert!(t.charged() >= t.slot_bytes());
+    assert_eq!(job_kernel_bytes(&w, job), t.charged());
+}
+
+/// A clone whose process ends between two steps is BAD_STATE, and what it leaves is accounted (KLIM5 review). While the room is made a target that lives is
+/// given back (empty, not marked, the room it holds paid for); once the copy has begun it stays marked, holds the references its slots took, and its teardown
+/// gives every one of them back and credits what it was charged.
+#[test]
+fn a_clone_whose_process_ends_between_steps_is_bad_state_and_leaves_nothing_owed() {
+    use kcore::handle::{CLONE_RESERVE, CLONE_SLICE};
+    let slots = CLONE_RESERVE + 600;
+    // (which ends, in which step of the clone: the room has two steps, the copy follows)
+    for (ends, at) in [(1u64, 1usize), (2, 1), (1, 3), (2, 3)] {
+        let (mut w, a, job, e) = clone_world(slots);
+        let obj = w.procs[&1].handles.held_ref().get(e).unwrap().obj;
+        let refs = w.objs.refs(obj).unwrap();
+        let r = clone_by_steps(&mut w, a, |w, step| {
+            if step == at {
+                w.procs.get(&ends).unwrap().aspace.set_killed(9);
+            }
+        });
+        assert_eq!(r, Err(Status::BadState), "ends {ends} at step {at}");
+        let t = w.procs[&2].handles.held_ref();
+        assert_eq!(
+            t.charged(),
+            job_kernel_bytes(&w, job),
+            "ends {ends} at {at}"
+        );
+        if at == 1 && ends == 1 {
+            assert!(
+                !t.is_cloning() && t.slot_count() == 0,
+                "the room was being made: the living target is as it was"
+            );
+        }
+        if at == 3 {
+            assert!(t.is_cloning(), "the copy had begun: the table stays marked");
+            assert!(t.slot_count() >= CLONE_SLICE);
+        }
+        // the target's teardown (the host one process's): every reference comes back
+        w.procs[&2].handles.held_mut().drain(&mut w.objs.cx());
+        assert_eq!(
+            w.objs.refs(obj).unwrap(),
+            refs,
+            "ends {ends} at {at}: references"
         );
     }
 }

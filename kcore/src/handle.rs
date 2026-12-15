@@ -302,8 +302,7 @@ impl HandleTable {
     /// slots while far below its limit; `insert` must then fail, and callers that checked `room`
     /// must not find it failing).
     pub fn room(&self) -> usize {
-        // (a clone's handles are paid for by its charge, not counted against the limit as they come: a limit that dropped meanwhile (a clamp) leaves `live`
-        // above it, and no room)
+        // (a limit that dropped (a clamp) leaves `live` above it: no room)
         self.limit.saturating_sub(self.live).min(self.slots_left())
     }
 
@@ -605,14 +604,17 @@ impl HandleTable {
     }
 
     /// The second step of a clone: make room, [`CLONE_RESERVE`] slots at most a call, for the slots the clone will have (their vector, the free list and the readers'
-    /// cells, OSP3), so that [`clone_slice`](Self::clone_slice) allocates nothing and can fail for nothing. The step that makes the last of the room asks
-    /// `charge(n)` to pay for all of it as kernel bytes of the table's job (the bytes beyond what the table is charged for), once. `Ok(true)`: the room is
-    /// made and paid for; `Ok(false)`: call again. On an error (`NoMemory`; or `charge`'s) the room is given back and the table is as `clone_begin` found
-    /// it (the readers' cells stay: that memory never shrinks, and is the table's like any growth that is settled later). The work of the step is bounded by
-    /// [`CLONE_RESERVE`] slots, whatever the size of the clone.
+    /// cells, OSP3), so that [`clone_slice`](Self::clone_slice) allocates nothing and can fail for nothing. **Every step pays for what it made**: it asks
+    /// `charge(n)` for the bytes the table holds beyond what it is charged for, as kernel bytes of the table's job, so a clone abandoned part way (its
+    /// process ended, the caller was killed) holds nothing the ledger does not know, and a table's teardown credits what it was charged. `Ok(true)`: the room
+    /// is made and paid for; `Ok(false)`: call again. On an error (`NoMemory`; or `charge`'s) the step's room is given back (by blocks, at most the step's), the
+    /// clone is over, and the table keeps the room the earlier steps made and paid for (it is empty and may be cloned into again, or used as any table whose
+    /// capacity is paid for); the readers' cells of the failed step stay (that memory never shrinks): they are pending growth, at most the step's, which the
+    /// table's own next settle charges (KSC4). The work of a step is bounded by [`CLONE_RESERVE`] slots (a table's bytes are a sum over its middle
+    /// directories, not its leaves), whatever the size of the clone.
     pub fn clone_reserve(
         &mut self,
-        charge: impl FnOnce(u64) -> Result<(), Status>,
+        mut charge: impl FnMut(u64) -> Result<(), Status>,
     ) -> Result<bool, Status> {
         let Some(c) = self.cloning else {
             return Err(Status::BadState);
@@ -632,16 +634,15 @@ impl HandleTable {
                 None => Ok(()),
             });
         let paid = made.and_then(|()| {
-            if upto < c.len {
-                return Ok(());
-            }
             let more = self.slot_bytes().saturating_sub(self.charged);
-            charge(more)?;
-            self.charged = self.charged.saturating_add(more);
+            if more > 0 {
+                charge(more)?;
+                self.charged = self.charged.saturating_add(more);
+            }
             Ok(())
         });
         if let Err(e) = paid {
-            self.clone_abort();
+            self.clone_abort(c.reserved);
             return Err(e);
         }
         self.cloning = Some(Cloning {
@@ -651,12 +652,25 @@ impl HandleTable {
         Ok(upto >= c.len)
     }
 
-    /// A clone given up before its room is paid for: the table is empty as it was (nothing was copied, no reference taken).
-    fn clone_abort(&mut self) {
+    /// Give up a clone whose room is being made (nothing is copied yet): the table is empty and may be cloned into again; the room made so far, which is paid for,
+    /// stays. `BadState` once the copy has begun (the table then holds handles of the source's, and stays as it is until its teardown) or when no clone is under way.
+    pub fn clone_cancel(&mut self) -> Result<(), Status> {
+        match self.cloning {
+            Some(c) if c.next == 0 => {
+                self.cloning = None;
+                Ok(())
+            }
+            _ => Err(Status::BadState),
+        }
+    }
+
+    /// A clone given up during its reserve (nothing was copied, no reference taken): the step's room goes back, down to `keep` slots, which the earlier steps made and paid
+    /// for stay.
+    fn clone_abort(&mut self, keep: usize) {
         self.cloning = None;
-        self.slots = ChunkVec::new();
-        self.free = ChunkVec::new();
-        // (cells already made stay, and are bytes the table holds that its job has not been charged for: growth to settle, KSC4)
+        self.slots.trim(keep);
+        self.free.trim(keep);
+        // (cells made by the step stay, and are bytes the table holds that its job has not been charged for: growth to settle, KSC4)
         if self.slot_bytes() > self.charged {
             self.growth
                 .events

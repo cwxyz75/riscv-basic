@@ -3137,7 +3137,8 @@ fn process_clone_handles<M: PhysMem, X: Machine>(
 /// 1. **This one** (the first section): the checks, then the target's table is marked as being cloned into (no handle can be inserted, `process_start` is
 ///    refused, a second clone is refused) for `n` slots, `n` being the source's slot count now (a slot it makes later is not copied). Nothing is allocated.
 /// 2. [`clone_handles_step`] makes the room for the `n` slots (their vector, the free list and the readers' cells), [`CLONE_RESERVE`](kcore::handle::CLONE_RESERVE)
-///    slots a step, and the last of those steps charges it all to the target's job as kernel bytes (QUOTA or NO_MEMORY, and then the table is as it was).
+///    slots a step, each step holding the target's table alone and charging what it made to the target's job as kernel bytes (QUOTA or NO_MEMORY, and then the
+///    step's room is given back and the target is empty and unmarked, with the room the earlier steps paid for).
 /// 3. Then it copies [`CLONE_SLICE`](kcore::handle::CLONE_SLICE) slots a step, each handle taking a new reference of its object. Nothing in the copy can fail.
 ///
 /// The copy is not one snapshot of the source: each slice is the source as it was in its own section. No authority is made by that (every handle copied was held
@@ -3168,9 +3169,21 @@ pub fn clone_handles_begin<M: PhysMem, X: Machine>(
     }))
 }
 
-/// One step of a `process_clone_handles` (see [`clone_handles_begin`]), under the two tables' locks: a step of the room, or a slice of the copy. `Ok(true)` when
-/// the call is done. BAD_STATE when the source or the target has ended meanwhile (the target's table is then left as it is, for its teardown, and can never be
-/// started); QUOTA or NO_MEMORY from a step of the room (the table is then as it was before the call). The copy cannot fail.
+impl CloneRun {
+    /// The tables a step holds: the target's while the room is made (only it is written), both while the handles are copied (the source's is read).
+    pub fn step_tables(&self) -> crate::handles::TableNeed {
+        if self.copying {
+            crate::handles::TableNeed::Pair(self.spid, self.tpid)
+        } else {
+            crate::handles::TableNeed::One(self.tpid)
+        }
+    }
+}
+
+/// One step of a `process_clone_handles` (see [`clone_handles_begin`]), under the locks `CloneRun::step_tables` says: a step of the room (each step pays for what
+/// it made), or a slice of the copy. `Ok(true)` when the call is done. BAD_STATE when the source or the target has ended meanwhile (while the room is made, a
+/// target that lives is given back as it was, with the room made so far, and can be cloned into again; once the copy has begun it is left as it is, for its teardown,
+/// and can never be started); QUOTA or NO_MEMORY from a step of the room (the step's room is given back, and the target is as above). The copy cannot fail.
 #[inline(never)]
 pub fn clone_handles_step<M: PhysMem, X: Machine>(
     run: &mut CloneRun,
@@ -3187,6 +3200,9 @@ pub fn clone_handles_step<M: PhysMem, X: Machine>(
         || target.exit_code().is_some()
         || target.killed().is_some()
     {
+        if !run.copying && target.exit_code().is_none() && target.killed().is_none() {
+            let _ = target.handles.held_mut().clone_cancel();
+        }
         return Err(Status::BadState);
     }
     if !run.copying {
@@ -3205,6 +3221,20 @@ pub fn clone_handles_step<M: PhysMem, X: Machine>(
         .handles
         .held_mut()
         .clone_slice(source.handles.held_ref(), objs, own)
+}
+
+/// A `process_clone_handles` given up between two steps (its caller was killed), under the target's table only (`TableNeed::One`): while the room is made the target
+/// is given back as it was; once the copy has begun it stays as it is. Never fails.
+#[inline(never)]
+pub fn clone_handles_cancel<M: PhysMem, X: Machine>(run: &CloneRun, c: &mut PCtx<'_, M, X>) {
+    if run.copying {
+        return;
+    }
+    if let Some(target) = c.procs.get(&run.tpid) {
+        if target.exit_code().is_none() && target.killed().is_none() {
+            let _ = target.handles.held_mut().clone_cancel();
+        }
+    }
 }
 
 /// The process id a handle of `me` names, with `need` (a frame of its own: KT13).

@@ -352,7 +352,7 @@ fn a_process_whose_table_holds_handles_is_not_started() {
 }
 
 /// KLIM5: a table a clone is filling is not started, with a bootstrap channel or without one (a table with no slot yet included: the room is being made), and
-/// nothing changes; when the clone is over, the start is the ordinary one.
+/// nothing changes. (The clone is begun by hand on the target's table: this harness has `process_start` and no clone steps.)
 #[test]
 fn start_during_a_clone_is_bad_state() {
     let mut w = world();

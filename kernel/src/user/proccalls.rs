@@ -659,7 +659,8 @@ fn clone_handles(cx: &mut CallCx, a: [u64; 6]) -> Reply {
             Ok(true) => return Ok((None, None)),
             // (a caller that was killed stops between two steps, as an install does)
             Ok(false) if super::lifecycle::killed_now().is_some() => {
-                return Err((Status::BadState, None, None))
+                pinned(|| clone_cancel_section(cx, me, &a, &run));
+                return Err((Status::BadState, None, None));
             }
             Ok(false) => irq::window(),
             Err(e) => return Err((e, None, None)),
@@ -699,10 +700,9 @@ fn clone_step_section(
     run: &mut ksys::CloneRun,
 ) -> Result<bool, Status> {
     let shared = shared();
-    let (source, target) = run.processes();
     // (the processes the first section found, not the caller's handles again: a thread of the caller may have closed them since; a process that ended meanwhile
     // has no record or a marked one, and the step says BAD_STATE)
-    let _ht = htlocks::TableLocks::need(shared, ksys::TableNeed::Pair(source, target));
+    let _ht = htlocks::TableLocks::need(shared, run.step_tables());
     let mut held = AsLocks::of_call(shared, me, nr::PROCESS_CLONE_HANDLES, a);
     let mut mem = crate::vmofam::Session::call();
     let mut machine = calls::KernelMachine::default();
@@ -717,9 +717,28 @@ fn clone_step_section(
     ksys::clone_handles_step(run, &mut ctx)
 }
 
+/// A clone given up because its caller was killed: while the room is made, the target is given back as it was (under its table only).
+#[inline(never)]
+fn clone_cancel_section(cx: &mut CallCx, me: u64, a: &[u64; 6], run: &ksys::CloneRun) {
+    let shared = shared();
+    let _ht = htlocks::TableLocks::need(shared, ksys::TableNeed::One(run.processes().1));
+    let mut held = AsLocks::of_call(shared, me, nr::PROCESS_CLONE_HANDLES, a);
+    let mut mem = crate::vmofam::Session::call();
+    let mut machine = calls::KernelMachine::default();
+    let mut ctx = ksys::PCtx {
+        objs: cx.objs(),
+        procs: &shared.procs,
+        spaces: &mut held,
+        me,
+        mem: &mut mem,
+        machine: &mut machine,
+    };
+    ksys::clone_handles_cancel(run, &mut ctx);
+}
+
 // ---- the calls of the process table ----
 
-/// `process_self`, `process_clone_handles`, the PROCESS and THREAD topics of `object_get_info` and the name of a process (`ksys::proc_call`).
+/// `process_self`, the PROCESS and THREAD topics of `object_get_info` and the name of a process (`ksys::proc_call`).
 #[inline(never)]
 fn table_call(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Reply {
     if n == nr::OBJECT_GET_INFO && matches!(a[1], abi::info::THREAD | abi::info::PROCESS) {
@@ -748,7 +767,7 @@ fn table_pinned(
     a: [u64; 6],
 ) -> Reply {
     let shared = shared();
-    let _ht = htlocks::TableLocks::of_call(shared, me, n, &a); // (`HT` before `PROC` and `AS`; a clone's source and target)
+    let _ht = htlocks::TableLocks::of_call(shared, me, n, &a); // (`HT` before `PROC` and `AS`)
     if n == nr::OBJECT_GET_INFO {
         machine.read_cpu(shared, me, a);
         if machine.no_memory() {

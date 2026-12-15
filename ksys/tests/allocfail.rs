@@ -818,7 +818,7 @@ fn pscenarios() -> Vec<PScenario> {
         },
         PScenario {
             // KLIM5 (OD407 (5)): a table of more than one step of room (`CLONE_RESERVE` slots), so that an allocation fails in the first step, in the second, and
-            // in a slice's push (which must have its room): after each NO_MEMORY the table is empty and unmarked, and the same call is the clone
+            // in a slice's push (which must have its room): after each NO_MEMORY the table is empty and unmarked (the scenario runs the call once per armed allocation: it does not retry)
             name: "process_clone_handles_in_steps",
             run: |w, go| {
                 for pid in [1, 2] {
