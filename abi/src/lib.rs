@@ -1190,10 +1190,6 @@ pub mod limits {
     /// The most pages one `pager_supply`, `pager_fail`, `pager_query_dirty`, `pager_writeback_begin` or `pager_writeback_done` may name (KW1, AC7: each
     /// works over its range in one section; a supply's and a writeback's begin visit the mappers one address space at a time): 64 MiB. A longer range is TOO_BIG.
     pub const MAX_PAGER_RANGE_PAGES: u64 = 16384;
-    /// The most slots (free ones included) the source's handle table may have for `process_clone_handles` (KW1, AC7): the copy walks every slot of the
-    /// source and of the plan in one section, so a larger table is TOO_BIG, before any effect (a `fork` of a program whose table has grown past it is
-    /// refused, as Linux's `fork` is when the descriptor table cannot be copied).
-    pub const CLONE_HANDLE_SLOTS: usize = 65536;
     /// Mapped regions in one address space: the hard backstop, Linux's `vm.max_map_count` (65,530; KLIM3, OD407 (3)); a job's regions limit (`job_create`,
     /// `job_set_limits`) lowers it for its processes (PL8). The records are charged to the job as kernel bytes, so the job's kernel bytes refuse first.
     pub const MAX_REGIONS: usize = 65_530;

@@ -23,24 +23,37 @@ fn pay_all(_: u64) -> Result<(), Status> {
     Ok(())
 }
 
+/// A whole clone of `src` into `dst`, the way `process_clone_handles` takes the steps: begin, the room (paid for once, by `pay`), then the slices.
+fn clone_into(
+    reg: &mut kcore::ipc::Kobjs<'_>,
+    src: &HandleTable,
+    dst: &mut HandleTable,
+    mut pay: impl FnMut(u64) -> Result<(), Status>,
+) -> Result<usize, Status> {
+    dst.clone_begin(src.slot_count(), src.handle_limit())?;
+    if dst.is_cloning() {
+        while !dst.clone_reserve(&mut pay)? {}
+        while !dst.clone_slice(src, reg, None)? {}
+    }
+    Ok(dst.len())
+}
+
 #[test]
 fn a_clone_has_the_same_values_and_rights_and_only_the_handles_with_duplicate() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     let (src, hs) = source(&mut reg);
     let mut dst = HandleTable::new(64);
-    let plan = src.clone_plan(None).unwrap();
-    assert_eq!(plan.copied(), 3, "slots 0, 1 and 4 have DUPLICATE");
     let before = reg.refs(src.get(hs[0]).unwrap().obj).unwrap();
     let mut asked = vec![];
-    let n = dst
-        .install_clone(&mut reg, plan, |b| {
-            asked.push(b);
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(n, 3);
+    let n = clone_into(&mut reg, &src, &mut dst, |b| {
+        asked.push(b);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(n, 3, "slots 0, 1 and 4 have DUPLICATE");
     assert_eq!(dst.len(), 3);
+    assert!(!dst.is_cloning());
     assert_eq!(asked.len(), 1, "one charge, once");
     assert!(asked[0] > 0 && dst.charged() == asked[0]);
     for h in [hs[0], hs[1], hs[4]] {
@@ -74,70 +87,97 @@ fn a_clone_has_the_same_values_and_rights_and_only_the_handles_with_duplicate() 
 }
 
 #[test]
-fn a_clone_is_refused_when_the_target_holds_a_handle_and_changes_nothing() {
+fn a_table_that_holds_or_has_held_a_handle_or_is_being_cloned_into_is_refused_and_changes_nothing()
+{
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    let (src, _) = source(&mut reg);
+    let (src, hs) = source(&mut reg);
+    let live = reg.live();
+    // a table that holds a handle
     let mut dst = HandleTable::new(64);
     let mine = event_create(&mut reg, &mut dst).unwrap();
-    let live = reg.live();
-    let plan = src.clone_plan(None).unwrap();
+    let live = live + 1;
     assert_eq!(
-        dst.install_clone(&mut reg, plan, |_| panic!("charged")),
+        clone_into(&mut reg, &src, &mut dst, |_| panic!("charged")),
         Err(Status::BadState)
     );
     assert_eq!(dst.len(), 1);
     assert!(dst.get(mine).is_ok());
     assert_eq!(reg.live(), live);
+    // a table that held one and closed it: its slot has a history, which a clone would have to merge, and is refused (H2: no value is ever reused)
+    dst.close(&mut reg, mine).unwrap();
+    let live = live - 1;
+    assert_eq!(
+        clone_into(&mut reg, &src, &mut dst, |_| panic!("charged")),
+        Err(Status::BadState)
+    );
+    assert_eq!((dst.len(), dst.slot_count()), (0, 1));
+    assert_eq!(dst.get(hs[0]), Err(Status::BadHandle));
+    assert_eq!(reg.live(), live);
+    // a table whose clone is under way: a second clone, and an insert, are refused, and the first goes on
+    let mut mid = HandleTable::new(64);
+    mid.clone_begin(src.slot_count(), 64).unwrap();
+    assert!(mid.is_cloning());
+    assert_eq!(mid.clone_begin(src.slot_count(), 64), Err(Status::BadState));
+    let obj = src.get(hs[0]).unwrap().obj;
+    assert_eq!(
+        mid.insert(&mut reg, obj, Rights::EVENT),
+        Err(Status::BadState),
+        "an insert into a table being cloned into"
+    );
+    assert_eq!(
+        mid.clone_slice(&src, &mut reg, None),
+        Err(Status::BadState),
+        "no copy before the room is made"
+    );
+    while !mid.clone_reserve(|_| Ok(())).unwrap() {}
+    assert!(!mid.clone_slice(&src, &mut reg, None).unwrap() || src.slot_count() <= 256);
+    assert!(mid.is_cloning() == (src.slot_count() > 256));
+    while mid.is_cloning() {
+        mid.clone_slice(&src, &mut reg, None).unwrap();
+    }
+    assert_eq!(mid.len(), 3);
+    // the clone is over: an ordinary table
+    event_create(&mut reg, &mut mid).unwrap();
+    mid.drain(&mut reg);
 }
 
+/// A target whose slots start at a generation above some of the source's handles (a test-only state: the kernel's tables start at 0) does not take
+/// those handles, and their values are spent there.
 #[test]
-fn a_target_with_a_history_goes_on_from_its_generations_and_never_revives_a_value() {
+fn a_handle_below_the_targets_first_generation_is_not_copied() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     let (src, hs) = source(&mut reg);
-    // a table that had a handle in slot 0, closed it twice over: slot 0 is at generation 2, above the source's 0
-    let mut dst = HandleTable::new(64);
-    for _ in 0..2 {
-        let h = event_create(&mut reg, &mut dst).unwrap();
-        dst.close(&mut reg, h).unwrap();
-    }
     let live = reg.live();
-    assert_eq!(
-        dst.install_clone(&mut reg, src.clone_plan(None).unwrap(), |_| Ok(())),
-        Err(Status::BadState),
-        "the source's slot 0 is at generation 0, a value this table already issued"
-    );
-    assert_eq!(dst.len(), 0);
-    assert_eq!(reg.live(), live);
+    let refs: Vec<_> = reg
+        .live_ids()
+        .iter()
+        .map(|&o| reg.refs(o).unwrap())
+        .collect();
+    // the source's slot 1 is at generation 1, the others at 0: a target that starts at 1 takes only slot 1's handle
+    let mut dst = HandleTable::starting_at_generation(64, 1);
+    assert_eq!(clone_into(&mut reg, &src, &mut dst, pay_all), Ok(1));
+    assert_eq!(dst.get(hs[1]).unwrap(), src.get(hs[1]).unwrap());
     assert_eq!(dst.get(hs[0]), Err(Status::BadHandle));
-    // a table whose history is below the source's takes the clone
-    let mut low = HandleTable::new(64);
-    let h = event_create(&mut reg, &mut low).unwrap();
-    low.close(&mut reg, h).unwrap(); // slot 0 at generation 1 ... and the source's slot 0 is at 0
-    assert_eq!(
-        low.install_clone(&mut reg, src.clone_plan(None).unwrap(), |_| Ok(())),
-        Err(Status::BadState)
-    );
-    // ... but a source slot at generation 1 or more is fine over a history of 1
-    let mut s2 = HandleTable::new(64);
-    let a = event_create(&mut reg, &mut s2).unwrap();
-    s2.close(&mut reg, a).unwrap();
-    let b = event_create(&mut reg, &mut s2).unwrap(); // slot 0, generation 1
-    assert_eq!(
-        low.install_clone(&mut reg, s2.clone_plan(None).unwrap(), pay_all),
-        Ok(1)
-    );
-    assert_eq!(low.get(b).unwrap(), s2.get(b).unwrap());
-    assert_eq!(
-        low.get(h),
-        Err(Status::BadHandle),
-        "the old value is still stale"
-    );
+    assert_eq!(dst.get(hs[4]), Err(Status::BadHandle));
+    // (the spent values are not reachable by a later insert either)
+    let mut made = vec![];
+    for _ in 0..6 {
+        made.push(event_create(&mut reg, &mut dst).unwrap());
+    }
+    assert!(!made.contains(&hs[0]) && !made.contains(&hs[4]));
+    dst.drain(&mut reg);
+    let after: Vec<_> = reg
+        .live_ids()
+        .iter()
+        .map(|&o| reg.refs(o).unwrap())
+        .collect();
+    assert_eq!((reg.live(), refs.len()), (live + 6 - 6, after.len()));
 }
 
 #[test]
-fn a_refused_charge_a_full_table_and_no_handles_to_copy_leave_the_target_untouched() {
+fn a_refused_charge_and_a_small_table_leave_the_target_as_it_was() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     let (src, _) = source(&mut reg);
@@ -147,43 +187,49 @@ fn a_refused_charge_a_full_table_and_no_handles_to_copy_leave_the_target_untouch
         .iter()
         .map(|&o| reg.refs(o).unwrap())
         .collect();
-    // the job refuses (QUOTA, or NO_MEMORY from the machine): nothing is taken
+    // the job refuses (QUOTA, or NO_MEMORY from the machine): nothing is taken, the table is empty, and a second try is the same as the first
     for st in [Status::Quota, Status::NoMemory] {
         let mut dst = HandleTable::new(64);
-        assert_eq!(
-            dst.install_clone(&mut reg, src.clone_plan(None).unwrap(), |_| Err(st)),
-            Err(st)
-        );
-        assert_eq!((dst.len(), dst.charged()), (0, 0));
+        assert_eq!(clone_into(&mut reg, &src, &mut dst, |_| Err(st)), Err(st));
+        assert_eq!((dst.len(), dst.charged(), dst.slot_count()), (0, 0, 0));
+        assert!(!dst.is_cloning());
+        assert_eq!(clone_into(&mut reg, &src, &mut dst, pay_all), Ok(3));
+        dst.drain(&mut reg);
     }
-    // a table that may hold fewer handles than are copied
+    // a table that may hold fewer handles than the source may: refused at the beginning, before any room is made
     let mut small = HandleTable::new(2);
     assert_eq!(
-        small.install_clone(&mut reg, src.clone_plan(None).unwrap(), |_| panic!(
-            "charged"
-        )),
+        clone_into(&mut reg, &src, &mut small, |_| panic!("charged")),
         Err(Status::Quota)
     );
-    assert!(small.is_empty());
+    assert!(small.is_empty() && !small.is_cloning());
     let after: Vec<_> = reg
         .live_ids()
         .iter()
         .map(|&o| reg.refs(o).unwrap())
         .collect();
     assert_eq!((reg.live(), refs), (live, after), "no reference was taken");
-    // a source with nothing to copy copies nothing and charges nothing
-    let mut none = HandleTable::new(8);
-    let e = event_create(&mut reg, &mut none).unwrap();
-    none.replace(&mut reg, e, Rights(Rights::EVENT.0 & !Rights::DUPLICATE.0))
-        .unwrap();
+    // a source with no slot copies nothing and charges nothing: the table stays empty
+    let none = HandleTable::new(8);
     let mut dst = HandleTable::new(8);
     assert_eq!(
-        dst.install_clone(&mut reg, none.clone_plan(None).unwrap(), |_| panic!(
-            "charged"
-        )),
+        clone_into(&mut reg, &none, &mut dst, |_| panic!("charged")),
         Ok(0)
     );
-    assert!(dst.is_empty());
+    assert!(dst.is_empty() && dst.slot_count() == 0 && !dst.is_cloning());
+    // a source whose only handle has no DUPLICATE copies no handle, and its slot is spent in the clone
+    let mut nodup = HandleTable::new(8);
+    let e = event_create(&mut reg, &mut nodup).unwrap();
+    nodup
+        .replace(&mut reg, e, Rights(Rights::EVENT.0 & !Rights::DUPLICATE.0))
+        .unwrap();
+    let mut dst = HandleTable::new(8);
+    assert_eq!(clone_into(&mut reg, &nodup, &mut dst, pay_all), Ok(0));
+    assert_eq!((dst.len(), dst.slot_count()), (0, 1));
+    let again = event_create(&mut reg, &mut dst).unwrap();
+    assert_ne!(again, nodup.handle_values().next().unwrap(), "spent");
+    dst.drain(&mut reg);
+    nodup.drain(&mut reg);
 }
 
 #[test]
@@ -193,7 +239,7 @@ fn what_a_clone_holds_is_charged_and_credited_like_any_growth() {
     let (src, _) = source(&mut reg);
     let mut dst = HandleTable::new(64);
     let mut paid = 0u64;
-    dst.install_clone(&mut reg, src.clone_plan(None).unwrap(), |n| {
+    clone_into(&mut reg, &src, &mut dst, |n| {
         paid += n;
         Ok(())
     })

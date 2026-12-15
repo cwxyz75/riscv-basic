@@ -1369,6 +1369,8 @@ fn start_ready(us: &Shared, tpid: u64, no_bootstrap: bool) -> Result<(), Status>
         || target.exit_code().is_some()
         || target.killed().is_some()
         || (!no_bootstrap && target.handles.held_ref().slot_count() != 0)
+        // (a clone under way, KLIM5: its table is half made, and no value in it is the bootstrap's)
+        || target.handles.held_ref().is_cloning()
     {
         return Err(Status::BadState);
     }
