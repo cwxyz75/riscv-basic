@@ -552,8 +552,8 @@ struct Hot {
     /// The job's level in the tree (KLIM1, SCHED-SMP-SPEC 3.11): the root is 1, a child is its parent's plus 1, at most [`JOB_DEPTH_MAX`]. Written by
     /// `create` before the job is reachable, 0 while the slot is free.
     depth: AtomicU8,
-    /// The next slot on the unlink stack ([`UNLINK_NIL`] at the bottom): written by `free_record` before it pushes the slot, read by the collector's
-    /// unlink after it took the whole stack.
+    /// The next slot on the unlink stack ([`UNLINK_NIL`] at the bottom): written by `free_record` before it pushes the slot, read by `pop_unlink` of any consumer
+    /// before its compare-and-swap (so possibly of a slot being popped by another, whose pop then fails on the count).
     unlink_next: AtomicU32,
     /// The parent the dead job's slot is to be taken out of (its index plus one), kept by `free_record` since the head's own `parent` is reset with the
     /// record. Only meaningful while the slot is on the unlink stack.
