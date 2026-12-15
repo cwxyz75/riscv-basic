@@ -196,7 +196,13 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         (hold, clock)
     });
     let tag = shared.asids.alloc();
-    let built = built.and_then(|()| hold.map(|_| ()).ok_or(LoadError::NoMemory));
+    // (KLIM8: a process holds a cell of the pool from its creation, as `process_create`'s do: the cell's index is its slot in the tables of the processes on their way out)
+    let pooled = shared.as_pool.take();
+    let built = built.and_then(|()| {
+        hold.zip(pooled.as_ref())
+            .map(|_| ())
+            .ok_or(LoadError::NoMemory)
+    });
     let pid = hold.map_or(0, |(_, _, pid)| pid);
     // (T207 PR 3d: the lists of mappings name processes: the space's owner id is the process id)
     aspace.set_owner_in(&mut mem, pid);
@@ -209,12 +215,20 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
             let f = mem.fam(id);
             let _ = f.vmos.release(f.mm, f.jobs, id);
         }
+        if let Some(cell) = pooled {
+            shared.as_pool.give(cell);
+        }
         if hold.is_some() {
             shared.release_process();
         }
         return Err(e);
     }
-    let cell = alloc::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace));
+    #[allow(clippy::expect_used)] // INVARIANT: `built` was an error without a cell
+    let mut cell = pooled.expect("a pooled cell for the first process");
+    #[allow(clippy::panic)] // INVARIANT: the pool gives a cell no one else holds
+    if klock::aslock::AsCell::arm(&mut cell, pid, aspace).is_err() {
+        panic!("a cell the pool gave is shared");
+    }
     // (boot: running out of memory here is a failure to start)
     let handles = kcore::fbox::FBox::try_new(klock::htcell::HtCell::new(
         pid,

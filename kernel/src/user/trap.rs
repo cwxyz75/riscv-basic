@@ -978,6 +978,8 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         376..=378 => Some(drain_stat(a[1])),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
+        // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)
+        387 => Some(super::dying::listed() as u64),
         _ => collector_stat_of(objs, a),
     }
 }

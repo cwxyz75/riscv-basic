@@ -396,7 +396,7 @@ fn mark_killed(pid: u64, code: i32) -> bool {
             !cfg!(feature = "fault-skip-kill-ipi"),
             || {
                 never = p.aspace.life().kill(code) == kcore::procstate::Killed::NeverStarted;
-                super::dying::note(pid, super::dying::Stage::Ending);
+                super::dying::note(p.aspace.index(), pid, super::dying::Stage::Ending);
             },
         );
         if never {
