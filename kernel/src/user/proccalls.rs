@@ -642,11 +642,11 @@ fn stop(cx: &mut CallCx, a: [u64; 6], stop: bool) -> Reply {
 
 /// `process_clone_handles(source, target)`: the checks and the mark on the target's table in one section, then the room for the copy and the copy itself, a
 /// step a section ([`ksys::clone_handles_step`]: [`kcore::handle::CLONE_RESERVE`] slots of room or [`kcore::handle::CLONE_SLICE`] of copy), each holding the
-/// two tables (ascending, as one section has always held them: P31) and ended before the preemption point after it. **What bounds the total work** is the
+/// target's table (the room) or the two tables (ascending, as one section has always held them: P31; the copy) and ended before the preemption point after it. **What bounds the total work** is the
 /// source's slot count, at most `kcore::handle::MAX_SLOTS` (the 24 bits of a handle value): every step does a bounded amount of work, and there are at
 /// most that many slots over a step's size of them. **No window is taken in an epoch pin**: a section is a `pinned` closure, and the window comes after it.
-/// A caller that is killed between two steps ends the call (BAD_STATE, a reply nobody reads): the target stays marked, which nothing can start, and is
-/// torn down with its creator's handle or its job, giving back what the copy took.
+/// A caller that is killed between two steps ends the call (BAD_STATE, a reply nobody reads): the target is given back as it was while the room is made, and
+/// stays marked, which nothing can start, once the copy has begun; it is torn down with its creator's handle or its job, giving back what the copy took.
 #[inline(never)]
 fn clone_handles(cx: &mut CallCx, a: [u64; 6]) -> Reply {
     let me = cx.pid;

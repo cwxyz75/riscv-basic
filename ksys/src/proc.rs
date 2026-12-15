@@ -3098,7 +3098,7 @@ fn process_clone_region<M: PhysMem, X: Machine>(
 }
 
 /// A `process_clone_handles` under way (OD235 (5), OD407 (5), KLIM5): what [`clone_handles_begin`] decided and [`clone_handles_step`] goes on from. The kernel
-/// drives the steps, each in a section of its own that holds the two tables, with a preemption point between two; it keeps nothing else between them.
+/// drives the steps, each in a section of its own (`CloneRun::step_tables` says which tables it holds), with a preemption point between two; it keeps nothing else between them.
 #[derive(Debug)]
 pub struct CloneRun {
     spid: u64,
@@ -3109,7 +3109,7 @@ pub struct CloneRun {
 }
 
 impl CloneRun {
-    /// The source's and the target's process ids: the tables a step holds (the lower first).
+    /// The source's and the target's process ids.
     pub fn processes(&self) -> (u64, u64) {
         (self.spid, self.tpid)
     }
@@ -3192,11 +3192,11 @@ pub fn clone_handles_step<M: PhysMem, X: Machine>(
     let PCtx {
         objs, procs, mem, ..
     } = c;
-    let source = procs.get(&run.spid).ok_or(Status::BadState)?;
     let target = procs.get(&run.tpid).ok_or(Status::BadState)?;
+    // (a source whose record is gone is an ended one: the target is given back below, as for one that is ending)
+    let source = procs.get(&run.spid);
     // (a process that has ended is being torn down, which empties its table a slice at a time: no handle may be added to it, nor a dying table read as a source)
-    if source.exit_code().is_some()
-        || source.killed().is_some()
+    if source.is_none_or(|s| s.exit_code().is_some() || s.killed().is_some())
         || target.exit_code().is_some()
         || target.killed().is_some()
     {
@@ -3217,6 +3217,7 @@ pub fn clone_handles_step<M: PhysMem, X: Machine>(
     }
     // (not the target's own process object: its creator's handle is the kill-on-close one, and a copy in its own table would keep it alive)
     let own = target.obj();
+    let source = source.ok_or(Status::BadState)?; // (cannot be none here: checked above)
     target
         .handles
         .held_mut()
