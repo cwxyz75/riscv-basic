@@ -1327,15 +1327,19 @@ fn deliver_here_sleeps_for_a_move_that_needs_its_hart() {
         Ok(kcore::iovec::Moved::Retarget)
     ));
     h.preempted_mover = Some(v);
-    let before = h.completions;
+    let (before, completions) = (h.move_ends, h.completions);
     h.ok(nr::INTERRUPT_DELIVER_HERE, [x, 0, 0, 0, 0, 0]);
     assert!(
         h.preempted_mover.is_none(),
         "the call slept and the mover ran"
     );
     assert!(
-        h.completions >= before + 2,
+        h.move_ends >= before + 2,
         "the mover's move and the call's own each said they ended"
+    );
+    assert_eq!(
+        h.completions, completions,
+        "a move is no destruction's progress"
     );
     h.settle();
     assert_eq!(hart_of(&h, x), 2);

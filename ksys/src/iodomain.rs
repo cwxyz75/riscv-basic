@@ -158,9 +158,15 @@ pub trait IoEnv {
     /// worker is made to look at the store first, so a completion follows.
     /// `within_ns` bounds it (a wait on the clock's nanoseconds; `u64::MAX`: unbounded, a destruction is finite): a grant that waits for a retire a hart may never make passes one.
     fn wait_device_completion(&mut self, seen: u64, within_ns: u64);
-    /// Something the callers waiting for the device worker's completions may wait for ended on a call's own path: a claimed destruction
-    /// (`iodomain_destroy`'s), or a vector's move (`retarget`, wherever it ran).
-    fn note_completion(&mut self);
+    /// A destruction ended on a call's own path (a claimed one: `iodomain_destroy`'s): tell the callers waiting for the device worker's completions.
+    fn destruction_ended(&mut self);
+    /// How many vector moves have ended (a count that only grows, apart from the completions: a move is no progress of a destruction or a give-back): a
+    /// caller that must wait for one reads this **before** it looks at the route.
+    fn move_ends(&self) -> u64;
+    /// Sleep until [`IoEnv::move_ends`] differs from `seen`, for `within_ns` at most, lending the device worker (a mover it may be) the caller's priority.
+    fn wait_move_end(&mut self, seen: u64, within_ns: u64);
+    /// A move of a vector ended (`retarget`, on every path): wake the callers waiting for one.
+    fn note_move_end(&mut self);
     /// The domain whose object `tag` names has ended its destruction, its vectors' identities and charges included: raise TERMINATED on the object (an
     /// object that is gone is not an error). Takes no `OBJ0`.
     fn terminated(&mut self, tag: [u64; 2]);
@@ -629,7 +635,7 @@ fn ended<E: IoEnv>(e: &mut E, d: DomainId, tag: [u64; 2]) {
         Some(Some(t)) => raise_terminated(e, t),
         None => raise_terminated(e, tag),
     }
-    e.note_completion();
+    e.destruction_ended();
 }
 
 /// TERMINATED on the object `tag` names (a domain made before its object was named has none to raise it on).
@@ -1582,14 +1588,15 @@ fn wait_until<E: IoEnv>(
 
 /// A move's wait for its turn: [`wait_until`] of the route idle and its identity open, but **a route another thread is moving is slept for**,
 /// not spun for. That thread may be preempted on this hart at a priority below the caller's (the device worker is below every default
-/// thread), and a spin there never lets it run. The sleep lends the worker the caller's priority, and the end of every move notes a
-/// completion (`retarget`). `seen` is read before the look, so a move that ends between the two is not missed.
+/// thread), and a spin there never lets it run. The sleep lends the worker the caller's priority, and the end of every move is noted
+/// (`retarget`). `seen` is read before the look, so a move that ends between the two is not missed.
 fn wait_move<E: IoEnv>(e: &mut E, v: VectorRef, mut ready: impl FnMut(&mut E) -> bool) -> bool {
     let t0 = e.now();
     let bound = e.fence_bound();
     loop {
-        let seen = e.device_completions();
-        let expired = e.now().wrapping_sub(t0) > bound;
+        let seen = e.move_ends();
+        let gone = e.now().wrapping_sub(t0);
+        let expired = gone > bound;
         if e.aim_ready(v, true) && ready(e) {
             return true;
         }
@@ -1597,7 +1604,13 @@ fn wait_move<E: IoEnv>(e: &mut E, v: VectorRef, mut ready: impl FnMut(&mut E) ->
             return false;
         }
         if e.aim_busy(v) {
-            e.wait_device_completion(seen, MOVE_WAIT_NS);
+            // (what is left of the bound, in nanoseconds)
+            let left = u128::from(bound.saturating_sub(gone));
+            let ns = u128::from(MOVE_WAIT_NS)
+                .saturating_mul(left)
+                .checked_div(u128::from(bound))
+                .unwrap_or(0);
+            e.wait_move_end(seen, u64::try_from(ns).unwrap_or(MOVE_WAIT_NS));
         } else {
             e.relax(); // (the identity is opened by its hart's interrupt, which needs no thread)
         }
@@ -1654,7 +1667,7 @@ const GRANT_RETRIES: u32 = 4;
 /// How many times a create refused for want of what a destruction or a give-back ended meanwhile looks again before the refusal stands.
 const MOVED_RETRIES: u32 = 16;
 const GRANT_WAIT_NS: u64 = 50_000_000;
-/// The longest one sleep of [`wait_move`]: the fence bound in nanoseconds, as the move waited for has one fence to wait for.
+/// The fence bound in nanoseconds: all the sleeps of one [`wait_move`] together, as the move waited for has one fence to wait for.
 const MOVE_WAIT_NS: u64 = 100_000_000;
 
 /// `iodomain_grant_vector(domain, index) -> (interrupt, msi_address)` (8.3; the MSI-X data word is always `abi::iodomain::MSI_DATA`,
@@ -1928,7 +1941,7 @@ fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
         }
     }
     if did > 0 {
-        e.note_completion();
+        e.destruction_ended();
     }
     did
 }
@@ -2009,7 +2022,7 @@ fn resettle<E: IoEnv>(e: &mut E) {
 /// opening asks for); `Dead` when the vector is being revoked or its domain destroyed, or the fence did not complete (leaked).
 fn retarget<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
     let r = retarget_busy(e, v);
-    e.note_completion(); // (the route is idle again, whatever `r` says: a `wait_move` may sleep for it)
+    e.note_move_end(); // (the route is idle again, whatever `r` says: a `wait_move` may sleep for it)
     r
 }
 
@@ -2040,6 +2053,7 @@ fn retarget_busy<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
         _ => return Err(MoveError::Dead), // (the vector is being revoked or its domain destroyed)
     }
     let Some(Some((d, k))) = e.irq(|c, _| c.vecs.vector_of(v)) else {
+        let _ = e.irq(|c, _| c.vecs.unbusy(v));
         return Err(MoveError::Dead);
     };
     if !wait_vector(e, d, k) {
@@ -2048,6 +2062,11 @@ fn retarget_busy<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
     }
     match e.irq_iommu(|c, _, s, _| c.vecs.fenced(c.ids, c.harts, s, v)) {
         Some(Ok(true)) => Ok(()),
+        // (a refused `fenced` left the route as it was: still ours to free)
+        Some(Err(_)) => {
+            let _ = e.irq(|c, _| c.vecs.unbusy(v));
+            Err(MoveError::Dead)
+        }
         _ => Err(MoveError::Dead),
     }
 }

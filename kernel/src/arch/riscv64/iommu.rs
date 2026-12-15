@@ -792,8 +792,18 @@ impl ksys::iodomain::IoEnv for Kenv<'_> {
         crate::deferred::DEVICE
             .wait_completion_until(seen, crate::thread::now_ns().saturating_add(within_ns));
     }
-    fn note_completion(&mut self) {
+    fn destruction_ended(&mut self) {
         crate::deferred::DEVICE.note_completion();
+    }
+    fn move_ends(&self) -> u64 {
+        crate::deferred::DEVICE.move_ends()
+    }
+    fn wait_move_end(&mut self, seen: u64, within_ns: u64) {
+        crate::deferred::DEVICE
+            .wait_move_until(seen, crate::thread::now_ns().saturating_add(within_ns));
+    }
+    fn note_move_end(&mut self) {
+        crate::deferred::DEVICE.note_move_end();
     }
     fn terminated(&mut self, tag: [u64; 2]) {
         raise_terminated(tag);
@@ -967,8 +977,18 @@ impl ksys::iodomain::IoEnv for WorkEnv {
         crate::deferred::DEVICE
             .wait_completion_until(seen, crate::thread::now_ns().saturating_add(within_ns));
     }
-    fn note_completion(&mut self) {
+    fn destruction_ended(&mut self) {
         crate::deferred::DEVICE.note_completion();
+    }
+    fn move_ends(&self) -> u64 {
+        crate::deferred::DEVICE.move_ends()
+    }
+    fn wait_move_end(&mut self, seen: u64, within_ns: u64) {
+        crate::deferred::DEVICE
+            .wait_move_until(seen, crate::thread::now_ns().saturating_add(within_ns));
+    }
+    fn note_move_end(&mut self) {
+        crate::deferred::DEVICE.note_move_end();
     }
     fn terminated(&mut self, tag: [u64; 2]) {
         raise_terminated(tag);

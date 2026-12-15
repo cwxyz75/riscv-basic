@@ -132,6 +132,8 @@ pub struct Host<'m> {
     pub pending_unit: bool,
     /// The route a preempted mover holds busy: it runs only when the caller sleeps (a spin at its priority never lets it).
     pub preempted_mover: Option<ipc::VectorRef>,
+    /// The moves that have ended (`IoEnv::move_ends`).
+    pub move_ends: u64,
     /// Waits made for a completion.
     pub completion_waits: u64,
     pub in_unit: bool,
@@ -462,10 +464,6 @@ impl<'m> IoEnv for Host<'m> {
         self.completion_waits += 1;
         self.release_notes();
         // (a mover preempted in the middle of a route's move gets the hart: it ends its move and says so, as `retarget` does)
-        if let Some(v) = self.preempted_mover.take() {
-            self.vecs.unbusy(v);
-            kio::settle_moves(self);
-        }
         if self.worker_held {
             // (the worker gets its hart now: it runs what was queued)
             self.worker_held = false;
@@ -479,7 +477,21 @@ impl<'m> IoEnv for Host<'m> {
             spins += 1;
         }
     }
-    fn note_completion(&mut self) {
+    fn move_ends(&self) -> u64 {
+        self.move_ends
+    }
+    fn wait_move_end(&mut self, _seen: u64, _within_ns: u64) {
+        // (a mover preempted in the middle of a route's move gets the hart: it ends its move and says so, as `retarget` does)
+        if let Some(v) = self.preempted_mover.take() {
+            self.vecs.unbusy(v);
+            kio::settle_moves(self);
+        }
+        self.relax();
+    }
+    fn note_move_end(&mut self) {
+        self.move_ends += 1;
+    }
+    fn destruction_ended(&mut self) {
         if self.hold_notes {
             self.late_notes += 1;
         } else {
@@ -587,6 +599,7 @@ impl<'m> Host<'m> {
             worker_held: false,
             pending_unit: false,
             preempted_mover: None,
+            move_ends: 0,
             completion_waits: 0,
             in_unit: false,
             unit_again: false,

@@ -1269,7 +1269,10 @@ impl Vectors {
             self.unbusy(v);
             return Err(IoError::BadState);
         }
-        let (p, ready) = current(ids, v.n).ok_or(IoError::BadState)?;
+        let Some((p, ready)) = current(ids, v.n) else {
+            self.unbusy(v);
+            return Err(IoError::BadState);
+        };
         if !ready {
             self.words.set_aim(v, Some(Some(p)), r.busy);
             return Err(IoError::NotDone);

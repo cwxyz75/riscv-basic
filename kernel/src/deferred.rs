@@ -48,6 +48,20 @@ pub struct Worker {
     busy: AtomicBool,
     /// Batches the worker has ended and ends of destructions on a call's own path: a counter that only grows, the completion a waiter sleeps for.
     completions: AtomicU64,
+    /// Vector moves that have ended, on any thread ([`Worker::wait_move_until`]; the device worker's alone), and the callers waiting for one:
+    /// apart from `completions`, whose waiters count each as progress of a destruction or a give-back.
+    moves: AtomicU64,
+    move_waiters: Waiters,
+}
+
+/// Take a list of waiting callers and wake each (interrupts off, for the node's rule).
+fn finish(waiters: &Waiters) {
+    if waiters.is_empty() {
+        return;
+    }
+    let was = crate::irq::save_and_disable();
+    waiters.finish(|tid| thread::wake_many_quiet(&[tid]));
+    crate::irq::restore(was);
 }
 
 /// The device worker: `iommu::device_unit`.
@@ -204,6 +218,8 @@ impl Worker {
             boosted: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             completions: AtomicU64::new(0),
+            moves: AtomicU64::new(0),
+            move_waiters: Waiters::new(),
         }
     }
 
@@ -264,12 +280,18 @@ impl Worker {
 
     /// Take the completion list and wake each caller on it (interrupts off, for the node's rule: the caller may leave once its node says woken).
     fn finish_waiters(&self) {
-        if self.waiters.is_empty() {
-            return;
-        }
-        let was = crate::irq::save_and_disable();
-        self.waiters.finish(|tid| thread::wake_many_quiet(&[tid]));
-        crate::irq::restore(was);
+        finish(&self.waiters);
+    }
+
+    /// How many vector moves have ended: a caller that waits for one reads this **before** it looks at the route.
+    pub fn move_ends(&self) -> u64 {
+        self.moves.load(Ordering::SeqCst)
+    }
+
+    /// A vector's move ended: wake the callers waiting for one.
+    pub fn note_move_end(&self) {
+        self.moves.fetch_add(1, Ordering::SeqCst);
+        finish(&self.move_waiters);
     }
 
     /// Set the worker's priority to the larger of its own and the lift's (the waiters': `Lift::apply` sets, then looks at the word again).
@@ -298,32 +320,48 @@ impl Worker {
     /// priority, but no later than `deadline` (`thread::now_ns` time; `u64::MAX`: no bound). Called with no lock held. A completion that happened already ends the wait at once.
     pub fn wait_completion_until(&'static self, seen: u64, deadline: u64) {
         self.waits.fetch_add(1, Ordering::Relaxed);
+        self.sleep_until(&self.completions, &self.waiters, seen, deadline);
+    }
+
+    /// [`Worker::wait_completion_until`] for the end of a vector move ([`Worker::move_ends`]). The worker may be the caller: a placement that finds its route
+    /// being moved by a call.
+    pub fn wait_move_until(&'static self, seen: u64, deadline: u64) {
+        self.sleep_until(&self.moves, &self.move_waiters, seen, deadline);
+    }
+
+    fn sleep_until(&'static self, ends: &AtomicU64, waiters: &Waiters, seen: u64, deadline: u64) {
         let me = thread::current();
-        let prio = thread::effective_priority_of(me).unwrap_or(DEFERRED_PRIO);
-        self.lift.raise(prio);
-        self.apply_lift();
+        // (the worker lends itself nothing: a lift of its own priority would keep a boost it has now for as long as others wait)
+        let lends = me != self.tid.load(Ordering::Acquire);
+        if lends {
+            let prio = thread::effective_priority_of(me).unwrap_or(DEFERRED_PRIO);
+            self.lift.raise(prio);
+            self.apply_lift();
+        }
         let node = CompletionNode::new(me);
         // SAFETY: the node stays on this stack frame until `woken()` reads true: the loop at the end of this function does not return before.
-        unsafe { self.waiters.push(&node) };
+        unsafe { waiters.push(&node) };
         // (the item may be queued with its wake owed to a hart that has not made it yet: wake the worker ourselves, no lock is held here)
         if !self.q.is_empty() {
             crate::irq::off(|| self.wake());
         }
-        // (prepare first, then the look: a completion, or a finisher that took the node, after the look finds the thread prepared)
+        // (prepare first, then the look: an end, or a finisher that took the node, after the look finds the thread prepared)
         let _ = thread::wait_unstopping(
-            || node.woken() || self.completions() != seen,
+            || node.woken() || ends.load(Ordering::SeqCst) != seen,
             || Registered::Yes,
             deadline,
         );
         if !node.woken() {
             // (leaving early: take the list ourselves, which ends our node, then wait for a finisher that took it first to be done with it)
-            self.finish_waiters();
+            finish(waiters);
         }
         while !node.woken() {
             core::hint::spin_loop();
         }
-        self.lift.lower();
-        self.apply_lift();
+        if lends {
+            self.lift.lower();
+            self.apply_lift();
+        }
     }
 
     /// 1 while the queue is not empty or an item is running (`debug_stat` 363).
@@ -486,7 +524,7 @@ pub fn start() {
 }
 
 /// `debug_stat` 360 to 363 (the device worker), 364 (the starvation lifts) and 365 (a diagnostic word: bit 0 queue not empty, 1 busy, 2 boosted, 3 blocked, 4 outstanding,
-/// 5 `since` set, from bit 8 the thread's effective priority): items newly queued, items run, completion waits made by `iodomain_create`, a grant or a move waiting for another move, and 1 while the queue is not
+/// 5 `since` set, from bit 8 the thread's effective priority): items newly queued, items run, completion waits made by `iodomain_create`, and 1 while the queue is not
 /// empty or an item is running. `None` for any other selector.
 pub fn stat(which: u64) -> Option<u64> {
     Some(match which {
