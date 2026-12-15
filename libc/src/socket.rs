@@ -243,7 +243,7 @@ impl SockObj {
     /// Tell the sets that watch the socket to look again. Called with none of its locks held but `ctl`.
     fn changed(&self) {
         let sets = self.shared.lock().watchers.list();
-        crate::poll::tell(sets, self.uid);
+        crate::poll::tell(sets, self.uid, true);
     }
 
     fn nonblocking(&self) -> bool {
@@ -1025,7 +1025,7 @@ pub fn sock_fcntl(sock: &SockRef, cmd: c_int, arg: c_int) -> c_int {
 
 /// What `poll` and epoll are told of a socket, asked for `want`, and what to watch. It takes neither half's lock, so that no call in
 /// progress holds it up (LSC4).
-pub fn look(sock: &SockObj, want: i16) -> Result<Look, c_int> {
+pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
     let mut local = Local {
         shut_rd: sock.shut_rd.load(Ordering::Relaxed),
         shut_wr: sock.shut_wr.load(Ordering::Relaxed),
@@ -1071,7 +1071,11 @@ pub fn look(sock: &SockObj, want: i16) -> Result<Look, c_int> {
             if outcome == Some(Ok(())) {
                 local.failed = st.failed();
                 out = of(Kind::Duplex, st.socket(), local);
-                notices(st.channel(), &mut out.watch);
+                // (the stack shuts or closes the socket after each notice, which is the change an edge tells of: a notice alone
+                // would be a second report of it)
+                if !edge {
+                    notices(st.channel(), &mut out.watch);
+                }
             } else {
                 out.now = sockshim::poll_connecting(want, outcome.is_some(), outcome.is_some());
                 if let (Some(Err(e)), Some(ep)) = (outcome, &ep) {
@@ -1085,7 +1089,15 @@ pub fn look(sock: &SockObj, want: i16) -> Result<Look, c_int> {
             }
         }
         Some(Ep::Listener(l)) => out = of(Kind::Listener, l.channel(), local),
-        Some(Ep::Udp(u)) => out = of(Kind::Udp, u.channel(), local),
+        Some(Ep::Udp(u)) => {
+            out = of(Kind::Udp, u.channel(), local);
+            // (always writable, so a level needs no signal; an edge after a send found the queue full is the queue's room rising)
+            if edge && want & sockshim::POLLOUT != 0 {
+                if let Some(w) = out.watch.first_mut() {
+                    w.mask |= sig::WRITABLE;
+                }
+            }
+        }
         None => {}
     }
     Ok(out)

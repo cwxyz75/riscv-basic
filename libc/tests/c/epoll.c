@@ -1,10 +1,10 @@
-/* `ctest epoll` (EPL1, OD280): Linux's epoll over pipes, socketpairs, TCP and UDP over loopback, the wait's own timer and a
- * signal. The same program is built for a Linux host (STANDALONE, `scripts/posix_tests.py --epoll-c`) and for the OS: both print the
+/* `ctest epoll` (EPL1, EPL3, OD280): Linux's epoll over pipes, socketpairs, TCP and UDP over loopback, the wait's own timer and a
+ * signal, level- and edge-triggered (`EPOLLET` over `eventfd`, `timerfd` and `signalfd` too). The same program is built for a Linux host (STANDALONE, `scripts/posix_tests.py --epoll-c`) and for the OS: both print the
  * lines of `epoll.expected`, so every line here is what Linux does.
  *
  * Nothing is ordered by time: a thread knows what another has done by a pipe or a join, and an event that travels through the network
- * stack is waited for until it is there. Two checks have no host counterpart (OD277: a port cannot bind a port, and EPOLLET waits for
- * EPL3); they print nothing unless they fail. */
+ * stack is waited for until it is there. One check has no host counterpart (OD277: a port cannot bind a port); it prints nothing
+ * unless it fails. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -19,8 +19,11 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 
 static int failures;
 
@@ -157,10 +160,9 @@ static void pipes(void) {
     close(f);
     unlink("epoll.tmp");
 #ifndef STANDALONE
-    /* (OS only, silent: another epoll set is refused, OD277; edge triggering is EPL3's) */
+    /* (OS only, silent: another epoll set is refused, OD277) */
     int other = epoll_create1(0);
     if (!(ADD(ep, other, EPOLLIN, 1) < 0 && errno == EINVAL)) { printf("FAIL: an epoll fd added to a set is EINVAL\n"); failures++; }
-    if (!(ADD(ep, q[0], EPOLLIN | EPOLLET, 1) < 0 && errno == EINVAL)) { printf("FAIL: EPOLLET is EINVAL\n"); failures++; }
     close(other);
 #endif
     close(q[0]);
@@ -210,6 +212,240 @@ static void socketpairs(void) {
     CHECK(seen == 7, "and the next call gives the third");
     close(a[0]); close(a[1]); close(c[0]); close(c[1]); close(d[0]); close(d[1]);
     close(ep);
+}
+
+/* ---- edge-triggered (EPL3): an event is told once, when it happens, with what is true then ---- */
+
+#define ET EPOLLET
+
+static void nonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
+
+/* Write until there is no room: did it end with EAGAIN? How much went in: `*sent`. */
+static int fill(int fd, long *sent) {
+    static char block[4096];
+    long total = 0;
+    for (int i = 0; i < 20000; i++) {
+        ssize_t w = write(fd, block, sizeof block);
+        if (w < 0) {
+            if (sent) *sent = total;
+            return errno == EAGAIN;
+        }
+        total += w;
+    }
+    return 0;
+}
+
+/* Read until there is no more: did it end with EAGAIN? */
+static int drain(int fd) {
+    static char block[4096];
+    for (int i = 0; i < 100000; i++) {
+        ssize_t r = read(fd, block, sizeof block);
+        if (r <= 0) return r < 0 && errno == EAGAIN;
+    }
+    return 0;
+}
+
+static void edge_pipes(void) {
+    int ep = epoll_create1(0);
+    int other = epoll_create1(0);
+    int p[2], q[2];
+    char b[8];
+    CHECK(ep >= 0 && other >= 0 && pipe(p) == 0 && pipe(q) == 0, "edge: two pipes and two sets");
+    nonblock(p[0]);
+    nonblock(q[0]);
+    nonblock(q[1]);
+    CHECK(ADD(ep, p[0], EPOLLIN | ET, 1) == 0 && ADD(other, p[0], EPOLLIN | ET, 1) == 0 && none(ep), "edge: add, nothing is ready");
+    CHECK(write(p[1], "a", 1) == 1 && write(p[1], "b", 1) == 1 && only(ep, 1, EPOLLIN), "edge: two writes before a wait give one report");
+    CHECK(none(ep), "edge: not again while it stays readable");
+    CHECK(only(other, 1, EPOLLIN) && none(other), "edge: another set is told on its own");
+    CHECK(write(p[1], "c", 1) == 1 && only(ep, 1, EPOLLIN) && none(ep), "edge: a third write gives another, though the pipe never emptied");
+    CHECK(read(p[0], b, 1) == 1 && none(ep), "edge: a partial read is no event");
+    CHECK(drain(p[0]) && none(ep), "edge: drained to EAGAIN");
+    CHECK(write(p[1], "d", 1) == 1 && only(ep, 1, EPOLLIN) && none(ep), "edge: and then the next write is told");
+    CHECK(MOD(ep, p[0], EPOLLIN | ET, 2) == 0 && only(ep, 2, EPOLLIN) && none(ep), "edge: modify tells what is true again, once");
+    CHECK(DEL(ep, p[0]) == 0 && ADD(ep, p[0], EPOLLIN | ET, 3) == 0 && only(ep, 3, EPOLLIN) && none(ep),
+          "edge: added when already readable: once");
+    CHECK(MOD(ep, p[0], EPOLLIN, 4) == 0 && only(ep, 4, EPOLLIN) && only(ep, 4, EPOLLIN), "edge: modified to level: every time");
+    CHECK(MOD(ep, p[0], EPOLLIN | ET | EPOLLONESHOT, 5) == 0 && only(ep, 5, EPOLLIN) && none(ep), "edge oneshot: once");
+    CHECK(write(p[1], "e", 1) == 1 && none(ep), "edge oneshot: not for another write");
+    CHECK(MOD(ep, p[0], EPOLLIN | ET | EPOLLONESHOT, 6) == 0 && only(ep, 6, EPOLLIN) && none(ep),
+          "edge oneshot: modify arms it, and tells what is there");
+    CHECK(MOD(ep, p[0], EPOLLIN | ET, 7) == 0 && only(ep, 7, EPOLLIN), "edge: armed");
+    CHECK(drain(p[0]) && close(p[1]) == 0 && only(ep, 7, EPOLLHUP) && none(ep), "edge: the writer gone: one hangup");
+    CHECK(close(p[0]) == 0 && close(other) == 0, "edge: closed");
+
+    /* the write end */
+    CHECK(ADD(ep, q[1], EPOLLOUT | ET, 8) == 0 && only(ep, 8, EPOLLOUT) && none(ep), "edge: a write end has room, told once");
+    CHECK(write(q[1], "x", 1) == 1 && read(q[0], b, 1) == 1 && none(ep), "edge: room that was never gone is no event");
+    CHECK(fill(q[1], NULL) && none(ep), "edge: filled to EAGAIN");
+    CHECK(drain(q[0]) && only(ep, 8, EPOLLOUT) && none(ep), "edge: and drained: room again, told once");
+    CHECK(close(q[0]) == 0 && only(ep, 8, EPOLLOUT | EPOLLERR) && none(ep), "edge: the reader gone: told once");
+    CHECK(close(q[1]) == 0, "edge: closed");
+
+    /* what does not fit in one call is not lost */
+    int a[3][2];
+    int made = 1;
+    for (int i = 0; i < 3; i++)
+        made &= pipe(a[i]) == 0 && ADD(ep, a[i][0], EPOLLIN | ET, (unsigned)i) == 0 && write(a[i][1], "x", 1) == 1;
+    CHECK(made, "edge: three readable pipes");
+    struct epoll_event ev;
+    unsigned seen = 0;
+    int told = 0;
+    for (int i = 0; i < 3; i++)
+        if (epoll_wait(ep, &ev, 1, 0) == 1) {
+            told++;
+            seen |= 1u << ev.data.u32;
+        }
+    CHECK(told == 3 && seen == 7 && none(ep), "edge: one at a time, each once");
+    for (int i = 0; i < 3; i++) {
+        close(a[i][0]);
+        close(a[i][1]);
+    }
+    close(ep);
+}
+
+struct edge_wait {
+    int ep;
+    int n;
+    unsigned events;
+};
+
+static void *edge_waiter(void *arg) {
+    struct edge_wait *w = arg;
+    struct epoll_event ev;
+    w->n = epoll_wait(w->ep, &ev, 1, -1);
+    w->events = w->n == 1 ? ev.events : 0;
+    return NULL;
+}
+
+static void edge_socketpairs(void) {
+    int ep = epoll_create1(0);
+    int s[2], t[2], u[2], v[2], w[2];
+    char b[8];
+    CHECK(ep >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, t) == 0, "edge: socketpairs");
+    CHECK(ADD(ep, s[0], EPOLLIN | EPOLLOUT | ET, 1) == 0 && only(ep, 1, EPOLLOUT) && none(ep), "edge: writable, told once");
+    CHECK(send(s[1], "ab", 2, 0) == 2 && only(ep, 1, EPOLLIN | EPOLLOUT) && none(ep), "edge: bytes arrive: what is true, once");
+    CHECK(send(s[1], "c", 1, 0) == 1 && only(ep, 1, EPOLLIN | EPOLLOUT) && none(ep), "edge: more bytes, never drained: once more");
+    CHECK(recv(s[0], b, 1, 0) == 1 && send(s[0], "d", 1, 0) == 1 && none(ep), "edge: a read and a send of its own are no event");
+    CHECK(DEL(ep, s[0]) == 0, "edge: deleted");
+
+    nonblock(t[0]);
+    nonblock(t[1]);
+    CHECK(ADD(ep, t[0], EPOLLOUT | ET, 2) == 0 && only(ep, 2, EPOLLOUT) && none(ep), "edge: asked for room alone");
+    CHECK(send(t[1], "x", 1, 0) == 1 && none(ep), "edge: bytes that arrive are not told to who asked for room");
+    CHECK(fill(t[0], NULL) && none(ep), "edge: filled to EAGAIN");
+    CHECK(drain(t[1]) && only(ep, 2, EPOLLOUT), "edge: the peer drained it: room again");
+    CHECK(DEL(ep, t[0]) == 0, "edge: deleted");
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, u) == 0 && ADD(ep, u[0], EPOLLIN | EPOLLRDHUP | ET, 3) == 0 && none(ep), "edge: a quiet end");
+    CHECK(shutdown(u[1], SHUT_WR) == 0 && only(ep, 3, EPOLLIN | EPOLLRDHUP) && none(ep), "edge: the peer shut down writing: once");
+    CHECK(DEL(ep, u[0]) == 0, "edge: deleted");
+
+    /* what the library alone knows */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, v) == 0 && ADD(ep, v[0], EPOLLIN | EPOLLRDHUP | ET, 4) == 0 && none(ep), "edge: another");
+    CHECK(shutdown(v[0], SHUT_RD) == 0 && only(ep, 4, EPOLLIN | EPOLLRDHUP) && none(ep), "edge: its own SHUT_RD, told once");
+    CHECK(shutdown(v[0], SHUT_WR) == 0 && only(ep, 4, EPOLLIN | EPOLLRDHUP | EPOLLHUP) && none(ep), "edge: and SHUT_WR: hangup, once");
+    CHECK(MOD(ep, v[0], EPOLLIN | EPOLLRDHUP | ET, 5) == 0 && only(ep, 5, EPOLLIN | EPOLLRDHUP | EPOLLHUP) && none(ep),
+          "edge: modify tells it again, once");
+    CHECK(DEL(ep, v[0]) == 0, "edge: deleted");
+    struct edge_wait waiting = {epoll_create1(0), 0, 0};
+    pthread_t th;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, w) == 0 && ADD(waiting.ep, w[0], EPOLLIN | ET, 6) == 0, "edge: a set for a thread");
+    pthread_create(&th, NULL, edge_waiter, &waiting);
+    usleep(10000);
+    CHECK(shutdown(w[0], SHUT_RD) == 0, "edge: SHUT_RD while it waits");
+    pthread_join(th, NULL);
+    CHECK(waiting.n == 1 && waiting.events == EPOLLIN && none(waiting.ep), "edge: the waiting thread is told, once");
+    close(waiting.ep);
+    close(w[0]);
+    close(w[1]);
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, w) == 0 && ADD(ep, w[0], EPOLLIN | EPOLLRDHUP | ET, 7) == 0 && none(ep), "edge: another pair");
+    CHECK(send(w[1], "q", 1, 0) == 1 && only(ep, 7, EPOLLIN), "edge: a byte");
+    CHECK(close(w[1]) == 0 && only(ep, 7, EPOLLIN | EPOLLRDHUP | EPOLLHUP) && none(ep), "edge: and the peer closed: once");
+    close(w[0]);
+    close(s[0]); close(s[1]); close(t[0]); close(t[1]); close(u[0]); close(u[1]); close(v[0]); close(v[1]);
+    close(ep);
+}
+
+static void edge_eventfds(void) {
+    int ep = epoll_create1(0);
+    uint64_t one = 1, got = 0;
+    int e = eventfd(0, EFD_NONBLOCK);
+    CHECK(ep >= 0 && e >= 0 && ADD(ep, e, EPOLLIN | ET, 1) == 0 && none(ep), "edge: an eventfd at 0");
+    CHECK(write(e, &one, 8) == 8 && only(ep, 1, EPOLLIN) && none(ep), "edge: a write, told once");
+    CHECK(write(e, &one, 8) == 8 && only(ep, 1, EPOLLIN) && none(ep), "edge: another write, though never read");
+    CHECK(read(e, &got, 8) == 8 && got == 2 && none(ep), "edge: a read is nothing to who asked for reading");
+    CHECK(write(e, &one, 8) == 8 && MOD(ep, e, EPOLLIN | ET, 2) == 0 && only(ep, 2, EPOLLIN) && none(ep), "edge: modify, once");
+    close(e);
+
+    e = eventfd(0, EFD_NONBLOCK);
+    CHECK(ADD(ep, e, EPOLLOUT | ET, 3) == 0 && only(ep, 3, EPOLLOUT) && none(ep), "edge: an eventfd with room, told once");
+    CHECK(write(e, &one, 8) == 8 && none(ep), "edge: a write is nothing to who asked for room");
+    CHECK(read(e, &got, 8) == 8 && only(ep, 3, EPOLLOUT) && none(ep), "edge: a read is");
+    CHECK(read(e, &got, 8) < 0 && errno == EAGAIN && none(ep), "edge: a read that finds nothing is no event");
+    close(e);
+
+    e = eventfd(0, EFD_NONBLOCK | EFD_SEMAPHORE);
+    uint64_t three = 3;
+    CHECK(ADD(ep, e, EPOLLIN | EPOLLOUT | ET, 4) == 0 && only(ep, 4, EPOLLOUT), "edge: a semaphore eventfd, both asked");
+    CHECK(write(e, &three, 8) == 8 && only(ep, 4, EPOLLIN | EPOLLOUT) && none(ep), "edge: a write: what is true, once");
+    CHECK(read(e, &got, 8) == 8 && got == 1 && only(ep, 4, EPOLLIN | EPOLLOUT) && none(ep), "edge: one taken: room was made");
+    close(e);
+    close(ep);
+}
+
+static void arm_timer(int fd, long first_ns, long every_ns) {
+    struct itimerspec t;
+    memset(&t, 0, sizeof t);
+    t.it_value.tv_nsec = first_ns;
+    t.it_interval.tv_nsec = every_ns;
+    timerfd_settime(fd, 0, &t, NULL);
+}
+
+/* The next report, waited for. */
+static int next(int ep, unsigned long long key, unsigned want) {
+    struct epoll_event ev;
+    return epoll_wait(ep, &ev, 1, 5000) == 1 && ev.data.u64 == key && ev.events == want;
+}
+
+static void edge_timers(void) {
+    int ep = epoll_create1(0);
+    uint64_t got = 0;
+    int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    CHECK(ep >= 0 && t >= 0 && ADD(ep, t, EPOLLIN | ET, 1) == 0 && none(ep), "edge: a timer not set");
+    arm_timer(t, 1000000, 0);
+    CHECK(next(ep, 1, EPOLLIN) && none(ep), "edge: it expires: once");
+    arm_timer(t, 1000000, 0);
+    CHECK(next(ep, 1, EPOLLIN) && none(ep), "edge: set again and expired again, never read");
+    arm_timer(t, 1000000, 1000000);
+    CHECK(next(ep, 1, EPOLLIN), "edge: a periodic timer");
+    usleep(20000);
+    CHECK(none(ep), "edge: periods that pass unread are no event");
+    CHECK(read(t, &got, 8) == 8 && got >= 2 && next(ep, 1, EPOLLIN), "edge: read, and the next period is told");
+    close(t);
+    close(ep);
+}
+
+static void edge_signals(void) {
+    int ep = epoll_create1(0);
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    int s = signalfd(-1, &set, SFD_NONBLOCK);
+    struct signalfd_siginfo info[2];
+    CHECK(ep >= 0 && s >= 0 && ADD(ep, s, EPOLLIN | ET, 1) == 0 && none(ep), "edge: a signalfd with nothing pending");
+    CHECK(raise(SIGUSR1) == 0 && only(ep, 1, EPOLLIN) && none(ep), "edge: a signal, told once");
+    CHECK(raise(SIGUSR1) == 0 && none(ep), "edge: the same one again, still pending, is no event");
+    CHECK(raise(SIGUSR2) == 0 && only(ep, 1, EPOLLIN) && none(ep), "edge: another signal, though never drained");
+    CHECK(read(s, info, sizeof info) == (ssize_t)sizeof info && none(ep), "edge: both read");
+    CHECK(raise(SIGUSR1) == 0 && only(ep, 1, EPOLLIN) && none(ep), "edge: and the next is told");
+    CHECK(read(s, info, sizeof info) == (ssize_t)sizeof info[0], "edge: read");
+    close(s);
+    close(ep);
+    sigprocmask(SIG_SETMASK, &old, NULL);
 }
 
 /* ---- threads ---- */
@@ -378,6 +614,92 @@ static void tcp(void) {
     close(ep);
 }
 
+static int tcp_socket_to(const struct sockaddr_in *a) {
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    return connect(c, (const struct sockaddr *)a, sizeof *a) == 0 ? c : -1;
+}
+
+static void edge_network(void) {
+    int ep = epoll_create1(0);
+    int cep = epoll_create1(0);
+    int one = 1;
+    char b[16];
+    struct sockaddr_in a = loopback(PORT + 10);
+    int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    CHECK(bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0, "edge: a listener");
+    CHECK(ADD(ep, l, EPOLLIN | ET, 1) == 0 && none(ep), "edge: no connection yet");
+    int c1 = tcp_socket_to(&a);
+    CHECK(c1 >= 0 && until(ep, 1, EPOLLIN) && none(ep), "edge: a connection, told once");
+    int c2 = tcp_socket_to(&a);
+    CHECK(c2 >= 0 && until(ep, 1, EPOLLIN) && none(ep), "edge: another, though the first was not accepted");
+    int s1 = accept(l, NULL, NULL);
+    int s2 = accept(l, NULL, NULL);
+    CHECK(s1 >= 0 && s2 >= 0 && accept(l, NULL, NULL) < 0 && errno == EAGAIN && none(ep), "edge: both accepted, to EAGAIN");
+
+    nonblock(s1);
+    CHECK(ADD(ep, s1, EPOLLIN | EPOLLRDHUP | ET, 2) == 0 && none(ep), "edge: a connection with nothing to read");
+    CHECK(send(c1, "ping", 4, 0) == 4 && until(ep, 2, EPOLLIN) && none(ep), "edge: data arrives, told once");
+    CHECK(send(c1, "pong", 4, 0) == 4 && until(ep, 2, EPOLLIN) && none(ep), "edge: more data, never drained");
+    CHECK(recv(s1, b, 16, 0) == 8 && recv(s1, b, 16, 0) < 0 && errno == EAGAIN && none(ep), "edge: drained to EAGAIN");
+    CHECK(send(c1, "ping", 4, 0) == 4 && until(ep, 2, EPOLLIN), "edge: and the next data is told");
+    CHECK(recv(s1, b, 16, 0) == 4, "edge: read");
+
+    nonblock(c1);
+    CHECK(ADD(cep, c1, EPOLLOUT | ET, 3) == 0 && until(cep, 3, EPOLLOUT) && none(cep), "edge: a connection with room, told once");
+    long sent = 0, got = 0;
+    CHECK(fill(c1, &sent) && sent > 0, "edge: sent until EAGAIN");
+    static char block[4096];
+    for (int i = 0; i < 100000 && got < sent; i++) {
+        struct pollfd p = {s1, POLLIN, 0};
+        if (poll(&p, 1, 5000) != 1) break;
+        ssize_t r = recv(s1, block, sizeof block, 0);
+        if (r > 0) got += r;
+    }
+    CHECK(got == sent && until(cep, 3, EPOLLOUT), "edge: the peer drained it: room again is told");
+
+    CHECK(shutdown(c1, SHUT_WR) == 0 && until(ep, 2, EPOLLIN | EPOLLRDHUP), "edge: the peer shut down writing");
+    close(c1);
+    close(c2);
+    close(s1);
+    close(s2);
+    close(l);
+    close(cep);
+
+    /* a refused connect is known to the library alone once its notice is read */
+    struct sockaddr_in closed = loopback(PORT + 11);
+    int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int r = connect(c, (struct sockaddr *)&closed, sizeof closed);
+    CHECK(r < 0 && errno == EINPROGRESS, "edge: a connect to a closed port");
+    struct pollfd p = {c, POLLOUT, 0};
+    struct epoll_event ev;
+    CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLERR), "edge: refused");
+    int rep = epoll_create1(0);
+    CHECK(ADD(rep, c, EPOLLOUT | ET, 4) == 0 && epoll_wait(rep, &ev, 1, 0) == 1 && (ev.events & EPOLLERR) && none(rep),
+          "edge: added after the refusal: told once");
+    close(rep);
+    close(c);
+
+    /* UDP */
+    struct sockaddr_in u = loopback(PORT + 12), o = loopback(PORT + 13);
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(bind(rx, (struct sockaddr *)&u, sizeof u) == 0 && ADD(ep, rx, EPOLLIN | ET, 5) == 0 && none(ep), "edge: a UDP socket");
+    CHECK(sendto(tx, "d", 1, 0, (struct sockaddr *)&u, sizeof u) == 1 && until(ep, 5, EPOLLIN) && none(ep), "edge: a datagram, told once");
+    CHECK(sendto(tx, "d", 1, 0, (struct sockaddr *)&u, sizeof u) == 1 && until(ep, 5, EPOLLIN) && none(ep), "edge: another, unread");
+    CHECK(recv(rx, b, 8, MSG_DONTWAIT) == 1 && recv(rx, b, 8, MSG_DONTWAIT) == 1 && recv(rx, b, 8, MSG_DONTWAIT) < 0 && errno == EAGAIN &&
+              none(ep),
+          "edge: drained");
+    CHECK(sendto(tx, "d", 1, 0, (struct sockaddr *)&u, sizeof u) == 1 && until(ep, 5, EPOLLIN), "edge: and the next is told");
+    int w = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(bind(w, (struct sockaddr *)&o, sizeof o) == 0 && ADD(ep, w, EPOLLOUT | ET, 6) == 0 && only(ep, 6, EPOLLOUT) && none(ep),
+          "edge: a UDP socket is always writable, told once");
+    close(rx);
+    close(tx);
+    close(w);
+    close(ep);
+}
+
 int epoll_test(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -387,6 +709,12 @@ int epoll_test(int argc, char **argv) {
     threads();
     timers();
     tcp();
+    edge_pipes();
+    edge_socketpairs();
+    edge_eventfds();
+    edge_timers();
+    edge_signals();
+    edge_network();
     printf("epoll: %d failures\n", failures);
     return failures != 0;
 }

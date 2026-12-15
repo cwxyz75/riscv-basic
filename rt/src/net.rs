@@ -1025,6 +1025,8 @@ impl Stream {
         if data.is_empty() {
             return Ok(0);
         }
+        // (a call that does not wait)
+        let at_once = deadline <= sys::clock_get();
         loop {
             // (one call takes at most the socket's buffer size)
             let n = data.len().min(abi::limits::SOCKET_BUFFER);
@@ -1044,6 +1046,11 @@ impl Stream {
                     }
                 }
                 // our own job's quota is spent: wait a little for the stack to drain what is queued
+                // a call that does not wait says the shortage itself: the socket stays writable, so a caller told to try again when
+                // it becomes writable would never hear of it (an edge-triggered one waits for that rise)
+                Some(Status::NoMemory) | Some(Status::Quota) if at_once => {
+                    return Err(NetError::Sys(w.status));
+                }
                 Some(Status::NoMemory) | Some(Status::Quota) => {
                     if sys::clock_get() >= deadline {
                         return Err(NetError::TimedOut);

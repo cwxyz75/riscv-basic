@@ -162,3 +162,8 @@ Built, with `sys/eventfd.h`, `sys/timerfd.h` and `sys/signalfd.h`; checked by `c
 Not done, and answered as follows. `TFD_TIMER_CANCEL_ON_SET` is `EINVAL`: nothing tells a program of a step of the wall clock. There is no wall clock in the C library
 (`clock_gettime(CLOCK_REALTIME)` is time since boot), so a `CLOCK_REALTIME` timer is on the monotonic clock and `clockd`'s offset is not applied (`Q-LIBCWALL`). None of the three descriptors is
 passed to a spawned program (a `fork` child has them). A signal passed on by the shell has `ssi_pid` 0: the sender is not told. `EPOLLET` is still `EINVAL` (EPL3).
+
+## EPL3 (2026-12-14): `EPOLLET` (OD391)
+
+Built: `EPOLLET`, with or without `EPOLLONESHOT`, for every descriptor epoll takes (the `EINVAL` of EPL1 and EPL2 above is gone). What differs from Linux is in OD391 (5): a
+`socketpair`, TCP or UDP socket gives no `EPOLLOUT` edge for room that was never gone, and the terminal's read-ahead has no host oracle.

@@ -2,14 +2,25 @@
 //!
 //! **A [`Set`]** is a port, what is registered in it and the bindings that watch it. An epoll descriptor owns one; a thread that calls
 //! `poll` keeps one in its control block. A registration names an open descriptor (by a weak reference: the last `close` ends it) and
-//! what is asked of it; its bindings are level-triggered, so a look at the set is one `port_wait_many`, whatever the number registered.
-//! `poll` binds and unbinds only the difference from its last call ([`waitcore::bindset`]). Which signals are bound and what they mean
+//! what is asked of it; its bindings are level-triggered (`EPOLLET`'s edge-triggered, below), so a look at the set is one
+//! `port_wait_many`, whatever the number registered. `poll` binds and unbinds only the difference from its last call ([`waitcore::bindset`]). Which signals are bound and what they mean
 //! is `sockshim`'s: never one that would be ready with nothing to report.
 //!
 //! **What no signal tells** (a socket gets or gives up its endpoint, `shutdown`, the terminal's read-ahead) is told by the object to
 //! the sets that watch it ([`Watchers`]): a mark in the set and a ring of the set's own event, which its port binds (no memory is
 //! needed to ring it, so a change is never lost for want of some). What is true with no signal at all (a reset
 //! connection, a datagram socket's room) is kept in `State::always` and reported without one.
+//!
+//! **`EPOLLET`** (EPL3). The registration's bindings are the kernel's `EDGE` ones, so an assertion (a write that arrives, a level
+//! that rises) is one packet, and the report is what is true when it is looked at, as Linux's. What no binding will say (true at
+//! `EPOLL_CTL_ADD` or `MOD` with no signal up, a `shutdown`, a report that did not fit) is kept in `State::due` until it is told,
+//! once. A binding made while its signal is up reports it itself, so a look that has just made one leaves the report to it.
+//! `EPOLLONESHOT` is the set's own (the bindings are unbound until `MOD`), with or without `EPOLLET`: the kernel's `port_rearm`
+//! does not report the level, and Linux's `MOD` does.
+//!
+//! **What a wait costs** does not grow with the number registered: the port gives its ready bindings at a constant cost each, and of
+//! `State::due` and `State::always` only as many are taken, in turn, as there is room to report ([`Turn`];
+//! `__os_epoll_looked` counts them, `ctest pollmany`).
 //!
 //! **Signals.** A set's port also binds, edge-triggered, what the process's own port hears from (the signal channel, the children) and
 //! a bell for `alarm` set by another thread: a thread asleep on its set is woken, records what happened as a reader of the process's
@@ -64,6 +75,15 @@ pub fn next_uid() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The registrations a wait has looked at, since the program started.
+static LOOKED: AtomicU64 = AtomicU64::new(0);
+
+/// [`LOOKED`], for the check that a wait's cost does not grow with the number registered (`ctest pollmany`).
+#[no_mangle]
+pub extern "C" fn __os_epoll_looked() -> u64 {
+    LOOKED.load(Ordering::Relaxed)
+}
+
 /// What an open descriptor is to a look: what is true of it now, what of that is true with no signal at all, and what to watch.
 #[derive(Default)]
 pub struct Look {
@@ -94,10 +114,11 @@ impl Watchers {
     }
 }
 
-/// Tell each of `sets` that the object `uid` changed.
-pub fn tell(sets: Vec<Weak<Set>>, uid: u64) {
+/// Tell each of `sets` that the object `uid` changed; `news`: it is a change an `EPOLLET` registration is told of (not the terminal's
+/// read-ahead, which only keeps true what was).
+pub fn tell(sets: Vec<Weak<Set>>, uid: u64, news: bool) {
     for s in sets.iter().filter_map(Weak::upgrade) {
-        s.mark(uid);
+        s.mark(uid, news);
     }
 }
 
@@ -126,10 +147,10 @@ impl Desc {
 }
 
 impl Held {
-    fn look(&self, want: i16) -> Result<Look, c_int> {
+    fn look(&self, want: i16, edge: bool) -> Result<Look, c_int> {
         match self {
             Held::Stream(s) => Ok(s.look(want)),
-            Held::Socket(s) => crate::socket::look(s, want),
+            Held::Socket(s) => crate::socket::look(s, want, edge),
             Held::Special(s) => Ok(s.look(want)),
         }
     }
@@ -156,6 +177,11 @@ struct Reg {
 }
 
 impl Reg {
+    /// `EPOLLET` (never `poll`'s, whose bits are the low ones).
+    fn edge(&self) -> bool {
+        self.events & EPOLLET != 0
+    }
+
     fn want(&self) -> i16 {
         let w = (self.events & 0xffff) as i16;
         let mut n = w;
@@ -172,10 +198,13 @@ impl Reg {
 struct State {
     regs: BTreeMap<Id, Reg>,
     binds: Bindings<Id>,
-    /// Those with something to report that no binding will say.
+    /// Level registrations with something to report that no binding will say, for as long as it is true.
     always: BTreeSet<Id>,
-    /// Where the next pass over `always` begins.
+    /// Edge registrations with something no binding will say, until it has been told.
+    due: BTreeSet<Id>,
+    /// Where the next turns through `always` and `due` begin.
     after: Id,
+    due_after: Id,
     channel: bool,
     bell: bool,
     /// The children below this number are bound.
@@ -193,7 +222,9 @@ impl State {
             regs: BTreeMap::new(),
             binds: Bindings::new(),
             always: BTreeSet::new(),
+            due: BTreeSet::new(),
             after: (0, 0),
+            due_after: (0, 0),
             channel: false,
             bell: false,
             children: 0,
@@ -203,16 +234,27 @@ impl State {
     }
 
     fn remove(&mut self, port: u64, id: Id) -> bool {
+        self.unbind(port, id);
+        self.regs.remove(&id).is_some()
+    }
+
+    /// Give up what watches `id` and what it was still to be told.
+    fn unbind(&mut self, port: u64, id: Id) {
         self.binds.remove(id, |key| {
             sys::port_unbind(port, key);
         });
         self.always.remove(&id);
-        self.regs.remove(&id).is_some()
+        self.due.remove(&id);
     }
 
-    /// Look at registration `id` and make its bindings and its place in `always` what it needs now: what is true of it, or `None` if
-    /// it is not armed or its descriptor is gone (then so is it).
-    fn refresh(&mut self, port: u64, id: Id) -> Result<Option<i16>, c_int> {
+    fn is_edge(&self, id: &Id) -> bool {
+        self.regs.get(id).is_some_and(Reg::edge)
+    }
+
+    /// Look at registration `id` and make its bindings (and a level one's place in `always`) what it needs now: what is true of it,
+    /// and whether a binding was made whose signal is already up (the port will say so); `None` if it is not armed or its
+    /// descriptor is gone (then so is it).
+    fn refresh(&mut self, port: u64, id: Id) -> Result<Option<(i16, bool)>, c_int> {
         let Some(reg) = self.regs.get(&id) else {
             return Ok(None);
         };
@@ -220,29 +262,57 @@ impl State {
             return Ok(None);
         }
         let want = reg.want();
+        let edge = reg.edge();
+        let flags = if edge { port_flags::EDGE } else { 0 };
         let Some(held) = reg.desc.hold() else {
             self.remove(port, id);
             return Ok(None);
         };
-        let look = held.look(want);
+        let look = held.look(want, edge);
         self.garbage.push(held);
         let look = look?;
+        let mut up = false;
         self.binds
             .set(
                 id,
                 &look.watch,
-                |key, w| bound(sys::port_bind(port, w.object, w.mask, key).status()),
+                |key, w| {
+                    let r = sys::port_bind_flags(port, w.object, w.mask, key, flags).status();
+                    let made = bound(r);
+                    // (read after the bind: a signal up now was up at it or has risen since, and either way the binding lists it)
+                    if edge && matches!(made, Bound::Ok) {
+                        up |= sys::object_signals(w.object).a1 as u32 & w.mask != 0;
+                    }
+                    made
+                },
                 |key| {
                     sys::port_unbind(port, key);
                 },
             )
             .map_err(|_| ENOMEM)?;
-        if sockshim::reported(look.always, want) != 0 {
-            self.always.insert(id);
-        } else {
-            self.always.remove(&id);
+        if !edge {
+            if sockshim::reported(look.always, want) != 0 {
+                self.always.insert(id);
+            } else {
+                self.always.remove(&id);
+            }
         }
-        Ok(Some(look.now))
+        Ok(Some((look.now, up)))
+    }
+
+    /// [`State::refresh`] for a change no signal tells of (`news`: `EPOLL_CTL_ADD` and `MOD`, a `shutdown`, another endpoint): an
+    /// edge registration with something to report that no new binding will say keeps it until it is told.
+    fn arm(&mut self, port: u64, id: Id, news: bool) -> Result<(), c_int> {
+        if let Some((now, up)) = self.refresh(port, id)? {
+            if news && !up {
+                if let Some(reg) = self.regs.get(&id) {
+                    if reg.edge() && sockshim::reported(now, reg.want()) != 0 {
+                        self.due.insert(id);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn prune(&mut self, port: u64) {
@@ -274,6 +344,39 @@ fn bound(status: Option<Status>) -> Bound {
     }
 }
 
+/// One turn through a set of registrations, from just past `start` round to it, taken one at a time: it costs what it reaches.
+/// The set may change between steps.
+struct Turn {
+    start: Id,
+    from: core::ops::Bound<Id>,
+    wrapped: bool,
+}
+
+impl Turn {
+    fn new(start: Id) -> Turn {
+        Turn {
+            start,
+            from: core::ops::Bound::Excluded(start),
+            wrapped: false,
+        }
+    }
+
+    fn next(&mut self, set: &BTreeSet<Id>) -> Option<Id> {
+        use core::ops::Bound::{Excluded, Included, Unbounded};
+        if !self.wrapped {
+            if let Some(&id) = set.range((self.from, Unbounded)).next() {
+                self.from = Excluded(id);
+                return Some(id);
+            }
+            self.wrapped = true;
+            self.from = Unbounded;
+        }
+        let id = *set.range((self.from, Included(self.start))).next()?;
+        self.from = Excluded(id);
+        Some(id)
+    }
+}
+
 pub struct Set {
     /// 0: there is none (a `fork` child that could not make one again).
     port: AtomicU64,
@@ -282,8 +385,8 @@ pub struct Set {
     /// [`FORKS`] when the port was made: the port of another generation is the parent's, and nothing is queued to it.
     forks: AtomicU64,
     state: Mutex<State>,
-    /// The descriptions that changed with no signal to say so.
-    dirty: Mutex<BTreeSet<u64>>,
+    /// The descriptions that changed with no signal to say so, and whether an edge registration is told.
+    dirty: Mutex<BTreeMap<u64, bool>>,
 }
 
 /// A port and the event bound in it for the marks.
@@ -315,7 +418,7 @@ impl Set {
             event: AtomicU64::new(event),
             forks: AtomicU64::new(FORKS.load(Ordering::Relaxed)),
             state: Mutex::new(State::new()),
-            dirty: Mutex::new(BTreeSet::new()),
+            dirty: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -323,26 +426,35 @@ impl Set {
         self.port.load(Ordering::Acquire)
     }
 
-    fn mark(&self, uid: u64) {
+    fn mark(&self, uid: u64, news: bool) {
         if self.forks.load(Ordering::Relaxed) != FORKS.load(Ordering::Relaxed) {
             return;
         }
-        self.dirty.lock().insert(uid);
+        *self.dirty.lock().entry(uid).or_insert(false) |= news;
+        self.ring();
+    }
+
+    /// Wake a thread that waits on the set, to look at what it holds.
+    fn ring(&self) {
         sys::event_signal(self.event.load(Ordering::Acquire), 0, MARKED);
     }
 
     /// Look again at what was marked. Under the state's lock. What could not be looked at stays marked.
     fn take_marks(&self, st: &mut State) -> Result<(), c_int> {
         let mut uids = core::mem::take(&mut *self.dirty.lock());
-        while let Some(&uid) = uids.first() {
+        while let Some((&uid, &news)) = uids.first_key_value() {
             let ids: Vec<Id> = st
                 .regs
                 .range((uid, c_int::MIN)..=(uid, c_int::MAX))
                 .map(|(&id, _)| id)
                 .collect();
             for id in ids {
-                if let Err(e) = st.refresh(self.port(), id) {
-                    self.dirty.lock().append(&mut uids);
+                LOOKED.fetch_add(1, Ordering::Relaxed);
+                if let Err(e) = st.arm(self.port(), id, news) {
+                    let mut dirty = self.dirty.lock();
+                    for (uid, news) in uids {
+                        *dirty.entry(uid).or_insert(false) |= news;
+                    }
                     return Err(e);
                 }
             }
@@ -387,15 +499,16 @@ impl Set {
     }
 
     /// One sleep, until `deadline` at the latest, and one look: what has something to report (at most `max` of them), each with what
-    /// is true of it. `ONESHOT` registrations reported are disarmed. Empty: nothing, or what woke it was not a descriptor.
-    fn collect(&self, deadline: u64, max: usize) -> Result<Vec<(u64, i16)>, c_int> {
+    /// is true of it. `ONESHOT` registrations reported are disarmed. Empty: nothing, or what woke it was not a descriptor. The
+    /// flag: a report was left to a binding the look made, which the port holds by now.
+    fn collect(&self, deadline: u64, max: usize) -> Result<(Vec<(u64, i16)>, bool), c_int> {
         let port = self.port();
         let mut wait_until = deadline;
         let mut found = Vec::new();
         {
             let mut st = self.state.lock();
             let r = self.take_marks(&mut st);
-            if !st.always.is_empty() {
+            if !st.always.is_empty() || !st.due.is_empty() {
                 wait_until = 0;
             }
             let garbage = core::mem::take(&mut st.garbage);
@@ -415,6 +528,8 @@ impl Set {
             match r.status() {
                 Some(Status::Ok) => {}
                 Some(Status::TimedOut | Status::Interrupted) => break,
+                // (what was taken before the failure is not thrown away: an edge is told once)
+                _ if !keys.is_empty() || signals || !children.is_empty() => break,
                 Some(Status::NoMemory | Status::Quota) => return Err(ENOMEM),
                 _ => return Err(EBADF),
             }
@@ -447,7 +562,7 @@ impl Set {
                     }
                 }
             }
-            // (all of them are edge-triggered, so each comes once: a batch that had one is followed by another)
+            // (the set's own are edge-triggered, so each comes once: a batch that had one is followed by another)
             if r.a1 < cap || !(fresh || own) || keys.len() >= max {
                 break;
             }
@@ -464,81 +579,113 @@ impl Set {
         let garbage = core::mem::take(&mut st.garbage);
         drop(st);
         drop(garbage);
-        r.map(|()| found)
+        r.map(|again| (found, again))
     }
 
-    /// The report of a look: the owners of `keys`, then what is true with no signal. Under the state's lock.
+    /// The report of a look: the edges no binding will say, the owners of `keys`, then what is true with no signal; of the first
+    /// and last no more than there is room for. Under the state's lock. True: a report was left to a binding this look made.
     fn report(
         &self,
         st: &mut State,
         keys: &[u64],
         max: usize,
         found: &mut Vec<(u64, i16)>,
-    ) -> Result<(), c_int> {
-        let port = self.port();
+    ) -> Result<bool, c_int> {
         // (an error is the look's answer only if it found nothing: what it has found is not thrown away)
         let mut result = self.take_marks(st);
-        let mut ids: Vec<Id> = Vec::new();
+        let mut again = false;
         let mut taken: BTreeSet<Id> = BTreeSet::new();
+        let mut note = |r: Result<bool, c_int>| match r {
+            Ok(left) => again |= left,
+            Err(e) => result = Err(e),
+        };
+        let mut turn = Turn::new(st.due_after);
+        while found.len() < max {
+            let Some(id) = turn.next(&st.due) else {
+                break;
+            };
+            st.due_after = id;
+            taken.insert(id);
+            note(self.tell_one(st, id, found));
+        }
         for &k in keys {
-            if let Some(id) = st.binds.owner(k) {
-                if taken.insert(id) {
-                    ids.push(id);
-                }
+            let Some(id) = st.binds.owner(k) else {
+                continue;
+            };
+            if !taken.insert(id) {
+                continue;
+            }
+            // (a level one that does not fit is told again by its binding; an edge's packet is taken, so it is kept)
+            if found.len() < max {
+                note(self.tell_one(st, id, found));
+            } else if st.is_edge(&id) {
+                st.due.insert(id);
             }
         }
-        let after = st.after;
-        let later = st
-            .always
-            .range((
-                core::ops::Bound::Excluded(after),
-                core::ops::Bound::Unbounded,
-            ))
-            .chain(st.always.range(..=after));
-        ids.extend(later.copied().filter(|id| !taken.contains(id)));
-        for id in ids {
-            if found.len() >= max {
+        let mut turn = Turn::new(st.after);
+        while found.len() < max {
+            let Some(id) = turn.next(&st.always) else {
                 break;
-            }
-            let now = match st.refresh(port, id) {
-                Ok(Some(now)) => now,
-                Ok(None) => continue,
-                Err(e) => {
-                    result = Err(e);
-                    continue;
-                }
             };
-            let Some(reg) = st.regs.get_mut(&id) else {
-                continue;
-            };
-            let told = sockshim::reported(now, reg.want());
-            if told == 0 {
-                continue;
+            if taken.insert(id) {
+                note(self.tell_one(st, id, found));
             }
-            // (`poll` filters what is true by each entry's own request; an epoll set by the registration's)
-            let out = if id.1 < 0 {
-                (id.0, now)
-            } else {
-                (reg.data, told)
-            };
-            let oneshot = id.1 >= 0 && reg.events & EPOLLONESHOT != 0;
-            if st.always.contains(&id) {
-                st.after = id;
-            }
-            if oneshot {
-                reg.armed = false;
-                st.binds.remove(id, |key| {
-                    sys::port_unbind(port, key);
-                });
-                st.always.remove(&id);
-            }
-            found.push(out);
+        }
+        // (another waiter is told of the edges that did not fit, as Linux wakes the next)
+        if !st.due.is_empty() {
+            self.ring();
         }
         if found.is_empty() {
-            result
+            result.map(|()| again)
         } else {
-            Ok(())
+            Ok(false)
         }
+    }
+
+    /// Look at registration `id` and report it if it has something to say. True: a binding the look made will say it.
+    fn tell_one(&self, st: &mut State, id: Id, found: &mut Vec<(u64, i16)>) -> Result<bool, c_int> {
+        LOOKED.fetch_add(1, Ordering::Relaxed);
+        let port = self.port();
+        let edge = st.is_edge(&id);
+        let (now, up) = match st.refresh(port, id) {
+            Ok(Some(seen)) => seen,
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                if edge {
+                    st.due.insert(id);
+                }
+                return Err(e);
+            }
+        };
+        if edge {
+            st.due.remove(&id);
+            if up {
+                return Ok(true);
+            }
+        }
+        let Some(reg) = st.regs.get_mut(&id) else {
+            return Ok(false);
+        };
+        let told = sockshim::reported(now, reg.want());
+        if told == 0 {
+            return Ok(false);
+        }
+        // (`poll` filters what is true by each entry's own request; an epoll set by the registration's)
+        let out = if id.1 < 0 {
+            (id.0, now)
+        } else {
+            (reg.data, told)
+        };
+        let oneshot = id.1 >= 0 && reg.events & EPOLLONESHOT != 0;
+        if st.always.contains(&id) {
+            st.after = id;
+        }
+        if oneshot {
+            reg.armed = false;
+            st.unbind(port, id);
+        }
+        found.push(out);
+        Ok(false)
     }
 
     /// Wait until something is to be told, a handler has run (`EINTR`) or `deadline` passes (0: look once). `interest` is run before
@@ -561,10 +708,10 @@ impl Set {
             } else {
                 deadline
             };
-            let found = self.collect(until, max)?;
+            let (found, again) = self.collect(until, max)?;
             if !found.is_empty()
-                || deadline == 0
-                || (deadline != NEVER && sys::clock_get() >= deadline)
+                || (!again
+                    && (deadline == 0 || (deadline != NEVER && sys::clock_get() >= deadline)))
             {
                 return Ok(found);
             }
@@ -585,12 +732,13 @@ impl Set {
         let mut st = self.state.lock();
         st.binds.forget();
         st.always.clear();
+        st.due.clear();
         st.channel = false;
         st.bell = false;
         st.children = 0;
         let ids: Vec<Id> = st.regs.keys().copied().collect();
         for id in ids {
-            let _ = st.refresh(port, id);
+            let _ = st.arm(port, id, true);
         }
         let garbage = core::mem::take(&mut st.garbage);
         drop(st);
@@ -1042,19 +1190,26 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
                         armed: true,
                     },
                 );
-                st.refresh(port, id).map(drop).inspect_err(|_| {
+                st.arm(port, id, true).inspect_err(|_| {
                     st.remove(port, id);
                 })
             }
         }
-        EPOLL_CTL_MOD => match st.regs.get_mut(&id) {
+        EPOLL_CTL_MOD => match st.regs.get(&id) {
             None => Err(ENOENT),
             Some(r) if r.events & EPOLLEXCLUSIVE != 0 => Err(EINVAL),
             Some(r) => {
-                r.events = ev.events | (POLLERR | POLLHUP) as u32;
-                r.data = ev.data;
-                r.armed = true;
-                st.refresh(port, id).map(drop)
+                // (an edge registration is bound afresh, so that what is true is told again, as Linux's modify does; and a binding's
+                // trigger is fixed when it is made)
+                if r.edge() || ev.events & EPOLLET != 0 {
+                    st.unbind(port, id);
+                }
+                if let Some(r) = st.regs.get_mut(&id) {
+                    r.events = ev.events | (POLLERR | POLLHUP) as u32;
+                    r.data = ev.data;
+                    r.armed = true;
+                }
+                st.arm(port, id, true)
             }
         },
         _ => {
@@ -1066,13 +1221,13 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
         }
     };
     // (what no binding will say must still wake a thread that already waits)
-    let wake = r.is_ok() && st.always.contains(&id);
+    let wake = r.is_ok() && (st.always.contains(&id) || st.due.contains(&id));
     let garbage = core::mem::take(&mut st.garbage);
     drop(st);
     drop(garbage);
     drop(held);
     if wake {
-        set.mark(uid);
+        set.ring();
     }
     r
 }
@@ -1106,8 +1261,6 @@ pub unsafe extern "C" fn epoll_ctl(
         return fail(EINVAL);
     };
     if !matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_DEL | EPOLL_CTL_MOD)
-        // (edge triggering is EPL3's)
-        || ev.events & EPOLLET != 0
         || (op == EPOLL_CTL_MOD && ev.events & EPOLLEXCLUSIVE != 0)
     {
         return fail(EINVAL);

@@ -3,7 +3,8 @@
  * `scripts/posix_tests.py --pollmany-c`) and for the OS: both print the lines of `pollmany.expected`.
  *
  * On the OS it also counts the system calls of one `poll` (the C library's own counter): with nothing changed since the last, they are
- * the same for 1000 descriptors as for 10, and a wait past a second makes no more of them than a short one. */
+ * the same for 1000 descriptors as for 10, and a wait past a second makes no more of them than a short one. And of one `epoll_wait`,
+ * with the registrations it looks at: the same for the same number ready, whatever the number registered. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -32,8 +33,10 @@ extern char **environ;
 
 #ifdef STANDALONE
 static unsigned long __os_syscall_count(void) { return 0; }
+static unsigned long __os_epoll_looked(void) { return 0; }
 #else
 unsigned long __os_syscall_count(void);
+unsigned long __os_epoll_looked(void);
 #endif
 
 static int failures;
@@ -122,6 +125,107 @@ static void thousand(void) {
     unsigned long slow = __os_syscall_count() - before;
     if (quick != slow) printf("DEBUG a wait of 20 ms makes %lu calls and of 1500 ms %lu\n", quick, slow);
     CHECK(a == 0 && b == 0 && quick == slow, "a wait past a second makes no more system calls than a short one");
+}
+
+/* What one `epoll_wait` of 4 that gives `want` costs, the second time it is asked. */
+struct cost {
+    unsigned long calls, looked;
+};
+
+static struct cost wait_cost(int ep, int want, int *right) {
+    struct epoll_event ev[4];
+    if (epoll_wait(ep, ev, 4, 0) != want) *right = 0;
+    unsigned long calls = __os_syscall_count(), looked = __os_epoll_looked();
+    if (epoll_wait(ep, ev, 4, 0) != want) *right = 0;
+    struct cost c = {__os_syscall_count() - calls, __os_epoll_looked() - looked};
+    return c;
+}
+
+static int same(const char *what, struct cost few, struct cost many) {
+    if (few.calls == many.calls && few.looked == many.looked) return 1;
+    printf("DEBUG %s: %lu calls and %lu looked at among few, %lu and %lu among many\n", what, few.calls, few.looked, many.calls,
+           many.looked);
+    return 0;
+}
+
+/* A set of the first `n` pipes, 3 of them readable. */
+static int pipes_set(int n, unsigned events) {
+    int ep = epoll_create1(0);
+    struct epoll_event e = {.events = events};
+    for (int i = 0; i < n; i++) {
+        e.data.u32 = (unsigned)i;
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, rd[i], &e)) return -1;
+    }
+    return ep;
+}
+
+#define SHUT 500
+
+static void epoll_costs(void) {
+    char c;
+    int right = 1;
+    int few = pipes_set(10, EPOLLIN), many = pipes_set(PIPES, EPOLLIN);
+    for (int i = 0; i < 3; i++)
+        if (write(wr[i], "e", 1) != 1) right = 0;
+    struct cost a = wait_cost(few, 3, &right), b = wait_cost(many, 3, &right);
+    for (int i = 0; i < 3; i++)
+        if (read(rd[i], &c, 1) != 1) right = 0;
+    CHECK(few >= 0 && many >= 0 && right && same("level", a, b), "epoll_wait with 3 ready costs the same among 1000 as among 10");
+    close(few);
+    close(many);
+
+    /* edge-triggered: the same, the writes made before each wait */
+    few = pipes_set(10, EPOLLIN | EPOLLET);
+    many = pipes_set(PIPES, EPOLLIN | EPOLLET);
+    struct cost cost[2];
+    int sets[2] = {few, many};
+    for (int k = 0; k < 2; k++) {
+        struct epoll_event ev[4];
+        for (int i = 0; i < 3; i++)
+            if (write(wr[i], "e", 1) != 1) right = 0;
+        unsigned long calls = __os_syscall_count(), looked = __os_epoll_looked();
+        if (epoll_wait(sets[k], ev, 4, 0) != 3) right = 0;
+        cost[k].calls = __os_syscall_count() - calls;
+        cost[k].looked = __os_epoll_looked() - looked;
+        for (int i = 0; i < 3; i++)
+            if (read(rd[i], &c, 1) != 1) right = 0;
+    }
+    CHECK(few >= 0 && many >= 0 && right && same("edge", cost[0], cost[1]), "and edge-triggered");
+    close(few);
+    close(many);
+
+    /* registrations that are ready with no signal to say so (an end shut for writing is writable for good): no more of them are
+     * taken than are reported, and each has its turn */
+    static int ends[SHUT][2];
+    static char seen[SHUT];
+    few = epoll_create1(0);
+    many = epoll_create1(0);
+    struct epoll_event e = {.events = EPOLLOUT};
+    for (int i = 0; i < SHUT; i++) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends[i]) || shutdown(ends[i][0], SHUT_WR)) right = 0;
+        e.data.u32 = (unsigned)i;
+        if (i < 10 && epoll_ctl(few, EPOLL_CTL_ADD, ends[i][0], &e)) right = 0;
+        if (epoll_ctl(many, EPOLL_CTL_ADD, ends[i][0], &e)) right = 0;
+    }
+    a = wait_cost(few, 4, &right);
+    b = wait_cost(many, 4, &right);
+    CHECK(right && same("always", a, b), "4 of 500 that are always ready cost what 4 of 10 do");
+    int turns = 0;
+    for (int k = 0; k < (SHUT + 3) / 4; k++) {
+        struct epoll_event ev[4];
+        int n = epoll_wait(many, ev, 4, 0);
+        for (int i = 0; i < n; i++) {
+            turns += !seen[ev[i].data.u32];
+            seen[ev[i].data.u32] = 1;
+        }
+    }
+    CHECK(turns == SHUT, "and each of the 500 has its turn");
+    for (int i = 0; i < SHUT; i++) {
+        close(ends[i][0]);
+        close(ends[i][1]);
+    }
+    close(few);
+    close(many);
 }
 
 static void *write_one(void *arg) {
@@ -296,7 +400,14 @@ static void at_the_end_of_a_pipe(void) {
     char b[8];
     CHECK(fcntl(0, F_GETFL) == O_RDONLY, "standard input is a pipe to read");
     CHECK(poll(&p, 1, -1) == 1 && p.revents == (POLLIN | POLLHUP), "bytes left and the writer gone: in and hangup");
+    int edge = epoll_create1(0);
+    struct epoll_event want = {.events = EPOLLIN | EPOLLET, .data.u32 = 8}, told;
+    CHECK(epoll_ctl(edge, EPOLL_CTL_ADD, 0, &want) == 0 && epoll_wait(edge, &told, 1, -1) == 1 &&
+              told.events == (EPOLLIN | EPOLLHUP) && epoll_wait(edge, &told, 1, 0) == 0,
+          "and once to an edge-triggered set");
     CHECK(read(0, b, 8) == 3, "the bytes");
+    CHECK(epoll_wait(edge, &told, 1, 0) == 0, "reading them is no event");
+    close(edge);
     CHECK(poll(&p, 1, -1) == 1 && p.revents == POLLHUP, "at the end: hangup alone");
     int ep = epoll_create1(0);
     struct epoll_event e = {.events = EPOLLIN, .data.u32 = 7}, got;
@@ -345,6 +456,7 @@ int pollmany_test(int argc, char **argv) {
     lim.rlim_cur = 4096;
     setrlimit(RLIMIT_NOFILE, &lim);
     thousand();
+    epoll_costs();
     changes();
     nonblocking();
     printf("pollmany: %d failures\n", failures);

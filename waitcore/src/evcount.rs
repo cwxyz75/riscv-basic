@@ -5,6 +5,10 @@
 //! match ([`sync`]): it publishes what it reads and **reads again**; a counter that changed its class in between is published again.
 //! So the last publish is checked against the counter as it is after it, whichever thread made it, and a stale one does not stay.
 //!
+//! **Edges** (EPL3). Setting a signal that is up is an assertion an edge-triggered binding hears, so a publication raises a level
+//! only if the change [wakes](Wake) that side (as Linux: a write wakes readers and a read writers) or the level was down
+//! ([`raises`]). A publisher that leaves a bit alone because it read it up is safe: whoever takes it down reads the counter again.
+//!
 //! **A writer with no room** cannot sleep on WRITABLE, which only says there is room for 1. It sleeps for the next take: it says it
 //! is there ([`Counter::stuck_add`]), tries again, and waits for a **pulse** (an edge of a third signal, watched by a binding made
 //! before the try). A taker changes the counter and then looks for stuck writers; a writer says it is stuck and then looks at the
@@ -14,13 +18,29 @@
 /// The largest value of the counter (Linux's `ULLONG_MAX - 1`).
 pub const MAX: u64 = u64::MAX - 1;
 
+/// The side a change of the counter wakes: a write its readers, a take its writers; none for a repair of the levels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wake {
+    None,
+    Readers,
+    Writers,
+}
+
+/// What a publication sets: `(READABLE, WRITABLE)`, given the levels wanted, the bits that are up and whom the change wakes.
+pub fn raises(want: (bool, bool), up: (bool, bool), wake: Wake) -> (bool, bool) {
+    (
+        want.0 && (wake == Wake::Readers || !up.0),
+        want.1 && (wake == Wake::Writers || !up.1),
+    )
+}
+
 /// The counter, its stuck writers and its event. Every access is sequentially consistent.
 pub trait Counter {
     fn load(&self) -> u64;
     /// Change `old` to `new`; false if the counter was not `old`.
     fn cas(&self, old: u64, new: u64) -> bool;
-    /// Set both levels as given, in one step.
-    fn publish(&self, readable: bool, writable: bool);
+    /// Make both levels as given: what is false goes down, and what [`raises`] says is set, in one step.
+    fn publish(&self, readable: bool, writable: bool, wake: Wake);
     fn stuck_add(&self);
     fn stuck_sub(&self);
     fn stuck(&self) -> u64;
@@ -35,9 +55,14 @@ pub fn levels(v: u64) -> (bool, bool) {
 
 /// Make the event's levels match the counter.
 pub fn sync<C: Counter + ?Sized>(c: &C) {
+    publish(c, Wake::None);
+}
+
+/// [`sync`] after a change that wakes `wake`.
+fn publish<C: Counter + ?Sized>(c: &C, wake: Wake) {
     let mut want = levels(c.load());
     loop {
-        c.publish(want.0, want.1);
+        c.publish(want.0, want.1, wake);
         let now = levels(c.load());
         if now == want {
             return;
@@ -54,7 +79,7 @@ pub fn add<C: Counter + ?Sized>(c: &C, n: u64) -> bool {
             return false;
         };
         if c.cas(v, new) {
-            sync(c);
+            publish(c, Wake::Readers);
             return true;
         }
     }
@@ -69,7 +94,7 @@ pub fn take<C: Counter + ?Sized>(c: &C, semaphore: bool) -> Option<u64> {
         }
         let got = if semaphore { 1 } else { v };
         if c.cas(v, v - got) {
-            sync(c);
+            publish(c, Wake::Writers);
             if c.stuck() > 0 {
                 c.pulse();
             }
