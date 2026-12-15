@@ -2012,6 +2012,8 @@ pub fn reap_closed_job_channels(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt) {
             ChannelStep::Found(j) => j,
             ChannelStep::More(next) => {
                 from = next;
+                // (KLIM1, KW1: a preemption point between two steps of 256 slots: no lock is held here)
+                jobs.step_point();
                 continue;
             }
             ChannelStep::End => return,

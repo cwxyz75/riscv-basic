@@ -1029,6 +1029,12 @@ impl Default for LazyJobs {
 }
 
 impl kcore::job::JobsAt for LazyJobs {
+    fn step_point(&mut self) {
+        // (the gate holds interrupts off: let go of it first)
+        self.gate = None;
+        crate::irq::window();
+    }
+
     fn ledger(&mut self) -> &kcore::job::Jobs {
         if self.gate.is_none() {
             self.gate = Some(ledger_gate(false));

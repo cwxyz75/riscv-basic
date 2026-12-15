@@ -1153,6 +1153,8 @@ pub fn pager_deaths_run<M: PhysMem, E: Env + ?Sized>(
         if n == 0 && cursor.ended() {
             return true;
         }
+        // (KLIM1, KW1: a preemption point between two steps of 256 slots)
+        env.jobs().step_point();
     }
 }
 

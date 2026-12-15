@@ -5426,6 +5426,8 @@ pub fn sync_pressure_view(
                 _ => refused(None),
             });
         }
+        // (KLIM1, KW1: a preemption point between two steps of 256 slots)
+        jobs.step_point();
     }
 }
 
