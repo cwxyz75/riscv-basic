@@ -284,3 +284,115 @@ pub fn poll_connecting(want: i16, outcome_known: bool, failed: bool) -> i16 {
     }
     r & (want | POLLERR | POLLHUP)
 }
+
+pub const POLLPRI: i16 = 2;
+pub const POLLRDNORM: i16 = 0x40;
+pub const POLLRDBAND: i16 = 0x80;
+pub const POLLWRNORM: i16 = 0x100;
+pub const POLLWRBAND: i16 = 0x200;
+/// The peer will send no more (Linux's; `poll` and epoll).
+pub const POLLRDHUP: i16 = 0x2000;
+
+/// What a descriptor's state is to `poll` and epoll (EPL1): the events that are true, given the signals of the object that carries its
+/// bytes (or its arrivals) and what the library itself knows. As on Linux.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// The read end of a `pipe`.
+    PipeRead,
+    /// Its write end.
+    PipeWrite,
+    /// A two-way stream: a `socketpair`, a connected TCP stream, a standard stream the program was started with.
+    Duplex,
+    /// A listener: its channel says when a connection waits.
+    Listener,
+    /// A datagram socket: its channel says when a datagram waits.
+    Udp,
+}
+
+/// What the library knows that no signal says.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Local {
+    /// `shutdown(SHUT_RD)` was made here.
+    pub shut_rd: bool,
+    /// `shutdown(SHUT_WR)` was made here.
+    pub shut_wr: bool,
+    /// A connection that was reset, or lost.
+    pub failed: bool,
+    /// Bytes read ahead and not handed out yet (the terminal).
+    pub pending: bool,
+}
+
+/// Every event that is true of a `kind` with these signals (`abi::signals`), asked for or not.
+pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
+    use abi::signals as s;
+    let has = |m: u32| signals & m != 0;
+    let gone = has(s::PEER_CLOSED);
+    let ended = has(s::PEER_CLOSED | s::WRITE_CLOSED);
+    let mut r = 0;
+    let mut set = |on: bool, e: i16| {
+        if on {
+            r |= e;
+        }
+    };
+    match kind {
+        Kind::PipeRead => {
+            set(has(s::READABLE) || local.pending, POLLIN);
+            set(ended, POLLHUP);
+        }
+        Kind::PipeWrite => {
+            // (with the reader gone a write does not wait either)
+            set(has(s::WRITABLE) || gone, POLLOUT);
+            set(gone, POLLERR);
+        }
+        Kind::Duplex => {
+            set(
+                ended || has(s::READABLE) || local.pending || local.shut_rd,
+                POLLIN,
+            );
+            set(has(s::WRITABLE) || gone || local.shut_wr, POLLOUT);
+            set(ended || local.shut_rd, POLLRDHUP);
+            set(gone || ((ended || local.shut_rd) && local.shut_wr), POLLHUP);
+            set(local.failed, POLLERR | POLLHUP);
+        }
+        Kind::Listener => {
+            set(has(s::READABLE), POLLIN);
+            set(gone, POLLHUP);
+        }
+        Kind::Udp => {
+            set(true, POLLOUT);
+            set(has(s::READABLE), POLLIN);
+            set(gone, POLLHUP);
+        }
+    }
+    r
+}
+
+/// What is told of `all` events to a caller that asked for `want`: what it asked for, and errors and hangups whether it did or not. The
+/// `NORM` names are the plain ones' other names.
+pub fn reported(all: i16, want: i16) -> i16 {
+    let mut all = all;
+    if all & POLLIN != 0 {
+        all |= POLLRDNORM;
+    }
+    if all & POLLOUT != 0 {
+        all |= POLLWRNORM;
+    }
+    all & (want | POLLERR | POLLHUP)
+}
+
+/// The signals to bind for a caller that asked for `want`: those that each, coming up, add something it is told. So a binding is never
+/// ready with nothing to report (which would make a wait spin), and nothing it would be told comes without one of them
+/// (`tests/shim.rs`, every case).
+pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
+    use abi::signals as s;
+    // (bytes read ahead go away when they are handed out: the signal is watched whether there are some now or not)
+    let local = Local {
+        pending: false,
+        ..local
+    };
+    let now = reported(events(kind, 0, local), want);
+    [s::READABLE, s::WRITABLE, s::PEER_CLOSED, s::WRITE_CLOSED]
+        .into_iter()
+        .filter(|&bit| reported(events(kind, bit, local), want) != now)
+        .fold(0, |m, bit| m | bit)
+}

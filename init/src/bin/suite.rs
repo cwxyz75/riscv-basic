@@ -48225,6 +48225,71 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     )
 }
 
+/// EPL1: `ctest pollmany` (`libc/tests/c/pollmany.c`): `poll` over 1000 pipes, 100 rounds of 3 becoming ready, and the system calls
+/// of a `poll` with nothing changed the same as for 10; what else `poll` and `select` answer as their set changes. It prints what
+/// the host's build prints (`pollmany.expected`). In a job of its own that may hold the 2000 socket objects (the shell's session
+/// allows 256), with a scratch directory for its one file.
+fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/pollmany.expected");
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut limits = OPEN_LIMITS;
+    limits[4] = 5000;
+    ensure_eq!(
+        sys::job_set_limits_with(j, &sys::JobLimits::new(limits)).status,
+        0,
+        "the job's object limit"
+    );
+    let (fsd, mut fsroot, _bi) = start_memfsd()?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"pollmany".to_vec()],
+        namespace: vec![(b".".to_vec(), 1)],
+        roles: vec![(Role::Stdout, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[out_theirs, dot.ch], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    let got = read_to_end(out_mine)?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    job_settled(j, R::Processes, 0)?;
+    job_is(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    sys::process_kill(fsd, 0);
+    wait_ended(fsd, 20_000)?;
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    if got != WANT.as_bytes() || code != 0 {
+        for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let mut l = b"epl1: c|".to_vec();
+            l.extend_from_slice(&line[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure!(
+        got == WANT.as_bytes(),
+        "ctest pollmany printed something other than the host (the c| lines)"
+    );
+    ensure_eq!(code, 0, "ctest pollmany exits 0");
+    Ok(())
+}
+
 /// Run `ctest` with `args` in a job of its own that may hold `objects` kernel objects, serving its spawn requests in another: it
 /// must print `want`, exit 0 and have started `starts` programs.
 fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcome {
@@ -55427,6 +55492,10 @@ pub fn app_main() -> i32 {
             a_c_program_waits_for_200_children_by_events,
         ),
         (
+            "a_c_program_polls_1000_pipes_at_a_constant_cost",
+            a_c_program_polls_1000_pipes_at_a_constant_cost,
+        ),
+        (
             "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing",
             a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing,
         ),
@@ -55910,6 +55979,10 @@ pub fn app_main() -> i32 {
         (
             "c_sockets_over_the_stack",
             net_tests::c_sockets_over_the_stack,
+        ),
+        (
+            "net_epoll_is_the_hosts_in_a_c_program",
+            net_tests::net_epoll_is_the_hosts_in_a_c_program,
         ),
         (
             "net_fetch_from_a_host_server",

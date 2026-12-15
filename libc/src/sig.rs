@@ -229,6 +229,20 @@ fn check_alarm() {
     post(SIGALRM);
 }
 
+/// When the alarm that is set expires, in milliseconds of `clock_get` (0: none).
+pub fn alarm_deadline() -> u64 {
+    ALARM_AT.load(Ordering::SeqCst)
+}
+
+/// Block exactly `mask` (`SIGKILL` and `SIGSTOP` never): the mask that was.
+pub fn swap_blocked(mask: u64) -> u64 {
+    let mut t = TABLE.lock();
+    let old = t.blocked;
+    child_masks();
+    t.blocked = mask & !(bit(SIGKILL) | bit(SIGSTOP));
+    old
+}
+
 /// What `deliver` did.
 pub struct Delivered {
     /// At least one handler ran.
@@ -799,8 +813,9 @@ pub extern "C" fn alarm(seconds: u32) -> u32 {
         } else {
             sys::clock_get() + u64::from(seconds) * 1000
         },
-        Ordering::Relaxed,
+        Ordering::SeqCst,
     );
+    crate::reactor::ring();
     left
 }
 
@@ -849,8 +864,9 @@ pub unsafe extern "C" fn setitimer(
         ALARM_EVERY.store(tv_ms(&(*new).interval), Ordering::Relaxed);
         ALARM_AT.store(
             if v == 0 { 0 } else { sys::clock_get() + v },
-            Ordering::Relaxed,
+            Ordering::SeqCst,
         );
+        crate::reactor::ring();
     }
     0
 }

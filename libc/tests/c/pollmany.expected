@@ -1,0 +1,23 @@
+ok: 1000 pipes
+ok: nothing is ready
+ok: 100 rounds: each poll told exactly the pipes written so far
+polls: 401
+ok: a poll with nothing changed makes the same few system calls for 1000 pipes as for 10
+ok: a wait past a second makes no more system calls than a short one
+ok: a write from another thread ends a wait on 1000
+ok: a closed descriptor is POLLNVAL
+ok: a new pipe takes the number
+ok: and is watched afresh: nothing to read
+ok: then readable
+ok: one pipe under two numbers, twice over: each entry hears what it asked for
+ok: drained
+ok: the other end gone: hangup for a reader, error for a writer
+ok: a regular file is always ready
+ok: select: the readable pipe and the writable end
+ok: drained
+ok: select of a closed descriptor is EBADF
+ok: a signal interrupts a poll with no timeout
+ok: a pipe for the handler
+ok: a child's end is heard while polling
+ok: and it is waited for
+pollmany: 0 failures

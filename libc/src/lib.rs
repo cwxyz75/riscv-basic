@@ -29,6 +29,7 @@ mod glob;
 mod math;
 mod misc;
 mod netdb;
+mod poll;
 mod posix2;
 mod psync;
 mod random;

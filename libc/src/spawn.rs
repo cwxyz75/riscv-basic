@@ -175,6 +175,21 @@ pub fn one_went_on() -> bool {
     })
 }
 
+/// The number the next child will have.
+pub fn next_child() -> u64 {
+    CHILDREN.lock().next
+}
+
+/// Call `f` with the number and process handle of every child from number `from` on that has not ended. Under the table's lock,
+/// so that no handle goes while it is bound.
+pub fn running_children(from: u64, mut f: impl FnMut(u64, u64)) {
+    for (&serial, c) in CHILDREN.lock().all.range(from..) {
+        if c.h != 0 {
+            f(serial, c.h);
+        }
+    }
+}
+
 pub fn has_children() -> bool {
     !CHILDREN.lock().all.is_empty()
 }
@@ -186,6 +201,10 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
         return false;
     };
     if c.h == 0 {
+        return false;
+    }
+    // (a stop may be heard by more than one port: it is one stop)
+    if kind != waitcore::KIND_CHILD_END && c.stopped {
         return false;
     }
     if kind == waitcore::KIND_CHILD_END {
@@ -200,9 +219,7 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
         g.release(serial);
         g.over(serial);
     } else {
-        if !c.stopped {
-            now_stopped(c.h);
-        }
+        now_stopped(c.h);
         c.stopped = true;
         g.hold(serial);
         crate::sig::child_stopped_or_continued();
@@ -261,6 +278,8 @@ pub fn adopt_child(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
         CHILDREN.lock().remove(serial);
         return Err(11); // EAGAIN
     }
+    // (a thread asleep in a `poll` or an `epoll_wait` binds the new child too)
+    crate::reactor::ring();
     Ok((pid, serial))
 }
 

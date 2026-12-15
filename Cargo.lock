@@ -819,6 +819,9 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 [[package]]
 name = "sockshim"
 version = "0.1.0"
+dependencies = [
+ "abi",
+]
 
 [[package]]
 name = "spinning_top"
