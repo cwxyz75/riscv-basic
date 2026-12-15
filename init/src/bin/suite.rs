@@ -26678,13 +26678,16 @@ fn guest_fuzzer_run(root: u64, seed: u64) -> Result<i64, Detail> {
         R::Processes,
         R::Threads,
         R::Pages,
-        R::Jobs,
         R::Objects,
         R::IpcBytes,
         R::KernelBytes,
     ] {
         job_settled(j, which, 0)?;
     }
+    // (the Jobs count: a job the program made below `j` is credited to `j` by the collector's unlink of the dead job's slot (KLIM1), which has no event of its
+    // own: a bounded wait for it, the others having waited for theirs above)
+    job_quiet(j)?;
+    usage_settles(j, R::Jobs, 0, 5000)?;
     sys::handle_close(j);
     Ok(heap_before.wrapping_sub(sys::debug_stat(109)) as i64)
 }
@@ -45352,7 +45355,7 @@ fn job_settled_within(j: u64, which: R, want: u64, ticks: u64) -> Outcome {
     job_is(j, which, want)
 }
 
-/// Wait (up to `ticks`) for a job's usage of `which` to reach `want`. Kept only for a reading that has no event (T308), each caller saying why: the
+/// Wait (up to `ticks`) for a job's usage of `which` to reach `want`. Kept only for a reading that has no event (T308), each caller saying why: a job's count of the jobs below it, which the collector's unlink credits (no event of its own, KLIM1); the
 /// root job, which counts the whole system (this program's own heap and stacks, the servers, the teardowns of earlier tests' processes), so no event
 /// says the rest of it has stopped moving; and a charge a server gives back in its own time (a device manager dropping a claim). Each caller has
 /// waited for the event its own credit follows first, where there is one.
