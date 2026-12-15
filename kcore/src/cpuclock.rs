@@ -67,7 +67,7 @@ impl CpuHits {
         }
     }
 
-    /// A hit of no subject in particular: every bucket is looked at.
+    /// A hit of no subject in particular: every subject is looked at, a budget at a time (a walk, `timer::SCAN_SUBJECTS`).
     pub const fn all() -> CpuHits {
         CpuHits {
             subs: [None; 2],

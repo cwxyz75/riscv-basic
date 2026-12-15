@@ -15,6 +15,7 @@
 )] // INVARIANT: chunk and entry indices come from the map's own searches over non-empty chunks; counts are bounded by memory; a one-element vector is a one-element box
 
 use crate::chunkvec::ChunkVec;
+use crate::fbox::FBox;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeBounds};
 
@@ -41,21 +42,6 @@ pub const fn blocks_for(entries: usize) -> usize {
     entries.div_ceil(CHUNK / 4).saturating_add(2)
 }
 
-/// Cut `v`'s capacity to its length and `MAX_RESERVE` (or to `floor`, if that is more) if it is more than that and more than twice its length (so a run of
-/// removals reallocates a number of times logarithmic in the size, and a small vector keeps no more than a fresh one would). Best effort: nothing changes if
-/// the smaller block cannot be had. The elements move; nothing else changes.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a vector's length is far below usize::MAX / 2
-fn shrink<T>(v: &mut Vec<T>, floor: usize) {
-    let want = (v.len() + MAX_RESERVE).max(floor);
-    if v.capacity() > want.max(2 * v.len()) {
-        let mut smaller = Vec::new();
-        if smaller.try_reserve_exact(want).is_ok() {
-            smaller.append(v); // (room was reserved: no allocation)
-            *v = smaller;
-        }
-    }
-}
-
 /// An allocation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoMem;
@@ -67,7 +53,7 @@ pub struct FMap<K, V> {
     /// no block above 64 KiB.
     chunks: ChunkVec<Vec<(K, V)>>,
     /// Empty chunks with room for `CHUNK` entries, for splits and the first insert.
-    spare: Vec<Vec<(K, V)>>,
+    spare: Spares<K, V>,
     len: usize,
     /// Inserts that found no reserved room (a bug in the caller: the audits read it).
     short: u32,
@@ -88,7 +74,7 @@ impl<K, V> FMap<K, V> {
     pub const fn new() -> FMap<K, V> {
         FMap {
             chunks: ChunkVec::new(),
-            spare: Vec::new(),
+            spare: Spares(None),
             len: 0,
             short: 0,
             floor: 0,
@@ -119,11 +105,7 @@ impl<K: Ord + Copy, V> FMap<K, V> {
     /// spare list.
     pub fn largest_block(&self) -> usize {
         let entry = core::mem::size_of::<(K, V)>();
-        let mut most = self.chunks.largest_block().max(
-            self.spare
-                .capacity()
-                .saturating_mul(core::mem::size_of::<Vec<(K, V)>>()),
-        );
+        let mut most = self.chunks.largest_block().max(self.spare.largest_block());
         for c in self.chunks.iter().chain(self.spare.iter()) {
             most = most.max(c.capacity().saturating_mul(entry));
         }
@@ -350,7 +332,8 @@ impl<K: Ord + Copy, V> FMap<K, V> {
         let floor = self.floor();
         self.chunks
             .trim(MAX_RESERVE.max(floor.saturating_sub(self.chunks.len())));
-        shrink(&mut self.spare, floor);
+        self.spare
+            .trim(MAX_RESERVE.max(floor.saturating_sub(self.spare.len())));
     }
 
     /// Change the key of an entry in place (never allocates). `new` must keep the order: it lies between the keys on either side of `old`, as when
@@ -525,5 +508,53 @@ impl<K: Ord + Copy, V> core::ops::Index<&K> for FMap<K, V> {
     #[allow(clippy::expect_used)] // INVARIANT: the documented contract of an index
     fn index(&self, k: &K) -> &V {
         self.get(k).expect("no entry for the key")
+    }
+}
+
+/// The spare chunks, in blocks of their own (OD227 point 7: a list of a hundred thousand is no one block), and behind a box so the map itself stays small (KT13):
+/// the list is made on the first `try_reserve`, which is where allocation is allowed.
+#[derive(Debug)]
+struct Spares<K, V>(Option<FBox<SpareList<K, V>>>);
+
+type SpareList<K, V> = ChunkVec<Vec<(K, V)>>;
+
+impl<K, V> Spares<K, V> {
+    fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |l| l.len())
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn capacity(&self) -> usize {
+        self.0.as_ref().map_or(0, |l| l.capacity())
+    }
+    fn largest_block(&self) -> usize {
+        self.0.as_ref().map_or(0, |l| l.largest_block())
+    }
+    fn iter(&self) -> impl Iterator<Item = &Vec<(K, V)>> {
+        self.0.iter().flat_map(|l| l.iter())
+    }
+    fn pop(&mut self) -> Option<Vec<(K, V)>> {
+        self.0.as_mut().and_then(|l| l.pop())
+    }
+    /// (room was reserved: with none, the chunk is dropped, as a `ChunkVec::push` past its room would have allocated)
+    fn push(&mut self, c: Vec<(K, V)>) {
+        if let Some(l) = self.0.as_mut() {
+            l.push(c);
+        }
+    }
+    fn try_reserve(&mut self, n: usize) -> Result<(), NoMem> {
+        if self.0.is_none() {
+            self.0 = Some(FBox::try_new(ChunkVec::new()).map_err(|_| NoMem)?);
+        }
+        match self.0.as_mut() {
+            Some(l) => l.try_reserve(n),
+            None => Err(NoMem),
+        }
+    }
+    fn trim(&mut self, keep: usize) {
+        if let Some(l) = self.0.as_mut() {
+            l.trim(keep);
+        }
     }
 }

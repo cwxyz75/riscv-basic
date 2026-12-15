@@ -439,6 +439,8 @@ pub struct Popped {
     pub obj: ObjId,
     pub gen: u64,
     pub gone: bool,
+    /// For the CPU list: the bucket the record was in (`cpu_forget` looks there alone). 0 for a monotonic timer's.
+    pub bucket: u8,
 }
 
 // ---- the per-hart queues (under TIMERQ) ----
@@ -674,6 +676,7 @@ impl HartQueue {
                 obj,
                 gen: e.gen,
                 gone: false,
+                bucket: 0,
             });
             e.soft = NEVER;
             e.hard = NEVER;
@@ -1159,6 +1162,13 @@ impl CpuBucket {
         self.where_.fit_for(n)
     }
 
+    /// Give back the outer room a peak left (may allocate a smaller block: only where a call may, `promise`).
+    fn trim(&mut self) {
+        self.by_due.trim();
+        self.popped.trim();
+        self.where_.trim();
+    }
+
     /// The other direction of `fit`, after a record left or a place was given back: allocates nothing.
     fn unfit(&mut self) {
         let n = self.where_.len().saturating_add(self.owed);
@@ -1274,6 +1284,7 @@ impl CpuBucket {
                     obj: k.obj,
                     gen,
                     gone: now.is_none(),
+                    bucket: cpu_bucket_of(subject) as u8,
                 });
             }
             *n = n.saturating_add(1);
@@ -1290,6 +1301,9 @@ impl CpuBucket {
         out: &mut [Option<Popped>],
         n: &mut usize,
     ) -> Walked {
+        if epoch < self.cursor_epoch {
+            return Walked::Budget; // (a hart that read the walk before a restart: the newer walk's cursor is not its to move)
+        }
         if self.cursor_epoch != epoch {
             self.cursor = None;
             self.cursor_epoch = epoch;
@@ -1365,15 +1379,19 @@ pub struct CpuTimers {
     locks: Box<dyn CpuLocks>,
     /// Entries in the list plus the places promised ([`CpuPlan::owed`]): a statistic, and what the audit holds the buckets to.
     count: AtomicUsize,
-    /// The walk of every subject (a hit with no subject): the walk's number above 8 bits, and below them the bucket it is in ([`CPU_BUCKETS`] when no walk is
-    /// going on). A hit with no subject begins a new walk (the number goes up, the bucket to 0); a bucket's cursor of an older number is not believed; a hart
-    /// that finished a bucket moves the walk on with a compare-and-swap, which a restart in between defeats. A hint of what to look at next, never what a
-    /// timer's firing depends on (the subjects' own alarms and hits are): no lock is built of it.
+    /// The walk of every subject (a hit with no subject): the walk's number above 9 bits, bit 8 "another pass is wanted", and below them the bucket it is in
+    /// ([`CPU_BUCKETS`] when no walk is going on). A hit with no subject begins a new walk when none is going on (the number goes up, the bucket to 0), and
+    /// otherwise **does not rewind the one that is**: it sets the "wanted" bit, and the pass that ends with it set is followed by one more, so a stream of such
+    /// hits cannot keep a pass from reaching the last buckets, and every hit is followed by a whole pass begun after it. A bucket's cursor of an older number
+    /// is not believed; a hart that finished a bucket moves the walk on with a compare-and-swap, which a restart in between defeats. A hint of what to look
+    /// at next, never what a timer's firing depends on (the subjects' own alarms and hits are): no lock is built of it.
     walk: AtomicU64,
 }
 
-/// The bits of `CpuTimers::walk` below the walk's number: the bucket.
-const WALK_BUCKET_BITS: u32 = 8;
+/// `CpuTimers::walk`: the bits of the bucket, the "another pass is wanted" bit, and the shift of the walk's number.
+const WALK_BUCKET_MASK: u64 = 0xff;
+const WALK_WANT: u64 = 1 << 8;
+const WALK_EPOCH_SHIFT: u32 = 9;
 
 impl CpuTimers {
     /// An empty list over `locks`.
@@ -1421,6 +1439,9 @@ impl CpuTimers {
                 b.owed = b.owed.saturating_sub(1);
                 b.unfit();
                 ok = false;
+            } else {
+                // (a place where allocation is allowed: the room removals left beyond the floor goes back, so the maps hold what a timer's charge pays for)
+                b.trim();
             }
         });
         if ok {
@@ -1557,7 +1578,14 @@ impl CpuTimers {
             // (a new cause: the walk of every subject begins again from the first)
             let mut at = self.walk.load(Ordering::SeqCst);
             loop {
-                let next = (at >> WALK_BUCKET_BITS).wrapping_add(1) << WALK_BUCKET_BITS;
+                let next = if at & WALK_BUCKET_MASK >= CPU_BUCKETS as u64 {
+                    (at >> WALK_EPOCH_SHIFT).wrapping_add(1) << WALK_EPOCH_SHIFT
+                } else {
+                    at | WALK_WANT
+                };
+                if next == at {
+                    break;
+                }
                 match self
                     .walk
                     .compare_exchange(at, next, Ordering::SeqCst, Ordering::SeqCst)
@@ -1582,16 +1610,16 @@ impl CpuTimers {
         again: &mut crate::cpuclock::CpuHits,
     ) {
         let mut budget = SCAN_SUBJECTS;
+        let mut takes = 0usize;
         loop {
             let at = self.walk.load(Ordering::SeqCst);
-            let (bk, epoch) = (
-                (at & ((1 << WALK_BUCKET_BITS) - 1)) as usize,
-                at >> WALK_BUCKET_BITS,
-            );
+            let (bk, epoch) = ((at & WALK_BUCKET_MASK) as usize, at >> WALK_EPOCH_SHIFT);
             if bk >= CPU_BUCKETS {
                 return; // (no walk is going on, or it is finished)
             }
-            if budget == 0 || *n >= out.len() {
+            // (at most `CPU_BUCKETS` takes of a bucket in a call, a restart or not)
+            takes = takes.saturating_add(1);
+            if budget == 0 || *n >= out.len() || takes > CPU_BUCKETS {
                 again.set_walk();
                 return;
             }
@@ -1599,12 +1627,15 @@ impl CpuTimers {
             self.with(bk, &mut |b| w = b.walk(src, epoch, &mut budget, out, n));
             match w {
                 Walked::Done => {
-                    let _ = self.walk.compare_exchange(
-                        at,
-                        at.saturating_add(1),
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
+                    let next = if bk.saturating_add(1) >= CPU_BUCKETS && at & WALK_WANT != 0 {
+                        // (the pass is over and another was wanted: it begins now, with the number up and the bit down)
+                        epoch.wrapping_add(1) << WALK_EPOCH_SHIFT
+                    } else {
+                        (at & !WALK_BUCKET_MASK) | (bk as u64).saturating_add(1)
+                    };
+                    let _ =
+                        self.walk
+                            .compare_exchange(at, next, Ordering::SeqCst, Ordering::SeqCst);
                 }
                 Walked::Budget | Walked::Full => {
                     again.set_walk();
@@ -1638,6 +1669,7 @@ impl CpuTimers {
                         obj,
                         gen,
                         gone: true,
+                        bucket: cpu_bucket_of(subject) as u8,
                     });
                 }
                 n = n.saturating_add(1);
@@ -1947,24 +1979,21 @@ impl TimerSet {
 
     /// The timer `obj` is gone (its object was destroyed while an expiry had popped it): its record, if the list still has it, is taken out, looking in every bucket
     /// (a rare path: a destruction's own sync usually did it).
-    pub fn cpu_forget(&self, obj: ObjId) {
+    pub fn cpu_forget(&self, obj: ObjId, bucket: u8) {
         let Some(c) = &self.cpu else { return };
-        // (at most `CPU_BUCKETS` searches)
-        for bucket in 0..CPU_BUCKETS {
-            let mut gone = false;
-            c.with(bucket, &mut |b| {
-                if let Some(s) = b.take(obj) {
-                    gone = true;
-                    b.unfit();
-                    if let Some(src) = self.src {
-                        CpuTimers::rearm(src, b, s);
-                    }
+        // (one bucket, the one the pop found it in: a search)
+        let mut gone = false;
+        c.with(usize::from(bucket), &mut |b| {
+            if let Some(s) = b.take(obj) {
+                gone = true;
+                b.unfit();
+                if let Some(src) = self.src {
+                    CpuTimers::rearm(src, b, s);
                 }
-            });
-            if gone {
-                c.unadmit(1);
-                return;
             }
+        });
+        if gone {
+            c.unadmit(1);
         }
     }
 

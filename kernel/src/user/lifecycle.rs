@@ -265,7 +265,8 @@ pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
 /// The timers on a CPU clock whose subject has ended fire (OF2); a frame of its own, for the batch they are collected in (KT13).
 #[inline(never)]
 fn cpu_subject_gone(objs: &mut kcore::ipc::Kobjs, subject: kcore::timer::Subject) {
-    ipc::cpu_subject_gone(objs, subject);
+    // (a subject can have as many timers as its job's memory pays for: a preemption point between the batches of 16, KW1)
+    ipc::cpu_subject_gone_with(objs, subject, &mut || crate::irq::window());
 }
 
 /// The set of the live threads of a process that left the table, moved out from under its `PROC` (a frame of its own: KT13).

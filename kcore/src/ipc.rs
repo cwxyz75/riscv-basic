@@ -5904,6 +5904,7 @@ pub fn timers_raise_in(
 /// every one is touched, as `timers_expire`'s are. Two steps: the CPU list's buckets (one at a time, no registry lock) name what is due, then each timer's `OBJ` raises
 /// it and the list follows it. Returns how many were due: a full batch, or a walk of the subjects not finished, means more may be (the caller raises the hart's hit
 /// again: [`cpu_timers_expire_again`]). This one is the whole walk, for the callers that want every due timer: it goes on until the walk is finished.
+#[doc(hidden)] // (the host tests': the whole walk in one call, which no kernel path may make)
 pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
     let mut total = 0usize;
     let mut hits = crate::cpuclock::CpuHits::all();
@@ -5916,8 +5917,9 @@ pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
     total
 }
 
-/// `cpu_timers_expire` over a view, for the buckets `hits` names (every bucket if it names none), with no `&mut` registry: the timer interrupt's (K19: it
-/// holds no `OBJ0`, takes the subjects' buckets one at a time, and collects its wakes into the hart's interrupt answer). Allocates nothing.
+/// `cpu_timers_expire` over a view, for the subjects `hits` names (a walk of every subject if it names none), with no `&mut` registry: the timer interrupt's (K19: it
+/// holds no `OBJ0`, takes the subjects' buckets one at a time, and collects its wakes into the hart's interrupt answer). Allocates nothing. A hit that names no
+/// subject walks the subjects, a budget at a time (`timer::SCAN_SUBJECTS`).
 pub fn cpu_timers_expire_in(v: &mut View<'_, KObj>, hits: crate::cpuclock::CpuHits) -> usize {
     cpu_timers_expire_again(v, hits).0
 }
@@ -5967,12 +5969,22 @@ fn cpu_timer_raise_in(v: &mut View<'_, KObj>, p: crate::timer::Popped) {
     // (a timer that is gone leaves the list with its record: the destruction's own sync may have run before)
     if r.is_none() {
         // (the object is gone, or is not a timer: the record, if it is still in the list, is found by its place in the buckets)
-        v.timers().cpu_forget(p.obj);
+        v.timers().cpu_forget(p.obj, p.bucket);
     }
 }
 
 /// A thread or a process has ended (OF2): every timer set on its CPU clock fires once now and is disarmed, and is touched (`timer::TimerSet::subject_gone`).
 pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
+    cpu_subject_gone_with(reg, subject, &mut || {});
+}
+
+/// [`cpu_subject_gone`] with `between` run after each full batch, where no timer's lock is held: a subject can have as many timers as its job's memory pays
+/// for, so the caller puts its preemption point there (KW1: the work of one step is one batch of 16).
+pub fn cpu_subject_gone_with(
+    reg: &mut Kobjs,
+    subject: crate::timer::Subject,
+    between: &mut dyn FnMut(),
+) {
     loop {
         let mut out = [None; crate::timer::BATCH];
         let n = reg.timers.subject_gone(subject, &mut out);
@@ -5986,6 +5998,7 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
         if n < crate::timer::BATCH {
             break;
         }
+        between();
     }
 }
 

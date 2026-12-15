@@ -978,7 +978,10 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         self.clocks.set_alarm(tag, at);
         if at != crate::cpuclock::NEVER && self.clocks.reached(tag, at) {
             if let Some(h) = (0..self.harts()).find(|&h| self.is_online(h)) {
-                self.lq(h).raise_cpu_hit();
+                // (the hit names the process: found by a search of its own, not by the walk of every subject)
+                let mut hit = crate::cpuclock::CpuHits::NONE;
+                hit.add(crate::cpuclock::Subject::Process(tag));
+                self.lq(h).merge_cpu_hit(hit);
             }
         }
         self.mark_all_online();

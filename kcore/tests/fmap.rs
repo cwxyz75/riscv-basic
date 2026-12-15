@@ -278,3 +278,56 @@ fn fit_for_keeps_the_room_for_every_insert_while_the_bound_holds() {
         same(&m, &o);
     }
 }
+
+/// KLIM2: the bound the map is made fit for moves with the owner's promises: raised while populated (`fit_for`), lowered (`lower_for`) once the entries are
+/// under it, and no insert in between finds the room unmade (`short_inserts` is what an insert that had to allocate counts), against `BTreeMap`.
+#[test]
+fn the_floor_moves_with_the_promises_and_inserts_stay_allocation_free() {
+    let _g = ONE_AT_A_TIME.lock().unwrap();
+    let mut m = FMap::<u64, u64>::new();
+    let mut o = BTreeMap::new();
+    let mut r = Rng(0xABCD_1234);
+    let mut bound = 10usize;
+    m.fit_for(bound).unwrap();
+    for step in 0..80_000u64 {
+        match r.next() % 16 {
+            0 => {
+                // a promise: the bound goes up by one or a few (a call that may allocate)
+                bound += 1 + (r.next() % 3) as usize;
+                m.fit_for(bound).unwrap();
+            }
+            1 if bound > o.len() + 1 => {
+                bound -= 1;
+                m.lower_for(bound);
+            }
+            2..=9 if o.len() < bound => {
+                let k = r.next() % 5000;
+                if let std::collections::btree_map::Entry::Vacant(e) = o.entry(k) {
+                    assert_eq!(m.insert_reserved(k, step), None);
+                    e.insert(step);
+                }
+            }
+            _ => {
+                if let Some((&d, _)) = o
+                    .range(r.next() % 5000..)
+                    .next()
+                    .or_else(|| o.iter().next())
+                {
+                    assert_eq!(m.remove(&d), o.get(&d).copied());
+                    o.remove(&d);
+                }
+            }
+        }
+    }
+    assert_eq!(m.short_inserts(), 0, "an insert found no room made");
+    same(&m, &o);
+}
+
+/// KLIM2: the room made for a hundred thousand entries is in blocks of the stated order, the spare list's too (OD227 point 7, HP1).
+#[test]
+fn fit_for_makes_no_block_above_the_stated_order() {
+    let _g = ONE_AT_A_TIME.lock().unwrap();
+    let mut m = FMap::<u64, u64>::new();
+    m.fit_for(100_000).unwrap();
+    assert!(m.largest_block() <= kcore::chunkvec::BLOCK_BYTES);
+}

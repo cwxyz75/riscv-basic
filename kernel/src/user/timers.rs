@@ -134,9 +134,9 @@ pub fn tick(hart: usize, now: u64) {
 pub static TICK_RAISES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The CPU timers' tick (OF2, K19): this hart's charge found the CPU clocks of the subjects in `hits` at their alarms. **No `OBJ0`**: the buckets of the CPU
-/// list those subjects hash to are taken one at a time (`CPUTIMERS`; every bucket if the hit names no subject), the timers whose clocks have reached their
+/// list those subjects hash to are taken one at a time (`CPUTIMERS`; a hit that names no subject walks the subjects, at most `SCAN_SUBJECTS` in one interrupt), the timers whose clocks have reached their
 /// deadlines fire (at most one batch), each raised under its own `OBJ` through the hart's interrupt answer, as the monotonic tick's are, and their waiters woken
-/// after the locks. A full batch means more may be due, and the hart's hit is raised again (naming no subject) so that its next event is now.
+/// after the locks. A full batch means more may be due, and the hart's hit is raised again (the subjects with timers still due, and `walk` while a walk of every subject is unfinished) so that its next event is now.
 pub fn cpu_tick(hart: usize, hits: kcore::cpuclock::CpuHits) {
     // (no view: the hart's interrupt answer missing, a defect a debug build asserts: nothing is armed before the user state exists)
     let (n, again) = super::wake::with_irq_view(|v| ipc::cpu_timers_expire_again(v, hits))
