@@ -99,3 +99,25 @@ Every request of the protocols this document defines follows one rule. A client 
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29, answering T299: "let's do B"); an agent may not amend a spec without it.**
 
 Section 3, the paragraph "Proposed wire change". The sentence "Rights are unchanged." is withdrawn. `Account(rights, limits)` (op 8) is a `Clone` whose new connection is the root of a new account, as S4-SPEC section 7 defines it: its rights field names the rights of the new root, which must be a subset of the rights of the connection the op is sent on (more is refused, exactly as for `Clone`). Minting an account and narrowing its rights are one step, so whoever mints an account for a program chooses that program's rights at the same moment.
+
+## Amendment 2026-12-15: accounts have no fixed defaults; held bytes pay for everything a server keeps (OD409) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 4, decision (1), "a fixed default per account, about 16 connections and 64 KiB held, overridable per program by the
+   launcher".**
+   - An account's default is no limit of its own in every field. A limit of `u32::MAX` in any field means none of its own and is allowed
+     under any parent; only a finite limit above the parent's room is `BAD_REQUEST`.
+   - A server's root account (its pool) has no limits, except where a figure is the shape of a driver (a block driver's one request at a
+     time).
+   - A session whose profile sets a quota gives each program's account, on every file server, held bytes of an eighth of the quota and file
+     bytes of the quota. Every program gets the same account; none is chosen by its name.
+2. **Section 3, "limits (connection count, held bytes, requests in flight) apply per account, with a smaller total pool shared by all
+   accounts".**
+   - **Held bytes** are every byte a server keeps for an account: replies held for a slow reader, request-id outcomes, the records of its
+     sub-accounts (each charged to its parent's chain), and published names, views and queued reads. A chain of accounts is therefore paid
+     for by the accounts above it, and there is no count of accounts.
+   - A server admits new state for a client (a connection, an account, a held reply, an entry of a table) only when its heap can grow;
+     otherwise the request is `NO_MEMORY`, and the server never ends because of a client.
+   - A charge walks the account's chain of ancestors. That is work in the server, bounded by the held bytes wherever an account above has a
+     limit.

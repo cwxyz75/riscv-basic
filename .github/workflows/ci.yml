@@ -1,9 +1,10 @@
 name: ci
 
-# Two gates (TESTING.md, OD144):
-#   the feature gate (tier 0): every pull request. Format, the docs check, clippy, the host tests, the model checkers and a build
-#     of everything for the target. No QEMU. This is all a pull request into an epic branch runs.
-#   the epic gate (tier 1, smoke): the feature gate plus the boots. Runs on a pull request into main (an epic branch being merged),
+# Two gates (TESTING.md, OD144, OD405):
+#   the feature gate (tier 0): every pull request. Format, the docs check, clippy, and a build of everything (the host tests' binaries,
+#     not run; the OS kernel with its user programs, debug and release; the home kernel; the AArch64 stub), with warnings as errors
+#     (scripts/ci_deny_warnings.sh). No test runs and no QEMU. This is all a pull request into an epic branch runs.
+#   the epic gate (tier 1, smoke): the feature gate, the host tests and the model checkers, plus the boots. Runs on a pull request into main (an epic branch being merged),
 #     on a push to main, and when started by hand on any branch (Actions > ci > Run workflow, or `gh workflow run ci.yml --ref
 #     epic/...`: a checkpoint on a long epic, never required).
 # Every job's timeout is its budget (10 minutes, owner 2026-12-02, up from 7; the jobs run side by side, so the whole gate stays inside about 12); a job that outgrows it
@@ -98,20 +99,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      - name: Warnings are errors (OD405)
+        run: sh scripts/ci_deny_warnings.sh
       - run: cargo fmt --all -- --check
-      - name: The boot harness refuses a device that reads memory at a physical address (IOMMU-SPEC amendment 2026-11-27 part 2, L7)
-        run: python3 scripts/refused_devices.py --self-test
-      - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
-        run: python3 scripts/host_cores.py --self-test
-      - run: cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
-      # (kcore's host tests here, about 2 minutes; every other crate's in `host-rest`, side by side: the one job outgrew its 7 minutes, 2026-12-01)
-      - run: cargo test -p kcore
+      - name: Clippy on every host crate (the commit hook's `lint-host`)
+        run: make lint-host
+      # The feature gate builds the host tests and runs none (OD405); the epic gate runs kcore's here (about 2 minutes) and every other
+      # crate's in `host-rest`, side by side (the one job outgrew its 7 minutes, 2026-12-01). A failed scan runs both steps (fail closed).
+      - name: Build the host tests without running them (the feature gate)
+        if: ${{ needs.changes.outputs.smoke != 'true' }}
+        run: make compile-tests
+      - name: kcore's host tests (the epic gate)
+        if: ${{ needs.changes.result != 'success' || needs.changes.outputs.smoke == 'true' }}
+        run: cargo test -p kcore
 
-  # The host tests of every crate but kcore, apart from `host` so the two run side by side (TESTING.md, "Budgets").
+  # The host tests of every crate but kcore, apart from `host` so the two run side by side (TESTING.md, "Budgets"). The epic gate only, like
+  # every job that runs a test (OD405): the feature gate builds.
   host-rest:
     name: host (rest)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -119,13 +126,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      - name: Warnings are errors (OD405)
+        run: sh scripts/ci_deny_warnings.sh
+      - name: The boot harness refuses a device that reads memory at a physical address (IOMMU-SPEC amendment 2026-11-27 part 2, L7)
+        run: python3 scripts/refused_devices.py --self-test
+      - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
+        run: python3 scripts/host_cores.py --self-test
       - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
       - name: The transcripts of the C library's waiting programs (ctest epoll, pollmany, children) are what this Linux host prints
         run: python3 scripts/posix_tests.py --wait-self-test
       - name: Host negative controls from the models jobs (OF3's port and channel models, ODV4's fence look)
         run: make os-models-host-controls-rest
-      - name: The kernel against the AArch64 stub (AR1)
-        run: make os-aarch64-check
       - name: Check the demo pictures against the independent renderer
         run: python3 home/scripts/verify_demo_images.py
 
@@ -135,7 +146,7 @@ jobs:
   # this job's 10 minutes; one shuttle job ran 7.5 to 8.5 minutes and met its 10 on slow runners, so it is two since 2026-12-07).
   models:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -149,7 +160,7 @@ jobs:
   models-loom-waits:
     name: models (loom, waits)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -163,7 +174,7 @@ jobs:
   models-loom-observers:
     name: models (loom, observers)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -177,7 +188,7 @@ jobs:
   models-shuttle-controls:
     name: models (shuttle, controls)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -191,7 +202,7 @@ jobs:
   models-host-controls:
     name: models (host, controls)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -205,7 +216,7 @@ jobs:
   models-shuttle-runs:
     name: models (shuttle, runs)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -219,7 +230,7 @@ jobs:
   models-shuttle-runs-hot:
     name: models (shuttle, runs, hot)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -235,7 +246,7 @@ jobs:
   models-objects-slots:
     name: models (objects, slots)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -249,7 +260,7 @@ jobs:
   models-objects-ptab:
     name: models (objects, process table)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -263,7 +274,7 @@ jobs:
   models-objects-inflight:
     name: models (objects, in flight)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -279,7 +290,7 @@ jobs:
   models-ledger:
     name: models (ledger)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -295,7 +306,7 @@ jobs:
   models-machine:
     name: models (machine)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -311,7 +322,7 @@ jobs:
   models-futex-model:
     name: models (futex, attention and model)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -325,7 +336,7 @@ jobs:
   models-futex-requeue:
     name: models (futex, requeue)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -349,6 +360,8 @@ jobs:
         uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      - name: Warnings are errors (OD405)
+        run: sh scripts/ci_deny_warnings.sh
       - uses: Swatinem/rust-cache@v2
         with:
           key: build
@@ -359,6 +372,8 @@ jobs:
           qemu: 'false'
       - run: make lint-target
       - run: make build
+      - name: The kernel against the AArch64 stub (AR1)
+        run: make os-aarch64-check
 
   build-release:
     name: build (release)
@@ -372,6 +387,8 @@ jobs:
         uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      - name: Warnings are errors (OD405)
+        run: sh scripts/ci_deny_warnings.sh
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-smoke

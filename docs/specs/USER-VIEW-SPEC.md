@@ -480,3 +480,20 @@ Section 10.1, under the rule of OS-ARCHITECTURE's amendment of 2026-11-29 (OD189
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering Q-OBJ with D1 (a), D2 (a), D3 (a) and "Approve all six"); an agent may not amend a spec without it.**
 
 Section 15, item 10 and the sentence of section 8 (Adapters) that leaves "passing a service connection to another program, and revocation" open: **answered (OD264)**. Revocation is by proxy: the kernel has no revoke call; a program that passes a connection on and must keep the power to cut it off passes a proxy connection. Passing a connection on is an ordinary handle transfer. (Q-SIGINT's answer, OD263, goes into this specification with the userland signals, SIG4.)
+
+## Amendment 2026-12-15: a profile's quota is optional and is the only limit on a session; `meminfo` shows the limit in force (OD409) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 10 (line ~237), "A profile is a table template ..., a home volume, quotas, a shell".**
+   - A profile's `quota` has two optional keys, `memory_mib` and `processes`. A missing key is no limit, and there is no default quota.
+   - A session without a quota is unbounded, as a Linux user is: a commit the machine cannot hold is refused, and no job is ended for memory
+     unless the boot manifest marks it.
+   - A quota bounds the session's programs together (S4-SPEC 4.5b): pages, the kernel memory and queued data they cause (an eighth each), and
+     their processes. It also bounds what each program may make a file server keep: held bytes an eighth of the quota, file bytes the quota.
+   - A profile entry's `processes` is from 1 to 65535.
+   - A user name is at most 32 bytes (Linux's `useradd`). A program name follows the file-name rule (at most 255 bytes).
+2. **UVI3 (line ~429), "`meminfo`, `cpuinfo` and the like report the job's quota".**
+   - `meminfo` reports the page limit in force on the session's job: the smallest of its own and its ancestors', or, when none has one, the
+     machine's commit limit, as Linux shows the machine outside a memory cgroup.
+   - `MemFree` and `MemAvailable` report the room under that limit.

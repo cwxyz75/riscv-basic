@@ -1256,3 +1256,14 @@ needs INSPECT). `job_info` is gone (no stub; its number is free; SYSCALLS.md, `o
    - **`IOMMU`**: one lock per unit. It covers the device directory, the command and fault queues and the domain slot directory, and it is taken only to submit commands and for faults.
    - **Fences.** A fence is waited for with no lock: a read of the command queue's head against a published count of pushes.
    - **Superseded.** These rules replace "interrupt identities and routes under `OBJ`" and a single `IOMMU` instance over the domain store. 11.2's last sentence asked for this.
+
+## Amendment 2026-12-15: 2048 vectors a device and a 1 TiB I/O window (OD410) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 3.3 (the table, line ~214), "`IO_BASE` to `IO_BASE + 256 pages - 1` | the interrupt window"**: the interrupt window is `IO_BASE` to `IO_BASE + 2048 pages - 1` (MSI-X's largest table); page `k` is vector `k`.
+2. **Section 3.3 (line ~218), "`IO_WINDOW_PAGES` is 2^18 (1 GiB)"**: `IO_WINDOW_PAGES` is 2^28 (1 TiB: every address from `IO_BASE` to the top of Sv39x4's 41 bits).
+3. **Section 4.6 (line ~325), "The allocator's storage is sized when the domain is created; freeing a range allocates nothing"**: the allocator's storage grows in chunks of 2^15 pages that a map makes before it takes the domain's lock, and is freed with the domain; freeing a range allocates nothing.
+4. **Section 5.3 (line ~382), "its MSI page table (one frame)"**: its MSI page table (32 KiB, eight contiguous frames). **Line ~409, "256 vectors per device"**: 2048 vectors per device, MSI-X's largest table.
+5. **Section 8.2 (line ~563), "for `k` below 256 ... The table is one frame, empty at creation"**: for `k` below 2048. The table is 32 KiB (eight contiguous frames), empty at creation.
+6. **Section 8.3 (line ~597), "INVALID_ARGS (`index` is 256 or more)"**: INVALID_ARGS (`index` is 2048 or more). **Line ~601, "Limits: 256 vectors per device"**: Limits: 2048 vectors per device. A domain's destruction revokes its vectors in slices of 64.

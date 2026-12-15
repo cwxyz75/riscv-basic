@@ -323,6 +323,7 @@ impl Record {
     }
 
     /// One more device mapping names the frame (saturating at `u32::MAX`). A compare-and-swap (MLK1): the IOMMU's map paths do not hold `FRAME`.
+    #[cfg(debug_assertions)] // (its only caller, `FrameDb::io_mark`, is debug-only)
     fn io_mark(&self) {
         let mut n = self.io.load(Ordering::Acquire);
         loop {
@@ -339,6 +340,7 @@ impl Record {
     }
 
     /// One device mapping fewer (a saturated count stays saturated: the true count is no longer known). A compare-and-swap, as `io_mark`.
+    #[cfg(debug_assertions)] // (its only caller, `FrameDb::io_unmark`, is debug-only)
     fn io_unmark(&self) {
         let mut n = self.io.load(Ordering::Acquire);
         while n != u32::MAX {

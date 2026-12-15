@@ -37,7 +37,7 @@ JOB_BUDGET_MINUTES = {"shell-test": 20}  # TESTING.md, "Budgets": the shell test
 SOAK_SPLIT = {"os-boot-test": ["os-boot-test-main", "os-boot-test-rr", "os-boot-test-release"]}
 # Targets besides the smoke ones that ci.yml may run: parts of a smoke target that CI runs as their own jobs.
 # (the smoke boot is three parallel jobs, one per shard of the suite, and the release smoke is a fourth: OD121)
-GATE_EXTRA = {"os-boot-test-main", "os-boot-test-smoke-a", "os-boot-test-smoke-b", "os-boot-test-smoke-c", "os-ktest-small", "os-ktest-2", "os-ktest-4", "os-ktest-4-swap", "os-ktest-big", "os-ktest-big-threads", "lint-target",
+GATE_EXTRA = {"lint-host", "os-boot-test-main", "os-boot-test-smoke-a", "os-boot-test-smoke-b", "os-boot-test-smoke-c", "os-ktest-small", "os-ktest-2", "os-ktest-4", "os-ktest-4-swap", "os-ktest-big", "os-ktest-big-threads", "lint-target",
               "os-boot-test-fail-demo"}  # the harness check, when the harness itself changed
 # What in a recipe means "this starts the emulator" (or a script that does).
 BOOTS_RE = re.compile(r"qemu-system|\$\(QEMU\)|os_boot_test\.py|os_repeat\.py|chaos\.py|_test\.py")
@@ -78,6 +78,21 @@ def boots(rules, target, seen=None):
     seen.add(target)
     deps, recipe = rules[target]
     return bool(BOOTS_RE.search(recipe)) or any(boots(rules, d, seen) for d in deps)
+
+
+# A recipe line that runs a test: `cargo test` (not `--no-run`, which only builds), Miri, nextest, a negative control. The docs check's own
+# script self-tests (`--self-test`) are not tests of the system: the `docs` job and `docs-check` run them on every change.
+TESTS_RE = re.compile(r"cargo\s+(?:\+\S+\s+)?(?:test|miri|nextest)\b(?![^\n]*--no-run)|neg_control\.sh|verify_demo_images")
+
+
+def runs_tests(rules, target, seen=None):
+    """Does this target run a test, itself or through anything it depends on? (OD405: the feature gate only builds.)"""
+    seen = set() if seen is None else seen
+    if target in seen or target not in rules:
+        return False
+    seen.add(target)
+    deps, recipe = rules[target]
+    return bool(TESTS_RE.search(recipe)) or any(runs_tests(rules, d, seen) for d in deps)
 
 
 def check_ci_qemu(wf, text, rules):
@@ -408,7 +423,9 @@ def check_tiers():
         if t not in smoke:
             out.append(f"Makefile: the feature target {t} is not in SMOKE_TARGETS (the epic gate includes the feature gate)")
         if boots(rules, t):
-            out.append(f"Makefile: the feature target {t} starts QEMU; the feature gate is build and host tests only (TESTING.md)")
+            out.append(f"Makefile: the feature target {t} starts QEMU; the feature gate only builds (TESTING.md, OD405)")
+        if runs_tests(rules, t):
+            out.append(f"Makefile: the feature target {t} runs a test; the feature gate only builds (TESTING.md, OD405)")
     if set(smoke) & set(soak):
         out.append(f"Makefile: targets in both tiers: {sorted(set(smoke) & set(soak))}")
     m = re.search(r"^check:\s*(.*)$", makefile, re.M)
@@ -426,6 +443,17 @@ def check_tiers():
                 out.append(f"ci.yml: job {name} runs `make {t}`, which is not a target")
             elif t not in allowed and t not in ("os-interactive", "fetch-third-party"):
                 out.append(f"ci.yml (the merge gate) runs `make {t}`, which is not a smoke target (TESTING.md)")
+        # OD405: a job that is not limited to the epic gate builds only: its make targets are feature targets (or the clippy half
+        # `lint-target`), and a step of it that runs a test is limited to the epic gate by its own `if:`.
+        cond0 = re.search(r"^    if:\s*(.*)$", job, re.M)
+        if name not in CI_CONSTANT_JOBS and not (cond0 and SMOKE_IF in cond0.group(1)):
+            for t in targets:
+                if t not in feature and t not in ("lint-target", "lint-host") and (t in rules or t in allowed) and runs_tests(rules, t):
+                    out.append(f"ci.yml: job {name} runs `make {t}`, which runs tests, in the feature gate (its `if:` needs `{SMOKE_IF}`; OD405)")
+            for step in re.split(r"^      - ", job, flags=re.M)[1:]:
+                sif = re.search(r"^        if:\s*(.*)$", step, re.M)
+                if TESTS_RE.search("\n".join(re.findall(r"run:\s*(.*)$", step, re.M))) and not (sif and SMOKE_IF.split("needs.changes.outputs.")[1] in sif.group(1)):
+                    out.append(f"ci.yml: job {name} runs a test in the feature gate (the step's `if:` needs `{SMOKE_IF}`; OD405)")
         starts = any(boots(rules, t) for t in targets) or bool(BOOTS_RE.search(job))
         cond = re.search(r"^    if:\s*(.*)$", job, re.M)
         if starts and not (cond and SMOKE_IF in cond.group(1)):
@@ -497,6 +525,7 @@ _QS = "needs.qemu.result == 'success'"
 # The only `if:` conditions a job of ci.yml may have (exact, so an inverted or `&&` form is refused): tier 0, the builds, the tool build, the boots.
 CI_IFS = {
     f"${{{{ !cancelled() && ({_FC} || {_O}docs_only != 'true') }}}}",
+    f"${{{{ !cancelled() && ({_FC} || ({_O}smoke == 'true' && {_O}docs_only != 'true')) }}}}",
     f"${{{{ !cancelled() && ({_FC} || {_O}os == 'true' || {_O}home == 'true') }}}}",
     f"${{{{ !cancelled() && ({_FC} || {_O}os == 'true') }}}}",
     f"${{{{ !cancelled() && ({_FC} || ({_O}smoke == 'true' && ({_O}os == 'true' || {_O}home == 'true'))) }}}}",

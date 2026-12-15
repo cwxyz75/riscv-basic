@@ -452,3 +452,66 @@ Section 5, the launcher's reply: the process handle's rights are **`WAIT|INSPECT
 
 **Section 7 (line ~188), "The server also refuses an endpoint whose peer end it already serves (`object_info`)"** reads "(the `peer_koid` of
 the HANDLE_BASIC topic of `object_get_info`)". `object_info` is gone (no stub; SYSCALLS.md, `object_get_info`); the rule stands.
+
+## Amendment 2026-12-15: images are read in pieces and bounded by the job's quota; the main stack grows down from 8 MiB (OD406, OD407) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 6 (line ~127), "validates every size before allocating (image at most 4 MiB, at most 16 segments, total mapped at most 16 MiB, startup message at most 16 KiB)"**: the launcher validates the ELF headers before allocating: a program header table of at most 64 KiB, Linux's rule. The image has no size of its own:
+   - it is read from its VMO in pieces, never copied whole;
+   - each segment's VMO is charged to the program's job, which refuses an image its quota cannot hold.
+
+   The startup message's own figures are those of the C library's limits (OD408).
+2. **Section 6 (line ~130), "a 256 KiB stack VMO"**: the main stack is an 8 MiB RESERVE VMO mapped GROWSDOWN, with 256 KiB committed at start. It grows down 16 pages at a time on a fault (KERNEL-V1-SPEC, the amendment of 2026-12-15, item 3).
+3. **Section 3 (line ~61), "stack is 256 KiB (OD42), not 64 KiB"**, and **section 14 (line ~398), "256 KiB stack"**: the main stack is 8 MiB reserved, growing down (item 2); OD42's 256 KiB is what is committed at start.
+
+## Amendment 2026-12-15: the startup message at Linux's size, the launcher's request, and a heap with no ceiling of its own (OD408) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 5 (line ~97), the layout "u32 argc, u32 envc, u32 nsc, u32 nstdio / argc strings, envc strings (u16 length, bytes; no NUL)"**: the startup message is version 2, whose normative layout is `proto`'s golden: a header of `magic, version = 2, argc, envc, nsc, nroles, strings_len, strings_handle` (all `u32`), then the namespace entries (`u32` length, prefix bytes, `u32` handle index) and the role pairs, then the argument and environment strings (`u32` length and bytes each). The strings follow inline when `strings_handle` is `u32::MAX`; otherwise they are the first `strings_len` bytes of the VMO handle at that index, which has READ, counts as a named handle, may be named by nothing else, and is closed by the reader once read.
+2. **Section 5 (line ~111), "Limits: message at most 16 KiB; at most 32 handles; each string at most 1024 bytes; `argc` at most 64, `envc` at most 16, `nsc` at most 4"**: there is no limit on the number of arguments, environment strings, namespace entries or roles. A message carries at most one handle fewer than a channel message can (`abi::limits::MAX_MSG_HANDLES - 1`, 252), so that the launch request can carry the image beside them; each namespace entry and role takes a handle of its own, and a role appears at most once. Each string with its NUL is at most 131,072 bytes (Linux's `MAX_ARG_STRLEN`); namespace prefixes are at most 4,096 bytes; the strings are at most 4 MiB; an inline message is at most a channel message less the launch request's header. A program that starts another refuses with E2BIG when the program path, the arguments and the environment exceed Linux's ARG_MAX of 2 MiB, counted as Linux counts it (each string's bytes and NUL, plus 8 bytes for each argument and environment pointer).
+3. **Section 6 (line ~123), "(at most 33 handles in all)" and "startup message at most 16 KiB"; (line ~136) "`max_handles = 33` (the image VMO plus at most the startup message's 32) and `max_bytes` = the 28-byte header plus at most a 16 KiB startup message"**: the launcher reads requests of up to a whole channel message, in bytes and in handles (the image VMO plus the startup message's handles). It checks the startup message's header, namespace and roles, and forwards a strings VMO as it forwards every other handle, without mapping or reading it.
+4. **Section 9 (line ~318), "growth by mapping fresh VMOs into a reserved contiguous virtual range of 16 MiB, so the allocator sees one region; capped by that range"**: the heap has no ceiling of its own; the job's page limit and the machine's commit are its limits, and a refusal of memory is a failed allocation (a null return), never a fault. A block over 128 KiB, or aligned past a page, is a mapping of its own placed by the kernel. Smaller blocks come from 256 KiB chunks in a range of half the window from `abi::user::HEAP_WINDOW_BASE` to the mapping arena's base (16 GiB on Sv39), placed at a random page of that window; nothing the kernel places falls in the window.
+
+## Amendment 2026-12-15: programs, sessions and services have no job limits of their own; servers count no connections (OD409) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 4.5b (line ~238), "one process, 128 threads ..., 34816 pages = 136 MiB ...", "Programs also get an object quota (256) and 192
+   KiB of queued IPC data, and the supervisor's jobs have their own (session 4000 objects and 1.5 MiB, `apps` 1000 and 768 KiB)", and the
+   amendment of 2026-12-02, "a program's job allows **256 processes** by default ... the launcher clamps it to 256".**
+
+   A program's job:
+   - has no limit of its own on processes, threads, pages, objects, IPC bytes, kernel bytes or regions: the limits of the jobs above it apply
+     (the session's `apps` job and, through it, the machine);
+   - may not make jobs (`abi::deny::JOB`);
+   - may not raise its threads above priority 20 (SCHED-SMP-SPEC 4.9).
+
+   The process allowance:
+   - The only per-program limit is a profile entry's `processes`, from 1 to 65535.
+   - It rides on the start request as a 16-bit count, where 0 means none of its own.
+   - A program a program starts gets the lower of its own allowance and the asker's.
+
+   The session's jobs:
+   - The session job and the root services' job have no limits of their own.
+   - The `apps` job has exactly what the profile's quota sets: pages from `memory_mib`; kernel bytes, the larger of an eighth of those pages
+     in bytes and 1 MiB a process; IPC bytes, an eighth; processes from `processes`. Without a quota it has none.
+   - `memfsd`'s job may hold one process and no jobs, and has no other limit.
+
+   The process bomb is refused at the limit of the job above the program, and the memory hog at the commit its quota leaves.
+2. **Section 4d (line ~258), "`SetForeground(n <= 16 handles)`".** `SetForeground` carries 1 to `MAX_MSG_HANDLES` handles. `AddForeground`
+   (op 9, the same shape, with a request id) adds its handles to the set, so the foreground set has no count.
+3. **Section 4d (line ~265), "lines longer than 255 bytes cannot be typed (editor limit); at most 16 stages, 64 words per stage".** A
+   canonical-mode line holds up to 4095 bytes, Linux's limit. A line has no count of stages or words.
+4. **Section 7 (line ~178), "2 MiB of replies held for clients with no room (a connection that would exceed it is dropped); ... at most 200
+   live connections in all".** `memfsd` has no pool of connections, held bytes, requests or file bytes of its own: its file system's own
+   limits bound all files together. Everything it keeps for a client is charged to the client's account (R-SPEC 3). Every allocation a
+   client can drive is admitted only when the server's heap can grow; otherwise the request is `NO_MEMORY`, and the server goes on serving.
+
+## Amendment 2026-12-15: paths have Linux's figures, and memfsd's ceilings are tmpfs's (OD410) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
+
+1. **Section 7 (line ~166), "each component is 1..255 bytes, not `.` or `..`, with no NUL or `/`; at most 32 components and 1024 bytes"**: a component is 1 to 255 bytes, not `.` or `..`, with no NUL or `/`. A path has no count of components and no length of its own on the wire: it is bounded only by the request's payload (one message, `MAX_IO`). A component that is too long, or a path that does not fit a request, is `NAME_TOO_LONG` (it was `BAD_REQUEST`). The C library refuses a path of `PATH_MAX` (4096) bytes or more, its NUL counted, with `ENAMETOOLONG`, as Linux does; a path that following symlinks makes longer than one request is `ENAMETOOLONG` too (Linux bounds only the path it is given; this system's bound on an expansion is the message, 32 KiB). A leading `/` is still `BAD_REQUEST`.
+2. **Section 7 (line ~205), "File data is stored in fixed 16 KiB chunks in the server's heap (16 MiB cap, ...)"**: memfsd's file data is stored in 16 KiB chunks in the server's heap, and its ceilings are tmpfs's defaults, derived from the machine's RAM at start: file data and names together at most half of RAM, one file at most half of RAM, nodes at most half of RAM's pages. No ceiling is a fixed figure; memfsd's heap and job have no ceiling of their own (the C library's and the job defaults' amendments of 2026-12-15).

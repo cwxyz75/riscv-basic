@@ -54,7 +54,7 @@ has and this kernel lacks. This epic builds it before the freeze (FZ1 waits for 
   and mutation-checked), syscall behaviour in the suite, only what the machine shows in QEMU. Write the acceptance check first.
   The wake paths, the scheduler hook and the futex table are concurrency code: the model and the loom test come before the kernel code.
 - **CI economy (owner, 2026-12-03).** Run as few CI jobs and smokes as the work needs:
-  - a feature PR runs the feature gate only (build, host tests, no QEMU); do not start a smoke on a feature PR;
+  - a feature PR runs the feature gate only (a build, no tests, no QEMU; OD405); do not start a smoke on a feature PR;
   - **one checkpoint smoke by hand**, after OF4 merges into the epic (`gh workflow run ci.yml --ref epic/object-finish`);
   - **no smoke by hand before the epic's pull request into `main`**: that pull request runs the epic gate, and the merge runs it
     again on `main`; a hand-started run right before either is a duplicate;

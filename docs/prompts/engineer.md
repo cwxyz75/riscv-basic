@@ -18,8 +18,9 @@ another agent's checkout. The job includes:
 * **A code review** by a separate agent on your own feature PR, before it merges (see "Reviews" below for which
   reviewer and how many). Areas to review: conformance with the written specification, subtle bugs (races, lock order,
   error paths), efficiency, and security (privilege escalation). Fix every real finding in this PR; do not defer one.
-* **A pull request into the epic branch** (not `main`), squash-merged when CI's **feature gate** (build, host tests, no
-  QEMU) is green. Do not run the gate locally, and run no tests as a routine: CI is the check. Targeted experiments are
+* **A pull request into the epic branch** (not `main`), squash-merged when CI's **feature gate** (a build of everything with
+  warnings as errors; no test runs and no QEMU, OD405) is green. CI does not run your host tests before the epic merges: run the ones
+  you wrote or changed, once, targeted. Do not run the gate locally, and run no tests as a routine: CI is the check. Targeted experiments are
   welcome (the one test you are writing, a mutation check of a new test, a reproduction while debugging). **At most two
   local QEMU boots per ticket**, both of the new test alone at one hart count: one to see it fail, one to see it pass. No
   full-shard boots and no runs at several hart counts "to be sure"; the epic gate covers those. **One owner-approved exception

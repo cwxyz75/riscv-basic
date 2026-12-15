@@ -1,12 +1,12 @@
 # Testing
 
 The testing policy: which checks run when, on which branch, and what is deliberately not run. The decisions are OD83 (the
-tiers), OD140 (the kernel's regime), OD142 (soak and long runs only when the owner asks) and OD144 (epic branches, the
-feature gate, the commit hook). What each check does and how to run or replay it is in `TEST-TOOLS.md`. Measurements,
+tiers), OD140 (the kernel's regime), OD142 (soak and long runs only when the owner asks), OD144 (epic branches, the
+feature gate, the commit hook) and OD405 (the feature gate only builds, and warnings are errors in CI). What each check does and how to run or replay it is in `TEST-TOOLS.md`. Measurements,
 profiles and the history of the regime are records (`docs/records/testing-2026-11-20.md` is the first).
 
 **The principle.** The project is in primary development. Test time must be in proportion to the change: a small change
-gets a build and the host tests, and the boots are paid once per phase. The cost accepted in return is a longer hunt
+gets a build, and the tests and the boots are paid once per phase (OD405). The cost accepted in return is a longer hunt
 now and then when a phase's boots fail; "When an epic's smoke is red" keeps that hunt short.
 
 ## Branches
@@ -31,8 +31,8 @@ now and then when a phase's boots fail; "When an epic's smoke is red" keeps that
 | Tier | Gate | Runs | What | Budget | Make target | CI |
 |---|---|---|---|---|---|---|
 | | the commit hook | every commit, locally | format, the docs check, clippy (which does the whole of `cargo check`); **no tests** | seconds when warm | `make hooks` installs it; it runs `fmt-check`, `docs-check`, `lint` | none |
-| 0 | the feature gate | every pull request (into an epic, and as part of tier 1) | format, the docs check, clippy on the host crates and on everything built for the target, the host tests of every crate, the loom and shuttle model checkers, the kernel against the AArch64 stub, a build of the OS kernel with its user programs, the home kernel and the optimised system image; **no QEMU** | 10 minutes per job | `make feature` | `ci.yml`: `docs` (every change), then `host`, `host (rest)`, `models`, `models (loom, waits)` and `models (loom, observers)` (the loom runs), `models (shuttle, ...)`, `models (futex, ...)`, `models (objects, ...)`, `models (ledger)`, `models (machine)`, `build`, `build (release)` (each skipped for a documentation-only change) |
-| 1 | the epic gate (smoke) | a pull request into `main`; a push to `main`; by hand on any branch | tier 0, then the boots: the whole suite on the default machine at four harts (two shards), the kernel-only boot at one, two and four harts and in the optimised build, the instruction counts, the release smoke, the shell test, the home computer's boot | 10 minutes per job, the jobs side by side: **about 12 minutes for the whole gate** | `make smoke` (`make check`) | `ci.yml`: the `kernel (...)` jobs |
+| 0 | the feature gate | every pull request (into an epic, and as part of tier 1) | format, the docs check, clippy on the host crates and on everything built for the target, and a **build** of everything with warnings as errors: the host tests' binaries (built with `cargo test --no-run`, not run), the OS kernel with its user programs (debug) and the optimised system image (release), the home kernel, the kernel against the AArch64 stub; **no test runs and no QEMU** (OD405) | 10 minutes per job | `make feature` | `ci.yml`: `docs` (every change), then `host` and `build`, `build (release)` (each skipped for a documentation-only change); `host (rest)` and the `models` jobs skip |
+| 1 | the epic gate (smoke) | a pull request into `main`; a push to `main`; by hand on any branch | tier 0, the host tests of every crate and the loom and shuttle model checkers (`host`, `host (rest)`, the `models` jobs), then the boots: the whole suite on the default machine at four harts (two shards), the kernel-only boot at one, two and four harts and in the optimised build, the instruction counts, the release smoke, the shell test, the home computer's boot | 10 minutes per job, the jobs side by side: **about 12 minutes for the whole gate** | `make smoke` (`make check`) | `ci.yml`: the `kernel (...)` jobs |
 | 2 | soak | **only when the owner asks** (OD142) | the full matrix (hart counts, round-robin, release, RVA23, no disk, the serial sessions), every negative control, the benchmarks, Miri | none; a piece, 120 minutes | `make soak` (one target at a time, `SOAK_JOBS=1`), `make soak-piece` | `soak.yml`, manual start only (inputs: one target as a piece) |
 | 3 | overnight | **only when the owner asks** (OD142) | the long runs: repeat boots, the checked release kernel, schedule perturbation, mutation testing, coverage, the host fuzzer at length, the persistent allocation-failure sweep | 300 minutes per job; a piece, 120 minutes | `OVERNIGHT_TARGETS`, `make overnight-piece` | `overnight.yml`, manual start only (inputs: one target with its seeds, count or shard) |
 
@@ -58,8 +58,12 @@ in `ci.yml` leaves it out and puts back the Markdown that code reads. The docs c
 
 ## Rules
 
-1. **A feature merges on tier 0.** A pull request into an epic runs no boot, whatever it touches. Merge it when the
-   feature gate is green.
+1. **A feature merges on tier 0.** A pull request into an epic runs no test and no boot, whatever it touches: it is
+   accepted when everything builds without a warning (OD405). Merge it when the feature gate is green. The host tests and the
+   model checkers run in the epic gate, with the boots; a test that a feature broke is found there (`make epic-bisect` with
+   `TARGET=test` or a `models` target finds the commit). **Warnings are errors in CI** (`scripts/ci_deny_warnings.sh`: `-Dwarnings`
+   for every target, joined to each crate's own flags; local builds are lenient, and the commit hook's clippy refuses a warning at
+   commit time). A builder runs the host tests they wrote or changed (rule 4): CI will not run them before the epic merges.
 2. **An epic merges on tier 1, and tier 1 is not to grow.** Smoke is the right amount of testing for a phase. Its
    budget is 10 minutes of wall time for the whole gate (7 per job, checked). A new boot, or a longer one, is added to
    smoke only by a decision of the owner; work that outgrows the budget is cut or moved (see "Budgets").
