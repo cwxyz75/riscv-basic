@@ -1419,3 +1419,14 @@ Sections 8.2 and 8.4, under the rule of OS-ARCHITECTURE's amendment of 2026-11-2
    validates a passed socket as 8.3 says.
 2. **Section 8.3 (line ~659), "its koid and peer koid (`object_info`)"** reads "its koid and peer koid (the HANDLE_BASIC topic of
    `object_get_info`)".
+
+## Amendment 2026-12-14: `netd` has no safety poll and serves ready connections (SIO5; OD385, OD386, Q-NETPOLL) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-14: "You may amend the specs as per Q-NETPOLL"); an agent may not amend a spec without it.**
+
+1. **Section 7.2, steps 2 and 4**: the at most P = 32 connections of a pass are taken from those that are ready, in the order they became ready,
+   not round robin over all connections. A connection with more to do goes to the back.
+2. **Section 7.2, step 7**: wait on the port until `core.next_deadline()`, and with no deadline if there is no timer.
+3. **The note after the timers (in section 7)**: a timer is still never early (N20). It may be late by the loop's own latency; there is no 10 ms safety
+   poll that bounds it.
+4. **Section 16, risk 5**: no check asserts a time tighter than the loop's latency allows.

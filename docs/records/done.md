@@ -422,3 +422,4 @@ deletes the item's file from `work/` and appends its line here. The first rows a
 | 2026-12-14 | SIO0 | "The server-io epic (umbrella): rt::ring, pipelined back-end calls, block I/O by ring, clients reading files through the file's VMO, netd driven by readiness" | Every child built, reviewed and merged. Built and reviewed; verified by the epic gate on the pull request into main. (PR 1098) |
 | 2026-12-14 | T330 | netcore and netd do work proportional to the connections on every wakeup | built in SIO5 (PR 1098) |
 | 2026-12-14 | T332 | netcore UDP and echo endpoints are found by a linear scan per datagram | built in SIO5 (PR 1098) |
+| 2026-12-14 | Q-NETPOLL | "netd has no 10 ms safety poll since SIO5; NET-SPEC and S9-SPEC still ask for one: amend them?" | Answered by the owner: amend both specs; OD386. |
