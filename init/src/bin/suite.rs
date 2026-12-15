@@ -6604,102 +6604,103 @@ fn two_pairs_share_no_lock() -> Outcome {
         Some(S::Ok),
         "hand the client its server"
     );
-    // (warm-up: each thread's first wait is on the full path, which admits it to the observers once)
-    for i in 0..8 {
-        echo_call(ma, i)?;
-    }
-    nap_ticks(2);
-    // (the second pair's calls so far, asked of the client: a probe is answered and the client goes on calling)
-    let probe = || -> Result<u64, Detail> {
-        ensure_eq!(
-            st(sys::channel_write(
-                mc,
-                b"?".as_ptr(),
-                1,
-                core::ptr::null(),
-                0
-            )),
-            Some(S::Ok),
-            "probe the client"
-        );
-        ensure!(
-            sys::object_wait(mc, sig::READABLE, sys::clock_get() + 5000).status == 0,
-            "the client answers a probe"
-        );
-        let mut n = [0u8; 8];
-        let r = sys::channel_read(mc, n.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
-        ensure_eq!((r.status, r.a1), (0, 8), "the client's count");
-        Ok(u64::from_le_bytes(n))
-    };
-    // (a boot loaded by its host, or delayed by chaos, may start the second pair late, so the window is made of work, not of time: no attempt counts
-    // before the second pair has made `RUNNING` calls, and one counts only if the second pair made `PROGRESS` more within it)
-    const RUNNING: u64 = 16;
-    const PROGRESS: u64 = 4;
-    const CALLS: u32 = 8;
-    let until = sys::clock_get() + 20_000;
-    while probe()? < RUNNING {
-        ensure!(
-            sys::clock_get() < until,
-            "the second pair made fewer than {RUNNING} calls in 20 s"
-        );
-        nap_ticks(1);
-    }
-    let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
-    let mut counted = 0u32;
-    for attempt in 0..64 {
-        if counted >= 8 || sys::clock_get() >= until {
-            break;
-        }
-        let c0 = probe()?;
-        let before = contended_everywhere();
-        for i in 0..CALLS {
+    let measured = (|| -> Result<Option<[u64; LockTakes::CLASSES]>, Detail> {
+        // (warm-up: each thread's first wait is on the full path, which admits it to the observers once)
+        for i in 0..8 {
             echo_call(ma, i)?;
         }
-        let after = contended_everywhere();
-        let c1 = probe()?;
-        if c1 < c0 + PROGRESS {
-            continue; // the second pair was not in this window
+        nap_ticks(2);
+        // (the second pair's calls so far, asked of the client: a probe is answered and the client goes on calling)
+        let probe = |deadline: u64| -> Result<u64, Detail> {
+            ensure_eq!(
+                st(sys::channel_write(
+                    mc,
+                    b"?".as_ptr(),
+                    1,
+                    core::ptr::null(),
+                    0
+                )),
+                Some(S::Ok),
+                "probe the client"
+            );
+            ensure!(
+                sys::object_wait(mc, sig::READABLE, deadline).status == 0,
+                "the client answers a probe"
+            );
+            let mut n = [0u8; 8];
+            let r = sys::channel_read(mc, n.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            ensure_eq!((r.status, r.a1), (0, 8), "the client's count");
+            Ok(u64::from_le_bytes(n))
+        };
+        // (a boot loaded by its host, or delayed by chaos, may start the second pair late, so the window is made of work, not of time: no attempt counts
+        // before the second pair has made `RUNNING` calls, and one counts only if the second pair made `PROGRESS` more within it)
+        const RUNNING: u64 = 16;
+        const PROGRESS: u64 = 4;
+        const CALLS: u32 = 8;
+        let until = sys::clock_get() + 20_000;
+        while probe(until)? < RUNNING {
+            ensure!(
+                sys::clock_get() < until,
+                "the second pair made fewer than {RUNNING} calls in 20 s"
+            );
+            nap_ticks(1);
         }
-        counted += 1;
-        let mut d = [0u64; LockTakes::CLASSES];
-        for (c, x) in d.iter_mut().enumerate() {
-            *x = after[c].wrapping_sub(before[c]);
+        let until = sys::clock_get() + 20_000; // (the windows' own budget)
+        let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
+        let mut counted = 0u32;
+        for attempt in 0..64 {
+            if counted >= 8 || sys::clock_get() >= until {
+                break;
+            }
+            let c0 = probe(sys::clock_get() + 5000)?;
+            let before = contended_everywhere();
+            for i in 0..CALLS {
+                echo_call(ma, i)?;
+            }
+            let after = contended_everywhere();
+            let c1 = probe(sys::clock_get() + 5000)?;
+            if c1 < c0 + PROGRESS {
+                continue; // the second pair was not in this window
+            }
+            counted += 1;
+            let mut d = [0u64; LockTakes::CLASSES];
+            for (c, x) in d.iter_mut().enumerate() {
+                *x = after[c].wrapping_sub(before[c]);
+            }
+            least_contended = Some(match least_contended {
+                Some(l) => core::array::from_fn(|c| l[c].min(d[c])),
+                None => d,
+            });
+            let quiet = least_contended.is_some_and(|l| {
+                l.iter()
+                    .enumerate()
+                    .all(|(c, &v)| v == 0 || PAIR_MAY_CONTEND.contains(&c))
+            });
+            if quiet {
+                println!("pairs_on_different_harts_share_no_lock: quiet at attempt {attempt}");
+                break;
+            }
         }
-        least_contended = Some(match least_contended {
-            Some(l) => core::array::from_fn(|c| l[c].min(d[c])),
-            None => d,
-        });
-        let quiet = least_contended.is_some_and(|l| {
-            l.iter()
-                .enumerate()
-                .all(|(c, &v)| v == 0 || PAIR_MAY_CONTEND.contains(&c))
-        });
-        if quiet {
-            println!("pairs_on_different_harts_share_no_lock: quiet at attempt {attempt}");
-            break;
-        }
-    }
-    ensure!(
-        counted > 0,
-        "no window had the second pair in it (it made fewer than {PROGRESS} calls within eight calls of the first)"
-    );
-    // (stop the client: it answers with the calls it made, which must be many, or the window had no second pair in it)
-    ensure_eq!(
-        st(sys::channel_write(
-            mc,
-            b"stop".as_ptr(),
-            4,
-            core::ptr::null(),
-            0
-        )),
-        Some(S::Ok),
-        "stop the client"
-    );
+        ensure!(
+            counted > 0,
+            "no window had the second pair in it ({}; it made fewer than {PROGRESS} calls within eight calls of the first)",
+            if sys::clock_get() >= until { "out of time" } else { "64 tries" }
+        );
+        Ok(least_contended)
+    })();
+    // (stop the client, whatever became of the measuring, and end all five processes: a pair left running would load every later test)
+    let stopped = st(sys::channel_write(
+        mc,
+        b"stop".as_ptr(),
+        4,
+        core::ptr::null(),
+        0,
+    ));
     sys::object_wait(mc, sig::READABLE, sys::clock_get() + 5000);
     let mut made = [0u8; 8];
     let r = sys::channel_read(mc, made.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
-    ensure_eq!((r.status, r.a1), (0, 8), "the client's count");
     let made = u64::from_le_bytes(made);
+    let counted_ok = (r.status, r.a1) == (0, 8);
     for (p, m) in [(cb, mc), (sb, 0), (sa, ma)] {
         if m != 0 {
             sys::handle_close(m);
@@ -6707,12 +6708,14 @@ fn two_pairs_share_no_lock() -> Outcome {
         let _ = wait_ended(p, 3000);
         sys::handle_close(p);
     }
-    ensure!(made >= 8, "the second pair made only {made} calls");
+    let least_contended = measured?;
+    ensure_eq!(stopped, Some(S::Ok), "stop the client");
+    ensure!(counted_ok, "the client's count");
     let l = least_contended.unwrap_or([0; LockTakes::CLASSES]);
     for (c, &v) in l.iter().enumerate() {
         ensure!(
             v == 0 || PAIR_MAY_CONTEND.contains(&c),
-            "class {} was contended {v} times while two pairs called (the least over the attempts; {made} calls by the second pair): {l:?}",
+            "class {} was contended {v} times while two pairs called (the least over the counted attempts; {made} calls by the second pair): {l:?}",
             c + 1
         );
     }
