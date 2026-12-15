@@ -20,4 +20,22 @@ ok: a signal interrupts a poll with no timeout
 ok: a pipe for the handler
 ok: a child's end is heard while polling
 ok: and it is waited for
+ok: a socketpair that does not block
+ok: nothing to read is EAGAIN
+ok: and says so
+ok: a byte crosses
+ok: a full socket is EAGAIN, and not writable
+ok: drained: writable again
+ok: a socketpair that blocks
+ok: MSG_DONTWAIT on a recv
+ok: and on a send and a recv
+ok: fcntl makes it not block
+ok: and block again
+ok: the peer closed: the end, not EAGAIN
+ok: a pipe's ends are one way each
+ok: each the wrong way is EBADF
+ok: an empty pipe that does not block
+ok: a full one
+ok: drained
+ok: the writer gone: the end
 pollmany: 0 failures

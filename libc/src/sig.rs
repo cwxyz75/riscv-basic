@@ -487,8 +487,10 @@ fn sleep_on(h: u64, mask: u32, until: u64) -> Option<Wait> {
 
 // ---- blocking stream I/O that signals can interrupt ----
 
-/// Read from a stream socket; `Ok(0)` is end of stream; `Err(errno)`.
-pub fn stream_read(h: u64, buf: &mut [u8]) -> Result<usize, c_int> {
+const EAGAIN: c_int = 11;
+
+/// Read from a stream socket; `Ok(0)` is end of stream; `Err(errno)`. With `dontwait` (`O_NONBLOCK`) nothing to read is `EAGAIN`.
+pub fn stream_read(h: u64, buf: &mut [u8], dontwait: bool) -> Result<usize, c_int> {
     if buf.is_empty() {
         return Ok(0);
     }
@@ -499,6 +501,7 @@ pub fn stream_read(h: u64, buf: &mut [u8]) -> Result<usize, c_int> {
             Some(Status::PeerClosed) => return Ok(0),
             // (AC6: nothing was taken: call again now)
             Some(Status::Retry) => {}
+            Some(Status::ShouldWait) if dontwait => return Err(EAGAIN),
             Some(Status::ShouldWait) => {
                 match wait_any(
                     &[(h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED)],
@@ -517,8 +520,9 @@ pub fn stream_read(h: u64, buf: &mut [u8]) -> Result<usize, c_int> {
 
 /// Write to a stream socket, waiting for room: the number written, which is less than `data.len()` only if a signal's handler
 /// interrupted after something was written; `Err(EPIPE)` for a closed stream, `Err(EINTR)` if nothing was written.
-/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`.
-pub fn stream_write(h: u64, data: &[u8], nosignal: bool) -> Result<usize, c_int> {
+/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`. With `dontwait` (`O_NONBLOCK`) what does not fit
+/// now is not waited for: the number that did, or `EAGAIN` for none.
+pub fn stream_write(h: u64, data: &[u8], nosignal: bool, dontwait: bool) -> Result<usize, c_int> {
     let mut done = 0;
     let mut nomem_since: Option<u64> = None;
     while done < data.len() {
@@ -538,6 +542,9 @@ pub fn stream_write(h: u64, data: &[u8], nosignal: bool) -> Result<usize, c_int>
             }
             // (AC6: nothing was written: call again now)
             Some(Status::Retry) => {}
+            Some(Status::ShouldWait) if dontwait => {
+                return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+            }
             Some(Status::ShouldWait) => {
                 let e = match wait_any(&[(h, sg::WRITABLE | sg::PEER_CLOSED)], u64::MAX, true) {
                     Wait::Interrupted => EINTR,
@@ -545,6 +552,9 @@ pub fn stream_write(h: u64, data: &[u8], nosignal: bool) -> Result<usize, c_int>
                     _ => continue,
                 };
                 return if done > 0 { Ok(done) } else { Err(e) };
+            }
+            Some(Status::NoMemory) | Some(Status::Quota) if dontwait => {
+                return if done > 0 { Ok(done) } else { Err(12) };
             }
             Some(Status::NoMemory) | Some(Status::Quota) => {
                 let now = sys::clock_get();

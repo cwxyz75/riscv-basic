@@ -12,11 +12,14 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 
@@ -24,6 +27,8 @@
 #define ROUNDS 100
 /* The system calls of a `poll` that finds nothing, at most: the signal check and the take from the port (and room for a clock). */
 #define CALLS_AT_MOST 4
+
+extern char **environ;
 
 #ifdef STANDALONE
 static unsigned long __os_syscall_count(void) { return 0; }
@@ -230,16 +235,116 @@ static void changes(void) {
     signal(SIGCHLD, SIG_DFL);
 }
 
-int pollmany_test(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+/* Write until the other end holds no more: did it end with EAGAIN? */
+static int fill(int fd) {
+    static char block[4096];
+    for (int i = 0; i < 100000; i++)
+        if (write(fd, block, sizeof block) < 0) return errno == EAGAIN;
+    return 0;
+}
+
+/* Read until there is no more: did it end with EAGAIN? */
+static int drain(int fd) {
+    static char block[4096];
+    for (int i = 0; i < 100000; i++) {
+        ssize_t r = read(fd, block, sizeof block);
+        if (r <= 0) return r < 0 && errno == EAGAIN;
+    }
+    return 0;
+}
+
+static int writable(int fd) {
+    struct pollfd p = {fd, POLLOUT, 0};
+    return poll(&p, 1, 0) == 1 && p.revents == POLLOUT;
+}
+
+/* what an event loop asks of its descriptors: that no call waits */
+static void nonblocking(void) {
+    int s[2], p[2];
+    char b[8];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, s) == 0, "a socketpair that does not block");
+    CHECK(read(s[0], b, 8) < 0 && errno == EAGAIN && recv(s[0], b, 8, 0) < 0 && errno == EAGAIN, "nothing to read is EAGAIN");
+    CHECK(fcntl(s[0], F_GETFL) == (O_RDWR | O_NONBLOCK), "and says so");
+    CHECK(send(s[1], "a", 1, 0) == 1 && recv(s[0], b, 8, 0) == 1 && b[0] == 'a', "a byte crosses");
+    CHECK(writable(s[0]) && fill(s[0]) && !writable(s[0]), "a full socket is EAGAIN, and not writable");
+    CHECK(drain(s[1]) && writable(s[0]), "drained: writable again");
+    close(s[0]);
+    close(s[1]);
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0 && fcntl(s[0], F_GETFL) == O_RDWR, "a socketpair that blocks");
+    CHECK(recv(s[0], b, 8, MSG_DONTWAIT) < 0 && errno == EAGAIN, "MSG_DONTWAIT on a recv");
+    CHECK(send(s[1], "b", 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1 && recv(s[0], b, 8, MSG_DONTWAIT) == 1, "and on a send and a recv");
+    CHECK(fcntl(s[0], F_SETFL, O_RDWR | O_NONBLOCK) == 0 && read(s[0], b, 8) < 0 && errno == EAGAIN, "fcntl makes it not block");
+    CHECK(fcntl(s[0], F_SETFL, O_RDWR) == 0 && fcntl(s[0], F_GETFL) == O_RDWR, "and block again");
+    CHECK(close(s[1]) == 0 && fcntl(s[0], F_SETFL, O_NONBLOCK) == 0 && read(s[0], b, 8) == 0, "the peer closed: the end, not EAGAIN");
+    close(s[0]);
+
+    CHECK(pipe(p) == 0 && fcntl(p[0], F_GETFL) == O_RDONLY && fcntl(p[1], F_GETFL) == O_WRONLY, "a pipe's ends are one way each");
+    CHECK(read(p[1], b, 8) < 0 && errno == EBADF && write(p[0], "x", 1) < 0 && errno == EBADF, "each the wrong way is EBADF");
+    CHECK(fcntl(p[0], F_SETFL, O_NONBLOCK) == 0 && read(p[0], b, 8) < 0 && errno == EAGAIN, "an empty pipe that does not block");
+    CHECK(fcntl(p[1], F_SETFL, O_NONBLOCK) == 0 && fill(p[1]) && !writable(p[1]), "a full one");
+    CHECK(drain(p[0]) && writable(p[1]), "drained");
+    CHECK(close(p[1]) == 0 && read(p[0], b, 8) == 0, "the writer gone: the end");
+    close(p[0]);
+}
+
+/* standard input is a pipe holding "abc" whose writer is gone */
+static void at_the_end_of_a_pipe(void) {
+    struct pollfd p = {0, POLLIN | POLLOUT, 0};
+    char b[8];
+    CHECK(fcntl(0, F_GETFL) == O_RDONLY, "standard input is a pipe to read");
+    CHECK(poll(&p, 1, -1) == 1 && p.revents == (POLLIN | POLLHUP), "bytes left and the writer gone: in and hangup");
+    CHECK(read(0, b, 8) == 3, "the bytes");
+    CHECK(poll(&p, 1, -1) == 1 && p.revents == POLLHUP, "at the end: hangup alone");
+    int ep = epoll_create1(0);
+    struct epoll_event e = {.events = EPOLLIN, .data.u32 = 7}, got;
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, 0, &e) == 0 && epoll_wait(ep, &got, 1, -1) == 1 && got.events == EPOLLHUP,
+          "and to epoll");
+    CHECK(read(0, b, 8) == 0, "the end");
+    close(ep);
+}
+
+/* this program again, its standard input the read end of a pipe (`pipein.expected`: on the OS the suite serves the start) */
+static int spawnin(const char *self) {
+    int p[2], st = -1;
     failures = 0;
+    if (pipe(p) || write(p[1], "abc", 3) != 3) return 1;
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    close(p[1]);
+    fflush(stdout);
+    char *av[] = {(char *)self, "pollmany", "stdin", NULL};
+    int was_in = dup(0);
+    if (dup2(p[0], 0) != 0) return 1;
+    pid_t child = -1;
+    int r = posix_spawn(&child, self, NULL, NULL, av, environ);
+    if (was_in >= 0) {
+        dup2(was_in, 0);
+        close(was_in);
+    } else {
+        close(0);
+    }
+    CHECK(r == 0 && waitpid(child, &st, 0) == child && st == 0, "a program started on a pipe's end");
+    printf("pipein: %d failures\n", failures);
+    return failures != 0;
+}
+
+int pollmany_test(int argc, char **argv) {
+    /* (the OS's `ctest` hands on `ctest pollmany <mode>`, the host's build is `pollmany <mode>`: the mode is the last word) */
+    const char *mode = argc > 1 ? argv[argc - 1] : "";
+    if (strcmp(mode, "spawnin") == 0) return spawnin(argv[0]);
+    failures = 0;
+    if (strcmp(mode, "stdin") == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        at_the_end_of_a_pipe();
+        return failures != 0;
+    }
     struct rlimit lim;
     getrlimit(RLIMIT_NOFILE, &lim);
     lim.rlim_cur = 4096;
     setrlimit(RLIMIT_NOFILE, &lim);
     thousand();
     changes();
+    nonblocking();
     printf("pollmany: %d failures\n", failures);
     return failures != 0;
 }

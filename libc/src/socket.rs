@@ -738,8 +738,8 @@ pub unsafe extern "C" fn sendto(
     tolen: u32,
 ) -> isize {
     if crate::fd::is_pair(fd) {
-        // (a stream: no address, and no call that does not wait)
-        if flags & !MSG_NOSIGNAL != 0 {
+        // (a stream: no address)
+        if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT) != 0 {
             return failn(EOPNOTSUPP);
         }
         if !to.is_null() && tolen != 0 {
@@ -750,7 +750,12 @@ pub unsafe extern "C" fn sendto(
         } else {
             core::slice::from_raw_parts(buf as *const u8, n)
         };
-        if let Some(r) = crate::fd::pair_send(fd, data, flags & MSG_NOSIGNAL != 0) {
+        if let Some(r) = crate::fd::pair_send(
+            fd,
+            data,
+            flags & MSG_NOSIGNAL != 0,
+            flags & MSG_DONTWAIT != 0,
+        ) {
             return r;
         }
     }
@@ -805,10 +810,17 @@ pub unsafe extern "C" fn recvfrom(
     fromlen: *mut u32,
 ) -> isize {
     if crate::fd::is_pair(fd) {
-        if flags != 0 {
+        // (`MSG_NOSIGNAL` says nothing of a `recv`, and Linux takes it)
+        if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT) != 0 {
             return failn(EOPNOTSUPP);
         }
-        return crate::fd::read(fd, buf, n);
+        if let Some(r) = crate::fd::pair_recv(fd, buf as *mut u8, n, flags & MSG_DONTWAIT != 0) {
+            // (a pair's end has no address)
+            if r >= 0 && !fromlen.is_null() {
+                *fromlen = 0;
+            }
+            return r;
+        }
     }
     let sock = match get(fd) {
         Ok(s) => s,
