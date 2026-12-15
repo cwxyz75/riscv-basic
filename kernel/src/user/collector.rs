@@ -540,8 +540,8 @@ pub(super) fn unlinks_pending() -> bool {
 /// The jobs unlinked at a time by one step of the thread: a slice's budget (KW1), with a preemption point after it.
 const UNLINK_BUDGET: usize = SLICE_BUDGET;
 
-/// Take the dead jobs' slots out of their parents' child lists and give the slots back (KLIM1, OD407 (1): the collector's one consumer of the ledger's unlink
-/// stack), a slice at a time, with no lock held. Each slot takes its parent's `JOB` lock alone. Freeing a parent's record may push it on the stack for the next slice.
+/// Take the dead jobs' slots out of their parents' child lists and give the slots back (KLIM1, OD407 (1): one consumer of the ledger's unlink
+/// stack, beside the creating calls), a slice at a time, with no lock held. Each slot takes its parent's `JOB` lock alone. Freeing a parent's record may push it on the stack for the next slice.
 fn unlink_jobs() {
     let Some(jobs) = kmem::ledger_if_made() else {
         return;

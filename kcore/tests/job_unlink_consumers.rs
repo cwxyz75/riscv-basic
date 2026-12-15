@@ -1,8 +1,7 @@
 //! KLIM13 (owner decision 2026-12-15, option A): the consumers of the unlink stack (`Jobs::unlink_pending`: the collector, and a creating call that was
-//! refused) each detach the whole stack by one `swap`, keep a slot, push the rest back as one chain and unlink the slot; no flag, no busy bit, no lock. Run with
+//! refused) each pop one slot by a compare-and-swap of the head (with a pop count, so no ABA) and unlink it; no flag, no busy bit, no lock, no walk. Run with
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_unlink_consumers
-//! (`make os-models-ledger` runs it, and the negative control `fault-unlink-shared-consume`: the stack is read and moved on by a store, so two consumers meet
-//! one slot). Without the cfg this file is empty.
+//! (`make os-models-ledger` runs it, and the negative control `fault-unlink-shared-consume`: the pop moves the head on by a store, so two consumers meet one slot). Without the cfg this file is empty.
 //!
 //! The models: dead jobs' slots on the stack, two consumers (and in the second model a thread that frees more jobs meanwhile) racing. Every slot is
 //! unlinked exactly once: the consumers' counts and a final drain sum to the number of dead jobs (a slot met twice counts twice), nothing is left on the
@@ -92,6 +91,40 @@ fn with_a_producer() {
     let got = ta.join().unwrap() + tb.join().unwrap();
     tp.join().unwrap();
     check_exactly_once(&jobs, got, N);
+}
+
+/// Slots come back and are freed again while the consumers run (the ABA case of a pop: a slot popped, unlinked, given back, made another job and freed,
+/// so it is the head again with another link): a creator makes and frees jobs, taking the slots the consumers gave back.
+fn with_slot_reuse() {
+    let jobs = Jobs::with_capacity(64);
+    let ids = dead_jobs(&jobs, 3);
+    for &j in &ids {
+        jobs.release(j);
+    }
+    let a = jobs.clone();
+    let b = jobs.clone();
+    let c = jobs.clone();
+    let tp = thread::spawn(move || {
+        let mut made = 0;
+        for _ in 0..3 {
+            if let Ok(j) = c.create(JobId::ROOT, Limits::UNLIMITED) {
+                c.release(j);
+                made += 1;
+            }
+        }
+        made
+    });
+    let ta = thread::spawn(move || consume(&a));
+    let tb = thread::spawn(move || consume(&b));
+    let got = ta.join().unwrap() + tb.join().unwrap();
+    let made = tp.join().unwrap();
+    check_exactly_once(&jobs, got, 3 + made);
+}
+
+#[test]
+fn a_slot_given_back_and_freed_again_is_unlinked_once_more() {
+    shuttle::check_random(with_slot_reuse, 5000);
+    shuttle::check_pct(with_slot_reuse, 5000, 3);
 }
 
 #[test]
