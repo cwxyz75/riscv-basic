@@ -423,3 +423,9 @@ deletes the item's file from `work/` and appends its line here. The first rows a
 | 2026-12-14 | T330 | netcore and netd do work proportional to the connections on every wakeup | built in SIO5 (PR 1098) |
 | 2026-12-14 | T332 | netcore UDP and echo endpoints are found by a linear scan per datagram | built in SIO5 (PR 1098) |
 | 2026-12-14 | Q-NETPOLL | "netd has no 10 ms safety poll since SIO5; NET-SPEC and S9-SPEC still ask for one: amend them?" | Answered by the owner: amend both specs; OD386. |
+| 2026-12-14 | Q-FDSET | "S9-SPEC says 256 descriptors: amend it, and should FD_SETSIZE rise to 1024?" | Answered by the owner: FD_SETSIZE 1024, select accepts n up to the soft limit, S9-SPEC amended in its epic; OD393. |
+| 2026-12-14 | Q-PAGERPRIO | "A vmo_read or vmo_write that misses waits on fsd's pager, which inherits no priority: how is CONCURRENCY rule 3 met?" | Answered by the owner: a priority ceiling for fsd and blkd (option 2), CONCURRENCY rule 3 narrowed; OD395. |
+| 2026-12-14 | Q-LETGO | "A file's VMO or state page that fsd let go stays charged to fsd while a client holds a handle: bound it how?" | Answered by the owner: a zero-children signal, fsd keeps the VMO while a client holds it (option 1); OD396. |
+| 2026-12-14 | Q-UV5 | PIDs: local to a job, or global from the process server | Answered by the owner: global PIDs from the process server, scoped to the caller's job subtree; OD392. |
+| 2026-12-14 | Q-UV6 | /run and AF_UNIX: build with the registry now, or wait for a port | Answered by the owner: build AF_UNIX and /run now with the registry; OD398. |
+| 2026-12-14 | Q-LIBCWAIT | "The C library's waiting: the per-process lock on the sleep path, older waits that break the lock rules, and the limit on live fork children" | Answered by the owner: lock kept until SIG4, defects fixed in the libc phase, fork-children limit lifted before FZ1; OD399. |
