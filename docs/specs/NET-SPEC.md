@@ -839,3 +839,17 @@ SYSCALLS.md, `object_get_info`).
 
 The AC1 amendment above names "the 2026-11-25 amendment's item 7 (line ~790)". It covers **item 2 (line ~790)**, whose "`vmo_phys_addr` is a
 stub that returns NOT_SUPPORTED" reads "there is no `vmo_phys_addr`", and **item 7 (line ~815)**, as it says. Nothing else changes.
+
+## Amendment 2026-12-14: `netd` has no safety poll (SIO5; OD385, OD386, Q-NETPOLL) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-14: "You may amend the specs as per Q-NETPOLL"); an agent may not amend a spec without it.**
+
+`netd` is driven by readiness: it sleeps until its next timer or an event. `netdrv` keeps its safety poll. The text above reads so:
+
+1. **Section 5.5, "The safety poll"** (and the table in section 10, "Safety poll"): only `netdrv` re-polls its rings and the device at least every
+   10 ms. A doorbell **from `netd` to `netdrv`** that is lost or never sent still costs at most 10 ms. A doorbell **from `netdrv` to `netd`** that is
+   lost, or a bit a peer clears, is noticed at `netd`'s next event or timer, with no bound of its own: that wake rests on the announce, fence and
+   re-check of the protocol above. In step 4 the deadline of `netd`'s sleep is its next timer alone.
+2. **Section 8.1, step 6**: wait on the port with the deadline `core.next_deadline()`, and none if there is no timer.
+3. **Section 12, Q17**: the 10 ms bound is `netdrv`'s poll, and the check covers the direction it is built for, a `netd` that never signals.
+4. **Section 14**: the remark that no check asserts a latency bound tighter than the safety poll applies to what passes through `netdrv`'s poll.
