@@ -42,17 +42,22 @@ struct Slot {
     entry: Option<Entry>,
 }
 
-/// A clone of a handle table, made from the source alone (`HandleTable::clone_plan`) and installed into an empty table (`install_clone`).
-pub struct ClonePlan {
-    slots: ChunkVec<Slot>,
-    copied: usize,
-}
+/// How many slots of a clone's room one reserving step makes (`HandleTable::clone_reserve`): a section's work, with a preemption point after it (KW1).
+pub const CLONE_RESERVE: usize = 16384;
 
-impl ClonePlan {
-    /// How many handles the plan copies.
-    pub fn copied(&self) -> usize {
-        self.copied
-    }
+/// How many slots of a clone one section copies (`HandleTable::clone_slice`): a preemption point after it (KW1, OD407 (5)).
+pub const CLONE_SLICE: usize = 256;
+
+/// A clone of another table under way (`HandleTable::clone_begin`): the table's state until the last slot is copied. While it is set no handle can be
+/// inserted and `process_start` is refused, and a second clone is refused as a table that has held handles is.
+#[derive(Clone, Copy, Debug)]
+struct Cloning {
+    /// The slots the clone will have (the source's slot count when it began).
+    len: usize,
+    /// The slots there is room for so far (`clone_reserve`), then the whole `len` before the first slot is copied.
+    reserved: usize,
+    /// The slots copied so far: the table's slots are `0 .. next`.
+    next: usize,
 }
 
 /// One handle table's growth record (MM5, KSC4): the slots the table has grown (`events`), the count the last settle with its job saw (`settled`) and whether
@@ -121,6 +126,8 @@ pub struct HandleTable {
     clamped: bool,
     /// Where `drain_some` goes on (T206): the slots below it have been looked at.
     drain_next: usize,
+    /// A clone of another table under way (`clone_begin`, KLIM5).
+    cloning: Option<Cloning>,
     /// This table's growth record (KSC4); a process's table shares the one its address-space cell keeps (`with_growth`).
     growth: alloc::sync::Arc<Growth>,
     /// The cells readers look the table up in with no lock (OSP3, `kcore::hview`): every change to a slot is written to its cell too. `None`: a table
@@ -159,6 +166,7 @@ impl HandleTable {
             first_gen: 0,
             slot_cap: MAX_SLOTS,
             drain_next: 0,
+            cloning: None,
             dir: None,
         }
     }
@@ -293,9 +301,9 @@ impl HandleTable {
     /// (a slot that has been through every generation is retired for good, so a table can run out of
     /// slots while far below its limit; `insert` must then fail, and callers that checked `room`
     /// must not find it failing).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: live <= limit and slots_left is computed from the table sizes
     pub fn room(&self) -> usize {
-        (self.limit - self.live).min(self.slots_left())
+        // (a limit that dropped (a clamp) leaves `live` above it: no room)
+        self.limit.saturating_sub(self.live).min(self.slots_left())
     }
 
     /// Slots that can still be handed out (free ones and unused ones).
@@ -347,6 +355,9 @@ impl HandleTable {
         obj: ObjId,
         rights: Rights,
     ) -> Result<Handle, Status> {
+        if self.cloning.is_some() {
+            return Err(Status::BadState);
+        }
         if self.live >= self.limit {
             return Err(Status::Quota);
         }
@@ -557,156 +568,202 @@ impl HandleTable {
         self.insert(reg, entry.obj, rights)
     }
 
-    /// The first half of cloning this table into another (`process_clone_handles`, OD235 (5)): a plan that names the slots of the clone, built from this
-    /// table alone (nothing of it changes), so that a caller that cannot hold both tables at once reads the source, then installs into the target
-    /// (`install_clone`). Every handle that has DUPLICATE keeps its slot, its generation and its rights; every other slot is empty in the plan, and a slot
-    /// whose handle is not copied starts at the generation after it, so the value of a handle that was not copied can never become valid in the clone
-    /// by a later insert. A handle to `skip` is not copied either (the clone's own kill-on-close process handle: a copy in its own table would keep it alive after every outside handle is closed). Fallible allocation only (`NoMemory`); the plan's memory is the clone's slot vector, installed as it is.
-    pub fn clone_plan(&self, skip: Option<crate::object::ObjId>) -> Result<ClonePlan, Status> {
-        let mut slots: ChunkVec<Slot> = ChunkVec::new();
-        slots
-            .try_reserve(self.slots.len())
-            .map_err(|_| Status::NoMemory)?;
-        let mut copied = 0usize;
-        for s in self.slots.iter() {
-            // (a hidden entry is not a handle yet: it is not copied, and its value is spent in the clone as a handle left behind is)
-            let keep = s.entry.filter(|e| {
-                s.gen & HIDDEN == 0 && e.rights.contains(Rights::DUPLICATE) && Some(e.obj) != skip
-            });
-            copied = copied.saturating_add(usize::from(keep.is_some()));
-            slots.push(Slot {
-                // (a handle that stays behind: its value is spent in the clone, as if it had been closed there)
-                gen: if s.entry.is_some() && keep.is_none() {
-                    (s.gen & !HIDDEN).saturating_add(1).min(GENERATIONS)
-                } else {
-                    s.gen
-                },
-                entry: keep,
-            });
-        }
-        Ok(ClonePlan { slots, copied })
-    }
-
-    /// The history step of `install_clone`: this table's own history (a slot it has used goes on from its generation, and a handle of the plan may not
-    /// sit below it; a slot it has not made yet starts at `first_gen`; the slots it has beyond the plan's are empty in the clone), then the free list.
-    #[inline(never)]
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < plan.slots.len() where indexed, and i < len
-    fn merge_history(&self, plan: &mut ClonePlan, len: usize) -> Result<ChunkVec<u32>, Status> {
-        let extra = self.slots.len().saturating_sub(plan.slots.len());
-        plan.slots
-            .try_reserve(extra)
-            .map_err(|_| Status::NoMemory)?;
-        for i in 0..len {
-            let mine = self
-                .slots
-                .get(i)
-                .map_or(self.first_gen, |s| s.gen & !HIDDEN);
-            if i >= plan.slots.len() {
-                plan.slots.push(Slot {
-                    gen: mine,
-                    entry: None,
-                });
-                continue;
-            }
-            if plan.slots[i].entry.is_some() && plan.slots[i].gen < mine {
-                return Err(Status::BadState);
-            }
-            plan.slots[i].gen = plan.slots[i].gen.max(mine);
-        }
-        let mut free: ChunkVec<u32> = ChunkVec::new();
-        free.try_reserve(len).map_err(|_| Status::NoMemory)?;
-        for (i, s) in plan.slots.iter().enumerate() {
-            if s.entry.is_none() && s.gen < GENERATIONS {
-                free.push(i as u32);
-            }
-        }
-        Ok(free)
-    }
-
-    /// The references of `install_clone`: every handle of the plan takes one, and on a failure the ones taken are given back.
-    #[inline(never)]
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `taken` counts the plan's handles, at most the slots, far below usize::MAX
-    fn take_references<T: Object>(
-        reg: &mut crate::object::ObjsCx<'_, T>,
-        plan: &ClonePlan,
-    ) -> Result<usize, Status> {
-        // (nothing here can fail: a live handle owns a reference, so the object is there to be retained)
-        let mut taken = 0usize;
-        for s in plan.slots.iter() {
-            if let Some(e) = s.entry {
-                if !reg.retain(e.obj) {
-                    debug_assert!(false, "a live handle's object was gone");
-                    // (give back the references taken so far; the charge stays on the table and is credited with it)
-                    for t in plan.slots.iter().filter_map(|t| t.entry).take(taken) {
-                        reg.release(t.obj);
-                    }
-                    return Err(Status::BadHandle);
-                }
-                reg.shade(e.obj);
-                taken += 1;
-            }
-        }
-        Ok(taken)
-    }
-
-    /// The second half: make this table, which must be empty, the clone `plan` describes. All or nothing: on `Err` nothing of the table changed and no
-    /// reference was taken (the one failure after the charge, a handle whose object is gone, cannot happen and leaves the charge on the table, credited with it at teardown). `BadState`: the table holds a handle, or one of its slots has been through more generations than the
-    /// plan's handle in it (the value would be one an earlier handle of this table had: H2). `Quota`: more handles than the table may hold, or more
-    /// slots than it may have, or `charge` refused. `NoMemory`: the free list. `charge(n)` asks for the `n` bytes of kernel memory the new slot and free
-    /// vectors need beyond what this table is already charged for (the caller's job ledger, kernel bytes), and is called once, after everything else that
-    /// can fail, before the references are taken. Returns the number of handles copied. Each copied handle takes a new reference of its object from `reg`.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts are at most MAX_SLOTS
-    pub fn install_clone<T: Object>(
-        &mut self,
-        reg: &mut crate::object::ObjsCx<'_, T>,
-        mut plan: ClonePlan,
-        charge: impl FnOnce(u64) -> Result<(), Status>,
-    ) -> Result<usize, Status> {
-        if self.live != 0 {
+    /// The first step of cloning another table into this one (`process_clone_handles`, OD235 (5), OD407 (5), KLIM5): this table, which must never have held a
+    /// handle (BAD_STATE: it has slots, or a clone is under way; so no value of this table is ever reused, H2), becomes the clone of a table of `n` slots (the
+    /// source's slot count now: a slot the source makes later is not copied, as if it had been opened after the fork). It changes nothing else and allocates
+    /// nothing; the steps that follow are [`clone_reserve`](Self::clone_reserve) until it says the room is made and then [`clone_slice`](Self::clone_slice)
+    /// until it says the copy is whole. `source_limit` is the most handles the source may hold. `Quota`: the table may not have `n` slots, or holds fewer
+    /// handles than the source may. With no slots to copy (`n` is 0) there is nothing to do and the table stays as it is.
+    pub fn clone_begin(&mut self, n: usize, source_limit: usize) -> Result<(), Status> {
+        if self.live != 0 || !self.slots.is_empty() || self.cloning.is_some() {
             return Err(Status::BadState);
         }
-        if plan.copied == 0 {
-            return Ok(0);
+        if n == 0 {
+            return Ok(());
         }
-        if plan.copied > self.limit {
+        if n > self.slot_cap || self.limit < n.min(source_limit) {
             return Err(Status::Quota);
         }
-        let len = plan.slots.len().max(self.slots.len());
-        if len > self.slot_cap {
-            return Err(Status::Quota);
-        }
-        let free = self.merge_history(&mut plan, len)?;
-        // (the readers' cells cover the clone's slots, before anything is charged or taken: OSP3)
-        if let Some(dir) = &self.dir {
-            dir.extend(len)?;
-        }
-        let bytes = plan
-            .slots
-            .heap_bytes()
-            .saturating_add(free.heap_bytes())
-            .saturating_add(self.dir.as_ref().map_or(0, |d| d.bytes()));
-        let more = bytes.saturating_sub(self.charged);
-        charge(more)?;
-        self.charged = self.charged.saturating_add(more);
-        let taken = Self::take_references(reg, &plan)?;
-        self.slots = plan.slots;
-        self.free = free;
-        self.live = taken;
-        self.drain_next = 0;
-        // (the readers' copy of every slot of the clone: the cells were all free)
-        self.publish_all();
-        Ok(taken)
+        self.cloning = Some(Cloning {
+            len: n,
+            reserved: 0,
+            next: 0,
+        });
+        Ok(())
     }
 
-    /// The readers' copy of every slot (the cells were all free): a frame of its own (KT13).
+    /// Is a clone of another table under way in this one (`clone_begin` has run and `clone_slice` has not said the copy is whole)? Nothing can be inserted
+    /// and the process cannot start until it is over.
+    pub fn is_cloning(&self) -> bool {
+        self.cloning.is_some()
+    }
+
+    /// The most handles the table may hold (what it was made with: the clamp that follows a refused charge is not counted).
+    pub fn handle_limit(&self) -> usize {
+        self.full_limit
+    }
+
+    /// The second step of a clone: make room, [`CLONE_RESERVE`] slots at most a call, for the slots the clone will have (their vector, the free list and the readers'
+    /// cells, OSP3), so that [`clone_slice`](Self::clone_slice) allocates nothing and can fail for nothing. **Every step pays for what it made**: it asks
+    /// `charge(n)` for the bytes the table holds beyond what it is charged for, as kernel bytes of the table's job, so a clone abandoned part way (its
+    /// process ended, the caller was killed) holds nothing the ledger does not know, and a table's teardown credits what it was charged. `Ok(true)`: the room
+    /// is made and paid for; `Ok(false)`: call again. On an error (`NoMemory`; or `charge`'s) the step's room is given back (by blocks, at most the step's), the
+    /// clone is over, and the table keeps the room the earlier steps made and paid for (it is empty and may be cloned into again, or used as any table whose
+    /// capacity is paid for); the readers' cells of the failed step stay (that memory never shrinks): they are pending growth, at most the step's, which the
+    /// table's own next settle charges (KSC4). The work of a step is bounded by [`CLONE_RESERVE`] slots (a table's bytes are a sum over its middle
+    /// directories, not its leaves), whatever the size of the clone.
+    pub fn clone_reserve(
+        &mut self,
+        mut charge: impl FnMut(u64) -> Result<(), Status>,
+    ) -> Result<bool, Status> {
+        let Some(c) = self.cloning else {
+            return Err(Status::BadState);
+        };
+        if c.reserved >= c.len {
+            return Ok(true);
+        }
+        let upto = c.len.min(c.reserved.saturating_add(CLONE_RESERVE));
+        // (the vectors are empty until the first slice: a reserve of `upto` slots in all)
+        let made = self
+            .slots
+            .try_reserve(upto)
+            .and_then(|()| self.free.try_reserve(upto))
+            .map_err(|_| Status::NoMemory)
+            .and_then(|()| match &self.dir {
+                Some(dir) => dir.extend(upto),
+                None => Ok(()),
+            });
+        let paid = made.and_then(|()| {
+            let more = self.slot_bytes().saturating_sub(self.charged);
+            if more > 0 {
+                charge(more)?;
+                self.charged = self.charged.saturating_add(more);
+            }
+            Ok(())
+        });
+        if let Err(e) = paid {
+            self.clone_abort(c.reserved);
+            return Err(e);
+        }
+        self.cloning = Some(Cloning {
+            reserved: upto,
+            ..c
+        });
+        Ok(upto >= c.len)
+    }
+
+    /// Give up a clone whose room is being made (nothing is copied yet): the table is empty and may be cloned into again; the room made so far, which is paid for,
+    /// stays. `BadState` once the copy has begun (the table then holds handles of the source's, and stays as it is until its teardown) or when no clone is under way.
+    pub fn clone_cancel(&mut self) -> Result<(), Status> {
+        match self.cloning {
+            Some(c) if c.next == 0 => {
+                self.cloning = None;
+                Ok(())
+            }
+            _ => Err(Status::BadState),
+        }
+    }
+
+    /// A clone given up during its reserve (nothing was copied, no reference taken): the step's room goes back, down to `keep` slots, which the earlier steps made and paid
+    /// for stay.
+    fn clone_abort(&mut self, keep: usize) {
+        self.cloning = None;
+        self.slots.trim(keep);
+        self.free.trim(keep);
+        // (cells made by the step stay, and are bytes the table holds that its job has not been charged for: growth to settle, KSC4)
+        if self.slot_bytes() > self.charged {
+            self.growth
+                .events
+                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// The third step, repeated: copy the next [`CLONE_SLICE`] slots of `src` (the source, whose lock the caller holds as this table's) into this table's, which
+    /// has the room for them (`clone_reserve` said so). **Nothing here can fail**: the room is made, a handle that is kept has an object that is there
+    /// (the source's handle owns a reference, and the lock keeps it), and the history rule below needs no refusal. Every handle of `src` that has DUPLICATE keeps
+    /// its slot, its generation and its rights (and takes a new reference of its object, shaded as any handle is made, SW1); every other slot is empty in the
+    /// clone, and a slot whose handle is not copied starts at the generation after it, so the value of a handle that was not copied can never become valid in the
+    /// clone by a later insert (H2). A handle to `skip` is not copied either (the clone's own kill-on-close process handle: a copy in its own table would keep it
+    /// alive after every outside handle is closed), nor is a hidden entry (it is not a handle yet; its value is spent in the clone as a handle left behind is).
+    /// `Ok(true)` when the last slot was copied (the clone is whole and the table is an ordinary one), `Ok(false)` when more remain.
+    ///
+    /// The clone is **not a snapshot**: each slice is the source as it was when the slice was taken, so a handle closed in the source after its slot was
+    /// copied stays here and one opened in a slot not reached yet is copied. No authority is made: every handle copied was held with DUPLICATE at some instant of
+    /// the call. The work of a call is bounded by [`CLONE_SLICE`] slots.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts are at most MAX_SLOTS; next <= len
+    pub fn clone_slice<T: Object>(
+        &mut self,
+        src: &HandleTable,
+        reg: &mut crate::object::ObjsCx<'_, T>,
+        skip: Option<crate::object::ObjId>,
+    ) -> Result<bool, Status> {
+        let Some(mut c) = self.cloning else {
+            return Err(Status::BadState);
+        };
+        if c.reserved < c.len {
+            return Err(Status::BadState);
+        }
+        let end = c.len.min(c.next + CLONE_SLICE);
+        for i in c.next..end {
+            let from = src
+                .slots
+                .get(i)
+                .map_or((self.first_gen, None), |s| (s.gen, s.entry));
+            self.clone_slot(i, from, reg, skip);
+        }
+        c.next = end;
+        if end >= c.len {
+            self.cloning = None;
+            self.drain_next = 0;
+            return Ok(true);
+        }
+        self.cloning = Some(c);
+        Ok(false)
+    }
+
+    /// One slot of `clone_slice` (a frame of its own: KT13): slot `i` of the clone, from the source's slot's generation word and entry.
     #[inline(never)]
-    fn publish_all(&self) {
-        if self.dir.is_some() {
-            for (i, s) in self.slots.iter().enumerate() {
-                match s.entry {
-                    Some(e) => self.publish_set(i, s.gen, e),
-                    None => self.publish_clear(i, s.gen),
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: live is at most the slots pushed, at most MAX_SLOTS
+    fn clone_slot<T: Object>(
+        &mut self,
+        i: usize,
+        (sgen, entry): (u64, Option<Entry>),
+        reg: &mut crate::object::ObjsCx<'_, T>,
+        skip: Option<crate::object::ObjId>,
+    ) {
+        let gen = sgen & !HIDDEN;
+        // (a slot of a first generation above the source's cannot hold a handle here: its value would be one this table could already have issued)
+        let keep = entry.filter(|e| {
+            sgen & HIDDEN == 0
+                && e.rights.contains(Rights::DUPLICATE)
+                && Some(e.obj) != skip
+                && gen >= self.first_gen
+        });
+        // (a live handle owns a reference, so the object is there to be retained; a handle that could not be would be one left behind)
+        let keep = keep.filter(|e| {
+            let held = reg.retain(e.obj);
+            debug_assert!(held, "a live handle's object was gone");
+            held
+        });
+        let gen = if entry.is_some() && keep.is_none() {
+            // (a handle that stays behind: its value is spent in the clone, as if it had been closed there)
+            gen.saturating_add(1).min(GENERATIONS)
+        } else {
+            gen
+        }
+        .max(self.first_gen);
+        self.slots.push(Slot { gen, entry: keep });
+        match keep {
+            Some(e) => {
+                reg.shade(e.obj);
+                self.live += 1;
+                self.publish_set(i, gen, e);
+            }
+            None => {
+                if gen < GENERATIONS {
+                    self.free.push(i as u32);
                 }
+                self.publish_clear(i, gen);
             }
         }
     }
@@ -1010,10 +1067,11 @@ mod tests {
         assert_ne!(next, gone, "the value is spent");
         // (a clone does not copy a hidden handle, and its value is spent there; a drain gives its reference back)
         let held = t.insert_hidden(&mut reg, obj, Rights::EVENT).unwrap();
-        let plan = t.clone_plan(None).unwrap();
-        assert_eq!(plan.copied(), 3);
         let mut dst = HandleTable::new(64);
-        dst.install_clone(&mut reg, plan, |_| Ok(())).unwrap();
+        dst.clone_begin(t.slot_count(), 64).unwrap();
+        while !dst.clone_reserve(|_| Ok(())).unwrap() {}
+        while !dst.clone_slice(&t, &mut reg, None).unwrap() {}
+        assert_eq!(dst.len(), 3, "the three live handles, not the hidden one");
         assert_eq!(dst.get(held), Err(Status::BadHandle));
         dst.drain(&mut reg);
         t.drain(&mut reg);

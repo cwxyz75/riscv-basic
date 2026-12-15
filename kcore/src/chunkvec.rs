@@ -778,8 +778,10 @@ impl<T> ChunkVec<T> {
                 .saturating_add(block(&r.dir));
             for mid in &r.dir {
                 b = b.saturating_add(block(mid));
-                for leaf in mid {
-                    b = b.saturating_add(block(leaf));
+                // (every leaf is made with the same room, `add_leaf`: a middle directory costs its own size, not a look at each leaf; a
+                // total is O(middle directories), which the step of a clone pays for each time)
+                if let Some(first) = mid.first() {
+                    b = b.saturating_add(block(first).saturating_mul(mid.len() as u64));
                 }
             }
         }

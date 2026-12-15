@@ -351,6 +351,34 @@ fn a_process_whose_table_holds_handles_is_not_started() {
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
 }
 
+/// KLIM5: a table a clone is filling is not started, with a bootstrap channel or without one (a table with no slot yet included: the room is being made), and
+/// nothing changes. (The clone is begun by hand on the target's table: this harness has `process_start` and no clone steps.)
+#[test]
+fn start_during_a_clone_is_bad_state() {
+    let mut w = world();
+    let bh = w.channel();
+    // a clone of a source of 600 slots begins in the target (no slot yet, then some): as `process_clone_handles` marks it
+    let t = w.us.shared.procs.get(&2).unwrap();
+    t.handles.held_mut().clone_begin(600, 64).unwrap();
+    assert!(t.handles.held_ref().is_cloning());
+    assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
+    assert_eq!(
+        w.start_with(w.ph, CODE, SP, 0, 0, NB),
+        Err(Status::BadState),
+        "NO_BOOTSTRAP does not start a half-made table either"
+    );
+    assert_eq!(w.us.procs[&2].state(), ProcState::Created);
+    assert_eq!(w.threads(JobId::ROOT), 0);
+    assert!(
+        w.us.procs[&1]
+            .handles
+            .held_ref()
+            .get(abi::Handle(bh))
+            .is_ok(),
+        "the caller keeps the channel end"
+    );
+}
+
 const NB: u64 = abi::start_features::NO_BOOTSTRAP;
 
 /// OD238: with NO_BOOTSTRAP a process whose table has held a handle is started (BAD_STATE without it, above): its handles are what they were, no channel is

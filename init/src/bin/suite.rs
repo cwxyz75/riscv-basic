@@ -14413,6 +14413,125 @@ fn process_kill_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
+/// KLIM5: a table of `n` handles made of a few objects (on the default boot the objects backstop is 65,536, so 100,000 distinct objects cannot exist): the
+/// originals (a VMO, an event, a channel's two ends), then `n` duplicates of them in turn. Returns `(originals, duplicates)`.
+fn handles_of_a_few_objects(n: usize) -> Result<([u64; 4], Vec<u64>), Detail> {
+    let v = vmo(1)?;
+    let e = event()?;
+    let (a, b) = channel()?;
+    let of = [v, e, a, b];
+    let mut dups = Vec::new();
+    dups.try_reserve_exact(n)
+        .map_err(|_| detail("room for the handles"))?;
+    for i in 0..n {
+        dups.push(
+            ok(
+                sys::handle_duplicate(of[i % 3], Rights::SAME.0),
+                "duplicate",
+            )?
+            .a1 as u64,
+        );
+    }
+    Ok((of, dups))
+}
+
+/// `process_clone_handles` of a table of 100,000 handles (OD407 (5), KLIM5) is copied in slices of 256 slots with a preemption point between two, and the
+/// room before them in steps of 16,384 slots with one between two: at least `100000 / 256 - 1` windows are taken (`debug_stat` 300), read right after the call.
+fn process_clone_handles_takes_windows_in_slices() -> Outcome {
+    const HANDLES: usize = 100_000;
+    let (of, dups) = handles_of_a_few_objects(HANDLES)?;
+    let p = proc_create()?;
+    let src = me()?;
+    let r = sys::process_clone_handles(src, p);
+    let got = windows_of_last_call(); // (the call before it: read before any other call)
+    ensure_eq!(st(r), Some(S::Ok), "copy the table into the new process");
+    at_least_between_slices("process_clone_handles", got, HANDLES as u64, 256)?;
+    // the target's table, torn down in slices as it ends (T206), gives every reference back
+    let r = sys::process_kill(p, 1);
+    ensure_eq!(st(r), Some(S::Ok), "kill the unstarted process");
+    wait_ended(p, 6000)?;
+    for d in dups {
+        sys::handle_close(d);
+    }
+    for h in of {
+        sys::handle_close(h);
+    }
+    sys::handle_close(src);
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// OD407 (5), KLIM5 (a table of more than 65,536 slots was TOO_BIG): a program holding 100,000 handles (duplicates of a few objects) is cloned as a `fork`
+/// clones it, and the clone, started with `NO_BOOTSTRAP`, finds its parent's handles at the same values: the last of them, in a slot far past the old limit,
+/// is the one it signals the parent's event through (`crash` mode 147).
+fn a_fork_with_100000_handles_works() -> Outcome {
+    const HANDLES: usize = 100_000;
+    ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
+    let image = IMAGE.load(Ordering::Relaxed);
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let t = proc_create()?;
+    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
+        .map_err(|_| detail("map the image into the clone"))?;
+    let (of, dups) = handles_of_a_few_objects(HANDLES)?;
+    // (the event's duplicates are the ones at index 1, 4, 7, ...: the last of them)
+    let last_of_event = *dups
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(i, _)| i % 3 == 1)
+        .map(|(_, h)| h)
+        .ok_or_else(|| detail("an event duplicate"))?;
+    ensure!(
+        last_of_event & 0xff_ffff > 65_536,
+        "the handle the clone is to use is in a slot above the old limit"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(me()?, t)),
+        Some(S::Ok),
+        "clone our handles"
+    );
+    let v = ok(sys::vmo_create(1), "a page")?.a1 as u64;
+    ok(
+        sys::vmo_write(v, 0, last_of_event.to_le_bytes().as_ptr(), 8),
+        "write the handle value",
+    )?;
+    ok(
+        sys::process_map(t, v, rt::abi::user::STACK_ARENA_END, 0, 4096, PF_R),
+        "map it into the clone",
+    )?;
+    ensure_eq!(
+        st(sys::process_start_features(
+            t,
+            entry,
+            stack_top,
+            0,
+            147,
+            rt::abi::start_features::NO_BOOTSTRAP
+        )),
+        Some(S::Ok),
+        "start it with NO_BOOTSTRAP"
+    );
+    let r = wait_signal(of[1], 1 << 24, 6000, "the clone signalled our event")?;
+    ensure!(r.a1 as u32 & (1 << 24) != 0, "the user bit is up");
+    wait_ended(t, 6000)?;
+    ensure_eq!(
+        sys::process_exit_code(t).a1 as i64,
+        0,
+        "the clone ended with code 0: its handle value, in a slot past 65,536, named the event"
+    );
+    for d in dups {
+        sys::handle_close(d);
+    }
+    for h in of {
+        sys::handle_close(h);
+    }
+    sys::handle_close(v);
+    sys::handle_close(t);
+    Ok(())
+}
+
 /// `process_resume` of a process of 64 threads wakes them 16 at a time, a preemption point between two batches (KW1, AC7); a kill of a running process
 /// wakes them the same way.
 fn process_resume_takes_windows_in_slices() -> Outcome {
@@ -55802,6 +55921,10 @@ pub fn app_main() -> i32 {
             process_kill_takes_windows_in_slices,
         ),
         (
+            "process_clone_handles_takes_windows_in_slices",
+            process_clone_handles_takes_windows_in_slices,
+        ),
+        (
             "process_resume_takes_windows_in_slices",
             process_resume_takes_windows_in_slices,
         ),
@@ -56098,6 +56221,10 @@ pub fn app_main() -> i32 {
         (
             "cloned_handles_keep_their_values",
             cloned_handles_keep_their_values,
+        ),
+        (
+            "a_fork_with_100000_handles_works",
+            a_fork_with_100000_handles_works,
         ),
         (
             "a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values",

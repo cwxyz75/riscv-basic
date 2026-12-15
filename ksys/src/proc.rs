@@ -3097,56 +3097,145 @@ fn process_clone_region<M: PhysMem, X: Machine>(
     Ok((None, None))
 }
 
-/// `proc_call`'s `nr::PROCESS_CLONE_HANDLES` (OD235 (5), a frame of its own: KT13): `process_clone_handles(source, target)` copies every handle of
-/// the source that has DUPLICATE into the same slot, with the same generation and rights, of the target's empty table, so that a handle value means the
-/// same object in the target as in the source (as NT's inherited handles do). CLONE_FROM on the source and START on the target (resolved in the caller's table), both running,
-/// both in the same job (ACCESS_DENIED otherwise: the copies are charged to the target's job, and a stranger's authority is not moved into it) and the
-/// target's table empty (BAD_STATE otherwise). The bytes of the target's table are charged to its job as any handle growth is (kernel bytes: QUOTA, or
-/// NO_MEMORY); each copy takes a new reference of its object. All or nothing: on an error the target's table is as it was. Needs both tables (the
-/// two tables and the registry) and the job ledger, like `handle_duplicate` and a transfer; no address space.
+/// A `process_clone_handles` under way (OD235 (5), OD407 (5), KLIM5): what [`clone_handles_begin`] decided and [`clone_handles_step`] goes on from. The kernel
+/// drives the steps, each in a section of its own (`CloneRun::step_tables` says which tables it holds), with a preemption point between two; it keeps nothing else between them.
+#[derive(Debug)]
+pub struct CloneRun {
+    spid: u64,
+    tpid: u64,
+    job: JobId,
+    /// Whether the room is made and paid for, and the copy is what is left.
+    copying: bool,
+}
+
+impl CloneRun {
+    /// The source's and the target's process ids.
+    pub fn processes(&self) -> (u64, u64) {
+        (self.spid, self.tpid)
+    }
+}
+
+/// `proc_call`'s `nr::PROCESS_CLONE_HANDLES` on the host (the kernel takes the steps below itself, a section each): the whole call in one hold of both tables.
 #[inline(never)]
 fn process_clone_handles<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut PCtx<'_, M, X>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
+    let Some(mut run) = clone_handles_begin(a, c)? else {
+        return Ok((None, None));
+    };
+    while !clone_handles_step(&mut run, c)? {}
+    Ok((None, None))
+}
+
+/// `process_clone_handles(source, target)` (OD235 (5), T315, a frame of its own: KT13) copies every handle of the source that has DUPLICATE into the same slot,
+/// with the same generation and rights, of the target's table (which has never held a handle), so that a handle value means the same object in the target as in
+/// the source (as NT's inherited handles do). CLONE_FROM on the source and START on the target (resolved in the caller's table), both running, both in the same
+/// job (ACCESS_DENIED otherwise: the copies are charged to the target's job, and a stranger's authority is not moved into it) and the target's table never
+/// having held a handle (BAD_STATE otherwise). It works in steps (KW1, AC7), a section holding the two tables each and a preemption point between two:
+///
+/// 1. **This one** (the first section): the checks, then the target's table is marked as being cloned into (no handle can be inserted, `process_start` is
+///    refused, a second clone is refused) for `n` slots, `n` being the source's slot count now (a slot it makes later is not copied). Nothing is allocated.
+/// 2. [`clone_handles_step`] makes the room for the `n` slots (their vector, the free list and the readers' cells), [`CLONE_RESERVE`](kcore::handle::CLONE_RESERVE)
+///    slots a step, each step holding the target's table alone and charging what it made to the target's job as kernel bytes (QUOTA or NO_MEMORY, and then the
+///    step's room is given back and the target is empty and unmarked, with the room the earlier steps paid for).
+/// 3. Then it copies [`CLONE_SLICE`](kcore::handle::CLONE_SLICE) slots a step, each handle taking a new reference of its object. Nothing in the copy can fail.
+///
+/// The copy is not one snapshot of the source: each slice is the source as it was in its own section. No authority is made by that (every handle copied was held
+/// with DUPLICATE at some instant of the call). Returns the run to step, or `None` when there is nothing to copy (the source has no slot).
+#[inline(never)]
+pub fn clone_handles_begin<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<Option<CloneRun>, Status> {
     let PCtx {
-        objs,
-        procs,
-        mem,
-        me,
-        ..
+        objs, procs, me, ..
     } = c;
     let (spid, tpid, job) = clone_handles_check(a, objs, procs, *me)?;
-    // (the plan is made from the source alone, then installed into the target: the two tables are not borrowed together)
-    // (not the target's own process object: its creator's handle is the kill-on-close one, and a copy in its own table would keep it alive)
-    let plan = clone_plan_of(procs, spid, tpid)?;
+    let source = procs.get(&spid).ok_or(Status::BadState)?;
     let target = procs.get(&tpid).ok_or(Status::BadState)?;
-    let jobs = mem.ledger();
+    let n = source.handles.held_ref().slot_count();
+    let limit = source.handles.held_ref().handle_limit();
+    // (one process is both: its table has no slot, and so has nothing to copy: the call is not made on one table twice)
+    if spid == tpid {
+        return Ok(None);
+    }
+    target.handles.held_mut().clone_begin(n, limit)?;
+    Ok(target.handles.held_ref().is_cloning().then_some(CloneRun {
+        spid,
+        tpid,
+        job,
+        copying: false,
+    }))
+}
+
+impl CloneRun {
+    /// The tables a step holds: the target's while the room is made (only it is written), both while the handles are copied (the source's is read).
+    pub fn step_tables(&self) -> crate::handles::TableNeed {
+        if self.copying {
+            crate::handles::TableNeed::Pair(self.spid, self.tpid)
+        } else {
+            crate::handles::TableNeed::One(self.tpid)
+        }
+    }
+}
+
+/// One step of a `process_clone_handles` (see [`clone_handles_begin`]), under the locks `CloneRun::step_tables` says: a step of the room (each step pays for what
+/// it made), or a slice of the copy. `Ok(true)` when the call is done. BAD_STATE when the source or the target has ended meanwhile (while the room is made, a
+/// target that lives is given back as it was, with the room made so far, and can be cloned into again; once the copy has begun it is left as it is, for its teardown,
+/// and can never be started); QUOTA or NO_MEMORY from a step of the room (the step's room is given back, and the target is as above). The copy cannot fail.
+#[inline(never)]
+pub fn clone_handles_step<M: PhysMem, X: Machine>(
+    run: &mut CloneRun,
+    c: &mut PCtx<'_, M, X>,
+) -> Result<bool, Status> {
+    let PCtx {
+        objs, procs, mem, ..
+    } = c;
+    let target = procs.get(&run.tpid).ok_or(Status::BadState)?;
+    // (a source whose record is gone is an ended one: the target is given back below, as for one that is ending)
+    let source = procs.get(&run.spid);
+    // (a process that has ended is being torn down, which empties its table a slice at a time: no handle may be added to it, nor a dying table read as a source)
+    if source.is_none_or(|s| s.exit_code().is_some() || s.killed().is_some())
+        || target.exit_code().is_some()
+        || target.killed().is_some()
+    {
+        if !run.copying && target.exit_code().is_none() && target.killed().is_none() {
+            let _ = target.handles.held_mut().clone_cancel();
+        }
+        return Err(Status::BadState);
+    }
+    if !run.copying {
+        let jobs = mem.ledger();
+        let job = run.job;
+        let ready = target.handles.held_mut().clone_reserve(|n| {
+            jobs.at(|j| j.charge(job, kcore::job::Resource::KernelBytes, n))
+                .map_err(crate::job_status)
+        })?;
+        run.copying = ready;
+        return Ok(false);
+    }
+    // (not the target's own process object: its creator's handle is the kill-on-close one, and a copy in its own table would keep it alive)
+    let own = target.obj();
+    let source = source.ok_or(Status::BadState)?; // (cannot be none here: checked above)
     target
         .handles
         .held_mut()
-        .install_clone(objs, plan, |n| {
-            jobs.at(|j| j.charge(job, kcore::job::Resource::KernelBytes, n))
-                .map_err(crate::job_status)
-        })
-        .map(|_| (None, None))
+        .clone_slice(source.handles.held_ref(), objs, own)
 }
 
-/// The plan of `process_clone_handles`: the source's table read for the handles to copy, leaving out the target's own process object (a frame of its
-/// own: KT13).
+/// A `process_clone_handles` given up between two steps (its caller was killed), under the target's table only (`TableNeed::One`): while the room is made the target
+/// is given back as it was; once the copy has begun it stays as it is. Never fails.
 #[inline(never)]
-fn clone_plan_of(
-    procs: &ProcTable,
-    spid: u64,
-    tpid: u64,
-) -> Result<kcore::handle::ClonePlan, Status> {
-    let own = procs.get(&tpid).and_then(|t| t.obj());
-    procs
-        .get(&spid)
-        .ok_or(Status::BadState)?
-        .handles
-        .held_ref()
-        .clone_plan(own)
+pub fn clone_handles_cancel<M: PhysMem, X: Machine>(run: &CloneRun, c: &mut PCtx<'_, M, X>) {
+    if run.copying {
+        return;
+    }
+    if let Some(target) = c.procs.get(&run.tpid) {
+        if target.exit_code().is_none() && target.killed().is_none() {
+            let _ = target.handles.held_mut().clone_cancel();
+        }
+    }
 }
 
 /// The process id a handle of `me` names, with `need` (a frame of its own: KT13).
@@ -3188,13 +3277,9 @@ fn clone_handles_check(
         return Err(Status::BadState);
     }
     let job = target.job;
-    // (never held a handle: a table that was used and emptied is refused as well, as `start_ready` refuses it)
-    if target.handles.held_ref().slot_count() != 0 {
+    // (never held a handle: a table that was used and emptied is refused as well, as `start_ready` refuses it; and one a clone is filling)
+    if target.handles.held_ref().slot_count() != 0 || target.handles.held_ref().is_cloning() {
         return Err(Status::BadState);
-    }
-    // (KW1, AC7: the copy walks every slot of the source, and of the plan, in one section: a table of more slots is TOO_BIG, before any effect)
-    if source.handles.held_ref().slot_count() > abi::limits::CLONE_HANDLE_SLOTS {
-        return Err(Status::TooBig);
     }
     Ok((spid, tpid, job))
 }
