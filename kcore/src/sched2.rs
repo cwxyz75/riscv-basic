@@ -1681,7 +1681,8 @@ impl<N: Class> HartRq<N> {
 
     /// Say a CPU alarm is (still) reached: this hart's next event is now (the timer table had more due than one interrupt takes).
     pub fn raise_cpu_hit(&mut self) {
-        self.cpu_hit = crate::cpuclock::CpuHits::all();
+        // (merged: the subjects the hit already names stay named, for a walk finds them only after the cursor reaches them)
+        self.cpu_hit.merge(crate::cpuclock::CpuHits::all());
     }
 
     /// Give thread `tid` its CPU alarm (the CPU time at which a timer on its clock waits; `NEVER`: none).

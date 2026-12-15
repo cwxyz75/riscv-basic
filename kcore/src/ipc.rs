@@ -5582,8 +5582,8 @@ fn timer_set_cpu_arm(
 }
 
 /// `timer_set` (OF1, OF2): the record's fields were read by the caller (`timer_set_check` first). INVALID_ARGS for a clock the kernel does not have, or a `subject`
-/// on the monotonic clock; on a CPU clock the subject handle is resolved (`cpu_subject_of`) and the deadline is absolute CPU time of the subject; QUOTA at
-/// [`crate::timer::MAX_CPU_TIMERS`]. Nothing changes on an error. The signal changing is touched, so waiters and ports see it in the same commit. On the
+/// on the monotonic clock; on a CPU clock the subject handle is resolved (`cpu_subject_of`) and the deadline is absolute CPU time of the subject; NO_MEMORY if the room for the
+/// timer's places in the CPU list cannot be made (there is no count to be QUOTA at: the timer paid for them when it was made, KLIM2). Nothing changes on an error. The signal changing is touched, so waiters and ports see it in the same commit. On the
 /// monotonic clock: one take of the timer's `OBJ`, and under it its old hart's `TIMERQ`, then (if it moves) the calling hart's.
 pub fn timer_set_in(
     reg: &mut Kobjs,
@@ -5697,7 +5697,7 @@ fn timer_set_cpu_body(
     .ok_or(Status::BadHandle)
 }
 
-/// `timer_set` of timer `obj` on a CPU clock whose subject is resolved: the plan (the bound, the subject's clock read) before the timer changes, the change
+/// `timer_set` of timer `obj` on a CPU clock whose subject is resolved: the plan (the room made, the subject's clock read) before the timer changes, the change
 /// under its `OBJ`, and the CPU list after it. Whether the signal changed.
 fn timer_set_cpu(
     reg: &mut Kobjs,
@@ -5705,9 +5705,7 @@ fn timer_set_cpu(
     spec: crate::timer::Spec,
     sub: crate::timer::CpuSubject,
 ) -> Result<bool, Status> {
-    // (whether the timer holds a place in the CPU list already: read before the plan, which takes one if it does not)
-    let listed = with_timer(reg, obj, |t| t.timer.cpu_wait().is_some()).unwrap_or(false);
-    let plan = reg.timers.cpu_plan(obj, spec, sub, listed)?;
+    let plan = reg.timers.cpu_plan(obj, spec, sub)?;
     let changed = timer_set_cpu_body(reg, obj, spec, plan).inspect_err(|_| {
         // (no timer to change: the place the plan took goes back)
         reg.timers.cpu_release(&plan);
@@ -5904,20 +5902,47 @@ pub fn timers_raise_in(
 
 /// A hart's charge found a CPU clock at its alarm (OF2): the timers on CPU clocks whose deadline has been reached fire (their signal goes up), at most one batch;
 /// every one is touched, as `timers_expire`'s are. Two steps: the CPU list's buckets (one at a time, no registry lock) name what is due, then each timer's `OBJ` raises
-/// it and the list follows it. Returns how many were due: a full batch means more may be (the caller raises the hart's hit again).
+/// it and the list follows it. Returns how many were due: a full batch, or a walk of the subjects not finished, means more may be (the caller raises the hart's hit
+/// again: [`cpu_timers_expire_again`]). This one is the whole walk, for the callers that want every due timer: it goes on until the walk is finished.
+#[doc(hidden)] // (the host tests': the whole walk in one call, which no kernel path may make)
 pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
-    cpu_timers_expire_in(&mut reg.view(), crate::cpuclock::CpuHits::all())
+    let mut total = 0usize;
+    let mut hits = crate::cpuclock::CpuHits::all();
+    let mut v = reg.view();
+    while hits.any() {
+        let (n, again) = cpu_timers_expire_again(&mut v, hits);
+        total = total.saturating_add(n);
+        hits = again;
+    }
+    total
 }
 
-/// `cpu_timers_expire` over a view, for the buckets `hits` names (every bucket if it names none), with no `&mut` registry: the timer interrupt's (K19: it
-/// holds no `OBJ0`, takes the subjects' buckets one at a time, and collects its wakes into the hart's interrupt answer). Allocates nothing.
+/// `cpu_timers_expire` over a view, for the subjects `hits` names (a walk of every subject if it names none), with no `&mut` registry: the timer interrupt's (K19: it
+/// holds no `OBJ0`, takes the subjects' buckets one at a time, and collects its wakes into the hart's interrupt answer). Allocates nothing. A hit that names no
+/// subject walks the subjects, a budget at a time (`timer::SCAN_SUBJECTS`).
 pub fn cpu_timers_expire_in(v: &mut View<'_, KObj>, hits: crate::cpuclock::CpuHits) -> usize {
+    cpu_timers_expire_again(v, hits).0
+}
+
+/// `cpu_timers_expire_in`, and the hit to raise again (the subjects with timers still due, and `walk` while the walk of every subject is unfinished): what the
+/// timer interrupt puts back on its hart so that its next event is now. The work of one call is bounded as `CpuTimers::expire`'s.
+pub fn cpu_timers_expire_again(
+    v: &mut View<'_, KObj>,
+    hits: crate::cpuclock::CpuHits,
+) -> (usize, crate::cpuclock::CpuHits) {
     let mut out = [None; crate::timer::BATCH];
-    let n = v.timers().expire_cpu(hits, &mut out);
-    for p in out.iter().take(n).flatten() {
+    let mut again = crate::cpuclock::CpuHits::NONE;
+    let n = v.timers().expire_cpu_into(hits, &mut out, &mut again);
+    cpu_timers_raise_each(v, out.get(..n).unwrap_or(&[]));
+    (n, again)
+}
+
+/// The second step for each timer an expiry popped (a frame of its own: KT13).
+#[inline(never)]
+fn cpu_timers_raise_each(v: &mut View<'_, KObj>, popped: &[Option<crate::timer::Popped>]) {
+    for p in popped.iter().flatten() {
         cpu_timer_raise_in(v, *p);
     }
-    n
 }
 
 /// A CPU expiry's second step for one timer (a frame of its own: KT13): under its `OBJ`, raised if its arming is the one popped, and the CPU list follows it in
@@ -5944,12 +5969,23 @@ fn cpu_timer_raise_in(v: &mut View<'_, KObj>, p: crate::timer::Popped) {
     // (a timer that is gone leaves the list with its record: the destruction's own sync may have run before)
     if r.is_none() {
         // (the object is gone, or is not a timer: the record, if it is still in the list, is found by its place in the buckets)
-        v.timers().cpu_forget(p.obj);
+        v.timers().cpu_forget(p.obj, p.bucket);
     }
 }
 
 /// A thread or a process has ended (OF2): every timer set on its CPU clock fires once now and is disarmed, and is touched (`timer::TimerSet::subject_gone`).
 pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
+    cpu_subject_gone_with(reg, subject, &mut || true);
+}
+
+/// [`cpu_subject_gone`] with `between` run after each full batch, where no timer's lock is held: a subject can have as many timers as its job's memory pays
+/// for, so the caller puts its preemption point there (KW1: the work of one step is one batch of 16). `between` says whether to go on: a caller that cannot
+/// reach a preemption point where it is stops after one batch and finishes later, where it can (the call is idempotent).
+pub fn cpu_subject_gone_with(
+    reg: &mut Kobjs,
+    subject: crate::timer::Subject,
+    between: &mut dyn FnMut() -> bool,
+) {
     loop {
         let mut out = [None; crate::timer::BATCH];
         let n = reg.timers.subject_gone(subject, &mut out);
@@ -5961,6 +5997,9 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
             });
         }
         if n < crate::timer::BATCH {
+            break;
+        }
+        if !between() {
             break;
         }
     }

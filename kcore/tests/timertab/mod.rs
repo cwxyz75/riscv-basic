@@ -80,8 +80,7 @@ impl Tab {
         spec: Spec,
         sub: CpuSubject,
     ) -> Result<bool, abi::status::Status> {
-        let listed = self.body(s).cpu_wait().is_some();
-        let plan = self.ts.cpu_plan(id(s), spec, sub, listed)?;
+        let plan = self.ts.cpu_plan(id(s), spec, sub)?;
         let qs = self.qs.clone();
         let t = self.body(s);
         let was = t.cpu_wait().map(|w| w.subject);
@@ -148,10 +147,18 @@ impl Tab {
         hits: kcore::cpuclock::CpuHits,
         out: &mut [Option<ObjId>],
     ) -> usize {
+        self.expire_cpu_again(hits, out).0
+    }
+    /// `expire_cpu_for`, and the hit the interrupt raises again (KLIM2: subjects with timers still due, a walk not finished).
+    pub fn expire_cpu_again(
+        &mut self,
+        hits: kcore::cpuclock::CpuHits,
+        out: &mut [Option<ObjId>],
+    ) -> (usize, kcore::cpuclock::CpuHits) {
         let mut popped = [None::<Popped>; BATCH];
-        let k = self
+        let (k, again) = self
             .ts
-            .expire_cpu(hits, &mut popped[..out.len().min(BATCH)]);
+            .expire_cpu_again(hits, &mut popped[..out.len().min(BATCH)]);
         let mut n = 0;
         for p in popped.iter().take(k).flatten() {
             let Some(Some(t)) = self.bodies.get_mut(p.obj.to_words()[0] as usize) else {
@@ -166,7 +173,7 @@ impl Tab {
                 n += 1;
             }
         }
-        n
+        (n, again)
     }
     /// `cpu_subject_gone`, one batch: the timers raised in `out`; a full `out` means more may remain.
     pub fn subject_gone(&mut self, sub: Subject, out: &mut [Option<ObjId>]) -> usize {

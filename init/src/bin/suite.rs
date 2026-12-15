@@ -8977,78 +8977,98 @@ fn a_thread_cpu_timer_fires_when_its_process_is_killed() -> Outcome {
     r
 }
 
-/// OF2: only so many timers may wait on CPU clocks at once (256): the next set is QUOTA and changes nothing, re-arming one that waits is fine, and a
-/// cancel makes room.
-fn cpu_timers_are_bounded_and_a_refused_set_changes_nothing() -> Outcome {
+/// KLIM2 (OD407 (2), SYSCALLS.md `timer_create`, `timer_set`): the CPU timers a job can arm are limited by its memory, not by a count of the system's. A
+/// timer pays its places in the CPU list as kernel bytes of its job when it is made, so a job with room for 300 timers (more than the old system-wide 256)
+/// makes exactly 300 and is then QUOTA at `timer_create`, and every one of the 300 arms on a CPU clock; and in the suite's own job 1,000 CPU timers arm
+/// and all fire (a batch of 16 an interrupt, the rest at the next).
+fn cpu_timers_are_limited_by_the_jobs_memory() -> Outcome {
     use rt::abi::timer::CLOCK_THREAD_CPU;
-    const MOST: usize = 256;
+    const FITS: u64 = 300;
+    const MANY: usize = 1_000;
     CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
     let spin = new_thread(cpu_clock_spinner, 0)?;
-    let mut ts = Vec::new();
+    let root = root_job()?;
+    let mut owned = Vec::new();
     let r = (|| {
         let far = thread_cpu(spin)? + 3_600_000_000_000;
-        for _ in 0..=MOST {
-            ts.push(timer()?);
-        }
-        for t in &ts[..MOST] {
+        // (what one timer costs a job in kernel bytes, measured in a job of no limits)
+        let probe = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+        let per = (|| {
+            let start = job_use(probe, R::KernelBytes)?.0;
+            let t = ok(sys::timer_create_in(probe), "timer_create_in")?.a1 as u64;
+            let per = job_use(probe, R::KernelBytes)?.0 - start;
+            sys::handle_close(t);
+            Ok::<u64, Detail>(per)
+        })();
+        sys::handle_close(probe);
+        let per = per?;
+        ensure!(per > 0, "a timer is charged no kernel bytes");
+        // (a job with the room for FITS of them and no more)
+        let b = job_kb(root, u64::MAX, u64::MAX, u64::MAX, FITS * per)?;
+        owned.push(b);
+        let mut ts = Vec::new();
+        let refused = loop {
+            let r = sys::timer_create_in(b);
+            match st(r) {
+                Some(S::Ok) => ts.push(r.a1 as u64),
+                other => break other,
+            }
+            ensure!(
+                ts.len() < 2 * FITS as usize,
+                "the job's kernel bytes did not limit its timers"
+            );
+        };
+        owned.extend(ts.iter().copied());
+        ensure_eq!(
+            refused,
+            Some(S::Quota),
+            "timer_create at the job's kernel bytes"
+        );
+        ensure_eq!(ts.len() as u64, FITS, "the timers the job's bytes paid for");
+        // (every one of them waits on the CPU clock: there is no count of the system's to refuse the 257th)
+        for t in &ts {
             ok(
                 sys::timer_set_cpu(*t, CLOCK_THREAD_CPU, spin, far, 0),
-                "a CPU timer within the bound",
+                "a CPU timer of a job's own bytes",
             )?;
         }
-        let last = ts[MOST];
-        let before = sys::timer_record(last).map_err(|r| detail_of("TIMER", r))?;
-        ensure_eq!(
-            st(sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, far, 0)),
-            Some(S::Quota),
-            "the 257th CPU timer"
-        );
-        ensure_eq!(
-            sys::timer_record(last).map_err(|r| detail_of("TIMER", r))?,
-            before,
-            "the refused set changed nothing"
-        );
-        ensure_eq!(
-            st(sys::timer_set_cpu(
-                ts[0],
-                CLOCK_THREAD_CPU,
-                spin,
-                far + 1,
-                0
-            )),
-            Some(S::Ok),
-            "re-arming a timer that waits"
-        );
-        // (a deadline that is reached fires in the call and takes no place)
-        ensure_eq!(
-            st(sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, 1, 0)),
-            Some(S::Ok),
-            "a deadline already reached"
-        );
-        // (the bound is of CPU timers: a timer on the monotonic clock is not refused for it)
-        ensure_eq!(
-            st(sys::timer_set(
-                last,
-                sys::clock_ns() + 3_600_000_000_000,
-                0,
-                0
-            )),
-            Some(S::Ok),
-            "a monotonic timer while the CPU list is full"
-        );
-        ensure_eq!(st(sys::timer_cancel(ts[1])), Some(S::Ok), "cancel one");
-        ok(
-            sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, far, 0),
-            "a cancel made room",
-        )?;
+        // (and 1,000 in this job, which fire as the thread runs)
+        let soon = thread_cpu(spin)? + 20_000_000;
+        let mut mine = Vec::new();
+        for _ in 0..MANY {
+            let t = cpu_timer(CLOCK_THREAD_CPU, spin, soon)?;
+            mine.push(t);
+        }
+        owned.extend(mine.iter().copied());
+        let until = sys::clock_get() + 20_000;
+        loop {
+            let mut up = 0usize;
+            for t in &mine {
+                if signalled(*t)? {
+                    up += 1;
+                }
+            }
+            if up == MANY {
+                break;
+            }
+            ensure!(
+                sys::clock_get() < until,
+                "only {up} of {MANY} CPU timers fired in 20 s"
+            );
+            nap(5)?;
+        }
+        for t in &ts {
+            ensure!(!signalled(*t)?, "a timer an hour of CPU time away fired");
+        }
         Ok(())
     })();
-    for t in ts {
-        sys::handle_close(t);
+    for h in owned {
+        sys::handle_close(h);
     }
     CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
     let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the thread ended");
     sys::handle_close(spin);
+    sys::handle_close(root);
     r
 }
 
@@ -56512,8 +56532,8 @@ pub fn app_main() -> i32 {
             a_thread_cpu_timer_fires_when_its_process_is_killed,
         ),
         (
-            "cpu_timers_are_bounded_and_a_refused_set_changes_nothing",
-            cpu_timers_are_bounded_and_a_refused_set_changes_nothing,
+            "cpu_timers_are_limited_by_the_jobs_memory",
+            cpu_timers_are_limited_by_the_jobs_memory,
         ),
         (
             "a_process_that_ends_with_armed_timers_leaves_nothing",

@@ -22,7 +22,7 @@ use kcore::cpuclock::{CpuSource, NEVER as NO_ALARM};
 use kcore::object::ObjId;
 use kcore::sched2::{FixedPrio, SchedAttr, MS};
 use kcore::sched_smp::Sched2;
-use kcore::timer::{CpuSubject, Spec, Subject, BATCH, MAX_CPU_TIMERS, NEVER};
+use kcore::timer::{CpuSubject, Spec, Subject, BATCH, NEVER, SCAN_SUBJECTS};
 mod timertab;
 use std::sync::atomic::{AtomicU64, Ordering};
 use timertab::Tab;
@@ -288,10 +288,10 @@ impl World {
         let hits = self.s.0.cpu_poll(h);
         if hits.any() {
             let mut out = [None; BATCH];
-            let n = self.t.expire_cpu_for(hits, &mut out);
+            let (n, again) = self.t.expire_cpu_again(hits, &mut out);
             self.record(&out[..n]);
-            if n == BATCH {
-                self.s.0.raise_cpu_hit(h);
+            if again.any() {
+                self.s.0.raise_cpu_hits(h, again);
             }
         }
         self.s.0.tick_on(h, self.now);
@@ -673,67 +673,365 @@ fn a_subject_that_ends_fires_its_timers_once_and_disarms_them() {
     assert_eq!(w.t.cpu_armed(), 0);
 }
 
-#[test]
-fn the_list_is_bounded_and_a_refused_set_changes_nothing() {
-    let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let mut w = World::new(1, 1, 6, 0);
-    let a = w.spawn(0, 0, 10);
-    let sub = Subject::Thread(w.th[a].tid);
-    let slots: Vec<u32> = (0..MAX_CPU_TIMERS + 1).map(|_| w.make_timer()).collect();
-    for &s in &slots[..MAX_CPU_TIMERS] {
-        w.set(s, sub, 10_000 * MS).unwrap();
+// ---- KLIM2: no count, a bucket indexed by subject and deadline ----
+
+/// Clocks the tests set by hand: thread `tid`'s and process `tag`'s CPU time, for as many subjects as a test wants.
+struct Fake {
+    thread: Vec<AtomicU64>,
+    process: Vec<AtomicU64>,
+    /// The alarm the table last gave each thread (`u64::MAX`: none).
+    alarm: Vec<AtomicU64>,
+}
+
+impl CpuSource for Fake {
+    fn sync(&self) {}
+    fn thread_cpu(&self, tid: u64) -> Option<u64> {
+        self.thread
+            .get(tid as usize)
+            .map(|c| c.load(Ordering::SeqCst))
     }
-    assert_eq!(w.t.cpu_armed(), MAX_CPU_TIMERS);
-    let spec = Spec {
-        clock: abi::timer::CLOCK_THREAD_CPU,
-        deadline: 50 * MS,
-        period: 0,
-        slack: None,
-    };
-    let before = w.s.0.record(w.th[a].tid).unwrap().cpu_alarm;
-    assert_eq!(
-        w.t.set_cpu(slots[MAX_CPU_TIMERS], spec, CpuSubject::Thread(w.th[a].tid)),
-        Err(abi::status::Status::Quota)
-    );
-    assert!(!w.t.signaled(slots[MAX_CPU_TIMERS]));
-    assert_eq!(w.s.0.record(w.th[a].tid).unwrap().cpu_alarm, before);
-    // a deadline the clock has reached fires in the call and takes no place: the bound does not refuse it
-    assert_eq!(
-        w.t.set_cpu(
-            slots[MAX_CPU_TIMERS],
+    fn process_cpu(&self, tag: u32) -> Option<u64> {
+        self.process
+            .get(tag as usize)
+            .map(|c| c.load(Ordering::SeqCst))
+    }
+    fn thread_alarm(&self, tid: u64, at: u64) {
+        if let Some(a) = self.alarm.get(tid as usize) {
+            a.store(at, Ordering::SeqCst);
+        }
+    }
+    fn process_alarm(&self, _: u32, _: u64) {}
+}
+
+/// A table with `threads` thread clocks and `procs` process clocks (ids from 1), all at 0.
+fn fake_tab(threads: usize, procs: usize) -> (Tab, &'static Fake) {
+    let f: &'static Fake = Box::leak(Box::new(Fake {
+        thread: (0..=threads).map(|_| AtomicU64::new(0)).collect(),
+        process: (0..=procs).map(|_| AtomicU64::new(0)).collect(),
+        alarm: (0..=threads).map(|_| AtomicU64::new(u64::MAX)).collect(),
+    }));
+    let mut t = Tab::new(1);
+    t.set_cpu_source(f);
+    (t, f)
+}
+
+fn cpu_spec(sub: Subject, deadline: u64) -> (Spec, CpuSubject) {
+    match sub {
+        Subject::Thread(t) => (
             Spec {
-                deadline: 0,
-                ..spec
+                clock: abi::timer::CLOCK_THREAD_CPU,
+                deadline,
+                period: 0,
+                slack: None,
             },
-            CpuSubject::Thread(w.th[a].tid)
+            CpuSubject::Thread(t),
         ),
-        Ok(true)
+        Subject::Process(p) => (
+            Spec {
+                clock: abi::timer::CLOCK_PROCESS_CPU,
+                deadline,
+                period: 0,
+                slack: None,
+            },
+            CpuSubject::Process(p),
+        ),
+        Subject::None => unreachable!(),
+    }
+}
+
+/// Expire with `hits` and go on while the interrupt would raise its hit again; the timers raised, in order. Bounded: a walk of a few hundred subjects.
+fn expire_all(t: &mut Tab, mut hits: kcore::cpuclock::CpuHits) -> Vec<ObjId> {
+    let mut fired = Vec::new();
+    for _ in 0..100_000 {
+        let mut out = [None; BATCH];
+        let (n, again) = t.expire_cpu_again(hits, &mut out);
+        fired.extend(out[..n].iter().flatten().copied());
+        if !again.any() {
+            return fired;
+        }
+        hits = again;
+    }
+    panic!("the walk did not finish");
+}
+
+/// 10,000 timers over 100 threads and 10 processes arm (the 257th used to be QUOTA) and fire as the clocks reach their deadlines, as a reference that
+/// knows only subject, deadline and clock says.
+#[test]
+fn ten_thousand_cpu_timers_arm_and_fire() {
+    let (mut t, f) = fake_tab(100, 10);
+    let subjects: Vec<Subject> = (1..=100u64)
+        .map(Subject::Thread)
+        .chain((1..=10u32).map(Subject::Process))
+        .collect();
+    let mut dl = Vec::new();
+    let slots: Vec<u32> = (0..10_000u64)
+        .map(|i| {
+            let s = t.alloc(0, 0).unwrap();
+            let sub = subjects[(i % 110) as usize];
+            let deadline = 1_000 + (i * 7919) % 5_000;
+            let (spec, cs) = cpu_spec(sub, deadline);
+            t.set_cpu(s, spec, cs).unwrap();
+            dl.push((sub, deadline));
+            s
+        })
+        .collect();
+    assert_eq!(t.cpu_armed(), 10_000);
+    t.audit().unwrap();
+    // nothing is due at 500; at 3,000 exactly those with deadlines up to it are
+    let mut fired_so_far = std::collections::HashSet::new();
+    for clock in [500u64, 3_000, 9_000] {
+        for c in f.thread.iter().chain(f.process.iter()) {
+            c.store(clock, Ordering::SeqCst);
+        }
+        let got = expire_all(&mut t, kcore::cpuclock::CpuHits::all());
+        let mut got_set = std::collections::HashSet::new();
+        for o in &got {
+            assert!(got_set.insert(*o), "a timer fired twice");
+        }
+        let want: std::collections::HashSet<ObjId> = slots
+            .iter()
+            .zip(&dl)
+            .filter(|(s, (_, d))| *d <= clock && !fired_so_far.contains(&obj_of(**s)))
+            .map(|(s, _)| obj_of(*s))
+            .collect();
+        assert_eq!(got_set, want, "at clock {clock}");
+        fired_so_far.extend(got_set);
+        t.audit().unwrap();
+        assert_eq!(t.cpu_armed(), 10_000 - fired_so_far.len());
+    }
+    assert_eq!(t.cpu_armed(), 0);
+    assert_eq!(fired_so_far.len(), 10_000);
+}
+
+/// What one subject's expiry does in the maps does not depend on how many timers other subjects have armed: the same count with 100 and with 10,000 (it was
+/// linear in a bucket), and at most what the batch needs.
+#[test]
+fn expiry_work_does_not_grow_with_timers() {
+    let mut counts = Vec::new();
+    for others in [100usize, 10_000] {
+        let (mut t, f) = fake_tab(200, 1);
+        // (timers on other subjects, which hash into every bucket)
+        for i in 0..others {
+            let s = t.alloc(0, 0).unwrap();
+            let (spec, cs) = cpu_spec(Subject::Thread(2 + (i % 199) as u64), 1_000_000 + i as u64);
+            t.set_cpu(s, spec, cs).unwrap();
+        }
+        // the subject under test: BATCH timers due at 100, and one that is not
+        let sub = Subject::Thread(1);
+        for i in 0..=BATCH as u64 {
+            let s = t.alloc(0, 0).unwrap();
+            let (spec, cs) = cpu_spec(sub, if i < BATCH as u64 { 100 + i } else { 1_000_000 });
+            t.set_cpu(s, spec, cs).unwrap();
+        }
+        f.thread[1].store(200, Ordering::SeqCst);
+        let before = t.ts.cpu_stats();
+        let mut hit = kcore::cpuclock::CpuHits::NONE;
+        hit.add(sub);
+        let mut out = [None; BATCH];
+        let (n, _) = t.expire_cpu_again(hit, &mut out);
+        assert_eq!(n, BATCH);
+        let after = t.ts.cpu_stats();
+        counts.push(after.ops - before.ops);
+        t.audit().unwrap();
+    }
+    // (a search to find each, a removal and an insert to move it, and the sync of each raise: a constant a timer, none a function of the others)
+    assert_eq!(
+        counts[0], counts[1],
+        "the work grew with the timers: {counts:?}"
     );
-    assert!(w.t.signaled(slots[MAX_CPU_TIMERS]));
-    assert_eq!(w.t.cpu_armed(), MAX_CPU_TIMERS);
-    // a timer already in the list may be set again at the bound (it replaces its arming)
-    w.t.set_cpu(
-        slots[0],
-        Spec {
-            deadline: 20 * MS,
-            ..spec
-        },
-        CpuSubject::Thread(w.th[a].tid),
-    )
-    .unwrap();
-    assert_eq!(w.s.0.record(w.th[a].tid).unwrap().cpu_alarm, 20 * MS);
-    // a set to never takes one out
-    w.t.set_cpu(
-        slots[0],
-        Spec {
-            deadline: NEVER,
-            ..spec
-        },
-        CpuSubject::Thread(w.th[a].tid),
-    )
-    .unwrap();
-    assert_eq!(w.t.cpu_armed(), MAX_CPU_TIMERS - 1);
-    w.t.audit().unwrap();
+    assert!(counts[1] <= 8 * (BATCH as u64 + 1), "{counts:?}");
+}
+
+/// A hit naming no subject walks at most `SCAN_SUBJECTS` of them and says it is not finished (and what it leaves is found by going on): 1,000 subjects, one
+/// timer each, one due.
+#[test]
+fn scan_all_is_bounded() {
+    let (mut t, f) = fake_tab(1_000, 1);
+    for i in 1..=1_000u64 {
+        let s = t.alloc(0, 0).unwrap();
+        let (spec, cs) = cpu_spec(Subject::Thread(i), 10_000 + i);
+        t.set_cpu(s, spec, cs).unwrap();
+    }
+    f.thread[777].store(20_000, Ordering::SeqCst);
+    let before = t.ts.cpu_stats();
+    let mut out = [None; BATCH];
+    let (n, again) = t.expire_cpu_again(kcore::cpuclock::CpuHits::all(), &mut out);
+    let one = t.ts.cpu_stats().visits - before.visits;
+    assert!(one <= SCAN_SUBJECTS as u64, "{one} subjects in one hit");
+    assert!(again.walking(), "the walk is not finished");
+    assert_eq!(n, 0);
+    // going on (what the interrupt does with `again`) finds the due one, and each call stays within the bound
+    let mut hits = again;
+    let mut fired = Vec::new();
+    let mut calls = 1;
+    while hits.any() {
+        let before = t.ts.cpu_stats().visits;
+        let mut out = [None; BATCH];
+        let (n, again) = t.expire_cpu_again(hits, &mut out);
+        assert!(t.ts.cpu_stats().visits - before <= SCAN_SUBJECTS as u64);
+        fired.extend(out[..n].iter().flatten().copied());
+        hits = again;
+        calls += 1;
+        assert!(calls < 1_000);
+    }
+    assert_eq!(fired.len(), 1);
+    assert!(calls >= 1_000 / SCAN_SUBJECTS, "{calls} calls");
+    assert_eq!(
+        t.ts.cpu_stats().visits - before.visits,
+        1_000,
+        "each subject once"
+    );
+    t.audit().unwrap();
+}
+
+/// A stream of hits that name no subject (a third subject in a merged hit, a hart going offline) does not rewind the walk in progress: whichever subject has
+/// the due timer, however late in the walk its bucket comes, it is found within a bounded number of interrupts (a rewind at each would never get past the first
+/// subjects), and the subject that has more due than a batch inside a walk is found again, `Full`, until it has none.
+#[test]
+fn a_stream_of_all_hits_does_not_starve_the_end_of_the_walk() {
+    for subject in [1u64, 97, 250, 403, 618, 777, 999, 1_000] {
+        let (mut t, f) = fake_tab(1_000, 1);
+        for i in 1..=1_000u64 {
+            let s = t.alloc(0, 0).unwrap();
+            let (spec, cs) = cpu_spec(Subject::Thread(i), 10_000);
+            t.set_cpu(s, spec, cs).unwrap();
+        }
+        f.thread[subject as usize].store(20_000, Ordering::SeqCst);
+        let mut hits = kcore::cpuclock::CpuHits::all();
+        let mut fired = 0;
+        let mut calls = 0;
+        while fired == 0 {
+            let mut out = [None; BATCH];
+            let (n, again) = t.expire_cpu_again(hits, &mut out);
+            fired += n;
+            calls += 1;
+            assert!(
+                calls <= 100,
+                "subject {subject}: not found in {calls} interrupts"
+            );
+            // (the interrupt raises what is left, and a new cause arrives each time)
+            hits = again;
+            hits.merge(kcore::cpuclock::CpuHits::all());
+        }
+        t.audit().unwrap();
+    }
+    // (more due on one subject than a batch, among many: a walk finds them all)
+    let (mut t, f) = fake_tab(300, 1);
+    for i in 0..(5 * BATCH as u64) {
+        let s = t.alloc(0, 0).unwrap();
+        let (spec, cs) = cpu_spec(Subject::Thread(7), 100 + i);
+        t.set_cpu(s, spec, cs).unwrap();
+    }
+    for i in 100..300u64 {
+        let s = t.alloc(0, 0).unwrap();
+        let (spec, cs) = cpu_spec(Subject::Thread(i), 1_000_000);
+        t.set_cpu(s, spec, cs).unwrap();
+    }
+    f.thread[7].store(10_000, Ordering::SeqCst);
+    let fired = expire_all(&mut t, kcore::cpuclock::CpuHits::all());
+    assert_eq!(fired.len(), 5 * BATCH);
+    t.audit().unwrap();
+}
+
+/// The scheduler's alarm of a subject is its earliest deadline that waits, found in the index after every change: a pop, a cancel, a re-set, a take.
+#[test]
+fn the_alarm_follows_the_earliest_deadline_through_the_index() {
+    let (mut t, f) = fake_tab(3, 1);
+    let alarm = |t: u64| f.alarm[t as usize].load(Ordering::SeqCst);
+    let slots: Vec<u32> = [500u64, 300, 700, 300]
+        .iter()
+        .map(|&d| {
+            let s = t.alloc(0, 0).unwrap();
+            let (spec, cs) = cpu_spec(Subject::Thread(1), d);
+            t.set_cpu(s, spec, cs).unwrap();
+            s
+        })
+        .collect();
+    // (another subject's timers do not move it)
+    let other = t.alloc(0, 0).unwrap();
+    let (spec, cs) = cpu_spec(Subject::Thread(2), 100);
+    t.set_cpu(other, spec, cs).unwrap();
+    assert_eq!((alarm(1), alarm(2)), (300, 100));
+    t.cancel(slots[1]);
+    assert_eq!(alarm(1), 300, "the second timer at 300 is still there");
+    t.cancel(slots[3]);
+    assert_eq!(alarm(1), 500);
+    let (spec, cs) = cpu_spec(Subject::Thread(1), 900);
+    t.set_cpu(slots[0], spec, cs).unwrap();
+    assert_eq!(alarm(1), 700);
+    f.thread[1].store(750, Ordering::SeqCst);
+    let mut out = [None; BATCH];
+    let mut hit = kcore::cpuclock::CpuHits::NONE;
+    hit.add(Subject::Thread(1));
+    assert_eq!(t.expire_cpu_again(hit, &mut out).0, 1);
+    assert_eq!(alarm(1), 900, "the fired one-shot left the index");
+    assert_eq!(alarm(2), 100);
+    t.audit().unwrap();
+}
+
+/// A timer is charged its places in the CPU list as kernel bytes of its job when it is made, so the CPU timers a job can arm are the objects its kernel bytes
+/// pay for: a job with a small limit makes timers until QUOTA, and every one of them arms on a CPU clock (there is no other count to refuse the arm).
+#[test]
+fn timer_create_is_quota_at_the_jobs_kernel_bytes() {
+    use kcore::ipc::{timer_create_in, timer_set_cpu_in, KOwned};
+    use kcore::job::{JobId, Jobs, Limits, Resource};
+    let f: &'static Fake = Box::leak(Box::new(Fake {
+        thread: (0..4).map(|_| AtomicU64::new(0)).collect(),
+        process: vec![AtomicU64::new(0)],
+        alarm: (0..4).map(|_| AtomicU64::new(u64::MAX)).collect(),
+    }));
+    let mut own = KOwned::new();
+    own.reg.timers.set_harts(1).unwrap();
+    own.reg.timers.set_cpu_source(f);
+    let mut reg = own.cx();
+    let mut table = kcore::handle::HandleTable::new(kcore::handle::MAX_SLOTS);
+    let env = kcore::timer::Env {
+        now: 0,
+        hart: 0,
+        slack: 0,
+    };
+    let mut jobs = Jobs::new();
+    let per = kcore::ipc::OBJECT_BYTES + kcore::timer::record_bytes();
+    // the places in the list are part of what a timer costs: the figure is more than the object and its queue entries
+    assert!(kcore::timer::cpu_list_bytes() >= 300);
+    assert!(per >= kcore::ipc::OBJECT_BYTES + kcore::timer::cpu_list_bytes());
+    let fits = 400u64;
+    let mut l = Limits::UNLIMITED;
+    l.kernel_bytes = fits * per;
+    let job = jobs.create(JobId::ROOT, l).unwrap();
+    let mut handles = Vec::new();
+    let refused = loop {
+        let payer = jobs.admit(job, abi::deny::TIMER).unwrap();
+        match timer_create_in(
+            &mut reg,
+            &mut table,
+            &env,
+            &mut kcore::ipc::Quota::new(&mut jobs, payer),
+        ) {
+            Ok(h) => handles.push(h),
+            Err(e) => break e,
+        }
+        assert!(handles.len() < 10_000);
+    };
+    assert_eq!(refused, abi::status::Status::Quota);
+    assert_eq!(handles.len() as u64, fits, "exactly the job's bytes' worth");
+    assert_eq!(
+        jobs.usage(job).unwrap().get(Resource::KernelBytes),
+        fits * per
+    );
+    // more than the old system-wide 256 of them, every one armed on a CPU clock
+    for (i, &h) in handles.iter().enumerate() {
+        let (spec, cs) = cpu_spec(Subject::Thread(1 + (i % 3) as u64), 1_000 + i as u64);
+        timer_set_cpu_in(&mut reg, &table, h, spec, cs).unwrap();
+    }
+    assert_eq!(reg.timers.cpu_armed(), fits as usize);
+    reg.timers.audit().unwrap();
+    // closing them gives the bytes back, and the places in the list with them
+    for h in handles {
+        table.close(&mut reg, h).unwrap();
+    }
+    assert_eq!(reg.timers.cpu_armed(), 0);
+    reg.timers.audit().unwrap();
 }
 
 #[test]
@@ -873,6 +1171,62 @@ impl CpuSource for Stub {
     fn process_alarm(&self, _tag: u32, _at: u64) {}
 }
 
+/// What KLIM2 promises of the room: with thousands of records in a few buckets (so that the chunks of the maps split and merge), the moves of an expiry
+/// between `by_due` and `popped` (and a periodic timer's put back), a cancel, a take and the end of a subject allocate nothing, and no insert found no room
+/// made (the audit reads `short_inserts`). The sets that made the room are before the count.
+#[test]
+fn the_moves_between_the_maps_allocate_nothing_with_thousands_of_records() {
+    let (mut t, f) = fake_tab(4, 1);
+    let subs = [
+        Subject::Thread(1),
+        Subject::Thread(2),
+        Subject::Thread(3),
+        Subject::Process(1),
+    ];
+    let mut slots = Vec::new();
+    for i in 0..4_000u64 {
+        let s = t.alloc(0, 0).unwrap();
+        let sub = subs[(i % 4) as usize];
+        let (mut spec, cs) = cpu_spec(sub, 1_000 + (i * 31) % 3_000);
+        if i % 5 == 0 {
+            spec.period = 50;
+        }
+        t.set_cpu(s, spec, cs).unwrap();
+        slots.push(s);
+    }
+    t.audit().unwrap();
+    for c in f.thread.iter().chain(f.process.iter()) {
+        c.store(2_000, Ordering::SeqCst);
+    }
+    let before = allocs();
+    let mut hits = kcore::cpuclock::CpuHits::all();
+    let mut fired = 0usize;
+    for _ in 0..10_000 {
+        let mut out = [None; BATCH];
+        let (n, again) = t.expire_cpu_again(hits, &mut out);
+        fired += n;
+        if !again.any() {
+            break;
+        }
+        hits = again;
+    }
+    assert!(fired > 1_000, "{fired}");
+    for &s in slots.iter().step_by(3) {
+        t.cancel(s);
+    }
+    for &s in slots.iter().skip(1).step_by(7) {
+        let _ = t.take_on(s, 0, 5_000);
+    }
+    let mut out = [None; BATCH];
+    while t.subject_gone(subs[0], &mut out) == BATCH {}
+    assert_eq!(
+        allocs(),
+        before,
+        "an expiry, a cancel, a take or the end of a subject allocated"
+    );
+    t.audit().unwrap();
+}
+
 #[test]
 fn the_timer_tables_cpu_paths_allocate_nothing() {
     let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
@@ -885,8 +1239,8 @@ fn the_timer_tables_cpu_paths_allocate_nothing() {
         period: 0,
         slack: None,
     };
-    let before = allocs();
-    // set (later, reached, never), re-set, expire, take, cancel, the subject going away, the clock reading
+    // set (later, reached, never), re-set: **a set makes the room for its place in the list** (KLIM2: it may allocate, and can say NO_MEMORY, as the
+    // call that makes it may), and everything after it allocates nothing: expire, take, cancel, the subject going away, the clock reading, destroy
     t.set_cpu(
         slots[0],
         spec(abi::timer::CLOCK_THREAD_CPU, 50 * MS),
@@ -929,6 +1283,7 @@ fn the_timer_tables_cpu_paths_allocate_nothing() {
         CpuSubject::Process(5),
     )
     .unwrap();
+    let before = allocs();
     let mut out = [None; BATCH];
     let _ = t.expire_cpu(&mut out);
     let _ = t.clock_time(slots[0], 0);

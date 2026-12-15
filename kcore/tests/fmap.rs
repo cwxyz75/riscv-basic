@@ -231,3 +231,103 @@ fn fbox_makes_one_allocation_and_refuses_when_there_is_none() {
         .unwrap();
     h.join().unwrap();
 }
+
+/// KLIM2: a map made able to hold `N` entries by `fit_for(N)` allocates nothing in any sequence of inserts and removals that keeps it at `N` entries or fewer
+/// (what the CPU list's moves between maps in the timer interrupt rely on), where `reserve` promises only the next few inserts. Against `BTreeMap`.
+#[test]
+fn fit_for_keeps_the_room_for_every_insert_while_the_bound_holds() {
+    let _g = ONE_AT_A_TIME.lock().unwrap();
+    for n in [1usize, 5, 40, 500] {
+        let mut m = FMap::<u64, u64>::new();
+        let mut o = BTreeMap::new();
+        let mut r = Rng(0x9E37_79B9 + n as u64);
+        m.fit_for(n).unwrap();
+        // (the oracle allocates too: only the map's own calls are counted)
+        let mut made = 0usize;
+        let mut count = |f: &mut dyn FnMut()| {
+            let before = ALLOCS.load(Ordering::Relaxed);
+            f();
+            made += ALLOCS.load(Ordering::Relaxed) - before;
+        };
+        for step in 0..60_000u64 {
+            let k = r.next() % (4 * n as u64 + 3);
+            // (insert while below the bound, in bursts that grow it to the bound and removals that empty it nearly: the chunk counts swing)
+            let grow = (step / 700).is_multiple_of(2);
+            if o.len() < n && (grow || r.next().is_multiple_of(3)) {
+                if let std::collections::btree_map::Entry::Vacant(e) = o.entry(k) {
+                    count(&mut || assert_eq!(m.insert_reserved(k, step), None));
+                    e.insert(step);
+                }
+            } else if let Some((&d, _)) = o.range(k..).next().or_else(|| o.iter().next()) {
+                count(&mut || assert_eq!(m.remove(&d), o.get(&d).copied()));
+                o.remove(&d);
+            }
+        }
+        assert_eq!(made, 0, "n = {n}: a map made fit for its entries allocated");
+        assert_eq!(m.short_inserts(), 0);
+        same(&m, &o);
+        // lowering gives back what the smaller bound no longer needs and allocates nothing
+        while o.len() > 3 {
+            let d = *o.keys().next().unwrap();
+            m.remove(&d);
+            o.remove(&d);
+        }
+        let before = ALLOCS.load(Ordering::Relaxed);
+        m.lower_for(3);
+        assert_eq!(ALLOCS.load(Ordering::Relaxed), before);
+        same(&m, &o);
+    }
+}
+
+/// KLIM2: the bound the map is made fit for moves with the owner's promises: raised while populated (`fit_for`), lowered (`lower_for`) once the entries are
+/// under it, and no insert in between finds the room unmade (`short_inserts` is what an insert that had to allocate counts), against `BTreeMap`.
+#[test]
+fn the_floor_moves_with_the_promises_and_inserts_stay_allocation_free() {
+    let _g = ONE_AT_A_TIME.lock().unwrap();
+    let mut m = FMap::<u64, u64>::new();
+    let mut o = BTreeMap::new();
+    let mut r = Rng(0xABCD_1234);
+    let mut bound = 10usize;
+    m.fit_for(bound).unwrap();
+    for step in 0..80_000u64 {
+        match r.next() % 16 {
+            0 => {
+                // a promise: the bound goes up by one or a few (a call that may allocate)
+                bound += 1 + (r.next() % 3) as usize;
+                m.fit_for(bound).unwrap();
+            }
+            1 if bound > o.len() + 1 => {
+                bound -= 1;
+                m.lower_for(bound);
+            }
+            2..=9 if o.len() < bound => {
+                let k = r.next() % 5000;
+                if let std::collections::btree_map::Entry::Vacant(e) = o.entry(k) {
+                    assert_eq!(m.insert_reserved(k, step), None);
+                    e.insert(step);
+                }
+            }
+            _ => {
+                if let Some((&d, _)) = o
+                    .range(r.next() % 5000..)
+                    .next()
+                    .or_else(|| o.iter().next())
+                {
+                    assert_eq!(m.remove(&d), o.get(&d).copied());
+                    o.remove(&d);
+                }
+            }
+        }
+    }
+    assert_eq!(m.short_inserts(), 0, "an insert found no room made");
+    same(&m, &o);
+}
+
+/// KLIM2: the room made for a hundred thousand entries is in blocks of the stated order, the spare list's too (OD227 point 7, HP1).
+#[test]
+fn fit_for_makes_no_block_above_the_stated_order() {
+    let _g = ONE_AT_A_TIME.lock().unwrap();
+    let mut m = FMap::<u64, u64>::new();
+    m.fit_for(100_000).unwrap();
+    assert!(m.largest_block() <= kcore::chunkvec::BLOCK_BYTES);
+}
