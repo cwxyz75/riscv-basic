@@ -369,6 +369,17 @@ impl RouteWords {
         true
     }
 
+    /// Is a move of route `v` in flight (no lock)? The wait that asks sleeps for it rather than spin (`ksys::iodomain`).
+    pub fn moving(&self, v: VectorRef) -> bool {
+        usize::try_from(v.n)
+            .ok()
+            .and_then(|n| self.w.get(n))
+            .is_some_and(|w| {
+                let a = w.aim.load(Ordering::Acquire);
+                a >> 32 == u64::from(v.gen) && a & AIM_BUSY != 0
+            })
+    }
+
     /// [`RouteWords::write`] with an object of no name (the models' routes have none): live with generation `gen` and file `file`, or ended.
     #[doc(hidden)]
     pub fn write_for_models(&self, n: usize, live: Option<(u32, u64)>) {
@@ -1258,7 +1269,10 @@ impl Vectors {
             self.unbusy(v);
             return Err(IoError::BadState);
         }
-        let (p, ready) = current(ids, v.n).ok_or(IoError::BadState)?;
+        let Some((p, ready)) = current(ids, v.n) else {
+            self.unbusy(v);
+            return Err(IoError::BadState);
+        };
         if !ready {
             self.words.set_aim(v, Some(Some(p)), r.busy);
             return Err(IoError::NotDone);

@@ -1307,6 +1307,45 @@ fn deliver_here_cancels_an_earlier_placement_request() {
     h.close(x);
 }
 
+/// A route another thread is moving is slept for, not spun for: that thread may be preempted on the caller's hart at a lower priority
+/// (the device worker), and a spin never lets it run (`interrupt_deliver_here` answered BAD_STATE, smoke 49439926603).
+#[test]
+fn deliver_here_sleeps_for_a_move_that_needs_its_hart() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let d = h.domain(res, 17);
+    h.harts.here = 2;
+    let (x, _) = h.grant(d, 0);
+    let to: u16 = (0..4u16)
+        .find(|&f| f != hart_of(&h, x) && f != 2)
+        .expect("a hart");
+    let v = vref(&h, x);
+    // a move to `to` has begun: the route is busy until its mover runs again
+    assert!(matches!(
+        h.vecs.move_to(&mut h.ids, &mut h.harts, v, to),
+        Ok(kcore::iovec::Moved::Retarget)
+    ));
+    h.preempted_mover = Some(v);
+    let (before, completions) = (h.move_ends, h.completions);
+    h.ok(nr::INTERRUPT_DELIVER_HERE, [x, 0, 0, 0, 0, 0]);
+    assert!(
+        h.preempted_mover.is_none(),
+        "the call slept and the mover ran"
+    );
+    assert!(
+        h.move_ends >= before + 2,
+        "the mover's move and the call's own each said they ended"
+    );
+    assert_eq!(
+        h.completions, completions,
+        "a move is no destruction's progress"
+    );
+    h.settle();
+    assert_eq!(hart_of(&h, x), 2);
+    h.close(x);
+}
+
 /// ODV2 review: the cancel that lands after the worker's pre-check and before its move (the check inside the move's own section is what honours it).
 #[test]
 fn a_cancel_between_the_workers_check_and_its_move_is_honoured() {

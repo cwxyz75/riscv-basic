@@ -118,6 +118,8 @@ pub trait IoEnv {
     /// May a grant's or a move's step of route `v` go on, as the route's and the identities' words say with **no lock** (ODV4:
     /// `kcore::iovec::RouteWords::aim_ready`; `idle`: and no other move of it is in flight)? True on a machine without interrupt identities.
     fn aim_ready(&self, v: VectorRef, idle: bool) -> bool;
+    /// Is a move of route `v` in flight (`kcore::iovec::RouteWords::moving`; no lock)? False on a machine without interrupt identities.
+    fn aim_busy(&self, v: VectorRef) -> bool;
     /// Is `device_id` one the tree's `iommu-map` covers (4.2)?
     fn device_ok(&self, device_id: u64) -> bool;
     /// Has the caller's process been told to end (`process_kill`, a fault in a sibling thread; the kernel's `killed` word, read with no lock)? A call that has made something
@@ -158,6 +160,13 @@ pub trait IoEnv {
     fn wait_device_completion(&mut self, seen: u64, within_ns: u64);
     /// A destruction ended on a call's own path (a claimed one: `iodomain_destroy`'s): tell the callers waiting for the device worker's completions.
     fn destruction_ended(&mut self);
+    /// How many vector moves have ended (a count that only grows, apart from the completions: a move is no progress of a destruction or a give-back): a
+    /// caller that must wait for one reads this **before** it looks at the route.
+    fn move_ends(&self) -> u64;
+    /// Sleep until [`IoEnv::move_ends`] differs from `seen`, for `within_ns` at most, lending the device worker (a mover it may be) the caller's priority.
+    fn wait_move_end(&mut self, seen: u64, within_ns: u64);
+    /// A move of a vector ended (`retarget`, on every path): wake the callers waiting for one.
+    fn note_move_end(&mut self);
     /// The domain whose object `tag` names has ended its destruction, its vectors' identities and charges included: raise TERMINATED on the object (an
     /// object that is gone is not an error). Takes no `OBJ0`.
     fn terminated(&mut self, tag: [u64; 2]);
@@ -1577,6 +1586,37 @@ fn wait_until<E: IoEnv>(
     }
 }
 
+/// A move's wait for its turn: [`wait_until`] of the route idle and its identity open, but **a route another thread is moving is slept for**,
+/// not spun for. That thread may be preempted on this hart at a priority below the caller's (the device worker is below every default
+/// thread), and a spin there never lets it run. The sleep lends the worker the caller's priority, and the end of every move is noted
+/// (`retarget`). `seen` is read before the look, so a move that ends between the two is not missed.
+fn wait_move<E: IoEnv>(e: &mut E, v: VectorRef, mut ready: impl FnMut(&mut E) -> bool) -> bool {
+    let t0 = e.now();
+    let bound = e.fence_bound();
+    loop {
+        let seen = e.move_ends();
+        let gone = e.now().wrapping_sub(t0);
+        let expired = gone > bound;
+        if e.aim_ready(v, true) && ready(e) {
+            return true;
+        }
+        if expired {
+            return false;
+        }
+        if e.aim_busy(v) {
+            // (what is left of the bound, in nanoseconds)
+            let left = u128::from(bound.saturating_sub(gone));
+            let ns = u128::from(MOVE_WAIT_NS)
+                .saturating_mul(left)
+                .checked_div(u128::from(bound))
+                .unwrap_or(0);
+            e.wait_move_end(seen, u64::try_from(ns).unwrap_or(MOVE_WAIT_NS));
+        } else {
+            e.relax(); // (the identity is opened by its hart's interrupt, which needs no thread)
+        }
+    }
+}
+
 /// The domain a grant's handle names (its own frame: KT13).
 #[inline(never)]
 fn grant_domain(c: &mut IrqCtx<'_>, h: u64) -> Result<ipc::IoDomainRef, Status> {
@@ -1627,6 +1667,8 @@ const GRANT_RETRIES: u32 = 4;
 /// How many times a create refused for want of what a destruction or a give-back ended meanwhile looks again before the refusal stands.
 const MOVED_RETRIES: u32 = 16;
 const GRANT_WAIT_NS: u64 = 50_000_000;
+/// The fence bound in nanoseconds: all the sleeps of one [`wait_move`] together, as the move waited for has one fence to wait for.
+const MOVE_WAIT_NS: u64 = 100_000_000;
 
 /// `iodomain_grant_vector(domain, index) -> (interrupt, msi_address)` (8.3; the MSI-X data word is always `abi::iodomain::MSI_DATA`,
 /// 1). The order of 11.2: under `OBJ` (with `IOMMU` inside for the index's state) the handle, the charge (the ledger under `OBJ`) and an
@@ -1946,22 +1988,18 @@ pub fn move_vector_here<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveErr
 /// [`move_vector_here`], or the move to file `to` (the device worker's placement).
 fn move_vector_to<E: IoEnv>(e: &mut E, v: VectorRef, to: Option<u16>) -> Result<(), MoveError> {
     let mut started = Err(MoveError::Busy);
-    wait_until(
-        e,
-        |e| e.aim_ready(v, true),
-        |e| {
-            started = e
-                .irq(|c, _| match to {
-                    // (a placement the worker took is made in the same section of `AIA` that checks it was not cancelled: an `interrupt_deliver_here` that cancels it then
-                    // moves under `AIA` itself, so its move is the later one)
-                    Some(_) if !c.vecs.words().still_taken(v) => Ok(Moved::Stays),
-                    Some(f) => c.vecs.move_to(c.ids, c.harts, v, f),
-                    None => c.vecs.move_here(c.ids, c.harts, v),
-                })
-                .unwrap_or(Err(MoveError::Dead));
-            !matches!(started, Err(MoveError::Busy))
-        },
-    );
+    wait_move(e, v, |e| {
+        started = e
+            .irq(|c, _| match to {
+                // (a placement the worker took is made in the same section of `AIA` that checks it was not cancelled: an `interrupt_deliver_here` that cancels it then
+                // moves under `AIA` itself, so its move is the later one)
+                Some(_) if !c.vecs.words().still_taken(v) => Ok(Moved::Stays),
+                Some(f) => c.vecs.move_to(c.ids, c.harts, v, f),
+                None => c.vecs.move_here(c.ids, c.harts, v),
+            })
+            .unwrap_or(Err(MoveError::Dead));
+        !matches!(started, Err(MoveError::Busy))
+    });
     let r = match started? {
         Moved::Stays => Ok(()),
         Moved::Retarget => retarget(e, v),
@@ -1983,6 +2021,12 @@ fn resettle<E: IoEnv>(e: &mut E) {
 /// entry names the route's open identity; `Busy` when it did not open within the bound (the move is left to the settle that its
 /// opening asks for); `Dead` when the vector is being revoked or its domain destroyed, or the fence did not complete (leaked).
 fn retarget<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
+    let r = retarget_busy(e, v);
+    e.note_move_end(); // (the route is idle again, whatever `r` says: a `wait_move` may sleep for it)
+    r
+}
+
+fn retarget_busy<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
     let mut queued = None;
     let ok = wait_until(
         e,
@@ -2009,6 +2053,7 @@ fn retarget<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
         _ => return Err(MoveError::Dead), // (the vector is being revoked or its domain destroyed)
     }
     let Some(Some((d, k))) = e.irq(|c, _| c.vecs.vector_of(v)) else {
+        let _ = e.irq(|c, _| c.vecs.unbusy(v));
         return Err(MoveError::Dead);
     };
     if !wait_vector(e, d, k) {
@@ -2017,6 +2062,11 @@ fn retarget<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
     }
     match e.irq_iommu(|c, _, s, _| c.vecs.fenced(c.ids, c.harts, s, v)) {
         Some(Ok(true)) => Ok(()),
+        // (a refused `fenced` left the route as it was: still ours to free)
+        Some(Err(_)) => {
+            let _ = e.irq(|c, _| c.vecs.unbusy(v));
+            Err(MoveError::Dead)
+        }
         _ => Err(MoveError::Dead),
     }
 }
