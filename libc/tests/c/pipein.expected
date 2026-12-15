@@ -1,0 +1,8 @@
+ok: standard input is a pipe to read
+ok: bytes left and the writer gone: in and hangup
+ok: the bytes
+ok: at the end: hangup alone
+ok: and to epoll
+ok: the end
+ok: a program started on a pipe's end
+pipein: 0 failures

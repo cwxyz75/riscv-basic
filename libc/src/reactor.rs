@@ -89,6 +89,15 @@ impl waitcore::Env for Libc {
         }
     }
 
+    fn bind_edge(&self, key: u64, object: u64, mask: u32) -> Bound {
+        let r = sys::port_bind_flags(self.port, object, mask, key, port_flags::EDGE);
+        match r.status() {
+            Some(Status::Ok) => Bound::Ok,
+            Some(Status::NoMemory | Status::Quota) => Bound::NoRoom,
+            _ => Bound::Gone,
+        }
+    }
+
     fn unbind(&self, key: u64) {
         sys::port_unbind(self.port, key);
     }
@@ -286,16 +295,6 @@ pub fn watch_child(h: u64, child: u64) -> bool {
     let end = waitcore::child_key(waitcore::KIND_CHILD_END, child);
     let stop = waitcore::child_key(waitcore::KIND_CHILD_STOP, child);
     waitcore::watch(&env, h, (end, sg::TERMINATED), (stop, sg::STOPPED))
-}
-
-/// A child that stopped goes on: hear of its next stop.
-pub fn rearm_stop(child: u64) {
-    if let Some(env) = made() {
-        sys::port_rearm(
-            env.port,
-            waitcore::child_key(waitcore::KIND_CHILD_STOP, child),
-        );
-    }
 }
 
 /// In a `fork` child: the copied handles to the parent's port are closed (the port and its bindings are the parent's); it makes its own.

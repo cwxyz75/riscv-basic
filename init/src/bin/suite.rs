@@ -48227,7 +48227,8 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
 
 /// EPL1: `ctest pollmany` (`libc/tests/c/pollmany.c`): `poll` over 1000 pipes, 100 rounds of 3 becoming ready, and the system calls
 /// of a `poll` with nothing changed the same as for 10; what else `poll` and `select` answer as their set changes. It prints what
-/// the host's build prints (`pollmany.expected`). In a job of its own that may hold the 2000 socket objects (the shell's session
+/// the host's build prints (`pollmany.expected`). Then `ctest pollmany spawnin`: a program started on the read end of a pipe (as a
+/// shell's pipeline gives it) sees a hangup alone at its end (`pipein.expected`). In a job of its own that may hold the 2000 socket objects (the shell's session
 /// allows 256), with a scratch directory for its one file.
 fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
     const WANT: &str = include_str!("../../../libc/tests/c/pollmany.expected");
@@ -48287,16 +48288,27 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
         "ctest pollmany printed something other than the host (the c| lines)"
     );
     ensure_eq!(code, 0, "ctest pollmany exits 0");
-    Ok(())
+    started_run(
+        &[b"ctest", b"pollmany", b"spawnin"],
+        u64::MAX,
+        include_str!("../../../libc/tests/c/pipein.expected"),
+        1,
+        b"bin/ctest",
+    )
 }
 
 /// Run `ctest` with `args` in a job of its own that may hold `objects` kernel objects, serving its spawn requests in another: it
 /// must print `want`, exit 0 and have started `starts` programs.
 fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcome {
+    started_run(args, objects, want, starts, b"bin/hello")
+}
+
+/// [`children_run`] with the image the program's starts get.
+fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]) -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
-    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (off, len) = image_entry(bi, kid)?;
     let kid = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -48357,7 +48369,7 @@ fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcom
     }
     ensure!(
         got == want.as_bytes(),
-        "ctest children printed something other than the host (the c| lines)"
+        "ctest printed something other than the host (the c| lines)"
     );
     ensure_eq!(spawned, starts, "the programs ctest started");
     ensure_eq!(code, 0, "ctest children exits 0");

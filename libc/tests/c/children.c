@@ -340,6 +340,16 @@ int children_test(int argc, char **argv) {
     kill(p, SIGSTOP);
     r = waitpid(p, &st, WUNTRACED) == p;
     printf("stopped: %d\n", r && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+    /* continued and stopped again with nothing asked in between: the second stop is one more to report */
+    kill(p, SIGCONT);
+    kill(p, SIGSTOP);
+    pid_t again = 0;
+    for (int i = 0; i < 2000 && again == 0; i++) {
+        again = waitpid(p, &st, WUNTRACED | WNOHANG);
+        if (!again) usleep(1000);
+    }
+    printf("stopped again: %d\n", again == p && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+    printf("and reported once: %d\n", (int)waitpid(p, &st, WUNTRACED | WNOHANG));
     /* a `fork` child made now has no stopped child of its own: its signal checks cost what they did without one */
     pid_t f = fork();
     if (f == 0) {

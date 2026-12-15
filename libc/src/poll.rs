@@ -423,7 +423,12 @@ impl Set {
                         } else {
                             waitcore::KIND_CHILD_STOP
                         };
-                        children.push((kind, k & !KEY_CHILD));
+                        let heard = if kind == waitcore::KIND_CHILD_STOP {
+                            waitcore::STOP_HEARD
+                        } else {
+                            0
+                        };
+                        children.push((kind, k & !KEY_CHILD | heard));
                     }
                     k => {
                         if seen.insert(k) {

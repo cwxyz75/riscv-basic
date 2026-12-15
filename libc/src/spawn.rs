@@ -19,6 +19,7 @@ use rt::abi::signals;
 use rt::sync::Mutex;
 use rt::sync::Semaphore;
 use rt::sys;
+use waitcore::stops::{Report, Stops};
 
 static SPAWN_CH: AtomicU64 = AtomicU64::new(0);
 /// Requests and replies on the spawn channel are one exchange at a time.
@@ -39,10 +40,8 @@ struct Child {
     /// whose `exec` failed).
     h: u64,
     done: Option<i32>,
-    /// A stop was reported to `waitpid(WUNTRACED)` (so a continue can be reported to `WCONTINUED`).
-    stop_seen: bool,
-    /// The child is stopped, as the signal port last told.
-    stopped: bool,
+    /// Its stops, as the ports told and `waitpid` was told.
+    stops: Stops,
 }
 
 /// The children, by a number of their own (the order they were started in, and their key on the signal port: a pid of the
@@ -76,8 +75,7 @@ impl Children {
                 pid,
                 h,
                 done,
-                stop_seen: false,
-                stopped: false,
+                stops: Stops::default(),
             },
         );
         self.by_pid.insert((pid, serial));
@@ -110,7 +108,7 @@ impl Children {
 
     fn remove(&mut self, serial: u64) -> Option<Child> {
         let c = self.all.remove(&serial)?;
-        if c.stopped {
+        if c.stops.stopped() {
             no_longer_stopped(c.h);
         }
         self.by_pid.remove(&(c.pid, serial));
@@ -194,8 +192,11 @@ pub fn has_children() -> bool {
     !CHILDREN.lock().all.is_empty()
 }
 
-/// A packet of the signal port about child `serial` (`waitcore::KIND_CHILD_*`): true if anything was recorded.
+/// A packet of a port about child `serial` (`waitcore::KIND_CHILD_*`; a stop a set's own port heard of has
+/// `waitcore::STOP_HEARD` in the number): true if anything was recorded.
 pub fn child_event(kind: u64, serial: u64) -> bool {
+    let by_set = serial & waitcore::STOP_HEARD != 0;
+    let serial = serial & !waitcore::STOP_HEARD;
     let mut g = CHILDREN.lock();
     let Some(c) = g.all.get_mut(&serial) else {
         return false;
@@ -203,39 +204,47 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
     if c.h == 0 {
         return false;
     }
-    // (a stop may be heard by more than one port: it is one stop)
-    if kind != waitcore::KIND_CHILD_END && c.stopped {
-        return false;
-    }
     if kind == waitcore::KIND_CHILD_END {
         // (its handle goes now, and the bindings made through it with it: all that is kept of it is its status)
         c.done = Some(sys::process_exit_code(c.h).a1 as i64 as i32);
-        if c.stopped {
+        if c.stops.stopped() {
             no_longer_stopped(c.h);
         }
         sys::handle_close(c.h);
         c.h = 0;
-        c.stopped = false;
+        c.stops = Stops::default();
         g.release(serial);
         g.over(serial);
+        return true;
+    }
+    let was = c.stops.stopped();
+    let recorded = if by_set {
+        c.stops
+            .heard_by_set(sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0)
     } else {
-        now_stopped(c.h);
-        c.stopped = true;
+        c.stops.heard_by_process()
+    };
+    if recorded {
+        if !was {
+            now_stopped(c.h);
+        }
         g.hold(serial);
         crate::sig::child_stopped_or_continued();
     }
-    true
+    recorded
 }
 
 /// A stopped child that goes on raises nothing (its STOPPED signal only goes down), so it is asked: true if it went on, which is
-/// recorded and its next stop listened for.
-fn went_on(serial: u64, c: &mut Child) -> bool {
-    if !c.stopped || sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0 {
+/// recorded. Its next stop is heard by the edge binding that heard this one.
+fn went_on(c: &mut Child) -> bool {
+    if !c.stops.stopped()
+        || !c
+            .stops
+            .look(sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0)
+    {
         return false;
     }
-    c.stopped = false;
     no_longer_stopped(c.h);
-    crate::reactor::rearm_stop(serial);
     crate::sig::child_stopped_or_continued();
     true
 }
@@ -252,8 +261,8 @@ pub fn continued_children() -> bool {
         let Some(c) = all.get_mut(&serial) else {
             return false;
         };
-        any |= went_on(serial, c);
-        c.stopped || c.stop_seen
+        any |= went_on(c);
+        c.stops.held()
     });
     HELD.store(held.len(), Ordering::Release);
     any
@@ -597,8 +606,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
                     if r.status == 0 {
                         // (a continue the library makes is recorded here, and whoever waits for it is told: nothing is polled)
                         let resumed = sig == 18
-                            && serial
-                                .is_some_and(|s| g.all.get_mut(&s).is_some_and(|c| went_on(s, c)));
+                            && serial.is_some_and(|s| g.all.get_mut(&s).is_some_and(went_on));
                         drop(g);
                         if resumed {
                             crate::reactor::changed();
@@ -1060,19 +1068,23 @@ fn look(pid: c_int, options: c_int) -> Look {
         if pid > 0 && c.pid != pid {
             continue;
         }
-        if c.stopped && !c.stop_seen && options & WUNTRACED != 0 {
-            c.stop_seen = true;
-            report = Some((c.pid, (19 << 8) | 0x7f)); // stopped by SIGSTOP
-            break;
+        // (without `WUNTRACED` a stop is left to be told; the going on after one that was told is taken either way)
+        if c.stops.stopped() && options & WUNTRACED == 0 {
+            watching_continue |= c.stops.seen();
+            continue;
         }
-        if !c.stopped && c.stop_seen {
-            c.stop_seen = false;
-            if options & WCONTINUED != 0 {
+        match c.stops.report(options & WCONTINUED != 0) {
+            Some(Report::Stopped) => {
+                report = Some((c.pid, (19 << 8) | 0x7f)); // stopped by SIGSTOP
+                break;
+            }
+            Some(Report::Continued) => {
                 report = Some((c.pid, 0xffff));
                 break;
             }
+            None => {}
         }
-        watching_continue |= c.stop_seen;
+        watching_continue |= c.stops.seen();
     }
     match report {
         Some((pid, status)) => Look::Found(pid, status),

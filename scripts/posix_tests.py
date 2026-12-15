@@ -19,6 +19,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --sockets-c        print the host's transcript of `libc/tests/c/sockets_threads.c` (the threaded part of `ctest sockets`)
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
+    posix_tests.py --wait-self-test   (the feature gate, job `host (rest)`) run the programs of the waiting calls on a Linux host and require their committed transcripts
     posix_tests.py --rwlock-c         print the host's transcript of `libc/tests/c/rwlock.c` (`ctest rwlock`; a Linux host's: `rwlock.expected`)
     posix_tests.py --self-test
 """
@@ -274,28 +275,38 @@ def sockets_c_expected():
     return want
 
 
-def host_wait_c_transcript(name):
+def host_wait_c_transcript(name, *args):
     """`libc/tests/c/<name>.c` (`epoll`, `pollmany`) built and run on a Linux host: the transcript `ctest <name>` must print (EPL1)."""
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, name + "_host")
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", name + ".c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit(f"could not build the host {name} program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        run = subprocess.run([exe, *args], capture_output=True, text=True, timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host {name} program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
 
 
-def wait_c_expected(name):
-    """`<name>.expected`, which the suite compares `ctest <name>` with and which a Linux host's run (CI) must still agree with (another
-    host has no epoll, or answers a closed pipe's other end differently)."""
-    want = committed(name + ".expected")
+def wait_c_expected(name, *args, expected=None):
+    """`<name>.expected` (or `expected`), which the suite compares `ctest <name> <args>` with and which a Linux host's run (CI) must still agree with
+    (another host has no epoll, or answers a closed pipe's other end differently)."""
+    expected = expected or name + ".expected"
+    want = committed(expected)
     if linux():
-        live = host_wait_c_transcript(name)
+        live = host_wait_c_transcript(name, *args)
         if live != want:
-            raise SystemExit(f"{name}.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+            raise SystemExit(f"{expected} is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
     return want
+
+
+def wait_self_test():
+    """The C programs of the waiting calls (EPL1, EPL2), which a Linux host builds and runs in seconds: the feature gate's part of `--self-test`."""
+    wait_c_expected("epoll")
+    wait_c_expected("pollmany")
+    wait_c_expected("pollmany", "spawnin", expected="pipein.expected")
+    # (`ctest children` has its stop and continue lines: the host's run of it is the oracle there too)
+    children_c_expected()
 
 
 def host_rwlock_c_transcript():
@@ -402,9 +413,7 @@ def self_test():
     files_c_expected()
     sockets_c_expected()
     rwlock_c_expected()
-    children_c_expected()
-    wait_c_expected("epoll")
-    wait_c_expected("pollmany")
+    wait_self_test()
     if linux():
         pshared_c_expected()
     if not fetched():
@@ -434,6 +443,9 @@ if __name__ == "__main__":
         print("\n".join(cases()))
     elif "--self-test" in sys.argv:
         self_test()
+    elif "--wait-self-test" in sys.argv:
+        wait_self_test()
+        print("posix_tests: the waiting programs' transcripts are " + ("this host's" if linux() else "committed (not run: not Linux)"))
     elif "--malloc-c" in sys.argv:
         print("\n".join(host_malloc_c_transcript()))
     elif "--sockets-c" in sys.argv:
