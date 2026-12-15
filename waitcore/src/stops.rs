@@ -41,14 +41,17 @@ impl Stops {
         self.seen = false;
     }
 
-    /// The process's port gave a stop's packet: true if that records a stop. One that finds the child recorded as stopped is a
-    /// new stop (it went on and stopped again with nobody looking), unless a set's port recorded this one already and the
-    /// child has not been seen to go on since.
-    pub fn heard_by_process(&mut self) -> bool {
-        if core::mem::take(&mut self.ahead) && self.stopped {
+    /// The process's port gave a stop's packet, and `up` is the child's STOPPED signal now: true if it tells of a stop not told of
+    /// before (`SIGCHLD`). One that finds the child recorded as stopped is a new stop (it went on and stopped again with nobody
+    /// looking), unless a set's port recorded this one already. A stop the child has already gone on from is not recorded:
+    /// there is nothing for `waitpid` to report, and what was waiting to be reported stays.
+    pub fn heard_by_process(&mut self, up: bool) -> bool {
+        if core::mem::take(&mut self.ahead) && (self.stopped || !up) {
             return false;
         }
-        self.record();
+        if up {
+            self.record();
+        }
         true
     }
 
@@ -72,15 +75,15 @@ impl Stops {
     }
 
     /// What `waitpid(WUNTRACED)` is told, once: the stop, or the going on after a stop that was reported (`continued`:
-    /// `WCONTINUED`; without it the going on is forgotten).
+    /// `WCONTINUED`; a `waitpid` without it leaves the going on to be told).
     pub fn report(&mut self, continued: bool) -> Option<Report> {
         if self.stopped && !self.seen {
             self.seen = true;
             return Some(Report::Stopped);
         }
-        if !self.stopped && self.seen {
+        if !self.stopped && self.seen && continued {
             self.seen = false;
-            return continued.then_some(Report::Continued);
+            return Some(Report::Continued);
         }
         None
     }

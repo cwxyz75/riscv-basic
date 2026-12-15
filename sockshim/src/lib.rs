@@ -301,7 +301,7 @@ pub enum Kind {
     PipeRead,
     /// Its write end.
     PipeWrite,
-    /// A two-way stream: a `socketpair`, a connected TCP stream, a standard stream the program was started with.
+    /// A two-way stream: a `socketpair`, a connected TCP stream, a standard stream given with both rights (the terminal).
     Duplex,
     /// A listener: its channel says when a connection waits.
     Listener,

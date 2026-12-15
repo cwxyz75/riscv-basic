@@ -42,6 +42,8 @@ struct World {
     lib: Stops,
     port: bool,
     set: bool,
+    /// The latest stop was reported.
+    told: bool,
 }
 
 impl World {
@@ -54,6 +56,7 @@ impl World {
                 };
                 self.port = true;
                 self.set = true;
+                self.told = false;
             }
             Ev::Cont if self.model.stopped => {
                 self.model = Model {
@@ -63,11 +66,15 @@ impl World {
             }
             Ev::Port if self.port => {
                 self.port = false;
-                self.lib.heard_by_process();
+                let before = self.lib;
+                self.lib.heard_by_process(self.model.stopped);
+                self.running_is_not_recorded(before, trace);
             }
             Ev::Set if self.set => {
                 self.set = false;
+                let before = self.lib;
                 self.lib.heard_by_set(self.model.stopped);
+                self.running_is_not_recorded(before, trace);
             }
             Ev::Look => {
                 self.lib.look(self.model.stopped);
@@ -83,6 +90,8 @@ impl World {
                 };
                 if want == Some(Report::Stopped) {
                     assert_eq!(got, want, "a stop was lost: {trace:?}");
+                } else if want == Some(Report::Continued) && self.told {
+                    assert_eq!(got, want, "a going on was lost: {trace:?}");
                 } else {
                     // (a continue may go unreported, when nothing saw the stop before it: never one that did not happen)
                     assert!(
@@ -93,8 +102,22 @@ impl World {
                 if got.is_some() {
                     self.model.report = None;
                 }
+                if got == Some(Report::Stopped) {
+                    self.told = true;
+                }
             }
             _ => {}
+        }
+    }
+
+    /// A packet that arrives when the child runs again records no stop and takes no report away.
+    fn running_is_not_recorded(&self, before: Stops, trace: &[Ev]) {
+        if !self.model.stopped {
+            assert_eq!(
+                (self.lib.stopped(), self.lib.seen()),
+                (before.stopped(), before.seen()),
+                "a stop recorded for a running child: {trace:?}"
+            );
         }
     }
 }

@@ -477,14 +477,15 @@ fn kind_of(have: u32) -> Kind {
     }
 }
 
-/// The rights a started program gets for a stream of `kind`: all of this handle's, but for a pipe's end only those of its way.
-fn rights_for_child(kind: Kind) -> u32 {
-    let one_way = Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0;
-    match kind {
-        Kind::PipeRead => one_way | Rights::READ.0,
-        Kind::PipeWrite => one_way | Rights::WRITE.0,
-        _ => Rights::SAME.0,
-    }
+/// The rights a started program gets for the stream `h` of `kind`: all of this handle's, but for a pipe's end only those of
+/// its way.
+fn rights_for_child(h: u64, kind: Kind) -> u32 {
+    let other_way = match kind {
+        Kind::PipeRead => Rights::WRITE.0,
+        Kind::PipeWrite => Rights::READ.0,
+        _ => return Rights::SAME.0,
+    };
+    rt::sys::handle_basic(h).map_or(Rights::SAME.0, |b| b.rights as u32 & !other_way)
 }
 
 /// Install the three standard streams (handles 0 = absent).
@@ -1251,6 +1252,10 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
             -1
         }
         Entry::Stream(s) => {
+            if s.kind == Kind::PipeWrite {
+                errno::set(9);
+                return -1;
+            }
             let h = s.h;
             if s.shut_rd.load(Ordering::Relaxed) {
                 return read_shut(h, buf as *mut u8, n);
@@ -1319,6 +1324,10 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
             -1
         }
         Entry::Stream(s) => {
+            if s.kind == Kind::PipeRead {
+                errno::set(9);
+                return -1;
+            }
             let (h, shut) = (s.h, s.shut_wr.load(Ordering::Relaxed));
             let dontwait = s.nonblock.load(Ordering::Relaxed);
             drop(s); // (as in `read`)
@@ -1657,7 +1666,7 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
 pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>)> {
     match lookup(fd)? {
         Entry::Stream(s) => {
-            let d = rt::sys::handle_duplicate(s.h, rights_for_child(s.kind));
+            let d = rt::sys::handle_duplicate(s.h, rights_for_child(s.h, s.kind));
             if d.status != 0 {
                 return None;
             }

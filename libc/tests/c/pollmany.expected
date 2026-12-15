@@ -33,6 +33,7 @@ ok: fcntl makes it not block
 ok: and block again
 ok: the peer closed: the end, not EAGAIN
 ok: a pipe's ends are one way each
+ok: each the wrong way is EBADF
 ok: an empty pipe that does not block
 ok: a full one
 ok: drained

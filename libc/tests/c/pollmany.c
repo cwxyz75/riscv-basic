@@ -280,6 +280,7 @@ static void nonblocking(void) {
     close(s[0]);
 
     CHECK(pipe(p) == 0 && fcntl(p[0], F_GETFL) == O_RDONLY && fcntl(p[1], F_GETFL) == O_WRONLY, "a pipe's ends are one way each");
+    CHECK(read(p[1], b, 8) < 0 && errno == EBADF && write(p[0], "x", 1) < 0 && errno == EBADF, "each the wrong way is EBADF");
     CHECK(fcntl(p[0], F_SETFL, O_NONBLOCK) == 0 && read(p[0], b, 8) < 0 && errno == EAGAIN, "an empty pipe that does not block");
     CHECK(fcntl(p[1], F_SETFL, O_NONBLOCK) == 0 && fill(p[1]) && !writable(p[1]), "a full one");
     CHECK(drain(p[0]) && writable(p[1]), "drained");

@@ -218,14 +218,14 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
         return true;
     }
     let was = c.stops.stopped();
+    let up = sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0;
     let recorded = if by_set {
-        c.stops
-            .heard_by_set(sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0)
+        c.stops.heard_by_set(up)
     } else {
-        c.stops.heard_by_process()
+        c.stops.heard_by_process(up)
     };
     if recorded {
-        if !was {
+        if !was && c.stops.stopped() {
             now_stopped(c.h);
         }
         g.hold(serial);
