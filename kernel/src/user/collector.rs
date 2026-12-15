@@ -533,7 +533,7 @@ fn ready() -> bool {
 }
 
 /// Do dead jobs wait for the unlink (KLIM1)? One atomic load of the ledger's unlink stack.
-fn unlinks_pending() -> bool {
+pub(super) fn unlinks_pending() -> bool {
     kmem::ledger_if_made().is_some_and(kcore::job::Jobs::unlinks_pending)
 }
 
@@ -546,8 +546,25 @@ fn unlink_jobs() {
     let Some(jobs) = kmem::ledger_if_made() else {
         return;
     };
-    jobs.unlink_pending(UNLINK_BUDGET);
+    // (inside the ledger's gate, as every release of a job's last use: the frame ledger's audit reads between none of its steps (`kmem::audit_gate`); a few slots a
+    // gate, the gate holding interrupts off, with a preemption point between: KW1)
+    let mut left = UNLINK_BUDGET;
+    while left > 0 && jobs.unlinks_pending() {
+        let n = UNLINK_STEP.min(left);
+        let done = {
+            let mut lazy = kmem::lazy_jobs();
+            kcore::job::JobsAt::ledger(&mut lazy).unlink_pending(n)
+        };
+        if done == 0 {
+            break;
+        }
+        left = left.saturating_sub(done);
+        irq::window();
+    }
 }
+
+/// The slots one hold of the ledger's gate unlinks.
+const UNLINK_STEP: usize = 16;
 
 /// The thread: sleep until a pass runs or is asked for or the level moved, then do one unit, clean up what it destroyed and pass a preemption point.
 fn main(_: usize) {
