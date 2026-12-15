@@ -4793,6 +4793,11 @@ impl Vmos {
         // node's index floor (at least one leaf, the source having a page) and its list of two. A change of the source in the window can change the
         // choice (a first entry of its own, or its last gone): then nothing is attached and the call is to be made again, BUSY (RETRY), the prepared
         // child let go by the caller; OSP4 part 2 re-review)
+        // (a source that went in the window is GONE in either mode, before any choice is compared: the attach would link the child to an id no VMO has, and
+        // a SNAPSHOT that would reuse the source's node would answer BUSY for a source no retry can find)
+        if self.vmo(source).is_none() {
+            return Err(VmoError::Gone);
+        }
         if mode == ChildMode::Snapshot {
             let prepared_new = self.vmo(child).is_some_and(|c| c.hidden_floor_paid > 0);
             let new_now = self.snapshot_reuse(source, offset, pages).is_none();

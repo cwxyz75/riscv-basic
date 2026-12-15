@@ -2978,8 +2978,8 @@ fn child_attach_in<M: PhysMem>(
             kcore::aspace::VmoError::Quota => Status::Quota,
             kcore::aspace::VmoError::Busy => Status::Retry,
             // (the source went in the window the section was ended for: the child's object is made with no family held, and another thread of the caller's
-            // process can close the source's last handle meanwhile; the call is linearised at the handle's lookup, SYSCALLS "Where the call takes effect",
-            // but a VMO that is gone answers BAD_HANDLE)
+            // process can close the source's last handle meanwhile; `child_attach_paid` checks it first, in either mode, and a VMO that is gone answers
+            // BAD_HANDLE, SYSCALLS "Where the call takes effect")
             kcore::aspace::VmoError::Gone => Status::BadHandle,
             // (not reached: the other refusals of `child_attach_paid` are those above)
             kcore::aspace::VmoError::OutOfRange

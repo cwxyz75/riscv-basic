@@ -5102,20 +5102,33 @@ fn a_vmo_write_that_meets_a_snapshot_fence_is_held_off_and_then_completes() {
         )
     };
     assert_eq!(write(&mut w).expect_err("held off").0, Status::Retry);
+    // (the fence's need is posted, or the trap path would hand the RETRY to the user instead of sleeping: SYSCALLS "vmo_create_child")
+    let need = w.vmos.take_need().expect("the refused write posted a need");
+    assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
+    assert_eq!(need.vmo, id);
     w.run_walk(walk);
     assert!(!w.vmos.is_snapshotting(id), "the fence is down");
     write(&mut w).expect("the write completes once the walk has ended");
 }
 
 /// `vmo_create_child` whose source went between the handle's lookup and the attach (the child's object is made with the family's section ended, and
-/// another thread of the caller's process can close the source's last handle then) answers BAD_HANDLE, not BAD_STATE.
+/// another thread of the caller's process can close the source's last handle then) answers BAD_HANDLE, not BAD_STATE, and attaches nothing: a SNAPSHOT
+/// that makes a new node, a SNAPSHOT that reuses the source's node (it answered RETRY), and a PRIVATE child (it was made, linked to a VMO that is gone).
 #[test]
-fn a_snapshot_whose_source_goes_before_the_attach_answers_bad_handle() {
-    {
+fn a_child_whose_source_goes_before_the_attach_answers_bad_handle() {
+    for (flags, twice) in [
+        (abi::child_flags::SNAPSHOT, false),
+        (abi::child_flags::SNAPSHOT, true),
+        (abi::child_flags::PRIVATE, false),
+    ] {
         let (mut w, _) = world();
         let (v, id) = w.vmo_and_id(4, JobId::ROOT);
         w.vmos.write(&mut w.mm, &mut w.jobs, id, 0, &[1]).unwrap();
-        let a = [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0];
+        let a = [v, 0, 4 * 4096, 0, flags, 0];
+        if twice {
+            // (the first SNAPSHOT makes the node the second reuses: the source has nothing of its own since)
+            w.ok(nr::VMO_CREATE_CHILD, a);
+        }
         let mut rel = common::Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, id);
         // (the second end of a section: the first is `child_prepare`'s, which finds the source gone itself; the second is `child_object`'s, the window)
         rel.skip = 1;
@@ -5128,6 +5141,10 @@ fn a_snapshot_whose_source_goes_before_the_attach_answers_bad_handle() {
             machine: &mut w.tlb,
         };
         let r = proc_call(nr::VMO_CREATE_CHILD, a, &mut c).expect("handled");
-        assert_eq!(r.expect_err("the source went").0, Status::BadHandle);
+        assert_eq!(
+            r.expect_err("the source went").0,
+            Status::BadHandle,
+            "flags {flags}, second SNAPSHOT {twice}"
+        );
     }
 }
