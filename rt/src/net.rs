@@ -1025,8 +1025,6 @@ impl Stream {
         if data.is_empty() {
             return Ok(0);
         }
-        // (a call that does not wait)
-        let at_once = deadline <= sys::clock_get();
         loop {
             // (one call takes at most the socket's buffer size)
             let n = data.len().min(abi::limits::SOCKET_BUFFER);
@@ -1046,17 +1044,32 @@ impl Stream {
                     }
                 }
                 // our own job's quota is spent: wait a little for the stack to drain what is queued
-                // a call that does not wait says the shortage itself: the socket stays writable, so a caller told to try again when
-                // it becomes writable would never hear of it (an edge-triggered one waits for that rise)
-                Some(Status::NoMemory) | Some(Status::Quota) if at_once => {
-                    return Err(NetError::Sys(w.status));
-                }
                 Some(Status::NoMemory) | Some(Status::Quota) => {
                     if sys::clock_get() >= deadline {
                         return Err(NetError::TimedOut);
                     }
                     crate::io::nap(2);
                 }
+                Some(Status::PeerClosed) => {
+                    drop(self.read_notices());
+                    return Err(NetError::Stack(pn::status::CONN_RESET));
+                }
+                _ => return Err(NetError::Sys(w.status)),
+            }
+        }
+    }
+
+    /// One write of what fits now, never waiting. No room is `TimedOut`; a refusal for memory or quota is the kernel's own status
+    /// (the socket stays writable, so a caller that took it for no room would wait for a rise that never comes).
+    pub fn try_write(&self, data: &[u8]) -> Result<usize, NetError> {
+        let n = data.len().min(abi::limits::SOCKET_BUFFER);
+        loop {
+            let w = sys::socket_write(self.sock, data.as_ptr(), n);
+            match w.status() {
+                // (AC6: nothing was written: call again now)
+                Some(Status::Retry) => {}
+                Some(Status::Ok) if w.a1 > 0 => return Ok(w.a1),
+                Some(Status::Ok) | Some(Status::ShouldWait) => return Err(NetError::TimedOut),
                 Some(Status::PeerClosed) => {
                     drop(self.read_notices());
                     return Err(NetError::Stack(pn::status::CONN_RESET));

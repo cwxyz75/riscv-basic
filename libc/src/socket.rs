@@ -675,7 +675,7 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
             }
             // blocking: all of it (the C contract of a blocking send); nonblocking: what fits
             if nonblock {
-                match st.write(data, deadline) {
+                match st.try_write(data) {
                     Ok(n) => n as isize,
                     Err(e) => failn(match e {
                         NetError::Stack(12) => EPIPE,
