@@ -50,6 +50,24 @@ struct Slot {
 /// The slots, one for each address-space cell (made once at boot by `init`, and kept for good).
 static RECORD: AtomicPtr<kcore::chunkvec::ChunkVec<Slot>> = AtomicPtr::new(core::ptr::null_mut());
 
+/// The slots in use now, the most there have been at once, and the processes recorded since boot (`debug_stat` 388 and 389: counters the suite reads
+/// without a race with the teardowns, KLIM8).
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static PEAK: AtomicU64 = AtomicU64::new(0);
+static CLAIMS: AtomicU64 = AtomicU64::new(0);
+
+/// The most processes that have been on the record at once.
+#[cfg(any(not(feature = "release"), feature = "release-suite"))]
+pub(crate) fn peak() -> u64 {
+    PEAK.load(Ordering::Relaxed)
+}
+
+/// The processes recorded since boot (each is counted when its first note finds its slot free).
+#[cfg(any(not(feature = "release"), feature = "release-suite"))]
+pub(crate) fn claims() -> u64 {
+    CLAIMS.load(Ordering::Relaxed)
+}
+
 /// The record, `n` slots (one for each address-space cell). Boot, once, before any process is made.
 #[allow(clippy::expect_used)] // INVARIANT: boot only: an allocation failure there is a failure to start
 pub(crate) fn init(n: usize) {
@@ -94,6 +112,11 @@ pub(crate) fn note(index: usize, pid: u64, stage: Stage) {
         .is_ok()
     {
         slot.since.store(now, Ordering::Release);
+        CLAIMS.fetch_add(1, Ordering::Relaxed);
+        PEAK.fetch_max(
+            LIVE.fetch_add(1, Ordering::Relaxed).saturating_add(1),
+            Ordering::Relaxed,
+        );
     }
     if stage as u64 >= Stage::Taken as u64 {
         let _ = slot
@@ -118,7 +141,9 @@ pub(crate) fn done(index: usize) {
         s.since.store(0, Ordering::Release);
         s.taken.store(0, Ordering::Release);
         s.stage.store(0, Ordering::Release);
-        s.pid.store(0, Ordering::Release);
+        if s.pid.swap(0, Ordering::AcqRel) != 0 {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 

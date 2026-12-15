@@ -21367,8 +21367,11 @@ fn many_children_do_not_leak() -> Outcome {
 }
 
 /// KLIM8 (OD407): a job of 200 processes, each blocked in a wait, is killed at once, and every teardown ends. The table of the processes on their way out
-/// had 128 slots and the kernel panicked when more overlapped; it has a slot for each address-space cell now. The leak report (T278, `debug_stat` 387)
-/// lists more than the 64 processes the diagnostic record held, when the kill has put them all on it.
+/// had 128 slots and the kernel panicked when more overlapped; it has a slot for each address-space cell now (the ledger's and the T278 record share the
+/// cell's index). What is checked does not depend on how the teardowns race the kill: the record took a first note of every one of the 200 (`debug_stat` 389,
+/// a count of claims since boot: the old 64-slot record lost the rest), and at the peak more than 64 were on it at once (388; the kill marks all 200 in a
+/// loop of microseconds each while a teardown takes milliseconds, so the overlap is not a matter of luck, but it is a timing, so the bound is the old
+/// record's 64 and not the ledger's 128). The leak report lists what is on it (387).
 fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
     const KIDS: usize = 200;
     let root = root_job()?;
@@ -21381,16 +21384,16 @@ fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
         sys::handle_close(m);
         kids.push(p);
     }
+    let claims0 = sys::debug_stat(389);
     ensure_eq!(st(sys::job_kill(j, -1)), Some(S::Ok), "kill the job");
-    // (the report is read at once and while the teardowns run: the most it listed at one time)
-    let mut most = sys::debug_stat(387);
+    let mut listed = sys::debug_stat(387);
     let until = sys::clock_get() + 60_000;
     loop {
         let r = sys::object_wait(j, sig::NO_PROCESSES, sys::clock_get() + 1);
         if r.status == 0 {
             break;
         }
-        most = most.max(sys::debug_stat(387));
+        listed = listed.max(sys::debug_stat(387));
         ensure!(
             sys::clock_get() < until,
             "the job's processes did not all end"
@@ -21401,9 +21404,14 @@ fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
     }
     sys::handle_close(j);
     sys::handle_close(root);
+    let (claimed, peak) = (sys::debug_stat(389) - claims0, sys::debug_stat(388));
     ensure!(
-        most > 64,
-        "the leak report listed at most {most} of the processes ending at once"
+        claimed >= KIDS as u64,
+        "the record took a note of {claimed} of the {KIDS} processes ending"
+    );
+    ensure!(
+        peak > 64,
+        "at most {peak} processes were on the record at once (the report listed {listed})"
     );
     Ok(())
 }
