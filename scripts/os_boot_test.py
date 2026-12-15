@@ -384,7 +384,9 @@ def check_disk(path):
     9000..9015, 9100..9115 and the last sector hold pattern(s, i) = (s*31 + i*7 + 5) mod 256 (9300 that
     or zeros: the hostile requests aimed at it moved what the IOMMU refused);
     sectors 5000..5015 hold zeros or the in-flight write's data ((j*13 + 1) mod 256 at byte j of the
-    8 KiB); sector 9200 holds (i*17 + 9) mod 256 (the write whose buffer's handles were closed); every
+    8 KiB); sector 9200 holds (i*17 + 9) mod 256 (the write whose buffer's handles were closed); blocks
+    1003 and 1004 (sectors 8024..8039) hold byte j mod 253 and j mod 241 (the block `blk_ring_round_trip`
+    wrote by a call, and the one `blk_ring_by_hand` wrote through the ring); every
     other sector is zero. Returns problems."""
     SECTORS = 16 * 1024 * 2
     try:
@@ -409,6 +411,10 @@ def check_disk(path):
             want = [pat(s)]
         elif s == 9200:
             want = [bytes((i * 17 + 9) & 0xFF for i in range(512))]
+        elif 8024 <= s < 8032:  # (`blk_ring_round_trip`: block 1003, written by a call)
+            want = [bytes(((s - 8024) * 512 + i) % 253 for i in range(512))]
+        elif 8032 <= s < 8040:  # (`blk_ring_by_hand`: block 1004, written through the ring)
+            want = [bytes(((s - 8032) * 512 + i) % 241 for i in range(512))]
         elif 5000 <= s < 5016:
             j = (s - 5000) * 512
             want = [zero, bytes(((j + i) * 13 + 1) & 0xFF for i in range(512))]
@@ -1069,7 +1075,7 @@ SHARD_B_STRESS = ["ten_thousand_threads_leak_nothing", "a_thread_hog_cannot_exha
 
 
 def is_shard_b_test(name):
-    return name.startswith("net_") or name == "c_sockets_over_the_stack" or name in SHARD_B_STRESS or name in LIFECYCLE_HEAVY
+    return is_net_test(name) or name in SHARD_B_STRESS or name in LIFECYCLE_HEAVY
 
 
 # Shard c (red smoke 47630980214 on the wake-observers epic: smoke a was cancelled at its 10 minutes with 577 of 607 tests done): the slowest tests of what was shard a,
@@ -1088,7 +1094,7 @@ def is_shard_c_test(name):
 
 
 def is_net_test(name):
-    return name.startswith("net_") or name == "c_sockets_over_the_stack"
+    return name.startswith(("net_", "netd_")) or name in ("c_sockets_over_the_stack", "idle_netd_does_not_wake")
 
 
 def shard_required(required):

@@ -793,6 +793,10 @@ int fdthreads_test(int argc, char **argv);
 #define RUN_FDTHREADS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "fdthreads") == 0)
 int rwlock_test(void);
 #define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
+int files_test(const char *dir);
+#define RUN_FILES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "files") == 0)
+int onecall_test(const char *dir);
+#define RUN_ONECALL(argc, argv) ((argc) > 2 && strcmp((argv)[1], "onecall") == 0)
 int children_test(int argc, char **argv);
 #define RUN_CHILDREN(argc, argv) ((argc) > 1 && strcmp((argv)[1], "children") == 0)
 #else
@@ -826,6 +830,10 @@ static int fdthreads_test(int argc, char **argv) { (void)argc; (void)argv; retur
 #define RUN_MALLOC(argc, argv) 0
 static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
+static int files_test(const char *dir) { (void)dir; return 0; }
+#define RUN_FILES(argc, argv) 0
+static int onecall_test(const char *dir) { (void)dir; return 0; }
+#define RUN_ONECALL(argc, argv) 0
 static int children_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_CHILDREN(argc, argv) 0
 #endif
@@ -892,6 +900,8 @@ int main(int argc, char **argv) {
     if (RUN_MALLOC(argc, argv)) return malloc_test();
     if (RUN_FDTHREADS(argc, argv)) return fdthreads_test(argc, argv);
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();
+    if (RUN_FILES(argc, argv)) return files_test(argc > 2 ? argv[2] : "/tmp");
+    if (RUN_ONECALL(argc, argv)) return onecall_test(argv[2]);
     if (RUN_CHILDREN(argc, argv)) return children_test(argc, argv);
     atexit(tail);
     printf("argc %d\n", argc);

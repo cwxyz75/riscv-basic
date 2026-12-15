@@ -259,6 +259,11 @@ os-models-loom-core:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-publish-first was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-publish-first --test hview_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-no-fence was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-no-fence --test hview_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p netring --release --test doorbell_concurrency --target-dir target/loom
+	# SIO1: `rt::ring`'s doorbells under loom (no lost doorbell, no record lost or doubled, backpressure), and its two negative controls (the flag read before
+	# the publish; a sleeper that does not look again)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ring_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (loom)' cargo test -p kcore --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (loom)' cargo test -p kcore --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	# JBO1: a job's direct count and its object's structure reference (creations racing ends and the last closes), and its negative control (the 0 -> 1 step that looks, adds, and retains after)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test job_head_concurrency --target-dir target/loom
@@ -307,6 +312,10 @@ os-models-loom-observers:
 	# OLF5's ordering (the matched word and the waiter's look with no lock): the look without its acquire fence, and the unlink without its release, must fail
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-latch-no-fence was not caught by hot_concurrency (loom)' cargo test -p kcore --release --features fault-latch-no-fence --test hot_concurrency --target-dir target/neg-loom -- a_waiter_that_reads_itself_unlisted
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-latch-on-relaxed was not caught by hot_concurrency (loom)' cargo test -p kcore --release --features fault-latch-on-relaxed --test hot_concurrency --target-dir target/neg-loom -- a_waiter_that_reads_itself_unlisted
+	# (two of ODV2's shuttle controls, from `os-models-host-controls`, 2026-12-14: that job met its 10 minutes; TESTING.md, Budgets)
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-work-take-before-flag was not caught by work_loop_concurrency' cargo test -p kcore --release --features fault-work-take-before-flag --test work_loop_concurrency --target-dir target/neg-shuttle
+	# ODV2's negative control: a fault read's clear of DEVICE_FAULT that ignores a raise numbered after its look at the ring leaves a record in the ring with the flag clear
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fault-clear-plain was not caught by iodomain_fault_seq' cargo test -p kcore --release --features fault-fault-clear-plain --test iodomain_fault_seq --target-dir target/neg-shuttle
 
 # The object split's model checks, CI jobs of their own (`models (objects, ...)`): the loom, shuttle and futex jobs were at their 10 minutes. OSP5's slot
 # pool and process table (loom), and OSP6's in-flight collector (OD324): the pass beside a reader and a writer on the hot paths (loom and shuttle); a
@@ -348,6 +357,9 @@ os-models-objects-ptab:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_hook_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'a wake under the run-queue lock was not caught by port_hook_concurrency' env IPF2_WAKE_UNDER_RQ=1 cargo test -p kcore --release --test port_hook_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-refile-unchecked was not caught by port_hook_concurrency' cargo test -p kcore --release --features fault-port-refile-unchecked --test port_hook_concurrency --target-dir target/neg-shuttle
+	# (two more of ODV2's shuttle controls, from `os-models-host-controls`, the same day)
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-set-first was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-set-first --test wants_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-check-outside was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-check-outside --test wants_concurrency --target-dir target/neg-shuttle
 
 os-models-objects-inflight:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test inflight_concurrency --target-dir target/loom
@@ -422,6 +434,11 @@ os-models-machine:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-machine-note-gives-up was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-machine-note-gives-up --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-drain-unmarked was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-drain-unmarked --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swapmap-sub-then-empty was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swapmap-sub-then-empty --test swapmap_concurrency --target-dir target/neg-shuttle
+	# SIO1: `rt::ring`'s doorbells under shuttle (no lost doorbell, no record lost or doubled, backpressure), and its two negative controls (the flag read before
+	# the publish; a sleeper that does not look again)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ring_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-shuttle
 
 # Host negative controls that the `host (rest)` job runs (no model checker, so no job of the models is needed): the ones `os-models-objects-slots` and
 # `os-models-loom-observers` gave up at their 10 minutes (2026-12-13; TESTING.md, Budgets).
@@ -499,11 +516,6 @@ os-models-host-controls:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-idword-transient-free was not caught by msiid_words_concurrency' cargo test -p kcore --release --features fault-idword-transient-free --test msiid_words_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-place-check-outside was not caught by route_place_concurrency' cargo test -p kcore --release --features fault-place-check-outside --test route_place_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-claim-no-count was not caught by route_place_concurrency' cargo test -p kcore --release --features fault-claim-no-count --test route_place_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-work-take-before-flag was not caught by work_loop_concurrency' cargo test -p kcore --release --features fault-work-take-before-flag --test work_loop_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-set-first was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-set-first --test wants_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-check-outside was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-check-outside --test wants_concurrency --target-dir target/neg-shuttle
-	# ODV2's negative control: a fault read's clear of DEVICE_FAULT that ignores a raise numbered after its look at the ring leaves a record in the ring with the flag clear
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fault-clear-plain was not caught by iodomain_fault_seq' cargo test -p kcore --release --features fault-fault-clear-plain --test iodomain_fault_seq --target-dir target/neg-shuttle
 
 # The first part of the shuttle runs, with the controls of IOMMU7, OSP2's epoch scheme, OSP5's slot pool and process table and OSP3's handle table (about 4 minutes on CI)
 os-models-shuttle-runs:

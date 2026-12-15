@@ -43,6 +43,7 @@ use proto::devmgr::{self, PciClaim};
 use proto::startup::Role;
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
+use rt::ring;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use virtio::Transport;
@@ -222,9 +223,6 @@ impl Drv {
     /// One pass over everything that can move; `Err(code)` is an exit code.
     fn work(&mut self) -> Result<bool, i32> {
         let mut moved = false;
-        let rx_used_ring = Ring::new(&self.shm, RingId::RxUsed);
-        let tx_done_ring = Ring::new(&self.shm, RingId::TxDone);
-        let was_empty = rx_used_ring.is_empty() && tx_done_ring.is_empty();
         let mut published = false;
         let mut posted = false;
         // the device's completed receives
@@ -346,7 +344,7 @@ impl Drv {
         if posted {
             self.kick(0);
         }
-        if published && must_signal(&self.shm, ctl::NET_WAITING, was_empty) {
+        if published && must_signal(&self.shm, ctl::NET_WAITING) {
             let _ = sys::event_signal(self.ev_stack, 0, 1 << 24);
             self.shm.count(stat::DOORBELLS_SENT);
         } else if published {
@@ -378,18 +376,18 @@ impl Drv {
     /// Sleep until the stack signals, the device interrupts, the control channel moves, or the safety poll is due.
     fn sleep(&mut self) {
         // announce, fence, re-check everything that could have moved (5.5); only then sleep
-        netring::Mem::store(&self.shm, ctl::DRV_WAITING, 1);
-        fence();
-        let more = !self.ring(RingId::RxFree).is_empty()
-            || !self.ring(RingId::TxReady).is_empty()
-            || q16(qbase(0) + USED + 2) != self.rx_seen
-            || q16(qbase(1) + USED + 2) != self.tx_seen;
-        if more {
-            netring::Mem::store(&self.shm, ctl::DRV_WAITING, 0);
+        let may_sleep = ring::announce(&self.shm, ctl::DRV_WAITING, || {
+            self.ring(RingId::RxFree).is_empty()
+                && self.ring(RingId::TxReady).is_empty()
+                && q16(qbase(0) + USED + 2) == self.rx_seen
+                && q16(qbase(1) + USED + 2) == self.tx_seen
+        });
+        if !may_sleep {
+            ring::withdraw(&self.shm, ctl::DRV_WAITING);
             return;
         }
         let r = sys::port_wait(self.port, sys::clock_get() + POLL_TICKS);
-        netring::Mem::store(&self.shm, ctl::DRV_WAITING, 0);
+        ring::withdraw(&self.shm, ctl::DRV_WAITING);
         match r.status() {
             Some(Sys::Ok) => match r.a1 as u64 {
                 1 => {
@@ -599,9 +597,8 @@ pub fn app_main() -> i32 {
         }
     }
     let mut t = transport(&claim);
-    let shm = Shm {
-        base: RING_VA as usize,
-    };
+    // SAFETY: the ring VMO was mapped read-write at `RING_VA` above, and stays mapped while the process runs.
+    let shm = unsafe { Shm::at(RING_VA as usize) };
     // the stack must stop reading the rings before anything below changes them
     netring::Mem::store(&shm, ctl::STATE, netring::state::NONE);
     // the queue memory may hold a dead driver's queues: reset the device first (the supervisor did at the re-claim, and a driver

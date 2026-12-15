@@ -19,6 +19,10 @@ std-cells = []
 # kick is never made, the lift's reset is a plain store, a helper is refused while the worker runs an item
 # ORG2's negative controls (each must fail its test): the observer free stack's head without its tag (`observer_concurrency`, shuttle), ...
 fault-obs-stack-no-tag = []
+# SIO1's negative controls (`ring_concurrency`, loom and shuttle, must fail with each): the producer reads the consumer's waiting flag before it publishes,
+# and a side that says it sleeps does not look again
+fault-ring-flag-early = []
+fault-ring-no-recheck = []
 # IPF2's negative controls (`port_hook_concurrency`; each must fail it): the hook reads a port's hints with no fence after it lowers the running count
 # (loom: shuttle is sequentially consistent) or lowers the count after it has looked for room, and a refile does not look again, under `PORTQ`, that the
 # record is still filed at the port; and (loom) the other fences of the two-step pairs left out: the port's side of the hook's pair, and each side of a

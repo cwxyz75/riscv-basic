@@ -1,54 +1,250 @@
-//! A client of the block protocol (`proto::blk`) as an `fsfmt::Device`: a filesystem's 4 KiB blocks over one channel to a
-//! block driver. Calls are synchronous (one `channel_call`: the request and its reply). Any failure of the channel or the driver is an I/O
-//! error: the filesystem above never retries (FS-SPEC section 3).
+//! A client of the block protocol (`proto::blk`): a filesystem's 4 KiB blocks to a block driver, by two ways (SIO3).
+//!
+//! **A call that waits** ([`fsfmt::Device`]) is a `channel_call`: the driver is the one thread waited for, so it is lent the
+//! caller's priority (DC1; CONCURRENCY rule 3).
+//!
+//! **A read left outstanding** ([`BlkDevice::start_read`], [`BlkDevice::completion`]) goes by a ring (`rt::ring`), with its data
+//! in a VMO the driver makes and hands over (OD383), and lends nothing (OD380): for a caller that has other work meanwhile.
+//!
+//! A wait ends with the answer or with the driver's death, never by a deadline (the driver bounds its own wait for the device).
+//! Any failure of the channel, the ring or the driver is an I/O error: the filesystem above never retries (FS-SPEC section 3).
+//! The two ways are not ordered against each other: a read outstanding across a write may bring either bytes, and the caller
+//! drops it (`doofs::bcache`).
+//!
+//! **A side that waits for the completion event with reads outstanding** (a service loop): call `completion(false, ..)` until it
+//! answers false. That call has then announced itself to the driver, which raises [`BlkDevice::completion_event`] at the next
+//! completion.
 
 extern crate alloc;
 
-use crate::rpc;
-use alloc::vec;
+use crate::ring::{Consumer, EventBell, Kind, Mapping, Producer, Shape, Wait};
+use crate::sys;
+use abi::rights::Rights;
+use abi::status::Status as Sys;
 use alloc::vec::Vec;
 use fsfmt::{DevError, Device, BLOCK};
-use proto::blk::{self, Op, Status, SECTOR};
+use proto::blk::{self, ring::Entry, Op, Status, SECTOR};
 
-/// How long to wait for the driver to answer one request (ticks).
-const REPLY_TIMEOUT: u64 = 10_000;
 /// Sectors in one filesystem block.
 const PER_BLOCK: u32 = (BLOCK / SECTOR) as u32;
 
-pub struct BlkDevice {
-    ch: u64,
-    txid: u32,
-    blocks: u64,
-    read_only: bool,
-    /// Calls that failed and whose reply has not been seen: it may arrive at any time, and is taken out of the channel before a
-    /// later call.
-    late: u32,
+/// The data bytes of a client's ring (SIO3): 64 blocks, of which one request takes neighbours.
+pub const DATA_BYTES: u32 = 256 * 1024;
+const UNITS: u32 = DATA_BYTES / BLOCK as u32;
+const SLOTS: usize = blk::ring::ENTRIES as usize;
+/// The bits of a request id that name its slot. Bit 31 stays clear (OD379).
+const SLOT_BITS: u32 = 5;
+const SEQ_MASK: u32 = 0x7fff_ffff >> SLOT_BITS;
+const MAP_READ: u64 = 1;
+const MAP_WRITE: u64 = 2;
+/// The largest reply to a request on the channel: a block read.
+const REPLY_MAX: usize = blk::REPLY_HEADER + BLOCK;
+
+/// Where the blocks of a completed read go: each block's number, and its bytes or the failure.
+pub type Sink<'a> = dyn FnMut(u64, Result<&[u8; BLOCK], DevError>) + 'a;
+
+/// The submission ring's shape (the client produces, the driver consumes) and the completion ring's (the other way).
+pub fn sq_shape() -> Option<Shape> {
+    Shape::new(Kind::Spsc, blk::ring::ENTRIES, blk::ring::REQ_WORDS)
 }
 
-/// The largest reply of the driver.
-const REPLY_MAX: usize = blk::REPLY_HEADER + blk::MAX_IO_SECTORS as usize * SECTOR;
+pub fn cq_shape() -> Option<Shape> {
+    Shape::new(Kind::Spsc, blk::ring::ENTRIES, blk::ring::CPL_WORDS)
+}
 
-impl BlkDevice {
-    /// Ask the driver on `ch` for its size and take the device over (the channel is the caller's no longer).
-    pub fn open(ch: u64) -> Option<BlkDevice> {
-        let mut d = BlkDevice {
-            ch,
-            txid: 0,
-            blocks: 0,
-            read_only: false,
-            late: 0,
+/// The mapping of the rings and the data area, and the two events.
+struct Area {
+    va: u64,
+    sq_event: u64,
+    cq_event: u64,
+}
+
+impl Area {
+    /// The two events; the mapping comes with [`Area::map`].
+    fn new() -> Option<Area> {
+        let mut area = Area {
+            va: 0,
+            sq_event: 0,
+            cq_event: 0,
         };
-        let (st, body) = d.call(Op::Info).ok()?;
-        if st != Status::Ok {
+        let (sq, cq) = (sys::event_create(), sys::event_create());
+        if sq.status == 0 {
+            area.sq_event = sq.a1 as u64;
+        }
+        if cq.status == 0 {
+            area.cq_event = cq.a1 as u64;
+        }
+        (sq.status == 0 && cq.status == 0).then_some(area)
+    }
+
+    /// Map the driver's VMO (the handle stays the caller's).
+    fn map(&mut self, vmo: u64, bytes: usize) -> Option<()> {
+        let me = sys::process_self();
+        if me.status != 0 {
             return None;
         }
-        let info = blk::decode_info(&body)?;
+        let m = sys::process_map_anywhere(me.a1 as u64, vmo, 0, bytes as u64, MAP_READ | MAP_WRITE);
+        sys::handle_close(me.a1 as u64);
+        if m.status != 0 {
+            return None;
+        }
+        self.va = m.a1 as u64;
+        Some(())
+    }
+
+    fn data(&self, unit: u32) -> *mut u8 {
+        (self.va as usize + blk::ring::DATA_OFFSET + unit as usize * BLOCK) as *mut u8
+    }
+
+    /// The driver's handles of an attach, in its order: the event it waits on and the one it raises.
+    fn handles(&self) -> Option<[u64; blk::ATTACH_HANDLES]> {
+        let rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
+        let mut out = [0u64; blk::ATTACH_HANDLES];
+        for (k, h) in [self.sq_event, self.cq_event].into_iter().enumerate() {
+            let d = sys::handle_duplicate(h, rights);
+            if d.status != 0 {
+                for &h in &out[..k] {
+                    sys::handle_close(h);
+                }
+                return None;
+            }
+            out[k] = d.a1 as u64;
+        }
+        Some(out)
+    }
+}
+
+impl Drop for Area {
+    fn drop(&mut self) {
+        let me = sys::process_self();
+        if me.status == 0 && self.va != 0 {
+            sys::process_unmap(me.a1 as u64, self.va);
+        }
+        if me.status == 0 {
+            sys::handle_close(me.a1 as u64);
+        }
+        for h in [self.sq_event, self.cq_event] {
+            if h != 0 {
+                sys::handle_close(h);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    id: u32,
+    /// The first filesystem block of the request, and how many.
+    addr: u64,
+    count: u32,
+    unit: u32,
+    /// Set by the completion.
+    status: Option<Status>,
+}
+
+pub struct BlkDevice {
+    ch: u64,
+    blocks: u64,
+    read_only: bool,
+    sq: Producer<Mapping>,
+    cq: Consumer<Mapping>,
+    bell: EventBell,
+    area: Area,
+    slots: [Option<Slot>; SLOTS],
+    /// Bit n: data block n is free.
+    free: u64,
+    seq: u32,
+    dead: bool,
+    /// A block taken out of the shared area: what a completion hands on.
+    scratch: [u8; BLOCK],
+    /// The channel's calls: the request and reply buffers, kept from call to call.
+    txid: u32,
+    req: Vec<u8>,
+    rx: Vec<u8>,
+}
+
+/// `bits` (fewer than 64) ones from bit `at`.
+fn run(at: u32, bits: u32) -> u64 {
+    ((1u64 << bits) - 1) << at
+}
+
+impl BlkDevice {
+    /// Ask the driver on `ch` for its size and attach a ring to it. The channel is used by this value from now on; it is not
+    /// closed when the value is dropped (the caller may hand the device on: a later `open` replaces the ring).
+    pub fn open(ch: u64) -> Option<BlkDevice> {
+        let mut reply = [0u8; 64];
+        let n = request(ch, 1, Op::Info, &[], &mut reply, &mut [])?;
+        let info = blk::decode_info(&reply[blk::REPLY_HEADER..n])?;
         if info.sector_size as usize != SECTOR {
             return None;
         }
-        d.blocks = info.sectors / u64::from(PER_BLOCK);
-        d.read_only = info.read_only;
-        Some(d)
+
+        let (sq_shape, cq_shape) = (sq_shape()?, cq_shape()?);
+        let mut area = Area::new()?;
+        let bell = EventBell::bind(area.sq_event, area.cq_event, ch).ok()?;
+        let sent = area.handles()?;
+        let mut reply = [0u8; 64];
+        let attach = Op::Attach {
+            data_bytes: DATA_BYTES,
+        };
+        let mut got = [0u64; 1];
+        let answered = request(ch, 2, attach, &sent, &mut reply, &mut got);
+        let vmo = got[0];
+        let mapped = answered.and_then(|_| {
+            (vmo != 0).then_some(())?;
+            area.map(vmo, blk::ring::DATA_OFFSET + DATA_BYTES as usize)
+        });
+        // (the mapping holds the pages; the handle has no other use)
+        if vmo != 0 {
+            sys::handle_close(vmo);
+        }
+        mapped?;
+        let max = reply.get(blk::REPLY_HEADER..answered?)?;
+        let max = u32::from_le_bytes(max.try_into().ok()?);
+        // (a driver of the ring takes `MAX_IO_SECTORS`, which `start_read` keeps to)
+        if max < blk::MAX_IO_SECTORS {
+            return None;
+        }
+        let (sq, cq) = Self::rings(&area, sq_shape, cq_shape)?;
+        Some(BlkDevice {
+            ch,
+            blocks: info.sectors / u64::from(PER_BLOCK),
+            read_only: info.read_only,
+            sq,
+            cq,
+            bell,
+            area,
+            slots: [None; SLOTS],
+            free: u64::MAX,
+            seq: 0,
+            dead: false,
+            scratch: [0; BLOCK],
+            txid: 2,
+            req: Vec::with_capacity(blk::REQ_HEADER + BLOCK),
+            rx: alloc::vec![0u8; REPLY_MAX],
+        })
+    }
+
+    /// This side's ends of the two rings the driver made in the area.
+    fn rings(
+        area: &Area,
+        sq_shape: Shape,
+        cq_shape: Shape,
+    ) -> Option<(Producer<Mapping>, Consumer<Mapping>)> {
+        // SAFETY: `area` maps `DATA_OFFSET` bytes and more read-write until it is dropped; the two mappings live in the same
+        // `BlkDevice` as it (or go out of scope before it in `open`), and the rings' words are touched through them only.
+        let (sq_map, cq_map) = unsafe {
+            (
+                Mapping::new(area.va as usize, blk::ring::CQ_OFFSET),
+                Mapping::new(
+                    area.va as usize + blk::ring::CQ_OFFSET,
+                    blk::ring::CQ_OFFSET,
+                ),
+            )
+        };
+        let sq = Producer::attach(sq_map, sq_shape).ok()?;
+        let cq = Consumer::attach(cq_map, cq_shape).ok()?;
+        Some((sq, cq))
     }
 
     pub fn read_only(&self) -> bool {
@@ -60,33 +256,237 @@ impl BlkDevice {
         self.ch
     }
 
-    fn call(&mut self, op: Op<'_>) -> Result<(Status, Vec<u8>), DevError> {
-        self.txid = self.txid.wrapping_add(1);
-        let req = blk::Request {
+    /// The event the driver raises ([`crate::ring::DOORBELL`]) when it has completed a request: see the module's last paragraph.
+    pub fn completion_event(&self) -> u64 {
+        self.area.cq_event
+    }
+
+    /// Submit a request in `slot` with its data at block `unit` of the area.
+    fn submit(
+        &mut self,
+        slot: usize,
+        op: u16,
+        addr: u64,
+        count: u32,
+        unit: u32,
+    ) -> Result<(), DevError> {
+        self.seq = self.seq.wrapping_add(1) & SEQ_MASK;
+        let id = (self.seq << SLOT_BITS) | slot as u32;
+        let entry = Entry {
+            id,
+            op,
+            sector: addr * u64::from(PER_BLOCK),
+            count: count * PER_BLOCK,
+            data_off: unit * BLOCK as u32,
+        };
+        // (never full: there are no more requests out than the ring has entries)
+        if self.sq.try_send(&entry.words(), &self.bell).is_err() {
+            self.dead = true;
+            return Err(DevError::Io);
+        }
+        self.slots[slot] = Some(Slot {
+            id,
+            addr,
+            count,
+            unit,
+            status: None,
+        });
+        Ok(())
+    }
+
+    /// Take every completion the ring holds; true if there was one.
+    fn drain(&mut self) -> Result<bool, DevError> {
+        let mut any = false;
+        loop {
+            let mut words = [0u32; blk::ring::CPL_WORDS];
+            match self.cq.try_recv(&mut words, &self.bell) {
+                Ok(true) => {}
+                Ok(false) => return Ok(any),
+                Err(_) => break,
+            }
+            let Some((id, status)) = blk::ring::decode_completion(&words) else {
+                break;
+            };
+            match &mut self.slots[id as usize % SLOTS] {
+                Some(s) if s.id == id && s.status.is_none() => s.status = Some(status),
+                _ => break,
+            }
+            any = true;
+        }
+        // a driver that answers what was not asked: nothing it says is believed again
+        self.dead = true;
+        Err(DevError::Io)
+    }
+
+    /// Take completions, sleeping for one if `wait`. `Ok(false)`: there is none, and the driver will raise the completion event
+    /// at the next (the caller has a request out if `wait`).
+    fn pump(&mut self, wait: bool) -> Result<bool, DevError> {
+        if self.dead {
+            return Err(DevError::Io);
+        }
+        loop {
+            if self.drain()? {
+                return Ok(true);
+            }
+            self.bell.clear();
+            if !self.cq.announce() {
+                continue;
+            }
+            if !wait {
+                return Ok(false);
+            }
+            let slept = self.bell.sleep(u64::MAX);
+            self.cq.awake();
+            if !matches!(slept, Ok(Wait::Woken)) {
+                // the driver has gone: what it completed before it went is still taken
+                if self.drain()? {
+                    return Ok(true);
+                }
+                self.dead = true;
+                return Err(DevError::Io);
+            }
+        }
+    }
+
+    /// Start reading `count` neighbouring blocks from `addr`. `Ok(false)`: there is no room until a completion is taken;
+    /// nothing was started.
+    pub fn start_read(&mut self, addr: u64, count: u32) -> Result<bool, DevError> {
+        if count == 0 || count > blk::MAX_IO_SECTORS / PER_BLOCK {
+            return Err(DevError::Range);
+        }
+        if addr >= self.blocks || u64::from(count) > self.blocks - addr {
+            return Err(DevError::Range);
+        }
+        if self.dead {
+            return Err(DevError::Io);
+        }
+        let Some(slot) = self.slots.iter().position(Option::is_none) else {
+            return Ok(false);
+        };
+        let Some(unit) = (0..=UNITS - count).find(|&u| self.free & run(u, count) == run(u, count))
+        else {
+            return Ok(false);
+        };
+        self.submit(slot, blk::OP_READ, addr, count, unit)?;
+        self.free &= !run(unit, count);
+        Ok(true)
+    }
+
+    /// Hand on the blocks of one completed read started by [`BlkDevice::start_read`], each to `block` with its number. False:
+    /// none has completed (with `wait`: none is outstanding). A dead driver completes every outstanding read with an error.
+    pub fn completion(&mut self, wait: bool, block: &mut Sink<'_>) -> bool {
+        loop {
+            let dead = self.dead;
+            let done = self
+                .slots
+                .iter()
+                .position(|s| matches!(s, Some(s) if s.status.is_some() || dead));
+            if let Some(slot) = done {
+                let Some(s) = self.slots[slot].take() else {
+                    return false;
+                };
+                for k in 0..s.count {
+                    if s.status == Some(Status::Ok) {
+                        self.take(s.unit + k);
+                        block(s.addr + u64::from(k), Ok(&self.scratch));
+                    } else {
+                        block(s.addr + u64::from(k), Err(DevError::Io));
+                    }
+                }
+                self.free |= run(s.unit, s.count);
+                return true;
+            }
+            if self.slots.iter().all(Option::is_none) {
+                // nothing to wait for; the event must not stay raised under a loop that waits for it
+                self.bell.clear();
+                return false;
+            }
+            // (an error marks the device dead, and the next turn fails the reads)
+            if matches!(self.pump(wait), Ok(false)) {
+                return false;
+            }
+        }
+    }
+
+    /// The channel says the driver has gone (a service loop is told by its port): what it completed before it went is still
+    /// handed on, and every other read fails.
+    pub fn driver_gone(&mut self) {
+        let _ = self.drain();
+        self.dead = true;
+    }
+
+    /// Copy a block of the data area into `scratch`.
+    fn take(&mut self, unit: u32) {
+        // SAFETY: `unit` is a block of the data area, mapped while `area` lives. The driver wrote it before it published the
+        // completion (release/acquire on the ring) and writes it no more. `scratch` is a block of this process's own.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.area.data(unit), self.scratch.as_mut_ptr(), BLOCK)
+        }
+    }
+
+    /// One request on the channel, to its answer: the reply's body.
+    fn call(&mut self, op: Op<'_>) -> Result<&[u8], DevError> {
+        // (bit 31 stays clear, OD379)
+        self.txid = self.txid.wrapping_add(1) & 0x7fff_ffff;
+        blk::Request {
             txid: self.txid,
             op,
         }
-        .encode();
-        let mut buf = vec![0u8; REPLY_MAX];
-        if self.late > 0 {
-            self.late = self
-                .late
-                .saturating_sub(rpc::discard_queued(self.ch, &mut buf));
-        }
-        let deadline = crate::sys::clock_get() + REPLY_TIMEOUT;
-        let len = match rpc::call(self.ch, &req, &[], &mut buf, &mut [], deadline) {
-            Ok((len, _)) => len,
-            Err(_) => {
-                // (some errors come before the request is sent: counting those too only costs one empty read per later call)
-                self.late = self.late.saturating_add(1);
+        .encode_into(&mut self.req);
+        let n = match channel_call(self.ch, &self.req, &[], &mut self.rx, &mut []) {
+            Ok(n) => n,
+            Err(st) => {
+                if st == Sys::PeerClosed.code() {
+                    self.driver_gone();
+                }
                 return Err(DevError::Io);
             }
         };
-        let Some((_, status, body)) = blk::decode_reply(&buf[..len]) else {
-            return Err(DevError::Io);
-        };
-        Ok((status, body.to_vec()))
+        match self.rx.get(..n).and_then(blk::decode_reply) {
+            Some((_, Status::Ok, body)) => Ok(body),
+            _ => Err(DevError::Io),
+        }
     }
+}
+
+/// `channel_call` with no deadline, the driver answering or dying: the reply's length.
+fn channel_call(
+    ch: u64,
+    req: &[u8],
+    send: &[u64],
+    reply: &mut [u8],
+    got: &mut [u64],
+) -> Result<usize, i32> {
+    let mut r = Err(Sys::Retry.code());
+    // (RETRY: nothing was taken, call again now, KW1; the conflict is another call that is itself bounded)
+    for _ in 0..1000 {
+        r = crate::rpc::call(ch, req, send, reply, got, u64::MAX);
+        if r != Err(Sys::Retry.code()) {
+            break;
+        }
+    }
+    r.map(|(n, _)| n)
+}
+
+/// One request on the channel (the size question and the attach): the reply's length, if it says Ok. No deadline: the driver
+/// answers or dies. The handles of `send` are gone when this returns, whatever it returns; a handle of the reply is in `got`.
+fn request(
+    ch: u64,
+    txid: u32,
+    op: Op<'_>,
+    send: &[u64],
+    reply: &mut [u8],
+    got: &mut [u64],
+) -> Option<usize> {
+    let bytes = blk::Request { txid, op }.encode();
+    let Ok(n) = channel_call(ch, &bytes, send, reply, got) else {
+        for &h in send {
+            sys::handle_close(h);
+        }
+        return None;
+    };
+    let (_, status, _) = blk::decode_reply(&reply[..n])?;
+    (status == Status::Ok).then_some(n)
 }
 
 impl Device for BlkDevice {
@@ -98,14 +498,14 @@ impl Device for BlkDevice {
         if addr >= self.blocks {
             return Err(DevError::Range);
         }
-        let (st, body) = self.call(Op::Read {
+        let body = self.call(Op::Read {
             sector: addr * u64::from(PER_BLOCK),
             count: PER_BLOCK,
         })?;
-        if st != Status::Ok || body.len() != BLOCK {
+        if body.len() != BLOCK {
             return Err(DevError::Io);
         }
-        buf.copy_from_slice(&body);
+        buf.copy_from_slice(body);
         Ok(())
     }
 
@@ -113,24 +513,15 @@ impl Device for BlkDevice {
         if addr >= self.blocks {
             return Err(DevError::Range);
         }
-        let (st, _) = self.call(Op::Write {
+        self.call(Op::Write {
             sector: addr * u64::from(PER_BLOCK),
             count: PER_BLOCK,
             data,
-        })?;
-        if st == Status::Ok {
-            Ok(())
-        } else {
-            Err(DevError::Io)
-        }
+        })
+        .map(|_| ())
     }
 
     fn flush(&mut self) -> Result<(), DevError> {
-        let (st, _) = self.call(Op::Flush)?;
-        if st == Status::Ok {
-            Ok(())
-        } else {
-            Err(DevError::Io)
-        }
+        self.call(Op::Flush).map(|_| ())
     }
 }

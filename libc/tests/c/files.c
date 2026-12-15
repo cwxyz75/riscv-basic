@@ -1,0 +1,318 @@
+/* SIO4: a file's data as two processes see it. One side reads and writes a file through its own descriptor while the other writes, appends and cuts it;
+ * what each sees is POSIX's: a write at once, appends whole, nothing past a new end. On the OS a read and a write inside the size are system calls on the
+ * file's pages (no message to the server), so this is the test that they agree with what the server does. The same program is built and run on the host
+ * (STANDALONE, `scripts/posix_tests.py --files-c`) and on the OS (`ctest files [dir]`): both print the lines of `files.expected`.
+ *
+ * The two processes take turns by pipes: no line of it depends on time, but the one that asks for a newer modification time waits for the clock. */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#define st_mtim st_mtimespec
+#endif
+
+enum { PAGE = 4096, BIG = 5 * PAGE + 123, RECORD = 64, RECORDS = 100, LONG = 17000, LONGS = 8, HUGE_APPEND = 40000 };
+
+static int failures;
+static char path[256];
+static int down[2], up[2]; /* parent to child, child to parent */
+
+static void check(int ok, const char *what) {
+    printf("%s: %s\n", ok ? "ok" : "FAIL", what);
+    fflush(stdout);
+    if (!ok) failures++;
+}
+
+static unsigned char at(size_t i, int seed) { return (unsigned char)(i * 7 + i / PAGE + (size_t)seed); }
+
+static void fill(unsigned char *p, size_t off, size_t n, int seed) {
+    for (size_t i = 0; i < n; i++) p[i] = at(off + i, seed);
+}
+
+static int holds(const unsigned char *p, size_t off, size_t n, int seed) {
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != at(off + i, seed)) return 0;
+    return 1;
+}
+
+static int zeros(const unsigned char *p, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != 0) return 0;
+    return 1;
+}
+
+static unsigned char buf[BIG + 2 * PAGE];
+static char longrec[HUGE_APPEND];
+
+/* How much of a very long append goes at once: all of it on the host; on the OS one message's worth (OD384). */
+#ifdef STANDALONE
+enum { MOST = HUGE_APPEND };
+#else
+enum { MOST = 32 * 1024 };
+#endif
+
+/* `LONGS` records of `LONG` bytes, each one `write` (or one `writev` of two parts): 1 if each went whole. */
+static int append_long(int fd, char who, int vectored) {
+    int ok = 1;
+    for (int i = 0; i < LONGS; i++) {
+        memset(longrec, who, LONG);
+        longrec[0] = (char)i;
+        struct iovec two[2] = {{longrec, LONG / 3}, {longrec + LONG / 3, LONG - LONG / 3}};
+        ok &= (vectored ? writev(fd, two, 2) : write(fd, longrec, LONG)) == LONG;
+    }
+    return ok;
+}
+
+/* One turn: tell the other side, or wait for it. A side that has gone ends the test. */
+static void tell(int fd) {
+    if (write(fd, "x", 1) != 1) exit(3);
+}
+
+static void await_turn(int fd) {
+    char c;
+    if (read(fd, &c, 1) != 1) exit(3);
+}
+
+/* The other process: its own open file description, and a descriptor it got by `fork`. */
+static int child(int inherited) {
+    int fd = open(path, O_RDWR);
+    int app = open(path, O_WRONLY | O_APPEND);
+    if (fd < 0 || app < 0) return 2;
+    /* turn 1: the parent has written the file */
+    await_turn(down[0]);
+    check(pread(fd, buf, BIG, 0) == BIG && holds(buf, 0, BIG, 1), "the other process reads what was written");
+    tell(up[1]);
+    /* turn 2: the parent has written inside it */
+    await_turn(down[0]);
+    check(pread(fd, buf, 200, PAGE - 100) == 200 && holds(buf, PAGE - 100, 200, 2), "a pwrite is seen by the other's read at once");
+    check(pread(inherited, buf, 200, PAGE - 100) == 200 && holds(buf, PAGE - 100, 200, 2), "and through a descriptor made before the write");
+    fill(buf, 3 * PAGE, 10, 3);
+    check(pwrite(fd, buf, 10, 3 * PAGE) == 10, "the other writes inside");
+    tell(up[1]);
+    /* turn 3: the parent has made it longer */
+    await_turn(down[0]);
+    check(pread(fd, buf, 1000, BIG) == 100 && holds(buf, BIG, 100, 4), "a write past the end is seen: the file is longer");
+    tell(up[1]);
+    /* the appends: both at once */
+    await_turn(down[0]);
+    char rec[RECORD];
+    int ok = 1;
+    for (int i = 0; i < RECORDS; i++) {
+        memset(rec, 'c', RECORD);
+        rec[0] = (char)i;
+        ok &= write(app, rec, RECORD) == RECORD;
+    }
+    check(ok, "the other appends its records");
+    tell(up[1]);
+    /* the long appends: both at once */
+    await_turn(down[0]);
+    check(append_long(app, 'c', 1), "the other appends its long records");
+    tell(up[1]);
+    /* turn 4: the parent has cut it to 10 bytes */
+    await_turn(down[0]);
+    check(pread(fd, buf, 100, PAGE) == 0, "after a truncate a read past the end returns 0");
+    check(pread(fd, buf, 100, 0) == 10 && holds(buf, 0, 10, 1), "and a read across it stops at it");
+    check(lseek(fd, 0, SEEK_END) == 10, "the size is 10");
+    tell(up[1]);
+    /* turn 5: the parent has grown it again */
+    await_turn(down[0]);
+    check(pread(fd, buf, 2 * PAGE, 0) == 2 * PAGE && holds(buf, 0, 10, 1) && zeros(buf + 10, 2 * PAGE - 10), "grown again it reads zeros where it was cut");
+    tell(up[1]);
+    /* turn 6: the parent has emptied it by O_TRUNC */
+    await_turn(down[0]);
+    check(read(fd, buf, 100) == 0, "after O_TRUNC by the other a read returns 0");
+    close(app);
+    close(fd);
+    return failures ? 1 : 0;
+}
+
+/* SIO4's acceptance, through the C library: `ONECALL_READS` calls of `read`, 4 KiB each, of a cached file. The suite counts the machine's
+ * system calls between the first line of output and the second, with this process waiting on its input on both sides of them. */
+enum { ONECALL_READS = 256 };
+
+int onecall_test(const char *dir) {
+    snprintf(path, sizeof path, "%s/onecall", dir);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    fill(buf, 0, 4 * PAGE, 6);
+    if (fd < 0 || write(fd, buf, 4 * PAGE) != 4 * PAGE) return 2;
+    /* (the first read gets the file's data) */
+    if (pread(fd, buf, 4 * PAGE, 0) != 4 * PAGE || !holds(buf, 0, 4 * PAGE, 6)) return 3;
+    tell(1);
+    await_turn(0);
+    for (int i = 0; i < ONECALL_READS; i++) {
+        if (i % 4 == 0 && lseek(fd, 0, SEEK_SET) != 0) return 4;
+        if (read(fd, buf, PAGE) != PAGE || buf[1] != at((size_t)(i % 4) * PAGE + 1, 6)) return 5;
+    }
+    tell(1);
+    await_turn(0);
+    close(fd);
+    unlink(path);
+    return 0;
+}
+
+int files_test(const char *dir) {
+    failures = 0;
+    snprintf(path, sizeof path, "%s/sio4-file", dir);
+    unlink(path);
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+    check(fd >= 0, "create the file");
+    fill(buf, 0, BIG, 1);
+    check(write(fd, buf, BIG) == BIG, "write it");
+    check(pread(fd, buf, BIG, 0) == BIG && holds(buf, 0, BIG, 1), "read it back");
+    if (pipe(down) || pipe(up)) return 1;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(down[1]);
+        close(up[0]);
+        _exit(child(fd));
+    }
+    close(down[0]);
+    close(up[1]);
+    check(pid > 0, "a second process");
+    tell(down[1]);
+    await_turn(up[0]);
+    fill(buf, PAGE - 100, 200, 2);
+    check(pwrite(fd, buf, 200, PAGE - 100) == 200, "a write inside the size, across a page");
+    tell(down[1]);
+    await_turn(up[0]);
+    check(pread(fd, buf, 10, 3 * PAGE) == 10 && holds(buf, 3 * PAGE, 10, 3), "and this side sees the other's");
+    fill(buf, BIG, 100, 4);
+    check(pwrite(fd, buf, 100, BIG) == 100, "a write at the end");
+    tell(down[1]);
+    await_turn(up[0]);
+
+    /* appends from each, at once */
+    check(ftruncate(fd, 0) == 0, "empty it");
+    int app = open(path, O_WRONLY | O_APPEND);
+    check(app >= 0, "open for appending");
+    fflush(stdout);
+    tell(down[1]);
+    char rec[RECORD];
+    int ok = 1;
+    for (int i = 0; i < RECORDS; i++) {
+        memset(rec, 'p', RECORD);
+        rec[0] = (char)i;
+        ok &= write(app, rec, RECORD) == RECORD;
+    }
+    await_turn(up[0]);
+    check(ok, "this side appends its records");
+    struct stat st;
+    check(fstat(fd, &st) == 0 && st.st_size == 2 * RECORDS * RECORD, "no append was written over another");
+    int next_p = 0, next_c = 0, whole = 1;
+    for (int i = 0; i < 2 * RECORDS; i++) {
+        if (pread(fd, rec, RECORD, (off_t)i * RECORD) != RECORD) {
+            whole = 0;
+            break;
+        }
+        char who = rec[1];
+        int *next = who == 'p' ? &next_p : &next_c;
+        whole &= (who == 'p' || who == 'c') && rec[0] == (char)(*next);
+        for (int k = 1; k < RECORD; k++) whole &= rec[k] == who;
+        (*next)++;
+    }
+    check(whole && next_p == RECORDS && next_c == RECORDS, "each record is whole, and each process's are in its order");
+    check(lseek(app, 0, SEEK_CUR) > 0 && lseek(app, 0, SEEK_CUR) % RECORD == 0, "an append leaves the offset after it");
+
+    /* long appends from each, at once: one call lands as one piece */
+    check(ftruncate(fd, 0) == 0, "empty it for the long records");
+    fflush(stdout);
+    tell(down[1]);
+    int mine = append_long(app, 'p', 0);
+    await_turn(up[0]);
+    check(mine, "this side appends its long records");
+    next_p = next_c = 0;
+    whole = fstat(fd, &st) == 0 && st.st_size == 2 * LONGS * LONG;
+    for (int i = 0; whole && i < 2 * LONGS; i++) {
+        if (pread(fd, longrec, LONG, (off_t)i * LONG) != LONG) {
+            whole = 0;
+            break;
+        }
+        char who = longrec[1];
+        int *next = who == 'p' ? &next_p : &next_c;
+        whole &= (who == 'p' || who == 'c') && longrec[0] == (char)(*next);
+        for (int k = 1; k < LONG; k++) whole &= longrec[k] == who;
+        (*next)++;
+    }
+    check(whole && next_p == LONGS && next_c == LONGS, "each long record is whole");
+    /* one longer than a system takes at once says how much went */
+    memset(longrec, 'h', HUGE_APPEND);
+    ssize_t went = write(app, longrec, HUGE_APPEND);
+    struct stat after_huge;
+    check(went == MOST && fstat(fd, &after_huge) == 0 && after_huge.st_size == st.st_size + went, "a very long append says how much of it went");
+    close(app);
+
+    check(ftruncate(fd, 0) == 0, "empty it again");
+    fill(buf, 0, 2 * PAGE, 1);
+    check(pwrite(fd, buf, 2 * PAGE, 0) == 2 * PAGE, "two pages");
+    check(ftruncate(fd, 10) == 0, "cut to 10 bytes");
+    tell(down[1]);
+    await_turn(up[0]);
+    check(ftruncate(fd, 2 * PAGE) == 0, "grow it again");
+    tell(down[1]);
+    await_turn(up[0]);
+    int t = open(path, O_WRONLY | O_TRUNC);
+    check(t >= 0, "open with O_TRUNC");
+    close(t);
+    tell(down[1]);
+    int status = -1;
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "the other process found nothing wrong");
+
+    /* rights follow the open mode */
+    check(ftruncate(fd, 100) == 0, "a file of 100 bytes");
+    int w = open(path, O_WRONLY), r = open(path, O_RDONLY);
+    check(w >= 0 && r >= 0, "open it write-only and read-only");
+    check(write(w, "abc", 3) == 3, "a write-only descriptor writes inside");
+    errno = 0;
+    check(read(w, buf, 3) == -1 && errno == EBADF, "and does not read");
+    check(read(r, buf, 3) == 3 && memcmp(buf, "abc", 3) == 0, "a read-only one reads it");
+    errno = 0;
+    check(write(r, "x", 1) == -1 && errno == EBADF, "and does not write");
+
+    /* the modification time */
+    struct stat before, after;
+    check(stat(path, &before) == 0, "stat");
+    struct timespec nap = {0, 50 * 1000 * 1000};
+    nanosleep(&nap, NULL);
+    check(pwrite(fd, "new", 3, 10) == 3, "write inside");
+    check(stat(path, &after) == 0, "stat again");
+    /* (the OS's `/tmp` keeps no file times, T144: there the line says nothing. On a pager-backed file it is checked.) */
+    int timeless = strcmp(dir, "/tmp") == 0 && after.st_mtim.tv_sec == 0 && after.st_mtim.tv_nsec == 0;
+    check(timeless || after.st_mtim.tv_sec > before.st_mtim.tv_sec || (after.st_mtim.tv_sec == before.st_mtim.tv_sec && after.st_mtim.tv_nsec > before.st_mtim.tv_nsec),
+          "stat after a write shows a newer mtime");
+    check(fsync(fd) == 0, "fsync");
+
+    /* a file that has no name still has its bytes */
+    check(unlink(path) == 0, "unlink it");
+    check(pwrite(fd, "still", 5, 50) == 5 && pread(r, buf, 5, 50) == 5 && memcmp(buf, "still", 5) == 0, "an unlinked file is written and read");
+    close(w);
+    close(r);
+    close(fd);
+
+    /* files that come and go */
+    ok = 1;
+    for (int i = 0; i < 40; i++) {
+        int f = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ok &= f >= 0 && write(f, &i, sizeof i) == sizeof i;
+        int got = -1;
+        ok &= pread(f, &got, sizeof got, 0) == sizeof got && got == i;
+        ok &= close(f) == 0 && unlink(path) == 0;
+    }
+    check(ok, "forty files made, read, closed and removed");
+    printf("files: %d failures\n", failures);
+    fflush(stdout);
+    return failures != 0;
+}
+
+#ifdef STANDALONE
+int main(int argc, char **argv) { return files_test(argc > 2 ? argv[2] : "."); }
+#endif

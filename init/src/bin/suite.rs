@@ -2560,6 +2560,11 @@ fn a_refused_job_channel_install_changes_nothing() -> Outcome {
     COVER_GO.store(1, Ordering::SeqCst);
     wait_signal(a, sig::TERMINATED, SLOW_MS, "the spawner ended")?;
     sys::handle_close(a);
+    // (each spawned thread starts the program and says it is ready, as the first did: a limit pinned while one is still starting refuses a charge of
+    // its start-up, which kills the process, and its memory then goes back in the middle of the tries)
+    for _ in 0..8 {
+        child_ready(p, mine)?;
+    }
     let mut used = pin_kernel_bytes(j)?;
     let objects = job_use(j, R::Objects)?.0;
     let mut refused = 0u64;
@@ -10969,7 +10974,7 @@ fn wait_is_woken_by_the_peer_closing() -> Outcome {
 
 // --- VMOs, processes and the user-level launcher (S3c-2a) ---------------------------------
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const PF_R: u64 = 1;
 const PF_W: u64 = 2;
@@ -14820,8 +14825,9 @@ struct MemdScope {
 
 impl Drop for MemdRig {
     fn drop(&mut self) {
-        let _ = sys::job_kill(self.job, -1);
-        for h in [self.proc, self.ctl, self.attach] {
+        // (`memd` holds pages of the root job's subtree: they are back before the test is over)
+        kill_job_and_wait(self.job);
+        for h in [self.job, self.proc, self.ctl, self.attach] {
             sys::handle_close(h);
         }
     }
@@ -15760,7 +15766,7 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     );
     ensure!(memd_alive(memd.proc), "memd itself is up");
     drop(held);
-    let _ = sys::job_kill(jb, -1);
+    kill_job_and_wait(jb);
     for h in [me, scope.listener, pa, pb, ja, jb, root] {
         sys::handle_close(h);
     }
@@ -15858,6 +15864,548 @@ fn memd_connection_classes_are_enforced() -> Outcome {
     for h in [other, scope2.listener, j, root] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+// ---- SIO3: a block server of the suite's own, which holds reads back when told to and dies when told to ----
+
+/// Reads are kept, not answered, until this is cleared (and the server's event raised).
+static FAKE_HOLD: AtomicBool = AtomicBool::new(false);
+/// The reads the server has kept.
+static FAKE_HELD: AtomicU32 = AtomicU32::new(0);
+/// The next read through the ring ends the server: it closes its channel while the reader sleeps.
+static FAKE_DIE: AtomicBool = AtomicBool::new(false);
+
+struct FakeDisk {
+    mem: fsfmt::MemDevice,
+    ch: u64,
+    /// The test raises it after clearing `FAKE_HOLD`.
+    wake: u64,
+}
+
+struct FakeRing {
+    /// The completion ring's words: where the reader says that it sleeps.
+    cq_words: Mapping,
+    sq: rt::ring::Consumer<Mapping>,
+    cq: rt::ring::Producer<Mapping>,
+    sq_event: u64,
+    cq_event: u64,
+    va: u64,
+}
+
+enum FakeHeld {
+    Channel(Vec<u8>),
+    Ring(blk::ring::Entry),
+}
+
+impl FakeDisk {
+    /// `count` sectors from `sector` (whole blocks only, which is all a filesystem asks for).
+    fn read(&mut self, sector: u64, count: u32) -> Option<Vec<u8>> {
+        if !sector.is_multiple_of(8) || !count.is_multiple_of(8) {
+            return None;
+        }
+        let mut out = alloc::vec![0u8; count as usize * blk::SECTOR];
+        for (k, part) in out.chunks_mut(fsfmt::BLOCK).enumerate() {
+            let b: &mut [u8; fsfmt::BLOCK] = part.try_into().ok()?;
+            fsfmt::Device::read(&mut self.mem, sector / 8 + k as u64, b).ok()?;
+        }
+        Some(out)
+    }
+
+    fn write(&mut self, sector: u64, data: &[u8]) -> blk::Status {
+        if !sector.is_multiple_of(8) || !data.len().is_multiple_of(fsfmt::BLOCK) {
+            return blk::Status::IoError;
+        }
+        for (k, part) in data.chunks(fsfmt::BLOCK).enumerate() {
+            let Ok(b) = <&[u8; fsfmt::BLOCK]>::try_from(part) else {
+                return blk::Status::IoError;
+            };
+            if fsfmt::Device::write(&mut self.mem, sector / 8 + k as u64, b).is_err() {
+                return blk::Status::BadRange;
+            }
+        }
+        blk::Status::Ok
+    }
+
+    fn reply(&self, bytes: &[u8]) {
+        let _ = sys::channel_write(self.ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
+    }
+
+    fn sectors(&self) -> u64 {
+        fsfmt::Device::blocks(&self.mem) * 8
+    }
+
+    /// A channel message (false: the channel is done).
+    fn channel(
+        &mut self,
+        port: u64,
+        ring: &mut Option<FakeRing>,
+        held: &mut Vec<FakeHeld>,
+    ) -> bool {
+        let mut msg = alloc::vec![0u8; 9 * 1024];
+        let mut hs = [0u64; 4];
+        let r = sys::channel_read(self.ch, msg.as_mut_ptr(), msg.len(), hs.as_mut_ptr(), 4);
+        if r.status != 0 {
+            return r.status() == Some(S::ShouldWait);
+        }
+        msg.truncate(r.a1);
+        let Ok(req) = blk::decode_request(&msg) else {
+            return false;
+        };
+        let body = match req.op {
+            blk::Op::Info => blk::encode_info(&blk::Info {
+                sectors: self.sectors(),
+                sector_size: 512,
+                read_only: false,
+                max_io: blk::CHANNEL_IO_SECTORS,
+            }),
+            blk::Op::Flush => Vec::new(),
+            blk::Op::Read { sector, count } => {
+                if FAKE_HOLD.load(Ordering::SeqCst) {
+                    held.push(FakeHeld::Channel(msg.clone()));
+                    FAKE_HELD.fetch_add(1, Ordering::SeqCst);
+                    return true;
+                }
+                let Some(data) = self.read(sector, count) else {
+                    self.reply(&blk::encode_reply(req.txid, blk::Status::IoError, &[]));
+                    return true;
+                };
+                data
+            }
+            blk::Op::Write { sector, data, .. } => {
+                let st = self.write(sector, data);
+                self.reply(&blk::encode_reply(req.txid, st, &[]));
+                return true;
+            }
+            blk::Op::Attach { data_bytes } => {
+                if r.a2 != blk::ATTACH_HANDLES {
+                    return false;
+                }
+                let Some((new, theirs)) = FakeRing::make(hs[0], hs[1], data_bytes) else {
+                    return false;
+                };
+                if sys::port_bind(port, new.sq_event, rt::ring::DOORBELL, 3).status != 0 {
+                    return false;
+                }
+                *ring = Some(new);
+                let body = blk::MAX_IO_SECTORS.to_le_bytes();
+                let reply = blk::encode_reply(req.txid, blk::Status::Ok, &body);
+                let _ = sys::channel_write(self.ch, reply.as_ptr(), reply.len(), &theirs, 1);
+                return true;
+            }
+        };
+        self.reply(&blk::encode_reply(req.txid, blk::Status::Ok, &body));
+        true
+    }
+
+    fn ring_entry(&mut self, ring: &mut FakeRing, e: blk::ring::Entry) {
+        let st = e.judge(self.sectors(), false, FAKE_DATA);
+        let at = (ring.va as usize + blk::ring::DATA_OFFSET + e.data_off as usize) as *mut u8;
+        let st = match (st, e.op) {
+            (blk::Status::Ok, blk::OP_READ) => match self.read(e.sector, e.count) {
+                Some(data) => {
+                    // SAFETY: `judge` keeps the range inside the data area, which is mapped read-write (`FakeRing::map`).
+                    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len()) };
+                    blk::Status::Ok
+                }
+                None => blk::Status::IoError,
+            },
+            (blk::Status::Ok, blk::OP_WRITE) => {
+                let mut data = alloc::vec![0u8; e.count as usize * blk::SECTOR];
+                // SAFETY: as above; the client does not touch the range until the completion.
+                unsafe { core::ptr::copy_nonoverlapping(at, data.as_mut_ptr(), data.len()) };
+                self.write(e.sector, &data)
+            }
+            (st, _) => st,
+        };
+        let bell = rt::ring::EventBell::ringer(ring.cq_event);
+        let _ = ring.cq.try_send(&blk::ring::completion(e.id, st), &bell);
+    }
+
+    fn submissions(&mut self, ring: &mut FakeRing, held: &mut Vec<FakeHeld>) -> bool {
+        let _ = sys::event_signal(ring.sq_event, rt::ring::DOORBELL, 0);
+        ring.sq.awake();
+        loop {
+            let mut w = [0u32; blk::ring::REQ_WORDS];
+            let bell = rt::ring::EventBell::ringer(ring.cq_event);
+            match ring.sq.try_recv(&mut w, &bell) {
+                Ok(true) => {}
+                Ok(false) if ring.sq.announce() => return true,
+                Ok(false) => continue,
+                Err(_) => return false,
+            }
+            let e = blk::ring::Entry::from_words(&w);
+            if e.op == blk::OP_READ && FAKE_DIE.load(Ordering::SeqCst) {
+                // (the reader says that it is about to sleep: its flag on the completion ring)
+                let until = sys::clock_get() + 10_000;
+                while rt::ring::Mem::load(&ring.cq_words, rt::ring::header::DATA_WAITING) == 0
+                    && sys::clock_get() < until
+                {
+                    sys::thread_yield();
+                }
+                return false;
+            }
+            if e.op == blk::OP_READ && FAKE_HOLD.load(Ordering::SeqCst) {
+                held.push(FakeHeld::Ring(e));
+                FAKE_HELD.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
+            self.ring_entry(ring, e);
+        }
+    }
+
+    fn serve(&mut self) {
+        let port = sys::port_create().a1 as u64;
+        let both = sig::READABLE | sig::PEER_CLOSED;
+        if sys::port_bind(port, self.ch, both, 1).status != 0
+            || sys::port_bind(port, self.wake, rt::ring::DOORBELL, 2).status != 0
+        {
+            return;
+        }
+        let mut ring: Option<FakeRing> = None;
+        let mut held = Vec::new();
+        loop {
+            let mut p = [rt::PortPacket::default()];
+            if sys::port_wait_many_ns(port, &mut p, u64::MAX).status != 0 {
+                break;
+            }
+            let go = match p[0].key {
+                1 => self.channel(port, &mut ring, &mut held),
+                2 => {
+                    let _ = sys::event_signal(self.wake, rt::ring::DOORBELL, 0);
+                    for h in core::mem::take(&mut held) {
+                        match h {
+                            FakeHeld::Channel(msg) => {
+                                if let Ok(blk::Request {
+                                    txid,
+                                    op: blk::Op::Read { sector, count },
+                                }) = blk::decode_request(&msg)
+                                {
+                                    let data = self.read(sector, count).unwrap_or_default();
+                                    self.reply(&blk::encode_reply(txid, blk::Status::Ok, &data));
+                                }
+                            }
+                            FakeHeld::Ring(e) => {
+                                if let Some(r) = ring.as_mut() {
+                                    self.ring_entry(r, e);
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+                _ => match ring.as_mut() {
+                    Some(r) => self.submissions(r, &mut held),
+                    None => true,
+                },
+            };
+            if !go {
+                break;
+            }
+        }
+        if let Some(r) = ring {
+            let _ = sys::process_unmap(sys::process_self().a1 as u64, r.va);
+            sys::handle_close(r.sq_event);
+            sys::handle_close(r.cq_event);
+        }
+        sys::handle_close(port);
+        sys::handle_close(self.ch);
+    }
+}
+
+/// The data bytes the fake server expects of a ring: the client's.
+const FAKE_DATA: u32 = rt::blk::DATA_BYTES;
+
+impl FakeRing {
+    /// The ring's VMO made as `blkd` makes it, mapped here: the ring, and the handle the client gets.
+    fn make(sq_event: u64, cq_event: u64, data_bytes: u32) -> Option<(FakeRing, u64)> {
+        let bytes = blk::ring::DATA_OFFSET + data_bytes as usize;
+        let v = sys::vmo_create((bytes / 4096) as u64);
+        if v.status != 0 || data_bytes != FAKE_DATA {
+            return None;
+        }
+        let vmo = v.a1 as u64;
+        let me = sys::process_self().a1 as u64;
+        let r = sys::process_map_anywhere(me, vmo, 0, bytes as u64, PF_R | PF_W);
+        sys::handle_close(me);
+        let rights = Rights::READ.0 | Rights::WRITE.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0;
+        let theirs = sys::handle_duplicate(vmo, rights);
+        sys::handle_close(vmo);
+        if r.status != 0 || theirs.status != 0 {
+            return None;
+        }
+        let va = r.a1 as u64;
+        // SAFETY: the mapping made just above, read-write, unmapped when the server ends.
+        let (sq, cq) = unsafe {
+            (
+                Mapping::new(va as usize, blk::ring::CQ_OFFSET),
+                Mapping::new(va as usize + blk::ring::CQ_OFFSET, blk::ring::CQ_OFFSET),
+            )
+        };
+        let (sq_shape, cq_shape) = (rt::blk::sq_shape()?, rt::blk::cq_shape()?);
+        sq_shape.create(&sq).ok()?;
+        cq_shape.create(&cq).ok()?;
+        let sq = rt::ring::Consumer::attach(sq, sq_shape).ok()?;
+        let cq_words = cq;
+        let cq = rt::ring::Producer::attach(cq, cq_shape).ok()?;
+        let _ = sq.announce();
+        Some((
+            FakeRing {
+                cq_words,
+                sq,
+                cq,
+                sq_event,
+                cq_event,
+                va,
+            },
+            theirs.a1 as u64,
+        ))
+    }
+}
+
+extern "C" fn fake_blkd(disk: usize) -> ! {
+    // SAFETY: the test gave this thread the box and does not touch it again until the thread has ended.
+    let disk = unsafe { &mut *(disk as *mut FakeDisk) };
+    disk.serve();
+    sys::thread_exit(0)
+}
+
+/// The fake server running: it ends when the other end of its channel is closed.
+struct Fake {
+    disk: *mut FakeDisk,
+    thread: u64,
+    wake: u64,
+}
+
+impl Fake {
+    /// Serve `mem` on a new channel; the client's end.
+    fn start(mem: fsfmt::MemDevice) -> Result<(Fake, u64), Detail> {
+        FAKE_HOLD.store(false, Ordering::SeqCst);
+        FAKE_DIE.store(false, Ordering::SeqCst);
+        FAKE_HELD.store(0, Ordering::SeqCst);
+        let (mine, theirs) = channel()?;
+        let wake = event()?;
+        let disk = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(FakeDisk {
+            mem,
+            ch: theirs,
+            wake,
+        }));
+        let base = next_fixed(0x10_0000)?;
+        let stack = vmo(16)?;
+        ok(
+            sys::process_map(me()?, stack, base, 0, 16 * 4096, PF_R | PF_W),
+            "the fake server's stack",
+        )?;
+        let thread = ok(
+            sys::thread_on_stack(
+                me()?,
+                fake_blkd as *const () as usize as u64,
+                base + 16 * 4096,
+                disk as u64,
+            ),
+            "the fake server's thread",
+        )?
+        .a1 as u64;
+        Ok((Fake { disk, thread, wake }, mine))
+    }
+
+    fn release(&self) {
+        FAKE_HOLD.store(false, Ordering::SeqCst);
+        let _ = sys::event_signal(self.wake, 0, rt::ring::DOORBELL);
+    }
+
+    /// The server has ended (its client is gone): the disk back.
+    fn stop(self) -> Result<fsfmt::MemDevice, Detail> {
+        wait_signal(
+            self.thread,
+            sig::TERMINATED,
+            10_000,
+            "the fake server ended",
+        )?;
+        sys::handle_close(self.thread);
+        sys::handle_close(self.wake);
+        // SAFETY: the thread has ended; the box is ours again.
+        let disk = unsafe { alloc::boxed::Box::from_raw(self.disk) };
+        Ok(disk.mem)
+    }
+}
+
+/// `fsd` on the block channel `blk`: (its process, a root connection, its job).
+fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/fsd")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (mine, theirs) = channel()?;
+    let s = Startup {
+        args: vec![b"fsd".to_vec()],
+        roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let fj = job(root, u64::MAX, u64::MAX, u64::MAX);
+    sys::handle_close(root);
+    let fj = fj?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[theirs, blk], fj)
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    Ok((p, Fs::new(mine), fj))
+}
+
+/// Send one `READ` of `len` bytes at 0 on a file connection, without waiting.
+fn send_read(ch: u64, txid: u32, len: usize) -> Outcome {
+    let req = proto::file::Request {
+        txid,
+        op: proto::file::op::READ,
+        flags: 0,
+        rights: 0,
+        a: 0,
+        b: len as u64,
+        payload: &[],
+    };
+    let bytes = req.encode().map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        st(sys::channel_write(
+            ch,
+            bytes.as_ptr(),
+            bytes.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "send a read"
+    );
+    Ok(())
+}
+
+/// The reply to [`send_read`], which must be there within `ms` and hold `want`.
+fn expect_read(ch: u64, txid: u32, want: &[u8], ms: u64, what: &str) -> Outcome {
+    let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + ms);
+    ensure_eq!(st(w), Some(S::Ok), "{}", what);
+    let mut rb = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+    let r = sys::channel_read(ch, rb.as_mut_ptr(), rb.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::Ok), "{}", what);
+    let reply = proto::file::decode_reply(&rb[..r.a1]).map_err(|_| msg_at(line!()))?;
+    ensure_eq!((reply.txid, reply.status), (txid, 0), "{}", what);
+    ensure!(reply.payload == want, "{what}: the file's bytes");
+    Ok(())
+}
+
+/// OD380: a side asleep on a ring is woken when the other process (here: the server's end of the channel) goes. The fake server
+/// takes a read from the ring, waits until the reader sleeps, and closes its channel.
+fn a_ring_wait_ends_when_the_peer_dies() -> Outcome {
+    use fsfmt::Device;
+    let (fake, ch) = Fake::start(fsfmt::MemDevice::new(64))?;
+    let mut dev = rt::blk::BlkDevice::open(ch).ok_or_else(|| msg_at(line!()))?;
+    let mut buf = [0u8; fsfmt::BLOCK];
+    ensure!(
+        dev.read(1, &mut buf).is_ok(),
+        "a read while the server lives"
+    );
+    FAKE_DIE.store(true, Ordering::SeqCst);
+    ensure_eq!(dev.start_read(2, 1).ok(), Some(true), "a read by the ring");
+    let mut ended = None;
+    ensure!(
+        dev.completion(true, &mut |addr, b| ended = Some((addr, b.is_err()))),
+        "the sleep ends"
+    );
+    ensure_eq!(ended, Some((2, true)), "the read ends with an error");
+    ensure!(
+        dev.read(3, &mut buf) == Err(fsfmt::DevError::Io),
+        "and so does the next call"
+    );
+    drop(dev);
+    sys::handle_close(ch);
+    fake.stop()?;
+    Ok(())
+}
+
+/// What a test of the fake server cleans up whichever way it ends: the hold is lifted and `fsd` killed, so the server ends.
+struct FakeGuard(u64, u64);
+
+impl Drop for FakeGuard {
+    fn drop(&mut self) {
+        FAKE_HOLD.store(false, Ordering::SeqCst);
+        let _ = sys::event_signal(self.1, 0, rt::ring::DOORBELL);
+        if self.0 != 0 {
+            kill_process_and_wait(self.0, 57);
+        }
+    }
+}
+
+/// SIO3: a cache miss stalls only the request that needs the block. Client A reads a file `fsd` has not cached; the block server
+/// keeps that read. Client B reads a cached file a hundred times, and every one of its reads is answered while A's is still
+/// outstanding: by order, not by time (the 5 s bound only says that a reply did not come at all).
+fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
+    let mut mem = fsfmt::MemDevice::new(1024);
+    fsfmt::mkfs(&mut mem, FSD_UUID, "fake").map_err(|_| msg_at(line!()))?;
+    let a_data = fsd_pattern(4 * 4096);
+    let b_data = fsd_pattern(1000);
+    // the files, written through a first `fsd`, which commits and ends when its client goes
+    let (fake, blk) = Fake::start(mem)?;
+    let (p, mut root, fj) = fsd_on(blk)?;
+    let mut guard = FakeGuard(p, fake.wake);
+    for (name, data) in [(&b"a"[..], &a_data), (b"b", &b_data)] {
+        let mut f = root
+            .open(name, pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        f.write_all(0, data).map_err(|e| msg_e(e, line!()))?;
+        sys::handle_close(f.ch);
+    }
+    sys::handle_close(root.ch);
+    wait_ended(p, 10_000)?;
+    guard.0 = 0;
+    sys::handle_close(p);
+    sys::handle_close(fj);
+    let mem = fake.stop()?;
+    drop(guard);
+    // a second `fsd`: it has read the tree to mount, and no file's data
+    let (fake, blk) = Fake::start(mem)?;
+    let (p, mut root, fj) = fsd_on(blk)?;
+    let guard = FakeGuard(p, fake.wake);
+    let a = root
+        .open(b"a", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let b = root
+        .open(b"b", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    send_read(b.ch, 1, b_data.len())?;
+    expect_read(b.ch, 1, &b_data, 10_000, "B's first read")?;
+    FAKE_HOLD.store(true, Ordering::SeqCst);
+    send_read(a.ch, 2, a_data.len())?;
+    let mut waited = 0;
+    while FAKE_HELD.load(Ordering::SeqCst) == 0 {
+        ensure!(waited < 10_000, "fsd asked the disk for A's file");
+        nap(1)?;
+        waited += 1;
+    }
+    for i in 0..100 {
+        send_read(b.ch, 10 + i, b_data.len())?;
+        expect_read(
+            b.ch,
+            10 + i,
+            &b_data,
+            5_000,
+            "B's read did not complete while A's is outstanding",
+        )?;
+    }
+    ensure_eq!(
+        sys::object_signals(a.ch).a1 as u32 & sig::READABLE,
+        0,
+        "A's read is still outstanding"
+    );
+    fake.release();
+    expect_read(a.ch, 2, &a_data, 10_000, "A's read, once the disk answers")?;
+    for h in [a.ch, b.ch, root.ch] {
+        sys::handle_close(h);
+    }
+    wait_ended(p, 10_000)?;
+    let mut guard = guard;
+    guard.0 = 0;
+    drop(guard);
+    sys::handle_close(p);
+    sys::handle_close(fj);
+    fake.stop()?;
     Ok(())
 }
 
@@ -16480,7 +17028,10 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     }
     // (the pages are charged to this process's job, and the frames to the VMO's; the page tables are kernel bytes, T254)
     let touched = job_use(root, R::Pages)?.0 - before;
-    ensure!(touched >= n, "a page per touch is charged");
+    ensure!(
+        touched >= n,
+        "a page per touch is charged: {touched} of {n} (baseline {before})"
+    );
     for i in 0..n {
         // SAFETY: as above.
         let got = unsafe { core::ptr::read_volatile((base + i * STEP) as *const u64) };
@@ -30726,7 +31277,7 @@ fn blk_rig() -> Result<Option<BlkRig>, Detail> {
 impl Drop for BlkDriver {
     fn drop(&mut self) {
         if self.p != 0 {
-            let _ = sys::process_kill(self.p, 57);
+            kill_process_and_wait(self.p, 57);
         }
         for h in [self.p, self.ch, self.conn, self.job] {
             if h != 0 {
@@ -31025,10 +31576,10 @@ fn blk_round_trip() -> Outcome {
         (16 * 1024 * 2, 512, false, 16),
         "a 16 MiB disk"
     );
-    // the driver mapped its own two buffers into its domain: the queue page and the four data pages, charged to its job
+    // the driver mapped its own two buffers into its domain: the queue page and the 33 data pages, charged to its job
     ensure_eq!(
         sys::job_usage(d.job, sys::Reading::IoPages).a1 as u64,
-        5,
+        34,
         "the driver's I/O-mapped pages (its queue page and its data buffer)"
     );
     // the harness put a known pattern in sector 0 (a driver that reads zeroes would show)
@@ -31197,6 +31748,7 @@ fn blk_round_trip() -> Outcome {
     );
     // still serving, and nothing above disturbed the data
     check_pattern(ch, 100, 128)?;
+    blk_ring_round_trip(ch)?;
     // the client going away ends the driver cleanly
     sys::handle_close(d.ch);
     d.ch = 0;
@@ -31204,6 +31756,194 @@ fn blk_round_trip() -> Outcome {
     let code = sys::process_exit_code(d.p).a1 as i64;
     rig.release(d)?;
     ensure_eq!(code, 0, "the driver exits 0 when its client is gone");
+    Ok(())
+}
+
+/// SIO3: the driver's ring, on the real device: a block written by a call, then the largest request (32 blocks, 128 KiB) read
+/// through the ring with that block in it, and a second attach on the same channel in place of the first.
+fn blk_ring_round_trip(ch: u64) -> Outcome {
+    use fsfmt::Device;
+    let mut data = [0u8; fsfmt::BLOCK];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i % 253) as u8;
+    }
+    for round in 0..2 {
+        let mut dev = rt::blk::BlkDevice::open(ch).ok_or_else(|| msg_at(line!()))?;
+        ensure!(dev.write(1003, &data).is_ok(), "a write by a call");
+        let mut got = [0u8; fsfmt::BLOCK];
+        ensure!(dev.read(1003, &mut got).is_ok(), "a read by a call");
+        ensure!(got == data, "round {round}: the block that was written");
+        ensure_eq!(
+            dev.start_read(1000, 32).ok(),
+            Some(true),
+            "128 KiB in one request"
+        );
+        let (mut seen, mut bad) = (0u64, 0u32);
+        while dev.completion(true, &mut |addr, b| {
+            seen += 1;
+            match b {
+                Ok(b) if addr != 1003 || *b == data => {}
+                _ => bad += 1,
+            }
+        }) {}
+        ensure_eq!((seen, bad), (32, 0), "every block of it");
+        ensure!(dev.flush().is_ok(), "a flush by a call");
+    }
+    blk_ring_by_hand(ch)
+}
+
+/// Send an attach with `hs` on `ch` and read the answer: its status, and the handle that came with it (0: none).
+fn blk_attach_by_hand(ch: u64, txid: u32, hs: &[u64]) -> Result<(blk::Status, u64), Detail> {
+    let req = blk::Request {
+        txid,
+        op: blk::Op::Attach {
+            data_bytes: fsfmt::BLOCK as u32,
+        },
+    }
+    .encode();
+    ensure_eq!(
+        st(sys::channel_write(
+            ch,
+            req.as_ptr(),
+            req.len(),
+            hs.as_ptr(),
+            hs.len()
+        )),
+        Some(S::Ok),
+        "send the attach"
+    );
+    let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(st(w), Some(S::Ok), "the driver answers the attach");
+    let mut rb = [0u8; 64];
+    let mut got = [0u64; 1];
+    let r = sys::channel_read(ch, rb.as_mut_ptr(), rb.len(), got.as_mut_ptr(), 1);
+    ensure_eq!(st(r), Some(S::Ok), "read the answer");
+    let (t, status, _) = blk::decode_reply(&rb[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(t, txid, "the answer to this attach");
+    Ok((status, if r.a2 == 1 { got[0] } else { 0 }))
+}
+
+/// The submissions `rt::blk` does not make (it writes and flushes by calls): a write, a flush and a read past the disk, put on a
+/// ring by hand, and the written block read back by the channel. The ring's VMO is the driver's (OD383): a client cannot give one, and the handle
+/// it gets cannot take a page from under the driver.
+fn blk_ring_by_hand(ch: u64) -> Outcome {
+    let bytes = blk::ring::DATA_OFFSET + fsfmt::BLOCK;
+    let (sq_event, cq_event) = (event()?, event()?);
+    let event_rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
+    let dup = |of, rights| -> Result<u64, Detail> {
+        Ok(ok(sys::handle_duplicate(of, rights), "a handle for the driver")?.a1 as u64)
+    };
+    // an attach that brings a VMO of the client's own is refused
+    let mine = vmo((bytes / 4096) as u64)?;
+    let hs = [
+        dup(mine, Rights::VMO.0)?,
+        dup(sq_event, event_rights)?,
+        dup(cq_event, event_rights)?,
+    ];
+    ensure_eq!(
+        blk_attach_by_hand(ch, 19, &hs)?,
+        (blk::Status::BadRequest, 0),
+        "a client's VMO is not taken"
+    );
+    sys::handle_close(mine);
+    let hs = [dup(sq_event, event_rights)?, dup(cq_event, event_rights)?];
+    let (status, v) = blk_attach_by_hand(ch, 20, &hs)?;
+    ensure_eq!(status, blk::Status::Ok, "the ring is made");
+    ensure!(v != 0, "with its VMO");
+    let rights = rt::sys::handle_basic(v)
+        .map_err(|x| detail_of("HANDLE_BASIC", x))?
+        .rights;
+    let want = Rights::READ.0 | Rights::WRITE.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0;
+    ensure_eq!(rights as u32, want, "read, write, map and pass on: no more");
+    for (what, r) in [
+        ("decommit", sys::vmo_decommit(v, 0, 4096)),
+        ("cut", sys::vmo_set_size(v, 4096)),
+        (
+            "snapshot (its pages would be copied under the driver)",
+            sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+        ),
+    ] {
+        ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
+    }
+    let va = map_anywhere(me()?, v, bytes as u64, PF_R | PF_W, "the driver's ring")?;
+    // SAFETY: the mapping made just above, read-write, unmapped at the end of this function after the last use.
+    let (sq_map, cq_map) = unsafe {
+        (
+            Mapping::new(va as usize, blk::ring::CQ_OFFSET),
+            Mapping::new(va as usize + blk::ring::CQ_OFFSET, blk::ring::CQ_OFFSET),
+        )
+    };
+    let sq_shape = rt::blk::sq_shape().ok_or_else(|| msg_at(line!()))?;
+    let cq_shape = rt::blk::cq_shape().ok_or_else(|| msg_at(line!()))?;
+    let mut sq = Producer::attach(sq_map, sq_shape).map_err(|_| msg_at(line!()))?;
+    let mut cq = Consumer::attach(cq_map, cq_shape).map_err(|_| msg_at(line!()))?;
+    let bell = rt::ring::EventBell::ringer(sq_event);
+
+    let data: [u8; fsfmt::BLOCK] = core::array::from_fn(|i| (i % 241) as u8);
+    let at = (va as usize + blk::ring::DATA_OFFSET) as *mut u8;
+    // SAFETY: the data area, one block, mapped above; nothing is submitted that uses it yet.
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len()) };
+    let entry = |id, op, sector, count| blk::ring::Entry {
+        id,
+        op,
+        sector,
+        count,
+        data_off: 0,
+    };
+    let mut one = |e: blk::ring::Entry| -> Result<blk::Status, Detail> {
+        ensure!(sq.try_send(&e.words(), &bell).is_ok(), "submit");
+        let mut words = [0u32; blk::ring::CPL_WORDS];
+        loop {
+            sys::event_signal(cq_event, rt::ring::DOORBELL, 0);
+            if matches!(cq.try_recv(&mut words, &bell), Ok(true)) {
+                break;
+            }
+            if !cq.announce() {
+                continue;
+            }
+            let w = sys::object_wait(cq_event, rt::ring::DOORBELL, sys::clock_get() + 5000);
+            cq.awake();
+            ensure_eq!(st(w), Some(S::Ok), "the driver rings");
+        }
+        let (id, status) = blk::ring::decode_completion(&words).ok_or_else(|| msg_at(line!()))?;
+        ensure_eq!(id, e.id, "the completion of this submission");
+        Ok(status)
+    };
+    ensure_eq!(
+        one(entry(1, blk::OP_WRITE, 1004 * 8, 8))?,
+        blk::Status::Ok,
+        "a write through the ring"
+    );
+    ensure_eq!(
+        one(entry(2, blk::OP_FLUSH, 0, 0))?,
+        blk::Status::Ok,
+        "a flush through the ring"
+    );
+    ensure!(
+        one(entry(3, blk::OP_READ, 1 << 40, 8))? != blk::Status::Ok,
+        "a read past the disk is refused"
+    );
+    let (status, body) = blk_call(
+        ch,
+        21,
+        blk::Op::Read {
+            sector: 1004 * 8,
+            count: 8,
+        },
+    )?;
+    ensure_eq!(status, blk::Status::Ok, "read the block back");
+    ensure!(body == data, "what the ring wrote");
+    for h in [v, sq_event, cq_event] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me()?, va)), Some(S::Ok), "unmap");
+    // a connection is given so many rings and no more (a client that kept them all would hold the driver's memory): three so far
+    let mut attached = 3;
+    while rt::blk::BlkDevice::open(ch).is_some() {
+        attached += 1;
+        ensure!(attached <= blk::MAX_ATTACHES, "the attaches are bounded");
+    }
+    ensure_eq!(attached, blk::MAX_ATTACHES, "and that many are given");
     Ok(())
 }
 
@@ -31295,7 +32035,7 @@ fn blk_driver_restart() -> Outcome {
         check_pattern(d.ch, 4000, 64)?;
         ensure_eq!(
             (sys::debug_stat(159), sys::debug_stat(160)),
-            (doms.0 + 1, doms.1 + 5),
+            (doms.0 + 1, doms.1 + 34),
             "the driver's domain, with its queue page and data buffer mapped"
         );
         ensure_eq!(sys::debug_stat(146), live + 2, "its two vectors are live");
@@ -31357,8 +32097,8 @@ fn blk_driver_restart() -> Outcome {
                 sys::debug_stat(160),
                 sys::debug_stat(146)
             ),
-            (doms.0 + 1, doms.1 + 5, live + 2),
-            "one domain, its five pages and its two vectors again"
+            (doms.0 + 1, doms.1 + 34, live + 2),
+            "one domain, its 34 pages and its two vectors again"
         );
         check_pattern(d2.ch, 4000, 64)?;
         blk_old_or_new(d2.ch, 5000, &inflight)?;
@@ -31401,12 +32141,12 @@ fn blk_driver_killed_mid_write() -> Outcome {
         check_pattern(ch, 9000, 16)?;
         ensure_eq!(
             (sys::debug_stat(159), sys::debug_stat(160)),
-            (doms.0 + 1, doms.1 + 5),
-            "the driver's domain, with its five pages mapped"
+            (doms.0 + 1, doms.1 + 34),
+            "the driver's domain, with its 34 pages mapped"
         );
         ensure_eq!(
             sys::job_usage(dj, sys::Reading::IoPages).a1 as u64,
-            5,
+            34,
             "the pages are the driver's job's (below the drivers' job)"
         );
         ensure!(
@@ -31445,7 +32185,7 @@ fn blk_driver_killed_mid_write() -> Outcome {
             check_pattern(ch, 9000, 16)?;
             ensure_eq!(
                 (sys::debug_stat(159), sys::debug_stat(160)),
-                (doms.0 + 1, doms.1 + 5),
+                (doms.0 + 1, doms.1 + 34),
                 "a new domain for the new driver, mapped afresh"
             );
             blk_old_or_new(ch, 9100, &inflight)?;
@@ -33933,6 +34673,162 @@ static SUM: AtomicU64 = AtomicU64::new(0);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 const ITEMS: u64 = 2500;
 
+// ---- rt::ring (SIO1): the VMO mapping and the two doorbells, which only the machine shows (the protocol is kcore::ring's host tests) ----
+
+use rt::ring::{self, Bell, Consumer, FutexBell, Mapping, PortBell, Producer, Shape};
+
+const RING_RECORDS: u32 = 3000;
+static RING_MAP: AtomicU64 = AtomicU64::new(0);
+static RING_BYTES: AtomicU64 = AtomicU64::new(0);
+static RING_DATA_PORT: AtomicU64 = AtomicU64::new(0);
+static RING_ROOM_PORT: AtomicU64 = AtomicU64::new(0);
+static RING_FAILED: AtomicU32 = AtomicU32::new(0);
+
+fn ring_shape(kind: ring::Kind) -> Shape {
+    // (four records: the producers wait for room most of the time)
+    match Shape::new(kind, 4, 2) {
+        Some(s) => s,
+        None => unreachable!(),
+    }
+}
+
+fn ring_mapping() -> Mapping {
+    // SAFETY: the test mapped the ring's VMO there, read-write, and unmaps it after the threads have ended.
+    unsafe {
+        Mapping::new(
+            RING_MAP.load(Ordering::SeqCst) as usize,
+            RING_BYTES.load(Ordering::SeqCst) as usize,
+        )
+    }
+}
+
+fn ring_send_all<B: Bell>(kind: ring::Kind, id: u32, n: u32, bell: &B) {
+    let until = sys::clock_ns() + SLOW_MS * 1_000_000;
+    let sent = Producer::attach(ring_mapping(), ring_shape(kind))
+        .ok()
+        .is_some_and(|mut p| (0..n).all(|i| p.send(&[id, i], bell, until).is_ok()));
+    if !sent {
+        RING_FAILED.store(1, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn ring_futex_spsc(_: usize) -> ! {
+    ring_send_all(
+        ring::Kind::Spsc,
+        0,
+        RING_RECORDS,
+        &FutexBell(ring_mapping()),
+    );
+    sys::thread_exit(0)
+}
+
+extern "C" fn ring_futex_mpsc(id: usize) -> ! {
+    let bell = FutexBell(ring_mapping());
+    ring_send_all(ring::Kind::Mpsc, id as u32, RING_RECORDS / 2, &bell);
+    sys::thread_exit(0)
+}
+
+extern "C" fn ring_port_producer(_: usize) -> ! {
+    let bell = PortBell {
+        peer: RING_DATA_PORT.load(Ordering::SeqCst),
+        key: 1,
+        own: RING_ROOM_PORT.load(Ordering::SeqCst),
+    };
+    ring_send_all(ring::Kind::Spsc, 0, RING_RECORDS, &bell);
+    sys::thread_exit(0)
+}
+
+/// Take what `producers` send (`RING_RECORDS` records in all), each producer's in order.
+fn ring_take_all<B: Bell<Error = S>>(
+    c: &mut Consumer<Mapping>,
+    bell: &B,
+    producers: u32,
+) -> Outcome {
+    let until = sys::clock_ns() + SLOW_MS * 1_000_000;
+    let mut next = [0u32; 2];
+    for _ in 0..RING_RECORDS {
+        let mut r = [0u32; 2];
+        ensure!(
+            c.recv(&mut r, bell, until).is_ok(),
+            "a record did not come: a lost doorbell"
+        );
+        ensure!(r[0] < producers, "a record nobody sent");
+        ensure_eq!(r[1], next[r[0] as usize], "lost, doubled or out of order");
+        next[r[0] as usize] += 1;
+    }
+    Ok(())
+}
+
+/// A ring in a VMO mapped once (the futex doorbell is private: the threads of one process, OD380): through a
+/// ring of four records with a producer thread and futex doorbells, with two producers, and with port packets as the doorbells; and an empty
+/// ring's receive ends at its deadline.
+fn rt_ring_carries_records_over_futex_and_port_doorbells() -> Outcome {
+    let bytes = 4096u64;
+    let vmo = ok(sys::vmo_create(1), "vmo")?.a1 as u64;
+    let mine = map_anywhere(me()?, vmo, bytes, PF_R | PF_W, "ring, consumer")?;
+    RING_MAP.store(mine, Ordering::SeqCst);
+    RING_BYTES.store(bytes, Ordering::SeqCst);
+    RING_FAILED.store(0, Ordering::SeqCst);
+    // SAFETY: mapped just above, read-write, until the end of the test.
+    let map = unsafe { Mapping::new(mine as usize, bytes as usize) };
+    let data = ok(sys::port_create(), "port")?.a1 as u64;
+    let room = ok(sys::port_create(), "port")?.a1 as u64;
+    RING_DATA_PORT.store(data, Ordering::SeqCst);
+    RING_ROOM_PORT.store(room, Ordering::SeqCst);
+    let futex = FutexBell(map);
+    let port = PortBell {
+        peer: room,
+        key: 2,
+        own: data,
+    };
+
+    type Body = extern "C" fn(usize) -> !;
+    let run = |kind, bodies: &[Body], ports: bool| -> Outcome {
+        let shape = ring_shape(kind);
+        ensure!(shape.create(&map).is_ok(), "create");
+        let Ok(mut c) = Consumer::attach(map, shape) else {
+            ensure!(false, "attach");
+            return Ok(());
+        };
+        let mut threads = [0u64; 2];
+        for (i, &body) in bodies.iter().enumerate() {
+            threads[i] = new_thread(body, i)?;
+        }
+        if ports {
+            ring_take_all(&mut c, &port, bodies.len() as u32)?;
+        } else {
+            ring_take_all(&mut c, &futex, bodies.len() as u32)?;
+        }
+        for &t in &threads[..bodies.len()] {
+            wait_signal(t, sig::TERMINATED, SLOW_MS, "a ring producer ended")?;
+            sys::handle_close(t);
+        }
+        ensure_eq!(RING_FAILED.load(Ordering::SeqCst), 0, "a send failed");
+        ensure!(c.is_empty(), "records left over");
+        let mut r = [0u32; 2];
+        let soon = sys::clock_ns() + 20_000_000;
+        let got = if ports {
+            c.recv(&mut r, &port, soon)
+        } else {
+            c.recv(&mut r, &futex, soon)
+        };
+        ensure!(
+            got == Err(ring::Error::TimedOut),
+            "an empty ring's receive ends at its deadline"
+        );
+        ensure!(sys::clock_ns() >= soon, "and not before it");
+        Ok(())
+    };
+    run(ring::Kind::Spsc, &[ring_futex_spsc], false)?;
+    run(ring::Kind::Mpsc, &[ring_futex_mpsc, ring_futex_mpsc], false)?;
+    run(ring::Kind::Spsc, &[ring_port_producer], true)?;
+    sys::handle_close(data);
+    sys::handle_close(room);
+    ensure_eq!(st(sys::process_unmap(me()?, mine)), Some(S::Ok), "unmap");
+    sys::handle_close(vmo);
+    Ok(())
+}
+
 extern "C" fn consumer(_: usize) -> ! {
     let deadline = sys::clock_get() + 60_000;
     loop {
@@ -34986,7 +35882,7 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
         ensure_eq!((c.vendor, c.device), (0x1af4, 0x1042), "the claim's ids");
         ensure_eq!(
             c.dma_pages,
-            vec![1, 4],
+            vec![1, 33],
             "the block class's DMA VMOs: the rings and the data pages"
         );
         ensure_eq!(
@@ -35029,7 +35925,7 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
                 sys::job_usage(dj, sys::Reading::IoPages).a2 as u64,
                 sys::job_usage(dj, sys::Reading::IoVectors).a2 as u64
             ),
-            (7, 2),
+            (36, 2),
             "the driver's job is limited to its DMA pages and a margin of two, and its MSI-X vectors (one queue: two)"
         );
         // the domain handle maps and unmaps, nothing more
@@ -35932,6 +36828,350 @@ fn an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo() -> Outcome {
     ensure_eq!(again.size(), Ok(0), "a new file under the name");
     again.close();
     sys::handle_close(v);
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// SIO4 (OD383), the authority of a file's data handles: what an open may do is what its handle may do. A read-only open's handle has no WRITE and a
+/// write-only open's no READ; neither has MAP, RESIZE or COMMIT; the state page's cannot write it; and no duplicate widens one.
+fn a_read_only_open_cannot_write() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdro")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(2 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let rights_of = |h| -> Result<u32, Detail> {
+        Ok(rt::sys::handle_basic(h)
+            .map_err(|x| detail_of("HANDLE_BASIC", x))?
+            .rights as u32)
+    };
+    let pass = Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+    let mut ro = root
+        .open(b"f", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let v = ro.data_vmo(0).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        rights_of(v)?,
+        pass | Rights::READ.0,
+        "a read-only open's data"
+    );
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, b"x".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "vmo_write through it"
+    );
+    ensure_eq!(
+        st(sys::handle_duplicate(
+            v,
+            pass | Rights::READ.0 | Rights::WRITE.0
+        )),
+        Some(S::AccessDenied),
+        "no duplicate widens it"
+    );
+    ensure_eq!(
+        code(ro.write(0, b"x")),
+        Some(S::AccessDenied.code()),
+        "nor does the protocol"
+    );
+    let mut wo = root
+        .open(b"f", 0, prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let w = wo.data_vmo(0).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        rights_of(w)?,
+        pass | Rights::WRITE.0,
+        "a write-only open's data"
+    );
+    let mut byte = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(w, 0, byte.as_mut_ptr(), 1)),
+        Some(S::AccessDenied),
+        "vmo_read through it"
+    );
+    for (what, r) in [
+        ("COMMIT", sys::vmo_commit(w, 0, 4096)),
+        ("RESIZE: no decommit", sys::vmo_decommit(w, 0, 4096)),
+        ("RESIZE: no cut", sys::vmo_set_size(w, 4096)),
+        (
+            "MAP",
+            sys::process_map_anywhere(me()?, w, 0, 4096, PF_R | PF_W),
+        ),
+    ] {
+        ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
+    }
+    ensure_eq!(
+        st(sys::process_map_anywhere(me()?, v, 0, 4096, PF_R)),
+        Some(S::AccessDenied),
+        "no MAP on the data"
+    );
+    // READ is enough to make a private child of the data and map that: the VMO is then not let go when its holders go, so that the child's
+    // faults are still served
+    let child = ok(
+        sys::vmo_create_child(v, 0, 2 * 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a private child of the data",
+    )?
+    .a1 as u64;
+    let page = ro.data_vmo(1).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        rights_of(page)?,
+        Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+        "the state page"
+    );
+    ensure_eq!(
+        st(sys::process_map_anywhere(me()?, page, 0, 4096, PF_R | PF_W)),
+        Some(S::AccessDenied),
+        "it is not mapped writable"
+    );
+    let mut dir = root.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    ensure!(dir.data_vmo(0).is_err(), "a directory has no data");
+    for h in [w, page] {
+        sys::handle_close(h);
+    }
+    for c in [f, ro, wo, dir] {
+        c.close();
+    }
+    nap(50)?;
+    // (a page not yet there is asked of the pager, and the call says to try again)
+    let read = |h: u64, off: u64, out: &mut [u8]| loop {
+        let r = st(sys::vmo_read(h, off, out.as_mut_ptr(), out.len()));
+        if r != Some(S::Retry) {
+            break r;
+        }
+    };
+    let mut two = [0u8; 2];
+    ensure_eq!(
+        read(v, 4095, &mut two),
+        Some(S::Ok),
+        "the holders gone, the VMO with a child stays"
+    );
+    ensure_eq!(two, [data[4095], data[4096]], "with the file's bytes");
+    ensure_eq!(
+        read(child, 4096, &mut two[..1]),
+        Some(S::Ok),
+        "and the child is served"
+    );
+    ensure_eq!(two[0], data[4096], "the same");
+    for h in [v, child] {
+        sys::handle_close(h);
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// SIO4's acceptance through the C library (`ctest onecall`, `libc/tests/c/files.c`): a program's `read` of 4 KiB of a cached file is one system call.
+/// Every call the machine takes while the program reads is counted, so a second call a `read`, of any number, is seen.
+fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
+    /// The reads the program makes (`ONECALL_READS`).
+    const READS: u64 = 256;
+    /// The entries of every system call so far, the whole machine's, but the one that asks (`debug_stat` 353; `None`: the census is off).
+    fn entries() -> Option<u64> {
+        let mut all = 0;
+        for nr in 0..rt::abi::syscall::LIMIT {
+            if nr == rt::abi::syscall::DEBUG_STAT {
+                continue;
+            }
+            let r = rt::syscall(
+                rt::abi::syscall::DEBUG_STAT,
+                [rt::debug::handle() as usize, 353, nr, 0, 0, 0],
+            );
+            if r.status != 0 || r.a1 as u64 == u64::MAX {
+                return None;
+            }
+            all += r.a1 as u64;
+        }
+        Some(all)
+    }
+    let Some(mut rig) = DiskRig::start("fsdone")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let (in_mine, in_theirs) = socket()?;
+    let dot = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"onecall".to_vec(), b".".to_vec()],
+        namespace: vec![(b".".to_vec(), 0)],
+        roles: vec![(Role::Stdout, 1), (Role::Stdin, 2)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let c = rt::spawn::spawn(&image, &bytes, &[dot.ch, out_theirs, in_theirs]).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    // (the program says it is ready, or that it is done, and waits to be told to go on)
+    let turn = || -> Outcome {
+        let mut b = [0u8; 1];
+        match rt::io::read(out_mine, &mut b) {
+            Ok(1) => Ok(()),
+            _ => Err(msg_at(line!())),
+        }
+    };
+    let go = || -> Outcome {
+        let w = sys::socket_write(in_mine, b"g".as_ptr(), 1);
+        ensure_eq!((w.status, w.a1), (0, 1), "tell ctest to go on");
+        Ok(())
+    };
+    let mut counted = None;
+    if turn().is_ok() {
+        let before = entries();
+        go()?;
+        turn()?;
+        counted = before.zip(entries()).map(|(a, b)| b - a);
+        go()?;
+    }
+    wait_ended(c, 30_000)?;
+    let code = sys::process_exit_code(c).a1 as i64;
+    sys::handle_close(c);
+    sys::handle_close(out_mine);
+    sys::handle_close(in_mine);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(code, 0, "ctest onecall exits 0");
+    match counted {
+        // (the program's own two lines and waits, the suite's, and the servers' fall in the window too)
+        Some(rose) => {
+            println!("a C program's {READS} reads of 4 KiB: {rose} system calls on the machine");
+            ensure!(
+                (READS..READS + READS / 4).contains(&rose),
+                "{READS} reads of 4 KiB made {rose} system calls"
+            );
+        }
+        None => println!(
+            "a_cached_read_of_a_file_by_the_c_library_is_one_system_call: not counted, the census is off"
+        ),
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// SIO4 (OD383): through `rt::direct` (which is what the C library reads and writes with), a read of 4 KiB of a cached file is one system call and
+/// no message; a write inside the size is seen by the protocol's `read` and one past it is left to the protocol; a cut and a growth by another
+/// connection are seen at once; and when the last connection that holds a file's data closes, `fsd` lets the VMO go.
+fn a_cached_read_of_a_file_is_one_system_call() -> Outcome {
+    /// The entries of system call `number` so far, the whole machine's (`debug_stat` 353; `u64::MAX`: the census is off).
+    fn entries(number: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 353, number, 0, 0, 0],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    const READS: u64 = 64;
+    let Some(mut rig) = DiskRig::start("fsdone")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut data = fsd_pattern(4 * 4096 + 100);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let mut a = root
+        .open(b"f", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let direct = rt::direct::Direct::attach(&mut a).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(direct.state().size(), data.len() as u64, "the size it says");
+    let read = |d: &rt::direct::Direct, off: u64, out: &mut [u8]| -> Result<usize, Detail> {
+        match d.read(off, out) {
+            Ok(Some(n)) => Ok(n),
+            _ => Err(msg_at(line!())),
+        }
+    };
+    let mut all = alloc::vec![0u8; data.len()];
+    let mut done = 0;
+    while done < all.len() {
+        let n = read(&direct, done as u64, &mut all[done..])?;
+        ensure!(n > 0, "the file ends early");
+        done += n;
+    }
+    ensure!(all == data, "the file's bytes");
+    let mut page = [0u8; 4096];
+    let (vmo_read, call) = (rt::abi::syscall::VMO_READ, rt::abi::syscall::CHANNEL_CALL);
+    if entries(vmo_read) != u64::MAX {
+        let before = (entries(vmo_read), entries(call));
+        for i in 0..READS {
+            ensure_eq!(
+                read(&direct, (i % 4) * 4096, &mut page)?,
+                4096,
+                "a page of the cached file"
+            );
+        }
+        let rose = (entries(vmo_read) - before.0, entries(call) - before.1);
+        // (the counts are the machine's: a few calls of others, the server's own among them, fall in the window)
+        ensure!(
+            rose.0 >= READS && rose.0 < READS + 8 && rose.1 < 8,
+            "{READS} reads made {rose:?} vmo_read and channel_call entries"
+        );
+    }
+    // a write inside the size, and one that is not
+    ensure_eq!(direct.write(5000, &[0xab; 300]).ok(), Some(300), "inside");
+    data[5000..5300].fill(0xab);
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "the protocol's read sees it"
+    );
+    ensure_eq!(
+        direct.write(data.len() as u64 - 2, b"past").ok(),
+        Some(0),
+        "past the size is the protocol's"
+    );
+    // another connection cuts it and grows it
+    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        (direct.state().size(), direct.state().cuts()),
+        (100, 1),
+        "the cut is said"
+    );
+    ensure_eq!(read(&direct, 4096, &mut page)?, 0, "past the new end");
+    ensure_eq!(read(&direct, 0, &mut page)?, 100, "across it");
+    f.set_size(8192).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(read(&direct, 100, &mut page)?, 4096, "grown");
+    ensure!(page.iter().all(|&b| b == 0), "zeros where it was cut");
+    let at = f.append(b"tail").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(at, (4, 8192), "an append, at the end");
+    ensure_eq!(direct.state().size(), 8196, "and it is said");
+    // the last holder goes: the VMO is let go, whoever kept a handle holding a page of nothing
+    let kept = ok(
+        sys::handle_duplicate(direct.handle(), Rights::SAME.0),
+        "keep a handle",
+    )?
+    .a1 as u64;
+    drop(direct);
+    // (the handle has no INSPECT: an empty read at an offset says whether the VMO is that long, and touches no page)
+    let mut long = |bytes: u64| st(sys::vmo_read(kept, bytes, page.as_mut_ptr(), 0));
+    ensure_eq!(long(3 * 4096), Some(S::Ok), "held while the connection is");
+    a.close();
+    let until = sys::clock_get() + 3000;
+    while long(2 * 4096) != Some(S::InvalidArgs) {
+        ensure!(sys::clock_get() < until, "the VMO was not let go");
+        nap(1)?;
+    }
+    ensure_eq!(
+        f.read(8192, 16).map_err(|e| msg_e(e, line!()))?,
+        b"tail",
+        "the file's bytes stay"
+    );
+    sys::handle_close(kept);
+    f.close();
     root.close();
     rig.fsd_gone(p, fj)?;
     rig.finish()
@@ -37143,7 +38383,31 @@ struct KillOnDrop(u64);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         if self.0 != 0 {
-            let _ = sys::job_kill(self.0, -1);
+            kill_job_and_wait(self.0);
+        }
+    }
+}
+
+/// Kill process `p` and wait (bounded) for its TERMINATED, at which its memory is freed (`kill_job_and_wait`, for a process).
+fn kill_process_and_wait(p: u64, code: i32) {
+    let _ = sys::process_kill(p, code);
+    if let Err(d) = wait_ended(p, 5000) {
+        println!(
+            "kill_process_and_wait: {}",
+            core::str::from_utf8(d.as_bytes()).unwrap_or("?")
+        );
+    }
+}
+
+/// Kill job `j` and wait (bounded) for its NO_PROCESSES: a kill only starts the teardown, and pages it credits afterwards move the root job's count
+/// under a later test's readings. A handle already closed is refused and waits for nothing.
+fn kill_job_and_wait(j: u64) {
+    if sys::job_kill(j, -1).status == 0 {
+        if let Err(d) = job_quiet_within(j, 5000) {
+            println!(
+                "kill_job_and_wait: {}",
+                core::str::from_utf8(d.as_bytes()).unwrap_or("?")
+            );
         }
     }
 }
@@ -37161,7 +38425,7 @@ impl KillProcsOnDrop {
 impl Drop for KillProcsOnDrop {
     fn drop(&mut self) {
         for &p in &self.0 {
-            let _ = sys::process_kill(p, -1);
+            kill_process_and_wait(p, -1);
             sys::handle_close(p);
         }
     }
@@ -37439,6 +38703,162 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
+    Ok(())
+}
+
+/// The fake `random` service's side of `devd`'s channel to it: the next request (its transaction id and how many bytes it asks).
+fn urandom_asked(random: u64) -> Result<(u32, usize), Detail> {
+    wait_signal(
+        random,
+        signals::READABLE,
+        5000,
+        "devd asks the random service",
+    )?;
+    let mut b = [0u8; 16];
+    let r = sys::channel_read(random, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "the request");
+    proto::random::decode_request(&b[..r.a1]).map_err(|_| msg_at(line!()))
+}
+
+fn urandom_answer(random: u64, asked: (u32, usize), byte: u8) -> Result<(), Detail> {
+    let m = proto::random::encode_reply(asked.0, proto::random::status::OK, &vec![byte; asked.1]);
+    let w = sys::channel_write(random, m.as_ptr(), m.len(), core::ptr::null(), 0);
+    ensure_eq!(w.status, 0, "the fake's answer");
+    Ok(())
+}
+
+/// Send a `READ` of `len` bytes on a file connection without waiting for its reply.
+fn file_read_send(ch: u64, txid: u32, len: usize) -> Result<(), Detail> {
+    let m = proto::file::Request {
+        txid,
+        op: pop::READ,
+        flags: 0,
+        rights: 0,
+        a: 0,
+        b: len as u64,
+        payload: &[],
+    }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    let w = sys::channel_write(ch, m.as_ptr(), m.len(), core::ptr::null(), 0);
+    ensure_eq!(w.status, 0, "the read is sent");
+    Ok(())
+}
+
+/// The reply to such a `READ`: its status and bytes.
+fn file_read_reply(ch: u64, txid: u32) -> Result<(i32, Vec<u8>), Detail> {
+    wait_signal(ch, signals::READABLE, 5000, "a reply to the read")?;
+    let mut b = vec![0u8; proto::file::MAX_MESSAGE];
+    let r = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "the reply");
+    let reply = proto::file::decode_reply(&b[..r.a1]).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(reply.txid, txid, "the reply's own id");
+    Ok((reply.status, reply.payload.to_vec()))
+}
+
+fn no_reply_yet(ch: u64) -> bool {
+    sys::object_wait(ch, signals::READABLE, 0).status != 0
+}
+
+/// SIO2 (OD280 D7): `devd`'s reads of `urandom` are pipelined calls to the random service (here the suite's fake): two are
+/// outstanding at once, `devd` serves its other clients meanwhile, the answers arrive out of order and each reaches its own
+/// reader, and a service that dies fails what is outstanding.
+fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/devd")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (mine, theirs) = channel()?;
+    let (registry, devds_registry) = channel()?;
+    let s = Startup {
+        args: vec![b"devd".to_vec()],
+        roles: vec![(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
+        ..Startup::default()
+    };
+    let p = rt::spawn::spawn(
+        &image,
+        &s.encode().map_err(|_| msg_at(line!()))?,
+        &[theirs, devds_registry],
+    )
+    .map(track)
+    .map_err(|_| msg_at(line!()))?;
+    // the fake registry: `devd` opens `random`, and the endpoint it sends is the fake service's end
+    let random = {
+        wait_signal(registry, signals::READABLE, 5000, "devd opens random")?;
+        let mut b = [0u8; 256];
+        let mut h = [0u64; 1];
+        let r = sys::channel_read(registry, b.as_mut_ptr(), b.len(), h.as_mut_ptr(), 1);
+        ensure_eq!((r.status, r.a2), (0, 1), "the open and its endpoint");
+        let ok = proto::file::Reply {
+            txid: proto::file::peek_txid(&b[..r.a1]).ok_or_else(|| msg_at(line!()))?,
+            status: 0,
+            a: 1,
+            payload: &[],
+        }
+        .encode()
+        .map_err(|_| msg_at(line!()))?;
+        let w = sys::channel_write(registry, ok.as_ptr(), ok.len(), core::ptr::null(), 0);
+        ensure_eq!(w.status, 0, "the registry's answer");
+        h[0]
+    };
+    let mut root = Fs::new(mine);
+    let mut open = |name: &[u8]| root.open(name, 0, prt::READ).map_err(|e| msg_e(e, line!()));
+    let (a, b) = (open(b"urandom")?, open(b"urandom")?);
+    let mut zero = open(b"zero")?;
+    file_read_send(a.ch, 71, 8)?;
+    let first = urandom_asked(random)?;
+    file_read_send(b.ch, 72, 6000)?;
+    let second = urandom_asked(random)?;
+    ensure_eq!(
+        (first.1, second.1),
+        (8, 4096),
+        "a long read is asked for in pieces"
+    );
+    ensure!(first.0 != second.0, "each request has its own id");
+    ensure!(no_reply_yet(a.ch) && no_reply_yet(b.ch), "both wait");
+    ensure_eq!(zero.read(0, 100), Ok(vec![0u8; 100]), "served meanwhile");
+    // out of order: the second reader's two pieces first
+    urandom_answer(random, second, 0xbb)?;
+    let rest = urandom_asked(random)?;
+    ensure_eq!(rest.1, 6000 - 4096, "the rest of the long read");
+    urandom_answer(random, rest, 0xbc)?;
+    let (st, data) = file_read_reply(b.ch, 72)?;
+    ensure_eq!(st, 0, "the long read");
+    ensure!(
+        data.len() == 6000 && data[..4096] == [0xbb; 4096] && data[4096..] == [0xbc; 1904],
+        "the long read has its own bytes"
+    );
+    ensure!(no_reply_yet(a.ch), "the first still waits");
+    urandom_answer(random, first, 0xaa)?;
+    ensure_eq!(
+        file_read_reply(a.ch, 71)?,
+        (0, vec![0xaa; 8]),
+        "the short read has its own bytes"
+    );
+    // a connection is read again once its request is answered
+    file_read_send(a.ch, 73, 4)?;
+    let third = urandom_asked(random)?;
+    // the service dies with that one outstanding
+    sys::handle_close(random);
+    ensure_eq!(
+        file_read_reply(a.ch, 73)?.0,
+        pst::IO_ERROR,
+        "outstanding at the death"
+    );
+    ensure!(third.1 == 4, "the third request");
+    file_read_send(b.ch, 74, 4)?;
+    ensure_eq!(
+        file_read_reply(b.ch, 74)?.0,
+        pst::IO_ERROR,
+        "after the death"
+    );
+    ensure_eq!(zero.read(0, 3), Ok(vec![0u8; 3]), "devd goes on");
+    sys::handle_close(registry);
+    a.close();
+    b.close();
+    zero.close();
+    root.close();
+    wait_ended(p, 3000)?;
+    sys::handle_close(p);
     Ok(())
 }
 
@@ -40917,8 +42337,9 @@ fn msi_settle() {
 }
 
 /// The leak oracle of a vector test: once the handles are closed, no vector is live and every interrupt identity is free again (the
-/// retirements are the harts' work: waited for, briefly).
+/// closes' work is the device worker's, waited for first; the last retirements are the harts': waited for, briefly).
 fn vectors_at_baseline(live: u64, ids: u64) -> Outcome {
+    let _ = device_worker_idle(SLOW_MS);
     let t0 = sys::clock_get();
     while (sys::debug_stat(146), sys::debug_stat(141)) != (live, ids)
         && sys::clock_get() < t0 + 1000
@@ -53345,6 +54766,10 @@ pub fn app_main() -> i32 {
         ("kill_a_futex_waiter", kill_a_futex_waiter),
         ("mutex_excludes_across_harts", mutex_excludes_across_harts),
         ("condvar_producer_consumer", condvar_producer_consumer),
+        (
+            "rt_ring_carries_records_over_futex_and_port_doorbells",
+            rt_ring_carries_records_over_futex_and_port_doorbells,
+        ),
         ("once_and_semaphore", once_and_semaphore),
         (
             "basic_golden_corpus_on_the_target",
@@ -54055,6 +55480,14 @@ pub fn app_main() -> i32 {
             fsd_trims_its_cache_on_low,
         ),
         (
+            "a_cache_miss_does_not_stall_other_clients",
+            a_cache_miss_does_not_stall_other_clients,
+        ),
+        (
+            "a_ring_wait_ends_when_the_peer_dies",
+            a_ring_wait_ends_when_the_peer_dies,
+        ),
+        (
             "proc_meminfo_shows_commit_cache_and_swap",
             proc_meminfo_shows_commit_cache_and_swap,
         ),
@@ -54483,6 +55916,15 @@ pub fn app_main() -> i32 {
             net_tests::net_fetch_from_a_host_server,
         ),
         ("net_httpd_for_the_host", net_tests::net_httpd_for_the_host),
+        ("idle_netd_does_not_wake", net_tests::idle_netd_does_not_wake),
+        (
+            "net_dropped_streams_give_their_reservations_back",
+            net_tests::net_dropped_streams_give_their_reservations_back,
+        ),
+        (
+            "netd_work_per_packet_does_not_grow_with_idle_connections",
+            net_tests::netd_work_per_packet_does_not_grow_with_idle_connections,
+        ),
         (
             "net_streams_over_loopback",
             net_tests::net_streams_over_loopback,
@@ -54695,6 +56137,18 @@ pub fn app_main() -> i32 {
             an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo,
         ),
         (
+            "a_read_only_open_cannot_write",
+            a_read_only_open_cannot_write,
+        ),
+        (
+            "a_cached_read_of_a_file_is_one_system_call",
+            a_cached_read_of_a_file_is_one_system_call,
+        ),
+        (
+            "a_cached_read_of_a_file_by_the_c_library_is_one_system_call",
+            a_cached_read_of_a_file_by_the_c_library_is_one_system_call,
+        ),
+        (
             "fsd_cache_stays_within_its_limit",
             fsd_cache_stays_within_its_limit,
         ),
@@ -54727,6 +56181,10 @@ pub fn app_main() -> i32 {
             volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes,
         ),
         ("devd_serves_null_and_zero", devd_serves_null_and_zero),
+        (
+            "devd_urandom_does_not_stall_its_other_clients",
+            devd_urandom_does_not_stall_its_other_clients,
+        ),
         (
             "symlinks_are_followed_by_the_client_not_the_server",
             symlinks_are_followed_by_the_client_not_the_server,
@@ -54823,6 +56281,8 @@ pub fn app_main() -> i32 {
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
     let in_b = |n: &str| {
         n.starts_with("net_")
+            || n.starts_with("netd_")
+            || n == "idle_netd_does_not_wake"
             || [
                 "c_sockets_over_the_stack",
                 "ten_thousand_threads_leak_nothing",

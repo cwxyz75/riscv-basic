@@ -6,8 +6,9 @@
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency
 #![cfg(any(loom, shuttle))]
 
+use kcore::ring::{announce, withdraw};
 use kcore::sync::{AtomicU32, Ordering};
-use netring::{announce_waiting, must_signal, Entry, Mem, Ring, RingId, CAPACITY};
+use netring::{must_signal, Entry, Mem, Ring, RingId, CAPACITY};
 
 #[cfg(loom)]
 use loom::{sync::Arc, thread};
@@ -61,7 +62,8 @@ fn consumer(w: Arc<World>) {
     match w.v {
         Variant::Right => {
             // step 1 to 3 of 5.5 as a loop: drain, announce, re-check; only an empty re-check may sleep
-            while announce_waiting(&w.mem, WAITING, RingId::RxUsed) {
+            while !announce(&w.mem, WAITING, || r.is_empty()) {
+                withdraw(&w.mem, WAITING);
                 drain(&w);
             }
         }
@@ -107,7 +109,7 @@ fn producer_one(w: &World, i: u32) {
     let signal = if w.v == Variant::NoFences {
         was_empty && w.mem.load(WAITING) == 1
     } else {
-        must_signal(&w.mem, WAITING, was_empty)
+        must_signal(&w.mem, WAITING)
     };
     if signal {
         w.event.store(1, Ordering::SeqCst);

@@ -3,6 +3,10 @@
 //! driver through the shared rings. It never blocks on a client (a datagram for a slow endpoint is dropped and counted)
 //! and never waits for the driver except on its own port with a deadline.
 //!
+//! **Driven by readiness** (T330, OD385). There is no poll and no round: a pass does what something has asked for. A stream is pumped
+//! when it is in the ready queue, which its socket's bindings, the segments that arrive for it and its own timers put it into. The loop
+//! sleeps until the first timer (the core's, a retry of a stream's write, the end of a drain) or an event.
+//!
 //! Handles (startup message): `NetRing`, `NetRxPool` (read-only, no DMA right), `NetTxPool`, the doorbell events
 //! `NetEventToStack` (wait) and `NetEventToDriver` (signal), `NetCtl` (the driver's control channel), `ServiceRegistry` (a
 //! connection with `PUBLISH`, to publish `/svc/net`, `/svc/net-priv` and `/svc/net-config`) and `ServiceInit` (a channel
@@ -19,7 +23,7 @@ mod netblob;
 #[path = "../netshm.rs"]
 mod netshm;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use netcore::{
     Config, ConnId, Core as Net, Device, EpId, Event, FailReason, ListenerId, ResetReason,
@@ -34,6 +38,7 @@ use proto::net::{self as pn, Class, EpRequest, Request};
 use proto::startup::Role;
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
+use rt::ring;
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -49,8 +54,9 @@ const PF_RW: u64 = 3;
 /// Loop bounds (NET-SPEC 8.1): at most this many receive frames, client messages and transmit frames per iteration.
 const N_RX: usize = 32;
 const M_TX: usize = 32;
-/// The safety poll: the loop wakes at least this often (ticks of 1 ms).
-const POLL_TICKS: u64 = 10;
+
+/// The exit code of a stack that cannot watch something only an event would tell it of.
+const NO_WAKE: i32 = 7;
 
 /// Keys of events that are not connections (top bit set, so they never collide with a connection's).
 const KEY_DOORBELL: u64 = 1 << 63 | 1;
@@ -60,9 +66,11 @@ const KEY_SUP: u64 = 1 << 63 | 3;
 const KEY_SOCK: u64 = 1 << 62;
 const SOCK_RD: u64 = 0;
 const SOCK_WR: u64 = 1;
-/// Streams served per pass and bytes moved per call (S9-SPEC 7.2: P = 32, 16 KiB).
+/// Ready streams served per pass and bytes moved per call (S9-SPEC 7.2: P = 32, 16 KiB).
 const P_STREAMS: usize = 32;
 const PIECE: usize = 16 * 1024;
+/// How long (ticks) a stream whose owner has gone is still read into its connection.
+const DRAIN_TICKS: u64 = 20_000;
 /// The MSS we announce (MTU 1500 less 40).
 const TCP_MSS: u16 = 1460;
 
@@ -95,6 +103,8 @@ enum Phase {
 }
 
 struct StreamState {
+    /// The key of its connection (set when it is added).
+    key: u64,
     phase: Phase,
     core: Option<ConnId>,
     sock: Option<u64>,
@@ -127,6 +137,7 @@ struct StreamState {
 impl StreamState {
     fn new(account: AccountId) -> StreamState {
         StreamState {
+            key: 0,
             phase: Phase::Fresh,
             core: None,
             sock: None,
@@ -149,6 +160,20 @@ impl StreamState {
             retry_delay: 20,
         }
     }
+}
+
+/// A stream whose channel closed while it was established: its socket is read into the connection until the client's end is gone
+/// and empty.
+struct Draining {
+    /// The key its socket is still bound under.
+    key: u64,
+    sock: u64,
+    since: u64,
+}
+
+/// The port key of a stream's socket binding.
+fn sock_key(key: u64, which: u64) -> u64 {
+    KEY_SOCK | (key << 1) | which
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -180,10 +205,25 @@ struct Netd {
     /// What each live core connection reserved against its account (released when the connection leaves the table).
     charged: BTreeMap<ConnId, (AccountId, u32)>,
     /// Streams whose channel closed while established: the socket is kept and read into the connection until the client's
-    /// end is gone and empty (then the connection is released as an orphan), at most 20 s. `(socket, since in ticks)`.
-    draining: BTreeMap<ConnId, (u64, u64)>,
-    stream_rr: usize,
+    /// end is gone and empty (then the connection is released as an orphan), at most `DRAIN_TICKS`.
+    draining: BTreeMap<ConnId, Draining>,
+    /// A draining stream's key to its connection, and the drains by the tick they are given up at.
+    drain_keys: BTreeMap<u64, ConnId>,
+    drain_due: BTreeSet<(u64, ConnId)>,
+    /// The streams (by key) that may have bytes to move, in the order they became ready, each once.
+    ready: VecDeque<u64>,
+    queued: BTreeSet<u64>,
+    /// The streams whose write the client's quota refused, by the tick of the next try (`StreamState::retry_at`).
+    retries: BTreeSet<(u64, u64)>,
+    /// A posted accept, or an account's use, has changed since the accept gates were last worked out.
+    gates_dirty: bool,
+    /// Where bytes are on their way between a socket and the core.
+    piece: Vec<u8>,
     more: bool,
+    /// The counters of `proto::net::netd_stat`.
+    wakes: u64,
+    timer_wakes: u64,
+    conn_work: u64,
     blob: Option<netblob::Blob>,
     /// Negative controls (`FAULT=` in the environment): never signal the driver; crash on a marked datagram.
     fault_no_doorbell: bool,
@@ -210,7 +250,6 @@ struct TxDev<'a> {
     free: &'a mut Vec<u32>,
     view: &'a mut Pool,
     published: bool,
-    was_empty: bool,
 }
 
 impl Device for TxDev<'_> {
@@ -220,9 +259,6 @@ impl Device for TxDev<'_> {
             return false;
         };
         let ring = Ring::new(&self.shm, RingId::TxReady);
-        if self.was_empty && !self.published {
-            self.was_empty = ring.is_empty();
-        }
         let base = slot as usize * SLOT_SIZE;
         for i in 0..HDR_LEN {
             tx_write(base + i, 0); // the virtio-net header is all zero: no offloads were negotiated
@@ -341,12 +377,17 @@ impl Netd {
                     sys::handle_close(old);
                 }
                 self.detach();
-                let _ = sys::port_bind(
+                let bound = sys::port_bind(
                     self.core.port(),
                     hs[0],
                     signals::READABLE | signals::PEER_CLOSED,
                     KEY_DRIVER,
                 );
+                // (nothing else would wake the stack for this driver: end, and be started again)
+                if bound.status != 0 {
+                    rt::println!("netd: cannot watch the driver's channel");
+                    self.core.exit_with(NO_WAKE);
+                }
             }
             for &h in hs.iter().take(r.a2).skip(1) {
                 sys::handle_close(h);
@@ -356,6 +397,9 @@ impl Netd {
 
     /// One pass over the data path: receive, deliver, client messages are served by the runtime, transmit, doorbells.
     fn pump(&mut self) {
+        if self.first_timer().is_some_and(|t| t <= sys::clock_get()) {
+            self.timer_wakes += 1;
+        }
         self.poll_ctl();
         let attached = matches!(self.link, Link::Attached(g) if g == self.shm.load64(ctl::GENERATION) && netring::Mem::load(&self.shm, ctl::STATE) != state::NONE);
         if !attached {
@@ -371,10 +415,11 @@ impl Netd {
             let moved = self.pump_streams();
             self.drain_tcp();
             // (loopback streams work with no driver: keep looping while bytes move)
-            self.more = moved;
+            self.take_ready_conns();
+            self.more = moved || !self.ready.is_empty();
             return;
         }
-        netring::Mem::store(&self.shm, ctl::NET_WAITING, 0);
+        ring::withdraw(&self.shm, ctl::NET_WAITING);
         self.refresh_accept_gates();
         let mut moved = false;
         let now = now_ns();
@@ -400,7 +445,6 @@ impl Netd {
         }
         // received frames, at most N per pass
         let mut returned = false;
-        let rx_free_was_empty = self.ring(RingId::RxFree).is_empty();
         for _ in 0..N_RX {
             let e = match self.ring(RingId::RxUsed).pop() {
                 Ok(Some(e)) => e,
@@ -453,14 +497,12 @@ impl Netd {
             moved = true;
         }
         // frames to send, at most M per pass
-        let was_empty = self.ring(RingId::TxReady).is_empty();
         let (published, ev) = {
             let mut dev = TxDev {
                 shm: self.shm,
                 free: &mut self.tx_free,
                 view: &mut self.tx,
                 published: false,
-                was_empty,
             };
             let (_, ev) = self.net.egress(&mut dev, now, M_TX);
             (dev.published, ev)
@@ -470,9 +512,7 @@ impl Netd {
         if published {
             moved = true;
         }
-        if (published && must_signal(&self.shm, ctl::DRV_WAITING, was_empty))
-            || (returned && must_signal(&self.shm, ctl::DRV_WAITING, rx_free_was_empty))
-        {
+        if (published || returned) && must_signal(&self.shm, ctl::DRV_WAITING) {
             if !self.fault_no_doorbell {
                 let _ = sys::event_signal(self.to_driver, 0, 1 << 24);
             }
@@ -482,12 +522,15 @@ impl Netd {
         }
         // announce, fence, re-check (5.5): only then may the runtime sleep
         let again = moved
-            || netring::announce_waiting(&self.shm, ctl::NET_WAITING, RingId::RxUsed)
-            || !self.ring(RingId::TxDone).is_empty();
-        if again && netring::Mem::load(&self.shm, ctl::NET_WAITING) == 1 {
-            netring::Mem::store(&self.shm, ctl::NET_WAITING, 0);
+            || !ring::announce(&self.shm, ctl::NET_WAITING, || {
+                self.ring(RingId::RxUsed).is_empty() && self.ring(RingId::TxDone).is_empty()
+            });
+        if again {
+            ring::withdraw(&self.shm, ctl::NET_WAITING);
         }
-        self.more = again;
+        // (what the egress delivered over loopback)
+        self.take_ready_conns();
+        self.more = again || !self.ready.is_empty();
     }
 
     fn violation(&mut self) {
@@ -727,6 +770,15 @@ impl Netd {
                     .map(|(i, _, v)| (i, v))
                     .collect();
                 let base = pairs.len() as u16;
+                // (the stack's own, before the ring's)
+                pairs.extend([
+                    (pn::netd_stat::WAKES, self.wakes),
+                    (pn::netd_stat::TIMER_WAKES, self.timer_wakes),
+                    (
+                        pn::netd_stat::CONN_WORK,
+                        self.conn_work + self.net.tcp_visits(),
+                    ),
+                ]);
                 for (i, s) in [
                     stat::RX_FRAMES,
                     stat::TX_FRAMES,
@@ -969,7 +1021,10 @@ impl Netd {
                 let mut st = StreamState::new(account);
                 st.nodelay = oflags & pn::oflags::NODELAY != 0;
                 match self.core.add_conn(ch, account, Conn::Stream(Box::new(st))) {
-                    Some(_) => {
+                    Some(k) => {
+                        if let Some(Conn::Stream(st)) = self.core.conn_mut(k) {
+                            st.key = k;
+                        }
                         self.reply(key, txid, pn::status::OK, &pn::encode_open_reply(0, [0; 4]))
                     }
                     None => {
@@ -1059,6 +1114,7 @@ impl Netd {
                 }
                 let (snd, rcv) = clamp_bufs(snd_buf, rcv_buf);
                 let bytes = (snd + rcv) as u32;
+                self.gates_dirty = true;
                 if self.core.accounts().charge_stream(account, bytes).is_err() {
                     self.forget_socket(sock);
                     return fail(self, pn::status::QUOTA);
@@ -1180,8 +1236,12 @@ impl Netd {
             mss: TCP_MSS,
             nodelay: false,
         };
+        if let Some(Conn::Stream(st)) = self.core.conn_mut(skey) {
+            st.key = skey;
+        }
         if self.net.tcp_post_accept(lid, acc, cfg).is_ok() {
             self.net.tcp_set_accept_ok(lid, acc, false);
+            self.gates_dirty = true;
             self.more = true;
         } else {
             // (closing the stream's connection runs `stream_closed`, which gives the reservation and the socket back)
@@ -1195,6 +1255,9 @@ impl Netd {
 
     /// A stream's endpoint channel closed (the client let go, or died).
     fn stream_closed(&mut self, st: StreamState) {
+        if let Some(t) = st.retry_at {
+            self.retries.remove(&(t, st.key));
+        }
         match st.phase {
             Phase::Fresh => {}
             Phase::Posted => {
@@ -1218,13 +1281,22 @@ impl Netd {
                     // appears (a program that writes 100 KiB and exits must not lose most of it); `pump_draining` releases
                     // the connection as an orphan when the socket is empty and the client's end gone
                     (Some(id), Some(sock)) if st.phase == Phase::Established => {
-                        self.draining.insert(id, (sock, sys::clock_get()));
-                        self.more = true;
+                        let since = sys::clock_get();
+                        self.draining.insert(
+                            id,
+                            Draining {
+                                key: st.key,
+                                sock,
+                                since,
+                            },
+                        );
+                        self.drain_keys.insert(st.key, id);
+                        self.drain_due.insert((since + DRAIN_TICKS + 1, id));
+                        self.ready_stream(st.key);
                     }
                     (core, sock) => {
                         if let Some(id) = core {
                             self.net.tcp_release(id, now_ns());
-                            self.more = true;
                         }
                         if let Some(sock) = sock {
                             self.forget_socket(sock);
@@ -1247,10 +1319,11 @@ impl Netd {
     /// Tell the core which posted accepts a SYN may take: those whose owner's account (and the pool) has room for their
     /// buffers right now, counting the ones admitted before them in this pass.
     fn refresh_accept_gates(&mut self) {
-        if self.accepts.is_empty() {
+        if !core::mem::take(&mut self.gates_dirty) || self.accepts.is_empty() {
             return;
         }
         let list: Vec<(u32, u64)> = self.accepts.iter().map(|(&c, &k)| (c, k)).collect();
+        self.conn_work += list.len() as u64;
         let head = |d: &mut Netd, a: AccountId| -> u64 {
             let acc = d.core.accounts();
             let lim = acc.limits(a).map_or(0, |l| u64::from(l.stream_bytes));
@@ -1287,6 +1360,9 @@ impl Netd {
         let sock = match self.core.conn_mut(key) {
             Some(Conn::Stream(st)) => {
                 st.phase = Phase::Over;
+                if let Some(t) = st.retry_at.take() {
+                    self.retries.remove(&(t, key));
+                }
                 st.sock.take()
             }
             _ => None,
@@ -1321,6 +1397,7 @@ impl Netd {
                 remote,
                 ..
             } => {
+                self.gates_dirty = true;
                 let Some(skey) = self.accepts.remove(&acc) else {
                     self.net.tcp_abort(conn);
                     return;
@@ -1409,6 +1486,7 @@ impl Netd {
                 ..
             } => {
                 // a SYN took a posted accept: the buffers are committed now, so they are charged now (S9-SPEC 6.2)
+                self.gates_dirty = true;
                 let account = self
                     .accepts
                     .get(&cookie)
@@ -1425,10 +1503,9 @@ impl Netd {
                 }
             }
             TcpEvent::Released { conn } => {
-                if let Some((sock, _)) = self.draining.remove(&conn) {
-                    self.forget_socket(sock);
-                    sys::handle_close(sock);
-                }
+                // (a reservation may go, and a half-open connection puts its accept back)
+                self.gates_dirty = true;
+                self.end_drain(conn);
                 // the connection left the table: if its peer's FIN was delivered but the socket not yet shut down, do it now
                 // (a FIN that arrives with nothing before it ends the connection in one step: the pump never sees it)
                 if let Some(&key) = self.streams.get(&conn) {
@@ -1463,33 +1540,40 @@ impl Netd {
             return 0;
         };
         st.phase = Phase::Established;
+        let (cookie, id) = (st.cookie, st.core);
+        let mut watched = true;
         if let Some(sock) = st.sock {
             // READABLE (data, or the client's end of stream) one-shot, armed now; the WRITABLE one is bound when needed
-            let k = KEY_SOCK | (key << 1) | SOCK_RD;
             let r = sys::port_bind_flags(
                 port,
                 sock,
                 signals::READABLE | signals::PEER_CLOSED | signals::WRITE_CLOSED,
-                k,
+                sock_key(key, SOCK_RD),
                 rt::abi::port_flags::ONESHOT,
             );
-            st.rd_bound = r.status == 0;
-            st.rd_armed = r.status == 0;
+            watched = r.status == 0;
+            st.rd_bound = watched;
+            st.rd_armed = watched;
         }
-        self.more = true;
-        st.cookie
+        // (a stream whose socket cannot be watched is never heard of again: a shortage now is a failure now)
+        if let (false, Some(id)) = (watched, id) {
+            self.net.tcp_abort(id);
+        }
+        self.ready_stream(key);
+        cookie
     }
 
-    fn arm_wr(&mut self, key: u64) {
+    /// Watch for room in the client's socket. `false`: it cannot be watched (no room for the binding), and the stream is to be reset.
+    fn arm_wr(&mut self, key: u64) -> bool {
         let port = self.core.port();
         let Some(Conn::Stream(st)) = self.core.conn_mut(key) else {
-            return;
+            return true;
         };
-        let Some(sock) = st.sock else { return };
+        let Some(sock) = st.sock else { return true };
         if st.wr_armed {
-            return;
+            return true;
         }
-        let k = KEY_SOCK | (key << 1) | SOCK_WR;
+        let k = sock_key(key, SOCK_WR);
         let ok = if st.wr_bound {
             sys::port_rearm(port, k).status == 0
         } else {
@@ -1504,101 +1588,186 @@ impl Netd {
             r.status == 0
         };
         st.wr_armed = ok;
+        ok
     }
 
-    fn arm_rd(&mut self, key: u64) {
+    /// Watch for more from the client's socket (`false`: as `arm_wr`).
+    fn arm_rd(&mut self, key: u64) -> bool {
         let port = self.core.port();
         let Some(Conn::Stream(st)) = self.core.conn_mut(key) else {
-            return;
+            return true;
         };
-        if st.rd_armed || !st.rd_bound {
-            return;
+        if st.rd_armed {
+            return true;
         }
-        let k = KEY_SOCK | (key << 1) | SOCK_RD;
-        st.rd_armed = sys::port_rearm(port, k).status == 0;
+        st.rd_armed = st.rd_bound && sys::port_rearm(port, sock_key(key, SOCK_RD)).status == 0;
+        st.rd_armed
     }
 
-    /// One pass over the streams: at most P of them (round robin), moving bytes between the core and the client sockets.
-    /// Returns whether anything moved.
-    fn pump_streams(&mut self) -> bool {
-        let mut moved = self.pump_draining();
-        let ids: Vec<u64> = self.streams.values().copied().collect();
-        if ids.is_empty() {
-            return moved;
+    /// Put the stream of `key` in the ready queue.
+    fn ready_stream(&mut self, key: u64) {
+        if self.queued.insert(key) {
+            self.ready.push_back(key);
         }
-        let n = ids.len().min(P_STREAMS);
-        let start = self.stream_rr % ids.len();
-        self.stream_rr = self.stream_rr.wrapping_add(n);
+    }
+
+    /// The streams of the connections that segments have arrived for are ready.
+    fn take_ready_conns(&mut self) {
+        for id in self.net.take_tcp_ready() {
+            if let Some(&key) = self.streams.get(&id) {
+                self.ready_stream(key);
+            }
+        }
+    }
+
+    /// One pass over the ready streams: at most P of them, moving bytes between the core and the client sockets; one with more to
+    /// move goes to the back of the queue. Returns whether anything moved.
+    fn pump_streams(&mut self) -> bool {
         let now = sys::clock_get();
-        for i in 0..n {
-            moved |= self.pump_stream(ids[(start + i) % ids.len()], now);
+        while let Some(&(t, key)) = self.retries.first() {
+            if t > now {
+                break;
+            }
+            self.retries.pop_first();
+            self.ready_stream(key);
+        }
+        while let Some(&(t, id)) = self.drain_due.first() {
+            if t > now {
+                break;
+            }
+            self.drain_due.pop_first();
+            if let Some(key) = self.draining.get(&id).map(|d| d.key) {
+                self.ready_stream(key);
+            }
+        }
+        self.take_ready_conns();
+        let mut moved = false;
+        for _ in 0..self.ready.len().min(P_STREAMS) {
+            let Some(key) = self.ready.pop_front() else {
+                break;
+            };
+            self.queued.remove(&key);
+            self.conn_work += 1;
+            // (the buffer is lent to the pass: the calls it makes take all of `self`)
+            let mut piece = core::mem::take(&mut self.piece);
+            moved |= match self.drain_keys.get(&key) {
+                Some(&id) => self.pump_draining(id, now, &mut piece),
+                None => self.pump_stream(key, now, &mut piece),
+            };
+            self.piece = piece;
         }
         moved
     }
 
-    /// Streams whose owner is gone: move what the client had written, then release the connection as an orphan.
-    fn pump_draining(&mut self) -> bool {
-        if self.draining.is_empty() {
-            return false;
+    /// Forget a drain and close its socket.
+    fn end_drain(&mut self, id: ConnId) {
+        if let Some(d) = self.draining.remove(&id) {
+            self.drain_keys.remove(&d.key);
+            self.drain_due.remove(&(d.since + DRAIN_TICKS + 1, id));
+            self.forget_socket(d.sock);
+            sys::handle_close(d.sock);
         }
-        let now = sys::clock_get();
-        let ids: Vec<ConnId> = self.draining.keys().copied().collect();
+    }
+
+    /// A stream whose owner is gone: move what the client had written, then release the connection as an orphan. One that cannot
+    /// go on (its socket cannot be read or watched, or its 20 s are over before the client's end is seen) is reset, so the peer
+    /// does not take what it got for the whole stream (NET11).
+    fn pump_draining(&mut self, id: ConnId, now: u64, piece: &mut [u8]) -> bool {
+        let Some((key, sock, since)) = self.draining.get(&id).map(|d| (d.key, d.sock, d.since))
+        else {
+            return false;
+        };
+        let mut done = self.net.tcp_info(id).is_none();
+        let mut lost = false;
+        if !done && now.saturating_sub(since) > DRAIN_TICKS {
+            // (with no room to send, an end that has been there for a while has not been looked for: one byte says)
+            let r = sys::socket_read(sock, piece.as_mut_ptr(), 1);
+            lost = r.status() != Some(Sys::PeerClosed);
+            done = true;
+        }
         let mut moved = false;
-        for id in ids {
-            let Some(&(sock, since)) = self.draining.get(&id) else {
-                continue;
-            };
-            let mut done = self.net.tcp_info(id).is_none() || now.saturating_sub(since) > 20_000;
-            if !done {
-                for _ in 0..4 {
-                    let space = self.net.tcp_send_space(id);
-                    if space == 0 {
+        // (it reads whenever it is pumped, and does not take over whether the binding was armed: the socket's end can be reported in the
+        // same wake as the channel's, to a stream no longer in the table and not yet draining, and that report is not repeated)
+        if !done {
+            let mut pieces = 0;
+            // (with no room, the acknowledgement that makes some puts the stream in the queue again)
+            while self.net.tcp_send_space(id) > 0 {
+                if pieces == 4 {
+                    self.ready_stream(key);
+                    break;
+                }
+                pieces += 1;
+                let space = self.net.tcp_send_space(id);
+                let r = sys::socket_read(sock, piece.as_mut_ptr(), space.min(piece.len()));
+                match r.status() {
+                    Some(Sys::Ok) if r.a1 > 0 => {
+                        self.net.tcp_write(id, &piece[..r.a1]);
+                        moved = true;
+                    }
+                    Some(Sys::ShouldWait) | Some(Sys::Retry) | Some(Sys::Ok) => {
+                        // (harmless on a binding that is armed)
+                        lost =
+                            sys::port_rearm(self.core.port(), sock_key(key, SOCK_RD)).status != 0;
+                        done = lost;
                         break;
                     }
-                    let mut buf = [0u8; PIECE];
-                    let r = sys::socket_read(sock, buf.as_mut_ptr(), space.min(PIECE));
-                    match r.status() {
-                        Some(Sys::Ok) if r.a1 > 0 => {
-                            self.net.tcp_write(id, &buf[..r.a1]);
-                            moved = true;
-                        }
-                        Some(Sys::PeerClosed) => {
-                            done = true;
-                            break;
-                        }
-                        _ => break,
+                    // the client's end is gone and empty
+                    Some(Sys::PeerClosed) => {
+                        done = true;
+                        break;
+                    }
+                    _ => {
+                        lost = true;
+                        done = true;
+                        break;
                     }
                 }
             }
-            if done {
-                self.draining.remove(&id);
+        }
+        if done {
+            if lost {
+                self.net.tcp_abort(id);
+            } else {
                 self.net.tcp_release(id, now_ns());
-                self.forget_socket(sock);
-                sys::handle_close(sock);
-                moved = true;
             }
+            self.end_drain(id);
+            moved = true;
         }
         moved
     }
 
-    fn pump_stream(&mut self, key: u64, now: u64) -> bool {
-        let (id, sock, retry_at, client_eof, sock_shut) = match self.core.conn(key) {
+    fn pump_stream(&mut self, key: u64, now: u64, piece: &mut [u8]) -> bool {
+        let (id, sock, retry_at, client_eof, sock_shut, rd_armed, wr_armed) = match self
+            .core
+            .conn(key)
+        {
             Some(Conn::Stream(st)) if st.phase == Phase::Established => match (st.core, st.sock) {
-                (Some(id), Some(sock)) => (id, sock, st.retry_at, st.client_eof, st.sock_shut),
+                (Some(id), Some(sock)) => (
+                    id,
+                    sock,
+                    st.retry_at,
+                    st.client_eof,
+                    st.sock_shut,
+                    st.rd_armed,
+                    st.wr_armed,
+                ),
                 _ => return false,
             },
             _ => return false,
         };
         let mut moved = false;
-        // the receive path: bytes the peer sent, from R into the client's socket
-        if retry_at.is_none_or(|t| now >= t) {
-            for _ in 0..2 {
-                let mut buf = [0u8; PIECE];
-                let n = self.net.tcp_peek(id, &mut buf);
-                if n == 0 {
+        let mut again = false;
+        // the receive path: bytes the peer sent, from R into the client's socket (not while its room is being waited for)
+        if !wr_armed && retry_at.is_none_or(|t| now >= t) {
+            let mut pieces = 0;
+            while self.net.tcp_readable(id) > 0 {
+                if pieces == 2 {
+                    again = true;
                     break;
                 }
-                let w = sys::socket_write(sock, buf.as_ptr(), n);
+                pieces += 1;
+                let n = self.net.tcp_peek(id, piece);
+                let w = sys::socket_write(sock, piece.as_ptr(), n);
                 match w.status() {
                     Some(Sys::Ok) => {
                         self.net.tcp_consume(id, w.a1);
@@ -1608,19 +1777,25 @@ impl Netd {
                             st.retry_delay = 20;
                         }
                         if w.a1 < n {
-                            self.arm_wr(key);
+                            if !self.arm_wr(key) {
+                                self.net.tcp_abort(id);
+                            }
                             break;
                         }
                     }
                     Some(Sys::ShouldWait) | Some(Sys::Retry) => {
-                        self.arm_wr(key);
+                        if !self.arm_wr(key) {
+                            self.net.tcp_abort(id);
+                        }
                         break;
                     }
                     Some(Sys::NoMemory | Sys::Quota) => {
                         // the client's own quota is spent: WRITABLE stays set, so wait on a timer (20 ms doubling to 500 ms)
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
-                            st.retry_at = Some(now + st.retry_delay);
+                            let t = now + st.retry_delay;
+                            st.retry_at = Some(t);
                             st.retry_delay = (st.retry_delay * 2).min(500);
+                            self.retries.insert((t, key));
                         }
                         break;
                     }
@@ -1643,27 +1818,33 @@ impl Netd {
             sys::socket_shutdown(sock);
             moved = true;
         }
-        // the send path: bytes the client wrote, from its socket into S
-        if !client_eof {
-            for _ in 0..2 {
-                let space = self.net.tcp_send_space(id);
-                if space == 0 {
+        // the send path: bytes the client wrote, from its socket into S (not while the socket is being waited for)
+        if !client_eof && !rd_armed {
+            let mut pieces = 0;
+            // (with no room, the acknowledgement that makes some puts the stream in the queue again)
+            while self.net.tcp_send_space(id) > 0 {
+                if pieces == 2 {
+                    again = true;
                     break;
                 }
-                let want = space.min(PIECE);
-                let mut buf = [0u8; PIECE];
-                let r = sys::socket_read(sock, buf.as_mut_ptr(), want);
+                pieces += 1;
+                let want = self.net.tcp_send_space(id).min(piece.len());
+                let r = sys::socket_read(sock, piece.as_mut_ptr(), want);
                 match r.status() {
                     Some(Sys::Ok) if r.a1 > 0 => {
-                        self.net.tcp_write(id, &buf[..r.a1]);
+                        self.net.tcp_write(id, &piece[..r.a1]);
                         moved = true;
                         if r.a1 < want {
-                            self.arm_rd(key);
+                            if !self.arm_rd(key) {
+                                self.net.tcp_abort(id);
+                            }
                             break;
                         }
                     }
                     Some(Sys::ShouldWait) | Some(Sys::Retry) | Some(Sys::Ok) => {
-                        self.arm_rd(key);
+                        if !self.arm_rd(key) {
+                            self.net.tcp_abort(id);
+                        }
                         break;
                     }
                     Some(Sys::PeerClosed) => {
@@ -1680,21 +1861,30 @@ impl Netd {
                         moved = true;
                         break;
                     }
-                    _ => break,
+                    // (the socket cannot be read: no other event would bring the stream back)
+                    _ => {
+                        self.net.tcp_abort(id);
+                        break;
+                    }
                 }
             }
+        }
+        if again {
+            self.ready_stream(key);
         }
         moved
     }
 
-    fn stream_retry_deadline(&self) -> Option<u64> {
-        self.streams
-            .values()
-            .filter_map(|&k| match self.core.conn(k) {
-                Some(Conn::Stream(st)) => st.retry_at,
-                _ => None,
-            })
-            .min()
+    /// The first time netd has to wake by itself: a timer of the core, a stream's retry, or the end of a drain (ticks).
+    fn first_timer(&self) -> Option<u64> {
+        [
+            self.net.next_timer().map(|ns| ns.div_ceil(1_000_000)),
+            self.retries.first().map(|r| r.0),
+            self.drain_due.first().map(|d| d.0),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// The configuration went away: every connection is reset and its client told why (reason 4).
@@ -1782,6 +1972,9 @@ impl Service for Netd {
     }
 
     fn closed(&mut self, conn: Conn) {
+        // (`closed` runs after the pass: what it leaves, an event of the core or a gate to work out again, gets one)
+        self.gates_dirty = true;
+        self.more = true;
         match conn {
             Conn::Endpoint { ep, .. } => {
                 self.net.close(ep);
@@ -1811,26 +2004,25 @@ impl Service for Netd {
                         st.wr_armed = false;
                     }
                 }
+                self.ready_stream(skey);
             }
             _ => {}
         }
         self.more = true;
     }
 
+    /// Now if there is work, else the first timer; with neither, only an event wakes the stack.
     fn next_deadline(&mut self) -> Option<u64> {
-        let now = sys::clock_get();
-        if self.more {
-            return Some(now);
+        if self.more || !self.ready.is_empty() {
+            return Some(sys::clock_get());
         }
-        let timer = self.net.next_deadline().map(|ns| ns.div_ceil(1_000_000));
-        let timer = match (timer, self.stream_retry_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        Some(timer.map_or(now + POLL_TICKS, |t| t.min(now + POLL_TICKS)))
+        // (the core also says when something of its own waits for a pass)
+        let work = self.net.next_deadline().map(|ns| ns.div_ceil(1_000_000));
+        [work, self.first_timer()].into_iter().flatten().min()
     }
 
     fn tick(&mut self) {
+        self.wakes += 1;
         self.pump();
     }
 }
@@ -1894,9 +2086,8 @@ pub fn app_main() -> i32 {
             30_000,
         ),
         net: Net::new([0; 6]),
-        shm: Shm {
-            base: RING_VA as usize,
-        },
+        // SAFETY: the ring VMO was mapped read-write at `RING_VA` above, and stays mapped while the process runs.
+        shm: unsafe { Shm::at(RING_VA as usize) },
         to_driver,
         to_stack,
         ctl: Some(ctl_ch),
@@ -1913,8 +2104,17 @@ pub fn app_main() -> i32 {
         held_socks: Vec::new(),
         charged: BTreeMap::new(),
         draining: BTreeMap::new(),
-        stream_rr: 0,
+        drain_keys: BTreeMap::new(),
+        drain_due: BTreeSet::new(),
+        ready: VecDeque::new(),
+        queued: BTreeSet::new(),
+        retries: BTreeSet::new(),
+        gates_dirty: false,
+        piece: alloc::vec![0; PIECE],
         more: true,
+        wakes: 0,
+        timer_wakes: 0,
+        conn_work: 0,
         blob: None,
         fault_no_doorbell: env.var(b"FAULT") == Some(&b"no-doorbell"[..]),
         fault_crash: env.var(b"FAULT") == Some(&b"crash-on-magic"[..]),
@@ -1970,14 +2170,21 @@ pub fn app_main() -> i32 {
         rt::println!("netd: WARNING no TCP secret in the environment: initial sequence numbers are not secret");
     }
     let port = d.core.port();
-    let _ = sys::port_bind(port, to_stack, 1 << 24, KEY_DOORBELL);
-    let _ = sys::port_bind(
-        port,
-        ctl_ch,
-        signals::READABLE | signals::PEER_CLOSED,
-        KEY_DRIVER,
-    );
-    let _ = sys::port_bind(port, sup, signals::READABLE, KEY_SUP);
+    // (with no poll, a stack that cannot watch one of these would sleep through it)
+    let watched = [
+        sys::port_bind(port, to_stack, 1 << 24, KEY_DOORBELL),
+        sys::port_bind(
+            port,
+            ctl_ch,
+            signals::READABLE | signals::PEER_CLOSED,
+            KEY_DRIVER,
+        ),
+        sys::port_bind(port, sup, signals::READABLE, KEY_SUP),
+    ];
+    if watched.iter().any(|r| r.status != 0) {
+        rt::println!("netd: cannot watch its driver and supervisor");
+        return NO_WAKE;
+    }
     if !d.publish_all(registry) {
         return 6;
     }

@@ -346,6 +346,10 @@ impl<D: Device> Volume<D> {
         if !self.dirty() {
             return Ok(());
         }
+        // (a commit is not run again: `Device::commit_point`)
+        if !self.pool.dev.commit_point() {
+            return Err(VolError::Dev(crate::DevError::Io));
+        }
         self.pool.dev.flush()?;
         let snap = self.tree.commit(&mut self.pool);
         let blocks = self.pool.dev.blocks();

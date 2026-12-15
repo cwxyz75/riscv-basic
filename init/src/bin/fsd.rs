@@ -1,5 +1,5 @@
 //! The disk filesystem server (FS-SPEC section 5, step 5c): speaks the file protocol over channels, one connection per open
-//! node, on top of the pure `doofs` crate and one block channel (`rt::blk::BlkDevice`). It mounts the volume at start (the
+//! node, on top of the pure `doofs` crate and one block driver (`rt::blk::BlkDevice`, a ring). It mounts the volume at start (the
 //! newest superblock slot that verifies; the free map is rebuilt by the walk), serves, and commits every few seconds, on
 //! `Sync` and when its last client has gone. Single-threaded: one port, every connection bound. A copy of `memfsd`'s
 //! request handling on the other filesystem (work item T114).
@@ -16,6 +16,18 @@
 //! interval, on `Sync` (which is what `fsync` and `msync(MS_SYNC)` send), before a `Read` of a file that has a VMO (so a read sees what a mapping
 //! stored), before a `Write` or a `SetSize` of one, when the cache is over its cap, and before the last commit. A file's VMO is RESIZABLE and follows
 //! the file's length (OD248).
+//!
+//! **Data held by the client (SIO4, OD383).** `DataVmo` gives an open file description the file's VMO (without MAP) and a page that says how long the
+//! file is (`proto::file::FileState`): the client reads and writes inside the size by itself. `fsd` publishes a cut before it changes the pages and a
+//! growth after. It counts the connections that hold a file's data; when the last has closed, and no mapper was ever given the VMO, the dirty pages
+//! are written and the VMO is let go.
+//!
+//! **A cache miss does not block the loop (SIO3; `doofs::bcache`).** `fsd` keeps a cache of the volume's blocks. A request (a
+//! client's, or the pager's) that needs a block that is not there starts the read, is set aside, and is run again from the start
+//! when the block is here; meanwhile every other connection is served. Its connection is not read (`Core::park`), so a client has
+//! one request under way. What would not bear a second run waits for the disk instead (`Device::commit_point`): a change once it
+//! is kept, a writeback, a commit, a `GetVmo`. A sequential `Read` starts the reading of what follows. The reads left
+//! outstanding go by the ring and lend the driver no priority; what waits is a call and does.
 #![no_std]
 #![no_main]
 
@@ -32,15 +44,21 @@ macro_rules! why {
 
 extern crate alloc;
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use doofs::bcache::{CachedDevice, Disk, Sink, Suspended, Wait, MAX_RESTARTS};
 use doofs::cache::{Cache, OpError, PagerError, Pages, PAGE};
 use doofs::{AttrType, Fs, FsError, Limits, NodeId, Term, ROOT};
+use fsfmt::{DevError, Device, BLOCK};
 use memfs::{Error, Kind};
-use proto::file::{self, flags, op, rights as pr, status};
+use proto::file::{self, flags, op, rights as pr, status, FileState};
 use proto::startup::Role;
 use rt::abi::rights::{Rights, VmoRights};
 use rt::abi::status::Status;
 use rt::blk::BlkDevice;
+use rt::pipeline::{Backend, Event};
+use rt::ring::DOORBELL;
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -59,11 +77,25 @@ const POOL: Limits2 = Limits2 {
 };
 /// The most pages the page cache holds (16 MiB of file data, charged to `fsd`'s job: OD212), unless the startup environment says `CACHE_PAGES=<n>`.
 const CACHE_PAGES: usize = 4096;
-/// The most files that have a VMO at once. A file's VMO lives as long as `fsd` does: the kernel tells `fsd` nothing when the last holder of a
-/// VMO lets go, and a pager that has closed its handle cannot answer for the pages (a waiter would wait for ever).
+/// The most files that have a VMO at once. A VMO that was given out to be mapped (`GetVmo`) lives as long as `fsd` does: the kernel tells `fsd`
+/// nothing when the last holder of a VMO lets go, and a pager that has closed its handle cannot answer for the pages (a waiter would wait for ever).
+/// One given out as data alone (`DataVmo`: the handle has no MAP) goes with the last connection that holds it, unless a holder has made a child of
+/// it (READ is enough for that, and a private child can be mapped): then it stays until the child is gone. A holder that kept its handle past that and
+/// touches a page afterwards is not answered (Q-LETGO).
 const CACHE_FILES: usize = 1024;
 /// The key `fsd` binds its pager's request channel on the port with (the top bit: the runtime's keys count up from 1).
 const PAGER_KEY: u64 = 1 << 63;
+/// The key of the clock service's channel (a back end of the loop).
+const CLOCK_KEY: u64 = 1 << 63 | 1;
+/// The block driver has completed a read (its ring's event); it has gone (its channel).
+const BLK_KEY: u64 = 1 << 63 | 2;
+const BLK_GONE_KEY: u64 = 1 << 63 | 3;
+/// The blocks of the volume `fsd` caches (2 MiB), unless the startup environment says `CACHE_BLOCKS=<n>`.
+const CACHE_BLOCKS: usize = 512;
+/// A sequential `Read` starts the reading of this many blocks ahead, again when less than half of them are left.
+const AHEAD_BLOCKS: u64 = 32;
+/// The pages the page cache supplies ahead of a file read in order.
+const AHEAD_PAGES: u64 = 16;
 /// The rights of the handle `GetVmo` gives a read-only connection: read and map the file's pages, pass the handle on. Never COMMIT or RESIZE (a
 /// pager's handle has RESIZE and the server keeps its own).
 const FILE_VMO_RIGHTS: u32 = Rights::READ.0
@@ -75,6 +107,42 @@ const FILE_VMO_RIGHTS: u32 = Rights::READ.0
 /// kernel tracks the stores and `fsd` writes the pages back).
 const FILE_VMO_RIGHTS_RW: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;
 
+/// The block ring as `doofs::bcache`'s disk.
+struct BlkDisk(BlkDevice);
+
+impl Disk for BlkDisk {
+    fn blocks(&self) -> u64 {
+        Device::blocks(&self.0)
+    }
+    fn read(&mut self, addr: u64, buf: &mut [u8; BLOCK]) -> Result<(), DevError> {
+        Device::read(&mut self.0, addr, buf)
+    }
+    fn start_read(&mut self, addr: u64, count: usize) -> Result<bool, DevError> {
+        self.0.start_read(addr, count as u32)
+    }
+    fn completion(&mut self, block: &mut Sink<'_>) -> bool {
+        self.0.completion(false, block)
+    }
+    fn write(&mut self, addr: u64, data: &[u8; BLOCK]) -> Result<(), DevError> {
+        Device::write(&mut self.0, addr, data)
+    }
+    fn flush(&mut self) -> Result<(), DevError> {
+        Device::flush(&mut self.0)
+    }
+}
+
+/// A request that waits for a block, to be run again.
+enum Work {
+    /// A client's, on connection `key` (parked), with the handle that came with it.
+    Request {
+        key: u64,
+        msg: Vec<u8>,
+        handle: Option<u64>,
+    },
+    /// The pager's: `count` pages of `node` from `page`.
+    Page { node: NodeId, page: u64, count: u64 },
+}
+
 /// The kernel half of the page cache: the pager and the VMOs of the files that have one (the server's own handles).
 struct Kernel {
     /// The pager (0 until the first `GetVmo`) and the user end of its request channel.
@@ -83,8 +151,9 @@ struct Kernel {
     vmos: alloc::collections::BTreeMap<NodeId, u64>,
 }
 
-/// A call that may answer `RETRY` ("a decommit or shrink of the VMO is under way, or a supply's source is in motion: nothing changed, call again", AC6) is
-/// tried again.
+/// A call that may answer `RETRY` ("nothing changed; call again now", AC6, OD261, KW1) is called again. There is nothing to wait
+/// for: what has to be waited for, the kernel waits for before it answers, and what conflicts is a call that is itself bounded.
+/// No other status is tried again.
 fn retry(mut call: impl FnMut() -> rt::Ret) -> Result<rt::Ret, PagerError> {
     for _ in 0..1000 {
         let r = call();
@@ -94,7 +163,6 @@ fn retry(mut call: impl FnMut() -> rt::Ret) -> Result<rt::Ret, PagerError> {
         if r.status != Status::Retry.code() {
             return Err(PagerError(r.status));
         }
-        sys::thread_yield();
     }
     Err(PagerError(Status::Retry.code()))
 }
@@ -126,10 +194,11 @@ impl Pages for Kernel {
             .vmos
             .get(&node)
             .ok_or(PagerError(Status::BadHandle.code()))?;
-        // the page moves from an anonymous VMO of ours (nothing maps it)
-        let src = retry(|| sys::vmo_create(1))?.a1 as u64;
+        // the run of pages moves from an anonymous VMO of ours (nothing maps it): one VMO, one write and one supply for it
+        let len = data.len() as u64;
+        let src = retry(|| sys::vmo_create(len / PAGE))?.a1 as u64;
         let r = retry(|| sys::vmo_write(src, 0, data.as_ptr(), data.len()))
-            .and_then(|_| retry(|| sys::pager_supply(self.pager, vmo, page * PAGE, PAGE, src, 0)));
+            .and_then(|_| retry(|| sys::pager_supply(self.pager, vmo, page * PAGE, len, src, 0)));
         sys::handle_close(src);
         r.map(|_| ())
     }
@@ -292,6 +361,36 @@ struct Conn {
     listener: bool,
     /// The connection to `memd` (T322): its notices ask for a trim, its replies are not looked at.
     memd: bool,
+    /// This connection holds the file's data (`DataVmo`).
+    data: bool,
+    /// Where a sequential `Read` would go on, and the block up to which the reading ahead of it has been started.
+    next: u64,
+    ahead: u64,
+}
+
+/// What `fsd` keeps of a file whose data a client holds or has held (SIO4).
+struct Shared {
+    /// The connections that hold the data.
+    holders: u32,
+    /// The state page: its VMO, and where it is mapped here.
+    vmo: u64,
+    base: u64,
+}
+
+impl Shared {
+    fn word(&self) -> &AtomicU64 {
+        // SAFETY: `base` is this process's writable mapping of the one page of `vmo`, made by `Server::state_page` and removed only by
+        // `Server::evict`, which drops the `Shared` with it.
+        unsafe { &*(self.base as *const AtomicU64) }
+    }
+
+    fn state(&self) -> FileState {
+        FileState(self.word().load(Ordering::Relaxed))
+    }
+
+    fn set(&self, s: FileState) {
+        self.word().store(s.0, Ordering::Release);
+    }
 }
 
 /// What `fsd` knows of `memd`: the connection's key and what it last reported.
@@ -303,10 +402,17 @@ struct Memd {
 }
 
 struct Server {
-    fs: Fs<BlkDevice>,
+    fs: Fs<CachedDevice<BlkDisk>>,
+    /// The requests that wait for a block.
+    suspended: Suspended<Work>,
     /// The page cache (T316) and the kernel calls behind it.
     cache: Cache,
     kernel: Kernel,
+    /// The files with a state page, and those whose VMO was given out to be mapped (it stays for good).
+    shared: BTreeMap<NodeId, Shared>,
+    mapped: BTreeSet<NodeId>,
+    /// Files nobody holds whose VMO could not be let go (a child of it, a dirty page, a writeback that failed): tried again at the next `sync`.
+    stuck: BTreeSet<NodeId>,
     core: Core<Conn>,
     /// The tick of the first change not yet committed (`None`: nothing to commit).
     dirty_since: Option<u64>,
@@ -315,7 +421,8 @@ struct Server {
     allowed: u32,
     /// The wall clock (`/svc/clock`), if the volume manager gave a view of it: file times are the service's time, kept as an
     /// offset to the monotonic clock and re-read every `WALL_RESYNC` ticks. Without it they are nanoseconds since boot.
-    clock: Option<rt::clock::Clock>,
+    /// One request outstanding at most; its token is the tick it was sent at.
+    clock: Option<Backend<u64>>,
     /// A walk met a symlink: (components consumed, target text) for the reply (`status::SYMLINK`).
     link_stop: Option<(usize, Vec<u8>)>,
     wall_offset: u64,
@@ -398,12 +505,35 @@ impl Service for Server {
             return self.forwarded_open(msg, handles);
         }
         // (the runtime reads at most one handle: more is a protocol violation it has already ended)
-        self.handle_request(key, msg, handles.first().copied());
+        let handle = handles.first().copied();
+        let Some(wait) = self.attempt(key, msg, handle, 0) else {
+            return;
+        };
+        match service::try_copy(msg) {
+            Some(msg) => {
+                self.core.park(key);
+                self.suspended
+                    .push(wait, Work::Request { key, msg, handle });
+            }
+            // (no memory to keep it: it waits for the disk here)
+            None => {
+                let _ = self.attempt(key, msg, handle, MAX_RESTARTS);
+            }
+        }
+    }
+
+    fn backend(&mut self, _key: u64) {
+        while let Some(e) = self.clock.as_mut().and_then(|c| c.next()) {
+            self.time_answered(e);
+        }
+        if let Some(c) = self.clock.take_if(|c| c.is_dead()) {
+            self.core.unwatch_backend(CLOCK_KEY);
+            sys::handle_close(c.channel());
+        }
     }
 
     fn closed(&mut self, conn: Conn) {
-        let _ = self.fs.release(conn.node);
-        self.changed();
+        self.gone(conn);
     }
 
     /// The pager's request channel: a page of some file's VMO that nobody has supplied.
@@ -415,10 +545,23 @@ impl Service for Server {
                 let _ = self.flush();
                 self.cache.trim(&mut self.kernel, None);
             }
+        } else if key == BLK_KEY {
+            // (take what has come: the requests that waited for it run in `tick`)
+            self.fs.device_mut().drain();
+        } else if key == BLK_GONE_KEY {
+            // every read under way fails, and what waits for one runs again and is told
+            self.fs.device_mut().disk_mut().0.driver_gone();
+            self.fs.device_mut().drain();
+            sys::port_unbind(self.core.port(), BLK_KEY);
+            sys::port_unbind(self.core.port(), BLK_GONE_KEY);
         }
     }
 
     fn next_deadline(&mut self) -> Option<u64> {
+        // (a block taken by a call that waited for the disk has no event left to wake the loop)
+        if self.suspended.any_ready(self.fs.device_mut()) {
+            return Some(0);
+        }
         let commit = self.dirty_since.map(|t| t + COMMIT_INTERVAL);
         let report = self
             .memd
@@ -440,10 +583,79 @@ impl Service for Server {
                 self.sync();
             }
         }
+        self.run_ready();
     }
 }
 
 impl Server {
+    /// Run a client's request, `runs` times run before. `Some`: it missed, has said and changed nothing, and is to be run again.
+    fn attempt(&mut self, key: u64, msg: &[u8], handle: Option<u64>, runs: u32) -> Option<Wait> {
+        self.link_stop = None;
+        self.fs.device_mut().begin(runs);
+        self.handle_request(key, msg, handle);
+        self.fs.device_mut().end(runs)
+    }
+
+    /// Serve `count` pages of `node` for the pager, as [`Self::attempt`] does a client's request.
+    fn page_in(&mut self, node: NodeId, page: u64, count: u64, runs: u32) {
+        self.fs.device_mut().begin(runs);
+        self.cache
+            .serve_run(&mut self.kernel, &mut self.fs, node, page, count);
+        if let Some(wait) = self.fs.device_mut().end(runs) {
+            self.suspended.push(wait, Work::Page { node, page, count });
+        }
+    }
+
+    /// Run again what waited for a block that is here now.
+    fn run_ready(&mut self) {
+        // (each turn takes one; a request run `MAX_RESTARTS` times does not come back)
+        while let Some((wait, work)) = self.suspended.take_ready(self.fs.device_mut()) {
+            // (running it may wait for the disk: a reply kept back goes first)
+            self.core.flush();
+            match work {
+                Work::Request { key, msg, handle } => {
+                    if !self.core.has_conn(key) {
+                        if let Some(h) = handle {
+                            sys::handle_close(h);
+                        }
+                        continue;
+                    }
+                    match self.attempt(key, &msg, handle, wait.runs) {
+                        Some(wait) => self
+                            .suspended
+                            .push(wait, Work::Request { key, msg, handle }),
+                        None => self.core.resume(key),
+                    }
+                }
+                Work::Page { node, page, count } => self.page_in(node, page, count, wait.runs),
+            }
+        }
+    }
+
+    /// After a `Read` of `len` bytes at `offset`: if it goes on from the last, start reading what follows.
+    fn read_ahead(&mut self, key: u64, offset: u64, len: u64) {
+        let Some(c) = self.core.conn_mut(key) else {
+            return;
+        };
+        let sequential = offset == c.next && len > 0;
+        c.next = offset.saturating_add(len);
+        let at = c.next.div_ceil(BLOCK as u64);
+        if !sequential {
+            c.ahead = at;
+            return;
+        }
+        if at + AHEAD_BLOCKS / 2 < c.ahead {
+            return;
+        }
+        let from = c.ahead.max(at);
+        c.ahead = from + AHEAD_BLOCKS;
+        let node = c.node;
+        // (a hint: a miss in finding the blocks ends it, and nothing waits)
+        self.fs.device_mut().begin(0);
+        self.fs.read_ahead(node, from, AHEAD_BLOCKS);
+        let _ = self.fs.device_mut().end(0);
+    }
+
     /// A message from `memd`: a notice asks for a trim for a level; anything else (the replies) is not looked at.
     fn memd_message(&mut self, msg: &[u8]) {
         let reply = proto::memd::decode_reply(msg);
@@ -460,6 +672,7 @@ impl Server {
         };
         // (dirty pages are written back first: the kernel keeps them, and the cache can only give back clean ones)
         let _ = self.flush();
+        self.fs.device_mut().drop_cache();
         let target = proto::memd::trim_target(self.cache.resident() as u64, level) as usize;
         let released = self.cache.trim_to(&mut self.kernel, target);
         rt::println!(
@@ -544,10 +757,9 @@ impl Server {
                 break;
             }
             let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
-            let (node, offset, kind) = (w(0), w(1), w(3));
+            let (node, offset, len, kind) = (w(0), w(1), w(2), w(3));
             if kind == rt::abi::pager::READ {
-                self.cache
-                    .serve(&mut self.kernel, &mut self.fs, node, offset / PAGE);
+                self.page_in(node, offset / PAGE, len / PAGE, 0);
                 if self.cache.is_writable(node) {
                     // (a notice for a store may have been lost to a full channel; the page was read by a mapper that may store: look at the interval's end)
                     self.changed();
@@ -585,10 +797,13 @@ impl Server {
         Ok(())
     }
 
-    /// `GetVmo` of file `node` of `len` bytes: the file's own VMO (made now if this is the first), a handle to it that reads and maps. The VMO
-    /// holds a reference to the node for as long as `fsd` lives, so a file that is unlinked while somebody maps it keeps its bytes (as on
-    /// every system that has mappings).
-    fn get_vmo(&mut self, node: NodeId, len: u64, writable: bool) -> Result<u64, i32> {
+    /// The VMO of file `node` of `len` bytes (`fsd`'s own handle), made now if this is the first use. The VMO holds a reference to the node while it
+    /// lives, so a file that is unlinked while somebody holds its data keeps its bytes.
+    fn file_vmo(&mut self, node: NodeId, len: u64) -> Result<u64, i32> {
+        // (what follows is not run twice)
+        if !self.fs.device_mut().commit_point() {
+            return Err(status::IO_ERROR);
+        }
         self.ensure_pager()?;
         if !self.cache.has(node) {
             self.fs.retain(node).map_err(|e| fstat(e, 0))?;
@@ -600,20 +815,215 @@ impl Server {
                 return Err(e.0);
             }
         }
-        let vmo = *self.kernel.vmos.get(&node).ok_or(Status::BadState.code())?;
-        if writable {
+        self.kernel
+            .vmos
+            .get(&node)
+            .copied()
+            .ok_or(Status::BadState.code())
+    }
+
+    /// A handle to `node`'s VMO with `rights`; with WRITE among them the cache looks at its pages at every writeback.
+    fn give_vmo(&mut self, node: NodeId, vmo: u64, rights: u32) -> Result<u64, i32> {
+        if rights & Rights::WRITE.0 != 0 {
             self.cache.set_writable(node);
         }
-        let rights = if writable {
-            FILE_VMO_RIGHTS_RW
-        } else {
-            FILE_VMO_RIGHTS
-        };
         let d = sys::handle_duplicate(vmo, rights);
         if d.status != 0 {
             return Err(d.status);
         }
         Ok(d.a1 as u64)
+    }
+
+    /// May a holder of a connection with `conn_rights` store into `node`'s pages? Not into a read-only node, whatever the connection says: a store
+    /// would be read by the file's other readers and never reach the disk.
+    fn may_store(&mut self, node: NodeId, conn_rights: u32) -> bool {
+        conn_rights & pr::WRITE != 0 && !self.fs.is_readonly(node).unwrap_or(true)
+    }
+
+    /// `GetVmo`: a handle to the file's VMO that reads and maps (and writes, for a connection that may). The VMO stays as long as `fsd`: a mapping
+    /// outlives every connection.
+    fn get_vmo(&mut self, node: NodeId, len: u64, writable: bool) -> Result<u64, i32> {
+        let vmo = self.file_vmo(node, len)?;
+        self.mapped.insert(node);
+        let rights = if writable {
+            FILE_VMO_RIGHTS_RW
+        } else {
+            FILE_VMO_RIGHTS
+        };
+        self.give_vmo(node, vmo, rights)
+    }
+
+    /// `DataVmo` on connection `key`: `which` 0 the file's VMO (never mapped by its holder), 1 the state page. The connection is counted as a
+    /// holder of the file's data.
+    fn data_vmo(
+        &mut self,
+        key: u64,
+        node: NodeId,
+        len: u64,
+        conn_rights: u32,
+        which: u64,
+    ) -> Result<u64, i32> {
+        if len > FileState::MAX_SIZE {
+            return Err(Status::NotSupported.code());
+        }
+        let store = self.may_store(node, conn_rights);
+        let vmo = self.file_vmo(node, len)?;
+        let page = match self.state_page(node, len) {
+            Ok(p) => p,
+            Err(e) => {
+                if !self.mapped.contains(&node) {
+                    self.evict(node);
+                }
+                return Err(e);
+            }
+        };
+        if let Some(c) = self.core.conn_mut(key) {
+            if !c.data {
+                c.data = true;
+                if let Some(s) = self.shared.get_mut(&node) {
+                    s.holders += 1;
+                }
+            }
+        }
+        match which {
+            0 => {
+                let mut rights = Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+                if conn_rights & pr::READ != 0 {
+                    rights |= Rights::READ.0;
+                }
+                if store {
+                    rights |= Rights::WRITE.0;
+                }
+                self.give_vmo(node, vmo, rights)
+            }
+            _ => {
+                let d = sys::handle_duplicate(
+                    page,
+                    Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+                );
+                if d.status != 0 {
+                    return Err(d.status);
+                }
+                Ok(d.a1 as u64)
+            }
+        }
+    }
+
+    /// `node`'s state page (its VMO's handle), made now if there is none, saying the file is `len` long.
+    fn state_page(&mut self, node: NodeId, len: u64) -> Result<u64, i32> {
+        if let Some(s) = self.shared.get(&node) {
+            return Ok(s.vmo);
+        }
+        let v = sys::vmo_create(1);
+        if v.status != 0 {
+            return Err(v.status);
+        }
+        let vmo = v.a1 as u64;
+        // (a stranger's job maps it, so it is committed now: V1)
+        let mut r = sys::vmo_commit(vmo, 0, PAGE);
+        let me = sys::process_self();
+        if r.status == 0 {
+            r = me;
+        }
+        if r.status == 0 {
+            r = sys::process_map_anywhere(me.a1 as u64, vmo, 0, PAGE, 3);
+        }
+        if me.status == 0 {
+            sys::handle_close(me.a1 as u64);
+        }
+        if r.status != 0 {
+            sys::handle_close(vmo);
+            return Err(r.status);
+        }
+        let s = Shared {
+            holders: 0,
+            vmo,
+            base: r.a1 as u64,
+        };
+        s.set(FileState::new(0, len));
+        self.shared.insert(node, s);
+        Ok(vmo)
+    }
+
+    /// Before an operation that changes the size of `node`: if the file has a state page, what follows must not be run twice (and waits for the disk
+    /// rather than miss). `false`: the request has already missed and is run again.
+    fn hold_to_publish(&mut self, node: NodeId) -> bool {
+        !self.shared.contains_key(&node) || self.fs.device_mut().commit_point()
+    }
+
+    /// The file is about to be cut to `size`: say so before its pages change.
+    fn publish_cut(&mut self, node: NodeId, size: u64) {
+        if let Some(s) = self.shared.get(&node) {
+            if size < s.state().size() {
+                s.set(s.state().resized(size));
+            }
+        }
+    }
+
+    /// Say how long the file is now (after its pages were changed).
+    fn publish(&mut self, node: NodeId) {
+        if let Some(s) = self.shared.get(&node) {
+            if let Ok(size) = self.fs.size(node) {
+                s.set(s.state().resized(size));
+            }
+        }
+    }
+
+    /// A connection has closed: its hold on the node goes, and on the file's data.
+    fn gone(&mut self, c: Conn) {
+        let _ = self.fs.release(c.node);
+        if c.data {
+            if let Some(s) = self.shared.get_mut(&c.node) {
+                s.holders -= 1;
+                if s.holders == 0 && !self.mapped.contains(&c.node) {
+                    self.evict(c.node);
+                }
+            }
+        }
+        self.changed();
+    }
+
+    /// Nothing holds `node`'s data and nothing was given leave to map it: write its dirty pages, let the VMO and the state page go. It stays in
+    /// `stuck`, to be tried again, if the file system would not take a page (unless nobody can read the file again: unlinked) or if something still
+    /// hangs on the VMO (`Cache::close`).
+    fn evict(&mut self, node: NodeId) {
+        if self.cache.has(node) {
+            if self.flush_file(node) != 0 {
+                if self.fs.links(node) != Ok(0) {
+                    self.stuck.insert(node);
+                    return;
+                }
+                self.cache.discard(&mut self.kernel, node);
+            }
+            if !self.cache.close(&mut self.kernel, node) {
+                self.stuck.insert(node);
+                return;
+            }
+            if let Some(vmo) = self.kernel.vmos.remove(&node) {
+                sys::handle_close(vmo);
+            }
+            let _ = self.fs.release(node);
+        }
+        self.stuck.remove(&node);
+        if let Some(s) = self.shared.remove(&node) {
+            let me = sys::process_self();
+            if me.status == 0 {
+                sys::process_unmap_range(me.a1 as u64, s.base, PAGE);
+                sys::handle_close(me.a1 as u64);
+            }
+            sys::handle_close(s.vmo);
+        }
+    }
+
+    /// The evictions that could not be made, again, for the files still unheld.
+    fn retry_evictions(&mut self) {
+        for node in core::mem::take(&mut self.stuck) {
+            // (no state page: its making failed, and nothing was ever given out)
+            let unheld = self.shared.get(&node).is_none_or(|s| s.holders == 0);
+            if unheld && !self.mapped.contains(&node) {
+                self.evict(node);
+            }
+        }
     }
 
     /// Does walking `comps` from `node` meet a symlink? A link in the middle always stops the walk; the last component only if
@@ -650,19 +1060,49 @@ impl Server {
         self.send(key, txid, st, 0, &[], None);
     }
 
-    /// File times: wall time if the clock service gave it, else nanoseconds since boot.
-    fn stamp(&mut self) {
+    /// Ask the clock service for the time, if it is time to; the answer is an event of the loop (`Service::backend`).
+    fn ask_time(&mut self) {
         let now = sys::clock_get();
         if now >= self.next_wall_sync {
             self.next_wall_sync = now + WALL_RESYNC;
             if let Some(c) = self.clock.as_mut() {
-                if let Ok(n) = c.now(now + 300) {
-                    if n.quality != proto::clock::quality::UNSET {
-                        self.wall_offset = n.nanos.saturating_sub(now.saturating_mul(1_000_000));
-                    }
-                }
+                // (refused: the last one is still outstanding, or the service has gone: the old offset stays)
+                let _ = c.submit(now, proto::clock::encode_now);
             }
         }
+    }
+
+    /// An answer of the clock service: the offset of the wall clock from the monotonic one.
+    fn time_answered(&mut self, e: Event<u64>) {
+        let Event::Reply {
+            token: sent,
+            bytes,
+            handles,
+        } = e
+        else {
+            return;
+        };
+        for h in handles {
+            sys::handle_close(h);
+        }
+        self.set_offset(sent, &bytes);
+    }
+
+    /// The clock service's reply to a request sent at tick `sent`.
+    fn set_offset(&mut self, sent: u64, reply: &[u8]) {
+        if let Some((_, proto::clock::status::OK, nanos, quality)) =
+            proto::clock::decode_reply(reply)
+        {
+            if quality != proto::clock::quality::UNSET {
+                self.wall_offset = nanos.saturating_sub(sent.saturating_mul(1_000_000));
+            }
+        }
+    }
+
+    /// File times: wall time if the clock service gave it, else nanoseconds since boot.
+    fn stamp(&mut self) {
+        self.ask_time();
+        let now = sys::clock_get();
         self.fs.set_time(
             now.saturating_mul(1_000_000)
                 .saturating_add(self.wall_offset),
@@ -679,6 +1119,8 @@ impl Server {
     /// Write the dirty pages of every file's VMO to the file system (they are not durable until the next commit). The first error's status, 0 if
     /// none: a page the file system would not take stays dirty and is tried again.
     fn flush(&mut self) -> i32 {
+        // (what is written back carries the time of the writeback, not of the last request)
+        self.stamp();
         match self.cache.writeback_all(&mut self.kernel, &mut self.fs) {
             Ok(0) => 0,
             Ok(_) => {
@@ -694,6 +1136,7 @@ impl Server {
 
     /// `flush` for one file.
     fn flush_file(&mut self, node: NodeId) -> i32 {
+        self.stamp();
         match self.cache.writeback(&mut self.kernel, &mut self.fs, node) {
             Ok(0) => 0,
             Ok(_) => {
@@ -706,6 +1149,7 @@ impl Server {
 
     /// Make everything so far durable: the pages stored through mappings first, then the commit.
     fn sync(&mut self) -> i32 {
+        self.retry_evictions();
         let wb = self.flush();
         match self.fs.commit() {
             Ok(()) => {
@@ -736,6 +1180,10 @@ impl Server {
         rights: u32,
         is_dir: bool,
     ) -> Option<u64> {
+        // (a connection made is not made again)
+        if !self.fs.device_mut().commit_point() {
+            return None;
+        }
         let key = self.core.add_conn(
             ch,
             account,
@@ -745,6 +1193,9 @@ impl Server {
                 is_dir,
                 listener: false,
                 memd: false,
+                data: false,
+                next: 0,
+                ahead: 0,
             },
         )?;
         let _ = self.fs.retain(node);
@@ -760,8 +1211,7 @@ impl Server {
 
     fn release_closed(&mut self) {
         for c in self.core.drain_closed() {
-            let _ = self.fs.release(c.node);
-            self.changed();
+            self.gone(c);
         }
     }
 
@@ -776,6 +1226,13 @@ impl Server {
         payload: &[u8],
         handle: Option<u64>,
     ) {
+        // after a miss nothing is said: the request is run again
+        if !self.fs.device_mut().commit_point() {
+            if let Some(h) = handle {
+                sys::handle_close(h);
+            }
+            return;
+        }
         let Some(bytes) = encode_reply(txid, status, a, payload) else {
             // out of memory (or a payload that cannot be a reply): drop the connection
             if let Some(h) = handle {
@@ -798,6 +1255,8 @@ impl Server {
             }
         };
         let Ok(req) = file::decode_request(msg) else {
+            // (nothing was read; ending a connection is not done twice)
+            self.fs.device_mut().commit_point();
             close_ep(endpoint);
             match file::peek_txid(msg) {
                 Some(t) => self.send(key, t, status::BAD_REQUEST, 0, &[], None),
@@ -864,7 +1323,10 @@ impl Server {
                 match st {
                     Ok(kind) => self.send(key, txid, 0, u64::from(kind), &[], None),
                     Err(s) => {
-                        close_ep(endpoint);
+                        // (the endpoint of a request that will be run again stays)
+                        if !self.fs.device_mut().missed() {
+                            close_ep(endpoint);
+                        }
                         self.send_status(key, txid, s);
                     }
                 }
@@ -931,7 +1393,9 @@ impl Server {
                     Ok(kind) => self.send(key, txid, 0, u64::from(kind), &[], None),
                     Err(s) => {
                         let _ = self.core.accounts().close(account);
-                        close_ep(endpoint);
+                        if !self.fs.device_mut().missed() {
+                            close_ep(endpoint);
+                        }
                         self.send_status(key, txid, s);
                     }
                 }
@@ -1058,10 +1522,15 @@ impl Server {
                 if !need(pr::WRITE) {
                     return self.send(key, txid, denied, 0, &[], None);
                 }
+                if !self.hold_to_publish(node) {
+                    return;
+                }
+                self.publish_cut(node, req.a);
                 let st = self
                     .cache
                     .set_size(&mut self.kernel, &mut self.fs, node, req.a)
                     .map_or_else(op_status, |_| 0);
+                self.publish(node);
                 self.send(key, txid, st, 0, &[], None);
             }
             op::READ => {
@@ -1080,7 +1549,12 @@ impl Server {
                     }
                 }
                 match self.fs.read(node, req.a, len) {
-                    Ok(data) => self.send(key, txid, 0, data.len() as u64, &data, None),
+                    Ok(data) => {
+                        self.send(key, txid, 0, data.len() as u64, &data, None);
+                        if !self.fs.device_mut().missed() {
+                            self.read_ahead(key, req.a, data.len() as u64);
+                        }
+                    }
                     Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
                 }
             }
@@ -1089,12 +1563,56 @@ impl Server {
                 if !need(pr::WRITE) {
                     return self.send(key, txid, denied, 0, &[], None);
                 }
-                match self
+                if !self.hold_to_publish(node) {
+                    return;
+                }
+                let r = self
                     .cache
-                    .write(&mut self.kernel, &mut self.fs, node, req.a, req.payload)
-                {
+                    .write(&mut self.kernel, &mut self.fs, node, req.a, req.payload);
+                self.publish(node);
+                match r {
                     Ok(n) => self.send(key, txid, 0, n as u64, &[], None),
                     Err(e) => self.send(key, txid, op_status(e), 0, &[], None),
+                }
+            }
+            op::APPEND => {
+                self.changed();
+                if !need(pr::WRITE) {
+                    return self.send(key, txid, denied, 0, &[], None);
+                }
+                if !self.hold_to_publish(node) {
+                    return;
+                }
+                let at = match self.fs.size(node) {
+                    Ok(n) => n,
+                    Err(e) => return self.send(key, txid, fstat(e, 0), 0, &[], None),
+                };
+                let r = self
+                    .cache
+                    .write(&mut self.kernel, &mut self.fs, node, at, req.payload);
+                self.publish(node);
+                match r {
+                    Ok(n) => self.send(key, txid, 0, n as u64, &at.to_le_bytes(), None),
+                    Err(e) => self.send(key, txid, op_status(e), 0, &[], None),
+                }
+            }
+            op::DATA_VMO => {
+                if !need(pr::READ) && !need(pr::WRITE) {
+                    return self.send(key, txid, denied, 0, &[], None);
+                }
+                if req.a > 1 {
+                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                }
+                let len = match (self.fs.kind(node), self.fs.size(node)) {
+                    (Ok(Kind::File), Ok(len)) => len,
+                    (Err(e), _) | (_, Err(e)) => {
+                        return self.send(key, txid, fstat(e, 0), 0, &[], None)
+                    }
+                    _ => return self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
+                };
+                match self.data_vmo(key, node, len, conn_rights, req.a) {
+                    Ok(h) => self.send(key, txid, 0, 0, &[], Some(h)),
+                    Err(st) => self.send(key, txid, st, 0, &[], None),
                 }
             }
             op::ATTR_SET => {
@@ -1218,12 +1736,17 @@ impl Server {
                     }
                     _ => return self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
                 };
-                match self.get_vmo(node, len, conn_rights & pr::WRITE != 0) {
+                let store = self.may_store(node, conn_rights);
+                match self.get_vmo(node, len, store) {
                     Ok(h) => self.send(key, txid, 0, 0, &len.to_le_bytes(), Some(h)),
                     Err(st) => self.send(key, txid, st, 0, &[], None),
                 }
             }
             op::SYNC => {
+                // (waits for the disk, and is not run twice)
+                if !self.fs.device_mut().commit_point() {
+                    return;
+                }
                 let st = self.sync();
                 self.send(key, txid, st, 0, &[], None);
             }
@@ -1303,6 +1826,12 @@ impl Server {
     }
 
     fn stat_reply(&mut self, key: u64, txid: u32, target: Result<NodeId, FsError>) {
+        // bytes stored through a data handle or a mapping are in the VMO until written back: the time a `stat` says is theirs too
+        if let Ok(id) = target {
+            if self.cache.is_writable(id) {
+                let _ = self.flush_file(id);
+            }
+        }
         match target.and_then(|id| self.stat_info(id)) {
             Ok(s) => self.send(key, txid, 0, s.size, &s.encode_payload(), None),
             Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
@@ -1401,10 +1930,12 @@ impl Server {
         };
         // Truncate last: nothing destructive happens unless the open succeeds.
         if fl & flags::TRUNCATE != 0 {
-            if let Err(e) = self
+            self.publish_cut(target, 0);
+            let r = self
                 .cache
-                .set_size(&mut self.kernel, &mut self.fs, target, 0)
-            {
+                .set_size(&mut self.kernel, &mut self.fs, target, 0);
+            self.publish(target);
+            if let Err(e) = r {
                 self.close_conn(key);
                 return Err(op_status(e));
             }
@@ -1442,7 +1973,9 @@ pub fn app_main() -> i32 {
     // a view of the registry that allows `clock` (the volume manager gives one): the wall clock for file times
     let clock = env.handle(Role::ServiceRegistry).and_then(|h| {
         let mut v = rt::fs::Fs::new(h);
-        rt::clock::Clock::connect(&mut v, sys::clock_get() + 400).ok()
+        rt::clock::Clock::connect(&mut v, sys::clock_get() + 400)
+            .ok()
+            .map(|c| Backend::new(c.into_channel(), 1, proto::clock::REPLY_LEN))
     });
     let listeners = [
         env.handle(Role::ServiceListener),
@@ -1461,9 +1994,16 @@ pub fn app_main() -> i32 {
         }
     }
     let Some(dev) = BlkDevice::open(blk_ch) else {
-        why!(4, "the block device did not answer Info");
+        why!(4, "the block device did not answer");
     };
-    let limits = limits_for(fsfmt::Device::blocks(&dev));
+    let cq_event = dev.completion_event();
+    let limits = limits_for(Device::blocks(&dev));
+    let cache_blocks = env
+        .var(b"CACHE_BLOCKS")
+        .and_then(|v| core::str::from_utf8(v).ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(CACHE_BLOCKS);
+    let dev = CachedDevice::new(BlkDisk(dev), cache_blocks);
     let vol = match fsfmt::mount(dev) {
         Ok(v) => v,
         // not a doofs volume (or damaged beyond the older slots): fail closed
@@ -1482,15 +2022,30 @@ pub fn app_main() -> i32 {
         .and_then(|v| core::str::from_utf8(v).ok())
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(CACHE_PAGES);
+    let port = p.a1 as u64;
+    if sys::port_bind(port, cq_event, DOORBELL, BLK_KEY).status != 0
+        || sys::port_bind(port, blk_ch, rt::abi::signals::PEER_CLOSED, BLK_GONE_KEY).status != 0
+    {
+        return 7;
+    }
     let mut server = Server {
         fs,
-        cache: Cache::new(cache_pages, CACHE_FILES),
+        suspended: Suspended::default(),
+        // (a cache too small to hold what is read ahead beside what is asked for does not read ahead)
+        cache: Cache::new(cache_pages, CACHE_FILES).with_read_ahead(if cache_pages >= 64 {
+            AHEAD_PAGES
+        } else {
+            0
+        }),
         kernel: Kernel {
             pager: 0,
             requests: 0,
-            vmos: alloc::collections::BTreeMap::new(),
+            vmos: BTreeMap::new(),
         },
-        core: Core::new(p.a1 as u64, POOL, file::MAX_MESSAGE, 1, HOLD_TIMEOUT),
+        shared: BTreeMap::new(),
+        mapped: BTreeSet::new(),
+        stuck: BTreeSet::new(),
+        core: Core::new(port, POOL, file::MAX_MESSAGE, 1, HOLD_TIMEOUT),
         dirty_since: None,
         clock,
         link_stop: None,
@@ -1504,6 +2059,24 @@ pub fn app_main() -> i32 {
             pr::ALL
         },
     };
+    // The first time is waited for, by a call (nothing is being served yet, and the first changes are to carry it); later ones are
+    // events of the loop.
+    let sent = sys::clock_get();
+    server.next_wall_sync = sent + WALL_RESYNC;
+    let first = server.clock.as_mut().and_then(|c| {
+        c.call(proto::clock::encode_now)
+            .ok()
+            .and_then(service::try_copy)
+    });
+    if let Some(reply) = first {
+        server.set_offset(sent, &reply);
+    }
+    if let Some(ch) = server.clock.as_ref().map(|c| c.channel()) {
+        if !server.core.watch_backend(ch, CLOCK_KEY) {
+            server.clock = None;
+            sys::handle_close(ch);
+        }
+    }
     if let Some(path) = sub {
         let Ok(comps) = file::split_path(&path) else {
             return 10;
@@ -1533,6 +2106,9 @@ pub fn app_main() -> i32 {
                 is_dir: true,
                 listener: true,
                 memd: false,
+                data: false,
+                next: 0,
+                ahead: 0,
             },
         ) {
             Some(_) => {}
@@ -1547,6 +2123,9 @@ pub fn app_main() -> i32 {
             is_dir: true,
             listener: false,
             memd: true,
+            data: false,
+            next: 0,
+            ahead: 0,
         };
         if let Some(key) = server.core.add_conn(ch, svc::ROOT, conn) {
             let req = proto::memd::encode_request(1, proto::memd::OP_PAGER, &0u64.to_le_bytes());

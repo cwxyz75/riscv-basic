@@ -19,6 +19,18 @@ pub trait Device {
     fn write(&mut self, addr: u64, data: &[u8; BLOCK]) -> Result<(), DevError>;
     /// Everything written so far is durable before this returns (a write barrier).
     fn flush(&mut self) -> Result<(), DevError>;
+    /// A hint that these blocks will be read soon: a device with a cache may start on them. A device without one does nothing.
+    fn prefetch(&mut self, _addrs: &[u64]) {}
+    /// The caller is about to do something that running its whole operation again would not undo (a transaction has been kept, a
+    /// reply is to be sent). `false`: it must not, because a read it made was not answered and the operation is to be run again
+    /// (`doofs::bcache`, SIO3). A device that always answers says `true`.
+    fn commit_point(&mut self) -> bool {
+        true
+    }
+    /// A read of the operation under way was not answered: whatever it concludes is wrong, and it is run again.
+    fn missed(&self) -> bool {
+        false
+    }
 }
 
 impl<D: Device + ?Sized> Device for &mut D {
@@ -33,6 +45,15 @@ impl<D: Device + ?Sized> Device for &mut D {
     }
     fn flush(&mut self) -> Result<(), DevError> {
         (**self).flush()
+    }
+    fn prefetch(&mut self, addrs: &[u64]) {
+        (**self).prefetch(addrs)
+    }
+    fn commit_point(&mut self) -> bool {
+        (**self).commit_point()
+    }
+    fn missed(&self) -> bool {
+        (**self).missed()
     }
 }
 

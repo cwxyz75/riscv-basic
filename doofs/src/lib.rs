@@ -31,6 +31,7 @@ use fsfmt::{Device, Tree, BLOCK, KEY_EXTENT};
 pub use memfs::{Error, Kind, Limits};
 
 pub mod attrs;
+pub mod bcache;
 pub mod cache;
 pub mod fsck;
 
@@ -312,6 +313,11 @@ impl<D: Device> Fs<D> {
         self.vol
     }
 
+    /// The device under the volume.
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.vol.pool.dev
+    }
+
     pub fn set_time(&mut self, now: u64) {
         self.now = now;
     }
@@ -406,6 +412,12 @@ impl<D: Device> Fs<D> {
             self.vol.pool.begin();
             self.vol.pool.allow_reserve(reserve);
             let r = f(self).and_then(|t| self.save_counters().map(|()| t));
+            // (to keep the operation is a commit point: after a read that was not answered, which the operation may have gone
+            // past, nothing is kept and it is run again; after it, running it again would do it twice)
+            let r = r.and_then(|t| match self.vol.pool.dev.commit_point() {
+                true => Ok(t),
+                false => Err(FsError::Io),
+            });
             self.vol.pool.allow_reserve(false);
             match r {
                 Ok(t) => {
@@ -439,6 +451,11 @@ impl<D: Device> Fs<D> {
     /// Size of a file in bytes (a directory has the number of its entries, a symlink its target length).
     pub fn size(&mut self, id: NodeId) -> R<u64> {
         Ok(self.inode(id)?.size)
+    }
+
+    /// The names `id` has: 0 for an unlinked node that is still held.
+    pub fn links(&mut self, id: NodeId) -> R<u8> {
+        Ok(self.inode(id)?.links)
     }
 
     pub fn is_readonly(&mut self, id: NodeId) -> R<bool> {
@@ -817,17 +834,26 @@ impl<D: Device> Fs<D> {
         }
         let start = offset.min(n.size);
         let end = start.saturating_add(len as u64).min(n.size);
+        // the pointers first, then the data: a device with a cache is told all the blocks at once, and reads them together
+        let (first, past) = (start / BLOCK as u64, end.div_ceil(BLOCK as u64));
+        let mut ptrs = Vec::new();
+        for b in first..past {
+            ptrs.push(match self.get(&k_extent(id, b))? {
+                Some(v) if v.len() == 32 => Some(Ptr::decode(&v)),
+                Some(_) => return Err(FsError::Corrupt),
+                None => None,
+            });
+        }
+        let addrs: Vec<u64> = ptrs.iter().flatten().map(|p| p.addr).collect();
+        self.vol.pool.dev.prefetch(&addrs);
         let mut out = Vec::with_capacity((end - start) as usize);
         let mut at = start;
-        while at < end {
-            let (b, o) = (at / BLOCK as u64, (at % BLOCK as u64) as usize);
+        for ptr in ptrs {
+            let o = (at % BLOCK as u64) as usize;
             let take = (BLOCK - o).min((end - at) as usize);
-            match self.get(&k_extent(id, b))? {
-                Some(v) => {
-                    if v.len() != 32 {
-                        return Err(FsError::Corrupt);
-                    }
-                    let blk = self.vol.pool.read_data(&Ptr::decode(&v))?;
+            match ptr {
+                Some(ptr) => {
+                    let blk = self.vol.pool.read_data(&ptr)?;
                     out.extend_from_slice(&blk[o..o + take]);
                 }
                 None => out.resize(out.len() + take, 0),
@@ -835,6 +861,25 @@ impl<D: Device> Fs<D> {
             at += take as u64;
         }
         Ok(out)
+    }
+
+    /// Ask the device for up to `blocks` blocks of the file from block `from` on, ahead of the read that will want them (SIO3: a
+    /// reader going through a file in order). Only a hint: nothing is read into the caller, and an error is not reported.
+    pub fn read_ahead(&mut self, id: NodeId, from: u64, blocks: u64) {
+        let root = self.vol.tree.root();
+        let (lo, hi) = (
+            k_extent(id, from),
+            k_extent(id, from.saturating_add(blocks)),
+        );
+        let Ok(ents) = Tree::range_at(&mut self.vol.pool, root, Some(&lo), Some(&hi)) else {
+            return;
+        };
+        let addrs: Vec<u64> = ents
+            .iter()
+            .filter(|(_, v)| v.len() == 32)
+            .map(|(_, v)| Ptr::decode(v).addr)
+            .collect();
+        self.vol.pool.dev.prefetch(&addrs);
     }
 
     fn file_for_write(&mut self, id: NodeId) -> R<Inode> {

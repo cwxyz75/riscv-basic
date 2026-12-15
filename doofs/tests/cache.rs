@@ -6,7 +6,8 @@
 //! in `docs/reference/TEST-TOOLS.md`.
 
 use doofs::cache::{
-    pages_for, Cache, OpError, PagerError, Pages, Patch, Source, KEPT, OUT_OF_RANGE, PAGE,
+    pages_for, Cache, OpError, PagerError, Pages, Patch, Served, Source, KEPT, OUT_OF_RANGE, PAGE,
+    PENDING,
 };
 use doofs::{Fs, NodeId, ROOT};
 use fsfmt::{mkfs, mount, MemDevice};
@@ -137,18 +138,20 @@ impl Pages for Kernel {
         Ok(())
     }
     fn supply(&mut self, node: NodeId, page: u64, data: &[u8]) -> Result<(), PagerError> {
-        assert_eq!(data.len() as u64, PAGE);
+        assert!(!data.is_empty() && (data.len() as u64).is_multiple_of(PAGE));
         let v = self.vmos.get_mut(&node).unwrap();
-        assert!(page < v.pages, "a supply inside the VMO");
-        match v.data.entry(page) {
-            std::collections::btree_map::Entry::Occupied(_) => self.wasted += 1,
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(data.to_vec());
-                v.state.insert(page, St::Clean);
+        for (page, data) in (page..).zip(data.chunks(PAGE as usize)) {
+            assert!(page < v.pages, "a supply inside the VMO");
+            match v.data.entry(page) {
+                std::collections::btree_map::Entry::Occupied(_) => self.wasted += 1,
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(data.to_vec());
+                    v.state.insert(page, St::Clean);
+                }
             }
+            self.supplies += 1;
+            self.pending.remove(&(node, page));
         }
-        self.supplies += 1;
-        self.pending.remove(&(node, page));
         Ok(())
     }
     fn fail(&mut self, node: NodeId, page: u64, status: i32) {
@@ -749,6 +752,79 @@ fn a_request_past_the_vmo_or_a_file_that_cannot_be_read_fails_its_waiters() {
     assert_eq!(c.held(id), Vec::<u64>::new(), "nothing was supplied");
 }
 
+// ---- SIO3: runs, read-ahead, bytes on their way ----
+
+#[test]
+fn a_file_read_in_order_is_supplied_ahead_in_runs() {
+    let (mut f, id, data) = setup(100 * 4096);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(256, 10).with_read_ahead(16);
+    c.open(&mut k, id, data.len() as u64, QUOTA).unwrap();
+    c.serve(&mut k, &mut f, id, 0);
+    assert_eq!(c.held(id), vec![0], "the first page is not yet a sequence");
+    c.serve(&mut k, &mut f, id, 1);
+    assert_eq!(c.held(id), (0..17).collect::<Vec<_>>());
+    // the next request is past the run: ahead again, stopping at the end of the file
+    c.serve(&mut k, &mut f, id, 17);
+    assert_eq!(c.resident(), 33);
+    // out of order: just what was asked
+    c.serve(&mut k, &mut f, id, 90);
+    assert_eq!(c.resident(), 34);
+    // a request for a range is one run of all of it, whatever the read-ahead
+    c.serve_run(&mut k, &mut f, id, 40, 3);
+    assert!([40, 41, 42].iter().all(|p| c.held(id).contains(p)));
+    // the pages of a range past the end of the file fail
+    c.serve_run(&mut k, &mut f, id, 98, 4);
+    assert_eq!(
+        k.failed,
+        vec![(id, 100, OUT_OF_RANGE), (id, 101, OUT_OF_RANGE)]
+    );
+    for page in c.held(id) {
+        assert_eq!(k.touch(id, page), Some(expect(&data, page)));
+    }
+    assert_eq!(k.wasted, 0);
+}
+
+#[test]
+fn a_failure_ahead_of_what_was_asked_fails_nothing_that_was_asked() {
+    let (mut f, id, data) = setup(40 * 4096);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(256, 2).with_read_ahead(16);
+    c.open(&mut k, id, data.len() as u64, QUOTA).unwrap();
+    /// Reads of more than one page fail.
+    struct OnePage<'a>(&'a mut Fs<MemDevice>);
+    impl Source for OnePage<'_> {
+        fn read(&mut self, n: NodeId, at: u64, len: usize) -> Result<Vec<u8>, i32> {
+            if len > 4096 {
+                return Err(-5);
+            }
+            Source::read(self.0, n, at, len)
+        }
+    }
+    c.serve(&mut k, &mut OnePage(&mut f), id, 0);
+    c.serve(&mut k, &mut OnePage(&mut f), id, 1);
+    assert!(k.failed.is_empty(), "{:?}", k.failed);
+    assert_eq!(c.held(id), vec![0, 1]);
+}
+
+#[test]
+fn a_request_whose_bytes_are_on_their_way_is_neither_supplied_nor_failed() {
+    let (mut f, id, _) = setup(4 * 4096);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(8, 2);
+    c.open(&mut k, id, 4 * 4096, QUOTA).unwrap();
+    struct NotYet;
+    impl Source for NotYet {
+        fn read(&mut self, _: NodeId, _: u64, _: usize) -> Result<Vec<u8>, i32> {
+            Err(PENDING)
+        }
+    }
+    assert_eq!(c.serve(&mut k, &mut NotYet, id, 0), Served::Pending);
+    assert!(k.failed.is_empty() && k.supplies == 0 && c.resident() == 0);
+    assert_eq!(c.serve(&mut k, &mut f, id, 0), Served::Done);
+    assert_eq!(k.supplies, 1);
+}
+
 // ---- T317: dirty pages ----
 
 #[test]
@@ -1317,4 +1393,75 @@ fn a_failed_invalidation_is_reported_and_leaves_the_page_listed() {
     k.refuse_decommit = false;
     assert_eq!(c.write(&mut k, &mut f, id, 1, b"y"), Ok(1));
     assert_eq!(c.held(id), Vec::<u64>::new());
+}
+
+/// SIO4: a file nobody holds any more is let go: its pages are dropped, its VMO is cut to a page, its place in the file limit is free.
+#[test]
+fn closing_a_file_drops_its_pages_and_frees_its_place() {
+    let (mut fs, id, _) = setup(3 * PAGE as usize);
+    let (mut k, mut c) = (Kernel::default(), Cache::new(64, 1));
+    c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
+    for page in 0..3 {
+        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+    }
+    c.set_writable(id);
+    assert_eq!(c.resident(), 3);
+    assert!(c.close(&mut k, id));
+    assert_eq!((c.resident(), c.files()), (0, 0));
+    assert!(!c.has(id) && !c.is_writable(id));
+    assert_eq!(k.vmos[&id].pages, 1);
+    assert!(
+        k.vmos[&id].data.is_empty(),
+        "somebody who kept a handle keeps nothing"
+    );
+    assert_eq!(
+        c.open(&mut k, id, 3 * PAGE, QUOTA),
+        Ok(()),
+        "the place is free"
+    );
+    c.close(&mut k, id);
+    c.close(&mut k, id);
+}
+
+/// SIO4: a child of the VMO keeps it: a private mapping's faults ask this pager, so nothing goes while the child lives, a VMO of one page included.
+#[test]
+fn closing_a_file_with_a_child_keeps_it() {
+    for pages in [1, 3] {
+        let (mut fs, id, _) = setup((pages * PAGE) as usize);
+        let (mut k, mut c) = (Kernel::default(), Cache::new(64, 4));
+        c.open(&mut k, id, pages * PAGE, QUOTA).unwrap();
+        for page in 0..pages {
+            assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+        }
+        k.has_child = true;
+        assert!(!c.close(&mut k, id), "{pages} pages");
+        assert!(c.has(id));
+        assert_eq!(c.resident(), pages as usize);
+        assert_eq!(k.vmos[&id].data.len(), pages as usize);
+        k.has_child = false;
+        assert!(c.close(&mut k, id));
+        assert_eq!((c.resident(), c.files()), (0, 0));
+    }
+}
+
+/// SIO4: a page stored to since the writeback keeps the VMO, at its length; an unlinked file's dirty pages may be given up.
+#[test]
+fn closing_a_file_keeps_a_dirty_page_until_it_is_given_up() {
+    let (mut fs, id, _) = setup(3 * PAGE as usize);
+    let (mut k, mut c) = (Kernel::default(), Cache::new(64, 4));
+    c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
+    c.set_writable(id);
+    assert_eq!(c.serve(&mut k, &mut fs, id, 0), Served::Done);
+    for page in [0, 1] {
+        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
+        k.store(id, page, 1, 0x5a);
+        assert!(!c.close(&mut k, id), "page {page}");
+        assert!(c.has(id));
+        assert_eq!(k.vmos[&id].pages, 3);
+        assert_eq!(k.vmos[&id].data[&page][1], 0x5a, "nothing was dropped");
+        c.discard(&mut k, id);
+        assert!(c.close(&mut k, id));
+        assert!(k.vmos[&id].data.is_empty());
+        assert_eq!(c.open(&mut k, id, 3 * PAGE, QUOTA), Ok(()));
+    }
 }

@@ -1049,7 +1049,7 @@ pub mod claim {
     /// A block device: the rings, the data pages; the configuration change and its one request queue.
     pub const BLOCK: Plan = Plan {
         class: "block",
-        dma_pages: &[1, 4],
+        dma_pages: &[1, 33],
         irqs: &[Irq::Config, Irq::Queue(0)],
     };
     /// A network device (NET-SPEC 4.3, 5.1): the queues, the receive pool, the transmit pool; the configuration change, receive and
