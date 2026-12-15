@@ -226,6 +226,9 @@ fault-np-no-reread = []
 # no parent's child list held it, so a walk under the old parent's lock can retain the slot after another job's `create` made it a child of someone else
 # (`kcore/tests/job_walk_concurrency.rs` must fail, under shuttle)
 fault-job-unlink-early = []
+# KLIM13's negative control: two consumers of the unlink stack meet the same slot (a pop whose head moves on by a store, not by a
+# compare-and-swap that proves the slot still the head's): a slot is unlinked twice (`kcore/tests/job_unlink_consumers.rs` must fail, under shuttle)
+fault-unlink-shared-consume = []
 # LGS2's negative controls (OD341). `commit_counter_model` must fail with `fault-commit-no-sum` (a charge compared against the estimate without summing the
 # per-hart parts: a stock on another hart refuses a charge the exact count admits) and with `fault-commit-lower-no-drain` (a lowered limit that leaves the stock
 # in place: a charge from stock is admitted past it). `commit_concurrency` (loom) must fail with `fault-commit-check-then-add` (the counter looked at, then

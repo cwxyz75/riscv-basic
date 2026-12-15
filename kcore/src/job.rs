@@ -552,8 +552,8 @@ struct Hot {
     /// The job's level in the tree (KLIM1, SCHED-SMP-SPEC 3.11): the root is 1, a child is its parent's plus 1, at most [`JOB_DEPTH_MAX`]. Written by
     /// `create` before the job is reachable, 0 while the slot is free.
     depth: AtomicU8,
-    /// The next slot on the unlink stack ([`UNLINK_NIL`] at the bottom): written by `free_record` before it pushes the slot, read by the collector's
-    /// unlink after it took the whole stack.
+    /// The next slot on the unlink stack ([`UNLINK_NIL`] at the bottom): written by `free_record` before it pushes the slot, read by `pop_unlink` of any consumer
+    /// before its compare-and-swap (so possibly of a slot being popped by another, whose pop then fails on the count).
     unlink_next: AtomicU32,
     /// The parent the dead job's slot is to be taken out of (its index plus one), kept by `free_record` since the head's own `parent` is reset with the
     /// record. Only meaningful while the slot is on the unlink stack.
@@ -643,14 +643,13 @@ struct Tree {
     /// its `obj` under the job's lock (`object_made`, `object_gone`), and resets it when the record is freed; every other reader and writer reaches
     /// the heads with no lock (`JobsAt::heads`; the kernel keeps a share for good, `kmem::job_heads`).
     heads: alloc::sync::Arc<crate::jobhead::JobHeads>,
-    /// The unlink stack (KLIM1): the first slot of a Treiber stack of the slots of jobs whose record was freed and that are still in their parents' child
-    /// lists ([`UNLINK_NIL`]: none), linked through `Hot::unlink_next`. Pushed by `free_record` (any hart, any lock held: one compare-and-swap), emptied
-    /// whole by one `swap` of the collector's [`Jobs::unlink_pending`], the only consumer, so there is no ABA.
-    unlink: AtomicU32,
-    /// The collector's own part of the unlink list: what a call of [`Jobs::unlink_pending`] left past its budget (read by `unlinks_pending`).
-    held: AtomicU32,
-    /// Set while a call of [`Jobs::unlink_pending`] runs: the one consumer of `held` and of the shared stack.
-    consuming: AtomicBool,
+    /// The unlink stack (KLIM1, KLIM13): a Treiber stack of the slots of jobs whose record was freed and that are still in their parents' child lists,
+    /// linked through `Hot::unlink_next`. The word is `(pops << 32) | first slot` ([`UNLINK_NIL`] in the low half: none). A push (`free_record`, any hart, any
+    /// lock held) is one compare-and-swap that keeps the count; a pop ([`Jobs::unlink_pending`], any number of consumers at once) reads the first slot's
+    /// link and moves the head to it with one compare-and-swap that raises the count, so a pop that was delayed while its slot was taken, given back and
+    /// pushed again finds the count moved and tries again (no ABA). A slot's link is read before the compare-and-swap that proves it still the head's: the
+    /// slots' memory is never freed, so the read is of live memory. No lock, flag or busy bit: a consumer holds the one slot it popped and nothing else.
+    unlink: AtomicU64,
 }
 
 pub use crate::swapmap::SWAP_AREAS_MAX;
@@ -884,9 +883,7 @@ impl Jobs {
             live: AtomicUsize::new(1),
             machine,
             heads,
-            unlink: AtomicU32::new(UNLINK_NIL),
-            held: AtomicU32::new(UNLINK_NIL),
-            consuming: AtomicBool::new(false),
+            unlink: AtomicU64::new(u64::from(UNLINK_NIL)),
         }))
     }
 
@@ -1352,8 +1349,8 @@ impl Jobs {
         }
     }
 
-    /// A bounded part of the collector's work done by a creating call that was refused: true if it gave back at least one slot (it is skipped, with nothing
-    /// done, while another call or the collector is in [`Jobs::unlink_pending`]: a call waits for no one).
+    /// A bounded part of the collector's work done by a creating call that was refused: true if it gave back at least one slot (it runs beside the collector
+    /// and other callers, each slot being held by one of them alone, KLIM13: a call waits for no one).
     fn unlink_inline(&self) -> bool {
         self.unlinks_pending() && self.unlink_pending(JOB_INLINE_UNLINK) > 0
     }
@@ -1517,74 +1514,74 @@ impl Jobs {
     fn push_unlink(&self, i: u32, h: &Hot) {
         let mut top = self.0.unlink.load(Ordering::Relaxed);
         loop {
-            h.unlink_next.store(top, Ordering::Relaxed);
-            match self
-                .0
-                .unlink
-                .compare_exchange_weak(top, i, Ordering::Release, Ordering::Relaxed)
-            {
+            h.unlink_next.store(top as u32, Ordering::Relaxed);
+            // (the count stays: only a pop raises it)
+            let new = (top & !u64::from(u32::MAX)) | u64::from(i);
+            match self.0.unlink.compare_exchange_weak(
+                top,
+                new,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => return,
                 Err(now) => top = now,
             }
         }
     }
 
-    /// Are there dead jobs waiting for [`Jobs::unlink_pending`]? One atomic load: the collector's look before it sleeps and a call's trigger.
-    pub fn unlinks_pending(&self) -> bool {
-        self.0.unlink.load(Ordering::Acquire) != UNLINK_NIL
-            || self.0.held.load(Ordering::Acquire) != UNLINK_NIL
+    /// Take the first slot off the unlink stack: one compare-and-swap in the common case, any hart, any number at once; none if the stack is empty.
+    fn pop_unlink(&self) -> Option<(u32, &Hot)> {
+        let mut top = self.0.unlink.load(Ordering::Acquire);
+        loop {
+            let first = top as u32;
+            if first == UNLINK_NIL {
+                return None;
+            }
+            // (a pushed slot's chunk is made and never freed)
+            let h = self.hot(JobId(first))?;
+            // (read before the proof that `first` is still the head: if it was popped meanwhile the count moved and the compare-and-swap fails)
+            let next = h.unlink_next.load(Ordering::Relaxed);
+            let new = ((top >> 32).wrapping_add(1) << 32) | u64::from(next);
+            if cfg!(feature = "fault-unlink-shared-consume") {
+                // (the negative control: the head moved on by a store, as if one consumer only could look: two consumers meet the same slot)
+                self.0.unlink.store(new, Ordering::Release);
+                return Some((first, h));
+            }
+            match self
+                .0
+                .unlink
+                .compare_exchange_weak(top, new, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some((first, h)),
+                Err(now) => top = now,
+            }
+        }
     }
 
-    /// The collector's step (KLIM1, OD407 (1)): take the dead jobs' slots out of their parents' child lists, give the slots back to the directory and
+    /// Are there dead jobs waiting for [`Jobs::unlink_pending`]? One atomic load: the collector's look before it sleeps and a call's trigger. False only when
+    /// no slot is on the stack: a consumer holds one slot, the one it is unlinking (its unlink may push the parent after).
+    pub fn unlinks_pending(&self) -> bool {
+        self.0.unlink.load(Ordering::Acquire) as u32 != UNLINK_NIL
+    }
+
+    /// The collector's step (KLIM1, OD407 (1); KLIM13): take the dead jobs' slots out of their parents' child lists, give the slots back to the directory and
     /// release the parents' uses, **no more than `budget` slots** in all. Returns how many slots were given back.
     ///
-    /// The whole stack is taken by one `swap` (this is its only consumer, so a push racing it has no ABA to fear); for each slot the parent's lock is
-    /// taken alone (`children.remove` never allocates), let go, and only then is the slot given back (so it is never free while a parent's list holds it)
-    /// and the parent released, which may free the parent in turn: it is pushed on the stack and handled in this call's next round, so a chain of dead jobs
-    /// goes in one call. The caller holds no lock and passes its preemption point between calls; the rest of a stack past the budget is kept
-    /// as the consumer's own list (`held`), so a call costs its budget, not the backlog. One consumer at a time, by `consuming`.
+    /// Each round pops one slot ([`Jobs::pop_unlink`]: a compare-and-swap with a pop count, so no ABA), which is then this caller's alone: two consumers never
+    /// hold the same slot, and the collector and any number of creating calls run at once, none waiting for another. The parent's lock is taken alone
+    /// (`children.remove` never allocates), let go, and then the slot is given back (so it is never free while a parent's list holds it) and the parent
+    /// released, which may free the parent in turn: it is pushed on the stack and found by a later round, so a chain of dead jobs goes in one call. So a slot is
+    /// out of the stack for the one slot's unlink, and the rest of the stack is always on it; there is no walk and no push-back. The order slots are unlinked
+    /// in does not matter: a slot's unlink reads only its own `unlink_parent` and the parent's list, and a parent is alive until its last child's unlink
+    /// releases it. The caller holds no lock and passes its preemption point between calls.
     pub fn unlink_pending(&self, budget: usize) -> usize {
-        // (one consumer at a time: the collector's, or a refused creating call's. A caller that finds another in it does nothing and waits for no one; the
-        // entries stay where they are, and `unlinks_pending` stays true)
-        if self
-            .0
-            .consuming
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return 0;
-        }
-        let done = self.unlink_locked(budget);
-        self.0.consuming.store(false, Ordering::Release);
-        done
-    }
-
-    fn unlink_locked(&self, budget: usize) -> usize {
         let mut done = 0usize;
         while done < budget {
-            // (the part of an earlier call's stack left over, then the shared stack taken whole: the consumer is single, so neither has an ABA to fear)
-            let mut cur = self.0.held.swap(UNLINK_NIL, Ordering::Acquire);
-            if cur == UNLINK_NIL {
-                cur = self.0.unlink.swap(UNLINK_NIL, Ordering::Acquire);
-            }
-            if cur == UNLINK_NIL {
+            let Some((i, h)) = self.pop_unlink() else {
                 break;
-            }
-            while cur != UNLINK_NIL && done < budget {
-                let Some(h) = self.hot(JobId(cur)) else {
-                    // (cannot happen: a pushed slot's chunk is made and never freed; kept, not dropped)
-                    break;
-                };
-                let next = h.unlink_next.load(Ordering::Relaxed);
-                self.unlink_one(JobId(cur), h);
-                done = done.saturating_add(1);
-                cur = next;
-            }
-            if cur != UNLINK_NIL {
-                // (over the budget: the rest stays as the consumer's own list for the next call, with no compare-and-swap for each slot)
-                self.0.held.store(cur, Ordering::Release);
-                break;
-            }
+            };
+            self.unlink_one(JobId(i), h);
+            done = done.saturating_add(1);
         }
         done
     }
