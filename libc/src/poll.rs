@@ -462,7 +462,8 @@ impl Set {
         found: &mut Vec<(u64, i16)>,
     ) -> Result<(), c_int> {
         let port = self.port();
-        self.take_marks(st)?;
+        // (an error is the look's answer only if it found nothing: what it has found is not thrown away)
+        let mut result = self.take_marks(st);
         let mut ids: Vec<Id> = Vec::new();
         let mut taken: BTreeSet<Id> = BTreeSet::new();
         for &k in keys {
@@ -485,8 +486,13 @@ impl Set {
             if found.len() >= max {
                 break;
             }
-            let Some(now) = st.refresh(port, id)? else {
-                continue;
+            let now = match st.refresh(port, id) {
+                Ok(Some(now)) => now,
+                Ok(None) => continue,
+                Err(e) => {
+                    result = Err(e);
+                    continue;
+                }
             };
             let Some(reg) = st.regs.get_mut(&id) else {
                 continue;
@@ -514,7 +520,11 @@ impl Set {
             }
             found.push(out);
         }
-        Ok(())
+        if found.is_empty() {
+            result
+        } else {
+            Ok(())
+        }
     }
 
     /// Wait until something is to be told, a handler has run (`EINTR`) or `deadline` passes (0: look once). `interest` is run before

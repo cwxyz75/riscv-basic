@@ -742,7 +742,7 @@ pub unsafe extern "C" fn sendto(
         if flags & !MSG_NOSIGNAL != 0 {
             return failn(EOPNOTSUPP);
         }
-        if !to.is_null() {
+        if !to.is_null() && tolen != 0 {
             return failn(106); // EISCONN
         }
         let data: &[u8] = if n == 0 {

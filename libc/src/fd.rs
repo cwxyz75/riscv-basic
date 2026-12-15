@@ -28,6 +28,7 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use fdtable::Table;
 use proto::file::{flags as pf, rights, status as ps, MAX_IO};
+use rt::abi::status::Status;
 use rt::direct::Direct;
 use rt::fs::Fs;
 use rt::sync::Mutex;
@@ -1220,11 +1221,8 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
         }
         Entry::Stream(s) => {
             let h = s.h;
-            // (after `SHUT_RD` what is queued is still read, and then nothing is waited for)
-            if s.shut_rd.load(Ordering::Relaxed)
-                && rt::sys::object_signals(h).a1 as u32 & rt::abi::signals::READABLE == 0
-            {
-                return 0;
+            if s.shut_rd.load(Ordering::Relaxed) {
+                return read_shut(h, buf as *mut u8, n);
             }
             // A blocking stream read holds the handle, not the description: a signal's handler may `longjmp` out of it, which
             // would leave a held description open for good (a pipe whose end never closes).
@@ -1313,6 +1311,24 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                     Err(e) => fail(e) as isize,
                 }
             })
+        }
+    }
+}
+
+/// A read after `SHUT_RD`: what is queued, then the end; nothing is waited for (one call, so that two readers cannot both see the
+/// last byte and one then sleep).
+unsafe fn read_shut(h: u64, buf: *mut u8, n: usize) -> isize {
+    loop {
+        let r = rt::sys::socket_read(h, buf, n.min(CHUNK));
+        match r.status() {
+            Some(Status::Ok) => return r.a1 as isize,
+            // (nothing was taken: call again now)
+            Some(Status::Retry) => {}
+            Some(Status::NoMemory) => {
+                errno::set(12);
+                return -1;
+            }
+            _ => return 0,
         }
     }
 }
