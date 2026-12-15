@@ -1245,8 +1245,15 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
         errno::set(9);
         return -1;
     };
-    // (an eventfd, a timerfd and a signalfd refuse a read with no room for one record, 0 bytes too)
-    if n == 0 && !matches!(entry, Entry::Special(_)) {
+    // (0 bytes of what can be read is 0; the wrong end of a pipe is refused first, and so are an eventfd, a timerfd and a signalfd,
+    // which have no room for one record)
+    let readable = match &entry {
+        Entry::Stream(s) => s.kind != Kind::PipeWrite,
+        Entry::Socket(_) => true,
+        Entry::File(f) => f.readable,
+        Entry::Epoll(_) | Entry::Special(_) => false,
+    };
+    if n == 0 && readable {
         return 0;
     }
     match entry {
