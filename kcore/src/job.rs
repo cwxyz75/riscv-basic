@@ -24,7 +24,7 @@ pub const JOB_DEPTH_MAX: u32 = 16;
 pub const JOB_CHUNK: u32 = 64;
 
 /// The dead jobs' slots a refused creating call unlinks itself before it tries once more (KLIM1).
-pub const JOB_INLINE_UNLINK: usize = 64;
+pub const JOB_INLINE_UNLINK: usize = 16;
 /// The slots, heads or objects one step of a walk over the job table looks at (KW1: a bound on one call's work; OD407): a walk keeps its cursor and goes
 /// on in the next step.
 pub const JOB_WALK_BUDGET: usize = 256;
@@ -1355,7 +1355,7 @@ impl Jobs {
     /// A bounded part of the collector's work done by a creating call that was refused: true if it gave back at least one slot (it is skipped, with nothing
     /// done, while another call or the collector is in [`Jobs::unlink_pending`]: a call waits for no one).
     fn unlink_inline(&self) -> bool {
-        self.unlink_pending(JOB_INLINE_UNLINK) > 0
+        self.unlinks_pending() && self.unlink_pending(JOB_INLINE_UNLINK) > 0
     }
 
     /// `create`'s steps, slot `id` taken (a frame of its own: a `Limits` is a hundred bytes, KT13).
