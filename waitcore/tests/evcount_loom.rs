@@ -5,7 +5,7 @@
 use loom::sync::atomic::{fence, AtomicU64, Ordering::SeqCst};
 use loom::sync::{Arc, Condvar, Mutex};
 use loom::thread;
-use waitcore::evcount::{self, Counter, MAX};
+use waitcore::evcount::{self, Counter, Wake, MAX};
 
 const READABLE: u64 = 1;
 const WRITABLE: u64 = 2;
@@ -16,6 +16,8 @@ struct Model {
     v: AtomicU64,
     stuck: AtomicU64,
     signals: AtomicU64,
+    /// Publications that set READABLE: what an edge-triggered reader is told.
+    read_asserts: AtomicU64,
     /// Rising edges of the pulse's signal: what an edge-triggered binding has been told. The port it sleeps on.
     edges: Mutex<u64>,
     port: Condvar,
@@ -48,14 +50,22 @@ impl Counter for Model {
     fn cas(&self, old: u64, new: u64) -> bool {
         self.v.compare_exchange(old, new, SeqCst, SeqCst).is_ok()
     }
-    fn publish(&self, readable: bool, writable: bool) {
-        let set = u64::from(readable) * READABLE | u64::from(writable) * WRITABLE;
+    // (the machine reads the signals, then signals: two steps, as here)
+    fn publish(&self, readable: bool, writable: bool, wake: Wake) {
+        let up = self.signals.load(SeqCst);
+        let up = (up & READABLE != 0, up & WRITABLE != 0);
+        let raise = evcount::raises((readable, writable), up, wake);
+        let set = u64::from(raise.0) * READABLE | u64::from(raise.1) * WRITABLE;
+        let clear = u64::from(!readable) * READABLE | u64::from(!writable) * WRITABLE;
         let mut old = self.signals.load(SeqCst);
-        while let Err(now) =
-            self.signals
-                .compare_exchange(old, old & !(READABLE | WRITABLE) | set, SeqCst, SeqCst)
+        while let Err(now) = self
+            .signals
+            .compare_exchange(old, old & !clear | set, SeqCst, SeqCst)
         {
             old = now;
+        }
+        if raise.0 {
+            self.read_asserts.fetch_add(1, SeqCst);
         }
     }
     fn stuck_add(&self) {
@@ -167,5 +177,22 @@ fn two_stuck_writers_and_two_takes() {
         }
         m.check();
         assert_eq!(m.load(), MAX);
+    });
+}
+
+/// An edge reader is told of a write that lands in a counter already readable, while a take races it: unless the take had it.
+#[test]
+fn a_write_is_an_edge_for_the_reader_or_is_taken() {
+    model(|| {
+        let m = Model::new(1);
+        let before = m.read_asserts.load(SeqCst);
+        let t = {
+            let m = m.clone();
+            thread::spawn(move || evcount::take(&*m, false).expect("1 was there"))
+        };
+        assert!(evcount::add(&*m, 2));
+        let got = t.join().unwrap();
+        m.check();
+        assert!(got == 3 || m.read_asserts.load(SeqCst) > before);
     });
 }

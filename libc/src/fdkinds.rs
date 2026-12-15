@@ -5,8 +5,13 @@
 //! whether a signal of its mask is pending; whoever changes the signal table publishes it (`sig.rs`), and a `fork` child takes an
 //! event of its own, as what is pending is each process's.
 //!
+//! **`EPOLLET`** (EPL3). An eventfd's write asserts READABLE and a read WRITABLE, and no other (`evcount::raises`). A signalfd's
+//! event is asserted by each signal of its mask that becomes pending, not only the first (`waitcore::sigfd`). A timerfd needs
+//! nothing: the kernel's timer asserts at each expiry, and a periodic one does not fire again until it is read, as Linux's.
+//!
 //! **Locks.** No lock of its own. The signalfds to publish to are in the signal table, under its lock (`sig.rs`): that orders each
-//! publication with the change it tells of. A change costs a look per signalfd, and a system call only where its readiness turns.
+//! publication with the change it tells of. A change costs a look per signalfd, and a system call only where a signal of its
+//! mask becomes pending or the last one is taken.
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -17,7 +22,7 @@ use rt::abi::signals as sg;
 use rt::sync::Mutex;
 use rt::sys;
 use waitcore::bindset::Watch;
-use waitcore::evcount;
+use waitcore::{evcount, sigfd};
 
 use crate::errno;
 use crate::poll::{Look, Watchers};
@@ -90,9 +95,13 @@ impl evcount::Counter for EventCount {
             .compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
-    fn publish(&self, readable: bool, writable: bool) {
-        let set = if readable { READABLE } else { 0 } | if writable { WRITABLE } else { 0 };
-        sys::event_signal(self.event, READABLE | WRITABLE, set);
+    fn publish(&self, readable: bool, writable: bool, wake: evcount::Wake) {
+        let now = sys::object_signals(self.event).a1 as u32;
+        let up = (now & READABLE != 0, now & WRITABLE != 0);
+        let raise = evcount::raises((readable, writable), up, wake);
+        let set = if raise.0 { READABLE } else { 0 } | if raise.1 { WRITABLE } else { 0 };
+        let clear = if readable { 0 } else { READABLE } | if writable { 0 } else { WRITABLE };
+        sys::event_signal(self.event, clear, set);
     }
     fn stuck_add(&self) {
         self.page().stuck.fetch_add(1, Ordering::SeqCst);
@@ -120,15 +129,15 @@ pub struct SignalSet {
     /// This process's event (a `fork` child is given another); 0: there was no room for one.
     event: AtomicU64,
     mask: AtomicU64,
-    /// Whether the event says readable.
-    level: AtomicBool,
+    /// The signals of the mask that were pending when the event was last told.
+    told: AtomicU64,
 }
 
 impl SignalSet {
     /// Say on the event whether a signal of the mask is in `pending` (the signal table's lock is held).
     pub fn publish(&self, pending: u64) {
-        let readable = pending & self.mask.load(Ordering::SeqCst) != 0;
-        if self.level.swap(readable, Ordering::SeqCst) != readable {
+        let now = pending & self.mask.load(Ordering::SeqCst);
+        if let Some(readable) = sigfd::publication(self.told.swap(now, Ordering::SeqCst), now) {
             let set = if readable { READABLE } else { 0 };
             sys::event_signal(self.event.load(Ordering::Acquire), READABLE, set);
         }
@@ -139,7 +148,7 @@ impl SignalSet {
         let e = sys::event_create();
         let new = if e.status == 0 { e.a1 as u64 } else { 0 };
         sys::handle_close(self.event.swap(new, Ordering::AcqRel));
-        self.level.store(false, Ordering::SeqCst);
+        self.told.store(0, Ordering::SeqCst);
     }
 }
 
@@ -635,6 +644,8 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
             return fail(EINVAL) as c_int;
         };
         s.mask.store(mask, Ordering::SeqCst);
+        // (a new mask tells of what is pending in it again, as Linux wakes the descriptor)
+        s.told.store(0, Ordering::SeqCst);
         crate::sig::publish_signals();
         return fd;
     }
@@ -645,7 +656,7 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
     let set = Arc::new(SignalSet {
         event: AtomicU64::new(e.a1 as u64),
         mask: AtomicU64::new(mask),
-        level: AtomicBool::new(false),
+        told: AtomicU64::new(0),
     });
     crate::sig::watch_signals(set.clone());
     let f = Special::new(Kind::Signal(set), flags & O_NONBLOCK != 0);

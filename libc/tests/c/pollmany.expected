@@ -4,6 +4,10 @@ ok: 100 rounds: each poll told exactly the pipes written so far
 polls: 401
 ok: a poll with nothing changed makes the same few system calls for 1000 pipes as for 10
 ok: a wait past a second makes no more system calls than a short one
+ok: epoll_wait with 3 ready costs the same among 1000 as among 10
+ok: and edge-triggered
+ok: 4 of 500 that are always ready cost what 4 of 10 do
+ok: and each of the 500 has its turn
 ok: a write from another thread ends a wait on 1000
 ok: a closed descriptor is POLLNVAL
 ok: a new pipe takes the number

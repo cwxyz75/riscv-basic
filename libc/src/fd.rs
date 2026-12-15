@@ -147,9 +147,10 @@ impl Stream {
         self.watchers.lock().add(set);
     }
 
-    fn changed(&self) {
+    /// `news`: an `EPOLLET` registration is told ([`crate::poll::tell`]).
+    fn changed(&self, news: bool) {
         let sets = self.watchers.lock().list();
-        crate::poll::tell(sets, self.uid);
+        crate::poll::tell(sets, self.uid, news);
     }
 
     /// What `poll` and epoll are told of it, asked for `want`.
@@ -607,7 +608,7 @@ pub fn pair_shutdown(fd: c_int, how: c_int) -> Option<c_int> {
         rt::sys::socket_shutdown(s.h);
         s.shut_wr.store(true, Ordering::Relaxed);
     }
-    s.changed();
+    s.changed(true);
     Some(0)
 }
 
@@ -2424,7 +2425,7 @@ unsafe fn read_stream(fd: c_int, h: u64, buf: *mut u8, n: usize, dontwait: bool)
         *PENDING.lock() = data.split_off(give);
         // (no signal says that there is still something to read)
         if let Some(Entry::Stream(s)) = lookup(fd) {
-            s.changed();
+            s.changed(false);
         }
     }
     if eof {
