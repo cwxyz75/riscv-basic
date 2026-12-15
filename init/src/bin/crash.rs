@@ -3479,7 +3479,10 @@ fn call_client() -> i32 {
                 core::ptr::null(),
                 0,
             );
-            return 0;
+            // (`?` is a probe: the count so far is answered and the calls go on; anything else stops the client)
+            if buf[0] != b'?' {
+                return 0;
+            }
         }
         let mut req = [0u8; 8];
         req[..4].copy_from_slice(&((calls as u32) | 1).to_le_bytes());

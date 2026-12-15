@@ -6609,14 +6609,58 @@ fn two_pairs_share_no_lock() -> Outcome {
         echo_call(ma, i)?;
     }
     nap_ticks(2);
+    // (the second pair's calls so far, asked of the client: a probe is answered and the client goes on calling)
+    let probe = || -> Result<u64, Detail> {
+        ensure_eq!(
+            st(sys::channel_write(
+                mc,
+                b"?".as_ptr(),
+                1,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "probe the client"
+        );
+        ensure!(
+            sys::object_wait(mc, sig::READABLE, sys::clock_get() + 5000).status == 0,
+            "the client answers a probe"
+        );
+        let mut n = [0u8; 8];
+        let r = sys::channel_read(mc, n.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        ensure_eq!((r.status, r.a1), (0, 8), "the client's count");
+        Ok(u64::from_le_bytes(n))
+    };
+    // (a boot loaded by its host, or delayed by chaos, may start the second pair late, so the window is made of work, not of time: no attempt counts
+    // before the second pair has made `RUNNING` calls, and one counts only if the second pair made `PROGRESS` more within it)
+    const RUNNING: u64 = 16;
+    const PROGRESS: u64 = 4;
     const CALLS: u32 = 8;
+    let until = sys::clock_get() + 20_000;
+    while probe()? < RUNNING {
+        ensure!(
+            sys::clock_get() < until,
+            "the second pair made fewer than {RUNNING} calls in 20 s"
+        );
+        nap_ticks(1);
+    }
     let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
-    for attempt in 0..8 {
+    let mut counted = 0u32;
+    for attempt in 0..64 {
+        if counted >= 8 || sys::clock_get() >= until {
+            break;
+        }
+        let c0 = probe()?;
         let before = contended_everywhere();
         for i in 0..CALLS {
             echo_call(ma, i)?;
         }
         let after = contended_everywhere();
+        let c1 = probe()?;
+        if c1 < c0 + PROGRESS {
+            continue; // the second pair was not in this window
+        }
+        counted += 1;
         let mut d = [0u64; LockTakes::CLASSES];
         for (c, x) in d.iter_mut().enumerate() {
             *x = after[c].wrapping_sub(before[c]);
@@ -6635,6 +6679,10 @@ fn two_pairs_share_no_lock() -> Outcome {
             break;
         }
     }
+    ensure!(
+        counted > 0,
+        "no window had the second pair in it (it made fewer than {PROGRESS} calls within eight calls of the first)"
+    );
     // (stop the client: it answers with the calls it made, which must be many, or the window had no second pair in it)
     ensure_eq!(
         st(sys::channel_write(
