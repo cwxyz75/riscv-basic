@@ -17104,9 +17104,9 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
     const MIB2: u64 = 2 << 20;
     // (16 MiB, eight blocks: the property is the same at any size, and the size is what a machine that has run a while may not have. A 64 MiB VMO needs 32
     // whole 2 MiB blocks free and aligned of the 128 a 256 MiB machine has; the allocator has no way to keep blocks whole against the kernel's own order-0
-    // frames (slabs, stacks, tables), so after the suite's swap and fork tests a four-hart boot had 25 or 27 blocks left and the create was refused with NO_MEMORY,
+    // frames (slabs, stacks, tables), so after the suite's swap and fork tests a four-hart boot ran out of whole blocks at block 25 or 27 and the create was refused with NO_MEMORY,
     // as SYSCALLS.md allows (the schedule perturbation boots, run 49468853952, seeds 1, 4, 7, 9, 12 and 20). Eight blocks were there in every boot of those; the level-0 tables a
-    // leaf saves are still eight, against the two level-1 tables the mapping is charged for)
+    // leaf saves are still eight, against the (at most two) level-1 tables the mapping is charged for)
     const LARGE_BYTES: u64 = 16 << 20;
     let me = me()?;
     let root = root_job()?;
