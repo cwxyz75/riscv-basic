@@ -154,3 +154,11 @@ process-shared `sem_init` as their reason; both exist now, and the cases have no
 Not done: `pthread_mutexattr_setprioceiling` and the ceiling protocol, `pthread_condattr_setclock` (a timed wait is on the wall clock, which is time since boot here), requeue onto a
 PI mutex, `pthread_spin_*`.
 
+
+## EPL2 (2026-12-14): `eventfd`, `timerfd`, `signalfd` (OD390)
+
+Built, with `sys/eventfd.h`, `sys/timerfd.h` and `sys/signalfd.h`; checked by `ctest fdkinds` against a Linux host's transcript.
+
+Not done, and answered as follows. `TFD_TIMER_CANCEL_ON_SET` is `EINVAL`: nothing tells a program of a step of the wall clock. There is no wall clock in the C library
+(`clock_gettime(CLOCK_REALTIME)` is time since boot), so a `CLOCK_REALTIME` timer is on the monotonic clock and `clockd`'s offset is not applied (`Q-LIBCWALL`). None of the three descriptors is
+passed to a spawned program (a `fork` child has them). A signal passed on by the shell has `ssi_pid` 0: the sender is not told. `EPOLLET` is still `EINVAL` (EPL3).

@@ -22,6 +22,7 @@
 
 use crate::errno;
 use crate::fd::{Entry, Stream};
+use crate::fdkinds::Special;
 use crate::socket::{SockObj, SockRef};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
@@ -52,6 +53,8 @@ const KEY_DIRTY: u64 = OWN_KEYS;
 const MARKED: u32 = 1 << 24;
 const KEY_CHANNEL: u64 = OWN_KEYS | 1;
 const KEY_BELL: u64 = OWN_KEYS | 2;
+/// An [`EdgeWait`]'s own.
+const KEY_EDGE: u64 = OWN_KEYS | 3;
 /// A child's handle: the low bits are its number.
 const KEY_CHILD: u64 = 1 << 63;
 
@@ -102,12 +105,14 @@ pub fn tell(sets: Vec<Weak<Set>>, uid: u64) {
 enum Desc {
     Stream(Weak<Stream>),
     Socket(Weak<SockObj>),
+    Special(Weak<Special>),
 }
 
 /// A description held for the length of a look.
 enum Held {
     Stream(Arc<Stream>),
     Socket(SockRef),
+    Special(Arc<Special>),
 }
 
 impl Desc {
@@ -115,6 +120,7 @@ impl Desc {
         match self {
             Desc::Stream(s) => s.upgrade().map(Held::Stream),
             Desc::Socket(s) => s.upgrade().map(Held::Socket),
+            Desc::Special(s) => s.upgrade().map(Held::Special),
         }
     }
 }
@@ -124,6 +130,7 @@ impl Held {
         match self {
             Held::Stream(s) => Ok(s.look(want)),
             Held::Socket(s) => crate::socket::look(s, want),
+            Held::Special(s) => Ok(s.look(want)),
         }
     }
 
@@ -131,6 +138,7 @@ impl Held {
         match self {
             Held::Stream(s) => s.watch(set),
             Held::Socket(s) => s.watch(set),
+            Held::Special(s) => s.watch(set),
         }
     }
 }
@@ -247,6 +255,7 @@ impl State {
             .filter(|(_, r)| match &r.desc {
                 Desc::Stream(s) => s.strong_count() == 0,
                 Desc::Socket(s) => s.strong_count() == 0,
+                Desc::Special(s) => s.strong_count() == 0,
             })
             .map(|(&id, _)| id)
             .collect();
@@ -596,6 +605,45 @@ impl Drop for Set {
     }
 }
 
+/// A sleep for the next edge of one object that a signal's handler can end: a port of its own, which hears what a set's does (a port
+/// cannot be bound to the process's port, so `sig::wait_any` cannot wait for it). Made before the caller looks at what the edge is
+/// about: an edge since then is not missed.
+pub struct EdgeWait(Arc<Set>);
+
+impl EdgeWait {
+    pub fn new(object: u64, mask: u32) -> Result<EdgeWait, c_int> {
+        let set = Set::new()?;
+        if sys::port_bind_flags(set.port(), object, mask, KEY_EDGE, port_flags::EDGE).status != 0 {
+            return Err(ENOMEM);
+        }
+        Ok(EdgeWait(set))
+    }
+
+    /// Sleep until an edge has come; `EINTR` if a handler without `SA_RESTART` ran first.
+    pub fn next(&self) -> Result<(), c_int> {
+        loop {
+            self.0.bind_sources()?;
+            let delivered = crate::sig::deliver();
+            if delivered.ran && !delivered.restart {
+                return Err(EINTR);
+            }
+            let alarm = crate::sig::alarm_deadline();
+            let until = if alarm != 0 { alarm } else { NEVER };
+            let mut packets = [rt::PortPacket::default(); 4];
+            let r = sys::port_wait_many(self.0.port(), &mut packets, until);
+            match r.status() {
+                Some(Status::Ok) => {
+                    if packets[..r.a1].iter().any(|p| p.key == KEY_EDGE) {
+                        return Ok(());
+                    }
+                }
+                Some(Status::TimedOut | Status::Interrupted) => {}
+                _ => return Err(ENOMEM),
+            }
+        }
+    }
+}
+
 fn now_ms() -> u64 {
     sys::clock_get()
 }
@@ -713,6 +761,16 @@ fn sort_out(list: &mut [PollFd]) -> Result<Sorted, c_int> {
                         .or_insert_with(|| Ask {
                             desc: Desc::Socket(Arc::downgrade(&s)),
                             held: Held::Socket(s),
+                            events: 0,
+                        })
+                        .events |= p.events;
+                }
+                Some(Entry::Special(s)) => {
+                    uid = s.uid();
+                    asks.entry(uid)
+                        .or_insert_with(|| Ask {
+                            desc: Desc::Special(Arc::downgrade(&s)),
+                            held: Held::Special(s),
                             events: 0,
                         })
                         .events |= p.events;
@@ -961,6 +1019,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
     let (uid, desc) = match &held {
         Held::Stream(s) => (s.uid(), Desc::Stream(Arc::downgrade(s))),
         Held::Socket(s) => (s.uid(), Desc::Socket(Arc::downgrade(s))),
+        Held::Special(s) => (s.uid(), Desc::Special(Arc::downgrade(s))),
     };
     let id = (uid, fd);
     let port = set.port();
@@ -1041,6 +1100,7 @@ pub unsafe extern "C" fn epoll_ctl(
         Entry::Epoll(_) => return fail(EINVAL),
         Entry::Stream(s) => Held::Stream(s),
         Entry::Socket(s) => Held::Socket(s),
+        Entry::Special(s) => Held::Special(s),
     };
     let Entry::Epoll(set) = ep else {
         return fail(EINVAL);

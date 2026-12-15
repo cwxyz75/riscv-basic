@@ -960,6 +960,7 @@ version = "0.1.0"
 name = "waitcore"
 version = "0.1.0"
 dependencies = [
+ "loom",
  "shuttle",
 ]
 

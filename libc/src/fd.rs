@@ -372,6 +372,8 @@ pub(crate) enum Entry {
     Socket(crate::socket::SockRef),
     /// An epoll set (EPL1).
     Epoll(Arc<crate::poll::Set>),
+    /// An eventfd, a timerfd or a signalfd (EPL2).
+    Special(Arc<crate::fdkinds::Special>),
 }
 
 /// The process's table, and while a `vfork` child runs, the child's: the child is the thread that called `vfork`, which alone
@@ -1243,7 +1245,8 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
         errno::set(9);
         return -1;
     };
-    if n == 0 {
+    // (an eventfd, a timerfd and a signalfd refuse a read with no room for one record, 0 bytes too)
+    if n == 0 && !matches!(entry, Entry::Special(_)) {
         return 0;
     }
     match entry {
@@ -1270,6 +1273,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
             crate::socket::sock_recv(&s, out, false, None)
         }
+        Entry::Special(s) => s.read(buf as *mut u8, n),
         Entry::File(f) => {
             if !f.readable {
                 errno::set(9);
@@ -1334,6 +1338,7 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
             write_stream(h, shut, data, false, dontwait)
         }
         Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
+        Entry::Special(s) => s.write(data),
         Entry::File(f) => {
             if !f.writable {
                 errno::set(9);
@@ -1794,6 +1799,7 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
     match lookup(fd) {
         Some(Entry::Socket(s)) => crate::socket::sock_fcntl(&s, cmd, arg as c_int),
         Some(Entry::Stream(s)) => stream_fcntl(&s, cmd, arg as c_int),
+        Some(Entry::Special(s)) => s.fcntl(cmd, arg as c_int),
         Some(_) => match cmd {
             1..=4 => 0,
             _ => fail(-4),
@@ -2116,7 +2122,7 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
             };
             0
         }
-        Some(Entry::Epoll(_)) => {
+        Some(Entry::Epoll(_) | Entry::Special(_)) => {
             let info = proto::file::StatInfo {
                 kind: 1,
                 size: 0,

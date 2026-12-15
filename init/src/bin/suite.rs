@@ -48136,7 +48136,13 @@ fn image_footprint(bytes: &[u8]) -> Result<u64, Detail> {
 
 /// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (`hello`, standing for the
 /// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
-fn serve_spawns(ch: u64, image: &[u8], j: u64) -> Result<u32, Detail> {
+fn serve_spawns(
+    ch: u64,
+    image: &[u8],
+    j: u64,
+    // (a `Signal` request is passed on there, as a shell passes one to its program; with none it is NOT_FOUND)
+    signals_to: Option<u64>,
+) -> Result<u32, Detail> {
     let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
     let mut served = 0;
     loop {
@@ -48161,8 +48167,20 @@ fn serve_spawns(ch: u64, image: &[u8], j: u64) -> Result<u32, Detail> {
         let req = match proto::spawn::decode_message(&buf[..r.a1]) {
             Ok(proto::spawn::Message::Spawn(req)) => req,
             // (`kill(SIGCONT)` of a child also asks the shell to run its handler: none here has one)
-            Ok(proto::spawn::Message::Signal { txid, .. }) => {
-                let m = proto::spawn::encode_reply(txid, proto::file::status::NOT_FOUND, 0);
+            Ok(proto::spawn::Message::Signal { txid, sig, .. }) => {
+                let status = match signals_to {
+                    None => proto::file::status::NOT_FOUND,
+                    Some(to) => {
+                        let b = [sig as u8];
+                        ensure_eq!(
+                            sys::channel_write(to, b.as_ptr(), 1, core::ptr::null(), 0).status,
+                            0,
+                            "the signal passed on"
+                        );
+                        0
+                    }
+                };
+                let m = proto::spawn::encode_reply(txid, status, 0);
                 ensure_eq!(
                     sys::channel_write(ch, m.as_ptr(), m.len(), core::ptr::null(), 0).status,
                     0,
@@ -48223,6 +48241,13 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
         "out of objects: 1\na read that must hear signals too is refused: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
         1,
     )
+}
+
+/// EPL2: `ctest fdkinds` (`libc/tests/c/fdkinds.c`): `eventfd`, `timerfd` and `signalfd`, each alone and in an epoll set. Its
+/// transcript is a Linux host's (`fdkinds.expected`); its `fork` children's `kill` of it comes back on its signal channel.
+fn a_c_program_uses_eventfd_timerfd_and_signalfd() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/fdkinds.expected");
+    children_run(&[b"ctest", b"fdkinds"], u64::MAX, WANT, 0)
 }
 
 /// EPL1: `ctest pollmany` (`libc/tests/c/pollmany.c`): `poll` over 1000 pipes, 100 rounds of 3 becoming ready, and the system calls
@@ -48322,11 +48347,12 @@ fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]
     let kids = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (out_mine, out_theirs) = socket()?;
     let (spawn_mine, spawn_theirs) = channel()?;
-    // (the signal channel a shell gives its programs; nothing is sent on it here)
+    // (the signal channel a shell gives its programs; only `fdkinds`' children have something sent on it)
     let (sig_mine, sig_theirs) = channel()?;
     let mut roles = vec![(Role::Stdout, 0), (Role::ServiceSpawn, 1)];
     let mut give = vec![out_theirs, spawn_theirs];
-    if args.last() == Some(&&b"nomem"[..]) {
+    let fdkinds = args.get(1) == Some(&&b"fdkinds"[..]);
+    if fdkinds || args.last() == Some(&&b"nomem"[..]) {
         roles.push((Role::SignalChannel, 2));
         give.push(sig_theirs);
     } else {
@@ -48343,8 +48369,8 @@ fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
     })?;
-    // (its output is a few hundred bytes, which the socket holds while the spawns are served)
-    let spawned = serve_spawns(spawn_mine, &kid, kids)?;
+    // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
+    let spawned = serve_spawns(spawn_mine, &kid, kids, fdkinds.then_some(sig_mine))?;
     sys::handle_close(spawn_mine);
     let got = read_to_end(out_mine)?;
     wait_ended(p, 30_000_000_000)?;
@@ -55506,6 +55532,10 @@ pub fn app_main() -> i32 {
         (
             "a_c_program_polls_1000_pipes_at_a_constant_cost",
             a_c_program_polls_1000_pipes_at_a_constant_cost,
+        ),
+        (
+            "a_c_program_uses_eventfd_timerfd_and_signalfd",
+            a_c_program_uses_eventfd_timerfd_and_signalfd,
         ),
         (
             "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing",

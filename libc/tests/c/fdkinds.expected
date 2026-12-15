@@ -1,0 +1,79 @@
+ok: an unknown flag is EINVAL
+ok: a signal that was pending already is readable
+ok: and read, with who sent it
+ok: once
+ok: a read of 64 bytes is EINVAL
+ok: and of none
+ok: in an epoll set, nothing pending
+ok: raised twice, pending once
+ok: a signal outside the mask is not told
+ok: until the mask is widened
+ok: one read takes both, the lower number first
+ok: a child's signal wakes the set
+ok: and the child is waited for
+ok: a blocking read waits for a child's signal
+ok: and the child is waited for
+ok: a fork child has its own pending signals
+ok: a signalfd for SIGCHLD
+ok: tells which child ended and how
+ok: and it is waited for
+ok: an unknown clock is EINVAL
+ok: an unknown flag is EINVAL
+ok: a timer that is not set has nothing
+ok: and no time left
+ok: a read of 4 bytes is EINVAL
+ok: and of none
+ok: a nanosecond count of a second is EINVAL
+ok: in an epoll set, not readable
+ok: a one-shot expires
+ok: once
+ok: and is disarmed
+ok: a far timer says how long is left
+ok: setting it again gives the old setting
+ok: a zero disarms it
+ok: an absolute time in the past expires at once
+ok: and a periodic timer counts the periods that passed
+ok: the next is on the same grid
+ok: setting a timer forgets what had expired
+ok: a periodic timer of 5 ms
+ok: goes on expiring
+ok: until it is disarmed
+ok: a blocking read waits for the expiry
+ok: a timer set by a fork child is the parent's too
+ok: a time of day in the future
+ok: and one in the past
+ok: the time since boot
+ok: an unknown flag is EINVAL
+ok: an eventfd that does not block
+ok: a counter at 0 is writable only
+ok: written: readable and writable
+ok: a read takes the whole sum
+ok: a read of 4 bytes is EINVAL
+ok: and of none
+ok: a write of 4 bytes is EINVAL
+ok: the value of all ones is EINVAL
+ok: a full counter is readable only
+ok: no room for 1, room for 0
+ok: and is taken whole
+ok: eventfd_write
+ok: eventfd_read
+ok: a dup is the same counter
+ok: select sees it readable
+ok: read
+ok: a semaphore eventfd counts down by 1
+ok: and is readable until it is 0
+ok: in an epoll set, not readable
+ok: readable, as long as it is
+ok: and not once it is read
+ok: a fork child's write wakes the parent's read
+ok: and the parent's epoll set
+ok: the child is waited for
+ok: a blocked read is woken by a write
+ok: almost full
+ok: a write with no room waits for a read
+ok: a signal interrupts a blocked read
+ok: 10000 writes racing reads through epoll all arrive
+ok: and it was never readable with nothing to read
+ok: after which it is empty
+ok: 10000 blocking round trips between two threads
+fdkinds: 0 failures
