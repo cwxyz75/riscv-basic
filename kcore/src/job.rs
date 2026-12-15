@@ -1513,7 +1513,7 @@ impl Jobs {
     /// taken alone (`children.remove` never allocates), let go, and only then is the slot given back (so it is never free while a parent's list holds it)
     /// and the parent released, which may free the parent in turn: it is pushed on the stack and handled in this call's next round, so a chain of dead jobs
     /// goes in one call. The caller holds no lock and passes its preemption point between calls; the rest of a stack past the budget is kept
-    /// as the consumer's own list (`held`), so a call costs its budget, not the backlog.
+    /// as the consumer's own list (`held`), so a call costs its budget, not the backlog. **One consumer at a time**: two concurrent calls could overwrite each other's `held`.
     pub fn unlink_pending(&self, budget: usize) -> usize {
         let mut done = 0usize;
         while done < budget {
@@ -1527,7 +1527,7 @@ impl Jobs {
             }
             while cur != UNLINK_NIL && done < budget {
                 let Some(h) = self.hot(JobId(cur)) else {
-                    cur = UNLINK_NIL;
+                    // (cannot happen: a pushed slot's chunk is made and never freed; kept, not dropped)
                     break;
                 };
                 let next = h.unlink_next.load(Ordering::Relaxed);

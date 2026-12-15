@@ -157,7 +157,12 @@ fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
 /// outer loop pays what the cleanup added (the stack stays one level deep whatever chain of objects holds the next).
 #[inline(never)]
 pub(crate) fn pay_dying() -> u64 {
-    pay_dying_in(false)
+    let slices = pay_dying_in(false);
+    // (KLIM1: the early returns of `pay_dying_in` reach no `pay`, whose end kicks the collector for the job slots waiting for the unlink)
+    if super::collector::unlinks_pending() {
+        super::collector::kick();
+    }
+    slices
 }
 
 /// `pay_dying` that takes its section even when the list is empty (the census check of the wrapper's path, `smp_tests`).
