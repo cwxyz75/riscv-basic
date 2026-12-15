@@ -130,6 +130,8 @@ pub struct Host<'m> {
     /// The device worker is held off: a queue only notes it, and the first wait for a completion is what runs it (a worker that has not got its hart yet).
     pub worker_held: bool,
     pub pending_unit: bool,
+    /// The route a preempted mover holds busy: it runs only when the caller sleeps (a spin at its priority never lets it).
+    pub preempted_mover: Option<ipc::VectorRef>,
     /// Waits made for a completion.
     pub completion_waits: u64,
     pub in_unit: bool,
@@ -327,6 +329,9 @@ impl<'m> IoEnv for Host<'m> {
     fn aim_ready(&self, v: kcore::ipc::VectorRef, idle: bool) -> bool {
         self.vecs.words().aim_ready(&self.ids.words(), v, idle)
     }
+    fn aim_busy(&self, v: kcore::ipc::VectorRef) -> bool {
+        self.vecs.words().moving(v)
+    }
     fn device_ok(&self, device_id: u64) -> bool {
         device_id < 64
     }
@@ -456,6 +461,11 @@ impl<'m> IoEnv for Host<'m> {
     fn wait_device_completion(&mut self, seen: u64, _within_ns: u64) {
         self.completion_waits += 1;
         self.release_notes();
+        // (a mover preempted in the middle of a route's move gets the hart: it ends its move and says so, as `retarget` does)
+        if let Some(v) = self.preempted_mover.take() {
+            self.vecs.unbusy(v);
+            kio::settle_moves(self);
+        }
         if self.worker_held {
             // (the worker gets its hart now: it runs what was queued)
             self.worker_held = false;
@@ -469,7 +479,7 @@ impl<'m> IoEnv for Host<'m> {
             spins += 1;
         }
     }
-    fn destruction_ended(&mut self) {
+    fn note_completion(&mut self) {
         if self.hold_notes {
             self.late_notes += 1;
         } else {
@@ -576,6 +586,7 @@ impl<'m> Host<'m> {
             no_route: 0,
             worker_held: false,
             pending_unit: false,
+            preempted_mover: None,
             completion_waits: 0,
             in_unit: false,
             unit_again: false,

@@ -737,6 +737,9 @@ impl ksys::iodomain::IoEnv for Kenv<'_> {
     fn aim_ready(&self, v: kcore::ipc::VectorRef, idle: bool) -> bool {
         aim_ready(v, idle)
     }
+    fn aim_busy(&self, v: kcore::ipc::VectorRef) -> bool {
+        crate::aia::words().is_some_and(|(_, rw)| rw.moving(v))
+    }
     fn device_ok(&self, device_id: u64) -> bool {
         tree().is_some_and(|t| t.covers(device_id))
     }
@@ -789,7 +792,7 @@ impl ksys::iodomain::IoEnv for Kenv<'_> {
         crate::deferred::DEVICE
             .wait_completion_until(seen, crate::thread::now_ns().saturating_add(within_ns));
     }
-    fn destruction_ended(&mut self) {
+    fn note_completion(&mut self) {
         crate::deferred::DEVICE.note_completion();
     }
     fn terminated(&mut self, tag: [u64; 2]) {
@@ -912,6 +915,9 @@ impl ksys::iodomain::IoEnv for WorkEnv {
     fn aim_ready(&self, v: kcore::ipc::VectorRef, idle: bool) -> bool {
         aim_ready(v, idle)
     }
+    fn aim_busy(&self, v: kcore::ipc::VectorRef) -> bool {
+        crate::aia::words().is_some_and(|(_, rw)| rw.moving(v))
+    }
     fn device_ok(&self, device_id: u64) -> bool {
         ksys::iodomain::IoEnv::device_ok(&Kenv::none(), device_id)
     }
@@ -961,7 +967,7 @@ impl ksys::iodomain::IoEnv for WorkEnv {
         crate::deferred::DEVICE
             .wait_completion_until(seen, crate::thread::now_ns().saturating_add(within_ns));
     }
-    fn destruction_ended(&mut self) {
+    fn note_completion(&mut self) {
         crate::deferred::DEVICE.note_completion();
     }
     fn terminated(&mut self, tag: [u64; 2]) {

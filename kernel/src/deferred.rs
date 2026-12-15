@@ -486,7 +486,7 @@ pub fn start() {
 }
 
 /// `debug_stat` 360 to 363 (the device worker), 364 (the starvation lifts) and 365 (a diagnostic word: bit 0 queue not empty, 1 busy, 2 boosted, 3 blocked, 4 outstanding,
-/// 5 `since` set, from bit 8 the thread's effective priority): items newly queued, items run, completion waits made by `iodomain_create`, and 1 while the queue is not
+/// 5 `since` set, from bit 8 the thread's effective priority): items newly queued, items run, completion waits made by `iodomain_create`, a grant or a move waiting for another move, and 1 while the queue is not
 /// empty or an item is running. `None` for any other selector.
 pub fn stat(which: u64) -> Option<u64> {
     Some(match which {
