@@ -476,6 +476,7 @@ fn mm_slot() -> &'static MmSlot {
 #[allow(clippy::expect_used)] // INVARIANT: boot only; the frame database exists since `init`
 pub fn size_for(harts: usize) {
     OP_HELD.init(harts);
+    job_dir_size_for(harts);
     SECTION_MM.init(harts);
     PLAIN_MM.init(harts);
     let mut g = FRAMES.lock();
@@ -1069,6 +1070,13 @@ impl kcore::job::JobsAt for LazyJobs {
 static LEDGER: core::sync::atomic::AtomicPtr<kcore::job::Jobs> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// The job ledger if it is made (null before `init`): for the collector's looks, which may run before it.
+pub fn ledger_if_made() -> Option<&'static kcore::job::Jobs> {
+    let p = LEDGER.load(Ordering::Acquire);
+    // SAFETY: as `ledger`.
+    unsafe { p.as_ref() }
+}
+
 /// The job ledger, with no lock and outside the gate (for readers the audit does not care about: a count, a policy, a job's scheduling limits).
 #[allow(clippy::expect_used)] // INVARIANT: `init` stores the pointer before anything that reaches a job runs
 pub fn ledger() -> &'static kcore::job::Jobs {
@@ -1078,35 +1086,42 @@ pub fn ledger() -> &'static kcore::job::Jobs {
     unsafe { p.as_ref() }.expect("the job ledger is made at boot")
 }
 
-/// The per-job locks (LGS3, OD342, `kcore::job::JobLocks`): a `klock` spin lock of class `JOB` per job slot, the instance the job's index, and a count
-/// of the takes of each (`debug_stat` 355: the suite's process churn below a job takes no lock of the jobs above it).
-struct KernelJobLocks {
-    locks: alloc::boxed::Box<[klock::Spin<kcore::job::JobBody, crate::lockcheck::Machine>]>,
-}
+/// The directory of job slots (KLIM1, OD407 (1), `klock::jobdir`): chunks of 64 slots that never move, each slot the job's record and its `klock` spin lock
+/// of class `JOB` (the instance the job's index), made on demand up to the objects backstop. One share is kept here for good for `size_for` (the caches of free
+/// slots of the harts once their number is known); the ledger, the job heads and the CPU accounting table hold the others.
+type JobDirectory = klock::jobdir::Dir<crate::lockcheck::Machine>;
 
-/// Takes of each job's lock since boot (`debug_stat` 355), by job index.
-static JOB_TAKES: [AtomicU64; kcore::job::MAX_JOBS] =
-    [const { AtomicU64::new(0) }; kcore::job::MAX_JOBS];
+/// The directory `init` made (null before it), a share of the ledger's.
+static JOB_DIR: core::sync::atomic::AtomicPtr<JobDirectory> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+// A job slot's memory: the record the directory keeps and the job's lock beside it, as the allocator charges a slot of them (`kcore::job::JOB_RECORD_BYTES` holds
+// twice that, a chunk being made whole). The kernel's share, the lock of the body, is what `KERNEL_JOB_SLOT_EXTRA` allows.
+const _: () = assert!(
+    core::mem::size_of::<klock::Spin<kcore::job::JobBody, crate::lockcheck::Machine>>()
+        <= kcore::job::KERNEL_JOB_SLOT_EXTRA as usize
+);
+const _: () = assert!(
+    core::mem::size_of::<klock::jobdir::KSlot<crate::lockcheck::Machine>>()
+        <= core::mem::size_of::<kcore::job::JobSlot>() + kcore::job::KERNEL_JOB_SLOT_EXTRA as usize
+);
 
 /// The takes of job `index`'s lock since boot (`debug_stat` 355).
 pub fn job_lock_takes(index: usize) -> u64 {
-    JOB_TAKES
-        .get(index)
-        .map_or(0, |c| c.load(Ordering::Relaxed))
+    u32::try_from(index)
+        .ok()
+        .and_then(|i| ledger().dir().slot(i))
+        .map_or(0, kcore::job::JobSlot::takes)
 }
 
-impl kcore::job::JobLocks for KernelJobLocks {
-    fn slots(&self) -> usize {
-        self.locks.len()
-    }
-
-    fn with(&self, job: usize, f: &mut dyn FnMut(&mut kcore::job::JobBody)) {
-        let Some(l) = self.locks.get(job) else { return };
-        if let Some(c) = JOB_TAKES.get(job) {
-            c.fetch_add(1, Ordering::Relaxed);
-        }
-        let mut g = l.lock();
-        f(&mut g);
+/// Give the job directory's free slots a cache for each of `harts` harts (`size_for`).
+fn job_dir_size_for(harts: usize) {
+    let p = JOB_DIR.load(Ordering::Acquire);
+    // SAFETY: the pointer is null or the one `init` kept from the `Arc` it made the directory in (never freed).
+    if let Some(d) = unsafe { p.as_ref() } {
+        // SAFETY: boot, one hart, before any other hart starts (`smp::size_for`'s contract), so no other reference to the directory's pool is in use: the
+        // ledger's lookups end with each call, and none runs across this one.
+        unsafe { d.size_for(harts) };
     }
 }
 
@@ -1617,16 +1632,15 @@ pub fn init() {
         core::sync::atomic::Ordering::Release,
     );
     // (LGS3, OD342: the ledger's counters with each hart's stock, the per-job locks, one handle kept for good: `ledger`)
-    let locks = KernelJobLocks {
-        locks: (0..kcore::job::MAX_JOBS)
-            .map(|i| klock::Spin::new(klock::Class::Job, i as u32, kcore::job::JobBody::new()))
-            .collect(),
-    };
-    let ledger = kcore::job::Jobs::with_parts(
-        machine,
-        alloc::boxed::Box::new(KernelStocks),
-        alloc::boxed::Box::new(locks),
+    let dir = alloc::sync::Arc::new(
+        JobDirectory::new(crate::percpu::count(), backstops.objects as u64)
+            .expect("the job directory's top array"),
     );
+    JOB_DIR.store(
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&dir)).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+    let ledger = kcore::job::Jobs::with_parts(machine, alloc::boxed::Box::new(KernelStocks), dir);
     // (JBO1: the job heads, one share kept for good, read with no lock: `job_heads`)
     JOB_HEADS.store(
         alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(ledger.heads_shared())).cast_mut(),

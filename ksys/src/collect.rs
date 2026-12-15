@@ -31,34 +31,44 @@ pub struct KernelRoots<'a> {
 
 /// The kernel's step of a root walk: its own table, `budget` slots at a time, then the references it holds with no handle. True when it is done.
 pub fn scan_kernel(sw: &mut Sweep, sh: &Shared<KObj>, k: &KernelRoots<'_>, budget: usize) -> bool {
-    // (the kernel's own table: `u64::MAX`, which no process id is, owns the offset)
-    let from = if sw.root_next == u64::MAX {
-        sw.root_slot
-    } else {
-        0
-    };
-    sw.root_next = u64::MAX;
-    // (ORG4, U1: the kernel's table is read under its own `HT`, the last instance)
-    let g = k.ktable.lock();
-    let len = g.slot_count();
-    let to = len.min(from.saturating_add(budget));
-    for o in g.objects_in(from, to) {
-        sw.shade_root(sh, o);
-    }
-    drop(g);
-    if to < len {
-        sw.root_slot = to;
+    if sw.root_heads.is_none() {
+        // (the kernel's own table: `u64::MAX`, which no process id is, owns the offset)
+        let from = if sw.root_next == u64::MAX {
+            sw.root_slot
+        } else {
+            0
+        };
+        sw.root_next = u64::MAX;
+        // (ORG4, U1: the kernel's table is read under its own `HT`, the last instance)
+        let g = k.ktable.lock();
+        let len = g.slot_count();
+        let to = len.min(from.saturating_add(budget));
+        for o in g.objects_in(from, to) {
+            sw.shade_root(sh, o);
+        }
+        drop(g);
+        if to < len {
+            sw.root_slot = to;
+            return false;
+        }
+        sw.root_slot = 0;
+        // (JBO1: the kernel's own references, the last roots: the root job's object, and each job object its structure reference holds, a job with a process or a
+        // live child job object; a walk of the heads to the table's high-water mark, `JOB_WALK_BUDGET` of them a slice like the tables, after every table)
+        if let Some(r) = k.root_job {
+            sw.shade_root(sh, r);
+        }
+        sw.root_heads = Some(0);
         return false;
     }
-    sw.root_slot = 0;
-    // (JBO1: the kernel's own references, the last roots: the root job's object, and each job object its structure reference holds, a job with a process or a
-    // live child job object; a bounded walk of the heads, `MAX_JOBS`, after every table)
-    if let Some(r) = k.root_job {
-        sw.shade_root(sh, r);
-    }
-    for o in k.job_heads.held_objects() {
+    let mut at = sw.root_heads.unwrap_or(0);
+    let more = k.job_heads.held_objects_step(&mut at, budget, |o| {
         sw.shade_root(sh, o);
+    });
+    if more {
+        sw.root_heads = Some(at);
+        return false;
     }
+    sw.root_heads = None;
     true
 }
 
@@ -114,6 +124,7 @@ pub fn sweep_start(sw: &mut Sweep, sh: &Shared<KObj>) -> bool {
     }
     sw.root_next = 0;
     sw.root_slot = 0;
+    sw.root_heads = None;
     // (SW1 with no `OBJ0`: a hot read moves a handle from a message to its table inside one epoch read section; a section that began before the
     // phase was published may have taken a handle out unshaded, so the roots are read only once every such section has ended: the grace period)
     sw.grace = Some(klock::kdomain::grace_begin());

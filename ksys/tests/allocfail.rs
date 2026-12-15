@@ -365,10 +365,7 @@ fn dispatch(w: &mut World, n: usize, a: [u64; 6]) -> Reply {
 fn armed_cleanup(w: &mut World) {
     // (T177: the sweep of what nothing can reach runs here too, under the failing allocator: it must give up without freeing anything reachable)
     let mut roots: Vec<kcore::object::ObjId> = Vec::new();
-    if roots
-        .try_reserve(w.handles.len() + kcore::job::MAX_JOBS)
-        .is_ok()
-    {
+    if roots.try_reserve(w.handles.len() + w.jobs.slots()).is_ok() {
         roots.extend(w.handles.objects());
         // (JBO1: a job object held by its structure reference is a root)
         roots.extend(w.jobs.heads().held_objects());
@@ -390,6 +387,8 @@ fn armed_cleanup(w: &mut World) {
     }
     let n = w.objs.cx().take_notify();
     w.objs.cx().recycle_notify(n);
+    // (KLIM1: the collector's unlink of the jobs that died: their slots leave their parents' lists and the parents' uses go)
+    w.jobs.unlink_pending(usize::MAX);
 }
 
 /// The child: run one scenario with the `n`-th allocation failing (and, in the persistent mode, every one after it) and check what is left.

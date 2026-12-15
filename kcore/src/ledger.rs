@@ -44,7 +44,9 @@
 //! Every operation may run on any hart at any time; it takes no lock and allocates nothing. Its cost is the job's depth in the tree, except a refusal,
 //! a lowering of a limit, a job's death and a report, which also walk every hart's cells (`STOCK_CELLS` words per hart).
 
-use crate::job::{IoResource, JobError, JobId, Limits, Resource, Usage, MAX_JOBS, UNLIMITED};
+use crate::job::{
+    IoResource, JobDir, JobError, JobId, Limits, Resource, Usage, JOB_DEPTH_MAX, UNLIMITED,
+};
 use crate::sync::{fence, spin_loop, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::vec::Vec;
 
@@ -63,18 +65,16 @@ pub const BATCH: [u64; STOCKED] = [64, 64, 64 * 1024, 64 * 1024];
 /// Cells per hart (OD340): four jobs' worth of the four stocked resources.
 pub const STOCK_CELLS: usize = 16;
 
-/// A ledger's shape: how many job slots, how many cells per hart, and the batches.
+/// A ledger's shape: how many cells per hart, and the batches (the job slots are the directory's, [`crate::job::JobDir`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    pub jobs: usize,
     pub cells: usize,
     pub batch: [u64; STOCKED],
 }
 
 impl Config {
-    /// The kernel's: `MAX_JOBS` slots, [`STOCK_CELLS`] cells, [`BATCH`].
+    /// The kernel's: [`STOCK_CELLS`] cells, [`BATCH`].
     pub const KERNEL: Config = Config {
-        jobs: MAX_JOBS,
         cells: STOCK_CELLS,
         batch: BATCH,
     };
@@ -161,8 +161,9 @@ const BUSY: u64 = 1 << 34;
 const JOB_SHIFT: u32 = 35;
 const NO_JOB: u64 = (1 << 29) - 1;
 const EMPTY: u64 = NO_JOB << JOB_SHIFT;
-// (every slot fits the job field with `NO_JOB` to spare; a batch is clamped so that twice it fits the amount)
-const _: () = assert!((MAX_JOBS as u64) < NO_JOB);
+/// The most job slots a directory may have: every index fits the cells' job field with `NO_JOB` to spare (a directory's capacity is checked against it at
+/// boot, `Ledger::with_stocks`; a batch is clamped so that twice it fits the amount).
+pub const JOB_SLOTS_MAX: u32 = (NO_JOB - 1) as u32;
 const _: () = assert!(STOCKED as u64 <= RES_MASK + 1);
 
 const fn word(job: u32, s: usize, amount: u64) -> u64 {
@@ -217,7 +218,7 @@ fn take_word(cell: &AtomicU64, w: u64, new: u64) -> Result<(), u64> {
 
 /// One job's record: what is read on every walk and written rarely (`Head`), and the counters every hart's misses write (`Counts`), each on cache
 /// lines of its own, so a charge from stock or a walk's read of a limit does not share a line with another hart's writes.
-struct Rec {
+pub(crate) struct Rec {
     head: Head,
     counts: Counts,
 }
@@ -244,13 +245,9 @@ struct Counts {
 }
 
 impl Rec {
-    /// A free record at the end of `recs` (a frame of its own: a record is 256 bytes, KT13).
+    /// A free record (a frame of its own: a record is 256 bytes, KT13).
     #[inline(never)]
-    fn push(recs: &mut Vec<Rec>) {
-        recs.push(Rec::new());
-    }
-
-    fn new() -> Rec {
+    pub(crate) fn new() -> Rec {
         Rec {
             head: Head {
                 live: AtomicBool::new(false),
@@ -377,7 +374,8 @@ enum Scope {
 
 /// The ledger (see the module comment).
 pub struct Ledger {
-    recs: Vec<Rec>,
+    /// The job slots (KLIM1): each slot's record is `JobSlot::rec`, reached by index with no lock; the table grows in chunks that never move.
+    dir: alloc::sync::Arc<dyn JobDir>,
     stocks: alloc::boxed::Box<dyn Stocks>,
     /// The cells of a stock this ledger uses (`Config::cells`, at most [`STOCK_CELLS`]).
     cells: usize,
@@ -387,26 +385,44 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// A ledger for `harts` harts with only the root job (live, unlimited), its stocks its own ([`HostStocks`]).
+    /// A ledger for `harts` harts with only the root job (live, unlimited), its stocks and its directory its own ([`HostStocks`], [`crate::job::HostJobDir`]).
+    #[cfg(feature = "std-cells")]
     pub fn new(harts: usize, config: Config) -> Ledger {
-        Ledger::with_stocks(alloc::boxed::Box::new(HostStocks::new(harts)), config)
+        Ledger::with_capacity(harts, config, crate::job::HostJobDir::DEFAULT_CAPACITY)
     }
 
-    /// A ledger with only the root job (live, unlimited) whose harts' stocks are `stocks` (the kernel's per-hart records).
-    pub fn with_stocks(stocks: alloc::boxed::Box<dyn Stocks>, config: Config) -> Ledger {
-        // (every slot must fit a cell's job field, below `NO_JOB`)
-        let jobs = config.jobs.clamp(1, NO_JOB as usize);
-        let mut recs = Vec::with_capacity(jobs);
-        for _ in 0..jobs {
-            Rec::push(&mut recs);
-        }
-        if let Some(root) = recs.first() {
-            root.head.live.store(true, Ordering::Release);
+    /// [`Ledger::new`] with a directory of at most `slots` jobs (the model checkers' small worlds).
+    #[cfg(feature = "std-cells")]
+    pub fn with_capacity(harts: usize, config: Config, slots: u32) -> Ledger {
+        Ledger::with_stocks(
+            alloc::boxed::Box::new(HostStocks::new(harts)),
+            alloc::sync::Arc::new(crate::job::HostJobDir::with_capacity(slots)),
+            config,
+        )
+    }
+
+    /// A ledger with only the root job (live, unlimited), which takes the directory's first slot, whose harts' stocks are `stocks` (the kernel's per-hart
+    /// records).
+    #[allow(clippy::expect_used)] // INVARIANT: a fresh directory's first slot is 0, and a directory's capacity is below `JOB_SLOTS_MAX` (boot-time checks)
+    pub fn with_stocks(
+        stocks: alloc::boxed::Box<dyn Stocks>,
+        dir: alloc::sync::Arc<dyn JobDir>,
+        config: Config,
+    ) -> Ledger {
+        // (every slot must fit a cell's job field, below `NO_JOB`: the one boot check that replaced the build-time assert on `MAX_JOBS`)
+        assert!(
+            dir.capacity() <= JOB_SLOTS_MAX,
+            "the job directory's capacity is above what a stock cell names"
+        );
+        let root = dir.take().expect("the root job's slot");
+        assert_eq!(root, 0, "the root job is slot 0 of a fresh directory");
+        if let Some(r) = dir.slot(root) {
+            r.rec().head.live.store(true, Ordering::Release);
         }
         // (a cell holds at most twice a batch, which must fit its amount field; a batch of 0 would stock nothing and is made 1)
         let batch = config.batch.map(|b| b.clamp(1, AMOUNT / 2));
         Ledger {
-            recs,
+            dir,
             stocks,
             cells: config.cells.min(STOCK_CELLS),
             batch,
@@ -420,7 +436,7 @@ impl Ledger {
     }
 
     fn rec(&self, i: u32) -> Option<&Rec> {
-        self.recs.get(i as usize)
+        self.dir.slot(i).map(crate::job::JobSlot::rec)
     }
 
     fn live_rec(&self, id: JobId) -> Option<&Rec> {
@@ -441,10 +457,10 @@ impl Ledger {
             .checked_sub(1)
     }
 
-    /// Whether job `j` is `anc` or below it. Bounded by the table (a walk that meets a slot freed and reused meanwhile cannot loop).
+    /// Whether job `j` is `anc` or below it. Bounded by the tree's depth (a walk that meets a slot freed and reused meanwhile cannot loop).
     fn within(&self, j: u32, anc: u32) -> bool {
         let mut cur = j;
-        for _ in 0..=self.recs.len() {
+        for _ in 0..=JOB_DEPTH_MAX {
             if cur == anc {
                 return true;
             }
@@ -770,7 +786,7 @@ impl Ledger {
     }
 
     /// Credit a taken cell's amount to its job's counters and lower its job's `held`.
-    #[allow(clippy::cast_possible_truncation)] // INVARIANT: a cell's job field holds a slot index below `MAX_JOBS` (not `NO_JOB`: callers check)
+    #[allow(clippy::cast_possible_truncation)] // INVARIANT: a cell's job field holds a slot index below `JOB_SLOTS_MAX` (not `NO_JOB`: callers check)
     fn give_back(&self, hart: usize, w: u64) {
         let j = job_of(w) as u32;
         let amount = amount_of(w);
@@ -788,7 +804,7 @@ impl Ledger {
             return false;
         }
         #[allow(clippy::cast_possible_truncation)]
-        // INVARIANT: not NO_JOB, so a slot index below MAX_JOBS
+        // INVARIANT: not NO_JOB, so a slot index below JOB_SLOTS_MAX
         let j = j as u32;
         match scope {
             Scope::Subtree(root, s) => s.is_none_or(|s| res_of(w) == s) && self.within(j, root),

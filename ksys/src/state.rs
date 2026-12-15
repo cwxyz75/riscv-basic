@@ -347,8 +347,9 @@ impl UserState {
         cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
         slots: usize,
         parts: &'static dyn crate::part::PartDir,
+        job_heads: alloc::sync::Arc<kcore::jobhead::JobHeads>,
     ) -> UserState {
-        let mut s = UserState::over(cells, parts);
+        let mut s = UserState::over(cells, parts, job_heads);
         s.boot_mut().irq_owners = alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(slots));
         s
     }
@@ -360,6 +361,7 @@ impl UserState {
         UserState::over(
             host_cells(),
             alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::part::HostParts::new())),
+            alloc::sync::Arc::new(kcore::jobhead::JobHeads::new()),
         )
     }
 
@@ -369,6 +371,7 @@ impl UserState {
     fn over(
         cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
         parts: &'static dyn crate::part::PartDir,
+        job_heads: alloc::sync::Arc<kcore::jobhead::JobHeads>,
     ) -> UserState {
         let backstops = kcore::limits::Backstops::DEFAULT;
         let shared = Shared {
@@ -393,7 +396,7 @@ impl UserState {
             process_count: kcore::backstop::Backstop::new(PROCESS_BATCH, 1),
             thread_count: kcore::backstop::Backstop::new(THREAD_BATCH, 1),
             irq_owners: alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(0)),
-            job_heads: alloc::sync::Arc::new(kcore::jobhead::JobHeads::new()),
+            job_heads,
         };
         let mut s = UserState {
             shared: alloc::sync::Arc::new(shared),

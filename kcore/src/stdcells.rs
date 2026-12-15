@@ -484,24 +484,122 @@ impl crate::timer::CpuLocks for StdCpuLocks {
     }
 }
 
-/// The host tests' per-job locks (LGS3): one standard (or, under loom and shuttle, the checker's) mutex per job slot, each the job's `JOB`. In a plain
-/// host build a take while this thread holds another job's lock panics (never two held), and each take asks the order oracle (`crate::order`: no
-/// `JOB` under `IOMMU` or `FRAME`) and holds `JOB` for the closure.
-pub struct StdJobLocks(Vec<Mutex<crate::job::JobBody>>);
+/// One slot of the host's job directory: the record and the job's lock.
+struct HostSlot {
+    slot: crate::job::JobSlot,
+    body: Mutex<crate::job::JobBody>,
+}
 
-impl StdJobLocks {
-    /// Locks for `slots` job slots (at least one, at most `MAX_JOBS`).
-    pub fn new(slots: usize) -> StdJobLocks {
-        let locks: Vec<Mutex<crate::job::JobBody>> = (0..slots.clamp(1, crate::job::MAX_JOBS))
-            .map(|_| Mutex::new(crate::job::JobBody::new()))
-            .collect();
+impl HostSlot {
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the host's job slot, built by a test; the kernel's is `klock::jobdir`'s, in a frame of its own)
+    fn new() -> HostSlot {
+        let body = Mutex::new(crate::job::JobBody::new());
         // (a plain host mutex may allocate its system lock at its first take, on macOS: made here, so a take on a path that cannot fail allocates
         // nothing, as the kernel's spin lock does not; the allocation-failure sweep, `ksys/tests/allocfail.rs`, fails every allocation in turn)
         #[cfg(not(any(loom, shuttle)))]
-        for m in &locks {
-            drop(m.try_lock());
+        drop(body.try_lock());
+        HostSlot {
+            slot: crate::job::JobSlot::new(),
+            body,
         }
-        StdJobLocks(locks)
+    }
+}
+
+/// The host tests' directory of job slots (KLIM1, `crate::job::JobDir`): chunks of [`crate::job::JOB_CHUNK`] slots made on demand and never moved
+/// (`std::sync::OnceLock`), a mutex of the free list (last given back, first taken), and one standard (or, under loom and shuttle, the checker's) mutex per
+/// slot, each the job's `JOB`. In a plain host build a take while this thread holds another job's lock panics (never two held), and each take asks the order
+/// oracle (`crate::order`: no `JOB` under `IOMMU` or `FRAME`) and holds `JOB` for the closure. Under loom and shuttle the directory has a fixed capacity
+/// (8 by default, the model checkers' worlds are small and every atomic costs) and every slot is made at once.
+pub struct HostJobDir {
+    cap: u32,
+    #[cfg(not(any(loom, shuttle)))]
+    chunks: alloc::boxed::Box<[std::sync::OnceLock<alloc::boxed::Box<[HostSlot]>>]>,
+    #[cfg(any(loom, shuttle))]
+    slots: alloc::boxed::Box<[HostSlot]>,
+    /// Chunks made (the first at construction).
+    made: crate::sync::AtomicU32,
+    free: Mutex<Vec<u32>>,
+}
+
+impl HostJobDir {
+    /// The capacity of a host directory made without one: 16,384 slots (every chunk is made on demand), 8 under the model checkers.
+    #[cfg(not(any(loom, shuttle)))]
+    pub const DEFAULT_CAPACITY: u32 = 16_384;
+    #[cfg(any(loom, shuttle))]
+    pub const DEFAULT_CAPACITY: u32 = 8;
+
+    /// A directory of at most `capacity` slots (at least 1, at most `JOB_SLOTS_MAX`), its first chunk made and its slots free: the first `take` is slot 0
+    /// (the root's).
+    pub fn with_capacity(capacity: u32) -> HostJobDir {
+        let cap = capacity.clamp(1, crate::job::JOB_SLOTS_MAX);
+        #[cfg(not(any(loom, shuttle)))]
+        let chunks: alloc::boxed::Box<[_]> = (0..cap.div_ceil(crate::job::JOB_CHUNK))
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        #[cfg(any(loom, shuttle))]
+        let slots: alloc::boxed::Box<[HostSlot]> = (0..cap).map(|_| HostSlot::new()).collect();
+        let dir = HostJobDir {
+            cap,
+            #[cfg(not(any(loom, shuttle)))]
+            chunks,
+            #[cfg(any(loom, shuttle))]
+            slots,
+            made: crate::sync::AtomicU32::new(0),
+            free: Mutex::new(Vec::new()),
+        };
+        dir.grow_locked(&mut dir.free_list());
+        dir
+    }
+
+    #[allow(clippy::unwrap_used)] // INVARIANT: host tests only; a poisoned lock is a test that already failed
+    fn free_list(&self) -> impl core::ops::DerefMut<Target = Vec<u32>> + '_ {
+        self.free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Make the next chunk (all of them at once under the model checkers) and put its slots on the free list, the lowest on top. False when none is left.
+    fn grow_locked(&self, free: &mut Vec<u32>) -> bool {
+        #[cfg(not(any(loom, shuttle)))]
+        let (first, end) = {
+            let n = self.made.load(Ordering::Acquire);
+            let Some(c) = self.chunks.get(n as usize) else {
+                return false;
+            };
+            c.get_or_init(|| {
+                (0..crate::job::JOB_CHUNK)
+                    .map(|_| HostSlot::new())
+                    .collect()
+            });
+            self.made.store(n.saturating_add(1), Ordering::Release);
+            let first = n.saturating_mul(crate::job::JOB_CHUNK);
+            (
+                first,
+                first.saturating_add(crate::job::JOB_CHUNK).min(self.cap),
+            )
+        };
+        #[cfg(any(loom, shuttle))]
+        let (first, end) = {
+            if self.made.load(Ordering::Acquire) != 0 {
+                return false;
+            }
+            self.made.store(1, Ordering::Release);
+            (0, self.cap)
+        };
+        free.extend((first..end).rev());
+        true
+    }
+
+    fn host_slot(&self, i: u32) -> Option<&HostSlot> {
+        #[cfg(not(any(loom, shuttle)))]
+        {
+            let c = self.chunks.get((i / crate::job::JOB_CHUNK) as usize)?;
+            c.get()?.get((i % crate::job::JOB_CHUNK) as usize)
+        }
+        #[cfg(any(loom, shuttle))]
+        {
+            self.slots.get(i as usize)
+        }
     }
 }
 
@@ -536,21 +634,55 @@ mod job_held {
     }
 }
 
-impl crate::job::JobLocks for StdJobLocks {
-    fn slots(&self) -> usize {
-        self.0.len()
+impl crate::job::JobDir for HostJobDir {
+    fn slot(&self, i: u32) -> Option<&crate::job::JobSlot> {
+        self.host_slot(i).map(|h| &h.slot)
+    }
+
+    fn take(&self) -> Option<u32> {
+        let mut free = self.free_list();
+        if let Some(i) = free.pop() {
+            return Some(i);
+        }
+        if self.grow_locked(&mut free) {
+            return free.pop();
+        }
+        None
+    }
+
+    fn give(&self, i: u32) {
+        self.free_list().push(i);
+    }
+
+    fn published(&self) -> u32 {
+        #[cfg(not(any(loom, shuttle)))]
+        {
+            self.made
+                .load(Ordering::Acquire)
+                .saturating_mul(crate::job::JOB_CHUNK)
+                .min(self.cap)
+        }
+        #[cfg(any(loom, shuttle))]
+        {
+            self.cap
+        }
+    }
+
+    fn capacity(&self) -> u32 {
+        self.cap
     }
 
     #[allow(clippy::unwrap_used)] // INVARIANT: host tests only; a poisoned lock is a test that already failed
-    fn with(&self, job: usize, f: &mut dyn FnMut(&mut crate::job::JobBody)) {
-        let Some(m) = self.0.get(job) else { return };
+    fn locks(&self, i: u32, f: &mut dyn FnMut(&mut crate::job::JobBody)) {
+        let Some(h) = self.host_slot(i) else { return };
+        h.slot.note_take();
         crate::order::check_take(crate::order::After::Job);
         #[cfg(not(any(loom, shuttle)))]
         let _one = job_held::enter();
         #[cfg(not(any(loom, shuttle)))]
-        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = h.body.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(any(loom, shuttle))]
-        let mut g = m.lock().unwrap();
+        let mut g = h.body.lock().unwrap();
         let _h = crate::order::hold(crate::order::After::Job);
         f(&mut g);
     }

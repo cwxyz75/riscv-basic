@@ -333,7 +333,12 @@ fn fresh_state() {
     .objects;
     let cells = alloc::sync::Arc::new(ObjCells::with_capacity(crate::percpu::count(), objects));
     // (TTB3: the user threads' parts are in their records in the thread table)
-    let mut s = UserState::with_cells(cells, crate::aia::slots(), &thread::KERNEL_PARTS);
+    let mut s = UserState::with_cells(
+        cells,
+        crate::aia::slots(),
+        &thread::KERNEL_PARTS,
+        kmem::job_heads_shared(),
+    );
     // (OSP5 item 3: the process table sharded for the harts there are, `ksys::PROC_SHARDS_PER_HART` each, before any process is in it; one share of its
     // index kept for good, `proc_head`)
     s.boot_mut().procs = ksys::ProcTable::for_harts(crate::percpu::count());
@@ -433,7 +438,6 @@ fn fresh_state() {
     // (JBO1, OD336 (1)) the job heads the sweep reads the kernel-held job objects from (the ledger's own), and the root job's one object, made once
     // with a reference the kernel keeps for good, before any process counts in the root and after the `ff=` counters (so its koid and slot generation are theirs); every program the kernel starts gets a new handle to it
     // (`Roots::make`)
-    s.boot_mut().job_heads = kmem::job_heads_shared();
     // (LGS3, OD342: a destroyed object's charges go back to the kernel's ledger at once, from wherever its last reference went)
     s.reg_boot().bind_ledger(kmem::ledger());
     // (a destruction's credit inside the ledger's gate, as every charge and credit: the frame ledger's audit reads between none of its steps)

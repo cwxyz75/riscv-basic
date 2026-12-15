@@ -7,16 +7,15 @@
 //! addition or keep one from the old window (the window id has 28 bits, 310 days at 100 ms; a longer boot saturates it, which only
 //! stops the used figure from restarting).
 
-use crate::job::MAX_JOBS;
+use crate::job::JobDir;
 use crate::sched2::{Time, RT_WINDOW};
 use crate::sync::{AtomicU64, Ordering};
-use alloc::vec::Vec;
 
 const USED_BITS: u32 = 36; // up to 68 s of RT time in a window. A job's budget is at most one window (100 ms, `job::RT_WINDOW_NS`), however many harts it runs on (4096 at most, OD279: 410 s if every one ran RT the whole window), and `used` saturates, so a figure past 68 s still reads as over the budget
 const USED_MASK: u64 = (1 << USED_BITS) - 1;
 const WINDOW_MAX: u64 = (1 << (64 - USED_BITS)) - 1;
 
-struct JobSched {
+pub(crate) struct JobSched {
     /// Bumped when the slot is reused: a thread of the earlier job that is charged late carries the old generation and is dropped.
     generation: AtomicU64,
     /// The job's RT budget per window, mirrored from its limits (`set_budget`); a full window until told otherwise.
@@ -26,43 +25,67 @@ struct JobSched {
     rt: AtomicU64,
 }
 
-/// The accounting records of every job slot.
-pub struct JobSchedTable {
-    recs: Vec<JobSched>,
+impl JobSched {
+    /// A fresh record: generation 0, a full window's budget, no time.
+    pub(crate) fn new() -> JobSched {
+        JobSched {
+            generation: AtomicU64::new(0),
+            budget: AtomicU64::new(RT_WINDOW),
+            cpu: AtomicU64::new(0),
+            rt: AtomicU64::new(0),
+        }
+    }
 }
 
+/// The accounting records of every job slot (KLIM1: a view of the job directory's slots, `JobSlot::sched`).
+pub struct JobSchedTable {
+    dir: alloc::sync::Arc<dyn JobDir>,
+}
+
+#[cfg(feature = "std-cells")]
 impl Default for JobSchedTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
+/// A thread's tag of its job (`ThreadSched::job`): `generation << 32 | slot`.
+const fn tag_slot(tag: u64) -> u32 {
+    tag as u32
+}
+
+const fn tag_gen(tag: u64) -> u32 {
+    (tag >> 32) as u32
+}
+
 impl JobSchedTable {
+    /// A table over a host directory of its own (the tests that need no ledger).
+    #[cfg(feature = "std-cells")]
     pub fn new() -> JobSchedTable {
-        JobSchedTable {
-            recs: (0..MAX_JOBS)
-                .map(|_| JobSched {
-                    generation: AtomicU64::new(0),
-                    budget: AtomicU64::new(RT_WINDOW),
-                    cpu: AtomicU64::new(0),
-                    rt: AtomicU64::new(0),
-                })
-                .collect(),
-        }
+        JobSchedTable::on(alloc::sync::Arc::new(
+            crate::job::HostJobDir::with_capacity(crate::job::HostJobDir::DEFAULT_CAPACITY),
+        ))
+    }
+
+    /// The accounting records of the slots of `dir` (the ledger's, `Jobs::dir`).
+    pub fn on(dir: alloc::sync::Arc<dyn JobDir>) -> JobSchedTable {
+        JobSchedTable { dir }
     }
 
     fn rec(&self, job: u32) -> Option<&JobSched> {
-        self.recs.get(job as usize)
+        self.dir.slot(job).map(crate::job::JobSlot::sched)
     }
 
-    /// What a thread of the job in slot `job` keeps as its `ThreadSched.job`: the slot and the slot's generation now (8 bits of slot,
-    /// `MAX_JOBS` is 256). A charge whose tag is not the slot's current one belongs to a job that has gone and is dropped.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the generation is masked to 24 bits and the slot is below 256
-    pub fn tag(&self, job: u32) -> u32 {
-        let g = self.rec(job).map_or(0, |r| {
-            r.generation.load(Ordering::Relaxed) as u32 & 0xff_ffff
-        });
-        (g << 8) | (job & 0xff)
+    /// The slot's generation now, the 32 bits a tag keeps.
+    fn gen_of(r: &JobSched) -> u32 {
+        r.generation.load(Ordering::Relaxed) as u32
+    }
+
+    /// What a thread of the job in slot `job` keeps as its `ThreadSched.job`: the slot's generation now above the slot (KLIM1: 32 bits each; the slot was 8
+    /// bits when there were 256 jobs). A charge whose tag is not the slot's current one belongs to a job that has gone and is dropped.
+    pub fn tag(&self, job: u32) -> u64 {
+        let g = self.rec(job).map_or(0, Self::gen_of);
+        (u64::from(g) << 32) | u64::from(job)
     }
 
     /// A job slot is (re)used: start from nothing (and charges tagged before this are dropped).
@@ -78,11 +101,11 @@ impl JobSchedTable {
     /// (time run on a donated priority is not the job's, 4.5). The part of the interval before the window that `now` is in belongs
     /// to the window that is over and is not counted in `rt_used`.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: nanosecond counts far below u64::MAX within a boot; the window id is clamped
-    pub fn charge(&self, tag: u32, ran: Time, rt_base: bool, now: Time) {
-        let Some(r) = self.rec(tag & 0xff) else {
+    pub fn charge(&self, tag: u64, ran: Time, rt_base: bool, now: Time) {
+        let Some(r) = self.rec(tag_slot(tag)) else {
             return;
         };
-        if r.generation.load(Ordering::Relaxed) as u32 & 0xff_ffff != tag >> 8 {
+        if Self::gen_of(r) != tag_gen(tag) {
             return; // the job this thread belonged to is gone and the slot is someone else's
         }
         r.cpu.fetch_add(ran, Ordering::Relaxed);
@@ -123,32 +146,40 @@ impl JobSchedTable {
         let _ = jobs.with_sched_locked(id, |s, _| self.set_budget(id.index(), s.rt_budget));
     }
 
-    /// Mirror every live job's RT budget from its limits (after `job_set_sched`, which clamps the jobs below).
+    /// Mirror every live job's RT budget from its limits (after `job_set_sched`, which clamps the jobs below): the whole table in one step, for the tests.
     pub fn sync_budgets(&self, jobs: &crate::job::Jobs) {
         jobs.for_each_live(|id| self.sync_budget(jobs, id));
     }
 
+    /// One step of [`JobSchedTable::sync_budgets`] (KLIM1, KW1): `crate::job::JOB_WALK_BUDGET` slots from `*cursor`, which moves on. True while slots
+    /// remain: the caller passes its preemption point between steps.
+    pub fn sync_budgets_step(&self, jobs: &crate::job::Jobs, cursor: &mut u32) -> bool {
+        jobs.live_step(cursor, crate::job::JOB_WALK_BUDGET, |id| {
+            self.sync_budget(jobs, id);
+        })
+    }
+
     /// Has the job a thread of tag `tag` belongs to used its RT budget in the window `now` is in? (A tag of a gone job: no.)
-    pub fn exhausted(&self, tag: u32, now: Time) -> bool {
-        let Some(r) = self.rec(tag & 0xff) else {
+    pub fn exhausted(&self, tag: u64, now: Time) -> bool {
+        let Some(r) = self.rec(tag_slot(tag)) else {
             return false;
         };
-        if r.generation.load(Ordering::Relaxed) as u32 & 0xff_ffff != tag >> 8 {
+        if Self::gen_of(r) != tag_gen(tag) {
             return false;
         }
-        self.rt_used(tag & 0xff, now) >= r.budget.load(Ordering::Relaxed)
+        self.rt_used(tag_slot(tag), now) >= r.budget.load(Ordering::Relaxed)
     }
 
     /// The RT time left in the job's budget for the window `now` is in (`None` for a tag of a gone job).
-    pub fn rt_left(&self, tag: u32, now: Time) -> Option<u64> {
-        let r = self.rec(tag & 0xff)?;
-        if r.generation.load(Ordering::Relaxed) as u32 & 0xff_ffff != tag >> 8 {
+    pub fn rt_left(&self, tag: u64, now: Time) -> Option<u64> {
+        let r = self.rec(tag_slot(tag))?;
+        if Self::gen_of(r) != tag_gen(tag) {
             return None;
         }
         Some(
             r.budget
                 .load(Ordering::Relaxed)
-                .saturating_sub(self.rt_used(tag & 0xff, now)),
+                .saturating_sub(self.rt_used(tag_slot(tag), now)),
         )
     }
 

@@ -427,11 +427,13 @@ fn scheduling<X: Machine>(jobs: &Jobs, id: JobId, machine: &X, w: &mut Words<'_>
     w.push(machine.harts_online());
     w.push(machine.job_rt_used(id));
     let mut cpu = 0u64;
-    jobs.for_each_live(|j| {
+    // (KLIM1, KW1: the table's published slots, `JOB_WALK_BUDGET` of them a step, no lock: the ancestors are read from the jobs' hot words)
+    let mut at = 0u32;
+    while jobs.live_step(&mut at, kcore::job::JOB_WALK_BUDGET, |j| {
         if jobs.is_within(j, id) {
             cpu = cpu.saturating_add(machine.job_cpu_ns(j));
         }
-    });
+    }) {}
     w.push(cpu);
 }
 

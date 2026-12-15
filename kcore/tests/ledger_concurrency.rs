@@ -36,9 +36,8 @@ use shuttle::{sync::Arc, thread};
 
 const LIMIT: u64 = 3;
 
-fn small(jobs: usize) -> Config {
+fn small() -> Config {
     Config {
-        jobs,
         cells: 1,
         batch: [2; 4],
     }
@@ -67,7 +66,7 @@ fn charge_one(l: &Ledger, hart: usize) -> u64 {
 }
 
 fn chargers_and_a_drainer() {
-    let l = Arc::new(Ledger::new(3, small(1)));
+    let l = Arc::new(Ledger::with_capacity(3, small(), 1));
     l.set_limits(0, JobId::ROOT, &objects(LIMIT)).unwrap();
     let h0 = {
         let l = l.clone();
@@ -101,7 +100,7 @@ fn chargers_and_a_drainer() {
 }
 
 fn death_against_a_refusal() {
-    let l = Arc::new(Ledger::new(2, small(3)));
+    let l = Arc::new(Ledger::with_capacity(2, small(), 3));
     l.set_limits(0, JobId::ROOT, &objects(3)).unwrap();
     let (a, b) = (JobId::from_index(1), JobId::from_index(2));
     l.create(0, a, JobId::ROOT, &Limits::UNLIMITED).unwrap();
@@ -157,7 +156,7 @@ fn over_and_unstocked(l: &Ledger, j: JobId) {
 /// A credit being stocked (hart 0) against the first lowering of the job's limit below its usage (hart 1): the fill's look again or the lowering's
 /// drain catches it. Negative control `fault-ledger-no-recheck`.
 fn credit_against_lowering() {
-    let l = Arc::new(Ledger::new(2, small(2)));
+    let l = Arc::new(Ledger::with_capacity(2, small(), 2));
     let j = job_of_six(&l);
     let a = {
         let l = l.clone();
@@ -181,7 +180,7 @@ fn credit_against_lowering() {
 /// A credit that brings a marked job back within its limit (hart 0, which clears the mark) against a lowering below its usage again (hart 1): the
 /// mark is not lost. Negative control `fault-ledger-clear-unversioned`.
 fn clear_against_lowering() {
-    let l = Arc::new(Ledger::new(2, small(2)));
+    let l = Arc::new(Ledger::with_capacity(2, small(), 2));
     let j = job_of_six(&l);
     l.set_limits(0, j, &objects(5)).unwrap();
     let a = {
@@ -201,7 +200,7 @@ fn clear_against_lowering() {
 /// the charge lands, the job is above its limit and stays marked, so a later credit is not stocked and a charge is refused. Negative control
 /// `fault-ledger-charge-no-remark`.
 fn charge_against_lowering() {
-    let l = Arc::new(Ledger::new(2, small(2)));
+    let l = Arc::new(Ledger::with_capacity(2, small(), 2));
     let j = JobId::from_index(1);
     l.create(0, j, JobId::ROOT, &Limits::UNLIMITED).unwrap();
     l.charge(0, j, O, 2).unwrap();
@@ -225,7 +224,7 @@ fn charge_against_lowering() {
 
 /// A charge, a credit into the hart's cell (a merge) and a charge from it (hart 0) against a drain of the job (hart 1): nothing lost or doubled.
 fn credit_against_drain() {
-    let l = Arc::new(Ledger::new(2, small(1)));
+    let l = Arc::new(Ledger::with_capacity(2, small(), 1));
     let a = {
         let l = l.clone();
         thread::spawn(move || {
@@ -247,7 +246,7 @@ fn credit_against_drain() {
 
 /// A miss of job B on hart 0 that evicts job A's cell (one cell a hart) against A's death on hart 1: no credit reaches A's freed record.
 fn eviction_against_death() {
-    let l = Arc::new(Ledger::new(2, small(3)));
+    let l = Arc::new(Ledger::with_capacity(2, small(), 3));
     let (a, b) = (JobId::from_index(1), JobId::from_index(2));
     l.create(0, a, JobId::ROOT, &Limits::UNLIMITED).unwrap();
     l.create(0, b, JobId::ROOT, &Limits::UNLIMITED).unwrap();

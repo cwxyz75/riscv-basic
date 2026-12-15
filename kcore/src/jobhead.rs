@@ -1,5 +1,5 @@
-//! The job heads (JBO1, OD336 (3)): one head per job slot of the ledger (`MAX_JOBS`, by `JobId::index`), made with the ledger and kept outside it and
-//! outside any lock. A head holds what a holder of a job reads with no lock: the job's one object, its parent, and `direct`, the count that keeps the
+//! The job heads (JBO1, OD336 (3)): one head per job slot of the ledger (`JobSlot::head`, by `JobId::index`: KLIM1, the heads live in the job directory's
+//! slots beside the ledger's records), made with them and kept outside the ledger and outside any lock. A head holds what a holder of a job reads with no lock: the job's one object, its parent, and `direct`, the count that keeps the
 //! object alive while the job has processes or live child job objects (Zircon's rule: the object is the job).
 //!
 //! | Field | Written | Read |
@@ -25,13 +25,12 @@
 //! install is being undone (a spawn no longer counts it; no second one starts yet). [`JobHeads::with_channel`] counts the jobs with bit 0 set (the fault path's "no job has a
 //! channel" test): it is raised before a bit is set and lowered after one is cleared, so it is never below the number of bits set.
 
-use crate::job::{JobId, MAX_JOBS};
+use crate::job::{JobDir, JobId};
 use crate::object::ObjId;
 use crate::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use alloc::vec::Vec;
 
 /// One job's head (see the module comment).
-pub struct JobHead {
+pub(crate) struct JobHead {
     /// The object's slot index plus one (0: the job has no object).
     obj_index: AtomicU32,
     /// The object's generation (meaningful only while `obj_index` is not 0: generation 0 is a valid generation).
@@ -59,7 +58,7 @@ const EXC_UNDOING: u64 = 2;
 const EXC_SERIAL: u32 = 2;
 
 impl JobHead {
-    fn new() -> JobHead {
+    pub(crate) fn new() -> JobHead {
         JobHead {
             obj_index: AtomicU32::new(0),
             obj_gen: AtomicU64::new(0),
@@ -85,9 +84,9 @@ pub enum Held {
     Gone,
 }
 
-/// The table of heads, one per ledger slot.
+/// The table of heads, one per ledger slot (a view of the job directory's slots, KLIM1).
 pub struct JobHeads {
-    heads: Vec<JobHead>,
+    dir: alloc::sync::Arc<dyn JobDir>,
     /// JBO2: how many jobs have `exc_state` bit 0 set (never fewer: see the module comment).
     with_channel: AtomicUsize,
     /// OLF4: how many jobs have an install under way that spawns count (never fewer).
@@ -96,27 +95,43 @@ pub struct JobHeads {
     kills: AtomicU64,
 }
 
+#[cfg(feature = "std-cells")]
 impl Default for JobHeads {
     fn default() -> Self {
         JobHeads::new()
     }
 }
 
+/// What a step of [`JobHeads::next_with_channel`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelStep {
+    /// The first job with a channel at or after the cursor.
+    Found(JobId),
+    /// The budget ran out first: go on from this slot.
+    More(u32),
+    /// No job at or after the cursor has one.
+    End,
+}
+
 impl JobHeads {
-    /// `MAX_JOBS` empty heads (allocates them all now: no write to a head ever allocates).
+    /// Heads of their own over a host directory of the default capacity (the tests that need no ledger).
+    #[cfg(feature = "std-cells")]
     pub fn new() -> JobHeads {
-        JobHeads::with_slots(MAX_JOBS)
+        JobHeads::with_slots(crate::job::HostJobDir::DEFAULT_CAPACITY)
     }
 
-    /// `slots` empty heads, at most `MAX_JOBS` (a ledger of fewer slots: the model checkers' small worlds).
-    pub fn with_slots(slots: usize) -> JobHeads {
-        let n = slots.min(MAX_JOBS);
-        let mut heads = Vec::with_capacity(n);
-        for _ in 0..n {
-            heads.push(JobHead::new());
-        }
+    /// Heads of their own over a host directory of at most `slots` jobs (the model checkers' small worlds).
+    #[cfg(feature = "std-cells")]
+    pub fn with_slots(slots: u32) -> JobHeads {
+        JobHeads::on(alloc::sync::Arc::new(
+            crate::job::HostJobDir::with_capacity(slots),
+        ))
+    }
+
+    /// The heads of the slots of `dir` (the ledger's own, and the kernel's).
+    pub fn on(dir: alloc::sync::Arc<dyn JobDir>) -> JobHeads {
         JobHeads {
-            heads,
+            dir,
             with_channel: AtomicUsize::new(0),
             installing: AtomicUsize::new(0),
             kills: AtomicU64::new(0),
@@ -124,7 +139,7 @@ impl JobHeads {
     }
 
     fn head(&self, id: JobId) -> Option<&JobHead> {
-        self.heads.get(id.index() as usize)
+        self.dir.slot(id.index()).map(crate::job::JobSlot::head)
     }
 
     /// The job's object (`None`: it has none). Lock-free only under the reader rule (the module comment); a scan that keeps nothing alive reads it
@@ -383,9 +398,11 @@ impl JobHeads {
 
     /// JBO2: the jobs whose head says they have an exception channel, lowest slot first, read with no lock (a scan's list of candidates: each is
     /// then looked at through its object, under the job's own lock and the object's `OBJ`, one after the other). None at all when no job has one.
+    /// **The whole table in one step** (to the high-water mark): for the audits and the tests; a caller in a call or the fault path uses
+    /// [`JobHeads::next_with_channel`].
     pub fn with_channels(&self) -> impl Iterator<Item = JobId> + '_ {
         let n = if self.any_channel() {
-            self.heads.len() as u32
+            self.dir.published()
         } else {
             0
         };
@@ -394,15 +411,25 @@ impl JobHeads {
             .filter(move |&id| self.has_channel(id))
     }
 
-    /// JBO2: the first job at or after slot `from` whose head says it has an exception channel (the reap's fallback scan, a cursor: each step looks only
-    /// at the slots after the last, so a whole scan is one pass over the heads). None when no job has one.
-    pub fn next_with_channel(&self, from: u32) -> Option<JobId> {
+    /// JBO2: the first job at or after slot `from` whose head says it has an exception channel, looking at no more than `budget` slots (KLIM1, KW1; the
+    /// reap's fallback scan, a cursor: each step looks only at the slots after the last, so a whole scan is one pass over the heads). `End` when no job has
+    /// one or none is left; `More(next)` when the budget ran out first.
+    pub fn next_with_channel(&self, from: u32, budget: usize) -> ChannelStep {
         if !self.any_channel() {
-            return None;
+            return ChannelStep::End;
         }
-        (from..self.heads.len() as u32)
+        let end = self.dir.published();
+        let stop = u32::try_from(budget)
+            .map_or(end, |b| from.saturating_add(b))
+            .min(end);
+        match (from..stop)
             .map(JobId::from_index)
             .find(|&id| self.has_channel(id))
+        {
+            Some(id) => ChannelStep::Found(id),
+            None if stop >= end => ChannelStep::End,
+            None => ChannelStep::More(stop),
+        }
     }
 
     /// The jobs whose object holds its structure reference (`direct > 0` and an object), lowest slot first: roots of a whole-graph sweep, which a
@@ -410,9 +437,10 @@ impl JobHeads {
     /// the read was made live by a creation through a handle, which the sweep's table walk or its insert barrier shaded. **The one exception to the
     /// reader rule:** it holds nothing, so a name may be stale or, if the head is cleared and set again between the two words' loads, mixed; its result
     /// may only be shaded (an extra mark, or an id the registry finds dead and skips), never retained, locked or acted on. A scan that acts on what it
-    /// finds reads under the job's own lock.
+    /// finds reads under the job's own lock. **The whole table in one step**: for the audits and the tests; the sweep's roots use
+    /// [`JobHeads::held_objects_step`].
     pub fn held_objects(&self) -> impl Iterator<Item = ObjId> + '_ {
-        (0..self.heads.len() as u32).filter_map(move |i| {
+        (0..self.dir.published()).filter_map(move |i| {
             let id = JobId::from_index(i);
             if self.direct(id) > 0 {
                 self.obj(id)
@@ -420,6 +448,28 @@ impl JobHeads {
                 None
             }
         })
+    }
+
+    /// One step of the walk [`JobHeads::held_objects`] makes (KLIM1: the sweep's roots, `budget` heads a slice): the objects of the heads from `*cursor` on, no
+    /// more than `budget` heads looked at, are given to `f` (under `held_objects`' reading rule), and the cursor moves past them. True while heads remain.
+    pub fn held_objects_step(
+        &self,
+        cursor: &mut u32,
+        budget: usize,
+        mut f: impl FnMut(ObjId),
+    ) -> bool {
+        let mut n = 0usize;
+        while n < budget && *cursor < self.dir.published() {
+            let id = JobId::from_index(*cursor);
+            *cursor = cursor.saturating_add(1);
+            n = n.saturating_add(1);
+            if self.direct(id) > 0 {
+                if let Some(o) = self.obj(id) {
+                    f(o);
+                }
+            }
+        }
+        *cursor < self.dir.published()
     }
 
     /// One more process or child job object in `id` (the 0 -> 1 step of the module comment), at the creation's admission, in the section that resolved

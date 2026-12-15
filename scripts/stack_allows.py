@@ -80,6 +80,7 @@ BOOT = {
     # a process record put in the table by the boot loader (`kernel::user::loader::spawn_first`) and by the host tests
     ("ksys/src/proc.rs", "put_process"),
     # kcore: the device tree, the ELF images and the IOMMU tables are read by boot code only; the audits are the tests' invariant checks
+    ("kcore/src/stdcells.rs", "new"),  # KLIM1: the host's job slot, built by a test (feature `std-cells`)
     ("kcore/src/aiatree.rs", "discover_with"),
     ("kcore/src/iommutree.rs", "pci_memory_windows"),
     ("kcore/src/iommutree.rs", "discover"),

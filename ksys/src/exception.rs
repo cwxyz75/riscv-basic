@@ -14,6 +14,7 @@ use kcore::ipc::{self, ExcLevel, ExceptionObj, Kobjs, Quota};
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
 use kcore::job::{JobId, Payer, Resource};
+use kcore::jobhead::ChannelStep;
 use kcore::object::ObjId;
 use kcore::sched::Tid;
 
@@ -2001,13 +2002,21 @@ pub fn reap_closed_job_channels(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt) {
         return;
     }
     // (one job at a time, so that no list is made: this runs where nothing may be refused)
-    let mut after: Option<kcore::job::JobId> = None;
+    // (KLIM1, KW1: the heads are looked at `JOB_WALK_BUDGET` at a time; a step that found none goes on from where its budget ended)
+    let mut from = 0u32;
     loop {
-        let from = after.map_or(0, |a| a.index().saturating_add(1));
-        let Some(j) = jobs.heads().next_with_channel(from) else {
-            return;
+        let j = match jobs
+            .heads()
+            .next_with_channel(from, kcore::job::JOB_WALK_BUDGET)
+        {
+            ChannelStep::Found(j) => j,
+            ChannelStep::More(next) => {
+                from = next;
+                continue;
+            }
+            ChannelStep::End => return,
         };
-        after = Some(j);
+        from = j.index().saturating_add(1);
         let Some((obj, h)) = closed_channel_of(us, jobs, j) else {
             continue;
         };

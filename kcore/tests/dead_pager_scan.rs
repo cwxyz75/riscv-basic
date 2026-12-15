@@ -118,7 +118,7 @@ fn run(w: &World) {
     loop {
         let mut batch = [ObjId::NONE; 16];
         let n = w.jobs.pager_next(&mut cursor, &mut batch);
-        if n == 0 {
+        if n == 0 && cursor.ended() {
             return;
         }
         for &o in batch.iter().take(n) {
