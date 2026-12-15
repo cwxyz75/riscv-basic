@@ -660,14 +660,25 @@ fn vmo_write_bytes<M: PhysMem>(
     let f = mem.fam(id);
     f.vmos
         .write(f.mm, f.jobs, id, offset, data)
-        .map_err(|e| match e {
-            kcore::aspace::VmoError::NeedPager => Status::Retry,
-            kcore::aspace::VmoError::Quota => Status::Quota,
-            kcore::aspace::VmoError::NotCommitted => Status::BadState,
-            // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
-            kcore::aspace::VmoError::ReadOnly => Status::AccessDenied,
-            _ => Status::NoMemory,
-        })
+        .map_err(write_status)
+}
+
+/// The status a `vmo_write` answers for the store's refusal. The handle's lookup and the write take the memory locks separately, so the VMO can go (its last
+/// handle closed on another hart), be shrunk or start a chunked decommit in between: SYSCALLS "Where the call takes effect" answers BAD_HANDLE for a VMO that
+/// went meanwhile (it was NO_MEMORY, a status no write of a VMO that goes can have), INVALID_ARGS for a range a shrink has taken, RETRY for a decommit under way.
+pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
+    use kcore::aspace::VmoError as E;
+    match e {
+        E::Gone => Status::BadHandle,
+        E::OutOfRange => Status::InvalidArgs,
+        E::Device => Status::NotSupported,
+        E::Busy | E::NeedPager => Status::Retry,
+        E::Quota => Status::Quota,
+        E::NotCommitted => Status::BadState,
+        // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
+        E::ReadOnly => Status::AccessDenied,
+        _ => Status::NoMemory,
+    }
 }
 
 /// `vmo_read`'s copy: the destination checked, the bytes read into a buffer (allocated first), then copied out.
@@ -687,8 +698,26 @@ fn vmo_read_out<M: PhysMem>(
             .read(f.mm, id, offset, &mut data)
             .map_err(|e| match e {
                 kcore::aspace::VmoError::NeedPager => Status::Retry,
+                // (the VMO went between the handle's lookup and the read: BAD_HANDLE, as for a write)
+                kcore::aspace::VmoError::Gone => Status::BadHandle,
                 _ => Status::InvalidArgs,
             })?;
     }
     kcore::usercopy::copy_to_user_verified_in(aspace, mem, buf, &data)
+}
+
+#[cfg(test)]
+mod write_status_tests {
+    use super::*;
+    use kcore::aspace::VmoError as E;
+
+    /// A write whose VMO went between the handle's lookup and the write answers BAD_HANDLE, not NO_MEMORY (the suite's
+    /// `vmo_write_after_close_is_linearised_at_lookup`, intermittent at four harts).
+    #[test]
+    fn a_vmo_that_went_meanwhile_is_bad_handle() {
+        assert_eq!(write_status(E::Gone), Status::BadHandle);
+        assert_eq!(write_status(E::OutOfRange), Status::InvalidArgs);
+        assert_eq!(write_status(E::Busy), Status::Retry);
+        assert_eq!(write_status(E::NoMemory), Status::NoMemory);
+    }
 }
