@@ -319,7 +319,7 @@ static void tcp(void) {
     setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     CHECK(bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0, "a listener");
     CHECK(ADD(ep, l, EPOLLIN, 1) == 0 && none(ep), "no connection yet");
-    int c = socket(AF_INET, SOCK_STREAM, SOCK_NONBLOCK);
+    int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     CHECK(c >= 0, "a socket that does not block");
     /* (added before it is connected: the set must follow it to what it becomes) */
     int cep = epoll_create1(0);

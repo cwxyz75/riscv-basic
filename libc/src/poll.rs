@@ -1041,7 +1041,7 @@ pub unsafe extern "C" fn epoll_wait(
         Some(_) => return fail(EINVAL),
         None => return fail(EBADF),
     };
-    // (held by the descriptor table and, for a `longjmp` out of a handler, by nothing of this frame's that matters)
+    // (held for the call, as Linux holds the file: a `longjmp` out of a handler leaks this reference, and the set with it)
     let found = set.wait(deadline_of(timeout_ms), maxevents as usize, |_| Ok(()));
     match found {
         Ok(found) => {

@@ -23,6 +23,9 @@ signal channel, takes none. This does not meet CONCURRENCY rule 7. Choose:
 - `stream_write` naps and retries on `NoMemory` (rules 2 and 4).
 - `poll` treats pipes as always ready, so `poll` and `select` only really wait on sockets (POSIX).
 
+EPL1 (OD387) settled the second point (no cap) and the fourth (pipes, `socketpair`s and the standard streams are waited for) for `poll`
+and `select`. The first and third stand.
+
 **3. A process cannot have more than about 63 live `fork` children.** The 64th `fork` fails with `EAGAIN` at the 64-link copy-on-write limit
 (INVARIANTS COW3). Read from the code, not confirmed by a boot. Is that limit acceptable for `fork`, or should it be lifted?
 
