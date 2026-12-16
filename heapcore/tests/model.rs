@@ -239,6 +239,10 @@ fn check_fits(sim: &Sim) {
     assert!(central.summaries_hold(), "a summary out of step");
     let mut filed: Vec<Vec<usize>> = Vec::new();
     for class in 0..RUN_CLASSES {
+        assert!(
+            central.listed_exactly(class),
+            "class {class}: the non-empty bit"
+        );
         let mut v = Vec::new();
         central.each_filed(sim, class, |c| v.push(c));
         filed.push(v);
@@ -259,7 +263,7 @@ fn check_fits(sim: &Sim) {
             );
         }
         let longest = longest_run(sim.peek(at) as u64);
-        let class = (longest != 0).then(|| (31 - longest.leading_zeros()) as usize);
+        let class = (longest != 0).then(|| (longest as usize).min(RUN_CLASSES - 1));
         for (c, v) in filed.iter().enumerate() {
             assert_eq!(
                 v.contains(&at),
@@ -894,6 +898,84 @@ fn a_mapping_that_ends_beside_the_heaps_chunks_gives_up_only_free_slots() {
     assert!(in_window(back.at));
     check_fits(&sim);
     held.push(back);
+    for b in held {
+        give(&sim, None, b);
+    }
+    all_returned(&sim);
+}
+
+/// Whether some chunk's own mask has a free run of `n` pages (the oracle: read from the chunks the model holds).
+fn some_chunk_fits(sim: &Sim, n: usize) -> bool {
+    let chunks = sim.chunks.lock().unwrap().clone();
+    chunks.iter().any(|&at| {
+        let mut run = sim.peek(at) as u64;
+        for _ in 1..n {
+            run &= run >> 1;
+        }
+        run != 0
+    })
+}
+
+#[test]
+fn no_request_is_refused_while_a_chunk_has_a_run_that_fits() {
+    // (T376) the job is full (no chunk can be mapped); blocks are freed so that the chunks' longest runs are of every length; then a
+    // request of every size from 3 to 32 pages (the medium sizes) is served whenever some chunk has a run of that many pages, however
+    // the run's length falls among the heap's classes
+    let sim = Sim::new();
+    let chunks = 40;
+    sim.limit.store(chunks * CHUNK, Ordering::Relaxed);
+    let mut rng = Rng(0x5eed);
+    let mut held = Vec::new();
+    loop {
+        let pages = 3 + rng.below(30);
+        match take(&sim, None, pages * PAGE, 8, held.len() + 1) {
+            Some(b) => held.push(b),
+            None => break,
+        }
+        if held.len() > 10_000 {
+            break;
+        }
+    }
+    // (free blocks at random until the chunks hold runs of many lengths)
+    for _ in 0..held.len() * 2 / 3 {
+        let k = rng.below(held.len());
+        let b = held.swap_remove(k);
+        give(&sim, None, b);
+    }
+    // (what is mapped now is all the job has: a chunk that goes back leaves room for one to come again, and no more)
+    let limit = sim.mapped_bytes();
+    sim.limit.store(limit, Ordering::Relaxed);
+    let mut served = std::collections::BTreeMap::new();
+    for round in 0..40 {
+        for pages in 3..=32 {
+            let fits = some_chunk_fits(&sim, pages) || sim.mapped_bytes() + CHUNK <= limit;
+            let got = take(&sim, None, pages * PAGE, 8, 1_000_000 + round);
+            assert_eq!(
+                got.is_some(),
+                fits,
+                "{pages} pages: a run that fits exists: {fits}"
+            );
+            if let Some(b) = got {
+                *served.entry(pages).or_insert(0usize) += 1;
+                // (kept for a few requests, so that the runs change shape)
+                if rng.below(2) == 0 {
+                    held.push(b);
+                } else {
+                    give(&sim, None, b);
+                }
+            }
+        }
+        // (and some of what is held goes back, so that the shapes keep changing)
+        for _ in 0..held.len() / 8 {
+            let k = rng.below(held.len());
+            let b = held.swap_remove(k);
+            give(&sim, None, b);
+        }
+    }
+    assert!(
+        (3..=32).all(|p| served.contains_key(&p)),
+        "every size was served at least once: {served:?}"
+    );
     for b in held {
         give(&sim, None, b);
     }
