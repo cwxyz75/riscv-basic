@@ -196,17 +196,17 @@ static int edges(void) {
 }
 
 #ifndef STANDALONE
-/* T376: a mapping of the program's own inside the heap's chunk range (a MAP_FIXED of 1 GiB a few chunks past the first block) is
+/* T376: a mapping of the program's own inside the heap's chunk range (a MAP_FIXED of 64 MiB, 256 slots, a few chunks past the first block) is
  * no reason for `malloc` to fail: 100,000 small blocks are all served, some from beyond the mapping, and are all distinct. The number
  * is the first check that failed, 0 if none. It runs first, while the heap holds a chunk or two, so that the mapping (a MAP_FIXED
  * replaces what is there) lands on nothing of the heap's. */
 static int foreign(void) {
     enum { COUNT = 100000, CHUNKS_AHEAD = 4 << 20 };
-    const size_t len = (size_t)1 << 30;
+    const size_t len = (size_t)64 << 20; /* (not 1 GiB: a program's job holds 136 MiB, and a mapping is charged whole) */
     unsigned char *first = CALL(malloc(100));
     if (!first) return 1;
     uintptr_t at = ((uintptr_t)first & ~(uintptr_t)4095) + CHUNKS_AHEAD;
-    void *m = mmap((void *)at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void *m = mmap((void *)at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (m != (void *)at) return 2;
     unsigned char **blocks = calloc(COUNT, sizeof(void *));
     if (!blocks) return 3;
