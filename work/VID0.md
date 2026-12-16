@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: vmo-ids
 blocked_by: []
-refs: [OD415, OD416, OD399, T360, T361, KERNEL-V1-SPEC, INVARIANTS, CNT1, F3, COW3, KW1, OD130, OD407, KLIM3, MLK3, FZ1]
+refs: [OD415, OD416, OD399, T360, T361, T363, KERNEL-V1-SPEC, INVARIANTS, CNT1, F3, COW3, KW1, OD130, OD407, KLIM3, MLK3, FZ1]
 ---
 
 **Purpose.** Two limits on VMOs that FZ1 must not freeze in:
@@ -29,6 +29,9 @@ refs: [OD415, OD416, OD399, T360, T361, KERNEL-V1-SPEC, INVARIANTS, CNT1, F3, CO
     one hold;
   - a SNAPSHOT of a source with at most 16 pages of its own copies them, so a forking parent's chain stays short.
 
+- **T363, the 1 ms cap on timer slack** (VID6): Linux has no cap, and a thread today cannot set its own slack at all. It rides on this
+  epic as a small kernel tidy item; it has nothing to do with VMOs.
+
 Read OD415, OD416 and the two amendments first. The design is there; the children say how to build it.
 
 ## The children, in order
@@ -40,9 +43,10 @@ Read OD415, OD416 and the two amendments first. The design is there; the childre
 | 3 | VID3 | The mapwalk's subtree is a pre-order cursor over ordered child sets (`FSet`), with no slot scan and no climb per node. The copy log is indexed by thread, with a node-to-threads index for the merge's retarget. | 600-900 | Fable, own PR | VID1 |
 | 4 | VID4 | One budgeted climb primitive for every walk up a chain; the family's shape counter with a debug oracle; restart twice, then one hold; `pager_above` replaces a climb. `MAX_FAMILY_DEPTH`, `TooDeep`, `height` and `depth` go. | 900-1400 | Fable, own PR, **lock census** | VID3 |
 | 5 | VID5 | A SNAPSHOT of a source with at most 16 own pages copies them in the unfence section and hangs the child beside the source: no new hidden node. | 400-650 | Fable, own PR | VID4 |
+| 6 | VID6 | Timer slack has no maximum (T363), and a thread can set its own: `thread_set_sched`'s SLACK flag, the THREAD topic's `timer_slack`, `prctl(PR_SET_TIMERSLACK)`, inherited at creation. | 150-300 | default | none |
 
 VID2 must not land before VID1. Until every holder checks the uid, a wrapped place could be mistaken for the VMO that had it before.
-VID3 waits for VID1 because its cursor holds a `VmoRef` and both rewrite much of `kcore/src/aspace.rs`. VID3 and VID2 are independent:
+VID3 waits for VID1 because its cursor holds a `VmoRef` and both rewrite much of `kcore/src/aspace.rs`. VID6 is independent of all the others and may go at any point. VID3 and VID2 are independent:
 a manager may run them in either order, but not in parallel worktrees on `aspace.rs`. Each child keeps its own feature PR, because all
 get a Fable review. Feature PRs only build (OD405). The engineer runs each ticket's new host tests once, targeted. The suite and the
 boots run at the epic gate.
@@ -81,7 +85,7 @@ Every child merged, and the epic gate green on the pull request into `main`:
 
 In the closing commit the manager:
 
-- closes VID1 to VID5, this item, **T360** and **T361** (`work.py done`);
+- closes VID1 to VID6, this item, **T360**, **T361** and **T363** (`work.py done`);
 - takes T360 and T361 out of FZ1's `blocked_by`;
 - confirms that INVARIANTS CNT1, F3, COW3 and KW1, and SYSCALLS' futex SHARED, `vmo_create_child` and `process_clone_region` text, read
   as the children left them.
