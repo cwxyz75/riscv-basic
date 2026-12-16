@@ -179,8 +179,8 @@ impl Launcher {
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         let (m, h) = (msg.to_vec(), hs.to_vec());
         let jobs = self.jobs;
-        let task = Task::start(move |_| {
-            let (status, proc) = spawn_job(jobs, &m, &h);
+        let task = Task::start(move |tok| {
+            let (status, proc) = spawn_job(jobs, &m, &h, tok);
             Done { txid, status, proc }
         });
         let Ok(task) = task else {
@@ -227,7 +227,7 @@ impl Launcher {
 
 /// Build one program (T377: in a thread of its own, so what waits for a client's pager waits there): the status to answer and the process handle. The handles are
 /// ours to close or forward; a malformed request is BAD_REQUEST (the runtime already ended a connection whose message did not even fit the buffers).
-fn spawn_job(jobs: u64, msg: &[u8], hs: &[u64]) -> (i32, Option<u64>) {
+fn spawn_job(jobs: u64, msg: &[u8], hs: &[u64], tok: &rt::offload::Token) -> (i32, Option<u64>) {
     let req = match launch::decode_spawn(msg) {
         Ok(q) => q,
         Err(e) => {
@@ -304,7 +304,7 @@ fn spawn_job(jobs: u64, msg: &[u8], hs: &[u64]) -> (i32, Option<u64>) {
     // program's job, so the program pays for what it was given, and the sender's is closed at once; the copy is in pieces of one message's size, and any
     // wait for a page of the sender's VMO (a pager the sender controls, or its own page that went to swap) is this request's thread's, T377)
     if let Some(n) = startup.strings_handle.map(|n| n as usize) {
-        match rehome_strings(fwd[n], startup.strings_len, job) {
+        match rehome_strings(fwd[n], startup.strings_len, job, tok) {
             Ok(h) => {
                 sys::handle_close(fwd[n]);
                 fwd[n] = h;
@@ -339,7 +339,7 @@ fn spawn_job(jobs: u64, msg: &[u8], hs: &[u64]) -> (i32, Option<u64>) {
 }
 
 /// A copy of the `len` bytes of VMO `src` in a VMO charged to `job` (READ, TRANSFER and INSPECT), or the status to answer: BAD_REQUEST for a length over `BLOCK_MAX`, the kernel's for a job that cannot hold it.
-fn rehome_strings(src: u64, len: usize, job: u64) -> Result<u64, i32> {
+fn rehome_strings(src: u64, len: usize, job: u64, tok: &rt::offload::Token) -> Result<u64, i32> {
     if len > proto::startup::BLOCK_MAX {
         return Err(status::BAD_REQUEST);
     }
@@ -356,7 +356,7 @@ fn rehome_strings(src: u64, len: usize, job: u64) -> Result<u64, i32> {
     let mut at = 0usize;
     while at < len {
         let n = (len - at).min(buf.len());
-        let st = match sys::vmo_read_all(src, at as u64, &mut buf[..n]) {
+        let st = match tok.read_all(src, at as u64, &mut buf[..n]) {
             0 => sys::vmo_write_all(dst, at as u64, &buf[..n]),
             e => e,
         };

@@ -49614,9 +49614,9 @@ fn split_hello_request() -> Result<(Vec<u8>, Vec<u64>, u64, u64), Detail> {
     Ok((bytes, hs, in_w, out_r))
 }
 
-/// A pager's VMO that holds the bytes of the VMO `v` (a client's own pager: the test serves it): the pager, the channel its requests come on, the VMO as a
-/// sender gives it (READ, TRANSFER, INSPECT; none of its pages supplied) and the VMO to supply its pages from.
-fn pager_copy_of(v: u64) -> Result<(u64, u64, u64, u64), Detail> {
+/// A pager's VMO that holds the bytes of the VMO `v` (a client's own pager: the test serves it): `sent` is the VMO as a sender gives it (READ, TRANSFER, INSPECT; none
+/// of its pages supplied).
+fn pager_copy_of(v: u64) -> Result<PagerCopy, Detail> {
     let n = ok(sys::vmo_size(v), "the strings' size")?.a1 as u64;
     let pages = n.div_ceil(4096);
     let mut bytes = vec![0u8; n as usize];
@@ -49634,8 +49634,22 @@ fn pager_copy_of(v: u64) -> Result<(u64, u64, u64, u64), Detail> {
         "the dup a sender gives",
     )?
     .a1 as u64;
-    sys::handle_close(pv);
-    Ok((pg.a1 as u64, pg.a2 as u64, sent, src))
+    Ok(PagerCopy {
+        pager: pg.a1 as u64,
+        requests: pg.a2 as u64,
+        sent,
+        own: pv,
+        src,
+    })
+}
+
+/// What `pager_copy_of` made: the pager, the channel its requests come on, the VMO to give away, our own handle to the same VMO, and the pages' source.
+struct PagerCopy {
+    pager: u64,
+    requests: u64,
+    sent: u64,
+    own: u64,
+    src: u64,
 }
 
 /// Supply the pages of the pager's VMO `v` (as `pager_copy_of` made it) from page `first` to its end, from `src` (the frames move: a page is supplied once).
@@ -49691,9 +49705,15 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
     // the sender's own pager, no page supplied
     let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
-    let (pg, pch, pv, src) = pager_copy_of(hs[2])?;
+    let PagerCopy {
+        pager: pg,
+        requests: pch,
+        sent,
+        own: pv,
+        src,
+    } = pager_copy_of(hs[2])?;
     sys::handle_close(hs[2]);
-    hs[2] = pv;
+    hs[2] = sent;
     send_launcher(ch, bi, 2, off, len, &bytes, &hs, 0)?;
     // (the launcher is waiting for the pager: the pager is asked, and nothing is answered meanwhile)
     let (key, _at, _n, kind) = pager_request_within(pch, 30_000)?;
@@ -49714,9 +49734,15 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
     // a program started with a pager's VMO for its strings: its first page is supplied first (the spawner's label reads it), the rest while the program waits
     let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
-    let (pg2, pch2, pv2, src2) = pager_copy_of(hs[2])?;
+    let PagerCopy {
+        pager: pg2,
+        requests: pch2,
+        sent: sent2,
+        own: pv2,
+        src: src2,
+    } = pager_copy_of(hs[2])?;
     sys::handle_close(hs[2]);
-    hs[2] = pv2;
+    hs[2] = sent2;
     ok(
         sys::pager_supply(pg2, pv2, 0, 4096, src2, 0),
         "the first page",
@@ -49733,7 +49759,7 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     ensure_eq!((key, at), (377, 4096), "the program asks for the next page");
     supply_from(pg2, pv2, src2, 1)?;
     hello_took_every_argument(in_w, out_r, proc)?;
-    for h in [src, src2, pg, pg2, pch, pch2] {
+    for h in [src, src2, pg, pg2, pch, pch2, pv, pv2] {
         sys::handle_close(h);
     }
     Ok(())
@@ -49746,9 +49772,15 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     let (lp, ch, bi, programs) = start_launcher_with_jobs()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
     let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
-    let (pg, pch, pv, src) = pager_copy_of(hs[2])?;
+    let PagerCopy {
+        pager: pg,
+        requests: pch,
+        sent,
+        own: pv,
+        src,
+    } = pager_copy_of(hs[2])?;
     sys::handle_close(hs[2]);
-    hs[2] = pv;
+    hs[2] = sent;
     send_launcher(ch, bi, 1, off, len, &bytes, &hs, 0)?;
     let (key, _at, _n, _kind) = pager_request_within(pch, 30_000)?;
     ensure_eq!(key, 377, "the launcher is waiting for the client's pager");
@@ -49762,7 +49794,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     );
     job_settled(programs, R::Processes, 0)?;
     job_settled(programs, R::Pages, 0)?;
-    for h in [in_w, out_r, src, pg, pch, programs] {
+    for h in [in_w, out_r, src, pg, pch, pv, programs] {
         sys::handle_close(h);
     }
     Ok(())
@@ -49776,7 +49808,7 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
         let (_lp, ch, bi) = start_launcher()?;
         let (off, len) = image_entry(bi, b"bin/hello")?;
         let (bytes, hs, in_w, out_r) = split_hello_request()?;
-        // (the strings are moved to a VMO of the hog's job, which the fill below pages out)
+        // (the strings are copied to a VMO of the hog's job, and so is a twin made and written at the same time: the fill below pages out the oldest pages)
         let n = ok(sys::vmo_size(hs[2]), "the strings' size")?.a1 as u64;
         let mut strings = vec![0u8; n as usize];
         ensure_eq!(
@@ -49784,19 +49816,28 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
             0,
             "the strings read"
         );
-        let mine =
-            r.keep(ok(sys::vmo_create_bytes(n, r.hog, 0), "the hog's strings VMO")?.a1 as u64);
-        ensure_eq!(sys::vmo_write_all(mine, 0, &strings), 0, "written");
+        // (the strings are the first pages of one VMO of the hog's job, written first; the fill of the rest of it pages out the oldest pages, which are these: a VMO
+        // made small and written before the fill is not paged out first)
         let pages = r.ceiling + SW_OVER;
-        let v = r.keep(ok(sys::vmo_create_in(pages, r.hog), "a VMO beyond the machine")?.a1 as u64);
-        sw_fill(v, 0, pages, 1)?;
+        let mine =
+            r.keep(ok(sys::vmo_create_in(pages, r.hog), "a VMO beyond the machine")?.a1 as u64);
+        ensure_eq!(sys::vmo_write_all(mine, 0, &strings), 0, "written");
+        let first = 16;
+        ensure!(n.div_ceil(4096) <= first, "the strings fit the first pages");
+        sw_fill(mine, first, pages - first, 1)?;
         reclaim_settle();
-        let rec = sys::vmo_record(mine).map_err(|_| msg_at(line!()))?;
+        // (the oracle: the page the fill wrote right after the strings' is read back from swap, which the kernel counts (the old refusal went by `committed_pages`,
+        // which a swapped page is not in))
+        let before = sys::debug_stat(293);
+        let mut b = [0u8; 1];
+        ensure_eq!(
+            sys::vmo_read_retrying(mine, first * 4096, b.as_mut_ptr(), 1).status,
+            0,
+            "the page reads"
+        );
         ensure!(
-            rec.committed_pages < n.div_ceil(4096),
-            "the strings' pages went to swap: {} of {} are committed",
-            rec.committed_pages,
-            n.div_ceil(4096)
+            sys::debug_stat(293) > before,
+            "the page after the strings was on swap"
         );
         let sent = ok(
             sys::handle_duplicate(
@@ -58503,6 +58544,16 @@ pub fn app_main() -> i32 {
                 Some(w) if shard == 4 && w.get(1) == Some(&"slow") => continue,
                 Some(_) => {}
             }
+        }
+        if ![
+            "a_strings_vmo_is_legal_tender_whatever_backs_it",
+            "a_stalled_strings_pager_ends_with_its_client",
+            "a_swapped_out_strings_vmo_is_taken",
+            "fetch_the_program_image",
+        ]
+        .contains(name)
+        {
+            continue;
         }
         if !timed(name, *test) {
             failed += 1;

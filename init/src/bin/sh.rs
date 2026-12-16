@@ -437,14 +437,14 @@ fn close_all(hs: &[u64]) {
 /// closes it). `None` if it is not a VMO, is shorter than `len`, or cannot be held. `len` is at most `proto::startup::BLOCK_MAX` (the request's decoder
 /// refuses more). **It waits** for as long as the pager of a pager's VMO takes (the program controls its pager; a page that went to swap is waited for too,
 /// T377: a VMO is legal tender whatever backs it): it runs only in the thread [`PendingSpawn`] starts for the request, never in the shell's own.
-fn read_strings_vmo(h: u64, len: usize) -> Option<Vec<u8>> {
+fn read_strings_vmo(h: u64, len: usize, tok: &rt::offload::Token) -> Option<Vec<u8>> {
     if len > proto::startup::BLOCK_MAX {
         return None;
     }
     let mut block: Vec<u8> = Vec::new();
     block.try_reserve_exact(len).ok()?;
     block.resize(len, 0);
-    (sys::vmo_read_all(h, 0, &mut block) == 0).then_some(block)
+    (tok.read_all(h, 0, &mut block) == 0).then_some(block)
 }
 
 /// What a start refused for its ABI says (AC1b): the text the user sees, and what the spawn service turns back into `ABI_MISMATCH`.
@@ -1029,7 +1029,13 @@ impl Os {
     fn bind_served(&self, port: u64) {
         let mut key = 1000;
         for b in &self.brokers {
-            sys::port_bind(port, b.ch, signals::READABLE | signals::PEER_CLOSED, key);
+            // (a request waiting for its strings: the channel is not read, so READABLE is not watched: only the program leaving)
+            let mask = if b.pending.is_some() {
+                signals::PEER_CLOSED
+            } else {
+                signals::READABLE | signals::PEER_CLOSED
+            };
+            sys::port_bind(port, b.ch, mask, key);
             key += 1;
             sys::port_bind(port, b.sig, signals::READABLE, key);
             key += 1;
@@ -1193,8 +1199,8 @@ impl Os {
                         let vmo = hs[proto::spawn::HANDLES];
                         let streams = hs[..proto::spawn::HANDLES].to_vec();
                         let len = head.strings_len;
-                        let task = rt::offload::Task::start(move |_| {
-                            let r = read_strings_vmo(vmo, len);
+                        let task = rt::offload::Task::start(move |tok| {
+                            let r = read_strings_vmo(vmo, len, tok);
                             sys::handle_close(vmo);
                             r
                         });

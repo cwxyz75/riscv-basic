@@ -177,7 +177,7 @@ fn shell_pager(spawn: u64, stdout: u64) -> i32 {
     // the peer is told to go: its request must be served while this one waits
     let _ = io::write_all(p_in_w, b"g");
     let out = read_to_end(p_out_r);
-    if !out.windows(11).any(|w| w == b"peer: served"[..11].as_ref()) {
+    if !out.windows(21).any(|w| w == b"peer: served status 0") {
         return 87;
     }
     say("served meanwhile: another program's request, while this one waited for the pager\n");

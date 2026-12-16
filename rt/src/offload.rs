@@ -33,6 +33,31 @@ impl Token {
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+
+    /// `sys::vmo_read_all` that looks at the token **immediately before** each call that may wait for a pager. [`Task::cancel`] sets the flag and then interrupts, and
+    /// an interrupt is taken by the thread's next sleep of any kind (a contended heap lock, say): a read that began after the flag was set sees it here, so a
+    /// cancel is never lost to an earlier sleep. INTERRUPTED if cancelled.
+    pub fn read_all(&self, vmo: u64, offset: u64, buf: &mut [u8]) -> i32 {
+        let mut at = 0usize;
+        while at < buf.len() {
+            let n = (buf.len() - at).min(abi::limits::MAX_MSG_BYTES);
+            loop {
+                if self.cancelled() {
+                    return abi::status::Status::Interrupted.code();
+                }
+                let r = sys::vmo_read(vmo, offset + at as u64, buf[at..].as_mut_ptr(), n);
+                if r.status == abi::status::Status::Retry.code() {
+                    continue;
+                }
+                if r.status != 0 {
+                    return r.status;
+                }
+                break;
+            }
+            at += n;
+        }
+        0
+    }
 }
 
 struct Shared<T> {
@@ -70,7 +95,10 @@ where
     let b: Box<Start<F, T>> = unsafe { Box::from_raw(arg as *mut Start<F, T>) };
     let Start { f, shared } = *b;
     let out = f(&shared.token);
-    if !shared.token.cancelled() {
+    if shared.token.cancelled() {
+        // (`thread_exit` does not return: what the body made is dropped here, a process handle with it)
+        drop(out);
+    } else {
         *shared.result.lock() = Some(out);
         sys::event_signal(shared.event, 0, DONE);
     }
