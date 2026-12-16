@@ -96,9 +96,6 @@ struct Entry {
     ended: bool,
 }
 
-/// What an entry costs the heap besides its arguments: the map's node share and the record.
-const ENTRY_BYTES: usize = core::mem::size_of::<(u32, Entry)>() + 64;
-
 struct Conn {
     node: Node,
     rights: u32,
@@ -384,7 +381,14 @@ impl Procd {
     /// Admit an entry for `pid` with the process handle `h`: a pid already known, a heap without room for it and a handle the port cannot
     /// watch for TERMINATED (it needs WAIT) are refused, and the handle stays the caller's.
     fn add_entry(&mut self, pid: u32, args: &[u8], h: u64) -> bool {
-        if self.entries.contains_key(&pid) || !service::HeapRoom.room(ENTRY_BYTES + args.len()) {
+        if self.entries.contains_key(&pid)
+            || !(service::HeapRoom.room(args.len())
+                && svc::tree_ask(
+                    &mut service::HeapRoom,
+                    core::mem::size_of::<(u32, Entry)>(),
+                    self.entries.len(),
+                ))
+        {
             return false;
         }
         let Some(a) = service::try_copy(args) else {

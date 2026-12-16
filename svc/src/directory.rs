@@ -80,7 +80,17 @@ impl View {
             }
             upper = upper.saturating_add(n.len() + NAME_ENTRY_BYTES);
         }
-        if !room.room(upper) {
+        // (the names' bytes, and the set's nodes: a set is built from empty, every node but the root holds at least five names, so it has at
+        // most two a leaf's worth of five names, and one insert's chain beyond them)
+        let nodes = (names.len() / 5 + 1)
+            .saturating_mul(2)
+            .saturating_add(crate::chain_count(names.len()));
+        if !room.room(upper)
+            || !room.room_blocks(
+                crate::conns::node_bytes(core::mem::size_of::<Vec<u8>>()),
+                nodes,
+            )
+        {
             return Err(Refuse::NoMemory);
         }
         let mut set = BTreeSet::new();
@@ -210,7 +220,19 @@ impl<L: Ord + Copy> Directory<L> {
             }
             None => {
                 accounts.can_charge_held(payer, bytes)?;
-                if !room.room(bytes as usize) {
+                // (the name's bytes, and the nodes the two maps may split)
+                if !room.room(bytes as usize)
+                    || !crate::tree_ask(
+                        &mut *room,
+                        core::mem::size_of::<Vec<u8>>() + core::mem::size_of::<Entry<L>>(),
+                        self.entries.len(),
+                    )
+                    || !crate::tree_ask(
+                        &mut *room,
+                        core::mem::size_of::<L>() + core::mem::size_of::<Vec<u8>>(),
+                        self.by_listener.len(),
+                    )
+                {
                     return Err(Refuse::NoMemory);
                 }
                 accounts.charge_held(payer, bytes)?;

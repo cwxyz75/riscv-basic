@@ -17,6 +17,8 @@ pub mod status {
     /// weak value.
     pub const NOT_SEEDED: i32 = 1;
     pub const BAD_REQUEST: i32 = 2;
+    /// The server's heap could not hold the reply (QDEF0): the server keeps running.
+    pub const NO_MEMORY: i32 = 3;
 }
 
 pub fn encode_read(txid: u32, n: u16) -> Vec<u8> {
@@ -45,6 +47,18 @@ pub fn encode_reply(txid: u32, status: i32, bytes: &[u8]) -> Vec<u8> {
     b.extend_from_slice(&status.to_le_bytes());
     b.extend_from_slice(bytes);
     b
+}
+
+/// [`encode_reply`] without an abort: the reply, else the header alone with `NO_MEMORY`, else `None` (the caller ends the connection).
+pub fn try_encode_reply(
+    txid: u32,
+    status: i32,
+    bytes: &[u8],
+    reserve: crate::Reserve<'_>,
+) -> Option<Vec<u8>> {
+    let t = txid.to_le_bytes();
+    crate::build(&[&t, &status.to_le_bytes(), bytes], reserve)
+        .or_else(|| crate::build(&[&t, &status::NO_MEMORY.to_le_bytes()], reserve))
 }
 
 pub fn decode_reply(b: &[u8]) -> Option<(u32, i32, &[u8])> {

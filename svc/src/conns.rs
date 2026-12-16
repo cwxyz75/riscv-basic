@@ -54,6 +54,12 @@ pub const fn chain_count(len: usize) -> usize {
     h + 2
 }
 
+/// Ask `room` for what one insert of an entry of `entry` bytes into an ordered map or set of `len` entries allocates: [`chain_count`]
+/// nodes of [`node_bytes`] size, held at once (D20: the real layouts, so that a probe that passes is an insert that succeeds).
+pub fn tree_ask(room: &mut dyn Room, entry: usize, len: usize) -> bool {
+    room.room_blocks(node_bytes(entry), chain_count(len))
+}
+
 /// Ask `room` for what admitting one connection of state `C` into a table of `len` connections allocates: for each of the three
 /// trees of [`conn_bytes`], [`chain_count`] nodes of its node size, as blocks held at once.
 pub fn ask_conn<C>(room: &mut dyn Room, len: usize) -> bool {

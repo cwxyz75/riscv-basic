@@ -1020,8 +1020,17 @@ impl<C> Core<C> {
             }
         }
         let (nb, nh) = (r.a1, r.a2);
-        let handles: Vec<u64> = hs[..nh].to_vec();
+        // (built without an abort: a heap that cannot hold the message or its handles ends this connection, and the server lives)
+        let mut handles: Vec<u64> = Vec::new();
         let mut msg = Vec::new();
+        if handles.try_reserve_exact(nh).is_err() {
+            for &h in &hs[..nh] {
+                sys::handle_close(h);
+            }
+            self.close_conn(key);
+            return Read::Ended;
+        }
+        handles.extend_from_slice(&hs[..nh]);
         if msg.try_reserve_exact(nb).is_err() {
             for &h in &handles {
                 sys::handle_close(h);
