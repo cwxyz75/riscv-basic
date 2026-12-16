@@ -109,7 +109,7 @@ impl CpuCells {
 
     /// Add `amount` to the job in `slot` and every job above it, **if the record's generation is still `gen`** (low 5 bits): a flush of a job that has gone is dropped.
     /// A job that ends while the climb runs (`retire` moves its generation, then the head's parent is cleared) has its share go on up from the parent the free
-    /// recorded (`unlink_parent`), so a cell that was taken before `retire` looked is not lost; a slot already used again takes none of it.
+    /// recorded (`unlink_parent`), so a cell that was taken before `retire` looked is not lost; a slot already used again takes none of it (the hops above the first are not checked again, as before: a diagnostic figure).
     fn flush(&self, slot: u32, gen: u32, amount: u64) {
         let mask = GEN_MASK as u32;
         let now = |r: &JobSched| r.generation.load(Ordering::Acquire) as u32 & mask;
@@ -121,10 +121,13 @@ impl CpuCells {
         let mut at = self.parent_slot(slot);
         if slot != 0 && now(r) != gen & mask {
             // (the job ended meanwhile: the parent just read may be the next job's, or none)
+            let recorded = self
+                .dir
+                .slot(slot)
+                .and_then(crate::job::JobSlot::unlink_parent);
+            // (read first, the generation again after: the value is the ended job's only if the slot has not moved on since, which the second load shows)
             at = if now(r) == gen.wrapping_add(1) & mask {
-                self.dir
-                    .slot(slot)
-                    .and_then(crate::job::JobSlot::unlink_parent)
+                recorded
             } else {
                 None
             };
