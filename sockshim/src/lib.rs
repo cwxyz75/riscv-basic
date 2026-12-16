@@ -57,6 +57,7 @@ pub fn errno_of_status(s: i32) -> i32 {
         14 => EISCONN,      // AlreadyConnected
         15 => EHOSTUNREACH, // HostUnreachable
         16 => EINVAL,       // BadHandle: a library bug
+        17 => ENOBUFS,      // NoMemory: an allocation of the stack failed
         -109 => ENETDOWN,   // the registry's UNAVAILABLE: the stack is gone
         _ => EINVAL,
     }

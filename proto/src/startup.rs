@@ -170,6 +170,8 @@ pub enum Role {
     MemdControl = 57,
     /// The attach channel between the session manager and `memd` (both ends hold this role): the manager opens each session's scope on it.
     MemdAttach = 58,
+    /// The job the program runs in, INSPECT only: for reading its limits (the stack's memory budget is derived from the room its job has).
+    OwnJob = 59,
 }
 
 /// The queues a driver's startup message can name an interrupt for.
@@ -260,6 +262,7 @@ impl Role {
             56 => Role::ServiceMemd,
             57 => Role::MemdControl,
             58 => Role::MemdAttach,
+            59 => Role::OwnJob,
             _ => return None,
         })
     }

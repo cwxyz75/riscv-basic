@@ -235,18 +235,32 @@ impl Service for Registry {
                     return self.send(key, txid, denied, 0, &[]);
                 }
                 let after = req.payload;
-                let entries: Vec<file::DirEntry> = self
-                    .dir
-                    .list_after(&view, after, 128)
-                    .into_iter()
-                    .map(|name| file::DirEntry {
-                        is_dir: false,
-                        is_link: false,
+                // (built entry by entry into one buffer: a heap that cannot hold the page is NO_MEMORY, and the connection lives)
+                let page = file::dir_page(req.b);
+                let (mut out, mut n, mut refused) = (Vec::new(), 0u64, false);
+                self.dir
+                    .visit_after(&view, after, 128, &mut |name| match file::push_entry(
+                        &mut out,
+                        page,
+                        false,
+                        false,
                         name,
-                    })
-                    .collect();
-                let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
-                self.send(key, txid, 0, n as u64, &bytes);
+                        &mut proto::reserve_exact,
+                    ) {
+                        None => {
+                            refused = true;
+                            false
+                        }
+                        Some(false) => false,
+                        Some(true) => {
+                            n += 1;
+                            true
+                        }
+                    });
+                if refused {
+                    return self.send(key, txid, Status::NoMemory.code(), 0, &[]);
+                }
+                self.send(key, txid, 0, n, &out);
             }
             op::CLONE => {
                 let ep = endpoint.expect("CLONE carries one handle");
@@ -272,11 +286,16 @@ impl Service for Registry {
                     sys::handle_close(ep);
                     return self.send(key, txid, denied, 0, &[]);
                 }
-                let names: Vec<&[u8]> = if req.payload.is_empty() {
-                    Vec::new()
-                } else {
-                    req.payload.split(|&b| b == 0).collect()
-                };
+                // (the list of names is a pointer and a length each: built with `try_reserve`, and a heap that cannot hold it is NO_MEMORY)
+                let mut names: Vec<&[u8]> = Vec::new();
+                if !req.payload.is_empty() {
+                    let count = req.payload.iter().filter(|&&b| b == 0).count() + 1;
+                    if names.try_reserve_exact(count).is_err() {
+                        sys::handle_close(ep);
+                        return self.send(key, txid, Status::NoMemory.code(), 0, &[]);
+                    }
+                    names.extend(req.payload.split(|&b| b == 0));
+                }
                 let narrower = match view.restrict_in(&names, &mut service::HeapRoom) {
                     Ok(v) => Rc::new(v),
                     Err(e) => {

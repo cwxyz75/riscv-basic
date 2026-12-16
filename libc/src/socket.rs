@@ -948,8 +948,9 @@ pub unsafe extern "C" fn setsockopt(
     };
     match set {
         SetOpt::Accept => {}
-        SetOpt::SndBuf(v) => sock.shared.lock().snd_buf = v,
-        SetOpt::RcvBuf(v) => sock.shared.lock().rcv_buf = v,
+        // stored clamped to what the stack allows, and sent as the explicit, locked size at the next `connect` or `listen` (T100 (4))
+        SetOpt::SndBuf(v) => sock.shared.lock().snd_buf = proto::net::stored_buf(v),
+        SetOpt::RcvBuf(v) => sock.shared.lock().rcv_buf = proto::net::stored_buf(v),
         SetOpt::RcvTimeoutMs(ms) => sock.rx.lock().ms = ms,
         SetOpt::SndTimeoutMs(ms) => sock.tx.lock().ms = ms,
         SetOpt::NoDelay(on) => sock.shared.lock().nodelay = on,
@@ -993,8 +994,15 @@ pub unsafe extern "C" fn getsockopt(
             core::mem::take(&mut sock.shared.lock().err)
         }
         (opt::SOL_SOCKET, opt::SO_REUSEADDR) => 1,
-        (opt::SOL_SOCKET, opt::SO_SNDBUF) => sock.shared.lock().snd_buf as i32,
-        (opt::SOL_SOCKET, opt::SO_RCVBUF) => sock.shared.lock().rcv_buf as i32,
+        // twice what was stored (Linux's doubling); never set, the default the stack gives
+        (opt::SOL_SOCKET, opt::SO_SNDBUF) => proto::net::reported_buf(
+            sock.shared.lock().snd_buf,
+            proto::net::limits::SND_BUF_DEFAULT,
+        ),
+        (opt::SOL_SOCKET, opt::SO_RCVBUF) => proto::net::reported_buf(
+            sock.shared.lock().rcv_buf,
+            proto::net::limits::RCV_BUF_DEFAULT,
+        ),
         (opt::IPPROTO_TCP, opt::TCP_NODELAY) => i32::from(sock.shared.lock().nodelay),
         _ => return fail(ENOPROTOOPT),
     };

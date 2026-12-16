@@ -1,5 +1,4 @@
 //! S, the send buffer (S9-SPEC 5.4): a ring holding everything taken from the application and not yet acknowledged.
-use alloc::vec;
 use alloc::vec::Vec;
 
 pub struct SendBuf {
@@ -10,11 +9,15 @@ pub struct SendBuf {
 
 impl SendBuf {
     pub fn new(cap: usize) -> SendBuf {
-        SendBuf {
-            buf: vec![0u8; cap],
+        SendBuf::try_new(cap).expect("the heap has room")
+    }
+    /// A buffer of `cap` bytes, or `None` when the heap has no room for it.
+    pub fn try_new(cap: usize) -> Option<SendBuf> {
+        Some(SendBuf {
+            buf: crate::footprint::try_zeroed(cap)?,
             head: 0,
             len: 0,
-        }
+        })
     }
     pub fn capacity(&self) -> usize {
         self.buf.len()
@@ -52,18 +55,22 @@ impl SendBuf {
         out[first..n].copy_from_slice(&self.buf[..n - first]);
         n
     }
-    /// Make the buffer `cap` bytes (never smaller): the held bytes are copied into a larger ring, in order.
-    pub fn grow(&mut self, cap: usize) {
+    /// Make the buffer `cap` bytes (never smaller): the held bytes are copied into a larger ring, in order. `false`, and nothing changed,
+    /// when the heap has no room for the larger ring.
+    pub fn grow(&mut self, cap: usize) -> bool {
         if cap <= self.buf.len() {
-            return;
+            return true;
         }
-        let mut bigger = vec![0u8; cap];
+        let Some(mut bigger) = crate::footprint::try_zeroed(cap) else {
+            return false;
+        };
         let n = self.len;
         let first = n.min(self.buf.len() - self.head);
         bigger[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
         bigger[first..n].copy_from_slice(&self.buf[..n - first]);
         self.buf = bigger;
         self.head = 0;
+        true
     }
     /// Drop `n` acknowledged bytes from the front.
     pub fn ack(&mut self, n: usize) {

@@ -296,7 +296,14 @@ impl Dev {
                     read_only: self.read_only,
                     max_io: blk::CHANNEL_IO_SECTORS,
                 };
-                Ok((Status::Ok, blk::encode_info(&info)))
+                // (built without an abort: a heap that cannot hold the 20 bytes answers NO_MEMORY)
+                let bytes = blk::info_bytes(&info);
+                let mut body = Vec::new();
+                if body.try_reserve_exact(bytes.len()).is_err() {
+                    return Ok((Status::NoMemory, Vec::new()));
+                }
+                body.extend_from_slice(&bytes);
+                Ok((Status::Ok, body))
             }
             // (an attach is the server's: it comes with handles, `BlkServer::request`)
             Op::Attach { .. } => Ok((Status::BadRequest, Vec::new())),
@@ -746,12 +753,39 @@ impl BlkServer {
         conn.attaches += 1;
         conn.ring = None; // (unbinds the old ring's key first)
         match Ring::attach(events, data_bytes, port, RING_KEY | key) {
-            Some((ring, theirs)) => {
-                conn.ring = Some(Box::new(ring));
-                Ok(theirs)
-            }
+            Some((ring, theirs)) => match try_box(ring) {
+                Ok(b) => {
+                    conn.ring = Some(b);
+                    Ok(theirs)
+                }
+                // (no room for the ring's record: dropping it unbinds and unmaps, and the client's handle is closed; the reply is NO_MEMORY and the
+                // connection lives)
+                Err(ring) => {
+                    drop(ring);
+                    sys::handle_close(theirs);
+                    Err(Status::NoMemory)
+                }
+            },
             None => Err(Status::BadRequest),
         }
+    }
+}
+
+/// `Box::new` that reports a refused allocation: the value comes back.
+fn try_box<T>(v: T) -> Result<Box<T>, T> {
+    let layout = core::alloc::Layout::new::<T>();
+    if layout.size() == 0 {
+        return Ok(Box::new(v));
+    }
+    // SAFETY: the layout has a non-zero size; on success the block is written once with `v` and handed to `Box::from_raw`, which owns it and frees it
+    // with the same layout (the global allocator's, as `Box::new` uses).
+    unsafe {
+        let p = alloc::alloc::alloc(layout) as *mut T;
+        if p.is_null() {
+            return Err(v);
+        }
+        p.write(v);
+        Ok(Box::from_raw(p))
     }
 }
 

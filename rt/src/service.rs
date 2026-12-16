@@ -213,6 +213,14 @@ enum Watch {
 }
 
 impl<C> Core<C> {
+    /// What one connection of state `C` keeps in the server's heap, as a share (a node of an ordered map is at least 5/11 full, and the nodes
+    /// above add a fifth: the whole node a lone entry may need, [`svc::conn_bytes`], over five and a fifth) and the room for its state when
+    /// it ends. A server that makes the client pay for what its connections cost (netd charges it to the account, in bytes) adds this to the
+    /// state's own cost.
+    pub const fn conn_share_bytes() -> usize {
+        svc::conn_bytes::<Slot<C>>() * 6 / 25 + core::mem::size_of::<C>()
+    }
+
     /// A runtime on `port`: `pool` is the server's total (the root account's limits), `max_msg` the largest
     /// request in bytes, `max_handles` the most handles one request may carry (a message with more is a
     /// protocol violation), `hold_timeout` how long (ticks) a reply may be held before its connection ends.
@@ -651,6 +659,25 @@ impl<C> Core<C> {
     /// anything else the runtime writes, whichever comes first; the answer here is then `Sent`, and a write that fails later is handled as this one
     /// would have been (held, or the connection ended).
     pub fn send(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
+        self.send_vec(key, bytes, handle)
+    }
+
+    /// [`Core::send`] of a copy of `bytes` made without an abort (a fixed-size reply a server builds on its stack): if the heap cannot hold the copy
+    /// the connection ends (a reply of this size cannot be made smaller), the handle is closed, and the server lives.
+    pub fn send_copy(&mut self, key: u64, bytes: &[u8], handle: Option<u64>) -> Sent {
+        match try_copy(bytes) {
+            Some(v) => self.send_vec(key, v, handle),
+            None => {
+                if let Some(h) = handle {
+                    sys::handle_close(h);
+                }
+                self.close_conn(key);
+                Sent::Closed
+            }
+        }
+    }
+
+    fn send_vec(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
         let close_handle = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);

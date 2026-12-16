@@ -328,13 +328,13 @@ impl Console {
     }
 
     fn reply(&self, ch: u64, txid: u32, status: i32) {
-        let bytes = ctl::encode_reply(txid, status);
+        let bytes = ctl::reply_bytes(txid, status);
         // (a full or dead channel loses the reply; the client's call then fails: its problem)
         sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
     }
 
     fn reply_value(&self, ch: u64, txid: u32, value: u32) {
-        let bytes = ctl::encode_reply_value(txid, 0, value);
+        let bytes = ctl::reply_value_bytes(txid, 0, value);
         sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
     }
 
@@ -404,7 +404,7 @@ impl Console {
                 };
                 self.reply(ch, txid, st);
                 if id.is_some() {
-                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, st));
+                    let _ = self.ctl_ids.record(txid, &ctl::reply_bytes(txid, st));
                 }
             }
             Ok((txid, Control::AddForeground)) => {
@@ -427,7 +427,7 @@ impl Console {
                 let st = refusal.map_or(0, |s| s.code());
                 self.reply(ch, txid, st);
                 if id.is_some() {
-                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, st));
+                    let _ = self.ctl_ids.record(txid, &ctl::reply_bytes(txid, st));
                 }
             }
             Ok((txid, Control::ClearForeground)) => {
@@ -449,7 +449,7 @@ impl Console {
                 self.tty.set_size(cols, rows);
                 self.reply(ch, txid, 0);
                 if id.is_some() {
-                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, 0));
+                    let _ = self.ctl_ids.record(txid, &ctl::reply_bytes(txid, 0));
                 }
             }
             Ok((txid, Control::GetSize)) => {
@@ -468,7 +468,7 @@ impl Console {
                 let txid = proto::file::peek_txid(&bytes[..nb]).unwrap_or(0);
                 self.reply(ch, txid, proto::file::status::BAD_REQUEST);
                 if id.is_some() {
-                    let reply = ctl::encode_reply(txid, proto::file::status::BAD_REQUEST);
+                    let reply = ctl::reply_bytes(txid, proto::file::status::BAD_REQUEST);
                     let _ = self.ctl_ids.record(txid, &reply);
                 }
             }
@@ -534,7 +534,7 @@ impl Console {
                 self.attach(handles[0]);
                 self.reply(ch, txid, 0);
                 if id.is_some() {
-                    let _ = self.term_ids.record(txid, &ctl::encode_reply(txid, 0));
+                    let _ = self.term_ids.record(txid, &ctl::reply_bytes(txid, 0));
                 }
                 true
             }
@@ -561,7 +561,7 @@ impl Console {
                 let txid = proto::file::peek_txid(&bytes[..nb]).unwrap_or(0);
                 self.reply(ch, txid, proto::file::status::BAD_REQUEST);
                 if id.is_some() {
-                    let reply = ctl::encode_reply(txid, proto::file::status::BAD_REQUEST);
+                    let reply = ctl::reply_bytes(txid, proto::file::status::BAD_REQUEST);
                     let _ = self.term_ids.record(txid, &reply);
                 }
                 true

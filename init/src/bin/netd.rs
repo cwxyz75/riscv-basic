@@ -34,7 +34,7 @@ use netring::{
     HDR_LEN, SLOTS, SLOT_SIZE,
 };
 use netshm::Shm;
-use proto::net::{self as pn, Class, EpRequest, Request};
+use proto::net::{self as pn, Budget, Class, EpRequest, HeldSocks, Pressure, Request};
 use proto::startup::Role;
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
@@ -57,6 +57,10 @@ const M_TX: usize = 32;
 
 /// The exit code of a stack that cannot watch something only an event would tell it of.
 const NO_WAKE: i32 = 7;
+/// The most parked wants one pass grants (each is a copy of a ring).
+const GRANTS_PER_PASS: usize = 16;
+/// The exit code of a stack that cannot read the machine or its job's room, so cannot work out its memory budget (no stand-in figure).
+const EXIT_NO_BUDGET: i32 = 9;
 
 /// Keys of events that are not connections (top bit set, so they never collide with a connection's).
 const KEY_DOORBELL: u64 = 1 << 63 | 1;
@@ -80,12 +84,54 @@ enum Conn {
     Listener(Class),
     /// A client's service connection (its own account).
     Service { class: Class },
-    /// An endpoint channel: a UDP or echo endpoint of the stack, owned by this connection.
-    Endpoint { ep: EpId, dropped: u32 },
+    /// An endpoint channel: a UDP or echo endpoint of the stack, owned by this connection, which charged `ENDPOINT_BYTES` to `account`.
+    Endpoint {
+        ep: EpId,
+        dropped: u32,
+        account: AccountId,
+    },
     /// A TCP stream's endpoint channel (S9): control and notices; the bytes travel on the socket it names.
     Stream(Box<StreamState>),
-    /// A TCP listener's endpoint channel: posted accepts arrive here, `Accepted` notices leave.
-    TcpListener { lid: ListenerId },
+    /// A TCP listener's endpoint channel: posted accepts arrive here, `Accepted` notices leave. It charged `CONN_BYTES` to `account`.
+    TcpListener { lid: ListenerId, account: AccountId },
+}
+
+/// What the stack keeps for a stream, in bytes charged to its account when it is made and given back exactly when it goes (NET7, NET13): its
+/// state, the core's record of the connection and its index rows, netd's own rows of it (the tables below), a held socket's two index rows,
+/// and its connection in the service runtime's table. The buffers are charged apart, at their current size. Rounded up to a multiple of 64.
+const CONN_BYTES: u64 = {
+    use core::mem::size_of;
+    let own = pn::btree_slot_bytes(size_of::<ConnId>() + size_of::<u64>()) // streams
+        + pn::btree_slot_bytes(size_of::<ConnId>() + size_of::<Charge>()) // charged
+        + pn::btree_slot_bytes(size_of::<ConnId>() + size_of::<Draining>()) // draining
+        + 2 * pn::btree_slot_bytes(size_of::<u64>() + size_of::<ConnId>()) // drain_keys, drain_due
+        + pn::btree_slot_bytes(size_of::<u32>() + size_of::<u64>()) // accepts
+        + 2 * pn::btree_slot_bytes(size_of::<u64>() + size_of::<u64>()) // queued, retries
+        + size_of::<u64>() // ready
+        + pn::btree_slot_bytes(size_of::<ConnId>()); // parked
+    pn::round_charge(
+        size_of::<StreamState>()
+            + netcore::tcp_record_bytes()
+            + pn::HELD_SOCK_BYTES
+            + own
+            + Core::<Conn>::conn_share_bytes(),
+    ) as u64
+};
+
+/// What a UDP or echo endpoint keeps: the core's record and its index row, netd's row of it, and its connection in the service runtime's
+/// table. Rounded up to a multiple of 64.
+const ENDPOINT_BYTES: u64 = pn::round_charge(
+    netcore::endpoint_record_bytes()
+        + pn::btree_slot_bytes(core::mem::size_of::<EpId>() + core::mem::size_of::<u64>())
+        + Core::<Conn>::conn_share_bytes(),
+) as u64;
+
+/// What a connection holds against its account: the buffers at their current size, and, once its stream's channel has closed while it drains,
+/// what the stream cost (the connection and its socket live on until it is released).
+struct Charge {
+    account: AccountId,
+    buffers: u64,
+    held_over: u64,
 }
 
 /// Where a stream is in its life.
@@ -109,8 +155,6 @@ struct StreamState {
     core: Option<ConnId>,
     sock: Option<u64>,
     account: AccountId,
-    /// Bytes reserved against the account for this stream's buffers (S9-SPEC 6.2).
-    reserved: u32,
     /// The client's cookie (for `Accepted`/`Connected` notices); and the core's accept cookie while posted.
     cookie: u32,
     accept_cookie: u32,
@@ -142,7 +186,6 @@ impl StreamState {
             core: None,
             sock: None,
             account,
-            reserved: 0,
             cookie: 0,
             accept_cookie: 0,
             listener: None,
@@ -200,10 +243,19 @@ struct Netd {
     listeners: BTreeMap<ListenerId, u64>,
     accepts: BTreeMap<u32, u64>,
     next_accept: u32,
-    /// Koids of sockets the stack holds (a socket may serve one connection only: S9-SPEC 8.3).
-    held_socks: Vec<(u64, u64)>,
-    /// What each live core connection reserved against its account (released when the connection leaves the table).
-    charged: BTreeMap<ConnId, (AccountId, u32)>,
+    /// The sockets the stack holds (a socket may serve one connection only: S9-SPEC 8.3), indexed.
+    held: HeldSocks,
+    /// What each live core connection holds against its account (given back when the connection leaves the table).
+    charged: BTreeMap<ConnId, Charge>,
+    /// The memory the stack's streams may use (read once at start), and whether the pool is under pressure.
+    budget: Budget,
+    pressure: Pressure,
+    /// Connections whose want of more buffer was not granted (pressure, or no room), cheapest first (a big want can wait while cheaper ones keep coming, never the other way round): asked again when the pool has room.
+    parked: pn::Parked,
+    /// The heap refused a ring since a connection last went: wants wait for memory to come back.
+    heap_refused: bool,
+    /// The largest receive buffer any connection has had.
+    rcv_largest: u64,
     /// Streams whose channel closed while established: the socket is kept and read into the connection until the client's
     /// end is gone and empty (then the connection is released as an orphan), at most `DRAIN_TICKS`.
     draining: BTreeMap<ConnId, Draining>,
@@ -215,8 +267,6 @@ struct Netd {
     queued: BTreeSet<u64>,
     /// The streams whose write the client's quota refused, by the tick of the next try (`StreamState::retry_at`).
     retries: BTreeSet<(u64, u64)>,
-    /// A posted accept, or an account's use, has changed since the accept gates were last worked out.
-    gates_dirty: bool,
     /// Where bytes are on their way between a socket and the core.
     piece: Vec<u8>,
     more: bool,
@@ -408,19 +458,23 @@ impl Netd {
                 self.detach();
             }
             // nothing to move: sleep until an event or the next timer (not a busy loop while there is no driver)
-            self.refresh_accept_gates();
+            self.refresh_accept_room();
             let ev = self.net.poll(now_ns());
             self.apply(ev);
             self.drain_tcp();
             let moved = self.pump_streams();
             self.drain_tcp();
+            self.grant_growth();
             // (loopback streams work with no driver: keep looping while bytes move)
             self.take_ready_conns();
-            self.more = moved || !self.ready.is_empty();
+            self.more = moved
+                || !self.ready.is_empty()
+                || self.net.tcp_has_wants()
+                || self.parked_grantable();
             return;
         }
         ring::withdraw(&self.shm, ctl::NET_WAITING);
-        self.refresh_accept_gates();
+        self.refresh_accept_room();
         let mut moved = false;
         let now = now_ns();
         // reclaim finished transmits
@@ -496,6 +550,8 @@ impl Netd {
         if self.pump_streams() {
             moved = true;
         }
+        // what the streams' buffers want (a grant opens a window the egress then tells the peer of)
+        self.grant_growth();
         // frames to send, at most M per pass
         let (published, ev) = {
             let mut dev = TxDev {
@@ -530,7 +586,9 @@ impl Netd {
         }
         // (what the egress delivered over loopback)
         self.take_ready_conns();
-        self.more = again || !self.ready.is_empty();
+        // (a want that arose in the egress itself, a loopback segment, is granted by the next pass)
+        self.more =
+            again || !self.ready.is_empty() || self.net.tcp_has_wants() || self.parked_grantable();
     }
 
     fn violation(&mut self) {
@@ -688,11 +746,22 @@ impl Netd {
                     }
                 };
                 let account = self.core.account_of(key).unwrap_or(svc::ROOT);
-                match self
-                    .core
-                    .add_conn(hs[0], account, Conn::Endpoint { ep, dropped: 0 })
-                {
-                    Some(k) => {
+                // an endpoint is paid for in bytes, as a stream is: the pool's answer, or the account's own limit
+                if let Err(status) = self.charge(account, ENDPOINT_BYTES) {
+                    self.net.close(ep);
+                    close_all(hs);
+                    return self.reply(key, txid, status, &[]);
+                }
+                match self.core.try_add_conn(
+                    hs[0],
+                    account,
+                    Conn::Endpoint {
+                        ep,
+                        dropped: 0,
+                        account,
+                    },
+                ) {
+                    Ok(k) => {
                         self.eps.insert(ep, k);
                         self.reply(
                             key,
@@ -701,10 +770,11 @@ impl Netd {
                             &pn::encode_open_reply(port, [0; 4]),
                         );
                     }
-                    None => {
+                    Err(e) => {
+                        self.refund(account, ENDPOINT_BYTES);
                         self.net.close(ep);
                         close_all(hs);
-                        self.reply(key, txid, pn::status::QUOTA, &[]);
+                        self.reply(key, txid, status_of_refusal(e), &[]);
                     }
                 }
             }
@@ -778,6 +848,18 @@ impl Netd {
                         pn::netd_stat::CONN_WORK,
                         self.conn_work + self.net.tcp_visits(),
                     ),
+                    (pn::netd_stat::POOL_BYTES, self.budget.pool),
+                    (
+                        pn::netd_stat::POOL_USED,
+                        self.core.accounts().stream_usage(svc::ROOT).unwrap_or(0),
+                    ),
+                    (
+                        pn::netd_stat::POOL_PRESSURE,
+                        u64::from(self.pressure.is_on()),
+                    ),
+                    (pn::netd_stat::MAX_ORPHANS, self.budget.max_orphans),
+                    (pn::netd_stat::MAX_TW, self.budget.max_tw),
+                    (pn::netd_stat::RCV_BUF_LARGEST, self.rcv_largest),
                 ]);
                 for (i, s) in [
                     stat::RX_FRAMES,
@@ -875,24 +957,34 @@ fn status_of_connect_error(e: netcore::ConnectError) -> i32 {
     match e {
         netcore::ConnectError::NotConfigured => pn::status::NOT_CONFIGURED,
         netcore::ConnectError::NoRoute => pn::status::NO_ROUTE,
-        netcore::ConnectError::NoPorts | netcore::ConnectError::TooMany => pn::status::NO_BUFFERS,
+        netcore::ConnectError::NoPorts => pn::status::NO_BUFFERS,
         netcore::ConnectError::AddrInUse => pn::status::ADDR_IN_USE,
+        netcore::ConnectError::NoMemory => pn::status::NO_MEMORY,
     }
 }
 
-/// The buffer sizes a request asks for, clamped to what the stack allows (0: the default).
-fn clamp_bufs(snd: u32, rcv: u32) -> (usize, usize) {
-    let f = |v: u32, max: u32| {
-        if v == 0 {
-            pn::limits::STREAM_BUF_DEFAULT
-        } else {
-            v.clamp(pn::limits::STREAM_BUF_MIN, max)
-        }
-    };
-    (
-        f(snd, pn::limits::STREAM_BUF_MAX) as usize,
-        f(rcv, pn::limits::STREAM_RCV_BUF_MAX) as usize,
-    )
+/// The core's configuration of a connection for the buffer sizes a request asks for (Linux's: 0 is the default and autotuned up to the
+/// auto maximum; anything else is clamped to `[BUF_MIN, BUF_SET_MAX]` and locked: `proto::net::buf_plan`).
+fn tcp_config(snd_buf: u32, rcv_buf: u32, nodelay: bool) -> TcpConfig {
+    let (snd, snd_max) = pn::snd_buf_plan(snd_buf);
+    let (rcv, rcv_max) = pn::rcv_buf_plan(rcv_buf);
+    TcpConfig {
+        snd_buf: snd,
+        rcv_buf: rcv,
+        snd_buf_max: snd_max,
+        rcv_buf_max: rcv_max,
+        mss: TCP_MSS,
+        nodelay,
+    }
+}
+
+/// The status for a refusal to admit a connection: the account's own limit, the stack's heap, or a handle that cannot be served.
+fn status_of_refusal(e: svc::Refuse) -> i32 {
+    match e {
+        svc::Refuse::Quota => pn::status::QUOTA,
+        svc::Refuse::NoMemory => pn::status::NO_MEMORY,
+        _ => pn::status::BAD_REQUEST,
+    }
 }
 
 impl Netd {
@@ -977,24 +1069,45 @@ impl Netd {
         if info.status != 0 {
             return false;
         }
-        let (koid, peer) = (info.a1 as u64, info.a2 as u64);
-        if self
-            .held_socks
-            .iter()
-            .any(|&(k, p2)| k == koid || p2 == koid || k == peer)
-        {
-            return false;
-        }
-        self.held_socks.push((koid, peer));
-        true
+        // (the same socket, the peer of one held, a socket whose peer is held: a few map operations, whatever is held)
+        self.held.admit(info.a1 as u64, info.a2 as u64)
     }
 
     fn forget_socket(&mut self, h: u64) {
         let info = sys::koids(h);
         if info.status == 0 {
-            let koid = info.a1 as u64;
-            self.held_socks.retain(|&(k, _)| k != koid);
+            self.held.forget(info.a1 as u64);
         }
+    }
+
+    // ---- the pool: what the stack's streams are charged (NET7, NET13)
+
+    /// The pool changed: say whether it is under pressure now.
+    fn note_pool(&mut self) {
+        let used = self.core.accounts().stream_usage(svc::ROOT).unwrap_or(0);
+        self.pressure.update(used);
+    }
+
+    /// Charge `bytes` to `account` (and so to the pool, which every account is under). A refusal changes nothing: `NO_BUFFERS` when the pool
+    /// has no room (Linux's `ENOBUFS` past `tcp_mem[2]`), `QUOTA` when an account with a limit of its own is full (none is made today).
+    fn charge(&mut self, account: AccountId, bytes: u64) -> Result<(), i32> {
+        let pool_left = self.core.accounts().stream_left(svc::ROOT);
+        match self.core.accounts().charge_stream(account, bytes) {
+            Ok(()) => {
+                self.note_pool();
+                Ok(())
+            }
+            Err(_) if bytes > pool_left => Err(pn::status::NO_BUFFERS),
+            Err(_) => Err(pn::status::QUOTA),
+        }
+    }
+
+    /// Give back exactly what was charged. An account that nothing holds any more is closed.
+    fn refund(&mut self, account: AccountId, bytes: u64) {
+        self.core.accounts().release_stream(account, bytes);
+        // (the account may have been waiting only for this: close it if nothing else holds it)
+        let _ = self.core.accounts().close(account);
+        self.note_pool();
     }
 
     /// `Open` of kind 3 (a stream endpoint) or 4 (a listener).
@@ -1020,16 +1133,24 @@ impl Netd {
                 }
                 let mut st = StreamState::new(account);
                 st.nodelay = oflags & pn::oflags::NODELAY != 0;
-                match self.core.add_conn(ch, account, Conn::Stream(Box::new(st))) {
-                    Some(k) => {
+                if let Err(status) = self.charge(account, CONN_BYTES) {
+                    sys::handle_close(ch);
+                    return self.reply(key, txid, status, &[]);
+                }
+                match self
+                    .core
+                    .try_add_conn(ch, account, Conn::Stream(Box::new(st)))
+                {
+                    Ok(k) => {
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(k) {
                             st.key = k;
                         }
                         self.reply(key, txid, pn::status::OK, &pn::encode_open_reply(0, [0; 4]))
                     }
-                    None => {
+                    Err(e) => {
+                        self.refund(account, CONN_BYTES);
                         sys::handle_close(ch);
-                        self.reply(key, txid, pn::status::QUOTA, &[]);
+                        self.reply(key, txid, status_of_refusal(e), &[]);
                     }
                 }
             }
@@ -1050,8 +1171,16 @@ impl Netd {
                         return self.reply(key, txid, pn::status::ADDR_IN_USE, &[]);
                     }
                 };
-                match self.core.add_conn(ch, account, Conn::TcpListener { lid }) {
-                    Some(k) => {
+                if let Err(status) = self.charge(account, CONN_BYTES) {
+                    self.net.tcp_close_listener(lid);
+                    sys::handle_close(ch);
+                    return self.reply(key, txid, status, &[]);
+                }
+                match self
+                    .core
+                    .try_add_conn(ch, account, Conn::TcpListener { lid, account })
+                {
+                    Ok(k) => {
                         self.listeners.insert(lid, k);
                         self.reply(
                             key,
@@ -1060,10 +1189,11 @@ impl Netd {
                             &pn::encode_open_reply(local_port, [0; 4]),
                         );
                     }
-                    None => {
+                    Err(e) => {
+                        self.refund(account, CONN_BYTES);
                         self.net.tcp_close_listener(lid);
                         sys::handle_close(ch);
-                        self.reply(key, txid, pn::status::QUOTA, &[]);
+                        self.reply(key, txid, status_of_refusal(e), &[]);
                     }
                 }
             }
@@ -1112,31 +1242,36 @@ impl Netd {
                 if !self.admit_socket(sock) {
                     return fail(self, pn::status::BAD_HANDLE);
                 }
-                let (snd, rcv) = clamp_bufs(snd_buf, rcv_buf);
-                let bytes = (snd + rcv) as u32;
-                self.gates_dirty = true;
-                if self
-                    .core
-                    .accounts()
-                    .charge_stream(account, u64::from(bytes))
-                    .is_err()
-                {
+                // the buffers at their starting size are charged before the connection is made (the bound, which an active open meets
+                // exactly: both buffers and the window-scale slack), and the pool's answer is the refusal
+                let cfg = tcp_config(snd_buf, rcv_buf, nodelay);
+                let bound = netcore::tcp_charge_bound(&cfg) as u64;
+                // (the heap must be able to give them, and leave what a request needs: the pool is a share of the job's room, and the room
+                // is a snapshot)
+                if !svc::Room::room(&mut service::HeapRoom, bound as usize) {
                     self.forget_socket(sock);
-                    return fail(self, pn::status::QUOTA);
+                    return fail(self, pn::status::NO_MEMORY);
                 }
-                let cfg = TcpConfig {
-                    snd_buf: snd,
-                    rcv_buf: rcv,
-                    // locked: nothing grows until the pool grants growth (NLIM2)
-                    snd_buf_max: snd,
-                    rcv_buf_max: rcv,
-                    mss: TCP_MSS,
-                    nodelay,
-                };
+                if let Err(status) = self.charge(account, bound) {
+                    self.forget_socket(sock);
+                    return fail(self, status);
+                }
                 match self.net.tcp_connect(dst, port, None, cfg, now_ns()) {
                     Ok(id) => {
+                        let held = self.net.tcp_charged_bytes(id) as u64;
+                        if held < bound {
+                            self.refund(account, bound - held);
+                        }
+                        self.charged.insert(
+                            id,
+                            Charge {
+                                account,
+                                buffers: held.min(bound),
+                                held_over: 0,
+                            },
+                        );
                         self.streams.insert(id, key);
-                        self.charged.insert(id, (account, bytes));
+                        self.note_rcv_buf(id);
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
                             st.phase = Phase::Connecting;
                             st.core = Some(id);
@@ -1145,9 +1280,7 @@ impl Netd {
                         }
                     }
                     Err(e) => {
-                        self.core
-                            .accounts()
-                            .release_stream(account, u64::from(bytes));
+                        self.refund(account, bound);
                         self.forget_socket(sock);
                         fail(self, status_of_connect_error(e));
                     }
@@ -1222,39 +1355,37 @@ impl Netd {
             return refuse(self, pn::status::BAD_HANDLE);
         }
         let account = self.account_of_key(key);
-        let (snd, rcv) = clamp_bufs(snd_buf, rcv_buf);
-        let bytes = (snd + rcv) as u32;
-        // nothing is reserved yet: the buffers are committed when a SYN takes this accept (S9-SPEC 6.2), and a SYN takes it only
-        // if `refresh_accept_gates` found room for them
+        // the accept is a stream: it is charged what a stream costs. The buffers are charged when a SYN takes the accept (S9-SPEC 6.2),
+        // what they hold then, and a SYN takes it only if the pool has room for them (`refresh_accept_room`)
+        let cfg = tcp_config(snd_buf, rcv_buf, false);
         let acc = self.next_accept;
         self.next_accept = self.next_accept.wrapping_add(1).max(1);
         let mut st = StreamState::new(account);
         st.phase = Phase::Posted;
         st.sock = Some(sock);
-        st.reserved = bytes;
         st.cookie = cookie;
         st.accept_cookie = acc;
         st.listener = Some(key);
         st.lid = Some(lid);
-        let Some(skey) = self.core.add_conn(ch, account, Conn::Stream(Box::new(st))) else {
+        if let Err(status) = self.charge(account, CONN_BYTES) {
             self.forget_socket(sock);
-            return refuse(self, pn::status::QUOTA);
-        };
-        let cfg = TcpConfig {
-            snd_buf: snd,
-            rcv_buf: rcv,
-            // locked: nothing grows until the pool grants growth (NLIM2)
-            snd_buf_max: snd,
-            rcv_buf_max: rcv,
-            mss: TCP_MSS,
-            nodelay: false,
+            return refuse(self, status);
+        }
+        let skey = match self
+            .core
+            .try_add_conn(ch, account, Conn::Stream(Box::new(st)))
+        {
+            Ok(k) => k,
+            Err(e) => {
+                self.refund(account, CONN_BYTES);
+                self.forget_socket(sock);
+                return refuse(self, status_of_refusal(e));
+            }
         };
         if let Some(Conn::Stream(st)) = self.core.conn_mut(skey) {
             st.key = skey;
         }
         if self.net.tcp_post_accept(lid, acc, cfg).is_ok() {
-            self.net.tcp_set_accept_ok(lid, acc, false);
-            self.gates_dirty = true;
             self.more = true;
         } else {
             // (closing the stream's connection runs `stream_closed`, which gives the reservation and the socket back)
@@ -1271,6 +1402,18 @@ impl Netd {
         if let Some(t) = st.retry_at {
             self.retries.remove(&(t, st.key));
         }
+        // What the stream cost goes back now, unless its connection outlives it (draining, or an orphan): the connection and its socket are
+        // then still held, so the charge stays with the connection until it is released (`TcpEvent::Released`).
+        let mut cost = Some((st.account, CONN_BYTES));
+        if let Some(id) = st.core {
+            if let Some(c) = self.charged.get_mut(&id) {
+                c.held_over = CONN_BYTES;
+                cost = None;
+            }
+        }
+        if let Some((account, bytes)) = cost {
+            self.refund(account, bytes);
+        }
         match st.phase {
             Phase::Fresh => {}
             Phase::Posted => {
@@ -1282,7 +1425,7 @@ impl Netd {
                     self.net.tcp_cancel_accept(lid, st.accept_cookie);
                 }
                 self.accepts.remove(&st.accept_cookie);
-                // (a posted accept holds no reservation; a half-open connection it was taken by went with `tcp_cancel_accept`)
+                // (a half-open connection it was taken by went with `tcp_cancel_accept`, and `Released` gave its buffers back)
                 if let Some(sock) = st.sock {
                     self.forget_socket(sock);
                     sys::handle_close(sock);
@@ -1322,49 +1465,151 @@ impl Netd {
     }
 
     /// A listener's endpoint channel closed: its posted accepts go with it.
-    fn listener_closed(&mut self, lid: ListenerId) {
+    fn listener_closed(&mut self, lid: ListenerId, account: AccountId) {
         self.net.tcp_close_listener(lid);
         self.listeners.remove(&lid);
+        self.refund(account, CONN_BYTES);
     }
 
     // ---- what the core reports
 
-    /// Tell the core which posted accepts a SYN may take: those whose owner's account (and the pool) has room for their
-    /// buffers right now, counting the ones admitted before them in this pass.
-    fn refresh_accept_gates(&mut self) {
-        if !core::mem::take(&mut self.gates_dirty) || self.accepts.is_empty() {
-            return;
-        }
-        let list: Vec<(u32, u64)> = self.accepts.iter().map(|(&c, &k)| (c, k)).collect();
-        self.conn_work += list.len() as u64;
-        let head = |d: &mut Netd, a: AccountId| -> u64 {
-            // (the least room along the account's walk: its own and its limiting ancestors')
-            d.core.accounts().stream_left(a)
+    /// Tell the core how many bytes of buffers the pool has room for, so that a SYN takes a posted accept only if the connection's buffers
+    /// (what `Conn::charged_bytes` says, the window-scale slack the peer's SYN made included) fit: the core takes each connection's bytes
+    /// from this as it makes it, and this says the figure again from the pool once its `AcceptTaken` events have been charged. A figure, not
+    /// a walk of the posted accepts: nothing a pass does grows with their number.
+    fn refresh_accept_room(&mut self) {
+        // (a heap that cannot give a request's worth beyond what is already there takes no new connection: the SYN is dropped, the peer's
+        // retransmission asks again when memory is back)
+        let room = if svc::Room::room(&mut service::HeapRoom, 0) {
+            self.core.accounts().stream_left(svc::ROOT)
+        } else {
+            0
         };
-        let mut pool = head(self, svc::ROOT);
-        let mut used: BTreeMap<AccountId, u64> = BTreeMap::new();
-        for (cookie, skey) in list {
-            let (account, lid, bytes) = match self.core.conn(skey) {
-                Some(Conn::Stream(st)) if st.phase == Phase::Posted => {
-                    (st.account, st.lid, u64::from(st.reserved))
-                }
-                _ => continue,
-            };
-            let Some(lid) = lid else { continue };
-            let taken = *used.get(&account).unwrap_or(&0);
-            let room = head(self, account).saturating_sub(taken);
-            let ok = bytes <= room && bytes <= pool;
-            if ok {
-                *used.entry(account).or_insert(0) += bytes;
-                pool -= bytes;
-            }
-            self.net.tcp_set_accept_ok(lid, cookie, ok);
+        self.net.tcp_set_accept_room(room);
+    }
+
+    // ---- growth: a grant is charged before it happens (NET13)
+
+    /// Note the receive buffer `id` has now (the gauge of the largest any connection has had).
+    fn note_rcv_buf(&mut self, id: ConnId) {
+        if let Some(i) = self.net.tcp_info(id) {
+            self.rcv_largest = self.rcv_largest.max(i.rcv_buf as u64);
         }
     }
 
+    /// The core has said `id` wants buffers of `snd` and `rcv` bytes. Grant it if the pool is not under pressure and the growth is charged
+    /// to the connection's account; otherwise leave the connection as it is (not an error: it works on with what it has) and keep the want
+    /// to ask again when the pool has room (`retry_parked`). `fresh`: a want the core just reported (a refusal of it is counted).
+    fn try_grow(&mut self, id: ConnId, snd: usize, rcv: usize, fresh: bool) -> bool {
+        let Some(account) = self.charged.get(&id).map(|c| c.account) else {
+            // (a connection no stream holds: nothing to charge it to)
+            self.unpark(id);
+            return true;
+        };
+        if self.net.tcp_buffer_want(id).is_none() {
+            // (it wants no more than it has, or its want is above its maxima)
+            self.unpark(id);
+            return true;
+        }
+        let cost = self.net.tcp_grow_cost(id, snd, rcv) as u64;
+        if self.pressure.is_on() || (cost > 0 && self.charge(account, cost).is_err()) {
+            if fresh {
+                self.net.tcp_note_grow_refused();
+            }
+            // (a charge refused with room in the pool is the account's own limit: nothing a release elsewhere changes, so the wants wait
+            // for one that does)
+            if !self.pressure.is_on() && cost <= self.core.accounts().stream_left(svc::ROOT) {
+                self.heap_refused = true;
+            }
+            self.park(id, cost.max(1));
+            return false;
+        }
+        // the heap may have no room for a ring (the job's page limit, the machine's commit): the core grows each ring alone, all or
+        // nothing, and says what it added and whether it was refused; the rest of the charge goes back and the want waits
+        let (added, refused) = self.net.tcp_grow(id, snd, rcv);
+        let added = added as u64;
+        if added < cost {
+            self.refund(account, cost - added);
+        }
+        if let Some(c) = self.charged.get_mut(&id) {
+            c.buffers += added;
+        }
+        self.note_rcv_buf(id);
+        if refused {
+            // (no want is tried again until memory has come back: a connection gone, or a grow that the heap took in full)
+            self.heap_refused = true;
+            self.park(id, cost.max(1));
+            return false;
+        }
+        self.heap_refused = false;
+        self.unpark(id);
+        true
+    }
+
+    fn park(&mut self, id: ConnId, cost: u64) {
+        self.parked.park(id, cost);
+    }
+
+    fn unpark(&mut self, id: ConnId) {
+        self.parked.unpark(id);
+    }
+
+    /// Is a parked want worth a pass: the pool is not under pressure and the cheapest of them fits what the pool has left.
+    fn parked_grantable(&mut self) -> bool {
+        !self.pressure.is_on()
+            && !self.heap_refused
+            && self
+                .parked
+                .cheapest()
+                .is_some_and(|(cost, _)| cost <= self.core.accounts().stream_left(svc::ROOT))
+    }
+
+    /// In each pass, after the core's calls and before `egress`: the wants the core has reported since the last pass, each granted or
+    /// parked; and the parked ones, cheapest first, while the pool has room for the first of them. A pass with nothing parked and no want
+    /// costs two comparisons.
+    fn grant_growth(&mut self) {
+        if self.net.tcp_has_wants() {
+            for (id, snd, rcv) in self.net.take_tcp_buffer_wants() {
+                self.try_grow(id, snd, rcv, true);
+            }
+        }
+        // the parked wants, cheapest first, while the pool is not under pressure and the cheapest fits; at most `GRANTS_PER_PASS` ring
+        // copies a pass (`more` asks for the rest)
+        for _ in 0..GRANTS_PER_PASS {
+            if !self.parked_grantable() {
+                break;
+            }
+            let Some((_, id)) = self.parked.cheapest() else {
+                break;
+            };
+            let Some((snd, rcv)) = self.net.tcp_buffer_want(id) else {
+                // (it wants no more, or it is gone)
+                self.unpark(id);
+                continue;
+            };
+            if !self.try_grow(id, snd, rcv, false) {
+                // (parked again; with the cheapest not granted nothing dearer is)
+                break;
+            }
+        }
+        // (a grant took pool bytes: the room a SYN may take is what is left, before any loopback SYN is delivered)
+        self.refresh_accept_room();
+    }
+
     fn drain_tcp(&mut self) {
-        for ev in self.net.take_tcp_events() {
-            self.tcp_event(ev);
+        let mut any = false;
+        loop {
+            let events = self.net.take_tcp_events();
+            if events.is_empty() {
+                break;
+            }
+            any = true;
+            for ev in events {
+                self.tcp_event(ev);
+            }
+        }
+        if any {
+            self.refresh_accept_room();
         }
     }
 
@@ -1409,7 +1654,6 @@ impl Netd {
                 remote,
                 ..
             } => {
-                self.gates_dirty = true;
                 let Some(skey) = self.accepts.remove(&acc) else {
                     self.net.tcp_abort(conn);
                     return;
@@ -1497,8 +1741,7 @@ impl Netd {
                 bytes,
                 ..
             } => {
-                // a SYN took a posted accept: the buffers are committed now, so they are charged now (S9-SPEC 6.2)
-                self.gates_dirty = true;
+                // a SYN took a posted accept: the buffers are committed now, so they are charged now (S9-SPEC 6.2), at what they hold
                 let account = self
                     .accepts
                     .get(&cookie)
@@ -1507,17 +1750,26 @@ impl Netd {
                         _ => None,
                     });
                 match account {
-                    Some(a) if self.core.accounts().charge_stream(a, bytes as u64).is_ok() => {
-                        self.charged.insert(conn, (a, bytes as u32));
+                    Some(a) if self.charge(a, bytes as u64).is_ok() => {
+                        self.charged.insert(
+                            conn,
+                            Charge {
+                                account: a,
+                                buffers: bytes as u64,
+                                held_over: 0,
+                            },
+                        );
+                        self.note_rcv_buf(conn);
                     }
                     // no room after all (another stream took it first): reset it; the accept goes back to its listener
                     _ => self.net.tcp_abort(conn),
                 }
             }
             TcpEvent::Released { conn } => {
-                // (a reservation may go, and a half-open connection puts its accept back)
-                self.gates_dirty = true;
+                // (a half-open connection puts its accept back, and what the connection held goes back to its account)
                 self.end_drain(conn);
+                self.unpark(conn);
+                self.heap_refused = false;
                 // the connection left the table: if its peer's FIN was delivered but the socket not yet shut down, do it now
                 // (a FIN that arrives with nothing before it ends the connection in one step: the pump never sees it)
                 if let Some(&key) = self.streams.get(&conn) {
@@ -1536,12 +1788,8 @@ impl Netd {
                     }
                 }
                 self.streams.remove(&conn);
-                if let Some((account, bytes)) = self.charged.remove(&conn) {
-                    self.core
-                        .accounts()
-                        .release_stream(account, u64::from(bytes));
-                    // (the account may have been waiting only for this: close it if nothing else holds it)
-                    let _ = self.core.accounts().close(account);
+                if let Some(c) = self.charged.remove(&conn) {
+                    self.refund(c.account, c.buffers + c.held_over);
                 }
             }
         }
@@ -1943,7 +2191,7 @@ impl Service for Netd {
             Some(Conn::Service { class }) => K::Service(*class),
             Some(Conn::Endpoint { ep, .. }) => K::Endpoint(*ep),
             Some(Conn::Stream(_)) => K::Stream,
-            Some(Conn::TcpListener { lid }) => K::TcpListener(*lid),
+            Some(Conn::TcpListener { lid, .. }) => K::TcpListener(*lid),
             None => return,
         };
         match kind {
@@ -1958,21 +2206,23 @@ impl Service for Netd {
                     }
                     return;
                 }
+                // no limit of its own on connections or stream bytes: what the pool allows (NET7 as amended, OD411)
                 let limits = Limits {
-                    conns: pn::limits::CONNS_PER_ACCOUNT,
+                    conns: u32::MAX,
                     held_bytes: 64 * 1024,
                     inflight: 16,
-                    stream_bytes: u64::from(pn::limits::STREAM_BYTES_PER_ACCOUNT),
+                    stream_bytes: u64::MAX,
                     file_bytes: u32::MAX,
                 };
                 let Ok(account) = self.core.open_account(svc::ROOT, limits) else {
                     sys::handle_close(hs[0]);
                     return;
                 };
+                // (there is no reply to a forwarded open: a refusal, the account's or the heap's, is the client's end closing)
                 if self
                     .core
-                    .add_conn(hs[0], account, Conn::Service { class })
-                    .is_none()
+                    .try_add_conn(hs[0], account, Conn::Service { class })
+                    .is_err()
                 {
                     sys::handle_close(hs[0]);
                     let _ = self.core.accounts().close(account);
@@ -1986,16 +2236,16 @@ impl Service for Netd {
     }
 
     fn closed(&mut self, conn: Conn) {
-        // (`closed` runs after the pass: what it leaves, an event of the core or a gate to work out again, gets one)
-        self.gates_dirty = true;
+        // (`closed` runs after the pass: what it leaves, an event of the core or a refund to put to use, gets one)
         self.more = true;
         match conn {
-            Conn::Endpoint { ep, .. } => {
+            Conn::Endpoint { ep, account, .. } => {
                 self.net.close(ep);
                 self.eps.remove(&ep);
+                self.refund(account, ENDPOINT_BYTES);
             }
             Conn::Stream(st) => self.stream_closed(*st),
-            Conn::TcpListener { lid } => self.listener_closed(lid),
+            Conn::TcpListener { lid, account } => self.listener_closed(lid, account),
             _ => {}
         }
     }
@@ -2084,11 +2334,27 @@ pub fn app_main() -> i32 {
     if p.status != 0 {
         return 5;
     }
+    // The memory budget, read once (KLIM9): Linux's `tcp_mem[2]` of the machine's RAM (3/32), bounded by three quarters of the room this
+    // program's job has (a quarter stays for the stack's own heap, its tables and fragmentation). No stand-in figure: a stack that cannot
+    // read either has no budget, and ends.
+    let (Some(own_job), Ok(machine)) = (env.handle(Role::OwnJob), sys::machine()) else {
+        return EXIT_NO_BUDGET;
+    };
+    let room = sys::job_usage(own_job, sys::Reading::PagesInForce);
+    if room.status != 0 {
+        return EXIT_NO_BUDGET;
+    }
+    let budget = Budget::compute(
+        machine.ram_pages.saturating_mul(4096),
+        Budget::room_of_pages(room.a2 as u64),
+    );
+    // The pool: the root account. No count of connections and no limit on a program's own: the stack's streams are bounded by the bytes
+    // each charges (OD411, NET7).
     let pool = Limits {
-        conns: pn::limits::POOL_CONNS,
+        conns: u32::MAX,
         held_bytes: 256 * 1024,
         inflight: 64,
-        stream_bytes: u64::from(pn::limits::POOL_STREAM_BYTES),
+        stream_bytes: budget.pool,
         file_bytes: u32::MAX,
     };
     let mut d = Netd {
@@ -2115,15 +2381,19 @@ pub fn app_main() -> i32 {
         listeners: BTreeMap::new(),
         accepts: BTreeMap::new(),
         next_accept: 1,
-        held_socks: Vec::new(),
+        held: HeldSocks::new(),
         charged: BTreeMap::new(),
+        budget,
+        pressure: budget.pressure(),
+        parked: pn::Parked::default(),
+        heap_refused: false,
+        rcv_largest: 0,
         draining: BTreeMap::new(),
         drain_keys: BTreeMap::new(),
         drain_due: BTreeSet::new(),
         ready: VecDeque::new(),
         queued: BTreeSet::new(),
         retries: BTreeSet::new(),
-        gates_dirty: false,
         piece: alloc::vec![0; PIECE],
         more: true,
         wakes: 0,
@@ -2133,6 +2403,19 @@ pub fn app_main() -> i32 {
         fault_no_doorbell: env.var(b"FAULT") == Some(&b"no-doorbell"[..]),
         fault_crash: env.var(b"FAULT") == Some(&b"crash-on-magic"[..]),
     };
+    d.net.set_tcp_limits(netcore::TcpLimits {
+        max_orphans: usize::try_from(budget.max_orphans).unwrap_or(usize::MAX),
+        max_tw: usize::try_from(budget.max_tw).unwrap_or(usize::MAX),
+    });
+    d.refresh_accept_room();
+    rt::println!(
+        "netd: pool {} bytes (room {} pages, ram {} pages), {} orphans, {} TIME-WAIT",
+        budget.pool,
+        room.a2,
+        machine.ram_pages,
+        budget.max_orphans,
+        budget.max_tw
+    );
     // a restart re-applies the interface configuration the previous incarnation left in the blob (no waiting for DHCP)
     if let Some(bv) = env.handle(Role::NetConfigBlob) {
         if sys::process_map(me, bv, BLOB_VA, 0, 4096, PF_RW).status == 0 {

@@ -587,6 +587,7 @@ version = "0.1.0"
 name = "nettcp"
 version = "0.1.0"
 dependencies = [
+ "heapcore",
  "netsim",
  "netwire",
 ]

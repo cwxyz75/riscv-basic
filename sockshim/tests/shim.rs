@@ -13,6 +13,7 @@ fn the_errno_table_is_the_one_in_the_spec() {
         (6, EMFILE),
         (7, ENETDOWN),
         (8, ENOBUFS),
+        (17, ENOBUFS),
         (9, EOPNOTSUPP),
         (10, ECONNREFUSED),
         (11, ETIMEDOUT),

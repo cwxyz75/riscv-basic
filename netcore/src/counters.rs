@@ -73,4 +73,10 @@ counters!(
     tcp_wscale_clamped,
     tcp_ooo_pruned,
     tcp_ooo_dropped,
+    // net-limits 2: the owner's grants of growth, and TIME-WAIT past its ceiling
+    tcp_grow_refused,
+    tcp_rcvbuf_grown,
+    tcp_sndbuf_grown,
+    tcp_tw_overflow,
+    tcp_no_memory,
 );

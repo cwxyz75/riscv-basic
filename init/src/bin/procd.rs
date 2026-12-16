@@ -26,8 +26,6 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
@@ -191,16 +189,28 @@ impl Procd {
         self.entries.get(&pid)
     }
 
-    /// The name to show: the process's display name when it has one (OF6), else the first argument. **To print only (NM1)**: no entry is found, matched or ordered
-    /// by it (entries are found by pid), and the shown name is whatever the program or its launcher set.
-    fn name_of(e: &Entry) -> String {
+    /// Write the name to show: the process's display name when it has one (OF6), else the first argument. **To print only (NM1)**: no entry is
+    /// found, matched or ordered by it (entries are found by pid), and the shown name is whatever the program or its launcher set. Written
+    /// as it is read (invalid UTF-8 as U+FFFD), allocating only through `out`.
+    fn write_name(e: &Entry, out: &mut Out) -> core::fmt::Result {
         if let Ok(n) = rt::name::get(e.handle) {
             if !n.as_bytes().is_empty() {
-                return String::from_utf8_lossy(n.as_bytes()).into_owned();
+                return Self::write_lossy(n.as_bytes(), out);
             }
         }
         let first = e.args.split(|&b| b == 0).next().unwrap_or(b"");
-        String::from_utf8_lossy(first).into_owned()
+        Self::write_lossy(first, out)
+    }
+
+    fn write_lossy(bytes: &[u8], out: &mut Out) -> core::fmt::Result {
+        use core::fmt::Write;
+        for chunk in bytes.utf8_chunks() {
+            out.write_str(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                out.write_str("\u{FFFD}")?;
+            }
+        }
+        Ok(())
     }
 
     /// `Some(exit code)` once the program has ended.
@@ -241,118 +251,153 @@ impl Procd {
         Some(cur)
     }
 
-    fn render(&self, node: Node) -> Vec<u8> {
-        match node {
-            Node::PidFile(pid, f) => {
-                let Some(e) = self.entry(pid) else {
-                    return Vec::new();
-                };
-                let name = Self::name_of(e);
-                let state = match Self::exited(e) {
-                    None => "R",
-                    Some(_) => "Z",
-                };
-                match f {
-                    PidFile::Status => {
-                        let mut s = format!("Name:\t{name}\nState:\t{state}\nPid:\t{pid}\n");
-                        if let Some(c) = Self::exited(e) {
-                            s.push_str(&format!("ExitCode:\t{c}\n"));
+    /// The text of a file, built in a buffer that is grown with `try_reserve` and never aborts: `None` when the heap cannot hold it (the caller
+    /// answers NO_MEMORY, and the connection lives).
+    fn render(&self, node: Node) -> Option<Vec<u8>> {
+        use core::fmt::Write;
+        let mut out = Out {
+            v: Vec::new(),
+            ok: true,
+        };
+        let done = (|| -> core::fmt::Result {
+            match node {
+                Node::PidFile(pid, f) => {
+                    let Some(e) = self.entry(pid) else {
+                        return Ok(());
+                    };
+                    let state = match Self::exited(e) {
+                        None => "R",
+                        Some(_) => "Z",
+                    };
+                    match f {
+                        PidFile::Status => {
+                            out.write_str("Name:\t")?;
+                            Self::write_name(e, &mut out)?;
+                            write!(out, "\nState:\t{state}\nPid:\t{pid}\n")?;
+                            if let Some(c) = Self::exited(e) {
+                                writeln!(out, "ExitCode:\t{c}")?;
+                            }
                         }
-                        s.into_bytes()
-                    }
-                    PidFile::Stat => format!("{pid} ({name}) {state}\n").into_bytes(),
-                    PidFile::Cmdline => {
-                        let mut v = e.args.clone();
-                        v.push(0);
-                        v
+                        PidFile::Stat => {
+                            write!(out, "{pid} (")?;
+                            Self::write_name(e, &mut out)?;
+                            writeln!(out, ") {state}")?;
+                        }
+                        PidFile::Cmdline => {
+                            out.v
+                                .try_reserve(e.args.len() + 1)
+                                .map_err(|_| core::fmt::Error)?;
+                            out.v.extend_from_slice(&e.args);
+                            out.v.push(0);
+                        }
                     }
                 }
-            }
-            Node::Sys(SysFile::Meminfo) => {
-                // (QDEF1, KLIM9: the limit in force along the session job's chain, the machine's commit limit when none has one, and the room under it)
-                let (total, free, committed) = match self.job {
-                    Some(j) => {
-                        let used = sys::job_usage(j, sys::Reading::Pages);
-                        let force = sys::job_usage(j, sys::Reading::PagesInForce);
-                        if used.status == 0 && force.status == 0 {
-                            let (limit, room) = (force.a1 as u64, force.a2 as u64);
-                            (
-                                limit.saturating_mul(PAGE_KB),
-                                room.saturating_mul(PAGE_KB),
-                                (used.a1 as u64).saturating_mul(PAGE_KB),
-                            )
+                Node::Sys(SysFile::Meminfo) => {
+                    // (QDEF1, KLIM9: the limit in force along the session job's chain, the machine's commit limit when none has one, and the room under it)
+                    let (total, free, committed) = match self.job {
+                        Some(j) => {
+                            let used = sys::job_usage(j, sys::Reading::Pages);
+                            let force = sys::job_usage(j, sys::Reading::PagesInForce);
+                            if used.status == 0 && force.status == 0 {
+                                let (limit, room) = (force.a1 as u64, force.a2 as u64);
+                                (
+                                    limit.saturating_mul(PAGE_KB),
+                                    room.saturating_mul(PAGE_KB),
+                                    (used.a1 as u64).saturating_mul(PAGE_KB),
+                                )
+                            } else {
+                                (0, 0, 0)
+                            }
+                        }
+                        None => (0, 0, 0),
+                    };
+                    // the cache and swap lines: the session's pagers' pages and the swap, from memd (none held, none: 0)
+                    let (cached, swap_total, swap_free) = match self.memd_figures {
+                        Some(st) => (
+                            st.cache_pages.saturating_mul(PAGE_KB),
+                            st.swap_total.saturating_mul(PAGE_KB),
+                            st.swap_free.saturating_mul(PAGE_KB),
+                        ),
+                        None => (0, 0, 0),
+                    };
+                    write!(
+                        out,
+                        "MemTotal:       {total} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nCommitLimit:    {total} kB\nCommitted_AS:   {committed} kB\nCached:         {cached} kB\nSwapTotal:      {swap_total} kB\nSwapFree:       {swap_free} kB\n"
+                    )?;
+                }
+                Node::Sys(SysFile::Cpuinfo) => {
+                    let n = self.job.map_or(1, |j| {
+                        let r = sys::job_usage(j, sys::Reading::Processors);
+                        if r.status == 0 {
+                            (r.a1 as u64).max(1)
                         } else {
-                            (0, 0, 0)
+                            1
+                        }
+                    });
+                    for i in 0..n {
+                        write!(out, "processor\t: {i}\n\n")?;
+                    }
+                }
+                Node::Sys(SysFile::Uptime) => {
+                    let ms = sys::clock_get();
+                    writeln!(out, "{}.{:02} 0.00", ms / 1000, (ms % 1000) / 10)?;
+                }
+                Node::Sys(SysFile::Loadavg) => {
+                    let last = self.entries.last_key_value().map_or(0, |(p, _)| *p);
+                    writeln!(
+                        out,
+                        "0.00 0.00 0.00 {}/{} {last}",
+                        self.running,
+                        self.entries.len()
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })();
+        (done.is_ok() && out.ok).then_some(out.v)
+    }
+
+    /// One page of a directory after `cookie`, encoded (`file::encode_entries`) entry by entry with no vector of entries: the root reads one page of
+    /// the pids (`proto::procfs`), not every pid. `None` when the heap cannot hold it.
+    fn listing(&self, node: Node, cookie: &[u8], page_bytes: usize) -> Option<(Vec<u8>, usize)> {
+        match node {
+            // (the shortest entry is a one-byte name and its 3 bytes of framing)
+            Node::Root => proto::procfs::try_root_listing(
+                &self.entries,
+                cookie,
+                page_bytes,
+                &mut proto::reserve_exact,
+            ),
+            Node::Pid(_) => {
+                let names: [&[u8]; 3] = [PID_FILES[0].0, PID_FILES[1].0, PID_FILES[2].0];
+                let mut out = Vec::new();
+                let mut n = 0;
+                if let Some(from) = proto::procfs::static_from(&names, cookie) {
+                    for name in &names[from..] {
+                        match file::push_entry(
+                            &mut out,
+                            page_bytes,
+                            false,
+                            false,
+                            name,
+                            &mut proto::reserve_exact,
+                        ) {
+                            None => return None,
+                            Some(false) => break,
+                            Some(true) => n += 1,
                         }
                     }
-                    None => (0, 0, 0),
-                };
-                // the cache and swap lines: the session's pagers' pages and the swap, from memd (none held, none: 0)
-                let (cached, swap_total, swap_free) = match self.memd_figures {
-                    Some(st) => (
-                        st.cache_pages.saturating_mul(PAGE_KB),
-                        st.swap_total.saturating_mul(PAGE_KB),
-                        st.swap_free.saturating_mul(PAGE_KB),
-                    ),
-                    None => (0, 0, 0),
-                };
-                format!(
-                    "MemTotal:       {total} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nCommitLimit:    {total} kB\nCommitted_AS:   {committed} kB\nCached:         {cached} kB\nSwapTotal:      {swap_total} kB\nSwapFree:       {swap_free} kB\n"
-                )
-                .into_bytes()
-            }
-            Node::Sys(SysFile::Cpuinfo) => {
-                let n = self.job.map_or(1, |j| {
-                    let r = sys::job_usage(j, sys::Reading::Processors);
-                    if r.status == 0 {
-                        (r.a1 as u64).max(1)
-                    } else {
-                        1
-                    }
-                });
-                let mut s = String::new();
-                for i in 0..n {
-                    s.push_str(&format!("processor\t: {i}\n\n"));
                 }
-                s.into_bytes()
+                Some((out, n))
             }
-            Node::Sys(SysFile::Uptime) => {
-                let ms = sys::clock_get();
-                format!("{}.{:02} 0.00\n", ms / 1000, (ms % 1000) / 10).into_bytes()
-            }
-            Node::Sys(SysFile::Loadavg) => {
-                let last = self.entries.last_key_value().map_or(0, |(p, _)| *p);
-                format!(
-                    "0.00 0.00 0.00 {}/{} {last}\n",
-                    self.running,
-                    self.entries.len()
-                )
-                .into_bytes()
-            }
-            _ => Vec::new(),
+            _ => Some((Vec::new(), 0)),
         }
     }
 
-    /// One page of a directory after `cookie`. The root reads one page of the pids (`proto::procfs`), not every pid.
-    fn dir_page(&self, node: Node, cookie: &[u8], page_bytes: usize) -> Vec<file::DirEntry> {
-        let mut v = Vec::new();
-        match node {
-            // (the shortest entry is a one-byte name and its 3 bytes of framing)
-            Node::Root => {
-                return proto::procfs::root_page(&self.entries, cookie, page_bytes / 4).entries
-            }
-            Node::Pid(_) => {
-                for (n, _) in PID_FILES {
-                    v.push(file::DirEntry {
-                        is_dir: false,
-                        is_link: false,
-                        name: n.to_vec(),
-                    });
-                }
-            }
-            _ => {}
-        }
-        file::entries_after(v, cookie)
+    /// The heap cannot hold the answer: a header with NO_MEMORY, and the connection lives.
+    fn no_memory(&mut self, key: u64, txid: u32) {
+        self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[]);
     }
 
     fn send(&mut self, key: u64, txid: u32, st: i32, a: u64, payload: &[u8]) {
@@ -636,9 +681,10 @@ impl Procd {
                     return self.send(key, txid, denied, 0, &[]);
                 }
                 let page = file::dir_page(req.b);
-                let entries = self.dir_page(node, req.payload, page);
-                let (bytes, n) = file::encode_entries(&entries, page);
-                self.send(key, txid, 0, n as u64, &bytes);
+                match self.listing(node, req.payload, page) {
+                    Some((bytes, n)) => self.send(key, txid, 0, n as u64, &bytes),
+                    None => self.no_memory(key, txid),
+                }
             }
             op::STAT | op::FSTAT => {
                 if !need(pr::READ) {
@@ -652,23 +698,29 @@ impl Procd {
                 let Some(t) = target else {
                     return self.send(key, txid, status::NOT_FOUND, 0, &[]);
                 };
+                let size = if t.is_dir() {
+                    0
+                } else {
+                    let Some(text) = self.render(t) else {
+                        return self.no_memory(key, txid);
+                    };
+                    text.len() as u64
+                };
                 let info = file::StatInfo {
                     kind: if t.is_dir() { 2 } else { 1 },
-                    size: if t.is_dir() {
-                        0
-                    } else {
-                        self.render(t).len() as u64
-                    },
+                    size,
                     mtime: 0,
                     mode: if t.is_dir() { 0o555 } else { 0o444 },
                     uid: file::ABSENT,
                     gid: file::ABSENT,
                 };
-                self.send(key, txid, 0, 0, &info.encode_payload());
+                self.send(key, txid, 0, 0, &info.to_bytes());
             }
             op::GETSIZE => {
-                let n = self.render(node).len() as u64;
-                self.send(key, txid, 0, n, &[]);
+                let Some(text) = self.render(node) else {
+                    return self.no_memory(key, txid);
+                };
+                self.send(key, txid, 0, text.len() as u64, &[]);
             }
             op::READ => {
                 if !need(pr::READ) {
@@ -678,7 +730,9 @@ impl Procd {
                 if len > file::MAX_IO {
                     return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
                 }
-                let data = self.render(node);
+                let Some(data) = self.render(node) else {
+                    return self.no_memory(key, txid);
+                };
                 let from = (req.a as usize).min(data.len());
                 let to = from.saturating_add(len).min(data.len());
                 self.send(key, txid, 0, (to - from) as u64, &data[from..to]);
@@ -689,6 +743,23 @@ impl Procd {
                 self.send(key, txid, denied, 0, &[]);
             }
         }
+    }
+}
+
+/// A buffer that formatting writes into: it grows with `try_reserve`, and a refusal is a failed write (`ok` false), not an abort.
+struct Out {
+    v: Vec<u8>,
+    ok: bool,
+}
+
+impl core::fmt::Write for Out {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        if self.v.try_reserve(s.len()).is_err() {
+            self.ok = false;
+            return Err(core::fmt::Error);
+        }
+        self.v.extend_from_slice(s.as_bytes());
+        Ok(())
     }
 }
 
