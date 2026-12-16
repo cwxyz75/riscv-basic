@@ -232,6 +232,11 @@ fault-job-unlink-early = []
 # KLIM13's negative control: two consumers of the unlink stack meet the same slot (a pop whose head moves on by a store, not by a
 # compare-and-swap that proves the slot still the head's): a slot is unlinked twice (`kcore/tests/job_unlink_consumers.rs` must fail, under shuttle)
 fault-unlink-shared-consume = []
+# KLIM10's negative controls (`kcore/tests/job_closed_stack.rs` must fail, under loom): `fault-closed-relaxed` pushes a closed job's channel on the stack with a
+# relaxed compare-and-swap of the head (the reaper's swap then need not see the job's next word: a job is lost or looked at twice), `fault-closed-clear-late` clears
+# a job's link only after the caller's look at it (a close refused meanwhile is looked at by nobody).
+fault-closed-relaxed = []
+fault-closed-clear-late = []
 # LGS2's negative controls (OD341). `commit_counter_model` must fail with `fault-commit-no-sum` (a charge compared against the estimate without summing the
 # per-hart parts: a stock on another hart refuses a charge the exact count admits) and with `fault-commit-lower-no-drain` (a lowered limit that leaves the stock
 # in place: a charge from stock is admitted past it). `commit_concurrency` (loom) must fail with `fault-commit-check-then-add` (the counter looked at, then

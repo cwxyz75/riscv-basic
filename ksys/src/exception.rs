@@ -14,7 +14,6 @@ use kcore::ipc::{self, ExcLevel, ExceptionObj, Kobjs, Quota};
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
 use kcore::job::{JobId, Payer, Resource};
-use kcore::jobhead::ChannelStep;
 use kcore::object::ObjId;
 use kcore::sched::Tid;
 
@@ -1945,9 +1944,9 @@ pub fn is_exception(us: &Shared, obj: ObjId) -> bool {
     ipc::is_kind(&us.reg, obj, abi::info::kind::EXCEPTION)
 }
 
-/// The job exception channels whose kernel end has lost its reader, as the scan finds them: every job with a channel whose user end is gone (KSC4: the
-/// index `reap_closed_job_channels` takes them from replaced this look at every job; it stays as the oracle of the tests, and as the fallback should the log
-/// have lost an entry).
+/// The job exception channels whose kernel end has lost its reader, as the scan finds them: every job with a channel whose user end is gone (KSC4, KLIM10: the
+/// stack `reap_closed_job_channels` takes them from replaced this look at every job; it stays as the oracle of the tests: a look at every job with a channel,
+/// which no call makes).
 pub fn closed_job_channels_scan(us: &Shared, jobs: &mut dyn JobsAt) -> Vec<kcore::job::JobId> {
     let mut v: Vec<kcore::job::JobId> = job_channels(us, jobs)
         .into_iter()
@@ -1989,48 +1988,44 @@ fn closed_channel_of(
 
 /// The kernel ends of job exception channels whose user end has closed: closed, so the channel and the job it is charged to can go (the kernel
 /// calls this when objects have been destroyed). A process's own channel goes with the process. What a close leaves owed is paid by the caller's
-/// installed dying list (ORG1, KW1). The registry counts the deaths of watched peers (`Shared::dead_peers_take`): one swap when none died, a look at
-/// every job with a channel when some did.
+/// installed dying list (ORG1, KW1). **The work is the closes, not the jobs** (KLIM10): the close that told the kernel end its peer is gone pushed the job
+/// on the heads' stack of closed channels (`Dying::peer_told`, `JobHeads::note_closed`), and the reap takes that stack and looks at those jobs and no
+/// other; with no death it is one swap of the registry's count.
 pub fn reap_closed_job_channels(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt) {
-    if !reap_job_channels_begin(us) {
-        return;
-    }
-    let mut from = 0u32;
-    while reap_job_channels_step(us, jobs, &mut from) {}
+    let mut cursor = reap_job_channels_begin(us, jobs);
+    while reap_job_channels_step(us, jobs, &mut cursor) {}
 }
 
-/// The start of a reap (KLIM1, KW1): swaps the count of deaths of watched job channels; false when none died (nothing to look at).
-pub fn reap_job_channels_begin(us: &mut impl AsProcCx) -> bool {
-    us.proc_cx()
+/// The start of a reap (KLIM1, KW1): swaps the count of deaths of watched job channels and, when some died, takes the stack of the jobs they were pushed
+/// for (one swap, nothing allocated); the cursor of the steps ([`JobHeads::next_closed`]), 0 when none died (nothing to look at).
+pub fn reap_job_channels_begin(us: &mut impl AsProcCx, jobs: &dyn JobsAt) -> u32 {
+    if us
+        .proc_cx()
         .objs()
         .shared()
         .dead_peers_take(kcore::object::CLOSE_JOB_EXC)
-        != 0
+        == 0
+    {
+        return 0;
+    }
+    jobs.heads().claim_closed()
 }
 
-/// One step of a reap: the heads from `from` on, [`kcore::job::JOB_WALK_BUDGET`] of them at most, up to the first job whose channel's user end closed, whose
-/// kernel end is closed (one job at a time, so that no list is made: this runs where nothing may be refused). `from` moves on; false when the walk is done.
-/// The kernel runs each step in a section and a pin of its own and passes a preemption point between two (no lock is held between steps).
+/// One step of a reap: the next job of the claimed list, its channel's kernel end closed if its user end has closed (one job at a time, so that no list is
+/// made: this runs where nothing may be refused). `cursor` moves on; false when the list is done (nothing more to look at). The job is looked at after its link was cleared, so a
+/// close that comes meanwhile pushes it again or is seen by this look (`JobHeads::note_closed`). The kernel runs each step in a section and a pin of its own
+/// and passes a preemption point between two (no lock is held between steps); a step is one job's look, whatever the number of jobs.
 pub fn reap_job_channels_step(
     us: &mut impl AsProcCx,
     jobs: &mut dyn JobsAt,
-    from: &mut u32,
+    cursor: &mut u32,
 ) -> bool {
     let us = &mut us.proc_cx();
-    let j = match jobs
-        .heads()
-        .next_with_channel(*from, kcore::job::JOB_WALK_BUDGET)
-    {
-        ChannelStep::Found(j) => j,
-        ChannelStep::More(next) => {
-            *from = next;
-            return true;
-        }
-        ChannelStep::End => return false,
+    let Some(j) = jobs.heads().next_closed(cursor) else {
+        return false;
     };
-    *from = j.index().saturating_add(1);
     let Some((obj, h)) = closed_channel_of(us, jobs, j) else {
-        return true;
+        return *cursor != 0;
     };
     let shared = us.shared;
     let mut ktable_g = shared.ktable.lock();
@@ -2042,5 +2037,5 @@ pub fn reap_job_channels_step(
         // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays: the installed list)
         let _ = ktable.close_bounded(objs, h);
     }
-    true
+    *cursor != 0
 }

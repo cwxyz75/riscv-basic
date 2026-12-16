@@ -2903,12 +2903,19 @@ impl<'a, T: Object> Reach<'a, T> {
                 l.pressure_remove(job, id);
             }
         };
+        // (KLIM10: a job's exception channel whose user end closed is pushed on the job heads' stack, so the reap costs the closes; no ledger, no jobs)
+        let watch_told = |kind: usize, tag: u64| {
+            if let (CLOSE_JOB_EXC, Some(l), Ok(index)) = (kind, ledger, u32::try_from(tag)) {
+                let _ = l.heads().note_closed(JobId::from_index(index));
+            }
+        };
         let mut env = crate::dying::DyEnv {
             shared: self.shared,
             timers: self.timers,
             ans,
             credit: &credit,
             unlist: &unlist,
+            watch_told: &watch_told,
         };
         f(&mut env)
     }
