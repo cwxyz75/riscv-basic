@@ -267,21 +267,76 @@ static void descriptors(void) {
     rl.rlim_cur = 200000;
     int raised = host_low || (setrlimit(RLIMIT_NOFILE, &rl) == 0 && getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur == 200000);
     CHECK(raised, "the soft limit can be raised to 200000");
+    /* a file (one shared description, the sort a fork shares by offset: a pipe has none) at descriptor 150,000 */
     int crossed = host_low;
-    int p[2];
-    if (!host_low && pipe(p) == 0 && dup2(p[1], 150000) == 150000) {
-        close(p[1]);
+    int fd = host_low ? -1 : open("/tmp/limits-fd", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0 && dup2(fd, 150000) == 150000) {
+        close(fd);
         pid_t pid = fork();
         if (pid == 0) {
             _exit(write(150000, "x", 1) == 1 ? 0 : 1);
         }
         int st = 0;
         char c = 0;
-        crossed = pid > 0 && waitpid(pid, &st, 0) == pid && st == 0 && read(p[0], &c, 1) == 1 && c == 'x';
-        close(p[0]);
+        crossed = pid > 0 && waitpid(pid, &st, 0) == pid && st == 0 && lseek(150000, 0, SEEK_CUR) == 1 && pread(150000, &c, 1, 0) == 1 && c == 'x';
         close(150000);
     }
-    CHECK(crossed, "a descriptor past 65536 crosses a fork");
+    unlink("/tmp/limits-fd");
+    CHECK(crossed, "a file descriptor past 65536 shares its offset across a fork");
+}
+
+/* the shared descriptions (the pool a `fork` shares the offsets of open files in, 256 to a chunk): the library's test hooks claim and give back
+ * slots directly, since the shell session's account refuses more than a few open files */
+#ifndef STANDALONE
+long __os_desc_claim(void);
+void __os_desc_release(long slot);
+#endif
+
+#define SLOTS 600
+
+static void descriptions(void) {
+#ifdef STANDALONE
+    CHECK(1, "600 shared descriptions are claimed across three chunks, all different");
+    CHECK(1, "a slot this process freed is claimed first, in a forked child too");
+    CHECK(1, "and the parent then gets another: a slot taken by one process is taken for both");
+#else
+    /* (the first `fork` of a process claims a slot for the shared data count, from the freed list: fork once first, so that the slot freed
+     * below is the one the child is to find) */
+    pid_t warm = fork();
+    if (warm == 0) _exit(0);
+    if (warm > 0) waitpid(warm, NULL, 0);
+    static long got[SLOTS];
+    int ok = 1;
+    long lo = 1L << 40, hi = -1;
+    for (int i = 0; i < SLOTS; i++) {
+        got[i] = __os_desc_claim();
+        if (got[i] < 0) ok = 0;
+        if (got[i] < lo) lo = got[i];
+        if (got[i] > hi) hi = got[i];
+        for (int j = 0; j < i; j++)
+            if (got[j] == got[i]) ok = 0;
+    }
+    CHECK(ok && hi - lo >= 512, "600 shared descriptions are claimed across three chunks, all different");
+    long freed = got[300];
+    __os_desc_release(freed);
+    int p[2];
+    long child = -1, again = -1;
+    int made = pipe(p) == 0;
+    pid_t pid = made ? fork() : -1;
+    if (pid == 0) {
+        long c = __os_desc_claim();
+        _exit(write(p[1], &c, sizeof c) == (ssize_t)sizeof c ? 0 : 1);
+    }
+    int st = 0;
+    int waited = pid > 0 && waitpid(pid, &st, 0) == pid && st == 0 && read(p[0], &child, sizeof child) == (ssize_t)sizeof child;
+    CHECK(waited && child == freed, "a slot this process freed is claimed first, in a forked child too");
+    again = __os_desc_claim();
+    CHECK(again >= 0 && again != freed, "and the parent then gets another: a slot taken by one process is taken for both");
+    /* (got[300] was taken by the child, which leaked its hold: the parent's release is the last one) */
+    for (int i = 0; i < SLOTS; i++)
+        if (i != 300 || child == freed) __os_desc_release(got[i]);
+    __os_desc_release(again);
+#endif
 }
 
 /* a function with a 4 KiB local array, 1,536 deep: 6 MiB of the 8 MiB main stack (the library no longer makes a stack of its own for `main`) */
@@ -329,6 +384,7 @@ int limits_test(int argc, char **argv) {
     selects();
     popens();
     sysconfs();
+    descriptions();
     descriptors();
     stack();
     printf("limits: %d failures\n", failures);

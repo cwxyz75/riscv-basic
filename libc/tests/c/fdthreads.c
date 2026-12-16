@@ -7,6 +7,9 @@
  * "Inside a read" is shown by a handshake, not by time: on the OS the library calls a probe from inside `read`, while it holds
  * whatever a read holds, and the probe waits there for the other thread to finish its operations. The host has no probe: the
  * handshake is made after the first read returns. */
+#ifdef __APPLE__
+#define _DARWIN_UNLIMITED_SELECT 1 /* (a macOS host's select refuses n over FD_SETSIZE otherwise) */
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
