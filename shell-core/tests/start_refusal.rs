@@ -45,6 +45,8 @@ fn everything_else_is_unavailable_whoever_refused() {
         );
     }
     assert!(account_refusal_ends_start(Status::TimedOut.code()));
+    // (a job at its memory limit cannot make a channel for the account: the start ends, the mount is not dropped)
+    assert!(account_refusal_ends_start(Status::Quota.code()));
 }
 
 #[test]

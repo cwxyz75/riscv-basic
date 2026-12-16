@@ -211,6 +211,7 @@ pub fn account_refusal_ends_start(status: i32) -> bool {
     status == proto::file::status::QUOTA
         || status == proto::file::status::BAD_REQUEST
         || status == abi::status::Status::NoMemory.code()
+        || status == abi::status::Status::Quota.code()
         || status == abi::status::Status::TimedOut.code()
 }
 

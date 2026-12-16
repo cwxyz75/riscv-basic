@@ -219,7 +219,10 @@ const BROKER_IDS_BYTES: u32 = 2048;
 /// A refusal that says the server has no room for the account (or no memory, or did not answer), which ends the start: the
 /// program is not given connections outside its account (the launcher does the same).
 fn refuses_room(e: i32) -> bool {
-    e == proto::file::status::QUOTA || e == Status::NoMemory.code() || e == Status::TimedOut.code()
+    e == proto::file::status::QUOTA
+        || e == Status::NoMemory.code()
+        || e == Status::Quota.code()
+        || e == Status::TimedOut.code()
 }
 
 /// Make a program's account from `src` (the volume may allow its clients less than the program's rights, as a read-only mount does:
