@@ -26,6 +26,12 @@ refs: [IOL0, OD406, OD410, OD212, OD236, OD246, T322, FS-SPEC, X-MEMORY]
 - Pinned by the suite's `fsd_cache_stays_within_its_limit` (`init/src/bin/suite.rs:37245`, with `CACHE_PAGES=8`) and
   `fsd_trims_its_cache_on_low` (`:16483`), and `doofs/tests/cache.rs` (`Cache::new(100, 10)` and the like at `:317,345,362,382,435`).
 - memfsd is not here: its data is in its heap, not a cache (IOL7).
+- **Walks that the cap removals would make unbounded** (scan review, 2026-12-16):
+  - `trim_down` (`doofs/src/cache.rs:623`) tries up to `self.lru.len()` pages. A dirty page answers KEPT to its `decommit` syscall
+    and is rotated to the newest end.
+  - `writeback_all` (`cache.rs:752`), run by `flush` (`fsd.rs:1124`) at every 2-second commit and every memd notice, makes a
+    `dirty_runs` query (`pager_query_dirty`) for **every** file in `writable`, dirty or not. Today `CACHE_FILES` bounds that set at
+    1024.
 
 ## Solution
 
@@ -33,10 +39,19 @@ refs: [IOL0, OD406, OD410, OD212, OD236, OD246, T322, FS-SPEC, X-MEMORY]
    default; `CACHE_PAGES=<n>` stays as a test setting. Its bounds are then fsd's job limit (whatever its ancestors allow), memd's trims
    and the kernel's reclaim of clean pager pages. `over_cap` is false with no cap. The read-ahead condition (`fsd.rs:2035`, a cache of
    at least 64 pages) holds for `None`.
-2. **A refused supply drops clean pages and tries once more.** In `serve_pages` (`cache.rs:575`), when `supply` fails with
-   `rt::abi::status` `QUOTA` or `NO_MEMORY`: call `trim_down` with `target = resident.saturating_sub(n)` (the oldest clean pages, never the
-   page asked for: `keep`), and if it released at least one page, supply once more; then fail the pages as today. One retry, no wait
-   (CONCURRENCY.md: no loop on a refusal). A cache of dirty pages only fails at once; the writeback on the commit interval cleans them.
+2. **A refused supply drops clean pages and tries once more, with a bounded trim.**
+   - **Two LRUs.** `Cache` keeps `ro_lru` for the pages of files never given out with WRITE (`!writable.contains(node)` when the page
+     was supplied), which cannot be dirty, and `lru` for the rest. Both are stamp-ordered `BTreeMap`s as today, and each page is on
+     exactly one. `set_writable(node)` moves that file's resident pages from `ro_lru` to `lru` (a walk of its `held`, once per file
+     per writable `GetVmo`). Pages go back only when the file's VMO is closed.
+   - `trim_down(target, budget)` takes from `ro_lru` first, then `lru`, and stops after `budget` tries.
+   - In `serve_pages` (`cache.rs:575`), when `supply` fails with `rt::abi::status` `QUOTA` or `NO_MEMORY`, it calls
+     `trim_down(resident.saturating_sub(n), n + RETRY_TRIM)` with `RETRY_TRIM` = 64 (a bound on one fault's work, listed in IOL0's
+     table). This takes the oldest clean pages and never the page asked for (`keep`). If it released at least one page, it supplies
+     once more; then it fails the pages as today. One retry, no wait (CONCURRENCY.md: no loop on a refusal).
+   - A cache whose first `n + 64` candidates are dirty fails at once. The writeback on the commit interval cleans them.
+   - The memd trims (`trim_to`) keep an unbounded budget (`usize::MAX`): `flush()` writes back first, and their work is the pages they
+     release.
 3. **No count of files.** Delete `max_files` and `CACHE_FILES`; `Cache::open` loses its `quota` argument. A `GetVmo` the kernel refuses
    (`pager_create_vmo`: the job's objects or kernel bytes) answers the kernel's status mapped as fsd maps other kernel refusals (`QUOTA`
    to `QUOTA`, `NO_MEMORY` to `NO_MEMORY`).
@@ -46,7 +61,19 @@ refs: [IOL0, OD406, OD410, OD212, OD236, OD246, T322, FS-SPEC, X-MEMORY]
    blocks that are not being read (every cached block is clean: the cache is write-through). fsd's memd handler (`fsd.rs:659-680`) trims
    it too, to `trim_target(blocks, level).max(2 * bcache::MAX_RUN)` (64 blocks: a request's run still fits). The heap memory freed is
    reused by fsd (the allocator keeps it; OD410 says so).
-5. Update fsd's module doc (`fsd.rs:8`) and the comments at `:78-93`.
+5. **The commit writes back only the files that may be dirty.**
+   - fsd keeps `maybe_dirty: BTreeSet<NodeId>`. A node goes in on:
+     - a WRITEBACK notice from the pager channel (`fsd.rs:767`: the request's key is the node);
+     - a READ request for a writable file (`:763`, the existing guard for a lost notice);
+     - fsd's own `Cache::write` (a client's `WRITE` through the cache).
+   - `writeback_all` takes the nodes of `maybe_dirty` instead of all of `writable`. A node leaves the set when its `writeback` found no
+     dirty run and its last `dirty_runs` look reached the VMO's end, which re-arms the kernel's notice (SYSCALLS `pager_query_dirty`),
+     or when its VMO is closed.
+   - A notice can be lost to a full channel (SYSCALLS l.964). When fsd's drain of the pager channel reads a full channel's worth in one
+     drain (`EXC_QUEUE_MSGS`, 128 requests), it sets `sweep_all`. The next `flush` then takes all of `writable` once and clears the
+     flag.
+   - `Sync`, `fsync` and `msync` take `maybe_dirty` plus the named file.
+6. Update fsd's module doc (`fsd.rs:8`) and the comments at `:78-93`.
 
 ## Acceptance check (written first)
 
@@ -59,6 +86,13 @@ refs: [IOL0, OD406, OD410, OD212, OD236, OD246, T322, FS-SPEC, X-MEMORY]
 - Host (run once): `doofs/tests/cache.rs`: a `Pages` double that refuses one supply with `QUOTA` while clean pages are resident: the request
   is served and the oldest clean page is gone; with dirty pages only the request fails and no dirty page is dropped.
   `doofs/tests/bcache.rs`: `trim_to` drops the oldest blocks and none being read.
+- **Visit counts at two sizes** (host, written first, as KLIM12's were; each fails today). In `doofs/tests/cache.rs` the `Pages`
+  double counts `decommit` and `dirty_runs` calls.
+  - With 1,000 and with 10,000 dirty resident pages and one clean page, a refused supply makes at most `n + 64` decommits. The clean
+    page of a read-only file is the one dropped, so the request is served.
+  - `writeback_all` over 1,100 writable files, one of them in `maybe_dirty`, makes 1 `dirty_runs` call, and the same over 110
+    files.
+  - After `sweep_all` it makes 1,100 once, then 1 again.
 - `fsd_cache_stays_within_its_limit` and `fsd_trims_its_cache_on_low` still pass unchanged.
 
 ## Tests and docs in the same PR
@@ -68,4 +102,4 @@ refs: [IOL0, OD406, OD410, OD212, OD236, OD246, T322, FS-SPEC, X-MEMORY]
 
 ## Review and gates
 
-Default review. No kernel locking: no lock census. 300-450 lines.
+Default review. No kernel locking: no lock census. 450-650 lines (the two LRUs and `maybe_dirty` about 150).

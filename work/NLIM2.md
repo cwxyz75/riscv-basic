@@ -22,6 +22,10 @@ refs: [NLIM0, OD411, OD406, OD104, KLIM9, QDEF2, S9-SPEC, NET-SPEC, R-SPEC, T96,
   `VecDeque` searched linearly (`:186`, `:364`, `:419`, `:734-752`, `:1050-1054`, `:1102`). S9-SPEC 6.3's 512 KiB orphan byte bound is
   not enforced (T96 (1)); the orphan cap is a fixed 32 for everybody (T98 (5)); service connections together can reserve the whole
   4 MiB pool (T98 (6)).
+- netd's `held_socks: Vec<(koid, peer)>` (`init/src/bin/netd.rs:204`) is searched with `iter().any` on every socket admitted (`:981-988`:
+  each `Connect`, stream `Open` and posted accept) and `retain`ed on every one let go (`:996`); `POOL_CONNS` bounds it at 256 today.
+- `netcore/src/tcp.rs:656-666`: the oldest orphan to reset is found by walking `orphans` past those already reset, which stay in the set
+  until their entry goes; `:419-421` the TIME-WAIT check of `tcp_port_in_use` matches `(lport, remote, rport)` without the local address.
 - netd runs in `netsup`'s job (`init/src/bin/netsup.rs:926-976`) and holds no job handle: it cannot read any limit.
 - `libc/src/socket.rs:951-952,996-997`: `SO_RCVBUF`/`SO_SNDBUF` store and report the raw value; netd clamps it to 4 to 64 KiB.
 - Pinned by `proto/tests/net_accounts.rs:23-151` (512 KiB, 4 MiB, 32, 256), `proto/tests/wire.rs:783-787`; `init/src/net_tests.rs:1475-1500`
@@ -44,10 +48,18 @@ refs: [NLIM0, OD411, OD406, OD104, KLIM9, QDEF2, S9-SPEC, NET-SPEC, R-SPEC, T96,
    than its parent in any field that is none of its own: both are QDEF2's (this ticket only uses them). The pool (ROOT) gets `stream_bytes = P`, `conns = u32::MAX`. Each service connection's account (`netd.rs:1945-1953`) gets `conns =
    u32::MAX`, `stream_bytes = u64::MAX`: **no limit of its own; what the pool allows** (OD411; NET7 as amended). Every connection netd
    holds (endpoint, stream, listener, posted accept) charges `CONN_BYTES` to `stream_bytes` when added and refunds it exactly when it goes:
-   `CONN_BYTES = size_of::<StreamState>() + netcore::tcp_record_bytes()`, rounded up to a multiple of 64, where `tcp_record_bytes()` =
-   `size_of` of netcore's `Entry` (with its `Conn`) plus two B-tree slots (`conns` and `by_tuple`: key plus value each). A UDP or echo
-   endpoint charges `size_of::<Endpoint>()` plus one B-tree slot, rounded the same way. Delete `CONNS_PER_ACCOUNT`, `POOL_CONNS`,
-   `STREAM_BYTES_PER_ACCOUNT`, `POOL_STREAM_BYTES`.
+   `CONN_BYTES = size_of::<StreamState>() + netcore::tcp_record_bytes() + HELD_SOCK_BYTES`, rounded up to a multiple of 64, where
+   `tcp_record_bytes()` = `size_of` of netcore's `Entry` (with its `Conn`) plus two B-tree slots (`conns` and `by_tuple`: key plus value
+   each), and `HELD_SOCK_BYTES` is one slot of each of netd's held-socket indexes (step 3a: 16 bytes in `held`, 8 in `held_peers`, plus
+   B-tree overhead per slot, counted as for `tcp_record_bytes`). A UDP or echo endpoint charges `size_of::<Endpoint>()` plus one B-tree
+   slot, rounded the same way (it holds no socket). Delete `CONNS_PER_ACCOUNT`, `POOL_CONNS`, `STREAM_BYTES_PER_ACCOUNT`, `POOL_STREAM_BYTES`.
+3a. **Held sockets are indexed, not listed** (connections are no longer counted, so the list would grow without bound and every `Connect` would
+   cost a walk of it). `held_socks: Vec<(u64, u64)>` becomes `held: BTreeMap<u64 koid, u64 peer>` and `held_peers: BTreeSet<u64 peer>`,
+   in a small pure struct `proto::net::HeldSocks` (in `proto` because `init` has no host tests; netd uses it) with `admit(koid, peer)
+   -> bool` and `forget(koid)`. `admit` refuses when `held.contains_key(koid) || held_peers.contains(&koid) || held.contains_key(peer)`
+   (the three cases of `netd.rs:983-984`: the same socket, the peer of one held, a socket whose peer is held), else inserts in both;
+   `forget` removes `koid` from `held` and its peer from `held_peers`. netd is single-threaded: no lock. Each costs `O(log n)`; the memory
+   is inside `CONN_BYTES` above, so it is charged to the stream's account like the rest of the connection.
 4. **Buffer figures** (`proto::net::limits`, Linux's sysctls): `SND_BUF_DEFAULT` 16,384 (`tcp_wmem[1]`), `RCV_BUF_DEFAULT` 131,072
    (`tcp_rmem[1]`), `BUF_MIN` 4,096 (`tcp_*mem[0]`), `BUF_SET_MAX` 212,992 (`rmem_max`/`wmem_max`: the most an explicit size gets),
    `SND_BUF_AUTO_MAX` 4,194,304 (`tcp_wmem[2]`), `RCV_BUF_AUTO_MAX` 6,291,456 (`tcp_rmem[2]`). Replace `STREAM_BUF_*` and
@@ -62,10 +74,20 @@ refs: [NLIM0, OD411, OD406, OD104, KLIM9, QDEF2, S9-SPEC, NET-SPEC, R-SPEC, T96,
 6. **Refusals.** A full pool is `NoBuffers` (libc `ENOBUFS`, as Linux past `tcp_mem[2]`); an account with a limit of its own (none is made
    today) still answers `Quota`.
 7. **Orphans** (`netcore`): `ORPHAN_MAX` is replaced by `Core::set_tcp_limits(TcpLimits { max_orphans, max_tw })` (default: unlimited, for
-   host tests). Past `max_orphans` the oldest orphan not already reset is reset (as today). An orphan's bytes stay charged to its account while
-   it lives, then to ROOT; the pool counts both, so nothing moves in P. There is no separate orphan byte pool (T96 (1)).
-8. **TIME-WAIT** (`netcore`): `BTreeMap<Four, TimeWaitRec>` beside the existing `time_wait_timers` set; every linear search becomes a lookup,
-   `tcp_time_wait_count` its `len`. Past `max_tw` a new TIME-WAIT is not kept: the connection closes at once, counted `tcp_tw_overflow`
+   host tests). **`orphans` holds only live orphans:** `tcp_reset_orphan` removes `(orphan_since, id)` from `orphans` when it sets
+   `orphan_reset` (keeping `orphan_since` on the entry; `tcp_remove`'s removal of an absent row is harmless), and the work-loop reset of an
+   orphan holding unread data (`tcp.rs:1148-1152`) goes through `tcp_reset_orphan` instead of setting the flag by hand. So `orphans.len()` is
+   the live count (`tcp_orphan_count`), and past `max_orphans` the oldest live orphan is `orphans.first()`, reset in `O(log n)`, with no
+   walk past reset ones; a `#[doc(hidden)]` counter `orphan_visits` counts the orphan rows read to choose one. **An orphan's bytes stay charged to its own account until the connection is released**, exactly as a stream's:
+   nothing is moved to ROOT and nothing walks an account's orphans. The account cannot close while charged (`svc::Accounts::close` refuses
+   while `stream != 0`) and netd already closes it when its last charge is refunded (`netd.rs:1526-1530`, through `charged:
+   BTreeMap<ConnId, (AccountId, bytes)>`). The pool counts every account's charges, so P is exact. There is no separate orphan byte pool
+   (T96 (1)).
+8. **TIME-WAIT** (`netcore`): `BTreeMap<Four, TimeWaitRec>` beside the existing `time_wait_timers` set; every linear search becomes a lookup
+   by the full four-tuple `(local, lport, remote, rport)`, `tcp_time_wait_count` its `len`. That includes `tcp_port_in_use` (`tcp.rs:419-421`,
+   called once per ephemeral-port probe): it looks up `(local, port, remote, rport)` with the connect's local address, as `by_tuple` is
+   looked up beside it; the old match without `local` goes (a record holds a four-tuple, which is what RFC 9293 reserves). The expiry loop
+   (`:1102`) and `tcp_input` (`:734`) look up the timer's or segment's key; the oldest record is no longer forgotten to make room (`tcp.rs:1050-1052` goes). Past `max_tw` a new TIME-WAIT is not kept: the connection closes at once, counted `tcp_tw_overflow`
    (Linux's "time wait bucket table overflow"). Records charge nothing to accounts: they are bounded by `max_tw`.
 9. **`MAX_CONNS`** is deleted with the checks at `tcp.rs:493` and `:807` and `ConnectError::TooMany` (`status_of_connect_error` at
    `netd.rs:877` loses that arm): connections are bounded by the bytes each charges in netd, or by the caller in host tests.
@@ -77,6 +99,8 @@ refs: [NLIM0, OD411, OD406, OD104, KLIM9, QDEF2, S9-SPEC, NET-SPEC, R-SPEC, T96,
     `tcp_sndbuf_grown`, `tcp_tw_overflow`. All through the existing `GetStats`. The reply
     stays far inside `rt::net`'s `REPLY_MAX` (4096; NLIM4 raises it to 16,388): `GetStats` is `4 + 12 x pairs`, about 75 pairs today
     (netcore's counters, the ring's 11, netd's 3), about 100 with this epic's, so about 1,200 bytes; 4096 holds 341 pairs.
+12. **Not here: the transmit queue.** The TCP work loop's room check (a connection leaves the work queue only when the transmit queue,
+    the loopback queue and the frame budget have room) is NLIM4's, which changes those queues; this ticket leaves `tcp_poll`'s loop as it is.
 
 **Acceptance check (written first; each fails today).**
 - `proto/tests/net_accounts.rs` (H19's independent recomputation, extended): random histories of connect, grow, release, orphan and account
@@ -84,6 +108,16 @@ refs: [NLIM0, OD411, OD406, OD104, KLIM9, QDEF2, S9-SPEC, NET-SPEC, R-SPEC, T96,
   pool never exceeded, a growth refused exactly when the model says. Fails: counts, and growth is not modelled.
 - `netcore/tests/tcp.rs`: `orphans_past_max_orphans_reset_the_oldest` (max 3); `time_wait_past_max_tw_is_not_kept` (max 2: the third closes
   with no record, `tcp_tw_overflow` 1); `a_time_wait_record_is_found_among_a_thousand`.
+  `a_burst_of_releases_resets_the_oldest_live_orphan_each_time` (step count at two sizes): `max_orphans` 10, then 100 and 1,000 draining
+  connections released in one batch with no poll between: each reset is `orphans.first()` before it, `tcp_orphan_count` never exceeds
+  the max, and the orphan entries read (a `#[doc(hidden)]` counter `orphan_visits`) grow by one per release at both sizes. Fails today:
+  reset orphans stay in the set and each release walks past them.
+  `time_wait_blocks_only_its_own_four_tuple`: with 1,000 records, one of them `(L, 5000, R, 80)`, `tcp_connect` from local port 5000 to
+  `R:80` is `AddrInUse` and to `R:81` succeeds; `tcp_visits` does not change (the check is two map lookups, not a walk of the records).
+- `proto/tests/net_accounts.rs` `held_sockets_are_indexed` (step count at two sizes): `HeldSocks` counts its map operations in a
+  `#[doc(hidden)]` counter; with 100 and then 10,000 pairs admitted, the same koid, a held socket's peer and a socket whose peer is held
+  are each refused, `forget` frees both, and every `admit` costs at most 5 map operations and every `forget` at most 2, at both sizes.
+  Fails today: the struct does not exist (netd's list is walked).
 - Suite, `init/src/net_tests.rs` `net_stream_buffers_grow_and_come_back` (new, registered in `suite.rs`):
   (a) `POOL_BYTES` equals `min(machine pages x 4096 x 3/32, pages_room x 4096 x 3/4)` computed by the test from its own MACHINE and JOB
   readings of the stack's job;
@@ -104,4 +138,4 @@ refs: [NLIM0, OD411, OD406, OD104, KLIM9, QDEF2, S9-SPEC, NET-SPEC, R-SPEC, T96,
 pool bounds the stack and is shared by accounts that have no limit of their own"; NET13 ("reservation" is the current size; a growth is
 charged before it happens; a refused growth changes nothing); NET22 unchanged. SYSCALLS.md and TEST-TOOLS.md: no change.
 
-**Review and gates.** **Fable** (accounting in the stack: NET7, NET13); its own feature PR. No kernel locking: no census. About 1,200 lines.
+**Review and gates.** **Fable** (accounting in the stack: NET7, NET13); its own feature PR. No kernel locking: no census. About 1,300 lines.

@@ -16,6 +16,9 @@ refs: [NLIM0, OD411, OD406, NET-SPEC, S9-SPEC, T101]
   and a linear `find` (`:662-700`); eviction is a linear `min_by_key`. `resolving: Vec<Resolving>` is searched linearly (`:566-610`, the
   ARP timers in `poll`), and `earliest_with` takes a linear `min`. `:38-39` `ARP_PENDING_PER_ENTRY` 4 and `ARP_PENDING_TOTAL` 16
   (`:576-588`). `:46` `TX_QUEUE_MAX` 64 frames (`:645`). `netcore/src/tcp.rs:27` `LOOPBACK_QUEUE` 32 (TCP `:912`, `:1156`; UDP `lib.rs:522`).
+- `netcore/src/lib.rs:433-436`: closing an endpoint walks every pending packet of every unresolved neighbour; `:275`, `:588` sum the
+  queues on each call. `netcore/src/tcp.rs:1139-1175`: with the transmit queue full, each pass pops, visits and re-queues every queued
+  connection without sending.
 - `proto/src/net.rs:115` `ARP_MAX` 64 bounds `GetArp`'s reply (`:675-700`). The client reads every reply of the stack's service channel
   into a buffer of `REPLY_MAX` 4096 bytes (`rt/src/net.rs:29`, used at `:166` and `:238`): a reply of 1,024 rows (16,388 bytes) would not fit.
 - `dns/src/lib.rs:230-262`: `CACHE_ENTRIES` 16 in a `Vec`, a linear `find`, a `retain` per call, the oldest evicted; `MAX_TTL_SECS` 300.
@@ -29,14 +32,37 @@ refs: [NLIM0, OD411, OD406, NET-SPEC, S9-SPEC, T101]
    - `resolving: BTreeMap<Ip, Resolving>` and `resolve_timers: BTreeSet<(Instant, Ip)>`; `earliest_with` reads the first.
    - `NEIGH_MAX = 1024` counts resolved **and** resolving entries (Linux counts INCOMPLETE ones). Full: evict the resolved entry that expires
      soonest (`arp_evictions`); with only resolving entries left, a new resolution is refused and its packet dropped (`arp_table_full`).
-   - Per resolving entry the queued packets are bounded in bytes, `UNRES_QLEN_BYTES = 212_992`, the oldest dropped (`arp_queue_dropped`).
+   - **Pending packets are numbered and indexed by endpoint.** Each `Pending` gets a `seq: u64` from a core counter that only grows.
+     `Resolving.queue` becomes `BTreeMap<u64 seq, Pending>` (the oldest is `pop_first`) with `Resolving.bytes: usize`, the sum of its
+     packets' lengths, kept up to date at every insert and removal. Beside it, `pending_by_ep: BTreeMap<(EpId, u64 seq), Ip>` has a row for
+     each queued packet that carries a cookie (a UDP or echo send). Per resolving entry the queued packets are bounded in bytes,
+     `UNRES_QLEN_BYTES = 212_992`: while `bytes` plus the new packet's would exceed it, `pop_first` drops the oldest (`arp_queue_dropped`).
+     **Every removal of a pending packet** (that drop, the flush in `learn`, the give-up in `poll`, an endpoint's close) removes its
+     `pending_by_ep` row and subtracts its length from `Resolving.bytes` and from the frame total (step 2), so the three always agree.
+     **`close(ep)`** takes the range `pending_by_ep.range((ep, 0)..=(ep, u64::MAX))` and, for each row, removes that `seq` from that
+     neighbour's queue; a neighbour whose queue becomes empty is removed from `resolving` and its row from `resolve_timers`. It reads only
+     the closing endpoint's packets: today's walk of every neighbour's queue (`lib.rs:433-436`) is deleted. The core is single-threaded
+     (netd's one pass): no lock. Each index row is charged with its frame: the frame total counts a pending packet as its length plus
+     `PENDING_OVERHEAD` (a `const`, the `size_of` of the `Pending` and two B-tree slots, rounded up to 64).
      `ARP_CACHE_MAX`, `ARP_PENDING_PER_ENTRY` and `ARP_PENDING_TOTAL` are deleted (Linux has no total).
-   - A counter `neigh_visits` (entries examined) like `tcp_visits` (T330).
+   - A counter `neigh_visits` (entries examined: neighbour rows and pending packets read) like `tcp_visits` (T330).
 2. **Frame queues** (Linux's device queue lengths): `TX_QUEUE_MAX = 1000` (`txqueuelen`), `LOOPBACK_QUEUE = 1000` (`netdev_max_backlog`,
-   lo's queue too). **Frame byte budget:** `Core::set_frame_budget(bytes)` bounds the sum of the bytes of every frame the core holds
-   (unresolved queues, TX, TCP loopback, UDP loopback; `Core::frame_bytes()`); past it a new frame is dropped and counted
-   (`frame_budget_drops`). Host default: unlimited. netd sets it to `P / 8` (NLIM2's pool) and charges that much to the pool (ROOT) at
-   start, so the pool arithmetic stays exact and a datagram storm to absent neighbours cannot grow netd past its budget.
+   lo's queue too). **Frame byte budget:** `Core::set_frame_budget(bytes)` bounds the bytes of every frame the core holds (unresolved
+   queues, TX, TCP loopback, UDP loopback). The total is **a running count, never a sum**: a field `frame_bytes: usize` on `Core`, added to
+   at every enqueue (`queue_frame` into `outq`, `route` into a neighbour's queue, `tcp_emit` into `loopback`, the UDP send into `udp_loop`)
+   and subtracted at every dequeue, drop, flush and close (`egress` taking from `outq`, `tcp_poll` delivering `loopback` and `udp_loop`,
+   step 1's removals); `Core::frame_bytes()` returns the field, `O(1)`. `pending_len` (`lib.rs:275`, a sum over every neighbour) becomes a
+   second running count, `pending_frames`, kept beside it. Past the budget a new frame is dropped and counted (`frame_budget_drops`).
+   Host default: unlimited. netd sets it to `P / 8` (NLIM2's pool) and charges that much to the pool (ROOT) at start, so the pool arithmetic
+   stays exact and a datagram storm to absent neighbours cannot grow netd past its budget. A `#[doc(hidden)] Core::check_frame_bytes()`
+   recomputes both counts by scanning every queue and compares (a test's oracle, as `tcp_check_indices` is; never called by netd).
+   **The TCP work loop checks for room before it takes a connection** (this ticket owns it because it changes the queues and adds the
+   budget; NLIM2 leaves the loop alone and says so). Today a connection is popped from `work`, finds `outq` or `loopback` full, sends
+   nothing and is put back, so with the queue full a pass visits every queued connection for nothing (`tcp.rs:1139-1175`). The loop
+   becomes: while `work` is not empty and there is room (`outq.len() < TX_QUEUE_MAX`, `loopback.len() < LOOPBACK_QUEUE`, and
+   `frame_bytes + FRAME_MAX <= budget`), pop the front and send up to `SEGMENTS_PER_CONN`; when room runs out, stop, leaving the rest queued
+   in order (a connection stopped mid-send goes to the back as today). `tcp_next_deadline` already returns "now" only with room, so a full
+   queue costs no pass until `egress` frees some.
 3. **`GetArp`.** `proto::net::limits::ARP_MAX = 1024` (equal to `netcore::NEIGH_MAX`; a unit test asserts it): the reply is `4 + 16 x 1024`
    bytes, inside `MAX_MSG_BYTES`. `rt/src/net.rs`'s `REPLY_MAX` becomes `4 + 16 * proto::net::limits::ARP_MAX` (16,388; a `const`
    expression, so it follows `ARP_MAX`), the largest reply of the service channel; `GetStats` (about 1,200 bytes after NLIM2) stays
@@ -52,6 +78,16 @@ refs: [NLIM0, OD411, OD406, NET-SPEC, S9-SPEC, T101]
   `an_unresolved_neighbour_queues_212992_bytes_and_drops_the_oldest`; `a_table_full_of_resolving_entries_refuses_a_new_one`;
   `the_tx_queue_holds_1000_frames`; `the_frame_budget_drops_and_counts`; `a_lookup_examines_one_entry` (1,024 entries, 1,000 lookups:
   `neigh_visits` at most 1,000 plus the expired). The existing ARP-cache test at `:262-281` is replaced.
+- `netcore/tests/scripted.rs` `closing_an_endpoint_reads_only_its_packets` (step count at two sizes): 10 and then 1,000 unresolved
+  neighbours, each with 50 queued packets from endpoint A and one from endpoint B; closing B adds at most 2 per B packet to `neigh_visits`
+  at both sizes, every A packet is still queued in order, and `frame_bytes()` fell by exactly B's packets. Fails today: no counter, and
+  `close` walks every queue.
+- `netcore/tests/simulation.rs`: every scripted and simulated step (the storm, the lossy seeds) is followed by `check_frame_bytes()`; a
+  property test of 300 seeds of random sends, ARP replies and timeouts, closes and `egress` calls does the same. Fails today: the method
+  does not exist.
+- `netcore/tests/scripted.rs` `a_full_transmit_queue_costs_no_visits` (step count at two sizes): 100 and then 2,000 connections with data
+  queued and the TX queue full: one `poll` adds 0 to `tcp_visits` at both sizes; after `egress` frees 8 frames, the next `poll` adds at
+  most 2 (the connections that fill them, in order). Fails today: every queued connection is visited.
 - `netcore/tests/simulation.rs:144-152`: the storm's bounds become the new figures and the frame budget.
 - `proto/src/net.rs` unit test: 1,024 rows round-trip; a count of 1,025 is refused.
 - `rt/src/net.rs`: a compile-time check beside `REPLY_MAX`, `const _: () = assert!(REPLY_MAX >= 4 + 16 * ARP_MAX && REPLY_MAX >= 4 + 12 * 341);`
@@ -65,4 +101,4 @@ refs: [NLIM0, OD411, OD406, NET-SPEC, S9-SPEC, T101]
 **Tests and docs in the same PR.** The tests above. INVARIANTS.md NET5: the bounds it names become 1024 neighbours with 212,992 bytes
 each while unresolved, device queues of 1000, and the frame budget. SYSCALLS.md, TEST-TOOLS.md: no change.
 
-**Review and gates.** Default review. No kernel locking: no census. About 600 lines.
+**Review and gates.** Default review. No kernel locking: no census. About 800 lines.

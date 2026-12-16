@@ -45,17 +45,27 @@ it is still found by `waitpid` and the port: a cache, not a count); `compat.rs:1
 
 ## Design (OD408)
 
-1. **Streams** (`file.rs`): an intrusive doubly linked list, as musl's: `File` gains `prev` and `next` (`*mut File`); `OPEN` becomes
+1. **Streams** (`file.rs`): an intrusive doubly linked list, as musl's: `File` gains `prev` and `next` (`*mut File`) and `popen_pid:
+   c_int` (0: not a `popen` stream); `OPEN` becomes
    `Mutex<*mut File>` (the head). `fopen`, `fdopen` and `tmpfile` link at the head (O(1), cannot fail: the EMFILE branch goes; the only
    refusals left are `malloc`'s ENOMEM and the descriptor table's EMFILE, as glibc's); `fclose` unlinks (O(1)); `flush_all` walks under
    the lock as today. Same mutex, same callers: the lock order does not change. `FOPEN_MAX` becomes 16 (glibc's: what POSIX
-   *guarantees*, not a cap); `sysconf(_SC_STREAM_MAX)` (5) answers 16, as glibc's.
+   *guarantees*, not a cap); `sysconf(_SC_STREAM_MAX)` (5) answers 16, as glibc's. **`popen` and `pclose` keep no list** (scan review
+   2026-12-16: `libc/src/spawn.rs:1238` `POPEN: Mutex<Vec<(FILE, pid)>>` is searched and shifted by `pclose`, and was bounded only by the
+   64 streams this item removes): `popen` stores the child's pid in the stream's `popen_pid` (as musl's `pipe_pid`); `pclose` reads it in
+   O(1), EINVAL (22) when it is 0 (not a `popen` stream), then `fclose` and `waitpid` as now. `POPEN` and its unchecked `push` go.
 2. **atexit** (`stdlib.rs`): `static ATEXIT: Mutex<Vec<extern "C" fn()>>`; `atexit` pushes after `try_reserve(1)` (refused: returns -1)
    and is thread-safe; `run_atexit` pops one entry under the lock and calls it with the lock released, until the list is empty, so a
    handler registered by a handler runs next, last-first, as now and as glibc (holding the lock across the call would deadlock that
    case). `sysconf(_SC_ATEXIT_MAX)` (87) answers `i32::MAX` (glibc's).
-3. **Thread keys** (`thread.rs`), no count: `KEY_USED` becomes `Mutex<Vec<bool>>` (a freed key is reused lowest first, as now);
-   `pthread_key_create` grows it with `try_reserve` (refused: EAGAIN, POSIX's code). Per thread, the first 32 values stay inline
+3. **Thread keys** (`thread.rs`), no count, and no search for a free key (scan review 2026-12-16: `position(|u| !u)` from key 0,
+   `thread.rs:1295`, is O(keys) per create once there is no count): `KEY_USED` becomes `Mutex<fdtable::Ids>`, a new pure type in `fdtable` (the
+   pure crate of libc's tables, host-tested; libc itself builds only for the user target): `struct Ids { next: u32, freed:
+   BinaryHeap<Reverse<u32>>, live: Vec<bool> }`, methods `take() -> Option<u32>` and `give(id) -> bool`. `pthread_key_create` pops the lowest freed key (a freed key is reused lowest first, as
+   now) or takes `next` and increments it; `live` (indexed by key, grown with `try_reserve` when `next` passes its length) is what
+   `pthread_key_delete` checks and clears (deleting a key not live is EINVAL, as glibc) before pushing it on `freed`. Both are O(log
+   freed); `freed` and `live` are grown with `try_reserve` before anything changes (refused: EAGAIN from create, POSIX's code; delete
+   reserves `freed`'s room at the create that made the key, so it cannot fail). On the process's heap, under the same mutex. Per thread, the first 32 values stay inline
    (`keys: [*mut c_void; 32]`, the hot path unchanged) and the rest are in `more: *mut Vec<*mut c_void>`, owned by the thread's `Tcb`,
    grown by `pthread_setspecific` (refused: ENOMEM, a POSIX error of that call), freed with the `Tcb`; `pthread_getspecific` of a key past
    the thread's length is NULL. No `PTHREAD_KEYS_MAX` in `limits.h` (POSIX allows omitting an indeterminate limit);
@@ -86,6 +96,13 @@ compared live on Linux by `--wait-self-test` in the epic gate's `host (rest)` jo
   `1501.div_ceil(64)` words on the heap, written one at a time in a known order: each `select(1501, ...)` reports exactly the ready ones;
   `select(FD_SETSIZE + 1, ...)` with an `fd_set` and no descriptor past 1023 is accepted; `n` over the soft limit is EINVAL. Fails today
   (EINVAL past 256).
+- **200 `popen` streams at once** (`popen("exit N", "r")` for N = 0..199 by `/bin/sh`'s `exit`, the transcript's figures), closed by
+  `pclose` in reverse order: each returns its child's status `N << 8`; then `pclose` of an `fopen` stream is -1 with EINVAL. Fails today
+  past 64 streams.
+- **Keys at two sizes, step-counted**: `fdtable/tests/ids.rs` drives `Ids` as `pthread_key_create` and `_delete` do: creates `K` = 10,000 and `K` =
+  100,000 keys, deletes every third, creates `K / 3` again: the entries inspected per create are at most `2 + log2 K` (a test-only
+  counter on the heap's sift steps; the old `position` scan inspects about `K / 2`), the keys reused are the freed ones lowest first, and
+  deleting a key twice is EINVAL.
 - `sysconf(_SC_ATEXIT_MAX) > 0`, `_SC_STREAM_MAX >= 8`, `_SC_THREAD_KEYS_MAX` is -1 or at least 1024 (printed as the predicate, so
   glibc's 1024 and our -1 agree), `_SC_NPROCESSORS_ONLN >= 1`, `FD_SETSIZE == 1024`.
 
@@ -100,4 +117,5 @@ there (keys). OD393 is built: the PR says so.
 
 ## Review and gates
 
-Default review. No lock census. About 700 to 900 lines (libc ~300, the C test and its transcript ~400, scripts and docs ~100).
+Default review. No lock census. About 800 to 1,000 lines (libc ~330, `fdtable::Ids` and its test ~110, the C test and its transcript ~420, scripts and
+docs ~100).

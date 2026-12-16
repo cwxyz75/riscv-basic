@@ -30,9 +30,15 @@ refs: [NLIM0, OD411, OD406, OD104, S9-SPEC, T97, T101]
 1. **Wire.** `Open{TcpListener}` carries `backlog: u32` after its existing fields (`proto::net` encode, decode and the goldens in
    `proto/tests/wire.rs`). netd clamps it to `[1, SOMAXCONN]`; `proto::net::limits::SOMAXCONN = 4096` (`net.core.somaxconn`).
    `POSTED_ACCEPTS_MAX` and `MAX_POSTED_ACCEPTS` are deleted.
-2. **`netcore` listener.** `Listener { addr, port, backlog, cfg (the listener's default buffers, from netd), posted: VecDeque<(u32 cookie,
-   TcpConfig)>, queue: VecDeque<ConnId> (ESTABLISHED, not yet accepted), half_open: usize, last_starved }`. The `admitted` flag,
-   `tcp_set_accept_ok` and the gate are deleted.
+2. **`netcore` listener.** `Listener { addr, port, backlog, cfg (the listener's default buffers, from netd), posted: BTreeMap<u64 seq,
+   (u32 cookie, TcpConfig)>, posted_seq: BTreeMap<u32 cookie, u64 seq>, next_seq: u64, queue: VecDeque<ConnId> (ESTABLISHED, not yet
+   accepted), half_open: BTreeSet<ConnId>, last_starved }`. Posts are no longer capped, so they are indexed: the oldest post is
+   `posted.pop_first()` (FIFO by `seq`, which only grows), a cancel is a removal from both maps, `O(log n)` each. `half_open` is the set of
+   this listener's SYN-RECEIVED connections (its `len()` is the count the backlog uses): an id is inserted when a SYN creates the
+   connection, and removed when it becomes ESTABLISHED (it then moves to `queue` or is accepted) and in `tcp_remove` (the entry's `from`
+   names the listener: one `O(log n)` removal). A queued connection that goes before its accept is removed from `queue` by `retain` over
+   that listener's queue only (at most `backlog`, 4096; rare: a reset or timeout of an unaccepted connection). The memory is netcore's,
+   inside `CONN_BYTES` (step 5). The `admitted` flag, `tcp_set_accept_ok` and the gate are deleted.
 3. **Admission.** A trait `Admission { fn admit(&mut self, l: ListenerId, bytes: usize) -> bool; }` is passed to `ingress` and `egress`
    (loopback delivery happens there); a refusal changes nothing. Refunds stay with the existing `Released` event, which now carries the
    bytes the connection was admitted for.
@@ -46,8 +52,12 @@ refs: [NLIM0, OD411, OD406, OD104, S9-SPEC, T97, T101]
      (Linux with `tcp_abort_on_overflow = 0`), counted `tcp_listen_overflow`.
 4. **Accepting.** An ESTABLISHED connection takes the oldest posted accept at once (`Accepted`, as today: the accept's buffer sizes apply
    by growing to them if larger, never shrinking); with none it waits in `queue`, receiving into R (the window is honest) and keeping a FIN
-   for after the accept. A posted accept that arrives while `queue` is not empty takes the oldest at once. `tcp_cancel_accept` is
-   unchanged. Closing the listener resets every queued and half-open connection it holds (Linux does the same).
+   for after the accept. A posted accept that arrives while `queue` is not empty takes the oldest at once. **`tcp_cancel_accept(l, cookie)`**
+   removes `cookie` from `posted_seq` and its `seq` from `posted` and returns whether it was there; nothing else. Its walk of every
+   connection for a half-open one that took the accept (`tcp.rs:610-620`) is deleted: a half-open connection no longer takes a posted
+   accept (it takes one only at ESTABLISHED, step 4). **Closing the listener** resets exactly the connections in its `half_open` and `queue`
+   (Linux does the same); today's filter of every connection (`tcp.rs:472-480`) is deleted. Neither call reads another listener's or
+   client's connections.
 5. **netd.** Implements `Admission` over the listener's account and the pool (NLIM2's `charge_stream`, pressure ignored for the SYN
    record, honoured for buffers like a growth). `refresh_accept_gates`, `gates_dirty` and `self.accepts`' walk are deleted: a pass no
    longer costs the posted accepts. Posted accepts have no count; each charges `CONN_BYTES` to the account; the client pays its channel and
@@ -57,9 +67,13 @@ refs: [NLIM0, OD411, OD406, OD104, S9-SPEC, T97, T101]
    `rt::net::Net::listen_stream(port, backlog, ...)` sends the backlog and posts one. `SOMAXCONN` in `libc/include/sys/socket.h` is 4096.
 7. **`httpd`.** Listens with `SOMAXCONN`; `MAX_CONNS` is deleted; connections live in a `BTreeMap<u64, Conn>` keyed by a counter. One port
    with bindings: the listener's channel READABLE, each connection's socket READABLE, PEER_CLOSED, and WRITABLE only while it has output.
-   It waits with the earliest connection deadline (head 15 s, exchange 30 s, drain 1 s) or with none, and serves only the keys that
-   fired plus the deadlines due: no 2 ms nap, no scan of every connection. A refused post or accept (`QUOTA`, `NO_MEMORY`: its job is full)
-   stops accepting until a connection ends.
+   Deadlines are indexed in `http1::Deadlines` (a pure struct: `BTreeSet<(u64 deadline, u64 key)>` plus `BTreeMap<u64 key, u64
+   deadline>`, the key's current row). A connection's deadline is the earlier of its phase deadline (head 15 s, or drain 1 s) and its
+   exchange deadline (30 s from its start); a phase change calls `set`, which removes the old row and inserts the new one; a connection that
+   ends calls `remove`. It waits until `next()` (the set's first row) or with none, and serves only the
+   keys that fired plus those `pop_due(now)` returns (rows popped from the front of the set while due): no 2 ms nap, no scan of every connection, no `min`
+   over the map. httpd is single-threaded: no lock; the memory is httpd's heap, bounded by its job. A refused post or accept (`QUOTA`,
+   `NO_MEMORY`: its job is full) stops accepting until a connection ends.
 
 **Acceptance check (written first; each fails today).**
 - `netcore/tests/tcp.rs`:
@@ -69,6 +83,10 @@ refs: [NLIM0, OD411, OD406, OD104, S9-SPEC, T97, T101]
   - `admission_is_asked_at_the_syn_and_at_establishment`: a refusal at establishment leaves SYN-RECEIVED; at 7 s the connection is dropped
     with one `Released` carrying the record's bytes.
   - `closing_a_listener_resets_its_queue_and_half_open`.
+  - `closing_a_listener_and_cancelling_an_accept_read_only_their_own` (step count at two sizes): 100 and then 2,000 unrelated established
+    connections (on another listener and active opens); a listener with 3 half-open, 2 queued and 1,000 posted accepts: cancelling one
+    post adds 0 to `tcp_visits` and leaves 999 posts in order; closing the listener adds at most 5 (its own connections) at both sizes.
+    Both calls count each connection they read into `tcp_visits`. Fails today: both filter every connection.
   - These replace `a_listener_holds_at_most_sixteen_posted_accepts_and_closing_it_drops_the_half_open`; `without_a_posted_accept_a_syn_is_dropped_silently...`
     becomes the backlog-0-equivalent (backlog 1, one queued, the next dropped).
 - `ctest sockets` (`libc/tests/c/sockets.c`): `SOMAXCONN == 4096`; `listen(l, SOMAXCONN)`, then 64 nonblocking connects all become writable
@@ -76,10 +94,16 @@ refs: [NLIM0, OD411, OD406, OD104, S9-SPEC, T97, T101]
 - Suite `net_httpd_for_the_host`: the host client (`host_httpd_client` in `scripts/os_boot_test.py`, changed by this ticket's engineer as
   part of the acceptance check) runs 32 downloads at once (today 4), all SHA-equal within the exchange time; and `httpd`'s process CPU
   time (`object_get_info` PROCESS `cpu_ns`) grows by less than 3 ms over 3 s idle (the 2 ms nap costs about 1,500 wakes).
+- httpd's deadline index: the `deadlines` set and each key's current deadline live in a small pure struct `http1::Deadlines` (`init` has
+  no host tests; `http1` is httpd's host-tested crate) with `set(key, deadline)`, `remove(key)`, `next()` and `pop_due(now)`, which httpd
+  calls; `http1/tests/http1.rs` `httpd_deadlines_are_indexed` (step count at two sizes): 100 and 10,000
+  connections with random deadlines, 1,000 phase changes and 1,000 `pop_due` calls; the struct counts its map operations: at most 3 per
+  `set` or `remove`, and per `pop_due` at most 1 plus 2 per key it returns, at both sizes; after every step the set equals a
+  recomputation from the per-key deadlines. Fails today: the struct does not exist.
 
 **Tests and docs in the same PR.** The tests above; `proto/tests/wire.rs` (the `Open` golden, `SOMAXCONN`); `init/src/net_tests.rs:2129-2230`
 (the starvation assertion becomes the backlog's) and `:3403-3628` (posting by hand: semantics unchanged); `libc/tests/c/epoll.c:568,630`
 (listener readiness still comes from `Accepted`). INVARIANTS.md: NET13 ("a segment from the network never makes netd use memory a local
 client did not reserve": the listener's backlog is that reservation, asked per SYN and per establishment); NET5 (the backlog bound).
 
-**Review and gates.** **Fable** (the accept flow and accounting); its own feature PR. No kernel locking: no census. About 1,000 lines.
+**Review and gates.** **Fable** (the accept flow and accounting); its own feature PR. No kernel locking: no census. About 1,100 lines.

@@ -8,7 +8,7 @@ complexity: H
 change_risk: M
 epic: libc-limits
 blocked_by: []
-refs: [OD406, OD408, OD72, OD373, OD374, OD393, S4-SPEC, S7-SPEC, S9-SPEC, KLIM0]
+refs: [T375, LLIM5, T372, OD406, OD408, OD72, OD373, OD374, OD393, S4-SPEC, S7-SPEC, S9-SPEC, KLIM0]
 ---
 
 **Purpose.** The limits policy (OD406: limits are memory quotas, not counts; a fixed figure only for hardware, a wire or ABI format or
@@ -19,24 +19,31 @@ it; RLIMIT_NOFILE stops at 65,536. After this epic each is gone (memory is the l
 
 **Order of the epics.** kernel-limits first. This epic follows KLIM4 (the 8 MiB grow-down main stack), KLIM5 (`process_clone_handles` copying
 any handle table in slices) and KLIM6 (253 handles a message): LLIM3 and LLIM4 wait for them. **LLIM2 and LLIM1 need nothing from the
-kernel and may start at once.** quota-defaults comes after LLIM1 (it removes the launcher's per-program page quota, which today stops a
+kernel and may start at once**, after T375 (first in the epic: a kernel fix from the scan review, 2026-12-16). quota-defaults comes after LLIM1 (it removes the launcher's per-program page quota, which today stops a
 program at 136 MiB just above the heap's 128 MiB).
 
 ## The children, in order
 
 | # | Item | What | Size (lines of diff) | Review | Blocked by |
 |---|---|---|---|---|---|
-| 1 | LLIM2 | stdio stream list, `atexit` and thread keys with no count; `FD_SETSIZE` 1024 and `select` up to the soft limit (OD393); `sysconf` answers the limits | 700-900 | default | none |
-| 2 | LLIM1 | the heap: large blocks as mappings of their own, a 16 GiB chunk range in the window below the mapping arena, bookkeeping per chunk | 1000-1400 | default | none |
-| 3 | LLIM3 | startup message v2 and spawn protocol v2: strings in a VMO, ARG_MAX 2 MiB, 128 KiB a string, no counts, 252 handles | 1600-2000 | Fable (own PR) | KLIM6 |
-| 4 | LLIM4 | `main` on the 8 MiB stack, RLIMIT_STACK, RLIMIT_NOFILE hard 1,048,576 with a two-level shared-description directory | 400-600 | default | KLIM4, KLIM5 |
+| 0 | T375 | `job_set_sched`'s `cap_priorities` walks every user thread in the system: it walks the subtree's processes and their live threads instead (kernel; scan review 2026-12-16) | see T375 | Fable (own PR), lock census | none |
+| 1 | LLIM2 | stdio stream list, `atexit` and thread keys with no count (keys from a high-water mark and a min-heap of freed keys; `pclose` reads the pid from the stream); `FD_SETSIZE` 1024 and `select` up to the soft limit (OD393); `sysconf` answers the limits | 800-1000 | default | none |
+| 2 | LLIM1 | the heap: large blocks as mappings of their own, a 16 GiB chunk range in the window below the mapping arena, bookkeeping per chunk by longest free run (no chunk without room is read) | 1100-1500 | default | none |
+| 3 | LLIM5 | the `mmap` piece table as an arena-backed tree keyed by address, with a per-handle count (no scan or shift per call) | 900-1100 | default | none |
+| 4 | LLIM3 | startup message v2 and spawn protocol v2: strings in a VMO, ARG_MAX 2 MiB, 128 KiB a string, no counts, 252 handles; libc's environment one array edited in place (no leak) | 1700-2100 | Fable (own PR) | KLIM6 |
+| 5 | LLIM4 | `main` on the 8 MiB stack, RLIMIT_STACK, RLIMIT_NOFILE hard 1,048,576 with a two-level shared-description directory (free count per chunk, new chunk before a wrap), the lowest free descriptor by a two-level bitmap, `fork`'s lookups by binary search | 900-1200 | default | KLIM4, KLIM5, LLIM5 |
+| - | T372 | a sliced mapping or stack whose tables went stale is retried by the kernel (a ring of the 8 latest freed table ranges; only the slices it names rebuilt), never RETRY | M | default, lock census if a take moves | none (before the smoke) |
 
-LLIM2 and LLIM1 may share one feature PR (no files in common; both default review). LLIM3 is alone (Fable). None touches kernel
-locking: no lock census.
+**T375 first**, alone (Fable, kernel locking: its own PR with the lock census). Then LLIM2, LLIM1 and LLIM5 may share one feature PR
+(no files in common between LLIM1 and LLIM5; LLIM2 and LLIM5 both edit `libc/src/compat.rs` but different functions, `sysconf` and the
+`mmap` family; all default review). LLIM3 is alone (Fable). LLIM4 comes after LLIM5 (its `fork` lookups use the address-ordered
+`pieces_for_fork` LLIM5 keeps). T372 is kernel and rides on the epic before its smoke. LLIM1 to LLIM5 touch no kernel locking: no lock
+census for them.
 
 ## How each is checked
 
-Logic on the host (`heapcore`'s model and schedules, `proto`'s goldens and round trips, `fdtable`), run once, targeted, by the
+Logic on the host (`heapcore`'s model and schedules, `proto`'s goldens and round trips, `fdtable`, `mapcore`; every table that lost a
+count has a step-count test at two sizes, as KLIM12's), run once, targeted, by the
 engineer (OD405: the feature gate only builds; the epic gate runs the host tests). C behaviour by C programs with a Linux-host
 transcript (`ctest limits`, `ctest args`; the mechanism of `ctest mmap`, TEST-TOOLS.md), run on the OS by the shell test or by the
 suite (which serves the spawn requests for `ctest args`). The heap's growth to its job's limit by the suite with `hog` in a job of its
