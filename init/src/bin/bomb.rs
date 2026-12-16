@@ -19,11 +19,13 @@ static NEVER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new
 
 extern "C" fn idle(_: usize) -> ! {
     loop {
-        sys::object_wait(
-            NEVER.load(core::sync::atomic::Ordering::Relaxed),
-            rt::abi::signals::USER_MASK,
-            u64::MAX,
-        );
+        let e = NEVER.load(core::sync::atomic::Ordering::Relaxed);
+        if e == 0 {
+            // (no event could be made: sleep in long naps, never spin)
+            rt::io::nap(1000);
+            continue;
+        }
+        sys::object_wait(e, rt::abi::signals::USER_MASK, u64::MAX);
     }
 }
 
@@ -71,7 +73,12 @@ pub fn app_main() -> i32 {
     let mut stacks: Vec<Vec<u8>> = Vec::new();
     let mut started = 0;
     let mut last = 0;
-    for _ in 0..100_000 {
+    // (no event to wait on: no thread, which would only spin)
+    let rounds = if e.status == 0 { 100_000 } else { 0 };
+    if rounds == 0 {
+        last = e.status;
+    }
+    for _ in 0..rounds {
         let mut stack: Vec<u8> = Vec::new();
         if stack.try_reserve_exact(8192).is_err() {
             last = -2;

@@ -821,7 +821,7 @@ def main():
 
     # (it asks for a hundred. A program's account of 16 connections on each file server, R-SPEC's, which QDEF2 lifts, is charged for each child's own
     # connections, so the number that start is what the account holds: the test wants what started, at least 4, to be all alive at once and to slow nothing.)
-    step(b'j = spawn { "out": "discard" } ctest spawnmany 100 30\n', [b'$ j = spawn { "out": "discard" } ctest spawnmany 100 30'], "a program with many live descendants")
+    step(b'many = spawn { "out": "discard" } ctest spawnmany 100 30\n', [b'$ many = spawn { "out": "discard" } ctest spawnmany 100 30'], "a program with many live descendants")
     deadline = time.time() + 60
     live, same = 0, 0
     while same < 3:
@@ -842,12 +842,12 @@ def main():
     print(f"{live} live descendants: slowest start of a program {slowest:.2f} s", flush=True)
     if slowest >= 1.0:
         fail(s, f"with {live} live descendants the slowest `busybox true` took {slowest:.2f} s")
-    step(b"kill $j\n", [b"$ kill $j"], "end the program that started them")
+    step(b"kill $many\n", [b"$ kill $many"], "end the program that started them")
     deadline = time.time() + 3
     while any(r.endswith(b"busybox sleep 30") for r in ps_rows()):
         if time.time() > deadline:
             fail(s, "what the program started is still running 3 s after its end (the chain ends with its root)")
-    step(b"set r = wait $j\n", [b"$ set r = wait $j"], "wait for it")
+    step(b"set r = wait $many\n", [b"$ set r = wait $many"], "wait for it")
     # signals (S11, OD119): the same C program the host runs; its output (the host's) is the expected transcript
     expected = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c", "signals.expected"), "rb").read().splitlines()
     step(b"ctest signals\n", [b"$ ctest signals"] + expected, "signals: the C library's subset, interrupted waits, signals between programs")

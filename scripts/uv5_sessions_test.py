@@ -45,7 +45,7 @@ def check_quota_session(s):
         elif not l.startswith(b"quota| "):
             fail(s, f"unexpected line in the quota session: {l!r}")
     text = b"\n".join(lines)
-    m = re.search(rb"bomb: process_create: 0\nbomb: more processes: refused with -15\nbomb: threads: (\d+) then -15", text)
+    m = re.search(rb'"bomb: process_create: 0","bomb: more processes: refused with -15","bomb: threads: (\d+) then -15"' , text)
     if not m:
         fail(s, f"the bombs: expected processes and threads refused with -15 in {text[:300]!r}")
     print(f"quota session: {m.group(1).decode()} threads before the quota", flush=True)
@@ -54,7 +54,7 @@ def check_quota_session(s):
         fail(s, f"the hog: wanted the same figure twice, at no more than 32 MiB, got {hogs}")
     if text.count(b"survived") != 1:
         fail(s, "the shell did not survive the hog")
-    ipc = re.findall(rb"ipchog: queued (\d+) KiB\nipchog: made (\d+) events", text)
+    ipc = re.findall(rb'"ipchog: queued (\d+) KiB","ipchog: made (\d+) events"' , text)
     if len(ipc) != 2 or ipc[0] != ipc[1] or not 1 <= int(ipc[0][0]) <= 4096 or int(ipc[0][1]) < 1:
         fail(s, f"ipchog: wanted the same queued and event figures twice, queued at no more than 4096 KiB, got {ipc}")
     if text.count(b"alice's secret") != 2:

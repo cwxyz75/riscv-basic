@@ -50678,6 +50678,15 @@ fn a_launched_program_inherits_its_parents_limits() -> Outcome {
         "threads 299 errno 11",
         "299 threads beside the main one, then EAGAIN"
     );
+    // (the hog needs 160 MiB of the machine's commit: the 256 MiB boot leaves a program about 80 MiB, so the case runs where the room allows it, as the 600 MiB case of
+    // `a_programs_heap_grows_to_its_jobs_limit` does)
+    let root = root_job()?;
+    let (_, room) = job_use(root, R::PagesInForce)?;
+    sys::handle_close(root);
+    if room < 40960 + 4096 {
+        println!("a_launched_program_inherits_its_parents_limits: no room for the 160 MiB hog case (room {room} pages)");
+        return Ok(());
+    }
     let (code, out) = via_launcher(
         b"bin/hog",
         vec![b"hog".to_vec()],
@@ -50700,6 +50709,28 @@ fn a_launched_program_inherits_its_parents_limits() -> Outcome {
         (137..=160).contains(&at),
         "the hog was refused at {at} MiB: above the old 136 MiB, within the 160 MiB of the parent"
     );
+    Ok(())
+}
+
+/// QDEF1: the record the launcher gives a program's job (`proto::launch::program_limits`) forbids a job below it: a program that held a handle of its job could
+/// not make another (`ACCESS_DENIED`), and its other limits are none. (A launched program holds no job handle, so this is the job itself, made as the launcher makes it.)
+fn a_launched_programs_job_may_not_make_a_job() -> Outcome {
+    let root = root_job()?;
+    let (words, deny) = proto::launch::program_limits(0);
+    let l = rt::sys::JobLimits::new(words).with_deny(deny);
+    let job = ok(
+        rt::sys::job_create_with(root, &l),
+        "a job as the launcher makes it",
+    )?
+    .a1 as u64;
+    let r = rt::sys::job_create_with(job, &rt::sys::JobLimits::new(rt::sys::NO_LIMITS));
+    ensure_eq!(
+        r.status(),
+        Some(S::AccessDenied),
+        "job_create under it is refused"
+    );
+    sys::handle_close(job);
+    sys::handle_close(root);
     Ok(())
 }
 
@@ -57517,6 +57548,10 @@ pub fn app_main() -> i32 {
         (
             "a_fork_bomb_stops_at_the_allowance",
             a_fork_bomb_stops_at_the_allowance,
+        ),
+        (
+            "a_launched_programs_job_may_not_make_a_job",
+            a_launched_programs_job_may_not_make_a_job,
         ),
         (
             "a_launched_program_inherits_its_parents_limits",

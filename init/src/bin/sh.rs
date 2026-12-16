@@ -1042,7 +1042,12 @@ impl Os {
             if w.status != 0 {
                 break;
             }
-            self.dispatch(w.a1 as u64, w.a2 as u32);
+            let key = w.a1 as u64;
+            self.dispatch(key, w.a2 as u32);
+            // (what a caller waits for is bound level-triggered, and would come again behind whatever else is ready: the look ends at it, and the caller reads)
+            if key & (0xf << KEY_SHIFT) == KEY_WAIT {
+                break;
+            }
             w = sys::port_wait(self.port, 0);
         }
         status
@@ -1261,14 +1266,16 @@ impl Os {
                                     true
                                 } else {
                                     self.unwatch(KEY_TASK | key);
+                                    self.unwatch(KEY_BROKER | key);
                                     drop(pending);
-                                    let _ = self.watch(
+                                    // (a channel that cannot be watched again is a program the shell cannot hear: it loses its spawn channel)
+                                    let again = self.watch(
                                         ch,
                                         signals::READABLE | signals::PEER_CLOSED,
                                         KEY_BROKER | key,
                                     );
                                     reply(proto::file::status::QUOTA, 0, None);
-                                    true
+                                    again
                                 }
                             }
                             Err(st) => {
