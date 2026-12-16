@@ -570,7 +570,7 @@ impl<C> Core<C> {
 
     /// Close an account that has no connections and no sub-accounts left, and its parents that become
     /// idle too (an account is only "the connections descended from one root"; with none left it is gone).
-    fn reap_account(&mut self, mut a: AccountId) {
+    pub fn reap_account(&mut self, mut a: AccountId) {
         while a != svc::ROOT {
             let parent = self.accounts.parent(a);
             if self.accounts.close(a).is_err() {

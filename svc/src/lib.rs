@@ -27,7 +27,7 @@ pub use accounts::{
 };
 pub use conns::{conn_bytes, ConnTable, Held};
 pub use cookies::{CookieBegin, CookieTable};
-pub use directory::{Directory, Lookup, View};
+pub use directory::{Directory, Gone, Lookup, View};
 pub use ids::{Begin, IdTable, Standalone};
 pub use room::{Always, Budget, Room};
 

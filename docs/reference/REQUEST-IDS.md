@@ -172,6 +172,7 @@ cookie; a client that does must.
 | `console::OP_GET_SIZE` | read-only | Reads the size. |
 | `console::OP_QUERY_SIZE` | idempotent | Asks the host terminal for its size; a second query while one is pending is the same query. |
 | `console::OP_HOLD_FOREGROUND` | idempotent | Declares a foreground job with an empty kill list. |
+| `console::OP_ADD_FOREGROUND` | id | Adds the job handles it carries (they travel once) to the foreground set; a repeat that ran again would add them twice. |
 | `console::term::OP_ATTACH` | id | Takes the socket it carries (it travels once) as the terminal's backend, closing the last. |
 | `console::term::OP_DETACH` | idempotent | Lets go of the backend; done twice, the same. |
 | `console::term::OP_HANGUP` | idempotent | The user hung up; ends the session once, and the second one finds it ended. |
