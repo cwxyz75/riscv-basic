@@ -908,6 +908,20 @@ fn claim_slot(off: u64) -> Option<u32> {
     Some(i)
 }
 
+/// Test hooks for `ctest limits` (the shell session's account refuses more than a few open files, so the pool is driven directly): claim a
+/// shared-description slot (its index, or -1), and give one back (as the last holder's drop does).
+#[no_mangle]
+pub extern "C" fn __os_desc_claim() -> core::ffi::c_long {
+    claim_slot(0).map_or(-1, |i| i as core::ffi::c_long)
+}
+
+#[no_mangle]
+pub extern "C" fn __os_desc_release(slot: core::ffi::c_long) {
+    if slot >= 0 {
+        drop_hold(slot as u32, true);
+    }
+}
+
 /// A holder gives up its hold on slot `i`: at the last, the slot is free (its bit goes, after its count is 0) and is remembered for the next
 /// claim of this process.
 fn drop_hold(i: u32, remember: bool) {

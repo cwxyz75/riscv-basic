@@ -566,7 +566,9 @@ static void selects(void) {
     raised.rlim_cur = 2048;
     raise_ok = raise_ok && setrlimit(RLIMIT_NOFILE, &raised) == 0;
     int ready = raise_ok ? select(FD_SETSIZE + 1, (fd_set *)wide, NULL, NULL, &now) : -1;
+    int why = errno;
     if (raise_ok) setrlimit(RLIMIT_NOFILE, &saved);
+    if (ready != 0) printf("diagnostic: raise_ok %d ready %d errno %d\n", raise_ok, ready, why);
     check(ready == 0, "and accepts more than a set holds, up to the soft limit");
     close(a);
     close(high);
