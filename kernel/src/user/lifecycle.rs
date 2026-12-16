@@ -818,13 +818,15 @@ fn teardown_credits(process: &Process) {
 /// 64 tables), each step a section of its own with the switch point between, and the stack's VMO last. **The total work is the stack's own size**: at most
 /// the job's pages and the arena's 32 GiB, `len / TABLE_CHUNK_PAGES` table slices (256 for the whole arena) and as many mapping steps as it has mappings
 /// divided by the step. It runs before the thread leaves its process's set (`leave`): while the thread is counted its process cannot be torn down, so no
-/// step can find the space gone, and a kill meanwhile changes nothing of it (the whole-process exit leaves the stacks to the teardown, which finds this
-/// one already taken out of the record). The thread is in the kernel, on its kernel stack, so the stack it stood on in user mode is nobody's; the shootdown
+/// step can find the space gone, and a kill meanwhile changes nothing of it (the whole-process exit leaves the stacks to the teardown, which runs after this thread
+/// has left and finds this one already gone from the record). The thread is in the kernel, on its kernel stack, so the stack it stood on in user mode is nobody's; the shootdown
 /// of each step comes before its frames can be reused. The stack goes by its range (T306): a stack its program protected in part (a guard page at its foot,
 /// say, which splits the region) is freed whole, not only the region that starts at its base.
 fn free_spawn_stack(pid: u64, tid: Tid) {
+    // (the stack stays in the process's record until its last step: a `thread_spawn` that looks for a gap meanwhile still sees its guards, and no stack lands
+    // in the part that is dying)
     let Some(Some((st, job))) =
-        with_process(pid, |p| p.lock().stacks.remove(&tid).map(|st| (st, p.job)))
+        with_process(pid, |p| p.lock().stacks.get(&tid).map(|st| (*st, p.job)))
     else {
         return;
     };
@@ -841,7 +843,7 @@ fn free_spawn_stack(pid: u64, tid: Tid) {
         at = at.saturating_add(take.saturating_mul(4096));
         irq::window();
     }
-    stack_vmo_release(pid, st.vmo, freed);
+    stack_vmo_release(pid, (tid, st.vmo), freed);
 }
 
 /// `free_spawn_stack`'s first step: the stack's regions marked dying, so that a fault in them is an exception and no sibling maps over them. A frame of its
@@ -902,8 +904,9 @@ fn stack_tables_step(pid: u64, job: kcore::job::JobId, (at, pages): (u64, u64)) 
 
 /// The end of `free_spawn_stack`: the thread's own reference on the stack's VMO goes, and a flush of what no table slice flushed. A frame of its own (KT13).
 #[inline(never)]
-fn stack_vmo_release(pid: u64, vmo: u64, freed: u64) {
+fn stack_vmo_release(pid: u64, (tid, vmo): (Tid, u64), freed: u64) {
     let _ = with_process(pid, |p| {
+        let _ = p.lock().stacks.remove(&tid);
         let mut held = klock::aslock::AsCell::hold(&p.aspace);
         let (cell, space) = held.parts();
         let mut mem = crate::vmofam::Session::call();

@@ -319,3 +319,39 @@ fn a_kernel_copy_into_an_uncommitted_page_commits_and_charges_it() {
     assert_eq!(r, Err(abi::status::Status::NoMemory));
     assert_eq!((w.usage(), w.vmos.committed_pages(vmo)), before);
 }
+
+/// What an idle process's main stack costs in page-table frames now that its whole 8 MiB reservation has its tables built at map time (T297: a fault builds
+/// none), against the 64 pages it had before KLIM4 (measured for the work item's report: the extra is the tables of the 1984 pages that are not committed).
+/// The stack ends at `STACK_TOP` (a fixed-address program's) or anywhere page-aligned (a position-independent one's): the least and the most.
+#[test]
+fn an_idle_main_stacks_extra_page_tables_are_three_or_four_frames() {
+    let tables = |top: u64, pages: u64| {
+        let mut jobs = Jobs::new();
+        jobs.set_commit_limit(10_000);
+        let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let mut mm = Mm {
+            db: FrameDb::new(3000, 600),
+            mem: FakeMem::default(),
+        };
+        let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+        let mut vmos = Vmos::new();
+        let vmo = vmos.create_with(&mut jobs, pages, job, true).unwrap();
+        let at = top - pages * PAGE;
+        space
+            .map_region(&mut vmos, at, pages, vmo, 0, Perms::RW.user())
+            .unwrap();
+        space
+            .reserve_tables(&mut mm, &mut jobs, job, at, pages)
+            .unwrap();
+        space.table_pages()
+    };
+    let before = |top| tables(top, TOP_COMMIT);
+    let after = |top| tables(top, RESERVE);
+    let top = abi::user::STACK_TOP;
+    assert_eq!(top % (2 << 20), 0, "the stack's top is 2 MiB aligned");
+    assert_eq!((before(top), after(top)), (before(top), before(top) + 3));
+    // anywhere page-aligned: one more table at most
+    let odd = top - 37 * PAGE;
+    let extra = after(odd) - before(odd);
+    assert!((3..=4).contains(&extra), "extra {extra}");
+}
