@@ -9,8 +9,8 @@ use abi::status::Status;
 use abi::Handle;
 use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
-use kcore::ipc::MSG_OVERHEAD;
 use kcore::ipc::*;
+use kcore::ipc::{CHANNEL_CAPACITY_MIN, MSG_OVERHEAD};
 use std::collections::{HashMap, VecDeque};
 
 fn world() -> (kcore::ipc::KOwned, HandleTable) {
@@ -208,6 +208,8 @@ fn channel_errors() {
         channel_write(&mut reg.cx(), &mut t, a, b"x", &[]),
         Err(Status::ShouldWait)
     );
+    // (KLIM14: WRITABLE is room for a maximum message with its handles: the two big messages out)
+    channel_read(&mut reg.cx(), &mut t, b, MAX_MSG_BYTES, MAX_MSG_HANDLES).unwrap();
     channel_read(&mut reg.cx(), &mut t, b, MAX_MSG_BYTES, MAX_MSG_HANDLES).unwrap();
     assert_eq!(
         signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE,
@@ -458,8 +460,7 @@ impl MObj {
 
     /// WRITABLE for this end's peer: room for the largest message that can ever be queued here.
     fn room_for_largest(&self) -> bool {
-        let need = MAX_MSG_BYTES.min(self.capacity - MSG_OVERHEAD) + MSG_OVERHEAD;
-        self.queued_cost() + need <= self.capacity
+        self.queued_cost() + CHANNEL_CAPACITY_MIN <= self.capacity
     }
 }
 
@@ -719,9 +720,6 @@ fn random_channels_agree_with_the_model() {
                             let cost = data.len()
                                 + MSG_OVERHEAD
                                 + list.len() * std::mem::size_of::<kcore::handle::Entry>();
-                            if cost > m.objs[peer].capacity {
-                                return Err(Status::TooBig);
-                            }
                             if m.objs[peer].queued_cost() + cost > m.objs[peer].capacity {
                                 hit[2] = true;
                                 return Err(Status::ShouldWait);
@@ -854,12 +852,12 @@ fn random_channels_agree_with_the_model() {
                     m.tables[p].insert(nh, (o, weaker));
                 }
                 12 if !handles.is_empty() => {
-                    // the reader sets its end's capacity: READ and a figure of at least the least that holds an empty message
+                    // the reader sets its end's capacity: READ and a figure of at least `CHANNEL_CAPACITY_MIN`
                     let ch = any(&mut rng);
                     let bytes = match rng.below(4) {
-                        0 => rng.below(2 * MSG_OVERHEAD as u64),
+                        0 => rng.below(2 * CHANNEL_CAPACITY_MIN as u64),
                         1 => CHANNEL_CAPACITY_DEFAULT as u64,
-                        2 => MSG_OVERHEAD as u64 + 1 + rng.below(4096),
+                        2 => CHANNEL_CAPACITY_MIN as u64 + rng.below(4096),
                         _ => rng.below(1 << 20),
                     };
                     let result = kcore::ipc::channel_set_capacity(&mut reg, &tables[p], ch, bytes);
@@ -868,7 +866,7 @@ fn random_channels_agree_with_the_model() {
                         assert_eq!(result, Err(Status::WrongType), "{ctx}");
                     } else if !cr.contains(Rights::READ) {
                         assert_eq!(result, Err(Status::AccessDenied), "{ctx}");
-                    } else if bytes <= MSG_OVERHEAD as u64 {
+                    } else if bytes < CHANNEL_CAPACITY_MIN as u64 {
                         assert_eq!(result, Err(Status::InvalidArgs), "{ctx}");
                     } else {
                         assert_eq!(result, Ok(()), "{ctx}");

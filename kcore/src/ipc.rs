@@ -50,6 +50,13 @@ pub const MSG_OVERHEAD: usize = (crate::fmap::entry_bytes(core::mem::size_of::<(
     + crate::fmap::entry_bytes(core::mem::size_of::<((u32, u64), ())>())
     + 2 * core::mem::size_of::<alloc::vec::Vec<()>>() as u64)
     as usize;
+/// What one handle in a message costs: its entry (`Message::cost`).
+pub const HANDLE_COST: usize = core::mem::size_of::<Entry>();
+/// The least capacity a channel end's queue can be given (KLIM14, OD406, OD407 (6)): one message of the largest size the ABI allows, its data bytes, all its
+/// handles and its overhead. `channel_set_capacity` refuses less (INVALID_ARGS), so an empty queue takes every legal message and the peer's WRITABLE is plainly
+/// room for this much cost (`Channel::writable`): a write after WRITABLE is never refused for room. A limit, not a reservation: nothing is charged for it.
+pub const CHANNEL_CAPACITY_MIN: usize =
+    MAX_MSG_BYTES + MAX_MSG_HANDLES * HANDLE_COST + MSG_OVERHEAD;
 /// The exception messages the kernel keeps room for on the user end of an exception channel (T257): a kernel design figure, not a limit on programs. The room
 /// is made once (`channel_reserve_queue`), so a message the kernel writes there never grows the queue.
 pub const EXC_QUEUE_MSGS: usize = 128;
@@ -94,7 +101,7 @@ impl Message {
     /// handle entries (they are kernel memory too: found by the trust-boundary audit).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: message sizes are bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES
     fn cost(&self) -> usize {
-        self.len() + MSG_OVERHEAD + (self.handles.len() + self.out) * core::mem::size_of::<Entry>()
+        self.len() + MSG_OVERHEAD + (self.handles.len() + self.out) * HANDLE_COST
     }
 }
 
@@ -121,18 +128,18 @@ impl Channel {
             <= self.capacity
     }
 
-    /// A writer of the peer end is WRITABLE while this queue has room for a message of the largest size that can ever be queued: `MAX_MSG_BYTES` of data and
-    /// no handles, or the capacity less the overhead when that is smaller (OF3, as a pipe is writable for `PIPE_BUF`: a write of up to the maximum would
-    /// succeed now; a small capacity still raises it). The queue only, not the quota of this end's job (QUOTA stays its own error, OD266 D3); the handles of
-    /// a message are not limited by the queue beyond their cost. Another writer of the same end may take the room first.
+    /// A writer of the peer end is WRITABLE while this queue has room for [`CHANNEL_CAPACITY_MIN`] of cost: one message of the largest size the ABI allows, with
+    /// every handle it may carry (KLIM14; as a pipe is writable for `PIPE_BUF`). The capacity is never below it, so an empty queue is always WRITABLE and a write
+    /// after WRITABLE is never refused for room (another writer of the same end may take the room first). The queue only, not the quota of this end's job (QUOTA
+    /// stays its own error, OD266 D3).
     fn writable(&self) -> bool {
         // (the negative control `fault-writable-some-room`: the rule before OF3, room for some message)
         let need = if cfg!(feature = "fault-writable-some-room") {
-            1
+            1 + MSG_OVERHEAD
         } else {
-            MAX_MSG_BYTES.min(self.capacity.saturating_sub(MSG_OVERHEAD))
+            CHANNEL_CAPACITY_MIN
         };
-        self.has_room_for(need.saturating_add(MSG_OVERHEAD))
+        self.has_room_for(need)
     }
 
     /// The entries the two maps must be able to take with no allocation for one more message: the queued messages, the places held for the kernel's, the
@@ -2704,8 +2711,8 @@ fn put_message(
     }
 }
 
-/// `enqueue_message`'s admission, under the pair's locks: the message's cost against the end's capacity (TOO_BIG when it can never fit, SHOULD_WAIT when the
-/// queue's contents are in the way), the system's queued bytes reserved (NO_MEMORY),
+/// `enqueue_message`'s admission, under the pair's locks: the message's cost against the end's capacity (SHOULD_WAIT when the
+/// queue's contents are in the way; the capacity is never below a maximum message, so none is too big for it), the system's queued bytes reserved (NO_MEMORY),
 /// the receiving end's job charged `cost` (QUOTA), the queue's place for it (NO_MEMORY). Nothing taken on `Err`. A frame of its own (KT13).
 #[inline(never)]
 fn admit_message(
@@ -2716,10 +2723,7 @@ fn admit_message(
     cost: usize,
 ) -> Result<(), HotError> {
     let shared = cx.shared;
-    // (KLIM6: a message that costs more than the capacity can never be queued, whatever the queue holds; one the queue's contents are in the way of waits)
-    if cost > p.capacity {
-        return Err(Status::TooBig.into());
-    }
+    // (KLIM14: the capacity is never below the cost of a maximum message, so a message the ABI allows fits an empty queue and waits only for what is queued)
     if !p.has_room_for(cost) {
         return Err(Status::ShouldWait.into());
     }
@@ -3968,7 +3972,7 @@ pub(crate) fn socket_shutdown_in(
 
 /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes a queued message is charged
 /// ([`Message::cost`]). Rights: READ (the reader owns the queue it pays for; SO_RCVBUF's meaning). The errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED,
-/// INVALID_ARGS (below [`MSG_OVERHEAD`] and one byte: not even an empty message fits). There is no maximum of its own: what bounds a queue is the receiving job's
+/// INVALID_ARGS (below [`CHANNEL_CAPACITY_MIN`]: one maximum message, its handles included, must fit an empty queue). There is no maximum of its own: what bounds a queue is the receiving job's
 /// IPC bytes (QUOTA at the write that passes them) and the system's meter (NO_MEMORY), and setting a capacity charges nothing, so it never answers QUOTA.
 /// Lowering it below what is queued is allowed: writes see SHOULD_WAIT until the queue drains, and the peer's WRITABLE is derived again in the same take.
 pub fn channel_set_capacity(
@@ -3998,7 +4002,7 @@ pub(crate) fn channel_set_capacity_in(
             _ => None,
         },
     )?;
-    if bytes <= MSG_OVERHEAD as u64 {
+    if bytes < CHANNEL_CAPACITY_MIN as u64 {
         return Err(Status::InvalidArgs);
     }
     let capacity = usize::try_from(bytes).unwrap_or(usize::MAX);

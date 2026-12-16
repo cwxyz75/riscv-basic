@@ -629,8 +629,8 @@ pub mod sys {
         )
     }
     /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes the receiving job is charged per
-    /// message (the bytes, the overhead of the message's entries and its handles). Needs READ on the end (SO_RCVBUF's meaning); at least one byte more than the
-    /// per-message overhead, no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
+    /// message (the bytes, the overhead of the message's entries and its handles). Needs READ on the end (SO_RCVBUF's meaning); at least one maximum message with its
+    /// handles (KLIM14: `kcore::ipc::CHANNEL_CAPACITY_MIN`, 72,256 bytes today; below it is INVALID_ARGS), no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
     pub fn channel_set_capacity(ch: u64, bytes: u64) -> Ret {
         syscall(
             CHANNEL_SET_CAPACITY,
