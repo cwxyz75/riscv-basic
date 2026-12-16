@@ -37,13 +37,7 @@ use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::Limits;
 
-const POOL: Limits = Limits {
-    conns: 128,
-    held_bytes: 256 * 1024,
-    inflight: 16,
-    stream_bytes: 0,
-    file_bytes: u32::MAX,
-};
+const POOL: Limits = Limits::NONE;
 const CTL_KEY: u64 = 1 << 63;
 /// The port key of the channel to `memd` (a back end of the loop).
 const MEMD_KEY: u64 = 1 << 63 | 1;
@@ -374,7 +368,7 @@ impl Procd {
         {
             Ok(b) => {
                 if self.core.send(key, b, None) == Sent::Closed {
-                    self.core.drain_closed();
+                    while self.core.pop_closed().is_some() {}
                 }
             }
             Err(_) => self.core.close_conn(key),
@@ -553,20 +547,21 @@ impl Procd {
                     .core
                     .account_of(key)
                     .expect("a live connection has an account");
-                if self
-                    .core
-                    .add_conn(
-                        ep,
-                        account,
-                        Conn {
-                            node: target,
-                            rights: req.rights,
-                        },
-                    )
-                    .is_none()
-                {
+                if let Err(e) = self.core.try_add_conn(
+                    ep,
+                    account,
+                    Conn {
+                        node: target,
+                        rights: req.rights,
+                    },
+                ) {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::QUOTA, 0, &[]);
+                    let st = match e {
+                        svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
+                        svc::Refuse::Quota => status::QUOTA,
+                        _ => status::BAD_REQUEST,
+                    };
+                    return self.send(key, txid, st, 0, &[]);
                 }
                 self.send(key, txid, 0, if target.is_dir() { 2 } else { 1 }, &[]);
             }

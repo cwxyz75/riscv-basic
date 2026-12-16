@@ -333,41 +333,6 @@ int posix2_test(void) {
         CHECK(again != MAP_FAILED, "and the job has its room back once they are unmapped");
         if (again != MAP_FAILED) munmap(again, 4096);
     }
-    {
-        /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (the `c` the shell gives the program: 4 MiB for ctest, OD197); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
-           has memory) and not ENOSPC (a volume has no room). */
-        static char chunk[64 * 1024];
-        memset(chunk, 'q', sizeof chunk);
-        /* Four files of 1.5 MiB (24 writes each: under the 4 MiB a file may hold) so the quota is reached in the middle of the third, not at the
-           end of a file: what stops the writer is the account's 4 MiB, and nothing about a file's own maximum. */
-        int fd[4];
-        char name[4][16];
-        long total = 0;
-        int err = 0, opened = 0;
-        for (int f = 0; f < 4; f++) {
-            snprintf(name[f], sizeof name[f], "/tmp/quota-%d", f);
-            fd[f] = open(name[f], O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd[f] >= 0) opened++;
-        }
-        for (int f = 0; f < 4 && !err; f++) {
-            for (int i = 0; i < 24 && !err; i++) {
-                ssize_t n = write(fd[f], chunk, sizeof chunk);
-                if (n < 0) err = errno;
-                else total += n;
-            }
-        }
-        CHECK(opened == 4 && err == EDQUOT && total >= 3L * 1024 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
-        int gone = 1;
-        for (int f = 0; f < 4; f++) {
-            close(fd[f]);
-            if (unlink(name[f]) != 0) gone = 0;
-        }
-        CHECK(gone, "the files go");
-        int fc = open("/tmp/quota-c", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        CHECK(fc >= 0 && write(fc, chunk, sizeof chunk) == (ssize_t)sizeof chunk, "and the bytes are the account's again");
-        close(fc);
-        unlink("/tmp/quota-c");
-    }
     printf("posix2: %d failures\n", failures);
     return failures;
 }
@@ -490,4 +455,45 @@ int memlimit_test(void) {
     if (!again) return 7;     /* the memory is the heap's again */
     free(again);
     return 0;
+}
+
+/* QDEF2 (OD409): a program's account has no file-bytes limit of its own; a session's quota gives one. `ctest edquot` writes past the limit of
+   the account it was started in (the suite gives it 4 MiB: `ctest_hits_edquot_at_its_accounts_file_bytes`), which is a test of the file
+   server's accounting and not of the shell's table of programs (the table is gone). The lines are the ones the `posix2` step used to print. */
+int edquot_test(void) {
+    /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (the `c` the shell gives the program: 4 MiB for ctest, OD197); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
+       has memory) and not ENOSPC (a volume has no room). */
+    static char chunk[64 * 1024];
+    memset(chunk, 'q', sizeof chunk);
+    /* Four files of 1.5 MiB (24 writes each: under the 4 MiB a file may hold) so the quota is reached in the middle of the third, not at the
+       end of a file: what stops the writer is the account's 4 MiB, and nothing about a file's own maximum. */
+    int fd[4];
+    char name[4][16];
+    long total = 0;
+    int err = 0, opened = 0;
+    for (int f = 0; f < 4; f++) {
+        snprintf(name[f], sizeof name[f], "/tmp/quota-%d", f);
+        fd[f] = open(name[f], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd[f] >= 0) opened++;
+    }
+    for (int f = 0; f < 4 && !err; f++) {
+        for (int i = 0; i < 24 && !err; i++) {
+            ssize_t n = write(fd[f], chunk, sizeof chunk);
+            if (n < 0) err = errno;
+            else total += n;
+        }
+    }
+    CHECK(opened == 4 && err == EDQUOT && total >= 3L * 1024 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
+    int gone = 1;
+    for (int f = 0; f < 4; f++) {
+        close(fd[f]);
+        if (unlink(name[f]) != 0) gone = 0;
+    }
+    CHECK(gone, "the files go");
+    int fc = open("/tmp/quota-c", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fc >= 0 && write(fc, chunk, sizeof chunk) == (ssize_t)sizeof chunk, "and the bytes are the account's again");
+    close(fc);
+    unlink("/tmp/quota-c");
+    printf("edquot: %d failures\n", failures);
+    return failures;
 }

@@ -64,17 +64,9 @@ use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::Limits as Limits2;
 
-/// The server's total pool (R-SPEC.md, OD84): at most this many live connections, and this many bytes of
-/// replies held for clients that have no room (all connections together). With the file quota (8 MiB), the
-/// name budget (2 MiB) and this, the worst case fits the heap; a connection that would push the total over is
-/// dropped. (Each program the launcher starts holds its connections in an account of its own, 16 connections and 64 KiB held, T293; this is the pool they share with the servers' other clients.)
-const POOL: Limits2 = Limits2 {
-    conns: 200,
-    held_bytes: 2 * 1024 * 1024,
-    inflight: 16,
-    stream_bytes: 0,
-    file_bytes: u32::MAX,
-};
+/// The server's total pool (R-SPEC.md, OD84): none of its own in any field (QDEF2, OD409). What the server keeps for a client is charged to the
+/// client's account as held bytes and admitted only if the heap can grow (`NO_MEMORY` otherwise).
+const POOL: Limits2 = Limits2::NONE;
 /// The most pages the page cache holds (16 MiB of file data, charged to `fsd`'s job: OD212), unless the startup environment says `CACHE_PAGES=<n>`.
 const CACHE_PAGES: usize = 4096;
 /// The most files that have a VMO at once. A VMO that was given out to be mapped (`GetVmo`) lives as long as `fsd` does: the kernel tells `fsd`
@@ -721,21 +713,14 @@ impl Server {
             }
             return;
         };
-        let limits = Limits2 {
-            conns: 64,
-            held_bytes: 256 * 1024,
-            inflight: 16,
-            stream_bytes: 0,
-            file_bytes: u32::MAX,
-        };
-        let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
+        let Ok(account) = self.core.open_account(svc::ROOT, Limits2::NONE) else {
             sys::handle_close(hs[0]);
             return;
         };
         let rights = req.rights & self.allowed;
         if self
             .add_conn(account, hs[0], self.base, rights, true)
-            .is_none()
+            .is_err()
         {
             sys::handle_close(hs[0]);
             let _ = self.core.accounts().close(account);
@@ -1179,12 +1164,12 @@ impl Server {
         node: NodeId,
         rights: u32,
         is_dir: bool,
-    ) -> Option<u64> {
+    ) -> Result<u64, svc::Refuse> {
         // (a connection made is not made again)
         if !self.fs.device_mut().commit_point() {
-            return None;
+            return Err(svc::Refuse::Invalid);
         }
-        let key = self.core.add_conn(
+        let key = self.core.try_add_conn(
             ch,
             account,
             Conn {
@@ -1200,7 +1185,7 @@ impl Server {
         )?;
         let _ = self.fs.retain(node);
         self.stamp();
-        Some(key)
+        Ok(key)
     }
 
     /// End a connection and release what it held.
@@ -1210,7 +1195,7 @@ impl Server {
     }
 
     fn release_closed(&mut self) {
-        for c in self.core.drain_closed() {
+        while let Some(c) = self.core.pop_closed() {
             self.gone(c);
         }
     }
@@ -1359,18 +1344,23 @@ impl Server {
                     conns: req.a as u32,
                     held_bytes,
                     inflight: (req.a >> 32) as u32,
-                    stream_bytes: 0,
+                    stream_bytes: u64::MAX,
                     file_bytes,
                 };
                 let parent = self
                     .core
                     .account_of(key)
                     .expect("a live connection has an account");
-                let account = match self.core.accounts().open(parent, limits) {
+                let account = match self.core.open_account(parent, limits) {
                     Ok(a) => a,
                     Err(svc::Refuse::Quota) => {
                         close_ep(endpoint);
                         self.send(key, txid, status::QUOTA, 0, &[], None);
+                        return;
+                    }
+                    Err(svc::Refuse::NoMemory) => {
+                        close_ep(endpoint);
+                        self.send(key, txid, Status::NoMemory.code(), 0, &[], None);
                         return;
                     }
                     Err(_) => {
@@ -1856,8 +1846,10 @@ impl Server {
         self.changed();
         // The connection limit comes first: nothing may be created or truncated for an open that
         // is going to be refused.
-        if !self.core.would_admit(account) {
-            return Err(status::QUOTA);
+        match self.core.admit(account) {
+            Ok(()) => {}
+            Err(svc::Refuse::NoMemory) => return Err(Status::NoMemory.code()),
+            Err(_) => return Err(status::QUOTA),
         }
         // A clone (or an open of an empty path) names the node it is on: no flag applies.
         let fl = if path.is_empty() { 0 } else { fl };
@@ -1924,9 +1916,12 @@ impl Server {
         if fl & flags::TRUNCATE != 0 && (is_dir || want & pr::WRITE == 0) {
             return undo(self, status::BAD_REQUEST);
         }
-        let Some(key) = self.add_conn(account, endpoint, target, want, is_dir) else {
+        let key = match self.add_conn(account, endpoint, target, want, is_dir) {
+            Ok(key) => key,
+            Err(svc::Refuse::NoMemory) => return undo(self, Status::NoMemory.code()),
+            Err(svc::Refuse::Quota) => return undo(self, status::QUOTA),
             // not something the port can watch (an event or a VMO passed as the "endpoint")
-            return undo(self, status::BAD_REQUEST);
+            Err(_) => return undo(self, status::BAD_REQUEST),
         };
         // Truncate last: nothing destructive happens unless the open succeeds.
         if fl & flags::TRUNCATE != 0 {
@@ -2089,10 +2084,7 @@ pub fn app_main() -> i32 {
     // The service channel (if any) is a connection to the base directory with every right the mount allows.
     if let Some(ch) = root_ch {
         let (base, allowed) = (server.base, server.allowed);
-        if server
-            .add_conn(svc::ROOT, ch, base, allowed, true)
-            .is_none()
-        {
+        if server.add_conn(svc::ROOT, ch, base, allowed, true).is_err() {
             return 9;
         }
     }

@@ -37,8 +37,8 @@ const PROGRAM_MAX_PRIO: u8 = 20;
 const MAX_REQ_BYTES: usize = abi::limits::MAX_MSG_BYTES;
 const MAX_REQ_HANDLES: usize = launch::MAX_HANDLES;
 
-/// What each program's account on a file server may use: R-SPEC's default (16 connections, 64 KiB held, 16 requests in
-/// flight). A connection that is itself in a tighter account has this refused as "looser" (`BAD_REQUEST`), which ends the spawn (T297).
+/// What each program's account on a file server may use: none of its own in any field (QDEF2, OD409), a grouping under the account the
+/// connection is already in. A forwarded connection in a tighter account nests under it and its limits bind (T297 made that `BAD_REQUEST`).
 const PROGRAM_ACCOUNT: svc::Limits = svc::DEFAULT_LIMITS;
 
 /// Replace each namespace entry's connection with the root of a new account on the same node (`Account`, op 8). A server
@@ -71,13 +71,7 @@ fn close_all(hs: &[u64]) {
 }
 
 /// The service's total pool: the one client channel (a few spare slots), nothing held for long.
-const POOL: svc::Limits = svc::Limits {
-    conns: 4,
-    held_bytes: 64 * 1024,
-    inflight: 4,
-    stream_bytes: 0,
-    file_bytes: u32::MAX,
-};
+const POOL: svc::Limits = svc::Limits::NONE;
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
 

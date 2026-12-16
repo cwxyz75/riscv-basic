@@ -39,7 +39,9 @@ impl Toy {
     }
 
     fn connect(&mut self, account: svc::AccountId) -> u64 {
-        self.conns.insert(&mut self.accounts, account, ()).unwrap()
+        self.conns
+            .insert(&mut self.accounts, &mut svc::Always, account, ())
+            .unwrap()
     }
 
     /// One request with the request id `id` (its hash is `fp`); returns the reply the client sees, or `None` if the server said
@@ -49,12 +51,12 @@ impl Toy {
             Begin::New
         } else {
             self.conns
-                .begin_request(&mut self.accounts, key, id, fp, retry)
+                .begin_request(&mut self.accounts, &mut svc::Always, key, id, fp, retry)
                 .unwrap()
         };
         match begin {
             Begin::Replay(bytes) => Some(bytes),
-            Begin::InFlight | Begin::Quota | Begin::Lost => None,
+            Begin::InFlight | Begin::Quota | Begin::NoMemory | Begin::Lost => None,
             Begin::New => {
                 *self.acts.entry(id).or_default() += 1;
                 self.next_outcome = self.next_outcome.wrapping_add(1);
@@ -127,14 +129,14 @@ fn a_retry_of_a_request_still_being_served_waits_for_its_one_reply() {
     let k = s.connect(ROOT);
     assert_eq!(
         s.conns
-            .begin_request(&mut s.accounts, k, 9, 1, false)
+            .begin_request(&mut s.accounts, &mut svc::Always, k, 9, 1, false)
             .unwrap(),
         Begin::New
     );
     // no reply yet: the retry is told to wait (nothing is sent, nothing is done)
     assert_eq!(
         s.conns
-            .begin_request(&mut s.accounts, k, 9, 1, true)
+            .begin_request(&mut s.accounts, &mut svc::Always, k, 9, 1, true)
             .unwrap(),
         Begin::InFlight
     );
@@ -143,7 +145,7 @@ fn a_retry_of_a_request_still_being_served_waits_for_its_one_reply() {
         .unwrap();
     assert_eq!(
         s.conns
-            .begin_request(&mut s.accounts, k, 9, 1, true)
+            .begin_request(&mut s.accounts, &mut svc::Always, k, 9, 1, true)
             .unwrap(),
         Begin::Replay(vec![1, 2, 3])
     );
@@ -176,7 +178,7 @@ fn the_table_is_bounded_and_forgets_the_oldest() {
 #[test]
 fn outcomes_are_charged_to_the_account_and_released() {
     let mut s = Toy::new(POOL);
-    let acct = s.accounts.open(ROOT, POOL).unwrap();
+    let acct = s.accounts.open(&mut svc::Always, ROOT, POOL).unwrap();
     let k = s.connect(acct);
     assert_eq!(s.accounts.usage(acct).unwrap().1, 0);
     for id in 1..=3u32 {
@@ -187,8 +189,8 @@ fn outcomes_are_charged_to_the_account_and_released() {
     assert_eq!(s.accounts.usage(acct).unwrap().1, 3 * per, "the account");
     assert_eq!(
         s.accounts.usage(ROOT).unwrap().1,
-        3 * per,
-        "and the pool above"
+        3 * per + svc::ACCOUNT_BYTES,
+        "and the pool above (with the account's own record)"
     );
     // the ones the table forgets are credited
     for id in 4..=(MAX_IDS as u32 + 3) {
@@ -202,7 +204,7 @@ fn outcomes_are_charged_to_the_account_and_released() {
     // a connection that ends gives everything back
     s.conns.remove(&mut s.accounts, k);
     assert_eq!(s.accounts.usage(acct).unwrap().1, 0);
-    assert_eq!(s.accounts.usage(ROOT).unwrap().1, 0);
+    assert_eq!(s.accounts.usage(ROOT).unwrap().1, svc::ACCOUNT_BYTES);
 }
 
 #[test]
@@ -214,7 +216,7 @@ fn an_account_with_no_room_makes_room_from_its_oldest_outcome_then_refuses() {
         ..POOL
     };
     let mut s = Toy::new(POOL);
-    let acct = s.accounts.open(ROOT, tight).unwrap();
+    let acct = s.accounts.open(&mut svc::Always, ROOT, tight).unwrap();
     let k = s.connect(acct);
     let r1 = s.request(k, 1, 1, false).unwrap();
     s.request(k, 2, 2, false).unwrap();
@@ -227,6 +229,7 @@ fn an_account_with_no_room_makes_room_from_its_oldest_outcome_then_refuses() {
     let acct = s
         .accounts
         .open(
+            &mut svc::Always,
             ROOT,
             Limits {
                 held_bytes: ENTRY_BYTES,
@@ -237,7 +240,7 @@ fn an_account_with_no_room_makes_room_from_its_oldest_outcome_then_refuses() {
     let k = s.connect(acct);
     assert_eq!(
         s.conns
-            .begin_request(&mut s.accounts, k, 1, 1, false)
+            .begin_request(&mut s.accounts, &mut svc::Always, k, 1, 1, false)
             .unwrap(),
         Begin::Quota
     );
@@ -250,6 +253,7 @@ fn an_account_with_no_room_makes_room_from_its_oldest_outcome_then_refuses() {
     let acct = s
         .accounts
         .open(
+            &mut svc::Always,
             ROOT,
             Limits {
                 held_bytes: 2 * per,
@@ -261,14 +265,14 @@ fn an_account_with_no_room_makes_room_from_its_oldest_outcome_then_refuses() {
     for id in 1..=2 {
         assert_eq!(
             s.conns
-                .begin_request(&mut s.accounts, k, id, 1, false)
+                .begin_request(&mut s.accounts, &mut svc::Always, k, id, 1, false)
                 .unwrap(),
             Begin::New
         );
     }
     assert_eq!(
         s.conns
-            .begin_request(&mut s.accounts, k, 3, 1, false)
+            .begin_request(&mut s.accounts, &mut svc::Always, k, 3, 1, false)
             .unwrap(),
         Begin::Quota
     );
@@ -281,7 +285,7 @@ fn a_reply_larger_than_the_reserve_is_charged_the_rest_or_the_entry_is_lost_with
     let k = s.connect(ROOT);
     let big = vec![7u8; 1000];
     s.conns
-        .begin_request(&mut s.accounts, k, 1, 1, false)
+        .begin_request(&mut s.accounts, &mut svc::Always, k, 1, 1, false)
         .unwrap();
     s.conns.record_outcome(&mut s.accounts, k, 1, &big).unwrap();
     assert_eq!(
@@ -291,7 +295,7 @@ fn a_reply_larger_than_the_reserve_is_charged_the_rest_or_the_entry_is_lost_with
     );
     assert_eq!(
         s.conns
-            .begin_request(&mut s.accounts, k, 1, 1, true)
+            .begin_request(&mut s.accounts, &mut svc::Always, k, 1, 1, true)
             .unwrap(),
         Begin::Replay(big)
     );
@@ -300,6 +304,7 @@ fn a_reply_larger_than_the_reserve_is_charged_the_rest_or_the_entry_is_lost_with
     let acct = s
         .accounts
         .open(
+            &mut svc::Always,
             ROOT,
             Limits {
                 held_bytes: ENTRY_BYTES + RESERVE,
@@ -309,14 +314,14 @@ fn a_reply_larger_than_the_reserve_is_charged_the_rest_or_the_entry_is_lost_with
         .unwrap();
     let k = s.connect(acct);
     s.conns
-        .begin_request(&mut s.accounts, k, 1, 1, false)
+        .begin_request(&mut s.accounts, &mut svc::Always, k, 1, 1, false)
         .unwrap();
     s.conns
         .record_outcome(&mut s.accounts, k, 1, &[0; 1000])
         .unwrap();
     assert_eq!(
         s.conns
-            .begin_request(&mut s.accounts, k, 1, 1, true)
+            .begin_request(&mut s.accounts, &mut svc::Always, k, 1, 1, true)
             .unwrap(),
         Begin::Lost
     );
@@ -334,7 +339,7 @@ fn a_reply_with_no_pending_entry_is_ignored_and_a_large_one_is_not_kept() {
     assert_eq!(s.conns.ids_held(k).unwrap(), (0, 0));
     // a reply above the cap is not remembered (the entry is Lost, and holds only its reserve)
     s.conns
-        .begin_request(&mut s.accounts, k, 6, 6, false)
+        .begin_request(&mut s.accounts, &mut svc::Always, k, 6, 6, false)
         .unwrap();
     s.conns
         .record_outcome(&mut s.accounts, k, 6, &vec![0; MAX_OUTCOME + 1])
@@ -342,8 +347,38 @@ fn a_reply_with_no_pending_entry_is_ignored_and_a_large_one_is_not_kept() {
     assert_eq!(s.conns.ids_held(k).unwrap(), (1, ENTRY_BYTES + RESERVE));
     assert_eq!(
         s.conns
-            .begin_request(&mut s.accounts, k, 6, 6, true)
+            .begin_request(&mut s.accounts, &mut svc::Always, k, 6, 6, true)
             .unwrap(),
         Begin::Lost
+    );
+}
+
+/// QDEF2: a request that needs an id is admitted only if the heap can grow by the entry; a refusal changes nothing (nothing is charged,
+/// nothing is remembered) and is `NoMemory`.
+#[test]
+fn a_request_the_heap_cannot_take_is_refused_and_changes_nothing() {
+    let mut s = Toy::new(POOL);
+    let k = s.connect(ROOT);
+    let before = (s.accounts.usage(ROOT).unwrap(), s.conns.ids_held(k));
+    assert_eq!(
+        s.conns
+            .begin_request(&mut s.accounts, &mut svc::Budget::new(0), k, 1, 1, false),
+        Some(Begin::NoMemory)
+    );
+    assert_eq!(
+        (s.accounts.usage(ROOT).unwrap(), s.conns.ids_held(k)),
+        before
+    );
+    // with room it is admitted as before
+    assert_eq!(
+        s.conns.begin_request(
+            &mut s.accounts,
+            &mut svc::Budget::new(1 << 20),
+            k,
+            1,
+            1,
+            false
+        ),
+        Some(Begin::New)
     );
 }

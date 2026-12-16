@@ -216,41 +216,20 @@ pub fn mint_outcome<T>(answer: Result<T, i32>) -> Mint<T> {
     }
 }
 
-/// File bytes a program may hold at a file server unless it is known to write more.
-pub const FILE_BYTES_DEFAULT: u32 = 1024 * 1024;
-/// File bytes of the programs that write files (`busybox`, `ctest`, `sqlite3`).
-pub const FILE_BYTES_WRITER: u32 = 4 * 1024 * 1024;
-
-/// The limits the shell sets on a program's account at each file server (T293, OD191, R-SPEC section 4): R-SPEC's default of 16
-/// connections, 64 KiB held and 16 requests in flight, and a larger account for the few programs that are known to open many
-/// files at once. `cap` is the account of the program that starts this one (a program started by a program), the outer cap: nothing
-/// in it is more than the starter's, so what all a program starts holds together stays within the program's own limit.
+/// The limits the shell sets on a program's account at each file server (QDEF2, OD409): one rule for every program, no table keyed on its
+/// name. `base` is what the session gives each program, `profile::program_account` of its profile's quota (none of its own in every field
+/// when the profile has no quota, a share of the quota's memory in file bytes and held bytes when it has). `cap` is the account of the program that
+/// starts this one (a program started by a program), the outer cap: nothing in it is more than the starter's, so what all a program starts
+/// holds together stays within the program's own limit; a field of none never lowers another (`u32::MAX` is the largest value).
 ///
-/// Every program also gets an explicit file-bytes limit (OD197, the `c` of the Account request): 1 MiB by default, 2 MiB for `lua`, 4 MiB
-/// for the programs that write files (`busybox`, `ctest`, `sqlite3`). It is never none, so a program is always below its starter in
-/// the file server's pool, and the starter keeps room to write after it. (A file is charged to the account that made it, so the limit binds the files a program creates, not ones it grows that its starter made.)
-pub fn program_limits(prog: &[u8], cap: Option<svc::Limits>) -> svc::Limits {
-    let mut l = svc::DEFAULT_LIMITS;
-    l.file_bytes = FILE_BYTES_DEFAULT;
-    match prog {
-        b"busybox" | b"ctest" => {
-            l.conns = 64;
-            l.file_bytes = FILE_BYTES_WRITER;
-        }
-        b"sqlite3" => {
-            l.conns = 32;
-            l.file_bytes = FILE_BYTES_WRITER;
-        }
-        b"lua" => {
-            l.conns = 32;
-            l.file_bytes = 2 * 1024 * 1024;
-        }
-        _ => {}
-    }
+/// (The ticket gives this function the quota itself; `profile` depends on this crate, so the caller derives the account and passes it.)
+pub fn program_limits(base: svc::Limits, cap: Option<svc::Limits>) -> svc::Limits {
+    let mut l = base;
     if let Some(c) = cap {
         l.conns = l.conns.min(c.conns);
         l.held_bytes = l.held_bytes.min(c.held_bytes);
         l.inflight = l.inflight.min(c.inflight);
+        l.stream_bytes = l.stream_bytes.min(c.stream_bytes);
         l.file_bytes = l.file_bytes.min(c.file_bytes);
     }
     l
@@ -283,49 +262,35 @@ mod tests {
     }
 
     #[test]
-    fn program_limits_are_the_default_but_for_the_programs_known_to_need_more() {
-        let d = svc::Limits {
-            file_bytes: FILE_BYTES_DEFAULT,
-            ..svc::DEFAULT_LIMITS
+    fn program_limits_are_one_rule_for_every_program() {
+        // no profile quota: none of its own in every field, whatever the program is (the shell passes `Limits::NONE`)
+        assert_eq!(program_limits(svc::Limits::NONE, None), svc::Limits::NONE);
+        // a quota's share is the base, and a starter's account only lowers it
+        let base = svc::Limits {
+            held_bytes: 1 << 20,
+            file_bytes: 8 << 20,
+            ..svc::Limits::NONE
         };
-        assert_eq!(program_limits(b"ls", None), d);
-        assert_eq!(program_limits(b"probe", None), d);
-        // the larger accounts of the programs that open many files at once
-        assert_eq!(program_limits(b"busybox", None).conns, 64);
-        assert_eq!(program_limits(b"ctest", None).conns, 64);
-        assert_eq!(program_limits(b"sqlite3", None).conns, 32);
-        assert_eq!(program_limits(b"lua", None).conns, 32);
-        // and nothing else is larger (the held bytes and the requests in flight stay the default)
-        assert_eq!(program_limits(b"busybox", None).held_bytes, d.held_bytes);
-        assert_eq!(program_limits(b"busybox", None).inflight, d.inflight);
-    }
-
-    #[test]
-    fn a_started_program_gets_no_more_than_its_starter_has() {
+        assert_eq!(program_limits(base, None), base);
         let starter = svc::Limits {
             conns: 16,
             held_bytes: 32 * 1024,
             inflight: 8,
-            stream_bytes: 0,
-            file_bytes: u32::MAX,
-        };
-        let l = program_limits(b"busybox", Some(starter));
-        assert_eq!((l.conns, l.held_bytes, l.inflight), (16, 32 * 1024, 8));
-        // a starter with more than the default does not give its child more than the child's own limit
-        let big = svc::Limits {
-            conns: 64,
-            held_bytes: 1 << 20,
-            inflight: 64,
-            stream_bytes: 0,
-            file_bytes: u32::MAX,
+            stream_bytes: 1 << 33,
+            file_bytes: 256 * 1024,
         };
         assert_eq!(
-            program_limits(b"ls", Some(big)),
+            program_limits(base, Some(starter)),
             svc::Limits {
-                file_bytes: FILE_BYTES_DEFAULT,
-                ..svc::DEFAULT_LIMITS
+                conns: 16,
+                held_bytes: 32 * 1024,
+                inflight: 8,
+                stream_bytes: 1 << 33,
+                file_bytes: 256 * 1024,
             }
         );
+        // a starter with none of its own does not loosen the child's, and does not lower it either
+        assert_eq!(program_limits(base, Some(svc::Limits::NONE)), base);
     }
 
     #[test]
@@ -370,47 +335,6 @@ mod tests {
         ] {
             assert_eq!(mint_outcome::<u8>(Err(e)), Mint::Kept, "{e}");
         }
-    }
-
-    #[test]
-    fn every_program_has_an_explicit_file_bytes_limit_and_the_writers_have_more() {
-        for prog in [
-            &b"ls"[..],
-            b"probe",
-            b"cat",
-            b"busybox",
-            b"ctest",
-            b"sqlite3",
-            b"lua",
-        ] {
-            let l = program_limits(prog, None);
-            assert_ne!(l.file_bytes, u32::MAX, "{prog:?} has a limit of its own");
-            assert_ne!(l.file_bytes_wire(), 0);
-        }
-        let d = program_limits(b"ls", None).file_bytes;
-        assert_eq!(d, FILE_BYTES_DEFAULT);
-        for w in [&b"busybox"[..], b"ctest", b"sqlite3"] {
-            assert!(program_limits(w, None).file_bytes > d, "{w:?} writes files");
-        }
-        assert_eq!(
-            program_limits(b"sqlite3", None).file_bytes,
-            FILE_BYTES_WRITER
-        );
-    }
-
-    #[test]
-    fn a_started_programs_file_bytes_are_never_more_than_its_starters() {
-        let mut starter = svc::DEFAULT_LIMITS;
-        starter.file_bytes = 256 * 1024;
-        for prog in [&b"ls"[..], b"busybox", b"sqlite3"] {
-            assert_eq!(program_limits(prog, Some(starter)).file_bytes, 256 * 1024);
-        }
-        // a starter with none of its own does not loosen the child's
-        starter.file_bytes = u32::MAX;
-        assert_eq!(
-            program_limits(b"busybox", Some(starter)).file_bytes,
-            FILE_BYTES_WRITER
-        );
     }
 
     #[test]

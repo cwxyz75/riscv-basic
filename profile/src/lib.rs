@@ -510,14 +510,7 @@ pub fn apps_limits(q: Option<&Quota>) -> [u64; 8] {
 /// without a memory quota, and with one `memory_mib` MiB of file bytes and an eighth of it in held bytes (replies and queued data a server keeps for
 /// the account). Every other field is none. A quota of processes only sets none.
 pub fn program_account(q: Option<&Quota>) -> svc::Limits {
-    const NONE: u32 = u32::MAX;
-    let mut l = svc::Limits {
-        conns: NONE,
-        held_bytes: NONE,
-        inflight: NONE,
-        stream_bytes: NONE,
-        file_bytes: NONE,
-    };
+    let mut l = svc::Limits::NONE;
     if let Some(m) = q.and_then(|q| q.memory_mib) {
         let bytes = m.saturating_mul(1 << 20);
         let cap = u64::from(u32::MAX - 1);

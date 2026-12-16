@@ -29899,39 +29899,44 @@ fn root_room(dir: &mut Fs, want: Option<usize>) -> Result<usize, Detail> {
     }
 }
 
-/// The scenario of "every program gets its own account on each file server" for the server `root` is a connection to: a program
-/// started by the launcher that clones its connection until refused stops at its own account's limit (16 connections: the
-/// account's root and fifteen clones) and not at the server's pool; a second program is not affected, and neither is the root
-/// account; and the room comes back when the program ends.
+/// The scenario of "every program gets an account of its own on each file server" for the server `root` is a connection to (QDEF2, OD409: the
+/// account has no limit of its own, so it is a grouping under the account the program's connection was made in): programs started from an
+/// account of 32 connections hold, all together, no more than it has; a program that clones its connection until refused stops at that
+/// account's room (its root, the program's root and what is left) and not at the server's pool; and the room comes back, to the
+/// connection, when the program ends, so the next program has the same.
 fn launcher_programs_have_accounts_on(root: &mut Fs) -> Outcome {
+    let mut outer = root
+        .account(32, 16, 64 * 1024, 0, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
     let (_lp, lch, bi) = start_launcher()?;
-    let base = root_room(root, None)?;
-    let a = start_account_probe(lch, bi, 1, root)?;
+    let base = root_room(&mut outer, None)?;
+    ensure_eq!(base, 31, "an account of 32 has its root and 31 clones");
+    let a = start_account_probe(lch, bi, 1, &mut outer)?;
+    let (n, end) = account_probe_says(&a)?;
     ensure_eq!(
-        account_probe_says(&a)?,
-        (15, pst::QUOTA),
-        "the first program stops at its account's limit, not the server's pool"
+        end,
+        pst::QUOTA,
+        "the program stops at the outer account's room"
     );
-    // a second program, while the first holds everything its account allows
-    let b = start_account_probe(lch, bi, 2, root)?;
-    ensure_eq!(
-        account_probe_says(&b)?,
-        (15, pst::QUOTA),
-        "the second program has a full account of its own"
-    );
-    end_account_probe(b)?;
-    // the server is not full, and the root account has lost exactly the first program's sixteen
-    ensure_eq!(
-        root_room(root, Some(base - 16))?,
-        base - 16,
-        "the root account is charged for the first program's account, and no more"
+    // (the outer account's own root, the program's root, and the clone made for it that the launcher closes a moment after the start)
+    ensure!(
+        (29..=30).contains(&n),
+        "the program got {n} clones: the outer account's room, not the server's pool"
     );
     end_account_probe(a)?;
     ensure_eq!(
-        root_room(root, Some(base))?,
+        root_room(&mut outer, Some(base))?,
         base,
         "the program's account and its connections are back when it ends"
     );
+    let b = start_account_probe(lch, bi, 2, &mut outer)?;
+    let (m, end) = account_probe_says(&b)?;
+    ensure_eq!(
+        (m, end),
+        (n, pst::QUOTA),
+        "the next program has the same room"
+    );
+    end_account_probe(b)?;
     Ok(())
 }
 
@@ -29940,32 +29945,40 @@ fn launcher_gives_each_program_its_own_account_on_memfsd() -> Outcome {
     launcher_programs_have_accounts_on(&mut root)
 }
 
-/// The account of a program nests under the account of the connection it was made from (what the session's account for the shell
-/// relies on): the programs started from a 24-connection account hold, all together, no more than it has, though each one's own
-/// account would allow 16.
+/// The account of a program nests under the account of the connection it was made from (what the session's account for the shell relies
+/// on, T297): a forwarded connection in a 16-connection account starts the program (the launcher's account has no limit of its own, so
+/// it nests; it was once `BAD_REQUEST`, a child looser than its parent), and the account's room is the program's: its connections stop at
+/// the sixteenth, the outer account's own root and the program's root included.
 fn launcher_program_accounts_nest_under_the_account_they_were_made_from() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut outer = root
-        .account(24, 16, 64 * 1024, 0, RO_DIR)
+        .account(16, 16, 64 * 1024, 0, RO_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let (_lp, lch, bi) = start_launcher()?;
     let a = start_account_probe(lch, bi, 1, &mut outer)?;
+    let (n, end) = account_probe_says(&a)?;
     ensure_eq!(
-        account_probe_says(&a)?,
-        (15, pst::QUOTA),
-        "the first program has its account's sixteen"
+        end,
+        pst::QUOTA,
+        "the program's connections stop at the outer account's room"
     );
-    // the outer account holds its own root and the first program's sixteen: 7 of its 24 are left, minus one the clone for the
-    // second program takes until the launcher has moved it
-    let b = start_account_probe(lch, bi, 2, &mut outer)?;
-    let (n, end) = account_probe_says(&b)?;
-    ensure_eq!(end, pst::QUOTA, "the second program is refused");
     ensure!(
-        (1..=6).contains(&n),
-        "the second program got {n} clones: the outer account's room, not its own sixteen"
+        (13..=14).contains(&n),
+        "the program got {n} clones: 16 less the outer root, its own root and (for a moment) the clone made for the launcher"
+    );
+    end_account_probe(a)?;
+    // a tighter account still starts a program: the parent's limit binds, it is no longer an error
+    let mut tight = root
+        .account(4, 16, 64 * 1024, 0, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let b = start_account_probe(lch, bi, 2, &mut tight)?;
+    let (m, end) = account_probe_says(&b)?;
+    ensure_eq!(end, pst::QUOTA, "a four-connection account binds too");
+    ensure!(
+        m <= 2,
+        "the program got {m} clones of a four-connection account"
     );
     end_account_probe(b)?;
-    end_account_probe(a)?;
     // and with both gone, the outer account has all its room again
     let deadline = sys::clock_get() + 20_000;
     loop {
@@ -29980,11 +29993,11 @@ fn launcher_program_accounts_nest_under_the_account_they_were_made_from() -> Out
         for c in held {
             c.close();
         }
-        if room == 23 || sys::clock_get() >= deadline {
+        if room == 15 || sys::clock_get() >= deadline {
             ensure_eq!(
                 room,
-                23,
-                "the outer account's room is back (24 less its root)"
+                15,
+                "the outer account's room is back (16 less its root)"
             );
             return Ok(());
         }
@@ -30056,11 +30069,14 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
         rt::io::nap(10);
     }
     ensure!(freed, "closing the last connection frees its bytes");
-    // connections: at most 200 live ones in all
+    // connections: an account made with 50 binds at 50 (the server's own pool has no count, QDEF2)
+    let mut acct = root
+        .account(50, 16, 64 * 1024, 0, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
     let mut conns: Vec<Fs> = Vec::new();
     let mut refused = None;
-    for _ in 0..205 {
-        match root.clone_conn(RO_DIR) {
+    for _ in 0..60 {
+        match acct.clone_conn(RO_DIR) {
             Ok(x) => conns.push(x),
             Err(e) => {
                 refused = Some(e);
@@ -30068,17 +30084,11 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
             }
         }
     }
-    ensure_eq!(refused, Some(pst::QUOTA), "the connection limit");
-    // 200 in all; four are ours (root, /tmp, b, c), `a` just closed (the server may not have seen
-    // that yet): so 196, or 195 if it has not
-    ensure!(
-        conns.len() == 196 || conns.len() == 195,
-        "{} clones were accepted",
-        conns.len()
-    );
+    ensure_eq!(refused, Some(pst::QUOTA), "the account's limit");
+    ensure_eq!(conns.len(), 49, "50 in all, the account's root among them");
     // a refused open must not have done anything: not even the truncation it asked for
     ensure_eq!(
-        code(tmp.open(b"c", pfl::TRUNCATE, prt::READ | prt::WRITE)),
+        code(acct.open(b"tmp/c", pfl::TRUNCATE, prt::READ | prt::WRITE)),
         Some(pst::QUOTA),
         "an open refused at the limit"
     );
@@ -30086,10 +30096,214 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
     for x in conns {
         x.close();
     }
-    ensure!(
-        root.clone_conn(RO_DIR).is_ok(),
-        "room again after they close"
+    let mut back = false;
+    for _ in 0..50 {
+        if acct.clone_conn(RO_DIR).is_ok() {
+            back = true;
+            break;
+        }
+        rt::io::nap(10);
+    }
+    ensure!(back, "room again after they close");
+    Ok(())
+}
+
+/// QDEF2 (OD409): a server's pool has no count. One account with no limit of its own opens a thousand connections to `memfsd` and all
+/// are served (the pool was 200).
+fn memfsd_takes_more_than_200_connections_from_one_client() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut acct = root
+        .account(u32::MAX, u32::MAX, u32::MAX, 0, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut conns: Vec<Fs> = Vec::new();
+    for i in 0..1000 {
+        match acct.clone_conn(RO_DIR) {
+            Ok(c) => conns.push(c),
+            Err(e) => {
+                ensure!(false, "connection {i} was refused: {e}");
+            }
+        }
+    }
+    // (served: a request on the first and the last)
+    for c in [0usize, 999] {
+        ensure!(conns[c].stat(b"home").is_ok(), "connection {c} is served");
+    }
+    ensure_eq!(conns.len(), 1000, "a thousand connections");
+    for c in conns {
+        c.close();
+    }
+    Ok(())
+}
+
+/// QDEF2 (INVARIANTS SV1): `memfsd` in a job that has 128 pages beyond what it started with. A client with no limit of its own opens connections and
+/// accounts side by side until a reply is `NO_MEMORY` (not `QUOTA`: no account is full); the server refuses and lives (the requests that
+/// keep nothing are served), and when the client has closed everything it admits as many again.
+fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, u64::MAX)?;
+    let (p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+    ensure!(root.stat(b"home").is_ok(), "memfsd is up");
+    let (base, _) = job_use(mj, R::Pages)?;
+    let budget = base + 128;
+    // (the kernel bytes of the job are not the limit under test: only its pages)
+    ensure_eq!(
+        st(sys::job_set_limits(
+            mj,
+            &[
+                u64::MAX,
+                u64::MAX,
+                budget,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX
+            ]
+        )),
+        Some(S::Ok),
+        "the job's pages are the baseline and 128 more"
     );
+    let fill = |root: &mut Fs| -> Result<(Vec<Fs>, i32), Detail> {
+        let mut a = root
+            .account(u32::MAX, u32::MAX, u32::MAX, 0, RO_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let mut keep: Vec<Fs> = Vec::new();
+        let refused = loop {
+            ensure!(keep.len() < 200_000, "memfsd never ran out of memory");
+            match a.clone_conn(RO_DIR) {
+                Ok(c) => keep.push(c),
+                Err(e) => break e,
+            }
+            // (an account made on a connection of the root account: side by side, never nested, so the depth bound is not what ends it)
+            match root.account(u32::MAX, u32::MAX, u32::MAX, 0, RO_DIR) {
+                Ok(c) => keep.push(c),
+                Err(e) => break e,
+            }
+        };
+        keep.push(a);
+        Ok((keep, refused))
+    };
+    let (held, refused) = fill(&mut root)?;
+    let first = held.len();
+    ensure_eq!(
+        refused,
+        S::NoMemory.code(),
+        "a refusal for memory, not for a quota"
+    );
+    // the server is alive and answers what keeps nothing
+    ensure!(root.stat(b"bin/hello").is_ok(), "memfsd answers a stat");
+    ensure!(root.read_dir().is_ok(), "and a directory listing");
+    ensure!(
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
+        "memfsd did not end"
+    );
+    for c in held {
+        c.close();
+    }
+    // everything comes back: the server takes the closes, and admits again, as many as before (give it a moment to see the closes)
+    let mut again = None;
+    for _ in 0..200 {
+        match root.open(b"bin/hello", 0, prt::READ) {
+            Ok(f) => {
+                again = Some(f);
+                break;
+            }
+            Err(_) => rt::io::nap(10),
+        }
+    }
+    let mut f = again.ok_or_else(|| msg_at(line!()))?;
+    ensure!(
+        f.read_all().is_ok(),
+        "a program image is read after the client has closed everything"
+    );
+    f.close();
+    let (held2, refused2) = fill(&mut root)?;
+    ensure_eq!(
+        refused2,
+        S::NoMemory.code(),
+        "and the limit is the same again"
+    );
+    // (the accounts' records of the first fill stay in the server's heap, which does not give them back: the second fill has what is left, and no
+    // less than half the first)
+    ensure!(
+        held2.len() * 2 >= first,
+        "the second fill admitted {} of the first's {first}",
+        held2.len()
+    );
+    for c in held2 {
+        c.close();
+    }
+    let (used, _) = job_use(mj, R::Pages)?;
+    ensure!(
+        used <= budget,
+        "the job stayed within its pages ({used} of {budget})"
+    );
+    sys::handle_close(rootj);
+    Ok(())
+}
+
+/// QDEF2 (OD409): `ctest edquot` (`libc/tests/c/posix2.c`) writes past the file-bytes limit of the account it was started in. The launcher's
+/// account has no limit of its own and nests under the connection's, which has 4 MiB, so the write ends with `EDQUOT` at 4 MiB (the table of
+/// programs that gave `ctest` 4 MiB in the shell is gone).
+fn ctest_hits_edquot_at_its_accounts_file_bytes() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let (_lp, lch, bi) = start_launcher()?;
+    let mut acct = root
+        .account(u32::MAX, u32::MAX, u32::MAX, 4 << 20, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = acct
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"edquot".to_vec()],
+        namespace: vec![(b"/".to_vec(), 1), (b"/tmp".to_vec(), 2)],
+        roles: vec![(Role::Stdout, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher(
+        lch,
+        bi,
+        1,
+        off,
+        len,
+        &bytes,
+        &[out_theirs, slash.ch, tmp.ch],
+    )?;
+    ensure_eq!(status, 0, "the launcher started ctest");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match rt::io::read(out_mine, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    wait_ended(proc, 30_000)?;
+    let code = sys::process_exit_code(proc).a1 as i64;
+    sys::handle_close(proc);
+    sys::handle_close(out_mine);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    let text = String::from_utf8_lossy(&got).into_owned();
+    for want in [
+        "ok: a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT",
+        "ok: the files go",
+        "ok: and the bytes are the account's again",
+        "edquot: 0 failures",
+    ] {
+        ensure!(
+            text.lines().any(|l| l == want),
+            "ctest edquot did not print {want:?}: {text}"
+        );
+    }
+    ensure_eq!(code, 0, "ctest edquot exits 0");
     Ok(())
 }
 
@@ -40164,6 +40378,125 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     a.close();
     b.close();
     zero.close();
+    root.close();
+    wait_ended(p, 3000)?;
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// QDEF2 (OD409): `devd`'s reads of `urandom` beyond what the random service's channel holds (128) wait in a queue with no count of its
+/// own, charged to the reader's account as held bytes (64 and the bytes it will collect), and are sent as the service answers. 200
+/// connections each send a read of 64 bytes before any answer is read, so 72 wait; 20 of the waiting ones close before their turn and are
+/// dropped when they reach the front. The 180 live reads are all answered with 64 bytes, and a second round of the same size is too.
+/// (`devd` makes no accounts of its own, so the charge cannot be read back by a limit: the host cannot see it either, and the suite shows
+/// that the queue works and that nothing is left in it.)
+fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
+    const BACKEND: usize = 128;
+    const WAITING: usize = 72;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/devd")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (mine, theirs) = channel()?;
+    let (registry, devds_registry) = channel()?;
+    let s = Startup {
+        args: vec![b"devd".to_vec()],
+        roles: vec![(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
+        ..Startup::default()
+    };
+    let p = image
+        .spawn(
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
+            &[theirs, devds_registry],
+        )
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    let random = {
+        wait_signal(registry, signals::READABLE, 5000, "devd opens random")?;
+        let mut b = [0u8; 256];
+        let mut h = [0u64; 1];
+        let r = sys::channel_read(registry, b.as_mut_ptr(), b.len(), h.as_mut_ptr(), 1);
+        ensure_eq!((r.status, r.a2), (0, 1), "the open and its endpoint");
+        let ok = proto::file::Reply {
+            txid: proto::file::peek_txid(&b[..r.a1]).ok_or_else(|| msg_at(line!()))?,
+            status: 0,
+            a: 1,
+            payload: &[],
+        }
+        .encode()
+        .map_err(|_| msg_at(line!()))?;
+        let w = sys::channel_write(registry, ok.as_ptr(), ok.len(), core::ptr::null(), 0);
+        ensure_eq!(w.status, 0, "the registry's answer");
+        h[0]
+    };
+    let mut root = Fs::new(mine);
+    let round = |acct: &mut Fs, closing: usize| -> Result<Vec<(u64, i32)>, Detail> {
+        let total = BACKEND + WAITING;
+        let mut readers: Vec<Fs> = Vec::new();
+        for _ in 0..total {
+            readers.push(
+                acct.open(b"urandom", 0, prt::READ)
+                    .map_err(|e| msg_e(e, line!()))?,
+            );
+        }
+        // the first 128 reads reach the service, which is then asked for no more than its channel holds: the others are sent after, and wait
+        for (i, r) in readers.iter().enumerate().take(BACKEND) {
+            file_read_send(r.ch, 100 + i as u32, 64)?;
+        }
+        let mut asked = Vec::new();
+        for _ in 0..BACKEND {
+            asked.push(urandom_asked(random)?);
+        }
+        for (i, r) in readers.iter().enumerate().skip(BACKEND) {
+            file_read_send(r.ch, 100 + i as u32, 64)?;
+        }
+        ensure!(
+            sys::object_wait(random, signals::READABLE, sys::clock_get() + 20).status != 0,
+            "the service is asked for no more than its channel holds"
+        );
+        // the waiting ones that go away before their turn (the last of them: they would be the last served)
+        let gone: Vec<Fs> = readers.drain(readers.len() - closing..).collect();
+        for g in gone {
+            g.close();
+        }
+        for a in asked {
+            urandom_answer(random, a, 0x5a)?;
+        }
+        // (the queue's pieces follow as the answers make room; the live ones are answered)
+        let live = readers.len();
+        let mut out = Vec::new();
+        for _ in 0..(live - BACKEND) {
+            let a = urandom_asked(random)?;
+            urandom_answer(random, a, 0x5b)?;
+        }
+        for (i, r) in readers.iter().enumerate() {
+            let (st, data) = file_read_reply(r.ch, 100 + i as u32)?;
+            out.push((data.len() as u64, st));
+        }
+        for r in readers {
+            r.close();
+        }
+        Ok(out)
+    };
+    // the first round: 72 wait, 20 of them close; the 180 live reads all get 64 bytes
+    let got = round(&mut root, 20)?;
+    ensure_eq!(got.len(), BACKEND + WAITING - 20, "the live reads");
+    ensure!(
+        got.iter().all(|&g| g == (64, 0)),
+        "every live read has its 64 bytes"
+    );
+    // and again, so that what the first round left in the queue (the ones that went away) did not stay there
+    let got = round(&mut root, 0)?;
+    ensure_eq!(got.len(), BACKEND + WAITING, "the second round's reads");
+    ensure!(
+        got.iter().all(|&g| g == (64, 0)),
+        "every read of the second round has its 64 bytes"
+    );
+    sys::handle_close(random);
+    sys::handle_close(registry);
     root.close();
     wait_ended(p, 3000)?;
     sys::handle_close(p);
@@ -57427,6 +57760,22 @@ pub fn app_main() -> i32 {
         (
             "memfsd_quotas_and_connection_limit",
             memfsd_quotas_and_connection_limit,
+        ),
+        (
+            "memfsd_takes_more_than_200_connections_from_one_client",
+            memfsd_takes_more_than_200_connections_from_one_client,
+        ),
+        (
+            "a_server_out_of_memory_refuses_and_lives",
+            a_server_out_of_memory_refuses_and_lives,
+        ),
+        (
+            "ctest_hits_edquot_at_its_accounts_file_bytes",
+            ctest_hits_edquot_at_its_accounts_file_bytes,
+        ),
+        (
+            "devd_queues_random_reads_past_the_backend_and_skips_the_gone",
+            devd_queues_random_reads_past_the_backend_and_skips_the_gone,
         ),
         (
             "memfsd_refuses_endpoints_it_cannot_serve_and_orphans",
