@@ -21832,7 +21832,8 @@ fn many_children_do_not_leak() -> Outcome {
 /// had 128 slots and the kernel panicked when more overlapped; it has a slot for each address-space cell now (the ledger's and the T278 record share the
 /// cell's index). What is checked does not depend on how the teardowns race the kill: the record took a first note of every one of the 200 (`debug_stat` 389,
 /// a count of claims since boot: the old 64-slot record lost the rest), and at the peak more than 64 were on it at once (388; the kill marks all 200 in a
-/// loop of microseconds each while a teardown takes milliseconds, so the overlap is not a matter of luck, but it is a timing, so the bound is the old
+/// loop of microseconds each while a teardown takes milliseconds, and the kill is made at a real-time priority so that no teardown runs before it has marked them
+/// all, at one hart too, where a victim would otherwise run at the end of the killer's time slice: 61 were on the record at once on a CI runner; the bound is the old
 /// record's 64 and not the ledger's 128). The leak report lists what is on it (387).
 fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
     const KIDS: usize = 200;
@@ -21847,7 +21848,18 @@ fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
         kids.push(p);
     }
     let claims0 = sys::debug_stat(389);
-    ensure_eq!(st(sys::job_kill(j, -1)), Some(S::Ok), "kill the job");
+    // (the kill is made at a real-time priority: at one hart a victim woken by it runs, and its teardown ends, whenever this thread's time slice (10 ms)
+    // does, so how many are on the record at once would be the number of kills a slice holds, a matter of how fast the machine is: 61 on a CI runner, in a
+    // debug build; at one hart no thread of the normal band runs before the call returns, and the peak is the 200, whatever the speed; at more harts the victims run on the others as before)
+    let base = ok(sys::thread_sched(0), "the priority")?.a1 as u8;
+    ok(
+        sys::thread_set_sched(0, 40, 0),
+        "kill at a real-time priority",
+    )?;
+    let killed = sys::job_kill(j, -1);
+    let back = sys::thread_set_sched(0, base, 0);
+    ensure_eq!(st(killed), Some(S::Ok), "kill the job");
+    ok(back, "back to the priority")?;
     let mut listed = sys::debug_stat(387);
     let until = sys::clock_get() + 60_000;
     loop {
@@ -57921,8 +57933,8 @@ pub fn app_main() -> i32 {
     ];
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
-    // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_C: [&str; 15] = [
+    // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine, and then five more (the kernel-limits epic's gate: smoke a was at 9 m 08 s, then cancelled at its 10 minutes). The list is in `scripts/os_boot_test.py` too.
+    const SHARD_C: [&str; 20] = [
         "map_fixed_replace_is_atomic",
         "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes",
         "cost_does_not_grow_with_the_number_of_objects",
@@ -57938,6 +57950,11 @@ pub fn app_main() -> i32 {
         "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
         "the_object_cap_is_reached_without_a_kernel_panic",
         "kernel_records_are_charged_for_what_they_hold",
+        "a_c_program_uses_eventfd_timerfd_and_signalfd",
+        "mappings_per_process_are_bounded",
+        "a_c_program_waits_for_200_children_by_events",
+        "process_clone_handles_takes_windows_in_slices",
+        "a_fork_with_100000_handles_works",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
