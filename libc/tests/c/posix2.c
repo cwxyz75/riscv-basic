@@ -267,8 +267,8 @@ int posix2_test(void) {
         CHECK(munmap(m + 2 * 4096, 2 * 4096) == 0, "unmapping a hole is not an error");
         CHECK(mprotect(m, len, PROT_READ) == -1 && errno == ENOMEM, "a protect over the hole is ENOMEM");
         CHECK(munmap(m, 2 * 4096) == 0 && munmap(m + 4 * 4096, 4 * 4096) == 0, "the rest goes");
-        unsigned char *f = mmap((void *)0x600000000UL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        CHECK(f == (unsigned char *)0x600000000UL, "MAP_FIXED maps where it is told");
+        unsigned char *f = mmap((void *)0x3800000000UL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        CHECK(f == (unsigned char *)0x3800000000UL, "MAP_FIXED maps where it is told");
         f[0] = 7;
         unsigned char *g = mmap(f, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         CHECK(g == f && g[0] == 0, "and replaces what was there");

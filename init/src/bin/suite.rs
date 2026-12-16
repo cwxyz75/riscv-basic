@@ -22062,7 +22062,7 @@ fn caller_stack_argument_checks() -> Outcome {
         "an entry that is not executable"
     );
     ensure_eq!(
-        go(me, 0x2_0000_0000, top),
+        go(me, FIXED_RINGS - 0x1_0000_0000, top),
         Some(S::InvalidArgs),
         "an unmapped entry"
     );
@@ -27930,32 +27930,86 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
     Ok(())
 }
 
-/// T207 PR 5: in a child, memory made and freed three times over (the heap trims between), the cap is still a null allocation and not a fault.
-fn runtime_heap_stops_at_its_cap_after_giving_memory_back() -> Outcome {
-    let (p, in_w, out_r) = start_hello(&[b"hello", b"trim"])?;
-    let _ = (out_r, in_w);
-    wait_ended(p, 60_000)?;
+/// LLIM1 (OD408): `hello` (its `hog` or `trim` mode: 1 MiB blocks until the allocator says no) in a job of `pages` pages, with every page of every block
+/// written first when `touch` (what the allocator handed out is there to be used: a heap whose memory is not paid for would end it with a fault, which
+/// is an exit code below -1000): how many blocks it was given. The job's page limit is what stops it, not a limit of the heap's own.
+fn hello_hogs_in_a_job(mode: &[u8], touch: bool, pages: u64) -> Result<(u64, u64), Detail> {
+    let image = HELLO_IMAGE.load(Ordering::Relaxed);
+    ensure!(image != 0, "no image was fetched");
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let footprint = image_footprint(rt::spawn::ImageRef {
+        vmo: image,
+        offset: 0,
+        len: size,
+    })?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, pages)?;
+    let (p, mine) = launch_image_in(image, 0, j)?;
+    let (in_w, in_r) = socket()?;
+    let (out_r, out_w) = socket()?;
+    let mut args = vec![b"hello".to_vec(), mode.to_vec()];
+    if touch {
+        args.push(b"touch".to_vec());
+    }
+    let s = Startup {
+        args,
+        env: vec![],
+        namespace: vec![],
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    };
+    send_startup(mine, &s, &[in_r, out_w])?;
+    wait_ended(p, 120_000)?;
     let blocks = sys::process_exit_code(p).a1 as i64;
     ensure!(
-        (64..=128).contains(&blocks),
-        "the heap gave {blocks} MiB before refusing after three trims (cap 128 MiB; an exit code of 94 is an allocation that failed too soon)"
+        blocks >= 0,
+        "the program ended with {blocks} (an exit code below -1000 is a fault: an allocation that was handed out and not paid for; 94 is an allocation that failed too soon)"
     );
+    job_settled(j, R::Pages, 0)?;
+    for h in [p, in_w, out_r, j, root] {
+        sys::handle_close(h);
+    }
+    Ok((blocks as u64, footprint))
+}
+
+/// LLIM1 (OD408): a program's heap has no ceiling of its own. `hello hog` in a job of `pages` pages gets the job's pages less its image, stack and
+/// heap bookkeeping (within 8 MiB), twice the same; a refusal is a null return and the program goes on to exit.
+fn a_job_limits_the_heap_not_the_heap(pages: u64, touch: bool) -> Outcome {
+    let (first, footprint) = hello_hogs_in_a_job(b"hog", touch, pages)?;
+    let (second, _) = hello_hogs_in_a_job(b"hog", touch, pages)?;
+    let room = pages - footprint;
+    ensure!(
+        first * 256 <= room && first * 256 + 2048 >= room,
+        "the heap gave {first} MiB of a job of {pages} pages with an image of {footprint}: within 8 MiB of the room ({room} pages) is wanted"
+    );
+    ensure_eq!(second, first, "the second run gets what the first did");
     Ok(())
 }
 
-fn runtime_heap_stops_at_its_cap() -> Outcome {
-    let (p, in_w, out_r) = start_hello(&[b"hello", b"hog"])?;
-    let _ = out_r;
-    wait_ended(p, 30_000)?;
-    let blocks = sys::process_exit_code(p).a1 as i64;
-    // (the lower bound is what the machine has left for one program: 256 MiB less the kernel, which grows its heap in 2 MiB
-    // steps and never gives it back (T81), the boot image and the other programs; it was 112 and a run that had grown the
-    // kernel heap once more got 111, and the boot image has grown with every program since (the volume services alone are 2 MiB of debug code), CI saw 99, and 83 once authd, procd and the login programs were in the image (the lower bound is now 64). The test is about the cap stopping the heap, not about the exact figure.)
+/// LLIM1: the heap grows to its job's limit, past what the range of 128 MiB allowed (`hello hog touch` in a job of 64 MiB; and of 600 MiB when the root
+/// job's room allows it: the 4 GiB boot).
+fn a_programs_heap_grows_to_its_jobs_limit() -> Outcome {
+    a_job_limits_the_heap_not_the_heap(64 * 256, true)?;
+    let root = root_job()?;
+    let (used, limit) = job_use(root, R::Pages)?;
+    sys::handle_close(root);
+    // (not touched: 600 MiB written is a minute of emulation for what the refusal alone shows)
+    if limit.saturating_sub(used) >= (600 + 64) * 256 {
+        a_job_limits_the_heap_not_the_heap(600 * 256, false)?;
+    } else {
+        println!("a_programs_heap_grows_to_its_jobs_limit: the root job has no room for the 600 MiB case (limit {limit}, used {used} pages)");
+    }
+    Ok(())
+}
+
+/// T207 PR 5, LLIM1: in a child, memory made and freed three times over (the heap trims between), the job's limit is still a null allocation and not a fault.
+fn runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back() -> Outcome {
+    let pages = 96 * 256;
+    let (blocks, footprint) = hello_hogs_in_a_job(b"trim", false, pages)?;
+    let room = pages - footprint;
     ensure!(
-        (64..=128).contains(&blocks),
-        "the heap gave {blocks} MiB before refusing (cap 128 MiB, some in use: the boot image and the programs take memory from the machine's 256 MiB)"
+        blocks * 256 <= room && blocks * 256 + 2048 >= room,
+        "the heap gave {blocks} MiB before refusing after three trims, in a job of {pages} pages (an image of {footprint})"
     );
-    let _ = in_w;
     Ok(())
 }
 
@@ -56755,12 +56809,12 @@ pub fn app_main() -> i32 {
             runtime_startup_heap_and_stdio,
         ),
         (
-            "runtime_heap_stops_at_its_cap",
-            runtime_heap_stops_at_its_cap,
+            "a_programs_heap_grows_to_its_jobs_limit",
+            a_programs_heap_grows_to_its_jobs_limit,
         ),
         (
-            "runtime_heap_stops_at_its_cap_after_giving_memory_back",
-            runtime_heap_stops_at_its_cap_after_giving_memory_back,
+            "runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back",
+            runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back,
         ),
         (
             "an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault",

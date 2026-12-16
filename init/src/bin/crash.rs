@@ -493,7 +493,8 @@ pub fn app_main() -> i32 {
                 return -1;
             }
             let v = v.a1 as u64;
-            let mut at = 0x1_0000_0000u64;
+            // (above the stack arena, where a program's fixed addresses are its own: the heap's window starts at 4 GiB, LLIM1)
+            let mut at = rt::abi::user::STACK_ARENA_END;
             loop {
                 if rt::sys::process_map(me, v, at, 0, 4096, 3).status != 0 {
                     break;
@@ -508,7 +509,8 @@ pub fn app_main() -> i32 {
         }
         109 => {
             // new page tables for ever: one page mapped and touched in each gigabyte, a yield between (the faults of a live process
-            // allocate its tables with no big lock: T294's audit is taken while this runs)
+            // allocate its tables with no big lock: T294's audit is taken while this runs; in the 8 GiB above the stack arena, 32 MiB apart: each in a
+            // level-0 table of its own, and the heap's window below is not touched, LLIM1)
             let me = rt::sys::process_self().a1 as u64;
             let v = rt::sys::vmo_create(1);
             if v.status != 0 {
@@ -517,7 +519,7 @@ pub fn app_main() -> i32 {
             let v = v.a1 as u64;
             let mut i = 0u64;
             while i < 240 {
-                let at = 0x1_0000_0000u64 + (i << 30);
+                let at = rt::abi::user::STACK_ARENA_END + (i << 25);
                 if rt::sys::process_map(me, v, at, 0, 4096, 3).status != 0 {
                     break;
                 }
@@ -558,11 +560,12 @@ pub fn app_main() -> i32 {
                 }
                 Some(v)
             };
-            if touch(200, 0x2_0000_0000).is_none() {
+            if touch(200, rt::abi::user::STACK_ARENA_END + 0x2_0000_0000).is_none() {
                 return -1;
             }
-            if touch(100, 0x3_0000_0000).is_none()
-                || rt::sys::process_unmap(me, 0x3_0000_0000).status != 0
+            if touch(100, rt::abi::user::STACK_ARENA_END + 0x3_0000_0000).is_none()
+                || rt::sys::process_unmap(me, rt::abi::user::STACK_ARENA_END + 0x3_0000_0000).status
+                    != 0
             {
                 return -2;
             }

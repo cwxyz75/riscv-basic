@@ -1,7 +1,8 @@
 //! The allocator against a reference (LSC1): a simulated machine (`Env`) whose memory exists only where the allocator mapped it,
 //! and a reference that knows every live block. Checked on every step: blocks are mapped, aligned and disjoint; the allocator
 //! reads and writes no word of a live block, and none outside what it mapped; a block keeps what was written in it; the lock is
-//! never held across `map` or `unmap`; and at the end everything has gone back but the one chunk and the one large run kept.
+//! never held across `map`, `map_anywhere` or `unmap`; the chunk bitmaps (`fits`) say, after every step, what each chunk's own mask does;
+//! and at the end everything has gone back but the one chunk and the one large run kept.
 
 use heapcore::*;
 use std::cell::Cell;
@@ -9,7 +10,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-const BASE: usize = 0x8_0000_0000 + 5 * PAGE;
+const BASE: usize = 0x1_0000_0000 + 5 * PAGE;
+/// Where the Sim places what `map_anywhere` makes: the mapping arena.
+const ARENA: usize = 0x9_0000_0000;
+const GIB: usize = 1 << 30;
+const MIB: usize = 1 << 20;
 
 thread_local!(static LOCKED: Cell<bool> = const { Cell::new(false) });
 
@@ -26,6 +31,16 @@ struct Sim {
     maps: AtomicUsize,
     /// The most bytes that may be mapped at once (a job's limit).
     limit: AtomicUsize,
+    /// Where the next `map_anywhere` is placed.
+    arena: Mutex<usize>,
+    /// RESERVE placeholders made by `map_anywhere` for an aligned block, and how many are still there (none outlives its call).
+    placeholders: AtomicUsize,
+    placeholders_live: AtomicUsize,
+    /// The next this-many chunk maps are refused as overlaps (a program's own mapping in the way), and every chunk address asked for.
+    overlaps: AtomicUsize,
+    chunk_asks: Mutex<Vec<usize>>,
+    /// Reads of the first word of a chunk (its free-page mask).
+    mask_reads: AtomicUsize,
 }
 
 impl Sim {
@@ -37,9 +52,16 @@ impl Sim {
             takes: AtomicUsize::new(0),
             maps: AtomicUsize::new(0),
             limit: AtomicUsize::new(usize::MAX),
+            arena: Mutex::new(ARENA),
+            placeholders: AtomicUsize::new(0),
+            placeholders_live: AtomicUsize::new(0),
+            overlaps: AtomicUsize::new(0),
+            chunk_asks: Mutex::new(Vec::new()),
+            mask_reads: AtomicUsize::new(0),
         }
     }
 
+    /// Bytes charged now: every mapping (a placeholder is not one: it is a RESERVE VMO, charged nothing).
     fn mapped_bytes(&self) -> usize {
         self.regions.lock().unwrap().values().map(|r| r.0).sum()
     }
@@ -96,6 +118,9 @@ impl Env for Sim {
     fn read(&self, addr: usize) -> usize {
         assert_eq!(addr % 8, 0);
         self.not_live(addr);
+        if in_window(addr) && (addr - BASE).is_multiple_of(CHUNK) {
+            self.mask_reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.peek(addr)
     }
 
@@ -105,23 +130,64 @@ impl Env for Sim {
         self.poke(addr, v);
     }
 
-    fn map(&self, addr: usize, len: usize) -> bool {
+    fn map(&self, addr: usize, len: usize) -> Result<(), MapError> {
         assert!(!LOCKED.get(), "the lock held across a map");
         assert!(addr.is_multiple_of(PAGE) && len.is_multiple_of(PAGE) && len > 0);
         assert!(
             addr >= BASE && addr + len <= BASE + RANGE,
             "outside the range"
         );
+        assert_eq!(len, CHUNK, "only chunks are mapped at an address of ours");
+        assert!((addr - BASE).is_multiple_of(CHUNK), "a chunk off its slot");
+        self.chunk_asks.lock().unwrap().push(addr);
+        if self
+            .overlaps
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(MapError::Overlap);
+        }
         let mut r = self.regions.lock().unwrap();
         if let Some((&at, region)) = r.range(..addr + len).next_back() {
             assert!(at + region.0 <= addr, "mapped over a mapping");
         }
         if r.values().map(|r| r.0).sum::<usize>() + len > self.limit.load(Ordering::Relaxed) {
-            return false;
+            return Err(MapError::Refused);
         }
         self.maps.fetch_add(1, Ordering::Relaxed);
         r.insert(addr, (len, HashMap::new()));
-        true
+        Ok(())
+    }
+
+    fn map_anywhere(&self, len: usize, align: usize) -> Option<usize> {
+        assert!(!LOCKED.get(), "the lock held across a map_anywhere");
+        assert!(len.is_multiple_of(PAGE) && len > 0);
+        assert!(align.is_power_of_two() && align >= PAGE);
+        let mut r = self.regions.lock().unwrap();
+        // (the real VMO is charged whole, at once; refused before anything is placed)
+        if r.values().map(|r| r.0).sum::<usize>() + len > self.limit.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut cursor = self.arena.lock().unwrap();
+        // The kernel's place: with an alignment, a RESERVE placeholder of `len + align - PAGE` finds room, the real mapping goes over
+        // its aligned part, and the rest of the placeholder is unmapped (charged nothing).
+        let span = len + align - PAGE;
+        let start = *cursor;
+        let at = start.next_multiple_of(align);
+        if align > PAGE {
+            self.placeholders.fetch_add(1, Ordering::Relaxed);
+            self.placeholders_live.fetch_add(1, Ordering::Relaxed);
+        }
+        assert!(at + len <= start + span);
+        assert!(at + len <= abi::user::STACK_ARENA_BASE as usize);
+        r.insert(at, (len, HashMap::new()));
+        if align > PAGE {
+            self.placeholders_live.fetch_sub(1, Ordering::Relaxed);
+        }
+        // (one page apart, so that two mappings are never taken for one)
+        *cursor = at + len + PAGE;
+        self.maps.fetch_add(1, Ordering::Relaxed);
+        Some(at)
     }
 
     fn unmap(&self, addr: usize, len: usize) -> bool {
@@ -134,6 +200,47 @@ impl Env for Sim {
 
     fn base(&self) -> usize {
         BASE
+    }
+}
+
+fn in_window(addr: usize) -> bool {
+    (BASE..BASE + RANGE).contains(&addr)
+}
+
+/// Every chunk's bit in each `fits` class is what its own mask says (the longest free run is at least `2^class`), no slot without a
+/// chunk has one, and the summaries say what the words do.
+fn check_fits(sim: &Sim) {
+    let central = sim.central.lock().unwrap();
+    assert!(central.summaries_hold(), "a summary out of step");
+    let mut expect = [0usize; RUN_CLASSES];
+    for (at, len) in sim.regions() {
+        if !in_window(at) {
+            continue;
+        }
+        assert_eq!(len, CHUNK);
+        let slot = (at - BASE) / CHUNK;
+        assert!(central.taken(slot), "a chunk in a slot not taken");
+        // (a chunk is published once mapped; one still being mapped has no region yet, so every region here is published but for
+        // the instant between a map and its publication, which no single-threaded step sees)
+        let mask = sim.peek(at) as u64;
+        let longest = longest_run(mask);
+        for (class, count) in expect.iter_mut().enumerate() {
+            let want = longest >= 1 << class;
+            assert_eq!(
+                central.fits(class, slot),
+                want,
+                "slot {slot}: mask {mask:#x}, class {class}"
+            );
+            *count += usize::from(want);
+        }
+    }
+    // (and no bit for a slot that holds no chunk)
+    for (class, &n) in expect.iter().enumerate() {
+        assert_eq!(
+            central.fits_len(class),
+            n,
+            "class {class}: a bit for no chunk"
+        );
     }
 }
 
@@ -238,19 +345,20 @@ fn all_returned(sim: &Sim) {
     );
     let chunks: Vec<_> = left
         .iter()
-        .filter(|&&(at, len)| {
-            len == CHUNK && (at - BASE).is_multiple_of(CHUNK) && sim.peek(at) == !1
-        })
+        .filter(|&&(at, len)| in_window(at) && len == CHUNK && sim.peek(at) == !1)
         .collect();
     assert!(chunks.len() <= 1, "empty chunks kept: {left:x?}");
     let runs = left.len() - chunks.len();
     assert!(runs <= 1, "more than the one kept run is mapped: {left:x?}");
     assert!(sim.mapped_bytes() <= CHUNK + SPARE_MAX_PAGES * PAGE);
+    assert_eq!(sim.placeholders_live.load(Ordering::Relaxed), 0);
+    check_fits(sim);
 }
 
 #[test]
 fn the_kinds_of_request() {
-    for size in (0..=SMALL_MAX + 64).chain([MEDIUM_MAX, MEDIUM_MAX + 1, RANGE]) {
+    for size in (0..=SMALL_MAX + 64).chain([MEDIUM_MAX, MEDIUM_MAX + 1, RANGE, RANGE + 1, 1 << 40])
+    {
         for shift in 0..=14 {
             let align = 1 << shift;
             match kind(size, align).expect("fits") {
@@ -272,9 +380,14 @@ fn the_kinds_of_request() {
             }
         }
     }
-    assert_eq!(kind(RANGE + 1, 8), None);
+    // (nothing but the bound of Rust's `Layout` and the user half refuses a size or an alignment: the range does not)
+    assert_eq!(kind(isize::MAX as usize + 1, 8), None);
     assert_eq!(kind(usize::MAX, 8), None);
-    assert_eq!(kind(8, RANGE * 2), None);
+    assert!(matches!(kind(isize::MAX as usize, 8), Some(Kind::Large(_))));
+    assert!(matches!(kind(RANGE + 1, 8), Some(Kind::Large(_))));
+    assert!(matches!(kind(8, 1 << 37), Some(Kind::Large(_))));
+    assert_eq!(kind(8, abi::user::TOP as usize * 2), None);
+    assert_eq!(kind(8, usize::MAX / 2 + 1), None);
     for (c, &size) in SIZES.iter().enumerate() {
         assert!(span_pages(c) * PAGE >= size && span_pages(c) < CHUNK_PAGES);
         assert!(batch(c) >= 1 && batch(c) <= cache_max(c) && cache_max(c) <= 64);
@@ -358,6 +471,7 @@ fn random_allocations_match_the_reference() {
                 sim.live.lock().unwrap().values().sum::<usize>(),
                 "bytes outstanding"
             );
+            check_fits(&sim);
         }
         if !seed.is_multiple_of(3) {
             assert_eq!(refused, 0, "seed {seed}: refused with no limit");
@@ -503,15 +617,16 @@ fn a_loop_of_a_big_buffer_maps_once() {
 }
 
 #[test]
-fn the_range_is_the_cap_and_all_of_it_comes_back() {
+fn nothing_but_memory_is_the_cap() {
     let sim = Sim::new();
+    sim.limit.store(GIB, Ordering::Relaxed);
     let mut cache = ThreadCache::new();
     let mut counts = [0; 2];
     for count in &mut counts {
         // a little first, so that a chunk is in the way, as in any program
         let small = take(&sim, Some(&mut cache), 40, 8, 1).unwrap();
         let mut held = Vec::new();
-        while let Some(b) = take(&sim, Some(&mut cache), 1 << 20, 8, 2) {
+        while let Some(b) = take(&sim, Some(&mut cache), MIB, 8, 2) {
             held.push(b);
         }
         *count = held.len();
@@ -521,12 +636,216 @@ fn the_range_is_the_cap_and_all_of_it_comes_back() {
             give(&sim, Some(&mut cache), b);
         }
     }
-    assert_eq!(counts, [RANGE / (1 << 20) - 1; 2], "127 MiB of 128");
-    // the kept run does not stand in the way of another size
-    let all = take(&sim, Some(&mut cache), 100 << 20, 8, 4).unwrap();
+    // (the memory, less the chunk the small requests hold: the heap's own range is no part of it)
+    assert_eq!(counts, [(GIB - CHUNK) / MIB; 2], "1 GiB less a chunk");
+    // the kept run does not stand in the way of another size, and one block of half the memory is no trouble
+    let all = take(&sim, Some(&mut cache), 512 * MIB, 8, 4).unwrap();
+    assert!(
+        !in_window(all.at),
+        "a large block is outside the chunk range"
+    );
     give(&sim, Some(&mut cache), all);
     retire(&sim, &mut cache);
     all_returned(&sim);
+}
+
+#[test]
+fn small_blocks_fill_more_than_the_old_range() {
+    let sim = Sim::new();
+    sim.limit.store(GIB, Ordering::Relaxed);
+    let mut cache = ThreadCache::new();
+    // (600 MiB of 4 KiB blocks: 2,400 chunks of 63 pages, where the old range had 512 slots)
+    let blocks: Vec<Block> = (0..600 * MIB / 4096)
+        .map(|i| take(&sim, Some(&mut cache), 4096, 8, i + 1).expect("the memory is there"))
+        .collect();
+    assert!(blocks.len() * 4096 > RANGE / 32);
+    for b in &blocks {
+        assert!(b.at >= BASE && b.at + 4096 <= BASE + RANGE, "{:#x}", b.at);
+    }
+    let mut at: Vec<usize> = blocks.iter().map(|b| b.at).collect();
+    at.sort_unstable();
+    at.dedup();
+    assert_eq!(at.len(), blocks.len(), "every block distinct");
+    check_fits(&sim);
+    for b in blocks {
+        give(&sim, Some(&mut cache), b);
+    }
+    retire(&sim, &mut cache);
+    all_returned(&sim);
+}
+
+#[test]
+fn an_aligned_large_block_costs_its_size() {
+    let sim = Sim::new();
+    let mut held = Vec::new();
+    for align in [64 << 10, 2 * MIB, 16 * MIB] {
+        for size in [3 * PAGE, MIB + 1, 5 * MIB - 100, 40 * MIB] {
+            let before = sim.mapped_bytes();
+            let b = take(&sim, None, size, align, held.len() + 1).expect("memory");
+            assert_eq!(b.at % align, 0, "size {size} align {align:#x}");
+            assert_eq!(
+                sim.mapped_bytes() - before,
+                size.div_ceil(PAGE) * PAGE,
+                "size {size} align {align:#x}: charged its size and no more"
+            );
+            held.push(b);
+        }
+    }
+    // (an alignment past a page is a placeholder and a trim each time; a plain block has none)
+    assert_eq!(sim.placeholders.load(Ordering::Relaxed), held.len());
+    for b in held {
+        give(&sim, None, b);
+    }
+    all_returned(&sim);
+}
+
+#[test]
+fn a_foreign_mapping_in_the_window_is_stepped_over() {
+    // the first slot asked for is a program's own: another is used, and the first is never asked for again
+    let sim = Sim::new();
+    sim.overlaps.store(1, Ordering::Relaxed);
+    let a = take(&sim, None, 100, 8, 1).expect("stepped over");
+    assert_ne!(
+        a.at - (a.at - BASE) % CHUNK,
+        BASE,
+        "not in the slot that was refused"
+    );
+    assert!(sim.central.lock().unwrap().taken(0), "given up for good");
+    for i in 0..300 {
+        let b = take(&sim, None, 100 * 1024, 8, 2 + i).expect("more chunks");
+        give(&sim, None, b);
+    }
+    let asks = sim.chunk_asks.lock().unwrap().clone();
+    assert_eq!(
+        asks.iter().filter(|&&at| at == BASE).count(),
+        1,
+        "{asks:x?}"
+    );
+    give(&sim, None, a);
+    all_returned(&sim);
+
+    // a second refusal in the same call is a null return; the next call steps over one more
+    let sim = Sim::new();
+    sim.overlaps.store(2, Ordering::Relaxed);
+    assert!(take(&sim, None, 100, 8, 1).is_none(), "two in one call");
+    assert_eq!(sim.chunk_asks.lock().unwrap().len(), 2);
+    sim.overlaps.store(1, Ordering::Relaxed);
+    let b = take(&sim, None, 100, 8, 2).expect("the next call, one more slot");
+    assert_eq!(
+        sim.chunk_asks.lock().unwrap().as_slice(),
+        [BASE, BASE + CHUNK, BASE + 2 * CHUNK, BASE + 3 * CHUNK]
+    );
+    give(&sim, None, b);
+    all_returned(&sim);
+
+    // a refusal by the machine is no overlap: the slot is free again and the heap reclaims, as for any shortage
+    let sim = Sim::new();
+    sim.limit.store(0, Ordering::Relaxed);
+    assert!(take(&sim, None, 100, 8, 1).is_none());
+    assert!(!sim.central.lock().unwrap().taken(0));
+    all_returned(&sim);
+}
+
+#[test]
+fn a_fragmented_heap_reads_one_chunk_per_run() {
+    // The step count: chunks that hold only runs of 16 pages (blocks of 64 KiB, every other one freed) are never read for a request
+    // of 32 pages. At most one mask is read for an allocation, whatever the number of fragmented chunks.
+    let mut totals = Vec::new();
+    for k in [200usize, 2000] {
+        let sim = Sim::new();
+        let blocks: Vec<usize> = (0..3 * k)
+            .map(|_| alloc(&sim, None, 64 * 1024, 8))
+            .collect();
+        assert!(blocks.iter().all(|&at| at != 0));
+        for (i, &at) in blocks.iter().enumerate() {
+            if i % 2 == 0 {
+                free(&sim, None, at, 64 * 1024, 8);
+            }
+        }
+        check_fits(&sim);
+        let mut total = 0;
+        let mut medium = Vec::new();
+        for _ in 0..1000 {
+            let reads = sim.mask_reads.load(Ordering::Relaxed);
+            let at = alloc(&sim, None, MEDIUM_MAX, 8);
+            assert_ne!(at, 0);
+            let read = sim.mask_reads.load(Ordering::Relaxed) - reads;
+            assert!(
+                read <= 1,
+                "{read} chunk masks read for one allocation (k = {k})"
+            );
+            total += read;
+            medium.push(at);
+        }
+        // (and a request the fragmented chunks do serve is served by reading one, with no new chunk)
+        let maps = sim.maps.load(Ordering::Relaxed);
+        for _ in 0..100 {
+            let reads = sim.mask_reads.load(Ordering::Relaxed);
+            let at = alloc(&sim, None, 64 * 1024, 8);
+            assert_ne!(at, 0);
+            assert_eq!(sim.mask_reads.load(Ordering::Relaxed) - reads, 1);
+            medium.push(at);
+        }
+        assert_eq!(
+            sim.maps.load(Ordering::Relaxed),
+            maps,
+            "served from the holes"
+        );
+        totals.push(total);
+        check_fits(&sim);
+        for (i, &at) in blocks.iter().enumerate() {
+            if i % 2 == 1 {
+                free(&sim, None, at, 64 * 1024, 8);
+            }
+        }
+        for (i, at) in medium.into_iter().enumerate() {
+            let size = if i < 1000 { MEDIUM_MAX } else { 64 * 1024 };
+            free(&sim, None, at, size, 8);
+        }
+        all_returned(&sim);
+    }
+    // (the counts equal at both sizes: one read for each of the 1,000 allocations that needed a new chunk)
+    assert_eq!(totals, [1000, 1000]);
+}
+
+#[test]
+fn longest_run_matches_a_bit_by_bit_count() {
+    fn reference(mask: u64) -> u32 {
+        let (mut best, mut run) = (0, 0);
+        for i in 0..64 {
+            if mask >> i & 1 == 1 {
+                run += 1;
+                best = best.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        best
+    }
+    for mask in [
+        0,
+        1,
+        !0,
+        !1,
+        1 << 63,
+        0b1011_0111,
+        !0 >> 1,
+        0x8000_0000_0000_0001,
+    ] {
+        assert_eq!(longest_run(mask), reference(mask), "{mask:#x}");
+    }
+    let mut rng = Rng(0xFACE_FEED);
+    for i in 0..100_000 {
+        // (dense, sparse and in between)
+        let (a, b) = (rng.next(), rng.next());
+        let mask = match i % 4 {
+            0 => a,
+            1 => a & b,
+            2 => a | b,
+            _ => a & b & rng.next(),
+        };
+        assert_eq!(longest_run(mask), reference(mask), "{mask:#x}");
+    }
 }
 
 #[test]

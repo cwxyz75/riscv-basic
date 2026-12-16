@@ -5,6 +5,7 @@ edition = "2021"
 description = "OS track: the pure part of the userland allocator (LSC1, OD280): size classes, per-thread caches, the central spans, page runs and large runs over a `Env` trait (the lock, the words of memory, map and unmap). Pure, no_std, host-tested; `rt::heap` supplies the machine."
 
 [dependencies]
+abi = { path = "../abi" }
 
 [dev-dependencies]
 # (the windows outside the lock under many schedules, `tests/schedules.rs`; in the ordinary host tests, a few seconds)
