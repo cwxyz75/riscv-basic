@@ -14604,6 +14604,108 @@ fn job_kill_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
+/// T375: a child of the test image in job `j` (a handle with MANAGE) with `n` more threads of it, each blocked on its bootstrap channel (role 144) and set to
+/// priority `prio`: the process, our end of its channel, and the threads' handles. Their stacks are slices of one mapping.
+fn child_with_threads(j: u64, n: u64, prio: u8) -> Result<(u64, u64, Vec<u64>), Detail> {
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, j)?;
+    child_ready(p, mine)?;
+    let entry = child_entry(p)?;
+    let v = vmo(4 * n)?;
+    let base = ok(
+        sys::process_map_anywhere(p, v, 0, 4 * n * 4096, PF_R | PF_W),
+        "map the stacks",
+    )?
+    .a1 as u64;
+    sys::handle_close(v);
+    let mut ths = Vec::new();
+    for i in 0..n {
+        let th = ok(
+            sys::thread_on_stack(p, entry, base + (i + 1) * 4 * 4096, 144),
+            "a thread in the child",
+        )?
+        .a1 as u64;
+        ths.push(th);
+    }
+    // (the threads have started when their priority is set: a thread's start gives it the default, and the priority set before it would be lost)
+    nap(20)?;
+    for &th in &ths {
+        ensure_eq!(
+            st(sys::thread_set_sched(th, prio, 0)),
+            Some(S::Ok),
+            "the thread's priority"
+        );
+        let now = ok(sys::thread_sched(th), "the thread's priority")?.a1 as u8;
+        ensure_eq!(now, prio, "the thread is at the priority it was given");
+    }
+    Ok((p, mine, ths))
+}
+
+/// End child `p` made by [`child_with_threads`] and close its handles.
+fn end_child_with_threads(p: u64, mine: u64, ths: Vec<u64>) -> Outcome {
+    sys::process_kill(p, 3);
+    wait_ended(p, 3000)?;
+    for h in ths.into_iter().chain([mine, p]) {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T375: `job_set_sched` finds the threads it holds to the new maximum through the subtree's processes, 16 of a process at a time with a preemption point between two
+/// batches: a job of one process of 100 threads reads at least `100 / 16 - 1` windows (`debug_stat` 300), right after the call, and every thread ends at the maximum.
+fn job_set_sched_takes_windows_in_slices() -> Outcome {
+    const THREADS: u64 = 100;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, mine, ths) = child_with_threads(j, THREADS, 40)?;
+    let r = sys::job_set_sched(j, 20, 0, 1024);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "lower the job's maximum");
+    at_least_between_slices("job_set_sched", got, THREADS, 16)?;
+    for &t in &ths {
+        let base = ok(sys::thread_sched(t), "the thread's priority")?.a1 as u8;
+        ensure_eq!(base, 20, "a thread of the job is held to its maximum");
+    }
+    end_child_with_threads(p, mine, ths)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// T375: a subtree of three jobs (a job, its child and its grandchild), a thread at priority 40 in a process of each, and a thread at 40 in a job beside it:
+/// `job_set_sched(top, 20)` leaves the three threads of the subtree at 20 and the thread outside at 40.
+fn job_set_sched_caps_the_subtree_and_no_other_thread() -> Outcome {
+    let root = root_job()?;
+    let a = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let b = job(a, u64::MAX, u64::MAX, u64::MAX)?;
+    let c = job(b, u64::MAX, u64::MAX, u64::MAX)?;
+    let beside = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut kids = Vec::new();
+    for j in [a, b, c, beside] {
+        kids.push(child_with_threads(j, 1, 40)?);
+    }
+    ensure_eq!(
+        st(sys::job_set_sched(a, 20, 0, 1024)),
+        Some(S::Ok),
+        "lower the top job's maximum"
+    );
+    for (i, (_, _, ths)) in kids.iter().enumerate() {
+        let base = ok(sys::thread_sched(ths[0]), "the thread's priority")?.a1 as u8;
+        let want = if i < 3 { 20 } else { 40 };
+        ensure_eq!(
+            base,
+            want,
+            "child {i}'s thread (the last is outside the subtree)"
+        );
+    }
+    for (p, mine, ths) in kids {
+        end_child_with_threads(p, mine, ths)?;
+    }
+    for j in [c, b, a, beside, root] {
+        sys::handle_close(j);
+    }
+    Ok(())
+}
+
 /// T206: closing the head of a chain of channels (each queues both ends of the next) is paid in slices with an interrupts window between them, and a
 /// timer tick taken in a window is recorded and handled at the window's own switch point (`irq::window`, `debug_stat(214)`): a few rounds of the close
 /// see at least one nested interrupt, every object is freed, and the stack budget check at the end of the boot (KT13) covers the depth.
@@ -56991,6 +57093,14 @@ pub fn app_main() -> i32 {
         (
             "job_kill_takes_windows_in_slices",
             job_kill_takes_windows_in_slices,
+        ),
+        (
+            "job_set_sched_takes_windows_in_slices",
+            job_set_sched_takes_windows_in_slices,
+        ),
+        (
+            "job_set_sched_caps_the_subtree_and_no_other_thread",
+            job_set_sched_caps_the_subtree_and_no_other_thread,
         ),
         (
             "a_decommit_under_way_refuses_the_calls_that_would_race_it",

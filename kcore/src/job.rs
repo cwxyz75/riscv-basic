@@ -876,6 +876,19 @@ pub struct Walk {
     after: u64,
     /// The walk holds a use of `job` (false once it ended).
     held: bool,
+    /// [`Jobs::sched_walk_step`] has clamped the job the walk stands on (the target's own limits are set before the walk begins).
+    entered: bool,
+}
+
+/// One step of [`Jobs::sched_walk_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedStep {
+    /// The next process of the subtree, with the `max_prio` its job now has (read once for the process: its threads are held to it).
+    Process { pid: u64, max_prio: u8 },
+    /// The step's budget of jobs is used: a preemption point, then step again.
+    More,
+    /// The walk has ended (its use given back).
+    End,
 }
 
 impl Walk {
@@ -1972,6 +1985,7 @@ impl Jobs {
             job: target,
             after: 0,
             held,
+            entered: true,
         }
     }
 
@@ -2032,6 +2046,7 @@ impl Jobs {
                 Some(s) => {
                     w.job = s;
                     w.after = 0;
+                    w.entered = false;
                     self.release(old);
                     return true;
                 }
@@ -2318,18 +2333,75 @@ impl Jobs {
             let Some(j) = self.walk_jobs_next(w) else {
                 return false;
             };
-            if let Some(h) = self.hot(j) {
-                let _ = self.locked(j, |b| {
-                    let mut cur = unpack_sched(h.sched.load(Ordering::Acquire));
-                    cur.max_prio = cur.max_prio.min(s.max_prio);
-                    cur.rt_budget = cur.rt_budget.min(s.rt_budget);
-                    h.sched.store(pack_sched(cur), Ordering::Release);
-                    b.sched_gen = b.sched_gen.wrapping_add(1);
-                });
-            }
+            self.clamp_one(j, s);
             f(j);
         }
         !w.ended()
+    }
+
+    /// Job `j`'s `max_prio` and `rt_budget` lowered to `s`'s where they are above it, under its lock alone.
+    fn clamp_one(&self, j: JobId, s: SchedLimits) {
+        if let Some(h) = self.hot(j) {
+            let _ = self.locked(j, |b| {
+                let mut cur = unpack_sched(h.sched.load(Ordering::Acquire));
+                cur.max_prio = cur.max_prio.min(s.max_prio);
+                cur.rt_budget = cur.rt_budget.min(s.rt_budget);
+                h.sched.store(pack_sched(cur), Ordering::Release);
+                b.sched_gen = b.sched_gen.wrapping_add(1);
+            });
+        }
+    }
+
+    /// One step of the walk `job_set_sched` makes (T375): [`Jobs::clamp_below_step`]'s clamp **and** the processes, in one pre-order walk. A job below the target is clamped
+    /// when the walk enters it, **before any of its processes is given**, so a thread of that process is never held to a figure its job does not have yet (PR1);
+    /// the target's own limits were set before the walk (`set_sched_own`). Each process of the job the walk stands on is then given, by id (`SchedStep::Process`, with
+    /// the job's `max_prio` read after its clamp), and the walk goes on to the children. No more than `budget` jobs are entered in a step (`More` when it is used),
+    /// each under its own lock alone, and `f` is called on each after its lock is let go. The caller finds the process's threads through its own set and passes a
+    /// preemption point between steps, holding the walk (a use of the job it stands on). A job or process made meanwhile below a place the cursor has not passed is visited;
+    /// a thread made in the subtree meanwhile starts at or under its job's maximum, which the clamp went first.
+    pub fn sched_walk_step(
+        &self,
+        w: &mut Walk,
+        s: SchedLimits,
+        budget: usize,
+        mut f: impl FnMut(JobId),
+    ) -> SchedStep {
+        for _ in 0..budget {
+            if !w.held {
+                return SchedStep::End;
+            }
+            if !w.entered {
+                self.clamp_one(w.job, s);
+                f(w.job);
+                w.entered = true;
+            }
+            let after = w.after;
+            let step = self.locked(w.job, |b| {
+                if let Some(&pid) = b.members.range(after.saturating_add(1)..).next() {
+                    return Ok(pid);
+                }
+                Err(self.retain_child_from(b, 0))
+            });
+            match step {
+                Some(Ok(pid)) => {
+                    w.after = pid;
+                    let max_prio = self.sched(w.job).map_or(s.max_prio, |l| l.max_prio);
+                    return SchedStep::Process { pid, max_prio };
+                }
+                Some(Err(Some(child))) => {
+                    let old = core::mem::replace(&mut w.job, child);
+                    w.after = 0;
+                    w.entered = false;
+                    self.release(old);
+                    continue;
+                }
+                _ => {}
+            }
+            if !self.walk_up(w) {
+                return SchedStep::End;
+            }
+        }
+        SchedStep::More
     }
 
     /// The next job below the walk's target in pre-order (the target itself is not given), with no process visited: the walk's cursor moves from

@@ -299,7 +299,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | job_exception_channel | `a0` job (MANAGE) | `a1` channel | capped(user threads, jobs) |
 | job_kill | `a0` job, `a1` exit code |  | sliced(processes, 1) + sliced(threads, 16) + sliced(handles, 256) |
 | job_set_limits | `a0` job (SET_LIMITS), `a1` pointer to the limits record, `a2` its size in bytes (64 to 4096) |  | const |
-| job_set_sched | `a0` job, `a1` max_prio 1-63, `a2` rt_budget ns per 100 ms, `a3` cpu_weight 1-65536 |  | capped(user threads, jobs) |
+| job_set_sched | `a0` job, `a1` max_prio 1-63, `a2` rt_budget ns per 100 ms, `a3` cpu_weight 1-65536 |  | sliced(jobs, 256) + sliced(threads, 16) |
 | memory_pressure_create | `a0` resource (MANAGE), `a1` job (0: the caller's) | `a1` handle | const |
 | resource_swap | `a0` root resource (MANAGE), `a1` job (0: the caller's) | `a1` handle | const |
 | job_set_nonpaged | `a0` swap resource (MANAGE), `a1` job (SET_LIMITS) |  | const |
@@ -439,7 +439,7 @@ refuses a call of `abi::syscall::TABLE` without one, or a class of another form)
 
 **Checked by** one suite test per sliced class, `<call>_takes_windows_in_slices` (a call with a large argument, and at least `units / N - 1` windows
 read with `debug_stat` 300; each mutation-checked by removing its path's window): `vmo_decommit`, `process_map`, `process_map` with REPLACE,
-`process_protect`, `process_unmap`, `vmo_create` (LARGE), `vmo_create_child` and `process_clone_region` (a SNAPSHOT's walk over the source's mappers), `pager_supply` and `pager_writeback_begin` (one test for the two), `channel_write`, `channel_read`, `handle_close`, `process_kill`, `process_clone_handles`, `process_resume`, `job_kill`
+`process_protect`, `process_unmap`, `vmo_create` (LARGE), `vmo_create_child` and `process_clone_region` (a SNAPSHOT's walk over the source's mappers), `pager_supply` and `pager_writeback_begin` (one test for the two), `channel_write`, `channel_read`, `handle_close`, `process_kill`, `process_clone_handles`, `process_resume`, `job_kill`, `job_set_sched`
 and `iodomain_map` (with `vmo_create_dma_in` and `iodomain_unmap`). The wall-clock bound is B1's, held by the owner's latency-trace soak
 (`make os-latency`), not by these counts. A capped call whose cap is an argument limit has a `ksys` test that the cap's error comes before any effect
 (`vmo_create_physical`, the pager range calls, `port_bind`'s system-wide budget).
@@ -470,8 +470,8 @@ cost, in slots looked at (`JobHeads::slot_looks`) and job locks taken, to one bo
 | Walk | Runs in | Looks for | Cost |
 |---|---|---|---|
 | the JOB topic's `cpu_ns` | `object_get_info` | the CPU time of the job's subtree | the record's total plus every hart's pending cells: `harts x 8` loads, and a climb of at most 16 for each cell in use; none of the jobs (KLIM12; before, one pass over every slot) |
-| `job_set_sched`'s clamp of the limits below (`Jobs::clamp_below_step`) and the mirror of the RT budgets | `job_set_sched` | the descendants of the job | the subtree the caller holds SET_LIMITS over, **256 jobs a step with a preemption point between steps** (KLIM12: one walk does both; each job under its own lock alone; the walk holds a use of the job it stands on between steps); a job with nothing below it costs one lookup |
-| `cap_priorities` | `job_set_sched` | the threads of the subtree | a shard of the thread table at a time (the threads, not the jobs), a preemption point between shards |
+| `job_set_sched`'s clamp of the limits below (`Jobs::clamp_below_step`) and the mirror of the RT budgets | `job_set_sched` | the descendants of the job | the subtree the caller holds SET_LIMITS over, **256 jobs a step with a preemption point between steps** (KLIM12: one walk does both, and T375 adds the cap of the threads to it: a job is clamped when the walk enters it, before any of its processes is given, so a thread is never held to a figure its job does not have yet (PR1); each job under its own lock alone; the walk holds a use of the job it stands on between steps); a job with nothing below it costs one lookup |
+| the cap of the threads' priorities (`clamp_and_cap`, with the clamp above) | `job_set_sched` | the threads of the subtree | the threads of the subtree, found through its processes' thread sets (`Process::live_tids`, `PROC` alone), 16 a batch with a preemption point between batches; none of the other threads (T375) |
 | `job_kill`'s walk (`Jobs::walk`) | `job_kill` | the processes of the subtree | the subtree, one victim a step with a preemption point (KW1) |
 | the ancestor climbs (`is_within`, `chain`, `walk_up`, `killed_since`, the exception lookup of a fault, the ledger's charge) | calls and the fault path | a job's ancestors | at most 16 levels |
 | the pressure and pager walks (`pressure_next`, `pager_next`) | the memory worker, the pager reap | the jobs that list such an object | an index of exact counts (KLIM11): `published / 4096` words, the chunks that hold one and one take for each job that does, 256 looks a step |
@@ -488,8 +488,7 @@ A job's `cpu_ns` counts the jobs that have ended below it (OD412: the owner is t
 tag's generation; the job's end hands what the harts hold for it up its chain, and the slot used again starts from nothing. A reader's figure is exact (and never decreases) when nothing charges; while charges run it may be up to about a second per cell in flight out (a cell is emptied before its time is added to the records), and a charge that passes its tag's check just as its job ends is dropped.
 
 **What stays atomic on purpose.** Some walks bounded by a backstop are one section because slicing them would let another thread see a half-made
-state an invariant forbids: `job_set_sched`'s clamp of the limits of the jobs below it (PR1: one section, a lock take a job; the threads' priorities are then held to the maximum a shard of the thread table at a time, with a preemption point between shards),
-the reachability sweep's start (one section, SW1: the collector's unit) and a teardown's final section (the wakes a section made are taken at its end, C3b).
+state an invariant forbids: the reachability sweep's start (one section, SW1: the collector's unit) and a teardown's final section (the wakes a section made are taken at its end, C3b).
 
 The kernel does not touch the user's `sp`, `gp` or `tp` (it has its own stack and uses no thread pointer). Handles are full 64-bit registers (a value
 that names nothing is BAD_HANDLE from the table). Arguments declared 32-bit (rights, signal masks, `txid`) must fit in 32 bits: a value with higher bits
