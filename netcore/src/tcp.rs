@@ -155,6 +155,9 @@ pub enum TcpEvent {
         local: (Ip, u16),
         remote: (Ip, u16),
     },
+    /// A connection was established and no accept is posted: it waits in the listener's queue. Said once for each, so that a client that
+    /// watches the listener hears of every arrival (an edge for each connection, as Linux's wake-up on each one added to the accept queue).
+    Queued { listener: ListenerId },
     /// A posted accept became an established connection.
     Accepted {
         listener: ListenerId,
@@ -1581,6 +1584,7 @@ impl Core {
                                         l.queue.insert(q, id);
                                         e.qseq = q;
                                         e.in_queue = true;
+                                        self.tcp.events.push(TcpEvent::Queued { listener });
                                     } else {
                                         self.counters.tcp_no_memory += 1;
                                         e.conn.abort();

@@ -27,8 +27,9 @@ refs: [NLIM0, OD411, OD406, OD104, S9-SPEC, T97, T101]
   `net_httpd_for_the_host` (four downloads at once).
 
 **Design (OD411: an accept queue in netd, as Linux; reverses OD104's "a posted accept is the backlog").**
-1. **Wire.** `Open{TcpListener}` carries `backlog: u32` after its existing fields (`proto::net` encode, decode and the goldens in
-   `proto/tests/wire.rs`). netd clamps it to `[1, SOMAXCONN]`; `proto::net::limits::SOMAXCONN = 4096` (`net.core.somaxconn`).
+1. **Wire.** `Open` (every kind; zero for the ones that do not listen, a non-zero value there is `BAD_REQUEST`) carries `backlog`, `snd_buf` and `rcv_buf`
+   (u32 each) after its existing fields: 24 bytes. The buffer sizes were *not* existing fields, as this ticket first said; they are the listener's
+   default buffers (0: Linux's, autotuned). `proto::net` encode, decode and the goldens in `proto/tests/wire.rs`. netd clamps it to `[1, SOMAXCONN]`; `proto::net::limits::SOMAXCONN = 4096` (`net.core.somaxconn`).
    `POSTED_ACCEPTS_MAX` and `MAX_POSTED_ACCEPTS` are deleted.
 2. **`netcore` listener.** `Listener { addr, port, backlog, cfg (the listener's default buffers, from netd), posted: BTreeMap<u64 seq,
    (u32 cookie, TcpConfig)>, posted_seq: BTreeMap<u32 cookie, u64 seq>, next_seq: u64, queue: VecDeque<ConnId> (ESTABLISHED, not yet
@@ -39,9 +40,11 @@ refs: [NLIM0, OD411, OD406, OD104, S9-SPEC, T97, T101]
    names the listener: one `O(log n)` removal). A queued connection that goes before its accept is removed from `queue` by `retain` over
    that listener's queue only (at most `backlog`, 4096; rare: a reset or timeout of an unaccepted connection). The memory is netcore's,
    inside `CONN_BYTES` (step 5). The `admitted` flag, `tcp_set_accept_ok` and the gate are deleted.
-3. **Admission.** A trait `Admission { fn admit(&mut self, l: ListenerId, bytes: usize) -> bool; }` is passed to `ingress` and `egress`
-   (loopback delivery happens there); a refusal changes nothing. Refunds stay with the existing `Released` event, which now carries the
-   bytes the connection was admitted for.
+3. **Admission.** A trait `Admission { fn admit(&mut self, l: ListenerId, bytes: usize, what: Admit) -> bool; fn refund(&mut self, l: ListenerId,
+   bytes: usize); }` (`Admit::Record` at the SYN, `Admit::Buffers` at the last ACK; `refund` undoes a granted admission whose connection or
+   rings the heap could not build) is passed to `ingress_with`, `egress_with` and `poll_with` (loopback delivery happens there; the old
+   `ingress`/`egress`/`poll` pass `Unlimited`); a refusal changes nothing. `Released` carries the bytes the connection was admitted for, and
+   an `Admitted` event says each grant, which netd's ledger (`proto::netledger`, host-tested) records and gives back.
    - **SYN:** if `half_open + queue.len() < backlog` and `admit(l, CONN_BYTES)` (a half-open record, as Linux's request sock), the
      connection is created in SYN-RECEIVED **with no buffer storage** (`Conn::accept_unbuffered`: the SYN-ACK advertises `min(rcv_buf,
      65535)` unscaled, and the WS shift for `rcv_buf_max`); otherwise the SYN is dropped, `tcp_listen_overflow` counted, `AcceptStarved`
@@ -61,7 +64,9 @@ refs: [NLIM0, OD411, OD406, OD104, S9-SPEC, T97, T101]
 5. **netd.** Implements `Admission` over the listener's account and the pool (NLIM2's `charge_stream`, pressure ignored for the SYN
    record, honoured for buffers like a growth). `refresh_accept_gates`, `gates_dirty` and `self.accepts`' walk are deleted: a pass no
    longer costs the posted accepts. Posted accepts have no count; each charges `CONN_BYTES` to the account; the client pays its channel and
-   socket pair (NET14). The listener's default buffers come from the `Open`'s existing `snd_buf`/`rcv_buf` fields (0: defaults, autotuned).
+   socket pair (NET14). The listener's default buffers come from the `Open`'s `snd_buf`/`rcv_buf` fields (0: defaults, autotuned). A post refused for want of memory (`NO_BUFFERS`, `NO_MEMORY`) is
+   told again with a `ROOM` notice when it is back; each connection that waits is said once with a `QUEUED` notice (a datagram), so that a client watching
+   the listener hears every arrival.
 6. **libc and `rt::net`.** `listen(fd, n)` opens with `backlog = clamp(n, 1, SOMAXCONN)` (`n <= 0` gives 1; Linux clamps to somaxconn) and
    posts **one** accept; each `accept` (and each `Accepted` that `poll`/`epoll` readiness consumes) posts the next.
    `rt::net::Net::listen_stream(port, backlog, ...)` sends the backlog and posts one. `SOMAXCONN` in `libc/include/sys/socket.h` is 4096.

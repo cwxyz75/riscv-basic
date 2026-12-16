@@ -347,3 +347,25 @@ fn httpd_deadlines_are_indexed() {
         );
     }
 }
+
+#[test]
+fn a_refused_accept_waits_for_the_event_that_clears_it_and_never_ends_the_server_for_the_stacks_refusal(
+) {
+    let mut p = AcceptPause::new();
+    assert!(p.may_accept());
+    // the stack's pool is full of other clients and nothing of ours runs: wait for its notice, do not end
+    assert_eq!(p.refused(Refusal::Stack, 0), Verdict::Wait);
+    assert!(!p.may_accept(), "no asking while it is refused");
+    p.room_back();
+    assert!(p.may_accept(), "the notice lets it ask again");
+    // refused again: the same
+    assert_eq!(p.refused(Refusal::Stack, 0), Verdict::Wait);
+    // our own handles are gone while connections run: the first to end clears it
+    p.room_back();
+    assert_eq!(p.refused(Refusal::Local, 3), Verdict::Wait);
+    assert!(!p.may_accept());
+    p.connection_ended();
+    assert!(p.may_accept());
+    // our own refusal with nothing running can never clear
+    assert_eq!(p.refused(Refusal::Local, 0), Verdict::Fail);
+}

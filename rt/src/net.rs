@@ -636,8 +636,7 @@ impl Net {
             port,
             bufs: (snd_buf, rcv_buf),
             posted: Mutex::new(Posted {
-                list: Vec::new(),
-                next_cookie: 1,
+                list: svc::PostedSet::new(),
             }),
         };
         if backlog > 0 {
@@ -660,8 +659,7 @@ pub struct Listener {
 
 struct Posted {
     /// `(cookie, the new stream's channel, its socket end)` for each accept the stack holds.
-    list: Vec<(u32, u64, u64, u32, u32)>,
-    next_cookie: u32,
+    list: svc::PostedSet<(u64, u64, u32, u32)>,
 }
 
 impl Listener {
@@ -684,11 +682,7 @@ impl Listener {
         }
         let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
         // (a cookie is never one of an accept the stack still holds, however many accepts have been posted: the counter wraps past 2^32)
-        let mut cookie = p.next_cookie;
-        while cookie == 0 || p.list.iter().any(|e| e.0 == cookie) {
-            cookie = cookie.wrapping_add(1);
-        }
-        p.next_cookie = cookie.wrapping_add(1).max(1);
+        let cookie = p.list.fresh_cookie();
         let msg = pn::encode_accept(cookie, snd_buf, rcv_buf);
         let hs = [ctheirs, stheirs];
         let w = sys::channel_write(self.ch, msg.as_ptr(), msg.len(), hs.as_ptr(), 2);
@@ -702,7 +696,7 @@ impl Listener {
                 NetError::Sys(w.status)
             });
         }
-        p.list.push((cookie, cmine, smine, snd_buf, rcv_buf));
+        p.list.insert(cookie, (cmine, smine, snd_buf, rcv_buf));
         Ok(())
     }
 
@@ -732,10 +726,9 @@ impl Listener {
                     local,
                     remote,
                 }) => {
-                    let Some(i) = p.list.iter().position(|a| a.0 == cookie) else {
+                    let Some((ch, sock, snd, rcv)) = p.list.take(cookie) else {
                         continue;
                     };
-                    let (_, ch, sock, snd, rcv) = p.list.swap_remove(i);
                     // (a replacement with the same buffers, so the backlog keeps its size in bytes)
                     let _ = self.post_in(&mut p, snd, rcv);
                     let s = Stream::new(ch, sock);
@@ -748,8 +741,7 @@ impl Listener {
                     cookie,
                     detail,
                 }) => {
-                    if let Some(i) = p.list.iter().position(|a| a.0 == cookie) {
-                        let (_, c, s, _, _) = p.list.swap_remove(i);
+                    if let Some((c, s, _, _)) = p.list.take(cookie) {
                         sys::handle_close(c);
                         sys::handle_close(s);
                         // the last accept the stack held was refused (its account or its heap is full): nothing will ever come, so
@@ -772,7 +764,7 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        for (_, c, s, _, _) in self.posted.get_mut().list.drain(..) {
+        for (c, s, _, _) in self.posted.get_mut().list.drain() {
             sys::handle_close(c);
             sys::handle_close(s);
         }

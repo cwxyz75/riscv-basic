@@ -1,0 +1,182 @@
+//! What the stack's listeners' connections cost, and who pays (NLIM3, NET7, NET13): the decisions `netd` makes when the core asks its
+//! owner to admit a connection's record at a SYN and its buffers at the handshake's last ACK, and when the core says the bytes were
+//! admitted, the connection was accepted by a stream, or it was released. Pure functions and a table over `svc::Accounts` and the pool's
+//! [`Pressure`], so that every charge and every refund is tested on the host; `netd` only supplies the heap's answer.
+
+use crate::net::Pressure;
+use alloc::collections::BTreeMap;
+use svc::{AccountId, Accounts};
+
+/// Charge `bytes` to `account` for a listener's connection: a record (`buffers` false) whatever the pool's pressure, buffers only when the
+/// pool is not under pressure and the heap has room (`room`). A refusal changes nothing.
+pub fn admit(
+    accounts: &mut Accounts,
+    pressure: &mut Pressure,
+    account: AccountId,
+    bytes: u64,
+    buffers: bool,
+    room: bool,
+) -> bool {
+    if buffers && (pressure.is_on() || !room) {
+        return false;
+    }
+    if accounts.charge_stream(account, bytes).is_err() {
+        return false;
+    }
+    pressure.update(accounts.stream_usage(svc::ROOT).unwrap_or(0));
+    true
+}
+
+/// Give back exactly `bytes` to `account`'s pool.
+pub fn release(accounts: &mut Accounts, pressure: &mut Pressure, account: AccountId, bytes: u64) {
+    accounts.release_stream(account, bytes);
+    pressure.update(accounts.stream_usage(svc::ROOT).unwrap_or(0));
+}
+
+/// What one connection holds against its account: the buffers at their current size, and, from the connection's admission at the SYN or
+/// after its stream's channel closed, what is held over for its record (the connection and its socket live on until it is released).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Charge {
+    pub account: AccountId,
+    pub buffers: u64,
+    pub held_over: u64,
+}
+
+/// The charges of the connections the core has admitted, by connection id.
+#[derive(Default)]
+pub struct Ledger {
+    charged: BTreeMap<u32, Charge>,
+}
+
+impl Ledger {
+    pub fn new() -> Ledger {
+        Ledger::default()
+    }
+
+    pub fn get(&self, conn: u32) -> Option<&Charge> {
+        self.charged.get(&conn)
+    }
+
+    pub fn get_mut(&mut self, conn: u32) -> Option<&mut Charge> {
+        self.charged.get_mut(&conn)
+    }
+
+    pub fn insert(&mut self, conn: u32, c: Charge) {
+        self.charged.insert(conn, c);
+    }
+
+    pub fn len(&self) -> usize {
+        self.charged.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.charged.is_empty()
+    }
+
+    /// The core admitted `bytes` for a connection of the listener whose account is `account`: its record first (held over), then its buffers.
+    pub fn admitted(&mut self, conn: u32, account: AccountId, bytes: u64) {
+        match self.charged.get_mut(&conn) {
+            Some(c) => c.buffers += bytes,
+            None => {
+                self.charged.insert(
+                    conn,
+                    Charge {
+                        account,
+                        buffers: 0,
+                        held_over: bytes,
+                    },
+                );
+            }
+        }
+    }
+
+    /// A stream of `stream_account` took the connection: its record is refunded (the stream paid its own when its accept was posted) and
+    /// its buffers become the stream's. `false`, with nothing changed, when the stream's account cannot take the buffers: the caller aborts
+    /// the connection, and `released` gives everything back.
+    pub fn accepted(
+        &mut self,
+        accounts: &mut Accounts,
+        pressure: &mut Pressure,
+        conn: u32,
+        stream_account: AccountId,
+    ) -> bool {
+        let Some(c) = self.charged.get(&conn) else {
+            return true;
+        };
+        let (old, buffers, record) = (c.account, c.buffers, c.held_over);
+        if old != stream_account {
+            if accounts.charge_stream(stream_account, buffers).is_err() {
+                return false;
+            }
+            release(accounts, pressure, old, buffers);
+        }
+        if let Some(c) = self.charged.get_mut(&conn) {
+            c.account = stream_account;
+            c.held_over = 0;
+        }
+        release(accounts, pressure, old, record);
+        true
+    }
+
+    /// The connection left the core's table: everything it held goes back. Returns the account it was charged to, for the caller to close
+    /// if nothing holds it any more.
+    pub fn released(
+        &mut self,
+        accounts: &mut Accounts,
+        pressure: &mut Pressure,
+        conn: u32,
+    ) -> Option<AccountId> {
+        let c = self.charged.remove(&conn)?;
+        release(accounts, pressure, c.account, c.buffers + c.held_over);
+        Some(c.account)
+    }
+}
+
+/// The listeners whose posted accept was refused for want of memory (the pool had no room for its record, or the heap none for its rows),
+/// each told once, by the `ROOM` notice, when memory has come back so that its client posts again (NLIM3): a client with nothing else to
+/// wait for would otherwise have no event to wait on. A map step for each refusal, each wake and each listener that goes.
+#[derive(Default)]
+pub struct Starved {
+    keys: alloc::collections::BTreeSet<u64>,
+}
+
+impl Starved {
+    pub fn new() -> Starved {
+        Starved::default()
+    }
+
+    /// The listener `key`'s post was refused for want of memory.
+    pub fn starve(&mut self, key: u64) {
+        self.keys.insert(key);
+    }
+
+    /// The listener is gone.
+    pub fn forget(&mut self, key: u64) {
+        self.keys.remove(&key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Is memory back for a post of `need` bytes: the pool has that left and the heap has not refused since something went?
+    pub fn ready(&self, pool_left: u64, need: u64, heap_refused: bool) -> bool {
+        !self.keys.is_empty() && !heap_refused && pool_left >= need
+    }
+
+    /// Up to `max` listeners to tell, oldest key first; each leaves the set (a refusal after it puts it back).
+    pub fn take(&mut self, max: usize) -> alloc::vec::Vec<u64> {
+        let mut v = alloc::vec::Vec::new();
+        while v.len() < max {
+            match self.keys.pop_first() {
+                Some(k) => v.push(k),
+                None => break,
+            }
+        }
+        v
+    }
+}

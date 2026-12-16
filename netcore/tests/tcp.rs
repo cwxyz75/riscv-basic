@@ -1475,6 +1475,13 @@ mod alloc_count {
 
     thread_local! {
         pub static BYTES: Cell<usize> = const { Cell::new(0) };
+        /// While non-zero, this thread's allocations of at least this many bytes fail (a null return), for the one call a test makes under it.
+        pub static FAIL: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn failing(size: usize) -> bool {
+        FAIL.try_with(|f| f.get() != 0 && size >= f.get())
+            .unwrap_or(false)
     }
 
     pub struct Counting;
@@ -1482,6 +1489,9 @@ mod alloc_count {
     // SAFETY: every call is the system allocator's; only a thread-local counter is added.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            if failing(l.size()) {
+                return std::ptr::null_mut();
+            }
             let _ = BYTES.try_with(|b| b.set(b.get() + l.size()));
             System.alloc(l)
         }
@@ -1489,10 +1499,16 @@ mod alloc_count {
             System.dealloc(p, l)
         }
         unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            if failing(l.size()) {
+                return std::ptr::null_mut();
+            }
             let _ = BYTES.try_with(|b| b.set(b.get() + l.size()));
             System.alloc_zeroed(l)
         }
         unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            if failing(n) {
+                return std::ptr::null_mut();
+            }
             let _ = BYTES.try_with(|b| b.set(b.get() + n));
             System.realloc(p, l, n)
         }
@@ -1586,6 +1602,14 @@ fn a_listener_queues_its_backlog_of_connections_before_any_accept() {
         "the listener was told once"
     );
     assert!(accepted(&n.b).is_empty(), "nothing is accepted yet");
+    assert_eq!(
+        n.b.events
+            .iter()
+            .filter(|e| matches!(e, TcpEvent::Queued { listener } if *listener == l))
+            .count(),
+        3,
+        "each connection that waits is said once, so that a client watching the listener hears of every arrival"
+    );
     // the three that got through are connected on the client side; the others still try
     let up: Vec<ConnId> = clients
         .iter()
@@ -2169,5 +2193,31 @@ fn a_heap_with_no_room_for_a_queue_row_resets_the_connection_that_would_have_wai
     assert_eq!(n.b.core.tcp_queued(l), 0);
     assert_eq!(n.b.core.tcp_half_open(l), 0);
     assert_eq!(n.b.core.tcp_conn_count(), 0, "the connection ended");
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+/// A last ACK whose rings the heap cannot make (`provide_buffers` fails) gives the admitted buffers back: the owner's budget is whole,
+/// the connection is still half-open, and nothing aborts. (The refund after `try_accept_unbuffered` fails has no test: that call makes
+/// no allocation of any size, so no heap can refuse it; the branch is kept for a change that gives the record a heap row.)
+#[test]
+fn what_was_admitted_is_refunded_when_the_heap_cannot_build_what_it_paid_for() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    n.b.gate.budget = Some(1 << 20);
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    let syn = frames(&mut n.a, n.now);
+    n.b.core.ingress_with(&syn[0], n.now, &mut n.b.gate);
+    let synack = frames(&mut n.b, n.now);
+    deliver(&mut n.a, &synack, n.now);
+    let ack = frames(&mut n.a, n.now);
+    let after_record = n.b.gate.budget;
+    alloc_count::FAIL.with(|f| f.set(4096));
+    n.b.core.ingress_with(&ack[0], n.now, &mut n.b.gate);
+    alloc_count::FAIL.with(|f| f.set(0));
+    assert_eq!(n.b.core.tcp_half_open(l), 1, "still half-open");
+    assert_eq!(n.b.core.tcp_queued(l), 0);
+    assert_eq!(n.b.gate.budget, after_record, "the buffers were refunded");
+    assert_eq!(n.b.gate.refunds.len(), 1);
     n.b.core.tcp_check_indices().unwrap();
 }

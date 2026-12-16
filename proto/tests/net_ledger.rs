@@ -1,0 +1,277 @@
+//! NLIM3: every charge and refund of a listener's connections (the record at the SYN, the buffers at the last ACK, the move to the
+//! accepting stream, the release), against the account and the pool, with the pool whole at the end of every history.
+use proto::net::Pressure;
+use proto::netledger::{admit, release, Charge, Ledger, Starved};
+use svc::{Accounts, Always, Limits, ROOT};
+
+fn limits(pool_bytes: u64) -> Limits {
+    Limits {
+        conns: u32::MAX,
+        held_bytes: 64 * 1024,
+        inflight: 16,
+        stream_bytes: pool_bytes,
+        file_bytes: u32::MAX,
+    }
+}
+
+fn client() -> Limits {
+    limits(u64::MAX)
+}
+
+fn world(pool: u64) -> (Accounts, Pressure) {
+    (Accounts::new(limits(pool)), Pressure::new(pool))
+}
+
+fn used(a: &Accounts) -> u64 {
+    a.stream_usage(ROOT).unwrap()
+}
+
+#[test]
+fn a_record_is_admitted_whatever_the_pressure_and_buffers_are_not() {
+    let (mut a, mut p) = world(3_000);
+    let acc = a.open(&mut Always, ROOT, client()).unwrap();
+    assert!(
+        admit(&mut a, &mut p, acc, 2_100, false, true),
+        "a record, under the pool"
+    );
+    assert!(p.is_on(), "the pool is over two thirds");
+    assert!(
+        admit(&mut a, &mut p, acc, 100, false, true),
+        "a record under pressure"
+    );
+    assert!(
+        !admit(&mut a, &mut p, acc, 100, true, true),
+        "buffers are not, under pressure"
+    );
+    assert_eq!(used(&a), 2_200, "and the refusal changed nothing");
+    release(&mut a, &mut p, acc, 2_200);
+    assert_eq!(used(&a), 0);
+    assert!(!p.is_on());
+    assert!(
+        !admit(&mut a, &mut p, acc, 100, true, false),
+        "buffers are not, with no room in the heap"
+    );
+    assert_eq!(used(&a), 0);
+    assert!(admit(&mut a, &mut p, acc, 100, true, true));
+    assert!(
+        !admit(&mut a, &mut p, acc, 5_000, false, true),
+        "nothing beyond the pool"
+    );
+    assert_eq!(used(&a), 100);
+}
+
+#[test]
+fn a_connection_is_charged_its_record_then_its_buffers_and_all_goes_back_at_release() {
+    let (mut a, mut p) = world(1 << 20);
+    let acc = a.open(&mut Always, ROOT, client()).unwrap();
+    let mut l = Ledger::new();
+    assert!(admit(&mut a, &mut p, acc, 300, false, true));
+    l.admitted(7, acc, 300);
+    assert_eq!(
+        l.get(7),
+        Some(&Charge {
+            account: acc,
+            buffers: 0,
+            held_over: 300
+        })
+    );
+    assert!(admit(&mut a, &mut p, acc, 5_000, true, true));
+    l.admitted(7, acc, 5_000);
+    assert_eq!(
+        l.get(7),
+        Some(&Charge {
+            account: acc,
+            buffers: 5_000,
+            held_over: 300
+        })
+    );
+    assert_eq!(used(&a), 5_300);
+    assert_eq!(l.released(&mut a, &mut p, 7), Some(acc));
+    assert_eq!(used(&a), 0, "the pool is whole");
+    assert!(l.is_empty());
+    assert_eq!(
+        l.released(&mut a, &mut p, 7),
+        None,
+        "a second release is nothing"
+    );
+}
+
+#[test]
+fn a_connection_that_was_never_accepted_goes_back_whole_from_the_record_alone() {
+    let (mut a, mut p) = world(1 << 20);
+    let acc = a.open(&mut Always, ROOT, client()).unwrap();
+    let mut l = Ledger::new();
+    assert!(admit(&mut a, &mut p, acc, 300, false, true));
+    l.admitted(1, acc, 300);
+    l.released(&mut a, &mut p, 1);
+    assert_eq!(
+        used(&a),
+        0,
+        "a half-open connection that gave up refunds its record"
+    );
+}
+
+#[test]
+fn accepting_refunds_the_record_and_moves_the_buffers_to_the_stream() {
+    let (mut a, mut p) = world(1 << 20);
+    let (lacc, sacc) = (
+        a.open(&mut Always, ROOT, client()).unwrap(),
+        a.open(&mut Always, ROOT, client()).unwrap(),
+    );
+    let mut l = Ledger::new();
+    // the stream paid its own record when its accept was posted
+    assert!(admit(&mut a, &mut p, sacc, 300, false, true));
+    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+    l.admitted(5, lacc, 300);
+    assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
+    l.admitted(5, lacc, 4_000);
+    assert_eq!(used(&a), 4_600);
+    assert!(l.accepted(&mut a, &mut p, 5, sacc));
+    assert_eq!(
+        l.get(5),
+        Some(&Charge {
+            account: sacc,
+            buffers: 4_000,
+            held_over: 0
+        })
+    );
+    assert_eq!(
+        used(&a),
+        4_300,
+        "the listener's record went back; the stream's own and the buffers stay"
+    );
+    // the stream closes while the connection drains: its own record is now held over by the connection (the stream's close does not
+    // refund it); the release gives the buffers and that record back, and the pool is whole
+    l.get_mut(5).unwrap().held_over = 300;
+    assert_eq!(l.released(&mut a, &mut p, 5), Some(sacc));
+    assert_eq!(used(&a), 0);
+}
+
+#[test]
+fn an_accept_whose_stream_account_cannot_take_the_buffers_changes_nothing_and_release_still_refunds(
+) {
+    let mut a = Accounts::new(limits(1 << 20));
+    let mut p = Pressure::new(1 << 20);
+    let lacc = a.open(&mut Always, ROOT, client()).unwrap();
+    let small = a.open(&mut Always, ROOT, limits(100)).unwrap();
+    let mut l = Ledger::new();
+    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+    l.admitted(9, lacc, 300);
+    assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
+    l.admitted(9, lacc, 4_000);
+    assert!(
+        !l.accepted(&mut a, &mut p, 9, small),
+        "the stream's account is too small"
+    );
+    assert_eq!(
+        l.get(9),
+        Some(&Charge {
+            account: lacc,
+            buffers: 4_000,
+            held_over: 300
+        }),
+        "nothing moved"
+    );
+    assert_eq!(used(&a), 4_300);
+    l.released(&mut a, &mut p, 9);
+    assert_eq!(used(&a), 0);
+}
+
+#[test]
+fn random_histories_leave_the_pool_whole() {
+    let mut rng = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for _ in 0..200 {
+        let (mut a, mut p) = world(20_000);
+        let acc = a.open(&mut Always, ROOT, client()).unwrap();
+        let stream = a.open(&mut Always, ROOT, client()).unwrap();
+        let mut l = Ledger::new();
+        let mut alive: Vec<u32> = vec![];
+        let mut stream_records = 0u64;
+        for step in 0..60u32 {
+            match next() % 4 {
+                0 => {
+                    if admit(&mut a, &mut p, acc, 300, false, true) {
+                        l.admitted(step, acc, 300);
+                        alive.push(step);
+                    }
+                }
+                1 => {
+                    if let Some(&c) = alive.last() {
+                        if l.get(c).is_some_and(|x| x.buffers == 0)
+                            && admit(&mut a, &mut p, acc, 1_000, true, next() % 5 != 0)
+                        {
+                            l.admitted(c, acc, 1_000);
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(c) = alive.pop() {
+                        if next() % 2 == 0 && admit(&mut a, &mut p, stream, 300, false, true) {
+                            stream_records += 300;
+                            assert!(l.accepted(&mut a, &mut p, c, stream));
+                        }
+                        l.released(&mut a, &mut p, c);
+                    }
+                }
+                _ => {
+                    if stream_records > 0 {
+                        release(&mut a, &mut p, stream, 300);
+                        stream_records -= 300;
+                    }
+                }
+            }
+            let held: u64 = alive
+                .iter()
+                .filter_map(|&c| l.get(c))
+                .map(|c| c.buffers + c.held_over)
+                .sum();
+            assert_eq!(
+                used(&a),
+                held + stream_records,
+                "the pool is what is held, exactly"
+            );
+        }
+        while let Some(c) = alive.pop() {
+            l.released(&mut a, &mut p, c);
+        }
+        release(&mut a, &mut p, stream, stream_records);
+        assert_eq!(used(&a), 0);
+    }
+}
+
+#[test]
+fn a_refused_post_is_told_once_when_memory_is_back_and_not_before() {
+    let mut s = Starved::new();
+    assert!(!s.ready(1 << 20, 300, false), "nobody is waiting");
+    s.starve(7);
+    s.starve(3);
+    s.starve(7);
+    assert_eq!(s.len(), 2, "a listener is waiting once");
+    assert!(
+        !s.ready(299, 300, false),
+        "the pool has no room for the record"
+    );
+    assert!(
+        !s.ready(1 << 20, 300, true),
+        "the heap refused since something last went"
+    );
+    assert!(s.ready(300, 300, false));
+    assert_eq!(
+        s.take(1),
+        vec![3],
+        "oldest key first, at most as many as asked"
+    );
+    s.forget(7);
+    assert!(s.is_empty());
+    assert!(
+        !s.ready(1 << 20, 300, false),
+        "told once: nothing more to say"
+    );
+    assert_eq!(s.take(8), Vec::<u64>::new());
+}

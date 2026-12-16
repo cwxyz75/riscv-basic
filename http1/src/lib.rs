@@ -428,3 +428,58 @@ impl Deadlines {
         &self.due
     }
 }
+
+/// Where a refused accept leaves a server (NLIM3): it stops asking, and waits for the one event that says asking may succeed. A refusal the
+/// stack made for want of its own memory (`Stack`) is followed by a `ROOM` notice on the listener when memory is back; a refusal that
+/// is the server's own (`Local`: its handles or heap) clears only when one of its connections ends. With nothing running and a `Local`
+/// refusal there is no event to wait for, and the server ends rather than wait for ever.
+#[derive(Default)]
+pub struct AcceptPause {
+    paused: bool,
+}
+
+/// What a server does after a refusal.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Keep running: wait on the port (the listener's notice, the connections' events, the next deadline).
+    Wait,
+    /// No event can come: end with a failure.
+    Fail,
+}
+
+/// Who refused.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Refusal {
+    Stack,
+    Local,
+}
+
+impl AcceptPause {
+    pub fn new() -> AcceptPause {
+        AcceptPause::default()
+    }
+
+    /// May the server ask for a connection now?
+    pub fn may_accept(&self) -> bool {
+        !self.paused
+    }
+
+    pub fn refused(&mut self, who: Refusal, running: usize) -> Verdict {
+        self.paused = true;
+        if who == Refusal::Local && running == 0 {
+            Verdict::Fail
+        } else {
+            Verdict::Wait
+        }
+    }
+
+    /// A connection ended: what it held is free.
+    pub fn connection_ended(&mut self) {
+        self.paused = false;
+    }
+
+    /// The stack said memory is back (the listener's channel became readable).
+    pub fn room_back(&mut self) {
+        self.paused = false;
+    }
+}
