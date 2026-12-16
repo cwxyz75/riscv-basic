@@ -14,6 +14,7 @@ USER-VIEW-SPEC section 10 and the profiles in `bootfs/etc/profiles/`:
 
 Usage: uv5_sessions_test.py REPL_KERNEL_ELF [--break-expectation]
 """
+import re
 import sys
 
 sys.path.insert(0, __import__("os").path.dirname(__file__))
@@ -28,6 +29,36 @@ def fail(session, msg):
 
 
 base.fail = fail
+
+
+def check_quota_session(s):
+    """QDEF1: alice's quota (32 MiB, 16 processes) bounds her programs and nothing else does. A process bomb is refused with -15 and so is a thread bomb
+    (by the session's kernel bytes: no count of threads limits it), a memory hog stops at no more than 32 MiB, a queued-data hog at no more than a
+    quarter of... an eighth of it (4 MiB), each the same the second time, and a pipe works after them."""
+    lines = []
+    while True:
+        l = s.next_line("the quota session")
+        if l == b"quota status 0":
+            break
+        if l.startswith(b"quota| ") and l[7:].strip():
+            lines.append(l[7:])
+        elif not l.startswith(b"quota| "):
+            fail(s, f"unexpected line in the quota session: {l!r}")
+    text = b"\n".join(lines)
+    m = re.search(rb'"bomb: process_create: 0","bomb: more processes: refused with -15","bomb: threads: (\d+) then -15"' , text)
+    if not m:
+        fail(s, f"the bombs: expected processes and threads refused with -15 in {text[:300]!r}")
+    print(f"quota session: {m.group(1).decode()} threads before the quota", flush=True)
+    hogs = re.findall(rb"hog: refused at (\d+) MiB", text)
+    if len(hogs) != 2 or hogs[0] != hogs[1] or not 1 <= int(hogs[0]) <= 32:
+        fail(s, f"the hog: wanted the same figure twice, at no more than 32 MiB, got {hogs}")
+    if text.count(b"survived") != 1:
+        fail(s, "the shell did not survive the hog")
+    ipc = re.findall(rb'"ipchog: queued (\d+) KiB","ipchog: made (\d+) events"' , text)
+    if len(ipc) != 2 or ipc[0] != ipc[1] or not 1 <= int(ipc[0][0]) <= 4096 or int(ipc[0][1]) < 1:
+        fail(s, f"ipchog: wanted the same queued and event figures twice, queued at no more than 4096 KiB, got {ipc}")
+    if text.count(b"alice's secret") != 2:
+        fail(s, "a pipeline did not work right after ipchog")
 
 
 def main():
@@ -53,6 +84,13 @@ def main():
         b"bob| 1",
         b"bob| PID STATE COMMAND", b"bob| 5 R ps",
         b"bob status 0",
+    ]
+    for want in expected:
+        got = s.next_line("a session's output")
+        if got != want:
+            fail(s, f"expected {want!r}, got {got!r}")
+    check_quota_session(s)
+    expected = [
         b"alice2| started",
         b"alice2| spinning",
         b"job processes while open: 5 or more",

@@ -20,16 +20,16 @@ use rt::sys;
 use svc::Limits as Limits2;
 
 /// The server's total pool (R-SPEC.md, OD84): at most this many live connections, and this many bytes of
-/// replies held for clients that have no room (all connections together). With the name budget (2 MiB) and this, the worst case fits the heap (the file
-/// quota, 8 MiB, is in VMOs since T16, charged to the server's job); a connection that would push the total over is
-/// dropped. (Each program the launcher starts holds its connections in an account of its own, 16 connections and 64 KiB held, T293; this is the pool they share with the servers' other clients.)
+/// replies held for clients that have no room (all connections together). The files' bytes have no limit of the root account's own (QDEF1): memfs's own
+/// limits (`memfs::Limits`, IOL7) are the one ceiling on all files together, and a program's account carries the session quota's share (QDEF2); a
+/// connection that would push the total over is dropped. (Each program the launcher starts holds its connections in an account of its own, 16 connections and 64 KiB held, T293; this is the pool they share with the servers' other clients.)
 const POOL: Limits2 = Limits2 {
     conns: 200,
     held_bytes: 2 * 1024 * 1024,
     inflight: 16,
     stream_bytes: 0,
-    // the file quota below, counted as this server counts it (whole chunks, OD197)
-    file_bytes: 8 * 1024 * 1024,
+    // none of its own: memfs's `max_bytes` bounds all files together (a limit of none is `u32::MAX`, OD197)
+    file_bytes: u32::MAX,
 };
 /// The rights of a boot-image file's VMO, and of every handle to it memfsd hands out: read and map it, pass it on.
 const FILE_VMO_RIGHTS: u32 = Rights::READ.0

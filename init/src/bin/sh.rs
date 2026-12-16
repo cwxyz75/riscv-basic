@@ -74,8 +74,14 @@ struct PumpIn {
 
 /// The machine, as `ish` sees it.
 struct Os {
-    pumps_out: Vec<PumpOut>,
-    pumps_in: Vec<PumpIn>,
+    /// The one port the shell waits on for its whole life (QDEF1): every spawn channel, signal channel, descendant, started program and pump is bound to it
+    /// once, under its own key.
+    port: u64,
+    pumps_out: BTreeMap<u32, PumpOut>,
+    pumps_in: BTreeMap<u32, PumpIn>,
+    next_pump: u32,
+    /// The buffer a spawn request is read into (`proto::spawn::MAX_BYTES`, made once).
+    broker_buf: Vec<u8>,
     tty: u64,
     root: Fs,
     cwd: Fs,
@@ -133,11 +139,10 @@ struct Os {
     fg_pids: Vec<u32>,
     /// Programs may start programs (OD118): the default; each program's channel is below.
     spawn_grant: bool,
-    brokers: Vec<Broker>,
+    /// The spawn channel of each running program, by pid, and the programs started by programs (the handle of each, by pid, indexed by the chain's root).
+    chains: shell_core::chains::Chains<Broker, u64>,
     /// The broker made for the program being started (attached to its pid by the caller).
     pending_broker: Option<Broker>,
-    /// Programs started by programs, by pid.
-    desc: BTreeMap<u32, Desc>,
 }
 
 /// A volume granted to a trusted program (`/etc/trusted`, FS-SPEC section 6): the volume's name in the mount table, the
@@ -174,9 +179,30 @@ fn drop_stdio(stdio: Stdio) {
     }
 }
 
-/// How deep programs may start programs (below the shell's own), and how many a started program may have alive at once.
-const SPAWN_DEPTH: u8 = 4;
-const SPAWN_LIVE: usize = 32;
+/// The keys of what the shell watches on its one port (QDEF1): the top four bits say what, the low 32 are the pid (or the pump's number). Each object is bound
+/// once, when it is made, and unbound when it goes; `KEY_WAIT` is the one-shot binding of what a caller waits for.
+const KEY_SHIFT: u32 = 60;
+const KEY_WAIT: u64 = 1 << KEY_SHIFT;
+/// A program's spawn channel (READABLE, PEER_CLOSED; PEER_CLOSED only while a request waits for its strings).
+const KEY_BROKER: u64 = 2 << KEY_SHIFT;
+/// A program's signal channel (READABLE).
+const KEY_SIG: u64 = 3 << KEY_SHIFT;
+/// A program a program started (TERMINATED).
+const KEY_DESC: u64 = 4 << KEY_SHIFT;
+/// A program the shell started (TERMINATED, once): its chain ends with it.
+const KEY_PROC: u64 = 5 << KEY_SHIFT;
+/// An output pump's socket (READABLE, PEER_CLOSED), and an input pump's (WRITABLE, PEER_CLOSED).
+const KEY_PUMP_OUT: u64 = 6 << KEY_SHIFT;
+const KEY_PUMP_IN: u64 = 7 << KEY_SHIFT;
+/// The thread reading a pending request's strings (DONE).
+const KEY_TASK: u64 = 8 << KEY_SHIFT;
+/// The most packets one look at the port takes (the first may wait; the rest are what is ready now).
+const PACKETS_PER_PUMP: usize = 64;
+/// `port_bind`'s ONESHOT flag: reported once, then disarmed until `port_rearm`.
+fn abi_oneshot() -> u64 {
+    rt::abi::port_flags::ONESHOT
+}
+
 /// What the outcomes of one program's recent spawn and signal requests may hold in all (`svc::ids`: sixteen small replies).
 const BROKER_IDS_BYTES: u32 = 2048;
 
@@ -260,16 +286,16 @@ impl Accts {
 }
 
 /// The shell's end of the spawn channel of one running program (OD118): what the program holds (so a child never holds more),
-/// where it was started from, and how deep in the chain it is.
+/// where it was started from.
 struct Broker {
     /// The program this channel belongs to (a shell pid, or a descendant's).
     pid: u32,
     /// The program the shell's command line started, the root of this chain.
     root: u32,
     ch: u64,
-    depth: u8,
-    /// How many processes the program's job may hold (OD247): the profile's count for it, no more than its asker's. What it starts gets no more.
-    processes: u16,
+    /// How many processes the program's job may hold (OD247): the profile's count for it, no more than its asker's; none is no limit of its own. What it
+    /// starts gets no more.
+    processes: Option<u16>,
     cwd_path: Vec<u8>,
     /// What the program holds in the file servers' accounts; its children's accounts are made under these.
     accts: Accts,
@@ -325,12 +351,6 @@ impl Broker {
         close_all(&[self.ch, self.sig]);
         self.accts.close();
     }
-}
-
-/// A program a program started (the shell holds its process handle too: it reaps it and ends it with its chain's root).
-struct Desc {
-    h: u64,
-    root: u32,
 }
 
 /// Add a namespace entry unless the asking program does not hold it; record it for the new program's own spawn grant.
@@ -523,7 +543,7 @@ impl Os {
         // (the console server also leaves the byte 0x03 on the terminal to wake an idle shell: it is swallowed when the job ends)
         self.killed = true;
         for pid in self.fg_pids.clone() {
-            if let Some(b) = self.brokers.iter().find(|b| b.pid == pid && b.handles_int) {
+            if let Some(b) = self.chains.broker(pid).filter(|b| b.handles_int) {
                 sys::channel_write(b.sig, [2u8].as_ptr(), 1, core::ptr::null(), 0);
             }
         }
@@ -585,9 +605,13 @@ impl Os {
     /// (handlers run, the default action ends the program, both at its next wait). The console server gives them a moment and then
     /// ends what is left.
     fn hangup_foreground(&mut self) {
-        for b in &self.brokers {
-            if self.fg_pids.contains(&b.pid) || self.fg_pids.contains(&b.root) {
-                sys::channel_write(b.sig, [1u8].as_ptr(), 1, core::ptr::null(), 0);
+        // (each program of the job, and what its chain has started: looked up by pid, never a walk of every program)
+        for &root in &self.fg_pids {
+            let chain = self.chains.chain(root).collect::<Vec<u32>>();
+            for pid in core::iter::once(root).chain(chain) {
+                if let Some(b) = self.chains.broker(pid) {
+                    sys::channel_write(b.sig, [1u8].as_ptr(), 1, core::ptr::null(), 0);
+                }
             }
         }
     }
@@ -598,7 +622,7 @@ impl Os {
         let hs: Vec<u64> = self
             .fg_pids
             .iter()
-            .filter(|&&pid| !self.brokers.iter().any(|b| b.pid == pid && b.handles_int))
+            .filter(|&&pid| !self.chains.broker(pid).is_some_and(|b| b.handles_int))
             .filter_map(|pid| self.procs.get(pid).copied())
             .collect();
         let dups: Vec<u64> = hs.iter().filter_map(|&p| dup(p, job_rights)).collect();
@@ -613,29 +637,29 @@ impl Os {
         self.control(Control::SetForeground, &dups)
     }
 
-    /// What the programs have said to the shell on their signal channels (never blocks): that they handle SIGINT, or no longer do.
-    fn service_signal_notes(&mut self) {
+    /// What a program has said to the shell on its signal channel (never blocks): that it handles SIGINT, or no longer does.
+    fn read_notes(&mut self, pid: u32) {
+        let Some(b) = self.chains.broker_mut(pid) else {
+            return;
+        };
         let mut changed = false;
-        for b in self.brokers.iter_mut() {
-            // (a few messages per pass, and room for a message that carries handles: a program's note is three bytes, anything else
-            // is read and dropped so that it does not keep the channel readable)
-            for _ in 0..8 {
-                let mut m = [0u8; 64];
-                let mut hs = [0u64; 8];
-                let r =
-                    sys::channel_read(b.sig, m.as_mut_ptr(), m.len(), hs.as_mut_ptr(), hs.len());
-                if r.status != 0 {
-                    break;
-                }
-                for &h in &hs[..r.a2 as usize] {
-                    sys::handle_close(h);
-                }
-                if r.a1 == 3 && m[0] == b'H' && m[1] == 2 {
-                    let now = m[2] != 0;
-                    if now != b.handles_int {
-                        b.handles_int = now;
-                        changed |= self.fg_pids.contains(&b.pid);
-                    }
+        // (a few messages per pass, and room for a message that carries handles: a program's note is three bytes, anything else
+        // is read and dropped so that it does not keep the channel readable)
+        for _ in 0..8 {
+            let mut m = [0u8; 64];
+            let mut hs = [0u64; 8];
+            let r = sys::channel_read(b.sig, m.as_mut_ptr(), m.len(), hs.as_mut_ptr(), hs.len());
+            if r.status != 0 {
+                break;
+            }
+            for &h in &hs[..r.a2 as usize] {
+                sys::handle_close(h);
+            }
+            if r.a1 == 3 && m[0] == b'H' && m[1] == 2 {
+                let now = m[2] != 0;
+                if now != b.handles_int {
+                    b.handles_int = now;
+                    changed |= self.fg_pids.contains(&pid);
                 }
             }
         }
@@ -899,181 +923,174 @@ impl Os {
         code
     }
 
-    /// Give the broker made for a program just started its pid.
+    /// Watch `h` for `mask` on the shell's port under `key`. `false`: no room for the binding (the port's job, or the machine's budget, is out).
+    fn watch(&self, h: u64, mask: u32, key: u64) -> bool {
+        sys::port_bind(self.port, h, mask, key).status == 0
+    }
+
+    fn unwatch(&self, key: u64) {
+        sys::port_unbind(self.port, key);
+    }
+
+    /// Give the broker made for a program just started its pid, and watch its channels. A broker that cannot be watched is closed (no room for a binding:
+    /// the program finds its spawn channel closed, as it does for any resource the shell lacks).
     fn attach_broker(&mut self, pid: u32, root: u32) {
         if let Some(mut b) = self.pending_broker.take() {
             b.pid = pid;
             b.root = root;
-            self.brokers.push(b);
+            let id = u64::from(pid);
+            let watched = self.watch(
+                b.ch,
+                signals::READABLE | signals::PEER_CLOSED,
+                KEY_BROKER | id,
+            ) && self.watch(b.sig, signals::READABLE, KEY_SIG | id);
+            if watched {
+                self.chains.insert_broker(pid, b);
+            } else {
+                b.close();
+            }
         }
     }
 
-    /// A program is gone: its spawn channel closes.
+    /// A program is gone: its spawn channel closes (and with its handles, the bindings).
     fn drop_broker(&mut self, pid: u32) {
-        if let Some(i) = self.brokers.iter().position(|b| b.pid == pid) {
-            self.brokers.remove(i).close();
+        if let Some(b) = self.chains.remove_broker(pid) {
+            self.unwatch(KEY_TASK | u64::from(pid));
+            b.close();
         }
     }
 
-    /// A program a program started is gone (or ended): forget it everywhere.
-    fn forget_desc(&mut self, id: u32) {
-        if let Some(d) = self.desc.remove(&id) {
-            sys::handle_close(d.h);
-        }
+    /// Whatever else a program that has ended or been ended leaves: its `/tmp`, its entry in `procd` and its spawn channel.
+    fn forget_program(&mut self, id: u32) {
         self.cleanup_tmp(id);
         self.proc_forget(id);
         self.drop_broker(id);
     }
 
-    /// The programs that ended on their own.
-    fn reap_desc(&mut self) {
-        let done: Vec<u32> = self
-            .desc
-            .iter()
-            .filter(|(_, d)| sys::object_wait(d.h, signals::TERMINATED, 0).status == 0)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in done {
-            self.forget_desc(id);
+    /// A program a program started is gone (or ended): forget it everywhere.
+    fn forget_desc(&mut self, id: u32) {
+        if let Some(h) = self.chains.forget_desc(id) {
+            sys::handle_close(h);
         }
+        self.forget_program(id);
     }
 
     /// A started program has ended: whatever it started and left running ends with it (there are no orphans).
     fn end_chain(&mut self, root: u32) {
-        let ids: Vec<u32> = self
-            .desc
-            .iter()
-            .filter(|(_, d)| d.root == root)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in ids {
-            if let Some(d) = self.desc.get(&id) {
-                sys::process_kill(d.h, -1);
-            }
-            self.forget_desc(id);
+        for (id, h) in self.chains.end_chain(root) {
+            sys::process_kill(h, -1);
+            sys::handle_close(h);
+            self.forget_program(id);
         }
     }
 
-    /// Answer the spawn requests programs have sent (never blocks; at most a few per program per call, so a program that floods
-    /// its channel cannot keep the shell from looking at anything else). A program that closes its channel, or speaks the
-    /// protocol wrongly, loses it.
-    fn service_brokers(&mut self) {
-        if self.brokers.is_empty() {
+    /// Answer the spawn requests of one program (never blocks; at most a few per call, so a program that floods its channel cannot keep the shell from
+    /// looking at anything else: the channel is still readable, and comes round again behind what else is ready). A program that closes its channel, or
+    /// speaks the protocol wrongly, loses it.
+    fn serve_broker(&mut self, pid: u32) {
+        let Some(has_pending) = self.chains.broker(pid).map(|b| b.pending.is_some()) else {
             return;
+        };
+        let mut buf = core::mem::take(&mut self.broker_buf);
+        if buf.is_empty() {
+            buf = alloc::vec![0u8; proto::spawn::MAX_BYTES];
         }
-        let mut buf = alloc::vec![0u8; proto::spawn::MAX_BYTES];
-        let mut i = 0;
-        while i < self.brokers.len() {
-            let mut served = 0;
-            let mut keep = true;
-            if self.brokers[i].pending.is_some() {
-                // (T377: the program's request waits for its strings: its channel is read no more until it is answered, so its requests keep their order)
-                keep = self.finish_pending(i);
-                served = 4;
-            }
-            while served < 4 {
-                let mut hs = [0u64; proto::spawn::HANDLES_WITH_VMO + 1];
-                let ch = self.brokers[i].ch;
-                let r =
-                    sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
-                match r.status() {
-                    Some(Status::Ok) => {}
-                    Some(Status::ShouldWait) | Some(Status::Retry) => break,
-                    _ => {
-                        // the program closed it, or sent what does not fit: no more requests from it
-                        keep = false;
-                        break;
-                    }
-                }
-                served += 1;
-                if !self.answer_spawn(i, &buf[..r.a1], &hs[..r.a2]) {
+        let mut served = 0;
+        let mut keep = true;
+        if has_pending {
+            // (T377: the program's request waits for its strings: its channel is read no more until it is answered, so its requests keep their order)
+            keep = self.finish_pending(pid);
+            served = 4;
+        }
+        while keep && served < 4 {
+            let mut hs = [0u64; proto::spawn::HANDLES_WITH_VMO + 1];
+            let Some(ch) = self.chains.broker(pid).map(|b| b.ch) else {
+                break;
+            };
+            let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
+            match r.status() {
+                Some(Status::Ok) => {}
+                Some(Status::ShouldWait) | Some(Status::Retry) => break,
+                _ => {
+                    // the program closed it, or sent what does not fit: no more requests from it
                     keep = false;
                     break;
                 }
-                if self.brokers[i].pending.is_some() {
-                    break;
+            }
+            served += 1;
+            if !self.answer_spawn(pid, &buf[..r.a1], &hs[..r.a2]) {
+                keep = false;
+                break;
+            }
+            if self.chains.broker(pid).is_some_and(|b| b.pending.is_some()) {
+                break;
+            }
+        }
+        self.broker_buf = buf;
+        if !keep {
+            self.drop_broker(pid);
+        }
+    }
+
+    /// Take what is ready on the port and serve it, waiting for the first until `deadline` (0: not at all): the shell's one place of waiting (QDEF1). Each
+    /// packet is one object that has something to be served, so the work is the objects that have news, never every program the shell holds. Returns the
+    /// wait's status (`TIMED_OUT`: nothing came).
+    fn pump(&mut self, deadline: u64) -> i32 {
+        let mut w = sys::port_wait(self.port, deadline);
+        let status = w.status;
+        for _ in 0..PACKETS_PER_PUMP {
+            if w.status != 0 {
+                break;
+            }
+            let key = w.a1 as u64;
+            self.dispatch(key, w.a2 as u32);
+            // (what a caller waits for is bound level-triggered, and would come again behind whatever else is ready: the look ends at it, and the caller reads)
+            if key & (0xf << KEY_SHIFT) == KEY_WAIT {
+                break;
+            }
+            w = sys::port_wait(self.port, 0);
+        }
+        status
+    }
+
+    /// Serve what a packet says: the key names the object (a key no table has, from an object that has gone, is ignored).
+    fn dispatch(&mut self, key: u64, observed: u32) {
+        let id = key as u32;
+        match key & (0xf << KEY_SHIFT) {
+            KEY_BROKER | KEY_TASK => self.serve_broker(id),
+            KEY_SIG => self.read_notes(id),
+            KEY_DESC if observed & signals::TERMINATED != 0 => self.forget_desc(id),
+            // (the root of a chain has ended, whether or not the shell has waited for it yet: what it started does not outlive it)
+            KEY_PROC if observed & signals::TERMINATED != 0 => {
+                if self.chains.has_chain(id) {
+                    self.end_chain(id);
                 }
             }
-            if keep {
-                i += 1;
-            } else {
-                self.brokers.remove(i).close();
-            }
+            KEY_PUMP_OUT => self.service_pump_out(id),
+            KEY_PUMP_IN => self.service_pump_in(id),
+            _ => {}
         }
     }
 
-    /// Serve everything the shell serves while it waits: output pumps, spawn requests, ended programs, and the chains of
-    /// programs that have ended (what a program started does not outlive it, whether or not the shell has waited for it yet).
+    /// Serve everything that is ready now, without waiting.
     fn serve(&mut self) {
-        self.service_signal_notes();
-        self.service_pumps();
-        self.service_brokers();
-        self.reap_desc();
-        let dead: Vec<u32> = self
-            .procs
-            .iter()
-            .filter(|(id, h)| {
-                self.desc.values().any(|d| d.root == **id)
-                    && sys::object_wait(**h, signals::TERMINATED, 0).status == 0
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        for id in dead {
-            self.end_chain(id);
-        }
-    }
-
-    /// Watch what the shell serves on `port`: every program's spawn channel, every program a program started, every output pump.
-    /// (A port's keys are unique: each binding gets its own, from 1000 up; a repeated key is refused, and the object is not
-    /// watched.)
-    fn bind_served(&self, port: u64) {
-        let mut key = 1000;
-        for b in &self.brokers {
-            // (a request waiting for its strings: the channel is not read, so READABLE is not watched: only the program leaving)
-            let mask = if b.pending.is_some() {
-                signals::PEER_CLOSED
-            } else {
-                signals::READABLE | signals::PEER_CLOSED
-            };
-            sys::port_bind(port, b.ch, mask, key);
-            key += 1;
-            sys::port_bind(port, b.sig, signals::READABLE, key);
-            key += 1;
-            // (T377: a request waiting for its strings is answered when its thread ends)
-            if let Some(t) = b.pending.as_ref().and_then(|p| p.task.as_ref()) {
-                sys::port_bind(port, t.event(), rt::offload::DONE, key);
-                key += 1;
-            }
-        }
-        for d in self.desc.values() {
-            sys::port_bind(port, d.h, signals::TERMINATED, key);
-            key += 1;
-        }
-        for q in &self.pumps_out {
-            sys::port_bind(port, q.rd, signals::READABLE | signals::PEER_CLOSED, key);
-            key += 1;
-        }
+        self.pump(0);
     }
 
     /// Wait on `h` for `mask` (or a few milliseconds) while serving; the shell never sits in a blocking read or write while a
     /// program of its own is waiting for it.
     fn serve_wait(&mut self, h: u64, mask: u32) {
-        let p = sys::port_create();
-        if p.status != 0 {
+        if !self.watch(h, mask, KEY_WAIT | 0xffff_ffff) {
             io::nap(2);
-            return;
+            return self.serve();
         }
-        let port = p.a1 as u64;
-        sys::port_bind(port, h, mask, 0);
-        self.bind_served(port);
-        sys::port_wait(port, sys::clock_get() + 20);
-        sys::handle_close(port);
-        self.serve();
+        self.pump(sys::clock_get() + 20);
+        self.unwatch(KEY_WAIT | 0xffff_ffff);
     }
 
     /// One request of a program: through the table of request ids first (a retry of a request already answered gets the first
     /// outcome and nothing is done twice; its handles, which travel once, went with the first reply), then served.
-    fn answer_spawn(&mut self, i: usize, msg: &[u8], hs: &[u64]) -> bool {
+    fn answer_spawn(&mut self, pid: u32, msg: &[u8], hs: &[u64]) -> bool {
         let mut owned;
         let mut msg = msg;
         let mut id = None;
@@ -1084,12 +1101,23 @@ impl Os {
                 msg = &owned;
             }
             if k.track {
-                match self.brokers[i].ids.begin(k.id, k.fp, k.retry) {
+                let begun = match self.chains.broker_mut(pid) {
+                    Some(b) => b.ids.begin(k.id, k.fp, k.retry),
+                    None => return false,
+                };
+                match begun {
                     svc::Begin::New => id = Some(k.id),
                     svc::Begin::Replay(again) => {
                         close_all(hs);
-                        let ch = self.brokers[i].ch;
-                        sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
+                        if let Some(b) = self.chains.broker(pid) {
+                            sys::channel_write(
+                                b.ch,
+                                again.as_ptr(),
+                                again.len(),
+                                core::ptr::null(),
+                                0,
+                            );
+                        }
                         return true;
                     }
                     svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
@@ -1100,9 +1128,9 @@ impl Os {
             }
         }
         let sent = core::cell::RefCell::new(None);
-        let keep = self.serve_spawn(i, msg, hs, &sent, Strings::Unread, id);
+        let keep = self.serve_spawn(pid, msg, hs, &sent, Strings::Unread, id);
         if let (Some(id), Some(bytes)) = (id, sent.into_inner()) {
-            if let Some(b) = self.brokers.get_mut(i) {
+            if let Some(b) = self.chains.broker_mut(pid) {
                 let _ = b.ids.record(id, &bytes);
             }
         }
@@ -1111,15 +1139,18 @@ impl Os {
 
     /// The program's pending request (T377): has its program gone, or its strings been read? If the channel closed the answer is `false` (the entry, and with it the
     /// thread, goes); if the thread has ended the request is served now; else it waits (the thread's end is bound by `bind_served`).
-    fn finish_pending(&mut self, i: usize) -> bool {
-        let ch = self.brokers[i].ch;
+    fn finish_pending(&mut self, pid: u32) -> bool {
+        let Some(ch) = self.chains.broker(pid).map(|b| b.ch) else {
+            return false;
+        };
         if sys::object_wait(ch, signals::PEER_CLOSED, 0).status == 0 {
             // (the program is gone: its thread is interrupted, with the entry's drop)
             return false;
         }
-        let ready = match self.brokers[i]
-            .pending
-            .as_ref()
+        let ready = match self
+            .chains
+            .broker(pid)
+            .and_then(|b| b.pending.as_ref())
             .and_then(|p| p.task.as_ref())
         {
             Some(t) => t.is_done(),
@@ -1128,9 +1159,17 @@ impl Os {
         if !ready {
             return true;
         }
-        let Some(mut p) = self.brokers[i].pending.take() else {
+        let Some(mut p) = self.chains.broker_mut(pid).and_then(|b| b.pending.take()) else {
             return true;
         };
+        // (the request is answered: its channel is read again, and the thread's end is no longer watched)
+        self.unwatch(KEY_TASK | u64::from(pid));
+        self.unwatch(KEY_BROKER | u64::from(pid));
+        let ch_watched = self.watch(
+            ch,
+            signals::READABLE | signals::PEER_CLOSED,
+            KEY_BROKER | u64::from(pid),
+        );
         let strings = match p.task.take().and_then(|mut t| t.take()) {
             Some(Some(b)) => Strings::Read(b),
             _ => Strings::Failed,
@@ -1142,25 +1181,26 @@ impl Os {
         );
         drop(p);
         let sent = core::cell::RefCell::new(None);
-        let keep = self.serve_spawn(i, &msg, &streams, &sent, strings, id);
+        let keep = self.serve_spawn(pid, &msg, &streams, &sent, strings, id);
         if let (Some(id), Some(bytes)) = (id, sent.into_inner()) {
-            if let Some(b) = self.brokers.get_mut(i) {
+            if let Some(b) = self.chains.broker_mut(pid) {
                 let _ = b.ids.record(id, &bytes);
             }
         }
-        keep
+        // (no room to watch the channel again: the program loses it, as for any resource the shell lacks)
+        keep && ch_watched
     }
 
     fn serve_spawn(
         &mut self,
-        i: usize,
+        asker: u32,
         msg: &[u8],
         hs: &[u64],
         sent: &core::cell::RefCell<Option<Vec<u8>>>,
         strings: Strings,
         id: Option<u32>,
     ) -> bool {
-        let ch = self.brokers[i].ch;
+        let ch = self.chains.broker(asker).map_or(u64::MAX, |b| b.ch);
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         let reply = |status: i32, pid: u32, h: Option<u64>| {
             let m = proto::spawn::encode_reply(txid, status, pid);
@@ -1206,13 +1246,37 @@ impl Os {
                         });
                         return match task {
                             Ok(task) => {
-                                self.brokers[i].pending = Some(PendingSpawn {
+                                // (the thread's end is watched, and the channel only for the program leaving: no room to watch either refuses the
+                                // request as a thread not to be had, and the entry's drop ends the thread)
+                                let ev = task.event();
+                                let pending = PendingSpawn {
                                     task: Some(task),
                                     msg: msg.to_vec(),
                                     streams,
                                     id,
-                                });
-                                true
+                                };
+                                let key = u64::from(asker);
+                                self.unwatch(KEY_BROKER | key);
+                                let armed = self.watch(ev, rt::offload::DONE, KEY_TASK | key)
+                                    & self.watch(ch, signals::PEER_CLOSED, KEY_BROKER | key);
+                                if armed {
+                                    if let Some(b) = self.chains.broker_mut(asker) {
+                                        b.pending = Some(pending);
+                                    }
+                                    true
+                                } else {
+                                    self.unwatch(KEY_TASK | key);
+                                    self.unwatch(KEY_BROKER | key);
+                                    drop(pending);
+                                    // (a channel that cannot be watched again is a program the shell cannot hear: it loses its spawn channel)
+                                    let again = self.watch(
+                                        ch,
+                                        signals::READABLE | signals::PEER_CLOSED,
+                                        KEY_BROKER | key,
+                                    );
+                                    reply(proto::file::status::QUOTA, 0, None);
+                                    again
+                                }
                             }
                             Err(st) => {
                                 // (no thread to be had: the request is refused as any the shell has no room for, never made to wait)
@@ -1247,7 +1311,7 @@ impl Os {
                 close_all(hs);
                 // the terminal belongs to the foreground job: a program of its chains may read and set the mode and read the
                 // size; the shell puts the mode back when the job ends
-                let root = self.brokers[i].root;
+                let root = self.chains.broker(asker).map_or(0, |b| b.root);
                 let (st, v) = if !self.interactive || !self.fg_pids.contains(&root) {
                     (proto::file::status::BAD_REQUEST, 0)
                 } else {
@@ -1275,11 +1339,11 @@ impl Os {
                 close_all(hs);
                 // a signal goes to a program of the asker's own chain (itself, what it started, what started it): the
                 // shell writes the number to the program's signal channel; it is delivered where that program waits
-                let root = self.brokers[i].root;
+                let root = self.chains.broker(asker).map_or(0, |b| b.root);
                 let target = self
-                    .brokers
-                    .iter()
-                    .find(|b| b.pid == pid && b.root == root)
+                    .chains
+                    .broker(pid)
+                    .filter(|b| b.root == root)
                     .map(|b| b.sig);
                 let st = match target {
                     Some(_) if sig == 9 => {
@@ -1289,7 +1353,7 @@ impl Os {
                             .procs
                             .get(&pid)
                             .copied()
-                            .or_else(|| self.desc.get(&pid).map(|d| d.h))
+                            .or_else(|| self.chains.desc(pid).copied())
                         {
                             Some(h) => {
                                 sys::process_kill(h, -1);
@@ -1305,7 +1369,7 @@ impl Os {
                             .procs
                             .get(&pid)
                             .copied()
-                            .or_else(|| self.desc.get(&pid).map(|d| d.h));
+                            .or_else(|| self.chains.desc(pid).copied());
                         match h {
                             Some(h) => {
                                 if sig == 19 {
@@ -1356,12 +1420,7 @@ impl Os {
             reply(proto::file::status::BAD_REQUEST, 0, None);
             return false;
         }
-        let root = self.brokers[i].root;
-        if self.desc.values().filter(|d| d.root == root).count() >= SPAWN_LIVE {
-            close_all(hs);
-            reply(proto::file::status::QUOTA, 0, None);
-            return true;
-        }
+        let root = self.chains.broker(asker).map_or(0, |b| b.root);
         // (bytes, not text: a file name given to `xargs` or `find -exec` need not be UTF-8)
         let prog: Vec<u8> = req.prog.to_vec();
         let argv: Vec<Vec<u8>> = req.args.iter().map(|a| a.to_vec()).collect();
@@ -1378,7 +1437,12 @@ impl Os {
             reply(proto::file::status::NOT_FOUND, 0, None);
             return true;
         }
-        let mut b = self.brokers.remove(i);
+        // (lent to the start, which makes the new program's accounts under the asker's, and given back)
+        let Some(mut b) = self.chains.remove_broker(asker) else {
+            close_all(hs);
+            reply(proto::file::status::UNAVAILABLE, 0, None);
+            return false;
+        };
         self.new_tmp = None;
         let id = self.next_pid;
         self.next_pid += 1;
@@ -1390,7 +1454,7 @@ impl Os {
             Stdio::Handles([hs[0], hs[1], hs[2]]),
             Some(&mut b),
         );
-        self.brokers.insert(i, b);
+        self.chains.insert_broker(asker, b);
         let tmp = self.new_tmp.take();
         match started {
             Err(e) => {
@@ -1420,19 +1484,27 @@ impl Os {
                         &argv
                     },
                 );
-                self.desc.insert(id, Desc { h: ph, root });
+                self.chains.insert_desc(id, root, ph);
+                // (a root that has ended meanwhile ends its chain: its binding is disarmed once it has fired)
+                sys::port_rearm(self.port, KEY_PROC | u64::from(root));
                 self.attach_broker(id, root);
                 if let Some(t) = tmp {
                     self.tmp_of.insert(id, t);
                 }
-                let give = dup(
-                    ph,
-                    Rights::WAIT.0
-                        | Rights::INSPECT.0
-                        | ProcessRights::KILL.bits()
-                        | ProcessRights::SUSPEND.bits()
-                        | Rights::TRANSFER.0,
-                );
+                // (no room to watch the program: it is ended and refused, as a start the machine has no room for)
+                let give = self
+                    .watch(ph, signals::TERMINATED, KEY_DESC | u64::from(id))
+                    .then(|| {
+                        dup(
+                            ph,
+                            Rights::WAIT.0
+                                | Rights::INSPECT.0
+                                | ProcessRights::KILL.bits()
+                                | ProcessRights::SUSPEND.bits()
+                                | Rights::TRANSFER.0,
+                        )
+                    })
+                    .flatten();
                 match give {
                     Some(g) => reply(0, id, Some(g)),
                     None => {
@@ -1446,22 +1518,20 @@ impl Os {
         true
     }
 
-    /// Sleep until something the shell serves happens: a program ends (`extra`, and the ones programs started), a program
-    /// sends a spawn request, or `deadline` (capped, so the output pumps are looked at too).
+    /// Sleep until something the shell serves happens: a program ends (`extra`, and the ones programs started), a program sends a spawn request, a pump
+    /// has news, or `deadline` (capped, so that what the shell does not watch, the console server's events, is looked at too); what is ready is served.
     fn idle(&mut self, extra: &[u64], deadline: u64) {
-        let until = deadline.min(sys::clock_get() + if self.has_pumps() { 10 } else { 100 });
-        let p = sys::port_create();
-        if p.status != 0 {
-            io::nap(2);
-            return;
-        }
-        let port = p.a1 as u64;
+        let until = deadline.min(sys::clock_get() + 100);
+        let mut bound = 0;
         for (i, &h) in extra.iter().enumerate() {
-            sys::port_bind(port, h, signals::TERMINATED, i as u64);
+            if self.watch(h, signals::TERMINATED, KEY_WAIT | i as u64) {
+                bound = i + 1;
+            }
         }
-        self.bind_served(port);
-        sys::port_wait(port, until);
-        sys::handle_close(port);
+        self.pump(until);
+        for i in 0..bound {
+            self.unwatch(KEY_WAIT | i as u64);
+        }
     }
 
     fn add_obj(&mut self, o: Obj) -> Stream {
@@ -1513,6 +1583,7 @@ impl Os {
         let mine = dup(rd, Rights::READ.0 | Rights::WAIT.0);
         close_all(&[rd, wr]);
         let (fwd, mine) = (fwd?, mine?);
+        let n = self.next_pump;
         let Some(Obj::FileW {
             path,
             append,
@@ -1523,13 +1594,28 @@ impl Os {
             close_all(&[fwd, mine]);
             return None;
         };
-        *piped = true;
-        self.pumps_out.push(PumpOut {
+        let out = PumpOut {
             rd: mine,
             path: path.clone(),
             append: *append,
             buf: Vec::new(),
-        });
+        };
+        // (no room to watch the pump: the file is not redirected)
+        if sys::port_bind(
+            self.port,
+            mine,
+            signals::READABLE | signals::PEER_CLOSED,
+            KEY_PUMP_OUT | u64::from(n),
+        )
+        .status
+            != 0
+        {
+            close_all(&[fwd, mine]);
+            return None;
+        }
+        *piped = true;
+        self.next_pump += 1;
+        self.pumps_out.insert(n, out);
         Some(fwd)
     }
 
@@ -1551,65 +1637,90 @@ impl Os {
             close_all(&[fwd, mine]);
             return None;
         };
+        let n = self.next_pump;
+        if sys::port_bind(
+            self.port,
+            mine,
+            signals::WRITABLE | signals::PEER_CLOSED,
+            KEY_PUMP_IN | u64::from(n),
+        )
+        .status
+            != 0
+        {
+            close_all(&[fwd, mine]);
+            return None;
+        }
         let rest = data[(*pos).min(data.len())..].to_vec();
         *pos = data.len();
-        self.pumps_in.push(PumpIn {
-            wr: mine,
-            data: rest,
-            pos: 0,
-        });
+        self.next_pump += 1;
+        self.pumps_in.insert(
+            n,
+            PumpIn {
+                wr: mine,
+                data: rest,
+                pos: 0,
+            },
+        );
         Some(fwd)
     }
 
-    /// Move what the programs have written to their redirected files, store a file whose writers are all gone, and feed the
-    /// programs that read a file. Never blocks.
-    fn service_pumps(&mut self) {
-        let mut i = 0;
-        while i < self.pumps_out.len() {
-            let mut ended = false;
-            loop {
-                let mut buf = [0u8; 4096];
-                let r = sys::socket_read(self.pumps_out[i].rd, buf.as_mut_ptr(), buf.len());
-                match r.status() {
-                    Some(Status::Ok) if r.a1 > 0 => {
-                        self.pumps_out[i].buf.extend_from_slice(&buf[..r.a1])
-                    }
-                    Some(Status::ShouldWait) | Some(Status::Retry) => break,
-                    _ => {
-                        ended = true;
-                        break;
-                    }
+    /// Move what a program has written to its redirected file, and store the file when its writers are all gone. Never blocks.
+    fn service_pump_out(&mut self, n: u32) {
+        let Some(p) = self.pumps_out.get_mut(&n) else {
+            return;
+        };
+        let mut ended = false;
+        loop {
+            let mut buf = [0u8; 4096];
+            let r = sys::socket_read(p.rd, buf.as_mut_ptr(), buf.len());
+            match r.status() {
+                Some(Status::Ok) if r.a1 > 0 => p.buf.extend_from_slice(&buf[..r.a1]),
+                Some(Status::ShouldWait) | Some(Status::Retry) => break,
+                _ => {
+                    ended = true;
+                    break;
                 }
-            }
-            if ended {
-                let p = self.pumps_out.remove(i);
-                sys::handle_close(p.rd);
-                self.store_reporting(&p.path, &p.buf, p.append);
-            } else {
-                i += 1;
             }
         }
-        let mut i = 0;
-        while i < self.pumps_in.len() {
-            let p = &mut self.pumps_in[i];
-            let mut done = false;
-            while p.pos < p.data.len() {
-                let r = sys::socket_write(p.wr, p.data[p.pos..].as_ptr(), p.data.len() - p.pos);
-                match r.status() {
-                    Some(Status::Ok) if r.a1 > 0 => p.pos += r.a1,
-                    Some(Status::ShouldWait) | Some(Status::Retry) => break,
-                    _ => {
-                        done = true; // the program stopped reading
-                        break;
-                    }
+        if ended {
+            if let Some(p) = self.pumps_out.remove(&n) {
+                sys::handle_close(p.rd);
+                self.store_reporting(&p.path, &p.buf, p.append);
+            }
+        }
+    }
+
+    /// Feed the program that reads a file; the pump ends with the data (or the reader).
+    fn service_pump_in(&mut self, n: u32) {
+        let Some(p) = self.pumps_in.get_mut(&n) else {
+            return;
+        };
+        let mut done = false;
+        while p.pos < p.data.len() {
+            let r = sys::socket_write(p.wr, p.data[p.pos..].as_ptr(), p.data.len() - p.pos);
+            match r.status() {
+                Some(Status::Ok) if r.a1 > 0 => p.pos += r.a1,
+                Some(Status::ShouldWait) | Some(Status::Retry) => break,
+                _ => {
+                    done = true; // the program stopped reading
+                    break;
                 }
             }
-            if done || p.pos >= p.data.len() {
-                let p = self.pumps_in.remove(i);
+        }
+        if done || p.pos >= p.data.len() {
+            if let Some(p) = self.pumps_in.remove(&n) {
                 sys::handle_close(p.wr);
-            } else {
-                i += 1;
             }
+        }
+    }
+
+    /// Every pump once (a program has ended and its output is wanted now, not when the pump's own packet comes round).
+    fn service_pumps(&mut self) {
+        for n in self.pumps_out.keys().copied().collect::<Vec<_>>() {
+            self.service_pump_out(n);
+        }
+        for n in self.pumps_in.keys().copied().collect::<Vec<_>>() {
+            self.service_pump_in(n);
         }
     }
 
@@ -2123,13 +2234,12 @@ impl Os {
         // starts holds no more; absent below the depth limit, when the session turned the grant off, and for a program whose allowance is 1 (a spawn is a process
         // it would start: OD247, "1 keeps a program from ever starting another")
         self.pending_broker = None;
-        let depth = parent.as_ref().map_or(1, |p| p.depth + 1);
-        // the program's own allowance (the profile's entry for it, else the default) and no more than the program that asks for it has (OD118)
+        // the program's own allowance (the profile's entry for it, else none) and no more than the program that asks for it has (OD118)
         let processes = proto::launch::allowance(
             trust.and_then(|t| self.trusted[t].processes),
-            parent.as_ref().map(|p| p.processes),
+            parent.as_ref().and_then(|p| p.processes),
         );
-        if self.spawn_grant && depth <= SPAWN_DEPTH && processes > 1 {
+        if self.spawn_grant && processes != Some(1) {
             let c = sys::channel_create();
             if c.status == 0 {
                 let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
@@ -2149,7 +2259,6 @@ impl Os {
                             pid: 0,
                             root: 0,
                             ch: mine,
-                            depth,
                             processes,
                             accts: Accts::none(),
                             cwd_path: cwd_path.clone(),
@@ -2174,7 +2283,7 @@ impl Os {
             &startup,
             &forward,
             self.txid,
-            processes,
+            processes.unwrap_or(0),
         );
         sys::handle_close(vmo);
         match r {
@@ -2226,6 +2335,29 @@ impl Host for Os {
                 return Err(e);
             }
         };
+        // (the program's end is watched once, so that what it started ends with it though nobody has waited for it; no room to watch: it is not started)
+        if sys::port_bind_flags(
+            self.port,
+            h,
+            signals::TERMINATED,
+            KEY_PROC | u64::from(id),
+            abi_oneshot(),
+        )
+        .status
+            != 0
+        {
+            sys::process_kill(h, -1);
+            sys::handle_close(h);
+            if let Some(b) = self.pending_broker.take() {
+                b.close();
+            }
+            if let (Some(n), Some(t)) = (tmp, self.tmp.as_mut()) {
+                remove_tree(t, &n, 0);
+            }
+            return Err(HostError::Other(String::from(
+                "quota (no room to watch the program)",
+            )));
+        }
         self.procs.insert(id, h);
         self.cmdlines.insert(id, argv.join(" "));
         self.attach_broker(id, id);
@@ -2385,20 +2517,22 @@ impl Host for Os {
                     _ => return Ok((i, 0)), // PEER_CLOSED: the end of that stream
                 }
             }
-            let p = sys::port_create();
-            if p.status != 0 {
-                return Err(HostError::Other(String::from("no port")));
-            }
-            let port = p.a1 as u64;
+            let mut bound = 0;
             for (i, h) in handles.iter().enumerate() {
                 if let Some(h) = h {
-                    sys::port_bind(port, *h, signals::READABLE | signals::PEER_CLOSED, i as u64);
+                    if self.watch(
+                        *h,
+                        signals::READABLE | signals::PEER_CLOSED,
+                        KEY_WAIT | i as u64,
+                    ) {
+                        bound = i + 1;
+                    }
                 }
             }
-            self.bind_served(port);
-            sys::port_wait(port, sys::clock_get() + 20);
-            sys::handle_close(port);
-            self.serve();
+            self.pump(sys::clock_get() + 20);
+            for i in 0..bound {
+                self.unwatch(KEY_WAIT | i as u64);
+            }
         }
     }
 
@@ -2554,26 +2688,26 @@ impl Host for Os {
             return TermIn::Interrupt;
         }
         loop {
-            let p = sys::port_create();
-            if p.status != 0 {
+            if !self.watch(
+                self.tty,
+                signals::READABLE | signals::PEER_CLOSED,
+                KEY_WAIT | 1,
+            ) {
                 return TermIn::Gone;
             }
-            let port = p.a1 as u64;
-            sys::port_bind(port, self.tty, signals::READABLE | signals::PEER_CLOSED, 1);
-            sys::port_bind(port, self.ctl, signals::READABLE | signals::PEER_CLOSED, 2);
-            // a background job may ask for a program, or write a redirected file, while the shell waits for a key
-            self.bind_served(port);
-            let w = sys::port_wait(
-                port,
-                if self.has_pumps() {
-                    sys::clock_get() + 20
-                } else {
-                    u64::MAX
-                },
+            let ctl_watched = self.watch(
+                self.ctl,
+                signals::READABLE | signals::PEER_CLOSED,
+                KEY_WAIT | 2,
             );
-            sys::handle_close(port);
-            self.serve();
-            if w.status != 0 && w.status != Status::TimedOut.code() {
+            // (a background job may ask for a program, or write a redirected file, while the shell waits for a key: they are on the port too, and
+            // served as they come)
+            let w = self.pump(u64::MAX);
+            self.unwatch(KEY_WAIT | 1);
+            if ctl_watched {
+                self.unwatch(KEY_WAIT | 2);
+            }
+            if w != 0 && w != Status::TimedOut.code() {
                 return TermIn::Gone;
             }
             // the control channel first: an interrupt event is not typed text
@@ -2992,13 +3126,22 @@ pub fn app_main() -> i32 {
     };
     let ctl_ch = env.handle(Role::ServiceConsole);
     let init_ch = env.handle(Role::ServiceInit);
+    // the shell's one port, for its whole life (QDEF1)
+    let port = sys::port_create();
+    if port.status != 0 {
+        return 5;
+    }
+    let port = port.a1 as u64;
     let mut root = Fs::new(root_ch);
     let Ok(cwd) = root.open(b"home", flags::DIRECTORY, rights::READ | rights::ENUMERATE) else {
         return 4;
     };
     let os = Os {
-        pumps_out: Vec::new(),
-        pumps_in: Vec::new(),
+        port,
+        pumps_out: BTreeMap::new(),
+        pumps_in: BTreeMap::new(),
+        next_pump: 0,
+        broker_buf: Vec::new(),
         tty,
         root,
         cwd,
@@ -3036,9 +3179,8 @@ pub fn app_main() -> i32 {
         interactive: ctl_ch.is_some(),
         fg_pids: Vec::new(),
         spawn_grant: true,
-        brokers: Vec::new(),
+        chains: shell_core::chains::Chains::new(),
         pending_broker: None,
-        desc: BTreeMap::new(),
     };
     let mut os = os;
     let profile_loaded = env

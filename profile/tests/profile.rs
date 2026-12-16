@@ -23,8 +23,8 @@ fn a_full_profile_parses() {
     assert_eq!(
         p.quota,
         Some(Quota {
-            memory_mib: 32,
-            processes: 8
+            memory_mib: Some(32),
+            processes: Some(8)
         })
     );
     assert!(p.autologin);
@@ -157,20 +157,41 @@ fn bad_profiles_are_refused_with_a_reason() {
         let e = Profile::parse(src).expect_err(src);
         assert!(e.to_string().contains(want), "{src}: {e}");
     }
-    let big = format!(
-        r#"{{"name":"a","uid":1,"home":"h","env":{{"X":"{}"}}}}"#,
-        "x".repeat(MAX_PROFILE_BYTES)
-    );
-    assert_eq!(Profile::parse(&big), Err(ProfileError::TooLarge));
-    // a half-given quota fills in the other limit with the default
-    let q = Profile::parse(r#"{"name":"a","uid":1,"home":"h","quota":{"processes":4}}"#)
+    // a half-given quota leaves the other limit unset: a missing key is no limit (OD406), not a default
+    let q = Profile::parse(r#"{"name":"a","uid":1,"home":"h","quota":{"processes":8}}"#)
         .unwrap()
         .quota
         .unwrap();
-    assert_eq!(
-        (q.processes, q.memory_mib),
-        (4, Quota::default().memory_mib)
+    assert_eq!((q.processes, q.memory_mib), (Some(8), None));
+    let q = Profile::parse(r#"{"name":"a","uid":1,"home":"h","quota":{}}"#)
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!((q.processes, q.memory_mib), (None, None));
+    // a profile has no size of its own (the text bounds itself)
+    let big = format!(
+        r#"{{"name":"a","uid":1,"home":"h","env":{{"X":"{}"}}}}"#,
+        "x".repeat(1 << 20)
     );
+    assert!(Profile::parse(&big).is_ok());
+}
+
+/// The three name rules (QDEF1): a user's name is 32 bytes, a program's or shell's a file name, a volume's the mount table's.
+#[test]
+fn names_follow_their_own_rules() {
+    let p = |name: &str, prog: &str| {
+        Profile::parse(&format!(
+            r#"{{"name":"{name}","uid":1,"home":"h","programs":{{"{prog}":{{}}}}}}"#
+        ))
+    };
+    assert!(p("a", &"p".repeat(40)).is_ok(), "a 40-byte program name");
+    assert!(p("a", &"P".repeat(255)).is_ok(), "any file name, 255 bytes");
+    assert!(p("a", &"p".repeat(256)).is_err());
+    assert!(p("a", "a/b").is_err());
+    assert!(p(&"u".repeat(32), "ls").is_ok());
+    let e = p(&"u".repeat(33), "ls").unwrap_err();
+    assert!(e.to_string().contains("`name`"), "{e}");
+    assert!(valid_user_name("alice_1") && !valid_user_name("1alice") && !valid_user_name(""));
 }
 
 #[test]
@@ -239,9 +260,9 @@ fn spawn_defaults_to_granted_and_can_be_turned_off() {
     assert!(p(r#","spawn":0"#).is_err(), "nor is a number");
 }
 
-/// OD247: a program's process allowance is 256 unless the profile lowers it; it is never raised, and 0 is refused.
+/// OD247, OD406: a program has no process limit of its own unless the profile gives one (1 to 65535, the launcher's wire field); 0 is refused.
 #[test]
-fn a_programs_processes_default_to_the_ceiling_and_can_only_be_lowered() {
+fn a_programs_processes_have_no_default_and_can_be_set() {
     let p = |progs: &str| {
         Profile::parse(&format!(
             r#"{{"name":"a","uid":1,"home":"homes/a","programs":{progs}}}"#
@@ -249,59 +270,108 @@ fn a_programs_processes_default_to_the_ceiling_and_can_only_be_lowered() {
     };
     let g =
         p(r#"{"ls":{"root":true},"sandboxed":{"processes":1},"some":{"processes":16}}"#).unwrap();
-    assert_eq!(
-        g.grant("ls").unwrap().processes,
-        None,
-        "no count: the default"
-    );
+    assert_eq!(g.grant("ls").unwrap().processes, None, "no count: none");
     assert_eq!(g.grant("sandboxed").unwrap().processes, Some(1));
     assert_eq!(g.grant("some").unwrap().processes, Some(16));
     assert_eq!(g.grant("absent"), None);
-    assert_eq!(
-        p(r#"{"top":{"processes":256}}"#)
-            .unwrap()
-            .grant("top")
-            .unwrap()
-            .processes,
-        Some(256),
-        "the ceiling itself is allowed"
-    );
-    for bad in ["0", "257", "100000", "-1", "1.5", "\"8\"", "true"] {
+    for (n, want) in [(300, 300), (256, 256), (65535, 65535)] {
+        assert_eq!(
+            p(&format!(r#"{{"top":{{"processes":{n}}}}}"#))
+                .unwrap()
+                .grant("top")
+                .unwrap()
+                .processes,
+            Some(want),
+            "{n} parses"
+        );
+    }
+    for bad in ["0", "65536", "100000", "-1", "1.5", "\"8\"", "true"] {
         let e = p(&format!(r#"{{"x":{{"processes":{bad}}}}}"#)).unwrap_err();
         assert!(e.to_string().contains("`processes`"), "{bad}: {e}");
     }
 }
 
-/// OD247, OD118: what a program a program starts may run is the lower of its own allowance and the asker's; the launcher clamps a request.
+/// OD247, OD118: what a program a program starts may run is the lower of its own allowance and the asker's; none given is none.
 #[test]
 fn a_childs_allowance_is_the_lower_of_its_own_and_the_askers() {
-    use proto::launch::{allowance, clamp_processes, MAX_PROCESSES};
-    assert_eq!(MAX_PROCESSES, 256);
-    assert_eq!(
-        allowance(None, None),
-        256,
-        "nothing says otherwise: the default"
-    );
-    assert_eq!(allowance(Some(8), None), 8, "its own entry lowers it");
+    use proto::launch::allowance;
+    assert_eq!(allowance(None, None), None, "nothing says otherwise: none");
+    assert_eq!(allowance(Some(8), None), Some(8), "its own entry sets it");
     assert_eq!(
         allowance(None, Some(8)),
-        8,
+        Some(8),
         "a child of a limited asker is as limited"
     );
-    assert_eq!(allowance(Some(4), Some(8)), 4);
+    assert_eq!(allowance(Some(4), Some(8)), Some(4));
     assert_eq!(
         allowance(Some(100), Some(8)),
-        8,
+        Some(8),
         "naming a freer entry gains nothing"
     );
-    assert_eq!(allowance(Some(1), Some(256)), 1);
+    assert_eq!(allowance(Some(1), Some(u16::MAX)), Some(1));
+}
+
+fn quota(m: Option<u64>, p: Option<u64>) -> Quota {
+    Quota {
+        memory_mib: m,
+        processes: p,
+    }
+}
+
+/// The `apps` job's limits, one row of QDEF1's table at a time (`u64::MAX` is none).
+#[test]
+fn apps_limits_follow_the_quota() {
+    const N: u64 = u64::MAX;
+    assert_eq!(apps_limits(None), [N, N, N, N, N, N, 0, N]);
     assert_eq!(
-        clamp_processes(0),
-        256,
-        "a request without a count is the default"
+        apps_limits(Some(&quota(None, None))),
+        [N, N, N, N, N, N, 0, N]
     );
-    assert_eq!(clamp_processes(7), 7);
-    assert_eq!(clamp_processes(256), 256);
-    assert_eq!(clamp_processes(257), 256, "the launcher holds the ceiling");
-    assert_eq!(clamp_processes(u16::MAX), 256);
+    assert_eq!(
+        apps_limits(Some(&quota(Some(32), None))),
+        [N, N, 8192, N, N, 4 << 20, 4 << 20, N]
+    );
+    assert_eq!(
+        apps_limits(Some(&quota(None, Some(16)))),
+        [16, N, N, N, N, N, 16 << 20, N]
+    );
+    assert_eq!(
+        apps_limits(Some(&quota(Some(32), Some(16)))),
+        [16, N, 8192, N, N, 4 << 20, 16 << 20, N]
+    );
+    assert_eq!(
+        apps_limits(Some(&quota(Some(1024), Some(16)))),
+        [16, N, 262144, N, N, 128 << 20, 128 << 20, N],
+        "the kernel bytes are the larger of the two"
+    );
+    // a huge quota is a finite limit, never none
+    let l = apps_limits(Some(&quota(Some(u64::MAX >> 20), Some(i64::MAX as u64))));
+    assert!(l
+        .iter()
+        .enumerate()
+        .all(|(i, &w)| matches!(i, 1 | 3 | 4 | 7) == (w == N)));
+}
+
+/// What each program may make a file server hold, from the quota (QDEF2 reads it).
+#[test]
+fn program_account_follows_the_memory_quota() {
+    const N: u32 = u32::MAX;
+    let none = svc::Limits {
+        conns: N,
+        held_bytes: N,
+        inflight: N,
+        stream_bytes: N,
+        file_bytes: N,
+    };
+    assert_eq!(program_account(None), none);
+    assert_eq!(program_account(Some(&quota(None, Some(8)))), none);
+    let want = svc::Limits {
+        held_bytes: 4 << 20,
+        file_bytes: 32 << 20,
+        ..none
+    };
+    assert_eq!(program_account(Some(&quota(Some(32), None))), want);
+    assert_eq!(program_account(Some(&quota(Some(32), Some(8)))), want);
+    let huge = program_account(Some(&quota(Some(1 << 20), None)));
+    assert_eq!((huge.held_bytes, huge.file_bytes), (N - 1, N - 1));
 }

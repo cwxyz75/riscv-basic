@@ -785,6 +785,8 @@ int trim_test(void);
 #define RUN_TRIM(argc, argv) ((argc) > 1 && strcmp((argv)[1], "trim") == 0)
 int fork_test(const char *which);
 #define RUN_FORK(argc, argv) ((argc) > 2 && strcmp((argv)[1], "fork") == 0)
+int spawnmany_test(int argc, char **argv);
+#define RUN_SPAWNMANY(argc, argv) ((argc) > 1 && strcmp((argv)[1], "spawnmany") == 0)
 int pshared_test(void);
 #define RUN_PSHARED(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pshared") == 0)
 int malloc_test(void);
@@ -832,6 +834,8 @@ static int trim_test(void) { return 0; }
 #define RUN_TRIM(argc, argv) 0
 static int fork_test(const char *which) { (void)which; return 0; }
 #define RUN_FORK(argc, argv) 0
+static int spawnmany_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_SPAWNMANY(argc, argv) 0
 static int pshared_test(void) { return 0; }
 #define RUN_PSHARED(argc, argv) 0
 static int malloc_test(void) { return 0; }
@@ -916,6 +920,7 @@ int main(int argc, char **argv) {
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);
     if (RUN_TRIM(argc, argv)) return trim_test();
     if (RUN_FORK(argc, argv)) return fork_test(argv[2]);
+    if (RUN_SPAWNMANY(argc, argv)) return spawnmany_test(argc, argv);
     if (RUN_PSHARED(argc, argv)) return pshared_test();
     if (RUN_MALLOC(argc, argv)) return malloc_test();
     if (RUN_FDTHREADS(argc, argv)) return fdthreads_test(argc, argv);

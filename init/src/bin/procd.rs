@@ -264,15 +264,17 @@ impl Procd {
                 }
             }
             Node::Sys(SysFile::Meminfo) => {
+                // (QDEF1, KLIM9: the limit in force along the session job's chain, the machine's commit limit when none has one, and the room under it)
                 let (total, free, committed) = match self.job {
                     Some(j) => {
-                        let r = sys::job_usage(j, sys::Reading::Pages);
-                        if r.status == 0 && r.a2 as u64 != u64::MAX {
-                            let (used, limit) = (r.a1 as u64, r.a2 as u64);
+                        let used = sys::job_usage(j, sys::Reading::Pages);
+                        let force = sys::job_usage(j, sys::Reading::PagesInForce);
+                        if used.status == 0 && force.status == 0 {
+                            let (limit, room) = (force.a1 as u64, force.a2 as u64);
                             (
-                                limit * PAGE_KB,
-                                limit.saturating_sub(used) * PAGE_KB,
-                                used * PAGE_KB,
+                                limit.saturating_mul(PAGE_KB),
+                                room.saturating_mul(PAGE_KB),
+                                (used.a1 as u64).saturating_mul(PAGE_KB),
                             )
                         } else {
                             (0, 0, 0)

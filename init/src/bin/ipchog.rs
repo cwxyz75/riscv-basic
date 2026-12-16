@@ -1,5 +1,5 @@
 //! `ipchog`: fills sockets with data and then makes events until its job's quotas say no (S4.5c),
-//! and reports how far it got. Its job allows 192 KiB of queued data and 256 objects.
+//! and reports how far it got. It has no limit of its own (OD406): in a session the profile's quota says no.
 #![no_std]
 #![no_main]
 

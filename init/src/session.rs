@@ -251,16 +251,16 @@ pub fn start_stack(
         }
         Ok((c.a1 as u64, c.a2 as u64))
     };
-    // The session's job, and under it the job the launcher makes every program's job in (S4.5).
-    // Limits are generous for the services and bounded for programs: all together at most 64 MiB
-    // of memory, 32 processes, 64 threads, 4000 objects and 1.5 MiB of queued IPC data; programs
-    // all together at most 16 processes, 32 MiB, 1000 objects and 768 KiB queued.
+    // The session's job, and under it the job the launcher makes every program's job in (S4.5). The session job sets no limit of its own (OD406,
+    // OD409: limits are memory quotas, not counts, and a default is none): the services, the programs and the file server are bounded by the
+    // machine and by `memd`, which refuses a commit the machine cannot hold and never kills a job its manifest did not mark. What bounds a
+    // *user* is the profile's quota, on the `apps` job below.
     let root = sys::handle_duplicate(powers.root_job, Rights::SAME.0);
     if root.status != 0 {
         return Err(38);
     }
     let root = root.a1 as u64;
-    let session = sys::job_create(root, &[32, 64, 49152, 40, 4000, 1536 * 1024, 0, u64::MAX]);
+    let session = sys::job_create(root, &sys::NO_LIMITS);
     sys::handle_close(root);
     if session.status != 0 {
         return Err(38);
@@ -269,38 +269,29 @@ pub fn start_stack(
     // Policy (SCHED-SMP-SPEC 4.9): a session's programs stay in the normal band (at most 31) and have no real-time budget.
     // (`apps` below starts with these values, and the launcher lowers each program's job to 20.)
     let _ = sys::job_set_sched(session, 31, 0, 1024);
-    // (a profile's quota can only lower what programs may have)
-    let (app_procs, app_pages) = match &who.profile.quota {
-        Some(q) => (q.processes.min(16), (q.memory_mib * 256).min(40960)),
-        None => (16, 40960),
-    };
-    // (kernel bytes of their own, 1 MiB a process: each holds a kernel stack, page tables and records, about 70 KiB at its start (T254), which
-    // the derived eighth of a small profile's pages would not cover)
-    let apps = sys::job_create(
-        session,
-        &[
-            app_procs,
-            32,
-            app_pages,
-            20,
-            1000,
-            768 * 1024,
-            app_procs << 20,
-            u64::MAX,
-        ],
-    );
+    // The job every program of the session runs in carries the profile's quota and nothing else (`profile::apps_limits`: processes, pages, queued
+    // IPC bytes and kernel bytes from `memory_mib` and `processes`; no limit on threads, jobs or objects). A session with no quota is unbounded.
+    let apps = sys::job_create(session, &profile::apps_limits(who.profile.quota.as_ref()));
     if apps.status != 0 {
         sys::handle_close(session);
         return Err(38);
     }
     let apps = apps.a1 as u64;
-    // The file server's own job under the session's, with limits (T294): the file data it keeps for the session's clients (8 MiB at most, with its
-    // names and its own heap), is charged to it and bounded, not to the session job at large.
-    // (16 MiB of kernel bytes: a small file is a VMO, whose record, object and page-index leaf are about 2.8 KiB, T254; the derived 4 MiB would
-    // stop it at about 1400 files, well before its pages)
+    // The file server's own job under the session's (T294), with no limit but a prohibition: processes 1 and jobs 0 say "it makes no process and no
+    // job" (a deny mask cannot say "no process but the one its parent made": it would bind `sessiond`'s own `process_create_in`). The file data it
+    // keeps for the session's clients is bounded by memfs's own limits (IOL7), not by this job.
     let memfsd_job = sys::job_create(
         session,
-        &[1, 8, 8192, 0, u64::MAX, u64::MAX, 16 << 20, u64::MAX],
+        &[
+            1,
+            u64::MAX,
+            u64::MAX,
+            0,
+            u64::MAX,
+            u64::MAX,
+            sys::KERNEL_BYTES_DERIVED,
+            u64::MAX,
+        ],
     );
     if memfsd_job.status != 0 {
         sys::handle_close(apps);

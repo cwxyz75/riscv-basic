@@ -19,7 +19,7 @@ const ANSWER_TIMEOUT: u64 = 30_000;
 /// Returns the process handle (rights: WAIT, INSPECT, KILL, SUSPEND, DUPLICATE, TRANSFER), or the
 /// launcher's status (negative; a kernel status or a `proto::file::status` value). The request is one `channel_call`; the channel must
 /// have no other request of this process under way. `processes` is how many processes the program's job may
-/// hold (OD247; 0 is the default, `launch::MAX_PROCESSES`, and the launcher clamps a larger count to it).
+/// hold (OD247; 0 is none of its own: the parent's limits apply).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_via(
     ch: u64,
