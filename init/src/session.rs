@@ -344,7 +344,7 @@ pub fn start_stack(
             env: [alloc::vec![b"QUIET=1".to_vec()], extra].concat(),
             ..Startup::default()
         };
-        let Ok(bytes) = st.encode() else {
+        let Ok(bytes) = st.encode_inline() else {
             return Err(32);
         };
         // (the services of a user's session are quiet and its shell is the user's: none holds a debug resource, HD4)
@@ -926,7 +926,7 @@ pub fn start_authd(
         roles: alloc::vec![(Role::ServiceAuth, 0), (Role::BootImage, 1)],
         ..proto::startup::Startup::default()
     };
-    let bytes = startup.encode().ok()?;
+    let bytes = startup.encode_inline().ok()?;
     rt::spawn::spawn(bin, &bytes, &[theirs, image.a1 as u64]).ok()?;
     Some(Authd {
         ch: mine,

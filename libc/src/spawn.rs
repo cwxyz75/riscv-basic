@@ -424,6 +424,7 @@ fn status_errno(st: i32) -> c_int {
         s if s == ps::NOT_FOUND => 2,
         s if s == ps::QUOTA => 11,
         s if s == ps::BAD_REQUEST => 22,
+        s if s == ps::ARG_TOO_BIG => 7,  // E2BIG
         s if s == ps::ABI_MISMATCH => 8, // ENOEXEC: built for another ABI than this kernel's, or no ABI note (AC1b)
         -5 | -15 => 12,                  // ENOMEM: NO_MEMORY and QUOTA from the kernel (OD188)
         -16 => 11,                       // EAGAIN: RETRY from the kernel, nothing changed (AC6)
@@ -472,6 +473,23 @@ fn shell_call(
     Ok((buf[..r.a1.min(16)].to_vec(), (r.a2 == 1).then_some(got[0])))
 }
 
+/// A VMO that holds `strings` (read and transfer only), charged to this program's own job: the strings of a request too long to send inline. An `errno`
+/// (`ENOMEM`: the job's quota refused it).
+fn strings_vmo(strings: &[u8]) -> Result<u64, c_int> {
+    let v = sys::vmo_create_bytes(strings.len() as u64, 0, 0);
+    if v.status != 0 {
+        return Err(12);
+    }
+    let vmo = v.a1 as u64;
+    let w = sys::vmo_write_all(vmo, 0, strings);
+    let d = (w == 0).then(|| sys::handle_duplicate(vmo, Rights::READ.0 | Rights::TRANSFER.0));
+    sys::handle_close(vmo);
+    match d {
+        Some(d) if d.status == 0 => Ok(d.a1 as u64),
+        _ => Err(12),
+    }
+}
+
 /// Ask the shell to start `argv` with `env` and the three standard streams from `fds`; the process handle, or an `errno`.
 /// Is `v` the environment string that carries the descriptor limits (the library's own, not the program's)?
 pub fn is_limits(v: &[u8]) -> bool {
@@ -490,6 +508,23 @@ fn start(
         return Err(38);
     }
     let a: Vec<&[u8]> = argv.iter().map(|v| v.as_slice()).collect();
+    // Linux's rule (LLIM3, OD408), before any handle is duplicated: E2BIG for a string of MAX_ARG_STRLEN (131,072, with its NUL) bytes or more, and for
+    // arguments over ARG_MAX (2 MiB): the program's path, every argument and environment string with its NUL, and 8 bytes of pointer for each of those
+    // but the path. The library's own entry (the descriptor limits) counts; the shell adds its few after this check and holds the sum to the same limit.
+    let limits = crate::fd::limits_env();
+    let counted = argv
+        .iter()
+        .chain(env.iter().filter(|v| !is_limits(v)))
+        .chain(limits.iter())
+        .map(|v| v.as_slice());
+    if prog.len() >= proto::startup::ARG_STRLEN_MAX
+        || counted
+            .clone()
+            .any(|s| s.len() >= proto::startup::ARG_STRLEN_MAX)
+        || proto::startup::arg_size(prog.len(), counted) > proto::startup::ARG_MAX
+    {
+        return Err(7);
+    }
     let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     // the standard streams: the environment says which are the terminal and which are files (the shell passes it on), whatever the
@@ -505,7 +540,7 @@ fn start(
         .cloned()
         .collect();
     env2.extend(crate::fd::limits_env());
-    let mut hs = [0u64; 3];
+    let mut hs: Vec<u64> = alloc::vec![0u64; 3];
     for (i, fd) in fds.iter().enumerate() {
         let got = match crate::fd::stdio_for_child(*fd) {
             Some((h, marker)) => {
@@ -542,6 +577,23 @@ fn start(
             }
             return Err(7);
         }
+    };
+    // Strings over the inline limit go in a VMO charged to this program's own job, the request's fourth handle: the shell reads it and closes its
+    // handle, and the memory is freed with the last one.
+    let req = match req {
+        proto::spawn::Encoded::Inline(b) => b,
+        proto::spawn::Encoded::Split { head, strings } => match strings_vmo(&strings) {
+            Ok(v) => {
+                hs.push(v);
+                head
+            }
+            Err(e) => {
+                for &h in &hs {
+                    sys::handle_close(h);
+                }
+                return Err(e);
+            }
+        },
     };
     match shell_call(ch, &req, &hs, 120_000) {
         Ok((reply, h)) => match proto::spawn::decode_reply(&reply) {

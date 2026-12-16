@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use proto::file::status;
 use proto::launch::{self, LaunchError};
-use proto::startup::{Role, Startup};
+use proto::startup::{Head, Role, Startup};
 use rt::abi;
 use rt::fs::Fs;
 use rt::service::{self, Core, Service};
@@ -34,9 +34,10 @@ const PROGRAM_REGIONS: u64 = 1024;
 const PROGRAM_MAX_PRIO: u8 = 20;
 const PROGRAM_IPC_BYTES: u64 = 192 * 1024;
 
-/// Request limits (S4-SPEC section 6): handles = image VMO + at most the startup message's 32;
-/// bytes = the 28-byte header plus at most a 16 KiB startup message.
-const MAX_REQ_BYTES: usize = launch::HEADER + proto::startup::MAX_BYTES;
+/// Request limits (S4-SPEC section 6, LLIM3): handles = image VMO + at most the startup message's (a channel message's 253 in all);
+/// bytes = the 28-byte header plus the inline startup message, one channel message in all. (The startup's strings, when long, are in a VMO the
+/// launcher forwards with the other handles and never reads.)
+const MAX_REQ_BYTES: usize = abi::limits::MAX_MSG_BYTES;
 const MAX_REQ_HANDLES: usize = launch::MAX_HANDLES;
 
 /// What each program's account on a file server may use: R-SPEC's default (16 connections, 64 KiB held, 16 requests in
@@ -50,7 +51,7 @@ const PROGRAM_ACCOUNT: svc::Limits = svc::DEFAULT_LIMITS;
 /// connection's own account, or a file-bytes limit it cannot hold), which ends the spawn as it ends the shell's start
 /// (`shell_core::mint_outcome`): the program is never run outside the account that was meant for it (a hung server makes spawns fail after its
 /// reply timeout); the caller closes every handle in `fwd`.
-fn account_namespace(startup: &Startup, fwd: &mut [u64]) -> Result<(), i32> {
+fn account_namespace(startup: &Head, fwd: &mut [u64]) -> Result<(), i32> {
     for &(_, idx) in &startup.namespace {
         let slot = &mut fwd[idx as usize];
         let mut dir = Fs::new(*slot);
@@ -133,7 +134,7 @@ impl Launcher {
         // Element 0 is the image VMO; the rest are forwarded and must all be named by the
         // startup message (an unnamed handle would be authority handed over by mistake).
         let startup = match (!hs.is_empty())
-            .then(|| Startup::decode(req.startup, hs.len() - 1))
+            .then(|| Startup::decode_head(req.startup, hs.len() - 1))
             .and_then(Result::ok)
         {
             Some(s) => s,

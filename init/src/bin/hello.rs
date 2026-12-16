@@ -47,6 +47,54 @@ pub fn app_main() -> i32 {
     let (Some(stdin), Some(stdout)) = (env.handle(Role::Stdin), env.handle(Role::Stdout)) else {
         return 3;
     };
+    // (LLIM3) `hello args child <case> ...`: what `libc/tests/c/args.c`'s `child_main` does, for the suite, which starts this program for the C test's
+    // children: it says what it was given (the count, the bytes and an FNV-1a of every string) in the same line
+    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"args")
+        && env.startup.args.get(2).map(|a| a.as_slice()) == Some(b"child")
+    {
+        // (the strings' VMO was read and its handle closed by `rt::startup::read`: a VMO among the handles is one left open)
+        if env.handles.iter().any(|&h| {
+            h != 0 && rt::sys::handle_basic(h).is_ok_and(|b| b.kind == rt::abi::info::kind::VMO)
+        }) {
+            return 90;
+        }
+        let ours = |e: &[u8]| {
+            [
+                &b"STDIN="[..],
+                b"STDOUT=",
+                b"STDERR=",
+                b"__OS_RLIMIT_NOFILE=",
+            ]
+            .iter()
+            .any(|p| e.starts_with(p))
+        };
+        let (mut h, mut bytes, mut envc) = (2_166_136_261u32, 0usize, 0usize);
+        let mut feed = |s: &[u8]| {
+            for &b in s {
+                h = (h ^ u32::from(b)).wrapping_mul(16_777_619);
+            }
+            bytes += s.len();
+            h = h.wrapping_mul(16_777_619);
+        };
+        for a in env.startup.args.iter().skip(1) {
+            feed(a);
+        }
+        for e in env.startup.env.iter().filter(|e| !ours(e)) {
+            envc += 1;
+            feed(e);
+        }
+        let case = env.startup.args.get(3).map_or(&b"?"[..], |a| a.as_slice());
+        let line = alloc::format!(
+            "{}: argc {}, envc {envc}, bytes {bytes}, fnv {h:08x}\n",
+            String::from_utf8_lossy(case),
+            env.startup.args.len()
+        );
+        return if io::write_all(stdout, line.as_bytes()).is_ok() {
+            0
+        } else {
+            91
+        };
+    }
     // (LSC5) `hello children <mode> <code>`: what `libc/tests/c/children.c`'s `child_main` does, for the suite, which starts this program
     // (a seventh of `ctest`'s size) for the 200 children: two hundred copies of `ctest` do not fit the test machine
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"children") {

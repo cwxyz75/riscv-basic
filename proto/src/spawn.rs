@@ -5,12 +5,14 @@
 //! output and error (the requester passes duplicates; what it does not hold it cannot give). The reply carries the status and,
 //! on success, a process handle (WAIT, INSPECT, KILL, TRANSFER) the requester waits on and reads the exit code from.
 //!
-//! Request: `txid:u32, op:u16 (1), reserved:u16 (0), nargs:u16, nenv:u16`, then the program's name, `nargs` argument strings
-//! (`argv`, whose first is what the program sees as its own name: an applet name for `busybox`, say) and `nenv` environment
-//! strings, each `len:u16` and that many bytes. Reply: `txid:u32, status:i32` (the launcher's reply shape).
+//! Request (version 2, LLIM3, OD408): `txid:u32, op:u16 (1), reserved:u16 (0), nargs:u32, nenv:u32, strings_len:u32, flags:u32`, then the
+//! program's name (`len:u32` and bytes), then `nargs` argument strings (`argv`, whose first is what the program sees as its own name: an
+//! applet name for `busybox`, say) and `nenv` environment strings, each `len:u32` and that many bytes: inline (`strings_len` bytes) or, with
+//! `flags` bit 0, in a VMO the request carries as its fourth handle. The arguments are held to Linux's `ARG_MAX` (2 MiB, counted as `execve`
+//! counts) and `MAX_ARG_STRLEN`. Reply: `txid:u32, status:i32` (the launcher's reply shape).
 
 use crate::retry::Retry;
-use crate::{rd_u16, rd_u32};
+use crate::{rd_u16, rd_u32, startup};
 use alloc::vec::Vec;
 
 pub const OP_SPAWN: u16 = 1;
@@ -44,14 +46,16 @@ pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
     crate::retry::key_for(msg, retry_class)
 }
 
-pub const HEADER: usize = 12;
+/// Bytes of a request before the program name: `txid:u32, op:u16, reserved:u16, nargs:u32, nenv:u32, strings_len:u32, flags:u32`.
+pub const HEADER: usize = 24;
 /// The handles a request carries: stdin, stdout, stderr.
 pub const HANDLES: usize = 3;
-pub const MAX_ARGS: usize = 256;
-pub const MAX_ENV: usize = 256;
-pub const MAX_STRING: usize = 4096;
-/// The whole request, so a hostile one cannot make the shell allocate without bound.
-pub const MAX_BYTES: usize = 32 * 1024;
+/// `flags` bit 0: the strings are in a VMO, the request's fourth handle (read with `vmo_read`, `strings_len` bytes), not inline.
+pub const FLAG_STRINGS_VMO: u32 = 1;
+/// The most bytes of a request that carries its strings inline: one channel message.
+pub const MAX_BYTES: usize = abi::limits::MAX_MSG_BYTES;
+/// The handles of a request whose strings are in a VMO.
+pub const HANDLES_WITH_VMO: usize = HANDLES + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request<'a> {
@@ -62,14 +66,63 @@ pub struct Request<'a> {
     pub env: Vec<&'a [u8]>,
 }
 
+/// A request whose strings may not have been read yet: [`decode_head`]'s answer. The strings are `inline` (all of them) or, when `in_vmo`, the
+/// first `strings_len` bytes of the request's fourth handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head<'a> {
+    pub txid: u32,
+    pub prog: &'a [u8],
+    pub nargs: usize,
+    pub nenv: usize,
+    pub strings_len: usize,
+    pub in_vmo: bool,
+    pub inline: &'a [u8],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnError {
     TooShort,
     BadOp,
     TooMany,
+    /// The arguments are over [`startup::ARG_MAX`] (by Linux's count), a string over [`startup::ARG_STRLEN_MAX`], or the request over what one
+    /// message or [`startup::BLOCK_MAX`] bounds: the shell answers `file::status::ARG_TOO_BIG` (E2BIG).
     TooBig,
     /// Trailing bytes, or no program name.
     BadLength,
+    /// [`decode`] of a request whose strings are in a VMO: use [`decode_head`].
+    BlockMissing,
+}
+
+/// An encoded request: inline, or a head and the strings for the VMO (the request's fourth handle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Encoded {
+    Inline(Vec<u8>),
+    Split { head: Vec<u8>, strings: Vec<u8> },
+}
+
+impl Encoded {
+    /// The request bytes (the head of a split one).
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Encoded::Inline(b) => b,
+            Encoded::Split { head, .. } => head,
+        }
+    }
+}
+
+/// The arguments' size by Linux's rule (see [`startup::arg_size`]), `None` when it is over [`startup::ARG_MAX`] or a string is
+/// [`startup::ARG_STRLEN_MAX`] bytes or more.
+fn check_args<'a>(
+    prog: &[u8],
+    strings: impl Iterator<Item = &'a [u8]> + Clone,
+) -> Result<(), SpawnError> {
+    if prog.len() >= startup::ARG_STRLEN_MAX
+        || strings.clone().any(|s| s.len() >= startup::ARG_STRLEN_MAX)
+        || startup::arg_size(prog.len(), strings) > startup::ARG_MAX
+    {
+        return Err(SpawnError::TooBig);
+    }
+    Ok(())
 }
 
 pub fn encode(
@@ -77,34 +130,63 @@ pub fn encode(
     prog: &[u8],
     args: &[&[u8]],
     env: &[&[u8]],
-) -> Result<Vec<u8>, SpawnError> {
+) -> Result<Encoded, SpawnError> {
     if prog.is_empty() {
         return Err(SpawnError::BadLength);
     }
-    if args.len() > MAX_ARGS || env.len() > MAX_ENV {
-        return Err(SpawnError::TooMany);
-    }
-    let mut out = Vec::new();
+    check_args(prog, args.iter().chain(env).copied())?;
+    let strings_len: usize = args.iter().chain(env).map(|s| 4 + s.len()).sum();
+    let in_vmo = strings_len > startup::INLINE_STRINGS;
+    let mut out =
+        Vec::with_capacity(HEADER + 4 + prog.len() + if in_vmo { 0 } else { strings_len });
     out.extend_from_slice(&txid.to_le_bytes());
     out.extend_from_slice(&OP_SPAWN.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(args.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(env.len() as u16).to_le_bytes());
-    for s in core::iter::once(&prog).chain(args).chain(env) {
-        if s.len() > MAX_STRING {
+    out.extend_from_slice(&(args.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(env.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(strings_len as u32).to_le_bytes());
+    out.extend_from_slice(&(if in_vmo { FLAG_STRINGS_VMO } else { 0 }).to_le_bytes());
+    out.extend_from_slice(&(prog.len() as u32).to_le_bytes());
+    out.extend_from_slice(prog);
+    let mut strings = Vec::new();
+    let dst = if in_vmo {
+        strings.reserve(strings_len);
+        &mut strings
+    } else {
+        &mut out
+    };
+    for s in args.iter().chain(env) {
+        dst.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        dst.extend_from_slice(s);
+    }
+    if in_vmo {
+        if strings_len > startup::BLOCK_MAX {
             return Err(SpawnError::TooBig);
         }
-        out.extend_from_slice(&(s.len() as u16).to_le_bytes());
-        out.extend_from_slice(s);
+        return Ok(Encoded::Split { head: out, strings });
     }
     if out.len() > MAX_BYTES {
         return Err(SpawnError::TooBig);
     }
-    Ok(out)
+    Ok(Encoded::Inline(out))
 }
 
-pub fn decode(b: &[u8]) -> Result<Request<'_>, SpawnError> {
-    if b.len() < HEADER {
+/// [`encode`] for a request that must be inline (a fixed small one): `TooBig` if its strings would need a VMO.
+pub fn encode_inline(
+    txid: u32,
+    prog: &[u8],
+    args: &[&[u8]],
+    env: &[&[u8]],
+) -> Result<Vec<u8>, SpawnError> {
+    match encode(txid, prog, args, env)? {
+        Encoded::Inline(b) => Ok(b),
+        Encoded::Split { .. } => Err(SpawnError::TooBig),
+    }
+}
+
+/// Decode and check everything but the strings' own content: the counts, where the strings are and the program's name.
+pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
+    if b.len() < HEADER + 4 {
         return Err(SpawnError::TooShort);
     }
     if b.len() > MAX_BYTES {
@@ -113,42 +195,107 @@ pub fn decode(b: &[u8]) -> Result<Request<'_>, SpawnError> {
     if rd_u16(b, 4) != Some(OP_SPAWN) || rd_u16(b, 6) != Some(0) {
         return Err(SpawnError::BadOp);
     }
-    let nargs = rd_u16(b, 8).ok_or(SpawnError::TooShort)? as usize;
-    let nenv = rd_u16(b, 10).ok_or(SpawnError::TooShort)? as usize;
-    if nargs > MAX_ARGS || nenv > MAX_ENV {
-        return Err(SpawnError::TooMany);
+    let nargs = rd_u32(b, 8).ok_or(SpawnError::TooShort)? as usize;
+    let nenv = rd_u32(b, 12).ok_or(SpawnError::TooShort)? as usize;
+    let strings_len = rd_u32(b, 16).ok_or(SpawnError::TooShort)? as usize;
+    let flags = rd_u32(b, 20).ok_or(SpawnError::TooShort)?;
+    if flags & !FLAG_STRINGS_VMO != 0 {
+        return Err(SpawnError::BadOp);
     }
-    let mut at = HEADER;
-    let take = |at: &mut usize| -> Result<&[u8], SpawnError> {
-        let n = rd_u16(b, *at).ok_or(SpawnError::TooShort)? as usize;
-        if n > MAX_STRING {
-            return Err(SpawnError::TooBig);
-        }
-        let s = b.get(*at + 2..*at + 2 + n).ok_or(SpawnError::TooShort)?;
-        *at += 2 + n;
-        Ok(s)
-    };
-    let prog = take(&mut at)?;
+    let in_vmo = flags & FLAG_STRINGS_VMO != 0;
+    if strings_len > startup::BLOCK_MAX {
+        return Err(SpawnError::TooBig);
+    }
+    // each string is at least its length word: the counts cannot ask for more than the strings hold
+    if nargs
+        .checked_add(nenv)
+        .and_then(|n| n.checked_mul(4))
+        .is_none_or(|n| n > strings_len)
+    {
+        return Err(SpawnError::BadLength);
+    }
+    let n = rd_u32(b, HEADER).ok_or(SpawnError::TooShort)? as usize;
+    if n >= startup::ARG_STRLEN_MAX {
+        return Err(SpawnError::TooBig);
+    }
+    let end = (HEADER + 4).checked_add(n).ok_or(SpawnError::TooShort)?;
+    let prog = b.get(HEADER + 4..end).ok_or(SpawnError::TooShort)?;
     if prog.is_empty() {
         return Err(SpawnError::BadLength);
     }
-    let mut args = Vec::with_capacity(nargs);
-    for _ in 0..nargs {
-        args.push(take(&mut at)?);
-    }
-    let mut env = Vec::with_capacity(nenv);
-    for _ in 0..nenv {
-        env.push(take(&mut at)?);
-    }
-    if at != b.len() {
+    let inline = &b[end..];
+    if in_vmo {
+        if !inline.is_empty() {
+            return Err(SpawnError::BadLength);
+        }
+    } else if inline.len() != strings_len {
         return Err(SpawnError::BadLength);
     }
-    Ok(Request {
+    Ok(Head {
         txid: rd_u32(b, 0).ok_or(SpawnError::TooShort)?,
         prog,
-        args,
-        env,
+        nargs,
+        nenv,
+        strings_len,
+        in_vmo,
+        inline,
     })
+}
+
+impl<'a> Head<'a> {
+    /// The request, given the strings (`block`: exactly `strings_len` bytes: [`Head::inline`] or what was read from the VMO). Checks every string
+    /// against [`startup::ARG_STRLEN_MAX`] and the whole against [`startup::ARG_MAX`] (Linux's count, with the program's name).
+    pub fn with_strings(&self, block: &'a [u8]) -> Result<Request<'a>, SpawnError> {
+        if block.len() != self.strings_len {
+            return Err(SpawnError::BadLength);
+        }
+        let mut at = 0;
+        let take = |at: &mut usize| -> Result<&'a [u8], SpawnError> {
+            let n = rd_u32(block, *at).ok_or(SpawnError::TooShort)? as usize;
+            if n >= startup::ARG_STRLEN_MAX {
+                return Err(SpawnError::TooBig);
+            }
+            let s = block
+                .get(*at + 4..*at + 4 + n)
+                .ok_or(SpawnError::TooShort)?;
+            *at += 4 + n;
+            Ok(s)
+        };
+        let mut args = Vec::with_capacity(self.nargs);
+        let mut cost = startup::arg_size(self.prog.len(), core::iter::empty());
+        for _ in 0..self.nargs {
+            let s = take(&mut at)?;
+            cost = cost.saturating_add(startup::arg_cost(s.len()));
+            args.push(s);
+        }
+        let mut env = Vec::with_capacity(self.nenv);
+        for _ in 0..self.nenv {
+            let s = take(&mut at)?;
+            cost = cost.saturating_add(startup::arg_cost(s.len()));
+            env.push(s);
+        }
+        if at != block.len() {
+            return Err(SpawnError::BadLength);
+        }
+        if cost > startup::ARG_MAX {
+            return Err(SpawnError::TooBig);
+        }
+        Ok(Request {
+            txid: self.txid,
+            prog: self.prog,
+            args,
+            env,
+        })
+    }
+}
+
+/// Decode a request that carries its strings inline (one with `FLAG_STRINGS_VMO` is `BlockMissing`).
+pub fn decode(b: &[u8]) -> Result<Request<'_>, SpawnError> {
+    let h = decode_head(b)?;
+    if h.in_vmo {
+        return Err(SpawnError::BlockMissing);
+    }
+    h.with_strings(h.inline)
 }
 
 /// The reply to a spawn: `txid:u32, status:i32, pid:u32` (the new program's pid, 0 on failure), and on success its process
@@ -182,8 +329,18 @@ pub fn encode_signal(txid: u32, pid: u32, sig: u32) -> Vec<u8> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message<'a> {
     Spawn(Request<'a>),
-    Signal { txid: u32, pid: u32, sig: u32 },
-    Term { txid: u32, what: u16, value: u32 },
+    /// A spawn request whose strings are in the VMO it carries as its fourth handle (read them, then [`Head::with_strings`]).
+    SpawnSplit(Head<'a>),
+    Signal {
+        txid: u32,
+        pid: u32,
+        sig: u32,
+    },
+    Term {
+        txid: u32,
+        what: u16,
+        value: u32,
+    },
 }
 
 pub fn encode_term(txid: u32, what: u16, value: u32) -> Vec<u8> {
@@ -217,16 +374,27 @@ pub fn decode_message(b: &[u8]) -> Result<Message<'_>, SpawnError> {
             sig: rd_u32(b, 12).ok_or(SpawnError::TooShort)?,
         });
     }
-    decode(b).map(Message::Spawn)
+    let h = decode_head(b)?;
+    if h.in_vmo {
+        return Ok(Message::SpawnSplit(h));
+    }
+    h.with_strings(h.inline).map(Message::Spawn)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn inline(e: Encoded) -> Vec<u8> {
+        match e {
+            Encoded::Inline(b) => b,
+            Encoded::Split { .. } => panic!("split"),
+        }
+    }
+
     #[test]
     fn round_trip() {
-        let b = encode(7, b"busybox", &[b"echo", b"hi"], &[b"A=1"]).unwrap();
+        let b = inline(encode(7, b"busybox", &[b"echo", b"hi"], &[b"A=1"]).unwrap());
         let r = decode(&b).unwrap();
         assert_eq!(r.txid, 7);
         assert_eq!(r.prog, b"busybox");
@@ -235,9 +403,26 @@ mod tests {
     }
 
     #[test]
+    fn spawn_v2_golden_bytes() {
+        let b = inline(encode(7, b"ls", &[b"ls", b"-l"], &[b"A=1"]).unwrap());
+        let mut want = Vec::new();
+        want.extend_from_slice(&7u32.to_le_bytes());
+        want.extend_from_slice(&[1, 0, 0, 0]); // op 1, reserved 0
+        for v in [2u32, 1, 4 + 2 + 4 + 2 + 4 + 3, 0, 2] {
+            want.extend_from_slice(&v.to_le_bytes());
+        }
+        want.extend_from_slice(b"ls");
+        for s in [&b"ls"[..], b"-l", b"A=1"] {
+            want.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            want.extend_from_slice(s);
+        }
+        assert_eq!(b, want);
+    }
+
+    #[test]
     fn refuses_what_is_malformed() {
         assert_eq!(encode(1, b"", &[], &[]), Err(SpawnError::BadLength));
-        let good = encode(1, b"x", &[b"x"], &[]).unwrap();
+        let good = inline(encode(1, b"x", &[b"x"], &[]).unwrap());
         for cut in 0..good.len() {
             assert!(decode(&good[..cut]).is_err(), "cut {cut}");
         }
@@ -249,28 +434,124 @@ mod tests {
         assert_eq!(decode(&op), Err(SpawnError::BadOp));
         // a request with no argv is fine (the program's name is its own); one with an empty program name is not
         assert_eq!(
-            decode(&encode(1, b"x", &[], &[]).unwrap())
+            decode(&inline(encode(1, b"x", &[], &[]).unwrap()))
                 .unwrap()
                 .args
                 .len(),
             0
         );
         let mut noname = good.clone();
-        noname[12] = 0;
-        noname[13] = 0;
+        noname[HEADER..HEADER + 4].copy_from_slice(&[0; 4]);
         assert!(decode(&noname).is_err());
-        let big = alloc::vec![0u8; MAX_STRING + 1];
+        let big = alloc::vec![0u8; startup::ARG_STRLEN_MAX];
         assert_eq!(encode(1, b"x", &[&big], &[]), Err(SpawnError::TooBig));
+        let ok = alloc::vec![b'a'; startup::ARG_STRLEN_MAX - 1];
+        assert!(encode(1, b"x", &[&ok], &[]).is_ok());
+        // unknown flag bits
+        let mut flags = good.clone();
+        flags[20] = 2;
+        assert_eq!(decode(&flags), Err(SpawnError::BadOp));
+    }
+
+    #[test]
+    fn counts_cannot_exceed_what_the_strings_hold() {
+        let mut good = inline(encode(1, b"x", &[b"x"], &[]).unwrap());
+        good[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode(&good).is_err());
+        assert!(decode_head(&good).is_err());
+    }
+
+    #[test]
+    fn spawn_request_carries_100000_arguments_in_a_vmo() {
+        let args: Vec<Vec<u8>> = (0..100_000u32)
+            .map(|i| alloc::format!("a{i}").into_bytes())
+            .collect();
+        let env: Vec<Vec<u8>> = (0..1000u32)
+            .map(|i| alloc::format!("E{i}={}", "v".repeat(500)).into_bytes())
+            .collect();
+        let a: Vec<&[u8]> = args.iter().map(|v| &v[..]).collect();
+        let e: Vec<&[u8]> = env.iter().map(|v| &v[..]).collect();
+        let Encoded::Split { head, strings } = encode(5, b"prog", &a, &e).unwrap() else {
+            panic!("inline");
+        };
+        // the head alone does not decode (its strings are elsewhere); with them it does
+        assert_eq!(decode(&head), Err(SpawnError::BlockMissing));
+        let Ok(Message::SpawnSplit(h)) = decode_message(&head) else {
+            panic!("not split")
+        };
+        assert!(h.in_vmo && h.strings_len == strings.len());
+        let r = h.with_strings(&strings).unwrap();
+        assert_eq!(r.args, a);
+        assert_eq!(r.env, e);
+        // a short block is refused, a long one too
+        assert!(h.with_strings(&strings[1..]).is_err());
+        let mut longer = strings.clone();
+        longer.push(0);
+        assert!(h.with_strings(&longer).is_err());
+    }
+
+    /// Linux's count: the path and its NUL, then every string, its NUL and 8 bytes of pointer.
+    fn built(total: usize) -> (Vec<Vec<u8>>, usize) {
+        // arguments of 131,000 bytes (a whole number of them, then one that makes up the rest)
+        let mut left = total - (4 + 1); // "prog" and its NUL
+        let mut v = Vec::new();
+        while left > 0 {
+            let cost = left.min(131_000 + 9);
+            assert!(cost >= 9);
+            v.push(alloc::vec![b'a'; cost - 9]);
+            left -= cost;
+        }
+        (v, total)
+    }
+
+    #[test]
+    fn arg_max_boundary_is_exactly_two_mib() {
+        let (v, _) = built(startup::ARG_MAX);
+        let a: Vec<&[u8]> = v.iter().map(|x| &x[..]).collect();
+        assert_eq!(startup::arg_size(4, a.iter().copied()), startup::ARG_MAX);
+        let r = inline_or_split(encode(1, b"prog", &a, &[]).unwrap());
+        assert!(r.is_some());
+        let (v, _) = built(startup::ARG_MAX + 1);
+        let a: Vec<&[u8]> = v.iter().map(|x| &x[..]).collect();
+        assert_eq!(encode(1, b"prog", &a, &[]), Err(SpawnError::TooBig));
+        // a decoder refuses a hand-made request one byte over, too
+        let (v, _) = built(startup::ARG_MAX);
+        let mut a: Vec<Vec<u8>> = v;
+        a.last_mut().unwrap().push(b'a');
+        let strings_len: usize = a.iter().map(|s| 4 + s.len()).sum();
+        let mut head = Vec::new();
+        head.extend_from_slice(&1u32.to_le_bytes());
+        head.extend_from_slice(&[1, 0, 0, 0]);
+        for x in [a.len() as u32, 0, strings_len as u32, FLAG_STRINGS_VMO, 4] {
+            head.extend_from_slice(&x.to_le_bytes());
+        }
+        head.extend_from_slice(b"prog");
+        let mut block = Vec::new();
+        for s in &a {
+            block.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            block.extend_from_slice(s);
+        }
+        let h = decode_head(&head).unwrap();
+        assert_eq!(h.with_strings(&block), Err(SpawnError::TooBig));
+    }
+
+    fn inline_or_split(e: Encoded) -> Option<usize> {
+        Some(match e {
+            Encoded::Inline(b) => b.len(),
+            Encoded::Split { strings, .. } => strings.len(),
+        })
     }
 
     #[test]
     fn never_panics_on_mutations() {
-        let good = encode(9, b"find", &[b"find", b"-name", b"a"], &[b"K=V", b"X="]).unwrap();
+        let good =
+            inline(encode(9, b"find", &[b"find", b"-name", b"a"], &[b"K=V", b"X="]).unwrap());
         for i in 0..good.len() {
             for v in [0u8, 1, 0x7f, 0xff] {
                 let mut m = good.clone();
                 m[i] = v;
                 let _ = decode(&m);
+                let _ = decode_message(&m);
             }
         }
     }
@@ -309,7 +590,7 @@ mod tests {
         let mut dirty = t.clone();
         dirty[12] = 1;
         assert!(decode_message(&dirty).is_err());
-        let sp = encode(1, b"x", &[b"x"], &[]).unwrap();
+        let sp = inline(encode(1, b"x", &[b"x"], &[]).unwrap());
         assert!(matches!(decode_message(&sp), Ok(Message::Spawn(_))));
     }
 }

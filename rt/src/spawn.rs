@@ -130,24 +130,31 @@ fn with_debug(startup: &[u8], handles: &[u64]) -> (alloc::vec::Vec<u8>, alloc::v
     if dbg == 0 {
         return plain();
     }
-    let Ok(mut st) = Startup::decode(startup, handles.len()) else {
+    // (LLIM3: only the head is read and written: the strings, inline or in a VMO, are not needed to add a role)
+    let Ok(mut head) = Startup::decode_head(startup, handles.len()) else {
         return plain();
     };
-    if st.roles.iter().any(|(r, _)| *r == Role::Debug) {
+    if head.roles.iter().any(|(r, _)| *r == Role::Debug) {
         return plain();
     }
     let d = sys::handle_duplicate(dbg, Rights::SAME.0);
     if d.status != 0 {
         return plain();
     }
-    st.roles.push((Role::Debug, handles.len() as u32));
-    match st.encode() {
-        Ok(bytes) => {
+    head.roles.push((Role::Debug, handles.len() as u32));
+    let bytes = if head.strings_handle.is_some() {
+        head.encode_split()
+    } else {
+        // inline: the strings follow the head and are copied as they are, with the head rewritten
+        head.encode_inline(&startup[head.head_len..])
+    };
+    match bytes {
+        Some(bytes) => {
             let mut hs = handles.to_vec();
             hs.push(d.a1 as u64);
             (bytes, hs)
         }
-        Err(_) => {
+        None => {
             sys::handle_close(d.a1 as u64);
             plain()
         }
@@ -278,6 +285,7 @@ fn spawn_src_exact<S: Source + ?Sized>(
 /// Give the new process (the full handle, before it is narrowed) a display name from the program's name in the startup message: the last path component
 /// of `args[0]`. **A label only (NM1)**: a dump or `ps` prints it; nothing looks a process up by it. Errors are ignored (an unnamed process is valid).
 fn label_process(proc: u64, startup: &[u8], handles: usize) {
+    // (a message whose strings are in a VMO has no name to give: the label is for display only)
     let Ok(st) = proto::startup::Startup::decode(startup, handles) else {
         return;
     };

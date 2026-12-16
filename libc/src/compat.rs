@@ -452,13 +452,14 @@ pub extern "C" fn getpagesize() -> c_int {
 }
 
 /// `sysconf` for the limits the system has fixed (declared in `unistd.h` since the start, defined with S11-MMAP, whose conformance tests ask
-/// for `_SC_PAGE_SIZE`): the page size and the descriptor table's size, the stream, `atexit` and thread-key limits (none: lists), and the harts. Any other name is `EINVAL`: a limit this system has not fixed is not guessed.
+/// for `_SC_PAGE_SIZE`): the argument size (`_SC_ARG_MAX`), the page size and the descriptor table's size, the stream, `atexit` and thread-key limits (none: lists), and the harts. Any other name is `EINVAL`: a limit this system has not fixed is not guessed.
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
     match name {
-        4 => crate::fd::limits().0 as core::ffi::c_long, // _SC_OPEN_MAX
-        30 => 4096,                                      // _SC_PAGESIZE
-        2 => CLK_TCK as core::ffi::c_long,               // _SC_CLK_TCK
+        0 => proto::startup::ARG_MAX as core::ffi::c_long, // _SC_ARG_MAX: Linux's (RLIMIT_STACK / 4 with the 8 MiB default), LLIM3, OD408
+        4 => crate::fd::limits().0 as core::ffi::c_long,   // _SC_OPEN_MAX
+        30 => 4096,                                        // _SC_PAGESIZE
+        2 => CLK_TCK as core::ffi::c_long,                 // _SC_CLK_TCK
         32 => -1, // _SC_SEM_NSEMS_MAX: no limit (the result is -1 with errno untouched, which POSIX says of an indeterminate limit)
         33 => 0x7fff_ffff, // _SC_SEM_VALUE_MAX
         5 => 16, // _SC_STREAM_MAX: what POSIX guarantees (FOPEN_MAX), not a cap: streams are a list (OD406)
@@ -1741,30 +1742,71 @@ extern "C" {
     fn mkdir(path: *const c_char, mode: c_int) -> c_int;
 }
 
-unsafe fn env_entries() -> alloc::vec::Vec<*mut c_char> {
-    let mut v = alloc::vec::Vec::new();
-    let mut p = environ;
-    if !p.is_null() {
-        while !(*p).is_null() {
-            v.push(*p);
-            p = p.add(1);
+/// The process's environment: one growable array, NUL-terminated (`v.last()` is null), owned by this library (LLIM3, OD408). `run_main` builds it from the
+/// startup message's environment and points `environ` at it; `setenv`, `putenv`, `unsetenv` and `clearenv` edit it in place, so a call costs the time of its
+/// scan and leaks no array. **Strings** a call makes stay leaked (a `getenv` result stays valid: glibc's choice); arrays are never leaked.
+struct EnvArray {
+    v: alloc::vec::Vec<*mut c_char>,
+}
+
+// SAFETY: the pointers are NUL-terminated strings that live (leaked) as long as the process; every use of the array is under the `ENV` lock.
+unsafe impl Send for EnvArray {}
+
+/// The lock of [`EnvArray`]: taken by the four editing calls only (`getenv` walks `environ` with no lock, as POSIX lets a program edit `environ` itself).
+/// A leaf: nothing is taken while it is held but the heap's own lock.
+static ENV: rt::sync::Mutex<EnvArray> = rt::sync::Mutex::new(EnvArray {
+    v: alloc::vec::Vec::new(),
+});
+
+/// Make `entries` (leaked NUL-terminated `NAME=value` strings) the environment (`run_main`, once, before `main`).
+///
+/// # Safety
+/// Every pointer is a NUL-terminated string that is never freed; no other thread runs yet.
+pub unsafe fn env_init(entries: alloc::vec::Vec<*mut c_char>) {
+    let mut g = ENV.lock();
+    g.v = entries;
+    g.v.push(core::ptr::null_mut());
+    environ = g.v.as_mut_ptr();
+}
+
+impl EnvArray {
+    /// The program assigned `environ` itself: copy its entries into a fresh array once (the program's array is the program's; it is not freed or edited).
+    unsafe fn adopt(&mut self) -> bool {
+        if core::ptr::eq(environ as *const *mut c_char, self.v.as_ptr()) && !self.v.is_empty() {
+            return true;
         }
+        let mut fresh: alloc::vec::Vec<*mut c_char> = alloc::vec::Vec::new();
+        let mut p = environ;
+        if !p.is_null() {
+            while !(*p).is_null() {
+                if fresh.try_reserve(1).is_err() {
+                    return false;
+                }
+                fresh.push(*p);
+                p = p.add(1);
+            }
+        }
+        if fresh.try_reserve(1).is_err() {
+            return false;
+        }
+        fresh.push(core::ptr::null_mut());
+        self.v = fresh;
+        true
     }
-    v
-}
 
-/// Replace the environment array with `v` (a fresh leaked array: a `getenv` result stays valid).
-unsafe fn set_env_entries(mut v: alloc::vec::Vec<*mut c_char>) {
-    v.push(core::ptr::null_mut());
-    let b = alloc::boxed::Box::leak(v.into_boxed_slice());
-    environ = b.as_mut_ptr();
-}
+    /// Where the entry for `name` is (the first), a byte-wise walk that stops at the first byte that differs.
+    unsafe fn index(&self, name: &[u8]) -> Option<usize> {
+        let n = self.v.len().saturating_sub(1);
+        self.v[..n].iter().position(|&e| {
+            name.iter().enumerate().all(|(i, &b)| *e.add(i) as u8 == b)
+                && *e.add(name.len()) as u8 == b'='
+        })
+    }
 
-unsafe fn env_index(v: &[*mut c_char], name: &[u8]) -> Option<usize> {
-    v.iter().position(|&e| {
-        let s = core::ffi::CStr::from_ptr(e).to_bytes();
-        s.len() > name.len() && &s[..name.len()] == name && s[name.len()] == b'='
-    })
+    /// `environ` follows the array (it may have moved when it grew).
+    unsafe fn publish(&mut self) {
+        environ = self.v.as_mut_ptr();
+    }
 }
 
 #[no_mangle]
@@ -1773,12 +1815,19 @@ pub unsafe extern "C" fn putenv(s: *mut c_char) -> c_int {
     let Some(eq) = b.iter().position(|&c| c == b'=') else {
         return unsetenv(s);
     };
-    let mut v = env_entries();
-    match env_index(&v, &b[..eq]) {
-        Some(i) => v[i] = s,
-        None => v.push(s),
+    let mut g = ENV.lock();
+    if !g.adopt() || (g.index(&b[..eq]).is_none() && g.v.try_reserve(1).is_err()) {
+        crate::errno::set(12);
+        return -1;
     }
-    set_env_entries(v);
+    match g.index(&b[..eq]) {
+        Some(i) => g.v[i] = s,
+        None => {
+            let at = g.v.len() - 1;
+            g.v.insert(at, s);
+        }
+    }
+    g.publish();
     0
 }
 
@@ -1793,40 +1842,75 @@ pub unsafe extern "C" fn setenv(
         crate::errno::set(22);
         return -1;
     }
-    let mut v = env_entries();
-    let at = env_index(&v, n);
+    let mut g = ENV.lock();
+    if !g.adopt() {
+        crate::errno::set(12);
+        return -1;
+    }
+    let at = g.index(n);
     if at.is_some() && overwrite == 0 {
         return 0;
     }
+    // (nothing changes if the memory is refused)
+    if at.is_none() && g.v.try_reserve(1).is_err() {
+        crate::errno::set(12);
+        return -1;
+    }
     let val = core::ffi::CStr::from_ptr(value).to_bytes();
     let mut entry: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if entry
+        .try_reserve_exact(n.len() + 1 + val.len() + 1)
+        .is_err()
+    {
+        crate::errno::set(12);
+        return -1;
+    }
     entry.extend_from_slice(n);
     entry.push(b'=');
     entry.extend_from_slice(val);
     entry.push(0);
     let p = alloc::boxed::Box::leak(entry.into_boxed_slice()).as_mut_ptr() as *mut c_char;
     match at {
-        Some(i) => v[i] = p,
-        None => v.push(p),
+        Some(i) => g.v[i] = p,
+        None => {
+            let at = g.v.len() - 1;
+            g.v.insert(at, p);
+        }
     }
-    set_env_entries(v);
+    g.publish();
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
     let n = core::ffi::CStr::from_ptr(name).to_bytes();
-    let mut v = env_entries();
-    if let Some(i) = env_index(&v, n) {
-        v.remove(i);
-        set_env_entries(v);
+    if n.is_empty() || n.contains(&b'=') {
+        crate::errno::set(22);
+        return -1;
     }
+    let mut g = ENV.lock();
+    if !g.adopt() {
+        crate::errno::set(12);
+        return -1;
+    }
+    // (glibc removes every entry of the name; the order of the rest is kept)
+    while let Some(i) = g.index(n) {
+        g.v.remove(i);
+    }
+    g.publish();
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn clearenv() -> c_int {
-    set_env_entries(alloc::vec::Vec::new());
+    let mut g = ENV.lock();
+    g.v.clear();
+    if g.v.try_reserve(1).is_err() {
+        crate::errno::set(12);
+        return -1;
+    }
+    g.v.push(core::ptr::null_mut());
+    g.publish();
     0
 }
 

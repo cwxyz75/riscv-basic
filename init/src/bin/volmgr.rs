@@ -280,7 +280,7 @@ fn start(
         roles,
         ..Startup::default()
     };
-    let Ok(bytes) = startup.encode() else {
+    let Ok(bytes) = startup.encode_inline() else {
         return false;
     };
     let Ok(p) = image.spawn(&bytes, &handles) else {

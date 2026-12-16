@@ -1527,7 +1527,9 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<u64, Statu
     k.vmos.reserve_one()?; // (KT9: the slot's room before anything changes)
     let pages = (bytes.len() as u64).div_ceil(4096).max(1);
     let id = k.vmos.create_in(k.jobs, pages, job).map_err(status)?;
-    if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, bytes) {
+    // (a one-off buffer, not a table that grows: the write lists the pages it makes, and the boot image is over 4096 of them, a run past the stated
+    // order (OD227 point 7); the image grew past that with LLIM3's larger tests)
+    if let Err(e) = crate::heap::transient(|| k.vmos.write(k.mm, k.jobs, id, 0, bytes)) {
         let _ = k.vmos.release(k.mm, k.jobs, id);
         return Err(status(e));
     }

@@ -946,6 +946,17 @@ def main():
     step(b"set r = wait $e\n", [b"$ set r = wait $e"], "wait for it")
     step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "ps once it is waited for")
 
+    # a program's arguments and environment at Linux's size (LLIM3, OD408): the startup message and the spawn request carry strings in a VMO. ish sets 40 variables (its `$env`
+    # binding: they end with this session) and a program started by it is given all of them; and `busybox sh -c` makes one command line of 131,072 words (262,143 bytes: the strings
+    # of a request are over the 32 KiB that go inline, and each is far under Linux's 131,072) for a program started through libc's `posix_spawn`, the shell's spawn service and the launcher.
+    # (The ticket's `/bin/echo "$x"` of 200,000 bytes is ONE argument: Linux refuses it with E2BIG over MAX_ARG_STRLEN, and so does this system; the words are many.)
+    for i in range(40):
+        step(f"set env.V{i} = '{i}'\n".encode(), [f"$ set env.V{i} = '{i}'".encode()], f"set env.V{i}")
+    step_re(b"busybox env | busybox wc -l\n", [b"$ busybox env | busybox wc -l", re.compile(rb"([4-9][0-9]|[1-9][0-9][0-9]+)")], "a program is given 40 environment variables and the shell's own (the startup message held 16)")
+    doubling = b"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do x=\"$x $x\"; done"
+    cmd = b"busybox sh -c 'x=a; " + doubling + b"; /bin/echo $x' | busybox wc -c"
+    step(cmd + b"\n", [b"$ " + cmd, b"262144"], "a program is started with 131,072 arguments of 262,143 bytes (their strings in a VMO) and prints them all")
+
     # end of input and exit: the shell ends and a fresh session starts
     step(b"\x04", [b"$ sessiond: autologin: user", BANNER], "Ctrl-D ends the shell; init starts a new one")
     step(b"pwd\n", [b"$ pwd", b"/home"], "a fresh session starts in /home")

@@ -160,7 +160,7 @@ pub fn run_main() -> i32 {
             .filter(|v| !crate::spawn::is_limits(v))
             .cloned()
             .collect();
-        crate::stdlib::ENVIRON = leak_array(&shown)
+        crate::compat::env_init(shown.iter().map(|s| leak_c_string(s)).collect())
     };
     crate::thread::init_main_thread();
     // main runs on a 1 MiB stack (the loader's is 256 KiB)

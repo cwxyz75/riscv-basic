@@ -20,7 +20,7 @@ pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
 }
 
 /// Handles a `Spawn` may carry: the image VMO plus at most the startup message's.
-pub const MAX_HANDLES: usize = 1 + startup::MAX_HANDLES;
+pub const MAX_HANDLES: usize = abi::limits::MAX_MSG_HANDLES;
 pub const HEADER: usize = 28;
 
 /// The most processes a program's job may hold, and what it holds when the request names no count (OD247). A session profile may lower a program's

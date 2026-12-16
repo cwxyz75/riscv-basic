@@ -865,6 +865,32 @@ pub mod sys {
             [vmo as usize, offset as usize, buf as usize, len, 0, 0],
         )
     }
+    /// `vmo_read` of `len` bytes in pieces of at most `MAX_MSG_BYTES` (one call takes no more): the first failing piece's status, or 0.
+    pub fn vmo_read_all(vmo: u64, offset: u64, buf: &mut [u8]) -> i32 {
+        let mut at = 0usize;
+        while at < buf.len() {
+            let n = (buf.len() - at).min(abi::limits::MAX_MSG_BYTES);
+            let r = vmo_read(vmo, offset + at as u64, buf[at..].as_mut_ptr(), n);
+            if r.status != 0 {
+                return r.status;
+            }
+            at += n;
+        }
+        0
+    }
+    /// `vmo_write` of `buf` in pieces of at most `MAX_MSG_BYTES`: the first failing piece's status, or 0.
+    pub fn vmo_write_all(vmo: u64, offset: u64, buf: &[u8]) -> i32 {
+        let mut at = 0usize;
+        while at < buf.len() {
+            let n = (buf.len() - at).min(abi::limits::MAX_MSG_BYTES);
+            let r = vmo_write(vmo, offset + at as u64, buf[at..].as_ptr(), n);
+            if r.status != 0 {
+                return r.status;
+            }
+            at += n;
+        }
+        0
+    }
     /// Commit pages `[offset, offset + len)` of a VMO now: a RESERVE VMO needs the COMMIT right (its creator's job pays now), an ordinary one WRITE (it
     /// was paid for when it was made).
     pub fn vmo_commit(vmo: u64, offset: u64, len: u64) -> Ret {
