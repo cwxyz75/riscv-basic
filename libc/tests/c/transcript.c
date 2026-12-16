@@ -778,6 +778,8 @@ int posix2_test(void);
 int edquot_test(void);
 #define RUN_EDQUOT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "edquot") == 0)
 int memlimit_test(void);
+int mapfull_test(void);
+#define RUN_MAPFULL(argc, argv) ((argc) > 1 && strcmp((argv)[1], "mapfull") == 0)
 #define RUN_MEMLIMIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memlimit") == 0)
 int names_test(void);
 #define RUN_NAMES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "names") == 0)
@@ -829,6 +831,8 @@ static int posix2_test(void) { return 0; }
 static int edquot_test(void) { return 0; }
 #define RUN_EDQUOT(argc, argv) 0
 static int memlimit_test(void) { return 0; }
+static int mapfull_test(void) { return 0; }
+#define RUN_MAPFULL(argc, argv) 0
 #define RUN_MEMLIMIT(argc, argv) 0
 static int names_test(void) { return 0; }
 #define RUN_NAMES(argc, argv) 0
@@ -921,6 +925,7 @@ int main(int argc, char **argv) {
     if (RUN_POSIX2(argc, argv)) return posix2_test();
     if (RUN_EDQUOT(argc, argv)) return edquot_test();
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
+    if (RUN_MAPFULL(argc, argv)) return mapfull_test();
     if (RUN_NAMES(argc, argv)) return names_test();
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);
     if (RUN_TRIM(argc, argv)) return trim_test();

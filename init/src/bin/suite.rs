@@ -50848,6 +50848,47 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     Ok(())
 }
 
+/// QDEF1 (OD188): a mapping refused at the job's page limit is `ENOMEM` (as Linux reports RLIMIT_AS), the program is refused and not ended, and has the room back
+/// when it unmaps. A program has no limit of its own now, so `ctest mapfull` (`mapfull_test` in `posix2.c`) is started in a job of its own footprint and 2 MiB,
+/// as `ctest memlimit` is; it exits 0 when 4,000 single-page `mmap`s met the limit with `ENOMEM` and the room came back.
+fn a_c_programs_mmap_is_enomem_at_its_jobs_limit() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 512)?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"mapfull".to_vec()],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    job_settled(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest mapfull exits 0 (1: no block, 2: never refused, 3: not ENOMEM, 4: a block lost its contents, 5/6: calloc/realloc, 7: no room again; -1001: a fault)"
+    );
+    Ok(())
+}
+
 /// OF6 (INVARIANTS NM1, the C library): `pthread_setname_np` and `pthread_getname_np` over the kernel's names: a thread names itself and another joinable thread, reads a
 /// name back, and is refused what the call refuses (ERANGE, EINVAL, ESRCH for the main thread from another). The program is `ctest names` (`names_test` in `posix2.c`); it
 /// exits 0 when every check held (the number says which failed).
@@ -58252,6 +58293,10 @@ pub fn app_main() -> i32 {
         (
             "a_fork_bomb_stops_at_the_allowance",
             a_fork_bomb_stops_at_the_allowance,
+        ),
+        (
+            "a_c_programs_mmap_is_enomem_at_its_jobs_limit",
+            a_c_programs_mmap_is_enomem_at_its_jobs_limit,
         ),
         (
             "a_launched_programs_job_may_not_make_a_job",

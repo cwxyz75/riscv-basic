@@ -314,25 +314,6 @@ int posix2_test(void) {
         CHECK(parts && many[129 * 4096] == 3 && munmap(many, 130 * 4096) == 0, "a MAP_FIXED over 65 mappings is made in parts, all of it new");
         CHECK(mmap(NULL, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == EINVAL, "a zero length is EINVAL");
     }
-    {
-        /* OD188: a program's job at one of its limits (here the objects, the regions or the kernel bytes: every anonymous mapping is a VMO,
-           a region and, since T294, the kernel bytes of the VMO's record) is QUOTA to the kernel and ENOMEM to C, the same errno as a machine
-           that has no memory to give (NO_MEMORY); the program is refused, not ended, and has the room back when it gives the mappings up. */
-        enum { MANY = 4000 };
-        static void *maps[MANY];
-        int made = 0;
-        errno = 0;
-        for (; made < MANY; made++) {
-            void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) break;
-            maps[made] = p;
-        }
-        CHECK(made > 0 && made < MANY && errno == ENOMEM, "a mapping refused at the job's limit is ENOMEM");
-        for (int i = 0; i < made; i++) munmap(maps[i], 4096);
-        void *again = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        CHECK(again != MAP_FAILED, "and the job has its room back once they are unmapped");
-        if (again != MAP_FAILED) munmap(again, 4096);
-    }
     printf("posix2: %d failures\n", failures);
     return failures;
 }
@@ -422,6 +403,30 @@ int names_test(void) {
     names_go = 1;
     pthread_join(t, NULL);
     return names_child_result;
+}
+
+/* OD188, QDEF1: a program's job at its page limit is QUOTA to the kernel and ENOMEM to C, the same errno as a machine with no memory to give; the program
+ * is refused, not ended, and has the room back when it gives the mappings up. A program has no limit of its own, so this runs where a job has one: the suite
+ * starts `ctest mapfull` in a job of its footprint and 2 MiB (`a_c_programs_mmap_is_enomem_at_its_jobs_limit`). The return value says which check failed
+ * (0: none). */
+int mapfull_test(void) {
+    enum { MANY = 4000 };
+    static void *maps[MANY];
+    int made = 0;
+    errno = 0;
+    for (; made < MANY; made++) {
+        void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) break;
+        maps[made] = p;
+    }
+    if (made == 0) return 1;
+    if (made == MANY) return 2; /* never refused: the job's limit did not apply */
+    if (errno != ENOMEM) return 3;
+    for (int i = 0; i < made; i++) munmap(maps[i], 4096);
+    void *again = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (again == MAP_FAILED) return 4; /* the room is not back */
+    munmap(again, 4096);
+    return 0;
 }
 
 /* T297 (OD192, OD188): a program whose job has no pages left is told so by `malloc`, which returns NULL with ENOMEM, and is never ended by a
