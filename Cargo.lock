@@ -551,6 +551,9 @@ dependencies = [
 [[package]]
 name = "mounts"
 version = "0.1.0"
+dependencies = [
+ "names",
+]
 
 [[package]]
 name = "names"
@@ -940,6 +943,9 @@ version = "0.1.0"
 [[package]]
 name = "svc"
 version = "0.1.0"
+dependencies = [
+ "names",
+]
 
 [[package]]
 name = "syn"

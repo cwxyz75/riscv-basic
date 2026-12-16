@@ -703,6 +703,22 @@ def main():
             out.append(got)
         return out
 
+    # a pipeline has no count of stages (it was refused above 16: "too many commands in pipeline"), and a canonical line may be 4095 bytes
+    # (it was cut at 255): twenty stages, every one of them the foreground job's, are ended by one Ctrl-C and none is left
+    twenty = b" | ".join([b"busybox cat"] * 20)
+    step(twenty + b"\n", [b"$ " + twenty], "a 20-stage pipeline")
+    s.wait_for_prompt = False
+    time.sleep(3.0)  # (every stage is started and registered with the console server, as a typed command and Ctrl-C together would race)
+    step(b"\x03", [b"^C"] + [b"[exit -130]"] * 20, "Ctrl-C ends every one of the twenty stages")
+    s.wait_for_prompt = True
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "none of the twenty is left")
+    # a 1000-byte line typed to a program in canonical mode comes back whole
+    step(b"cat\n", [b"$ cat"], "cat reads the terminal")
+    s.wait_for_prompt = False
+    line = b"x" * 1000
+    step(line + b"\n", [line, line], "a 1000-byte line is echoed and read by cat whole")
+    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C ends cat")
+    s.wait_for_prompt = True
     step(b"busybox --list | busybox grep -x xargs\n", [b"$ busybox --list | busybox grep -x xargs", b"xargs"], "busybox --list names the applets")
     step_re(b"busybox --list | busybox wc -l\n", [b"$ busybox --list | busybox wc -l", re.compile(rb"8[0-9]|9[0-9]|1[0-9][0-9]")], "... the configured applets (the count follows scripts/busybox_configure.sh)")
     # programs that start programs (UV8, OD118): the shell is the broker, each program holds only what its starter held

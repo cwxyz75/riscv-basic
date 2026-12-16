@@ -15389,6 +15389,28 @@ fn memd_call(
     Ok((0, Vec::new()))
 }
 
+/// The level a trim notice on `ch` asks for, waiting up to `ticks` for one (`None`: none came).
+fn memd_notice(ch: u64, ticks: u64) -> Result<Option<proto::memd::Level>, Detail> {
+    let until = sys::clock_get() + ticks;
+    for _ in 0..64 {
+        let w = sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, until);
+        if w.status != 0 {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 64];
+        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            return Ok(None);
+        }
+        if let Some(l) =
+            proto::memd::decode_reply(&buf[..r.a1]).and_then(|rep| proto::memd::notice_level(&rep))
+        {
+            return Ok(Some(l));
+        }
+    }
+    Ok(None)
+}
+
 impl MemdRig {
     /// `memd` with `init`'s policy `honor` (does it honour the jobs a session offers for marking?).
     fn start(honor: bool) -> Result<MemdRig, Detail> {
@@ -16428,6 +16450,43 @@ fn memd_connection_classes_are_enforced() -> Outcome {
     let s = MemdRig::stat(me)?;
     ensure_eq!(s.cache_pages, u64::MAX, "the sum saturates");
     sys::handle_close(me2);
+    // QDEF3: a scope has no count of clients or pagers (it was 8 clients and 4 pagers): twenty clients register as pagers, and all twenty are
+    // asked to trim at LOW
+    ensure!(
+        memd_until(3000, || Ok(sys::debug_stat(280) == 0))?,
+        "the machine starts with plenty"
+    );
+    let mut pagers = Vec::new();
+    for i in 0..20u32 {
+        let c = MemdRig::client(scope.listener)?;
+        let (status, _) = memd_call(c, 100 + i, OP_PAGER, &1u64.to_le_bytes(), &[])?;
+        ensure_eq!(status, ms::OK, "pager {i} registers (the 5th was refused)");
+        pagers.push(c);
+    }
+    ensure!(
+        MemdRig::stat(pagers[0])?.pagers >= 20,
+        "the scope shows its pagers"
+    );
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard_hog = KillOnDrop(hog);
+    let mut held = HeldVmos::default();
+    memd_climb(hog, &mut held.0, 1, sys::debug_stat(281))?;
+    ensure_eq!(sys::debug_stat(280), 1, "the level is LOW");
+    for (i, &c) in pagers.iter().enumerate() {
+        ensure_eq!(
+            memd_notice(c, 8000)?,
+            Some(Level::Low),
+            "pager {i} is asked to trim at LOW"
+        );
+    }
+    drop(held);
+    ensure!(
+        memd_until(8000, || Ok(sys::debug_stat(280) == 0))?,
+        "the level returns to NORMAL"
+    );
+    for c in pagers {
+        sys::handle_close(c);
+    }
     // closing the client, then the listener's last holder, ends the scope and its mark
     sys::handle_close(me);
     sys::handle_close(scope.listener);
@@ -17208,6 +17267,294 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         sys::handle_close(h);
     }
     rig.finish()
+}
+
+/// QDEF3: `procd` has no limit of 256 entries. It keys its entries by pid, so 300 entries need one process, not 300: the test hands it 300 `A`
+/// messages (pids 1000 to 1299), each with its own duplicate of **one** child's handle, and reads `/proc`. The running count is kept from the
+/// processes' TERMINATED events (`/proc/loadavg` makes no system call per entry): `300/300` while the child lives and `0/300` once it is ended
+/// and `procd` has seen it; the shell's `D`s then take the entries away. Runs on any boot (the 256 MiB suite's process backstop is 256).
+fn procd_lists_more_than_256_programs() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let start = |name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]| -> Result<u64, Detail> {
+        let mut path = b"bin/".to_vec();
+        path.extend_from_slice(name);
+        let (off, len) = image_entry(bi, &path)?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let s = Startup {
+            args: vec![name.to_vec()],
+            roles,
+            ..Startup::default()
+        };
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        image.spawn(&bytes, hs).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
+            d
+        })
+    };
+    let mut procs = KillProcsOnDrop(Vec::new());
+    let child = start(b"spin", vec![], &[])?;
+    procs.0.push(child);
+    let (root_mine, root_theirs) = channel()?;
+    let (ctl_mine, ctl_theirs) = channel()?;
+    let pd = start(
+        b"procd",
+        vec![(Role::ServiceFs, 0), (Role::ServiceProc, 1)],
+        &[root_theirs, ctl_theirs],
+    )?;
+    procs.0.push(pd);
+    // the shell's announcements: the process handle with INSPECT, TRANSFER and WAIT (procd watches it for TERMINATED)
+    let pids: Vec<u32> = (1000..1300).collect();
+    for &pid in &pids {
+        let h = weaker(
+            child,
+            Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::WAIT.0,
+        )?;
+        let mut msg = vec![b'A'];
+        msg.extend_from_slice(&pid.to_le_bytes());
+        msg.extend_from_slice(b"sleep");
+        ensure_eq!(
+            st(sys::channel_write(
+                ctl_mine,
+                msg.as_ptr(),
+                msg.len(),
+                [h].as_ptr(),
+                1
+            )),
+            Some(S::Ok),
+            "an announcement"
+        );
+    }
+    let mut root = Fs::new(root_mine);
+    let want: Vec<Vec<u8>> = pids
+        .iter()
+        .map(|p| format!("{p}").into_bytes())
+        .chain(proto::procfs::SYS_NAMES.iter().map(|n| n.to_vec()))
+        .collect();
+    let names = |root: &mut Fs| -> Result<Vec<Vec<u8>>, Detail> {
+        Ok(root
+            .read_dir()
+            .map_err(|e| msg_e(e, line!()))?
+            .into_iter()
+            .map(|e| e.name)
+            .collect())
+    };
+    ensure!(
+        memd_until(5000, || Ok(names(&mut root)? == want))?,
+        "300 pid entries and the fixed files (it was 256 entries)"
+    );
+    let loadavg = |root: &mut Fs| -> Result<String, Detail> {
+        let mut f = root
+            .open(b"loadavg", 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let text = f.read_all().map_err(|e| msg_e(e, line!()))?;
+        sys::handle_close(f.ch);
+        Ok(String::from_utf8_lossy(&text).into_owned())
+    };
+    ensure_eq!(
+        loadavg(&mut root)?,
+        "0.00 0.00 0.00 300/300 1299\n",
+        "every entry is running"
+    );
+    // the child ends: procd sees the 300 ends and counts them out, with no call per entry
+    sys::process_kill(child, -1);
+    wait_ended(child, 5000)?;
+    ensure!(
+        memd_until(5000, || Ok(
+            loadavg(&mut root)? == "0.00 0.00 0.00 0/300 1299\n"
+        ))?,
+        "none is running and 300 are known: {}",
+        loadavg(&mut root)?
+    );
+    let mut status = root
+        .open(b"1000/status", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let text = status.read_all().map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(status.ch);
+    ensure!(
+        String::from_utf8_lossy(&text).contains("State:\tZ"),
+        "an ended program is Z"
+    );
+    // the shell has waited for them all: `D` takes each entry away
+    for &pid in &pids {
+        let mut msg = vec![b'D'];
+        msg.extend_from_slice(&pid.to_le_bytes());
+        ensure_eq!(
+            st(sys::channel_write(
+                ctl_mine,
+                msg.as_ptr(),
+                msg.len(),
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "a forget"
+        );
+    }
+    let fixed: Vec<Vec<u8>> = proto::procfs::SYS_NAMES
+        .iter()
+        .map(|n| n.to_vec())
+        .collect();
+    ensure!(
+        memd_until(5000, || Ok(names(&mut root)? == fixed))?,
+        "/proc lists none of them once they are forgotten"
+    );
+    ensure_eq!(
+        loadavg(&mut root)?,
+        "0.00 0.00 0.00 0/0 0\n",
+        "and none is known"
+    );
+    for h in [root.ch, ctl_mine] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// QDEF3: a foreground set of more than one message's handles (the shell sends the first `MAX_MSG_HANDLES` with `SetForeground` and the rest with
+/// `AddForeground`) is ended by Ctrl-C **whole**. Twenty spinning children: `SetForeground` carries 253 handles (duplicates of children 1 to 15,
+/// round robin) and `AddForeground` ten more (duplicates of children 16 to 20 only, so those five are named by `AddForeground` alone). A `0x03` on the
+/// serial line must end all twenty. (Mutation, by hand: `consoled` replaces the set on `AddForeground` instead of appending: children 1 to 15 then
+/// survive and the test fails.)
+fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
+    use proto::console as pc;
+    let bi = boot_image_vmo()?;
+    let spawn_named = |name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]| -> Result<u64, Detail> {
+        let mut path = b"bin/".to_vec();
+        path.extend_from_slice(name);
+        let (off, len) = image_entry(bi, &path)?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let s = Startup {
+            args: vec![name.to_vec()],
+            roles,
+            ..Startup::default()
+        };
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        image.spawn(&bytes, hs).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
+            d
+        })
+    };
+    let mut procs = KillProcsOnDrop(Vec::new());
+    let (serial_ours, serial_theirs) = socket()?;
+    let (_tty_ours, tty_theirs) = socket()?;
+    let (ctl, ctl_theirs) = channel()?;
+    let (term, term_theirs) = channel()?;
+    let consoled = spawn_named(
+        b"consoled",
+        vec![
+            (Role::Serial, 0),
+            (Role::Tty, 1),
+            (Role::ServiceConsole, 2),
+            (Role::ServiceTerm, 3),
+        ],
+        &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
+    )?;
+    procs.0.push(consoled);
+    let mut children = Vec::new();
+    for _ in 0..20 {
+        let c = spawn_named(b"spin", vec![], &[])?;
+        procs.0.push(c);
+        children.push(c);
+    }
+    let rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
+    let mut txid = 9000u32;
+    let mut call = |what: pc::Control, of: &[u64]| -> Result<i32, Detail> {
+        txid += 1;
+        let mut hs = Vec::new();
+        for &i in of {
+            hs.push(weaker(children[i as usize], rights)?);
+        }
+        let req = pc::encode(txid, what);
+        ensure_eq!(
+            st(sys::channel_write(
+                ctl,
+                req.as_ptr(),
+                req.len(),
+                hs.as_ptr(),
+                hs.len()
+            )),
+            Some(S::Ok),
+            "a control message"
+        );
+        // (the channel also carries the console server's events, which are read past)
+        let until = sys::clock_get() + 5000;
+        for _ in 0..16 {
+            let w = sys::object_wait(ctl, sig::READABLE | sig::PEER_CLOSED, until);
+            ensure!(w.status == 0, "consoled answers within 5 s");
+            let mut buf = [0u8; 16];
+            let r = sys::channel_read(ctl, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+            ensure!(r.status == 0, "a reply is read");
+            if let Some((t, status)) = pc::decode_reply(&buf[..r.a1]) {
+                if t == txid {
+                    return Ok(status);
+                }
+            }
+        }
+        ensure!(false, "no reply to request {txid} among 16 messages");
+        Ok(0)
+    };
+    // 253 handles: children 0 to 14, round robin
+    let first: Vec<u64> = (0..MAX_MSG_HANDLES as u64).map(|i| i % 15).collect();
+    ensure_eq!(
+        call(pc::Control::SetForeground, &first)?,
+        0,
+        "SetForeground carries a message's worth of handles (it was 16)"
+    );
+    // ten more, naming children 15 to 19 only
+    let more: Vec<u64> = (0..10u64).map(|i| 15 + i % 5).collect();
+    ensure_eq!(
+        call(pc::Control::AddForeground, &more)?,
+        0,
+        "AddForeground adds to the set"
+    );
+    // Ctrl-C on the serial line
+    ensure_eq!(
+        st(sys::socket_write(serial_ours, [0x03u8].as_ptr(), 1)),
+        Some(S::Ok),
+        "Ctrl-C is typed"
+    );
+    for (i, &c) in children.iter().enumerate() {
+        let r = wait_signal(
+            c,
+            sig::TERMINATED,
+            2000,
+            "a child of the foreground set ended",
+        );
+        ensure!(
+            r.is_ok(),
+            "child {} ({}) is ended by Ctrl-C",
+            i + 1,
+            if i < 15 {
+                "SetForeground"
+            } else {
+                "AddForeground only"
+            }
+        );
+    }
+    // with no foreground set an add is refused (BAD_STATE), not taken
+    ensure_eq!(
+        call(pc::Control::ClearForeground, &[])?,
+        0,
+        "the set is cleared"
+    );
+    ensure_eq!(
+        call(pc::Control::AddForeground, &[0])?,
+        S::BadState.code(),
+        "an add with no set is BAD_STATE"
+    );
+    for h in [serial_ours, ctl, term] {
+        sys::handle_close(h);
+    }
+    Ok(())
 }
 
 /// T320 (OD236 (4)): the pressure object's handle, and what its waiter saw (the waiter thread of `pressure_rises_and_falls_with_the_commit`).
@@ -58206,6 +58553,14 @@ pub fn app_main() -> i32 {
         (
             "proc_meminfo_shows_commit_cache_and_swap",
             proc_meminfo_shows_commit_cache_and_swap,
+        ),
+        (
+            "procd_lists_more_than_256_programs",
+            procd_lists_more_than_256_programs,
+        ),
+        (
+            "a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c",
+            a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",

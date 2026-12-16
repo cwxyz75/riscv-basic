@@ -16,6 +16,7 @@ pub mod file;
 pub mod launch;
 pub mod memd;
 pub mod net;
+pub mod procfs;
 pub mod random;
 pub mod retry;
 pub mod spawn;
