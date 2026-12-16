@@ -52,7 +52,7 @@ fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<Vec<u8
         a,
         payload,
     }
-    .encode()
+    .try_encode()?
     .ok()
 }
 
@@ -61,6 +61,10 @@ impl Registry {
         match encode_reply(txid, status, a, payload) {
             Some(bytes) => {
                 let _ = self.core.send(key, bytes, None);
+            }
+            // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
+            None if !payload.is_empty() => {
+                self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
             }
             None => self.core.close_conn(key),
         }

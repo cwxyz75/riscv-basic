@@ -303,7 +303,12 @@ impl Pages for Kernel {
             .vmos
             .get(&node)
             .ok_or(PagerError(Status::BadHandle.code()))?;
-        let mut buf = alloc::vec![0u8; PAGE as usize];
+        // (QDEF0: a heap that cannot hold the page refuses with NO_MEMORY, and the pager lives)
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(PAGE as usize).is_err() {
+            return Err(PagerError(Status::NoMemory.code()));
+        }
+        buf.resize(PAGE as usize, 0);
         // (a page that is dirty or in transit: the kernel keeps it, so this never waits for the pager)
         retry(|| sys::vmo_read(vmo, page * PAGE, buf.as_mut_ptr(), buf.len()))?;
         Ok(buf)

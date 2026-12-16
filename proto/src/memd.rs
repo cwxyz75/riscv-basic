@@ -437,6 +437,30 @@ impl Book {
         Some(s.job)
     }
 
+    /// How many marks, pagers and scopes there are, and what an entry of each costs a tree: a server asks its heap for the nodes of one more
+    /// before it adds one (D20).
+    pub fn marks_len(&self) -> usize {
+        self.marks.len()
+    }
+
+    pub fn pagers_len(&self) -> usize {
+        self.pagers.len()
+    }
+
+    pub fn scopes_len(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// The marks `scope` has offered.
+    pub fn scope_marks_len(&self, scope: Option<u32>) -> usize {
+        scope
+            .and_then(|s| self.scopes.get(&s))
+            .map_or(0, |s| s.marks.len())
+    }
+
+    pub const MARK_ENTRY: usize = 8 + core::mem::size_of::<Mark>();
+    pub const SCOPE_ENTRY: usize = 4 + core::mem::size_of::<Scope>();
+
     // ---- marks
 
     /// Mark the job `koid` (its handle `job`), offered by `scope` if any. `false` if that job is marked already (the caller closes its handle).
@@ -618,6 +642,32 @@ pub fn encode_reply(txid: u32, status: i32, payload: &[u8]) -> Vec<u8> {
     v
 }
 
+/// [`encode_reply`] without an abort: the reply, else the header alone with `NO_ROOM` (memd's NO_MEMORY: its memory cannot hold what the
+/// request would add), else `None` (the caller ends the connection).
+pub fn try_encode_reply(
+    txid: u32,
+    status: i32,
+    payload: &[u8],
+    reserve: crate::Reserve<'_>,
+) -> Option<Vec<u8>> {
+    let t = txid.to_le_bytes();
+    let full = crate::build(
+        &[
+            &t,
+            &status.to_le_bytes(),
+            &(payload.len() as u32).to_le_bytes(),
+            payload,
+        ],
+        reserve,
+    );
+    full.or_else(|| {
+        crate::build(
+            &[&t, &status::NO_ROOM.to_le_bytes(), &0u32.to_le_bytes()],
+            reserve,
+        )
+    })
+}
+
 /// A decoded reply (or notice).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reply<'a> {
@@ -641,6 +691,20 @@ pub fn decode_reply(b: &[u8]) -> Option<Reply<'_>> {
 /// The message memd sends a pager to ask it to trim for `level`.
 pub fn encode_notice(level: Level) -> Vec<u8> {
     encode_reply(0, status::OK, &[level as u8])
+}
+
+/// [`encode_notice`] without an abort: `None` if the reservation is refused (a notice is advisory: the pager is asked at the next pass).
+pub fn try_encode_notice(level: Level, reserve: crate::Reserve<'_>) -> Option<Vec<u8>> {
+    let t = 0u32.to_le_bytes();
+    crate::build(
+        &[
+            &t,
+            &status::OK.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &[level as u8],
+        ],
+        reserve,
+    )
 }
 
 /// The level a notice asks a trim for (none for a reply that answers a request).
@@ -681,6 +745,11 @@ impl Stat {
     pub const BYTES: usize = Self::WORDS * 8;
 
     pub fn encode(&self) -> Vec<u8> {
+        self.to_bytes().to_vec()
+    }
+
+    /// The same bytes as [`Stat::encode`], with no allocation (a server builds its reply from them without an abort).
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
         let w = [
             self.level as u64,
             self.committed,
@@ -695,9 +764,9 @@ impl Stat {
             self.marks,
             self.pagers,
         ];
-        let mut v = Vec::with_capacity(Self::BYTES);
-        for x in w {
-            v.extend_from_slice(&x.to_le_bytes());
+        let mut v = [0u8; Self::BYTES];
+        for (i, x) in w.iter().enumerate() {
+            v[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
         }
         v
     }

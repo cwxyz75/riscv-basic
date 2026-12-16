@@ -24,6 +24,10 @@ def fail(session, msg):
     print(f"s4e shell test FAILED: {msg}")
     print(f"last lines: {[l[:80] for l in session.seen[-8:]]}")
     print(f"partial line: {getattr(session, 'partial', None)!r}")
+    # what the machine said after the failing step (a service that died, a fault): without it a failure cannot be attributed
+    time.sleep(4)
+    while not session.lines.empty():
+        print("after:", session.lines.get()[:200])
     session.p.kill()
     sys.exit(1)
 

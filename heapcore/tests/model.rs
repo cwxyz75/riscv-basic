@@ -17,6 +17,7 @@ const GIB: usize = 1 << 30;
 const MIB: usize = 1 << 20;
 
 thread_local!(static LOCKED: Cell<bool> = const { Cell::new(false) });
+thread_local!(static FAILED: Cell<usize> = const { Cell::new(0) });
 
 /// A mapping: its length and the words written in it.
 type Region = (usize, HashMap<usize, usize>);
@@ -336,6 +337,7 @@ fn take(
 ) -> Option<Block> {
     let at = alloc(sim, cache, size, align);
     if at == 0 {
+        FAILED.set(size);
         return None;
     }
     let b = Block {
@@ -1280,4 +1282,211 @@ fn threads_allocating_and_freeing_each_others_blocks() {
         free(&sim, None, at, size, align);
     }
     all_returned(&sim);
+}
+
+/// D20 (QDEF2): what a server's admission asks of its heap. Before each admission the runtime allocates and frees one block of `bytes +
+/// 66 KiB` (the old `rt::service::HeapRoom`), or holds a few page-sized blocks at once (the new one); the admission itself then allocates a few small blocks that live as long as the connection, and now
+/// and then a node of a table or the doubling of a vector, and each request makes a temporary buffer. The job has room for two chunks
+/// beyond what the heap holds at the start. Rounds fill to the first refused probe, then free every long-lived block in a seeded order.
+/// Returns, per round, how many admissions were made, the pages mapped after the closes, and the longest free run of each chunk at the refusal.
+fn admission_rounds(
+    rounds: usize,
+    probe: Probe,
+    seed: u64,
+    trim_between: bool,
+    base_blocks: usize,
+) -> Vec<(usize, usize, Vec<u32>)> {
+    let sim = Sim::new();
+    let mut cache = ThreadCache::new();
+    let mut rng = Rng(seed);
+    // the heap starts with a chunk and a half's worth of the server's own long-lived state (a table, a root, a few files)
+    let mut base = Vec::new();
+    for _ in 0..base_blocks {
+        let size = [48, 96, 160, 320, 1300][rng.below(5)];
+        base.push(take(&sim, Some(&mut cache), size, 16, 7).expect("base"));
+    }
+    let start = sim.mapped_bytes();
+    sim.limit.store(start + 4 * CHUNK, Ordering::Relaxed);
+    let mut out = Vec::new();
+    for _ in 0..rounds {
+        // (the same requests every round: what differs between rounds is the heap's state alone)
+        let mut rng = Rng(seed ^ 0x5555);
+        let mut live: Vec<Block> = Vec::new();
+        let mut vec_block: Option<Block> = None;
+        let mut admitted = 0;
+        let runs = loop {
+            // the probe
+            let mut held = Vec::new();
+            let blocks = match probe {
+                Probe::None => 0,
+                Probe::Contiguous(_) => 1,
+                Probe::Pieces(n) => n,
+            };
+            let size = match probe {
+                Probe::Contiguous(bytes) => bytes,
+                _ => PAGE,
+            };
+            let mut refused = false;
+            for _ in 0..blocks {
+                match take(&sim, Some(&mut cache), size, 16, 1) {
+                    Some(b) => held.push(b),
+                    None => {
+                        refused = true;
+                        break;
+                    }
+                }
+            }
+            for b in held {
+                give(&sim, Some(&mut cache), b);
+            }
+            if refused {
+                break chunk_runs(&sim);
+            }
+            // the admission: a connection's slot, its place in two indexes, an id table, and now and then a node or the vector doubling
+            let mut ok = true;
+            for size in [112usize, 48, 48, 200, 96] {
+                match take(&sim, Some(&mut cache), size, 16, 2) {
+                    Some(b) => live.push(b),
+                    None => ok = false,
+                }
+            }
+            if rng.below(8) == 0 {
+                match take(&sim, Some(&mut cache), 1300 + 16 * rng.below(8), 16, 3) {
+                    Some(b) => live.push(b),
+                    None => ok = false,
+                }
+            }
+            if rng.below(64) == 0 {
+                // (up to 64 KiB, a medium block: a larger one is a mapping of its own, which the heap keeps as the one spare run)
+                let want = vec_block.map_or(512, |b| (b.size * 2).min(64 * 1024));
+                match take(&sim, Some(&mut cache), want, 16, 4) {
+                    Some(b) => {
+                        if let Some(old) = vec_block.replace(b) {
+                            give(&sim, Some(&mut cache), old);
+                        }
+                    }
+                    None => ok = false,
+                }
+            }
+            // a request's temporary buffer
+            if let Some(b) = take(&sim, Some(&mut cache), 64 + rng.below(4000), 16, 5) {
+                give(&sim, Some(&mut cache), b);
+            }
+            if !ok {
+                break chunk_runs(&sim);
+            }
+            admitted += 1;
+        };
+        // the closes, in a seeded order
+        while !live.is_empty() {
+            let i = rng.below(live.len());
+            let b = live.swap_remove(i);
+            give(&sim, Some(&mut cache), b);
+        }
+        if let Some(b) = vec_block.take() {
+            give(&sim, Some(&mut cache), b);
+        }
+        let kept = sim.mapped_bytes() / PAGE;
+        let mut runs = runs;
+        {
+            // (what the cache alone holds: retire it, look, and start a new one)
+            retire(&sim, &mut cache);
+            runs.push((sim.mapped_bytes() / PAGE) as u32);
+            cache = ThreadCache::new();
+        }
+        out.push((admitted, kept, runs));
+        if trim_between {
+            // the thread's cache given back (as a shortage does: `reclaim`)
+            retire(&sim, &mut cache);
+            cache = ThreadCache::new();
+        }
+    }
+    out
+}
+
+/// The longest free run of each chunk now, in pages.
+fn chunk_runs(sim: &Sim) -> Vec<u32> {
+    let chunks = sim.chunks.lock().unwrap().clone();
+    let mut v: Vec<u32> = chunks
+        .iter()
+        .map(|&at| longest_run(sim.peek(at) as u64))
+        .collect();
+    // (then the pages free in all, and the size that was refused)
+    let free: u32 = chunks
+        .iter()
+        .map(|&at| (sim.peek(at) as u64).count_ones())
+        .sum();
+    v.push(free);
+    v.push(FAILED.get() as u32);
+    v
+}
+
+#[derive(Clone, Copy)]
+enum Probe {
+    None,
+    /// The old probe: one block of this many bytes.
+    Contiguous(usize),
+    /// The new one: this many blocks of a page, held at once.
+    Pieces(usize),
+}
+
+/// D20: what the 66 KiB probe saw (the evidence), and what the page-piece probe changes. Requests are the same in every round, so what
+/// differs between rounds is the heap's state alone. The refusal of the old probe came with most of the heap's pages free in
+/// fragments (no run of 18 pages in a chunk, 50 to 70 pages free in all); the pieces need no run. What stays after the closes is
+/// what the thread's cache pins by the blocks it holds (every chunk the round grew: a cached block pins its span, and the cache holds
+/// up to 16 KiB of each of 32 classes) and the one empty chunk the heap keeps; nothing is pinned by anything else (retire the cache and
+/// one chunk is left), and nothing grows from round to round.
+#[test]
+fn d20_a_probe_of_pages_needs_no_run_and_the_pins_are_the_spare_and_the_cache() {
+    let growth_pages = 4 * CHUNK_PAGES;
+    // the most a round can lose to the previous one: the chunk its thread cache pins, out of what the round fills
+    let tolerance = CHUNK_PAGES as f64 / (growth_pages + CHUNK_PAGES) as f64;
+    let (mut old_total, mut new_total, mut refused_with_free_pages) = (0, 0, 0);
+    for seed in 1..=8u64 {
+        for base in [0usize, 200] {
+            let old = admission_rounds(5, Probe::Contiguous(17 * PAGE + 128), seed, false, base);
+            let new = admission_rounds(5, Probe::Pieces(6), seed, false, base);
+            let none = admission_rounds(5, Probe::None, seed, false, base);
+            // (an upper figure for what the base blocks map: the bounds below are for the pages after the closes, which the limit does not decide)
+            let start_pages = if base == 0 { 0 } else { 2 * CHUNK_PAGES };
+            for (name, r) in [("old", &old), ("pieces", &new), ("none", &none)] {
+                let first = r[0].0 as f64;
+                for (i, (admitted, pages, runs)) in r.iter().enumerate() {
+                    assert!(
+                        *admitted as f64 >= first * (1.0 - tolerance) - 1.0 || name == "old",
+                        "{name} seed {seed} base {base} round {i}: {admitted} of {first}"
+                    );
+                    assert!(
+                        *pages == r[0].1,
+                        "{name}: pages after the closes grew: {pages} against {}",
+                        r[0].1
+                    );
+                    // retired, the cache pins nothing: the base blocks and the one empty chunk are all that is mapped
+                    let retired = *runs.last().unwrap() as usize;
+                    assert!(
+                        retired <= start_pages + CHUNK_PAGES,
+                        "{name} seed {seed} base {base} round {i}: {retired} pages with the cache retired"
+                    );
+                }
+            }
+            old_total += old.iter().map(|r| r.0).sum::<usize>();
+            new_total += new.iter().map(|r| r.0).sum::<usize>();
+            // the old probe's refusals: the pages free in all, and the bytes asked
+            for (_, _, runs) in &old {
+                let n = runs.len();
+                let (free, asked) = (runs[n - 3] as usize, runs[n - 2] as usize);
+                if asked > 64 * 1024 && free >= 18 {
+                    refused_with_free_pages += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        refused_with_free_pages > 0,
+        "the old probe was never refused with the pages free"
+    );
+    assert!(
+        new_total >= old_total,
+        "pieces admitted {new_total}, the contiguous probe {old_total}"
+    );
 }
