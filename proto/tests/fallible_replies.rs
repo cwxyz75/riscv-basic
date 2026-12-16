@@ -118,11 +118,6 @@ fn a_listing_built_entry_by_entry_is_the_encoded_page_and_fails_cleanly() {
         push_entry(&mut Vec::new(), 100, true, false, b"x", &mut limited(0)),
         None
     );
-    let _ = DirEntry {
-        is_dir: false,
-        is_link: false,
-        name: Vec::new(),
-    };
     // the fixed lists resume as `entries_after` does
     let names: [&[u8]; 3] = [b"status", b"stat", b"cmdline"];
     for cookie in [&b""[..], b"stat", b"cmdline", b"7", b"zzz", b"status"] {

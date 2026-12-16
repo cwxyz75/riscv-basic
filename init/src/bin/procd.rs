@@ -193,14 +193,12 @@ impl Procd {
     /// found, matched or ordered by it (entries are found by pid), and the shown name is whatever the program or its launcher set. Written
     /// as it is read (invalid UTF-8 as U+FFFD), allocating only through `out`.
     fn write_name(e: &Entry, out: &mut Out) -> core::fmt::Result {
-        use core::fmt::Write;
         if let Ok(n) = rt::name::get(e.handle) {
             if !n.as_bytes().is_empty() {
                 return Self::write_lossy(n.as_bytes(), out);
             }
         }
         let first = e.args.split(|&b| b == 0).next().unwrap_or(b"");
-        let _ = out.write_str("");
         Self::write_lossy(first, out)
     }
 

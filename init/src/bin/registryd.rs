@@ -235,18 +235,32 @@ impl Service for Registry {
                     return self.send(key, txid, denied, 0, &[]);
                 }
                 let after = req.payload;
-                let entries: Vec<file::DirEntry> = self
-                    .dir
-                    .list_after(&view, after, 128)
-                    .into_iter()
-                    .map(|name| file::DirEntry {
-                        is_dir: false,
-                        is_link: false,
+                // (built entry by entry into one buffer: a heap that cannot hold the page is NO_MEMORY, and the connection lives)
+                let page = file::dir_page(req.b);
+                let (mut out, mut n, mut refused) = (Vec::new(), 0u64, false);
+                self.dir
+                    .visit_after(&view, after, 128, &mut |name| match file::push_entry(
+                        &mut out,
+                        page,
+                        false,
+                        false,
                         name,
-                    })
-                    .collect();
-                let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
-                self.send(key, txid, 0, n as u64, &bytes);
+                        &mut proto::reserve_exact,
+                    ) {
+                        None => {
+                            refused = true;
+                            false
+                        }
+                        Some(false) => false,
+                        Some(true) => {
+                            n += 1;
+                            true
+                        }
+                    });
+                if refused {
+                    return self.send(key, txid, Status::NoMemory.code(), 0, &[]);
+                }
+                self.send(key, txid, 0, n, &out);
             }
             op::CLONE => {
                 let ep = endpoint.expect("CLONE carries one handle");

@@ -296,7 +296,7 @@ impl Dev {
                     read_only: self.read_only,
                     max_io: blk::CHANNEL_IO_SECTORS,
                 };
-                // (built without an abort: a heap that cannot hold the 16 bytes answers NO_MEMORY)
+                // (built without an abort: a heap that cannot hold the 20 bytes answers NO_MEMORY)
                 let bytes = blk::info_bytes(&info);
                 let mut body = Vec::new();
                 if body.try_reserve_exact(bytes.len()).is_err() {
