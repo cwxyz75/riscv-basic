@@ -21850,15 +21850,16 @@ fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
     let claims0 = sys::debug_stat(389);
     // (the kill is made at a real-time priority: at one hart a victim woken by it runs, and its teardown ends, whenever this thread's time slice (10 ms)
     // does, so how many are on the record at once would be the number of kills a slice holds, a matter of how fast the machine is: 61 on a CI runner, in a
-    // debug build; no thread of the normal band runs before the call returns, and the peak is the 200, whatever the speed)
+    // debug build; at one hart no thread of the normal band runs before the call returns, and the peak is the 200, whatever the speed; at more harts the victims run on the others as before)
     let base = ok(sys::thread_sched(0), "the priority")?.a1 as u8;
     ok(
         sys::thread_set_sched(0, 40, 0),
         "kill at a real-time priority",
     )?;
     let killed = sys::job_kill(j, -1);
-    ok(sys::thread_set_sched(0, base, 0), "back to the priority")?;
+    let back = sys::thread_set_sched(0, base, 0);
     ensure_eq!(st(killed), Some(S::Ok), "kill the job");
+    ok(back, "back to the priority")?;
     let mut listed = sys::debug_stat(387);
     let until = sys::clock_get() + 60_000;
     loop {
