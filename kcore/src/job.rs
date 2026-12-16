@@ -501,6 +501,14 @@ impl JobSlot {
         }
     }
 
+    /// The parent a freed job's slot is to be taken out of (`Hot::unlink_parent`), while it waits on the unlink stack.
+    pub(crate) fn unlink_parent(&self) -> Option<u32> {
+        self.hot
+            .unlink_parent
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+    }
+
     pub(crate) fn rec(&self) -> &crate::ledger::Rec {
         &self.rec
     }
@@ -1517,6 +1525,8 @@ impl Jobs {
         hot.regions.store(limits.regions, Ordering::Release);
         hot.nonpaged.store(false, Ordering::Release);
         hot.depth.store(depth, Ordering::Release);
+        // (KLIM12: the slot's accounting generation moves before the parent is written, so a flush of the job that held the slot before, still climbing, never takes the new chain)
+        self.0.cpu.begin(id.index());
         // (JBO1: the head's parent, written before the record is reachable: the caller holds its only use)
         self.0.heads.set_parent(id, Some(parent));
         // (a job below `parent` counts against the parent's limit on jobs, and every ancestor's: the counters' charge, exact, no lock)

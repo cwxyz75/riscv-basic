@@ -108,22 +108,41 @@ impl CpuCells {
     }
 
     /// Add `amount` to the job in `slot` and every job above it, **if the record's generation is still `gen`** (low 5 bits): a flush of a job that has gone is dropped.
+    /// A job that ends while the climb runs (`retire` moves its generation, then the head's parent is cleared) has its share go on up from the parent the free
+    /// recorded (`unlink_parent`), so a cell that was taken before `retire` looked is not lost; a slot already used again takes none of it.
     fn flush(&self, slot: u32, gen: u32, amount: u64) {
-        if amount == 0
-            || self.rec(slot).is_none_or(|r| {
-                r.generation.load(Ordering::Relaxed) as u32 & GEN_MASK as u32
-                    != gen & GEN_MASK as u32
-            })
-        {
+        let mask = GEN_MASK as u32;
+        let now = |r: &JobSched| r.generation.load(Ordering::Acquire) as u32 & mask;
+        let Some(r) = self.rec(slot) else { return };
+        if amount == 0 || now(r) != gen & mask {
             return;
         }
-        self.climb(slot, amount);
+        r.cpu.fetch_add(amount, Ordering::Relaxed);
+        let mut at = self.parent_slot(slot);
+        if slot != 0 && now(r) != gen & mask {
+            // (the job ended meanwhile: the parent just read may be the next job's, or none)
+            at = if now(r) == gen.wrapping_add(1) & mask {
+                self.dir
+                    .slot(slot)
+                    .and_then(crate::job::JobSlot::unlink_parent)
+            } else {
+                None
+            };
+        }
+        self.climb_from(at, amount);
     }
 
-    /// The adds, no check: the job and at most `JOB_DEPTH_MAX - 1` jobs above it.
+    /// The adds, no check, from the job in `slot` up.
     fn climb(&self, slot: u32, amount: u64) {
-        let mut at = Some(slot);
-        for _ in 0..crate::job::JOB_DEPTH_MAX {
+        if let Some(r) = self.rec(slot) {
+            r.cpu.fetch_add(amount, Ordering::Relaxed);
+        }
+        self.climb_from(self.parent_slot(slot), amount);
+    }
+
+    /// The adds to `at` and the jobs above it (at most `JOB_DEPTH_MAX - 1`).
+    fn climb_from(&self, mut at: Option<u32>, amount: u64) {
+        for _ in 1..crate::job::JOB_DEPTH_MAX {
             let Some(s) = at else { break };
             if let Some(r) = self.rec(s) {
                 r.cpu.fetch_add(amount, Ordering::Relaxed);
@@ -132,10 +151,22 @@ impl CpuCells {
         }
     }
 
+    /// The slot is made a job's (`Jobs::create`, before its parent is written): what an earlier job's cells held for it is dropped and its generation moves on, so a
+    /// flush of the earlier job that is still climbing finds the slot another's.
+    pub(crate) fn begin(&self, slot: u32) {
+        if let Some(r) = self.rec(slot) {
+            r.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        self.forget(slot);
+    }
+
     /// Hart `hart` ran for `ran` nanoseconds for the job in `slot` (generation `gen`): one compare-and-swap on one of the hart's own words, or, when none is
     /// to be had (a word taken by a swap meanwhile, four times over), the climb at once. Never waits.
     fn add(&self, hart: usize, slot: u32, gen: u32, ran: u64) {
         let mine = self.hart_cells(hart);
+        if ran == 0 {
+            return;
+        }
         if ran > AMOUNT_MASK {
             return self.flush(slot, gen, ran);
         }

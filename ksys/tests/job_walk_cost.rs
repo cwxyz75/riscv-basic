@@ -113,7 +113,7 @@ fn the_job_topic_costs_the_same_over_ten_jobs_and_ten_thousand() {
 
 #[test]
 fn job_set_sched_syncs_the_jobs_below_and_no_others() {
-    // (the sequence of `kernel/src/user/jobcalls.rs::sync_budgets`, repeated here: the kernel's own loop is checked by the census boot, not on the host)
+    // (the sequence of `kernel/src/user/jobcalls.rs::clamp_below`, repeated here: the kernel's own loop is checked by the census boot, not on the host)
     let sched = SchedLimits {
         max_prio: 30,
         rt_budget: 1_000_000,
@@ -431,6 +431,9 @@ fn the_clamp_is_sliced_and_ends_as_the_unsliced_one_does() {
         assert_eq!(a.jobs.sched(id), b.jobs.sched(id), "job {i}");
         lowered += usize::from(b.jobs.sched(id).is_some_and(|s| s.max_prio == 30));
     }
-    assert!(lowered > 1000, "{lowered} jobs were above the new limit");
+    assert!(
+        lowered > MANY / 10,
+        "{lowered} jobs were above the new limit"
+    );
     eprintln!("clamp: {steps} steps, worst {worst}");
 }
