@@ -52755,7 +52755,7 @@ fn a_stack_longer_than_a_slice_is_built_and_freed_in_slices() -> Outcome {
         ..rt::SpawnArgs::default()
     };
     let mut made = None;
-    for room in 0..=100u64 {
+    for room in 0..=600u64 {
         ensure_eq!(
             st(sys::job_set_limits(jq, &limits(base.0 + room * 4096))),
             Some(S::Ok),
