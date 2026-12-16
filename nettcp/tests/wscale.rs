@@ -261,18 +261,23 @@ fn a_window_above_65535_carries_a_whole_buffer_between_two_connections() {
 
 #[test]
 fn the_receive_buffer_has_the_slack_and_charges_for_it() {
+    use nettcp::footprint::heap_footprint as fp;
+    use nettcp::reasm::Reasm;
     let (a, _b) = established(big(), 100, 300);
     assert_eq!(a.rcv_buf_size(), 128 * 1024);
     assert_eq!(a.snd_buf_size(), 16 * 1024);
     assert_eq!(
         a.charged_bytes(),
-        16 * 1024 + 128 * 1024 + 127,
-        "S + R + 2^7 - 1"
+        fp(16 * 1024) + Reasm::charge_of(128 * 1024, 127),
+        "S + R + 2^7 - 1, as the heap commits them, and the room for the out-of-order ranges"
     );
     // a connection that never offers scaling at this size has none
     let locked = Config::default();
     let (a, _b) = established(locked, 100, 300);
-    assert_eq!(a.charged_bytes(), 32 * 1024);
+    assert_eq!(
+        a.charged_bytes(),
+        fp(16 * 1024) + Reasm::charge_of(16 * 1024, 0)
+    );
 }
 
 #[test]

@@ -213,6 +213,14 @@ enum Watch {
 }
 
 impl<C> Core<C> {
+    /// What one connection of state `C` keeps in the server's heap, as a share (a node of an ordered map is at least 5/11 full, and the nodes
+    /// above add a fifth: the whole node a lone entry may need, [`svc::conn_bytes`], over five and a fifth) and the room for its state when
+    /// it ends. A server that makes the client pay for what its connections cost (netd charges it to the account, in bytes) adds this to the
+    /// state's own cost.
+    pub const fn conn_share_bytes() -> usize {
+        svc::conn_bytes::<Slot<C>>() * 6 / 25 + core::mem::size_of::<C>()
+    }
+
     /// A runtime on `port`: `pool` is the server's total (the root account's limits), `max_msg` the largest
     /// request in bytes, `max_handles` the most handles one request may carry (a message with more is a
     /// protocol violation), `hold_timeout` how long (ticks) a reply may be held before its connection ends.

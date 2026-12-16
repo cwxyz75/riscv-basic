@@ -67,6 +67,18 @@ static void refusals(void) {
     CHECK(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0, "SO_REUSEADDR is accepted");
     struct linger l = {1, 5};
     CHECK(setsockopt(s, SOL_SOCKET, SO_LINGER, &l, sizeof l) < 0 && errno == EINVAL, "SO_LINGER {1,5} is EINVAL");
+    /* the buffer sizes are Linux's: never set, the default; set, twice the clamped value */
+    {
+        int v = 0;
+        socklen_t vl = sizeof v;
+        CHECK(getsockopt(s, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0 && v == 131072, "SO_RCVBUF never set reads 131072");
+        int want = 32768;
+        vl = sizeof v;
+        CHECK(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &want, sizeof want) == 0 && getsockopt(s, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0 && v == 65536, "SO_RCVBUF set to 32768 reads back 65536");
+        want = 1000000;
+        vl = sizeof v;
+        CHECK(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &want, sizeof want) == 0 && getsockopt(s, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0 && v == 425984, "SO_RCVBUF set to 1000000 reads back 425984 (twice rmem_max)");
+    }
     char b[4];
     CHECK(recv(s, b, 4, MSG_PEEK) < 0 && errno == EOPNOTSUPP, "MSG_PEEK is EOPNOTSUPP");
     CHECK(send(s, b, 4, MSG_OOB) < 0 && errno == EOPNOTSUPP, "MSG_OOB is EOPNOTSUPP");
