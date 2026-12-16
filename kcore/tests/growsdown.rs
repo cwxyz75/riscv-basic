@@ -17,7 +17,7 @@ const PAGE: u64 = 4096;
 /// 8 MiB, the main stack's reservation.
 const RESERVE: u64 = abi::user::STACK_RESERVE_PAGES;
 const TOP_COMMIT: u64 = abi::user::STACK_COMMIT_INITIAL;
-const VA: u64 = 0xffff_ffd0_0000_0000;
+const VA: u64 = 0x20_0000_0000;
 
 struct World {
     mm: Mm<FakeMem>,
@@ -65,7 +65,7 @@ impl World {
             )
             .unwrap();
         w.space
-            .map_region(&mut w.vmos, VA, RESERVE, vmo, 0, Perms::RW)
+            .map_region(&mut w.vmos, VA, RESERVE, vmo, 0, Perms::RW.user())
             .unwrap();
         assert!(w.space.set_growsdown(&w.vmos, VA));
         (w, vmo)
@@ -138,7 +138,7 @@ fn a_mapping_that_does_not_grow_still_ends_the_process_on_an_uncommitted_page() 
 fn only_a_reserve_vmo_can_grow_down() {
     let (mut w, _) = World::new(10_000, 4000);
     let plain = w.vmos.create_in(&mut w.jobs, 8, w.job).unwrap();
-    let at = VA + 0x20_0000_0000;
+    let at = VA + 0x10_0000_0000;
     w.space
         .map_region(&mut w.vmos, at, 8, plain, 0, Perms::RW)
         .unwrap();
@@ -237,4 +237,85 @@ fn a_split_keeps_both_halves_growing_and_a_merge_needs_them_to_agree() {
     );
     // and a protect of the hole to read-only and back leaves the neighbours growing
     w.touch(1200, Access::Write).unwrap();
+}
+
+/// A copy the kernel makes for a system call (a read into a buffer on the stack, a reply written into one) reaches an uncommitted page of a grow-down mapping
+/// through the same fault path as the program's own touch: the batch is committed and charged, and the copy succeeds. When the commit is refused it is the
+/// call's error (QUOTA, NO_MEMORY), nothing is committed or changed, and the process is not ended by it.
+///
+/// Mutation check (by hand): make `fault_fetch` ignore `plan.grows` and the first half fails on `InvalidArgs` (`Uncommitted`'s status); make `fault_status`
+/// answer `InvalidArgs` for `StackQuota` and the second half fails.
+#[test]
+fn a_kernel_copy_into_an_uncommitted_page_commits_and_charges_it() {
+    use kcore::usercopy::{copy_from_user_in, copy_to_user_in, verify_writable_in};
+    use kcore::vmofam::Single;
+    let (mut w, vmo) = World::new(10_000, 4000);
+    // 16 bytes across the foot of the batch 992..1008 and the top of the batch 976..992: two batches
+    let va = VA + 992 * PAGE - 8;
+    let data: Vec<u8> = (1..=16).collect();
+    copy_to_user_in(
+        &mut w.space,
+        &mut Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        va,
+        &data,
+    )
+    .expect("the kernel's write commits the stack's pages");
+    assert_eq!(
+        w.usage(),
+        TOP_COMMIT + 32,
+        "two batches, charged to the job"
+    );
+    assert!(w.vmos.is_committed(vmo, 976, 32));
+    let back = copy_from_user_in(
+        &mut w.space,
+        &mut Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        va,
+        16,
+    )
+    .unwrap();
+    assert_eq!(
+        back, data,
+        "what the kernel wrote is what the program reads"
+    );
+    // a read of a page below them commits too (a call that reads a buffer the program never wrote reads zeros)
+    let zeros = copy_from_user_in(
+        &mut w.space,
+        &mut Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        VA + 500 * PAGE,
+        8,
+    )
+    .unwrap();
+    assert_eq!(zeros, vec![0u8; 8]);
+    assert_eq!(w.usage(), TOP_COMMIT + 48);
+    // and the check a call makes before it consumes something
+    verify_writable_in(
+        &mut w.space,
+        &mut Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        VA + 200 * PAGE,
+        8,
+    )
+    .unwrap();
+    assert_eq!(w.usage(), TOP_COMMIT + 64);
+    // refused: the job's limit, then the machine's
+    let (mut w, vmo) = World::new(TOP_COMMIT + 10, 4000);
+    let before = (w.usage(), w.vmos.committed_pages(vmo));
+    let r = copy_to_user_in(
+        &mut w.space,
+        &mut Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        VA + 1000 * PAGE,
+        &data,
+    );
+    assert_eq!(r, Err(abi::status::Status::Quota));
+    assert_eq!((w.usage(), w.vmos.committed_pages(vmo)), before);
+    let (mut w, vmo) = World::new(10_000, 4000);
+    w.jobs.set_commit_limit(w.jobs.committed() + 5);
+    let before = (w.usage(), w.vmos.committed_pages(vmo));
+    let r = copy_to_user_in(
+        &mut w.space,
+        &mut Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        VA + 1000 * PAGE,
+        &data,
+    );
+    assert_eq!(r, Err(abi::status::Status::NoMemory));
+    assert_eq!((w.usage(), w.vmos.committed_pages(vmo)), before);
 }
