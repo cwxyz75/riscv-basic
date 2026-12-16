@@ -244,7 +244,8 @@ pub unsafe extern "C" fn pthread_create(
             },
         )
     };
-    if size > rt::abi::spawn::MAX_STACK {
+    // (KLIM4, OD407 (4): a thread's stack has no maximum but the stack arena's size, and what it costs is the job's quota)
+    if size as u64 > rt::abi::user::STACK_ARENA_END - rt::abi::user::STACK_ARENA_BASE {
         return EINVAL;
     }
     let size = size.max(16 * 1024).next_multiple_of(4096);

@@ -701,6 +701,14 @@ pub trait JobsAt {
     fn promised_build(&mut self, f: &mut dyn FnMut()) {
         crate::pagemap::promised_build(f)
     }
+    /// The start of a page fault's commit of a grow-down stack (KLIM4, OD407 (4), amending OD192 point 3): the charges made until `growth_end` are the
+    /// stack's and are not counted as a fault's charge (`debug_stat` 265, which counts what OD224 Q2(a) forbids: a fault that charges for anything else).
+    /// The mark is the kernel's count of charges on this hart now; the host has none.
+    fn growth_begin(&mut self) -> u64 {
+        0
+    }
+    /// The end of what `growth_begin` marked.
+    fn growth_end(&mut self, _mark: u64) {}
 }
 
 impl JobsAt for Jobs {

@@ -85,11 +85,11 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         if parsed.pie {
             base = ksys::place_anywhere(&mut random, &aspace, parsed.span, None)
                 .ok_or(LoadError::NoMemory)?;
-            let total = (STACK_PAGES + 2) * 4096;
+            let total = (STACK_RESERVE_PAGES + 2) * 4096;
             let slots =
                 (abi::user::STACK_ARENA_END - abi::user::STACK_ARENA_BASE - total) / 4096 + 1;
             let at = abi::user::STACK_ARENA_BASE + random(slots) * 4096;
-            stack_top = at + 4096 + STACK_PAGES * 4096;
+            stack_top = at + 4096 + STACK_RESERVE_PAGES * 4096;
         }
         for seg in &parsed.segments {
             let (first, end) = seg.pages();
@@ -125,33 +125,43 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         }
         let k = mem.fresh().map_err(|_| LoadError::NoMemory)?;
         k.vmos.reserve_one().map_err(|_| LoadError::NoMemory)?; // (KT9: the slot's room first)
+                                                                // (KLIM4, OD407 (4): the main stack is 8 MiB reserved, a RESERVE VMO of which the top `STACK_COMMIT_INITIAL` pages are committed (and charged) now, and
+                                                                // mapped grow-down: a fault below them commits 16 pages at a time. Its page tables are built for the whole reservation here, as for any mapping:
+                                                                // a fault builds none)
         let stack = k
             .vmos
-            .create_in(k.jobs, STACK_PAGES, JobId::ROOT)
+            .create_with(k.jobs, STACK_RESERVE_PAGES, JobId::ROOT, true)
             .map_err(|_| LoadError::NoMemory)?;
         vmo_ids.push(stack);
+        k.vmos
+            .commit(
+                k.mm,
+                k.jobs,
+                stack,
+                STACK_RESERVE_PAGES - abi::user::STACK_COMMIT_INITIAL,
+                abi::user::STACK_COMMIT_INITIAL,
+            )
+            .map_err(|_| LoadError::NoMemory)?;
+        let stack_lo = stack_top - STACK_RESERVE_PAGES * 4096;
         aspace
             .reserve_regions(k.jobs, 1)
             .map_err(|_| LoadError::NoMemory)?;
         aspace
-            .reserve_tables(
-                k.mm,
-                k.jobs,
-                JobId::ROOT,
-                stack_top - STACK_PAGES * 4096,
-                STACK_PAGES,
-            )
+            .reserve_tables(k.mm, k.jobs, JobId::ROOT, stack_lo, STACK_RESERVE_PAGES)
             .map_err(|_| LoadError::NoMemory)?;
         aspace
             .map_region(
                 k.vmos,
-                stack_top - STACK_PAGES * 4096,
-                STACK_PAGES,
+                stack_lo,
+                STACK_RESERVE_PAGES,
                 stack,
                 0,
                 Perms::RW.user(),
             )
             .map_err(|_| LoadError::NoMemory)?;
+        if !aspace.set_growsdown(k.vmos, stack_lo) {
+            return Err(LoadError::NoMemory);
+        }
         // AB7: the system library, at a random place of its own
         let (range, _span) = super::syslib::map_into(&mut mem, JobId::ROOT, &mut aspace)
             .map_err(|_| LoadError::NoMemory)?;

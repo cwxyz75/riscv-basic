@@ -224,7 +224,6 @@ fn a_pt_note_outside_the_file_is_refused() {
         (u64::MAX - 4, 16),
         (body_at(1), u64::MAX),
         (1 << 40, 28),
-        (0, MAX_NOTE_SEGMENT + 1),
     ] {
         let img = image(&[Ph(4, 4, offset, filesz)], &n);
         assert_eq!(
@@ -233,6 +232,27 @@ fn a_pt_note_outside_the_file_is_refused() {
             "offset {offset:#x} size {filesz:#x}"
         );
     }
+}
+
+/// KLIM4: no cap on a `PT_NOTE` segment: the notes are walked in place, one header at a time, and nothing is copied (the old limit was 64 KiB). A segment of 1 MiB:
+/// a note of another owner repeated, then ours, last.
+#[test]
+fn a_large_note_segment_is_read_in_place() {
+    let gnu = raw_note(4, 20, 3, b"GNU\0", &[7u8; 20]);
+    let mut notes = Vec::new();
+    while notes.len() + gnu.len() + NOTE_BYTES <= 1024 * 1024 {
+        notes.extend_from_slice(&gnu);
+    }
+    notes.extend(note(12, 5));
+    assert!(notes.len() > 1000 * 1024, "a segment of about 1 MiB");
+    assert_eq!(abi_note(&with_notes(&notes)), Ok((12, 5)));
+    // a second ABI note at the very end is still a duplicate, and a note that runs past the segment is still malformed
+    let mut twice = notes.clone();
+    twice.extend(note(12, 5));
+    assert_eq!(abi_note(&with_notes(&twice)), Err(NoteError::Duplicate));
+    let mut cut = notes.clone();
+    cut.truncate(cut.len() - 4);
+    assert_eq!(abi_note(&with_notes(&cut)), Err(NoteError::Malformed));
 }
 
 #[test]
@@ -325,4 +345,18 @@ fn abi_fits_is_the_rule_over_the_note() {
     assert!(!abi_fits(&image(&[], &[]), run));
     assert!(!abi_fits(&with_notes(&note(12, 0)[..20]), run));
     assert!(!abi_fits(b"not an elf", run));
+}
+
+/// KLIM4: the notes of all the `PT_NOTE` headers together are at most the file's size: a table of headers that each name the whole file is refused at the
+/// second, instead of being read 1,170 times over.
+#[test]
+fn note_segments_that_overlap_are_refused() {
+    let notes = raw_note(5, 4000, 9, b"OTHER", &[0; 4000]);
+    let n = 3usize;
+    let body_at = body_at(n);
+    let phs: Vec<Ph> = (0..n)
+        .map(|_| Ph(4, 4, body_at, notes.len() as u64))
+        .collect();
+    let b = image(&phs, &notes);
+    assert!(matches!(abi_note(&b), Err(NoteError::Malformed)));
 }

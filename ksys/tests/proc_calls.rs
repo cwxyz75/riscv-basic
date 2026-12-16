@@ -3227,6 +3227,127 @@ fn a_mapping_with_no_permissions_has_no_access_until_a_protect_gives_it_some() {
     assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 0);
 }
 
+/// KLIM4 (OD407 (4)): `GROWSDOWN` is for a RESERVE VMO, and never with REPLACE; a mapping that has it grows by the fault (`kcore/tests/growsdown.rs`), and one that
+/// does not (the same VMO mapped without the flag) does not.
+#[test]
+fn growsdown_needs_a_reserve_vmo_and_refuses_replace() {
+    const GROWSDOWN: u64 = abi::map_flags::GROWSDOWN;
+    let (mut w, ph) = world();
+    let plain = w.vmo(4, JobId::ROOT);
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, plain, VA, 0, 4 * 4096, R | W | GROWSDOWN]
+        ),
+        Status::InvalidArgs,
+        "an ordinary VMO"
+    );
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().region_count(),
+        0,
+        "and nothing is left mapped"
+    );
+    let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, true);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, id, 3, 1).unwrap();
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, v, VA, 0, 4 * 4096, R | W | GROWSDOWN | REPLACE]
+        ),
+        Status::InvalidArgs,
+        "with REPLACE"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W | GROWSDOWN]);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 1);
+}
+
+/// KLIM4 (OD407 (4)): a SNAPSHOT clone (what `fork` makes of every region) of a grow-down stack costs the pages the stack holds, not its 8 MiB: the part
+/// below the first page with anything behind it is a new RESERVE VMO in the target, grow-down, and the rest is the copy-on-write child. Both halves work in
+/// the child: the parent's bytes are there, and a touch deep in the unclaimed part commits a batch of 16.
+#[test]
+fn a_snapshot_of_a_growing_stack_copies_only_what_the_stack_holds() {
+    const PAGES: u64 = 2048;
+    const TOP: u64 = 64;
+    let (mut w, ph, ph3) = world_of_four(3000);
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id_with(PAGES, JobId::ROOT, true);
+    w.vmos
+        .commit(&mut w.mm, &mut w.jobs, id, PAGES - TOP, TOP)
+        .unwrap();
+    w.ok(
+        nr::PROCESS_MAP,
+        [
+            ph1,
+            v,
+            VA,
+            0,
+            PAGES * 4096,
+            R | W | abi::map_flags::GROWSDOWN,
+        ],
+    );
+    put(&mut w, 1, VA + (PAGES - 1) * 4096, 7);
+    let pages = |w: &W| {
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(kcore::job::Resource::Pages)
+    };
+    let before = pages(&w);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    let paid = pages(&w) - before;
+    assert!(
+        paid <= 2 * TOP + 8,
+        "the clone paid {paid} pages for a stack that holds {TOP}, not for its {PAGES}"
+    );
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().region_count(),
+        2,
+        "the unclaimed part and the copy"
+    );
+    assert_eq!(
+        byte(&mut w, 2, VA + (PAGES - 1) * 4096),
+        7,
+        "the parent's byte"
+    );
+    put(&mut w, 2, VA + (PAGES - TOP) * 4096, 9); // (the copy's own page)
+    let before = pages(&w);
+    // (a store deep in the part nobody had: committed by the fault, 16 pages, charged to the child's job)
+    let t = w.procs.get(&2).unwrap();
+    t.aspace
+        .held_mut()
+        .handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            VA + 1000 * 4096,
+            kcore::aspace::Access::Write,
+        )
+        .unwrap();
+    assert_eq!(pages(&w) - before, 16, "a batch");
+    // and the parent's own stack is as it was
+    assert_eq!(byte(&mut w, 1, VA + (PAGES - 1) * 4096), 7);
+    // a second fork of the same parent: its stack VMO now hangs under a hidden node and holds no entry of its own, so what the stack holds is behind it
+    // (found through the ancestor), and the copy has the bytes
+    let before = pages(&w);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph3, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    assert!(
+        pages(&w) - before <= 2 * TOP + 8,
+        "the second fork paid {}",
+        pages(&w) - before
+    );
+    assert_eq!(
+        byte(&mut w, 3, VA + (PAGES - 1) * 4096),
+        7,
+        "the second child's copy"
+    );
+}
+
 #[test]
 fn replace_swaps_a_range_for_the_new_mapping_and_keeps_the_rest() {
     let (mut w, ph) = world();

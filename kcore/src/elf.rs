@@ -30,10 +30,90 @@ const PF_W: u32 = 2;
 
 const EHDR: usize = 64;
 const PHDR: usize = 56;
-/// Most program headers accepted.
-pub const MAX_PHNUM: usize = 16;
-/// Most bytes of memory all segments together may ask for.
-pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// The most bytes of program header table accepted: Linux's rule (`load_elf_phdrs`: `e_phnum * e_phentsize` at most 64 KiB), the only bound on the number
+/// of segments (KLIM4, OD407 (4)).
+pub const MAX_PHDR_TABLE_BYTES: u64 = 64 * 1024;
+/// Most program headers accepted: what [`MAX_PHDR_TABLE_BYTES`] holds of the one size an ELF64 header has (1,170).
+pub const MAX_PHNUM: usize = (MAX_PHDR_TABLE_BYTES / PHDR as u64) as usize;
+
+/// Where an image's bytes are: a slice in memory, or (in `rt::spawn`) a VMO read piece by piece. The parser and the note reader ask for a few bytes at a time
+/// and keep none, so an image of any size is looked into with a window of 4 KiB (KLIM4).
+pub trait Source {
+    /// The image's length in bytes.
+    fn len(&self) -> u64;
+    /// Whether the image has no bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Fill `buf` with the bytes at `offset`; `false` if they are not all inside the image or cannot be read.
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool;
+}
+
+impl Source for [u8] {
+    fn len(&self) -> u64 {
+        <[u8]>::len(self) as u64
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        let Ok(at) = usize::try_from(offset) else {
+            return false;
+        };
+        match self.get(at..).and_then(|b| b.get(..buf.len())) {
+            Some(b) => {
+                buf.copy_from_slice(b);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The bytes of the window the readers keep: one read of the source at a time.
+const WINDOW: usize = 4096;
+
+/// A reader over a [`Source`] that fetches `WINDOW` bytes at a time, so that the sequential reads of a header table, a dynamic section, a relocation table or a
+/// note segment cost one read of the source for every 4 KiB, not one for every entry.
+struct Reader<'a, S: Source + ?Sized> {
+    src: &'a S,
+    buf: Vec<u8>,
+    start: u64,
+    have: usize,
+}
+
+impl<'a, S: Source + ?Sized> Reader<'a, S> {
+    fn new(src: &'a S) -> Reader<'a, S> {
+        Reader {
+            src,
+            buf: alloc::vec![0u8; WINDOW],
+            start: 0,
+            have: 0,
+        }
+    }
+
+    /// The `n` (at most `WINDOW`) bytes at `offset`, or `None` if they are not all inside the image.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: `have` is at most the buffer's length and `offset >= start` is checked before the difference; `n <= WINDOW` is checked, so the slices are inside the buffer
+    fn at(&mut self, offset: u64, n: usize) -> Option<&[u8]> {
+        if n > WINDOW {
+            return None;
+        }
+        let end = offset.checked_add(n as u64)?;
+        if end > self.src.len() {
+            return None;
+        }
+        let inside = offset >= self.start && end <= self.start + self.have as u64;
+        if !inside {
+            let take = (self.src.len() - offset).min(WINDOW as u64) as usize;
+            if !self.src.read(offset, &mut self.buf[..take]) {
+                self.have = 0;
+                return None;
+            }
+            self.start = offset;
+            self.have = take;
+        }
+        let from = (offset - self.start) as usize;
+        self.buf.get(from..from + n)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElfError {
@@ -58,6 +138,7 @@ pub enum ElfError {
     Overlap,
     /// A segment would overlap the stack the kernel maps for the process.
     OverlapsStack,
+    /// Kept for callers that name it: no size of its own is refused any more (KLIM4): an image the job's quota cannot hold fails where its memory is made.
     TooBig,
     EntryNotExecutable,
     NoLoadSegments,
@@ -94,7 +175,7 @@ pub struct Image {
     pub pie: bool,
     /// For a static-PIE, the bytes from the base to the end of its last segment, rounded up to a page (what one reservation must cover); 0 for `ET_EXEC`.
     pub span: u64,
-    /// For a static-PIE, its `R_RISCV_RELATIVE` relocations (checked: each word lies inside one segment's file bytes).
+    /// For a static-PIE, its `R_RISCV_RELATIVE` relocations (checked: each word lies inside one segment's file bytes), **sorted by offset**.
     pub relocs: crate::chunkvec::ChunkVec<Reloc>, // (one per pointer in the image: in blocks of at most the stated order, OD227 point 7)
 }
 
@@ -106,14 +187,28 @@ pub struct Reloc {
 }
 
 impl Image {
-    /// Apply the relocations that fall in segment `seg`'s file bytes to `buf`, a copy of those `seg.filesz` bytes, for an image placed at `base`.
+    /// Does any relocation fall in segment `seg`'s file bytes (a search, not a pass)?
+    pub fn relocs_in(&self, seg: &Segment) -> bool {
+        let from = self.relocs.partition_point(|r| r.offset < seg.vaddr);
+        self.relocs
+            .get(from)
+            .is_some_and(|r| r.offset < seg.vaddr.saturating_add(seg.filesz))
+    }
+
+    /// Apply the relocations that fall in segment `seg`'s file bytes to `buf`, a copy of those `seg.filesz` bytes, for an image placed at `base`. The relocations
+    /// are sorted by offset, so the segment's are found by a search and walked, and the work over all the segments of an image is its relocations' and a search for
+    /// each segment, never a pass over every relocation for every segment.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: `parse` checked every word (8 bytes, offset..offset+8) to lie inside one segment's `vaddr..vaddr + filesz`; the slice is checked to be that long
     pub fn relocate(&self, seg: &Segment, buf: &mut [u8], base: u64) {
         if buf.len() as u64 != seg.filesz {
             return;
         }
-        for r in &self.relocs {
-            if r.offset >= seg.vaddr && r.offset + 8 <= seg.vaddr + seg.filesz {
+        let from = self.relocs.partition_point(|r| r.offset < seg.vaddr);
+        for r in self.relocs.iter_range(from, self.relocs.len()) {
+            if r.offset >= seg.vaddr + seg.filesz {
+                break;
+            }
+            if r.offset + 8 <= seg.vaddr + seg.filesz {
                 let at = (r.offset - seg.vaddr) as usize;
                 buf[at..at + 8].copy_from_slice(&base.wrapping_add(r.addend).to_le_bytes());
             }
@@ -137,8 +232,9 @@ const DT_GNU_HASH: u64 = 0x6fff_fef5;
 const DT_FLAGS_1: u64 = 0x6fff_fffb;
 const DT_RELACOUNT: u64 = 0x6fff_fff9;
 const R_RISCV_RELATIVE: u64 = 3;
-/// Most bytes a static-PIE may span (the same bound as the segments together, plus what the gaps between them can cost).
-pub const MAX_PIE_SPAN: u64 = 128 * 1024 * 1024;
+/// Most bytes a static-PIE may span: what an ANYWHERE mapping can be placed in, the map arena (`MAP_ARENA_BASE` to `STACK_ARENA_BASE`, KLIM4): a larger one
+/// could never be given a place.
+pub const MAX_PIE_SPAN: u64 = abi::user::STACK_ARENA_BASE - abi::user::MAP_ARENA_BASE;
 
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: every caller checked `at + 2 <= b.len()` (the header and table sizes were checked against the file length first)
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -155,13 +251,22 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-// INVARIANT: the file is hostile data: the header length (64 bytes) and every program header's range were checked against the file length before these reads, with checked_add on the offsets
-#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the boot loader's images and the system library, read at boot)
+/// Parse an ELF image held in memory (see [`parse_source`]).
 pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
-    if bytes.len() < EHDR {
-        return Err(ElfError::TooShort);
+    parse_source(bytes)
+}
+
+/// The header of an ELF64 file: (`pie`, entry, program header offset, program header count), the checks of the fields before the table.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: phnum is a u16 and the table's size was checked against 64 KiB first; `bytes` is the 64-byte header (`r.at(0, EHDR)` was `Some`), every index in it is below 64
+fn parse_header<S: Source + ?Sized>(
+    r: &mut Reader<'_, S>,
+) -> Result<(bool, u64, u64, usize), ElfError> {
+    let mut h = [0u8; EHDR];
+    match r.at(0, EHDR) {
+        Some(b) => h.copy_from_slice(b),
+        None => return Err(ElfError::TooShort),
     }
+    let bytes = &h[..];
     if &bytes[..4] != b"\x7fELF" {
         return Err(ElfError::BadMagic);
     }
@@ -189,20 +294,38 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
     if phentsize != PHDR {
         return Err(ElfError::BadProgramHeaders);
     }
-    if phnum > MAX_PHNUM {
+    // (Linux's rule, `load_elf_phdrs`: the table is at most 64 KiB)
+    if (phnum as u64) * (PHDR as u64) > MAX_PHDR_TABLE_BYTES {
         return Err(ElfError::TooManySegments);
     }
-    let table_end = (phnum as u64)
+    (phnum as u64)
         .checked_mul(PHDR as u64)
         .and_then(|n| n.checked_add(phoff))
-        .filter(|&e| e <= bytes.len() as u64)
+        .filter(|&e| e <= r.src.len())
         .ok_or(ElfError::BadProgramHeaders)?;
-    let _ = table_end;
+    Ok((pie, entry, phoff, phnum))
+}
+
+/// Parse and validate the ELF image `src` holds. Reads the header, the program header table (at most 64 KiB), a static-PIE's dynamic section and relocation
+/// table, a window of 4 KiB at a time; the segments' bytes are never read. The work is linear in the table sizes, with sorts where an order is needed (no pass
+/// over every segment for every segment or relocation).
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+// INVARIANT: the file is hostile data: the header length (64 bytes) and every program header's range were checked against the file length before these reads, with checked_add on the offsets
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the boot loader's images and the system library, read at boot)
+pub fn parse_source<S: Source + ?Sized>(src: &S) -> Result<Image, ElfError> {
+    let mut r = Reader::new(src);
+    let (pie, entry, phoff, phnum) = parse_header(&mut r)?;
+    let len = src.len();
     let mut segments: Vec<Segment> = Vec::new();
     let mut total: u64 = 0;
     let mut dynamic: Option<(u64, u64)> = None; // (file offset, filesz) of a static-PIE's PT_DYNAMIC
     for i in 0..phnum {
-        let at = phoff as usize + i * PHDR;
+        let mut ph = [0u8; PHDR];
+        match r.at(phoff + (i * PHDR) as u64, PHDR) {
+            Some(b) => ph.copy_from_slice(b),
+            None => return Err(ElfError::BadProgramHeaders),
+        }
+        let (bytes, at) = (&ph[..], 0usize);
         let (kind, flags) = (u32_at(bytes, at), u32_at(bytes, at + 4));
         match kind {
             PT_INTERP => return Err(ElfError::Dynamic),
@@ -231,7 +354,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
                     .checked_add(memsz)
                     .ok_or(ElfError::SegmentOutsideUser)?;
                 if pie {
-                    // (offsets from the base: the span is what must fit the user half, checked below; the stack is the loader's to avoid)
+                    // (offsets from the base: the span is what must fit the map arena an ANYWHERE reservation is placed in; the stack is the loader's to avoid)
                     if end > MAX_PIE_SPAN {
                         return Err(ElfError::SegmentOutsideUser);
                     }
@@ -240,7 +363,8 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
                         return Err(ElfError::SegmentOutsideUser);
                     }
                     // The stack (and its guard page below) belongs to the kernel's process setup.
-                    let stack_lo = abi::user::STACK_TOP - (abi::user::STACK_PAGES + 1) * PAGE_SIZE;
+                    let stack_lo =
+                        abi::user::STACK_TOP - (abi::user::STACK_RESERVE_PAGES + 1) * PAGE_SIZE;
                     if vaddr < abi::user::STACK_TOP && end > stack_lo {
                         return Err(ElfError::OverlapsStack);
                     }
@@ -248,7 +372,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
                 let file_end = offset
                     .checked_add(filesz)
                     .ok_or(ElfError::SegmentOutsideFile)?;
-                if file_end > bytes.len() as u64 {
+                if file_end > len {
                     return Err(ElfError::SegmentOutsideFile);
                 }
                 if vaddr % PAGE_SIZE != offset % PAGE_SIZE {
@@ -258,10 +382,11 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
                 if w && x {
                     return Err(ElfError::WriteExec);
                 }
-                total = total.saturating_add(memsz);
-                if total > MAX_IMAGE_BYTES {
-                    return Err(ElfError::TooBig);
-                }
+                // (no size of its own: the sum of the segments' memory is checked against the user half, and the job's quota refuses what it cannot hold)
+                total = total
+                    .checked_add(memsz)
+                    .filter(|&t| t <= TOP)
+                    .ok_or(ElfError::SegmentOutsideUser)?;
                 let perms = Perms {
                     read: true,
                     write: w,
@@ -282,14 +407,16 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
     if segments.is_empty() {
         return Err(ElfError::NoLoadSegments);
     }
-    for (i, a) in segments.iter().enumerate() {
-        let (a0, a1) = a.pages();
-        for b in &segments[..i] {
-            let (b0, b1) = b.pages();
-            if a0 < b1 && b0 < a1 {
-                return Err(ElfError::Overlap);
-            }
+    // (sorted by first page, a neighbour check: no two segments share a page; not a pass over every pair)
+    let mut reached = 0u64;
+    let mut order: Vec<usize> = (0..segments.len()).collect();
+    order.sort_unstable_by_key(|&i| segments[i].pages().0);
+    for &i in &order {
+        let (a0, a1) = segments[i].pages();
+        if a0 < reached {
+            return Err(ElfError::Overlap);
         }
+        reached = a1;
     }
     if !segments
         .iter()
@@ -308,7 +435,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
         0
     };
     let relocs = match dynamic {
-        Some((doff, dsz)) => check_relocations(bytes, &segments, doff, dsz, span)?,
+        Some((doff, dsz)) => check_relocations(&mut r, &sorted_index(&segments), doff, dsz, span)?,
         None => crate::chunkvec::ChunkVec::new(),
     };
     Ok(Image {
@@ -320,27 +447,49 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
     })
 }
 
+/// The segments' file ranges, `(vaddr, vaddr + filesz, offset)`, sorted by `vaddr` (no two segments share a page, so no two ranges overlap): where a word
+/// or a table at a link address lies in some segment's file bytes is one binary search.
+fn sorted_index(segments: &[Segment]) -> Vec<(u64, u64, u64)> {
+    let mut v: Vec<(u64, u64, u64)> = segments
+        .iter()
+        .map(|s| (s.vaddr, s.vaddr.saturating_add(s.filesz), s.offset))
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The segment (from `sorted_index`) whose file bytes hold `[at, end)`: `(vaddr, offset)` of it.
+fn file_bytes_holding(index: &[(u64, u64, u64)], at: u64, end: u64) -> Option<(u64, u64)> {
+    let after = index.partition_point(|&(v, _, _)| v <= at);
+    let &(vaddr, file_end, offset) = after.checked_sub(1).and_then(|i| index.get(i))?;
+    (end <= file_end).then_some((vaddr, offset))
+}
+
 /// A static-PIE's dynamic section and relocation table (see the module comment): only the allowed tags, a table inside a loaded segment's file bytes, every
 /// entry an `R_RISCV_RELATIVE` (symbol 0) on an 8-byte word inside a writable segment.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 // INVARIANT: every range is checked against the file length with checked_add before the reads; the loop counts below the table's checked size
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (as `parse`)
-fn check_relocations(
-    bytes: &[u8],
-    segments: &[Segment],
+fn check_relocations<S: Source + ?Sized>(
+    r: &mut Reader<'_, S>,
+    index: &[(u64, u64, u64)],
     doff: u64,
     dsz: u64,
     span: u64,
 ) -> Result<crate::chunkvec::ChunkVec<Reloc>, ElfError> {
     let end = doff.checked_add(dsz).ok_or(ElfError::Dynamic)?;
-    if end > bytes.len() as u64 || !dsz.is_multiple_of(16) {
+    if end > r.src.len() || !dsz.is_multiple_of(16) {
         return Err(ElfError::Dynamic);
     }
     let (mut rela, mut relasz, mut relaent) = (None::<u64>, 0u64, 24u64);
     let mut terminated = false;
-    for i in 0..(dsz / 16) as usize {
-        let at = doff as usize + i * 16;
-        let (tag, val) = (u64_at(bytes, at), u64_at(bytes, at + 8));
+    for i in 0..dsz / 16 {
+        let mut e = [0u8; 16];
+        match r.at(doff + i * 16, 16) {
+            Some(b) => e.copy_from_slice(b),
+            None => return Err(ElfError::Dynamic),
+        }
+        let (tag, val) = (u64_at(&e, 0), u64_at(&e, 8));
         match tag {
             DT_NULL => {
                 terminated = true;
@@ -363,37 +512,66 @@ fn check_relocations(
     };
     // the table lies in the file bytes of one loaded segment (its address is a link address: a vaddr)
     let table_end = rela.checked_add(relasz).ok_or(ElfError::Relocation)?;
-    let seg = segments
-        .iter()
-        .find(|s| s.vaddr <= rela && table_end <= s.vaddr.saturating_add(s.filesz))
-        .ok_or(ElfError::Relocation)?;
-    let at0 = (seg.offset + (rela - seg.vaddr)) as usize; // (inside the file: the segment's file range was checked)
+    let (seg_vaddr, seg_offset) =
+        file_bytes_holding(index, rela, table_end).ok_or(ElfError::Relocation)?;
+    let at0 = seg_offset + (rela - seg_vaddr); // (inside the file: the segment's file range was checked)
     let mut out = crate::chunkvec::ChunkVec::new();
-    for i in 0..(relasz / 24) as usize {
-        let at = at0 + i * 24;
-        let (r_off, info, addend) = (
-            u64_at(bytes, at),
-            u64_at(bytes, at + 8),
-            u64_at(bytes, at + 16),
-        );
+    for i in 0..relasz / 24 {
+        let mut e = [0u8; 24];
+        match r.at(at0 + i * 24, 24) {
+            Some(b) => e.copy_from_slice(b),
+            None => return Err(ElfError::Relocation),
+        }
+        let (r_off, info, addend) = (u64_at(&e, 0), u64_at(&e, 8), u64_at(&e, 16));
         if info != R_RISCV_RELATIVE {
             return Err(ElfError::Relocation); // (type 3 in the low word, symbol 0 in the high)
         }
         let word_end = r_off.checked_add(8).ok_or(ElfError::Relocation)?;
         // (the word must be copied from the file, so that the loader can patch its copy; the target must be inside the image)
-        let in_file = r_off.is_multiple_of(8)
-            && segments
-                .iter()
-                .any(|s| s.vaddr <= r_off && word_end <= s.vaddr + s.filesz);
+        let in_file =
+            r_off.is_multiple_of(8) && file_bytes_holding(index, r_off, word_end).is_some();
         if !in_file || addend > span {
             return Err(ElfError::Relocation);
         }
+        // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)
+        out.try_reserve(1).map_err(|_| ElfError::Relocation)?;
         out.push(Reloc {
             offset: r_off,
             addend,
         });
     }
+    sort_relocs(&mut out);
     Ok(out)
+}
+
+/// Sort the relocations by offset, in place (a heapsort over the vector's own `get` and `swap`: no memory of its own, and no more than `n log n` steps).
+fn sort_relocs(v: &mut crate::chunkvec::ChunkVec<Reloc>) {
+    let key = |v: &crate::chunkvec::ChunkVec<Reloc>, i: usize| v.get(i).map_or(0, |r| r.offset);
+    // the sift of the element at `root` down in the heap of the first `n`
+    let sift = |v: &mut crate::chunkvec::ChunkVec<Reloc>, mut root: usize, n: usize| loop {
+        let Some(mut child) = root.checked_mul(2).and_then(|c| c.checked_add(1)) else {
+            return;
+        };
+        if child >= n {
+            return;
+        }
+        if child.saturating_add(1) < n && key(v, child) < key(v, child.saturating_add(1)) {
+            child = child.saturating_add(1);
+        }
+        if key(v, root) >= key(v, child) {
+            return;
+        }
+        v.swap(root, child);
+        root = child;
+    };
+    let n = v.len();
+    for root in (0..n / 2).rev() {
+        sift(v, root, n);
+    }
+    for end in (1..n).rev() {
+        v.swap(0, end);
+        sift(v, 0, end);
+    }
 }
 
 // ---- the ABI note (AC1b) ----
@@ -403,7 +581,7 @@ fn check_relocations(
 pub enum NoteError {
     /// Not an ELF64 little-endian file with a program header table inside it.
     BadElf,
-    /// A `PT_NOTE` segment that is not entirely inside the file, or larger than [`MAX_NOTE_SEGMENT`].
+    /// A `PT_NOTE` segment that is not entirely inside the file.
     BadSegment,
     /// A note whose header, name, descriptor or padding does not fit its segment.
     Malformed,
@@ -415,14 +593,8 @@ pub enum NoteError {
     Missing,
 }
 
-/// The largest `PT_NOTE` segment looked into: the program's own note is 28 bytes, so a segment of this size is already odd.
-pub const MAX_NOTE_SEGMENT: u64 = 64 * 1024;
-
 const PT_NOTE: u32 = 4;
 
-fn le16(b: &[u8]) -> Option<u16> {
-    Some(u16::from_le_bytes(*b.first_chunk::<2>()?))
-}
 fn le32(b: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(*b.first_chunk::<4>()?))
 }
@@ -430,22 +602,51 @@ fn le64(b: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(*b.first_chunk::<8>()?))
 }
 /// The bytes needed after `n` to make a multiple of 4 (the padding of a note's name and descriptor).
-fn pad4(n: usize) -> usize {
+fn pad4(n: u64) -> u64 {
     n.wrapping_neg() & 3
 }
 
 /// The ABI version pair `(major, minor)` a program was built against, from its `.note.sysabi` note (`abi::version`, SYSCALLS.md "ABI"): the one
 /// note with the owner [`abi::version::NOTE_OWNER`], type [`abi::version::NOTE_TYPE`] and an eight-byte descriptor (two little-endian `u32`)
 /// in any `PT_NOTE` segment. Separate from [`parse`], so that a caller that wants no note (the system library's load) does not ask for one.
-/// Pure and panic-free on any input (INVARIANTS M7): the header, every `PT_NOTE` segment and every note in it are cut out of the file and the
-/// segment with `get` and `split_at_checked` (a size, the padding after the name and after the descriptor, all inside the segment), never indexed
-/// or added unchecked, and notes of other owners must be well formed too, since a malformed segment is not one to trust.
+/// Pure and panic-free on any input (INVARIANTS M7): the header, every `PT_NOTE` segment and every note in it are walked **in place** in the image, one note
+/// header at a time (a segment of any size, none of it copied: KLIM4), with every offset and size added with checked arithmetic and compared with the segment's
+/// end (a size, the padding after the name and after the descriptor, all inside the segment), and notes of other owners must be well formed too, since a
+/// malformed segment is not one to trust.
 pub fn abi_note(bytes: &[u8]) -> Result<(u32, u32), NoteError> {
-    let table = phdr_table(bytes).ok_or(NoteError::BadElf)?;
+    abi_note_source(bytes)
+}
+
+/// [`abi_note`] of an image a [`Source`] holds (a VMO read in pieces: `rt::spawn`).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (as `abi_note`'s callers: the loader's start at boot, user code's `rt::spawn`)
+pub fn abi_note_source<S: Source + ?Sized>(src: &S) -> Result<(u32, u32), NoteError> {
+    let mut r = Reader::new(src);
+    let (_, _, phoff, phnum) = parse_header(&mut r).map_err(|_| NoteError::BadElf)?;
     let mut found: Option<(u32, u32)> = None;
-    for ph in table.as_chunks::<PHDR>().0 {
-        if le32(ph) == Some(PT_NOTE) {
-            scan_notes(note_segment(bytes, ph)?, &mut found)?;
+    // (the notes' bytes all together are at most the file's: with a header table of 1,170 entries, each one naming the whole file, the work would be
+    // 1,170 times the image: a segment that overlaps another's notes is malformed)
+    let mut note_bytes = 0u64;
+    for i in 0..phnum {
+        let at = phoff.saturating_add((i as u64).saturating_mul(PHDR as u64));
+        let mut ph = [0u8; PHDR];
+        match r.at(at, PHDR) {
+            Some(b) => ph.copy_from_slice(b),
+            None => return Err(NoteError::BadElf),
+        }
+        if le32(&ph) == Some(PT_NOTE) {
+            let (offset, filesz) = (ph.get(8..).and_then(le64), ph.get(32..).and_then(le64));
+            let (Some(offset), Some(filesz)) = (offset, filesz) else {
+                return Err(NoteError::BadElf);
+            };
+            let end = offset.checked_add(filesz).ok_or(NoteError::BadSegment)?;
+            if end > src.len() {
+                return Err(NoteError::BadSegment);
+            }
+            note_bytes = note_bytes.saturating_add(filesz);
+            if note_bytes > src.len() {
+                return Err(NoteError::Malformed);
+            }
+            scan_notes(&mut r, (offset, end), &mut found)?;
         }
     }
     found.ok_or(NoteError::Missing)
@@ -455,78 +656,73 @@ pub fn abi_note(bytes: &[u8]) -> Result<(u32, u32), NoteError> {
 /// `abi::version::compatible` holds for the pair in it. A program with no usable note does not fit (AC1b: the strict answer). The one question
 /// the kernel's loader and `rt::spawn` ask.
 pub fn abi_fits(bytes: &[u8], running: (u32, u32)) -> bool {
-    abi_note(bytes).is_ok_and(|built| abi::version::compatible(built, running))
+    abi_fits_source(bytes, running)
 }
 
-/// The program header table of an ELF64 little-endian file: `phnum` headers of `PHDR` bytes, all inside the file (`None` if the header is not one).
-#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the kernel reads a program's note in the loader's start at boot or in a kernel test; user code reads it in `rt::spawn`; the lint counts every `?` temporary, the real frame is small)
-fn phdr_table(bytes: &[u8]) -> Option<&[u8]> {
-    let h = bytes.get(..EHDR)?;
-    if h.get(..4)? != b"\x7fELF" || *h.get(4)? != 2 || *h.get(5)? != 1 {
-        return None;
-    }
-    let phentsize = usize::from(le16(h.get(54..)?)?);
-    let phnum = usize::from(le16(h.get(56..)?)?);
-    if phentsize != PHDR || phnum > MAX_PHNUM {
-        return None;
-    }
-    let phoff = usize::try_from(le64(h.get(32..)?)?).ok()?;
-    bytes.get(phoff..)?.get(..phnum.checked_mul(PHDR)?)
+/// [`abi_fits`] of an image a [`Source`] holds.
+pub fn abi_fits_source<S: Source + ?Sized>(src: &S, running: (u32, u32)) -> bool {
+    abi_note_source(src).is_ok_and(|built| abi::version::compatible(built, running))
 }
 
-/// The file bytes of the `PT_NOTE` program header `ph`: inside the file and at most [`MAX_NOTE_SEGMENT`].
-fn note_segment<'a>(bytes: &'a [u8], ph: &[u8]) -> Result<&'a [u8], NoteError> {
-    let (offset, filesz) = (ph.get(8..).and_then(le64), ph.get(32..).and_then(le64));
-    let (Some(offset), Some(filesz)) = (offset, filesz) else {
-        return Err(NoteError::BadElf);
-    };
-    if filesz > MAX_NOTE_SEGMENT {
-        return Err(NoteError::BadSegment);
-    }
-    let (Ok(offset), Ok(filesz)) = (usize::try_from(offset), usize::try_from(filesz)) else {
-        return Err(NoteError::BadSegment);
-    };
-    bytes
-        .get(offset..)
-        .and_then(|b| b.get(..filesz))
-        .ok_or(NoteError::BadSegment)
-}
-
-/// Every note of one `PT_NOTE` segment, `found` taking the ABI note (a second one, or one with a descriptor of the wrong size, is an error).
-fn scan_notes(mut seg: &[u8], found: &mut Option<(u32, u32)>) -> Result<(), NoteError> {
-    while !seg.is_empty() {
-        seg = one_note(seg, found)?;
+/// Every note of the segment `[from, end)` of the image, `found` taking the ABI note (a second one, or one with a descriptor of the wrong size, is an error).
+fn scan_notes<S: Source + ?Sized>(
+    r: &mut Reader<'_, S>,
+    (from, end): (u64, u64),
+    found: &mut Option<(u32, u32)>,
+) -> Result<(), NoteError> {
+    let mut at = from;
+    while at < end {
+        at = one_note(r, at, end, found)?;
     }
     Ok(())
 }
 
-/// The note at the start of `seg`: the rest of the segment after it. The 12-byte header, the name and the descriptor, each name and descriptor
+/// The note at `at` in the segment that ends at `end`: where the next begins. The 12-byte header, the name and the descriptor, each name and descriptor
 /// followed by its padding to 4, must all be inside the segment (the padding too: a note whose padding runs past the segment is malformed).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the kernel reads a program's note in the loader's start at boot or in a kernel test; user code reads it in `rt::spawn`; the lint counts every `?` temporary, the real frame is small)
-fn one_note<'a>(seg: &'a [u8], found: &mut Option<(u32, u32)>) -> Result<&'a [u8], NoteError> {
+fn one_note<S: Source + ?Sized>(
+    r: &mut Reader<'_, S>,
+    at: u64,
+    end: u64,
+    found: &mut Option<(u32, u32)>,
+) -> Result<u64, NoteError> {
     let bad = NoteError::Malformed;
-    let (head, rest) = seg.split_at_checked(12).ok_or(bad)?;
+    let head_end = at.checked_add(12).filter(|&e| e <= end).ok_or(bad)?;
+    let mut head = [0u8; 12];
+    head.copy_from_slice(r.at(at, 12).ok_or(bad)?);
     let (namesz, descsz, ty) = (
-        le32(head).ok_or(bad)? as usize,
-        head.get(4..).and_then(le32).ok_or(bad)? as usize,
+        u64::from(le32(&head).ok_or(bad)?),
+        u64::from(head.get(4..).and_then(le32).ok_or(bad)?),
         head.get(8..).and_then(le32).ok_or(bad)?,
     );
-    let (name, rest) = rest.split_at_checked(namesz).ok_or(bad)?;
-    let (_, rest) = rest.split_at_checked(pad4(namesz)).ok_or(bad)?;
-    let (desc, rest) = rest.split_at_checked(descsz).ok_or(bad)?;
-    let (_, rest) = rest.split_at_checked(pad4(descsz)).ok_or(bad)?;
-    if name == abi::version::NOTE_OWNER && ty == abi::version::NOTE_TYPE {
-        if descsz != abi::version::NOTE_DESC_BYTES {
-            return Err(NoteError::BadDesc);
+    let desc_at = head_end
+        .checked_add(namesz)
+        .and_then(|e| e.checked_add(pad4(namesz)))
+        .filter(|&e| e <= end)
+        .ok_or(bad)?;
+    let next = desc_at
+        .checked_add(descsz)
+        .and_then(|e| e.checked_add(pad4(descsz)))
+        .filter(|&e| e <= end)
+        .ok_or(bad)?;
+    if namesz == abi::version::NOTE_OWNER.len() as u64 && ty == abi::version::NOTE_TYPE {
+        let mut name = [0u8; 7];
+        name.copy_from_slice(r.at(head_end, 7).ok_or(bad)?);
+        if &name == abi::version::NOTE_OWNER {
+            if descsz != abi::version::NOTE_DESC_BYTES as u64 {
+                return Err(NoteError::BadDesc);
+            }
+            if found.is_some() {
+                return Err(NoteError::Duplicate);
+            }
+            let mut desc = [0u8; 8];
+            desc.copy_from_slice(r.at(desc_at, 8).ok_or(bad)?);
+            let pair = (le32(&desc), desc.get(4..).and_then(le32));
+            let (Some(major), Some(minor)) = pair else {
+                return Err(bad);
+            };
+            *found = Some((major, minor));
         }
-        if found.is_some() {
-            return Err(NoteError::Duplicate);
-        }
-        let pair = (le32(desc), desc.get(4..).and_then(le32));
-        let (Some(major), Some(minor)) = pair else {
-            return Err(bad);
-        };
-        *found = Some((major, minor));
     }
-    Ok(rest)
+    Ok(next)
 }

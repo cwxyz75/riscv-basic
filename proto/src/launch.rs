@@ -19,7 +19,6 @@ pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
     crate::retry::key_for(msg, retry_class)
 }
 
-pub const MAX_IMAGE: u64 = 4 * 1024 * 1024;
 /// Handles a `Spawn` may carry: the image VMO plus at most the startup message's.
 pub const MAX_HANDLES: usize = 1 + startup::MAX_HANDLES;
 pub const HEADER: usize = 28;
@@ -67,7 +66,7 @@ pub enum LaunchError {
 
 impl Spawn<'_> {
     pub fn encode(&self) -> Result<Vec<u8>, LaunchError> {
-        if self.image_len == 0 || self.image_len > MAX_IMAGE {
+        if self.image_len == 0 || self.image_offset.checked_add(self.image_len).is_none() {
             return Err(LaunchError::BadImage);
         }
         if self.startup.len() > startup::MAX_BYTES {
@@ -94,7 +93,8 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
     }
     let image_offset = rd_u64(b, 8).ok_or(LaunchError::TooShort)?;
     let image_len = rd_u64(b, 16).ok_or(LaunchError::TooShort)?;
-    if image_len == 0 || image_len > MAX_IMAGE || image_offset.checked_add(image_len).is_none() {
+    // (KLIM4: no size of its own: the image is bounded by its VMO, which the launcher checks against `vmo_get_size`)
+    if image_len == 0 || image_offset.checked_add(image_len).is_none() {
         return Err(LaunchError::BadImage);
     }
     let slen = rd_u32(b, 24).ok_or(LaunchError::TooShort)? as usize;

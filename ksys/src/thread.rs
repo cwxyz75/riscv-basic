@@ -547,7 +547,7 @@ fn spawn_record<M: PhysMem>(
 /// `thread_spawn`'s checks: the record first (a bad pointer is the first error), then the handle, the priority, the target's state, the entry,
 /// the sizes and the flags, the thread backstop, and the place of the stack. Nothing changes. A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects)]
-// INVARIANT: stack_bytes and guard_bytes are at most MAX_STACK (checked into `sizes_ok`), so the sums are far below u64::MAX
+// INVARIANT: stack_bytes and guard_bytes are checked against the stack arena's size (`stack_plan`) before any sum, so the sums are far below u64::MAX
 #[inline(never)]
 fn spawn_args<M: PhysMem>(
     us: &Shared,
@@ -645,14 +645,13 @@ fn spawn_valid(
     }
     let own_stack = flags & sp::CALLER_STACK != 0;
     let entry_ok = space.region_perms_at(entry).is_some_and(|p| p.exec);
-    let sizes_ok = stack_bytes <= sp::MAX_STACK && guard_bytes <= sp::MAX_STACK;
     let sp_ok = if own_stack {
         caller_sp.is_multiple_of(16) && (abi::user::BASE..=abi::user::TOP).contains(&caller_sp)
     } else {
         caller_sp == 0
     };
     // (with a caller stack the sizes mean nothing: asking for some is a mistake)
-    let sizes_ok = sizes_ok && (!own_stack || (stack_bytes == 0 && guard_bytes == 0));
+    let sizes_ok = !own_stack || (stack_bytes == 0 && guard_bytes == 0);
     if !entry_ok
         || !sizes_ok
         || !sp_ok
@@ -678,6 +677,12 @@ fn stack_plan(
     (stack_bytes, guard_bytes): (u64, u64),
 ) -> Result<(StackLens, Option<u64>), Status> {
     use abi::spawn as sp;
+    // (KLIM4, OD407 (4): a thread's stack has no maximum but the arena's: a length the arena cannot hold is the answer for "no gap", NO_MEMORY, checked before
+    // any rounding or sum so that nothing can overflow; what a stack that fits costs is the quota's to refuse, QUOTA)
+    let arena = abi::user::STACK_ARENA_END - abi::user::STACK_ARENA_BASE;
+    if !own_stack && (stack_bytes > arena || guard_bytes > arena) {
+        return Err(Status::NoMemory);
+    }
     let stack_len = if stack_bytes == 0 {
         sp::DEFAULT_STACK
     } else {
@@ -703,7 +708,7 @@ fn stack_plan(
 /// (T83 (8)): only the stacks are mapped, so a gap search over the mappings alone would put a stack with a small guard inside a neighbour's
 /// larger one, where that neighbour's overflow would run into it instead of faulting. NO_MEMORY: no gap.
 #[allow(clippy::arithmetic_side_effects)]
-// INVARIANT: the lengths are at most MAX_STACK each and every live stack lies in the arena above its own guard, far below u64::MAX
+// INVARIANT: the lengths are at most the arena's size each (`stack_plan`) and every live stack lies in the arena above its own guard, far below u64::MAX
 #[inline(never)]
 fn stack_place(
     (target, space): (&ProcInner, &kcore::aspace::AddressSpace),
@@ -779,7 +784,7 @@ fn spawn_object(
 /// `thread_spawn`'s stack at `region`: a VMO of its own (nobody holds a handle), mapped read-write; its table pages are charged like any
 /// mapping's. On `Err` everything the call did is undone (the handle `made`, the thread's charge). A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: the stack's length is at most MAX_STACK; the target process was looked up under the same lock
+// INVARIANT: the stack's length is at most the arena's size; the target process was looked up under the same lock
 #[inline(never)]
 fn spawn_stack<M: PhysMem>(
     us: &mut ProcCx<'_>,
@@ -833,7 +838,7 @@ fn undo_spawn(
 
 /// `spawn_stack`'s VMO (room for it was reserved), mapped read-write at `region` in `t`, with the page-table charge's record (its room was
 /// reserved too). On `Err` the VMO goes again. A frame of its own (KT13).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack's length is at most MAX_STACK
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack's length is at most the arena's size
 #[inline(never)]
 fn stack_map<M: PhysMem>(
     t: ((JobId, &mut ProcInner), &mut kcore::aspace::AddressSpace),
@@ -856,7 +861,7 @@ fn stack_map<M: PhysMem>(
 
 /// `stack_map`'s VMO `vmo`, made, mapped at `region` with its region record and page tables charged; on `Err` the VMO goes again. A frame of its
 /// own (KT13).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack's length is at most MAX_STACK
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack's length is at most the arena's size
 #[inline(never)]
 fn stack_map_made<M: PhysMem>(
     ((job, t), space): ((JobId, &mut ProcInner), &mut kcore::aspace::AddressSpace),

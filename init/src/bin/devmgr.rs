@@ -81,7 +81,6 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use proto::bootimg;
 use proto::devmgr::{self, Status};
 use proto::startup::{Role, Startup};
 use rt::abi::rights::{DomainRights, Rights, VmoRights};
@@ -110,14 +109,6 @@ fn read_dtb(res: u64, me: u64) -> Option<Vec<u8>> {
     let blob = unsafe { core::slice::from_raw_parts(DTB_VA as *const u8, len) }.to_vec();
     sys::process_unmap(me, DTB_VA);
     Some(blob)
-}
-
-fn blkd_image(bi: u64) -> Option<Vec<u8>> {
-    let total = sys::vmo_size(bi).a1;
-    let prefix = rt::spawn::read_image(bi, 0, (total as u64).min(128 * 1024))?;
-    let entries = bootimg::parse_prefix(&prefix, total).ok()?;
-    let e = entries.iter().find(|e| e.name == b"bin/blkd")?;
-    rt::spawn::read_image(bi, u64::from(e.offset), u64::from(e.size))
 }
 
 // ---- PCI (IOMMU8) ---------------------------------------------------------------------------------------------------------------
@@ -801,7 +792,7 @@ struct DevMgr {
     drivers: u64,
     /// The real-time clocks: one VMO of each register page (claimed read-only, by any number of clients).
     rtcs: Vec<u64>,
-    image: Option<Vec<u8>>,
+    image: Option<rt::spawn::ImageRef>,
     /// Bus 0 of the PCI host (IOMMU8), if the tree names one.
     pci: Option<Pci>,
     /// The connections bound to a driver's job (`Connect` with a job, IOMMU11): connection key, the job. Closed with the connection.
@@ -1383,7 +1374,7 @@ impl DevMgr {
             .encode()
             .ok()
         });
-        let (Some(bytes), Some(image)) = (bytes, self.image.as_ref()) else {
+        let (Some(bytes), Some(image)) = (bytes, self.image) else {
             handles.push(mine);
             return fail(handles);
         };
@@ -1391,7 +1382,7 @@ impl DevMgr {
         // the driver, which maps its buffers itself, programs one)
         self.bus_master(i);
         // (exactly these handles: a driver gets no debug resource)
-        let process = match rt::spawn::spawn_in_exact(image, &bytes, &handles, job) {
+        let process = match image.spawn_exact(&bytes, &handles, job) {
             Ok(p) => p,
             Err(_) => {
                 sys::handle_close(mine);
@@ -1496,7 +1487,7 @@ pub fn app_main() -> i32 {
         }
     }
     let mut pci = pci_enumerate(res, me, &nodes);
-    let image = blkd_image(bi);
+    let image = rt::spawn::boot_entry(bi, b"bin/blkd");
     let p = sys::port_create();
     if p.status != 0 {
         return 7;

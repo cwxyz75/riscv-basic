@@ -424,6 +424,8 @@ fn error_code(e: FaultError) -> u64 {
         // (the kernel's own table has no pagers)
         FaultError::NeedPager(_) => 5,
         FaultError::Uncommitted => 7,
+        FaultError::StackQuota => 9,
+        FaultError::StackNoMemory => 10,
         // (the kernel's own VMOs are never snapshotted or supplied)
         FaultError::Fenced => 8,
     }
@@ -443,6 +445,8 @@ pub fn expect_refused(access: impl FnOnce()) -> Option<Refused> {
         3 => FaultError::NoMemory,
         6 => FaultError::Quota,
         7 => FaultError::Uncommitted,
+        9 => FaultError::StackQuota,
+        10 => FaultError::StackNoMemory,
         8 => FaultError::Fenced,
         4 => FaultError::MapFailed(kcore::pagetable::MapError::AlreadyMapped),
         _ => return None,

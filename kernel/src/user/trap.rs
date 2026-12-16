@@ -1715,9 +1715,9 @@ fn user_syscall(frame: &mut crate::trap::TrapFrame) {
 #[inline(never)]
 fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     let va = fault.address;
-    let (mut resolved, pager_need, fenced) =
+    let (mut resolved, pager_need, miss) =
         resolve_user_fault(va, fault.access.unwrap_or(Access::Read));
-    if fenced {
+    if miss == Miss::Fenced {
         // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
         // was mapped; the thread sleeps until the walk ends, lending the walker its priority, and the instruction is tried again)
         super::calls::cow_sync_fault();
@@ -1744,6 +1744,17 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     // on purpose and the shell tests read the console line by line)
     if cfg!(feature = "fault-log") {
         fault_log_unresolved(frame, fault);
+    }
+    if miss == Miss::Stack {
+        // (KLIM4, OD407 (4): the grow-down main stack could not commit its batch, a refusal that was final at once: the process ends as Linux's does when
+        // stack growth fails, with its own kind, which its parent reads from the exit code; a handler may still take it, as any exception)
+        raise_fault(ksys::exception::Fault {
+            kind: abi::arch::fault::STACK_OVERFLOW,
+            pc: fault.pc,
+            address: fault.address,
+            cause: fault.code,
+        });
+        return;
     }
     match pager_status {
         Some(status) => raise_fault(ksys::exception::Fault {
@@ -1778,17 +1789,21 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 /// `UserState`).
 #[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
-fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, bool) {
+fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, Miss) {
     let (mut ok, mut need, mut miss) = resolve_user_fault_once(va, access);
     if let Miss::Fenced = miss {
-        return (false, need, true);
+        return (false, need, Miss::Fenced);
+    }
+    // (KLIM4: a grow-down stack's refused commit is final at once, CONCURRENCY rule 4: no drain helped, no reclaim pass, no swap, no second try)
+    if let Miss::Stack = miss {
+        return (false, need, Miss::Stack);
     }
     // (OMM4, owner answer 1: a page refused for want of room while a drain of dying VMOs is pending (a VMO this thread closed holds its pages and their charge
     // until the memory worker gives them back) helps the drain, with switch points between its units (X7), and is tried once more)
     if matches!(miss, Miss::NoMemory | Miss::Quota) && crate::vmofam::help_drain(help_stop) {
         (ok, need, miss) = resolve_user_fault_once(va, access);
         if let Miss::Fenced = miss {
-            return (false, need, true);
+            return (false, need, Miss::Fenced);
         }
     }
     let mut no_memory = miss == Miss::NoMemory;
@@ -1805,7 +1820,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
         (ok, need, miss) = resolve_user_fault_once(va, access);
         if let Miss::Fenced = miss {
             // (a walk began during the reclaim pass: held off, not refused)
-            return (false, need, true);
+            return (false, need, Miss::Fenced);
         }
         no_memory = miss == Miss::NoMemory;
     }
@@ -1818,11 +1833,11 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
         let miss;
         (ok, need, miss) = resolve_user_fault_once(va, access);
         if let Miss::Fenced = miss {
-            return (false, need, true);
+            return (false, need, Miss::Fenced);
         }
         no_memory = miss == Miss::NoMemory;
     }
-    (ok, need, false)
+    (ok, need, Miss::Other)
 }
 
 /// A help to the drain (a refused call's or a fault's) stops for a thread that was killed (its process's end is published with no lock, ORG4).
@@ -1843,6 +1858,9 @@ enum Miss {
     /// `WALKS_ENDED` here (read under the family's lock when the fault was refused), then the instruction is tried again.
     /// (The fence's need is the try's need.)
     Fenced,
+    /// A fault on a page of the grow-down main stack whose commit was refused (`FaultError::StackQuota`, `StackNoMemory`; KLIM4): final, the process ends
+    /// with `arch::fault::STACK_OVERFLOW`, and nothing is retried.
+    Stack,
 }
 
 /// The fault at `va` in `aspace` (its lock held by the caller), under a local memory session: the answer, and the fence's need when a walk held it off
@@ -1918,6 +1936,10 @@ fn resolve_user_fault_once(
                 Err(kcore::aspace::FaultError::NoMemory) => Miss::NoMemory,
                 Err(kcore::aspace::FaultError::Quota) => Miss::Quota,
                 Err(kcore::aspace::FaultError::Fenced) => Miss::Fenced,
+                Err(
+                    kcore::aspace::FaultError::StackQuota
+                    | kcore::aspace::FaultError::StackNoMemory,
+                ) => Miss::Stack,
                 _ => Miss::Other,
             };
             (r.is_ok(), pager_need, miss)

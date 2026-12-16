@@ -17,7 +17,7 @@ use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::syscall as nr;
-use abi::user::{MAX_DEBUG_WRITE, STACK_PAGES, STACK_TOP};
+use abi::user::{MAX_DEBUG_WRITE, STACK_RESERVE_PAGES, STACK_TOP};
 use abi::Handle;
 use alloc::string::String;
 use alloc::vec::Vec;

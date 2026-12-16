@@ -163,6 +163,14 @@ impl JobsAt for SecJobs<'_> {
     fn promised_build(&mut self, f: &mut dyn FnMut()) {
         self.inner.promised_build(f)
     }
+
+    fn growth_begin(&mut self) -> u64 {
+        self.inner.growth_begin()
+    }
+
+    fn growth_end(&mut self, mark: u64) {
+        self.inner.growth_end(mark)
+    }
 }
 
 /// Every VMO in one store: every section is that store (`Vmos::new`).

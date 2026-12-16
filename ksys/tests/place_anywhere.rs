@@ -3,8 +3,8 @@
 //! the kernel places lands above the stack arena, where the boot suite keeps its fixed-address mappings (T272). (`thread_spawn`'s stacks staying in
 //! the stack arena is pinned by `spawn_calls.rs`; the loader's main stack is kernel code, `kernel/src/user/loader.rs`.)
 use abi::user::{
-    ANYWHERE_STACK_GAP_PAGES, MAP_ARENA_BASE, STACK_ARENA_BASE, STACK_ARENA_END, STACK_PAGES,
-    STACK_TOP, TOP,
+    ANYWHERE_STACK_GAP_PAGES, MAP_ARENA_BASE, STACK_ARENA_BASE, STACK_ARENA_END,
+    STACK_RESERVE_PAGES, STACK_TOP, TOP,
 };
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
@@ -107,8 +107,8 @@ fn anywhere_placement_stays_inside_the_mapping_arena() {
 }
 
 const GAP: u64 = ANYWHERE_STACK_GAP_PAGES * 4096;
-/// The main stack a fixed-address program has (the loader's and `rt::spawn`'s): `STACK_PAGES` pages below `STACK_TOP`.
-const STACK_LO: u64 = STACK_TOP - STACK_PAGES * 4096;
+/// The main stack a fixed-address program has (the loader's and `rt::spawn`'s): `STACK_RESERVE_PAGES` pages below `STACK_TOP`.
+const STACK_LO: u64 = STACK_TOP - STACK_RESERVE_PAGES * 4096;
 
 /// A placement of `bytes` that keeps its gap from the main stack (below `STACK_TOP`) on both sides, and from the base of the stack arena (a position-independent
 /// program's stack is above it): the slot the draw named, or the next that does.
@@ -198,12 +198,12 @@ fn anywhere_keeps_its_gap_from_a_main_stack_the_spawner_put_in_the_arena() {
     };
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
-    let v = vmos.create(&mut jobs, STACK_PAGES);
+    let v = vmos.create(&mut jobs, STACK_RESERVE_PAGES);
     let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let lo = 0x15_0000_0000u64;
-    let end = lo + STACK_PAGES * 4096;
+    let end = lo + STACK_RESERVE_PAGES * 4096;
     space
-        .map_region(&mut vmos, lo, STACK_PAGES, v, 0, PERMS)
+        .map_region(&mut vmos, lo, STACK_RESERVE_PAGES, v, 0, PERMS)
         .unwrap();
     // (before the start nothing is noted: a spawner's own placements are not held to a stack that is not there)
     assert_eq!(space.main_stack(), None);

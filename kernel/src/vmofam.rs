@@ -472,6 +472,8 @@ struct Ledger {
     /// The ledger's charges on this hart when this section entered the gate (a fault's section counts what it charged, `debug_stat` 265: the
     /// section stays on its hart, interrupts off, while it is inside).
     charges_at: u64,
+    /// The charges a grow-down stack's commits made in this section (`growth_end`): not a fault's charge (KLIM4).
+    growth: u32,
     /// A page fault's session (`Session::fault`).
     fault: bool,
 }
@@ -485,6 +487,7 @@ impl Ledger {
         let gate = crate::kmem::ledger_gate(self.fault);
         let j = crate::kmem::ledger();
         self.charges_at = j.charges_on(j.here());
+        self.growth = 0;
         if self.fault {
             FAULT_JOBS_TAKES.fetch_add(1, Ordering::Relaxed);
         }
@@ -498,7 +501,9 @@ impl Ledger {
             if self.fault {
                 let j = crate::kmem::ledger();
                 FAULT_CHARGES.fetch_add(
-                    j.charges_on(j.here()).wrapping_sub(self.charges_at),
+                    j.charges_on(j.here())
+                        .wrapping_sub(self.charges_at)
+                        .saturating_sub(u64::from(self.growth)),
                     Ordering::Relaxed,
                 );
             }
@@ -511,6 +516,19 @@ impl JobsAt for Ledger {
     fn ledger(&mut self) -> &Jobs {
         self.take();
         crate::kmem::ledger()
+    }
+
+    fn growth_begin(&mut self) -> u64 {
+        self.take();
+        let j = crate::kmem::ledger();
+        j.charges_on(j.here())
+    }
+
+    fn growth_end(&mut self, mark: u64) {
+        let j = crate::kmem::ledger();
+        self.growth = self.growth.saturating_add(
+            u32::try_from(j.charges_on(j.here()).wrapping_sub(mark)).unwrap_or(u32::MAX),
+        );
     }
 
     fn heads(&self) -> &kcore::jobhead::JobHeads {
@@ -591,6 +609,7 @@ impl Session {
             jobs: Ledger {
                 gate: None,
                 charges_at: 0,
+                growth: 0,
                 fault: false,
             },
             kas: None,
