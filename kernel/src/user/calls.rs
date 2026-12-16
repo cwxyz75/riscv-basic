@@ -1152,7 +1152,8 @@ fn map_attempt(
     }
 }
 
-/// `map_attempt` once planned: the slices, then the mapping. A frame of its own (KT13).
+/// `map_attempt` once planned: the rounds of `ksys::map_rounds` (the slices, then the mapping, built again and asked again while a table in the range is
+/// freed meanwhile, T372). A frame of its own (KT13).
 #[inline(never)]
 fn map_planned(
     cx: &mut super::call::CallCx,
@@ -1160,28 +1161,50 @@ fn map_planned(
     (plan, taken): (&mut ksys::TablePlan, &mut Option<u64>),
     a2: [u64; 6],
 ) -> Attempt {
-    loop {
-        if let Err(e) = map_build(cx, plan) {
-            map_undo(cx, plan);
-            return Attempt::Done(bad(e));
-        }
-        let mut walk = None;
-        match map_final(cx, (n, a2), plan, &mut walk) {
-            // (a table in the range was freed since the last slice: `map_build` builds the ones the frees name, and the mapping is asked again; nothing is given
-            // back, T372)
-            Final::Redo => irq::window(),
-            Final::Replan => {
-                map_undo(cx, plan);
-                return Attempt::Again;
+    let mut ops = KMap {
+        cx,
+        n,
+        a2,
+        walk: None,
+    };
+    match ksys::map_rounds(plan, &mut ops) {
+        ksys::MapEnd::Failed(e) => Attempt::Done(bad(e)),
+        ksys::MapEnd::Replan => Attempt::Again,
+        ksys::MapEnd::Made(r) => {
+            let KMap { cx, walk, .. } = ops;
+            // (a SNAPSHOT clone's write-protect of its source's mappings, a space at a time, before the call answers: COW1, T335 C)
+            if let Some(sc) = walk {
+                snapshot_run(sc);
             }
-            Final::Made(r) => {
-                // (a SNAPSHOT clone's write-protect of its source's mappings, a space at a time, before the call answers: COW1, T335 C)
-                if let Some(sc) = walk {
-                    snapshot_run(sc);
-                }
-                return map_finish(cx, (plan, taken), r);
-            }
+            map_finish(cx, (plan, taken), r)
         }
+    }
+}
+
+/// The kernel's sections of a large mapping (`ksys::MapOps`).
+struct KMap<'a> {
+    cx: &'a mut super::call::CallCx,
+    n: usize,
+    a2: [u64; 6],
+    walk: Option<(u64, u64)>,
+}
+
+impl ksys::MapOps<Reply> for KMap<'_> {
+    fn build(&mut self, plan: &mut ksys::TablePlan) -> Result<(), Status> {
+        map_build(self.cx, plan)
+    }
+    fn undo(&mut self, plan: &mut ksys::TablePlan) {
+        map_undo(self.cx, plan);
+    }
+    fn finish(&mut self, plan: &ksys::TablePlan) -> ksys::MapRound<Reply> {
+        match map_final(self.cx, (self.n, self.a2), plan, &mut self.walk) {
+            Final::Made(r) => ksys::MapRound::Made(r),
+            Final::Redo => ksys::MapRound::Redo,
+            Final::Replan => ksys::MapRound::Replan,
+        }
+    }
+    fn window(&mut self) {
+        irq::window();
     }
 }
 
@@ -1274,23 +1297,11 @@ fn map_final(
     walk: &mut Option<(u64, u64)>,
 ) -> Final {
     call_section(cx, (false, Sp::Call(n, &a)), |c| {
-        match ksys::tables_current(c, n, &a, plan) {
-            ksys::PlanCheck::Whole => {}
-            ksys::PlanCheck::Redo => return Final::Redo,
-            ksys::PlanCheck::Replan => return Final::Replan,
-        }
-        let r =
-            ksys::proc_call_prebuilt(n, a, plan.gen, c).unwrap_or_else(|| bad(Status::BadSyscall));
-        // (the call refuses with RETRY when a table in the range was freed between the check above and its own section, which let the spaces go; the tables
-        // are then built again and nothing was changed. A RETRY that is the call's own, a decommit under way, is looked at again the same way and, with the tables
-        // whole, goes to the caller as before)
-        if matches!(&r, Err(x) if x.0 == Status::Retry) {
-            match ksys::tables_current(c, n, &a, plan) {
-                ksys::PlanCheck::Whole => {}
-                ksys::PlanCheck::Redo => return Final::Redo,
-                ksys::PlanCheck::Replan => return Final::Replan,
-            }
-        }
+        let r = match ksys::map_section(c, n, &a, plan) {
+            ksys::MapRound::Made(r) => r,
+            ksys::MapRound::Redo => return Final::Redo,
+            ksys::MapRound::Replan => return Final::Replan,
+        };
         // (the walker, this thread, was set in the hold that put the fence up: `Vmos::snapshot_fence`, OMM2)
         *walk = c.machine.take_snapshot();
         Final::Made(r)

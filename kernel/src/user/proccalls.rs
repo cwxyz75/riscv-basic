@@ -510,52 +510,53 @@ fn thread_spawn_call(cx: &mut CallCx, a: [u64; 6]) -> Reply {
     spawn_rounds(cx, (me, a), (Some(prepared), pin), plan)
 }
 
-/// `thread_spawn_call` after the first plan: rounds until the spawn is made or refused for a real reason. A round with a plan (a stack of more than
-/// `ksys::TABLE_CHUNK_PAGES` pages) builds its tables in slices, then spawns; one with none just spawns. A spawn that finds the tables stale (a table in the
-/// stack's range was freed since, or the record now asks for another stack) says RETRY to this function, never to the caller (T372, CONCURRENCY rule 1): the
-/// call looks at what it is asked for again; the same stack keeps its tables and the next slices build only what the space's ring of frees names
-/// (`ksys::tables_step`), another stack has them given back and is planned, and a record that now asks for no large stack is spawned plainly. There is no bound
-/// on the rounds and no lock, flag or wait: a round goes on only because another thread of the process freed a table in the stack's range (or at least
-/// `PRUNE_RING` anywhere) or rewrote the record since the last one, so each is another thread's progress, and the call's own work in it is a slice and a
-/// check of at most `PRUNE_RING` records. A frame of its own (KT13).
+/// `thread_spawn_call` after the first plan: the rounds of `ksys::spawn_rounds` (T372, CONCURRENCY rule 1: a spawn that finds the tables stale says RETRY to
+/// this loop, never to the caller). A frame of its own (KT13).
 #[inline(never)]
 fn spawn_rounds(
     cx: &mut CallCx,
     (me, a): (u64, [u64; 6]),
-    (mut prepared, pin): (Option<thread::PreparedThread>, Option<usize>),
-    mut plan: Option<ksys::TablePlan>,
+    (prepared, pin): (Option<thread::PreparedThread>, Option<usize>),
+    plan: Option<ksys::TablePlan>,
 ) -> Reply {
-    loop {
-        let stale = match plan.as_mut() {
-            Some(p) => spawn_once(cx, (me, a), (&mut prepared, pin), p),
-            None => spawn_plain(cx, (me, a), (&mut prepared, pin)),
-        };
-        if let Ok(r) = stale {
-            return r;
-        }
-        // (the switch point between two rounds: nothing is held, no pin or epoch section is open)
-        irq::window();
-        replan(cx, (me, a), &mut plan);
-    }
+    let mut ops = KSpawn {
+        cx,
+        me,
+        a,
+        prepared,
+        pin,
+    };
+    ksys::spawn_rounds(plan, &mut ops)
 }
 
-/// What the next round of `spawn_rounds` builds for: the plan the call asks for now (`spawn_plan`), unless it is the stack `plan` was made for, which keeps
-/// its tables (the next slices build what the space's ring of frees names, `ksys::tables_step`); a plan for another stack is given back first. A frame of its
-/// own (KT13).
-#[inline(never)]
-fn replan(cx: &mut CallCx, (me, a): (u64, [u64; 6]), plan: &mut Option<ksys::TablePlan>) {
-    let fresh = spawn_plan(cx, me, a);
-    let same = match (plan.as_ref(), fresh.as_ref()) {
-        (Some(old), Some(f)) => old.tpid == f.tpid && old.start == f.start && old.pages == f.pages,
-        _ => false,
-    };
-    if same {
-        return;
+/// The kernel's sections of a `thread_spawn` (`ksys::SpawnOps`).
+struct KSpawn<'a> {
+    cx: &'a mut CallCx,
+    me: u64,
+    a: [u64; 6],
+    prepared: Option<thread::PreparedThread>,
+    pin: Option<usize>,
+}
+
+impl ksys::SpawnOps<Reply> for KSpawn<'_> {
+    fn once(&mut self, plan: &mut ksys::TablePlan) -> Result<Reply, ksys::Stale> {
+        let (me, a, pin) = (self.me, self.a, self.pin);
+        spawn_once(self.cx, (me, a), (&mut self.prepared, pin), plan)
     }
-    if let Some(old) = plan.as_mut() {
-        super::calls::map_undo(cx, old);
+    fn plain(&mut self) -> Result<Reply, ksys::Stale> {
+        let (me, a, pin) = (self.me, self.a, self.pin);
+        spawn_plain(self.cx, (me, a), (&mut self.prepared, pin))
     }
-    *plan = fresh;
+    fn fresh(&mut self) -> Option<ksys::TablePlan> {
+        spawn_plan(self.cx, self.me, self.a)
+    }
+    fn undo(&mut self, plan: &mut ksys::TablePlan) {
+        super::calls::map_undo(self.cx, plan);
+    }
+    fn window(&mut self) {
+        // (the switch point between two rounds: nothing is held, no pin or epoch section is open)
+        irq::window();
+    }
 }
 
 /// `thread_spawn_call` for a call with no large stack (or one that will be refused): the spawn itself. `Err`: a stack that turned large since the plan was made
@@ -565,13 +566,13 @@ fn spawn_plain(
     cx: &mut CallCx,
     (me, a): (u64, [u64; 6]),
     (prepared, pin): (&mut Option<thread::PreparedThread>, Option<usize>),
-) -> Result<Reply, ()> {
+) -> Result<Reply, ksys::Stale> {
     let Some(prepared) = prepared.take().or_else(thread::prepare_user_thread) else {
         return Ok(bad(Status::NoMemory));
     };
     match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), ksys::SPAWN_SLICED)) {
         Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
-        Err(Status::Retry) => Err(()),
+        Err(Status::Retry) => Err(ksys::Stale),
         Err(e) => Ok(bad(e)),
     }
 }
@@ -584,7 +585,7 @@ fn spawn_once(
     (me, a): (u64, [u64; 6]),
     (prepared, pin): (&mut Option<thread::PreparedThread>, Option<usize>),
     plan: &mut ksys::TablePlan,
-) -> Result<Reply, ()> {
+) -> Result<Reply, ksys::Stale> {
     if let Err(e) = super::calls::map_build(cx, plan) {
         super::calls::map_undo(cx, plan);
         return Ok(bad(e));
@@ -596,7 +597,7 @@ fn spawn_once(
     let pre = ksys::spawn_pre(plan.start, plan.pages, plan.gen);
     match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), pre)) {
         Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
-        Err(Status::Retry) => Err(()),
+        Err(Status::Retry) => Err(ksys::Stale),
         Err(e) => {
             super::calls::map_undo(cx, plan);
             Ok(bad(e))
