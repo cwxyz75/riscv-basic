@@ -55,10 +55,12 @@ const WORDS: usize = SLOTS / 64;
 /// Words of a summary of such a bitmap, a bit per word.
 const SUMS: usize = WORDS / 64;
 const _: () = assert!(SLOTS == WORDS * 64 && WORDS == SUMS * 64);
-/// The classes of free run a chunk is filed under (one at a time, by its longest free run): 1, 2 to 3, 4 to 7, 8 to 15, 16 to 31 and 32 or more pages (the longest run asked of a chunk is
-/// [`MEDIUM_MAX`] / [`PAGE`] = 32 pages; a span is at most 8).
-pub const RUN_CLASSES: usize = 6;
-const _: () = assert!(MEDIUM_MAX / PAGE <= 1 << (RUN_CLASSES - 1));
+/// The classes of free run a chunk is filed under, one at a time, by its longest free run: class `l` is a longest run of `l` pages
+/// for `l` to 31, and class 32 is 32 or more (the longest run asked of a chunk is [`MEDIUM_MAX`] / [`PAGE`] = 32 pages; a span is at most
+/// 8). So a chunk with a run of `n` pages is always in a class `n` or above, and every chunk in such a class has one: no run that fits
+/// is hidden. Class 0 (no free page) is never filed.
+pub const RUN_CLASSES: usize = 33;
+const _: () = assert!(MEDIUM_MAX / PAGE == RUN_CLASSES - 1);
 /// The largest request served from size classes.
 pub const SMALL_MAX: usize = 8192;
 /// The largest request served as a page run of a chunk.
@@ -262,11 +264,6 @@ pub fn longest_run(mask: u64) -> u32 {
     n
 }
 
-/// The class of free run that serves `n` pages: the `b` with `2^b >= n` least.
-const fn run_class(n: usize) -> usize {
-    (usize::BITS - (n - 1).leading_zeros()) as usize
-}
-
 /// The slots that hold a chunk or are being mapped (or were given up, see [`MapError::Overlap`]): a bit each, with a summary of the
 /// words that are all ones (so that it too is all zeros at first), and a bit each for the slots given up to a program's own mapping
 /// (a subset of the first, so that they can be tried again once the range runs short).
@@ -341,9 +338,11 @@ pub struct Central {
     base: usize,
     /// The slots of the range that hold a chunk, are being mapped, or hold what a program mapped itself.
     taken: Taken,
-    /// `filed[b]`: the first of the chunks filed under class `b` (the address; 0: none): chunks whose longest free run is `2^b` to
-    /// `2^(b+1) - 1` pages, linked through their first pages. Chunks anywhere (in the range or not) are filed alike.
+    /// `filed[c]`: the first of the chunks filed under class `c` (the address; 0: none): chunks whose longest free run is `c` pages (32
+    /// or more for the last), linked through their first pages. Chunks anywhere (in the range or not) are filed alike.
     filed: [usize; RUN_CLASSES],
+    /// Bit `c`: `filed[c]` is not empty.
+    listed: u64,
     /// The spans of each class that have a block to give (the address of the span's first page; 0: none).
     partial: [usize; CLASSES],
     /// The one empty chunk kept (its address; 0: none).
@@ -368,6 +367,7 @@ impl Central {
                 foreign: [0; WORDS],
             },
             filed: [0; RUN_CLASSES],
+            listed: 0,
             partial: [0; CLASSES],
             spare_chunk: 0,
             spare_run: 0,
@@ -421,8 +421,8 @@ impl Central {
 
     /// The class a chunk with the free-page mask `mask` is filed under (its longest run's, `None` if no page is free).
     fn class_of(mask: u64) -> Option<usize> {
-        let longest = longest_run(mask);
-        (longest != 0).then(|| (u32::BITS - 1 - longest.leading_zeros()) as usize)
+        let longest = longest_run(mask) as usize;
+        (longest != 0).then_some(longest.min(RUN_CLASSES - 1))
     }
 
     /// File the chunk at `chunk` by its free-page mask `mask`, moving it from the list of its old class: a few words of the chunk and
@@ -437,6 +437,9 @@ impl Central {
             let (next, prev) = (env.read(chunk + LINK_NEXT), env.read(chunk + LINK_PREV));
             if prev == 0 {
                 self.filed[old] = next;
+                if next == 0 {
+                    self.listed &= !(1 << old);
+                }
             } else {
                 env.write(prev + LINK_NEXT, next);
             }
@@ -453,6 +456,7 @@ impl Central {
                 env.write(head + LINK_PREV, chunk);
             }
             self.filed[new] = chunk;
+            self.listed |= 1 << new;
         }
     }
 
@@ -507,12 +511,14 @@ impl Central {
     }
 
     /// A run of `n` pages (`n` at most [`MEDIUM_MAX`] / [`PAGE`]) from a published chunk: the first chunk filed under the least class
-    /// that has a run of `n` (so it has one: its mask is read once, and no chunk without such a run is read at all).
+    /// of `n` or more (so it has a run of `n`, and every chunk that has one is in such a class: its mask is read once, no chunk
+    /// without such a run is read, and none with one is passed over).
     fn take_pages<E: Env>(&mut self, env: &E, n: usize) -> Option<usize> {
-        let chunk = self.filed[run_class(n)..]
-            .iter()
-            .find(|&&c| c != 0)
-            .copied()?;
+        let above = self.listed & (!0u64 << n);
+        if above == 0 {
+            return None;
+        }
+        let chunk = self.filed[above.trailing_zeros() as usize];
         let mask = env.read(chunk) as u64;
         // (bit `i` of `run`: pages `i` to `i + n - 1` are free)
         let mut run = mask;
