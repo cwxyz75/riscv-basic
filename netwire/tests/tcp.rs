@@ -157,6 +157,45 @@ fn options_follow_the_rules_of_5_1() {
 }
 
 #[test]
+fn the_window_scale_option_is_read_on_a_syn_only() {
+    let o = |raw: &[u8], syn| tcp::parse_options(raw, syn).window_scale;
+    assert_eq!(o(&[1, 3, 3, 7], true), Some(7));
+    assert_eq!(o(&[3, 3, 0], true), Some(0));
+    assert_eq!(
+        o(&[1, 3, 3, 15], true),
+        Some(15),
+        "returned raw: the caller clamps"
+    );
+    assert_eq!(
+        o(&[2, 4, 5, 0xb4, 1, 3, 3, 14], true),
+        Some(14),
+        "after the MSS"
+    );
+    assert_eq!(
+        o(&[1, 3, 3, 7], false),
+        None,
+        "not on a segment without SYN"
+    );
+    assert_eq!(o(&[3, 2, 7, 0], true), None, "length 2");
+    assert_eq!(o(&[3, 4, 7, 0], true), None, "length 4");
+    assert_eq!(
+        o(&[1, 1, 3, 3], true),
+        None,
+        "cut short: the shift is missing"
+    );
+    assert_eq!(o(&[3], true), None);
+    // the counter still sees an option of the wrong form
+    assert!(tcp::parse_options(&[3, 4, 7, 0], true).window_scale_offered);
+    // the builder's bytes read back
+    assert_eq!(tcp::wscale_option(7), [1, 3, 3, 7]);
+    let mut raw = tcp::mss_option(1460).to_vec();
+    raw.extend_from_slice(&tcp::wscale_option(7));
+    assert_eq!(raw.len(), 8);
+    let got = tcp::parse_options(&raw, true);
+    assert_eq!((got.mss, got.window_scale), (Some(1460), Some(7)));
+}
+
+#[test]
 fn the_builder_refuses_bad_options_and_small_buffers() {
     let h = Header {
         flags: tcp::SYN,

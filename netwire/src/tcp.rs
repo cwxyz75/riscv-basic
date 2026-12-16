@@ -1,6 +1,7 @@
 //! TCP segments over IPv4 (S9-SPEC 5.1): a view over the IP payload and a builder. Options understood: end (0), no-op
-//! (1), MSS (2, length 4, only on a SYN); window scale, SACK-permitted, SACK and timestamps are recognised by number only
-//! (so a counter can say a peer offered them) and every other kind is skipped by its length. A length of 0 or 1, or one
+//! (1), MSS (2, length 4, only on a SYN), window scale (3, length 3, only on a SYN: the raw shift is returned and the caller
+//! clamps it, RFC 7323 2.3); SACK-permitted, SACK and timestamps are recognised by number only (so a counter can say a peer
+//! offered them) and every other kind is skipped by its length. A length of 0 or 1, or one
 //! that runs past the header, ends the option parse: the segment is still processed without the rest.
 use crate::checksum;
 use crate::{be16, be32, out, Ip, WireError};
@@ -29,6 +30,9 @@ pub const OPT_TIMESTAMPS: u8 = 8;
 pub struct Options {
     /// The MSS option, on a SYN only.
     pub mss: Option<u16>,
+    /// The window scale option's shift as sent (no clamping), on a SYN only, and only a well-formed option (length 3).
+    pub window_scale: Option<u8>,
+    /// A window scale option of any form was present (the counter's question).
     pub window_scale_offered: bool,
     pub sack_permitted_offered: bool,
     pub sack_seen: bool,
@@ -85,7 +89,12 @@ pub fn parse_options(raw: &[u8], syn: bool) -> Options {
             OPT_MSS if syn && len == 4 => {
                 o.mss = Some(u16::from_be_bytes([raw[i + 2], raw[i + 3]]));
             }
-            OPT_WINDOW_SCALE => o.window_scale_offered = true,
+            OPT_WINDOW_SCALE => {
+                o.window_scale_offered = true;
+                if syn && len == 3 {
+                    o.window_scale = Some(raw[i + 2]);
+                }
+            }
             OPT_SACK_PERMITTED => o.sack_permitted_offered = true,
             OPT_SACK => o.sack_seen = true,
             OPT_TIMESTAMPS => o.timestamps_offered = true,
@@ -145,6 +154,11 @@ pub struct Header {
 pub fn mss_option(mss: u16) -> [u8; 4] {
     let b = mss.to_be_bytes();
     [OPT_MSS, 4, b[0], b[1]]
+}
+
+/// The window scale option as it follows the MSS option on a SYN: a no-op, then kind 3, length 3 and the shift.
+pub fn wscale_option(shift: u8) -> [u8; 4] {
+    [OPT_NOP, OPT_WINDOW_SCALE, 3, shift]
 }
 
 /// Write a segment with its checksum. `options` must be a multiple of four bytes and at most 40. Returns its length.
