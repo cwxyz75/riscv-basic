@@ -282,24 +282,11 @@ fn spawn_checked<M: PhysMem>(
     let Some(target) = target else {
         return Err(Status::BadState);
     };
-    spawn_released(us, spaces, mem, (me, pre), &args, target)
+    spawn_rest(us, spaces, mem, (me, pre), &args, target)
 }
 
-/// `spawn_rest`, the unit of the thread backstop `spawn_args` took given back with any refusal (a refusal of `spawn_args` itself gave it back already). A
-/// frame of its own (KT13).
-#[inline(never)]
-fn spawn_released<M: PhysMem>(
-    us: &mut ProcCx<'_>,
-    spaces: &mut crate::Spaces,
-    mem: &mut dyn MemAccess<M>,
-    (me, pre): (u64, u64),
-    args: &SpawnArgs,
-    target: (&Process, &mut ProcInner),
-) -> Result<Spawn, Status> {
-    spawn_rest(us, spaces, mem, (me, pre), args, target).inspect_err(|_| us.release_thread_slot())
-}
-
-/// `thread_spawn` after its checks. A frame of its own (KT13).
+/// `thread_spawn` after its checks; the unit of the thread backstop `spawn_args` took goes back with any refusal here (a refusal of `spawn_args` itself gave
+/// it back already), in this frame and not a wrapper's: the undo of a refused spawn is on the deepest chain of the kernel's stacks. A frame of its own (KT13).
 #[inline(never)]
 fn spawn_rest<M: PhysMem>(
     us: &mut ProcCx<'_>,
@@ -312,16 +299,22 @@ fn spawn_rest<M: PhysMem>(
     // (the checks' space and section let go: the thread's object comes first, OSP4 part 2)
     mem.end();
     spaces.release();
-    let (image, made) = spawn_prepare(us, mem, me, args, inner)?;
-    spawn_tail(
-        us,
-        spaces,
-        mem,
-        (me, args, pre),
-        made,
-        image,
-        (target, inner),
-    )
+    let r = match spawn_prepare(us, mem, me, args, inner) {
+        Ok((image, made)) => spawn_tail(
+            us,
+            spaces,
+            mem,
+            (me, args, pre),
+            made,
+            image,
+            (target, inner),
+        ),
+        Err(e) => Err(e),
+    };
+    if r.is_err() {
+        us.release_thread_slot();
+    }
+    r
 }
 
 /// `spawn_rest`'s admission, room, charge and object. A frame of its own (KT13).

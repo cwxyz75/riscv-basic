@@ -821,7 +821,9 @@ fn teardown_credits(process: &Process) {
 /// step can find the space gone, and a kill meanwhile changes nothing of it (the whole-process exit leaves the stacks to the teardown, which runs after this thread
 /// has left and finds this one already gone from the record). The thread is in the kernel, on its kernel stack, so the stack it stood on in user mode is nobody's; the shootdown
 /// of each step comes before its frames can be reused. The stack goes by its range, which holds nothing but the stack's own regions while the arena is the kernel's (OD157 (1)) (T306): a stack its program protected in part (a guard page at its foot,
-/// say, which splits the region) is freed whole, not only the region that starts at its base.
+/// say, which splits the region) is freed whole, not only the region that starts at its base. A frame of its own (KT13: inlined into `leave`, it made `leave`'s frame 176 bytes larger, and
+/// the teardown's chain runs under `leave`).
+#[inline(never)]
 fn free_spawn_stack(pid: u64, tid: Tid) {
     // (the stack stays in the process's record until its last step: a `thread_spawn` that looks for a gap meanwhile still sees its guards, and no stack lands
     // in the part that is dying)
