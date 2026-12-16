@@ -45,7 +45,9 @@ impl Source for VmoSource {
             return false;
         }
         buf.is_empty()
-            || sys::vmo_read(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len()).status == 0
+            || sys::vmo_read_retrying(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len())
+                .status
+                == 0
     }
 }
 
@@ -289,7 +291,7 @@ fn label_process(proc: u64, startup: &[u8], handles: &[u64]) {
         return;
     };
     // (the first string is all that is wanted: inline it follows the head, and in a VMO it is at its start, one read of a length word and the name's
-    // first 255 bytes, from a VMO that is plain committed memory: the label is display only and nothing waits for it)
+    // first 255 bytes, from the spawner's own VMO or the one it was sent: a label read that fails or is refused gives an unnamed process)
     let mut name = [0u8; 4 + 255];
     let first: &[u8] = match head.strings_handle {
         None => startup.get(head.head_len..).unwrap_or(&[]),
@@ -298,7 +300,7 @@ fn label_process(proc: u64, startup: &[u8], handles: &[u64]) {
                 return;
             };
             let want = head.strings_len.min(name.len());
-            if want < 4 || !crate::startup::plain_committed_vmo(h, want) {
+            if want < 4 {
                 return;
             }
             if sys::vmo_read_all(h, 0, &mut name[..want]) != 0 {

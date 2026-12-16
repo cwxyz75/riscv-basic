@@ -37,6 +37,203 @@ fn child(args: &[Vec<u8>], stdin: u64, stdout: u64) -> i32 {
     }
 }
 
+/// A spawn request (`proto::spawn`) on `ch`: the program `hello` with `args`, standard input, output and error as given (duplicated here; the shell is passed
+/// the duplicates), and, for strings over the inline limit, the VMO they are in (T377: the caller's own, whatever backs it). Sent, not waited for.
+fn send_spawn(ch: u64, txid: u32, args: &[&[u8]], streams: [u64; 3], strings: Option<u64>) -> bool {
+    let Ok(enc) = proto::spawn::encode(txid, b"hello", args, &[]) else {
+        return false;
+    };
+    let (head, _) = match enc {
+        proto::spawn::Encoded::Inline(b) => (b, Vec::new()),
+        proto::spawn::Encoded::Split { head, strings } => (head, strings),
+    };
+    let mut hs = [0u64; 4];
+    let mut n = 0;
+    for (i, &h) in streams.iter().enumerate() {
+        let rights = if i == 0 {
+            rt::abi::rights::Rights::READ.0
+        } else {
+            rt::abi::rights::Rights::WRITE.0
+        } | rt::abi::rights::Rights::WAIT.0
+            | rt::abi::rights::Rights::TRANSFER.0;
+        let d = rt::sys::handle_duplicate(h, rights);
+        if d.status != 0 {
+            return false;
+        }
+        hs[n] = d.a1 as u64;
+        n += 1;
+    }
+    if let Some(v) = strings {
+        hs[n] = v;
+        n += 1;
+    }
+    rt::sys::channel_write(ch, head.as_ptr(), head.len(), hs.as_ptr(), n).status == 0
+}
+
+/// The reply to request `txid`: its status and the process handle that came with it (0 if none). Waits for the reply (the shell answers a request it can serve).
+fn spawn_reply(ch: u64) -> Option<(i32, u64)> {
+    let w = rt::sys::object_wait(
+        ch,
+        rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+        rt::sys::clock_get() + 60_000,
+    );
+    if w.status != 0 {
+        return None;
+    }
+    let mut b = [0u8; 16];
+    let mut h = [0u64; 1];
+    let r = rt::sys::channel_read(ch, b.as_mut_ptr(), b.len(), h.as_mut_ptr(), 1);
+    if r.status != 0 {
+        return None;
+    }
+    let (_, status, _) = proto::spawn::decode_reply(&b[..r.a1])?;
+    Some((status, if r.a2 == 1 { h[0] } else { 0 }))
+}
+
+fn read_to_end(h: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    while let Ok(n) = io::read(h, &mut buf) {
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    out
+}
+
+/// T377 `hello shellpager`: the shell serves a program whose pager stalls without holding up another. This program asks the shell for a program that will, once
+/// told, ask it for another (`peer`), then asks it itself for a program with 4,000 arguments whose strings are in a VMO of **its own pager**, no page supplied;
+/// when the shell has asked the pager (it waits for it in a thread of its own), it tells the peer to go. The peer's request is served at once (its answer
+/// is what this program reads from the peer's output) and only then does this program supply the pages: the shell answers, the child is given every argument.
+fn shell_pager(spawn: u64, stdout: u64) -> i32 {
+    use rt::abi::rights::Rights;
+    let say = |m: &str| {
+        let _ = io::write_all(stdout, m.as_bytes());
+    };
+    let pair = |_: ()| {
+        let s = rt::sys::socket_create();
+        (s.a1 as u64, s.a2 as u64)
+    };
+    // the peer: stdin ours to write, stdout ours to read
+    let (p_in_w, p_in_r) = pair(());
+    let (p_out_r, p_out_w) = pair(());
+    if !send_spawn(
+        spawn,
+        1,
+        &[b"hello", b"shellpager", b"peer"],
+        [p_in_r, p_out_w, p_out_w],
+        None,
+    ) {
+        return 81;
+    }
+    let Some((0, peer)) = spawn_reply(spawn) else {
+        return 82;
+    };
+    rt::sys::handle_close(p_in_r);
+    rt::sys::handle_close(p_out_w);
+    // the request whose strings are in a VMO of this program's own pager
+    let mut args: Vec<Vec<u8>> = alloc::vec![
+        b"hello".to_vec(),
+        b"args".to_vec(),
+        b"child".to_vec(),
+        b"t".to_vec()
+    ];
+    args.extend((0..4000).map(|_| b"0123456789".to_vec()));
+    let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
+    let Ok(proto::spawn::Encoded::Split { strings, .. }) =
+        proto::spawn::encode(2, b"hello", &refs, &[])
+    else {
+        return 83;
+    };
+    let pages = strings.len().div_ceil(4096) as u64;
+    let src = rt::sys::vmo_create_bytes(pages * 4096, 0, 0).a1 as u64;
+    if rt::sys::vmo_write_all(src, 0, &strings) != 0 {
+        return 84;
+    }
+    let pg = rt::sys::pager_create();
+    let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
+    let pv = rt::sys::pager_create_vmo(pager, 377, pages * 4096, 0).a1 as u64;
+    let sent =
+        rt::sys::handle_duplicate(pv, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0).a1
+            as u64;
+    let (a_in_w, a_in_r) = pair(());
+    let (a_out_r, a_out_w) = pair(());
+    if !send_spawn(spawn, 2, &refs, [a_in_r, a_out_w, a_out_w], Some(sent)) {
+        return 85;
+    }
+    rt::sys::handle_close(a_in_r);
+    rt::sys::handle_close(a_out_w);
+    // the shell asks the pager (it is reading the strings, in a thread of its own)
+    let w = rt::sys::object_wait(
+        pch,
+        rt::abi::signals::READABLE,
+        rt::sys::clock_get() + 60_000,
+    );
+    if w.status != 0 {
+        return 86;
+    }
+    say("stalled: the shell asked this program's pager for a page\n");
+    // the peer is told to go: its request must be served while this one waits
+    let _ = io::write_all(p_in_w, b"g");
+    let out = read_to_end(p_out_r);
+    if !out.windows(11).any(|w| w == b"peer: served"[..11].as_ref()) {
+        return 87;
+    }
+    say("served meanwhile: another program's request, while this one waited for the pager\n");
+    if rt::sys::pager_supply(pager, pv, 0, pages * 4096, src, 0).status != 0 {
+        return 88;
+    }
+    let Some((status, child)) = spawn_reply(spawn) else {
+        return 89;
+    };
+    let got = read_to_end(a_out_r);
+    let every = got.starts_with(b"t: argc 4004, envc 0, bytes 40010, fnv ");
+    let line = alloc::format!(
+        "released: status {status}, {}\n",
+        if every {
+            "the child was given every argument"
+        } else {
+            "the child was not given its arguments"
+        }
+    );
+    say(&line);
+    let _ = (peer, child, a_in_w);
+    if status == 0 && every {
+        0
+    } else {
+        1
+    }
+}
+
+/// `hello shellpager peer`: told to go by a byte on its input, it asks the shell for `hello args child peer` and says it was served.
+fn shell_pager_peer(spawn: u64, stdin: u64, stdout: u64) -> i32 {
+    let mut b = [0u8; 1];
+    if !matches!(io::read(stdin, &mut b), Ok(1)) {
+        return 91;
+    }
+    let (r_in_w, r_in_r) = {
+        let s = rt::sys::socket_create();
+        (s.a1 as u64, s.a2 as u64)
+    };
+    if !send_spawn(
+        spawn,
+        1,
+        &[b"hello", b"args", b"child", b"peer"],
+        [r_in_r, stdout, stdout],
+        None,
+    ) {
+        return 92;
+    }
+    let st = spawn_reply(spawn).map_or(-1, |(s, _)| s);
+    let _ = r_in_w;
+    let line = alloc::format!("peer: served status {st}\n");
+    if io::write_all(stdout, line.as_bytes()).is_err() {
+        return 93;
+    }
+    0
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let env = match startup::read() {
@@ -94,6 +291,17 @@ pub fn app_main() -> i32 {
             0
         } else {
             91
+        };
+    }
+    // (T377) `hello shellpager [peer]`: see `shell_pager`
+    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"shellpager") {
+        let Some(spawn) = env.handle(Role::ServiceSpawn) else {
+            return 80;
+        };
+        return if env.startup.args.get(2).map(|a| a.as_slice()) == Some(b"peer") {
+            shell_pager_peer(spawn, stdin, stdout)
+        } else {
+            shell_pager(spawn, stdout)
         };
     }
     // (LSC5) `hello children <mode> <code>`: what `libc/tests/c/children.c`'s `child_main` does, for the suite, which starts this program

@@ -20202,7 +20202,12 @@ extern "C" fn pg_churn_reader(_arg: usize) -> ! {
 
 /// Read one request from `ch`: (key, offset, length, kind).
 fn pager_request(ch: u64) -> Result<(u64, u64, u64, u64), Detail> {
-    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
+    pager_request_within(ch, 1000)
+}
+
+/// [`pager_request`], waiting up to `ticks` for it (a request another process makes on its way, on a machine that is slow).
+fn pager_request_within(ch: u64, ticks: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + ticks);
     ensure_eq!(r.status, 0, "a request arrives");
     let mut b = [0u8; 40];
     let r = ok(
@@ -28323,6 +28328,22 @@ fn ask_launcher_for(
     forward: &[u64],
     processes: u16,
 ) -> Result<(i32, Option<u64>), Detail> {
+    send_launcher(ch, bi, txid, off, len, startup, forward, processes)?;
+    launcher_reply(ch, txid, 10_000)
+}
+
+/// The request of `ask_launcher_for`, sent and not waited for.
+#[allow(clippy::too_many_arguments)]
+fn send_launcher(
+    ch: u64,
+    bi: u64,
+    txid: u32,
+    off: u64,
+    len: u64,
+    startup: &[u8],
+    forward: &[u64],
+    processes: u16,
+) -> Result<(), Detail> {
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup the image")?.a1 as u64;
     // Built by hand: the encoder refuses the invalid extents some tests need to send.
     let mut req = Vec::new();
@@ -28346,10 +28367,15 @@ fn ask_launcher_for(
         Some(S::Ok),
         "send the request"
     );
+    Ok(())
+}
+
+/// The launcher's answer to request `txid`, waiting up to `ticks`: (status, the process handle if one came).
+fn launcher_reply(ch: u64, txid: u32, ticks: u64) -> Result<(i32, Option<u64>), Detail> {
     let w = sys::object_wait(
         ch,
         sig::READABLE | sig::PEER_CLOSED,
-        sys::clock_get() + 10_000,
+        sys::clock_get() + ticks,
     );
     ensure_eq!(w.status, 0, "the launcher answered");
     let mut buf = [0u8; 16];
@@ -49567,79 +49593,9 @@ fn a_c_program_passes_linux_sized_arguments() -> Outcome {
     )
 }
 
-/// LLIM3: the strings VMO of a startup message or a spawn request is plain committed memory, and a server that reads it never waits on its sender. A VMO
-/// the sender wrote whole is taken; the same without INSPECT, one that is too small, a RESERVE one nothing was committed in and a pager's that nobody supplied
-/// are refused (the last would hold the reader until the pager answered). The launcher then takes a split startup (4,000 arguments: its strings are over the
-/// inline limit) and the program is given every argument and closes the VMO it came in (`hello`'s `args child` says what it was given and whether the handle
-/// still stands); the same request with a pager's VMO in its place is BAD_REQUEST, and nothing is started.
-fn a_strings_vmo_is_plain_memory_and_the_launcher_takes_it() -> Outcome {
-    let all = Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0;
-    let v = ok(sys::vmo_create_bytes(8192, 0, 0), "a VMO")?.a1 as u64;
-    ensure_eq!(sys::vmo_write_all(v, 0, &[7u8; 8192]), 0, "written whole");
-    let d = ok(sys::handle_duplicate(v, all), "the dup the senders make")?.a1 as u64;
-    ensure!(
-        rt::startup::plain_committed_vmo(d, 8192),
-        "a VMO written whole is plain"
-    );
-    ensure!(
-        rt::startup::plain_committed_vmo(d, 5000),
-        "and a part of it"
-    );
-    ensure!(
-        !rt::startup::plain_committed_vmo(d, 8193),
-        "a length past its size is refused"
-    );
-    let blind = ok(
-        sys::handle_duplicate(v, Rights::READ.0 | Rights::TRANSFER.0),
-        "a dup without INSPECT",
-    )?
-    .a1 as u64;
-    ensure!(
-        !rt::startup::plain_committed_vmo(blind, 8192),
-        "a handle that cannot be inspected is refused"
-    );
-    let r = ok(
-        sys::vmo_create_bytes(8192, 0, rt::abi::vmo_flags::RESERVE),
-        "a RESERVE VMO",
-    )?
-    .a1 as u64;
-    ensure!(
-        !rt::startup::plain_committed_vmo(r, 8192),
-        "a VMO nothing was committed in is refused"
-    );
-    let pg = ok(sys::pager_create(), "a pager")?;
-    let pv = ok(
-        sys::pager_create_vmo(pg.a1 as u64, 1, 8192, 0),
-        "a pager's VMO",
-    )?
-    .a1 as u64;
-    ensure!(
-        !rt::startup::plain_committed_vmo(pv, 8192),
-        "a pager's VMO that nobody supplied is refused"
-    );
-    // a pager's VMO of two pages with only the second supplied: its committed count is the length asked for, and the first page would wait for the pager
-    let pg2 = ok(sys::pager_create(), "a second pager")?;
-    let pv2 = ok(sys::pager_create_vmo(pg2.a1 as u64, 2, 8192, 0), "its VMO")?.a1 as u64;
-    let src = ok(sys::vmo_create_bytes(4096, 0, 0), "the page to supply")?.a1 as u64;
-    ensure_eq!(sys::vmo_write_all(src, 0, &[9u8; 4096]), 0, "its bytes");
-    ok(
-        sys::pager_supply(pg2.a1 as u64, pv2, 4096, 4096, src, 0),
-        "the second page is supplied",
-    )?;
-    ensure!(
-        !rt::startup::plain_committed_vmo(pv2, 4096),
-        "a pager's VMO with another page supplied is refused"
-    );
-    ensure!(
-        !rt::startup::plain_committed_vmo(pv2, 8192),
-        "and for the whole of it"
-    );
-    for h in [pv2, src, pg2.a1 as u64] {
-        sys::handle_close(h);
-    }
-    // the launcher: a split startup
-    let (_lp, ch, bi) = start_launcher()?;
-    let (off, len) = image_entry(bi, b"bin/hello")?;
+/// A request for `hello args child` whose 4,000 arguments are over the inline limit, so they travel in a VMO: the startup message, its handles (the strings' VMO
+/// last), our end of the program's stdin and the read end of its stdout.
+fn split_hello_request() -> Result<(Vec<u8>, Vec<u64>, u64, u64), Detail> {
     let mut args: Vec<Vec<u8>> = vec![
         b"hello".to_vec(),
         b"args".to_vec(),
@@ -49655,9 +49611,53 @@ fn a_strings_vmo_is_plain_memory_and_the_launcher_takes_it() -> Outcome {
     let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
     let (bytes, hs) = rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
     ensure_eq!(hs.len(), 3, "the strings are the third handle");
-    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &hs)?;
-    ensure_eq!(status, 0, "the launcher started it");
-    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    Ok((bytes, hs, in_w, out_r))
+}
+
+/// A pager's VMO that holds the bytes of the VMO `v` (a client's own pager: the test serves it): the pager, the channel its requests come on, the VMO as a
+/// sender gives it (READ, TRANSFER, INSPECT; none of its pages supplied) and the VMO to supply its pages from.
+fn pager_copy_of(v: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let n = ok(sys::vmo_size(v), "the strings' size")?.a1 as u64;
+    let pages = n.div_ceil(4096);
+    let mut bytes = vec![0u8; n as usize];
+    ensure_eq!(sys::vmo_read_all(v, 0, &mut bytes), 0, "the strings read");
+    let src = ok(sys::vmo_create_bytes(pages * 4096, 0, 0), "the source")?.a1 as u64;
+    ensure_eq!(sys::vmo_write_all(src, 0, &bytes), 0, "the source written");
+    let pg = ok(sys::pager_create(), "a pager")?;
+    let pv = ok(
+        sys::pager_create_vmo(pg.a1 as u64, 377, pages * 4096, 0),
+        "the pager's VMO",
+    )?
+    .a1 as u64;
+    let sent = ok(
+        sys::handle_duplicate(pv, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0),
+        "the dup a sender gives",
+    )?
+    .a1 as u64;
+    sys::handle_close(pv);
+    Ok((pg.a1 as u64, pg.a2 as u64, sent, src))
+}
+
+/// Supply the pages of the pager's VMO `v` (as `pager_copy_of` made it) from page `first` to its end, from `src` (the frames move: a page is supplied once).
+fn supply_from(pager: u64, v: u64, src: u64, first: u64) -> Outcome {
+    let n = ok(sys::vmo_size(v), "the pager VMO's size")?.a1 as u64;
+    let end = n.div_ceil(4096) * 4096;
+    ok(
+        sys::pager_supply(
+            pager,
+            v,
+            first * 4096,
+            end - first * 4096,
+            src,
+            first * 4096,
+        ),
+        "the pager supplies its pages",
+    )?;
+    Ok(())
+}
+
+/// What `hello args child` printed for the request of `split_hello_request`, and that it ended 0 with no strings handle left open.
+fn hello_took_every_argument(in_w: u64, out_r: u64, proc: u64) -> Outcome {
     sys::handle_close(in_w);
     let out = read_to_end(out_r)?;
     ensure!(
@@ -49671,21 +49671,147 @@ fn a_strings_vmo_is_plain_memory_and_the_launcher_takes_it() -> Outcome {
         "it saw no strings handle left open"
     );
     sys::handle_close(proc);
-    // the same with a pager's VMO in the strings' place
-    let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
-    let (bytes, mut hs) =
-        rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
+    sys::handle_close(out_r);
+    Ok(())
+}
+
+/// LLIM3 and T377 (OD406, OD408): **a VMO is legal tender**: no server refuses the VMO that carries a startup's strings for what backs it. The launcher takes a
+/// split startup (4,000 arguments: its strings are over the inline limit) and the program is given every one and finds the handle it came in closed (`hello`'s
+/// `args child` asks the kernel about the value). The same request with a VMO of the sender's **own pager**, none of whose pages is supplied, is *accepted*: the
+/// launcher asks the pager (the test sees the request) and answers nothing while the page is missing, and when the pager supplies it the program starts and is
+/// given every argument. And a program started directly with such a VMO as its strings (a parent that hands a child a pager's VMO) waits for the pages
+/// itself and is given them all.
+fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
+    let (_lp, ch, bi) = start_launcher()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    // an ordinary VMO
+    let (bytes, hs, in_w, out_r) = split_hello_request()?;
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &hs)?;
+    ensure_eq!(status, 0, "the launcher started it");
+    hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+    // the sender's own pager, no page supplied
+    let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
+    let (pg, pch, pv, src) = pager_copy_of(hs[2])?;
     sys::handle_close(hs[2]);
     hs[2] = pv;
-    let (status, proc) = ask_launcher(ch, bi, 2, off, len, &bytes, &hs)?;
-    ensure_eq!(status, proto::file::status::BAD_REQUEST, "a pager's VMO");
-    ensure!(proc.is_none(), "nothing was started");
-    sys::handle_close(in_w);
-    sys::handle_close(out_r);
-    for h in [v, d, blind, r, pg.a1 as u64] {
+    send_launcher(ch, bi, 2, off, len, &bytes, &hs, 0)?;
+    // (the launcher is waiting for the pager: the pager is asked, and nothing is answered meanwhile)
+    let (key, _at, _n, kind) = pager_request_within(pch, 30_000)?;
+    ensure_eq!(
+        (key, kind),
+        (377, 1),
+        "the launcher asked the client's pager for a page"
+    );
+    let w = sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, sys::clock_get() + 100);
+    ensure_eq!(
+        st(w),
+        Some(S::TimedOut),
+        "no answer while the page is missing"
+    );
+    supply_from(pg, pv, src, 0)?;
+    let (status, proc) = launcher_reply(ch, 2, 10_000)?;
+    ensure_eq!(status, 0, "the launcher started it when the pager answered");
+    hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+    // a program started with a pager's VMO for its strings: its first page is supplied first (the spawner's label reads it), the rest while the program waits
+    let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
+    let (pg2, pch2, pv2, src2) = pager_copy_of(hs[2])?;
+    sys::handle_close(hs[2]);
+    hs[2] = pv2;
+    ok(
+        sys::pager_supply(pg2, pv2, 0, 4096, src2, 0),
+        "the first page",
+    )?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let proc = image
+        .spawn_exact(&bytes, &hs, 0)
+        .map_err(|_| msg_at(line!()))?;
+    let (key, at, _n, _kind) = pager_request_within(pch2, 30_000)?;
+    ensure_eq!((key, at), (377, 4096), "the program asks for the next page");
+    supply_from(pg2, pv2, src2, 1)?;
+    hello_took_every_argument(in_w, out_r, proc)?;
+    for h in [src, src2, pg, pg2, pch, pch2] {
         sys::handle_close(h);
     }
     Ok(())
+}
+
+/// T377: a pager the client controls stalls its own request and nothing else: the launcher's loop stays free while a request waits for the client's pager, so the
+/// client closing its channel ends the request (the launcher sees the channel close, interrupts the thread that waits and goes, as it does when its last client
+/// is gone), and what the request held is given back: the job the program would have run in is empty and so is the job the launcher makes them under.
+fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
+    let (lp, ch, bi, programs) = start_launcher_with_jobs()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
+    let (pg, pch, pv, src) = pager_copy_of(hs[2])?;
+    sys::handle_close(hs[2]);
+    hs[2] = pv;
+    send_launcher(ch, bi, 1, off, len, &bytes, &hs, 0)?;
+    let (key, _at, _n, _kind) = pager_request_within(pch, 30_000)?;
+    ensure_eq!(key, 377, "the launcher is waiting for the client's pager");
+    // the client goes
+    sys::handle_close(ch);
+    wait_ended(lp, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(lp).a1 as i64,
+        0,
+        "the launcher saw its client go and ended"
+    );
+    job_settled(programs, R::Processes, 0)?;
+    job_settled(programs, R::Pages, 0)?;
+    for h in [in_w, out_r, src, pg, pch, programs] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T377: **a page of a sender's strings that the system swapped out is not a reason to refuse them.** The strings' VMO is written, then the machine is filled
+/// beyond its memory so that its pages go to swap (`committed_pages` falls short: the record the old refusal went by); the launcher is given it and starts the
+/// program with every argument.
+fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
+    swap_rig(|r| {
+        let (_lp, ch, bi) = start_launcher()?;
+        let (off, len) = image_entry(bi, b"bin/hello")?;
+        let (bytes, hs, in_w, out_r) = split_hello_request()?;
+        // (the strings are moved to a VMO of the hog's job, which the fill below pages out)
+        let n = ok(sys::vmo_size(hs[2]), "the strings' size")?.a1 as u64;
+        let mut strings = vec![0u8; n as usize];
+        ensure_eq!(
+            sys::vmo_read_all(hs[2], 0, &mut strings),
+            0,
+            "the strings read"
+        );
+        let mine =
+            r.keep(ok(sys::vmo_create_bytes(n, r.hog, 0), "the hog's strings VMO")?.a1 as u64);
+        ensure_eq!(sys::vmo_write_all(mine, 0, &strings), 0, "written");
+        let pages = r.ceiling + SW_OVER;
+        let v = r.keep(ok(sys::vmo_create_in(pages, r.hog), "a VMO beyond the machine")?.a1 as u64);
+        sw_fill(v, 0, pages, 1)?;
+        reclaim_settle();
+        let rec = sys::vmo_record(mine).map_err(|_| msg_at(line!()))?;
+        ensure!(
+            rec.committed_pages < n.div_ceil(4096),
+            "the strings' pages went to swap: {} of {} are committed",
+            rec.committed_pages,
+            n.div_ceil(4096)
+        );
+        let sent = ok(
+            sys::handle_duplicate(
+                mine,
+                Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0,
+            ),
+            "the dup a sender gives",
+        )?
+        .a1 as u64;
+        sys::handle_close(hs[2]);
+        let hs = [hs[0], hs[1], sent];
+        let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &hs)?;
+        ensure_eq!(status, 0, "the launcher took the swapped-out strings");
+        hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)
+    })
 }
 
 /// EPL2: `ctest fdkinds` (`libc/tests/c/fdkinds.c`): `eventfd`, `timerfd` and `signalfd`, each alone and in an epoll set. Its
@@ -57413,8 +57539,12 @@ pub fn app_main() -> i32 {
             a_c_program_passes_linux_sized_arguments,
         ),
         (
-            "a_strings_vmo_is_plain_memory_and_the_launcher_takes_it",
-            a_strings_vmo_is_plain_memory_and_the_launcher_takes_it,
+            "a_strings_vmo_is_legal_tender_whatever_backs_it",
+            a_strings_vmo_is_legal_tender_whatever_backs_it,
+        ),
+        (
+            "a_stalled_strings_pager_ends_with_its_client",
+            a_stalled_strings_pager_ends_with_its_client,
         ),
         (
             "a_c_program_polls_1000_pipes_at_a_constant_cost",
@@ -57452,6 +57582,10 @@ pub fn app_main() -> i32 {
         (
             "committed_memory_beyond_ram_survives_on_swap",
             committed_memory_beyond_ram_survives_on_swap,
+        ),
+        (
+            "a_swapped_out_strings_vmo_is_taken",
+            a_swapped_out_strings_vmo_is_taken,
         ),
         (
             "swapd_death_fails_only_the_pages_on_swap",
@@ -58272,11 +58406,12 @@ pub fn app_main() -> i32 {
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_global_lock` attaches a swap area too, and runs with them)
-    const SWAP_HEAVY: [&str; 4] = [
+    const SWAP_HEAVY: [&str; 5] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
         "passes_take_no_global_lock",
+        "a_swapped_out_strings_vmo_is_taken",
     ];
     // The five heavy lifecycle tests run with the swap half (`kpart=swap`), not the other, and in shard `b`, not `a` (TESTING.md, Budgets). The list is in
     // `scripts/os_boot_test.py` too.

@@ -579,6 +579,12 @@ def main():
         rest.append(line)
     if rest != [b"hello", b"world!", b"d/", b"d/a.txt", b"d/b.txt"]:
         fail(s, f"tar: extract and the pipe through gzip: {rest}")
+    # a spawn request whose strings are in a VMO of the program's own pager (T377: a VMO is legal tender): the shell asks the pager, waits for it
+    # in a thread of its own, serves another program's request meanwhile, and starts the program when the pager has supplied its pages
+    step(b"hello shellpager\n", [b"$ hello shellpager", b"stalled: the shell asked this program's pager for a page",
+                                  b"served meanwhile: another program's request, while this one waited for the pager",
+                                  b"released: status 0, the child was given every argument"],
+         "a spawn request that waits for its program's pager does not hold up another program's")
     # Ctrl-C is the signal SIGINT for a program that handles it (the shell keeps it off the console server's kill list)
     step(b"ctest signals int-handler\n", [b"$ ctest signals int-handler", b"ready"], "a program that handles SIGINT")
     s.wait_for_prompt = False
