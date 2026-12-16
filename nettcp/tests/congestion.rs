@@ -95,6 +95,110 @@ fn congestion_avoidance_grows_by_about_a_segment_per_window() {
 }
 
 #[test]
+fn slow_start_above_a_hundred_segments_is_limited_to_fifty_a_round_trip() {
+    // RFC 3742 with max_ssthresh = 100 segments: below it the window doubles a round trip, above it it adds at most
+    // max_ssthresh / 2 segments a round trip, so a large pipe is not overshot by a whole window
+    let cfg = Config {
+        snd_buf: 4 << 20,
+        rcv_buf: 1 << 20,
+        rcv_buf_max: 1 << 20,
+        ..Config::default()
+    };
+    let (mut a, _b) = established(cfg, 100, 300);
+    assert_eq!(
+        a.snd_wscale(),
+        5,
+        "a window of 1 MiB does not hold the sender back"
+    );
+    a.write(&vec![1u8; 4 << 20]);
+    let mut now = 0;
+    let mut last = a.cwnd();
+    let mut rounds_below = 0;
+    let mut sent = out_segs(&mut a, now);
+    let mut grew_above = 0;
+    for _ in 0..40 {
+        now += 10 * MS;
+        let before = a.cwnd();
+        for s in &sent {
+            // the peer's window is wide open: window 65535 scaled by what was negotiated is far above cwnd
+            let mut lim = limiter();
+            feed(
+                &mut a,
+                &seg(ACK, 301, s.seq + s.data.len() as u32, 65535, b""),
+                now,
+                &mut lim,
+            );
+        }
+        sent = out_segs(&mut a, now);
+        let after = a.cwnd();
+        if before < 100 * MSS {
+            rounds_below += 1;
+            assert!(
+                after <= 2 * before + MSS,
+                "slow start doubles at most: {before} to {after}"
+            );
+        } else {
+            grew_above += 1;
+            assert!(
+                after - before <= 50 * MSS + 2 * MSS,
+                "above 100 segments at most 50 more a round trip: {before} to {after}"
+            );
+        }
+        assert!(after >= last);
+        last = after;
+        if sent.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        rounds_below >= 3 && grew_above >= 2,
+        "{rounds_below} rounds below, {grew_above} above"
+    );
+    assert!(last > 100 * MSS);
+}
+
+#[test]
+fn after_a_timeout_the_segments_behind_the_first_are_sent_again_as_the_window_opens() {
+    // go-back-N under slow start (RFC 5681 3.1): losing a whole flight costs one timeout, not one a segment
+    let (mut a, _b) = established(big(), 100, 300);
+    a.write(&vec![3u8; 3 * 1460]);
+    let first = out_segs(&mut a, 0);
+    assert_eq!(first.len(), 3);
+    a.on_timer(300 * MS);
+    let again = out_segs(&mut a, 300 * MS);
+    assert_eq!(again.len(), 1, "the window is one segment");
+    assert_eq!(again[0].seq, first[0].seq);
+    // the first is acknowledged: the window is two segments, and the next two go at once from where the acknowledgement stands
+    ack(&mut a, first[0].seq + 1460, 310 * MS);
+    let more = out_segs(&mut a, 310 * MS);
+    assert_eq!(
+        more.iter()
+            .map(|s| (s.seq, s.data.len()))
+            .collect::<Vec<_>>(),
+        vec![(first[1].seq, 1460), (first[2].seq, 1460)],
+        "the second and third segments again, in order, with no second timeout"
+    );
+    // everything acknowledged: nothing is left to send again
+    ack(&mut a, first[2].seq + 1460, 320 * MS);
+    assert!(out_segs(&mut a, 320 * MS).is_empty());
+    // with a FIN behind the data it goes again too
+    let (mut a, _b) = established(big(), 100, 300);
+    a.write(&vec![4u8; 2 * 1460]);
+    a.close();
+    let first = out_segs(&mut a, 0);
+    assert!(first.last().unwrap().flags & tcp::FIN != 0);
+    a.on_timer(300 * MS);
+    let again = out_segs(&mut a, 300 * MS);
+    assert_eq!(again.len(), 1);
+    ack(&mut a, first[0].seq + 1460, 310 * MS);
+    let more = out_segs(&mut a, 310 * MS);
+    assert!(
+        more.iter().any(|s| s.flags & tcp::FIN != 0),
+        "the FIN is sent again after the data: {more:?}"
+    );
+}
+
+#[test]
 fn three_duplicate_acks_retransmit_the_first_segment_and_newreno_walks_out_of_recovery() {
     let (mut a, _b) = established(big(), 100, 300);
     // grow the window first so there are eight segments in flight
@@ -324,6 +428,16 @@ fn cwnd_and_ssthresh_match_a_separate_model_over_random_acks_duplicates_and_time
 
 #[test]
 fn a_transfer_over_a_bottleneck_with_loss_completes_and_keeps_the_pipe_busy() {
+    bottleneck_transfers(false);
+}
+
+/// The same with window scaling negotiated (shift 7 offered, windows rounded up to 128 bytes).
+#[test]
+fn the_bottleneck_transfers_also_complete_with_window_scaling_on() {
+    bottleneck_transfers(true);
+}
+
+fn bottleneck_transfers(scaled: bool) {
     for seed in 1..=20u64 {
         let mut r = netsim::Rng::new(seed);
         // 1.25 MB/s (about 10 Mbit/s: 1,250 bytes per ms) with a queue of 20 frames, 2% random loss, 5-15 ms of delay
@@ -351,6 +465,7 @@ fn a_transfer_over_a_bottleneck_with_loss_completes_and_keeps_the_pipe_busy() {
         let cfg = Config {
             snd_buf: 64 * 1024,
             rcv_buf: 65535,
+            rcv_buf_max: if scaled { 6 << 20 } else { 65535 },
             ..Config::default()
         };
         let mut lim = limiter();

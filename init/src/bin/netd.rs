@@ -1127,6 +1127,9 @@ impl Netd {
                 let cfg = TcpConfig {
                     snd_buf: snd,
                     rcv_buf: rcv,
+                    // locked: nothing grows until the pool grants growth (NLIM2)
+                    snd_buf_max: snd,
+                    rcv_buf_max: rcv,
                     mss: TCP_MSS,
                     nodelay,
                 };
@@ -1240,6 +1243,9 @@ impl Netd {
         let cfg = TcpConfig {
             snd_buf: snd,
             rcv_buf: rcv,
+            // locked: nothing grows until the pool grants growth (NLIM2)
+            snd_buf_max: snd,
+            rcv_buf_max: rcv,
             mss: TCP_MSS,
             nodelay: false,
         };
