@@ -216,11 +216,17 @@ fn shell_pager_peer(spawn: u64, stdin: u64, stdout: u64) -> i32 {
         let s = rt::sys::socket_create();
         (s.a1 as u64, s.a2 as u64)
     };
+    // (this program's own stdout has no DUPLICATE right, so it cannot be given on: the child gets a pipe of its own)
+    let (c_out_r, c_out_w) = {
+        let s = rt::sys::socket_create();
+        (s.a1 as u64, s.a2 as u64)
+    };
+    let _ = c_out_r;
     if !send_spawn(
         spawn,
         1,
         &[b"hello", b"args", b"child", b"peer"],
-        [r_in_r, stdout, stdout],
+        [r_in_r, c_out_w, c_out_w],
         None,
     ) {
         return 92;
