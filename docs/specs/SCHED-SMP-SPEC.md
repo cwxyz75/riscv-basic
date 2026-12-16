@@ -1839,3 +1839,15 @@ Rows that change:
    backstop as section 5.3 states it (16 live threads per MiB of RAM).
 2. **Section 4.9.** Unchanged: a program's threads run in the normal band, at most priority 20, with no real-time budget, and a session's
    programs stay at or below 31.
+
+## Amendment 2026-12-16: timer slack has no maximum, and a thread sets its own (T363, VID6, OD406) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-16: "Yes, amend it", for SCHED-SMP-SPEC 4.11's slack cap); an agent may not amend a spec without it.**
+
+1. **Section 4.11, the timer slack bullet, "set through the reserved flags of `thread_set_sched`, clamped to at most 1 ms".**
+   - A slack has **no maximum** (Linux's rule: `PR_SET_TIMERSLACK` and a timer's slack take any value). The one rule that stays is that a hard expiry is the deadline plus the slack, saturating, so a slack never makes a deadline overflow.
+   - A very large slack means the entry fires at the next interrupt its hart takes for another reason, or effectively never. The program asked for this.
+   - Coalescing is per hart: entries on different harts do not share an interrupt, however large their slack.
+   - **A thread sets its slack with `thread_set_sched`'s SLACK flag**, the slack in nanoseconds in its fourth argument. Priority 0 with that flag keeps the thread's base priority and its round-robin bit.
+   - **A thread made by another inherits its creator's slack.** A thread the kernel makes has the default.
+   - Unchanged: the default is 50 us in the normal band, and a thread whose effective priority is in the real-time band sleeps with a slack of 0, whatever it has set.

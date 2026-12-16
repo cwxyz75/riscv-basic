@@ -65,9 +65,8 @@ refs: [VID0, T363, OD406, OD407, SCHED-SMP-SPEC, OF1, SYSCALLS]
    - SYSCALLS: `timer_set`'s "clamped to 1 ms" goes, plus the sentence on huge slacks. `thread_set_sched` documents SLACK, priority 0
      and the new errors. The THREAD topic documents `timer_slack`. The syscall table's row (`:352`) documents `a3`.
    - `docs/reference/TEST-TOOLS.md` for the suite test below.
-   - SCHED-SMP-SPEC 4.11's "clamped to at most 1 ms" is replaced by a dated amendment. **The owner's approval for that amendment is
-     needed and was asked for on 2026-12-16.** If it has not been given when this ticket starts, stop and ask: do not build against
-     an unamended spec.
+   - SCHED-SMP-SPEC 4.11 is already amended (the amendment of 2026-12-16, owner-approved): read it first. This ticket builds what it
+     says.
 
 ## Acceptance check (written first)
 
