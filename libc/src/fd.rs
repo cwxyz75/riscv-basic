@@ -353,7 +353,7 @@ impl Drop for File {
     fn drop(&mut self) {
         let shared = self.pos.lock().shared;
         if shared != OWN {
-            drop_hold(shared);
+            drop_hold(shared, true);
         }
         let d = *self.direct.get_mut();
         if d != UNASKED && d != NONE {
@@ -727,7 +727,8 @@ const CHUNK_BYTES: usize =
 /// (its pages are private memory) that names the same chunks its parent had, and what either makes later is its own (and its children's).
 static DIR: [AtomicUsize; DIR_PAGES] = [const { AtomicUsize::new(0) }; DIR_PAGES];
 
-/// The slots given back by this process, newest last: each is tried first by the next claim (another process of the family may have taken it,
+/// The slots given back by this process (taken after a `File`'s `pos` lock at most, never under `FDS` or a slot's lock, and only ever tried:
+/// `claim_slot`, `drop_hold`), newest last: each is tried first by the next claim (another process of the family may have taken it,
 /// which the slot's bit says). A refused `try_reserve` forgets the slot, which the wrap of the search finds again.
 static FREED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -885,7 +886,12 @@ impl fdtable::Chunks for Pool {
 
 /// A free slot, taken (one hold: the caller's), its offset `off` and its lock new.
 fn claim_slot(off: u64) -> Option<u32> {
-    let i = fdtable::claim(&Pool, &HINT, || FREED.lock().pop().map(|i| i as usize))? as u32;
+    let i = fdtable::claim(&Pool, &HINT, || {
+        FREED
+            .try_lock()
+            .and_then(|mut f| f.pop())
+            .map(|i| i as usize)
+    })? as u32;
     let s = shared_slot(i);
     s.refs.store(1, Ordering::SeqCst);
     s.off.store(off, Ordering::SeqCst);
@@ -904,7 +910,7 @@ fn claim_slot(off: u64) -> Option<u32> {
 
 /// A holder gives up its hold on slot `i`: at the last, the slot is free (its bit goes, after its count is 0) and is remembered for the next
 /// claim of this process.
-fn drop_hold(i: u32) {
+fn drop_hold(i: u32, remember: bool) {
     let s = shared_slot(i);
     if s.refs.fetch_sub(1, Ordering::SeqCst) != 1 {
         return;
@@ -912,10 +918,18 @@ fn drop_hold(i: u32) {
     let (h, _) = chunk(i as usize / PER_CHUNK).expect("a slot is in a chunk that was made");
     let k = i as usize % PER_CHUNK;
     h.taken[k / 64].fetch_and(!(1 << (k % 64)), Ordering::SeqCst);
-    h.used.fetch_sub(1, Ordering::SeqCst);
-    let mut freed = FREED.lock();
-    if freed.try_reserve(1).is_ok() {
-        freed.push(i);
+    // (saturating: a count a killed process left short never wraps and hides the chunk)
+    let _ = h
+        .used
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_sub(1));
+    // (only tried: `_exit` and a signal handler reach here, which must not wait on a lock the interrupted thread may hold; a slot not
+    // remembered is found again by the search's wrap)
+    if remember {
+        if let Some(mut freed) = FREED.try_lock() {
+            if freed.try_reserve(1).is_ok() {
+                freed.push(i);
+            }
+        }
     }
 }
 
@@ -980,7 +994,7 @@ pub fn fork_abort() {
     for f in files() {
         let shared = f.pos.lock().shared;
         if shared != OWN {
-            drop_hold(shared);
+            drop_hold(shared, true);
         }
     }
 }
@@ -998,7 +1012,7 @@ pub fn release_all() {
                     f.append.store(true, Ordering::Relaxed);
                 }
                 p.shared = OWN;
-                drop_hold(held);
+                drop_hold(held, false); // (ending: nothing to remember the slot for)
             }
         }
     }

@@ -127,7 +127,7 @@ fn the_lookups_cost_a_logarithm_a_region() {
     for r in [1_000usize, 10_000] {
         let steps = run(r);
         let log = |n: f64| n.log2().ceil() as u64 + 1;
-        // a region does one search of each of the four tables: at most (log2 chunks + log2 R + 4) comparisons in all, as the ticket says
+        // a region does one search of each of the four tables: at most (log2 chunks + log2 R + 4) comparisons in all,
         let bound = r as u64 * (log(1000.0) + log(r as f64) + 4 + 2 * log(r as f64 / 2.0));
         assert!(
             steps <= bound,

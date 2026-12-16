@@ -176,6 +176,12 @@ fn agrees_with_a_reference() {
 /// bitmaps are recomputed from the slots and compared.
 #[test]
 fn the_bitmaps_follow_a_long_random_run() {
+    for (base, spread, limit) in [(0usize, 300u64, 700usize), (4096 - 70, 140, 9000)] {
+        random_run(base, spread, limit);
+    }
+}
+
+fn random_run(base: usize, spread: u64, limit: usize) {
     let mut s = 0x2545_F491_4F6C_DD1Du64;
     let mut t: Table<u64> = Table::new();
     let mut used: Vec<bool> = Vec::new();
@@ -185,14 +191,20 @@ fn the_bitmaps_follow_a_long_random_run() {
             v.resize(i + 1, false);
         }
     };
+    // (the second run starts with everything below its base open, so that it works across the 4,096 boundary of one `full` word)
+    for i in 0..base {
+        assert_eq!(t.insert(0, limit, 0).ok(), Some(i));
+        at(&mut used, i);
+        used[i] = true;
+    }
     for step in 0..100_000u64 {
-        // numbers cluster near the bottom, with a long tail over 300 (several words, and past the 64-word `full` boundary rarely)
-        let fd = if rnd(&mut s, 8) == 0 {
-            rnd(&mut s, 300) as usize
-        } else {
-            rnd(&mut s, 70) as usize
-        };
-        let limit = 700;
+        // numbers cluster near the bottom, with a long tail over 300 (several words)
+        let fd = base
+            + if rnd(&mut s, 8) == 0 {
+                rnd(&mut s, spread) as usize
+            } else {
+                rnd(&mut s, 70) as usize
+            };
         match rnd(&mut s, 8) {
             0 | 1 => {
                 let want = (fd..)
