@@ -34,6 +34,35 @@ pub const fn conn_bytes<C>() -> usize {
     node_bytes(8 + core::mem::size_of::<Conn<C>>()) + node_bytes(16) + node_bytes(8)
 }
 
+/// What one insert into a B-tree of `len` entries may allocate, when one entry costs `one` bytes (the figure of [`conn_bytes`] or
+/// [`node_bytes`]): a tree of `n` entries is at least half full below the root (a node has 5 to 11 entries, so 6 to 12 edges), so its
+/// height is at most `ceil(log6 n) + 1`, and one insert splits at most one node per level and adds a root, so at most `height + 1` new
+/// nodes (QDEF2 review, finding 6; D20). The runtime asks its heap for this much before an insert, because `BTreeMap` cannot report a
+/// refused allocation: a server needs no slack beyond it.
+pub const fn split_bytes(len: usize, one: usize) -> usize {
+    one.saturating_mul(chain_count(len))
+}
+
+/// The nodes of one tree one insert into `len` entries may allocate: the height's worth of splits and a root.
+pub const fn chain_count(len: usize) -> usize {
+    let n = len as u64 + 1;
+    let (mut h, mut reach) = (1usize, 6u64);
+    while reach < n {
+        reach = reach.saturating_mul(6);
+        h += 1;
+    }
+    h + 2
+}
+
+/// Ask `room` for what admitting one connection of state `C` into a table of `len` connections allocates: for each of the three
+/// trees of [`conn_bytes`], [`chain_count`] nodes of its node size, as blocks held at once.
+pub fn ask_conn<C>(room: &mut dyn Room, len: usize) -> bool {
+    let n = chain_count(len);
+    room.room_blocks(node_bytes(8 + core::mem::size_of::<Conn<C>>()), n)
+        && room.room_blocks(node_bytes(16), n)
+        && room.room_blocks(node_bytes(8), n)
+}
+
 struct Conn<C> {
     state: C,
     account: AccountId,
@@ -91,7 +120,7 @@ impl<C> ConnTable<C> {
         state: C,
     ) -> Result<u64, Refuse> {
         accounts.can_charge_conn(account)?;
-        if !room.room(conn_bytes::<C>()) {
+        if !ask_conn::<C>(room, self.map.len()) {
             return Err(Refuse::NoMemory);
         }
         accounts.charge_conn(account)?;
@@ -224,7 +253,7 @@ impl<C> ConnTable<C> {
         let n = u32::try_from(bytes.len()).map_err(|_| Refuse::Quota)?;
         accounts.can_charge_held(c.account, n)?;
         // (the bytes are already the server's: holding them grows only the set of holds)
-        if !room.room(node_bytes(16)) {
+        if !room.room_blocks(node_bytes(16), chain_count(self.holds.len())) {
             return Err(Refuse::NoMemory);
         }
         accounts.charge_held(c.account, n)?;
@@ -259,7 +288,7 @@ impl<C> ConnTable<C> {
         let n = held.bytes.len() as u32;
         accounts.can_charge_held(c.account, n)?;
         // (the set of holds grows by a node; the bytes are the server's already)
-        if !room.room(node_bytes(16)) {
+        if !room.room_blocks(node_bytes(16), chain_count(self.holds.len())) {
             return Err(Refuse::NoMemory);
         }
         accounts.charge_held(c.account, n)?;

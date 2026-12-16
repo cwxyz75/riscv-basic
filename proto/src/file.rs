@@ -382,6 +382,23 @@ pub struct Reply<'a> {
 }
 
 impl Reply<'_> {
+    /// [`Reply::encode`] that reports a refused allocation as `None` instead of aborting (a server builds a reply that may be large
+    /// where it is built: QDEF2, D20). `Some(Err(..))` is the frame error, as for `encode`.
+    pub fn try_encode(&self) -> Option<Result<Vec<u8>, FrameError>> {
+        if self.payload.len() > MAX_IO {
+            return Some(Err(FrameError::TooBig));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(REPLY_HEADER + self.payload.len())
+            .ok()?;
+        out.extend_from_slice(&self.txid.to_le_bytes());
+        out.extend_from_slice(&self.status.to_le_bytes());
+        out.extend_from_slice(&self.a.to_le_bytes());
+        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(self.payload);
+        Some(Ok(out))
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
         if self.payload.len() > MAX_IO {
             return Err(FrameError::TooBig);

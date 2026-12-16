@@ -292,8 +292,11 @@ impl Accounts {
         if self.v.len() >= u32::MAX as usize {
             return Err(Refuse::Quota);
         }
-        if !room
-            .room(ACCOUNT_BYTES as usize + crate::conns::node_bytes(core::mem::size_of::<Acct>()))
+        if !(room.room(ACCOUNT_BYTES as usize)
+            && room.room_blocks(
+                crate::conns::node_bytes(4 + core::mem::size_of::<Acct>()),
+                crate::conns::chain_count(self.v.len()),
+            ))
         {
             return Err(Refuse::NoMemory);
         }
