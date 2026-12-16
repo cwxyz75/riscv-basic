@@ -1407,8 +1407,9 @@ impl Jobs {
     }
 
     /// Call `f` for every live job (the root included), lowest slot first; allocates nothing, takes no lock. **The whole table in one step**: for the
-    /// audits and the tests only. A caller in a system call or the fault path walks with [`Jobs::live_step`].
-    pub fn for_each_live(&self, mut f: impl FnMut(JobId)) {
+    /// audits and the tests only (KLIM12: no call, fault path or worker makes it, which is what the `_whole_table` of its name says).
+    pub fn for_each_live_whole_table(&self, mut f: impl FnMut(JobId)) {
+        self.0.heads.note_looks(self.slots());
         for i in 0..self.slots() as u32 {
             if self.exists(JobId(i)) {
                 f(JobId(i));
@@ -1416,24 +1417,9 @@ impl Jobs {
         }
     }
 
-    /// One step of a walk over the live jobs (KLIM1, KW1): from slot `*cursor` on, no more than `budget` slots (live or not) are looked at, `f` is called
-    /// for each live one, and the cursor moves past them. True while slots remain (to the high-water mark of the table now: a chunk made meanwhile is
-    /// walked too). Allocates nothing, takes no lock.
-    pub fn live_step(&self, cursor: &mut u32, budget: usize, mut f: impl FnMut(JobId)) -> bool {
-        let mut n = 0usize;
-        while n < budget && *cursor < self.0.dir.published() {
-            let id = JobId(*cursor);
-            *cursor = cursor.saturating_add(1);
-            n = n.saturating_add(1);
-            if self.exists(id) {
-                f(id);
-            }
-        }
-        *cursor < self.0.dir.published()
-    }
-
     /// The ids of the live jobs (the root included), lowest slot first: the whole table, for the audits and the tests.
-    pub fn live_ids(&self) -> Vec<JobId> {
+    pub fn live_ids_whole_table(&self) -> Vec<JobId> {
+        self.0.heads.note_looks(self.slots());
         (0..self.slots() as u32)
             .map(JobId)
             .filter(|&id| self.exists(id))
@@ -2291,7 +2277,7 @@ impl Jobs {
 
     /// The next job below the walk's target in pre-order (the target itself is not given), with no process visited: the walk's cursor moves from
     /// job to job as in `walk_next`.
-    fn walk_jobs_next(&self, w: &mut Walk) -> Option<JobId> {
+    pub fn walk_jobs_next(&self, w: &mut Walk) -> Option<JobId> {
         if !w.held {
             return None;
         }

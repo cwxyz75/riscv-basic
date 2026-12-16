@@ -140,8 +140,9 @@ pub trait Machine {
     fn commit_room(&self) -> u64 {
         u64::MAX
     }
-    /// CPU nanoseconds the threads of job `job` itself have run (SCHED-SMP-SPEC 4.10; the JOB topic sums them over the job's subtree).
-    fn job_cpu_ns(&self, _job: JobId) -> u64 {
+    /// CPU nanoseconds the threads of job `job` and of the jobs below it have run, ever (SCHED-SMP-SPEC 4.10; the JOB topic's `cpu_ns`). One load, kept as the jobs
+    /// charge (KLIM12): no walk of the jobs.
+    fn job_subtree_cpu_ns(&self, _job: JobId) -> u64 {
         0
     }
     /// Nanoseconds job `job`'s threads have run at a real-time base priority in the current 100 ms window (the JOB topic's `rt_used`).

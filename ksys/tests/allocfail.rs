@@ -368,7 +368,7 @@ fn armed_cleanup(w: &mut World) {
     if roots.try_reserve(w.handles.len() + w.jobs.slots()).is_ok() {
         roots.extend(w.handles.objects());
         // (JBO1: a job object held by its structure reference is a root)
-        roots.extend(w.jobs.heads().held_objects());
+        roots.extend(w.jobs.heads().held_objects_whole_table());
         w.objs.cx().sweep(&roots);
     }
     while let Some(o) = w.objs.cx().take_cleanup() {

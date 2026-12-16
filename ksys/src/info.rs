@@ -355,7 +355,7 @@ fn sched(s: Option<SchedReading>, w: &mut Words<'_>) {
 
 /// The JOB topic (`abi::info::JobInfo`): every reading of the ledger, the scheduler's accounts and the machine for job `id` (a destroyed object's credit
 /// is given at its destruction, LGS3, so the counts are current). Bounded: the ledger's counters, walks of the job's ancestors (the depth of the
-/// job tree), and one pass over the published job slots for the subtree's CPU time, 256 slots to a hold of the gate (AC6 names it, KLIM1).
+/// job tree), and one load for the subtree's CPU time (KLIM12), whatever the number of jobs.
 #[inline(never)]
 fn job<M: PhysMem, X: Machine>(
     id: JobId,
@@ -364,25 +364,9 @@ fn job<M: PhysMem, X: Machine>(
 ) -> Result<(), Status> {
     let jobs = c.mem.ledger();
     let machine = c.machine;
-    // (KLIM1: the subtree's CPU time first, a step of `JOB_WALK_BUDGET` slots to each hold of the ledger's gate, so that no hold is longer than a step; the call
-    // itself is one pass over the published slots, at most the objects backstop, with no preemption point: this runs inside the call's own sections)
-    let cpu = subtree_cpu(jobs, id, machine);
+    // (KLIM12: the subtree's CPU time is one load of the scheduler's record of the job, kept as the jobs below it charge: no look at any other job)
+    let cpu = machine.job_subtree_cpu_ns(id);
     jobs.at(|jobs| job_words(jobs, id, machine, cpu, w))
-}
-
-/// The CPU time of the jobs in `id`'s subtree: one pass over the published slots, [`kcore::job::JOB_WALK_BUDGET`] of them to a hold of the gate.
-#[inline(never)]
-fn subtree_cpu<X: Machine>(jobs: &mut dyn kcore::job::JobsAt, id: JobId, machine: &X) -> u64 {
-    let mut cpu = 0u64;
-    let mut at = 0u32;
-    while jobs.at(|j| {
-        j.live_step(&mut at, kcore::job::JOB_WALK_BUDGET, |x| {
-            if j.is_within(x, id) {
-                cpu = cpu.saturating_add(machine.job_cpu_ns(x));
-            }
-        })
-    }) {}
-    cpu
 }
 
 /// `job`'s words, read under the ledger (and nothing else: OSP4 part 2).

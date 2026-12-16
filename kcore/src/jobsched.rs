@@ -20,6 +20,9 @@ pub(crate) struct JobSched {
     generation: AtomicU64,
     /// The job's RT budget per window, mirrored from its limits (`set_budget`); a full window until told otherwise.
     budget: AtomicU64,
+    /// The CPU time of the job's threads and of every job's below it, **ever** (KLIM12): a charge adds to the job's own record and to each ancestor's, so the JOB
+    /// topic's `cpu_ns` is one load, whatever the number of jobs. Never decreases (the time of a job that ended stays in the jobs above it); starts from 0 when
+    /// the slot is used again.
     cpu: AtomicU64,
     /// `window << USED_BITS | used`.
     rt: AtomicU64,
@@ -97,6 +100,11 @@ impl JobSchedTable {
         }
     }
 
+    /// The slot of the parent of the job in slot `job` (`None` for the root and a free slot): the head's word, read with no lock.
+    fn parent_slot(&self, job: u32) -> Option<u32> {
+        self.dir.slot(job).and_then(|s| s.head().parent_slot())
+    }
+
     /// A thread of `job` ran for `ran` nanoseconds that ended at `now`; `rt_base`: its **base** priority is in the real-time band
     /// (time run on a donated priority is not the job's, 4.5). The part of the interval before the window that `now` is in belongs
     /// to the window that is over and is not counted in `rt_used`.
@@ -109,6 +117,16 @@ impl JobSchedTable {
             return; // the job this thread belonged to is gone and the slot is someone else's
         }
         r.cpu.fetch_add(ran, Ordering::Relaxed);
+        // (KLIM12: and in every job above, the chain of at most `JOB_DEPTH_MAX` levels: a charge costs the depth, a read of any job's subtree one load. The chain is
+        // held up by the thread's own job, which each child's use keeps; a charge that comes after the job's record was freed finds no parent and stops there)
+        let mut at = self.parent_slot(tag_slot(tag));
+        for _ in 1..crate::job::JOB_DEPTH_MAX {
+            let Some(up) = at else { break };
+            if let Some(p) = self.rec(up) {
+                p.cpu.fetch_add(ran, Ordering::Relaxed);
+            }
+            at = self.parent_slot(up);
+        }
         if !rt_base || ran == 0 {
             return;
         }
@@ -146,17 +164,24 @@ impl JobSchedTable {
         let _ = jobs.with_sched_locked(id, |s, _| self.set_budget(id.index(), s.rt_budget));
     }
 
-    /// Mirror every live job's RT budget from its limits (after `job_set_sched`, which clamps the jobs below): the whole table in one step, for the tests.
-    pub fn sync_budgets(&self, jobs: &crate::job::Jobs) {
-        jobs.for_each_live(|id| self.sync_budget(jobs, id));
-    }
-
-    /// One step of [`JobSchedTable::sync_budgets`] (KLIM1, KW1): `crate::job::JOB_WALK_BUDGET` slots from `*cursor`, which moves on. True while slots
-    /// remain: the caller passes its preemption point between steps.
-    pub fn sync_budgets_step(&self, jobs: &crate::job::Jobs, cursor: &mut u32) -> bool {
-        jobs.live_step(cursor, crate::job::JOB_WALK_BUDGET, |id| {
-            self.sync_budget(jobs, id);
-        })
+    /// One step of the mirror of the RT budgets of the jobs below the walk's target (after `job_set_sched` of the target, which clamps the jobs below it; the kernel
+    /// mirrors the target's own with [`JobSchedTable::sync_budget`] first): no more than `budget` jobs of the walk's pre-order (KLIM12: the subtree, found through the
+    /// child lists, never the table: the cost of a `job_set_sched` of a job with nothing below it does not depend on the number of jobs). True while the walk has jobs
+    /// left; the caller passes its preemption point between steps and gives the walk back (`Jobs::walk_end`) if it stops early. A job made below the target meanwhile
+    /// takes its parent's limits in its creation and is mirrored by it, as every job is.
+    pub fn sync_below_step(
+        &self,
+        jobs: &crate::job::Jobs,
+        w: &mut crate::job::Walk,
+        budget: usize,
+    ) -> bool {
+        for _ in 0..budget {
+            match jobs.walk_jobs_next(w) {
+                Some(j) => self.sync_budget(jobs, j),
+                None => return false,
+            }
+        }
+        !w.ended()
     }
 
     /// Has the job a thread of tag `tag` belongs to used its RT budget in the window `now` is in? (A tag of a gone job: no.)
@@ -183,7 +208,7 @@ impl JobSchedTable {
         )
     }
 
-    /// The job's total CPU time, nanoseconds (its own threads only; a subtree is summed by the caller).
+    /// The CPU time of the job's threads and of the jobs below it, nanoseconds, ever (KLIM12: one load; the JOB topic's `cpu_ns`).
     pub fn cpu(&self, job: u32) -> u64 {
         self.rec(job).map_or(0, |r| r.cpu.load(Ordering::Relaxed))
     }

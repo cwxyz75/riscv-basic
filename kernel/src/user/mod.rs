@@ -943,7 +943,7 @@ fn dump_state_header(s: &ksys::Shared) {
         crate::console::Console,
         "##SCHED user: job exception channels {:?}, suspends {:?}, parked {:?}, busy {:?}",
         // (JBO2: the jobs whose head has a channel, each end read through its object, a job at a time)
-        ksys::exception::job_channels(s, &mut kmem::lazy_jobs())
+        ksys::exception::job_channels_whole_table(s, &mut kmem::lazy_jobs())
             .into_iter()
             .map(|(j, _)| j)
             .collect::<alloc::vec::Vec<_>>(),

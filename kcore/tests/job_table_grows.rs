@@ -156,13 +156,18 @@ fn walk_budget() {
             "{steps} steps over 10,001 slots"
         );
     }
+    // (the collector's walk of the heads, the one whole-table walk that stays: a step looks at no more than the budget)
     let mut at = 0u32;
-    let mut seen = 0usize;
     let mut steps = 0usize;
-    while jobs.live_step(&mut at, JOB_WALK_BUDGET, |_| seen += 1) {
+    let mut last = 0u32;
+    while jobs
+        .heads()
+        .held_objects_step(&mut at, JOB_WALK_BUDGET, |_| {})
+    {
+        assert!(at - last <= JOB_WALK_BUDGET as u32);
+        last = at;
         steps += 1;
     }
-    assert_eq!(seen, 10_001);
     assert!(steps >= 10_001 / JOB_WALK_BUDGET);
 }
 

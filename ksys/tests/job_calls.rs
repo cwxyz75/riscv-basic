@@ -254,7 +254,7 @@ fn job_info_reports_rt_and_cpu_time_of_the_subtree() {
     w.poke(BASE, &limits([NONE; 6]));
     let a = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
     let b = w.ok(nr::JOB_CREATE, [a, BASE, 64, 0, 0, 0]).0.unwrap();
-    let ids = w.jobs.live_ids();
+    let ids = w.jobs.live_ids_whole_table();
     let (ja, jb) = (ids[1].index(), ids[2].index());
     assert_eq!(w.job_pair(a, 9), (Some(0), Some(100_000_000)));
     let (ta, tb) = (w.job_sched.tag(ja), w.job_sched.tag(jb));
@@ -279,7 +279,7 @@ fn a_job_slot_that_is_used_again_starts_with_no_cpu_time() {
     // (the next job takes slot 2: time left there by an earlier job must not show in it)
     w.job_sched.charge(2, 9_000_000, true, 9_000_000);
     let b = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
-    assert_eq!(w.jobs.live_ids()[2].index(), 2);
+    assert_eq!(w.jobs.live_ids_whole_table()[2].index(), 2);
     assert_eq!(w.job_pair(b, 10).0, Some(0));
     assert_eq!(w.job_pair(b, 9).0, Some(0));
 }

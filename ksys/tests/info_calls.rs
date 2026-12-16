@@ -94,7 +94,7 @@ impl Machine for Sched {
     fn commit_room(&self) -> u64 {
         MACHINE_ROOM
     }
-    fn job_cpu_ns(&self, job: JobId) -> u64 {
+    fn job_subtree_cpu_ns(&self, job: JobId) -> u64 {
         u64::from(job.index()) * 1_000_000 + 1
     }
     fn job_rt_used(&self, job: JobId) -> u64 {
@@ -813,8 +813,8 @@ fn the_job_topic_is_every_reading_of_the_job_in_one_record() {
     assert_eq!(r.rt_used, u64::from(child.index()) * 7);
     assert_eq!(
         r.cpu_ns,
-        u64::from(child.index()) * 1_000_000 + 1 + u64::from(grandchild.index()) * 1_000_000 + 1,
-        "the job and the jobs below it"
+        u64::from(child.index()) * 1_000_000 + 1,
+        "the machine's reading of the job's subtree (KLIM12: one load; the charging table adds the jobs below)"
     );
     assert_eq!(r.regions_limit, 50);
     assert_eq!((r.io_pages_used, r.io_pages_limit), (2, 6));

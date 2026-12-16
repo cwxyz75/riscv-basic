@@ -65,19 +65,31 @@ pub(super) fn job_set_sched(cx: &mut CallCx, a: [u64; 6]) -> Reply {
         ksys::job_set_sched(&shared.reg, &shared.procs, &mut kmem::lazy_jobs(), me, a)
     })
     .map_err(|e: Status| (e, None, None))?;
-    sync_budgets();
+    sync_budgets(job);
     cap_priorities(job);
     Ok((None, None))
 }
 
-/// Every live job's real-time budget mirrored from its limits (the CPU accounting table's copy), `kcore::job::JOB_WALK_BUDGET` slots a step with a preemption
-/// point between two steps (KLIM1, KW1), each step in a pin of its own.
+/// The real-time budget of `job` and of every job below it mirrored from its limits (the CPU accounting table's copy), the jobs below found through the child
+/// lists and no more than `kcore::job::JOB_WALK_BUDGET` of them a step, with a preemption point between two steps and each step in a pin of its own (KLIM12,
+/// KW1): the cost follows the subtree whose limits this call just changed, not the number of jobs. The walk holds a use of the job it stands on between steps, so
+/// the jobs it has not reached cannot be freed under it.
 #[inline(never)]
-fn sync_budgets() {
-    let mut cursor = 0u32;
+fn sync_budgets(job: JobId) {
+    let mut walk = pinned(|| {
+        let mut guard = kmem::jobs();
+        let jobs = guard.jobs();
+        thread::job_sched().sync_budget(jobs, job);
+        jobs.walk(job)
+    });
     loop {
-        let more =
-            pinned(|| thread::job_sched().sync_budgets_step(kmem::jobs().jobs(), &mut cursor));
+        let more = pinned(|| {
+            thread::job_sched().sync_below_step(
+                kmem::jobs().jobs(),
+                &mut walk,
+                kcore::job::JOB_WALK_BUDGET,
+            )
+        });
         if !more {
             return;
         }
