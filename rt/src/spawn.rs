@@ -247,7 +247,8 @@ pub fn spawn_from_vmo_exact(
 }
 
 /// [`spawn_from_vmo_exact`] for a server's request thread (T377): the image is read from a client's VMO, and every read of it gives up when `token` is
-/// cancelled (the spawn then fails with `BadElf`, its handles closed and nothing left behind).
+/// cancelled (the spawn then fails with `BadElf`, its handles closed and nothing left behind). Every read of the image is the token's; the label read of the
+/// strings VMO in `handles` is not, so that handle must be the caller's own memory (the launcher copies a client's before it spawns).
 pub fn spawn_from_vmo_exact_cancel(
     vmo: u64,
     offset: u64,
