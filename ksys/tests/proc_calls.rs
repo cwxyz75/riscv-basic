@@ -5933,7 +5933,7 @@ fn a_large_mapping_made_stale_many_times_running_by_frees_inside_is_made_in_the_
         rounds += 1;
         if rounds <= 12 {
             // (another thread frees a table inside the range between two rounds: a different one each time)
-            w.free_table_at(ph, VA + rounds * 600 * 4096);
+            w.free_table_at(ph, VA + ((rounds * 7) % (pages / 512) * 512 + 1) * 4096);
         }
         let check = ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan);
         match check {
@@ -6068,4 +6068,242 @@ fn a_table_freed_between_the_check_and_the_mapping_is_not_mapped_over() {
     ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut pctx!(w))
         .expect("handled")
         .expect("made");
+}
+
+// ---- T372 review: the redo walks the ring across steps ----
+
+/// `tables_step` until the plan is whole, at most `cap` calls (a redo that does not advance fails here, it does not hang the suite).
+fn rebuild_capped(w: &mut W, plan: &mut ksys::TablePlan, cap: u32) -> u32 {
+    for n in 1..=cap {
+        if ksys::tables_step(&mut pctx!(w), plan).unwrap() {
+            return n;
+        }
+    }
+    panic!(
+        "the plan is not whole after {cap} steps (done {} of {})",
+        plan.done, plan.pages
+    );
+}
+
+#[test]
+fn a_free_of_more_than_a_slice_is_built_again_over_several_steps() {
+    let (mut w, ph) = world_with(4000);
+    let chunk = ksys::TABLE_CHUNK_PAGES;
+    let (a, mut plan) = built_plan(&mut w, ph, chunk * 4);
+    let whole = w.procs[&2].aspace.held_ref().table_pages();
+    // one unmap of a hole a slice and a half long, in the middle: one record in the ring, more than one slice to build again
+    w.ok(
+        nr::PROCESS_UNMAP,
+        [ph, VA + chunk * 4096, chunk * 3 / 2 * 4096, 0, 0, 0],
+    );
+    let gone = whole - w.procs[&2].aspace.held_ref().table_pages();
+    assert!(
+        gone > chunk / 512,
+        "more than a slice of tables went ({gone})"
+    );
+    let steps = rebuild_capped(&mut w, &mut plan, 8);
+    // (two slices for the record, and the call that finds the plan whole; the record is widened to table boundaries, so it may take a third slice)
+    assert!(
+        (3..=4).contains(&steps),
+        "{steps} steps: the cursor moved on from slice to slice"
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().table_pages(), whole);
+    assert_eq!(plan.done, plan.pages, "no restart from 0");
+    assert_eq!(
+        ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
+        ksys::PlanCheck::Whole
+    );
+}
+
+#[test]
+fn a_free_that_arrives_while_a_redo_is_under_way_is_answered_too() {
+    let (mut w, ph) = world_with(4000);
+    let chunk = ksys::TABLE_CHUNK_PAGES;
+    let (a, mut plan) = built_plan(&mut w, ph, chunk * 4);
+    let whole = w.procs[&2].aspace.held_ref().table_pages();
+    w.ok(
+        nr::PROCESS_UNMAP,
+        [ph, VA + chunk * 4096, chunk * 3 / 2 * 4096, 0, 0, 0],
+    );
+    // the first slice of the redo
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    let began = plan.redo_at;
+    assert!(began != 0, "the redo has begun");
+    // another table goes, elsewhere in what is built
+    w.free_table_at(ph, VA + (3 * chunk + 5 * 512) % (4 * chunk) * 4096 + 4096);
+    rebuild_capped(&mut w, &mut plan, 10);
+    assert_eq!(plan.done, plan.pages, "answered, not restarted");
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().table_pages(),
+        whole,
+        "both are built again"
+    );
+    assert_eq!(
+        ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
+        ksys::PlanCheck::Whole
+    );
+}
+
+#[test]
+fn more_frees_than_the_ring_holds_while_a_redo_is_under_way_start_the_plan_again() {
+    let (mut w, ph) = world_with(4000);
+    let chunk = ksys::TABLE_CHUNK_PAGES;
+    let (a, mut plan) = built_plan(&mut w, ph, chunk * 4);
+    let whole = w.procs[&2].aspace.held_ref().table_pages();
+    w.ok(
+        nr::PROCESS_UNMAP,
+        [ph, VA + chunk * 4096, chunk * 3 / 2 * 4096, 0, 0, 0],
+    );
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    // eight frees far away: with the one still pending, more than the ring holds
+    for i in 0..8 {
+        w.free_table_far(ph, VA + (2 << 30) + i * (2 << 20));
+    }
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    assert_eq!(plan.done, chunk, "begun again: one slice, from 0");
+    rebuild_capped(&mut w, &mut plan, 8);
+    assert_eq!(w.procs[&2].aspace.held_ref().table_pages(), whole);
+    assert_eq!(
+        ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
+        ksys::PlanCheck::Whole
+    );
+}
+
+#[test]
+fn a_free_in_the_part_not_built_yet_costs_the_built_part_nothing() {
+    let (mut w, ph) = world_with(4000);
+    let chunk = ksys::TABLE_CHUNK_PAGES;
+    let (v, _) = w.vmo_and_id_with(chunk * 3, JobId::ROOT, true);
+    let mut a = [ph, v, VA, 0, chunk * 3 * 4096, R | W];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a)
+        .unwrap()
+        .expect("planned");
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    let built = w.procs[&2].aspace.held_ref().table_pages();
+    // a table goes in the last slice, which nothing has built yet
+    w.free_table_far(ph, VA + 2 * chunk * 4096 + 7 * 512 * 4096);
+    let t = w.procs[&2].aspace.held_ref().table_pages();
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    assert_eq!(
+        plan.done,
+        2 * chunk,
+        "the next slice, not a rebuilt first one"
+    );
+    let grown = w.procs[&2].aspace.held_ref().table_pages() - t;
+    assert!(
+        grown <= 64 + 4 && w.procs[&2].aspace.held_ref().table_pages() > built,
+        "one slice built ({grown})"
+    );
+    assert!(
+        ksys::tables_step(&mut pctx!(w), &mut plan).unwrap() || {
+            rebuild_capped(&mut w, &mut plan, 3);
+            true
+        }
+    );
+    assert_eq!(
+        ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
+        ksys::PlanCheck::Whole
+    );
+}
+
+// ---- T372 review: the rounds of a large mapping, driven as the kernel drives them ----
+
+/// The kernel's sections of a large `process_map` (`kernel/src/user/calls.rs`, `KMap`) over the host world, with a sibling that frees a table of the plan's
+/// range before each of the first `frees` final sections.
+struct HostMap<'a> {
+    w: &'a mut W,
+    ph: u64,
+    a: [u64; 6],
+    pages: u64,
+    frees: u64,
+    rounds: u64,
+    windows: u64,
+}
+
+impl ksys::MapOps<Reply> for HostMap<'_> {
+    fn build(&mut self, plan: &mut ksys::TablePlan) -> Result<(), Status> {
+        while !ksys::tables_step(&mut pctx!(self.w), plan)? {}
+        Ok(())
+    }
+    fn undo(&mut self, plan: &mut ksys::TablePlan) {
+        while !ksys::tables_undo_step(&mut pctx!(self.w), plan) {}
+    }
+    fn finish(&mut self, plan: &ksys::TablePlan) -> ksys::MapRound<Reply> {
+        self.rounds += 1;
+        if self.frees > 0 {
+            self.w.free_table_at(
+                self.ph,
+                VA + ((self.frees * 7) % (self.pages / 512) * 512 + 1) * 4096,
+            );
+            self.frees -= 1;
+        }
+        ksys::map_section(&mut pctx!(self.w), nr::PROCESS_MAP, &self.a, plan)
+    }
+    fn window(&mut self) {
+        self.windows += 1;
+    }
+}
+
+#[test]
+fn the_rounds_of_a_large_mapping_have_no_bound_and_end_in_the_mapping() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 3;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let regions = w.held(JobId::ROOT).4;
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a)
+        .unwrap()
+        .expect("planned");
+    // (the old kernel gave up after eight stale plans: twenty here)
+    let mut ops = HostMap {
+        w: &mut w,
+        ph,
+        a,
+        pages,
+        frees: 20,
+        rounds: 0,
+        windows: 0,
+    };
+    let end = ksys::map_rounds(&mut plan, &mut ops);
+    let (rounds, windows) = (ops.rounds, ops.windows);
+    match end {
+        ksys::MapEnd::Made(r) => {
+            r.expect("the mapping is made, not refused");
+        }
+        _ => panic!("the rounds did not end in the mapping"),
+    }
+    assert_eq!(
+        (rounds, windows),
+        (21, 20),
+        "twenty stale rounds, one switch point after each"
+    );
+    assert_eq!(w.held(JobId::ROOT).4, regions + 1, "one region");
+}
+
+/// T372 review: the RETRY recheck of `map_section`. A table freed after the plan was found whole and before the call's own section makes the call refuse with
+/// RETRY (nothing changed), which the section turns into Redo; with the recheck gone the RETRY would reach the caller.
+#[test]
+fn a_free_in_the_gap_after_the_check_is_a_redo_not_a_retry_for_the_caller() {
+    let (mut w, ph) = world_with(4000);
+    let (a, mut plan) = built_plan(&mut w, ph, ksys::TABLE_CHUNK_PAGES * 3);
+    let before = w.held(JobId::ROOT);
+    let r = ksys::map_section_with(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan, |c| {
+        // (a sibling's unmap of a hole: its tables go, with a record in the space's ring)
+        let space = c.spaces.get_mut(2);
+        let (jobs, mm) = c.mem.jobs_mm();
+        let freed = space.release_tables(mm, jobs, JobId::ROOT, VA + 4096, 1);
+        assert!(freed > 0, "a table went");
+        // (the spaces are let go again before the call's own section, as the kernel's are)
+        c.spaces.release();
+    });
+    assert!(
+        matches!(r, ksys::MapRound::Redo),
+        "the section asks for another round"
+    );
+    assert_eq!(w.held(JobId::ROOT).4, before.4, "no region was made");
+    rebuild(&mut w, &mut plan);
+    assert!(matches!(
+        ksys::map_section(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
+        ksys::MapRound::Made(Ok(_))
+    ));
 }

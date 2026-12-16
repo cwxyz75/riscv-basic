@@ -35,6 +35,7 @@ pub mod pager;
 mod proc;
 pub mod reclaim;
 pub mod roots;
+pub mod rounds;
 mod spaces;
 pub use spaces::{
     call_spaces, call_spaces_with, clone_source, spawn_target, start_target, Held, Owners, Procs,
@@ -77,6 +78,10 @@ pub use proc::{
     RemovedProc, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall,
     MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
     UNMAP_STEP_PTES,
+};
+pub use rounds::{
+    map_rounds, map_section, map_section_with, spawn_rounds, MapEnd, MapOps, MapRound, SpawnOps,
+    Stale,
 };
 pub use state::{
     hart, host_cells, host_kobjs, AsProcCx, Left, ProcCx, Shared, ThreadStart, Unit, UserState,
