@@ -276,6 +276,8 @@ pub struct RegionInfo {
     pub vmo_page: u64,
     pub perms: Perms,
     pub max_perms: Perms,
+    /// The mapping grows down by the fault (`GROWSDOWN`, KLIM4).
+    pub grows: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4532,6 +4534,32 @@ impl Vmos {
         }
     }
 
+    /// How many pages at the start of `from .. from + pages` of VMO `id` have nothing behind them: no entry (frame, hole or swap slot) in the VMO or in
+    /// any ancestor it inherits from (KLIM4: the part of a grow-down stack a `fork` need not copy, since the child's own stack grows down by the fault).
+    /// The cost is the leaves of the chain the walk passes, never the pages.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: from + pages was checked inside the VMO; `delta` is a sum of link offsets inside their VMOs
+    pub fn uncommitted_prefix(&self, id: u64, from: u64, pages: u64) -> u64 {
+        let end = from.saturating_add(pages);
+        let (mut node, mut delta, mut limit, mut first) = (id, 0u64, end, end);
+        for _ in 0..MAX_FAMILY_DEPTH + 1 {
+            let Some(v) = self.vmo(node) else {
+                return 0;
+            };
+            if let Some((p, _)) = v.committed.next_entry_at_or_after(from + delta) {
+                if p >= delta && p - delta < limit {
+                    first = first.min(p - delta);
+                }
+            }
+            let Some(l) = v.parent else {
+                break;
+            };
+            limit = limit.min(v.inherit.saturating_sub(delta));
+            delta += l.offset;
+            node = l.id;
+        }
+        first.saturating_sub(from)
+    }
+
     /// The hidden node a SNAPSHOT of `offset .. offset + pages` of `source` can hang its child under without making a new one: the source's
     /// parent, when the source holds no page of its own (nothing was written through it since that node was made) and the window is
     /// inside what it inherits. Returns the link the child gets. This is what keeps a `fork` that clones every region of one VMO from
@@ -8048,6 +8076,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             vmo_page: r.vmo_page,
             perms: r.perms.get(),
             max_perms: r.max_perms.get(),
+            grows: r.shape.grows(),
         }
     }
 
@@ -9896,7 +9925,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let aligned = (plan.vmo_page + plan.page) / grow * grow;
         let first = aligned.max(lo);
         let end = (aligned + grow).min(hi);
-        match vmos.commit(mm, jobs, plan.vmo, first, end - first) {
+        let mark = jobs.growth_begin();
+        let r = vmos.commit(mm, jobs, plan.vmo, first, end - first);
+        jobs.growth_end(mark);
+        match r {
             Ok(()) => Ok(()),
             Err(VmoError::Quota) => Err(FaultError::StackQuota),
             // (a walk over the VMO's mappings holds it off: the fault's own wait for the walk, nothing was changed)

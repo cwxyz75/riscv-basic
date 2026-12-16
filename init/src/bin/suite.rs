@@ -11744,7 +11744,8 @@ fn programs_are_placed_at_random() -> Outcome {
                 let next = ok(sys::process_map_info(proc, at, &mut rec), "map_info")?.a1 as u64;
                 if rec[2] & 0b100 != 0 {
                     text = rec[0];
-                } else if rec[1] == 64 * 4096 && rec[2] & 0b010 != 0 {
+                } else if rec[1] == rt::abi::user::STACK_RESERVE_PAGES * 4096 && rec[2] & 0b010 != 0
+                {
                     stack = rec[0];
                 }
                 if next == 0 {
@@ -14991,7 +14992,7 @@ fn a_program_with_a_64_mib_data_segment_runs() -> Outcome {
     b[32..40].copy_from_slice(&64u64.to_le_bytes());
     b[52..54].copy_from_slice(&64u16.to_le_bytes());
     b[54..56].copy_from_slice(&56u16.to_le_bytes());
-    b[56..58].copy_from_slice(&2u16.to_le_bytes());
+    b[56..58].copy_from_slice(&3u16.to_le_bytes());
     let ph = |flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64| {
         let mut h = vec![0u8; 56];
         h[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -15006,10 +15007,19 @@ fn a_program_with_a_64_mib_data_segment_runs() -> Outcome {
     };
     b.extend(ph(5, 0x1000, 0x1_0000, 28, 28));
     b.extend(ph(6, 0x2000, DATA, 0, 64 << 20));
+    // (the ABI note, in a segment of its own: `rt::spawn` refuses a program without the pair it was built for)
+    let mut note_ph = ph(4, 0x1100, 0, 28, 28);
+    note_ph[0..4].copy_from_slice(&4u32.to_le_bytes());
+    b.extend(note_ph);
     b.resize(0x1000, 0);
     for w in code {
         b.extend_from_slice(&w.to_le_bytes());
     }
+    b.resize(0x1100, 0);
+    b.extend_from_slice(&rt::abi::version::note(
+        rt::abi::version::MAJOR,
+        rt::abi::version::MINOR,
+    ));
     b.resize(0x2000, 0);
     let v = vmo(b.len().div_ceil(4096) as u64)?;
     ensure_eq!(
@@ -52119,28 +52129,7 @@ fn thread_spawn_error_cases() -> Outcome {
     );
     let nothing = rt::SpawnArgs { entry: 0, ..good };
     ensure_eq!(go(me, &nothing), Some(S::InvalidArgs), "entry 0");
-    let cases: [(&str, rt::SpawnArgs); 7] = [
-        (
-            "stack bytes over 64 MiB",
-            rt::SpawnArgs {
-                stack_bytes: 64 * 1024 * 1024 + 4096,
-                ..good
-            },
-        ),
-        (
-            "a huge stack",
-            rt::SpawnArgs {
-                stack_bytes: u64::MAX,
-                ..good
-            },
-        ),
-        (
-            "a huge guard",
-            rt::SpawnArgs {
-                guard_bytes: u64::MAX,
-                ..good
-            },
-        ),
+    let cases: [(&str, rt::SpawnArgs); 4] = [
         ("a reserved flag", rt::SpawnArgs { flags: 16, ..good }),
         (
             "priority 64",
@@ -52164,6 +52153,33 @@ fn thread_spawn_error_cases() -> Outcome {
     ];
     for (what, rec) in &cases {
         ensure_eq!(go(me, rec), Some(S::InvalidArgs), "{what}");
+    }
+    // KLIM4 (OD407 (4)): a stack or a guard has no maximum but the arena (it was 64 MiB): a size the arena cannot hold is NO_MEMORY, whatever its size
+    let arena = rt::abi::user::STACK_ARENA_END - rt::abi::user::STACK_ARENA_BASE;
+    for (what, rec) in [
+        (
+            "a stack of the arena and a page",
+            rt::SpawnArgs {
+                stack_bytes: arena + 4096,
+                ..good
+            },
+        ),
+        (
+            "a huge stack",
+            rt::SpawnArgs {
+                stack_bytes: u64::MAX,
+                ..good
+            },
+        ),
+        (
+            "a huge guard",
+            rt::SpawnArgs {
+                guard_bytes: u64::MAX,
+                ..good
+            },
+        ),
+    ] {
+        ensure_eq!(go(me, &rec), Some(S::NoMemory), "{what}");
     }
     let outside = rt::SpawnArgs {
         flags: rt::abi::spawn::CALLER_STACK,

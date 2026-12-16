@@ -3329,6 +3329,18 @@ fn clone_do<M: PhysMem, X: Machine>(
     cl: &CloneCall,
     prebuilt: bool,
 ) -> Result<(), Status> {
+    // (KLIM4: a grow-down stack is cloned from its first page that has anything behind it; the child's stack below that is a RESERVE VMO of its own, which
+    // grows by the fault as the parent's did, and costs nothing to make: a fork does not pay for 8 MiB of stack, only for the pages the parent has)
+    if cl.snapshot && cl.region.grows {
+        let gap = {
+            let f = c.mem.fam(cl.region.vmo);
+            f.vmos
+                .uncommitted_prefix(cl.region.vmo, cl.region.vmo_page, cl.region.pages)
+        };
+        if gap > 0 {
+            return clone_grown(c, cl, gap, prebuilt);
+        }
+    }
     let (map_vmo, map_page, child) = {
         let f = c.mem.fam(cl.region.vmo);
         clone_source(f.vmos, f.jobs, &cl.region, cl.vmo_job, cl.snapshot)?
@@ -3349,6 +3361,124 @@ fn clone_do<M: PhysMem, X: Machine>(
         clone_attach(c, ch, &cl.region);
     }
     Ok(())
+}
+
+/// `clone_do` of a grow-down region whose first `gap` pages have nothing behind them (KLIM4): those pages are a new RESERVE VMO in the target's job, mapped
+/// grow-down (nothing is charged), and the rest is the SNAPSHOT child as for any region. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: gap is at most the region's pages; the region's end was checked
+#[inline(never)]
+fn clone_grown<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    cl: &CloneCall,
+    gap: u64,
+    prebuilt: bool,
+) -> Result<(), Status> {
+    let fresh = clone_fresh_reserve(&mut *c.mem, gap, cl.target_job)?;
+    let low = kcore::aspace::RegionInfo {
+        pages: gap,
+        vmo: fresh,
+        koid: 0,
+        vmo_page: 0,
+        grows: true,
+        ..cl.region
+    };
+    let end_low = cl.vaddr + gap * 4096;
+    let placed = clone_map(
+        c,
+        cl.tpid,
+        &low,
+        (cl.vaddr, end_low, cl.target_job, prebuilt),
+        (fresh, 0, None),
+    );
+    let marked = placed.and_then(|()| clone_mark_grows(c, cl.tpid, fresh, cl.vaddr));
+    {
+        // (the region holds its own reference now, or nothing was made)
+        let f = c.mem.fam(fresh);
+        let _ = f.vmos.release(f.mm, f.jobs, fresh);
+    }
+    marked?;
+    if gap == cl.region.pages {
+        return Ok(());
+    }
+    let high = kcore::aspace::RegionInfo {
+        pages: cl.region.pages - gap,
+        vmo_page: cl.region.vmo_page + gap,
+        ..cl.region
+    };
+    let rest = (|| {
+        let (map_vmo, map_page, child) = {
+            let f = c.mem.fam(high.vmo);
+            clone_source(f.vmos, f.jobs, &high, cl.vmo_job, true)?
+        };
+        clone_map(
+            c,
+            cl.tpid,
+            &high,
+            (
+                end_low,
+                cl.vaddr + cl.region.pages * 4096,
+                cl.target_job,
+                prebuilt,
+            ),
+            (map_vmo, map_page, child),
+        )?;
+        if let Some(ch) = child {
+            clone_attach(c, ch, &high);
+        }
+        Ok(())
+    })();
+    if rest.is_err() {
+        // (nothing of the call is left: the lower part goes again; no page of it was ever mapped)
+        clone_unmap_low(c, cl, fresh);
+    }
+    rest
+}
+
+/// A new RESERVE VMO of `pages` pages in a family of its own, charged to `job` (nothing: RESERVE). A frame of its own (KT13).
+#[inline(never)]
+fn clone_fresh_reserve<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    pages: u64,
+    job: JobId,
+) -> Result<u64, Status> {
+    let f = mem.fresh()?;
+    f.vmos.reserve_one()?;
+    f.vmos
+        .create_with(f.jobs, pages, job, true)
+        .map_err(|x| match x {
+            kcore::aspace::VmoError::Quota => Status::Quota,
+            _ => Status::NoMemory,
+        })
+}
+
+/// Mark the region just made at `vaddr` in `tpid` as one that grows down (its VMO `vmo` is RESERVE). A frame of its own (KT13).
+#[inline(never)]
+fn clone_mark_grows<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    tpid: u64,
+    vmo: u64,
+    vaddr: u64,
+) -> Result<(), Status> {
+    let CallCtx { mem, spaces, .. } = c;
+    let f = mem.fam(vmo);
+    if spaces.get_mut(tpid).set_growsdown(f.vmos, vaddr) {
+        Ok(())
+    } else {
+        let _ = spaces
+            .get_mut(tpid)
+            .unmap_region(f.mm, f.vmos, f.jobs, vaddr);
+        Err(Status::InvalidArgs)
+    }
+}
+
+/// `clone_grown`'s lower region taken away again after the rest failed. A frame of its own (KT13).
+#[inline(never)]
+fn clone_unmap_low<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, cl: &CloneCall, fresh: u64) {
+    let CallCtx { mem, spaces, .. } = c;
+    let f = mem.fam(fresh);
+    let _ = spaces
+        .get_mut(cl.tpid)
+        .unmap_region(f.mm, f.vmos, f.jobs, cl.vaddr);
 }
 
 /// A SNAPSHOT clone's child joins the family only now (nothing could fail since `child_prepare`); the region holds its own reference, and the
