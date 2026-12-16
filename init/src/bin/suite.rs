@@ -28615,7 +28615,7 @@ fn start_launcher() -> Result<(u64, u64, u64), Detail> {
 
 /// `start_launcher`, and our handle to the job the launcher makes each program's job under.
 fn start_launcher_with_jobs() -> Result<(u64, u64, u64, u64), Detail> {
-    start_launcher_with_jobs_limited(u64::MAX, u64::MAX, u64::MAX)
+    start_launcher_with_jobs_limited(u64::MAX, u64::MAX, u64::MAX, u64::MAX)
 }
 
 /// `start_launcher_with_jobs`, the job the programs' jobs are made under having these processes, threads and pages (QDEF1: a program has no limit of its
@@ -28624,6 +28624,7 @@ fn start_launcher_with_jobs_limited(
     procs: u64,
     threads: u64,
     pages: u64,
+    objects: u64,
 ) -> Result<(u64, u64, u64, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/launcher")?;
@@ -28636,6 +28637,17 @@ fn start_launcher_with_jobs_limited(
     // (T294: the launcher makes every program's job under the one it is given)
     let root = root_job()?;
     let programs = job(root, procs, threads, pages)?;
+    if objects != u64::MAX {
+        let mut words = OPEN_LIMITS;
+        words[0] = procs;
+        words[1] = threads;
+        words[2] = pages;
+        words[4] = objects;
+        ok(
+            sys::job_set_limits_with(programs, &sys::JobLimits::new(words)),
+            "limit the programs' objects",
+        )?;
+    }
     sys::handle_close(root);
     let theirs_jobs = ok(
         sys::handle_duplicate(programs, Rights::SAME.0),
@@ -50848,6 +50860,69 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     Ok(())
 }
 
+/// QDEF1: 1500 rounds of mapping a file, writing, unmapping and refusing leave no object behind. A program has no limit of its own, so `ctest mmap leak`
+/// (`leak_test` in `mmap.c`) runs in a job of 256 objects, which a leaked VMO or handle per round would run out; it exits 0 when no round failed.
+fn a_c_programs_mmap_rounds_leak_no_objects() -> Outcome {
+    let (code, _) = via_launcher(
+        b"bin/ctest",
+        vec![b"ctest".to_vec(), b"mmap".to_vec(), b"leak".to_vec()],
+        true,
+        0,
+        (u64::MAX, u64::MAX, u64::MAX, 256),
+    )?;
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest mmap leak exits 0 (1, 2, 3: the round that failed; 10, 11: the file; -1001: a fault)"
+    );
+    Ok(())
+}
+
+/// QDEF1 (OD188): a mapping refused at the job's page limit (or the kernel bytes derived from it, OD213 (8): that one comes first) is `ENOMEM` (as Linux reports RLIMIT_AS), the program is refused and not ended, and has the room back
+/// when it unmaps. A program has no limit of its own now, so `ctest mapfull` (`mapfull_test` in `posix2.c`) is started in a job of its own footprint and 2 MiB,
+/// as `ctest memlimit` is; it exits 0 when 4,000 single-page `mmap`s met the limit with `ENOMEM` and the room came back.
+fn a_c_programs_mmap_is_enomem_at_its_jobs_limit() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 512)?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"mapfull".to_vec()],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    job_settled(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest mapfull exits 0 (1: no block, 2: never refused, 3: not ENOMEM, 4: a block lost its contents, 5/6: calloc/realloc, 7: no room again; -1001: a fault)"
+    );
+    Ok(())
+}
+
 /// OF6 (INVARIANTS NM1, the C library): `pthread_setname_np` and `pthread_getname_np` over the kernel's names: a thread names itself and another joinable thread, reads a
 /// name back, and is refused what the call refuses (ERANGE, EINVAL, ESRCH for the main thread from another). The program is `ctest names` (`names_test` in `posix2.c`); it
 /// exits 0 when every check held (the number says which failed).
@@ -51217,21 +51292,21 @@ fn killing_a_fork_child_leaks_nothing() -> Outcome {
 /// OD247: `ctest fork <case>` as a program the launcher starts (a job of its own made by the launcher, with `processes` as its process count; 0 is none of
 /// its own). Returns the exit code and what it printed; the job the launcher made it in must be empty afterwards (a child left behind ends with its parent).
 fn ctest_fork_via_launcher(which: &[u8], processes: u16) -> Result<(i64, Vec<u8>), Detail> {
-    ctest_fork_via_launcher_in(which, processes, (u64::MAX, u64::MAX, u64::MAX))
+    ctest_fork_via_launcher_in(which, processes, (u64::MAX, u64::MAX, u64::MAX, u64::MAX))
 }
 
 /// `ctest_fork_via_launcher` with the launcher's `programs` job limited to (processes, threads, pages): what the program's job inherits (QDEF1).
 fn ctest_fork_via_launcher_in(
     which: &[u8],
     processes: u16,
-    (procs, threads, pages): (u64, u64, u64),
+    limits: (u64, u64, u64, u64),
 ) -> Result<(i64, Vec<u8>), Detail> {
     via_launcher(
         b"bin/ctest",
         vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
         true,
         processes,
-        (procs, threads, pages),
+        limits,
     )
 }
 
@@ -51242,9 +51317,9 @@ fn via_launcher(
     args: Vec<Vec<u8>>,
     fs: bool,
     processes: u16,
-    (procs, threads, pages): (u64, u64, u64),
+    (procs, threads, pages, objects): (u64, u64, u64, u64),
 ) -> Result<(i64, Vec<u8>), Detail> {
-    let (_lp, ch, bi, programs) = start_launcher_with_jobs_limited(procs, threads, pages)?;
+    let (_lp, ch, bi, programs) = start_launcher_with_jobs_limited(procs, threads, pages, objects)?;
     let (off, len) = image_entry(bi, image)?;
     let (out_mine, out_theirs) = socket()?;
     let out_child = weaker(
@@ -51334,7 +51409,7 @@ fn a_program_lowered_to_one_process_gets_eagain_from_fork() -> Outcome {
 /// above the job the launcher makes the program's under: with that job at 64 processes, a request for 40 gives 39 children, one for none of its own the
 /// parent's 63, and one above the parent's (the wire's 65535) the parent's too. The program's job has no limit of its own (no 256, no objects).
 fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
-    let under_64 = (64, u64::MAX, u64::MAX);
+    let under_64 = (64, u64::MAX, u64::MAX, u64::MAX);
     for (request, want) in [(3, 2), (40, 39), (0, 63), (u16::MAX, 63)] {
         let (code, out) = ctest_fork_via_launcher_in(b"bomb", request, under_64)?;
         ensure_eq!(
@@ -51355,10 +51430,11 @@ fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
 /// threads a thread bomb makes 299 beside its main thread (and the 300th is `EAGAIN`), and under 40960 pages (160 MiB) a memory hog is refused above the
 /// 136 MiB that the launcher's job used to allow (and `rt`'s heap cap of 128 MiB before that).
 fn a_launched_program_inherits_its_parents_limits() -> Outcome {
-    let (code, out) = ctest_fork_via_launcher_in(b"bomb", 0, (64, u64::MAX, u64::MAX))?;
+    let (code, out) = ctest_fork_via_launcher_in(b"bomb", 0, (64, u64::MAX, u64::MAX, u64::MAX))?;
     ensure_eq!(code, 0, "ctest fork bomb exits 0 under 64 processes");
     ensure_eq!(bomb_line(&out)?, (63, 11), "the parent's 64, inherited");
-    let (code, out) = ctest_fork_via_launcher_in(b"threads", 0, (u64::MAX, 300, u64::MAX))?;
+    let (code, out) =
+        ctest_fork_via_launcher_in(b"threads", 0, (u64::MAX, 300, u64::MAX, u64::MAX))?;
     ensure_eq!(code, 0, "ctest fork threads exits 0 under 300 threads");
     let text = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
     ensure_eq!(
@@ -51380,7 +51456,7 @@ fn a_launched_program_inherits_its_parents_limits() -> Outcome {
         vec![b"hog".to_vec()],
         false,
         0,
-        (u64::MAX, u64::MAX, 40960),
+        (u64::MAX, u64::MAX, 40960, u64::MAX),
     )?;
     ensure_eq!(code, 7, "hog ends refused (7)");
     let text = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
@@ -58252,6 +58328,14 @@ pub fn app_main() -> i32 {
         (
             "a_fork_bomb_stops_at_the_allowance",
             a_fork_bomb_stops_at_the_allowance,
+        ),
+        (
+            "a_c_programs_mmap_rounds_leak_no_objects",
+            a_c_programs_mmap_rounds_leak_no_objects,
+        ),
+        (
+            "a_c_programs_mmap_is_enomem_at_its_jobs_limit",
+            a_c_programs_mmap_is_enomem_at_its_jobs_limit,
         ),
         (
             "a_launched_programs_job_may_not_make_a_job",
