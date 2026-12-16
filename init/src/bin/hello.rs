@@ -192,9 +192,13 @@ fn shell_pager(spawn: u64, stdout: u64) -> i32 {
     let line = alloc::format!(
         "released: status {status}, {}\n",
         if every {
-            "the child was given every argument"
+            "the child was given every argument".into()
         } else {
-            "the child was not given its arguments"
+            // (what the child did say, for whoever reads a failure)
+            alloc::format!(
+                "the child was not given its arguments (it said {:?})",
+                String::from_utf8_lossy(&got[..got.len().min(120)])
+            )
         }
     );
     say(&line);
@@ -361,6 +365,10 @@ pub fn app_main() -> i32 {
                 b"STDOUT=",
                 b"STDERR=",
                 b"__OS_RLIMIT_NOFILE=",
+                // (the shell says these of every program it starts: its pid, its parent's and its working directory)
+                b"PID=",
+                b"PPID=",
+                b"PWD=",
             ]
             .iter()
             .any(|p| e.starts_with(p))
