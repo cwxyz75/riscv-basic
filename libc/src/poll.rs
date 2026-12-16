@@ -1049,9 +1049,11 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) ->
     poll_list(list, timeout_ms).unwrap_or_else(fail)
 }
 
-/// `<sys/select.h>`'s `FD_SETSIZE`: the descriptors an `fd_set` can name.
-const FD_SETSIZE: usize = 256;
+/// `<sys/select.h>`'s `FD_SETSIZE`: the descriptors an `fd_set` holds (OD393). `select` accepts a larger `n` up to the soft limit
+/// (as Linux), reading `n.div_ceil(64)` words at each set pointer: a caller with descriptors past it passes a larger allocation.
+const FD_SETSIZE: usize = 1024;
 
+/// A set as `select` sees it: the words at the pointer, as many as `n` reaches.
 #[repr(C)]
 pub struct FdSet {
     bits: [u64; FD_SETSIZE / 64],
@@ -1065,12 +1067,13 @@ pub unsafe extern "C" fn select(
     e: *mut FdSet,
     tv: *const [i64; 2],
 ) -> c_int {
-    // (a set holds no descriptor past FD_SETSIZE, so a larger `n` cannot be honoured: refused, not cut short)
+    // (`n` over the soft limit is refused, as Linux's `n > max_fds`; sets are read as `n.div_ceil(64)` words)
     let n = match usize::try_from(n) {
-        Ok(n) if n <= FD_SETSIZE => n,
+        Ok(n) if n as u64 <= crate::fd::limits().0 => n,
         _ => return fail(EINVAL),
     };
-    let test = |s: *mut FdSet, i: usize| !s.is_null() && (*s).bits[i / 64] >> (i % 64) & 1 != 0;
+    let words = |s: *mut FdSet| s as *mut u64;
+    let test = |s: *mut FdSet, i: usize| !s.is_null() && *words(s).add(i / 64) >> (i % 64) & 1 != 0;
     let mut fds = Vec::new();
     for i in 0..n {
         let mut ev = 0;
@@ -1102,18 +1105,18 @@ pub unsafe extern "C" fn select(
     for s in [r, w, e] {
         if !s.is_null() {
             // (the words `n` reaches: a caller's set may be no longer than that)
-            (&mut (*s).bits)[..n.div_ceil(64)].fill(0);
+            core::slice::from_raw_parts_mut(words(s), n.div_ceil(64)).fill(0);
         }
     }
     let mut count = 0;
     for p in &fds {
         let i = p.fd as usize;
         if p.revents & (POLLIN | POLLHUP | POLLERR) != 0 && p.events & POLLIN != 0 {
-            (*r).bits[i / 64] |= 1 << (i % 64);
+            *words(r).add(i / 64) |= 1 << (i % 64);
             count += 1;
         }
         if p.revents & (POLLOUT | POLLERR) != 0 && p.events & POLLOUT != 0 {
-            (*w).bits[i / 64] |= 1 << (i % 64);
+            *words(w).add(i / 64) |= 1 << (i % 64);
             count += 1;
         }
     }

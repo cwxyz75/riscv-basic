@@ -33,7 +33,7 @@ ok: a handler that ends a vforked child does not leave the signal blocked
 ok: a parent and its forked child writing to one description lose nothing
 ok: forked processes write and read from several threads at once
 ok: select sees the highest descriptor a set can name
-ok: and refuses more than a set can name
+ok: and accepts more than a set holds, up to the soft limit
 ok: a spawned program gets the limit on descriptors
 ok: and so does one that is exec'd
 fdthreads: 0 failures

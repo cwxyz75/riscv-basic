@@ -870,6 +870,9 @@ def main():
     # the descriptor table under threads (LSC2): a thread inside a read blocks nothing of another's, descriptors share a description, the table grows; the host's transcript
     ft = [l.encode() for l in posix_tests.fdthreads_c_expected()]
     step(b"ctest fdthreads\n", [b"$ ctest fdthreads"] + ft, "the fd table under threads: open, stat, dup and close while another thread is inside a read; 2000 descriptors; writers on one description")
+    # the C library's tables have no count (LLIM2, OD406): 2000 streams, 1000 atexit handlers, thousands of thread keys, select past 1023, 200 popens; a Linux host's transcript (`limits.expected`)
+    lm = [l.encode() for l in posix_tests.wait_c_expected("limits")]
+    step(b"ctest limits\n", [b"$ ctest limits"] + lm, "the C library's tables have no count: streams, atexit handlers, thread keys, select past 1023, popen streams")
     # a file's data as two processes see it (SIO4): on the disk volume a read and a write inside the size are calls on the file's pages (no message); in
     # /tmp they are the protocol's. The host's transcript (`files.expected`) both times.
     fl = [l.encode() for l in posix_tests.files_c_expected()]

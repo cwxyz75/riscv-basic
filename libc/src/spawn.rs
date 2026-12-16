@@ -1234,9 +1234,6 @@ pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
     }
 }
 
-/// The pipes `popen` made: the stream and the shell's pid, for `pclose`.
-static POPEN: Mutex<Vec<(usize, c_int)>> = Mutex::new(Vec::new());
-
 #[no_mangle]
 pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut c_void {
     let read = match CStr::from_ptr(mode).to_bytes().first() {
@@ -1275,7 +1272,8 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
                 crate::fd::close(mine);
                 return core::ptr::null_mut();
             }
-            POPEN.lock().push((f as usize, pid));
+            // the shell's pid rides in the stream, as musl's `pipe_pid`: no list, no count
+            (*f).popen_pid = pid;
             f as *mut c_void
         }
         Err(e) => {
@@ -1288,16 +1286,11 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn pclose(f: *mut c_void) -> c_int {
-    let pid = {
-        let mut g = POPEN.lock();
-        match g.iter().position(|&(p, _)| p == f as usize) {
-            Some(i) => g.remove(i).1,
-            None => {
-                errno::set(22);
-                return -1;
-            }
-        }
-    };
+    let pid = (*(f as *mut crate::file::File)).popen_pid;
+    if pid == 0 {
+        errno::set(22);
+        return -1;
+    }
     crate::file::fclose(f as *mut crate::file::File);
     let mut status = 0;
     if waitpid(pid, &mut status, 0) < 0 {

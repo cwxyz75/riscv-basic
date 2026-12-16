@@ -1,0 +1,21 @@
+ok: 2000 streams
+ok: streams of one file opened by name
+ok: 1000 atexit handlers registered
+ok: many keys made, set and read back in two threads, then deleted
+ok: deleting a key twice is EINVAL
+ok: freed keys are made again, lowest first
+ok: three pipes whose read ends are descriptors 1050, 1300 and 1500
+ok: select(1501) reports exactly the ready ones, written one at a time
+ok: select(FD_SETSIZE + 1) is accepted
+ok: n over the soft limit is EINVAL
+ok: popen streams at once, each pclose returns its child's status
+ok: pclose of a stream popen did not make is -1 with EINVAL
+ok: _SC_ATEXIT_MAX is positive
+ok: _SC_STREAM_MAX is at least 8
+ok: _SC_THREAD_KEYS_MAX is no limit or at least 1024
+ok: there is a processor
+ok: FD_SETSIZE is 1024
+limits: 0 failures
+atexit: the last registered runs first
+atexit: the one registered by a handler runs next
+atexit: the first registered runs last, after 998 others

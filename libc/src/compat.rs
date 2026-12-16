@@ -452,7 +452,7 @@ pub extern "C" fn getpagesize() -> c_int {
 }
 
 /// `sysconf` for the limits the system has fixed (declared in `unistd.h` since the start, defined with S11-MMAP, whose conformance tests ask
-/// for `_SC_PAGE_SIZE`): the page size and the descriptor table's size. Any other name is `EINVAL`: a limit this system has not fixed is not guessed.
+/// for `_SC_PAGE_SIZE`): the page size and the descriptor table's size, the stream, `atexit` and thread-key limits (none: lists), and the harts. Any other name is `EINVAL`: a limit this system has not fixed is not guessed.
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
     match name {
@@ -461,6 +461,10 @@ pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
         2 => CLK_TCK as core::ffi::c_long,               // _SC_CLK_TCK
         32 => -1, // _SC_SEM_NSEMS_MAX: no limit (the result is -1 with errno untouched, which POSIX says of an indeterminate limit)
         33 => 0x7fff_ffff, // _SC_SEM_VALUE_MAX
+        5 => 16, // _SC_STREAM_MAX: what POSIX guarantees (FOPEN_MAX), not a cap: streams are a list (OD406)
+        87 => i32::MAX as core::ffi::c_long, // _SC_ATEXIT_MAX: a list, as glibc's
+        74 => -1, // _SC_THREAD_KEYS_MAX: no limit (-1 with errno untouched)
+        83 | 84 => rt::library::page().map_or(1, |p| p.harts_online.max(1)) as core::ffi::c_long, // _SC_NPROCESSORS_CONF, _ONLN
         _ => {
             crate::errno::set(22);
             -1
