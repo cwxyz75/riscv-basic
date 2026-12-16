@@ -58545,16 +58545,6 @@ pub fn app_main() -> i32 {
                 Some(_) => {}
             }
         }
-        if ![
-            "a_strings_vmo_is_legal_tender_whatever_backs_it",
-            "a_stalled_strings_pager_ends_with_its_client",
-            "a_swapped_out_strings_vmo_is_taken",
-            "fetch_the_program_image",
-        ]
-        .contains(name)
-        {
-            continue;
-        }
         if !timed(name, *test) {
             failed += 1;
         }
