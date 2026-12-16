@@ -1252,3 +1252,39 @@ fn a_stack_longer_than_a_slice_has_its_tables_built_before_the_call() {
     );
     drop(s2);
 }
+
+/// A `thread_spawn` that is refused gives the thread backstop's unit back exactly once, whichever step refused it: the checks of the record (a bad flag, a stack
+/// the arena cannot hold, both of which release it themselves) and the steps after them (the job's pages: QUOTA at the stack's VMO). A unit given back twice
+/// lets one thread too many in (the backstop test of the suite saw 4097 where 4096 is the limit).
+///
+/// Mutation check (by hand): release the unit again around `spawn_args` in `thread_spawn_locked` and the first two rows fail.
+#[test]
+fn a_refused_spawn_gives_its_thread_slot_back_exactly_once() {
+    let mut w = world();
+    let reserved = |w: &W| w.us.shared.thread_count.reserved() - w.us.shared.thread_count.stocked();
+    let before = reserved(&w);
+    let mut bad_flag = w.plain();
+    bad_flag[5] = 1u64 << 63;
+    assert_eq!(w.spawn(bad_flag), Err(Status::InvalidArgs));
+    assert_eq!(reserved(&w), before, "a refusal of the flags");
+    let mut huge = w.plain();
+    huge[3] = abi::user::STACK_ARENA_END - abi::user::STACK_ARENA_BASE + 4096;
+    assert_eq!(w.spawn(huge), Err(Status::NoMemory));
+    assert_eq!(reserved(&w), before, "a stack the arena cannot hold");
+    w.jobs
+        .set_limits(
+            JobId::ROOT,
+            Limits {
+                pages: w.pages_used(JobId::ROOT),
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let plain = w.plain();
+    assert_eq!(w.spawn(plain), Err(Status::Quota));
+    assert_eq!(reserved(&w), before, "a refusal after the checks");
+    w.jobs.set_limits(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut s = w.spawn(plain).expect("room again");
+    w.register(&mut s);
+    assert_eq!(reserved(&w), before + 1, "a thread holds its unit");
+}

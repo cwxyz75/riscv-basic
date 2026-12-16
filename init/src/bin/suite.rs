@@ -52712,10 +52712,11 @@ fn thread_spawn_takes_a_128_mib_stack() -> Outcome {
 }
 
 /// KLIM4 follow-up: a thread's stack of more than one slice of page tables (`ksys::TABLE_CHUNK_PAGES` pages, 128 MiB) has its tables built before the call's
-/// own section, a slice at a time, and freed a slice at a time when the thread ends. A child that makes and ends three threads on 192 MiB stacks (crash mode
-/// 172) ends with 0 and leaves its job as it found it. A `thread_spawn` into a job with room for the first slice's tables and not for the second is QUOTA and
+/// own section, a slice at a time, and freed a slice at a time when the thread ends. A child that makes and ends three threads on 130 MiB stacks (crash mode
+/// 172) ends with 0 and leaves its job as it found it. A `thread_spawn` into a job with room for the first slice's tables and not for the rest is QUOTA and
 /// leaves the job as it found it (the first slice is given back); with room it is made, and the process ends with nothing owed.
 fn a_stack_longer_than_a_slice_is_built_and_freed_in_slices() -> Outcome {
+    const STACK: u64 = 130 * 1024 * 1024;
     let root = root_job()?;
     let image = IMAGE.load(Ordering::Relaxed);
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -52724,13 +52725,13 @@ fn a_stack_longer_than_a_slice_is_built_and_freed_in_slices() -> Outcome {
     ensure_eq!(
         sys::process_exit_code(p).a1 as i64,
         0,
-        "three threads on 192 MiB stacks ran and were waited for"
+        "three threads on 130 MiB stacks ran and were waited for"
     );
     sys::handle_close(p);
     job_settled(j, R::Pages, 0)?;
     job_settled(j, R::KernelBytes, 0)?;
     sys::handle_close(j);
-    // a refusal in the second slice
+    // a refusal after the first slice: rooms from too little for the first slice's 64 tables to enough for all of them, the first that is enough makes the thread
     let jq = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (p, _m) = launch_image_in(image, 16, jq)?;
     child_settled(p)?;
@@ -52747,35 +52748,41 @@ fn a_stack_longer_than_a_slice_is_built_and_freed_in_slices() -> Outcome {
             u64::MAX,
         ]
     };
-    // (192 MiB takes about 100 tables: the first slice's 64 fit in 80 frames of room, the second's do not)
-    ensure_eq!(
-        st(sys::job_set_limits(jq, &limits(base.0 + 80 * 4096))),
-        Some(S::Ok),
-        "the kernel-bytes limit"
-    );
     let rec = rt::SpawnArgs {
         entry: child_entry(p)?,
         flags: rt::abi::spawn::SUSPENDED,
-        stack_bytes: 192 * 1024 * 1024,
+        stack_bytes: STACK,
         ..rt::SpawnArgs::default()
     };
-    ensure_eq!(
-        st(sys::thread_spawn(p, &rec)),
-        Some(S::Quota),
-        "the tables of the second slice do not fit"
+    let mut made = None;
+    for room in 0..=100u64 {
+        ensure_eq!(
+            st(sys::job_set_limits(jq, &limits(base.0 + room * 4096))),
+            Some(S::Ok),
+            "the kernel-bytes limit"
+        );
+        let r = sys::thread_spawn(p, &rec);
+        if r.status == 0 {
+            made = Some((room, r.a1 as u64));
+            break;
+        }
+        ensure_eq!(st(r), Some(S::Quota), "room {room}: the tables do not fit");
+        ensure_eq!(
+            (job_use(jq, R::KernelBytes)?.0, job_use(jq, R::Pages)?.0),
+            base,
+            "room {room}: what the slices built was given back and nothing else was charged"
+        );
+    }
+    let (room, t) = made.ok_or_else(|| msg_at(line!()))?;
+    // (64 tables of the first slice and a few more: the refusals before it are in the first slice, the ones after it in the rest)
+    ensure!(
+        room > 64,
+        "the first room that fits ({room}) is more than the first slice's 64 tables"
     );
-    ensure_eq!(
-        (job_use(jq, R::KernelBytes)?.0, job_use(jq, R::Pages)?.0),
-        base,
-        "the first slice's tables were given back and nothing else was charged"
+    println!(
+        "kw1: thread_spawn: refused for every room below {room} frames, each given back whole"
     );
-    ensure_eq!(
-        st(sys::job_set_limits(jq, &limits(u64::MAX))),
-        Some(S::Ok),
-        "room again"
-    );
-    let r = ok(sys::thread_spawn(p, &rec), "with room it is made")?;
-    sys::handle_close(r.a1 as u64);
+    sys::handle_close(t);
     // (the process ends with its thread suspended on the stack: the teardown owes nothing)
     let _ = sys::process_kill(p, 0);
     wait_ended(p, 20_000)?;
@@ -52787,20 +52794,20 @@ fn a_stack_longer_than_a_slice_is_built_and_freed_in_slices() -> Outcome {
     Ok(())
 }
 
-/// KLIM4 follow-up (KW1): `thread_spawn` with a 192 MiB stack builds its page tables in two slices of `TABLE_CHUNK_PAGES` (128 MiB) with a preemption point between
+/// KLIM4 follow-up (KW1): `thread_spawn` with a 130 MiB stack builds its page tables in two slices of `TABLE_CHUNK_PAGES` (128 MiB) with a preemption point between
 /// them, outside the epoch read section the spawn runs in (the call before it made none: one section built all of it).
 fn thread_spawn_takes_windows_in_slices() -> Outcome {
     let me = me()?;
     let ev = event()?;
     let big = rt::SpawnArgs {
         arg: ev,
-        stack_bytes: 192 * 1024 * 1024,
+        stack_bytes: 130 * 1024 * 1024,
         ..spawn_rec(spawn_wait_event)
     };
     let r = sys::thread_spawn(me, &big);
     let got = windows_of_last_call();
-    let t = ok(r, "a 192 MiB stack")?.a1 as u64;
-    println!("kw1: thread_spawn: {got} preemption points for a stack of 49152 pages in slices of 32768 (at least 1)");
+    let t = ok(r, "a 130 MiB stack")?.a1 as u64;
+    println!("kw1: thread_spawn: {got} preemption points for a stack of 33280 pages in slices of 32768 (at least 1)");
     ensure!(
         got >= 1,
         "thread_spawn: {got} preemption points for two slices of page tables: at least one expected"

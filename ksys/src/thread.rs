@@ -258,9 +258,7 @@ pub fn thread_spawn_locked<M: PhysMem>(
     rec: &SpawnRecord,
     target: Option<(&Process, &mut ProcInner)>,
 ) -> Result<Spawn, Status> {
-    // (the unit of the thread backstop `spawn_args` took goes back with any later refusal)
     spawn_checked(us, spaces, mem, (me, creator_prio, pre), (a, rec), target)
-        .inspect_err(|_| us.release_thread_slot())
 }
 
 /// `thread_spawn_locked`'s checks, then the rest of the call. A frame of its own (KT13).
@@ -284,7 +282,21 @@ fn spawn_checked<M: PhysMem>(
     let Some(target) = target else {
         return Err(Status::BadState);
     };
-    spawn_rest(us, spaces, mem, (me, pre), &args, target)
+    spawn_released(us, spaces, mem, (me, pre), &args, target)
+}
+
+/// `spawn_rest`, the unit of the thread backstop `spawn_args` took given back with any refusal (a refusal of `spawn_args` itself gave it back already). A
+/// frame of its own (KT13).
+#[inline(never)]
+fn spawn_released<M: PhysMem>(
+    us: &mut ProcCx<'_>,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (me, pre): (u64, u64),
+    args: &SpawnArgs,
+    target: (&Process, &mut ProcInner),
+) -> Result<Spawn, Status> {
+    spawn_rest(us, spaces, mem, (me, pre), args, target).inspect_err(|_| us.release_thread_slot())
 }
 
 /// `thread_spawn` after its checks. A frame of its own (KT13).
