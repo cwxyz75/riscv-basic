@@ -1195,7 +1195,7 @@ impl Server {
     }
 
     fn release_closed(&mut self) {
-        for c in self.core.drain_closed() {
+        while let Some(c) = self.core.pop_closed() {
             self.gone(c);
         }
     }

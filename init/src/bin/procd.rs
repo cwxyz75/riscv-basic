@@ -368,7 +368,7 @@ impl Procd {
         {
             Ok(b) => {
                 if self.core.send(key, b, None) == Sent::Closed {
-                    self.core.drain_closed();
+                    while self.core.pop_closed().is_some() {}
                 }
             }
             Err(_) => self.core.close_conn(key),
@@ -547,20 +547,21 @@ impl Procd {
                     .core
                     .account_of(key)
                     .expect("a live connection has an account");
-                if self
-                    .core
-                    .add_conn(
-                        ep,
-                        account,
-                        Conn {
-                            node: target,
-                            rights: req.rights,
-                        },
-                    )
-                    .is_none()
-                {
+                if let Err(e) = self.core.try_add_conn(
+                    ep,
+                    account,
+                    Conn {
+                        node: target,
+                        rights: req.rights,
+                    },
+                ) {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::QUOTA, 0, &[]);
+                    let st = match e {
+                        svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
+                        svc::Refuse::Quota => status::QUOTA,
+                        _ => status::BAD_REQUEST,
+                    };
+                    return self.send(key, txid, st, 0, &[]);
                 }
                 self.send(key, txid, 0, if target.is_dir() { 2 } else { 1 }, &[]);
             }

@@ -129,6 +129,7 @@ impl IdTable {
         // the table's own storage, asked of the heap before anything changes: a refusal changes nothing (a full table grows no more)
         if self.entries.len() < MAX_IDS
             && self.entries.len() == self.entries.capacity()
+            && self.position(id).is_none()
             && (!room.room(MAX_IDS * core::mem::size_of::<Entry>())
                 || self.entries.try_reserve(1).is_err())
         {

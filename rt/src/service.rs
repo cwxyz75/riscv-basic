@@ -134,7 +134,7 @@ pub struct Core<C> {
     rx: Vec<u8>,
     max_handles: usize,
     hold_timeout: u64,
-    /// Connections that ended since the server last looked (see `drain_closed`).
+    /// Connections that ended since the server last looked (see `pop_closed`).
     closed: Vec<C>,
     /// Set by `exit_with`: the loop returns this once the current request is done.
     exit: Option<i32>,
@@ -432,8 +432,9 @@ impl<C> Core<C> {
     }
 
     /// Connections that ended since the last call, to release what they held (`Service::closed`).
-    pub fn drain_closed(&mut self) -> Vec<C> {
-        core::mem::take(&mut self.closed)
+    /// One at a time and in place, so that the vector keeps the capacity `try_add_conn` reserved: a close allocates nothing, ever.
+    pub fn pop_closed(&mut self) -> Option<C> {
+        self.closed.pop()
     }
 
     /// Bind a connection for what it is waiting for (see `Watch`). A reply held for room waits on the client's WRITABLE, which means room for a message of
@@ -485,12 +486,15 @@ impl<C> Core<C> {
         // (ends the closed ones first if the account is full)
         self.admit(account)?;
         // (the room for the state of the connection when it ends, taken now: a close allocates nothing)
-        let want = self.conns.len() + 1;
+        let want = self.closed.len() + self.conns.len() + 1;
         if self.closed.capacity() < want {
-            // (a vector grows by doubling: the room asked for is what it may take)
-            let grow = want.max(2 * self.closed.capacity()) * core::mem::size_of::<C>();
-            if !HeapRoom.room(grow.max(1))
-                || self.closed.try_reserve(want - self.closed.len()).is_err()
+            // (grown by doubling, so that this runs once in many admissions and keeps its capacity across the loop's pops)
+            let target = want.max(2 * self.closed.capacity());
+            if !HeapRoom.room(target * core::mem::size_of::<C>())
+                || self
+                    .closed
+                    .try_reserve_exact(target - self.closed.len())
+                    .is_err()
             {
                 return Err(svc::Refuse::NoMemory);
             }
@@ -512,7 +516,7 @@ impl<C> Core<C> {
     }
 
     /// End a connection: unwatch and close its channel, drop a held reply (and the handle it carried), and
-    /// queue its state for `drain_closed`.
+    /// queue its state for `pop_closed`.
     pub fn close_conn(&mut self, key: u64) {
         // (a reply sent before the close reaches the client before the end of the channel does)
         if self.keeps_reply_for(key) {
@@ -985,7 +989,7 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
         service.tick();
         service.core().retry_refused();
         service.core().expire_held();
-        for c in service.core().drain_closed() {
+        while let Some(c) = service.core().pop_closed() {
             // (`closed` may wait: for a driver's process to end, say)
             service.core().flush();
             service.closed(c);

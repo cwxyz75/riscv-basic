@@ -844,8 +844,8 @@ impl Service for DevMgr {
                 return self.reply(key, txid, Status::BadRequest, None);
             }
             let account = self.core.account_of(key).unwrap_or(svc::ROOT);
-            return match self.core.add_conn(hs[0], account, 0) {
-                Some(k) => {
+            return match self.core.try_add_conn(hs[0], account, 0) {
+                Ok(k) => {
                     if let Some(c) = self.core.conn_mut(k) {
                         *c = k;
                     }
@@ -854,11 +854,16 @@ impl Service for DevMgr {
                     }
                     self.reply(key, txid, Status::Ok, None)
                 }
-                None => {
+                Err(e) => {
                     for &h in hs {
                         sys::handle_close(h);
                     }
-                    self.reply(key, txid, Status::Quota, None)
+                    let st = match e {
+                        svc::Refuse::NoMemory => Status::Quota,
+                        svc::Refuse::Quota => Status::Quota,
+                        _ => Status::BadRequest,
+                    };
+                    self.reply(key, txid, st, None)
                 }
             };
         }

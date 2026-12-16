@@ -223,7 +223,8 @@ impl<C> ConnTable<C> {
         }
         let n = u32::try_from(bytes.len()).map_err(|_| Refuse::Quota)?;
         accounts.can_charge_held(c.account, n)?;
-        if !room.room(bytes.len()) {
+        // (the bytes are already the server's: holding them grows only the set of holds)
+        if !room.room(node_bytes(16)) {
             return Err(Refuse::NoMemory);
         }
         accounts.charge_held(c.account, n)?;

@@ -67,10 +67,17 @@ impl Registry {
     }
 
     /// A new connection to this registry for `endpoint`, with `view` and `rights`, charged to the account of
-    /// `from`. `None` if the runtime refuses it (not a channel, pool full): the handle stays the caller's.
-    fn add(&mut self, from: u64, endpoint: u64, view: View, rights: u32) -> Option<u64> {
-        let account = self.core.account_of(from)?;
-        self.core.add_conn(endpoint, account, Conn { view, rights })
+    /// `from`. An error if the runtime refuses it (not a channel, the account full, the heap): the handle stays the caller's.
+    fn add(
+        &mut self,
+        from: u64,
+        endpoint: u64,
+        view: View,
+        rights: u32,
+    ) -> Result<u64, svc::Refuse> {
+        let account = self.core.account_of(from).ok_or(svc::Refuse::NoSuchConn)?;
+        self.core
+            .try_add_conn(endpoint, account, Conn { view, rights })
     }
 }
 
@@ -217,10 +224,14 @@ impl Service for Registry {
                     return self.send(key, txid, denied, 0, &[]);
                 }
                 match self.add(key, ep, view, req.rights) {
-                    Some(_) => self.send(key, txid, 0, 2, &[]),
-                    None => {
+                    Ok(_) => self.send(key, txid, 0, 2, &[]),
+                    Err(e) => {
                         sys::handle_close(ep);
-                        self.send(key, txid, status::QUOTA, 0, &[]);
+                        let st = match e {
+                            svc::Refuse::NoMemory => Status::NoMemory.code(),
+                            _ => status::QUOTA,
+                        };
+                        self.send(key, txid, st, 0, &[]);
                     }
                 }
             }
@@ -241,10 +252,14 @@ impl Service for Registry {
                     return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
                 };
                 match self.add(key, ep, narrower, req.rights) {
-                    Some(_) => self.send(key, txid, 0, 2, &[]),
-                    None => {
+                    Ok(_) => self.send(key, txid, 0, 2, &[]),
+                    Err(e) => {
                         sys::handle_close(ep);
-                        self.send(key, txid, status::QUOTA, 0, &[]);
+                        let st = match e {
+                            svc::Refuse::NoMemory => Status::NoMemory.code(),
+                            _ => status::QUOTA,
+                        };
+                        self.send(key, txid, st, 0, &[]);
                     }
                 }
             }

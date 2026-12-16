@@ -40442,13 +40442,16 @@ fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
                     .map_err(|e| msg_e(e, line!()))?,
             );
         }
-        for (i, r) in readers.iter().enumerate() {
+        // the first 128 reads reach the service, which is then asked for no more than its channel holds: the others are sent after, and wait
+        for (i, r) in readers.iter().enumerate().take(BACKEND) {
             file_read_send(r.ch, 100 + i as u32, 64)?;
         }
-        // the first 128 reach the service; the rest wait
         let mut asked = Vec::new();
         for _ in 0..BACKEND {
             asked.push(urandom_asked(random)?);
+        }
+        for (i, r) in readers.iter().enumerate().skip(BACKEND) {
+            file_read_send(r.ch, 100 + i as u32, 64)?;
         }
         ensure!(
             sys::object_wait(random, signals::READABLE, sys::clock_get() + 20).status != 0,
