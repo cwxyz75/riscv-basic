@@ -1773,6 +1773,10 @@ impl EnvArray {
     /// The program assigned `environ` itself: copy its entries into a fresh array once (the program's array is the program's; it is not freed or edited).
     unsafe fn adopt(&mut self) -> bool {
         if core::ptr::eq(environ as *const *mut c_char, self.v.as_ptr()) && !self.v.is_empty() {
+            // (the program may have cut the array short in place, `environ[0] = NULL` say: the first NULL ends it, as it does for every libc)
+            if let Some(n) = self.v.iter().position(|e| e.is_null()) {
+                self.v.truncate(n + 1);
+            }
             return true;
         }
         let mut fresh: alloc::vec::Vec<*mut c_char> = alloc::vec::Vec::new();

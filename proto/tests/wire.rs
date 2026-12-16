@@ -1825,3 +1825,19 @@ fn a_file_state_counts_cuts_and_keeps_the_size() {
     assert_ne!(s.resized(10_000), FileState::new(0, 10_000));
     assert_eq!(s.resized(10_000).cuts(), 1);
 }
+
+#[test]
+fn a_spawn_head_that_claims_more_than_arg_max_is_refused_before_any_read() {
+    // (the strings are in a VMO the shell has not read yet: a head of 1,048,576 empty strings would make it read 4 MiB and allocate 16 MiB)
+    let mut head = Vec::new();
+    head.extend_from_slice(&7u32.to_le_bytes());
+    head.extend_from_slice(&1u16.to_le_bytes()); // OP_SPAWN
+    head.extend_from_slice(&0u16.to_le_bytes());
+    head.extend_from_slice(&1_048_576u32.to_le_bytes()); // nargs
+    head.extend_from_slice(&0u32.to_le_bytes());
+    head.extend_from_slice(&4_194_304u32.to_le_bytes()); // strings_len
+    head.extend_from_slice(&1u32.to_le_bytes()); // FLAG_STRINGS_VMO
+    head.extend_from_slice(&1u32.to_le_bytes());
+    head.push(b'p');
+    assert!(proto::spawn::decode_head(&head).is_err());
+}

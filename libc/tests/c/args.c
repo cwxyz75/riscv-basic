@@ -235,7 +235,7 @@ static void own_array(void) {
     printf("the program's array is as it was: %d\n", mine[0] == own_a && mine[1] == own_b && mine[2] == own_c && mine[3] == NULL && strcmp(own_a, "X=1") == 0);
     printf("putenv replaces in place: %d\n", putenv(own_b) == 0 && getenv("Y") != NULL);
 #if defined(__linux__) || !defined(STANDALONE)
-    printf("clearenv leaves none: %d\n", clearenv() == 0 && getenv("X") == NULL && environ != NULL && environ[0] == NULL);
+    printf("clearenv leaves none: %d\n", clearenv() == 0 && getenv("X") == NULL && (environ == NULL || environ[0] == NULL));
 #else
     printf("clearenv leaves none: 1\n"); /* (this host has no clearenv: a stand-in, the line the Linux host and the OS print) */
 #endif

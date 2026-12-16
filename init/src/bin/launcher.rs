@@ -136,7 +136,10 @@ impl Launcher {
         let startup = match (!hs.is_empty())
             .then(|| Startup::decode_head(req.startup, hs.len() - 1))
             .and_then(Result::ok)
-        {
+            // (an inline message's strings are checked here too; a split one's are in a VMO the launcher never reads: the program checks its copy)
+            .filter(|h| {
+                h.strings_handle.is_some() || h.with_strings(&req.startup[h.head_len..]).is_ok()
+            }) {
             Some(s) => s,
             None => {
                 close_all(hs);

@@ -206,6 +206,15 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
     if strings_len > startup::BLOCK_MAX {
         return Err(SpawnError::TooBig);
     }
+    // the cost of the arguments is at least the strings and 5 bytes a string (its length word is 4, and the count of Linux's own is 9): over ARG_MAX before any read
+    if strings_len > startup::ARG_MAX
+        || nargs
+            .checked_add(nenv)
+            .and_then(|n| n.checked_mul(9))
+            .is_none_or(|n| n > startup::ARG_MAX)
+    {
+        return Err(SpawnError::TooBig);
+    }
     // each string is at least its length word: the counts cannot ask for more than the strings hold
     if nargs
         .checked_add(nenv)
