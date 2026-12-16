@@ -3647,12 +3647,13 @@ fn post_accept_by_hand(lch: u64, cookie: u32) -> Result<(u64, u64), Detail> {
 /// cookie is a second accept. A repeated `Connect` cookie gets the same `Connected` again, not `AlreadyConnected`.
 pub fn net_stream_cookies() -> Outcome {
     use super::request_ids_tests::message as raw_message;
-    // (the stack also says `AcceptStarved` on a listener whose peer found no accept: it is not what these checks are about)
+    // (the stack also says `AcceptStarved` on a listener whose peer found no room in the backlog, and `Queued` for each connection that
+    // waits for an accept: neither is what these checks are about)
     let starved = |m: &[u8]| {
         matches!(
             pn::decode_ep_event(m),
             Some(EpEvent::Notice {
-                code: pn::notice::ACCEPT_STARVED,
+                code: pn::notice::ACCEPT_STARVED | pn::notice::QUEUED,
                 ..
             })
         )
@@ -3717,15 +3718,12 @@ pub fn net_stream_cookies() -> Outcome {
             _ => return Err(detail("the first notice is Accepted for cookie 41")),
         }
         quiet(lch)?;
-        // a second peer finds no accept: the repeat did not post a second one
+        // a second peer finds no accept (the repeat did not post a second one): the stack queues its connection (backlog), and nothing
+        // is accepted for it
         let b = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
-        ensure!(
-            b.finish_connect(t(2500)).is_err(),
-            "the repeated cookie posted no second accept"
-        );
-        drop(b);
+        b.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
         quiet(lch)?;
         // a repeat after the answer gets the same Accepted again, and its handles are closed
         let (c3, s3) = post_accept_by_hand(lch, 41)?;
@@ -3756,6 +3754,22 @@ pub fn net_stream_cookies() -> Outcome {
             }) => {}
             _ => return Err(detail("control: a fresh cookie is a second accept")),
         }
+        // (it took the connection that was waiting, `b`'s; `d`'s waits in its turn, and a third accept takes it, so that the cancel below
+        // finds the queue empty)
+        let (c7, s7) = post_accept_by_hand(lch, 43)?;
+        match pn::decode_ep_event(&message(lch)?) {
+            Some(EpEvent::ConnInfo {
+                code: pn::notice::ACCEPTED,
+                cookie: 43,
+                ..
+            }) => {}
+            _ => {
+                return Err(detail(
+                    "the connection that waited is taken by the next accept",
+                ))
+            }
+        }
+        quiet(lch)?;
         // Connect: a repeated cookie on an established stream gets the same Connected, not AlreadyConnected. (The first Connected was
         // read by `finish_connect`; the library fixes the cookie at 1.)
         let sock = ok(sys::socket_create(), "socket_create")?;
@@ -3841,7 +3855,7 @@ pub fn net_stream_cookies() -> Outcome {
         for h in [c6, s6, m1, m2] {
             sys::handle_close(h);
         }
-        for h in [c1, s1, c4, s4, smine] {
+        for h in [c1, s1, c4, s4, c7, s7, smine] {
             sys::handle_close(h);
         }
         drop(l);

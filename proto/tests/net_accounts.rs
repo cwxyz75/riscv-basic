@@ -385,27 +385,34 @@ fn a_parked_want_is_never_stuck_behind_a_dearer_one() {
     assert_eq!(p.len(), 10_000);
 }
 
-/// NLIM3: a restarted stack's pool is the pool of the one it replaced. What the budget is taken from must not move with what else is
-/// committed under the job's ancestors when it is read (a dead stack's pages not yet given back, a sibling that has grown): only with the
-/// job's limit and the stack's own use, which a restart repeats. The job's `pages_room` (the smallest `limit - usage` along the chain)
-/// is the reading that moves (the model shows it giving a smaller pool at the restart); `pages_for_budget` takes neither the ancestors' nor
-/// anyone else's use as an argument, so it cannot move with them. (What the kernel reports across a restart is checked by the suite's
-/// `net_streams_survive_a_stack_restart`, which compares the pool before and after.)
+/// NLIM3: the pages a stack's budget is taken from are the limit in force on its job less what its own job has used, and nothing else. This
+/// is arithmetic and pins only that: it is a function of those two numbers (a restarted stack in a job of the same limit, with the same
+/// use, reads the same budget whatever else is committed under the ancestors), saturating, and not larger than the limit. That the
+/// kernel reports the same two numbers across a restart is shown by the suite's `net_streams_survive_a_stack_restart`, which compares the
+/// pool before and after a restart of a stack in a job with a limit (`NETD_PAGES`); it is not shown here.
 #[test]
-fn a_restarted_stack_reads_the_same_budget() {
+fn the_budget_pages_are_the_limit_in_force_less_the_stacks_own_use() {
     let ram = 256u64 << 20;
-    let (limit, own, ancestor_limit) = (640u64, 90u64, 1000u64);
     let pool_of = |pages: u64| Budget::compute(ram, Budget::room_of_pages(pages)).pool;
-    // the room along the chain: its own `limit - own`, and the ancestor's `limit - (own + what else is committed under it)`
-    let chain_room = |others: u64| (limit - own).min(ancestor_limit.saturating_sub(own + others));
-    assert!(
-        pool_of(chain_room(600)) < pool_of(chain_room(0)),
-        "the chain's room (the reading this replaces) does move with them"
-    );
-    assert_eq!(Budget::pages_for_budget(limit, own), 550);
+    assert_eq!(Budget::pages_for_budget(640, 90), 550);
     assert_eq!(
-        pool_of(Budget::pages_for_budget(limit, own)),
-        (550 * 4096 * 3 / 4).min(ram / 32 * 3)
+        pool_of(Budget::pages_for_budget(640, 90)),
+        550 * 4096 / 4 * 3
     );
     assert_eq!(Budget::pages_for_budget(10, 90), 0, "saturating");
+    assert_eq!(
+        Budget::pages_for_budget(u64::MAX, 0),
+        u64::MAX,
+        "no limit: the machine's"
+    );
+    for limit in [1u64, 640, 1 << 20] {
+        for own in [0u64, 1, 90, 1 << 21] {
+            assert!(Budget::pages_for_budget(limit, own) <= limit);
+        }
+    }
+    // with no limit below the RAM share the pool is Linux's tcp_mem[2], whatever the use
+    assert_eq!(
+        pool_of(Budget::pages_for_budget(1 << 40, 5000)),
+        ram / 32 * 3
+    );
 }

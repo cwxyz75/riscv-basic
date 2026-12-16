@@ -18,7 +18,10 @@ mod prog;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use http1::{content_type, parse_request, path_segments, response_head, Deadlines, Method};
+use http1::{
+    content_type, parse_request, path_segments, response_head, AcceptPause, Deadlines, Method,
+    Refusal, Verdict,
+};
 use proto::file::rights;
 use rt::abi::{port_flags, signals};
 use rt::fs::Fs;
@@ -181,7 +184,7 @@ struct Server {
     next_id: u64,
     finished: u64,
     /// The job refused an accept: no more are asked for until a connection ends.
-    paused: bool,
+    pause: AcceptPause,
     /// The listener's one-shot binding is armed.
     listener_armed: bool,
 }
@@ -208,7 +211,7 @@ impl Server {
                 self.finished += 1;
                 // (the connection's socket and channel close with it, and its bindings with them)
                 self.conns.remove(&id);
-                self.paused = false;
+                self.pause.connection_ended();
                 true
             }
         }
@@ -357,9 +360,10 @@ impl Server {
     /// Take every connection that is waiting (until the job has no room for one more, or the stack has none), serving each as it comes.
     /// `Err(code)`: the stack is gone, or nothing can be accepted and nothing is running to end and make room.
     fn accept_all(&mut self, listener: &Listener, now: u64) -> Result<(), i32> {
-        while !self.paused {
+        let mut verdict = Verdict::Wait;
+        while self.pause.may_accept() {
             if !self.room() {
-                self.paused = true;
+                verdict = self.pause.refused(Refusal::Local, self.conns.len());
                 break;
             }
             match listener.accept(now) {
@@ -383,18 +387,32 @@ impl Server {
                 }
                 Err(NetError::TimedOut) => break,
                 Err(NetError::Closed) => return Err(6), // the stack died: the supervisor restarts us
-                // a refused post or accept (its job is full, or the stack has no room): stop until a connection ends
-                Err(NetError::Stack(_)) | Err(NetError::Sys(_)) => {
-                    self.paused = true;
+                // a refused post or accept: stop asking. The stack's refusal for want of its memory is followed by its `ROOM` notice on the
+                // listener when memory is back; our own (our handles, the account's quota) clears when a connection of ours ends
+                Err(NetError::Stack(d)) => {
+                    // (only these two are followed by the stack's notice; any other refusal is ours to clear)
+                    let who = if d == proto::net::status::NO_BUFFERS
+                        || d == proto::net::status::NO_MEMORY
+                    {
+                        Refusal::Stack
+                    } else {
+                        Refusal::Local
+                    };
+                    verdict = self.pause.refused(who, self.conns.len());
+                }
+                Err(NetError::Sys(_)) => {
+                    verdict = self.pause.refused(Refusal::Local, self.conns.len());
                 }
                 Err(_) => break,
             }
         }
-        if self.paused && self.conns.is_empty() {
-            // nothing runs that could end and make room: a refusal now is a failure now
+        if verdict == Verdict::Fail {
+            // nothing runs that could end and make room, and no notice will come: a refusal now is a failure now
             return Err(7);
         }
-        if !self.paused && !self.listener_armed {
+        // (armed while paused for the stack's refusal too: its notice that memory is back arrives on it; not for our own, which a message
+        // there does not clear)
+        if !self.listener_armed && self.pause.watch_listener() {
             let r = sys::port_bind_flags(
                 self.t.port,
                 listener.channel(),
@@ -475,7 +493,7 @@ pub fn app_main() -> i32 {
         conns: BTreeMap::new(),
         next_id: 1,
         finished: 0,
-        paused: false,
+        pause: AcceptPause::new(),
         listener_armed: false,
     };
     // (connections that came before the binding existed are taken first)
@@ -498,6 +516,7 @@ pub fn app_main() -> i32 {
             if pk.key == KEY_LISTENER {
                 srv.listener_armed = false;
                 listener_fired = true;
+                srv.pause.listener_readable();
                 continue;
             }
             let (id, write) = (pk.key >> 1, pk.key & 1 == 1);

@@ -19,6 +19,7 @@ pub mod cookies;
 pub mod directory;
 pub mod ids;
 pub mod pipeline;
+pub mod posted;
 pub mod room;
 pub mod waitq;
 
@@ -31,6 +32,7 @@ pub use conns::{
 pub use cookies::{CookieBegin, CookieTable};
 pub use directory::{Directory, Gone, Lookup, View};
 pub use ids::{Begin, IdTable, Standalone};
+pub use posted::PostedSet;
 pub use room::{Always, Budget, Room};
 
 /// Why the runtime refused something. Never a client's fault to retry blindly: it is a policy answer.

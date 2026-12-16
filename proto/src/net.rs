@@ -628,6 +628,13 @@ pub mod notice {
     pub const ACCEPTED: u16 = 20;
     /// SYNs are being dropped for want of posted accepts.
     pub const ACCEPT_STARVED: u16 = 21;
+    /// On a listener's channel: memory has come back after a posted accept was refused for want of it (`NO_BUFFERS`, `NO_MEMORY`); post
+    /// again. Sent once for each refusal, never while the stack has no room.
+    pub const ROOM: u16 = 22;
+    /// On a listener's channel: a connection was established and waits in the stack's accept queue (no accept was posted for it). One
+    /// for each, for a client that watches the channel (an edge for each arrival); `accept` reads past it and the connection comes with
+    /// the next posted accept.
+    pub const QUEUED: u16 = 23;
 }
 
 /// `Reset` reasons (the `detail` of a `RESET` notice).
