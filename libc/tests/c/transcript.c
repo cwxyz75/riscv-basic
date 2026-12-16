@@ -779,8 +779,8 @@ int edquot_test(void);
 #define RUN_EDQUOT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "edquot") == 0)
 int memlimit_test(void);
 int mapfull_test(void);
-#define RUN_MAPFULL(argc, argv) ((argc) > 1 && strcmp((argv)[1], "mapfull") == 0)
 #define RUN_MEMLIMIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memlimit") == 0)
+#define RUN_MAPFULL(argc, argv) ((argc) > 1 && strcmp((argv)[1], "mapfull") == 0)
 int names_test(void);
 #define RUN_NAMES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "names") == 0)
 int guard_test(int mapped);

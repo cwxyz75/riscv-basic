@@ -405,7 +405,7 @@ int names_test(void) {
     return names_child_result;
 }
 
-/* OD188, QDEF1: a program's job at its page limit is QUOTA to the kernel and ENOMEM to C, the same errno as a machine with no memory to give; the program
+/* OD188, QDEF1: a program's job at its page limit (or the kernel bytes derived from it, OD213 (8)) is QUOTA to the kernel and ENOMEM to C, the same errno as a machine with no memory to give; the program
  * is refused, not ended, and has the room back when it gives the mappings up. A program has no limit of its own, so this runs where a job has one: the suite
  * starts `ctest mapfull` in a job of its footprint and 2 MiB (`a_c_programs_mmap_is_enomem_at_its_jobs_limit`). The return value says which check failed
  * (0: none). */
@@ -422,10 +422,18 @@ int mapfull_test(void) {
     if (made == 0) return 1;
     if (made == MANY) return 2; /* never refused: the job's limit did not apply */
     if (errno != ENOMEM) return 3;
-    for (int i = 0; i < made; i++) munmap(maps[i], 4096);
-    void *again = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (again == MAP_FAILED) return 4; /* the room is not back */
-    munmap(again, 4096);
+    for (int i = 0; i < made; i++)
+        if (munmap(maps[i], 4096) != 0) return 5;
+    /* the room is all back: as many mappings again as the first time */
+    int again = 0;
+    for (; again < MANY; again++) {
+        void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) break;
+        maps[again] = p;
+    }
+    if (again == 0) return 4;
+    if (again < made) return 6;
+    for (int i = 0; i < again; i++) munmap(maps[i], 4096);
     return 0;
 }
 
