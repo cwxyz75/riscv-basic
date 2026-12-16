@@ -92,18 +92,24 @@ impl Default for UserHeap {
     }
 }
 
-/// Where the mapping of the program's own that overlaps `addr..addr + len` ends (`process_map_info`: the mapping at or after `addr`);
-/// the end of the slot if the query finds none there (it went away meanwhile), so that the caller always steps past at least the slot.
+/// Where the run of the program's own mappings that overlaps `addr..addr + len` ends (`process_map_info`: the mapping at or after
+/// `addr`, and while the next one starts where this one ends, that one too, at most 8 in all); the end of the slot if the query finds
+/// none there (it went away meanwhile), so that the caller always steps past at least the slot.
 fn foreign_end(me: u64, addr: usize, len: usize) -> usize {
-    let mut rec = [0u64; 8];
-    // (the layout words only: the cheap form)
-    let r = sys::process_map_info_raw(me, addr as u64, rec.as_mut_ptr() as usize, 16);
-    let (base, length) = (rec[0] as usize, rec[1] as usize);
-    let end = base.saturating_add(length);
-    if r.status != 0 || length == 0 || base >= addr + len {
-        return addr + len;
+    let mut at = addr;
+    let mut end = addr + len;
+    for step in 0..8 {
+        let mut rec = [0u64; 8];
+        // (the layout words only: the cheap form)
+        let r = sys::process_map_info_raw(me, at as u64, rec.as_mut_ptr() as usize, 16);
+        let (base, length) = (rec[0] as usize, rec[1] as usize);
+        if r.status != 0 || length == 0 || base > end || (step > 0 && base != at) {
+            break;
+        }
+        end = end.max(base.saturating_add(length));
+        at = end;
     }
-    end.max(addr + len)
+    end
 }
 
 /// The start of the chunk range (HD2). A fixed-address program (its stack is the kernel's default one, just below `STACK_TOP`) takes

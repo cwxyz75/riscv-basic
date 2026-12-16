@@ -170,7 +170,7 @@ pub trait Env {
     fn read(&self, addr: usize) -> usize;
     /// Store `v` in the word at `addr`.
     fn write(&self, addr: usize, v: usize);
-    /// Make `len` bytes of zeroed memory at `addr`, inside the chunk range. Refused with [`MapError::Overlap`] when something of the
+    /// Make `len` bytes of zeroed memory at `addr`, inside the chunk range. Refused with [`MapError::Overlap`] (carrying where that mapping ends) when something of the
     /// program's own is mapped there, and with [`MapError::Refused`] when the machine will not (the job's limit, no memory). Never
     /// called under the lock.
     fn map(&self, addr: usize, len: usize) -> Result<(), MapError>;
@@ -374,7 +374,7 @@ impl Taken {
     }
 }
 
-/// The central part: everything the lock guards besides the chunks' own pages. About 56 KiB of `.bss`.
+/// The central part: everything the lock guards besides the chunks' own pages. About 95 KiB of `.bss`.
 pub struct Central {
     /// Where the range starts (0 until first asked).
     base: usize,
