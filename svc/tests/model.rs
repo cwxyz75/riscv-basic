@@ -262,7 +262,7 @@ fn random_walk_against_the_reference() {
                     if let Some(h) = h {
                         if rng.below(2) == 0 {
                             table
-                                .rehold(&mut acc, k, h)
+                                .rehold(&mut acc, &mut Always, k, h)
                                 .expect("what was just released fits again");
                             m.conns[i].2 = was;
                             since.insert(k, first.unwrap());

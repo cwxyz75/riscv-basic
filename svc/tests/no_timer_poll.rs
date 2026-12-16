@@ -46,7 +46,7 @@ fn the_runtime_waits_on_writable_for_a_held_reply() {
         .and_then(|t| t.split("\n    }\n").next())
         .expect("next_hold_deadline");
     assert!(
-        retry.contains("self.refused.is_empty()"),
+        retry.contains("self.refused_head.is_none()"),
         "the retry timer must run only while a reply refused for quota or memory is waiting"
     );
 }

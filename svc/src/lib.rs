@@ -20,6 +20,7 @@ pub mod directory;
 pub mod ids;
 pub mod pipeline;
 pub mod room;
+pub mod waitq;
 
 pub use accounts::{
     AccountId, Accounts, Limits, Subtree, ACCOUNT_BYTES, DEFAULT_LIMITS, MAX_ACCOUNT_DEPTH, ROOT,

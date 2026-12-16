@@ -324,8 +324,8 @@ def main():
 
     line_with(b"probe accounts once\n", b"$ probe accounts once", "probe accounts once")
     m = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("probe accounts once"))
-    if not m or not 5 <= int(m.group(1)) <= 15 or int(m.group(2)) != 0:
-        fail(s, f"one account for a program's connections to a server: got {m and m.group(0)!r}, want clones 5..15 tmp 0")
+    if not m or int(m.group(1)) != 50 or int(m.group(2)) != 50:
+        fail(s, f"a program has no connection limit of its own (QDEF2): got {m and m.group(0)!r}, want clones 50 tmp 50")
     # a spawn request whose reply was lost is sent again with the same id (T296, OD189): the shell answers with the first reply and
     # starts nothing, so the child's line is printed once and the retry draws the same reply and no other
     line_with(b"probe retry\n", b"$ probe retry", "probe retry")
@@ -340,8 +340,8 @@ def main():
     line_with(b"probe accounts child\n", b"$ probe accounts child", "probe accounts child")
     child = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("the child's line"))
     parent = re.fullmatch(rb"parent clones (\d+) tmp (\d+) child status 0", s.next_line("the parent's line"))
-    if not child or not parent or not 1 <= int(child.group(1)) <= 8 or int(child.group(2)) != 0:
-        fail(s, f"the child is charged to its parent's account: got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
+    if not child or not parent or int(child.group(1)) != 50 or int(child.group(2)) != 50 or int(parent.group(1)) != 50 or int(parent.group(2)) != 50:
+        fail(s, f"neither a program nor its child has a connection limit of its own (QDEF2): got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
 
     # (the limits of a program's job, S4.5: a bomb of processes and threads, a hog of memory and one of queued data, moved to `uv5_sessions_test.py`: a
     # program has no limit of its own now, and the session's quota is what stops them, OD406)
