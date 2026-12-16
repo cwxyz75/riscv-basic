@@ -49617,6 +49617,26 @@ fn a_strings_vmo_is_plain_memory_and_the_launcher_takes_it() -> Outcome {
         !rt::startup::plain_committed_vmo(pv, 8192),
         "a pager's VMO that nobody supplied is refused"
     );
+    // a pager's VMO of two pages with only the second supplied: its committed count is the length asked for, and the first page would wait for the pager
+    let pg2 = ok(sys::pager_create(), "a second pager")?;
+    let pv2 = ok(sys::pager_create_vmo(pg2.a1 as u64, 2, 8192, 0), "its VMO")?.a1 as u64;
+    let src = ok(sys::vmo_create_bytes(4096, 0, 0), "the page to supply")?.a1 as u64;
+    ensure_eq!(sys::vmo_write_all(src, 0, &[9u8; 4096]), 0, "its bytes");
+    ok(
+        sys::pager_supply(pg2.a1 as u64, pv2, 4096, 4096, src, 0),
+        "the second page is supplied",
+    )?;
+    ensure!(
+        !rt::startup::plain_committed_vmo(pv2, 4096),
+        "a pager's VMO with another page supplied is refused"
+    );
+    ensure!(
+        !rt::startup::plain_committed_vmo(pv2, 8192),
+        "and for the whole of it"
+    );
+    for h in [pv2, src, pg2.a1 as u64] {
+        sys::handle_close(h);
+    }
     // the launcher: a split startup
     let (_lp, ch, bi) = start_launcher()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;

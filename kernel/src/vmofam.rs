@@ -1543,7 +1543,7 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<u64, Statu
     let pages = (bytes.len() as u64).div_ceil(4096).max(1);
     let id = k.vmos.create_in(k.jobs, pages, job).map_err(status)?;
     // (in pieces of 256 KiB: a write lists the pages it makes, one entry a page, and the boot image of a debug build is over 4096 pages, a run past the
-    // stated order (OD227 point 7); the VMO is reachable by nobody yet, so the pieces need no lock held between them)
+    // stated order (OD227 point 7); the VMO is reachable by nobody yet)
     if let Err(e) = write_in_pieces(&mut k, id, bytes) {
         let _ = k.vmos.release(k.mm, k.jobs, id);
         return Err(status(e));

@@ -56,11 +56,12 @@ impl Env {
     }
 }
 
-/// Is `h` a VMO a read of `len` bytes cannot wait on (LLIM3): an INSPECT handle of a VMO of at least `len` bytes whose own pages that long are all
+/// Is `h` a VMO a read of `len` bytes cannot wait on (LLIM3): an INSPECT handle of a VMO of at least `len` bytes whose own pages are all
 /// committed (a frame each now), so `vmo_read` finds every page and asks no pager. A pager's VMO that nobody has supplied, a RESERVE one nothing was
 /// committed in, and a child (its pages are its ancestor's) are refused: a refusal is a plain failure, a server never waits on its client (the shell
 /// reads a request's strings with its own thread). A pager that supplies the pages first and takes them back is the one case left, a drop the
-/// reclaimer makes of a clean page: the read then waits for the pager as any read of a pager's VMO does, and ends when the pager answers or dies.
+/// reclaimer makes of a clean page (a page of the sender's own VMO that went out on swap is not counted either, and its sender is refused: the record
+/// has no swapped count to tell it from one never committed): the read then waits for the pager as any read of a pager's VMO does, and ends when the pager answers or dies.
 pub fn plain_committed_vmo(h: u64, len: usize) -> bool {
     let Ok(b) = sys::handle_basic(h) else {
         return false;
@@ -73,8 +74,10 @@ pub fn plain_committed_vmo(h: u64, len: usize) -> bool {
     let Ok(v) = sys::vmo_record(h) else {
         return false;
     };
-    let pages = (len as u64).div_ceil(4096);
-    v.size >= len as u64 && v.committed_pages >= pages
+    // (every page of the VMO, not only the first `len` bytes: `committed_pages` counts the whole VMO, so a pager's VMO with its far pages supplied would pass
+    // a count against `len`; and a VMO of exactly the pages `len` needs, as every sender makes it)
+    let pages = v.size.div_ceil(4096);
+    v.size >= len as u64 && pages == (len as u64).div_ceil(4096) && v.committed_pages >= pages
 }
 
 /// Read the strings of a split startup message from the VMO at handle `at` (LLIM3): check it is a VMO, copy exactly `len` bytes (one copy: a sender that
