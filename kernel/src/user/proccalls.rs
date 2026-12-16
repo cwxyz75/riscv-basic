@@ -506,12 +506,28 @@ fn thread_spawn_call(cx: &mut CallCx, a: [u64; 6]) -> Reply {
     let me = cx.pid;
     // (a stack of more than `ksys::TABLE_CHUNK_PAGES` pages has its page tables built a slice at a time first, each a section of its own with the switch point
     // between, and never inside the epoch read section the spawn runs in: KLIM4 follow-up)
-    let Some(plan) = spawn_plan(cx, me, a) else {
-        let (handle, tid) =
-            pinned(|| spawn_pinned(cx, me, a, (prepared, pin), 0)).map_err(|e| (e, None, None))?;
-        return Ok((Some(handle), Some(tid)));
-    };
-    spawn_sliced(cx, (me, a), prepared, pin, plan)
+    match spawn_plan(cx, me, a) {
+        Some(plan) => spawn_sliced(cx, (me, a), (Some(prepared), pin), plan),
+        None => spawn_plain(cx, (me, a), (prepared, pin)),
+    }
+}
+
+/// `thread_spawn_call` for a call with no large stack (or one that will be refused): the spawn itself. A stack that turned large since the plan was made says
+/// RETRY and is planned again. A frame of its own (KT13).
+#[inline(never)]
+fn spawn_plain(
+    cx: &mut CallCx,
+    (me, a): (u64, [u64; 6]),
+    (prepared, pin): (thread::PreparedThread, Option<usize>),
+) -> Reply {
+    match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), ksys::SPAWN_SLICED)) {
+        Ok((handle, tid)) => Ok((Some(handle), Some(tid))),
+        Err(Status::Retry) => match spawn_plan(cx, me, a) {
+            Some(plan) => spawn_sliced(cx, (me, a), (None, pin), plan),
+            None => bad(Status::Retry),
+        },
+        Err(e) => bad(e),
+    }
 }
 
 /// How many times a spawn with a large stack is started again after the tables it built went stale (a sibling freed one, or took the place: see
@@ -525,11 +541,9 @@ const SPAWN_ATTEMPTS: u32 = 8;
 fn spawn_sliced(
     cx: &mut CallCx,
     (me, a): (u64, [u64; 6]),
-    prepared: thread::PreparedThread,
-    pin: Option<usize>,
+    (mut prepared, pin): (Option<thread::PreparedThread>, Option<usize>),
     mut plan: ksys::TablePlan,
 ) -> Reply {
-    let mut prepared = Some(prepared);
     for _ in 0..SPAWN_ATTEMPTS {
         match spawn_once(cx, (me, a), (&mut prepared, pin), &mut plan) {
             Ok(r) => return r,

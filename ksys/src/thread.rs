@@ -219,6 +219,19 @@ pub fn thread_spawn<M: PhysMem>(
     a: [u64; 6],
     rec: &SpawnRecord,
 ) -> Result<Spawn, Status> {
+    thread_spawn_pre(us, spaces, mem, (me, creator_prio), (a, 0), rec)
+}
+
+/// [`thread_spawn`] with `pre`, what the caller built of the stack's tables (`spawn_pre`, or [`SPAWN_SLICED`], or 0: none; the host tests).
+#[inline(never)]
+pub fn thread_spawn_pre<M: PhysMem>(
+    us: &mut impl AsProcCx,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (me, creator_prio): (u64, u8),
+    (a, pre): ([u64; 6], u64),
+    rec: &SpawnRecord,
+) -> Result<Spawn, Status> {
     let us = &mut us.proc_cx();
     let shared = us.shared;
     let target = spawn_target(shared, me, a[0])
@@ -229,7 +242,7 @@ pub fn thread_spawn<M: PhysMem>(
         (Some(t), Some(g)) => Some((t, g)),
         _ => None,
     };
-    thread_spawn_locked(us, spaces, mem, (me, creator_prio), (&a, 0), rec, target)
+    thread_spawn_locked(us, spaces, mem, (me, creator_prio), (&a, pre), rec, target)
 }
 
 /// [`thread_spawn`] under the target's `PROC` lock, which the caller holds over this and over the spawn and the registration that follow (OLF1: the state
@@ -566,6 +579,10 @@ fn spawn_record<M: PhysMem>(
     }
     Ok(())
 }
+
+/// `thread_spawn_locked`'s `pre` for a caller that slices the tables of a large stack itself (the kernel): a stack of more than `TABLE_CHUNK_PAGES` pages is
+/// never built here, the call says RETRY and the caller plans it. With 0 (the host tests) the call builds any stack in its one section.
+pub const SPAWN_SLICED: u64 = u64::MAX;
 
 /// What the section that maps a stack compares to know that the tables built for it are the ones it needs: the place of the stack in the arena (in pages, plus
 /// one, so that no place is 0) above the `prune_gen` of the space the tables were last known whole at; 0 means no tables were built before the section.
@@ -944,10 +961,10 @@ fn stack_map_made<M: PhysMem>(
     // (KLIM4 follow-up: a stack of more than `TABLE_CHUNK_PAGES` pages has its tables built before this section, a slice at a time, by the caller
     // (`thread_spawn_plan`); they are the ones this section needs only if they are whole (no table freed since) and the stack goes where they were built.
     // Otherwise nothing is made here and the caller builds them again: RETRY, which this section gives for no other reason)
-    let stale = if pre != 0 {
-        pre != spawn_pre(region, space.prune_gen())
-    } else {
-        pages > crate::TABLE_CHUNK_PAGES
+    let stale = match pre {
+        0 => false,
+        SPAWN_SLICED => pages > crate::TABLE_CHUNK_PAGES,
+        _ => pre != spawn_pre(region, space.prune_gen()),
     };
     if stale {
         let _ = f.vmos.release(f.mm, f.jobs, vmo);
@@ -958,7 +975,7 @@ fn stack_map_made<M: PhysMem>(
             .map_region(f.vmos, region, pages, vmo, 0, perms)
             .inspect_err(|_| space.settle_regions(f.jobs))
             .and_then(|()| {
-                if pre != 0 {
+                if pre != 0 && pre != SPAWN_SLICED {
                     return Ok(());
                 }
                 space
@@ -1812,4 +1829,30 @@ pub fn thread_registered_locked(
             });
         }
     }
+}
+
+/// [`thread_spawn_plan`] as `thread_spawn` takes its locks (the host tests): the target's `PROC` for the call, the space `spaces` holds.
+#[inline(never)]
+pub fn thread_spawn_planned<M: PhysMem>(
+    us: &mut impl AsProcCx,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (me, creator_prio): (u64, u8),
+    a: [u64; 6],
+    rec: &SpawnRecord,
+) -> Option<crate::TablePlan> {
+    let us = &mut us.proc_cx();
+    let shared = us.shared;
+    let target = spawn_target(shared, me, a[0])
+        .ok()
+        .and_then(|t| shared.procs.get(&t))?;
+    let mut guard = target.lock();
+    thread_spawn_plan(
+        us,
+        spaces,
+        mem,
+        (me, creator_prio),
+        (&a, rec),
+        Some((target, &mut guard)),
+    )
 }
