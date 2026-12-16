@@ -5,8 +5,8 @@
 //! the summary bit), whose guarantee, that one of the two sees the other, is a `SeqCst` fence between each write and its look (`pair_fence`: the accesses' own `SeqCst` is not enough in loom's model, nor in the abstract one).
 //!
 //! The model: 128 slots (two leaf words and a root), full but for slot 100; a claim takes it (filling the word and clearing its summary bit) while a free of slot
-//! 101 makes the word free again: whichever order, the next claim finds slot 101. The three-level case (`swapmap_concurrency`, shuttle) needs 4097 slots filled
-//! first, more than loom's bounds on the atomics' operations allow, so it is shuttle's alone.
+//! 101 makes the word free again: whichever order, the next claim finds slot 101. The three-level case (4097 slots; the area is set up with `preset_all_used_but`, not claimed slot by
+//! slot) has two claims fill two sibling leaf words while a free sets the path again: the restore's and the upper levels' fences.
 //!
 //! Negative control `fault-swap-summary-weak-order` (no `SeqCst` fence between a write of the pair and its look) must fail it.
 #![cfg(loom)]
@@ -45,5 +45,37 @@ fn a_claim_against_a_free_of_a_words_last_bit() {
             Some(slot(101)),
             "a slot is free and a claim answers None: the summary lost its bit"
         );
+    });
+}
+
+/// Three levels: slots 0 and 64 (leaf words 0 and 1, under one word of the level above) are free and slot 1 is used; two claims take 0 and 64 while a free of slot 1
+/// sets the path again. Whatever the order, the slot left free is found and the summary agrees with the words.
+#[test]
+fn two_claims_against_a_free_in_a_three_level_area() {
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(2);
+    b.check(|| {
+        let m = Arc::new(SwapMap::new(Box::new(HostStore::default())));
+        assert_eq!(m.attach(1, 4097, None), Attached::Ok);
+        m.preset_all_used_but(1, &[0, 64]);
+        let claims: Vec<_> = (0..2)
+            .map(|_| {
+                let m = m.clone();
+                thread::spawn(move || m.alloc(1))
+            })
+            .collect();
+        let f = {
+            let m = m.clone();
+            thread::spawn(move || m.free(slot(1)))
+        };
+        assert!(f.join().unwrap());
+        for c in claims {
+            assert!(c.join().unwrap().is_some());
+        }
+        assert!(
+            m.alloc(1).is_some(),
+            "a slot is free and a claim answers None: a summary bit above was lost"
+        );
+        assert_eq!(m.alloc(1), None);
     });
 }

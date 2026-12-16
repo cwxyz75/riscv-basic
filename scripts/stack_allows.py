@@ -117,6 +117,7 @@ BOOT = {
     ("kcore/src/donate.rs", "audit"),
     ("kcore/src/donate.rs", "add"),  # (the host tests' graph, `std-cells`: not in the kernel)
     ("kcore/src/timer.rs", "audit"),
+    ("kcore/src/swapmap.rs", "preset_all_used_but"),
     ("kcore/src/pifutex.rs", "audit"),
     ("kcore/src/sched.rs", "audit"),
     ("kcore/src/sched2.rs", "audit"),

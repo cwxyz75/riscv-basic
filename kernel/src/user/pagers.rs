@@ -169,6 +169,10 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
         // (the tick: the requests not written are tried again, and the pager's channel is looked at: a reader that went is its death, carried out here)
         let unsent = ksys::pager::pager_wait_tick(&mut env, &mut mem, obj);
         mem.end();
+        // (KLIM7: the tick may have carried out a swap pager's death, which retires the area's place for the collector's reap; a fault's wait has no call end after it)
+        if super::collector::unlinks_pending() {
+            super::collector::kick();
+        }
         // (T324: a read of a page out on swap that still waits for a frame or a window page: pages are written out, so that one comes free)
         if swap_page && unsent {
             super::calls::swap_pass(

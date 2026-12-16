@@ -844,7 +844,7 @@ impl SwapMap {
                 // would have, for another claimer may have cleared them on seeing this word empty meanwhile)
                 word.fetch_or(bit, Ordering::AcqRel);
                 pair_fence();
-                self.set_path(i, lay, wi);
+                self.set_path_from(i, lay, lvl + 1, idx / 64);
                 return;
             }
             if old & !bit != 0 {
@@ -858,7 +858,12 @@ impl SwapMap {
     /// Set the summary bits above leaf word `wi`, which has a free slot: from the leaf up, every level's bit, a `fetch_or` only where it is clear. At most
     /// `levels` looks and as many `fetch_or`s.
     fn set_path(&self, i: usize, lay: &Layout, wi: u64) {
-        let (mut lvl, mut idx) = (1usize, wi);
+        self.set_path_from(i, lay, 1, wi);
+    }
+
+    /// [`set_path`](Self::set_path) from level `lvl`, whose bit for child `idx` is the first: the levels below are the caller's, and a clear that the caller made
+    /// there and did not undo stays (a restore sets the bits above the one it restored, not those under it).
+    fn set_path_from(&self, i: usize, lay: &Layout, mut lvl: usize, mut idx: u64) {
         while lvl < lay.levels {
             let Some(word) = self.word(i, lay, lvl, idx / 64) else {
                 return;
@@ -1064,6 +1069,49 @@ impl SwapMap {
             };
             (id_of(w), scope)
         })
+    }
+
+    /// The host tests' set-up of a big area without claiming every slot: area `area` made full but for the slots `free` (local numbers), its counts and summary
+    /// bits made to agree. Only on a quiet area (no other operation runs).
+    #[cfg(feature = "std-cells")]
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a host test's set-up)
+    pub fn preset_all_used_but(&self, area: u64, free: &[u64]) {
+        let Some((i, p, w)) = self.find(area) else {
+            return;
+        };
+        if Self::take_use(p, w, false).is_none() {
+            return;
+        }
+        let total = p.total.load(Ordering::Relaxed);
+        let lay = Layout::new(total);
+        for wi in 0..lay.words[0] {
+            let mut v = lay.valid(wi);
+            for f in free {
+                if f / 64 == wi {
+                    v &= !(1u64 << (f % 64));
+                }
+            }
+            if let Some(x) = self.word(i, &lay, 0, wi) {
+                x.store(v, Ordering::Relaxed);
+            }
+        }
+        for lvl in 1..lay.levels {
+            for c in 0..lay.words[lvl - 1] {
+                if let Some(x) = self.word(i, &lay, lvl, c / 64) {
+                    let bit = 1u64 << (c % 64);
+                    if self.has_free(i, &lay, lvl - 1, c) {
+                        x.fetch_or(bit, Ordering::Relaxed);
+                    } else {
+                        x.fetch_and(!bit, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let used = total - free.len() as u64;
+        p.used.store(used, Ordering::Relaxed);
+        // (the state's use count holds the slots in use)
+        p.state.fetch_add(used, Ordering::AcqRel);
+        self.drop_uses(i, p, 1);
     }
 
     /// The bits of each area's map agree with its count, and each summary bit with the word under it (the audit, at rest). **Not a kernel path**: it reads
