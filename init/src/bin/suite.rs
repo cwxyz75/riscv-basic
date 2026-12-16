@@ -25957,6 +25957,46 @@ fn a_channel_capacity_is_set_and_charged_per_message() -> Outcome {
     sys::handle_close(a);
     ensure_eq!(used(j)?, base, "credited with the queue");
     sys::handle_close(j);
+    // the capacity is not a reservation: a capacity of 4 MiB in a job whose IPC bytes are 1 MiB is bounded by the job, so the writes answer QUOTA near 1 MiB
+    // queued, not SHOULD_WAIT
+    let (_root, lj) = ipc_limited_job(1 << 20)?;
+    let r = ok(sys::channel_create_in(lj), "channel_create_in")?;
+    let (c, d) = (r.a1 as u64, r.a2 as u64);
+    ensure_eq!(
+        st(sys::channel_set_capacity(d, 4 << 20)),
+        Some(S::Ok),
+        "4 MiB in a job of 1 MiB"
+    );
+    let chunk = alloc::vec![5u8; 4096];
+    let mut sent = 0u64;
+    let end = loop {
+        let w = st(sys::channel_write(
+            c,
+            chunk.as_ptr(),
+            chunk.len(),
+            core::ptr::null(),
+            0,
+        ));
+        if w != Some(S::Ok) {
+            break w;
+        }
+        sent += 1;
+        ensure!(sent < 10_000, "no end to the queue");
+    };
+    ensure_eq!(
+        end,
+        Some(S::Quota),
+        "the job's limit answers, not the capacity"
+    );
+    let q = rec(d)?;
+    ensure!(
+        q.queued_cost <= 1 << 20 && q.queued_cost + 4096 + 1024 > 1 << 20,
+        "queued {} of 1 MiB",
+        q.queued_cost
+    );
+    sys::handle_close(d);
+    sys::handle_close(c);
+    sys::handle_close(lj);
     Ok(())
 }
 

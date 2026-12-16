@@ -53,6 +53,11 @@ pub const MSG_OVERHEAD: usize = (crate::fmap::entry_bytes(core::mem::size_of::<(
 /// The exception messages the kernel keeps room for on the user end of an exception channel (T257): a kernel design figure, not a limit on programs. The room
 /// is made once (`channel_reserve_queue`), so a message the kernel writes there never grows the queue.
 pub const EXC_QUEUE_MSGS: usize = 128;
+/// The messages of a destroyed channel end's queue a call of its dying list looks at (`Object::take_held`), and the most a body frees with its drop (`Object::shell_units`).
+const DRAIN_VISIT: usize = 32;
+/// The entries of room a queue keeps beyond what it needs when its maps are lowered: one block of each map (`fmap::blocks_for` steps every `CHUNK / 4`).
+const LOWER_SLACK: usize = crate::fmap::CHUNK / 4;
+const INLINE_DROP_MSGS: usize = 128;
 /// What one port binding costs.
 const BINDING_COST: usize = 32;
 /// What one queued user packet costs (OF3): a slot of the port (the key, the 32 bytes of payload and the links), against the port's job and the system-wide
@@ -152,20 +157,54 @@ impl Channel {
     fn fit_maps(&mut self, lent: usize) -> Result<(), crate::fmap::NoMem> {
         let n = self.entries_for(lent);
         self.queue.fit_for(n)?;
-        self.by_txid.fit_for(n)
+        self.by_txid.fit_for(n)?;
+        // (this path may allocate: the room the lists of chunks kept from a longer queue is given back too)
+        self.queue.trim();
+        self.by_txid.trim();
+        Ok(())
     }
 
     /// Give back the room the maps keep beyond [`Channel::entries_for`] (never allocates): what a queue that shrank held is not kept, so that the maps hold what
     /// the messages are charged for (T254).
     fn lower_maps(&mut self, lent: usize) {
-        let n = self.entries_for(lent);
+        // (one block more than the entries need, `LOWER_SLACK` entries' worth: a queue that moves across a boundary of `blocks_for` does not free a chunk and make
+        // it again with each message; the block is part of `CHANNEL_RECORD_BYTES`)
+        let n = self.entries_for(lent).saturating_add(LOWER_SLACK);
         self.queue.lower_for(n);
         self.by_txid.lower_for(n);
+    }
+
+    /// The end's own audit (KLIM6): no insert found no room, the index is no bigger than the queue, the counters are
+    /// the walk's, and the maps are kept for the messages out with reads (`lent`).
+    fn audit(&self, lent: usize) -> Result<(), alloc::string::String> {
+        if self.queue.short_inserts() != 0 || self.by_txid.short_inserts() != 0 {
+            return Err("a channel's map took an insert with no room made".into());
+        }
+        if self.by_txid.len() > self.queue.len() {
+            return Err("a channel's index holds more than its queue".into());
+        }
+        if self.queued_handles != self.queue.values().map(|m| m.handles.len()).sum::<usize>() {
+            return Err("a channel's count of queued handles is not the walk's".into());
+        }
+        if self.queued_cost != self.queue_scan() {
+            return Err("a channel's queued cost is not the walk's".into());
+        }
+        // (the room for the one more message is made by the next write's admit: what must always hold is the places of what is queued, held and out)
+        let n = self
+            .queue
+            .len()
+            .saturating_add(self.held)
+            .saturating_add(lent);
+        if !(self.queue.fits(n) && self.by_txid.fits(n)) {
+            return Err("a channel's maps are not kept for its messages and places".into());
+        }
+        Ok(())
     }
 
     /// Queue `m` (its `serial` set) with its entry in the index of transaction ids. Allocates nothing: the room was made ([`Channel::fit_maps`]).
     fn put(&mut self, m: Message) {
         self.queued_cost = self.queued_cost.saturating_add(m.cost());
+        self.queued_handles = self.queued_handles.saturating_add(m.handles.len());
         if let Some(t) = txid_of(&m.data) {
             self.by_txid.insert_reserved((t, m.serial), ());
         }
@@ -177,6 +216,7 @@ impl Channel {
     fn take(&mut self, serial: u64, txid: Option<u32>) -> Option<Message> {
         let m = self.queue.remove(&serial)?;
         self.queued_cost = self.queued_cost.saturating_sub(m.cost());
+        self.queued_handles = self.queued_handles.saturating_sub(m.handles.len());
         if let Some(t) = txid {
             self.by_txid.remove(&(t, serial));
         }
@@ -195,6 +235,10 @@ pub struct Channel {
     by_txid: crate::fbox::FBox<FMap<(u32, u64), ()>>,
     /// The cost of `queue` (`Message::cost`), kept with it (KSC4): added where a message is queued, taken off where one leaves.
     queued_cost: usize,
+    /// The handles in the messages of `queue` (those a read has not moved out): `held_count` is this, not a walk of the queue.
+    queued_handles: usize,
+    /// A destroyed end's walk over its queue for the handles it still holds ([`Object::take_held`]): the serial from which a message may still hold one.
+    drain_from: u64,
     /// The capacity of the queue in the same bytes (`channel_set_capacity`; the reader sets it, SO_RCVBUF's meaning): [`CHANNEL_CAPACITY_DEFAULT`] to begin with.
     capacity: usize,
     /// The messages of `queue` a read holds where they are (`hot::HeldRead`: `Message::held`), so that "is one held?" is a count, not a scan.
@@ -1103,7 +1147,7 @@ impl Object for KObj {
 
     fn held_count(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queue.values().map(|m| m.handles.len()).sum(),
+            KObj::Channel(c) => c.queued_handles,
             _ => 0,
         }
     }
@@ -1111,7 +1155,19 @@ impl Object for KObj {
     fn take_held(&mut self, out: &mut [ObjId]) -> usize {
         let KObj::Channel(c) = self else { return 0 };
         let mut n = 0usize;
-        for m in c.queue.values_mut() {
+        let mut resume = c.drain_from;
+        // (from the first message that may still hold a handle, at most `DRAIN_VISIT` messages a call: the work of a call is bounded whatever the queue holds,
+        // and the walk of all the calls is one pass, not one a call)
+        let mut next = c.drain_from;
+        let mut seen = 0usize;
+        while seen < DRAIN_VISIT {
+            let Some(serial) = c.queue.range(next..).next().map(|(k, _)| *k) else {
+                break;
+            };
+            seen = seen.saturating_add(1);
+            let Some(m) = c.queue.get_mut(&serial) else {
+                break;
+            };
             while n < out.len() {
                 let Some(e) = m.handles.pop() else { break };
                 if let Some(slot) = out.get_mut(n) {
@@ -1120,10 +1176,48 @@ impl Object for KObj {
                 }
             }
             if n >= out.len() {
+                resume = serial;
                 break;
             }
+            next = serial.saturating_add(1);
+            resume = next;
         }
+        if seen == 0 {
+            // (nothing is left to look at: the count says so too, or the dying list would wait for a handle that is not there)
+            debug_assert_eq!(c.queued_handles, 0, "the count of queued handles");
+            c.queued_handles = 0;
+        }
+        c.drain_from = resume;
+        c.queued_handles = c.queued_handles.saturating_sub(n);
         n
+    }
+
+    fn shell_units(&self) -> usize {
+        match self {
+            // (a queue of up to `INLINE_DROP_MSGS` messages is freed with the body, as the old bound of 128 was)
+            KObj::Channel(c) if c.queue.len() > INLINE_DROP_MSGS => c.queue.len(),
+            _ => 0,
+        }
+    }
+
+    fn shed(&mut self, max: usize) -> bool {
+        let KObj::Channel(c) = self else { return false };
+        for _ in 0..max {
+            let Some(serial) = c.queue.first_key_value().map(|(k, _)| *k) else {
+                break;
+            };
+            let Some(m) = c.queue.remove(&serial) else {
+                break;
+            };
+            if let Some(t) = txid_of(&m.data) {
+                c.by_txid.remove(&(t, serial));
+            }
+        }
+        // (the room the emptier maps do not need goes with them, a few blocks a call)
+        let (q, t) = (c.queue.len(), c.by_txid.len());
+        c.queue.lower_for(q);
+        c.by_txid.lower_for(t);
+        !c.queue.is_empty()
     }
 
     fn held(&self, out: &mut dyn FnMut(ObjId)) {
@@ -1497,10 +1591,11 @@ pub const OBJECT_BYTES: u64 =
 
 /// The kernel heap a channel end's two maps hold beside its queued messages (KLIM6, OD407 (6)), charged to the creating job's kernel bytes with the object and credited
 /// with it (`Object::record_bytes`): what `fmap` says every map holds whatever its size is not an entry's, the owner's: the first chunk and the two spare ones of each
-/// of the two maps (`Channel::fit_maps` keeps room for the queued messages and one more, which is [`MSG_OVERHEAD`] each and these three blocks beyond them), and each
+/// of the two maps (`Channel::fit_maps` keeps room for the queued messages and one more, which is [`MSG_OVERHEAD`] each and these blocks beyond them, and
+/// `Channel::lower_maps` leaves one more: four blocks), and each
 /// map's lists of chunks. Held by `kcore/tests/record_bytes.rs` against a counting allocator.
 pub const CHANNEL_RECORD_BYTES: u64 =
-    3 * (crate::job::charged_bytes(
+    4 * (crate::job::charged_bytes(
         (crate::fmap::CHUNK * core::mem::size_of::<(u64, Message)>()) as u64,
     ) + crate::job::charged_bytes(
         (crate::fmap::CHUNK * core::mem::size_of::<((u32, u64), ())>()) as u64,
@@ -1789,11 +1884,13 @@ pub fn channel_reserve_queue(
     }
     // (the look at `reserved` is made again in the take that keeps the room: a keeper that came between the first look and this one has kept it, and
     // this charge goes back; OSP4 review finding 5)
-    let lent = reg.shared().lent(me) as usize;
+    let shared = reg.shared();
     let kept = with_channel(reg, me, |c| {
         if c.reserved != 0 {
             return Some(false);
         }
+        // (read in the take that uses it: a read that lends a place meanwhile is counted)
+        let lent = shared.lent(me) as usize;
         // (the room of the maps is made first, for the kept messages and those the reads in progress have out; `entries_for` counts the room once it is kept)
         let was = c.reserved;
         c.reserved = bytes;
@@ -2149,6 +2246,8 @@ pub fn channel_body(inbox: Inbox) -> KObj {
         queue: inbox.queue,
         by_txid: inbox.by_txid,
         queued_cost: 0,
+        queued_handles: 0,
+        drain_from: 0,
         capacity: CHANNEL_CAPACITY_DEFAULT,
         held_msgs: 0,
         peer_closed: false,
@@ -2946,13 +3045,29 @@ pub fn signals_of_object(reg: &Registry<KObj>, obj: ObjId) -> Option<u32> {
     object_signals(reg, obj)
 }
 
+#[inline(never)]
+fn audit_channels(reg: &Registry<KObj>) -> Result<(), alloc::string::String> {
+    for id in reg.live_ids().iter().copied() {
+        // (the true count: the fault that leaves the lend out of `lent_places` must show here)
+        let lent = reg.shared().lent(id) as usize;
+        if let Some(r) = with_channel(reg, id, |c| c.audit(lent)) {
+            r?;
+        }
+    }
+    Ok(())
+}
+
 /// Audit (KT9, T177, OF3): for every live port, its slab, its ready list and its dead chain are consistent and the list equals the scan (P1), the bound
 /// objects' own lists of bindings (`Slot::binds`, OSP4) hold exactly the bindings of the live ports to live objects (a dead object's list goes with it;
 /// the port prunes its binding later), and no add to one ever found no reserved room.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
 pub fn audit_bound_index(reg: &Registry<KObj>) -> Result<(), alloc::string::String> {
     if reg.bound_short_inserts() != 0 {
         return Err("the bound index took an insert with no room reserved".into());
     }
+    // (KLIM6: the two maps of every channel end took no insert without room made, hold what the queue's counters say, and are kept for the messages out
+    // with reads as well: what a put-back relies on)
+    audit_channels(reg)?;
     let mut bindings = 0usize;
     for port in reg.live_ids().iter().copied() {
         let objs = port_bound_objects(reg, port);

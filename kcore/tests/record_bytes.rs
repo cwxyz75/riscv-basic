@@ -519,3 +519,59 @@ fn a_channel_ends_maps_and_queued_messages_pay_for_what_they_hold() {
         );
     }
 }
+
+/// KLIM6 (review M1): a queue drained by one-section reads (`hot::read_once` and `done`: the hot path, which takes the end's lock but never frees a spare chunk
+/// at its end) gives its room back, so a drained end holds no more than a fresh one beside a bounded rest, not what its longest queue needed.
+#[test]
+fn a_queue_drained_by_hot_reads_gives_its_room_back() {
+    use kcore::handle::HandleTable;
+    use kcore::ipc::{channel_create, channel_set_capacity, hot, KOwned};
+    use kcore::observe::{Answer, View};
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut own = KOwned::new();
+    let mut reg = own.cx();
+    reg.set_caps(1 << 20, 1 << 30);
+    let mut jobs = kcore::job::Jobs::new();
+    let mut t = HandleTable::new(1 << 16);
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    channel_set_capacity(&mut reg, &t, b, 1 << 40).unwrap();
+    // (warm: the lists and the first chunks are made before the count)
+    for _ in 0..4 {
+        kcore::ipc::channel_write(&mut reg, &mut t, a, b"", &[]).unwrap();
+    }
+    let mut ans = Answer::new();
+    let drain = |own: &mut KOwned,
+                 t: &mut HandleTable,
+                 jobs: &mut kcore::job::Jobs,
+                 ans: &mut Answer,
+                 n: u64| {
+        for _ in 0..n {
+            ans.fit(own.reg.shared()).unwrap();
+            let mut v = View::new(own.reg.shared(), &own.reg.timers, ans);
+            let at = hot::once_end(&v, t, b).unwrap();
+            let ask = hot::OnceAsk {
+                txid: None,
+                max: (16, 4),
+                calls_only: false,
+            };
+            let mut read = hot::OnceRead::new();
+            hot::read_once(&mut v, Some(&mut *t), at, &ask, jobs, &mut read).unwrap();
+            read.done(&mut v, Some(&mut *t), jobs);
+        }
+    };
+    // everything the first queue held is read back by the hot path
+    let h0 = held();
+    for _ in 0..5000 {
+        let mut r = own.cx();
+        kcore::ipc::channel_write(&mut r, &mut t, a, b"", &[]).unwrap();
+    }
+    let peak = held() - h0;
+    drain(&mut own, &mut t, &mut jobs, &mut ans, 5004);
+    let after = held() - h0;
+    println!("peak {peak}, after the drain {after}");
+    assert!(
+        // (what is left is the lists of chunks' room: `trim` allocates, so it is the next full-path write's, `fit_maps`; the chunks themselves are all back)
+        after < peak / 10,
+        "a drained queue holds {after} heap bytes of the {peak} it needed"
+    );
+}

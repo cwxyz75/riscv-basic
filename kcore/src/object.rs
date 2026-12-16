@@ -204,6 +204,16 @@ pub trait Object: Send + 'static {
     fn take_held(&mut self, _out: &mut [ObjId]) -> usize {
         0
     }
+    /// The work a destroyed body still has to do besides its references, in units of [`Object::shed`] (a channel's queued messages beyond what one drop frees
+    /// at once: KLIM6): 0 when dropping the body is bounded work. A body with some leaves the full path's inline drop for the dying list's slices.
+    fn shell_units(&self) -> usize {
+        0
+    }
+    /// Free up to `max` of the units `shell_units` counts, from the destroyed body (no lock the body's slot's, no allocation); true while any remain. Never
+    /// changes what `meter`, `charged_bytes` and `record_bytes` say.
+    fn shed(&mut self, _max: usize) -> bool {
+        false
+    }
     /// The object this one is paired with, if any (a channel's other end). A peer
     /// reference is *weak*: it does not keep the peer alive.
     fn peer(&self) -> Option<ObjId> {
@@ -3448,6 +3458,7 @@ pub(crate) fn take_out<T: Object>(s: &mut Slot<T>) -> Taken<T> {
 fn hot_ok<T: Object>(o: &T, queues: bool) -> bool {
     o.hot_destroyable()
         && o.held_count() == 0
+        && o.shell_units() == 0
         && o.close_watch().is_none()
         && o.track_key().is_none()
         && (o.timer().is_none() || queues)

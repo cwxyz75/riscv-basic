@@ -615,6 +615,7 @@ fn entries_out(v: &View<'_, KObj>, me: ObjId, serial: u64) -> Option<Vec<Entry>>
         }
         let list = core::mem::take(&mut m.handles);
         m.out = list.len();
+        c.queued_handles = c.queued_handles.saturating_sub(list.len());
         Some(list)
     })
     .flatten()
@@ -660,6 +661,7 @@ fn entries_back(
                 shared.infl_in(e.obj);
                 shared.shade(e.obj);
             }
+            c.queued_handles = c.queued_handles.saturating_add(list.len());
             m.handles = list;
             m.out = 0;
         }
@@ -878,6 +880,11 @@ fn once_take(
         let changed = read.live;
         if changed {
             once_taken(cx.shared, read, jobs);
+            // (the room the queue does not need now is given back, the place of the message out kept: a queue drained by these reads holds no more than its
+            // messages are charged for, as one drained by `read_commit` does; allocates nothing)
+            if let Some(KObj::Channel(c)) = ms.obj.as_mut() {
+                c.lower_maps(lent_places(cx.shared, me));
+            }
         }
         Settled {
             out: found,
@@ -1123,12 +1130,14 @@ fn once_put_back(
         return false;
     };
     debug_assert!(
-        c.queue.fits(
-            c.queue
+        {
+            let n = c
+                .queue
                 .len()
                 .saturating_add(c.held)
-                .saturating_add(shared.lent(me) as usize)
-        ),
+                .saturating_add(shared.lent(me) as usize);
+            c.queue.fits(n) && c.by_txid.fits(n)
+        },
         "the place was kept"
     );
     for e in &m.handles {

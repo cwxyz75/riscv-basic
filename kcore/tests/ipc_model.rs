@@ -1684,6 +1684,8 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                 ans.release().is_empty(),
                 "{ctx}: nothing left for the full path"
             );
+            // (KLIM6: no insert of the two maps found no room, whatever step made it: a put-back and a kernel write allocate nothing; the counters are the walk's)
+            kcore::ipc::audit_bound_index(&own.reg).unwrap_or_else(|e| panic!("{ctx}: {e}"));
         }
         // every message read gives its charge back
         while channel_read_in(&mut own.cx(), &mut t, server, 16, 4, &mut jobs).is_ok() {}

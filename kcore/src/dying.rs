@@ -252,7 +252,7 @@ impl Dying {
         obj.for_each_watched(&mut |o, slot| bound_remove_in(cells, o, id, slot));
         env.untrack(&obj, id, job);
         drop(q);
-        let holds = obj.held_count() > 0;
+        let holds = obj.held_count() > 0 || obj.shell_units() > 0;
         if !holds && !obj.needs_cleanup() {
             shared.release_slot(id.index(), retire);
             return;
@@ -290,17 +290,24 @@ impl Dying {
             let want = budget.saturating_sub(units).clamp(1, BATCH);
             let mut buf = [ObjId::from_parts(0, 0); BATCH];
             let mut n = 0usize;
+            // (nothing taken, but work done: references remain past what one call looks at, or messages were freed and more remain: KLIM6)
+            let mut more = false;
             let cells = env.shared.cells();
             at_in(cells, i, |s| {
                 if let Some(o) = s.obj.as_mut() {
                     if let Some(window) = buf.get_mut(..want) {
                         n = o.take_held(window);
                     }
+                    if n == 0 {
+                        more = o.held_count() > 0 || o.shed(BATCH);
+                    }
                 }
             });
             if n == 0 {
-                self.finish(env, i);
                 units = units.saturating_add(1);
+                if !more {
+                    self.finish(env, i);
+                }
                 continue;
             }
             for &r in buf.iter().take(n) {
