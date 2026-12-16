@@ -322,12 +322,17 @@ impl Memd {
 
     /// The figures of a scope (a session's connection) or, for `init`'s control connection (`None`), the machine-wide ones: a session never sees another's.
     fn stat_for(&self, scope: Option<u32>) -> Stat {
+        // (QDEF1: the limit in force, which is the machine's commit limit for a job none of whose chain has one; `init`'s connection, which is no scope,
+        // shows the machine itself)
         let (committed, limit) = match scope.and_then(|s| self.scope_index(s)) {
             Some(i) => {
-                let r = sys::job_usage(self.scopes[i].job, sys::Reading::Pages);
-                (r.a1 as u64, r.a2 as u64)
+                let used = sys::job_usage(self.scopes[i].job, sys::Reading::Pages);
+                let force = sys::job_usage(self.scopes[i].job, sys::Reading::PagesInForce);
+                (used.a1 as u64, force.a1 as u64)
             }
-            None => (0, u64::MAX),
+            None => sys::machine().map_or((0, u64::MAX), |m| {
+                (m.commit_limit.saturating_sub(m.commit_room), m.commit_limit)
+            }),
         };
         let mine = |c: &Conn| match scope {
             Some(s) => matches!(c.class, Class::Client(t) if t == s),

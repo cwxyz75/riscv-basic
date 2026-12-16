@@ -684,14 +684,23 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
 }
 
 /// The scripts the UV5 test runs in each session (a shell with no console server reads its script from the terminal socket).
-const SESSION_SCRIPTS: &[(&str, &str)] = &[
+const SESSION_SCRIPTS: &[(&str, &str, &str)] = &[
     (
+        "alice",
         "alice",
         "print $env.USER $env.UID $env.HOME $env.EDITOR\nprint (pwd)\ncat secret.txt\ncat /home/secret.txt\nr = run { \"out\": \"capture\" } cat /homes/bob/notes.txt\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } cat /etc/profiles/bob.json\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } cat /home/notes.txt\nprint $r.status\nls /\nps\n",
     ),
     (
         "bob",
+        "bob",
         "print $env.USER $env.UID\ncat notes.txt\nr = run { \"out\": \"capture\" } cat /homes/alice/secret.txt\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } cat /home/secret.txt\nprint $r.status\nps\n",
+    ),
+    // alice's quota (32 MiB, 16 processes: `bootfs/etc/profiles/alice.json`) bounds her programs and nothing else does (QDEF1): a bomb of processes and of
+    // threads, a hog of memory and one of queued data are each refused at the quota, the same the second time, and a pipe works afterwards
+    (
+        "quota",
+        "alice",
+        "r = run { \"out\": \"capture\" } bomb\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } hog\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } hog\nprint $r.status $r.out\nprint survived\nset r = run { \"out\": \"capture\" } ipchog\nprint $r.status $r.out\ncat secret.txt | cat\nset r = run { \"out\": \"capture\" } ipchog\nprint $r.status $r.out\ncat secret.txt | cat\n",
     ),
 ];
 
@@ -755,8 +764,8 @@ fn sessions_test(
             start_stack(&powers, Term::Socket(theirs), image_vmo, img, entries, who).ok()?;
         Some((stack, mine))
     };
-    for (name, script) in SESSION_SCRIPTS {
-        let Some(who) = profiles.iter().find(|l| l.profile.name == *name) else {
+    for (name, profile_name, script) in SESSION_SCRIPTS {
+        let Some(who) = profiles.iter().find(|l| l.profile.name == *profile_name) else {
             say("no such profile\r\n");
             return 20;
         };
@@ -1088,22 +1097,6 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
     0
 }
 
-/// Start the session manager and wait for it (T128). `init` keeps the kernel's first-process authority and gives `sessiond`
-/// handles to the root job, the root resource, the boot image and the serial line, and nothing else: it never holds a profile
-/// text, a password or a verifier. `sessiond` ends the system by exiting 0 (a `halt`); any other code is a failure.
-/// What the root services may hold together (processes, threads, pages, jobs, objects, queued bytes, kernel bytes): the session manager and the
-/// authentication service, 64 MiB of memory between them, and the default eighth of it (8 MiB) of kernel memory: their stacks, tables and records.
-const SERVICES_LIMITS: rt::sys::Limits = [
-    8,
-    64,
-    16384,
-    64,
-    4000,
-    1536 * 1024,
-    rt::sys::KERNEL_BYTES_DERIVED,
-    u64::MAX,
-];
-
 /// Start `memd` (T322) in the root services' job `services`: the root resource (for the pressure object), the control channel `init` keeps and the attach
 /// channel it returns the other end of. `init`'s manifest (`etc/boot`) decides whether `memd` honours the jobs a session offers for marking: a line
 /// `oom=kill:programs` makes it end the programs of a session when memory is critical (a development image's choice: the default marks nothing, so no job is
@@ -1179,6 +1172,9 @@ fn start_memd(entries: &[proto::bootimg::Entry], image_vmo: u64, services: u64) 
     Some(att_sessiond)
 }
 
+/// Start the session manager and wait for it (T128). `init` keeps the kernel's first-process authority and gives `sessiond`
+/// handles to the root job, the root resource, the boot image and the serial line, and nothing else: it never holds a profile
+/// text, a password or a verifier. `sessiond` ends the system by exiting 0 (a `halt`); any other code is a failure.
 fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     use rt::abi::rights::Rights;
     use rt::sys;
@@ -1217,10 +1213,10 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     ) else {
         return 52;
     };
-    // The root services (the session manager and the authentication service it starts) run in a job of their own, with limits (T294): what
-    // they hold is charged to it and bounded, not an unlimited share of the root job. (Each session's job is made under the root, not under
-    // this one: the sessions are bounded by their own limits.)
-    let services = sys::job_create(job.a1 as u64, &SERVICES_LIMITS);
+    // The root services (the session manager and the authentication service it starts, and `memd`) run in a job of their own (T294), with no limit
+    // of its own (OD406, OD409): they are bounded by the machine, like every service, and what a session's users may hold is its profile's quota on
+    // the session's `apps` job. (Each session's job is made under the root, not under this one.)
+    let services = sys::job_create(job.a1 as u64, &sys::NO_LIMITS);
     if services.status != 0 {
         return 56;
     }

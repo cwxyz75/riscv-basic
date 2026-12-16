@@ -4,12 +4,15 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 static int global = 7;
 static char big[3 * 4096] = "in the image";
@@ -254,7 +257,58 @@ static int bomb(void) {
     return 0;
 }
 
+/* A thread bomb (QDEF1): make threads, each waiting for the gate, until `pthread_create` is refused, say how many worked and why the next did not, then
+ * open the gate and join them all. In a job that allows N threads the main thread is one of them, so N - 1 are made and the next is EAGAIN. */
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static void *gate_thread(void *arg) {
+    pthread_mutex_lock(&gate);
+    pthread_mutex_unlock(&gate);
+    return arg;
+}
+static int threadbomb(void) {
+    static pthread_t t[2048];
+    int n = 0, err = 0;
+    pthread_mutex_lock(&gate);
+    for (; n < 2048; n++) {
+        err = pthread_create(&t[n], NULL, gate_thread, NULL);
+        if (err) break;
+    }
+    printf("threads %d errno %d\n", n, err);
+    fflush(stdout);
+    pthread_mutex_unlock(&gate);
+    for (int i = 0; i < n; i++)
+        if (pthread_join(t[i], NULL)) return 3;
+    if (err != EAGAIN) return 2;
+    /* with them gone, a thread can be made again */
+    pthread_t x;
+    if (pthread_create(&x, NULL, gate_thread, NULL) || pthread_join(x, NULL)) return 4;
+    return 0;
+}
+
+/* `ctest spawnmany N SECS` (QDEF1): start up to N copies of `busybox sleep SECS` with `posix_spawn`, say `spawned K`, and wait for the K that started: many live
+ * descendants of one program, which the shell serves without a cap of its own and without slowing down. A spawn that is refused (the file servers' account of
+ * 16 connections is the parent's: R-SPEC, QDEF2) stops the starting and not the program: the ones that started are kept, as a program would keep them. */
+int spawnmany_test(int argc, char **argv) {
+    int n = argc > 2 ? atoi(argv[2]) : 100;
+    const char *secs = argc > 3 ? argv[3] : "30";
+    static pid_t pids[4096];
+    if (n < 1 || n > 4096) return 1;
+    int k = 0;
+    for (; k < n; k++) {
+        char *av[] = {"busybox", "sleep", (char *)secs, NULL};
+        if (posix_spawn(&pids[k], "busybox", NULL, NULL, av, environ)) break;
+    }
+    printf("spawned %d\n", k);
+    fflush(stdout);
+    for (int i = 0; i < k; i++) {
+        int st;
+        waitpid(pids[i], &st, 0);
+    }
+    return k == n ? 0 : 3;
+}
+
 int fork_test(const char *which) {
+    if (!strcmp(which, "threads")) return threadbomb();
     if (!strcmp(which, "refused")) return refused();
     if (!strcmp(which, "bomb")) return bomb();
     if (!strcmp(which, "snapshot")) return snapshot();

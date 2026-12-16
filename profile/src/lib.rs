@@ -22,8 +22,14 @@
 //!
 //! `home` names the directory of the boot image that is `/home` in the session (until home volumes exist), `programs` replaces
 //! `/etc/trusted`: a program listed gets a read-only root if `root` is true and the listed volumes at the listed paths. An entry may also
-//! carry `processes` (1 to 256): how many processes the program's job may hold. Every program has 256 (OD247) and an entry can only lower
-//! that; 1 keeps a program from ever starting another (`fork`, `posix_spawn`), and what a program starts has no more than it has.
+//! carry `processes` (1 to 65535, the launcher's wire field): how many processes the program's job may hold. A program has no limit of its own
+//! (OD406: the session's `apps` job bounds it) and an entry can only set one; 1 keeps a program from ever starting another (`fork`,
+//! `posix_spawn`), and what a program starts has no more than it has.
+//!
+//! `quota` bounds the session's `apps` job, the one job every program of the session runs in (QDEF1, [`apps_limits`]): `memory_mib` its memory
+//! (and from it the queued IPC bytes and the kernel's bytes, and what each program may make a file server hold, [`program_account`]),
+//! `processes` how many processes it may hold. A missing key is no limit, and so is a missing quota: a session with none is unbounded (the
+//! machine bounds it, as it bounds a Linux user).
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -32,8 +38,6 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use data::{Limits, Value};
-
-pub const MAX_PROFILE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rights {
@@ -55,24 +59,18 @@ pub struct Grant {
     /// Gets a read-only root (`/`).
     pub root: bool,
     pub mounts: Vec<Mount>,
-    /// How many processes the program's job may hold (OD247): none is the default, `proto::launch::MAX_PROCESSES` (256); an entry can only lower
-    /// it (1 keeps the program from ever starting another). Never 0, never above the ceiling.
+    /// How many processes the program's job may hold (OD247): none is no limit of its own; an entry can only set one (1 keeps the program from
+    /// ever starting another). Never 0; at most 65535, the launcher's wire field.
     pub processes: Option<u16>,
 }
 
+/// A profile's quota. A missing key is no limit (OD406), not a default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quota {
-    pub memory_mib: u64,
-    pub processes: u64,
-}
-
-impl Default for Quota {
-    fn default() -> Quota {
-        Quota {
-            memory_mib: 64,
-            processes: 32,
-        }
-    }
+    /// The `apps` job's memory, in MiB (1 to `u64::MAX >> 20`, so the pages fit).
+    pub memory_mib: Option<u64>,
+    /// The processes the `apps` job may hold (at least 1).
+    pub processes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +84,7 @@ pub struct Profile {
     pub shell: String,
     pub env: Vec<(String, String)>,
     pub programs: Vec<(String, Grant)>,
-    /// Limits for the programs of the session; `None` leaves the system's defaults.
+    /// Limits for the programs of the session; `None` leaves them unbounded (the machine bounds them).
     pub quota: Option<Quota>,
     pub autologin: bool,
     /// May the session's programs ask the shell to start programs for them (the spawn grant, OD118)? On unless the profile says `false`.
@@ -95,7 +93,6 @@ pub struct Profile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileError {
-    TooLarge,
     /// Not valid JSON, or not an object.
     Syntax(String),
     UnknownKey(String),
@@ -107,7 +104,6 @@ pub enum ProfileError {
 impl core::fmt::Display for ProfileError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ProfileError::TooLarge => write!(f, "profile too large"),
             ProfileError::Syntax(m) => write!(f, "profile is not valid JSON: {m}"),
             ProfileError::UnknownKey(k) => write!(f, "unknown profile key `{k}`"),
             ProfileError::Missing(k) => write!(f, "profile lacks `{k}`"),
@@ -116,14 +112,19 @@ impl core::fmt::Display for ProfileError {
     }
 }
 
-/// A profile or program name: lower-case letters, digits, `-` and `_`, starting with a letter, at most 32 long.
-pub fn valid_name(s: &str) -> bool {
+/// A user (profile) name: lower-case letters, digits, `-` and `_`, starting with a letter, at most 32 long (Linux's `useradd` and `UT_NAMESIZE`).
+pub fn valid_user_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= 32
         && b[0].is_ascii_lowercase()
         && b.iter()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
+}
+
+/// A program or shell name: a file name of the boot image (`names::validate`, at most 255 bytes).
+fn valid_program_name(s: &str) -> bool {
+    names::validate(s.as_bytes()).is_ok()
 }
 
 /// A path in the image or a table: absolute (`/mnt/x`) or relative (`homes/alice`), components of printable non-slash text
@@ -175,13 +176,11 @@ fn only_keys(m: &data::Map, allowed: &[&str]) -> Result<(), ProfileError> {
 
 impl Profile {
     pub fn parse(text: &str) -> Result<Profile, ProfileError> {
-        if text.len() > MAX_PROFILE_BYTES {
-            return Err(ProfileError::TooLarge);
-        }
+        // (no size of its own: the text bounds itself, and a value takes at least a byte; the depth limit bounds the recursion)
         let lim = Limits {
             max_depth: 8,
-            max_bytes: MAX_PROFILE_BYTES,
-            max_nodes: 4096,
+            max_bytes: text.len(),
+            max_nodes: text.len(),
         };
         let v = data::from_json(text.as_bytes(), &lim)
             .map_err(|e| ProfileError::Syntax(alloc::format!("{e}")))?;
@@ -204,7 +203,7 @@ impl Profile {
             ],
         )?;
         let name = str_of("name", m.get("name").ok_or(ProfileError::Missing("name"))?)?;
-        if !valid_name(name) {
+        if !valid_user_name(name) {
             return Err(ProfileError::Bad(
                 String::from("name"),
                 "lower-case letters, digits, - and _, starting with a letter",
@@ -230,7 +229,7 @@ impl Profile {
             Some(s) => str_of("shell", s)?,
             None => "sh",
         };
-        if !valid_name(shell) {
+        if !valid_program_name(shell) {
             return Err(ProfileError::Bad(String::from("shell"), "a program name"));
         }
         let mut env = Vec::new();
@@ -265,7 +264,7 @@ impl Profile {
                 ));
             };
             for (prog, g) in pm.iter() {
-                if !valid_name(prog) {
+                if !valid_program_name(prog) {
                     return Err(ProfileError::Bad(
                         String::from("programs"),
                         "a program name",
@@ -286,7 +285,7 @@ impl Profile {
                     }
                 }
                 if let Some(n) = gm.get("processes") {
-                    let n = uint_of("processes", n, u64::from(proto::launch::MAX_PROCESSES))?;
+                    let n = uint_of("processes", n, u64::from(u16::MAX))?;
                     if n == 0 {
                         return Err(ProfileError::Bad(
                             String::from("processes"),
@@ -311,7 +310,7 @@ impl Profile {
                             "volume",
                             mm.get("volume").ok_or(ProfileError::Missing("volume"))?,
                         )?;
-                        if !valid_name(volume) {
+                        if !mounts::valid_name(volume) {
                             return Err(ProfileError::Bad(String::from("volume"), "a volume name"));
                         }
                         let path = match mm.get("path") {
@@ -343,7 +342,10 @@ impl Profile {
         }
         let mut quota = None;
         if let Some(q) = m.get("quota") {
-            let mut qq = Quota::default();
+            let mut qq = Quota {
+                memory_mib: None,
+                processes: None,
+            };
             let Value::Map(qm) = q else {
                 return Err(ProfileError::Bad(
                     String::from("quota"),
@@ -352,18 +354,18 @@ impl Profile {
             };
             only_keys(qm, &["memory_mib", "processes"])?;
             if let Some(v) = qm.get("memory_mib") {
-                let n = uint_of("memory_mib", v, 1 << 20)?;
+                let n = uint_of("memory_mib", v, u64::MAX >> 20)?;
                 if n == 0 {
                     return Err(ProfileError::Bad(String::from("memory_mib"), "at least 1"));
                 }
-                qq.memory_mib = n;
+                qq.memory_mib = Some(n);
             }
             if let Some(v) = qm.get("processes") {
-                let n = uint_of("processes", v, 4096)?;
+                let n = uint_of("processes", v, u64::MAX)?;
                 if n == 0 {
                     return Err(ProfileError::Bad(String::from("processes"), "at least 1"));
                 }
-                qq.processes = n;
+                qq.processes = Some(n);
             }
             quota = Some(qq);
         }
@@ -459,4 +461,68 @@ pub fn check_homes_distinct(profiles: &[Profile]) -> Result<(), ProfileError> {
         }
     }
     Ok(())
+}
+
+/// The largest finite figure: a quota that overflows is a huge limit, never "none" (`u64::MAX`).
+const FINITE_MAX: u64 = u64::MAX - 1;
+
+fn finite(x: u64) -> u64 {
+    x.min(FINITE_MAX)
+}
+
+/// The first-version limits record of the session's `apps` job (QDEF1): `[processes, threads, pages, jobs, objects, ipc_bytes, kernel_bytes,
+/// large_pages]`, from the profile's quota. Threads, jobs, objects and large pages are never limited (OD406: counts go; memory is the quota). With
+/// `M` MiB of memory and `P` processes:
+///
+/// | quota | processes | pages | IPC bytes | kernel bytes |
+/// |---|---|---|---|---|
+/// | none | none | none | none | 0 (derived: none without a page limit) |
+/// | `M` | none | `M * 256` | `M` MiB / 8 | `M` MiB / 8 |
+/// | `P` | `P` | none | none | `P` MiB (a start's kernel stack, tables and records: about 1 MiB, T254) |
+/// | both | `P` | `M * 256` | `M` MiB / 8 | the larger of the two |
+///
+/// The kernel's bytes follow OD213 (8) (an eighth of the memory), applied to queued data as well because it is kernel memory. Products saturate
+/// below `u64::MAX`.
+pub fn apps_limits(q: Option<&Quota>) -> [u64; 8] {
+    const NONE: u64 = u64::MAX;
+    let (m, p) = q.map_or((None, None), |q| (q.memory_mib, q.processes));
+    let mem_eighth = m.map(|m| finite(m.saturating_mul(1 << 20) / 8));
+    let procs_bytes = p.map(|p| finite(p.saturating_mul(1 << 20)));
+    let kernel = match (mem_eighth, procs_bytes) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => 0,
+    };
+    [
+        p.map_or(NONE, finite),
+        NONE,
+        m.map_or(NONE, |m| finite(m.saturating_mul(256))),
+        NONE,
+        NONE,
+        mem_eighth.unwrap_or(NONE),
+        kernel,
+        NONE,
+    ]
+}
+
+/// What each program's account on a file server may use (QDEF1; QDEF2 reads it when the launcher and the shell mint accounts): no limit of its own
+/// without a memory quota, and with one `memory_mib` MiB of file bytes and an eighth of it in held bytes (replies and queued data a server keeps for
+/// the account). Every other field is none. A quota of processes only sets none.
+pub fn program_account(q: Option<&Quota>) -> svc::Limits {
+    const NONE: u32 = u32::MAX;
+    let mut l = svc::Limits {
+        conns: NONE,
+        held_bytes: NONE,
+        inflight: NONE,
+        stream_bytes: NONE,
+        file_bytes: NONE,
+    };
+    if let Some(m) = q.and_then(|q| q.memory_mib) {
+        let bytes = m.saturating_mul(1 << 20);
+        let cap = u64::from(u32::MAX - 1);
+        l.held_bytes = (bytes / 8).min(cap) as u32;
+        l.file_bytes = bytes.min(cap) as u32;
+    }
+    l
 }

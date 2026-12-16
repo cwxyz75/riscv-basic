@@ -11,6 +11,8 @@
 
 extern crate alloc;
 
+pub mod chains;
+
 use alloc::vec::Vec;
 
 pub const MAX_STAGES: usize = 16;

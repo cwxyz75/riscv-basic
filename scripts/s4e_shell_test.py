@@ -343,54 +343,8 @@ def main():
     if not child or not parent or not 1 <= int(child.group(1)) <= 8 or int(child.group(2)) != 0:
         fail(s, f"the child is charged to its parent's account: got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
 
-    # limits (S4.5): a program's job allows 256 processes, it runs at most 31 threads, and
-    # has a bounded amount of memory, whatever it tries
-    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: 0", b"bomb: more processes: refused with -15", b"bomb: threads: 31 then -15"],
-         "a program may make processes (its job allows 256, OD247), a bomb of them is refused, and so is a thread bomb")
-    # (the memory the machine has just before the hog: CI's machine gave the hog 26 MiB where this one gives 120 or more)
-    s.prompt()
-    s.p.stdin.write(b"free\n")
-    s.p.stdin.flush()
-    free_lines = [s.next_line("free") for _ in range(5)]
-    print("memory before the hog:", free_lines[1:], flush=True)
-    counts = []
-    for attempt in (1, 2):
-        step(b"hog\n", [b"$ hog"], f"a memory hog, run {attempt}")
-        mib = 0
-        while True:
-            line = s.next_line("the hog's output")
-            if line == f"hog: refused at {mib} MiB".encode():
-                break
-            mib += 1
-            if line != f"hog: {mib} MiB".encode():
-                fail(s, f"hog output: expected 'hog: {mib} MiB', got {line!r}")
-        line = s.next_line("the hog's exit")
-        if line != b"[exit 7]":
-            fail(s, f"the hog ended with {line!r}, wanted [exit 7]")
-        counts.append(mib)
-    # the heap has no ceiling of its own (LLIM1): the launcher's 136 MiB job stops the hog now, and some of the 136 MiB is the program's own
-    if not 120 <= counts[0] <= 136:
-        fail(s, f"the hog got {counts[0]} MiB of a 136 MiB job (memory before it: {free_lines[1:]})")
-    if counts[0] != counts[1]:
-        fail(s, f"the second hog got {counts[1]} MiB, the first {counts[0]}: memory was not given back")
-    step(b"echo survived\n", [b"$ echo survived", b"survived"], "the shell after the hog")
-
-    # quotas on kernel objects and queued data (S4.5c): the hog is stopped by its own job, twice
-    # with identical results, and the pipes of the shell keep working around it
-    results = []
-    for attempt in (1, 2):
-        step(b"ipchog\n", [b"$ ipchog", b"ipchog: queued 192 KiB"], f"an ipc and object hog, run {attempt}")
-        line = s.next_line("the hog's event count")
-        m = re.fullmatch(rb"ipchog: made (\d+) events", line)
-        if not m:
-            fail(s, f"ipchog: expected the event count, got {line!r}")
-        results.append(int(m.group(1)))
-        step(b"echo through | cat | cat\n", [b"$ echo through | cat | cat", b"through"],
-             "pipes work right after the hog")
-    if not 180 <= results[0] <= 250:
-        fail(s, f"the hog made {results[0]} events of a 256-object job")
-    if results[0] != results[1]:
-        fail(s, f"second run {results[1]} events, first {results[0]}: objects were not given back")
+    # (the limits of a program's job, S4.5: a bomb of processes and threads, a hog of memory and one of queued data, moved to `uv5_sessions_test.py`: a
+    # program has no limit of its own now, and the session's quota is what stops them, OD406)
 
     # Ctrl-C
     step(b"spin\n", [b"$ spin", b"spinning"], "a running job")
@@ -840,11 +794,60 @@ def main():
     step(b"busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'\n", [b"$ busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'", b"a", b"b"], "hush: a started program inherits a redirected file")
     # (globbing reads the working directory: the fixtures are hello.txt, lines.txt and sub/inner.txt)
     step(b"busybox hush -c 'echo *.txt; echo sub/*; echo nomatch*'\n", [b"$ busybox hush -c 'echo *.txt; echo sub/*; echo nomatch*'", b"hello.txt lines.txt", b"sub/inner.txt", b"nomatch*"], "hush: globs match what is there and stay as written when nothing is")
-    # the chain has a depth limit: the fifth program down holds no spawn grant
-    step(b"busybox env busybox env busybox env busybox env busybox env busybox echo deep\n",
-         [b"$ busybox env busybox env busybox env busybox env busybox env busybox echo deep", b"env: can't execute 'busybox': Function not implemented", b"[exit 126]"],
-         "programs may start programs only four deep")
-    step(b"busybox env busybox env busybox env busybox env busybox echo four\n", [b"$ busybox env busybox env busybox env busybox env busybox echo four", b"four"], "four deep works")
+    # no depth limit of the shell's own (QDEF1): a chain of eight programs, each started by the one before, runs (what bounds it is the file servers'
+    # accounts, sixteen deep, OD414)
+    step(b"busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox echo eight\n",
+         [b"$ busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox echo eight", b"eight"],
+         "programs may start programs eight deep")
+    # many live descendants of one program do not slow the shell: the shell watches each object once and is told which has news (a poll of every
+    # descendant on every wakeup was quadratic for `xargs -P` or `make -j`). `ctest spawnmany` starts up to a hundred `busybox sleep 30` and waits for them.
+    def ps_rows():
+        s.prompt()
+        s.p.stdin.write(b"ps\n")
+        s.p.stdin.flush()
+        rows, header, deadline = [], False, time.time() + base.TIMEOUT
+        while time.time() < deadline:
+            if not s.lines.empty():
+                l = s.next_line("ps")
+                if l.startswith(b"PID"):
+                    header = True
+                elif header:
+                    rows.append(l)
+            elif header and s.partial == b"$ ":
+                return rows
+            else:
+                time.sleep(0.002)
+        fail(s, "ps did not finish")
+
+    # (it asks for a hundred. A program's account of 16 connections on each file server, R-SPEC's, which QDEF2 lifts, is charged for each child's own
+    # connections, so the number that start is what the account holds: the test wants what started, at least 4, to be all alive at once and to slow nothing.)
+    step(b'j = spawn { "out": "discard" } ctest spawnmany 100 30\n', [b'$ j = spawn { "out": "discard" } ctest spawnmany 100 30'], "a program with many live descendants")
+    deadline = time.time() + 60
+    live, same = 0, 0
+    while same < 3:
+        n = len([r for r in ps_rows() if r.endswith(b"busybox sleep 30")])
+        same = same + 1 if n == live and n >= 4 else 0
+        live = n
+        if time.time() > deadline:
+            fail(s, f"the descendants did not start: {live} live `busybox sleep 30` (want 4 or more, steady)")
+        time.sleep(0.2)
+    print(f"spawnmany: {live} live descendants of one program", flush=True)
+    slowest = 0.0
+    for _ in range(10):
+        s.prompt()
+        t0 = time.time()
+        step(b"busybox true\n", [b"$ busybox true"], "a program started beside the hundred")
+        s.prompt()
+        slowest = max(slowest, time.time() - t0)
+    print(f"{live} live descendants: slowest start of a program {slowest:.2f} s", flush=True)
+    if slowest >= 1.0:
+        fail(s, f"with {live} live descendants the slowest `busybox true` took {slowest:.2f} s")
+    step(b"kill $j\n", [b"$ kill $j"], "end the program that started them")
+    deadline = time.time() + 3
+    while any(r.endswith(b"busybox sleep 30") for r in ps_rows()):
+        if time.time() > deadline:
+            fail(s, "what the program started is still running 3 s after its end (the chain ends with its root)")
+    step(b"set r = wait $j\n", [b"$ set r = wait $j"], "wait for it")
     # signals (S11, OD119): the same C program the host runs; its output (the host's) is the expected transcript
     expected = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c", "signals.expected"), "rb").read().splitlines()
     step(b"ctest signals\n", [b"$ ctest signals"] + expected, "signals: the C library's subset, interrupted waits, signals between programs")
@@ -929,11 +932,15 @@ def main():
 
     step(b"nproc\n", [b"$ nproc", cpus], "nproc counts /proc/cpuinfo")
     step_re(b"cat /proc/cpuinfo\n", [b"$ cat /proc/cpuinfo"] + [x for i in range(int(cpus)) for x in (f"processor\t: {i}".encode(), b"")], "cpuinfo has a stanza per hart")
-    got = step_re(b"free\n", [b"$ free", b"total used free", re.compile(rb"196608 \d+ \d+"), b"limit committed cache swap-total swap-free", re.compile(rb"196608 \d+ \d+ 0 0")], "free reads /proc/meminfo")
+    # (QDEF1: the limit in force, which here is the machine's commit limit: the session job and its `apps` job have none of their own)
+    got = step_re(b"free\n", [b"$ free", b"total used free", re.compile(rb"\d+ \d+ \d+"), b"limit committed cache swap-total swap-free", re.compile(rb"\d+ \d+ \d+ 0 0")], "free reads /proc/meminfo")
     total, used, free = (int(x) for x in got[2].split())
     if used + free != total or used == 0:
         fail(s, f"free: {got[2]!r} does not add up")
-    step_re(b"cat /proc/meminfo\n", [b"$ cat /proc/meminfo", re.compile(rb"MemTotal: +196608 kB"), re.compile(rb"MemFree: +\d+ kB"), re.compile(rb"MemAvailable: +\d+ kB"), re.compile(rb"CommitLimit: +196608 kB"), re.compile(rb"Committed_AS: +\d+ kB"), re.compile(rb"Cached: +\d+ kB"), re.compile(rb"SwapTotal: +0 kB"), re.compile(rb"SwapFree: +0 kB")], "meminfo")
+    got = step_re(b"cat /proc/meminfo\n", [b"$ cat /proc/meminfo", re.compile(rb"MemTotal: +\d+ kB"), re.compile(rb"MemFree: +\d+ kB"), re.compile(rb"MemAvailable: +\d+ kB"), re.compile(rb"CommitLimit: +\d+ kB"), re.compile(rb"Committed_AS: +\d+ kB"), re.compile(rb"Cached: +\d+ kB"), re.compile(rb"SwapTotal: +0 kB"), re.compile(rb"SwapFree: +0 kB")], "meminfo")
+    mem_total, commit_limit = (int(got[i].split()[1]) for i in (1, 4))
+    if mem_total != commit_limit or not 131072 <= mem_total <= 262144 or total != mem_total:
+        fail(s, f"meminfo: MemTotal {mem_total} kB, CommitLimit {commit_limit} kB and free's {total}: wanted all three equal, between 131072 and 262144 kB on the 256 MiB machine")
     step_re(b"cat /proc/uptime\n", [b"$ cat /proc/uptime", re.compile(rb"\d+\.\d\d 0\.00")], "uptime")
     step_re(b"cat /proc/loadavg\n", [b"$ cat /proc/loadavg", re.compile(rb"0\.00 0\.00 0\.00 1/\d+ \d+")], "loadavg: only cat is running")
     # a program sees itself and nothing else: not the services, not other sessions

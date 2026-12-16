@@ -612,8 +612,11 @@ name = "profile"
 version = "0.1.0"
 dependencies = [
  "data",
+ "mounts",
+ "names",
  "proto",
  "shell-core",
+ "svc",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 //! `bomb`: tries to make more processes and threads than its job allows (S4.5) and says what
-//! happened. Its job allows 256 processes (OD247), so the first is made and the rest are made until one is refused (in a session, by the limit
-//! of all the session's programs together, 16 processes, which is reached before the program's own 256 objects); it may run 128 threads in
-//! all (its handle table gives out first: 31 thread handles).
+//! happened. A program has no limit of its own (OD406): the first process is made and the rest are made until one is refused (in a session, by the
+//! limit of all the session's programs together, the profile's `processes`), and so are threads (by the session's kernel bytes, which a thread's stack and
+//! records are charged to). The threads wait, so that a bomb of them costs memory and not time.
 #![no_std]
 #![no_main]
 
@@ -14,9 +14,16 @@ use alloc::format;
 use alloc::vec::Vec;
 use rt::sys;
 
+/// An event nobody signals: what each thread waits on (a thread that cannot make an event of its own, at the quota, still sleeps).
+static NEVER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 extern "C" fn idle(_: usize) -> ! {
     loop {
-        core::hint::spin_loop();
+        sys::object_wait(
+            NEVER.load(core::sync::atomic::Ordering::Relaxed),
+            rt::abi::signals::USER_MASK,
+            u64::MAX,
+        );
     }
 }
 
@@ -55,13 +62,22 @@ pub fn app_main() -> i32 {
     if let Err(c) = p.out(line.as_bytes()) {
         return c;
     }
-    // threads on stacks from the heap, until one is refused
+    let e = sys::event_create();
+    if e.status == 0 {
+        NEVER.store(e.a1 as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+    // threads on stacks from the heap, until one is refused (a quota, whichever the session's comes first: no count of threads limits them)
     let me = sys::process_self().a1 as u64;
     let mut stacks: Vec<Vec<u8>> = Vec::new();
     let mut started = 0;
     let mut last = 0;
-    for _ in 0..200 {
-        let mut stack = alloc::vec![0u8; 8192];
+    for _ in 0..100_000 {
+        let mut stack: Vec<u8> = Vec::new();
+        if stack.try_reserve_exact(8192).is_err() {
+            last = -2;
+            break;
+        }
+        stack.resize(8192, 0);
         let top = (stack.as_mut_ptr() as u64 + 8192) & !15;
         let t = sys::thread_on_stack(me, idle as *const () as usize as u64, top, 0);
         stacks.push(stack);

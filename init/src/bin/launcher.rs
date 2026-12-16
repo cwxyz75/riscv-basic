@@ -21,21 +21,15 @@ use rt::spawn::{self, SpawnError};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 
-/// What a program started by the launcher may use (the job made for it, S4-SPEC section 6): its processes (`launch::MAX_PROCESSES`, 256, unless the
-/// request names fewer: OD247; a program may `fork`, and a fork child is in its parent's job), up to 128 threads (a looper per connection,
-/// SCHED-SMP-SPEC Q5), and its memory (image, stack, heap) is capped.
-const PROGRAM_THREADS: u64 = 128;
-// 136 MiB: the job is what stops a program's heap (it has no ceiling of its own, LLIM1) and so is a failed allocation, not a fault (kernel stacks
-// and page tables are kernel bytes, T254; quota-defaults removes this limit)
-const PROGRAM_PAGES: u64 = 34816;
-/// Kernel objects the program may hold alive (handles are bounded separately), and bytes it may
-/// leave queued in the channels and sockets it creates.
-const PROGRAM_OBJECTS: u64 = 256;
-/// Regions one program's address space may hold (PL8: the quota that replaced the constant).
-const PROGRAM_REGIONS: u64 = 1024;
-/// The highest base priority a program may give its own threads (the normal band's upper part).
+/// What a program started by the launcher may use: whatever its parent's limits and the machine allow (OD406, OD409). The job made for it sets no
+/// limit of its own on threads, pages, objects, IPC bytes, kernel bytes or regions (the kernel's ceiling): the `apps` job above it carries the
+/// session's profile quota, `memd` refuses a commit the machine cannot hold, and a program that starts too much of anything gets the kernel's refusal
+/// (`QUOTA` or `NO_MEMORY`) only when the memory is really gone. What the job does set:
+/// - the processes, only when the request names them (OD247: a profile entry's `processes`, or the asker's own allowance, `launch::allowance`);
+/// - the creation prohibition on jobs (`abi::deny::JOB`): a program makes processes and threads but no jobs of its own (a job is how a supervisor
+///   confines its children; a program has no business making one);
+/// - the priority policy: the highest base priority a program may give its own threads (`PROGRAM_MAX_PRIO`, the normal band's upper part).
 const PROGRAM_MAX_PRIO: u8 = 20;
-const PROGRAM_IPC_BYTES: u64 = 192 * 1024;
 
 /// Request limits (S4-SPEC section 6, LLIM3): handles = image VMO + at most the startup message's (a channel message's 253 in all);
 /// bytes = the 28-byte header plus the inline startup message, one channel message in all. (The startup's strings, when long, are in a VMO the
@@ -274,23 +268,10 @@ fn spawn_job(jobs: u64, msg: &[u8], hs: &[u64], tok: &rt::offload::Token) -> (i3
         sys::handle_close(image_vmo);
         return (st, None);
     }
-    // Every program gets a job of its own under the launcher's (S4.5): it can make no more
-    // processes than its allowance (OD247), only a few threads, and a bounded amount of memory, whatever it does.
-    // (PL8: the regions of its address space are a quota too, no constant: a field of the limits record, AC3)
-    let j = sys::job_create_with(
-        jobs,
-        &sys::JobLimits::new([
-            u64::from(launch::clamp_processes(req.processes)),
-            PROGRAM_THREADS,
-            PROGRAM_PAGES,
-            0,
-            PROGRAM_OBJECTS,
-            PROGRAM_IPC_BYTES,
-            0,
-            u64::MAX,
-        ])
-        .with_regions(PROGRAM_REGIONS),
-    );
+    // Every program gets a job of its own under the launcher's (S4.5): it can make no more processes than its allowance (OD247) and no jobs, and
+    // everything else is bounded by the job above and the machine (OD406: no per-program count or quota of the launcher's own).
+    let (words, deny) = launch::program_limits(req.processes);
+    let j = sys::job_create_with(jobs, &sys::JobLimits::new(words).with_deny(deny));
     if j.status != 0 {
         close_all(&fwd);
         sys::handle_close(image_vmo);

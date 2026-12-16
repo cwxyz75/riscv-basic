@@ -891,12 +891,12 @@ pub fn a_bad_stream_handle_is_refused() -> Outcome {
     Ok(())
 }
 
-/// P7: the budgets. How many sockets a program with the launcher's defaults can hold (objects 256, IPC 192 KiB), and what
+/// P7: the budgets. How many sockets a job with 256 objects and 192 KiB of IPC bytes can hold (a measurement with explicit limits), and what
 /// stalled streams cost against it. Numbers for S9-SPEC 6.4; the system-wide 2 MiB budget is only computed, not exhausted
 /// (the suite's other servers share it).
-pub fn stream_budgets_with_the_launcher_defaults() -> Outcome {
+pub fn stream_budgets_with_256_objects_and_192_kib() -> Outcome {
     let root = root_job()?;
-    // the launcher's defaults: 256 objects, 192 KiB of IPC bytes
+    // explicit limits: 256 objects, 192 KiB of IPC bytes
     let j = Ok::<u64, Detail>(
         ok(
             sys::job_create(root, &[MAX, MAX, MAX, MAX, 256, 192 * KIB, 0, u64::MAX]),

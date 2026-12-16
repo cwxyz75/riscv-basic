@@ -28268,6 +28268,16 @@ fn start_launcher() -> Result<(u64, u64, u64), Detail> {
 
 /// `start_launcher`, and our handle to the job the launcher makes each program's job under.
 fn start_launcher_with_jobs() -> Result<(u64, u64, u64, u64), Detail> {
+    start_launcher_with_jobs_limited(u64::MAX, u64::MAX, u64::MAX)
+}
+
+/// `start_launcher_with_jobs`, the job the programs' jobs are made under having these processes, threads and pages (QDEF1: a program has no limit of its
+/// own, so these are the limits it has).
+fn start_launcher_with_jobs_limited(
+    procs: u64,
+    threads: u64,
+    pages: u64,
+) -> Result<(u64, u64, u64, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/launcher")?;
     let image = rt::spawn::ImageRef {
@@ -28278,7 +28288,7 @@ fn start_launcher_with_jobs() -> Result<(u64, u64, u64, u64), Detail> {
     let (mine, theirs) = channel()?;
     // (T294: the launcher makes every program's job under the one it is given)
     let root = root_job()?;
-    let programs = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let programs = job(root, procs, threads, pages)?;
     sys::handle_close(root);
     let theirs_jobs = ok(
         sys::handle_duplicate(programs, Rights::SAME.0),
@@ -50516,40 +50526,71 @@ fn killing_a_fork_child_leaks_nothing() -> Outcome {
     Ok(())
 }
 
-/// OD247: `ctest fork <case>` as a program the launcher starts (a job of its own made by the launcher, with `processes` as its process count; 0 is the
-/// default). Returns the exit code and what it printed; the job the launcher made it in must be empty afterwards (a child left behind ends with its parent).
+/// OD247: `ctest fork <case>` as a program the launcher starts (a job of its own made by the launcher, with `processes` as its process count; 0 is none of
+/// its own). Returns the exit code and what it printed; the job the launcher made it in must be empty afterwards (a child left behind ends with its parent).
 fn ctest_fork_via_launcher(which: &[u8], processes: u16) -> Result<(i64, Vec<u8>), Detail> {
-    let (_lp, ch, bi, programs) = start_launcher_with_jobs()?;
-    let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let (_fsd, mut fsroot, _bi) = start_memfsd()?;
-    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
-    let dot = fsroot
-        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
-        .map_err(|e| msg_e(e, line!()))?;
+    ctest_fork_via_launcher_in(which, processes, (u64::MAX, u64::MAX, u64::MAX))
+}
+
+/// `ctest_fork_via_launcher` with the launcher's `programs` job limited to (processes, threads, pages): what the program's job inherits (QDEF1).
+fn ctest_fork_via_launcher_in(
+    which: &[u8],
+    processes: u16,
+    (procs, threads, pages): (u64, u64, u64),
+) -> Result<(i64, Vec<u8>), Detail> {
+    via_launcher(
+        b"bin/ctest",
+        vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
+        true,
+        processes,
+        (procs, threads, pages),
+    )
+}
+
+/// A program of the image started by the launcher (a job of its own, under a `programs` job with the limits given), with its standard output and, when
+/// `fs`, a scratch filesystem as `/` and `.`: its exit code and what it printed. The `programs` job must be empty and hold no pages afterwards.
+fn via_launcher(
+    image: &[u8],
+    args: Vec<Vec<u8>>,
+    fs: bool,
+    processes: u16,
+    (procs, threads, pages): (u64, u64, u64),
+) -> Result<(i64, Vec<u8>), Detail> {
+    let (_lp, ch, bi, programs) = start_launcher_with_jobs_limited(procs, threads, pages)?;
+    let (off, len) = image_entry(bi, image)?;
     let (out_mine, out_theirs) = socket()?;
     let out_child = weaker(
         out_theirs,
         Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
     )?;
     sys::handle_close(out_theirs);
+    let mut forward = vec![out_child];
+    let mut namespace = Vec::new();
+    // (the scratch filesystem's server and its root stay up for the program's run)
+    let _fs_server;
+    if fs {
+        let (fsd, mut fsroot, _bi) = start_memfsd()?;
+        _fs_server = (
+            fsd,
+            fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?,
+        );
+        let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let dot = fsroot
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        namespace = vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)];
+        forward.push(slash.ch);
+        forward.push(dot.ch);
+    }
     let s = Startup {
-        args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
-        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
+        args,
+        namespace,
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let (status, proc) = ask_launcher_for(
-        ch,
-        bi,
-        1,
-        off,
-        len,
-        &bytes,
-        &[out_child, slash.ch, dot.ch],
-        processes,
-    )?;
-    ensure_eq!(status, 0, "the launcher started ctest");
+    let (status, proc) = ask_launcher_for(ch, bi, 1, off, len, &bytes, &forward, processes)?;
+    ensure_eq!(status, 0, "the launcher started the program");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
     let got = read_to_end(out_mine)?;
     wait_ended(proc, 60_000)?;
@@ -50580,8 +50621,8 @@ fn bomb_line(out: &[u8]) -> Result<(u64, u64), Detail> {
     Ok((n, e))
 }
 
-/// OD247: a program the launcher starts has 256 processes by default, so it can `fork`, and what it forked ends with it (the job the launcher made
-/// for it is empty, with every page back).
+/// OD247, OD406: a program the launcher starts has no process limit of its own, so it can `fork`, and what it forked ends with it (the job the launcher
+/// made for it is empty, with every page back).
 fn a_launcher_started_program_may_fork_and_its_children_end_with_it() -> Outcome {
     let (code, _) = ctest_fork_via_launcher(b"killed", 0)?;
     ensure_eq!(code, 0, "ctest fork killed exits 0 as a launcher program");
@@ -50601,32 +50642,63 @@ fn a_program_lowered_to_one_process_gets_eagain_from_fork() -> Outcome {
     Ok(())
 }
 
-/// OD247: a fork bomb stops at the allowance the request names (three processes: the program and two children, then `EAGAIN`); a request above the
-/// ceiling is clamped to the default; and at the default the bomb stops at whichever limit of the job comes first: the job's 256 objects (each fork
-/// child costs the parent's job several, with its process, thread and the snapshots), which is reached before 256 processes (T328 revisits the numbers).
+/// OD247, OD406, QDEF1: a fork bomb stops at the allowance the request names (three processes: the program and two children, then `EAGAIN`) and never
+/// above the job the launcher makes the program's under: with that job at 64 processes, a request for 40 gives 39 children, one for none of its own the
+/// parent's 63, and one above the parent's (the wire's 65535) the parent's too. The program's job has no limit of its own (no 256, no objects).
 fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
-    let (code, out) = ctest_fork_via_launcher(b"bomb", 3)?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 3");
-    ensure_eq!(bomb_line(&out)?, (2, 11), "two children, then EAGAIN");
-    let (code, out) = ctest_fork_via_launcher(b"bomb", 40)?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 40");
+    let under_64 = (64, u64::MAX, u64::MAX);
+    for (request, want) in [(3, 2), (40, 39), (0, 63), (u16::MAX, 63)] {
+        let (code, out) = ctest_fork_via_launcher_in(b"bomb", request, under_64)?;
+        ensure_eq!(
+            code,
+            0,
+            "ctest fork bomb exits 0 with a request of {request}"
+        );
+        ensure_eq!(
+            bomb_line(&out)?,
+            (want, 11),
+            "forks, then EAGAIN, for a request of {request} under 64 processes"
+        );
+    }
+    Ok(())
+}
+
+/// QDEF1: a program the launcher starts has the limits of the job above it and none of its own: under 64 processes a fork bomb makes 63 children, under 300
+/// threads a thread bomb makes 299 beside its main thread (and the 300th is `EAGAIN`), and under 40960 pages (160 MiB) a memory hog is refused above the
+/// 136 MiB that the launcher's job used to allow (and `rt`'s heap cap of 128 MiB before that).
+fn a_launched_program_inherits_its_parents_limits() -> Outcome {
+    let (code, out) = ctest_fork_via_launcher_in(b"bomb", 0, (64, u64::MAX, u64::MAX))?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 under 64 processes");
+    ensure_eq!(bomb_line(&out)?, (63, 11), "the parent's 64, inherited");
+    let (code, out) = ctest_fork_via_launcher_in(b"threads", 0, (u64::MAX, 300, u64::MAX))?;
+    ensure_eq!(code, 0, "ctest fork threads exits 0 under 300 threads");
+    let text = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
     ensure_eq!(
-        bomb_line(&out)?,
-        (39, 11),
-        "the request's count, not a constant"
+        text.trim(),
+        "threads 299 errno 11",
+        "299 threads beside the main one, then EAGAIN"
     );
-    let (code, out) = ctest_fork_via_launcher(b"bomb", 0)?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 at the default");
-    let (n, e) = bomb_line(&out)?;
-    ensure!(e == 11 || e == 12, "refused with EAGAIN or ENOMEM, not {e}");
-    ensure!((16..255).contains(&n), "the bomb stopped after {n} forks: more than a few, and by the object quota before 256 processes");
-    let (code, out) = ctest_fork_via_launcher(b"bomb", u16::MAX)?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 above the ceiling");
-    // (where the object quota stops it varies by a few forks with when each child's objects are given back)
-    let (n2, e2) = bomb_line(&out)?;
+    let (code, out) = via_launcher(
+        b"bin/hog",
+        vec![b"hog".to_vec()],
+        false,
+        0,
+        (u64::MAX, u64::MAX, 40960),
+    )?;
+    ensure_eq!(code, 7, "hog ends refused (7)");
+    let text = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
+    let at: u64 = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("hog: refused at ")?
+                .strip_suffix(" MiB")?
+                .parse()
+                .ok()
+        })
+        .ok_or_else(|| msg_at(line!()))?;
     ensure!(
-        e2 == e && (16..255).contains(&n2),
-        "a count above 256 is the default: {n2} forks and errno {e2}, as {n} and {e}"
+        (137..=160).contains(&at),
+        "the hog was refused at {at} MiB: above the old 136 MiB, within the 160 MiB of the parent"
     );
     Ok(())
 }
@@ -57447,6 +57519,10 @@ pub fn app_main() -> i32 {
             a_fork_bomb_stops_at_the_allowance,
         ),
         (
+            "a_launched_program_inherits_its_parents_limits",
+            a_launched_program_inherits_its_parents_limits,
+        ),
+        (
             "job_limits_stop_a_process_bomb_and_usage_comes_back",
             job_limits_stop_a_process_bomb_and_usage_comes_back,
         ),
@@ -58160,8 +58236,8 @@ pub fn app_main() -> i32 {
             stream_proto::a_bad_stream_handle_is_refused,
         ),
         (
-            "stream_budgets_with_the_launcher_defaults",
-            stream_proto::stream_budgets_with_the_launcher_defaults,
+            "stream_budgets_with_256_objects_and_192_kib",
+            stream_proto::stream_budgets_with_256_objects_and_192_kib,
         ),
         (
             "random_service_gives_seeded_distinct_bytes",
