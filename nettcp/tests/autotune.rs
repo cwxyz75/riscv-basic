@@ -270,7 +270,8 @@ fn grow_applies_a_grant_and_never_shrinks() {
     use nettcp::footprint::heap_footprint as fp;
     let before = a.charged_bytes();
     let cost = a.grow_cost(64 * 1024, 256 * 1024);
-    let added = a.grow(64 * 1024, 256 * 1024);
+    let (added, refused) = a.grow(64 * 1024, 256 * 1024);
+    assert!(!refused);
     assert_eq!(added, cost, "the grant added what it was said to cost");
     assert_eq!(a.charged_bytes(), before + cost);
     assert_eq!(

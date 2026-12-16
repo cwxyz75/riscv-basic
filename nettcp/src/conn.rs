@@ -826,12 +826,12 @@ impl Conn {
 
     /// Apply a grant: the buffers become `snd` and `rcv` bytes, never smaller than they are and never above their maxima. Each ring is
     /// grown alone and all or nothing, so a heap with no room for one leaves it as it was and the other may still grow; returns what
-    /// [`Conn::charged_bytes`] gained (at most the cost the owner charged).
-    pub fn grow(&mut self, snd: usize, rcv: usize) -> usize {
+    /// [`Conn::charged_bytes`] gained (at most the cost the owner charged) and whether the heap refused a ring.
+    pub fn grow(&mut self, snd: usize, rcv: usize) -> (usize, bool) {
         let before = self.charged_bytes();
-        self.sbuf.grow(snd.min(self.cfg.snd_max()));
-        self.rbuf.grow(rcv.min(self.cfg.rcv_max()));
-        self.charged_bytes().saturating_sub(before)
+        let s = self.sbuf.grow(snd.min(self.cfg.snd_max()));
+        let r = self.rbuf.grow(rcv.min(self.cfg.rcv_max()));
+        (self.charged_bytes().saturating_sub(before), !(s && r))
     }
 
     // ---------------------------------------------------------------- segments arriving

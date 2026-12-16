@@ -567,9 +567,14 @@ fn the_footprint_is_what_the_heap_commits() {
         "a page and its share of the chunk's page 0"
     );
     assert!(fp(4096) < 4200);
-    // a 128 KiB ring takes a chunk of its own (63 usable pages hold one run of 32), and one a byte bigger is its own mapping
+    // a 128 KiB ring takes a chunk of its own (63 usable pages hold one run of 32), and one a byte bigger is its own mapping, charged no less
     assert_eq!(fp(128 * 1024), 64 * 4096);
-    assert_eq!(fp(128 * 1024 + 1), 33 * 4096);
+    assert_eq!(
+        fp(128 * 1024 + 1),
+        64 * 4096,
+        "the charge does not fall past the edge"
+    );
+    assert_eq!(fp(65 * 4096), 65 * 4096);
     // never less than the bytes asked for
     for n in (1..300_000).step_by(997) {
         assert!(fp(n) >= n, "{n}");
@@ -598,4 +603,15 @@ fn what_a_conn_will_charge_is_known_before_it_is_built_and_is_what_it_charges() 
         0,
     );
     assert_eq!(a.charged_bytes(), Conn::charge_bound(&cfg));
+}
+
+#[test]
+fn the_footprint_never_falls_as_a_ring_grows() {
+    use nettcp::footprint::heap_footprint as fp;
+    let mut last = 0;
+    for n in 1..=(2 << 20) {
+        let f = fp(n);
+        assert!(f >= last, "{n}: {f} after {last}");
+        last = f;
+    }
 }

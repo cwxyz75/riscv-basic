@@ -958,9 +958,6 @@ fn spawn_netd(
     registry: u64,
     sup_end: u64,
 ) -> Result<u64, i32> {
-    let Some(mut hs) = stack_handles(h, ctl_end) else {
-        return Err(24);
-    };
     // a job of its own for each start (the first was made with the supervisor; a restart replaces the dead stack's)
     if h.netd_job.get() != 0 && h.restarts_of_netd.get() {
         let j = sys::job_create(h.parent_job, &h.netd_limits);
@@ -970,6 +967,9 @@ fn spawn_netd(
         sys::handle_close(h.netd_job.replace(j.a1 as u64));
     }
     h.restarts_of_netd.set(true);
+    let Some(mut hs) = stack_handles(h, ctl_end) else {
+        return Err(24);
+    };
     // a connection of its own to the registry (a duplicate of the handle would share one channel with us)
     let Ok(reg) = rt::fs::Fs::new(registry).clone_conn(proto::file::rights::ALL) else {
         return Err(25);

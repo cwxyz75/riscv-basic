@@ -570,8 +570,8 @@ impl Core {
 
     /// Apply a grant: the connection's buffers become `snd` and `rcv` bytes (never smaller, never above the connection's own
     /// maxima). The receive window may open at once.
-    pub fn tcp_grow(&mut self, id: ConnId, snd: usize, rcv: usize) -> usize {
-        let mut added = 0;
+    pub fn tcp_grow(&mut self, id: ConnId, snd: usize, rcv: usize) -> (usize, bool) {
+        let mut added = (0, false);
         if let Some(e) = self.tcp.conns.get_mut(&id) {
             let (s0, r0) = (e.conn.snd_buf_size(), e.conn.rcv_buf_size());
             added = e.conn.grow(snd, rcv);

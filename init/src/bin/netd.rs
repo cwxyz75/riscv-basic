@@ -57,10 +57,9 @@ const M_TX: usize = 32;
 
 /// The exit code of a stack that cannot watch something only an event would tell it of.
 const NO_WAKE: i32 = 7;
-/// The exit code of a stack that cannot read the machine or its job's room, so cannot work out its memory budget (no stand-in figure).
 /// The most parked wants one pass grants (each is a copy of a ring).
 const GRANTS_PER_PASS: usize = 16;
-
+/// The exit code of a stack that cannot read the machine or its job's room, so cannot work out its memory budget (no stand-in figure).
 const EXIT_NO_BUDGET: i32 = 9;
 
 /// Keys of events that are not connections (top bit set, so they never collide with a connection's).
@@ -251,7 +250,7 @@ struct Netd {
     /// The memory the stack's streams may use (read once at start), and whether the pool is under pressure.
     budget: Budget,
     pressure: Pressure,
-    /// Connections whose want of more buffer was not granted (pressure, or no room), oldest id first: asked again when the pool has room.
+    /// Connections whose want of more buffer was not granted (pressure, or no room), cheapest first (a big want can wait while cheaper ones keep coming, never the other way round): asked again when the pool has room.
     parked: pn::Parked,
     /// The heap refused a ring since a connection last went: wants wait for memory to come back.
     heap_refused: bool,
@@ -1507,34 +1506,42 @@ impl Netd {
             self.unpark(id);
             return true;
         };
-        let cost = self.net.tcp_grow_cost(id, snd, rcv) as u64;
-        if cost == 0 {
+        if self.net.tcp_buffer_want(id).is_none() {
+            // (it wants no more than it has, or its want is above its maxima)
             self.unpark(id);
             return true;
         }
-        if self.pressure.is_on() || self.charge(account, cost).is_err() {
+        let cost = self.net.tcp_grow_cost(id, snd, rcv) as u64;
+        if self.pressure.is_on() || (cost > 0 && self.charge(account, cost).is_err()) {
             if fresh {
                 self.net.tcp_note_grow_refused();
             }
-            self.park(id, cost);
+            // (a charge refused with room in the pool is the account's own limit: nothing a release elsewhere changes, so the wants wait
+            // for one that does)
+            if !self.pressure.is_on() && cost <= self.core.accounts().stream_left(svc::ROOT) {
+                self.heap_refused = true;
+            }
+            self.park(id, cost.max(1));
             return false;
         }
         // the heap may have no room for a ring (the job's page limit, the machine's commit): the core grows each ring alone, all or
-        // nothing, and says what it added; the rest of the charge goes back and the want waits
-        let added = self.net.tcp_grow(id, snd, rcv) as u64;
+        // nothing, and says what it added and whether it was refused; the rest of the charge goes back and the want waits
+        let (added, refused) = self.net.tcp_grow(id, snd, rcv);
+        let added = added as u64;
         if added < cost {
-            // (the heap refused a ring: no want is tried again until a connection has gone and given memory back)
-            self.heap_refused = true;
             self.refund(account, cost - added);
         }
         if let Some(c) = self.charged.get_mut(&id) {
             c.buffers += added;
         }
         self.note_rcv_buf(id);
-        if self.net.tcp_buffer_want(id).is_some() && added < cost {
-            self.park(id, cost - added);
+        if refused {
+            // (no want is tried again until memory has come back: a connection gone, or a grow that the heap took in full)
+            self.heap_refused = true;
+            self.park(id, cost.max(1));
             return false;
         }
+        self.heap_refused = false;
         self.unpark(id);
         true
     }
@@ -1558,7 +1565,7 @@ impl Netd {
     }
 
     /// In each pass, after the core's calls and before `egress`: the wants the core has reported since the last pass, each granted or
-    /// parked; and the parked ones, oldest first, while the pool has room for the first of them. A pass with nothing parked and no want
+    /// parked; and the parked ones, cheapest first, while the pool has room for the first of them. A pass with nothing parked and no want
     /// costs two comparisons.
     fn grant_growth(&mut self) {
         if self.net.tcp_has_wants() {
