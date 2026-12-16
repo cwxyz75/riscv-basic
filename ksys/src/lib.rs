@@ -75,7 +75,7 @@ pub use proc::{
     Machine, MapInfoCall, NoMap, PCtx, ProcGuard, ProcInner, ProcParts, ProcRec, ProcRoom,
     ProcShared, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall, RemovedProc,
     ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES,
-    PROC_SHARDS_PER_HART, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
+    PROC_SHARDS_PER_HART, REPLACE_RESTARTS, TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
 };
 pub use state::{
     hart, host_cells, host_kobjs, AsProcCx, Left, ProcCx, Shared, ThreadStart, Unit, UserState,
@@ -87,10 +87,11 @@ pub use thread::{
     charge_thread, clamp_prio, credit_thread, initial_general, part_resume, part_suspend,
     process_start, process_start_abandoned, process_start_commit, process_start_record,
     process_start_reserve, process_start_room_fit, process_start_room_off, process_start_unmap,
-    thread_blocks, thread_is_suspended, thread_registered_by_spawner, thread_registered_locked,
-    thread_resume, thread_spawn, thread_spawn_locked, thread_spawn_record, thread_spawn_sections,
-    thread_state_target, thread_stop_pending, thread_suspend, thread_suspend_forget,
-    thread_unparked, total_threads, Spawn, SpawnRecord, StartRecord, KSTACK_PAGES,
+    spawn_pre, thread_blocks, thread_is_suspended, thread_registered_by_spawner,
+    thread_registered_locked, thread_resume, thread_spawn, thread_spawn_locked, thread_spawn_plan,
+    thread_spawn_record, thread_spawn_sections, thread_state_target, thread_stop_pending,
+    thread_suspend, thread_suspend_forget, thread_unparked, total_threads, Spawn, SpawnRecord,
+    StartRecord, KSTACK_PAGES,
 };
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_hot_args,

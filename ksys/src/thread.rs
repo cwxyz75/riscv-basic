@@ -229,7 +229,7 @@ pub fn thread_spawn<M: PhysMem>(
         (Some(t), Some(g)) => Some((t, g)),
         _ => None,
     };
-    thread_spawn_locked(us, spaces, mem, (me, creator_prio), &a, rec, target)
+    thread_spawn_locked(us, spaces, mem, (me, creator_prio), (&a, 0), rec, target)
 }
 
 /// [`thread_spawn`] under the target's `PROC` lock, which the caller holds over this and over the spawn and the registration that follow (OLF1: the state
@@ -241,8 +241,23 @@ pub fn thread_spawn_locked<M: PhysMem>(
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     (me, creator_prio): (u64, u8),
-    a: &[u64; 6],
+    (a, pre): (&[u64; 6], u64),
     rec: &SpawnRecord,
+    target: Option<(&Process, &mut ProcInner)>,
+) -> Result<Spawn, Status> {
+    // (the unit of the thread backstop `spawn_args` took goes back with any later refusal)
+    spawn_checked(us, spaces, mem, (me, creator_prio, pre), (a, rec), target)
+        .inspect_err(|_| us.release_thread_slot())
+}
+
+/// `thread_spawn_locked`'s checks, then the rest of the call. A frame of its own (KT13).
+#[inline(never)]
+fn spawn_checked<M: PhysMem>(
+    us: &mut ProcCx<'_>,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (me, creator_prio, pre): (u64, u8, u64),
+    (a, rec): (&[u64; 6], &SpawnRecord),
     mut target: Option<(&Process, &mut ProcInner)>,
 ) -> Result<Spawn, Status> {
     let args = spawn_args(
@@ -256,8 +271,7 @@ pub fn thread_spawn_locked<M: PhysMem>(
     let Some(target) = target else {
         return Err(Status::BadState);
     };
-    // (the unit of the thread backstop `spawn_args` took goes back with any later refusal)
-    spawn_rest(us, spaces, mem, me, &args, target).inspect_err(|_| us.release_thread_slot())
+    spawn_rest(us, spaces, mem, (me, pre), &args, target)
 }
 
 /// `thread_spawn` after its checks. A frame of its own (KT13).
@@ -266,7 +280,7 @@ fn spawn_rest<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
+    (me, pre): (u64, u64),
     args: &SpawnArgs,
     (target, inner): (&Process, &mut ProcInner),
 ) -> Result<Spawn, Status> {
@@ -274,7 +288,15 @@ fn spawn_rest<M: PhysMem>(
     mem.end();
     spaces.release();
     let (image, made) = spawn_prepare(us, mem, me, args, inner)?;
-    spawn_tail(us, spaces, mem, (me, args), made, image, (target, inner))
+    spawn_tail(
+        us,
+        spaces,
+        mem,
+        (me, args, pre),
+        made,
+        image,
+        (target, inner),
+    )
 }
 
 /// `spawn_rest`'s admission, room, charge and object. A frame of its own (KT13).
@@ -310,12 +332,13 @@ fn spawn_tail<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    (me, args): (u64, &SpawnArgs),
+    (me, args, pre): (u64, &SpawnArgs, u64),
     made: Option<(Handle, ObjId)>,
     image: NewImage,
     (target, inner): (&Process, &mut ProcInner),
 ) -> Result<Spawn, Status> {
-    let (stack, room) = spawn_stack_or_back(us, spaces, mem, (me, args), made, (target, inner))?;
+    let (stack, room) =
+        spawn_stack_or_back(us, spaces, mem, (me, args, pre), made, (target, inner))?;
     // (the stack's section and the target's space end before the registration takes the thread's object: OBJ comes first)
     mem.end();
     spaces.release();
@@ -330,7 +353,7 @@ fn spawn_stack_or_back<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    (me, args): (u64, &SpawnArgs),
+    (me, args, pre): (u64, &SpawnArgs, u64),
     made: Option<(Handle, ObjId)>,
     target: (&Process, &mut ProcInner),
 ) -> Result<
@@ -344,7 +367,7 @@ fn spawn_stack_or_back<M: PhysMem>(
     let Some(region) = args.place else {
         return Ok((None, room));
     };
-    match spawn_stack(us, spaces, mem, (me, args), region, made, target) {
+    match spawn_stack(us, spaces, mem, (me, args, pre), region, made, target) {
         Ok(st) => Ok((Some(st), room)),
         Err(e) => {
             room_back(us, mem.ledger(), room);
@@ -542,6 +565,45 @@ fn spawn_record<M: PhysMem>(
         *x = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     }
     Ok(())
+}
+
+/// What the section that maps a stack compares to know that the tables built for it are the ones it needs: the place of the stack in the arena (in pages, plus
+/// one, so that no place is 0) above the `prune_gen` of the space the tables were last known whole at; 0 means no tables were built before the section.
+/// One word: the call's frames are close to their limit (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a stack lies in the arena (`stack_place`), so the place is below 2^23 pages
+pub fn spawn_pre(start: u64, gen: u32) -> u64 {
+    (((start.wrapping_sub(abi::user::STACK_ARENA_BASE)) / 4096 + 1) << 32) | u64::from(gen)
+}
+
+/// The plan for building the page tables of a new thread's stack before the call's own sections (KLIM4 follow-up): `Some` when the stack the record asks for
+/// has more than `TABLE_CHUNK_PAGES` pages, so that its tables are built a slice at a time with the locks let go between slices (`tables_step`) and the
+/// call's section finds them there (`SpawnArgs::pre`). The call's own checks run (`spawn_args`) and nothing changes: an error, or a stack that is small, or
+/// one the caller brings, is `None`, and the call itself says which. **The total work per call is the stack's own size**: `pages / TABLE_CHUNK_PAGES`
+/// slices of at most 64 tables each, at most 256 for the arena's 32 GiB, and every table built is charged, so a job's limit ends it sooner.
+#[inline(never)]
+pub fn thread_spawn_plan<M: PhysMem>(
+    us: &mut ProcCx<'_>,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (me, creator_prio): (u64, u8),
+    (a, rec): (&[u64; 6], &SpawnRecord),
+    target: Option<(&Process, &mut ProcInner)>,
+) -> Option<crate::TablePlan> {
+    let args = spawn_args(us.shared, spaces, mem, (me, creator_prio), (a, rec), target).ok()?;
+    // (what `spawn_args` took for the thread goes back: the call that follows takes it again)
+    us.release_thread_slot();
+    let start = args.place?;
+    let pages = args.stack_len / 4096;
+    (pages > crate::TABLE_CHUNK_PAGES).then_some(crate::TablePlan {
+        tpid: args.tpid,
+        job: args.tjob,
+        start,
+        pages,
+        done: 0,
+        placed: None,
+        gen: 0,
+        geo: None,
+    })
 }
 
 /// `thread_spawn`'s checks: the record first (a bad pointer is the first error), then the handle, the priority, the target's state, the entry,
@@ -790,7 +852,7 @@ fn spawn_stack<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    (me, args): (u64, &SpawnArgs),
+    (me, args, pre): (u64, &SpawnArgs, u64),
     region: u64,
     made: Option<(Handle, ObjId)>,
     (target, inner): (&Process, &mut ProcInner),
@@ -801,7 +863,7 @@ fn spawn_stack<M: PhysMem>(
     match stack_map(
         ((target.job, inner), spaces.get_mut(tpid)),
         mem,
-        (region, stack_len),
+        (region, stack_len, pre),
     ) {
         Ok(vmo) => Ok(crate::SpawnStack {
             region,
@@ -843,7 +905,7 @@ fn undo_spawn(
 fn stack_map<M: PhysMem>(
     t: ((JobId, &mut ProcInner), &mut kcore::aspace::AddressSpace),
     mem: &mut dyn MemAccess<M>,
-    (region, stack_len): (u64, u64),
+    (region, stack_len, pre): (u64, u64, u64),
 ) -> Result<u64, Status> {
     // (a VMO of its own, so a family of its own, T305 B)
     let f = mem.fresh()?;
@@ -856,7 +918,7 @@ fn stack_map<M: PhysMem>(
             kcore::aspace::VmoError::Quota => Status::Quota,
             _ => Status::NoMemory,
         })?;
-    stack_map_made(t, f, vmo, (region, stack_len))
+    stack_map_made(t, f, vmo, (region, stack_len, pre))
 }
 
 /// `stack_map`'s VMO `vmo`, made, mapped at `region` with its region record and page tables charged; on `Err` the VMO goes again. A frame of its
@@ -867,7 +929,7 @@ fn stack_map_made<M: PhysMem>(
     ((job, t), space): ((JobId, &mut ProcInner), &mut kcore::aspace::AddressSpace),
     f: kcore::vmofam::Sec<'_, M>,
     vmo: u64,
-    (region, stack_len): (u64, u64),
+    (region, stack_len, pre): (u64, u64, u64),
 ) -> Result<u64, Status> {
     let perms = Perms {
         read: true,
@@ -879,11 +941,26 @@ fn stack_map_made<M: PhysMem>(
     // (the stack's region record is charged, the region made, and only then its page tables built and charged, exactly: T297; nothing can fail after
     // a table is built, so none that was reachable is freed again and no hart has cached a walk through one, TLB2)
     let pages = stack_len / 4096;
+    // (KLIM4 follow-up: a stack of more than `TABLE_CHUNK_PAGES` pages has its tables built before this section, a slice at a time, by the caller
+    // (`thread_spawn_plan`); they are the ones this section needs only if they are whole (no table freed since) and the stack goes where they were built.
+    // Otherwise nothing is made here and the caller builds them again: RETRY, which this section gives for no other reason)
+    let stale = if pre != 0 {
+        pre != spawn_pre(region, space.prune_gen())
+    } else {
+        pages > crate::TABLE_CHUNK_PAGES
+    };
+    if stale {
+        let _ = f.vmos.release(f.mm, f.jobs, vmo);
+        return Err(Status::Retry);
+    }
     let made = space.reserve_regions(f.jobs, 1).and_then(|()| {
         space
             .map_region(f.vmos, region, pages, vmo, 0, perms)
             .inspect_err(|_| space.settle_regions(f.jobs))
             .and_then(|()| {
+                if pre != 0 {
+                    return Ok(());
+                }
                 space
                     .reserve_tables(f.mm, f.jobs, job, region, pages)
                     .inspect_err(|_| {

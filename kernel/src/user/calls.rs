@@ -1167,7 +1167,10 @@ fn map_planned(
 
 /// Every slice of `plan`'s tables, each a section of its own (the target's space alone) with the switch point between. A frame of its own (KT13).
 #[inline(never)]
-fn map_build(cx: &mut super::call::CallCx, plan: &mut ksys::TablePlan) -> Result<(), Status> {
+pub(super) fn map_build(
+    cx: &mut super::call::CallCx,
+    plan: &mut ksys::TablePlan,
+) -> Result<(), Status> {
     loop {
         let tpid = plan.tpid;
         if call_section(cx, (false, Sp::One(tpid)), |c| ksys::tables_step(c, plan))? {
@@ -1224,7 +1227,7 @@ fn map_plan(
 
 /// Give back every slice of `plan` (each a section of its own, the target's space alone, with the switch point between).
 #[inline(never)]
-fn map_undo(cx: &mut super::call::CallCx, plan: &mut ksys::TablePlan) {
+pub(super) fn map_undo(cx: &mut super::call::CallCx, plan: &mut ksys::TablePlan) {
     loop {
         let tpid = plan.tpid;
         if call_section(cx, (false, Sp::One(tpid)), |c| {
