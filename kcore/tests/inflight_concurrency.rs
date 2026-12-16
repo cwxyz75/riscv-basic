@@ -86,7 +86,10 @@ fn model() {
     let e = setup.remove_for_transfer(&mut reg, qb).unwrap();
     let qb = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
     let mut wtable = HandleTable::new(16);
-    let (wa, _wb) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
+    let (wa, wb) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
+    // (the hot write below is not the first message of its end: that is the full path's, which makes the floor of the maps, KLIM15)
+    kcore::ipc::channel_write(&mut reg.cx(), &mut wtable, wa, b"", &[]).unwrap();
+    kcore::ipc::channel_read(&mut reg.cx(), &mut wtable, wb, 8, 0).unwrap();
     let ev = event_create(&mut reg.cx(), &mut wtable).unwrap();
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));

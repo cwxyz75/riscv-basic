@@ -1768,8 +1768,8 @@ any user memory is read); INVALID_ARGS (`bytes` or the handle list is not readab
 memory); BAD_HANDLE (each listed handle); WRONG_TYPE (not a channel); ACCESS_DENIED (no WRITE on the channel, then
 a listed handle without TRANSFER); INVALID_ARGS (a handle listed twice); NOT_SUPPORTED
 (either endpoint *of this channel*, by object identity, is in the list: that would put
-an endpoint in its own queue); PEER_CLOSED; SHOULD_WAIT (the peer's queue does not have room for this message's cost beside what it holds: the rule of the channel's WRITABLE, below); QUOTA (the peer's job is at its queued-data limit); NO_MEMORY (the system-wide queued-data budget is spent, or the kernel cannot
-allocate the message; nothing changed). On any error the caller's table is unchanged.
+an endpoint in its own queue); PEER_CLOSED; SHOULD_WAIT (the peer's queue does not have room for this message's cost beside what it holds: the rule of the channel's WRITABLE, below); QUOTA (the peer's job is at its queued-data limit, or, for the first message the peer end ever receives, at its kernel-byte limit: KLIM15, the end's two maps hold no block until then and the first message makes their floor, `CHANNEL_FLOOR_BYTES`, charged to the end's job and kept until the end is destroyed); NO_MEMORY (the system-wide queued-data budget is spent, or the kernel cannot
+allocate the message or, for the first message, the floor; nothing changed). On any error the caller's table is unchanged.
 **The transfer is exclusive** (OSP4): once the checks have passed, the listed handles leave the caller's table before the message is queued, so
 from that point no other thread of the caller can use them (a lookup through one is BAD_HANDLE) and the reader of the message never shares one with
 the sender. A write refused after that point (SHOULD_WAIT, QUOTA, NO_MEMORY, PEER_CLOSED from the queue) puts every handle back at the same value
