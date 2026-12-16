@@ -1583,8 +1583,13 @@ pub mod user {
     pub const MAX_DEBUG_WRITE: usize = 4096;
     /// The stack arena: where `thread_spawn` maps the stacks it provisions and the loader a static-PIE's main stack (32 GiB nothing else is given).
     pub const STACK_ARENA_BASE: u64 = crate::arch::USER_STACK_ARENA_BASE;
-    /// Where the arena that ANYWHERE mappings are placed in starts: above the runtime heap's range (`rt::heap`: 128 MiB from 0x8_0000_0000),
-    /// which grows at fixed addresses and reserves nothing.
+    /// The start of the window the runtime heap's chunk range lies in (LLIM1, OD408): 4 GiB up to [`MAP_ARENA_BASE`] (32 GiB), which nothing the kernel
+    /// places can reach (an ANYWHERE mapping is above it, the image of a fixed-address program below it, a stack in the stack arena). `rt::heap` draws the
+    /// base of its range (half the window, 16 GiB) at random inside it, or takes this address when the program's own place is fixed. The range grows at
+    /// fixed addresses and reserves nothing; a program that maps a fixed address inside the window may, and the heap steps over the chunk it meets.
+    pub const HEAP_WINDOW_BASE: u64 = 0x1_0000_0000;
+    /// Where the arena that ANYWHERE mappings are placed in starts: above the runtime heap's window (`HEAP_WINDOW_BASE` to here, 32 GiB), which grows at
+    /// fixed addresses and reserves nothing. Blocks of the heap over 128 KiB are mappings of their own in this arena, bounded by memory alone.
     pub const MAP_ARENA_BASE: u64 = 0x9_0000_0000;
     /// The pages an ANYWHERE mapping keeps from the main stack on both sides (T208, OD266 D2; Linux's `stack_guard_gap` is 1 MiB, 256 pages): from the stack
     /// below `STACK_TOP` (`STACK_RESERVE_PAGES` pages, where the loader and `rt::spawn` put a fixed-address program's), from the base of the stack arena, and from the

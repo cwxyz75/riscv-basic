@@ -1,6 +1,7 @@
 //! `hog`: takes memory until the job it runs in says no (S4.5). It prints how many MiB it holds
-//! after each MiB, so the shell shows how far it got. When the job refuses more memory the heap
-//! cannot grow, the allocation fails, and `hog` says so and exits 7 (`[exit 7]`).
+//! after each MiB, so the shell shows how far it got. The heap has no ceiling of its own (LLIM1): when the job
+//! refuses more memory the heap cannot grow, the allocation fails (a null return, never a fault), and `hog` says
+//! so and exits 7 (`[exit 7]`).
 #![no_std]
 #![no_main]
 

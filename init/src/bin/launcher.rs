@@ -22,8 +22,8 @@ use rt::sys;
 /// request names fewer: OD247; a program may `fork`, and a fork child is in its parent's job), up to 128 threads (a looper per connection,
 /// SCHED-SMP-SPEC Q5), and its memory (image, stack, heap) is capped.
 const PROGRAM_THREADS: u64 = 128;
-// 136 MiB: the runtime heap cap (128 MiB) plus the image and user stacks (kernel stacks and page tables are kernel bytes, T254), so the heap
-// refuses first and exhaustion is a failed allocation, not a fault
+// 136 MiB: the job is what stops a program's heap (it has no ceiling of its own, LLIM1) and so is a failed allocation, not a fault (kernel stacks
+// and page tables are kernel bytes, T254; quota-defaults removes this limit)
 const PROGRAM_PAGES: u64 = 34816;
 /// Kernel objects the program may hold alive (handles are bounded separately), and bytes it may
 /// leave queued in the channels and sockets it creates.

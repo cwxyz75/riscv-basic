@@ -100,7 +100,7 @@ pub fn app_main() -> i32 {
                 }
             }
         }
-        // allocate 1 MiB blocks until the heap says no: it must fail gracefully at its cap (or its job's limit)
+        // allocate 1 MiB blocks until the heap says no: it must fail gracefully at its job's limit (the heap has no ceiling of its own, LLIM1)
         let touch = env.startup.args.get(2).map(|a| a.as_slice()) == Some(b"touch");
         let mut blocks: Vec<Vec<u8>> = Vec::new();
         loop {
