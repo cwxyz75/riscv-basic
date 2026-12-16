@@ -81,9 +81,6 @@ impl Listed {
     }
 }
 
-/// The slots one word of the summary covers: 64 chunks.
-const SLOTS_PER_WORD: u32 = crate::job::JOB_CHUNK * 64;
-
 impl JobHead {
     pub(crate) fn new() -> JobHead {
         JobHead {
@@ -122,12 +119,15 @@ pub struct JobHeads {
     installing: AtomicUsize,
     /// OLF1: how many `job_kill`s there have been.
     kills: AtomicU64,
-    /// KLIM11: the summary over the `listed` bytes, per kind of list: a bit for each chunk of [`crate::job::JOB_CHUNK`] slots that may have a job with a
-    /// list not empty, 64 chunks to a word, `summary_words` words a kind (the pressure objects' first, then the pagers'). A bit set over a chunk with no
-    /// listed job is stale and costs a look; a clear bit over a chunk with a listed job is never left (see [`JobHeads::seek_listed`]). Sized for the
-    /// directory's capacity when the heads are made, so a job costs nothing of its own.
-    summary: alloc::boxed::Box<[AtomicU64]>,
-    summary_words: usize,
+    /// KLIM11: the index over the `listed` bytes, per kind of list (the pressure objects' first, then the pagers'): for each chunk of [`crate::job::JOB_CHUNK`] slots the
+    /// number of its jobs whose byte is set (`chunk_counts`, at most 64), and for each word of 64 chunks the sum of those (`word_counts`). **Exact counts, not bits:**
+    /// a job adds one at its byte's 0 to 1 and takes one at its 1 to 0, both under its own lock, so there is no stale state to clear and no clear-and-look-again
+    /// that a second walker could meet half done. A count is never below the number of bytes set whose lister has returned. Sized for the directory's capacity when
+    /// the heads are made (a byte per 64 slots and a word per 4,096, for each kind), so a job costs nothing of its own.
+    chunk_counts: alloc::boxed::Box<[AtomicU8]>,
+    word_counts: alloc::boxed::Box<[AtomicU32]>,
+    chunks: usize,
+    words: usize,
     /// KLIM10: the first job on the stack of closed exception channels (its slot plus one; 0: none), linked through `JobHead::closed_link`.
     closed: AtomicU32,
     /// (the negative control `fault-closed-clear-late`: the job whose link is cleared at the next take)
@@ -159,12 +159,17 @@ impl JobHeads {
 
     /// The heads of the slots of `dir` (the ledger's own, and the kernel's).
     pub fn on(dir: alloc::sync::Arc<dyn JobDir>) -> JobHeads {
-        let summary_words = (dir.capacity() as usize).div_ceil(SLOTS_PER_WORD as usize);
+        let chunks = (dir.capacity() as usize).div_ceil(crate::job::JOB_CHUNK as usize);
+        let words = chunks.div_ceil(64);
         JobHeads {
-            summary: (0..summary_words.saturating_mul(2))
-                .map(|_| AtomicU64::new(0))
+            chunk_counts: (0..chunks.saturating_mul(2))
+                .map(|_| AtomicU8::new(0))
                 .collect(),
-            summary_words,
+            word_counts: (0..words.saturating_mul(2))
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            chunks,
+            words,
             dir,
             with_channel: AtomicUsize::new(0),
             installing: AtomicUsize::new(0),
@@ -549,46 +554,45 @@ impl JobHeads {
         Some(id)
     }
 
-    /// The summary word of chunk `chunk` for `kind` and the mask of its bit.
-    fn summary_of(&self, kind: Listed, chunk: u32) -> Option<(&AtomicU64, u64)> {
-        let word = (chunk / 64) as usize;
-        if word >= self.summary_words {
+    /// The counts of chunk `chunk` for `kind`: its own and its word's.
+    fn counts_of(&self, kind: Listed, chunk: u32) -> Option<(&AtomicU8, &AtomicU32)> {
+        let c = chunk as usize;
+        if c >= self.chunks {
             return None;
         }
-        let at = (kind as usize)
-            .saturating_mul(self.summary_words)
-            .saturating_add(word);
-        Some((self.summary.get(at)?, 1u64 << (chunk % 64)))
+        let at = (kind as usize).checked_mul(self.chunks)?.checked_add(c)?;
+        let w = (kind as usize)
+            .checked_mul(self.words)?
+            .checked_add(c / 64)?;
+        Some((self.chunk_counts.get(at)?, self.word_counts.get(w)?))
     }
 
     /// KLIM11: the job's list of `kind` is not empty now. **Under the job's own lock, after the insert** (so the writers of one head are serialised, and a walker
-    /// that locks the job finds the entry): the head's byte first, then the chunk's summary bit, a release read-modify-write (a walker that sees the bit sees
-    /// the byte). A job already listed does nothing.
+    /// that locks the job finds the entry): the head's byte, then the chunk's count and its word's. A job already listed does nothing.
     pub(crate) fn note_listed(&self, id: JobId, kind: Listed) {
         let Some(h) = self.head(id) else { return };
         if h.listed.load(Ordering::Relaxed) & kind.bit() != 0 {
             return;
         }
         h.listed.fetch_or(kind.bit(), Ordering::Release);
-        if let Some((w, m)) = self.summary_of(kind, id.index() / crate::job::JOB_CHUNK) {
-            let order = if cfg!(feature = "fault-listed-relaxed") {
-                Ordering::Relaxed
-            } else {
-                Ordering::AcqRel
-            };
-            w.fetch_or(m, order);
+        if let Some((c, w)) = self.counts_of(kind, id.index() / crate::job::JOB_CHUNK) {
+            c.fetch_add(1, Ordering::AcqRel);
+            w.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    /// KLIM11: the job's list of `kind` is empty now. **Under the job's own lock, after the removal that emptied it.** The byte goes; the chunk's summary bit is
-    /// left, for the walk that finds the chunk with no listed job to clear ([`JobHeads::seek_listed`]), so a removal costs one write and no look at the
-    /// chunk's other jobs.
+    /// KLIM11: the job's list of `kind` is empty now. **Under the job's own lock, after the removal that emptied it**: the byte goes, then the counts come down.
     pub(crate) fn note_unlisted(&self, id: JobId, kind: Listed) {
         if cfg!(feature = "fault-listed-stays") {
             return;
         }
-        if let Some(h) = self.head(id) {
-            h.listed.fetch_and(!kind.bit(), Ordering::Release);
+        let Some(h) = self.head(id) else { return };
+        if h.listed.fetch_and(!kind.bit(), Ordering::AcqRel) & kind.bit() == 0 {
+            return;
+        }
+        if let Some((c, w)) = self.counts_of(kind, id.index() / crate::job::JOB_CHUNK) {
+            c.fetch_sub(1, Ordering::AcqRel);
+            w.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -603,32 +607,16 @@ impl JobHeads {
         })
     }
 
-    /// KLIM11: the summary bit of chunk `chunk` is set and its slots have no job listed (a job's last entry went): clear it. The look is made first (a chunk
-    /// with a job listed is left alone, so a walk never hides a job that was listed before it began); then the bit is cleared and the chunk looked at **again**:
-    /// a job listed in between set its byte before its own read-modify-write of the bit, so either that one comes after this clear (and sets the bit) or it
-    /// comes before it (and this look, after the clear's acquire, sees the byte, and the bit is set again here).
-    fn settle_chunk(&self, kind: Listed, chunk: u32) {
-        let Some((w, m)) = self.summary_of(kind, chunk) else {
-            return;
-        };
-        if self.first_listed(kind, chunk, 0).is_some() {
-            return;
-        }
-        w.fetch_and(!m, Ordering::AcqRel);
-        if !cfg!(feature = "fault-listed-no-rescan") && self.first_listed(kind, chunk, 0).is_some()
-        {
-            w.fetch_or(m, Ordering::AcqRel);
-        }
-    }
-
-    /// KLIM11: move `*at` to the first slot at or after it whose job's list of `kind` is not empty, by the summary: a word of it is skipped when it has no
-    /// bit set at or after the chunk (4,096 slots at a look), a chunk whose bit is clear is never read, and a chunk whose bit is set is read (`JOB_CHUNK`
-    /// bytes). True with `*at` on that slot. False with `*at` where the next call goes on: the budget is spent (it counts a look at a word of the summary and a
-    /// look at a chunk), or the slots are over (`*at` at or past the high-water mark: the caller says the walk ended).
+    /// KLIM11: move `*at` to the first slot at or after it whose job's list of `kind` is not empty, by the counts: a word with a count of 0 is skipped (4,096
+    /// slots at a look), a chunk with a count of 0 is not read, and a chunk with a count is read (`JOB_CHUNK` bytes). True with `*at` on that slot. False with
+    /// `*at` where the next call goes on: the budget is spent (it counts a look at a word of the index, at its chunks' counts and at a chunk's bytes), or the slots are
+    /// over (`*at` at or past the high-water mark: the caller says the walk ended).
     ///
-    /// **What the work is bounded by**, for a whole pass: `published / 4096` words of the summary, and `JOB_CHUNK` bytes for each chunk that has a listed job
-    /// (or a stale bit, cleared by the look that finds it, once for each time the chunk's last listed job went): so it follows the jobs that hold entries
-    /// (at most `JOB_CHUNK` bytes to a job), not the jobs. A job listed while the pass runs is seen or not.
+    /// **What bounds the work**, for a whole pass: `published / 4096` word counts, the 64 chunk counts under each word that has a listed job, and `JOB_CHUNK` bytes
+    /// for each chunk that has one: it follows the jobs that hold entries (at most `64 + 64 x 64` loads for a job, shared with the others in its chunk and word),
+    /// not the jobs. No clearing, no second look: a walk writes nothing, so any number of walks may run at once and none can hide a job from another. A job
+    /// listed while the pass runs is seen or not; one listed before the pass began (its lister returned and told the walker, as every caller does through
+    /// the registry) is seen.
     pub(crate) fn seek_listed(&self, kind: Listed, at: &mut u32, budget: &mut usize) -> bool {
         loop {
             if *budget == 0 || *at >= self.dir.published() {
@@ -636,15 +624,23 @@ impl JobHeads {
             }
             let chunk = *at / crate::job::JOB_CHUNK;
             let word = chunk / 64;
+            let word_end = word.saturating_add(1).saturating_mul(64);
             *budget = budget.saturating_sub(1);
-            let bits = self
-                .summary_of(kind, chunk)
-                .map_or(0, |(w, _)| w.load(Ordering::Acquire) >> (chunk % 64));
-            if bits == 0 {
-                *at = word.saturating_add(1).saturating_mul(SLOTS_PER_WORD);
+            let held = self
+                .counts_of(kind, chunk)
+                .is_some_and(|(_, w)| w.load(Ordering::Acquire) != 0);
+            let next = if held {
+                (chunk..word_end).find(|&c| {
+                    self.counts_of(kind, c)
+                        .is_some_and(|(n, _)| n.load(Ordering::Acquire) != 0)
+                })
+            } else {
+                None
+            };
+            let Some(c) = next else {
+                *at = word_end.saturating_mul(crate::job::JOB_CHUNK);
                 continue;
-            }
-            let c = chunk.saturating_add(bits.trailing_zeros());
+            };
             if c != chunk {
                 *at = c.saturating_mul(crate::job::JOB_CHUNK);
             }
@@ -656,9 +652,6 @@ impl JobHeads {
             if let Some(k) = self.first_listed(kind, c, from) {
                 *at = c.saturating_mul(crate::job::JOB_CHUNK).saturating_add(k);
                 return true;
-            }
-            if from == 0 {
-                self.settle_chunk(kind, c);
             }
             *at = c.saturating_add(1).saturating_mul(crate::job::JOB_CHUNK);
         }

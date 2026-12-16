@@ -591,7 +591,7 @@ fn unpack_sched(w: u64) -> SchedLimits {
 const _: () = assert!(RT_WINDOW_NS < 1 << 39);
 
 /// Where a walk of the listed memory-pressure objects ([`Jobs::pressure_next`]) or of the listed pagers ([`Jobs::pager_next`]) is: a job's index and the
-/// object after which to go on in it. A step looks at no more than [`JOB_WALK_BUDGET`] slots and copies no more than the caller's room: `ended` says the walk
+/// object after which to go on in it. A step does no more than [`JOB_WALK_BUDGET`] looks at the index of the jobs that list something (KLIM11) and takes of a job's lock, and copies no more than the caller's room: `ended` says the walk
 /// is over (a step that copied nothing is not necessarily the end).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PressureCursor {
@@ -1801,7 +1801,7 @@ impl Jobs {
 
     /// The next of the listed pressure objects after `cursor`, up to `out.len()` of them, copied under one job's lock at a time and **the lock let go
     /// before this returns** (the caller settles each under its own `OBJ`, which the order puts before a job's lock). The cursor moves past what was
-    /// copied; how many were copied (a step may copy none and not be the last: the walk is done when `cursor.ended()`, KLIM1: no more than [`JOB_WALK_BUDGET`] slots a step). A job added or freed meanwhile is seen or not, as the walk's generation check and the
+    /// copied; how many were copied (a step may copy none and not be the last: the walk is done when `cursor.ended()`, KLIM1: no more than [`JOB_WALK_BUDGET`] looks and takes a step). A job added or freed meanwhile is seen or not, as the walk's generation check and the
     /// creation's stamp (P16 (b)) make either right.
     pub fn pressure_next(
         &self,
@@ -1819,8 +1819,8 @@ impl Jobs {
     /// The walk [`Jobs::pressure_next`] and [`Jobs::pager_next`] are (KLIM11): the jobs are found through the head's index of the jobs whose list of `kind` is not
     /// empty ([`crate::jobhead::JobHeads::seek_listed`]), read with no lock, and each is then locked and its list read under the lock, which is what the
     /// walk acts on (an index that is stale, a job whose list emptied since, costs one take and copies nothing). **What bounds the work of a call**: the
-    /// budget ([`JOB_WALK_BUDGET`]) counts every look at the index (a word of the summary, a chunk of heads) and every take of a job's lock, and a whole pass
-    /// costs the summary's `published / 4096` words, the chunks that have a listed job, and one take for each job whose list is not empty: it follows the
+    /// budget ([`JOB_WALK_BUDGET`]) counts every look at the index (a word of the index, its chunks' counts, a chunk of heads) and every take of a job's lock, and a whole pass
+    /// costs the index's `published / 4096` words, the counts of the chunks under a word that has a listed job, the bytes of the chunks that have a listed job, and one take for each job whose list is not empty: it follows the
     /// jobs that hold entries, not the jobs.
     fn listed_next(
         &self,
@@ -1923,7 +1923,7 @@ impl Jobs {
 
     /// The next of the listed pagers after `cursor`, up to `out.len()` of them (with their generations: the caller checks each under its own `OBJ`),
     /// copied under one job's lock at a time and **the lock let go before this returns**. The cursor moves past what was copied; how many were copied
-    /// (a step may copy none and not be the last: the walk is done when `cursor.ended()`; no more than [`JOB_WALK_BUDGET`] slots a step). Jobs are walked by index, one job's lock at a time, never with a pager's `OBJ` held.
+    /// (a step may copy none and not be the last: the walk is done when `cursor.ended()`; no more than [`JOB_WALK_BUDGET`] looks and takes a step). Jobs are walked by index, one job's lock at a time, never with a pager's `OBJ` held.
     pub fn pager_next(
         &self,
         cursor: &mut PressureCursor,

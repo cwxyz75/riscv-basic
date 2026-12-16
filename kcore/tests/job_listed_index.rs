@@ -3,16 +3,15 @@
 //!   RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test job_listed_index
 //! (`make os-models-ledger` runs it and its negative controls). Without the cfg this file is empty.
 //!
-//! A job's list is changed under the job's lock, and in the take that makes it not empty the head's byte is set and then the chunk's summary bit (a read-modify-
-//! write that releases the byte); in the take that empties it the byte is cleared. A walk reads the summary with no lock, then the chunk's bytes, then takes
-//! each listed job's lock. A walk that finds a chunk whose bytes are all clear clears its summary bit and looks again (a job listed in between sets the bit
-//! after the clear, or the look after the clear sees its byte). Models: a job listing while a walk runs and another job listing and unlisting its one entry in
-//! the same chunk (a stale bit for the walk to settle). Every interleaving ends with the entry listed under the first job found by a pass that runs
-//! after everything (**none is lost**: the bit is not left clear over a listed job), the walk that began after the listing returned having found it, and
-//! the pass taking the lock of that job and no other (**none is retained**: a job whose list emptied is not visited). Negative controls:
-//! `fault-listed-relaxed` (the bit is set by a relaxed read-modify-write: a walk that sees it need not see the byte, finds the chunk empty and clears
-//! the bit over a listed job), `fault-listed-no-rescan` (the clear is not followed by a look: a job listed meanwhile is hidden) and `fault-listed-stays`
-//! (the byte is left set when the list empties: the walk takes the lock of a job with nothing).
+//! A job's list is changed under the job's lock, and in the take that makes it not empty the head's byte is set and then the chunk's count and its word's are
+//! raised (and lowered after the byte is cleared in the take that empties it). A walk reads the word's count, the chunks' counts and the bytes with no lock, writes
+//! nothing, then takes each listed job's lock. Models: a job listing while two walks run and another job listing and unlisting its one entry in the same chunk
+//! (counts that move under the walks). Every interleaving ends with the entry listed under the first job found by a pass that runs after everything (**none is
+//! lost**), each walk that began after the listing returned having found it, **whatever the other walk is doing** (the first protocol of this index, with
+//! bits a walk cleared and looked at again, hid a job from a second walk), and the pass taking the lock of that job and no other (**none is retained**: a
+//! job whose list emptied is not visited). Negative control: `fault-listed-stays` (the byte and the counts are left when the list empties: the walk takes the
+//! lock of a job with nothing). There is no weak-order control: a walk reads nothing it needs to be ordered after a listing but what the lister's return
+//! already gave it (the caller's own ordering, here the flag), so the counts' orderings cost no correctness.
 #![cfg(loom)]
 
 use kcore::job::{JobId, Jobs, Limits, PressureCursor};
@@ -47,18 +46,18 @@ fn takes(jobs: &Jobs) -> u64 {
         .sum()
 }
 
-fn builder() -> loom::model::Builder {
+fn builder(bound: usize) -> loom::model::Builder {
     let mut b = loom::model::Builder::new();
-    b.preemption_bound = Some(3);
+    b.preemption_bound = Some(bound);
     b
 }
 
-fn model(pagers: bool) {
-    builder().check(move || {
+fn model(pagers: bool, walks: usize, bound: usize) {
+    builder(bound).check(move || {
         let jobs = Jobs::new();
         let a = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let b = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-        // (a stale bit: b listed and unlisted before the threads start, so the chunk's bit is set over bytes that are all clear)
+        // (b listed and unlisted before the threads start: its counts have been up and down)
         add(&jobs, b, 9, pagers);
         remove(&jobs, b, 9, pagers);
         let jobs = Arc::new(jobs);
@@ -77,22 +76,26 @@ fn model(pagers: bool) {
                 remove(&jobs, b, 2, pagers);
             })
         };
-        let walker = {
-            let (jobs, done) = (jobs.clone(), done.clone());
-            thread::spawn(move || {
-                let listed_before = done.load(Ordering::Acquire);
-                let found = pass(&jobs, pagers);
-                if listed_before {
-                    assert!(
-                        found.contains(&obj(1)),
-                        "the walk missed an entry listed before it began"
-                    );
-                }
+        let walkers: Vec<_> = (0..walks)
+            .map(|_| {
+                let (jobs, done) = (jobs.clone(), done.clone());
+                thread::spawn(move || {
+                    let listed_before = done.load(Ordering::Acquire);
+                    let found = pass(&jobs, pagers);
+                    if listed_before {
+                        assert!(
+                            found.contains(&obj(1)),
+                            "a walk missed an entry listed before it began"
+                        );
+                    }
+                })
             })
-        };
+            .collect();
         adder.join().unwrap();
         churn.join().unwrap();
-        walker.join().unwrap();
+        for w in walkers {
+            w.join().unwrap();
+        }
         // (quiescence: the entry of job `a` is found, by a pass that takes that job's lock and no other)
         let before = takes(&jobs);
         let found = pass(&jobs, pagers);
@@ -122,11 +125,17 @@ fn remove(jobs: &Jobs, j: JobId, i: u64, pagers: bool) {
 }
 
 #[test]
-fn a_listing_beside_a_walk_and_a_stale_bit_loses_nothing_and_retains_nothing() {
-    model(false);
+fn a_walk_beside_a_listing_and_an_unlisting_loses_nothing_and_retains_nothing() {
+    model(false, 1, 3);
 }
 
 #[test]
 fn the_pagers_index_is_the_same() {
-    model(true);
+    model(true, 1, 3);
+}
+
+/// Two walks at once (the memory worker's death walk and a leak check): neither hides a job from the other.
+#[test]
+fn two_walks_at_once_lose_nothing() {
+    model(false, 2, 1);
 }

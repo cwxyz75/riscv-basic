@@ -407,8 +407,6 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-np-no-reread was not caught by no_processes_concurrency (loom)' cargo test -p kcore --release --features fault-np-no-reread --test no_processes_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-relaxed was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-relaxed --test job_closed_stack --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-clear-late was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-clear-late --test job_closed_stack --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-listed-relaxed was not caught by job_listed_index (loom)' cargo test -p kcore --release --features fault-listed-relaxed --test job_listed_index --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-listed-no-rescan was not caught by job_listed_index (loom)' cargo test -p kcore --release --features fault-listed-no-rescan --test job_listed_index --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-listed-stays was not caught by job_listed_index (loom)' cargo test -p kcore --release --features fault-listed-stays --test job_listed_index --target-dir target/neg-loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_walk_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-job-unlink-early was not caught by job_walk_concurrency (shuttle)' cargo test -p kcore --release --features fault-job-unlink-early --test job_walk_concurrency --target-dir target/neg-shuttle
