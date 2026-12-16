@@ -585,6 +585,14 @@ def main():
                                   b"served meanwhile: another program's request, while this one waited for the pager",
                                   b"released: status 0, the child was given every argument"],
          "a spawn request that waits for its program's pager does not hold up another program's")
+    # a program that leaves while the shell waits for its pager: the shell cancels the thread that waits (the session allows 64 threads in all, so a thread
+    # left behind by each of 70 such programs would end the shell's ability to start anything; the programs' pagers go with them, so this holds for a thread
+    # that ends with its pager as well: the cancel itself is tested exactly for the thread, in the suite)
+    step(b"hello shellpager gone\n", [b"$ hello shellpager gone", b"left: the request was dropped while the shell waited for the pager"],
+         "a program that leaves its request while the shell waits for its pager")
+    for _ in range(70):
+        step(b"hello shellpager gone\n", [b"$ hello shellpager gone", b"left: the request was dropped while the shell waited for the pager"],
+             "and again: no thread is left behind")
     # Ctrl-C is the signal SIGINT for a program that handles it (the shell keeps it off the console server's kill list)
     step(b"ctest signals int-handler\n", [b"$ ctest signals int-handler", b"ready"], "a program that handles SIGINT")
     s.wait_for_prompt = False

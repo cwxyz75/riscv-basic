@@ -12,15 +12,29 @@ use kcore::elf::{self, Source};
 
 /// An ELF image in a VMO, read in pieces (KLIM4: a program is never copied whole into the spawner's heap, so its size is the VMO's and the job's quota bounds
 /// what it can hold). The VMO handle is the caller's; it is only read.
-pub struct VmoSource {
+pub struct VmoSource<'a> {
     vmo: u64,
     base: u64,
     len: u64,
+    /// A server's request thread that may be cancelled (T377): each read looks at it right before it may wait for the VMO's pager, and a cancelled one fails.
+    cancel: Option<&'a crate::offload::Token>,
 }
 
-impl VmoSource {
+impl<'a> VmoSource<'a> {
+    /// [`VmoSource::new`] whose reads give up when `token` is cancelled (the image is a client's VMO, whose pager may never answer).
+    pub fn with_cancel(
+        vmo: u64,
+        offset: u64,
+        len: u64,
+        token: &'a crate::offload::Token,
+    ) -> Option<VmoSource<'a>> {
+        let mut s = VmoSource::new(vmo, offset, len)?;
+        s.cancel = Some(token);
+        Some(s)
+    }
+
     /// The `len` bytes of `vmo` from `offset`; `None` if they are not inside the VMO (or the VMO cannot be asked its size).
-    pub fn new(vmo: u64, offset: u64, len: u64) -> Option<VmoSource> {
+    pub fn new(vmo: u64, offset: u64, len: u64) -> Option<VmoSource<'a>> {
         let size = sys::vmo_size(vmo);
         if size.status != 0 || offset.checked_add(len)? > size.a1 as u64 {
             return None;
@@ -29,11 +43,12 @@ impl VmoSource {
             vmo,
             base: offset,
             len,
+            cancel: None,
         })
     }
 }
 
-impl Source for VmoSource {
+impl Source for VmoSource<'_> {
     fn len(&self) -> u64 {
         self.len
     }
@@ -44,10 +59,17 @@ impl Source for VmoSource {
         if end > self.len {
             return false;
         }
-        buf.is_empty()
-            || sys::vmo_read_retrying(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len())
-                .status
-                == 0
+        if buf.is_empty() {
+            return true;
+        }
+        match self.cancel {
+            Some(t) => t.read_all(self.vmo, self.base + offset, buf) == 0,
+            None => {
+                sys::vmo_read_retrying(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len())
+                    .status
+                    == 0
+            }
+        }
     }
 }
 
@@ -221,7 +243,25 @@ pub fn spawn_from_vmo_exact(
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
-    let Some(src) = VmoSource::new(vmo, offset, len) else {
+    spawn_from_vmo_exact_cancel(vmo, offset, len, startup, handles, job, None)
+}
+
+/// [`spawn_from_vmo_exact`] for a server's request thread (T377): the image is read from a client's VMO, and every read of it gives up when `token` is
+/// cancelled (the spawn then fails with `BadElf`, its handles closed and nothing left behind).
+pub fn spawn_from_vmo_exact_cancel(
+    vmo: u64,
+    offset: u64,
+    len: u64,
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+    token: Option<&crate::offload::Token>,
+) -> Result<u64, SpawnError> {
+    let src = match token {
+        Some(t) => VmoSource::with_cancel(vmo, offset, len, t),
+        None => VmoSource::new(vmo, offset, len),
+    };
+    let Some(src) = src else {
         for &h in handles {
             sys::handle_close(h);
         }
@@ -578,6 +618,25 @@ impl ImageRef {
         job: u64,
     ) -> Result<u64, SpawnError> {
         spawn_from_vmo_exact(self.vmo, self.offset, self.len, startup, handles, job)
+    }
+
+    /// [`spawn_from_vmo_exact_cancel`] of this image.
+    pub fn spawn_exact_cancel(
+        &self,
+        startup: &[u8],
+        handles: &[u64],
+        job: u64,
+        token: &crate::offload::Token,
+    ) -> Result<u64, SpawnError> {
+        spawn_from_vmo_exact_cancel(
+            self.vmo,
+            self.offset,
+            self.len,
+            startup,
+            handles,
+            job,
+            Some(token),
+        )
     }
 
     /// The whole extent in memory: for a file of data (a table, a manifest) that a service must read whole, never for a program.

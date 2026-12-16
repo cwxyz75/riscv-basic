@@ -317,7 +317,7 @@ fn spawn_job(jobs: u64, msg: &[u8], hs: &[u64], tok: &rt::offload::Token) -> (i3
             }
         }
     }
-    let result = image.spawn_exact(req.startup, &fwd, job);
+    let result = image.spawn_exact_cancel(req.startup, &fwd, job, tok);
     // (the process holds the job now; ours is not needed, and must not be kept: a
     // handle to its own job's MANAGE would let the launcher outlive nothing useful)
     sys::handle_close(job);
@@ -356,9 +356,10 @@ fn rehome_strings(src: u64, len: usize, job: u64, tok: &rt::offload::Token) -> R
     let mut at = 0usize;
     while at < len {
         let n = (len - at).min(buf.len());
+        // (a VMO that cannot be read (not a VMO, no READ right, shorter than the strings, its pager failed) is a bad request; the thread's own write is the kernel's)
         let st = match tok.read_all(src, at as u64, &mut buf[..n]) {
             0 => sys::vmo_write_all(dst, at as u64, &buf[..n]),
-            e => e,
+            _ => status::BAD_REQUEST,
         };
         if st != 0 {
             sys::handle_close(dst);

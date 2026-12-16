@@ -49766,8 +49766,9 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
 }
 
 /// T377: a pager the client controls stalls its own request and nothing else: the launcher's loop stays free while a request waits for the client's pager, so the
-/// client closing its channel ends the request (the launcher sees the channel close, interrupts the thread that waits and goes, as it does when its last client
-/// is gone), and what the request held is given back: the job the program would have run in is empty and so is the job the launcher makes them under.
+/// client closing its channel ends the launcher's wait (it sees the channel close at once, as it could not if the loop were stuck in the read) and the jobs it
+/// made hold nothing. That the thread itself is gone and its memory returned is `a_cancelled_request_thread_is_gone_and_its_memory_returned`'s: the launcher has
+/// one client and ends with it, so its own exit would free the thread whatever the cancel did.
 fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     let (lp, ch, bi, programs) = start_launcher_with_jobs()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
@@ -49797,6 +49798,72 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     for h in [in_w, out_r, src, pg, pch, pv, programs] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+/// T377: a request thread that waits for a pager nobody serves is cancelled, and **its thread is gone and its memory returned**: `hello offload` (a program in a job
+/// of its own) starts an `rt::offload::Task` that reads a pager's VMO (`strings`: as the shell reads a request's strings) or spawns from it (`image`: as the
+/// launcher spawns from a client's image), says `ready` when its pager has been asked, and cancels the task when told. The job holds two threads while the task waits
+/// and one after the cancel, and the pages its stack was charged are back.
+fn a_cancelled_request_thread_is_gone_and_its_memory_returned() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    for mode in [&b"strings"[..], b"image"] {
+        let lj = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"offload", mode])?;
+        let p = image
+            .spawn_in(&bytes, &[in_r, out_w], lj)
+            .map_err(|_| msg_at(line!()))?;
+        let say = |want: &[u8]| -> Outcome {
+            let w = sys::object_wait(out_r, sig::READABLE, sys::clock_get() + 30_000);
+            ensure_eq!(w.status, 0, "the program speaks");
+            let mut b = [0u8; 16];
+            let r = ok(sys::socket_read(out_r, b.as_mut_ptr(), 16), "read")?;
+            ensure!(b[..r.a1].starts_with(want), "it says {:?}", want);
+            Ok(())
+        };
+        say(b"ready")?;
+        ensure_eq!(
+            job_use(lj, R::Threads)?.0,
+            2,
+            "the thread that waits for the pager"
+        );
+        let busy = job_use(lj, R::Pages)?.0;
+        ensure_eq!(
+            sys::socket_write(in_w, b"c".as_ptr(), 1).status,
+            0,
+            "told to cancel"
+        );
+        say(b"cancelled")?;
+        // (the thread ends on its own time after the interrupt: wait for the count, bounded)
+        let until = sys::clock_get() + 10_000;
+        while job_use(lj, R::Threads)?.0 > 1 && sys::clock_get() < until {
+            rt::io::nap(2);
+        }
+        ensure_eq!(
+            job_use(lj, R::Threads)?.0,
+            1,
+            "the thread is gone after the cancel"
+        );
+        let after = job_use(lj, R::Pages)?.0;
+        ensure!(
+            after < busy,
+            "the thread's stack was returned: {after} pages held, {busy} while it waited"
+        );
+        sys::handle_close(in_w);
+        wait_ended(p, 5000)?;
+        sys::handle_close(p);
+        sys::handle_close(out_r);
+        job_settled(lj, R::Pages, 0)?;
+        sys::handle_close(lj);
+    }
+    sys::handle_close(root);
     Ok(())
 }
 
@@ -57586,6 +57653,10 @@ pub fn app_main() -> i32 {
         (
             "a_stalled_strings_pager_ends_with_its_client",
             a_stalled_strings_pager_ends_with_its_client,
+        ),
+        (
+            "a_cancelled_request_thread_is_gone_and_its_memory_returned",
+            a_cancelled_request_thread_is_gone_and_its_memory_returned,
         ),
         (
             "a_c_program_polls_1000_pipes_at_a_constant_cost",
