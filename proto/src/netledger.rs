@@ -91,7 +91,8 @@ impl Ledger {
     }
 
     /// A stream of `stream_account` took the connection: its record is refunded (the stream paid its own when its accept was posted) and
-    /// its buffers become the stream's. `false`, with nothing changed, when the stream's account cannot take the buffers: the caller aborts
+    /// its buffers become the stream's. With `prepaid` the stream paid nothing when its accept was posted (the pool had no room, and the
+    /// connection it was to take was already waiting): the connection's record stays, as the stream's own. `false`, with nothing changed, when the stream's account cannot take the buffers: the caller aborts
     /// the connection, and `released` gives everything back.
     pub fn accepted(
         &mut self,
@@ -99,6 +100,7 @@ impl Ledger {
         pressure: &mut Pressure,
         conn: u32,
         stream_account: AccountId,
+        prepaid: bool,
     ) -> bool {
         let Some(c) = self.charged.get(&conn) else {
             return true;
@@ -114,7 +116,17 @@ impl Ledger {
             c.account = stream_account;
             c.held_over = 0;
         }
-        release(accounts, pressure, old, record);
+        if prepaid {
+            if let Some(c) = self.charged.get_mut(&conn) {
+                c.held_over = record;
+            }
+        } else {
+            release(accounts, pressure, old, record);
+        }
+        if old != stream_account {
+            // (the listener's account may have been waiting only for this)
+            let _ = accounts.close(old);
+        }
         true
     }
 

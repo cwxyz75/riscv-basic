@@ -356,14 +356,24 @@ fn a_refused_accept_waits_for_the_event_that_clears_it_and_never_ends_the_server
     // the stack's pool is full of other clients and nothing of ours runs: wait for its notice, do not end
     assert_eq!(p.refused(Refusal::Stack, 0), Verdict::Wait);
     assert!(!p.may_accept(), "no asking while it is refused");
-    p.room_back();
+    assert!(p.watch_listener(), "the stack's notice is waited for");
+    p.listener_readable();
     assert!(p.may_accept(), "the notice lets it ask again");
     // refused again: the same
     assert_eq!(p.refused(Refusal::Stack, 0), Verdict::Wait);
-    // our own handles are gone while connections run: the first to end clears it
-    p.room_back();
+    // our own handles are gone while connections run: only the first to end clears it, and the listener is not watched meanwhile
+    p.listener_readable();
     assert_eq!(p.refused(Refusal::Local, 3), Verdict::Wait);
     assert!(!p.may_accept());
+    assert!(
+        !p.watch_listener(),
+        "watched, it would be ready at once and the server would spin"
+    );
+    p.listener_readable();
+    assert!(
+        !p.may_accept(),
+        "a message on the listener does not clear our own refusal"
+    );
     p.connection_ended();
     assert!(p.may_accept());
     // our own refusal with nothing running can never clear

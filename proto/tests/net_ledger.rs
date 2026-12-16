@@ -126,7 +126,7 @@ fn accepting_refunds_the_record_and_moves_the_buffers_to_the_stream() {
     assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
     l.admitted(5, lacc, 4_000);
     assert_eq!(used(&a), 4_600);
-    assert!(l.accepted(&mut a, &mut p, 5, sacc));
+    assert!(l.accepted(&mut a, &mut p, 5, sacc, false));
     assert_eq!(
         l.get(5),
         Some(&Charge {
@@ -160,7 +160,7 @@ fn an_accept_whose_stream_account_cannot_take_the_buffers_changes_nothing_and_re
     assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
     l.admitted(9, lacc, 4_000);
     assert!(
-        !l.accepted(&mut a, &mut p, 9, small),
+        !l.accepted(&mut a, &mut p, 9, small, false),
         "the stream's account is too small"
     );
     assert_eq!(
@@ -214,7 +214,7 @@ fn random_histories_leave_the_pool_whole() {
                     if let Some(c) = alive.pop() {
                         if next() % 2 == 0 && admit(&mut a, &mut p, stream, 300, false, true) {
                             stream_records += 300;
-                            assert!(l.accepted(&mut a, &mut p, c, stream));
+                            assert!(l.accepted(&mut a, &mut p, c, stream, false));
                         }
                         l.released(&mut a, &mut p, c);
                     }
@@ -274,4 +274,34 @@ fn a_refused_post_is_told_once_when_memory_is_back_and_not_before() {
         "told once: nothing more to say"
     );
     assert_eq!(s.take(8), Vec::<u64>::new());
+}
+
+#[test]
+fn a_prepaid_accept_keeps_the_connections_record_as_the_streams_own() {
+    // the pool holds exactly the listener's queued record: the stream could not be charged its own at the post
+    let (mut a, mut p) = world(300);
+    let (lacc, sacc) = (
+        a.open(&mut Always, ROOT, client()).unwrap(),
+        a.open(&mut Always, ROOT, client()).unwrap(),
+    );
+    let mut l = Ledger::new();
+    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+    l.admitted(4, lacc, 300);
+    assert!(
+        !admit(&mut a, &mut p, sacc, 300, false, true),
+        "the post could not be charged: the pool is full of the queue's records"
+    );
+    assert!(l.accepted(&mut a, &mut p, 4, sacc, true));
+    assert_eq!(used(&a), 300, "nothing refunded and nothing more charged");
+    assert_eq!(
+        l.get(4),
+        Some(&Charge {
+            account: sacc,
+            buffers: 0,
+            held_over: 300
+        })
+    );
+    // the stream's channel closing while the connection lives on holds the record over, as ever; release gives it back
+    assert_eq!(l.released(&mut a, &mut p, 4), Some(sacc));
+    assert_eq!(used(&a), 0);
 }

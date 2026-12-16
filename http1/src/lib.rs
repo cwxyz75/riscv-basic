@@ -430,12 +430,13 @@ impl Deadlines {
 }
 
 /// Where a refused accept leaves a server (NLIM3): it stops asking, and waits for the one event that says asking may succeed. A refusal the
-/// stack made for want of its own memory (`Stack`) is followed by a `ROOM` notice on the listener when memory is back; a refusal that
-/// is the server's own (`Local`: its handles or heap) clears only when one of its connections ends. With nothing running and a `Local`
-/// refusal there is no event to wait for, and the server ends rather than wait for ever.
+/// stack made for want of its own memory (`Stack`) is followed by a `ROOM` notice on the listener when memory is back, so the listener is
+/// watched while paused; a refusal that is the server's own (`Local`: its handles or heap) clears only when one of its connections ends,
+/// and the listener is **not** watched (it would be readable at once for what is already on it, and the server would spin). With nothing
+/// running and a `Local` refusal there is no event to wait for, and the server ends rather than wait for ever.
 #[derive(Default)]
 pub struct AcceptPause {
-    paused: bool,
+    paused: Option<Refusal>,
 }
 
 /// What a server does after a refusal.
@@ -461,11 +462,16 @@ impl AcceptPause {
 
     /// May the server ask for a connection now?
     pub fn may_accept(&self) -> bool {
-        !self.paused
+        self.paused.is_none()
+    }
+
+    /// Should the listener's channel be watched: yes unless the server is paused for its own refusal.
+    pub fn watch_listener(&self) -> bool {
+        self.paused != Some(Refusal::Local)
     }
 
     pub fn refused(&mut self, who: Refusal, running: usize) -> Verdict {
-        self.paused = true;
+        self.paused = Some(who);
         if who == Refusal::Local && running == 0 {
             Verdict::Fail
         } else {
@@ -475,11 +481,14 @@ impl AcceptPause {
 
     /// A connection ended: what it held is free.
     pub fn connection_ended(&mut self) {
-        self.paused = false;
+        self.paused = None;
     }
 
-    /// The stack said memory is back (the listener's channel became readable).
-    pub fn room_back(&mut self) {
-        self.paused = false;
+    /// The listener's channel became readable: if the stack's refusal was the cause, its notice that memory is back may be on it. (Our
+    /// own refusal is not cleared by it.)
+    pub fn listener_readable(&mut self) {
+        if self.paused == Some(Refusal::Stack) {
+            self.paused = None;
+        }
     }
 }

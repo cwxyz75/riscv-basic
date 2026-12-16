@@ -390,10 +390,13 @@ impl Server {
                 // a refused post or accept: stop asking. The stack's refusal for want of its memory is followed by its `ROOM` notice on the
                 // listener when memory is back; our own (our handles, the account's quota) clears when a connection of ours ends
                 Err(NetError::Stack(d)) => {
-                    let who = if d == proto::net::status::QUOTA {
-                        Refusal::Local
-                    } else {
+                    // (only these two are followed by the stack's notice; any other refusal is ours to clear)
+                    let who = if d == proto::net::status::NO_BUFFERS
+                        || d == proto::net::status::NO_MEMORY
+                    {
                         Refusal::Stack
+                    } else {
+                        Refusal::Local
                     };
                     verdict = self.pause.refused(who, self.conns.len());
                 }
@@ -407,8 +410,9 @@ impl Server {
             // nothing runs that could end and make room, and no notice will come: a refusal now is a failure now
             return Err(7);
         }
-        // (armed whether or not it is paused: the stack's notice that memory is back arrives on it)
-        if !self.listener_armed {
+        // (armed while paused for the stack's refusal too: its notice that memory is back arrives on it; not for our own, which a message
+        // there does not clear)
+        if !self.listener_armed && self.pause.watch_listener() {
             let r = sys::port_bind_flags(
                 self.t.port,
                 listener.channel(),
@@ -512,7 +516,7 @@ pub fn app_main() -> i32 {
             if pk.key == KEY_LISTENER {
                 srv.listener_armed = false;
                 listener_fired = true;
-                srv.pause.room_back();
+                srv.pause.listener_readable();
                 continue;
             }
             let (id, write) = (pk.key >> 1, pk.key & 1 == 1);
