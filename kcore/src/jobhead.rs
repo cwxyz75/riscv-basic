@@ -425,6 +425,9 @@ impl JobHeads {
     /// reaper stores 0 in the link *before* it looks at the job's channel, and the look takes the end's lock, which the close's take (before this call)
     /// released: either the look comes after the close (and sees it), or the close's take is after the look's, which is after the 0, and then this
     /// compare-and-swap, after the close's take, sees the 0 and pushes.
+    /// The look reads the job's object and its end under their locks and not the head's hint bit (a store then a load with nothing to order them). One close the
+    /// entry cannot cover: the user end closed while its install was between the begin and the commit (the end is not the job's yet); the commit looks at the
+    /// end itself after it stores it (`ksys::exception::install_commit`).
     pub fn note_closed(&self, id: JobId) -> bool {
         let Some(h) = self.head(id) else { return false };
         if h.closed_link

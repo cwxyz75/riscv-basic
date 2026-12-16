@@ -1340,6 +1340,13 @@ pub struct Install {
     rounds: FBox<Rounds>,
 }
 
+impl Install {
+    /// The caller's handle value for the channel's user end (already in the caller's table: it may be closed before the commit).
+    pub fn handle(&self) -> u64 {
+        self.handle.0
+    }
+}
+
 /// The part of an [`Install`] that moves between its steps.
 struct Rounds {
     /// The process being covered, a round at a time ([`cover_round`]), and what has been built for its threads.
@@ -1519,6 +1526,12 @@ pub fn install_commit(
                 .shared
                 .ktable
                 .with_table_mut(|t| t.close(&mut us.objs(), old));
+        }
+        // (KLIM10: the user end may have closed between the begin, which handed it out, and the store above: that close named the job, and its entry was
+        // looked at while the end was not the job's yet, so no later close will name it. The end is looked at here, after the store, and taken as the reap
+        // takes it: a close before the store is seen by this look, one after it finds the end stored)
+        if ipc::channel_peer_closed(&us.shared.reg, &us.shared.ktable, install.kernel_end) {
+            take_closed_end(us, jobs, obj, install.kernel_end);
         }
     }
     Ok(install.handle.0)
@@ -1977,13 +1990,30 @@ fn job_end(us: &Shared, jobs: &mut dyn JobsAt, j: kcore::job::JobId) -> Option<(
     Some((obj, ipc::job_exc(&us.reg, obj)?))
 }
 
-/// The job's object and its channel's kernel end, if its reader is gone (read through [`job_end`], the channel looked at after).
+/// The job's object and its channel's kernel end, if its reader is gone. **No look at the head's lock-free hint bit first** (KLIM10: the reaper's store of 0 in
+/// the job's link and a hint read are a store then a load with nothing between them to order against a closer's install; the object's `OBJ`, which every
+/// close and install takes, orders them): the object is read from the head under the ledger's lock and the end under the object's `OBJ`, one job a close.
 fn closed_channel_of(
     us: &Shared,
     jobs: &mut dyn JobsAt,
     j: kcore::job::JobId,
 ) -> Option<(ObjId, Handle)> {
-    job_end(us, jobs, j).filter(|(_, h)| ipc::channel_peer_closed(&us.reg, &us.ktable, *h))
+    let obj = jobs.at(|l| l.heads().obj(j))?;
+    let end = ipc::job_exc(&us.reg, obj)?;
+    ipc::channel_peer_closed(&us.reg, &us.ktable, end).then_some((obj, end))
+}
+
+/// The job object `obj`'s kernel end `h`, whose peer closed, taken out and closed (JBO2: the end taken out of the job's object under its `OBJ` only if it
+/// is still the end whose peer closed (a replaced end is left), the head's bit with it; closed after that lock is let go: the close takes the channel's own and
+/// credits the job; KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays: the installed list).
+fn take_closed_end(us: &mut ProcCx<'_>, jobs: &mut dyn JobsAt, obj: ObjId, h: Handle) {
+    let shared = us.shared;
+    let mut ktable_g = shared.ktable.lock();
+    let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
+    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
+    if ipc::job_take_exc(objs, jobs.heads(), obj, h) {
+        let _ = ktable.close_bounded(objs, h);
+    }
 }
 
 /// The kernel ends of job exception channels whose user end has closed: closed, so the channel and the job it is charged to can go (the kernel
@@ -2027,15 +2057,6 @@ pub fn reap_job_channels_step(
     let Some((obj, h)) = closed_channel_of(us, jobs, j) else {
         return *cursor != 0;
     };
-    let shared = us.shared;
-    let mut ktable_g = shared.ktable.lock();
-    let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
-    let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
-    // (JBO2: the end taken out of the job's object under its `OBJ` only if it is still the end whose peer closed (a replaced end is left), the head's
-    // bit with it; closed after that lock is let go: the close takes the channel's own and credits the job)
-    if ipc::job_take_exc(objs, jobs.heads(), obj, h) {
-        // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays: the installed list)
-        let _ = ktable.close_bounded(objs, h);
-    }
+    take_closed_end(us, jobs, obj, h);
     *cursor != 0
 }

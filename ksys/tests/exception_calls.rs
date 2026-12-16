@@ -1409,3 +1409,33 @@ fn a_close_racing_the_jobs_destruction_loses_none_and_retains_none() {
     assert!(!w.jobs.heads().has_channel(new));
     assert_eq!(w.jobs.heads().channel_count(), 0);
 }
+
+/// KLIM10 (the Fable review): the user end closes between an install's begin, which hands it out, and its commit, which stores the kernel end in the job: the
+/// close named the job and a reap spent that entry while the end was not the job's, so the commit looks at the end itself and takes it. Nothing is left that
+/// no later close would name.
+#[test]
+fn a_user_end_closed_during_the_install_is_reaped_by_the_commit() {
+    let mut w = world();
+    let mut install =
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    while exception::install_step(&mut w.us, &mut w.jobs, &mut install).unwrap() {}
+    w.close(install.handle());
+    // (the close's entry is looked at and spent: the job has no channel yet)
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert!(!w.jobs.heads().has_channel(w.child));
+    exception::install_commit(&mut w.us, &mut w.jobs, &mut install).unwrap();
+    let obj = w.jobs.heads().obj(w.child).unwrap();
+    assert_eq!(
+        ipc::job_exc(&w.us.shared.reg, obj),
+        None,
+        "the dead end is not kept"
+    );
+    assert!(!w.jobs.heads().has_channel(w.child));
+    assert_eq!(w.jobs.heads().channel_count(), 0);
+    // (and the job takes a channel again)
+    let c = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    assert!(w.jobs.heads().has_channel(w.child));
+    w.close(c);
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert!(!w.jobs.heads().has_channel(w.child));
+}
