@@ -1153,3 +1153,139 @@ fn a_spawn_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
         "its stack was mapped in the target, under the target's lock alone"
     );
 }
+
+/// KLIM4 follow-up: a stack of more than `TABLE_CHUNK_PAGES` pages has its page tables built before the call's own section, a slice at a time, by the kernel's
+/// caller (`thread_spawn_plan`): the section that maps it builds none when what was built is whole and at its place, says RETRY (and changes nothing) when it
+/// is not, or when the caller slices and none was built, and builds them itself only for a caller that does not slice (0: this file's other tests).
+#[test]
+fn a_stack_longer_than_a_slice_has_its_tables_built_before_the_call() {
+    let mut w = world();
+    let big = (ksys::TABLE_CHUNK_PAGES + 512) * 4096;
+    w.record([CODE, 7, 0x1234, big, 0, 0, 0]);
+    let a = [w.ph, REC, 56, 0, 0, 0];
+    let rec = {
+        let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+        ksys::thread_spawn_record(
+            &w.us,
+            &mut own,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            a,
+        )
+        .expect("the record")
+    };
+    macro_rules! mem {
+        () => {
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs)
+        };
+    }
+    macro_rules! spawn {
+        ($pre:expr) => {{
+            let mut t = ksys::Spaces::one(&w.us.shared.procs, 2);
+            ksys::thread_spawn_pre(&mut w.us, &mut t, mem!(), (1, 10), (a, $pre), &rec)
+        }};
+    }
+    macro_rules! plan {
+        ($rec:expr) => {{
+            let mut t = ksys::Spaces::one(&w.us.shared.procs, 2);
+            ksys::thread_spawn_planned(&mut w.us, &mut t, mem!(), (1, 10), a, $rec)
+        }};
+    }
+    let tables = |w: &W| w.us.shared.procs[&2].aspace.held_ref().table_pages();
+    // the plan: the stack's place and size, and the job to charge
+    let plan = plan!(&rec).expect("a stack of more than a slice is planned");
+    assert_eq!(plan.pages, big / 4096);
+    assert!((STACK_ARENA_BASE..STACK_ARENA_END).contains(&plan.start));
+    assert_eq!((plan.tpid, plan.done), (2, 0));
+    assert_eq!(tables(&w), 0, "planning builds nothing");
+    assert_eq!(
+        w.us.shared.procs[&2].threads_alive(),
+        0,
+        "planning makes no thread"
+    );
+    // a small stack is not planned (its call builds its tables itself)
+    let plain = w.plain();
+    w.record(plain);
+    let rec_small = {
+        let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+        ksys::thread_spawn_record(&w.us, &mut own, mem!(), 1, a).expect("the record")
+    };
+    assert!(
+        plan!(&rec_small).is_none(),
+        "a default stack is not planned"
+    );
+    let used = w.pages_used(JobId::ROOT);
+    // the caller slices and built none: RETRY, nothing made or charged
+    let r = spawn!(ksys::SPAWN_SLICED);
+    assert_eq!(r.err(), Some(Status::Retry));
+    // tables that were built at another place, or at another generation of the space, are not the ones the call needs
+    let gen = w.us.shared.procs[&2].aspace.held_ref().prune_gen();
+    for pre in [
+        ksys::spawn_pre(plan.start + 4096, plan.pages, gen),
+        ksys::spawn_pre(plan.start, plan.pages, gen.wrapping_add(1)),
+        ksys::spawn_pre(plan.start, plan.pages - 1, gen),
+    ] {
+        let r = spawn!(pre);
+        assert_eq!(r.err(), Some(Status::Retry), "stale tables: RETRY");
+    }
+    assert_eq!(
+        (
+            tables(&w),
+            w.pages_used(JobId::ROOT),
+            w.threads_charged(JobId::ROOT)
+        ),
+        (0, used, 0),
+        "a refusal leaves nothing built or charged"
+    );
+    assert_eq!(w.us.shared.procs[&2].threads_alive(), 0);
+    // whole tables at the stack's place: the call builds none (the slices were the caller's)
+    let pre = ksys::spawn_pre(plan.start, plan.pages, gen);
+    let mut s = spawn!(pre).expect("the stack is mapped");
+    w.register(&mut s);
+    assert_eq!(s.stack.unwrap().region, plan.start);
+    assert_eq!(tables(&w), 0, "the call built no table of its own");
+    // a caller that does not slice has the call build them whole
+    let s2 = spawn!(0).expect("a second stack");
+    assert!(
+        tables(&w) >= big / (512 * 4096),
+        "the call built the second stack's tables itself ({})",
+        tables(&w)
+    );
+    drop(s2);
+}
+
+/// A `thread_spawn` that is refused gives the thread backstop's unit back exactly once, whichever step refused it: the checks of the record (a bad flag, a stack
+/// the arena cannot hold, both of which release it themselves) and the steps after them (the job's pages: QUOTA at the stack's VMO). A unit given back twice
+/// lets one thread too many in (the backstop test of the suite saw 4097 where 4096 is the limit).
+///
+/// Mutation check (by hand): release the unit again around `spawn_args` in `thread_spawn_locked` and the first two rows fail.
+#[test]
+fn a_refused_spawn_gives_its_thread_slot_back_exactly_once() {
+    let mut w = world();
+    let reserved = |w: &W| w.us.shared.thread_count.reserved() - w.us.shared.thread_count.stocked();
+    let before = reserved(&w);
+    let mut bad_flag = w.plain();
+    bad_flag[5] = 1u64 << 63;
+    assert_eq!(w.spawn(bad_flag), Err(Status::InvalidArgs));
+    assert_eq!(reserved(&w), before, "a refusal of the flags");
+    let mut huge = w.plain();
+    huge[3] = abi::user::STACK_ARENA_END - abi::user::STACK_ARENA_BASE + 4096;
+    assert_eq!(w.spawn(huge), Err(Status::NoMemory));
+    assert_eq!(reserved(&w), before, "a stack the arena cannot hold");
+    w.jobs
+        .set_limits(
+            JobId::ROOT,
+            Limits {
+                pages: w.pages_used(JobId::ROOT),
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let plain = w.plain();
+    assert_eq!(w.spawn(plain), Err(Status::Quota));
+    assert_eq!(reserved(&w), before, "a refusal after the checks");
+    w.jobs.set_limits(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut s = w.spawn(plain).expect("room again");
+    w.register(&mut s);
+    assert_eq!(reserved(&w), before + 1, "a thread holds its unit");
+}

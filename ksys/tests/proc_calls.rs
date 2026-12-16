@@ -3348,6 +3348,152 @@ fn a_snapshot_of_a_growing_stack_copies_only_what_the_stack_holds() {
     );
 }
 
+/// A fork of a stack whose committed pages are not one run at the top (KLIM4 follow-up): the program touched a page deep in the stack (a big array on it), so
+/// the VMO holds the top, a batch far below, and holes between them. The part below the lowest page that holds anything is the new grow-down reserve; the part
+/// from there up is the copy-on-write child, holes and all, and what the parent had is what the child reads. A hole between is still a page the child may
+/// touch: it must not end the child (the parent's would have grown).
+#[test]
+fn a_snapshot_of_a_stack_with_holes_keeps_what_it_holds_and_lets_the_holes_be_touched() {
+    const PAGES: u64 = 2048;
+    const TOP: u64 = 64;
+    let (mut w, ph, _) = world_of_four(3000);
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id_with(PAGES, JobId::ROOT, true);
+    w.vmos
+        .commit(&mut w.mm, &mut w.jobs, id, PAGES - TOP, TOP)
+        .unwrap();
+    w.ok(
+        nr::PROCESS_MAP,
+        [
+            ph1,
+            v,
+            VA,
+            0,
+            PAGES * 4096,
+            R | W | abi::map_flags::GROWSDOWN,
+        ],
+    );
+    put(&mut w, 1, VA + (PAGES - 1) * 4096, 7);
+    // a page deep in the stack: its batch of 16 is committed, with a hole of nearly a thousand pages between it and the top
+    put(&mut w, 1, VA + 1000 * 4096, 5);
+    put(&mut w, 1, VA + 993 * 4096, 6);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    assert_eq!(byte(&mut w, 2, VA + (PAGES - 1) * 4096), 7);
+    assert_eq!(byte(&mut w, 2, VA + 1000 * 4096), 5, "the deep batch");
+    assert_eq!(byte(&mut w, 2, VA + 993 * 4096), 6);
+    // below the deep batch: the new reserve, which grows
+    put(&mut w, 2, VA + 100 * 4096, 1);
+    // in the hole between the deep batch and the top: the parent's would grow, and so does the child's
+    put(&mut w, 2, VA + 1500 * 4096, 2);
+    assert_eq!(byte(&mut w, 2, VA + 1500 * 4096), 2);
+    // and the parent is as it was
+    assert_eq!(byte(&mut w, 1, VA + 1000 * 4096), 5);
+    assert_eq!(
+        byte(&mut w, 1, VA + 1500 * 4096),
+        0,
+        "the parent's hole is its own"
+    );
+}
+
+/// `clone_grown`'s refusals (KLIM4 follow-up): a fork of a growing stack that fails part way (the lower part is made first, the copy of what the stack holds
+/// after it) leaves nothing: no region, no table, nothing charged, no VMO, no frame, and the same call is then the fork. The refusals tried are the job's
+/// pages (room for the lower part's page tables and not for the copy of the 64 pages the stack holds) and the machine's frames, with every number of frames
+/// left below what the fork needs (so that each step of the fork, the lower part's tables, its record, the copy's, is the one that fails in turn).
+///
+/// Mutation check (by hand): skip `clone_unmap_low` in `clone_grown` and the pages refusal fails on the region the lower part left.
+#[test]
+fn a_snapshot_of_a_growing_stack_refused_part_way_leaves_nothing() {
+    use kcore::job::Resource;
+    const PAGES: u64 = 2048;
+    const TOP: u64 = 64;
+    let state = |w: &W| {
+        let p = &w.procs[&2];
+        (
+            p.aspace.held_ref().region_count(),
+            p.aspace.held_ref().table_pages(),
+            w.jobs.usage(JobId::ROOT).unwrap(),
+            w.vmos.count(),
+            w.mm.db.free_count(),
+        )
+    };
+    // refusals 0..80: the job's pages, 80..160: its kernel bytes (the records and the tables), 160..200: the machine's frames, all but a few of them taken
+    for refusal in 0..200usize {
+        let (mut w, ph, _) = world_of_four(3000);
+        let ph1 = w.handle_to(1);
+        let (v, id) = w.vmo_and_id_with(PAGES, JobId::ROOT, true);
+        w.vmos
+            .commit(&mut w.mm, &mut w.jobs, id, PAGES - TOP, TOP)
+            .unwrap();
+        w.ok(
+            nr::PROCESS_MAP,
+            [
+                ph1,
+                v,
+                VA,
+                0,
+                PAGES * 4096,
+                R | W | abi::map_flags::GROWSDOWN,
+            ],
+        );
+        put(&mut w, 1, VA + (PAGES - 1) * 4096, 7);
+        let before = state(&w);
+        let a = [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0];
+        let mut held = Vec::new();
+        let want = if refusal < 160 {
+            let more = (refusal % 80) as u64;
+            w.jobs
+                .set_limits(
+                    JobId::ROOT,
+                    if refusal < 80 {
+                        Limits {
+                            pages: before.2.get(Resource::Pages) + more,
+                            ..Limits::UNLIMITED
+                        }
+                    } else {
+                        Limits {
+                            kernel_bytes: before.2.get(Resource::KernelBytes) + more * 128,
+                            ..Limits::UNLIMITED
+                        }
+                    },
+                )
+                .unwrap();
+            Status::Quota
+        } else {
+            let take = w.mm.db.free_count().saturating_sub(refusal - 160);
+            held = (0..take).map(|_| w.mm.db.alloc().unwrap()).collect();
+            Status::NoMemory
+        };
+        let r = w.call(nr::PROCESS_CLONE_REGION, a);
+        let refused = r.is_err();
+        if refused {
+            assert_eq!(r.err().map(|e| e.0), Some(want), "refusal {refusal}");
+            assert_eq!(
+                state(&w),
+                {
+                    let mut s = before;
+                    s.4 = w.mm.db.free_count();
+                    s
+                },
+                "refusal {refusal} left something"
+            );
+        }
+        for f in held {
+            w.mm.db.dec(f).unwrap();
+        }
+        if refused {
+            assert_eq!(state(&w), before, "refusal {refusal} left something");
+            // room again: the same call is the fork
+            w.jobs.set_limits(JobId::ROOT, Limits::UNLIMITED).unwrap();
+            w.ok(nr::PROCESS_CLONE_REGION, a);
+        }
+        assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 2);
+        assert_eq!(byte(&mut w, 2, VA + (PAGES - 1) * 4096), 7);
+    }
+}
+
 #[test]
 fn replace_swaps_a_range_for_the_new_mapping_and_keeps_the_rest() {
     let (mut w, ph) = world();

@@ -345,12 +345,12 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | socket_write | `a0` socket, `a1` bytes, `a2` length | `a1` written | capped(SOCKET_BUFFER, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) |
 | system_set_placement | `a0` resource, `a1` policy |  | const |
 | system_suspend | `a0` resource |  | const |
-| thread_exit | `a0` code | does not return | sliced(handles, 256) + sliced(pages, 64) + capped(stack, the thread's stack: its page tables and its unmapping run in one section: 512 table frames per GiB of stack, and a stack is at most the job's pages and the arena's 32 GiB; KLIM4 took away the 64 MiB cap and did not slice this: see the work item on thread stacks) |
+| thread_exit | `a0` code | does not return | sliced(handles, 256) + sliced(pages, 64) + sliced(stack tables, 64) + sliced(stack pages, 64) |
 | thread_interrupt | `a0` thread (MANAGE) |  | const |
 | thread_read_state | `a0` thread (MANAGE), `a1` kind, `a2` buffer, `a3` length |  | capped(the register file) |
 | thread_resume | `a0` thread (MANAGE) |  | const |
 | thread_set_sched | `a0` thread (0: the caller), `a1` priority 1-63, `a2` flags |  | capped(user threads) |
-| thread_spawn | `a0` process (THREADS), `a1` pointer to the spawn record, `a2` its size in bytes (56 to 4096) | `a1` handle (0 if detached), `a2` tid | capped(regions, user threads, processes, jobs) + capped(stack, the stack's page tables are built in this one section: 512 table frames per GiB of stack, bounded by the job's pages and the arena; KLIM4) |
+| thread_spawn | `a0` process (THREADS), `a1` pointer to the spawn record, `a2` its size in bytes (56 to 4096) | `a1` handle (0 if detached), `a2` tid | capped(regions, user threads, processes, jobs) + sliced(stack tables, 64) |
 | thread_suspend | `a0` thread (MANAGE) |  | const |
 | thread_write_state | `a0` thread (MANAGE), `a1` kind, `a2` buffer, `a3` length |  | capped(the register file) |
 | thread_yield |  |  | const |
@@ -2042,7 +2042,7 @@ job as it is touched, and is unmapped and freed when the thread has ended. Right
 order: INVALID_ARGS (`size` below 56 or above 4096, or a bad `args` pointer); NOT_SUPPORTED (a non-zero byte past the 56); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no THREADS; or the priority asked is
 above the job's maximum); BAD_STATE (the process is not running); INVALID_ARGS (entry not executable; sizes out of
 range; reserved flag bits set; a caller stack pointer not 16-aligned or outside user memory); ACCESS_DENIED (a creation policy of the target process's job, or one above it, that denies threads; after the argument checks, before anything is charged); QUOTA (a job
-limit: threads, pages, regions, objects, kernel bytes, which include the new thread's exception room when its process is covered by an exception channel, see the exception calls; the caller's handle table); NO_MEMORY (the system backstop; no room in the stack arena; no memory).
+limit: threads, pages, regions, objects, kernel bytes, which include the new thread's exception room when its process is covered by an exception channel, see the exception calls; the caller's handle table); NO_MEMORY (the system backstop; no room in the stack arena; no memory); RETRY (a stack of more than 128 MiB whose page tables went stale eight times running, other threads of the process taking stacks or freeing them at the same time; nothing is left charged).
 **NO_MEMORY may come first** (OD184, owner 2026-11-29): the kernel reserves the new thread's kernel stack and checks the thread-id headroom before it reads `args` or looks at the handle, so that a refusal changes nothing; under exhaustion a call that also has an argument or handle error may report NO_MEMORY instead. The order above holds among the other errors.
 On error nothing changes. Locks: legacy until task 19.
 
@@ -2051,7 +2051,7 @@ On error nothing changes. Locks: legacy until task 19.
 anything there are INVALID_ARGS, OD157 (1)); the kernel looks for the lowest gap that holds the guard, the stack and a guard above it at or after
 a per-process hint (just above the last stack it gave), wrapping once, that also leaves every live spawned stack's **own** guard clear below and
 above it (a stack that asked for a small guard never sits inside a neighbour's larger one: T83 (8), `ksys/tests/spawn_calls.rs`), and maps an anonymous VMO (charged to the
-target's job whole, the stack's page tables charged and built at once exactly as `process_map` does it) read-write above the
+target's job whole, the stack's page tables charged and built exactly as `process_map` does it: in slices of 64 tables, each a section of its own with the switch point between, when the stack is longer than 128 MiB (the tables are built before the call's own section, a sibling that took the place or freed one of them makes the call build them again, at most 8 times, then RETRY; a refusal or a kill part way gives back what was built; the total is the stack's own size, at most 256 slices) and in the call's one section otherwise; `thread_exit` frees the stack the same way, its mappings 64 entries and its tables 64 tables a section, before the thread leaves its process) read-write above the
 guard. A priority above the job's maximum is ACCESS_DENIED, one above 63 is INVALID_ARGS. When the thread ends the
 region is unmapped, the translations of the other harts that ran the process are shot down and the VMO is freed before the frames can be reused; a
 whole-process exit leaves the stacks to the teardown. `MAX_USER_THREADS` (4096) still applies. **A joinable thread holds a handle** in the
