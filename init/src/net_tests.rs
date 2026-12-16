@@ -2465,7 +2465,7 @@ pub fn net_stream_buffers_grow_and_come_back() -> Outcome {
 
 /// Kill the stack under live streams: each client sees a reset, never end-of-file; the stack comes back and streams work again.
 pub fn net_streams_survive_a_stack_restart() -> Outcome {
-    let Some(mut f) = start_full()? else {
+    let Some(mut f) = start_full_small(SMALL_NETD_PAGES)? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
     };
@@ -2479,6 +2479,7 @@ pub fn net_streams_survive_a_stack_restart() -> Outcome {
             .map_err(|_| msg_at(line!()))?;
         let mut six = [0u8; 6];
         read_exact(&mut s, &mut six, t(3000)).map_err(|_| msg_at(line!()))?;
+        let pool0 = netd_counter(&mut cfg, proto::net::netd_stat::POOL_BYTES)?;
         ensure!(sup_restart(&f, 1), "netsup answers the restart");
         let mut one = [0u8; 8];
         ensure_eq!(
@@ -2494,6 +2495,12 @@ pub fn net_streams_survive_a_stack_restart() -> Outcome {
         drop((c, s));
         // the stack is back: a new connection works (the address came back from the blob)
         let mut net2 = f.connect(b"net")?;
+        let mut cfg2 = f.connect(b"net-config")?;
+        ensure_eq!(
+            netd_counter(&mut cfg2, proto::net::netd_stat::POOL_BYTES)?,
+            pool0,
+            "the restarted stack reads the same budget (its job is a fresh one, not the dead stack's with its pages still in it)"
+        );
         let (c, mut s, _l2) = pair(&mut net2, 7201)?;
         c.write_all(b"after", t(3000))
             .map_err(|_| msg_at(line!()))?;

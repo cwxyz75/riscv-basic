@@ -78,4 +78,5 @@ counters!(
     tcp_rcvbuf_grown,
     tcp_sndbuf_grown,
     tcp_tw_overflow,
+    tcp_no_memory,
 );

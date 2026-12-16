@@ -58,6 +58,9 @@ const M_TX: usize = 32;
 /// The exit code of a stack that cannot watch something only an event would tell it of.
 const NO_WAKE: i32 = 7;
 /// The exit code of a stack that cannot read the machine or its job's room, so cannot work out its memory budget (no stand-in figure).
+/// The most parked wants one pass grants (each is a copy of a ring).
+const GRANTS_PER_PASS: usize = 16;
+
 const EXIT_NO_BUDGET: i32 = 9;
 
 /// Keys of events that are not connections (top bit set, so they never collide with a connection's).
@@ -249,7 +252,9 @@ struct Netd {
     budget: Budget,
     pressure: Pressure,
     /// Connections whose want of more buffer was not granted (pressure, or no room), oldest id first: asked again when the pool has room.
-    parked: BTreeSet<ConnId>,
+    parked: pn::Parked,
+    /// The heap refused a ring since a connection last went: wants wait for memory to come back.
+    heap_refused: bool,
     /// The largest receive buffer any connection has had.
     rcv_largest: u64,
     /// Streams whose channel closed while established: the socket is kept and read into the connection until the client's
@@ -463,7 +468,10 @@ impl Netd {
             self.grant_growth();
             // (loopback streams work with no driver: keep looping while bytes move)
             self.take_ready_conns();
-            self.more = moved || !self.ready.is_empty() || self.net.tcp_has_wants();
+            self.more = moved
+                || !self.ready.is_empty()
+                || self.net.tcp_has_wants()
+                || self.parked_grantable();
             return;
         }
         ring::withdraw(&self.shm, ctl::NET_WAITING);
@@ -580,7 +588,8 @@ impl Netd {
         // (what the egress delivered over loopback)
         self.take_ready_conns();
         // (a want that arose in the egress itself, a loopback segment, is granted by the next pass)
-        self.more = again || !self.ready.is_empty() || self.net.tcp_has_wants();
+        self.more =
+            again || !self.ready.is_empty() || self.net.tcp_has_wants() || self.parked_grantable();
     }
 
     fn violation(&mut self) {
@@ -951,6 +960,7 @@ fn status_of_connect_error(e: netcore::ConnectError) -> i32 {
         netcore::ConnectError::NoRoute => pn::status::NO_ROUTE,
         netcore::ConnectError::NoPorts => pn::status::NO_BUFFERS,
         netcore::ConnectError::AddrInUse => pn::status::ADDR_IN_USE,
+        netcore::ConnectError::NoMemory => pn::status::NO_MEMORY,
     }
 }
 
@@ -1237,6 +1247,12 @@ impl Netd {
                 // exactly: both buffers and the window-scale slack), and the pool's answer is the refusal
                 let cfg = tcp_config(snd_buf, rcv_buf, nodelay);
                 let bound = netcore::tcp_charge_bound(&cfg) as u64;
+                // (the heap must be able to give them, and leave what a request needs: the pool is a share of the job's room, and the room
+                // is a snapshot)
+                if !svc::Room::room(&mut service::HeapRoom, bound as usize) {
+                    self.forget_socket(sock);
+                    return fail(self, pn::status::NO_MEMORY);
+                }
                 if let Err(status) = self.charge(account, bound) {
                     self.forget_socket(sock);
                     return fail(self, status);
@@ -1463,7 +1479,13 @@ impl Netd {
     /// from this as it makes it, and this says the figure again from the pool once its `AcceptTaken` events have been charged. A figure, not
     /// a walk of the posted accepts: nothing a pass does grows with their number.
     fn refresh_accept_room(&mut self) {
-        let room = self.core.accounts().stream_left(svc::ROOT);
+        // (a heap that cannot give a request's worth beyond what is already there takes no new connection: the SYN is dropped, the peer's
+        // retransmission asks again when memory is back)
+        let room = if svc::Room::room(&mut service::HeapRoom, 0) {
+            self.core.accounts().stream_left(svc::ROOT)
+        } else {
+            0
+        };
         self.net.tcp_set_accept_room(room);
     }
 
@@ -1482,28 +1504,57 @@ impl Netd {
     fn try_grow(&mut self, id: ConnId, snd: usize, rcv: usize, fresh: bool) -> bool {
         let Some(account) = self.charged.get(&id).map(|c| c.account) else {
             // (a connection no stream holds: nothing to charge it to)
-            self.parked.remove(&id);
+            self.unpark(id);
             return true;
         };
         let cost = self.net.tcp_grow_cost(id, snd, rcv) as u64;
         if cost == 0 {
-            self.parked.remove(&id);
+            self.unpark(id);
             return true;
         }
         if self.pressure.is_on() || self.charge(account, cost).is_err() {
             if fresh {
                 self.net.tcp_note_grow_refused();
             }
-            self.parked.insert(id);
+            self.park(id, cost);
             return false;
         }
-        self.net.tcp_grow(id, snd, rcv);
-        if let Some(c) = self.charged.get_mut(&id) {
-            c.buffers += cost;
+        // the heap may have no room for a ring (the job's page limit, the machine's commit): the core grows each ring alone, all or
+        // nothing, and says what it added; the rest of the charge goes back and the want waits
+        let added = self.net.tcp_grow(id, snd, rcv) as u64;
+        if added < cost {
+            // (the heap refused a ring: no want is tried again until a connection has gone and given memory back)
+            self.heap_refused = true;
+            self.refund(account, cost - added);
         }
-        self.parked.remove(&id);
+        if let Some(c) = self.charged.get_mut(&id) {
+            c.buffers += added;
+        }
         self.note_rcv_buf(id);
+        if self.net.tcp_buffer_want(id).is_some() && added < cost {
+            self.park(id, cost - added);
+            return false;
+        }
+        self.unpark(id);
         true
+    }
+
+    fn park(&mut self, id: ConnId, cost: u64) {
+        self.parked.park(id, cost);
+    }
+
+    fn unpark(&mut self, id: ConnId) {
+        self.parked.unpark(id);
+    }
+
+    /// Is a parked want worth a pass: the pool is not under pressure and the cheapest of them fits what the pool has left.
+    fn parked_grantable(&mut self) -> bool {
+        !self.pressure.is_on()
+            && !self.heap_refused
+            && self
+                .parked
+                .cheapest()
+                .is_some_and(|(cost, _)| cost <= self.core.accounts().stream_left(svc::ROOT))
     }
 
     /// In each pass, after the core's calls and before `egress`: the wants the core has reported since the last pass, each granted or
@@ -1515,16 +1566,22 @@ impl Netd {
                 self.try_grow(id, snd, rcv, true);
             }
         }
-        while !self.pressure.is_on() {
-            let Some(&id) = self.parked.first() else {
+        // the parked wants, cheapest first, while the pool is not under pressure and the cheapest fits; at most `GRANTS_PER_PASS` ring
+        // copies a pass (`more` asks for the rest)
+        for _ in 0..GRANTS_PER_PASS {
+            if !self.parked_grantable() {
+                break;
+            }
+            let Some((_, id)) = self.parked.cheapest() else {
                 break;
             };
             let Some((snd, rcv)) = self.net.tcp_buffer_want(id) else {
                 // (it wants no more, or it is gone)
-                self.parked.remove(&id);
+                self.unpark(id);
                 continue;
             };
             if !self.try_grow(id, snd, rcv, false) {
+                // (parked again; with the cheapest not granted nothing dearer is)
                 break;
             }
         }
@@ -1704,7 +1761,8 @@ impl Netd {
             TcpEvent::Released { conn } => {
                 // (a half-open connection puts its accept back, and what the connection held goes back to its account)
                 self.end_drain(conn);
-                self.parked.remove(&conn);
+                self.unpark(conn);
+                self.heap_refused = false;
                 // the connection left the table: if its peer's FIN was delivered but the socket not yet shut down, do it now
                 // (a FIN that arrives with nothing before it ends the connection in one step: the pump never sees it)
                 if let Some(&key) = self.streams.get(&conn) {
@@ -2320,7 +2378,8 @@ pub fn app_main() -> i32 {
         charged: BTreeMap::new(),
         budget,
         pressure: budget.pressure(),
-        parked: BTreeSet::new(),
+        parked: pn::Parked::default(),
+        heap_refused: false,
         rcv_largest: 0,
         draining: BTreeMap::new(),
         drain_keys: BTreeMap::new(),

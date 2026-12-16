@@ -267,15 +267,21 @@ fn the_send_want_follows_twice_the_congestion_window_while_cwnd_limited() {
 #[test]
 fn grow_applies_a_grant_and_never_shrinks() {
     let (mut a, _b) = established(cfg(16 * 1024, 1 << 20, 128 * 1024, 1 << 20), 100, 300);
-    let slack = a.charged_bytes() - 16 * 1024 - 128 * 1024;
-    a.grow(64 * 1024, 256 * 1024);
+    use nettcp::footprint::heap_footprint as fp;
+    let before = a.charged_bytes();
+    let cost = a.grow_cost(64 * 1024, 256 * 1024);
+    let added = a.grow(64 * 1024, 256 * 1024);
+    assert_eq!(added, cost, "the grant added what it was said to cost");
+    assert_eq!(a.charged_bytes(), before + cost);
     assert_eq!(
         (a.snd_buf_size(), a.rcv_buf_size()),
         (64 * 1024, 256 * 1024)
     );
     assert_eq!(
         a.charged_bytes(),
-        64 * 1024 + 256 * 1024 + slack,
+        before - fp(16 * 1024) - nettcp::reasm::Reasm::charge_of(128 * 1024, 127)
+            + fp(64 * 1024)
+            + nettcp::reasm::Reasm::charge_of(256 * 1024, 127),
         "the charge follows the size"
     );
     a.grow(1024, 1024);

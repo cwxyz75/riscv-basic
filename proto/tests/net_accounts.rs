@@ -354,3 +354,33 @@ fn so_rcvbuf_stores_the_clamped_value_and_reports_twice_it() {
     assert_eq!(stored_buf(0), 4_096, "at least the minimum");
     assert_eq!(reported_buf(stored_buf(u32::MAX), 131_072), 425_984);
 }
+
+#[test]
+fn a_parked_want_is_never_stuck_behind_a_dearer_one() {
+    use proto::net::Parked;
+    let mut p = Parked::default();
+    p.park(1, 512 * 1024);
+    p.park(2, 4096);
+    p.park(3, 64 * 1024);
+    assert_eq!(
+        p.cheapest(),
+        Some((4096, 2)),
+        "the cheapest first, whatever its id"
+    );
+    p.park(2, 1 << 20); // (it wants more now)
+    assert_eq!(p.cheapest(), Some((64 * 1024, 3)));
+    p.unpark(3);
+    p.unpark(3);
+    assert_eq!(p.cheapest(), Some((512 * 1024, 1)));
+    assert_eq!(p.len(), 2);
+    p.unpark(1);
+    p.unpark(2);
+    assert!(p.is_empty() && p.cheapest().is_none());
+    // many: still the cheapest, and the two maps agree
+    for id in 0..10_000u32 {
+        p.park(id, u64::from((id * 7919) % 10_007) + 1);
+    }
+    let (c, _) = p.cheapest().unwrap();
+    assert_eq!(c, 1);
+    assert_eq!(p.len(), 10_000);
+}

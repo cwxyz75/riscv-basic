@@ -532,3 +532,70 @@ fn rfc_6298_worked_examples() {
     h.after_syn_retransmit();
     assert_eq!(h.rto(), 3000 * MS);
 }
+
+#[test]
+fn a_heap_with_no_room_is_a_refusal_not_a_panic() {
+    use nettcp::sendbuf::SendBuf;
+    // (a request no allocator can meet)
+    let huge = usize::MAX / 4;
+    assert!(nettcp::footprint::try_zeroed(huge).is_none());
+    assert!(SendBuf::try_new(huge).is_none());
+    assert!(Reasm::try_with_slack(huge, 0).is_none());
+    // growth is all or nothing: a refusal leaves the ring and what it holds as they were
+    let mut s = SendBuf::new(8);
+    assert_eq!(s.push(b"abcdef"), 6);
+    assert!(!s.grow(huge));
+    assert_eq!(s.capacity(), 8);
+    let mut out = [0u8; 6];
+    assert_eq!(s.peek(0, &mut out), 6);
+    assert_eq!(&out, b"abcdef");
+    assert!(s.grow(32));
+    assert_eq!(s.capacity(), 32);
+    let mut r = Reasm::new(16);
+    assert!(!r.grow(huge));
+    assert_eq!(r.capacity(), 16);
+    assert!(r.grow(64));
+    assert_eq!(r.capacity(), 64);
+}
+
+#[test]
+fn the_footprint_is_what_the_heap_commits() {
+    use nettcp::footprint::heap_footprint as fp;
+    assert_eq!(fp(0), 0);
+    assert!(
+        fp(1) >= 4096 && fp(1) < 4200,
+        "a page and its share of the chunk's page 0"
+    );
+    assert!(fp(4096) < 4200);
+    // a 128 KiB ring takes a chunk of its own (63 usable pages hold one run of 32), and one a byte bigger is its own mapping
+    assert_eq!(fp(128 * 1024), 64 * 4096);
+    assert_eq!(fp(128 * 1024 + 1), 33 * 4096);
+    // never less than the bytes asked for
+    for n in (1..300_000).step_by(997) {
+        assert!(fp(n) >= n, "{n}");
+    }
+}
+
+#[test]
+fn what_a_conn_will_charge_is_known_before_it_is_built_and_is_what_it_charges() {
+    use nettcp::conn::{Config, Conn, Tuple};
+    let cfg = Config {
+        snd_buf: 16 * 1024,
+        rcv_buf: 128 * 1024,
+        snd_buf_max: 1 << 20,
+        rcv_buf_max: 6 << 20,
+        ..Config::default()
+    };
+    let a = Conn::connect(
+        Tuple {
+            local: [10, 0, 0, 1],
+            lport: 1,
+            remote: [10, 0, 0, 2],
+            rport: 2,
+        },
+        100,
+        cfg,
+        0,
+    );
+    assert_eq!(a.charged_bytes(), Conn::charge_bound(&cfg));
+}

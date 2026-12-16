@@ -85,7 +85,14 @@ struct Held {
     drv_job: u64,
     /// The stack's job (OD406: no limit of its own; its parent's bound it): the stack runs in it and is given a duplicate with INSPECT only
     /// (`Role::OwnJob`), from which it reads the room it has and derives its memory budget (KLIM9). 0 with no stack (`stackless`).
-    netd_job: u64,
+    netd_job: Cell<u64>,
+    /// What the stack's job is made with, again for each start of the stack: a restarted stack reads a job whose room the dead one's pages
+    /// no longer take (its pool is the same as the first's).
+    netd_limits: sys::Limits,
+    /// Set once the stack has been started: the next start makes a new job.
+    restarts_of_netd: Cell<bool>,
+    /// The job it is made under.
+    parent_job: u64,
     /// The claim's layout (the driver's argument; its DMA sizes are the first claim's).
     claim: devmgr::PciClaim,
     dev: RefCell<Device>,
@@ -494,12 +501,13 @@ pub fn app_main() -> i32 {
         return 29;
     }
     let drv_job = drv_job.a1 as u64;
+    let mut netd_limits = sys::NO_LIMITS;
     let netd_job = if stackless {
         0
     } else {
         // `NETD_PAGES=<n>` in our environment limits netd's job to n pages (the suite's way to give the stack a small memory budget: netd
         // takes its stream pool from the job's room)
-        let mut limits = sys::NO_LIMITS;
+        let limits = &mut netd_limits;
         if let Some(n) = env
             .var(b"NETD_PAGES")
             .and_then(|v| core::str::from_utf8(v).ok())
@@ -507,7 +515,7 @@ pub fn app_main() -> i32 {
         {
             limits[2] = n;
         }
-        let j = sys::job_create(job, &limits);
+        let j = sys::job_create(job, limits);
         if j.status != 0 {
             return 29;
         }
@@ -558,7 +566,10 @@ pub fn app_main() -> i32 {
         blob: blob.a1 as u64,
         devmgr: devmgr_ch,
         drv_job,
-        netd_job,
+        netd_job: Cell::new(netd_job),
+        netd_limits,
+        restarts_of_netd: Cell::new(false),
+        parent_job: job,
         claim,
         dev: RefCell::new(dev),
         stats: Cell::new(ReclaimStats::default()),
@@ -805,7 +816,12 @@ pub fn app_main() -> i32 {
                     pending.push((now2, idx as usize));
                     continue;
                 }
-                let restartable = !(20..=24).contains(&code);
+                // (netd's exit 9: it could not read the machine or its job, so it has no budget; a restart would read the same)
+                let no_budget = idx == 1 && code == 9;
+                if no_budget {
+                    rt::println!("##NETSUP netd has no memory budget (exit 9): not restarted");
+                }
+                let restartable = !(20..=24).contains(&code) && !no_budget;
                 match sup.on_exit(idx as usize, now2 * supervise::MS, restartable) {
                     Action::Restart { delay } => {
                         pending.push((now2 + delay / supervise::MS, idx as usize))
@@ -945,6 +961,15 @@ fn spawn_netd(
     let Some(mut hs) = stack_handles(h, ctl_end) else {
         return Err(24);
     };
+    // a job of its own for each start (the first was made with the supervisor; a restart replaces the dead stack's)
+    if h.netd_job.get() != 0 && h.restarts_of_netd.get() {
+        let j = sys::job_create(h.parent_job, &h.netd_limits);
+        if j.status != 0 {
+            return Err(29);
+        }
+        sys::handle_close(h.netd_job.replace(j.a1 as u64));
+    }
+    h.restarts_of_netd.set(true);
     // a connection of its own to the registry (a duplicate of the handle would share one channel with us)
     let Ok(reg) = rt::fs::Fs::new(registry).clone_conn(proto::file::rights::ALL) else {
         return Err(25);
@@ -956,7 +981,7 @@ fn spawn_netd(
     };
     hs.push(blob);
     // the job it runs in, INSPECT (and TRANSFER, to give it to the child) only: for reading its limits
-    let Some(own_job) = dup(h.netd_job, Rights::INSPECT.union(Rights::TRANSFER)) else {
+    let Some(own_job) = dup(h.netd_job.get(), Rights::INSPECT.union(Rights::TRANSFER)) else {
         return Err(25);
     };
     hs.push(own_job);
@@ -986,7 +1011,7 @@ fn spawn_netd(
         return Err(21);
     };
     // in the stack's own job, so that what it may use is what that job has
-    match image.spawn_in(&bytes, &hs, h.netd_job) {
+    match image.spawn_in(&bytes, &hs, h.netd_job.get()) {
         Ok(p) => Ok(p),
         Err(e) => {
             rt::println!("##NETSUP cannot start netd: {e:?}");

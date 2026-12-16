@@ -6,15 +6,23 @@
 //! The ranges are a map of absolute stream offsets (bytes since the first one R was given), so advancing `RCV.NXT` rewrites
 //! nothing, and an insert reads only the ranges it touches (`ranges_visited` counts them): `O(log n + touched)`.
 use alloc::collections::BTreeMap;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound::{Excluded, Included};
 
 /// The most out-of-order ranges a buffer of `cap` bytes keeps: one per KiB (the analogue of Linux charging each out-of-order
 /// buffer to the receive buffer, so the bookkeeping stays under 2% of R), and never fewer than eight.
-pub fn max_ranges(cap: usize) -> usize {
-    (cap / 1024).max(8)
+pub const fn max_ranges(cap: usize) -> usize {
+    let n = cap / 1024;
+    if n > 8 {
+        n
+    } else {
+        8
+    }
 }
+
+/// What one out-of-order range costs the heap: a slot of an ordered map of two `u32`s (the node shared over its fill and the nodes above:
+/// the owner's `btree_slot_bytes(8)`).
+pub const RANGE_SLOT_BYTES: usize = 48;
 
 pub struct Reasm {
     buf: Vec<u8>,
@@ -67,15 +75,31 @@ impl Reasm {
 
     /// A buffer of `cap` bytes with `slack` more behind it for an edge that was rounded up.
     pub fn with_slack(cap: usize, slack: usize) -> Reasm {
-        Reasm {
-            buf: vec![0u8; cap + slack],
+        Reasm::try_with_slack(cap, slack).expect("the heap has room")
+    }
+
+    /// As [`Reasm::with_slack`], or `None` when the heap has no room for the ring.
+    pub fn try_with_slack(cap: usize, slack: usize) -> Option<Reasm> {
+        Some(Reasm {
+            buf: crate::footprint::try_zeroed(cap + slack)?,
             nominal: cap,
             head: 0,
             ready: 0,
             base: 0,
             ranges: BTreeMap::new(),
             visited: 0,
-        }
+        })
+    }
+
+    /// What the buffer costs the heap, charged whole when it is made: the ring's footprint and the most the out-of-order ranges can hold
+    /// (`max_ranges` of the nominal size, a B-tree slot each), so what a peer's segments can make us keep is inside the charge.
+    pub fn charged(&self) -> usize {
+        Reasm::charge_of(self.nominal, self.buf.len() - self.nominal)
+    }
+
+    /// The charge of a buffer of `cap` bytes with `slack` behind it ([`Reasm::charged`] before it is made).
+    pub const fn charge_of(cap: usize, slack: usize) -> usize {
+        crate::footprint::heap_footprint(cap + slack) + max_ranges(cap) * RANGE_SLOT_BYTES
     }
 
     /// The buffer's size (what the window is measured against); the ring is `physical()`.
@@ -112,17 +136,20 @@ impl Reasm {
 
     /// Make the buffer `cap` bytes (never smaller): the ring is copied into a larger one, in order, so nothing moves relative
     /// to `RCV.NXT` and the ranges are unchanged.
-    pub fn grow(&mut self, cap: usize) {
+    pub fn grow(&mut self, cap: usize) -> bool {
         if cap <= self.nominal {
-            return;
+            return true;
         }
         let slack = self.buf.len() - self.nominal;
-        let mut bigger = vec![0u8; cap + slack];
+        let Some(mut bigger) = crate::footprint::try_zeroed(cap + slack) else {
+            return false;
+        };
         let n = self.buf.len();
         ring_read(&self.buf, self.head, &mut bigger[..n]);
         self.buf = bigger;
         self.nominal = cap;
         self.head = 0;
+        true
     }
 
     fn at(&self, off_from_nxt: usize) -> usize {

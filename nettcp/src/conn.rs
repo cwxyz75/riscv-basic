@@ -284,9 +284,17 @@ pub struct Conn {
 }
 
 impl Conn {
-    fn base(tuple: Tuple, cfg: Config, iss: u32, now: Instant, ws_offer: Option<u8>) -> Conn {
+    fn base(
+        tuple: Tuple,
+        cfg: Config,
+        iss: u32,
+        now: Instant,
+        ws_offer: Option<u8>,
+    ) -> Option<Conn> {
         let slack = ws_offer.map_or(0, |s| (1usize << s) - 1);
-        Conn {
+        let sbuf = SendBuf::try_new(cfg.snd_buf)?;
+        let rbuf = Reasm::try_with_slack(cfg.rcv_buf, slack)?;
+        Some(Conn {
             tuple,
             cfg,
             state: State::Closed,
@@ -299,7 +307,7 @@ impl Conn {
             max_wnd: 0,
             peer_mss: DEFAULT_PEER_MSS,
             snd_wscale: 0,
-            sbuf: SendBuf::new(cfg.snd_buf),
+            sbuf,
             data_base: iss.wrapping_add(1),
             fin_seq: None,
             pending_close: false,
@@ -310,7 +318,7 @@ impl Conn {
             rcv_wscale: 0,
             scaling: false,
             ws_offer,
-            rbuf: Reasm::with_slack(cfg.rcv_buf, slack),
+            rbuf,
             fin_rcvd: false,
             syn_pending: false,
             synack_pending: false,
@@ -349,7 +357,7 @@ impl Conn {
             want_snd: 0,
             want_rcv: 0,
             notes: Notes::default(),
-        }
+        })
     }
 
     /// The peer's SYN (or SYN-ACK) options: its MSS, and its window scale, which is used only if we offered ours too.
@@ -410,17 +418,53 @@ impl Conn {
 
     /// An active open: the first `poll` sends the SYN.
     pub fn connect(tuple: Tuple, iss: u32, cfg: Config, now: Instant) -> Conn {
-        let mut c = Conn::base(tuple, cfg, iss, now, Some(wscale_for(cfg.rcv_max())));
+        Conn::try_connect(tuple, iss, cfg, now).expect("the heap has room")
+    }
+
+    /// An active open, or `None` when the heap has no room for the buffers (nothing was kept).
+    pub fn try_connect(tuple: Tuple, iss: u32, cfg: Config, now: Instant) -> Option<Conn> {
+        let mut c = Conn::base(tuple, cfg, iss, now, Some(wscale_for(cfg.rcv_max())))?;
         c.state = State::SynSent;
         c.syn_pending = true;
-        c
+        Some(c)
+    }
+
+    /// The most [`Conn::charged_bytes`] a connection made with `cfg` can have at the start: both rings' footprints, the window-scale
+    /// slack of the receive ring when scaling is offered (always for an active open), and the out-of-order allowance.
+    pub fn charge_bound(cfg: &Config) -> usize {
+        Conn::charge_for(cfg, true)
+    }
+
+    /// What a passive open from `syn` would charge, computed without building anything: a SYN the owner cannot afford allocates nothing.
+    pub fn accept_bytes(cfg: &Config, syn: &Tcp<'_>) -> usize {
+        Conn::charge_for(cfg, syn.options.window_scale.is_some())
+    }
+
+    fn charge_for(cfg: &Config, scaling: bool) -> usize {
+        let slack = if scaling {
+            (1usize << wscale_for(cfg.rcv_max())) - 1
+        } else {
+            0
+        };
+        crate::footprint::heap_footprint(cfg.snd_buf) + Reasm::charge_of(cfg.rcv_buf, slack)
     }
 
     /// A passive open from a SYN that arrived for a listener: the first `poll` sends the SYN-ACK.
     pub fn accept(tuple: Tuple, syn: &Tcp<'_>, iss: u32, cfg: Config, now: Instant) -> Conn {
+        Conn::try_accept(tuple, syn, iss, cfg, now).expect("the heap has room")
+    }
+
+    /// A passive open, or `None` when the heap has no room for the buffers (nothing was kept).
+    pub fn try_accept(
+        tuple: Tuple,
+        syn: &Tcp<'_>,
+        iss: u32,
+        cfg: Config,
+        now: Instant,
+    ) -> Option<Conn> {
         // our SYN-ACK carries the window scale option only if the SYN did
         let ws_offer = syn.options.window_scale.map(|_| wscale_for(cfg.rcv_max()));
-        let mut c = Conn::base(tuple, cfg, iss, now, ws_offer);
+        let mut c = Conn::base(tuple, cfg, iss, now, ws_offer)?;
         c.state = State::SynReceived;
         c.irs = syn.seq;
         c.rcv_nxt = syn.seq.wrapping_add(1);
@@ -431,7 +475,7 @@ impl Conn {
         c.max_wnd = c.snd_wnd;
         c.peer_syn_options(&syn.options);
         c.synack_pending = true;
-        c
+        Some(c)
     }
 
     pub fn state(&self) -> State {
@@ -474,7 +518,7 @@ impl Conn {
     }
     /// What the connection's buffers hold in memory: S, R and R's window-scale slack. The owner charges this.
     pub fn charged_bytes(&self) -> usize {
-        self.sbuf.capacity() + self.rbuf.physical()
+        crate::footprint::heap_footprint(self.sbuf.capacity()) + self.rbuf.charged()
     }
     /// What the counters of the owner should add, since the last call.
     pub fn take_notes(&mut self) -> Notes {
@@ -763,19 +807,31 @@ impl Conn {
 
     /// What `grow(snd, rcv)` adds to [`Conn::charged_bytes`]: the owner charges it before the grant. The sizes are clamped as `grow` clamps them.
     pub fn grow_cost(&self, snd: usize, rcv: usize) -> usize {
-        let s = snd
-            .min(self.cfg.snd_max())
-            .saturating_sub(self.sbuf.capacity());
-        let r = rcv
-            .min(self.cfg.rcv_max())
-            .saturating_sub(self.rbuf.capacity());
+        let snd = snd.min(self.cfg.snd_max());
+        let rcv = rcv.min(self.cfg.rcv_max());
+        let s = if snd > self.sbuf.capacity() {
+            crate::footprint::heap_footprint(snd)
+                .saturating_sub(crate::footprint::heap_footprint(self.sbuf.capacity()))
+        } else {
+            0
+        };
+        let r = if rcv > self.rbuf.capacity() {
+            let slack = self.rbuf.physical() - self.rbuf.capacity();
+            Reasm::charge_of(rcv, slack).saturating_sub(self.rbuf.charged())
+        } else {
+            0
+        };
         s + r
     }
 
-    /// Apply a grant: the buffers become `snd` and `rcv` bytes, never smaller than they are and never above their maxima.
-    pub fn grow(&mut self, snd: usize, rcv: usize) {
+    /// Apply a grant: the buffers become `snd` and `rcv` bytes, never smaller than they are and never above their maxima. Each ring is
+    /// grown alone and all or nothing, so a heap with no room for one leaves it as it was and the other may still grow; returns what
+    /// [`Conn::charged_bytes`] gained (at most the cost the owner charged).
+    pub fn grow(&mut self, snd: usize, rcv: usize) -> usize {
+        let before = self.charged_bytes();
         self.sbuf.grow(snd.min(self.cfg.snd_max()));
         self.rbuf.grow(rcv.min(self.cfg.rcv_max()));
+        self.charged_bytes().saturating_sub(before)
     }
 
     // ---------------------------------------------------------------- segments arriving

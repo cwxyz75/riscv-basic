@@ -235,6 +235,39 @@ impl HeldSocks {
     }
 }
 
+/// The buffer wants a pool had no room for, each with what it costs: `cheapest` is the one to try first, and when it does not fit nothing
+/// dearer does, so no want waits behind one it could pass. Every operation is one or two map steps.
+#[derive(Default, Debug)]
+pub struct Parked {
+    by_id: BTreeMap<u32, u64>,
+    by_cost: BTreeSet<(u64, u32)>,
+}
+
+impl Parked {
+    /// `id` waits for `cost` bytes (replacing what it waited for).
+    pub fn park(&mut self, id: u32, cost: u64) {
+        if let Some(old) = self.by_id.insert(id, cost) {
+            self.by_cost.remove(&(old, id));
+        }
+        self.by_cost.insert((cost, id));
+    }
+    pub fn unpark(&mut self, id: u32) {
+        if let Some(old) = self.by_id.remove(&id) {
+            self.by_cost.remove(&(old, id));
+        }
+    }
+    /// The want that costs least: `(cost, id)`.
+    pub fn cheapest(&self) -> Option<(u64, u32)> {
+        self.by_cost.first().copied()
+    }
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+}
+
 /// The stack's memory for streams, worked out once at start from the machine and the room its job has (KLIM9): Linux's `tcp_mem[2]` (3/32 of
 /// RAM) bounded by what the job can hold, and the ceilings of orphans and TIME-WAIT records from RAM (`tcp_init`'s `ehash / 2`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

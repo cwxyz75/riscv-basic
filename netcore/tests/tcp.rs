@@ -889,7 +889,7 @@ fn a_syn_takes_a_posted_accept_only_if_its_buffers_fit_the_room_and_takes_exactl
     n.b.core.tcp_post_accept(l, 1, big).unwrap();
     n.b.core.tcp_post_accept(l, 2, big).unwrap();
     // room for one connection of 32 KiB and its slack (shift 5: 31 bytes) less one byte: a SYN is dropped, and the accept stays
-    let need = 32 * 1024 + 31;
+    let need = netcore::tcp_charge_bound(&big);
     n.b.core.tcp_set_accept_room(need as u64 - 1);
     n.a.core.tcp_connect(IP_B, 80, None, big, n.now).unwrap();
     n.run_for(500 * MS);
@@ -976,7 +976,15 @@ fn a_grant_costs_what_it_adds_and_is_counted_and_a_want_can_be_asked_again() {
     );
     // a size beyond the maximum costs what the clamp allows, and nothing is asked for twice
     let again = n.a.core.tcp_grow_cost(a, 1 << 30, 1 << 30);
-    assert_eq!(again, (1 << 20) - s + (1 << 20) - r.max(16 * 1024));
+    {
+        use nettcp::footprint::heap_footprint as fp;
+        use nettcp::reasm::Reasm;
+        let r0 = r.max(16 * 1024);
+        assert_eq!(
+            again,
+            (fp(1 << 20) - fp(s)) + (Reasm::charge_of(1 << 20, 31) - Reasm::charge_of(r0, 31))
+        );
+    }
     assert_eq!(n.a.core.tcp_grow_cost(a, 1, 1), 0, "never smaller");
     assert_eq!(n.a.core.tcp_grow_cost(9999, 1 << 20, 1 << 20), 0);
 }
@@ -1537,8 +1545,8 @@ fn buffer_wants_are_reported_once_until_they_rise_and_a_removed_connection_leave
     });
     assert_eq!(
         n.a.core.tcp_charged_bytes(a),
-        32 * 1024 + 31,
-        "S + R + the slack of shift 5"
+        netcore::tcp_charge_bound(&big),
+        "the rings' footprints, the slack of shift 5, and the out-of-order allowance"
     );
     let info = n.a.core.tcp_info(a).unwrap();
     assert_eq!((info.snd_buf, info.rcv_buf), (16 * 1024, 16 * 1024));
@@ -1568,4 +1576,150 @@ fn buffer_wants_are_reported_once_until_they_rise_and_a_removed_connection_leave
     n.a.core.tcp_abort(a);
     n.run_for(2000 * MS);
     assert!(n.a.core.take_tcp_buffer_wants().iter().all(|w| w.0 != a));
+}
+
+/// `count` half-open connections on listener `l` (cookies from `first`): each SYN reaches b and takes a posted accept, and b's SYN-ACK is
+/// never delivered. The two sides must have met once before, so that no ARP is left to ask.
+fn half_open(n: &mut Net, l: ListenerId, first: u32, count: usize) {
+    for k in 0..count {
+        n.b.core
+            .tcp_post_accept(l, first + k as u32, cfg())
+            .unwrap();
+        n.a.core.tcp_connect(IP_B, 82, None, cfg(), n.now).unwrap();
+        let out = frames(&mut n.a, n.now);
+        deliver(&mut n.b, &out, n.now);
+        let _ = frames(&mut n.b, n.now); // (the SYN-ACK is lost)
+        n.now += MS;
+    }
+}
+
+#[test]
+fn a_listener_close_and_an_accept_cancel_read_only_their_own_half_open_connections() {
+    let mut visits = vec![];
+    for size in [50usize, 500] {
+        let mut n = Net::clean();
+        // the sides meet once (ARP), on another port
+        let l0 = n.b.core.tcp_listen(None, 80).unwrap();
+        n.b.core.tcp_post_accept(l0, 1, cfg()).unwrap();
+        n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+        n.run_for(3 * MS);
+        let l = n.b.core.tcp_listen(None, 82).unwrap();
+        let other = n.b.core.tcp_listen(None, 83).unwrap();
+        half_open(&mut n, l, 1000, size);
+        // (one more on a listener of its own: its tuple goes to port 82, so take it from there and file it by its own accept)
+        n.b.core.tcp_check_indices().unwrap();
+        let before = n.b.core.tcp_half_open_visits();
+        assert!(n.b.core.tcp_cancel_accept(l, 1000));
+        let one = n.b.core.tcp_half_open_visits() - before;
+        n.b.core.tcp_check_indices().unwrap();
+        // cancelling an accept nothing took reads nothing
+        let before = n.b.core.tcp_half_open_visits();
+        assert!(!n.b.core.tcp_cancel_accept(other, 7));
+        assert_eq!(n.b.core.tcp_half_open_visits(), before);
+        // closing the listener drops each of its half-open connections, and only those
+        let before = n.b.core.tcp_half_open_visits();
+        n.b.core.tcp_close_listener(l);
+        let all = n.b.core.tcp_half_open_visits() - before;
+        assert_eq!(
+            all,
+            size as u64 - 1,
+            "one row for each half-open connection"
+        );
+        n.b.core.tcp_check_indices().unwrap();
+        // the established connection on the other listener is untouched
+        assert_eq!(n.b.core.tcp_conn_count(), 1);
+        visits.push(one);
+    }
+    assert_eq!(visits, [1, 1], "a cancel reads one row at either size");
+}
+
+mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        pub static BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub struct Counting;
+
+    // SAFETY: every call is the system allocator's; only a thread-local counter is added.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let _ = BYTES.try_with(|b| b.set(b.get() + l.size()));
+            System.alloc(l)
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            System.dealloc(p, l)
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            let _ = BYTES.try_with(|b| b.set(b.get() + l.size()));
+            System.alloc_zeroed(l)
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            let _ = BYTES.try_with(|b| b.set(b.get() + n));
+            System.realloc(p, l, n)
+        }
+    }
+
+    pub fn bytes() -> usize {
+        BYTES.with(|b| b.get())
+    }
+}
+
+#[global_allocator]
+static COUNTING: alloc_count::Counting = alloc_count::Counting;
+
+#[test]
+fn a_syn_the_room_refuses_allocates_no_buffers() {
+    let mut n = Net::clean();
+    let big = TcpConfig {
+        snd_buf: 64 * 1024,
+        rcv_buf: 64 * 1024,
+        snd_buf_max: 1 << 20,
+        rcv_buf_max: 1 << 20,
+        ..TcpConfig::default()
+    };
+    // the sides meet once (ARP)
+    let l0 = n.b.core.tcp_listen(None, 80).unwrap();
+    n.b.core.tcp_post_accept(l0, 1, cfg()).unwrap();
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(3 * MS);
+    let l = n.b.core.tcp_listen(None, 82).unwrap();
+    n.b.core.tcp_post_accept(l, 2, big).unwrap();
+    n.a.core.tcp_connect(IP_B, 82, None, big, n.now).unwrap();
+    let syn = frames(&mut n.a, n.now);
+    assert_eq!(syn.len(), 1);
+    // no room: the SYN costs the heap far less than the 128 KiB of buffers it asks for
+    n.b.core.tcp_set_accept_room(0);
+    let b0 = alloc_count::bytes();
+    deliver(&mut n.b, &syn, n.now);
+    let refused = alloc_count::bytes() - b0;
+    assert!(
+        refused < 8 * 1024,
+        "a refused SYN allocated {refused} bytes"
+    );
+    assert_eq!(n.b.core.tcp_conn_count(), 1);
+    assert!(n.b.core.counters().tcp_listen_overflow >= 1);
+    // the room is there: the same SYN again (a retransmission) builds the connection and its buffers
+    n.b.core.tcp_set_accept_room(u64::MAX);
+    let b0 = alloc_count::bytes();
+    deliver(&mut n.b, &syn, n.now);
+    let taken = alloc_count::bytes() - b0;
+    assert!(taken >= 128 * 1024, "the control: {taken} bytes");
+    assert_eq!(n.b.core.tcp_conn_count(), 2);
+}
+
+#[test]
+fn the_out_of_order_ranges_are_inside_the_charge() {
+    // the most a peer can make a receive buffer keep as ranges is charged with the buffer, a map slot each
+    assert!(nettcp::reasm::RANGE_SLOT_BYTES >= netcore::btree_slot_bytes(8));
+    for cap in [4096usize, 16 * 1024, 128 * 1024, 6 << 20] {
+        let ring = nettcp::footprint::heap_footprint(cap);
+        let all = nettcp::reasm::Reasm::charge_of(cap, 0);
+        assert_eq!(
+            all - ring,
+            nettcp::reasm::max_ranges(cap) * nettcp::reasm::RANGE_SLOT_BYTES
+        );
+    }
 }
