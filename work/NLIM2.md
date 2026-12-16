@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: net-limits
-blocked_by: [NLIM1, KLIM9, QDEF2]
+blocked_by: [NLIM1, QDEF2]
 refs: [NLIM0, OD411, OD406, OD104, KLIM9, QDEF2, S9-SPEC, NET-SPEC, R-SPEC, T96, T98]
 ---
 

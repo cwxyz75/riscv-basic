@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: quota-defaults
-blocked_by: [KLIM9, LLIM1]
+blocked_by: [LLIM1]
 refs: [QDEF0, IOL7, OD406, OD409, OD247, OD118, OD213, OD92, S4-SPEC, SCHED-SMP-SPEC, USER-VIEW-SPEC, T328, T136, T131, T15]
 ---
 

@@ -4055,7 +4055,7 @@ fn fill_slots(w: &mut W, e: abi::Handle, slots: usize) {
     }
 }
 
-/// OD407 (5), KLIM5 (the TOO_BIG over `CLONE_HANDLE_SLOTS` is gone): a source of 200,000 slots (65,536 was the most) is copied whole, slot for slot, with
+/// OD407 (5), KLIM5 (the old fixed cap on the slots, and its TOO_BIG, are gone): a source of 200,000 slots (65,536 was the most) is copied whole, slot for slot, with
 /// the same generations, each handle owning a reference of its own; the kernel bytes of the target's table are charged a step at a time and are what the table says
 /// it was charged.
 #[test]
