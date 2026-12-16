@@ -58,20 +58,11 @@ pub struct Tcb {
     start: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     arg: *mut c_void,
     keys: [*mut c_void; KEYS],
-    /// The values of keys `KEYS..`, grown by `pthread_setspecific` (null: none yet); owned by the TCB, freed with it.
-    more: *mut alloc::vec::Vec<*mut c_void>,
+    /// The values of keys `KEYS..`, grown by `pthread_setspecific` (empty until the first such key is set); freed with the TCB.
+    more: alloc::vec::Vec<*mut c_void>,
     main: bool,
     /// The thread's `poll` set (`poll.rs`; 0: none yet).
     poll: usize,
-}
-
-impl Drop for Tcb {
-    fn drop(&mut self) {
-        if !self.more.is_null() {
-            // SAFETY: made by `Box::into_raw` in `set_key`, owned by this TCB.
-            drop(unsafe { Box::from_raw(self.more) });
-        }
-    }
 }
 
 /// Who owns a lock: the thread's TCB address, or 1 for a thread without one (never 0, which means
@@ -128,7 +119,7 @@ fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
         start: None,
         arg: core::ptr::null_mut(),
         keys: [core::ptr::null_mut(); KEYS],
-        more: core::ptr::null_mut(),
+        more: alloc::vec::Vec::new(),
         main,
         poll: 0,
     }))
@@ -1302,13 +1293,22 @@ pub unsafe extern "C" fn pthread_once(once: *mut AtomicU32, f: extern "C" fn()) 
     }
 }
 
+/// The keys made, as an id allocator behind one mutex taken only by `pthread_key_create` and `_delete` (never on a per-call path of
+/// `setspecific` or `getspecific`).
 static KEY_USED: Mutex<fdtable::Ids> = Mutex::new(fdtable::Ids::new());
+/// One past the highest key ever made: what `pthread_setspecific` checks a key past the inline ones against, with no lock (CONCURRENCY.md).
+static KEYS_MADE: AtomicU32 = AtomicU32::new(0);
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_key_create(key: *mut u32, _destructor: *const c_void) -> c_int {
     // no count (OD406): the lowest freed key or a new one; refused (EAGAIN, POSIX's code) only when memory is
-    let Some(i) = KEY_USED.lock().take() else {
-        return EAGAIN;
+    let i = {
+        let mut ids = KEY_USED.lock();
+        let Some(i) = ids.take() else {
+            return EAGAIN;
+        };
+        KEYS_MADE.store(ids.issued(), Ordering::Release);
+        i
     };
     *key = i;
     // a re-used index must not show the old key's value (in this thread; others: T52)
@@ -1317,8 +1317,8 @@ pub unsafe extern "C" fn pthread_key_create(key: *mut u32, _destructor: *const c
         let i = i as usize;
         if i < KEYS {
             (*t).keys[i] = core::ptr::null_mut();
-        } else if !(*t).more.is_null() {
-            let more = &mut *(*t).more;
+        } else {
+            let more = &mut *core::ptr::addr_of_mut!((*t).more);
             if let Some(v) = more.get_mut(i - KEYS) {
                 *v = core::ptr::null_mut();
             }
@@ -1339,7 +1339,7 @@ pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn pthread_setspecific(key: u32, value: *const c_void) -> c_int {
     let t = tcb();
-    if t.is_null() || !KEY_USED.lock().is_live(key) {
+    if t.is_null() {
         return EINVAL;
     }
     let i = key as usize;
@@ -1347,10 +1347,11 @@ pub unsafe extern "C" fn pthread_setspecific(key: u32, value: *const c_void) -> 
         (*t).keys[i] = value as *mut c_void;
         return 0;
     }
-    if (*t).more.is_null() {
-        (*t).more = Box::into_raw(Box::new(alloc::vec::Vec::new()));
+    // (a key never made is refused before anything grows)
+    if key >= KEYS_MADE.load(Ordering::Acquire) {
+        return EINVAL;
     }
-    let more = &mut *(*t).more;
+    let more = &mut *core::ptr::addr_of_mut!((*t).more);
     let at = i - KEYS;
     if more.len() <= at {
         if more.try_reserve(at + 1 - more.len()).is_err() {
@@ -1372,10 +1373,7 @@ pub unsafe extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
     if i < KEYS {
         return (*t).keys[i];
     }
-    if (*t).more.is_null() {
-        return core::ptr::null_mut();
-    }
-    let more = &*(*t).more;
+    let more = &*core::ptr::addr_of!((*t).more);
     more.get(i - KEYS).copied().unwrap_or(core::ptr::null_mut())
 }
 

@@ -74,7 +74,10 @@ static void streams(void) {
     int flushed = fflush(NULL) == 0;
     int closed = 1;
     /* in an order that is neither the one they were made in nor its reverse: every unlink is from the middle of the list */
-    for (int k = 0; k < opened; k++) closed &= fclose(f[(k * 7919) % STREAMS]) == 0;
+    for (int k = 0; k < STREAMS; k++) {
+        FILE *one = f[(k * 7919) % STREAMS];
+        if (one) closed &= fclose(one) == 0;
+    }
     close(p[1]);
     void *lines = 0;
     if (made) pthread_join(reader, &lines);
@@ -171,12 +174,11 @@ static void selects(void) {
     struct rlimit rl;
     int ok = getrlimit(RLIMIT_NOFILE, &rl) == 0;
     int at[HIGH_N] = {1050, 1300, 1500};
-    int pw[HIGH_N], pr[HIGH_N];
+    int pw[HIGH_N] = {-1, -1, -1};
     for (int i = 0; ok && i < HIGH_N; i++) {
         int p[2];
         ok = pipe(p) == 0 && dup2(p[0], at[i]) == at[i];
         if (ok) close(p[0]);
-        pr[i] = p[0];
         pw[i] = p[1];
     }
     CHECK(ok, "three pipes whose read ends are descriptors 1050, 1300 and 1500");
@@ -215,7 +217,10 @@ static void selects(void) {
 #endif
     (void)big;
     CHECK(refused, "n over the soft limit is EINVAL");
-    for (int i = 0; i < HIGH_N; i++) close(at[i]), close(pw[i]);
+    for (int i = 0; i < HIGH_N; i++) {
+        close(at[i]);
+        if (pw[i] >= 0) close(pw[i]);
+    }
 }
 
 /* ---- popen ---- */

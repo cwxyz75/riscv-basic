@@ -316,6 +316,7 @@ pub extern "C" fn rand() -> c_int {
     }
 }
 
+/// The handlers, in registration order. Taken only to push or pop (never across a handler's call), so it is a leaf lock.
 static ATEXIT: Mutex<Vec<extern "C" fn()>> = Mutex::new(Vec::new());
 
 /// Register `f` to run at exit. No count (OD406): the list grows with memory, and a refusal (-1) is the allocator's.

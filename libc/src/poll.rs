@@ -1067,9 +1067,10 @@ pub unsafe extern "C" fn select(
     e: *mut FdSet,
     tv: *const [i64; 2],
 ) -> c_int {
-    // (`n` over the soft limit is refused, as Linux's `n > max_fds`; sets are read as `n.div_ceil(64)` words)
+    // (`n` over the soft limit, or over FD_SETSIZE if that is larger, is refused: Linux clamps instead, the OS tells; sets are read as
+    // `n.div_ceil(64)` words)
     let n = match usize::try_from(n) {
-        Ok(n) if n as u64 <= crate::fd::limits().0 => n,
+        Ok(n) if n as u64 <= crate::fd::limits().0.max(FD_SETSIZE as u64) => n,
         _ => return fail(EINVAL),
     };
     let words = |s: *mut FdSet| s as *mut u64;

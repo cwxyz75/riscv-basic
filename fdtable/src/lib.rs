@@ -246,6 +246,11 @@ impl Ids {
         self.steps
     }
 
+    /// One past the highest id ever given.
+    pub fn issued(&self) -> u32 {
+        self.next
+    }
+
     /// Whether `id` is in use.
     pub fn is_live(&self, id: u32) -> bool {
         self.live.get(id as usize).copied().unwrap_or(false)
