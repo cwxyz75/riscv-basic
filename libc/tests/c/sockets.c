@@ -156,6 +156,46 @@ static void tcp_loopback(void) {
     close(l);
 }
 
+/* NLIM3: Linux's backlog. SOMAXCONN is 4096; a listener queues its backlog of completed connections before any accept, and each accept
+ * returns one of them, with the byte its client sent. */
+static void backlog_queues_connections(void) {
+    CHECK(SOMAXCONN == 4096, "SOMAXCONN is Linux's 4096");
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = addr_of("0.0.0.0", 7304);
+    CHECK(bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, SOMAXCONN) == 0, "listen(SOMAXCONN)");
+    enum { N = 64 };
+    int c[N];
+    struct sockaddr_in to = addr_of("127.0.0.1", 7304);
+    int up = 0;
+    for (int i = 0; i < N; i++) {
+        c[i] = socket(AF_INET, SOCK_STREAM, 0);
+        fcntl(c[i], F_SETFL, fcntl(c[i], F_GETFL) | O_NONBLOCK);
+        int r = connect(c[i], (struct sockaddr *)&to, sizeof to);
+        CHECK(r == 0 || errno == EINPROGRESS, "a nonblocking connect starts with no accept posted by the program");
+    }
+    for (int i = 0; i < N; i++) {
+        struct pollfd p = {c[i], POLLOUT, 0};
+        if (poll(&p, 1, 5000) == 1 && (p.revents & POLLOUT)) up++;
+        unsigned char b = (unsigned char)i;
+        send(c[i], &b, 1, 0);
+    }
+    CHECK(up == N, "all 64 connections complete before the first accept");
+    int seen[N] = {0}, got = 0;
+    for (int i = 0; i < N; i++) {
+        int s = accept(l, NULL, NULL);
+        if (s < 0) break;
+        unsigned char b = 255;
+        if (recv(s, &b, 1, 0) == 1 && b < N && !seen[b]) {
+            seen[b] = 1;
+            got++;
+        }
+        close(s);
+    }
+    CHECK(got == N, "64 accepts return the 64 connections, each with its own byte");
+    for (int i = 0; i < N; i++) close(c[i]);
+    close(l);
+}
+
 static void nonblocking_and_poll(void) {
     int l = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = addr_of("0.0.0.0", 7301);
@@ -298,6 +338,7 @@ int sockets_test(void) {
     refusals();
     tcp_loopback();
     nonblocking_and_poll();
+    backlog_queues_connections();
     abort_and_reset();
     names();
     udp();

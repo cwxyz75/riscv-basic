@@ -321,6 +321,19 @@ impl Net {
         oflags: u32,
         deadline: u64,
     ) -> Result<(u64, Vec<u8>), NetError> {
+        self.open_endpoint_with(kind, port, addr, oflags, (0, 0, 0), deadline)
+    }
+
+    /// `open_endpoint` with a listener's `(backlog, snd_buf, rcv_buf)`.
+    fn open_endpoint_with(
+        &self,
+        kind: u16,
+        port: u16,
+        addr: [u8; 4],
+        oflags: u32,
+        (backlog, snd_buf, rcv_buf): (u32, u32, u32),
+        deadline: u64,
+    ) -> Result<(u64, Vec<u8>), NetError> {
         let c = sys::channel_create();
         if c.status != 0 {
             return Err(NetError::Sys(c.status));
@@ -332,6 +345,9 @@ impl Net {
                 local_port: port,
                 local_addr: addr,
                 oflags,
+                backlog,
+                snd_buf,
+                rcv_buf,
             },
             Some(theirs),
             deadline,
@@ -583,7 +599,9 @@ impl Net {
         Ok(Stream::new(ch, mine))
     }
 
-    /// Listen on `port` and post `backlog` accepts (at most 16).
+    /// Listen on `port` with a backlog of `backlog` connections (the stack clamps it to `[1, SOMAXCONN]`) and post **one** accept: the
+    /// connections that arrive wait in the stack's accept queue, and each `accept` posts the next. A `backlog` of 0 posts nothing (the
+    /// caller posts by hand with the sizes it wants); the stack's backlog is then 1. The connections are made with the default buffers.
     pub fn listen_stream(
         &self,
         port: u16,
@@ -591,19 +609,39 @@ impl Net {
         oflags: u32,
         deadline: u64,
     ) -> Result<Listener, NetError> {
-        let (ch, body) =
-            self.open_endpoint(pn::kind::TCP_LISTENER, port, [0; 4], oflags, deadline)?;
+        self.listen_stream_with(port, backlog, oflags, (0, 0), deadline)
+    }
+
+    /// `listen_stream` with the listener's buffer sizes (`SO_SNDBUF` and `SO_RCVBUF`; 0 the defaults), which its queued connections have.
+    pub fn listen_stream_with(
+        &self,
+        port: u16,
+        backlog: usize,
+        oflags: u32,
+        (snd_buf, rcv_buf): (u32, u32),
+        deadline: u64,
+    ) -> Result<Listener, NetError> {
+        let asked = backlog.min(pn::limits::SOMAXCONN as usize) as u32;
+        let (ch, body) = self.open_endpoint_with(
+            pn::kind::TCP_LISTENER,
+            port,
+            [0; 4],
+            oflags,
+            (asked, snd_buf, rcv_buf),
+            deadline,
+        )?;
         let (port, _) = pn::decode_open_reply(&body).ok_or(NetError::Garbled)?;
         let l = Listener {
             ch,
             port,
+            bufs: (snd_buf, rcv_buf),
             posted: Mutex::new(Posted {
                 list: Vec::new(),
                 next_cookie: 1,
             }),
         };
-        for _ in 0..backlog.min(pn::limits::POSTED_ACCEPTS_MAX) {
-            l.post(0, 0)?;
+        if backlog > 0 {
+            l.post(snd_buf, rcv_buf)?;
         }
         Ok(l)
     }
@@ -613,6 +651,8 @@ impl Net {
 pub struct Listener {
     ch: u64,
     pub port: u16,
+    /// The buffer sizes the listener's own accepts ask for (its `SO_SNDBUF` and `SO_RCVBUF`).
+    bufs: (u32, u32),
     /// Held while an accept is posted and while an event is taken and matched with its accept (so that no thread sees the answer to
     /// an accept another has not yet noted); never across a wait.
     posted: Mutex<Posted>,
@@ -643,8 +683,12 @@ impl Listener {
             return Err(NetError::Sys(pair.status));
         }
         let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
-        let cookie = p.next_cookie;
-        p.next_cookie = p.next_cookie.wrapping_add(1).max(1);
+        // (a cookie is never one of an accept the stack still holds, however many accepts have been posted: the counter wraps past 2^32)
+        let mut cookie = p.next_cookie;
+        while cookie == 0 || p.list.iter().any(|e| e.0 == cookie) {
+            cookie = cookie.wrapping_add(1);
+        }
+        p.next_cookie = cookie.wrapping_add(1).max(1);
         let msg = pn::encode_accept(cookie, snd_buf, rcv_buf);
         let hs = [ctheirs, stheirs];
         let w = sys::channel_write(self.ch, msg.as_ptr(), msg.len(), hs.as_ptr(), 2);
@@ -662,9 +706,16 @@ impl Listener {
         Ok(())
     }
 
-    /// Wait for the next connection and re-post the accept it used.
+    /// Wait for the next connection and post the accept after it (one accept is posted at a time; the stack queues the rest). With no
+    /// accept posted (the last one was refused), post one first: a refusal is this call's error, never a hang.
     pub fn accept(&self, deadline: u64) -> Result<Stream, NetError> {
         loop {
+            {
+                let mut p = self.posted.lock();
+                if p.list.is_empty() {
+                    self.post_in(&mut p, self.bufs.0, self.bufs.1)?;
+                }
+            }
             let closed = wait_event(self.ch, deadline)?;
             let mut p = self.posted.lock();
             let Some(b) = try_event(self.ch)? else {
@@ -695,12 +746,17 @@ impl Listener {
                 Some(EpEvent::Notice {
                     code: pn::notice::CONNECT_FAILED,
                     cookie,
-                    ..
+                    detail,
                 }) => {
                     if let Some(i) = p.list.iter().position(|a| a.0 == cookie) {
                         let (_, c, s, _, _) = p.list.swap_remove(i);
                         sys::handle_close(c);
                         sys::handle_close(s);
+                        // the last accept the stack held was refused (its account or its heap is full): nothing will ever come, so
+                        // say why now. A refusal is a plain failure of this call; the next `accept` posts again.
+                        if p.list.is_empty() {
+                            return Err(NetError::Stack(detail as i32));
+                        }
                     }
                 }
                 Some(EpEvent::Notice { .. }) => {}

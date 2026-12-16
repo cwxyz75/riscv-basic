@@ -247,3 +247,103 @@ fn random_truncated_and_mutated_input_never_panics() {
         let _ = content_type(&b);
     }
 }
+
+/// A small deterministic generator (the test needs no crate).
+struct Xorshift(u64);
+impl Xorshift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+/// The map operations the index makes for `n` connections with random deadlines, 1,000 phase changes and 1,000 `pop_due` calls: the most one
+/// `set` or `remove` took, and the most one `pop_due` took beyond `1 + 2k` for the `k` keys it returned.
+fn deadline_steps(n: u64) -> (u64, i64) {
+    let mut d = Deadlines::new();
+    let mut r = Xorshift(0x9E37_79B9_7F4A_7C15 ^ n);
+    let (mut worst_set, mut worst_pop) = (0u64, i64::MIN);
+    let mut truth: std::collections::BTreeMap<u64, u64> = Default::default();
+    let check = |d: &Deadlines, truth: &std::collections::BTreeMap<u64, u64>| {
+        let want: std::collections::BTreeSet<(u64, u64)> =
+            truth.iter().map(|(&k, &v)| (v, k)).collect();
+        assert_eq!(d.rows(), &want, "the set is what the per-key deadlines say");
+        assert_eq!(d.recomputed(), want);
+        assert_eq!(d.next(), want.first().map(|x| x.0));
+    };
+    for key in 0..n {
+        let dl = 1_000 + r.next() % 1_000_000;
+        let before = d.ops();
+        d.set(key, dl);
+        worst_set = worst_set.max(d.ops() - before);
+        truth.insert(key, dl);
+    }
+    check(&d, &truth);
+    let mut now = 1_000u64;
+    for step in 0..1_000u64 {
+        // a phase change: a connection's deadline moves
+        let key = r.next() % n;
+        if truth.contains_key(&key) {
+            let dl = now + r.next() % 500_000;
+            let before = d.ops();
+            d.set(key, dl);
+            worst_set = worst_set.max(d.ops() - before);
+            truth.insert(key, dl);
+        }
+        // a connection ends
+        if step % 7 == 0 {
+            let key = r.next() % n;
+            let before = d.ops();
+            d.remove(key);
+            worst_set = worst_set.max(d.ops() - before);
+            truth.remove(&key);
+        }
+        // time passes and what is due is served (and each given a later deadline)
+        now += r.next() % 2_000;
+        let before = d.ops();
+        let due = d.pop_due(now);
+        let spent = (d.ops() - before) as i64;
+        worst_pop = worst_pop.max(spent - 1 - 2 * due.len() as i64);
+        let expect: Vec<u64> = {
+            let mut v: Vec<(u64, u64)> = truth
+                .iter()
+                .filter(|(_, &dl)| dl <= now)
+                .map(|(&k, &dl)| (dl, k))
+                .collect();
+            v.sort();
+            v.into_iter().map(|(_, k)| k).collect()
+        };
+        assert_eq!(due, expect, "exactly the keys that are due, earliest first");
+        for k in due {
+            truth.remove(&k);
+            if step % 3 != 0 {
+                let dl = now + 1 + r.next() % 400_000;
+                d.set(k, dl);
+                truth.insert(k, dl);
+            }
+        }
+        if step % 100 == 0 {
+            check(&d, &truth);
+        }
+    }
+    check(&d, &truth);
+    (worst_set, worst_pop)
+}
+
+#[test]
+fn httpd_deadlines_are_indexed() {
+    // Fails if a change or a pop reads more than its own rows: a scan would cost the connections' number at the larger size.
+    for n in [100u64, 10_000] {
+        let (set, pop) = deadline_steps(n);
+        assert!(
+            set <= 3,
+            "a set or a remove took {set} map operations at {n} connections"
+        );
+        assert!(
+            pop <= 0,
+            "a pop_due took {pop} more than 1 + 2k operations at {n} connections"
+        );
+    }
+}

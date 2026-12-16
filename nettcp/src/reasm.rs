@@ -38,6 +38,8 @@ pub struct Reasm {
     ranges: BTreeMap<u64, u64>,
     /// Ranges the inserts have read.
     visited: u64,
+    /// The probe of the heap asked before a new range is kept (`None`: no probe).
+    room: Option<crate::room::NodeRoom>,
 }
 
 /// What `insert` did.
@@ -88,7 +90,29 @@ impl Reasm {
             base: 0,
             ranges: BTreeMap::new(),
             visited: 0,
+            room: None,
         })
+    }
+
+    /// Ask this probe before a new out-of-order range is kept: a heap with no room for it drops the segment (counted as dropped), as one
+    /// past the bound.
+    pub fn set_room(&mut self, room: Option<crate::room::NodeRoom>) {
+        self.room = room;
+    }
+
+    /// Give an empty buffer its ring (`cap` bytes and `slack` behind them), or `false` with nothing changed when the heap has no room. For a
+    /// buffer made with `try_with_slack(0, 0)`, whose bytes are provided later; one that holds anything is left alone.
+    pub fn provision(&mut self, cap: usize, slack: usize) -> bool {
+        if self.ready != 0 || !self.ranges.is_empty() {
+            return false;
+        }
+        let Some(buf) = crate::footprint::try_zeroed(cap + slack) else {
+            return false;
+        };
+        self.buf = buf;
+        self.nominal = cap;
+        self.head = 0;
+        true
     }
 
     /// What the buffer costs the heap, charged whole when it is made: the ring's footprint and the most the out-of-order ranges can hold
@@ -175,6 +199,18 @@ impl Reasm {
         // the ranges this segment touches, and nothing else: the one before it if it reaches `s`, then those that start
         // inside the segment or at its end
         let mut touched: Vec<(u64, u64)> = Vec::new();
+        // (the rows it can touch are counted first, so that the lists are made with room or the segment is dropped: no allocation aborts)
+        let reach = self
+            .ranges
+            .range((Excluded(s), Included(e)))
+            .count()
+            .saturating_add(1);
+        let mut parts: Vec<(u64, u64)> = Vec::new();
+        if touched.try_reserve_exact(reach).is_err() || parts.try_reserve_exact(reach + 1).is_err()
+        {
+            r.dropped_ooo = true;
+            return r;
+        }
         if let Some((&a, &b)) = self.ranges.range(..=s).next_back() {
             self.visited += 1;
             if b >= s {
@@ -186,7 +222,6 @@ impl Reasm {
             touched.push((a, b));
         }
         // the parts of [s, e) no range covers
-        let mut parts: Vec<(u64, u64)> = Vec::new();
         let mut cur = s;
         for &(a, b) in &touched {
             let upto = a.min(e);
@@ -205,6 +240,11 @@ impl Reasm {
         let me = touched.last().map_or(e, |t| t.1.max(e));
         // the range count after: the touched ones merge into one, which is not counted if it starts at RCV.NXT (it is ready)
         let in_order = ms == self.base;
+        // a range kept is a row the map may have to allocate a node for: asked of the heap before anything changes
+        if !in_order && !crate::room::tree_room(self.room, 16, self.ranges.len()) {
+            r.dropped_ooo = true;
+            return r;
+        }
         if touched.is_empty() && !in_order && self.ranges.len() >= max_ranges(self.nominal) {
             // a new range past the bound: the farthest goes if this one is nearer to RCV.NXT, else this one is dropped
             self.visited += 1;

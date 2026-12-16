@@ -361,7 +361,7 @@ mod lfn {
             },
         );
         let (mut da, mut db) = (Dev::default(), Dev::default());
-        let l = b.tcp_listen(None, 80).unwrap();
+        let l = b.tcp_listen_with(None, 80, 16, cfg).unwrap();
         b.tcp_post_accept(l, 1, cfg).unwrap();
         let ca = a.tcp_connect([10, 0, 2, 20], 80, None, cfg, 0).unwrap();
         let mut cb: Option<ConnId> = None;

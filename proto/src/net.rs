@@ -119,8 +119,9 @@ pub mod limits {
     pub const BUF_SET_MAX: u32 = 212_992;
     pub const SND_BUF_AUTO_MAX: u32 = 4_194_304;
     pub const RCV_BUF_AUTO_MAX: u32 = 6_291_456;
-    /// Posted accepts one listener may hold.
-    pub const POSTED_ACCEPTS_MAX: usize = 16;
+    /// The largest listen backlog (`net.core.somaxconn`; the accept queue of a listener holds at most this many connections, half-open and
+    /// established). A larger one is clamped to it, as Linux clamps `listen`'s argument.
+    pub const SOMAXCONN: u32 = 4096;
 }
 
 /// The size a stream buffer starts at and the size it may grow to, for the size a client asked for (`Connect` and `Accept`'s `snd_buf` and
@@ -295,6 +296,15 @@ impl Budget {
         }
     }
 
+    /// The pages the stack's budget is taken from: the limit in force on its job (`pages_in_force`, the smallest `pages` limit along the
+    /// job's chain, at most the machine's commit limit) less what the stack's **own** job has used. The job's `pages_room` is not used: it
+    /// is the smallest `limit - usage` along the whole chain, so it falls with whatever else is committed under the same ancestors when it
+    /// is read, a dead stack's pages not yet given back included, and a restarted stack would read a smaller room than its predecessor and
+    /// start with a smaller pool (NLIM3). The limit in force and the stack's own use are the same for every start of the same stack.
+    pub fn pages_for_budget(pages_in_force: u64, own_pages_used: u64) -> u64 {
+        pages_in_force.saturating_sub(own_pages_used)
+    }
+
     /// The pool's share of a job's room: `pages_room` pages, three quarters of the bytes.
     pub fn room_of_pages(pages_room: u64) -> u64 {
         (u128::from(pages_room) * 4096 * 3 / 4).min(u128::from(u64::MAX)) as u64
@@ -403,6 +413,11 @@ pub enum Request {
         local_port: u16,
         local_addr: [u8; 4],
         oflags: u32,
+        /// A TCP listener's backlog (netd clamps it to `[1, limits::SOMAXCONN]`) and its default buffer sizes, which the connections
+        /// it queues are made with (0: the defaults, autotuned; `Connect`'s rule). Zero for every other kind.
+        backlog: u32,
+        snd_buf: u32,
+        rcv_buf: u32,
     },
     SetConfig {
         addr: [u8; 4],
@@ -431,12 +446,18 @@ pub fn encode_request(txid: u32, flags: u16, r: &Request) -> Vec<u8> {
             local_port,
             local_addr,
             oflags,
+            backlog,
+            snd_buf,
+            rcv_buf,
         } => {
             let mut v = Vec::new();
             v.extend_from_slice(&kind.to_le_bytes());
             v.extend_from_slice(&local_port.to_le_bytes());
             v.extend_from_slice(local_addr);
             v.extend_from_slice(&oflags.to_le_bytes());
+            v.extend_from_slice(&backlog.to_le_bytes());
+            v.extend_from_slice(&snd_buf.to_le_bytes());
+            v.extend_from_slice(&rcv_buf.to_le_bytes());
             (op::OPEN, v)
         }
         Request::SetConfig {
@@ -472,11 +493,14 @@ pub fn decode_request(b: &[u8]) -> Result<(u32, u16, Request), Malformed> {
     let ip = |at: usize| -> Option<[u8; 4]> { body.get(at..at + 4)?.try_into().ok() };
     let req = match (op, body.len()) {
         (op::INFO, 0) => Request::Info,
-        (op::OPEN, 12) => Request::Open {
+        (op::OPEN, 24) => Request::Open {
             kind: rd_u16(body, 0).ok_or(bad)?,
             local_port: rd_u16(body, 2).ok_or(bad)?,
             local_addr: ip(4).ok_or(bad)?,
             oflags: rd_u32(body, 8).ok_or(bad)?,
+            backlog: rd_u32(body, 12).ok_or(bad)?,
+            snd_buf: rd_u32(body, 16).ok_or(bad)?,
+            rcv_buf: rd_u32(body, 20).ok_or(bad)?,
         },
         (op::SET_CONFIG, 16) => Request::SetConfig {
             addr: ip(0).ok_or(bad)?,
@@ -971,6 +995,18 @@ mod tests {
                 local_port: 7777,
                 local_addr: [0; 4],
                 oflags: oflags::BROADCAST,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
+            },
+            Request::Open {
+                kind: kind::TCP_LISTENER,
+                local_port: 80,
+                local_addr: [0; 4],
+                oflags: 0,
+                backlog: limits::SOMAXCONN,
+                snd_buf: 4096,
+                rcv_buf: 8192,
             },
             Request::SetConfig {
                 addr: [10, 0, 2, 15],
@@ -997,10 +1033,16 @@ mod tests {
                     kind: 1,
                     local_port: 0x1e61,
                     local_addr: [0; 4],
-                    oflags: 2
+                    oflags: 2,
+                    backlog: 4096,
+                    snd_buf: 0,
+                    rcv_buf: 0,
                 }
             ),
-            [1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0x61, 0x1e, 0, 0, 0, 0, 2, 0, 0, 0]
+            [
+                1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0x61, 0x1e, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0x10, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0
+            ]
         );
     }
 
@@ -1029,6 +1071,9 @@ mod tests {
                 local_port: 1,
                 local_addr: [0; 4],
                 oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
             },
         );
         open.pop();
@@ -1155,6 +1200,9 @@ mod tests {
                     local_port: 7,
                     local_addr: [1; 4],
                     oflags: 3,
+                    backlog: 5,
+                    snd_buf: 6,
+                    rcv_buf: 7,
                 },
             ),
             encode_request(

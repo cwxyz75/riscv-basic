@@ -10,9 +10,40 @@ use super::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use nettcp::conn::{Conn, Event as CEvent, RateLimit, Reason, State, Tuple};
+use nettcp::room::{tree_room, trees_room};
 use nettcp::siphash;
 
 pub use nettcp::conn::Config as TcpConfig;
+pub use nettcp::room::NodeRoom;
+
+/// What a listener's owner is asked at the two points where a passive connection costs memory (OD411): at the SYN (`bytes` is a
+/// half-open record, as Linux's request sock) and at the handshake's last ACK (`bytes` is the two buffers the connection then holds).
+/// A refusal changes nothing: the SYN is dropped, or the ACK is ignored and the peer's retransmission asks again. The owner charges what it
+/// admits to the listener's account, and gets it back with the connection's `Released`.
+pub trait Admission {
+    /// May listener `l` take `bytes` more, for `what`? `true` means they are charged.
+    fn admit(&mut self, l: ListenerId, bytes: usize, what: Admit) -> bool;
+    /// Give back `bytes` just admitted (the connection could not be made after all: no heap).
+    fn refund(&mut self, l: ListenerId, bytes: usize);
+}
+
+/// What an admission is for: the half-open record of a SYN (no buffers: a stack under memory pressure still takes it, as every stack takes a
+/// SYN it has room for), or the two buffers of an established connection (which a stack under pressure refuses, as it refuses a growth).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Admit {
+    Record,
+    Buffers,
+}
+
+/// Admits everything (the host tests that do not exercise memory).
+pub struct Unlimited;
+
+impl Admission for Unlimited {
+    fn admit(&mut self, _: ListenerId, _: usize, _: Admit) -> bool {
+        true
+    }
+    fn refund(&mut self, _: ListenerId, _: usize) {}
+}
 
 /// The ceilings of the two sets that outlive their connection (Linux's `tcp_max_orphans` and `tcp_max_tw_buckets`, both `ehash / 2` at boot):
 /// the owner sets them from RAM (`Core::set_tcp_limits`); the default is none, for the host tests. Connections themselves have no ceiling
@@ -33,6 +64,9 @@ impl Default for TcpLimits {
         }
     }
 }
+
+/// The largest backlog (`net.core.somaxconn`, `proto::net::limits::SOMAXCONN`): what `tcp_listen` asks for.
+pub const SOMAXCONN: usize = 4096;
 
 pub type ConnId = u32;
 pub type ListenerId = u32;
@@ -66,8 +100,6 @@ pub const fn tcp_record_bytes() -> usize {
         + size_of::<ConnId>()
 }
 
-/// Posted accepts one listener may hold (the largest backlog).
-pub const MAX_POSTED_ACCEPTS: usize = 16;
 pub const ORPHAN_LIFE: Instant = 20 * SEC;
 pub const LOOPBACK_QUEUE: usize = 32;
 /// Segments one connection may emit per `poll`, so a bulk sender cannot take every transmit slot.
@@ -88,12 +120,17 @@ pub enum ConnectError {
 pub enum ListenError {
     AddrInUse,
     NotConfigured,
+    /// The heap has no room for the listener's rows: nothing was kept.
+    NoMemory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AcceptError {
     NoSuchListener,
-    TooMany,
+    /// The heap has no room for the accept's rows: nothing was kept.
+    NoMemory,
+    /// An accept with this cookie is already posted.
+    Duplicate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,32 +171,35 @@ pub enum TcpEvent {
     Reset { conn: ConnId, reason: ResetReason },
     /// A clean end (or TIME-WAIT began): the connection is gone from the table.
     Closed { conn: ConnId },
-    /// SYNs are being dropped for want of posted accepts (at most one a second per listener).
+    /// SYNs are being dropped because the listener's backlog is full or its owner refused the bytes (at most one a second per listener).
     AcceptStarved { listener: ListenerId },
-    /// A SYN took a posted accept: the connection exists (half-open) and its buffers are committed now.
-    AcceptTaken {
+    /// The listener's owner admitted `bytes` for a passive connection (its half-open record at the SYN, its buffers at the handshake's last
+    /// ACK): they are charged to the listener until the connection is `Released`, or until an accept takes the connection.
+    Admitted {
         listener: ListenerId,
-        cookie: u32,
         conn: ConnId,
         bytes: usize,
     },
     /// The connection left the table, whatever the reason and whether or not anybody was told (an orphan's end, a failed
-    /// open, a TIME-WAIT conversion): exactly once per connection, last. The adapter releases what it charged for it.
-    Released { conn: ConnId },
+    /// open, a TIME-WAIT conversion, a half-open one dropped): exactly once per connection, last. `admitted` is the sum of what the
+    /// listener's owner admitted for it (0 for an active open). The adapter releases what it charged for it.
+    Released { conn: ConnId, admitted: usize },
 }
 
 struct Entry {
     conn: Conn,
-    /// The listener and cookie of the posted accept this connection took (a passive open).
-    from: Option<(ListenerId, u32)>,
+    /// The listener of a passive connection that no accept has taken yet (half-open, or established and waiting in the accept queue).
+    from: Option<ListenerId>,
+    /// It is in its listener's accept queue.
+    in_queue: bool,
+    /// What the listener's owner has admitted for this connection (`Admission::admit`).
+    admitted: usize,
     established: bool,
     /// The owner's channel closed; the connection drains until this long after `Some(t)`.
     orphan_since: Option<Instant>,
     soft_unreach: bool,
     /// Both FINs are done but the owner has not read everything yet: the entry stays until it has.
     closed_pending: bool,
-    /// The buffers of the posted accept this passive connection took, to put the accept back if it dies half-open.
-    accept_cfg: Option<TcpConfig>,
     /// The deadline this connection is filed under in `Tcp::timers`.
     timer: Option<Instant>,
     /// It is in `Tcp::work`.
@@ -170,23 +210,27 @@ struct Entry {
     want_seen: (usize, usize),
     /// It is in `Tcp::wants`.
     want_queued: bool,
+    /// It is in `Tcp::arrived`.
+    arrived: bool,
 }
 
 /// The entry of a connection that has just been made.
-fn entry(conn: Conn, from: Option<(ListenerId, u32)>, accept_cfg: Option<TcpConfig>) -> Entry {
+fn entry(conn: Conn, from: Option<ListenerId>) -> Entry {
     Entry {
         conn,
         from,
+        in_queue: false,
+        admitted: 0,
         established: false,
         orphan_since: None,
         soft_unreach: false,
         closed_pending: false,
-        accept_cfg,
         timer: None,
         queued: false,
         orphan_reset: false,
         want_seen: (0, 0),
         want_queued: false,
+        arrived: false,
     }
 }
 
@@ -207,9 +251,20 @@ fn deadline_of(e: &Entry) -> Option<Instant> {
 struct Listener {
     addr: Option<Ip>,
     port: u16,
-    /// `(cookie, buffers, admitted)`: an accept the adapter has not admitted (its owner has no room for the buffers) is not
-    /// taken by a SYN. `tcp_post_accept` admits by default.
-    posted: VecDeque<(u32, TcpConfig, bool)>,
+    /// The most connections it holds, half-open and established, that no accept has taken (`listen`'s argument, clamped by the owner).
+    backlog: usize,
+    /// The buffers its connections are made with (the listener's own sizes; an accept's are adopted when it takes one).
+    cfg: TcpConfig,
+    /// The posted accepts by the order they were posted (`next_seq`, which only grows): the oldest is the first row. A cancel removes a row
+    /// from both maps, each a lookup.
+    posted: BTreeMap<u64, (u32, TcpConfig)>,
+    /// The sequence number of the accept posted with a cookie.
+    posted_seq: BTreeMap<u32, u64>,
+    next_seq: u64,
+    /// The established connections no accept has taken, oldest first.
+    queue: VecDeque<ConnId>,
+    /// The connections in SYN-RECEIVED.
+    half_open: BTreeSet<ConnId>,
     last_starved: Option<Instant>,
 }
 
@@ -218,6 +273,35 @@ type Four = (Ip, u16, Ip, u16);
 
 fn four(t: Tuple) -> Four {
     (t.local, t.lport, t.remote, t.rport)
+}
+
+/// A queue of connection ids, each at most once (the connection's own flag says it is in), whose memory is made before a connection exists so
+/// that putting one in never allocates: `reserve(live)` has room for every live connection that is not in it already. An id whose
+/// connection has gone stays until it is taken out (the owner of the queue skips it).
+struct Marked {
+    items: VecDeque<ConnId>,
+    /// How many live connections are in it (their flag is set).
+    flagged: usize,
+}
+
+impl Marked {
+    fn new() -> Marked {
+        Marked {
+            items: VecDeque::new(),
+            flagged: 0,
+        }
+    }
+    /// Room for every one of `live` connections not in the queue to be put in. `false`, and nothing changed, when the heap has none.
+    fn reserve(&mut self, live: usize) -> bool {
+        self.items
+            .try_reserve(live.saturating_sub(self.flagged))
+            .is_ok()
+    }
+    fn push(&mut self, id: ConnId) {
+        debug_assert!(self.items.capacity() > self.items.len());
+        self.items.push_back(id);
+        self.flagged += 1;
+    }
 }
 
 struct TimeWaitRec {
@@ -240,13 +324,13 @@ pub struct Tcp {
     /// The connections by their deadline (`deadline_of`).
     timers: BTreeSet<(Instant, ConnId)>,
     /// Connections that may have something to send or to report, in the order they were touched; each once.
-    work: VecDeque<ConnId>,
+    work: Marked,
     /// The live orphans, oldest first: one that has been reset leaves the set at once (it stays in the table until its reset is seen).
     orphans: BTreeSet<(Instant, ConnId)>,
     /// Connections whose autotuning want rose since `take_tcp_buffer_wants`, each once.
-    wants: BTreeSet<ConnId>,
-    /// The connections a segment has arrived for since `take_tcp_ready`.
-    arrived: BTreeSet<ConnId>,
+    wants: Marked,
+    /// The connections a segment has arrived for since `take_tcp_ready`, each once.
+    arrived: Marked,
     secret: [u8; 16],
     next_id: u32,
     rst_limiter: RateLimit,
@@ -262,13 +346,10 @@ pub struct Tcp {
     limits: TcpLimits,
     /// Orphan rows read to choose the one to reset (what the step-count test reads).
     orphan_visits: u64,
-    /// Bytes of buffers a SYN may still commit (the owner sets it; each connection a SYN makes takes what it charges).
-    accept_room: u64,
-    /// The half-open passive connections, `(listener, accept cookie, conn)`: from the SYN that took a posted accept to the connection's
-    /// establishment or end. A listener close or an accept's cancellation reads its own range and no other connection.
-    half_open: BTreeSet<(ListenerId, u32, ConnId)>,
-    /// Rows of `half_open` read by a listener close or an accept's cancellation (a test's step count).
-    half_open_visits: u64,
+    /// What the owner charges for a passive connection's record (its half-open SYN: what `Admission::admit` is asked at the SYN).
+    conn_bytes: usize,
+    /// The probe of the heap asked before a table grows (none: the host tests that do not exercise memory).
+    room: Option<NodeRoom>,
 }
 
 impl Tcp {
@@ -281,10 +362,10 @@ impl Tcp {
             time_wait: BTreeMap::new(),
             time_wait_timers: BTreeSet::new(),
             timers: BTreeSet::new(),
-            work: VecDeque::new(),
+            work: Marked::new(),
             orphans: BTreeSet::new(),
-            wants: BTreeSet::new(),
-            arrived: BTreeSet::new(),
+            wants: Marked::new(),
+            arrived: Marked::new(),
             secret: [0; 16],
             next_id: 1,
             rst_limiter: RateLimit::new(AMOUNT_RST_PER_SEC),
@@ -296,9 +377,8 @@ impl Tcp {
             visits: 0,
             limits: TcpLimits::default(),
             orphan_visits: 0,
-            accept_room: u64::MAX,
-            half_open: BTreeSet::new(),
-            half_open_visits: 0,
+            conn_bytes: tcp_record_bytes(),
+            room: None,
         }
     }
 }
@@ -363,10 +443,20 @@ impl Core {
     pub fn set_tcp_limits(&mut self, limits: TcpLimits) {
         self.tcp.limits = limits;
     }
-    /// The half-open rows read so far by listener closes and accept cancellations (a test's step count).
+    /// What the owner charges for a passive connection's record: what `Admission::admit` is asked at a SYN, and what the SYN's connection is
+    /// counted as holding until its buffers come (the owner's own figure, which includes the core's `tcp_record_bytes`).
+    pub fn set_conn_bytes(&mut self, bytes: usize) {
+        self.tcp.conn_bytes = bytes;
+    }
+    /// Ask this probe of the heap before a table of the stack grows (a connection's rows, an accept's, a TIME-WAIT record, an out-of-order
+    /// range): a refusal is a dropped SYN, a refused open or accept, or a dropped segment, never an abort. The default is no probe.
+    pub fn set_node_room(&mut self, room: Option<NodeRoom>) {
+        self.tcp.room = room;
+    }
+    /// The next id a connection or listener is given (a test's way to start near the wrap of the counter).
     #[doc(hidden)]
-    pub fn tcp_half_open_visits(&self) -> u64 {
-        self.tcp.half_open_visits
+    pub fn tcp_set_next_id(&mut self, next: u32) {
+        self.tcp.next_id = next.max(1);
     }
     /// The orphan rows read so far to choose one to reset: one for each reset (a test's step count).
     #[doc(hidden)]
@@ -378,15 +468,16 @@ impl Core {
     pub fn tcp_orphan_oldest(&self) -> Option<ConnId> {
         self.tcp.orphans.first().map(|&(_, id)| id)
     }
-    /// How many bytes of buffers a SYN may commit before the owner says again (`u64::MAX`: no bound). A SYN that takes a posted accept
-    /// is charged what its connection's buffers are (`Conn::charged_bytes`, the window-scale slack the peer's SYN made included); one that
-    /// would not fit is dropped like one with no accept, and the accept stays posted. The owner, which charges each `AcceptTaken` the same
-    /// bytes, sets the figure again from its pool when it has drained the events.
-    pub fn tcp_set_accept_room(&mut self, bytes: u64) {
-        self.tcp.accept_room = bytes;
-    }
     pub fn tcp_posted_accepts(&self, l: ListenerId) -> usize {
         self.tcp.listeners.get(&l).map_or(0, |l| l.posted.len())
+    }
+    /// The established connections of listener `l` that no accept has taken yet.
+    pub fn tcp_queued(&self, l: ListenerId) -> usize {
+        self.tcp.listeners.get(&l).map_or(0, |l| l.queue.len())
+    }
+    /// The connections of listener `l` in SYN-RECEIVED.
+    pub fn tcp_half_open(&self, l: ListenerId) -> usize {
+        self.tcp.listeners.get(&l).map_or(0, |l| l.half_open.len())
     }
 
     /// Everything that happened to connections since the last call.
@@ -396,7 +487,27 @@ impl Core {
 
     /// The connections a segment has arrived for since the last call: those whose bytes, room or end of stream may be new to the application.
     pub fn take_tcp_ready(&mut self) -> Vec<ConnId> {
-        core::mem::take(&mut self.tcp.arrived).into_iter().collect()
+        let mut out = Vec::with_capacity(self.tcp.arrived.flagged);
+        while let Some(id) = self.tcp.arrived.items.pop_front() {
+            if let Some(e) = self.tcp.conns.get_mut(&id) {
+                if e.arrived {
+                    e.arrived = false;
+                    self.tcp.arrived.flagged -= 1;
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// A segment has arrived for `id`: the owner will be told on its next `take_tcp_ready`.
+    fn tcp_arrived(&mut self, id: ConnId) {
+        if let Some(e) = self.tcp.conns.get_mut(&id) {
+            if !e.arrived {
+                e.arrived = true;
+                self.tcp.arrived.push(id);
+            }
+        }
     }
 
     /// File `id` under its deadline as it is now.
@@ -404,13 +515,35 @@ impl Core {
         let Some(e) = self.tcp.conns.get_mut(&id) else {
             return;
         };
-        let d = deadline_of(e);
+        let mut d = deadline_of(e);
         if d != e.timer {
             if let Some(t) = e.timer {
                 self.tcp.timers.remove(&(t, id));
             }
             if let Some(t) = d {
-                self.tcp.timers.insert((t, id));
+                // (a row of the set of timers may need a node, which the heap may refuse: the connection is reset then, a plain end that
+                // needs no row, and the reset is sent by the next pass; never an abort of the stack)
+                if tree_room(
+                    self.tcp.room,
+                    core::mem::size_of::<(Instant, ConnId)>(),
+                    self.tcp.timers.len(),
+                ) {
+                    self.tcp.timers.insert((t, id));
+                } else {
+                    e.conn.abort();
+                    if let Some(since) = e.orphan_since {
+                        if !e.orphan_reset {
+                            e.orphan_reset = true;
+                            self.tcp.orphans.remove(&(since, id));
+                        }
+                    }
+                    self.counters.tcp_no_memory += 1;
+                    d = None;
+                    if !e.queued {
+                        e.queued = true;
+                        self.tcp.work.push(id);
+                    }
+                }
             }
             e.timer = d;
         }
@@ -422,7 +555,7 @@ impl Core {
         if let Some(e) = self.tcp.conns.get_mut(&id) {
             if !e.queued {
                 e.queued = true;
-                self.tcp.work.push_back(id);
+                self.tcp.work.push(id);
             }
         }
     }
@@ -473,28 +606,82 @@ impl Core {
         if wait != t.time_wait_timers {
             return Err(String::from("the TIME-WAIT timers"));
         }
-        let half: BTreeSet<(ListenerId, u32, ConnId)> = t
-            .conns
-            .iter()
-            .filter(|(_, e)| !e.established)
-            .filter_map(|(&id, e)| e.from.map(|(l, c)| (l, c, id)))
-            .collect();
-        if half != t.half_open {
-            return Err(alloc::format!(
-                "half-open {:?}, a scan {half:?}",
-                t.half_open
+        // the listeners' sets of the connections no accept has taken, against a scan
+        for (&lid, l) in &t.listeners {
+            let half: BTreeSet<ConnId> = t
+                .conns
+                .iter()
+                .filter(|(_, e)| e.from == Some(lid) && !e.established)
+                .map(|(&id, _)| id)
+                .collect();
+            if half != l.half_open {
+                return Err(alloc::format!(
+                    "listener {lid}: half-open {:?}, a scan {half:?}",
+                    l.half_open
+                ));
+            }
+            let queue: Vec<ConnId> = l.queue.iter().copied().collect();
+            let mut scan: Vec<ConnId> = t
+                .conns
+                .iter()
+                .filter(|(_, e)| e.from == Some(lid) && e.established)
+                .map(|(&id, _)| id)
+                .collect();
+            let mut sorted = queue.clone();
+            sorted.sort_unstable();
+            scan.sort_unstable();
+            if sorted != scan
+                || t.conns
+                    .iter()
+                    .any(|(id, e)| e.from == Some(lid) && e.in_queue != queue.contains(id))
+            {
+                return Err(alloc::format!(
+                    "listener {lid}: queue {queue:?}, a scan {scan:?}"
+                ));
+            }
+            let posted: BTreeSet<u32> = l.posted.values().map(|p| p.0).collect();
+            let seqs: BTreeSet<u32> = l.posted_seq.keys().copied().collect();
+            if posted != seqs || l.posted.len() != l.posted_seq.len() {
+                return Err(alloc::format!(
+                    "listener {lid}: the posted accepts' two maps"
+                ));
+            }
+        }
+        if t.conns
+            .values()
+            .any(|e| e.from.is_some_and(|l| !t.listeners.contains_key(&l)))
+        {
+            return Err(String::from(
+                "a connection waits for a listener that is gone",
             ));
         }
-        let queued = t.conns.values().filter(|e| e.queued).count();
-        let in_work = t
-            .work
-            .iter()
-            .filter(|id| t.conns.get(id).is_some_and(|e| e.queued))
-            .count();
-        if queued != in_work {
-            return Err(alloc::format!(
-                "{queued} marked queued, {in_work} in the queue"
-            ));
+        for (name, q, flag) in [
+            ("work", &t.work, 0usize),
+            ("arrived", &t.arrived, 1),
+            ("wants", &t.wants, 2),
+        ] {
+            let flagged = t
+                .conns
+                .values()
+                .filter(|e| [e.queued, e.arrived, e.want_queued][flag])
+                .count();
+            // (an id may be in the queue twice: one left by a connection that went, and its number given again)
+            let held = q
+                .items
+                .iter()
+                .filter(|id| {
+                    t.conns
+                        .get(id)
+                        .is_some_and(|e| [e.queued, e.arrived, e.want_queued][flag])
+                })
+                .collect::<BTreeSet<_>>()
+                .len();
+            if flagged != held || flagged != q.flagged {
+                return Err(alloc::format!(
+                    "{name}: {flagged} marked, {held} in the queue, counted {}",
+                    q.flagged
+                ));
+            }
         }
         let ports: BTreeMap<u16, ListenerId> =
             t.listeners.iter().map(|(&id, l)| (l.port, id)).collect();
@@ -507,10 +694,12 @@ impl Core {
     /// Put every connection in the queue (a test's oracle: a pass over all of them must send nothing the queue had not).
     #[doc(hidden)]
     pub fn tcp_queue_all(&mut self) {
+        let live = self.tcp.conns.len();
+        let _ = self.tcp.work.reserve(live);
         for (&id, e) in &mut self.tcp.conns {
             if !e.queued {
                 e.queued = true;
-                self.tcp.work.push_back(id);
+                self.tcp.work.push(id);
             }
         }
     }
@@ -545,11 +734,14 @@ impl Core {
     /// `(connection, send, receive)` (a size is the current one when that direction wants no more). A want that was not granted
     /// is reported again only after it rises further. The core grants nothing: the owner decides and answers with `tcp_grow`.
     pub fn take_tcp_buffer_wants(&mut self) -> Vec<(ConnId, usize, usize)> {
-        let ids = core::mem::take(&mut self.tcp.wants);
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
+        let mut out = Vec::with_capacity(self.tcp.wants.flagged);
+        while let Some(id) = self.tcp.wants.items.pop_front() {
             if let Some(e) = self.tcp.conns.get_mut(&id) {
+                if !e.want_queued {
+                    continue;
+                }
                 e.want_queued = false;
+                self.tcp.wants.flagged -= 1;
                 if let Some((s, r)) = e.conn.buffer_want() {
                     e.want_seen = (s, r);
                     out.push((id, s, r));
@@ -596,7 +788,7 @@ impl Core {
 
     /// Is a want waiting for `take_tcp_buffer_wants`? (The owner's pass has something to do.)
     pub fn tcp_has_wants(&self) -> bool {
-        !self.tcp.wants.is_empty()
+        self.tcp.wants.flagged > 0
     }
 
     /// File `id` in the want queue if its autotuned want has risen above what was last reported.
@@ -610,7 +802,7 @@ impl Core {
         if let Some((s, r)) = e.conn.buffer_want() {
             if s > e.want_seen.0 || r > e.want_seen.1 {
                 e.want_queued = true;
-                self.tcp.wants.insert(id);
+                self.tcp.wants.push(id);
             }
         }
     }
@@ -626,19 +818,84 @@ impl Core {
 
     // ------------------------------------------------------------------ the application side
 
-    /// Open a listener on `port` (and `addr`, or any address). A port already listened on is `AddrInUse`.
+    /// The next id for a connection or a listener: never one that is live (the counter wraps after 2^32 opens, and an old connection may
+    /// still hold its number).
+    fn tcp_alloc_id(&mut self) -> ConnId {
+        loop {
+            let id = self.tcp.next_id;
+            self.tcp.next_id = id.wrapping_add(1).max(1);
+            if !self.tcp.conns.contains_key(&id) && !self.tcp.listeners.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// Room, before anything changes, for the rows a new connection puts in the tables of the stack (its entry, its four-tuple, its timer)
+    /// and for it to be put in each of the three queues. `false`: the heap has none.
+    fn tcp_room_for_conn(&mut self) -> bool {
+        use core::mem::size_of;
+        let t = &self.tcp;
+        let rows = [
+            (size_of::<ConnId>() + size_of::<Entry>(), t.conns.len()),
+            (size_of::<Four>() + size_of::<ConnId>(), t.by_tuple.len()),
+            (size_of::<(Instant, ConnId)>(), t.timers.len()),
+        ];
+        if !trees_room(t.room, &rows) {
+            return false;
+        }
+        let live = t.conns.len() + 1;
+        self.tcp.work.reserve(live)
+            && self.tcp.arrived.reserve(live)
+            && self.tcp.wants.reserve(live)
+    }
+
+    /// Open a listener on `port` (and `addr`, or any address) with the largest backlog and the default buffers (the host tests'). A port
+    /// already listened on is `AddrInUse`.
     pub fn tcp_listen(&mut self, addr: Option<Ip>, port: u16) -> Result<ListenerId, ListenError> {
+        self.tcp_listen_with(addr, port, SOMAXCONN, TcpConfig::default())
+    }
+
+    /// Open a listener that holds at most `backlog` connections (half-open and established) that no accept has taken (Linux's `listen`
+    /// argument, clamped by the owner to `[1, SOMAXCONN]`; here at least 1), made with the buffers of `cfg`.
+    pub fn tcp_listen_with(
+        &mut self,
+        addr: Option<Ip>,
+        port: u16,
+        backlog: usize,
+        cfg: TcpConfig,
+    ) -> Result<ListenerId, ListenError> {
+        use core::mem::size_of;
         if self.tcp.listen_ports.contains_key(&port) {
             return Err(ListenError::AddrInUse);
         }
-        let id = self.tcp.next_id;
-        self.tcp.next_id += 1;
+        if !trees_room(
+            self.tcp.room,
+            &[
+                (
+                    size_of::<ListenerId>() + size_of::<Listener>(),
+                    self.tcp.listeners.len(),
+                ),
+                (
+                    size_of::<u16>() + size_of::<ListenerId>(),
+                    self.tcp.listen_ports.len(),
+                ),
+            ],
+        ) {
+            return Err(ListenError::NoMemory);
+        }
+        let id = self.tcp_alloc_id();
         self.tcp.listeners.insert(
             id,
             Listener {
                 addr,
                 port,
-                posted: VecDeque::new(),
+                backlog: backlog.max(1),
+                cfg,
+                posted: BTreeMap::new(),
+                posted_seq: BTreeMap::new(),
+                next_seq: 0,
+                queue: VecDeque::new(),
+                half_open: BTreeSet::new(),
                 last_starved: None,
             },
         );
@@ -646,41 +903,97 @@ impl Core {
         Ok(id)
     }
 
-    /// Post one accept: the next SYN for this listener takes it. A listener holds at most 16.
+    /// Post one accept: the oldest connection waiting for one takes it at once, or the next to be established does. There is no count: the
+    /// owner charges each, and a heap with no room for its rows refuses it (`NoMemory`).
     pub fn tcp_post_accept(
         &mut self,
         l: ListenerId,
         cookie: u32,
         cfg: TcpConfig,
     ) -> Result<(), AcceptError> {
-        let l = self
+        use core::mem::size_of;
+        let room = self.tcp.room;
+        let lst = self
             .tcp
             .listeners
             .get_mut(&l)
             .ok_or(AcceptError::NoSuchListener)?;
-        if l.posted.len() >= MAX_POSTED_ACCEPTS {
-            return Err(AcceptError::TooMany);
+        if lst.posted_seq.contains_key(&cookie) {
+            return Err(AcceptError::Duplicate);
         }
-        l.posted.push_back((cookie, cfg, true));
+        if let Some(id) = lst.queue.pop_front() {
+            self.tcp_hand_over(l, cookie, &cfg, id, true);
+            return Ok(());
+        }
+        if !trees_room(
+            room,
+            &[
+                (
+                    size_of::<u64>() + size_of::<(u32, TcpConfig)>(),
+                    lst.posted.len(),
+                ),
+                (size_of::<u32>() + size_of::<u64>(), lst.posted_seq.len()),
+            ],
+        ) {
+            return Err(AcceptError::NoMemory);
+        }
+        let seq = lst.next_seq;
+        lst.next_seq += 1;
+        lst.posted.insert(seq, (cookie, cfg));
+        lst.posted_seq.insert(cookie, seq);
         Ok(())
     }
 
-    /// Close a listener: posted accepts vanish, half-open connections it took are dropped silently, established ones stay.
+    /// An established connection of listener `l` goes to the accept `cookie`: the owner is told, and the accept's limits are the
+    /// connection's (the sizes it asked for are wanted at once). `queued`: it waited in the queue, so a FIN that came meanwhile (held back
+    /// until now) is reported after the accept.
+    fn tcp_hand_over(
+        &mut self,
+        l: ListenerId,
+        cookie: u32,
+        cfg: &TcpConfig,
+        id: ConnId,
+        queued: bool,
+    ) {
+        let Some(e) = self.tcp.conns.get_mut(&id) else {
+            return;
+        };
+        e.from = None;
+        e.in_queue = false;
+        e.conn.adopt(cfg);
+        let tuple = e.conn.tuple;
+        let fin = queued && e.conn.peer_closed();
+        self.tcp.events.push(TcpEvent::Accepted {
+            listener: l,
+            cookie,
+            conn: id,
+            local: (tuple.local, tuple.lport),
+            remote: (tuple.remote, tuple.rport),
+        });
+        if fin {
+            self.tcp.events.push(TcpEvent::PeerFin { conn: id });
+        }
+        self.tcp_note_want(id);
+        self.tcp_arrived(id);
+        self.tcp_touch(id);
+    }
+
+    /// Close a listener: its posted accepts vanish, and the connections it holds that no accept has taken (half-open and in the queue) are
+    /// reset, as Linux does; established ones an accept took are the owner's and stay. It reads its own connections and no other.
     pub fn tcp_close_listener(&mut self, l: ListenerId) {
         let Some(gone) = self.tcp.listeners.remove(&l) else {
             return;
         };
         self.tcp.listen_ports.remove(&gone.port);
-        // (the half-open connections it took, from the index: no walk of every connection)
-        let drop: Vec<ConnId> = self
-            .tcp
-            .half_open
-            .range((l, 0, 0)..=(l, u32::MAX, u32::MAX))
-            .map(|&(_, _, id)| id)
-            .collect();
-        self.tcp.half_open_visits += drop.len() as u64;
-        for id in drop {
-            self.tcp_remove(id);
+        for id in gone.half_open.iter().chain(gone.queue.iter()).copied() {
+            self.tcp.visits += 1;
+            if let Some(e) = self.tcp.conns.get_mut(&id) {
+                e.from = None;
+                e.in_queue = false;
+                e.conn.abort();
+                // (the reset is sent by the next pass, which then removes the connection)
+            }
+            self.tcp_touch(id);
         }
     }
 
@@ -726,14 +1039,18 @@ impl Core {
             rport,
         };
         let iss = siphash::isn(&self.tcp.secret, local, lport, remote, rport, now);
-        let Some(conn) = Conn::try_connect(tuple, iss, cfg, now) else {
+        if !self.tcp_room_for_conn() {
+            self.counters.tcp_no_memory += 1;
+            return Err(ConnectError::NoMemory);
+        }
+        let Some(mut conn) = Conn::try_connect(tuple, iss, cfg, now) else {
             self.counters.tcp_no_memory += 1;
             return Err(ConnectError::NoMemory);
         };
-        let id = self.tcp.next_id;
-        self.tcp.next_id += 1;
+        conn.set_room(self.tcp.room);
+        let id = self.tcp_alloc_id();
         self.tcp.by_tuple.insert((local, lport, remote, rport), id);
-        self.tcp.conns.insert(id, entry(conn, None, None));
+        self.tcp.conns.insert(id, entry(conn, None));
         self.tcp_touch(id);
         Ok(id)
     }
@@ -791,40 +1108,17 @@ impl Core {
         }
     }
 
-    /// Admit or hold back a posted accept: a SYN takes only admitted ones (memory is committed when a SYN takes the accept, as
-    /// in every stack, so the adapter says whether the owner could pay for it now).
-    pub fn tcp_set_accept_ok(&mut self, l: ListenerId, cookie: u32, ok: bool) {
-        if let Some(l) = self.tcp.listeners.get_mut(&l) {
-            if let Some(p) = l.posted.iter_mut().find(|p| p.0 == cookie) {
-                p.2 = ok;
-            }
-        }
-    }
-
-    /// Withdraw a posted accept that no SYN has taken yet (its owner closed it). Returns whether it was still posted.
+    /// Withdraw a posted accept no connection has taken yet (its owner closed it). Returns whether it was still posted. Two lookups: it reads
+    /// no connection.
     pub fn tcp_cancel_accept(&mut self, lid: ListenerId, cookie: u32) -> bool {
         let Some(l) = self.tcp.listeners.get_mut(&lid) else {
             return false;
         };
-        let before = l.posted.len();
-        l.posted.retain(|(c, _, _)| *c != cookie);
-        let was_posted = l.posted.len() != before;
-        // a SYN may already have taken it: drop that half-open connection too, without putting the accept back
-        let taken: Vec<ConnId> = self
-            .tcp
-            .half_open
-            .range((lid, cookie, 0)..=(lid, cookie, u32::MAX))
-            .map(|&(_, _, i)| i)
-            .collect();
-        self.tcp.half_open_visits += taken.len() as u64;
-        for id in &taken {
-            self.tcp.half_open.remove(&(lid, cookie, *id));
-            if let Some(e) = self.tcp.conns.get_mut(id) {
-                e.from = None;
-            }
-            self.tcp_remove(*id);
-        }
-        was_posted || !taken.is_empty()
+        let Some(seq) = l.posted_seq.remove(&cookie) else {
+            return false;
+        };
+        l.posted.remove(&seq);
+        true
     }
 
     /// Reset the connection now (the client's abort, or `SO_LINGER` zero).
@@ -846,6 +1140,18 @@ impl Core {
             && (e.conn.unacked() > 0
                 || matches!(e.conn.state(), State::Established | State::CloseWait));
         if !draining {
+            e.conn.abort();
+            self.tcp_touch(id);
+            return;
+        }
+        // (an orphan is a row in the set of orphans: with no heap room for it the connection is reset instead, a plain end)
+        if e.orphan_since.is_none()
+            && !tree_room(
+                self.tcp.room,
+                core::mem::size_of::<(Instant, ConnId)>(),
+                self.tcp.orphans.len(),
+            )
+        {
             e.conn.abort();
             self.tcp_touch(id);
             return;
@@ -887,15 +1193,12 @@ impl Core {
 
     fn tcp_remove(&mut self, id: ConnId) {
         if let Some(e) = self.tcp.conns.remove(&id) {
-            // a passive connection that never became established (a RST, or the SYN-ACK timing out) frees its accept: put
-            // it back, so a remote host cannot use up a listener's posted accepts with half-open connections (S9-SPEC 5.9)
-            if !e.established {
-                if let Some((lid, cookie)) = e.from {
-                    self.tcp.half_open.remove(&(lid, cookie, id));
-                }
-                if let (Some((lid, cookie)), Some(cfg)) = (e.from, e.accept_cfg) {
-                    if let Some(l) = self.tcp.listeners.get_mut(&lid) {
-                        l.posted.push_front((cookie, cfg, true));
+            // a passive connection no accept has taken leaves its listener's sets (a RST, the SYN-ACK timing out, a reset in the queue)
+            if let Some(lid) = e.from {
+                if let Some(l) = self.tcp.listeners.get_mut(&lid) {
+                    l.half_open.remove(&id);
+                    if e.in_queue {
+                        l.queue.retain(|&c| c != id);
                     }
                 }
             }
@@ -906,16 +1209,33 @@ impl Core {
             if let Some(t) = e.orphan_since {
                 self.tcp.orphans.remove(&(t, id));
             }
-            self.tcp.arrived.remove(&id);
-            self.tcp.wants.remove(&id);
-            self.tcp.events.push(TcpEvent::Released { conn: id });
+            // (a flagged connection's id stays in its queue until it is taken out: the count says it is no longer live)
+            if e.queued {
+                self.tcp.work.flagged -= 1;
+            }
+            if e.arrived {
+                self.tcp.arrived.flagged -= 1;
+            }
+            if e.want_queued {
+                self.tcp.wants.flagged -= 1;
+            }
+            self.tcp.events.push(TcpEvent::Released {
+                conn: id,
+                admitted: e.admitted,
+            });
         }
     }
 
     // ------------------------------------------------------------------ segments arriving
 
     /// A TCP segment addressed to us (the IP checks have passed).
-    pub(crate) fn rx_tcp_segment(&mut self, h: &ipv4::Header, payload: &[u8], now: Instant) {
+    pub(crate) fn rx_tcp_segment(
+        &mut self,
+        h: &ipv4::Header,
+        payload: &[u8],
+        now: Instant,
+        adm: &mut dyn Admission,
+    ) {
         let cfg = self.cfg;
         let for_us = cfg.is_some_and(|c| h.dst == c.addr) || is_loopback(h.dst);
         if !for_us {
@@ -924,19 +1244,51 @@ impl Core {
             return;
         }
         match netwire::tcp::parse(payload, h.src, h.dst) {
-            Ok(seg) => self.tcp_input(h.src, h.dst, &seg, now),
+            Ok(seg) => self.tcp_input(h.src, h.dst, &seg, now, adm),
             Err(netwire::WireError::BadChecksum) => self.counters.tcp_checksum += 1,
             Err(_) => self.counters.tcp_bad_header += 1,
         }
     }
 
-    fn tcp_input(&mut self, src: Ip, dst: Ip, seg: &netwire::tcp::Tcp<'_>, now: Instant) {
+    fn tcp_input(
+        &mut self,
+        src: Ip,
+        dst: Ip,
+        seg: &netwire::tcp::Tcp<'_>,
+        now: Instant,
+        adm: &mut dyn Admission,
+    ) {
         use netwire::tcp::{ACK, RST, SYN};
         let key = (dst, seg.dst_port, src, seg.src_port);
         if let Some(&id) = self.tcp.by_tuple.get(&key) {
             if let Some(e) = self.tcp.conns.get_mut(&id) {
-                e.conn.on_segment(seg, now, &mut self.tcp.challenge_limiter);
-                self.tcp.arrived.insert(id);
+                // the last ACK of a handshake gives a connection its buffers, which its listener's owner admits first (a refusal
+                // leaves the connection in SYN-RECEIVED and the segment unheard: the peer's retransmission asks again)
+                if e.conn.is_unbuffered() && e.conn.establishes_on(seg) {
+                    let bytes = e.conn.provide_bytes();
+                    let Some(lid) = e.from else {
+                        return;
+                    };
+                    if !adm.admit(lid, bytes, Admit::Buffers) {
+                        self.counters.tcp_listen_overflow += 1;
+                        return;
+                    }
+                    if !e.conn.provide_buffers() {
+                        adm.refund(lid, bytes);
+                        self.counters.tcp_no_memory += 1;
+                        return;
+                    }
+                    e.admitted += bytes;
+                    self.tcp.events.push(TcpEvent::Admitted {
+                        listener: lid,
+                        conn: id,
+                        bytes,
+                    });
+                }
+                if let Some(e) = self.tcp.conns.get_mut(&id) {
+                    e.conn.on_segment(seg, now, &mut self.tcp.challenge_limiter);
+                }
+                self.tcp_arrived(id);
             }
             self.tcp_collect(id, now);
             self.tcp_touch(id);
@@ -954,6 +1306,7 @@ impl Core {
                         self.tcp_forget_time_wait(&key);
                     }
                 } else {
+                    let mut kept = true;
                     let (t, snd, rcv) = {
                         let r = self.tcp.time_wait.get_mut(&key).expect("looked up above");
                         // a retransmitted FIN starts the wait again (RFC 9293 3.10.7.4, S9-SPEC 5.8)
@@ -961,10 +1314,23 @@ impl Core {
                             let key = four(r.tuple);
                             self.tcp.time_wait_timers.remove(&(r.until, key));
                             r.until = now + nettcp::conn::TIME_WAIT;
-                            self.tcp.time_wait_timers.insert((r.until, key));
+                            // (the row goes back, which may need a node: with no room in the heap the record is not kept)
+                            if tree_room(
+                                self.tcp.room,
+                                core::mem::size_of::<(Instant, Four)>(),
+                                self.tcp.time_wait_timers.len(),
+                            ) {
+                                self.tcp.time_wait_timers.insert((r.until, key));
+                            } else {
+                                self.counters.tcp_no_memory += 1;
+                                kept = false;
+                            }
                         }
                         (r.tuple, r.snd_nxt, r.rcv_nxt)
                     };
+                    if !kept {
+                        self.tcp_forget_time_wait(&key);
+                    }
                     // What takes sequence space (that FIN, a probe's byte) is answered. A pure ACK where one is expected is
                     // not: two records, after a close from both ends at once, would answer each other for ever. A SYN, and
                     // an ACK that is somewhere else, are answered a limited number of times (the challenge ACK).
@@ -994,74 +1360,7 @@ impl Core {
                         .is_some_and(|l| l.addr.is_none_or(|a| a == dst))
                 });
             if let Some(lid) = lid {
-                let taken = self.tcp.listeners.get_mut(&lid).and_then(|l| {
-                    let i = l.posted.iter().position(|p| p.2)?;
-                    l.posted.remove(i).map(|(c, cfg, _)| (c, cfg))
-                });
-                match taken {
-                    None => {
-                        self.counters.tcp_listen_overflow += 1;
-                        let l = self.tcp.listeners.get_mut(&lid).unwrap();
-                        if l.last_starved.is_none_or(|t| now.saturating_sub(t) >= SEC) {
-                            l.last_starved = Some(now);
-                            self.tcp
-                                .events
-                                .push(TcpEvent::AcceptStarved { listener: lid });
-                        }
-                    }
-                    Some((cookie, cfg)) => {
-                        let tuple = Tuple {
-                            local: dst,
-                            lport: seg.dst_port,
-                            remote: src,
-                            rport: seg.src_port,
-                        };
-                        let iss = siphash::isn(
-                            &self.tcp.secret,
-                            dst,
-                            seg.dst_port,
-                            src,
-                            seg.src_port,
-                            now,
-                        );
-                        // what the connection's buffers will hold (the slack the peer's SYN makes R carry included), worked out before
-                        // anything is built: the owner charges this when it sees `AcceptTaken`, so the SYN takes it from the room the owner
-                        // gave, or is dropped (and the accept stays) having allocated nothing
-                        let bytes = Conn::accept_bytes(&cfg, seg);
-                        let put_back = |this: &mut Self| {
-                            if let Some(l) = this.tcp.listeners.get_mut(&lid) {
-                                l.posted.push_front((cookie, cfg, true));
-                            }
-                        };
-                        if bytes as u64 > self.tcp.accept_room {
-                            put_back(self);
-                            self.counters.tcp_listen_overflow += 1;
-                            return;
-                        }
-                        let Some(conn) = Conn::try_accept(tuple, seg, iss, cfg, now) else {
-                            // the heap has no room: the SYN is dropped, the peer's retransmission asks again
-                            put_back(self);
-                            self.counters.tcp_no_memory += 1;
-                            return;
-                        };
-                        debug_assert_eq!(conn.charged_bytes(), bytes);
-                        self.tcp.accept_room -= bytes as u64;
-                        let id = self.tcp.next_id;
-                        self.tcp.next_id += 1;
-                        self.tcp.by_tuple.insert(key, id);
-                        self.tcp.half_open.insert((lid, cookie, id));
-                        self.tcp
-                            .conns
-                            .insert(id, entry(conn, Some((lid, cookie)), Some(cfg)));
-                        self.tcp_touch(id);
-                        self.tcp.events.push(TcpEvent::AcceptTaken {
-                            listener: lid,
-                            cookie,
-                            conn: id,
-                            bytes,
-                        });
-                    }
-                }
+                self.tcp_syn(lid, src, dst, seg, now, adm);
                 return;
             }
         }
@@ -1076,6 +1375,85 @@ impl Core {
                 self.counters.tcp_rst_rate_limited += 1;
             }
         }
+    }
+
+    /// A SYN for listener `lid`: a connection in SYN-RECEIVED with no buffers, a half-open record the listener's owner admits, if the
+    /// listener's backlog has room (Linux's request sock). Otherwise the SYN is dropped silently and counted, and the listener is told at
+    /// most once a second; the peer's retransmission asks again.
+    fn tcp_syn(
+        &mut self,
+        lid: ListenerId,
+        src: Ip,
+        dst: Ip,
+        seg: &netwire::tcp::Tcp<'_>,
+        now: Instant,
+        adm: &mut dyn Admission,
+    ) {
+        use core::mem::size_of;
+        let key = (dst, seg.dst_port, src, seg.src_port);
+        let Some(l) = self.tcp.listeners.get(&lid) else {
+            return;
+        };
+        let full = l.half_open.len() + l.queue.len() >= l.backlog;
+        let cfg = l.cfg;
+        let half_rows = (size_of::<ConnId>(), l.half_open.len());
+        let starve = |this: &mut Self| {
+            this.counters.tcp_listen_overflow += 1;
+            if let Some(l) = this.tcp.listeners.get_mut(&lid) {
+                if l.last_starved.is_none_or(|t| now.saturating_sub(t) >= SEC) {
+                    l.last_starved = Some(now);
+                    this.tcp
+                        .events
+                        .push(TcpEvent::AcceptStarved { listener: lid });
+                }
+            }
+        };
+        if full {
+            return starve(self);
+        }
+        // the heap must have room for everything the record puts in the stack's tables, before the owner is asked or anything is made
+        if !self.tcp_room_for_conn() || !trees_room(self.tcp.room, &[half_rows]) {
+            self.counters.tcp_no_memory += 1;
+            return;
+        }
+        let bytes = self.tcp.conn_bytes;
+        if !adm.admit(lid, bytes, Admit::Record) {
+            return starve(self);
+        }
+        let tuple = Tuple {
+            local: dst,
+            lport: seg.dst_port,
+            remote: src,
+            rport: seg.src_port,
+        };
+        let iss = siphash::isn(&self.tcp.secret, dst, seg.dst_port, src, seg.src_port, now);
+        let made = Conn::try_accept_unbuffered(tuple, seg, iss, cfg, now);
+        // (each connection waiting in the queue was put there with room: the queue has a place for every record of the listener)
+        let l = self.tcp.listeners.get_mut(&lid).expect("looked up above");
+        let want = l.half_open.len() + 1;
+        let Some(mut conn) = made.filter(|_| l.queue.try_reserve(want).is_ok()) else {
+            adm.refund(lid, bytes);
+            self.counters.tcp_no_memory += 1;
+            return;
+        };
+        conn.set_room(self.tcp.room);
+        let id = self.tcp_alloc_id();
+        self.tcp
+            .listeners
+            .get_mut(&lid)
+            .expect("looked up above")
+            .half_open
+            .insert(id);
+        self.tcp.by_tuple.insert(key, id);
+        let mut e = entry(conn, Some(lid));
+        e.admitted = bytes;
+        self.tcp.conns.insert(id, e);
+        self.tcp_touch(id);
+        self.tcp.events.push(TcpEvent::Admitted {
+            listener: lid,
+            conn: id,
+            bytes,
+        });
     }
 
     /// The soft error of RFC 5927's advice: an unreachable for a connection still in SYN-SENT is remembered and reported if
@@ -1175,18 +1553,26 @@ impl Core {
             match ev {
                 CEvent::Connected => {
                     e.established = true;
-                    if let Some((l, c)) = e.from {
-                        self.tcp.half_open.remove(&(l, c, id));
-                    }
                     let (local, remote) = ((tuple.local, tuple.lport), (tuple.remote, tuple.rport));
                     match e.from {
-                        Some((listener, cookie)) => self.tcp.events.push(TcpEvent::Accepted {
-                            listener,
-                            cookie,
-                            conn: id,
-                            local,
-                            remote,
-                        }),
+                        // a passive connection is established: the oldest posted accept takes it, or it waits in the queue (the
+                        // queue has a place for it: `tcp_syn` made it)
+                        Some(listener) => {
+                            let Some(l) = self.tcp.listeners.get_mut(&listener) else {
+                                continue;
+                            };
+                            l.half_open.remove(&id);
+                            match l.posted.pop_first() {
+                                Some((_, (cookie, cfg))) => {
+                                    l.posted_seq.remove(&cookie);
+                                    self.tcp_hand_over(listener, cookie, &cfg, id, false);
+                                }
+                                None => {
+                                    l.queue.push_back(id);
+                                    e.in_queue = true;
+                                }
+                            }
+                        }
                         None => self.tcp.events.push(TcpEvent::Connected {
                             conn: id,
                             local,
@@ -1195,7 +1581,8 @@ impl Core {
                     }
                 }
                 CEvent::PeerFin => {
-                    if e.orphan_since.is_none() {
+                    // (a connection no accept has taken keeps its FIN for after the accept)
+                    if e.orphan_since.is_none() && e.from.is_none() {
                         self.tcp.events.push(TcpEvent::PeerFin { conn: id });
                     }
                 }
@@ -1214,8 +1601,8 @@ impl Core {
                                 },
                             })
                         }
-                    } else if e.orphan_since.is_some() {
-                        None
+                    } else if e.orphan_since.is_some() || e.from.is_some() {
+                        None // (no owner: an orphan, or a connection waiting in a listener's queue)
                     } else {
                         Some(TcpEvent::Reset {
                             conn: id,
@@ -1275,7 +1662,23 @@ impl Core {
                 }
                 // the port stays reserved through the record; the connection's own entry goes
                 self.tcp_remove(id);
-                if self.tcp.time_wait.len() >= self.tcp.limits.max_tw {
+                // (a record is two rows; with no room for them the connection closes at once and keeps none)
+                let room = trees_room(
+                    self.tcp.room,
+                    &[
+                        (
+                            core::mem::size_of::<Four>() + core::mem::size_of::<TimeWaitRec>(),
+                            self.tcp.time_wait.len(),
+                        ),
+                        (
+                            core::mem::size_of::<(Instant, Four)>(),
+                            self.tcp.time_wait_timers.len(),
+                        ),
+                    ],
+                );
+                if !room {
+                    self.counters.tcp_no_memory += 1;
+                } else if self.tcp.time_wait.len() >= self.tcp.limits.max_tw {
                     // no room for a record: the connection closes at once and keeps none (Linux's "time wait bucket table overflow"); the
                     // oldest is not forgotten to make room, for it is still doing its work
                     self.counters.tcp_tw_overflow += 1;
@@ -1290,7 +1693,7 @@ impl Core {
     }
 
     /// Timers, loopback delivery and segment output. Called from the core's `poll`.
-    pub(crate) fn tcp_poll(&mut self, now: Instant) -> Vec<Event> {
+    pub(crate) fn tcp_poll(&mut self, now: Instant, adm: &mut dyn Admission) -> Vec<Event> {
         let mut events = Vec::new();
         // datagrams we sent to ourselves
         let n = self.tcp.udp_loop.len();
@@ -1320,7 +1723,7 @@ impl Core {
                 break;
             };
             match netwire::tcp::parse(&bytes, src, dst) {
-                Ok(seg) => self.tcp_input(src, dst, &seg, now),
+                Ok(seg) => self.tcp_input(src, dst, &seg, now, adm),
                 Err(netwire::WireError::BadChecksum) => self.counters.tcp_checksum += 1,
                 Err(_) => self.counters.tcp_bad_header += 1,
             }
@@ -1364,14 +1767,18 @@ impl Core {
             self.tcp_touch(id);
         }
         // each connection that was touched: up to 8 segments while the transmit queue has room; one with more to send goes to the back
-        for _ in 0..self.tcp.work.len() {
-            let Some(id) = self.tcp.work.pop_front() else {
+        for _ in 0..self.tcp.work.items.len() {
+            let Some(id) = self.tcp.work.items.pop_front() else {
                 break;
             };
             let Some(e) = self.tcp.conns.get_mut(&id) else {
                 continue; // (gone since it was queued)
             };
+            if !e.queued {
+                continue; // (an id left behind by a connection that went and whose number was taken again)
+            }
             e.queued = false;
+            self.tcp.work.flagged -= 1;
             self.tcp.visits += 1;
             // an orphan holding data nobody will read
             if !e.orphan_reset && e.orphan_since.is_some() && e.conn.readable() > 0 {
@@ -1415,7 +1822,7 @@ impl Core {
     pub(crate) fn tcp_next_deadline(&self) -> Option<Instant> {
         if !self.tcp.loopback.is_empty()
             || !self.tcp.udp_loop.is_empty()
-            || (!self.tcp.work.is_empty() && self.outq.len() < TX_QUEUE_MAX)
+            || (self.tcp.work.flagged > 0 && self.outq.len() < TX_QUEUE_MAX)
         {
             return Some(0);
         }

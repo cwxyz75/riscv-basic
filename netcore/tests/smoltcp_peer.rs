@@ -204,7 +204,7 @@ fn exchange(total: u64, faults: Faults, seed: u64, core_connects: bool) -> Outco
     let listener = if core_connects {
         None
     } else {
-        let l = r.core.tcp_listen(None, PORT).unwrap();
+        let l = r.core.tcp_listen_with(None, PORT, 16, cfg).unwrap();
         r.core.tcp_post_accept(l, 1, cfg).unwrap();
         Some(l)
     };

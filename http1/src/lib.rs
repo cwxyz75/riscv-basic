@@ -344,3 +344,87 @@ pub fn parse_response_head(buf: &[u8]) -> Result<ResponseHead, ResponseError> {
         head_len: end,
     })
 }
+
+/// The deadlines of a server's connections, indexed (NLIM3): each key (a connection) has at most one, and the earliest is the first row of an
+/// ordered set, so a server waits until `next()` and serves the keys `pop_due` returns, never a scan of every connection. A change is a
+/// removal of the old row and the insertion of the new one: at most three map operations (`ops` counts them, for the step-count test).
+#[derive(Default)]
+pub struct Deadlines {
+    /// `(deadline, key)`, earliest first.
+    due: alloc::collections::BTreeSet<(u64, u64)>,
+    /// Each key's current deadline (its row in `due`).
+    by_key: alloc::collections::BTreeMap<u64, u64>,
+    ops: u64,
+}
+
+impl Deadlines {
+    pub fn new() -> Deadlines {
+        Deadlines::default()
+    }
+
+    /// Give `key` this deadline, replacing the one it had.
+    pub fn set(&mut self, key: u64, deadline: u64) {
+        self.ops += 1;
+        if let Some(old) = self.by_key.insert(key, deadline) {
+            self.ops += 1;
+            self.due.remove(&(old, key));
+        }
+        self.ops += 1;
+        self.due.insert((deadline, key));
+    }
+
+    /// `key` has no deadline any more (a connection that ended).
+    pub fn remove(&mut self, key: u64) {
+        self.ops += 1;
+        if let Some(old) = self.by_key.remove(&key) {
+            self.ops += 1;
+            self.due.remove(&(old, key));
+        }
+    }
+
+    /// The earliest deadline, if any key has one.
+    pub fn next(&self) -> Option<u64> {
+        self.due.first().map(|&(d, _)| d)
+    }
+
+    /// The keys whose deadline is `now` or earlier, earliest first. Each leaves the index (its owner sets a new deadline if it has one).
+    pub fn pop_due(&mut self, now: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        // (one look at the front to see whether anything is due; each key then costs its removal from the set and from the index, and the
+        // look at the next front, which is the same descent as that removal's, is not counted again)
+        self.ops += 1;
+        while self.due.first().is_some_and(|&(d, _)| d <= now) {
+            self.ops += 2;
+            if let Some((_, key)) = self.due.pop_first() {
+                self.by_key.remove(&key);
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+
+    /// The map operations made so far (a test's step count).
+    #[doc(hidden)]
+    pub fn ops(&self) -> u64 {
+        self.ops
+    }
+
+    /// The rows of the ordered set recomputed from each key's deadline (a test's oracle).
+    #[doc(hidden)]
+    pub fn recomputed(&self) -> alloc::collections::BTreeSet<(u64, u64)> {
+        self.by_key.iter().map(|(&k, &d)| (d, k)).collect()
+    }
+
+    #[doc(hidden)]
+    pub fn rows(&self) -> &alloc::collections::BTreeSet<(u64, u64)> {
+        &self.due
+    }
+}

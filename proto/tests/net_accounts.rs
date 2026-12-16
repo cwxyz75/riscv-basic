@@ -384,3 +384,30 @@ fn a_parked_want_is_never_stuck_behind_a_dearer_one() {
     assert_eq!(c, 1);
     assert_eq!(p.len(), 10_000);
 }
+
+/// NLIM3: a restarted stack's pool is the pool of the one it replaced. What the budget is taken from must not move with what else is
+/// committed under the job's ancestors when it is read (a dead stack's pages not yet given back, a sibling that has grown): only with the
+/// job's limit and the stack's own use, which a restart repeats. The job's `pages_room` (the smallest `limit - usage` along the chain)
+/// is the reading that moves; the model shows it giving a smaller pool at the restart, and `pages_for_budget` the same pool.
+#[test]
+fn a_restarted_stack_reads_the_same_budget() {
+    let ram = 256u64 << 20;
+    let (limit, own, ancestor_limit) = (640u64, 90u64, 1000u64);
+    let pool_of = |pages: u64| Budget::compute(ram, Budget::room_of_pages(pages)).pool;
+    // the room along the chain: its own `limit - own`, and the ancestor's `limit - (own + what else is committed under it)`
+    let chain_room = |others: u64| (limit - own).min(ancestor_limit.saturating_sub(own + others));
+    let before = pool_of(Budget::pages_for_budget(limit, own));
+    for dead_pages_still_counted in [0u64, 200, 700, 5000] {
+        assert_eq!(
+            pool_of(Budget::pages_for_budget(limit, own)),
+            before,
+            "the stack's budget does not depend on {dead_pages_still_counted} other pages"
+        );
+    }
+    assert!(
+        pool_of(chain_room(600)) < pool_of(chain_room(0)),
+        "the chain's room (the reading this replaces) does move with them"
+    );
+    assert_eq!(Budget::pages_for_budget(limit, own), 550);
+    assert_eq!(Budget::pages_for_budget(10, 90), 0, "saturating");
+}
