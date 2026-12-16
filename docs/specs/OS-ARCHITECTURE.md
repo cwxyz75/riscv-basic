@@ -810,3 +810,11 @@ Section 7, the bring-up ladder: the note on rung (3), "**superseded**: the roadm
 - handle and process lookups take no lock (epoch-based reclamation, OD276).
 
 The split is accepted structurally, not by a measured trigger (OD275). Section 5.4's "one carefully written block/wake path" still holds: the path is now an observer list on each object (W-SPEC's amendment of 2026-12-04), still one mechanism for single waits and ports.
+
+## Amendment 2026-12-16: the read request, and a server never lends a thread to a client's pager (D18 option 3, OD416) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-16, with the choice of D18's option 3: "This counts as approval for all relevant spec changes"); an agent may not amend a spec without it.**
+
+1. **Section 5 (the kernel object model) gains one object kind, the read request**: an asynchronous read of a range of a VMO, made with `vmo_read_async`, complete when it raises READABLE, read with `vmo_read_result`, cancelled by closing its one handle, charged to the job its creator names. Its contract is KERNEL-V1-SPEC's second amendment of 2026-12-16.
+2. **Section 6 (memory management): a VMO is legal tender.** A VMO is good wherever a VMO is accepted, whatever backs it; no receiver refuses one for its backing, and no sender is responsible for knowing how its memory is backed.
+3. **Sections 9 and 14 (program loading, userland): how a server reads memory a client gave it.** A server that reads a VMO supplied by a party it does not trust reads it with read requests bound to the port its loop waits on, charged to that client's job. It does not read it with `vmo_read`, map it and touch it, or give the read a thread: any of those lets the client's pager hold a thread of the server. A program reading a VMO from a server it depends on (a file's pages from the file server, its own startup strings from its parent) blocks its own thread as before; that wait is its own.
