@@ -1528,6 +1528,8 @@ impl Netd {
                 break;
             }
         }
+        // (a grant took pool bytes: the room a SYN may take is what is left, before any loopback SYN is delivered)
+        self.refresh_accept_room();
     }
 
     fn drain_tcp(&mut self) {
