@@ -287,6 +287,37 @@ struct Broker {
     /// The outcomes of the program's recent spawn and signal requests (OD189, `docs/reference/REQUEST-IDS.md`): a retry of one
     /// whose reply the program did not get is answered from here and acts nothing twice.
     ids: svc::Standalone,
+    /// The program's spawn request whose strings a thread of its own is reading from its VMO (T377): the channel is not read again until it is answered.
+    pending: Option<PendingSpawn>,
+}
+
+/// A spawn request waiting for its strings (T377). The VMO is the program's, and its pager (or its own page that went to swap) may take as long as it likes, so the
+/// shell reads it in a thread of its own (`rt::offload`): the shell goes on serving every other program, and the program's channel is not read until this is
+/// answered. What the stall holds (the thread, the buffer, the request) is the program's: one request per program. The program closing its channel (or ending)
+/// cancels the thread, which ends the wait; the streams the request carried are closed with the entry.
+struct PendingSpawn {
+    task: Option<rt::offload::Task<Option<Vec<u8>>>>,
+    /// The request's message (the strings' length and the rest of the head are in it) and its three streams.
+    msg: Vec<u8>,
+    streams: Vec<u64>,
+    /// The request's id, to record its outcome when it is answered.
+    id: Option<u32>,
+}
+
+impl Drop for PendingSpawn {
+    fn drop(&mut self) {
+        close_all(&self.streams);
+    }
+}
+
+/// What a request's strings are, for `serve_spawn`.
+enum Strings {
+    /// Still in the program's VMO (the request as it arrived).
+    Unread,
+    /// Read by the thread of a pending request.
+    Read(Vec<u8>),
+    /// The read of a pending request failed (not a VMO, too short, no READ right).
+    Failed,
 }
 
 impl Broker {
@@ -404,15 +435,16 @@ fn close_all(hs: &[u64]) {
 
 /// The strings of a spawn request that did not fit inline (LLIM3): `len` bytes from the start of the VMO `h` (a handle the requester made and sent; the caller
 /// closes it). `None` if it is not a VMO, is shorter than `len`, or cannot be held. `len` is at most `proto::startup::BLOCK_MAX` (the request's decoder
-/// refuses more).
-fn read_strings_vmo(h: u64, len: usize) -> Option<Vec<u8>> {
-    if len > proto::startup::BLOCK_MAX || !rt::startup::plain_committed_vmo(h, len) {
+/// refuses more). **It waits** for as long as the pager of a pager's VMO takes (the program controls its pager; a page that went to swap is waited for too,
+/// T377: a VMO is legal tender whatever backs it): it runs only in the thread [`PendingSpawn`] starts for the request, never in the shell's own.
+fn read_strings_vmo(h: u64, len: usize, tok: &rt::offload::Token) -> Option<Vec<u8>> {
+    if len > proto::startup::BLOCK_MAX {
         return None;
     }
     let mut block: Vec<u8> = Vec::new();
     block.try_reserve_exact(len).ok()?;
     block.resize(len, 0);
-    (sys::vmo_read_all(h, 0, &mut block) == 0).then_some(block)
+    (tok.read_all(h, 0, &mut block) == 0).then_some(block)
 }
 
 /// What a start refused for its ABI says (AC1b): the text the user sees, and what the spawn service turns back into `ABI_MISMATCH`.
@@ -934,6 +966,11 @@ impl Os {
         while i < self.brokers.len() {
             let mut served = 0;
             let mut keep = true;
+            if self.brokers[i].pending.is_some() {
+                // (T377: the program's request waits for its strings: its channel is read no more until it is answered, so its requests keep their order)
+                keep = self.finish_pending(i);
+                served = 4;
+            }
             while served < 4 {
                 let mut hs = [0u64; proto::spawn::HANDLES_WITH_VMO + 1];
                 let ch = self.brokers[i].ch;
@@ -951,6 +988,9 @@ impl Os {
                 served += 1;
                 if !self.answer_spawn(i, &buf[..r.a1], &hs[..r.a2]) {
                     keep = false;
+                    break;
+                }
+                if self.brokers[i].pending.is_some() {
                     break;
                 }
             }
@@ -989,10 +1029,21 @@ impl Os {
     fn bind_served(&self, port: u64) {
         let mut key = 1000;
         for b in &self.brokers {
-            sys::port_bind(port, b.ch, signals::READABLE | signals::PEER_CLOSED, key);
+            // (a request waiting for its strings: the channel is not read, so READABLE is not watched: only the program leaving)
+            let mask = if b.pending.is_some() {
+                signals::PEER_CLOSED
+            } else {
+                signals::READABLE | signals::PEER_CLOSED
+            };
+            sys::port_bind(port, b.ch, mask, key);
             key += 1;
             sys::port_bind(port, b.sig, signals::READABLE, key);
             key += 1;
+            // (T377: a request waiting for its strings is answered when its thread ends)
+            if let Some(t) = b.pending.as_ref().and_then(|p| p.task.as_ref()) {
+                sys::port_bind(port, t.event(), rt::offload::DONE, key);
+                key += 1;
+            }
         }
         for d in self.desc.values() {
             sys::port_bind(port, d.h, signals::TERMINATED, key);
@@ -1049,7 +1100,49 @@ impl Os {
             }
         }
         let sent = core::cell::RefCell::new(None);
-        let keep = self.serve_spawn(i, msg, hs, &sent);
+        let keep = self.serve_spawn(i, msg, hs, &sent, Strings::Unread, id);
+        if let (Some(id), Some(bytes)) = (id, sent.into_inner()) {
+            if let Some(b) = self.brokers.get_mut(i) {
+                let _ = b.ids.record(id, &bytes);
+            }
+        }
+        keep
+    }
+
+    /// The program's pending request (T377): has its program gone, or its strings been read? If the channel closed the answer is `false` (the entry, and with it the
+    /// thread, goes); if the thread has ended the request is served now; else it waits (the thread's end is bound by `bind_served`).
+    fn finish_pending(&mut self, i: usize) -> bool {
+        let ch = self.brokers[i].ch;
+        if sys::object_wait(ch, signals::PEER_CLOSED, 0).status == 0 {
+            // (the program is gone: its thread is interrupted, with the entry's drop)
+            return false;
+        }
+        let ready = match self.brokers[i]
+            .pending
+            .as_ref()
+            .and_then(|p| p.task.as_ref())
+        {
+            Some(t) => t.is_done(),
+            None => true,
+        };
+        if !ready {
+            return true;
+        }
+        let Some(mut p) = self.brokers[i].pending.take() else {
+            return true;
+        };
+        let strings = match p.task.take().and_then(|mut t| t.take()) {
+            Some(Some(b)) => Strings::Read(b),
+            _ => Strings::Failed,
+        };
+        let (msg, streams, id) = (
+            core::mem::take(&mut p.msg),
+            core::mem::take(&mut p.streams),
+            p.id,
+        );
+        drop(p);
+        let sent = core::cell::RefCell::new(None);
+        let keep = self.serve_spawn(i, &msg, &streams, &sent, strings, id);
         if let (Some(id), Some(bytes)) = (id, sent.into_inner()) {
             if let Some(b) = self.brokers.get_mut(i) {
                 let _ = b.ids.record(id, &bytes);
@@ -1064,6 +1157,8 @@ impl Os {
         msg: &[u8],
         hs: &[u64],
         sent: &core::cell::RefCell<Option<Vec<u8>>>,
+        strings: Strings,
+        id: Option<u32>,
     ) -> bool {
         let ch = self.brokers[i].ch;
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
@@ -1086,23 +1181,58 @@ impl Os {
         let req = match proto::spawn::decode_message(msg) {
             Ok(proto::spawn::Message::Spawn(r)) => r,
             Ok(proto::spawn::Message::SpawnSplit(head)) => {
-                if hs.len() != proto::spawn::HANDLES_WITH_VMO {
-                    close_all(hs);
-                    reply(proto::file::status::BAD_REQUEST, 0, None);
-                    return false;
-                }
-                let vmo = hs[proto::spawn::HANDLES];
-                hs = &hs[..proto::spawn::HANDLES];
-                let read = read_strings_vmo(vmo, head.strings_len);
-                sys::handle_close(vmo);
-                match read {
-                    Some(b) => block = b,
-                    None => {
+                match strings {
+                    // (the strings are read, in the thread of a pending request: `hs` are the three streams)
+                    Strings::Read(b) => block = b,
+                    Strings::Failed => {
                         close_all(hs);
                         reply(proto::file::status::BAD_REQUEST, 0, None);
                         return false;
                     }
+                    Strings::Unread => {
+                        if hs.len() != proto::spawn::HANDLES_WITH_VMO {
+                            close_all(hs);
+                            reply(proto::file::status::BAD_REQUEST, 0, None);
+                            return false;
+                        }
+                        // (T377: the VMO is the program's, whatever backs it: read in a thread of its own, the request pending until it has ended)
+                        let vmo = hs[proto::spawn::HANDLES];
+                        let streams = hs[..proto::spawn::HANDLES].to_vec();
+                        let len = head.strings_len;
+                        let task = rt::offload::Task::start(move |tok| {
+                            let r = read_strings_vmo(vmo, len, tok);
+                            sys::handle_close(vmo);
+                            r
+                        });
+                        return match task {
+                            Ok(task) => {
+                                self.brokers[i].pending = Some(PendingSpawn {
+                                    task: Some(task),
+                                    msg: msg.to_vec(),
+                                    streams,
+                                    id,
+                                });
+                                true
+                            }
+                            Err(st) => {
+                                // (no thread to be had: the request is refused as any the shell has no room for, never made to wait)
+                                sys::handle_close(vmo);
+                                close_all(&streams);
+                                reply(
+                                    if st == Status::Quota.code() {
+                                        proto::file::status::QUOTA
+                                    } else {
+                                        proto::file::status::UNAVAILABLE
+                                    },
+                                    0,
+                                    None,
+                                );
+                                true
+                            }
+                        };
+                    }
                 }
+                hs = &hs[..proto::spawn::HANDLES];
                 match head.with_strings(&block) {
                     Ok(r) => r,
                     Err(e) => {
@@ -2028,6 +2158,7 @@ impl Os {
                             tmp: chain_tmp.clone(),
                             handles_int: false,
                             ids: svc::Standalone::new(BROKER_IDS_BYTES),
+                            pending: None,
                         });
                     }
                     _ => close_all(&[mine, theirs]),

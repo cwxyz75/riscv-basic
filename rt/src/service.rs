@@ -339,6 +339,11 @@ impl<C> Core<C> {
         self.port
     }
 
+    /// The channel end connection `key` is served on (a server that parks a request and must see its client leave binds it for PEER_CLOSED itself).
+    pub fn channel_of(&self, key: u64) -> Option<u64> {
+        self.conns.get(key).map(|s| s.ch)
+    }
+
     pub fn has_conn(&self, key: u64) -> bool {
         self.conns.get(key).is_some()
     }
