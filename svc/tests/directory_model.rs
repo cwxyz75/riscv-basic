@@ -272,6 +272,17 @@ fn a_views_names_are_charged_by_their_length() {
 }
 
 #[test]
+fn a_view_is_not_built_when_the_heap_has_no_room_for_it() {
+    let mut room = Budget::new(3 + NAME_ENTRY_BYTES);
+    assert_eq!(
+        View::all().restrict_in(&[b"abc", b"de"], &mut room).err(),
+        Some(Refuse::NoMemory)
+    );
+    assert_eq!(room.left(), 3 + NAME_ENTRY_BYTES, "nothing was taken");
+    assert!(View::all().restrict_in(&[b"abc"], &mut room).is_ok());
+}
+
+#[test]
 fn readdir_reads_one_page() {
     for total in [1_000usize, 10_000] {
         let (mut acc, mut room) = pool();

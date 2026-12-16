@@ -639,7 +639,7 @@ impl Os {
         // The first message of handles a message carries replaces the set and the rest are added to it, so a job of any number of programs
         // (a pipeline of hundreds of stages) is wholly Ctrl-C's. A chunk that fails closes the duplicates not yet sent.
         let mut sent = 0;
-        for (i, chunk) in dups.chunks(ctl::MAX_JOBS).enumerate() {
+        for (i, chunk) in dups.chunks(rt::abi::limits::MAX_MSG_HANDLES).enumerate() {
             let what = if i == 0 {
                 Control::SetForeground
             } else {

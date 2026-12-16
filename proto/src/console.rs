@@ -51,9 +51,9 @@ pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
     crate::retry::key_for(msg, retry_class)
 }
 
-/// At most this many job handles in one `SetForeground` or `AddForeground`: what one message carries (a wire figure). A foreground set of
-/// more is declared in several messages.
-pub const MAX_JOBS: usize = abi::limits::MAX_MSG_HANDLES;
+/// A `SetForeground` or `AddForeground` carries at most `abi::limits::MAX_MSG_HANDLES` job handles (what one message carries); a foreground
+/// set of more is declared in several messages. There is no count of jobs of its own.
+const MAX_JOBS: usize = abi::limits::MAX_MSG_HANDLES;
 
 /// `Mode` flags (the termios essentials): `ICANON` edits and delivers whole lines in the terminal server; `ECHO` echoes
 /// input; `ISIG` turns Ctrl-C into an interrupt event and a kill of the foreground job instead of a byte (in canonical mode

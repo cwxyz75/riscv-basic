@@ -224,6 +224,12 @@ impl Reactor {
         self.relieved = false;
     }
 
+    /// The victim pass found nobody to end at `now` (every mark idle or ended): the gate closes as it does after a kill, so the next pass over the
+    /// marks comes after [`SETTLE`] or when the level leaves CRITICAL, not on every message.
+    pub fn no_victim(&mut self, now: u64) {
+        self.killed(now);
+    }
+
     /// The time (ms) the reactor wants to be stepped again at if nothing else happens, or none (at NORMAL there is nothing to wait for). Never before
     /// `now`, and a deadline that has passed is not waited for again: the grace and the settle time only matter while they are still to come, and only
     /// if there is a victim they could lead to (a service that asked for the time of a deadline already gone would be woken at once, for ever).
@@ -539,6 +545,7 @@ impl Book {
 
     /// The figures of `scope`, or the machine's for `None`: kept, so this is a lookup and no more.
     pub fn figures(&self, scope: Option<u32>) -> Figures {
+        self.visit(1);
         match scope {
             None => Figures {
                 cache_pages: clamp(self.cache_pages),

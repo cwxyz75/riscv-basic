@@ -98,7 +98,7 @@ impl LineEditor {
 
     /// Start a line: the bytes that print the prompt. The buffer is empty.
     pub fn begin(&mut self) -> Vec<u8> {
-        self.buf.clear();
+        self.buf = Vec::new(); // (not `clear`: a long line must not leave its room allocated)
         self.cur = 0;
         self.browse = None;
         self.esc = Esc::None;
@@ -293,7 +293,7 @@ impl LineEditor {
                 // end the line on the terminal (past any text after the cursor)
                 Self::right(&mut fed.out, self.buf.len() - self.cur);
                 fed.out.push(b'\n');
-                self.buf.clear();
+                self.buf = Vec::new(); // (not `clear`: a long line must not leave its room allocated)
                 self.cur = 0;
                 self.browse = None;
                 fed.events.push(Event::Line(line));
@@ -302,7 +302,7 @@ impl LineEditor {
             0x02 => self.move_left(&mut fed.out),
             0x03 => {
                 fed.out.extend_from_slice(b"^C\n");
-                self.buf.clear();
+                self.buf = Vec::new(); // (not `clear`: a long line must not leave its room allocated)
                 self.cur = 0;
                 self.browse = None;
                 fed.events.push(Event::Interrupt);

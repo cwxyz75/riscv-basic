@@ -273,10 +273,18 @@ impl Service for Registry {
                 } else {
                     req.payload.split(|&b| b == 0).collect()
                 };
-                let Ok(narrower) = view.restrict(&names).map(Rc::new) else {
-                    // a name that is not allowed (or not valid): a view cannot grant more than its parent
-                    sys::handle_close(ep);
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                let narrower = match view.restrict_in(&names, &mut service::HeapRoom) {
+                    Ok(v) => Rc::new(v),
+                    Err(e) => {
+                        sys::handle_close(ep);
+                        // a name that is not allowed (or not valid): a view cannot grant more than its parent
+                        let st = if e == svc::Refuse::NoMemory {
+                            Status::NoMemory.code()
+                        } else {
+                            status::BAD_REQUEST
+                        };
+                        return self.send(key, txid, st, 0, &[]);
+                    }
                 };
                 match self.add(key, ep, narrower, req.rights) {
                     Ok(_) => self.send(key, txid, 0, 2, &[]),

@@ -556,6 +556,40 @@ fn stat_costs_the_same_with_one_and_with_a_thousand_marks_and_pagers() {
         cost.push(b.steps() - before);
     }
     assert_eq!(cost[0], cost[1], "a figure is read, never summed");
+    assert_eq!(
+        cost[0], 101,
+        "one lookup for each of the 100 scopes and the machine's"
+    );
+}
+
+#[test]
+fn a_pass_that_finds_no_victim_closes_the_gate_for_a_settle_time() {
+    let mut re = Reactor::new();
+    // past the grace at CRITICAL: the reactor says kill, the pass finds nobody
+    let mut now = 0;
+    let mut kills = 0;
+    while now <= TRIM_GRACE + 10 {
+        while let Some(a) = re.step(now, Level::Critical, true) {
+            if a == Act::Kill {
+                kills += 1;
+                re.no_victim(now);
+            }
+        }
+        now += 10;
+    }
+    assert_eq!(kills, 1, "one pass, not one for every step");
+    // and again once the settle time has passed
+    let from = now;
+    while now <= from + SETTLE + 20 {
+        while let Some(a) = re.step(now, Level::Critical, true) {
+            if a == Act::Kill {
+                kills += 1;
+                re.no_victim(now);
+            }
+        }
+        now += 10;
+    }
+    assert_eq!(kills, 2, "the next pass comes after the settle time");
 }
 
 #[test]

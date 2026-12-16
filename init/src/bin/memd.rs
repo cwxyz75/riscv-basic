@@ -168,8 +168,11 @@ impl Memd {
                 Some(Act::Kill) => {
                     match self.choose_victim() {
                         Some(victim) => self.kill(victim, level),
-                        // (every mark had ended: nothing to end, and the reactor's gate stays as it was)
-                        None => break,
+                        // (every mark idle or ended: nothing to end; the gate closes for a settle time, so the marks are not read on every message)
+                        None => {
+                            self.reactor.no_victim(now);
+                            break;
+                        }
                     }
                     self.reactor.killed(now);
                 }

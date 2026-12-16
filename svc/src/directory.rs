@@ -67,6 +67,22 @@ impl View {
     /// A narrower view with exactly `names`; every one must already be allowed (`Invalid` otherwise: a view
     /// cannot grant what its parent could not use) and valid.
     pub fn restrict(&self, names: &[&[u8]]) -> Result<View, Refuse> {
+        self.restrict_in(names, &mut crate::Always)
+    }
+
+    /// [`View::restrict`], asking `room` for what the names cost (each name's length and its entry, counted whether or not it repeats) before the
+    /// set is built, so a heap that cannot hold it answers `NoMemory` and builds nothing (SV1).
+    pub fn restrict_in(&self, names: &[&[u8]], room: &mut impl Room) -> Result<View, Refuse> {
+        let mut upper = 0usize;
+        for &n in names {
+            if !valid_name(n) || !self.allows(n) {
+                return Err(Refuse::Invalid);
+            }
+            upper = upper.saturating_add(n.len() + NAME_ENTRY_BYTES);
+        }
+        if !room.room(upper) {
+            return Err(Refuse::NoMemory);
+        }
         let mut set = BTreeSet::new();
         let mut bytes = 0u64;
         for &n in names {
@@ -171,14 +187,12 @@ impl<L: Ord + Copy> Directory<L> {
         match self.entries.get(name) {
             Some(e) if !e.stale => Err(Refuse::Invalid),
             Some(e) => {
-                // (the entry stays, so the maps do not grow: only the charge moves, and only a payer that changes needs checking)
+                // (the entry stays, so the maps do not grow: only the charge moves. The old charge is given back first, so a payer under the same
+                // ancestor is not refused for room the old charge is about to free, and put back if the new one is refused)
                 let (old_payer, old_bytes) = (e.payer, e.bytes);
-                if old_payer != payer {
-                    accounts.can_charge_held(payer, bytes)?;
-                }
                 accounts.release_held(old_payer, old_bytes);
                 if let Err(e) = accounts.charge_held(payer, bytes) {
-                    // (cannot happen after the check above, and the old charge always fits back: it was just released)
+                    // (the old charge always fits back: it was just released)
                     let _ = accounts.charge_held(old_payer, old_bytes);
                     return Err(e);
                 }

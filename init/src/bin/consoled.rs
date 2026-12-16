@@ -341,7 +341,7 @@ impl Console {
     fn on_ctl(&mut self) {
         let Some(ch) = self.ctl_ch else { return };
         let mut bytes = [0u8; 16];
-        let mut handles = [0u64; ctl::MAX_JOBS];
+        let mut handles = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
         let r = sys::channel_read(
             ch,
             bytes.as_mut_ptr(),
