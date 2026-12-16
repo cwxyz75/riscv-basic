@@ -515,6 +515,9 @@ pub struct HostJobDir {
     /// Chunks made (the first at construction).
     made: crate::sync::AtomicU32,
     free: Mutex<Vec<u32>>,
+    /// KLIM12: how many times a slot was looked up (the host tests' count of what a call touches; not under the model checkers, which would explore it).
+    #[cfg(not(any(loom, shuttle)))]
+    looked: std::sync::atomic::AtomicU64,
 }
 
 impl HostJobDir {
@@ -536,6 +539,8 @@ impl HostJobDir {
         let slots: alloc::boxed::Box<[HostSlot]> = (0..cap).map(|_| HostSlot::new()).collect();
         let dir = HostJobDir {
             cap,
+            #[cfg(not(any(loom, shuttle)))]
+            looked: std::sync::atomic::AtomicU64::new(0),
             #[cfg(not(any(loom, shuttle)))]
             chunks,
             #[cfg(any(loom, shuttle))]
@@ -632,7 +637,17 @@ mod job_held {
 
 impl crate::job::JobDir for HostJobDir {
     fn slot(&self, i: u32) -> Option<&crate::job::JobSlot> {
+        #[cfg(not(any(loom, shuttle)))]
+        self.looked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.host_slot(i).map(|h| &h.slot)
+    }
+
+    fn lookups(&self) -> u64 {
+        #[cfg(not(any(loom, shuttle)))]
+        return self.looked.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(loom, shuttle))]
+        0
     }
 
     fn take(&self) -> Option<u32> {

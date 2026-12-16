@@ -1961,7 +1961,7 @@ pub fn is_exception(us: &Shared, obj: ObjId) -> bool {
 /// stack `reap_closed_job_channels` takes them from replaced this look at every job; it stays as the oracle of the tests: a look at every job with a channel,
 /// which no call makes).
 pub fn closed_job_channels_scan(us: &Shared, jobs: &mut dyn JobsAt) -> Vec<kcore::job::JobId> {
-    let mut v: Vec<kcore::job::JobId> = job_channels(us, jobs)
+    let mut v: Vec<kcore::job::JobId> = job_channels_whole_table(us, jobs)
         .into_iter()
         .filter(|(_, h)| ipc::channel_peer_closed(&us.reg, &us.ktable, *h))
         .map(|(j, _)| j)
@@ -1972,8 +1972,11 @@ pub fn closed_job_channels_scan(us: &Shared, jobs: &mut dyn JobsAt) -> Vec<kcore
 
 /// Every job's exception channel (the scan's list and the stall report's), a job at a time through [`job_end`]; the jobs whose head has no channel are
 /// not looked at, and none at all when no job has one.
-pub fn job_channels(us: &Shared, jobs: &mut dyn JobsAt) -> Vec<(kcore::job::JobId, Handle)> {
-    let ids: Vec<kcore::job::JobId> = jobs.heads().with_channels().collect();
+pub fn job_channels_whole_table(
+    us: &Shared,
+    jobs: &mut dyn JobsAt,
+) -> Vec<(kcore::job::JobId, Handle)> {
+    let ids: Vec<kcore::job::JobId> = jobs.heads().with_channels_whole_table().collect();
     ids.into_iter()
         .filter_map(|j| job_end(us, jobs, j).map(|(_, h)| (j, h)))
         .collect()

@@ -82,6 +82,11 @@ impl Listed {
 }
 
 impl JobHead {
+    /// The parent's slot (`None`: the root or a free slot), for the CPU accounting's climb (no lock).
+    pub(crate) fn parent_slot(&self) -> Option<u32> {
+        self.parent.load(Ordering::Acquire).checked_sub(1)
+    }
+
     pub(crate) fn new() -> JobHead {
         JobHead {
             obj_index: AtomicU32::new(0),
@@ -128,6 +133,9 @@ pub struct JobHeads {
     word_counts: alloc::boxed::Box<[AtomicU32]>,
     chunks: usize,
     words: usize,
+    /// KLIM12: how many job slots (heads, index words, chunk counts) walks have looked at since the heads were made: a diagnostic, added to once a step (never a
+    /// per-slot write), that the host tests read to show a call does not walk the table ([`JobHeads::slot_looks`]).
+    looks: AtomicU64,
     /// KLIM10: the first job on the stack of closed exception channels (its slot plus one; 0: none), linked through `JobHead::closed_link`.
     closed: AtomicU32,
     /// (the negative control `fault-closed-clear-late`: the job whose link is cleared at the next take)
@@ -174,9 +182,25 @@ impl JobHeads {
             with_channel: AtomicUsize::new(0),
             installing: AtomicUsize::new(0),
             kills: AtomicU64::new(0),
+            looks: AtomicU64::new(0),
             closed: AtomicU32::new(0),
             #[cfg(feature = "fault-closed-clear-late")]
             late: AtomicU32::new(0),
+        }
+    }
+
+    /// KLIM12: how many job slots walks have looked at, in all (see `looks`): the whole-table forms add the table, a sliced walk its step, the index of
+    /// KLIM11 each look at one of its words, counts or chunks, and the host's directory every lookup of a slot. A call that does not walk the table leaves it where it was.
+    pub fn slot_looks(&self) -> u64 {
+        self.looks
+            .load(Ordering::Relaxed)
+            .saturating_add(self.dir.lookups())
+    }
+
+    /// (a host test's diagnostic: the kernel's build does not write it)
+    pub(crate) fn note_looks(&self, n: usize) {
+        if cfg!(feature = "std-cells") {
+            self.looks.fetch_add(n as u64, Ordering::Relaxed);
         }
     }
 
@@ -447,12 +471,13 @@ impl JobHeads {
     /// then looked at through its object, under the job's own lock and the object's `OBJ`, one after the other). None at all when no job has one.
     /// **The whole table in one step** (to the high-water mark): for the audits and the tests, never the reap (KLIM10: the reap takes the jobs
     /// whose channel closed off [`JobHeads::next_closed`]'s list, so it costs the closes, not the jobs).
-    pub fn with_channels(&self) -> impl Iterator<Item = JobId> + '_ {
+    pub fn with_channels_whole_table(&self) -> impl Iterator<Item = JobId> + '_ {
         let n = if self.any_channel() {
             self.dir.published()
         } else {
             0
         };
+        self.note_looks(n as usize);
         (0..n)
             .map(JobId::from_index)
             .filter(move |&id| self.has_channel(id))
@@ -618,6 +643,13 @@ impl JobHeads {
     /// listed while the pass runs is seen or not; one listed before the pass began (its lister returned and told the walker, as every caller does through
     /// the registry) is seen.
     pub(crate) fn seek_listed(&self, kind: Listed, at: &mut u32, budget: &mut usize) -> bool {
+        let start = *budget;
+        let found = self.seek_listed_in(kind, at, budget);
+        self.note_looks(start.saturating_sub(*budget));
+        found
+    }
+
+    fn seek_listed_in(&self, kind: Listed, at: &mut u32, budget: &mut usize) -> bool {
         loop {
             if *budget == 0 || *at >= self.dir.published() {
                 return false;
@@ -664,7 +696,8 @@ impl JobHeads {
     /// may only be shaded (an extra mark, or an id the registry finds dead and skips), never retained, locked or acted on. A scan that acts on what it
     /// finds reads under the job's own lock. **The whole table in one step**: for the audits and the tests; the sweep's roots use
     /// [`JobHeads::held_objects_step`].
-    pub fn held_objects(&self) -> impl Iterator<Item = ObjId> + '_ {
+    pub fn held_objects_whole_table(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.note_looks(self.dir.published() as usize);
         (0..self.dir.published()).filter_map(move |i| {
             let id = JobId::from_index(i);
             if self.direct(id) > 0 {
@@ -675,8 +708,8 @@ impl JobHeads {
         })
     }
 
-    /// One step of the walk [`JobHeads::held_objects`] makes (KLIM1: the sweep's roots, `budget` heads a slice): the objects of the heads from `*cursor` on, no
-    /// more than `budget` heads looked at, are given to `f` (under `held_objects`' reading rule), and the cursor moves past them. True while heads remain.
+    /// One step of the walk [`JobHeads::held_objects_whole_table`] makes (KLIM1: the sweep's roots, `budget` heads a slice): the objects of the heads from `*cursor` on, no
+    /// more than `budget` heads looked at, are given to `f` (under `held_objects_whole_table`' reading rule), and the cursor moves past them. True while heads remain.
     pub fn held_objects_step(
         &self,
         cursor: &mut u32,
@@ -694,6 +727,7 @@ impl JobHeads {
                 }
             }
         }
+        self.note_looks(n);
         *cursor < self.dir.published()
     }
 

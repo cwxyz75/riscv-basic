@@ -367,7 +367,7 @@ impl ksys::Machine for KernelMachine {
     fn commit_room(&self) -> u64 {
         crate::kmem::machine().commit_room()
     }
-    fn job_cpu_ns(&self, job: kcore::job::JobId) -> u64 {
+    fn job_subtree_cpu_ns(&self, job: kcore::job::JobId) -> u64 {
         thread::job_sched().cpu(job.index())
     }
     fn job_rt_used(&self, job: kcore::job::JobId) -> u64 {

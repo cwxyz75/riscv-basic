@@ -104,6 +104,8 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
     aspace
         .map_region(&mut vmos, RO, 1, ro, 0, Perms::R.user())
         .unwrap();
+    // (KLIM12: the CPU accounting records are the ledger's slots', as the kernel's are: a charge counts in the jobs above)
+    let job_sched = kcore::jobsched::JobSchedTable::on(jobs.dir().clone());
     World {
         objs: ksys::host_kobjs(),
         handles: HandleTable::new(handles),
@@ -113,7 +115,7 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
         aspace,
         job: JobId::ROOT,
         faults: Faults::default(),
-        job_sched: kcore::jobsched::JobSchedTable::new(),
+        job_sched,
         io_dead: Vec::new(),
         vec_dead: Vec::new(),
         extra_frames: 0,
@@ -310,7 +312,7 @@ impl ksys::Machine for WorldMachine<'_> {
     fn harts_online(&self) -> u64 {
         4
     }
-    fn job_cpu_ns(&self, job: JobId) -> u64 {
+    fn job_subtree_cpu_ns(&self, job: JobId) -> u64 {
         self.sched.cpu(job.index())
     }
     fn job_rt_used(&self, job: JobId) -> u64 {
@@ -461,7 +463,7 @@ pub fn cleanup_keep(w: &mut World) {
             let roots: Vec<ObjId> = w
                 .handles
                 .objects()
-                .chain(w.jobs.heads().held_objects())
+                .chain(w.jobs.heads().held_objects_whole_table())
                 .collect();
             w.objs.cx().sweep(&roots);
         }
@@ -495,7 +497,7 @@ pub fn audit(w: &mut World) -> Result<(), String> {
         bump(&mut counts, o);
     }
     // (JBO1: a job object's structure reference on itself, held while its job has a process or a live child job object)
-    for o in w.jobs.heads().held_objects() {
+    for o in w.jobs.heads().held_objects_whole_table() {
         bump(&mut counts, o);
     }
     for &id in &ids {

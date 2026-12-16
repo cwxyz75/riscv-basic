@@ -444,7 +444,7 @@ fn a_job_s_exception_channel_end_is_in_its_object() {
         "another job has none"
     );
     assert_eq!(
-        exception::job_channels(&w.us, &mut w.jobs),
+        exception::job_channels_whole_table(&w.us, &mut w.jobs),
         vec![(w.child, end)]
     );
     // (a second handle to the job's one object (JBO1): the channel is the job's, so it is there, and a second channel is refused while the first is read)
@@ -592,10 +592,16 @@ fn a_job_channel_whose_user_end_closed_is_reaped_so_nothing_is_left() {
     let before = w.us.shared.ktable.with_table(|t| t.objects().count());
     let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
     // (JBO2: the kernel's end is the job's object's)
-    assert_eq!(exception::job_channels(&w.us, &mut w.jobs).len(), 1);
+    assert_eq!(
+        exception::job_channels_whole_table(&w.us, &mut w.jobs).len(),
+        1
+    );
     // the user end is open: nothing to reap
     exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
-    assert_eq!(exception::job_channels(&w.us, &mut w.jobs).len(), 1);
+    assert_eq!(
+        exception::job_channels_whole_table(&w.us, &mut w.jobs).len(),
+        1
+    );
     w.us.shared
         .procs
         .get(&1)
