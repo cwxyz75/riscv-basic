@@ -215,7 +215,13 @@ fn a_names_charge_is_its_payers_and_bounds_only_the_payer() {
 fn a_heap_without_room_refuses_and_changes_nothing() {
     let mut acc = Accounts::new(Limits::NONE);
     let mut d: Directory<u32> = Directory::new();
-    let mut room = Budget::new(entry_bytes(b"a") as usize);
+    // (what the first publish asks: the name's bytes and the nodes of the two maps, as blocks; the budget holds exactly that)
+    let mut probe = Budget::new(1 << 20);
+    Directory::<u32>::new()
+        .publish(b"a", 1, ROOT, &mut Accounts::new(Limits::NONE), &mut probe)
+        .unwrap();
+    let asked = (1 << 20) - probe.left();
+    let mut room = Budget::new(asked);
     d.publish(b"a", 1, ROOT, &mut acc, &mut room).unwrap();
     assert_eq!(
         d.publish(b"b", 2, ROOT, &mut acc, &mut room),
@@ -273,13 +279,18 @@ fn a_views_names_are_charged_by_their_length() {
 
 #[test]
 fn a_view_is_not_built_when_the_heap_has_no_room_for_it() {
-    let mut room = Budget::new(3 + NAME_ENTRY_BYTES);
+    let mut probe = Budget::new(1 << 20);
+    View::all().restrict_in(&[b"abc"], &mut probe).unwrap();
+    let one = (1 << 20) - probe.left();
+    let mut room = Budget::new(one);
     assert_eq!(
         View::all().restrict_in(&[b"abc", b"de"], &mut room).err(),
         Some(Refuse::NoMemory)
     );
-    assert_eq!(room.left(), 3 + NAME_ENTRY_BYTES, "nothing was taken");
-    assert!(View::all().restrict_in(&[b"abc"], &mut room).is_ok());
+    // (a `Budget` keeps what a refused ask had taken before its last part failed; the heap's probe frees every block it held)
+    assert!(View::all()
+        .restrict_in(&[b"abc"], &mut Budget::new(one))
+        .is_ok());
 }
 
 #[test]

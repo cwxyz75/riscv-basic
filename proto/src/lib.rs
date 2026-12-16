@@ -38,3 +38,24 @@ pub(crate) fn rd_u64(b: &[u8], at: usize) -> Option<u64> {
         b.get(at..at.checked_add(8)?)?.try_into().ok()?,
     ))
 }
+
+/// A reservation for a buffer a server builds: `true` if `n` bytes could be reserved in `v`. The runtime's is [`reserve_exact`]; a host test
+/// passes one that refuses (QDEF0: a server that cannot grow refuses with NO_MEMORY and keeps running).
+pub type Reserve<'a> = &'a mut dyn FnMut(&mut alloc::vec::Vec<u8>, usize) -> bool;
+
+/// The real reservation: `try_reserve_exact`, so a refused allocation is `false` and not an abort.
+pub fn reserve_exact(v: &mut alloc::vec::Vec<u8>, n: usize) -> bool {
+    v.try_reserve_exact(n).is_ok()
+}
+
+/// The concatenation of `parts`, or `None` if the reservation is refused.
+pub fn build(parts: &[&[u8]], reserve: Reserve<'_>) -> Option<alloc::vec::Vec<u8>> {
+    let mut v = alloc::vec::Vec::new();
+    if !reserve(&mut v, parts.iter().map(|p| p.len()).sum()) {
+        return None;
+    }
+    for p in parts {
+        v.extend_from_slice(p);
+    }
+    Some(v)
+}

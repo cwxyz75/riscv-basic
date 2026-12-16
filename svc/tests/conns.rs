@@ -238,7 +238,8 @@ fn an_admissions_allocation_is_within_what_it_asked_for() {
         assert!(b <= room.0, "insert {i}: {b} allocated, {} asked", room.0);
     }
     // (and the ask is the record and the chain: it grows with the count, by the height, and is a few nodes for a small table)
-    assert_eq!(room.0, split_bytes(100_000 - 1, conn_bytes::<[u64; 12]>()));
+    // (the ask is the chain's nodes, the leaves of them the smaller blocks: at most what `split_bytes` bounds)
+    assert!(room.0 <= split_bytes(100_000 - 1, conn_bytes::<[u64; 12]>()));
     assert!(split_bytes(0, conn_bytes::<[u64; 12]>()) <= 3 * conn_bytes::<[u64; 12]>());
     // the same for an account's record
     let mut acc = Accounts::new(Limits::NONE);
