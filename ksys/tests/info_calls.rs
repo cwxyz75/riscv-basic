@@ -352,12 +352,13 @@ fn objects(w: &mut W) -> Objects {
 }
 
 /// The topic each object answers besides HANDLE_BASIC, with the size of its record.
-fn table(o: &Objects) -> [(u64, u64, usize); 4] {
+fn table(o: &Objects) -> [(u64, u64, usize); 5] {
     [
         (o.vmo, info::VMO, VmoInfo::BYTES),
         (o.process, info::PROCESS, ProcessInfo::BYTES),
         (o.thread, info::THREAD, ThreadInfo::BYTES),
         (o.job, info::JOB, JobInfo::BYTES),
+        (o.channel, info::CHANNEL, abi::info::ChannelInfo::BYTES),
     ]
 }
 
@@ -1285,4 +1286,40 @@ fn naming_changes_no_other_record_and_charges_nothing() {
         used,
         "a name is in the record: nothing is charged"
     );
+}
+
+/// KLIM6: the CHANNEL topic reads the end's inbound queue: nothing queued and the default capacity to begin with, the capacity as `channel_set_capacity` set it
+/// (what `getsockopt(SO_RCVBUF)` reads), the cost and the messages after a write to the peer. It needs INSPECT, and only a channel end answers it.
+#[test]
+fn the_channel_topic_reads_the_queue_and_the_capacity() {
+    let mut w = world();
+    let o = objects(&mut w);
+    let r = abi::info::ChannelInfo::from_bytes(&w.record(o.channel, info::CHANNEL));
+    assert_eq!(
+        r,
+        abi::info::ChannelInfo {
+            queued_cost: 0,
+            queued_messages: 0,
+            capacity: abi::limits::CHANNEL_CAPACITY_DEFAULT as u64,
+        }
+    );
+    {
+        let p = w.procs.get(&1).unwrap();
+        ipc::channel_set_capacity(
+            &mut w.objs.cx(),
+            p.handles.held_ref(),
+            abi::Handle(o.channel),
+            1 << 20,
+        )
+        .unwrap();
+    }
+    let r = abi::info::ChannelInfo::from_bytes(&w.record(o.channel, info::CHANNEL));
+    assert_eq!(r.capacity, 1 << 20);
+    for h in [o.vmo, o.process, o.thread, o.job, o.event] {
+        assert_eq!(
+            w.info(h, info::CHANNEL, 4096).unwrap_err(),
+            Status::WrongType,
+            "handle {h}"
+        );
+    }
 }

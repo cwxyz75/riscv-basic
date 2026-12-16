@@ -302,7 +302,7 @@ pub(crate) fn handle_list(args: &[u8]) -> Result<Vec<Handle>, Status> {
 }
 
 /// The calls on handles, events, sockets and ports that touch no memory and no ledger (T304): `handle_close`, `handle_duplicate`,
-/// `handle_replace`, `event_signal`, `socket_shutdown`, `object_signals`. `None`: `n` is not one of them (the caller tries
+/// `handle_replace`, `event_signal`, `socket_shutdown`, `object_signals`, `channel_set_capacity`. `None`: `n` is not one of them (the caller tries
 /// [`ledger_call_of`], then the calls over memory). The width of 32-bit arguments is checked by the caller with [`wide_argument_error`].
 pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
     let a = &a;
@@ -310,7 +310,9 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         nr::HANDLE_CLOSE => ipc_handle_close(a, c),
         nr::HANDLE_DUPLICATE => ipc_handle_duplicate(a, c),
         nr::HANDLE_REPLACE => ipc_handle_replace(a, c),
-        nr::SOCKET_SHUTDOWN | nr::EVENT_SIGNAL | nr::OBJECT_SIGNALS => ipc_simple(n, a, c),
+        nr::SOCKET_SHUTDOWN | nr::EVENT_SIGNAL | nr::OBJECT_SIGNALS | nr::CHANNEL_SET_CAPACITY => {
+            ipc_simple(n, a, c)
+        }
         nr::TIMER_CANCEL => status_reply(
             ipc::timer_cancel_in(&mut c.objs, &c.handles, h(a, 0)).map(|()| (None, None)),
         ),
@@ -671,7 +673,7 @@ fn defer_socket_read(
     Ok((Some(n as u64), None))
 }
 
-/// The calls of one step on a handle that touch no ledger: a socket's shutdown, an event's signal, and an object's signals.
+/// The calls of one step on a handle that touch no ledger: a socket's shutdown, an event's signal, an object's signals, and a channel's capacity.
 #[inline(never)]
 fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     // (these calls only look handles up: `reads_handles_only`, no `HT` is held)
@@ -685,6 +687,10 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
             .map_err(|e| (e, None, None)),
         nr::OBJECT_SIGNALS => ipc::signals_of(objs, handles, h(a, 0))
             .map(|s| (Some(u64::from(s)), None))
+            .map_err(|e| (e, None, None)),
+        // (KLIM6: this end's inbound capacity in cost bytes, READ; the figure is a full word, so there is no width to check)
+        nr::CHANNEL_SET_CAPACITY => ipc::channel_set_capacity(objs, handles, h(a, 0), a[1])
+            .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
         // (not reached: `obj_call` routes only these here)
         _ => fail(Status::BadSyscall),
@@ -981,29 +987,45 @@ fn finish_channel<M: PhysMem>(
     }
 }
 
-/// Write a received message's handle numbers to `at`, as 8-byte little-endian words, in one copy (from the stack: nothing allocates but the
-/// copy's own page list, and a failure there is reported before the message is taken).
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: n <= MAX_MSG_HANDLES, so the slice is inside `words`
+/// Write a received message's handle numbers to `at`, as 8-byte little-endian words, in copies of at most [`HANDLE_WORDS_CHUNK`] handles from a stack buffer
+/// (KT13: a message carries up to `MAX_MSG_HANDLES`, 2 KiB of words, over the frame budget): nothing allocates but each copy's own page list, and a failure
+/// is reported before the message is taken (the destination was checked writable first, so a later chunk does not fail in practice; the caller's buffer is
+/// unspecified after an error either way).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at + done * 8 stays inside the destination, which `verify_writable_in` checked for `hs.len() * 8` bytes
 fn put_handle_words<M: PhysMem>(
     aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     at: u64,
     hs: &[Handle],
 ) -> Result<(), Status> {
-    let mut words = [0u8; MAX_MSG_HANDLES * 8];
-    let n = handle_words(&mut words, hs);
-    copy_to_user_in(aspace, mem, at, &words[..n * 8])
+    let mut done = 0u64;
+    for chunk in hs.chunks(HANDLE_WORDS_CHUNK) {
+        done = done.saturating_add(
+            handle_words_copy(aspace, mem, at.saturating_add(done), chunk)? as u64 * 8,
+        );
+    }
+    Ok(())
 }
 
-/// The words of `put_handle_words` (a frame of its own: KT13): how many handles were written.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < n <= MAX_MSG_HANDLES, so every slice is inside `words`
+/// The handles one copy of `put_handle_words` carries (256 bytes of stack).
+const HANDLE_WORDS_CHUNK: usize = 32;
+
+/// One chunk of `put_handle_words`, in a frame of its own (KT13): how many handles were written.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < n <= HANDLE_WORDS_CHUNK, so every slice is inside `words`
 #[inline(never)]
-fn handle_words(words: &mut [u8; MAX_MSG_HANDLES * 8], hs: &[Handle]) -> usize {
-    let n = hs.len().min(MAX_MSG_HANDLES);
+fn handle_words_copy<M: PhysMem>(
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
+    mem: &mut dyn MemAccess<M>,
+    at: u64,
+    hs: &[Handle],
+) -> Result<usize, Status> {
+    let mut words = [0u8; HANDLE_WORDS_CHUNK * 8];
+    let n = hs.len().min(HANDLE_WORDS_CHUNK);
     for (i, h) in hs.iter().take(n).enumerate() {
         words[i * 8..i * 8 + 8].copy_from_slice(&h.0.to_le_bytes());
     }
-    n
+    copy_to_user_in(aspace, mem, at, &words[..n * 8])?;
+    Ok(n)
 }
 
 fn commit_socket(

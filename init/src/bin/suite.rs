@@ -25663,9 +25663,10 @@ extern "C" fn worker_read_one_later(arg: usize) -> ! {
     sys::thread_exit(r.status as i32)
 }
 
-/// OF3 (W-SPEC 3, OD266 D3): a channel end is WRITABLE while its peer's queue has room for a message of the maximum size (65,536 bytes) and a free slot, so a
-/// write of the maximum size succeeds whenever WRITABLE is seen; with less room a small message still goes in and the signal is down; reading makes it
-/// rise, and a thread waiting for WRITABLE is woken.
+/// OF3 (W-SPEC 3, OD266 D3, OD269, KLIM6): a channel end is WRITABLE while its peer's queue has room for a message of the maximum size (65,536 bytes, and
+/// its overhead: the cost the receiving job is charged), so a write of the maximum size succeeds whenever WRITABLE is seen; with less room a small message
+/// still goes in and the signal is down; reading makes it rise, and a thread waiting for WRITABLE is woken. The queue's size is its capacity, which
+/// `channel_set_capacity` sets: with a capacity under a maximum message's cost the threshold is the capacity itself (an empty queue is WRITABLE).
 fn a_writable_channel_takes_a_maximum_message() -> Outcome {
     let (a, b) = channel()?;
     let big = alloc::vec![0xabu8; 65536];
@@ -25679,24 +25680,59 @@ fn a_writable_channel_takes_a_maximum_message() -> Outcome {
         ))
     };
     let writable = || sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0;
+    let info = sys::channel_record(b).map_err(|r| detail_of("CHANNEL", r))?;
+    ensure_eq!(
+        info.capacity,
+        rt::abi::limits::CHANNEL_CAPACITY_DEFAULT as u64,
+        "the default capacity"
+    );
     ensure!(writable(), "a fresh channel is WRITABLE");
-    for i in 0..3 {
+    // (the overhead of a message, from the queue's own account: one empty message)
+    ensure_eq!(write(0), Some(S::Ok), "an empty message");
+    let overhead = sys::channel_record(b)
+        .map_err(|r| detail_of("CHANNEL", r))?
+        .queued_cost;
+    let mut one = [0u8; 4];
+    ensure_eq!(
+        st(sys::channel_read(
+            b,
+            one.as_mut_ptr(),
+            4,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "read the empty message"
+    );
+    let max_cost = 65536 + overhead;
+    let room = |i: u64| info.capacity - i * max_cost;
+    for i in 0..2 {
         ensure!(writable(), "WRITABLE with {i} maximum messages queued");
         ensure_eq!(write(65536), Some(S::Ok), "a maximum message {i}");
     }
-    // 192 KiB queued: exactly one maximum message of room is left
+    // two queued: the room left holds exactly the maximum message's cost or more
     ensure!(
-        writable(),
-        "WRITABLE with room for exactly one maximum message"
+        room(2) >= max_cost && writable(),
+        "WRITABLE with room for one maximum message"
     );
-    ensure_eq!(write(1), Some(S::Ok), "one byte more");
-    ensure!(!writable(), "63 KiB and 1023 bytes of room is not WRITABLE");
+    ensure_eq!(write(65536), Some(S::Ok), "the third maximum message");
+    ensure!(
+        room(3) < max_cost && !writable(),
+        "{} bytes of room is not WRITABLE",
+        room(3)
+    );
     ensure_eq!(
         write(65536),
         Some(S::ShouldWait),
         "and a maximum message does not fit"
     );
     ensure_eq!(write(100), Some(S::Ok), "a small message still does");
+    let q = sys::channel_record(b).map_err(|r| detail_of("CHANNEL", r))?;
+    ensure_eq!(
+        (q.queued_messages, q.queued_cost),
+        (4, 3 * max_cost + 100 + overhead),
+        "the queue's account"
+    );
     // a thread waits for WRITABLE while the reader frees a maximum message's room
     let t = new_thread(worker_read_one_later, b as usize)?;
     let r = sys::object_wait(a, sig::WRITABLE, sys::clock_get() + 500);
@@ -25711,30 +25747,55 @@ fn a_writable_channel_takes_a_maximum_message() -> Outcome {
         "the reader ended"
     );
     ensure_eq!(sys::thread_exit_code(t).a1 as i64, 0, "the reader's status");
-    // 128 messages is the other bound: the slot
+    // a small capacity is the other bound: with room for 400 bytes (cost: its overhead more), a message of 400 fills it
     let (c, d) = channel()?;
-    for i in 0..128 {
-        ensure!(
-            sys::object_signals(c).a1 as u32 & sig::WRITABLE != 0,
-            "WRITABLE with {i} messages"
-        );
-        ensure_eq!(
-            st(sys::channel_write(c, big.as_ptr(), 0, core::ptr::null(), 0)),
-            Some(S::Ok),
-            "message {i}"
-        );
-    }
+    let mut rbuf = [0u8; 512];
+    ensure_eq!(
+        st(sys::channel_set_capacity(d, overhead + 400)),
+        Some(S::Ok),
+        "set the capacity"
+    );
+    ensure!(
+        sys::object_signals(c).a1 as u32 & sig::WRITABLE != 0,
+        "an empty queue of that capacity is WRITABLE"
+    );
+    ensure_eq!(
+        st(sys::channel_write(
+            c,
+            big.as_ptr(),
+            401,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::TooBig),
+        "a message that can never fit"
+    );
+    ensure_eq!(
+        st(sys::channel_write(
+            c,
+            big.as_ptr(),
+            400,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "a message that fills it"
+    );
     ensure_eq!(
         sys::object_signals(c).a1 as u32 & sig::WRITABLE,
         0,
-        "no free slot: not WRITABLE"
+        "no room: not WRITABLE"
     );
-    let mut one = [0u8; 4];
+    ensure_eq!(
+        st(sys::channel_write(c, big.as_ptr(), 0, core::ptr::null(), 0)),
+        Some(S::ShouldWait),
+        "the queue's room is the only thing in the way"
+    );
     ensure_eq!(
         st(sys::channel_read(
             d,
-            one.as_mut_ptr(),
-            4,
+            rbuf.as_mut_ptr(),
+            rbuf.len(),
             core::ptr::null_mut(),
             0
         )),
@@ -25744,8 +25805,260 @@ fn a_writable_channel_takes_a_maximum_message() -> Outcome {
     ensure_eq!(
         sys::object_signals(c).a1 as u32 & sig::WRITABLE,
         sig::WRITABLE,
-        "a slot is free again"
+        "the room is free again"
     );
+    Ok(())
+}
+
+/// KLIM6 (OD407 (6)): a channel end's inbound queue holds its capacity in cost bytes (a message's bytes, its overhead and its handles: what the receiving job is
+/// charged), set by the reader with `channel_set_capacity`. The cost is charged to the receiving job and credited when the message leaves; the capacity decides
+/// SHOULD_WAIT; thousands of small messages queue when it is big enough (no count of its own); lowering it below what is queued keeps what is queued; the CHANNEL
+/// topic reads the cost, the messages and the capacity.
+fn a_channel_capacity_is_set_and_charged_per_message() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let used = |j: u64| -> Result<u64, Detail> {
+        Ok(sys::job_record(j)
+            .map_err(|r| detail_of("JOB", r))?
+            .ipc_bytes_used)
+    };
+    let r = ok(sys::channel_create_in(j), "channel_create_in")?;
+    let (a, b) = (r.a1 as u64, r.a2 as u64);
+    let rec = |h: u64| sys::channel_record(h).map_err(|r| detail_of("CHANNEL", r));
+    let eight = [7u8; 8];
+    let put = |n: usize| {
+        st(sys::channel_write(
+            a,
+            eight.as_ptr(),
+            n,
+            core::ptr::null(),
+            0,
+        ))
+    };
+    // the cost of one message of 8 bytes, from the queue's account and the job's
+    let base = used(j)?;
+    ensure_eq!(put(8), Some(S::Ok), "one message");
+    let cost = rec(b)?.queued_cost;
+    ensure!(cost > 8, "a message costs more than its bytes: {cost}");
+    ensure_eq!(
+        used(j)? - base,
+        cost,
+        "the receiving job is charged the queue's cost"
+    );
+    ensure_eq!(rec(b)?.queued_messages, 1, "one message");
+    let mut buf = [0u8; 16];
+    ensure_eq!(
+        st(sys::channel_read(
+            b,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "read it"
+    );
+    ensure_eq!(used(j)?, base, "credited when the message leaves");
+    ensure_eq!(rec(b)?.queued_cost, 0, "the queue is empty");
+    // a capacity of ten messages holds ten and the eleventh waits
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, 10 * cost)),
+        Some(S::Ok),
+        "set"
+    );
+    ensure_eq!(rec(b)?.capacity, 10 * cost, "the topic reads it");
+    for i in 0..10 {
+        ensure_eq!(put(8), Some(S::Ok), "message {i}");
+    }
+    ensure_eq!(put(8), Some(S::ShouldWait), "the eleventh");
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE,
+        0,
+        "no room: not WRITABLE"
+    );
+    // lowering it below what is queued keeps the queue, and nothing more goes in
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, cost + 1)),
+        Some(S::Ok),
+        "lower"
+    );
+    let q = rec(b)?;
+    ensure_eq!(
+        (q.queued_messages, q.queued_cost, q.capacity),
+        (10, 10 * cost, cost + 1),
+        "kept"
+    );
+    ensure_eq!(put(8), Some(S::ShouldWait), "still full");
+    for i in 0..9 {
+        ensure_eq!(
+            st(sys::channel_read(
+                b,
+                buf.as_mut_ptr(),
+                16,
+                core::ptr::null_mut(),
+                0
+            )),
+            Some(S::Ok),
+            "read {i}"
+        );
+        ensure_eq!(
+            put(8),
+            Some(S::ShouldWait),
+            "nine is not room for one yet ({i})"
+        );
+    }
+    // one message queued: capacity cost + 1 holds exactly it, so a second still waits; read it and one goes in
+    ensure_eq!(put(8), Some(S::ShouldWait), "one queued, capacity for one");
+    ensure_eq!(
+        st(sys::channel_read(
+            b,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "read the last"
+    );
+    ensure_eq!(put(8), Some(S::Ok), "now one goes in");
+    ensure_eq!(used(j)? - base, cost, "one queued");
+    // no count of messages of its own: a big capacity takes thousands of small ones (the job's bytes are the bound)
+    ensure_eq!(
+        st(sys::channel_read(
+            b,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "empty it"
+    );
+    const MANY: u64 = 2000;
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, MANY * cost)),
+        Some(S::Ok),
+        "a big one"
+    );
+    for i in 0..MANY {
+        ensure_eq!(put(8), Some(S::Ok), "small message {i}");
+    }
+    ensure_eq!(put(8), Some(S::ShouldWait), "the capacity is the bound");
+    let q = rec(b)?;
+    ensure_eq!(
+        (q.queued_messages, q.queued_cost),
+        (MANY, MANY * cost),
+        "the account"
+    );
+    ensure_eq!(used(j)? - base, MANY * cost, "and the job's");
+    // closing the reader gives it all back
+    sys::handle_close(b);
+    sys::handle_close(a);
+    ensure_eq!(used(j)?, base, "credited with the queue");
+    sys::handle_close(j);
+    Ok(())
+}
+
+/// KLIM6: `channel_set_capacity`'s errors in their order (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without READ, INVALID_ARGS for a capacity that cannot hold an
+/// empty message), no maximum of its own, and the CHANNEL topic's own rules (INSPECT, a channel end only).
+fn channel_set_capacity_checks_its_arguments() -> Outcome {
+    let (a, b) = channel()?;
+    let e = event()?;
+    ensure_eq!(
+        st(sys::channel_set_capacity(BAD, 1 << 20)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::channel_set_capacity(e, 1 << 20)),
+        Some(S::WrongType),
+        "an event"
+    );
+    let write_only = ok(sys::handle_duplicate(b, Rights::WRITE.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        st(sys::channel_set_capacity(write_only, 0)),
+        Some(S::AccessDenied),
+        "the right before the figure"
+    );
+    for bad in [0u64, 1, 64] {
+        ensure_eq!(
+            st(sys::channel_set_capacity(b, bad)),
+            Some(S::InvalidArgs),
+            "{bad} bytes"
+        );
+    }
+    let cost = {
+        ensure_eq!(
+            st(sys::channel_write(
+                a,
+                b"x".as_ptr(),
+                1,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "one byte"
+        );
+        let c = sys::channel_record(b)
+            .map_err(|r| detail_of("CHANNEL", r))?
+            .queued_cost;
+        let mut one = [0u8; 4];
+        ensure_eq!(
+            st(sys::channel_read(
+                b,
+                one.as_mut_ptr(),
+                4,
+                core::ptr::null_mut(),
+                0
+            )),
+            Some(S::Ok),
+            "read it back"
+        );
+        c
+    };
+    // the least capacity is one that holds a one-byte message
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, cost - 1)),
+        Some(S::InvalidArgs),
+        "below an empty message plus a byte"
+    );
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, cost)),
+        Some(S::Ok),
+        "the least"
+    );
+    // no maximum of its own
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, u64::MAX)),
+        Some(S::Ok),
+        "u64::MAX"
+    );
+    ensure_eq!(
+        sys::channel_record(b)
+            .map_err(|r| detail_of("CHANNEL", r))?
+            .capacity,
+        u64::MAX,
+        "kept as given"
+    );
+    // the topic needs INSPECT and a channel end
+    let no_inspect = ok(
+        sys::handle_duplicate(b, Rights::SAME.0 & !Rights::INSPECT.0),
+        "duplicate",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        sys::channel_record(no_inspect).err().and_then(st),
+        Some(S::AccessDenied),
+        "the topic needs INSPECT"
+    );
+    ensure_eq!(
+        sys::channel_record(e).err().and_then(st),
+        Some(S::WrongType),
+        "an event is no channel"
+    );
+    for h in [no_inspect, write_only, e, b, a] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -26234,6 +26547,18 @@ fn the_object_cap_is_reached_without_a_kernel_panic() -> Outcome {
     let mut chans = [0u64; 10];
     for i in 0..5 {
         let (a, b) = channel()?;
+        // (KLIM6: a queue holds at most its capacity, 212,992 cost bytes by default: about 100 of these messages. The test wants the object cap to be what ends
+        // it, so each end's queue is given room for all of them)
+        ensure_eq!(
+            st(sys::channel_set_capacity(a, 1 << 40)),
+            Some(S::Ok),
+            "capacity"
+        );
+        ensure_eq!(
+            st(sys::channel_set_capacity(b, 1 << 40)),
+            Some(S::Ok),
+            "capacity"
+        );
         chans[2 * i] = a;
         chans[2 * i + 1] = b;
     }
@@ -51756,9 +52081,9 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
     // (the object backstop bounds the records: 1 per 4 KiB of RAM, PL8)
     let mut records = vec![0u64; sys::debug_stat(120) as usize + 16];
     let mut events = vec![0u64; sys::debug_stat(120) as usize + 16];
-    // (channels for messages of 64 KiB: their bytes are the heap's, bounded by the IPC backstop, RAM / 32, PL8, and 256 KiB a channel)
+    // (channels for messages of 64 KiB: their bytes are the heap's, bounded by the IPC backstop, RAM / 32, PL8, and a queue's default capacity, 208 KiB (KLIM6), of which three of these messages fill 193 KiB)
     let buf = vec![0x5au8; 65536];
-    let mut chans = vec![0u64; (sys::debug_stat(121) / (256 * 1024) + 8) as usize * 2];
+    let mut chans = vec![0u64; (sys::debug_stat(121) / (192 * 1024) + 8) as usize * 2];
     let (mut nv, mut nr, mut ne, mut nm, mut nc) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut odd: Option<(&str, usize, Option<S>)> = None;
     let (mut last_r, mut last_e) = (None, None);
@@ -55582,6 +55907,14 @@ pub fn app_main() -> i32 {
         (
             "a_writable_channel_takes_a_maximum_message",
             a_writable_channel_takes_a_maximum_message,
+        ),
+        (
+            "a_channel_capacity_is_set_and_charged_per_message",
+            a_channel_capacity_is_set_and_charged_per_message,
+        ),
+        (
+            "channel_set_capacity_checks_its_arguments",
+            channel_set_capacity_checks_its_arguments,
         ),
         (
             "port_wait_levels_timeouts_and_fairness",

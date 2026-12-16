@@ -2600,6 +2600,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::CHANNEL_WRITE
         | nr::CHANNEL_READ
         | nr::CHANNEL_READ_TXID
+        // (KLIM6: this end's inbound capacity: the end looked up with no lock, then the pair's locks in one take, `ipc::channel_set_capacity`)
+        | nr::CHANNEL_SET_CAPACITY
         | nr::EVENT_CREATE
         | nr::EVENT_SIGNAL
         | nr::PORT_CREATE

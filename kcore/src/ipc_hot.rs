@@ -372,10 +372,8 @@ fn read_take(
         let KObj::Channel(c) = o else {
             return Err(Status::WrongType.into());
         };
-        let i = read_pick(c, txid, max, (room, &|| shared.lent_wanted(me)))?;
-        let peer = c.peer;
-        let m = c.queue.get_mut(i).ok_or(Status::BadState)?;
-        Ok(hold(me, peer, m))
+        let serial = read_pick(c, txid, max, (room, &|| shared.lent_wanted(me)))?;
+        hold(c, me, serial)
     })
     .ok_or(Status::BadHandle)?
 }
@@ -387,23 +385,19 @@ pub(crate) fn read_pick(
     txid: Option<u32>,
     (max_bytes, max_handles): (usize, usize),
     (room, lent): (usize, &dyn Fn() -> bool),
-) -> Result<usize, HotError> {
+) -> Result<u64, HotError> {
     // (the serial a call's entry kept, read under the same lock: OSP4)
     let serial = txid.and_then(|t| crate::observe::call_serial_in(Some(&c.calls), t));
-    let Some(i) = pick_at(serial, &c.queue, txid) else {
+    let Some(found) = pick_at(c, serial, txid) else {
         // (nothing to deliver; if the peer is gone nothing more can ever arrive, so say so, even when other, non-matching messages remain queued. A
         // message another read holds may come back (its copy fails: `HeldRead::abort`), so while one is queued the answer is SHOULD_WAIT: a reader told
         // PEER_CLOSED might close its end and destroy a message it could still have read; OSP4 part 3, review M5. The same for one taken out of the
         // queue by a one-section read, `lent`: `Shared::lent`, IPF1. The negative control `fault-lent-peer-closed` does not look)
         // (looked for only on a closed peer's end, and for a read by number whose reply's number the call's entry kept, only that message: re-review C1)
+        // (KLIM6: the count of the messages held, kept with the queue, not a scan of it)
         let held = || match serial {
-            Some(s) => {
-                let at = c.queue.partition_point(|m| m.serial < s);
-                c.queue
-                    .get(at)
-                    .is_some_and(|m| m.serial == s && m.is_held())
-            }
-            None => c.queue.iter().any(|m| m.is_held()),
+            Some(s) => c.queue.get(&s).is_some_and(|m| m.is_held()),
+            None => c.held_msgs > 0,
         };
         // (a read by number whose reply is queued looks only at that message, as above: a lent one is no longer noted by the call's entry)
         let out = || serial.is_none() && !cfg!(feature = "fault-lent-peer-closed") && lent();
@@ -414,7 +408,7 @@ pub(crate) fn read_pick(
         }
         .into());
     };
-    let m = c.queue.get(i).ok_or(Status::BadState)?;
+    let m = c.queue.get(&found).ok_or(Status::BadState)?;
     if m.data.len() > max_bytes || m.handles.len() > max_handles {
         return Err(HotError::TooSmall {
             bytes: m.data.len(),
@@ -424,25 +418,30 @@ pub(crate) fn read_pick(
     if m.handles.len() > room {
         return Err(Status::Quota.into());
     }
-    Ok(i)
+    Ok(found)
 }
 
-/// The picked message held under the end's lock: its bytes moved out (nothing is freed or allocated), its entries left in it. A frame of its own (KT13).
+/// The picked message `serial` held under the end's lock: its bytes moved out (nothing is freed or allocated), its entries left in it, and counted among the
+/// end's held messages. A frame of its own (KT13).
 #[inline(never)]
-fn hold(me: ObjId, peer: Option<ObjId>, m: &mut Message) -> HeldRead {
+fn hold(c: &mut Channel, me: ObjId, serial: u64) -> Result<HeldRead, HotError> {
+    let peer = c.peer;
+    let m = c.queue.get_mut(&serial).ok_or(Status::BadState)?;
     let data = core::mem::take(&mut m.data);
     m.taken = data.len();
     m.held = true;
-    HeldRead {
+    let held = HeldRead {
         me,
         peer,
-        serial: m.serial,
+        serial,
         txid: txid_of(&data),
         nhandles: m.handles.len(),
         data,
         handles: Vec::new(),
         done: false,
-    }
+    };
+    c.held_msgs = c.held_msgs.saturating_add(1);
+    Ok(held)
 }
 
 impl HeldRead {
@@ -480,17 +479,16 @@ impl HeldRead {
         let (serial, txid) = (self.serial, self.txid);
         let _ = v.with_pair_settled(self.me, self.peer, |_, ms, _| {
             let back = match ms.obj.as_mut() {
-                Some(KObj::Channel(c)) => {
-                    match c.queue.iter_mut().find(|m| m.serial == serial && m.held) {
-                        Some(m) => {
-                            m.data = data.take().unwrap_or_default();
-                            m.taken = 0;
-                            m.held = false;
-                            true
-                        }
-                        None => false,
+                Some(KObj::Channel(c)) => match c.queue.get_mut(&serial).filter(|m| m.held) {
+                    Some(m) => {
+                        m.data = data.take().unwrap_or_default();
+                        m.taken = 0;
+                        m.held = false;
+                        c.held_msgs = c.held_msgs.saturating_sub(1);
+                        true
                     }
-                }
+                    None => false,
+                },
                 _ => false,
             };
             Settled {
@@ -602,7 +600,7 @@ fn entries_out(v: &View<'_, KObj>, me: ObjId, serial: u64) -> Option<Vec<Entry>>
     let shared = v.shared();
     v.with_obj(me, |o| {
         let KObj::Channel(c) = o else { return None };
-        let m = c.queue.iter_mut().find(|m| m.serial == serial && m.held)?;
+        let m = c.queue.get_mut(&serial).filter(|m| m.held)?;
         // (OSP6, IF1 and the in-flight barrier: each reference leaves flight in this step, the count lowered **before** the shade, so a pass's
         // gather either sees the lower count or its candidate is made live here. The negative controls `fault-copy-no-barrier` and `fault-takeout-no-shade`
         // (this shade alone: the insert's stays, which comes too late, after the pass may have decided) leave the shade out)
@@ -653,7 +651,7 @@ fn entries_back(
     let mut back = Some(list);
     v.with_obj(me, |o| {
         let KObj::Channel(c) = o else { return };
-        let Some(m) = c.queue.iter_mut().find(|m| m.serial == serial && m.held) else {
+        let Some(m) = c.queue.get_mut(&serial).filter(|m| m.held) else {
             return;
         };
         if let Some(list) = back.take() {
@@ -688,13 +686,15 @@ fn read_commit(
             let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
                 return refused(None);
             };
-            let Some(i) = c.queue.iter().position(|m| m.serial == serial && m.held) else {
+            if !c.queue.get(&serial).is_some_and(|m| m.held) {
+                return refused(None);
+            }
+            let Some(m) = c.take(serial, txid) else {
                 return refused(None);
             };
-            let Some(m) = c.queue.remove(i) else {
-                return refused(None);
-            };
-            c.queued = c.queued.saturating_sub(m.len());
+            c.held_msgs = c.held_msgs.saturating_sub(1);
+            // (the room the queue does not need any more is given back, so that the maps hold what the messages are charged for: allocates nothing)
+            c.lower_maps(lent_places(cx.shared, me));
             if let Some(t) = txid {
                 crate::observe::call_taken_in(&mut c.calls, t, m.serial);
             }
@@ -906,39 +906,40 @@ fn once_pick(
     if c.peer != peer {
         return Err(HotError::Full(Full::Route));
     }
-    let i = read_pick(c, ask.txid, ask.max, (room, lent))?;
-    let whole = c.queue.get(i).is_some_and(|m| {
+    let serial = read_pick(c, ask.txid, ask.max, (room, lent))?;
+    let whole = c.queue.get(&serial).is_some_and(|m| {
         (!ask.calls_only || m.caller.is_some()) && (m.handles.is_empty() || have_table)
     });
     if !whole {
-        return once_hold(c, i, (me, peer), &mut read.held);
+        return once_hold(c, serial, me, &mut read.held);
     }
-    once_remove(c, i, (me, peer), job, read)
+    once_remove(c, serial, (me, peer), job, read)
 }
 
-/// The message at `i` held in its queue ([`hold`]). A frame of its own (KT13).
+/// The message `serial` held in its queue ([`hold`]). A frame of its own (KT13).
 #[inline(never)]
 fn once_hold(
     c: &mut Channel,
-    i: usize,
-    (me, peer): (ObjId, Option<ObjId>),
+    serial: u64,
+    me: ObjId,
     held: &mut Option<HeldRead>,
 ) -> Result<(), HotError> {
-    let m = c.queue.get_mut(i).ok_or(Status::BadState)?;
-    *held = Some(hold(me, peer, m));
+    *held = Some(hold(c, me, serial)?);
     Ok(())
 }
 
-/// The message at `i` out of its queue, its bytes and its call's entry with it, into `read`. A frame of its own (KT13).
+/// The message `serial` out of its queue (and its entry in the index of transaction ids), its bytes and its call's entry with it, into `read`. The room its place
+/// needs stays kept (`entries_for` counts the messages out: the lend is counted by [`once_taken`], in this same take). A frame of its own (KT13).
 #[inline(never)]
 fn once_remove(
     c: &mut Channel,
-    i: usize,
+    serial: u64,
     (me, peer): (ObjId, Option<ObjId>),
     job: Option<JobId>,
     read: &mut OnceRead,
 ) -> Result<(), HotError> {
-    read.msg = c.queue.remove(i).ok_or(Status::BadState)?;
+    let txid = c.queue.get(&serial).and_then(|m| txid_of(&m.data));
+    read.msg = c.take(serial, txid).ok_or(Status::BadState)?;
     (read.me, read.peer, read.job) = (me, peer, job);
     once_removed(c, read);
     Ok(())
@@ -947,7 +948,6 @@ fn once_remove(
 /// The queue's and the call map's side of [`once_remove`]. A frame of its own (KT13).
 #[inline(never)]
 fn once_removed(c: &mut Channel, read: &mut OnceRead) {
-    c.queued = c.queued.saturating_sub(read.msg.len());
     read.txid = txid_of(&read.msg.data);
     if let Some(t) = read.txid {
         crate::observe::call_taken_in(&mut c.calls, t, read.msg.serial);
@@ -1070,7 +1070,7 @@ impl OnceRead {
         let txid = self.txid;
         let me = self.me;
         let _ = v.with_pair_settled(me, self.peer, |cx, ms, _| {
-            let back = once_put_back(cx.shared, ms, &mut msg);
+            let back = once_put_back(cx.shared, me, ms, &mut msg);
             if back {
                 // (the put back asserts READABLE: a reader turned away is told by it)
                 let _ = cx.shared.unlend(me);
@@ -1112,6 +1112,7 @@ fn end_of_stream(v: &mut View<'_, KObj>, (me, peer): (ObjId, Option<ObjId>)) {
 #[inline(never)]
 fn once_put_back(
     shared: &crate::object::Shared<KObj>,
+    me: ObjId,
     ms: &mut crate::object::Slot<KObj>,
     msg: &mut Option<Message>,
 ) -> bool {
@@ -1121,14 +1122,20 @@ fn once_put_back(
     let Some(m) = msg.take() else {
         return false;
     };
-    debug_assert!(c.queue.len() < c.queue.capacity(), "the place was kept");
+    debug_assert!(
+        c.queue.fits(
+            c.queue
+                .len()
+                .saturating_add(c.held)
+                .saturating_add(shared.lent(me) as usize)
+        ),
+        "the place was kept"
+    );
     for e in &m.handles {
         shared.infl_in(e.obj);
         shared.shade(e.obj);
     }
-    c.queued = c.queued.saturating_add(m.data.len());
-    let at = c.queue.partition_point(|q| q.serial < m.serial);
-    c.queue.insert(at, m);
+    c.put(m);
     true
 }
 
@@ -1928,7 +1935,7 @@ pub fn port_wait_register(
 pub struct CreateRoom<'a> {
     cells: &'a dyn SlotCells<KObj>,
     slots: [Option<u32>; 2],
-    queues: Option<(VecDeque<Message>, VecDeque<Message>)>,
+    queues: [Option<Inbox>; 2],
     port: Option<crate::fbox::FBox<PortObj>>,
 }
 
@@ -1943,7 +1950,7 @@ impl<'a> CreateRoom<'a> {
         let mut room = CreateRoom {
             cells: shared.cells(),
             slots: [None, None],
-            queues: None,
+            queues: [None, None],
             port: None,
         };
         match room.take_slots(n).and_then(|()| fill(&mut room)) {
@@ -1966,7 +1973,7 @@ impl<'a> CreateRoom<'a> {
         Self::with_slots(shared, 1, |_| Ok(()))
     }
 
-    /// The room of a channel: two slots and the ends' first queues (`QUEUE_FIRST` messages each).
+    /// The room of a channel: two slots and the ends' first queues (room for one message each, `first_queue`).
     pub fn channel(shared: &'a crate::object::Shared<KObj>) -> Result<Self, Status> {
         Self::with_slots(shared, 2, Self::fill_queues)
     }
@@ -1976,7 +1983,7 @@ impl<'a> CreateRoom<'a> {
     fn fill_queues(&mut self) -> Result<(), Status> {
         let a = first_queue()?;
         let b = first_queue()?;
-        self.queues = Some((a, b));
+        self.queues = [Some(a), Some(b)];
         Ok(())
     }
 
@@ -2130,18 +2137,25 @@ pub fn channel_create(
     payer: Payer,
     jobs: &mut dyn JobsAt,
 ) -> Result<(Handle, Handle), HotError> {
-    if !room.has(2) || room.queues.is_none() {
+    if !room.has(2) || room.queues.iter().any(Option::is_none) {
         return Err(HotError::Full(Full::Refused));
     }
-    let koid = create_admit(v, table, (payer, abi::deny::CHANNEL, 0), 2, jobs)?;
+    let koid = create_admit(
+        v,
+        table,
+        (payer, abi::deny::CHANNEL, super::CHANNEL_RECORD_BYTES),
+        2,
+        jobs,
+    )?;
     let job = Some(payer.job());
     let a = place_made(v.shared(), room, job, koid, |r| {
         r.queues
-            .as_mut()
-            .map(|(q, _)| channel_body(core::mem::take(q)))
+            .first_mut()
+            .and_then(Option::take)
+            .map(channel_body)
     });
     let b = place_made(v.shared(), room, job, koid.saturating_add(1), |r| {
-        r.queues.take().map(|(_, q)| channel_body(q))
+        r.queues.get_mut(1).and_then(Option::take).map(channel_body)
     });
     v.shared().set_peer_hints(a, b);
     // (the two ends joined and their words settled in one take)

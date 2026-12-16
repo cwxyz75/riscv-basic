@@ -464,3 +464,58 @@ fn a_btree_entry_is_no_more_than_its_bound() {
 fn a_name() -> kcore::name::DisplayName {
     kcore::name::DisplayName::new(b"a display name of exactly 32 by!").unwrap()
 }
+
+/// KLIM6: a channel end's two maps (its queue and the index by transaction number) are paid for. A pair is made and then written to with empty messages (no
+/// data, no handles: what a message adds to the heap is its two map entries, which `MSG_OVERHEAD` is derived for), and what the code holds is at most what
+/// the end is charged (`CHANNEL_RECORD_BYTES` with the object, `OBJECT_BYTES`, and `MSG_OVERHEAD` for each message queued beyond the first room).
+#[test]
+fn a_channel_ends_maps_and_queued_messages_pay_for_what_they_hold() {
+    use kcore::handle::HandleTable;
+    use kcore::ipc::{
+        channel_create, channel_write, KOwned, CHANNEL_RECORD_BYTES, MSG_OVERHEAD, OBJECT_BYTES,
+    };
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut own = KOwned::new();
+    let mut reg = own.cx();
+    reg.set_caps(1 << 20, 1 << 30);
+    let mut t = HandleTable::new(1 << 16);
+    // (the table's and the store's first rooms are made before the count)
+    let (wa, _wb) = channel_create(&mut reg, &mut t).unwrap();
+    channel_write(&mut reg, &mut t, wa, b"", &[]).unwrap();
+    let mut pairs = Vec::new();
+    for n in [4u64, 32, 200] {
+        let h0 = held();
+        for _ in 0..n {
+            pairs.push(channel_create(&mut reg, &mut t).unwrap());
+        }
+        let heap = held() - h0;
+        let paid = (n * 2 * (CHANNEL_RECORD_BYTES + OBJECT_BYTES)) as i64;
+        println!(
+            "{n} pairs: heap {heap}, charged {paid} ({} a pair)",
+            heap / n as i64
+        );
+        assert!(
+            heap <= paid,
+            "{n} channel pairs hold {heap} heap bytes and are charged {paid} (CHANNEL_RECORD_BYTES {CHANNEL_RECORD_BYTES})"
+        );
+    }
+    // messages queued on one end, beyond the first room: each is charged MSG_OVERHEAD (and nothing else, being empty)
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    kcore::ipc::channel_set_capacity(&mut reg, &t, b, 1 << 40).unwrap();
+    for n in [50u64, 1000, 5000] {
+        let h0 = held();
+        for _ in 0..n {
+            channel_write(&mut reg, &mut t, a, b"", &[]).unwrap();
+        }
+        let heap = held() - h0;
+        let paid = (n * MSG_OVERHEAD as u64) as i64;
+        println!(
+            "{n} messages: heap {heap}, charged {paid} ({} each)",
+            heap / n as i64
+        );
+        assert!(
+            heap <= paid,
+            "{n} queued messages hold {heap} heap bytes and are charged {paid} (MSG_OVERHEAD {MSG_OVERHEAD})"
+        );
+    }
+}

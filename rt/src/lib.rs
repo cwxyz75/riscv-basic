@@ -628,6 +628,15 @@ pub mod sys {
             ],
         )
     }
+    /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes the receiving job is charged per
+    /// message (the bytes, the overhead of the message's entries and its handles). Needs READ on the end (SO_RCVBUF's meaning); at least one byte more than the
+    /// per-message overhead, no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
+    pub fn channel_set_capacity(ch: u64, bytes: u64) -> Ret {
+        syscall(
+            CHANNEL_SET_CAPACITY,
+            [ch as usize, bytes as usize, 0, 0, 0, 0],
+        )
+    }
     pub fn event_create() -> Ret {
         syscall(EVENT_CREATE, [0; 6])
     }
@@ -735,6 +744,10 @@ pub mod sys {
     /// The THREAD topic (INSPECT; handle 0 is the calling thread).
     pub fn thread_record(h: u64) -> Result<abi::info::ThreadInfo, Ret> {
         record(h, abi::info::THREAD).map(|b| abi::info::ThreadInfo::from_bytes(&b))
+    }
+    /// The CHANNEL topic (INSPECT; KLIM6): the cost queued at the end, the messages queued, and the capacity (what `FIONREAD` and `getsockopt(SO_RCVBUF)` read).
+    pub fn channel_record(h: u64) -> Result<abi::info::ChannelInfo, Ret> {
+        record(h, abi::info::CHANNEL).map(|b| abi::info::ChannelInfo::from_bytes(&b))
     }
     /// The JOB topic (INSPECT).
     pub fn job_record(h: u64) -> Result<abi::info::JobInfo, Ret> {

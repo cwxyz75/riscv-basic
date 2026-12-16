@@ -262,7 +262,7 @@ fn a_close_that_frees_a_chain_is_paid_in_bounded_slices() {
         let mut own_reg = kcore::ipc::KOwned::new();
         let mut reg = own_reg.cx();
         let mut sw = Sweep::new();
-        reg.set_caps(4 * n, abi::limits::MAX_IPC_BYTES);
+        reg.set_caps(4 * n, 1 << 30);
         let mut t = HandleTable::new(16);
         let mut next: Option<(Handle, Handle)> = None;
         for _ in 0..n {

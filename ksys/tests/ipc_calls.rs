@@ -931,3 +931,47 @@ fn big_messages_are_copied_outside_the_call() {
     assert_eq!(r.unwrap().unwrap().0, Some(4096));
     assert_eq!(d.expect("left for the caller").data(), &msg[..]);
 }
+
+/// KLIM6: `channel_set_capacity(channel, bytes)` through the syscall layer: the errors in order (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without READ, INVALID_ARGS below
+/// the least that holds an empty message), the capacity applied to the end's own queue (what its peer's writes meet), and no maximum of its own.
+#[test]
+fn channel_set_capacity_rows() {
+    let mut w = world();
+    let (x, y) = w.pair(nr::CHANNEL_CREATE);
+    let ev = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+    let least = kcore::ipc::MSG_OVERHEAD as u64 + 1;
+    assert_eq!(
+        w.err(nr::CHANNEL_SET_CAPACITY, [0x999, least, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::CHANNEL_SET_CAPACITY, [ev, least, 0, 0, 0, 0]),
+        Status::WrongType
+    );
+    let write_only = w.narrow(y, Rights::WRITE);
+    assert_eq!(
+        w.err(nr::CHANNEL_SET_CAPACITY, [write_only, 0, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "the right before the figure"
+    );
+    for bad in [0, 1, least - 1] {
+        assert_eq!(
+            w.err(nr::CHANNEL_SET_CAPACITY, [y, bad, 0, 0, 0, 0]),
+            Status::InvalidArgs,
+            "{bad} bytes"
+        );
+    }
+    w.ok(nr::CHANNEL_SET_CAPACITY, [y, least, 0, 0, 0, 0]);
+    // y's queue now holds one byte at most: a write from x of one byte is the largest that fits, a second waits
+    w.ok(nr::CHANNEL_WRITE, [x, BASE, 1, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::CHANNEL_WRITE, [x, BASE, 1, 0, 0, 0]),
+        Status::ShouldWait
+    );
+    assert_eq!(
+        w.err(nr::CHANNEL_WRITE, [x, BASE, 2, 0, 0, 0]),
+        Status::TooBig
+    );
+    w.ok(nr::CHANNEL_SET_CAPACITY, [y, u64::MAX, 0, 0, 0, 0]);
+    w.ok(nr::CHANNEL_WRITE, [x, BASE, 2, 0, 0, 0]);
+}

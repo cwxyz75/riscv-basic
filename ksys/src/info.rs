@@ -168,6 +168,7 @@ fn checked<M: PhysMem, X: Machine>(
                     | (info::THREAD, KObj::Thread(_))
                     | (info::JOB, KObj::Job(_))
                     | (info::TIMER, KObj::Timer(_))
+                    | (info::CHANNEL, KObj::Channel(_))
             );
             (fits, obj.kind_code())
         })?;
@@ -202,6 +203,14 @@ fn checked<M: PhysMem, X: Machine>(
             }
             KObj::Timer(t) => {
                 timer(t, c, w);
+                Ok(Target::Done)
+            }
+            // (KLIM6: the end's inbound queue, kept with it: no walk)
+            KObj::Channel(ch) => {
+                let (cost, messages, capacity) = ch.info();
+                w.push(cost as u64);
+                w.push(messages as u64);
+                w.push(capacity as u64);
                 Ok(Target::Done)
             }
             KObj::Vmo(id) => Ok(Target::Vmo(*id)),
