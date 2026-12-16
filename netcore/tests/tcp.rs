@@ -2066,3 +2066,108 @@ fn a_heap_with_no_room_refuses_what_would_grow_a_table_and_never_aborts() {
     n.a.core.tcp_check_indices().unwrap();
     n.b.core.tcp_check_indices().unwrap();
 }
+
+/// A SYN|ACK repeating the opening SYN's sequence number, with the right ACK, is taken as the peer's retransmission while the connection has
+/// no rings: it does not finish the handshake, so the buffers are never skipped past the owner's admission (and a debug build never
+/// panics on a connection with no rings that is established).
+#[test]
+fn a_forged_syn_ack_does_not_establish_a_connection_that_has_no_buffers() {
+    use netwire::tcp::{ACK, SYN};
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    let syn = frames(&mut n.a, n.now);
+    deliver(&mut n.b, &syn, n.now);
+    let synack = frames(&mut n.b, n.now);
+    deliver(&mut n.a, &synack, n.now);
+    let ack = frames(&mut n.a, n.now)
+        .pop()
+        .expect("the handshake's last ACK");
+    let e = netwire::eth::parse(&ack).unwrap();
+    let ip = netwire::ipv4::parse(e.payload).unwrap();
+    let t = netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
+    let forged = forged(&ack, t.seq.wrapping_sub(1), SYN | ACK);
+    n.b.gate.asked.clear();
+    n.b.core.ingress_with(&forged, n.now, &mut n.b.gate);
+    assert_eq!(n.b.core.tcp_half_open(l), 1, "still half-open");
+    assert_eq!(n.b.core.tcp_queued(l), 0);
+    assert!(
+        n.b.gate.asked.iter().all(|a| a.2 != Admit::Buffers),
+        "no buffers were admitted for it"
+    );
+    // the real last ACK establishes it, with its buffers asked and admitted
+    n.b.core.ingress_with(&ack, n.now, &mut n.b.gate);
+    n.b.events.extend(n.b.core.take_tcp_events());
+    assert_eq!(n.b.core.tcp_queued(l), 1);
+    assert!(n.b.gate.asked.iter().any(|a| a.2 == Admit::Buffers));
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+#[test]
+fn a_queued_connection_the_peer_resets_leaves_the_queue_and_the_rest_keep_their_order() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 8, cfg()).unwrap();
+    let mut clients = vec![];
+    for _ in 0..3 {
+        clients.push(n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap());
+        n.run_for(5 * MS);
+    }
+    assert_eq!(n.b.core.tcp_queued(l), 3);
+    n.b.events.clear();
+    n.a.core.tcp_abort(clients[1]);
+    n.run_for(50 * MS);
+    assert_eq!(
+        n.b.core.tcp_queued(l),
+        2,
+        "the reset connection left the queue"
+    );
+    let released: Vec<usize> =
+        n.b.events
+            .iter()
+            .filter_map(|e| match e {
+                TcpEvent::Released { admitted, .. } => Some(*admitted),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        released.len(),
+        1,
+        "one Released, carrying what was admitted"
+    );
+    assert!(released[0] > 0);
+    n.b.core.tcp_post_accept(l, 1, cfg()).unwrap();
+    n.b.core.tcp_post_accept(l, 2, cfg()).unwrap();
+    n.b.absorb();
+    let got = accepted(&n.b);
+    assert_eq!(got.len(), 2);
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+#[test]
+fn a_heap_with_no_room_for_a_queue_row_resets_the_connection_that_would_have_waited() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    n.b.core.set_node_room(Some(probe));
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    let syn = frames(&mut n.a, n.now);
+    deliver(&mut n.b, &syn, n.now);
+    let synack = frames(&mut n.b, n.now);
+    deliver(&mut n.a, &synack, n.now);
+    let ack = frames(&mut n.a, n.now);
+    let before = n.b.core.counters().tcp_no_memory;
+    ROOM_REFUSES.with(|r| r.set(true));
+    n.b.core.ingress_with(&ack[0], n.now, &mut n.b.gate);
+    ROOM_REFUSES.with(|r| r.set(false));
+    n.run_for(100 * MS);
+    assert!(
+        n.b.core.counters().tcp_no_memory > before,
+        "the refusal was counted"
+    );
+    assert_eq!(n.b.core.tcp_queued(l), 0);
+    assert_eq!(n.b.core.tcp_half_open(l), 0);
+    assert_eq!(n.b.core.tcp_conn_count(), 0, "the connection ended");
+    n.b.core.tcp_check_indices().unwrap();
+}

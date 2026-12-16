@@ -1043,7 +1043,9 @@ impl Conn {
         // a SYN in SYN-RECEIVED that repeats the one that opened it: the peer retransmitting (answer with the SYN-ACK again),
         // or the SYN-ACK of a simultaneous open (take its ACK)
         let reopen = self.state == State::SynReceived && s.has(tcp::SYN) && s.seq == self.irs;
-        if reopen && !s.has(tcp::ACK) {
+        // (a connection with no rings cannot be finished by a SYN-ACK either: only a segment `establishes_on` allows, after its owner admitted
+        // the rings, does that; this one is taken for the peer's retransmission)
+        if reopen && (!s.has(tcp::ACK) || self.unbuffered) {
             self.synack_pending = true;
             return;
         }

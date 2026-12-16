@@ -1474,7 +1474,12 @@ impl Netd {
         // (the stream is known by its accept's cookie before the post: a connection waiting in the queue is handed over inside it)
         self.accepts.insert(acc, skey);
         match self.net.tcp_post_accept(lid, acc, cfg) {
-            Ok(()) => self.more = true,
+            Ok(()) => {
+                // (a queued connection was handed over inside the post: its `Accepted` is taken now, before anything else is read, so that
+                // the client's close of this accept cannot overtake it and find the connection already gone from the queue)
+                self.drain_tcp();
+                self.more = true;
+            }
             Err(e) => {
                 self.accepts.remove(&acc);
                 // (closing the stream's connection runs `stream_closed`, which gives the reservation and the socket back)
@@ -1747,6 +1752,19 @@ impl Netd {
                     let (old, buffers, record) = (c.account, c.buffers, c.held_over);
                     if old != account {
                         if self.charge(account, buffers).is_err() {
+                            // (the accepting client is told, or it would wait for an accept that never comes)
+                            if let Some(lkey) = lkey {
+                                let cookie = match self.core.conn(skey) {
+                                    Some(Conn::Stream(st)) => st.cookie,
+                                    _ => 0,
+                                };
+                                let n = pn::encode_notice(
+                                    pn::notice::CONNECT_FAILED,
+                                    cookie,
+                                    pn::status::NO_BUFFERS as u32,
+                                );
+                                self.cookie_notice(lkey, cookie, n);
+                            }
                             self.net.tcp_abort(conn);
                             return;
                         }

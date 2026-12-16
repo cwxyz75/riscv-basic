@@ -154,11 +154,30 @@ fn arm(port: u64, id: u64, c: &mut Conn, write: bool) -> bool {
     r.status == 0
 }
 
-struct Server {
+/// What a connection's run needs besides the connection: the port, the files and the deadline index (apart from the table of
+/// connections, so that a connection is run in place, with no removal and reinsertion of its row).
+struct Tables {
     port: u64,
     www: Fs,
-    conns: BTreeMap<u64, Conn>,
     deadlines: Deadlines,
+}
+
+impl Tables {
+    /// File `id`'s deadline. `false`: the heap has no room for the two rows of the index, and the connection ends (a plain end).
+    fn file(&mut self, id: u64, deadline: u64) -> bool {
+        let len = self.deadlines.len();
+        if !(svc::tree_ask(&mut HeapRoom, 16, len) && svc::tree_ask(&mut HeapRoom, 16, len)) {
+            self.deadlines.remove(id);
+            return false;
+        }
+        self.deadlines.set(id, deadline);
+        true
+    }
+}
+
+struct Server {
+    t: Tables,
+    conns: BTreeMap<u64, Conn>,
     next_id: u64,
     finished: u64,
     /// The job refused an accept: no more are asked for until a connection ends.
@@ -179,27 +198,23 @@ impl Server {
     /// Run connection `id` as far as it can go (it does what it can do now, never waits) and leave it waiting for an event, with its
     /// deadline filed; or finished (`true`), and gone.
     fn serve(&mut self, id: u64, now: u64) -> bool {
-        let Some(mut c) = self.conns.remove(&id) else {
+        let Some(c) = self.conns.get_mut(&id) else {
             return false;
         };
-        let step = self.run(id, &mut c, now);
-        match step {
-            Step::Waits => {
-                self.conns.insert(id, c);
-                false
-            }
+        match Server::run(&mut self.t, id, c, now) {
+            Step::Waits => false,
             Step::Done => {
-                self.deadlines.remove(id);
+                self.t.deadlines.remove(id);
                 self.finished += 1;
                 // (the connection's socket and channel close with it, and its bindings with them)
-                drop(c);
+                self.conns.remove(&id);
                 self.paused = false;
                 true
             }
         }
     }
 
-    fn run(&mut self, id: u64, c: &mut Conn, now: u64) -> Step {
+    fn run(t: &mut Tables, id: u64, c: &mut Conn, now: u64) -> Step {
         let exchange_end = c.started + EXCHANGE_TIMEOUT;
         loop {
             if now >= exchange_end {
@@ -227,7 +242,7 @@ impl Server {
                         http1::head_end(&c.buf).is_some() || c.buf.len() > http1::MAX_HEAD;
                     if have_head {
                         let (head, file) = match parse_request(&c.buf) {
-                            Ok(r) => respond(&mut self.www, r.method, &r.target),
+                            Ok(r) => respond(&mut t.www, r.method, &r.target),
                             Err(r) => (status_response(r.status()), None),
                         };
                         let (f, left) = match file {
@@ -258,10 +273,12 @@ impl Server {
                         continue;
                     }
                     // waiting for the rest of the head: its bytes, or the head's deadline
-                    if !arm(self.port, id, c, false) {
+                    if !arm(t.port, id, c, false) {
                         return Step::Done;
                     }
-                    self.deadlines.set(id, head_end.min(exchange_end));
+                    if !t.file(id, head_end.min(exchange_end)) {
+                        return Step::Done;
+                    }
                     return Step::Waits;
                 }
                 Phase::Send {
@@ -295,10 +312,12 @@ impl Server {
                             }
                             // no room: wait for the socket to say there is, or for the exchange's end
                             Err(NetError::TimedOut) => {
-                                if !arm(self.port, id, c, true) {
+                                if !arm(t.port, id, c, true) {
                                     return Step::Done;
                                 }
-                                self.deadlines.set(id, exchange_end);
+                                if !t.file(id, exchange_end) {
+                                    return Step::Done;
+                                }
                                 return Step::Waits;
                             }
                             Err(_) => return Step::Done,
@@ -323,10 +342,12 @@ impl Server {
                     if now >= until {
                         return Step::Done;
                     }
-                    if !arm(self.port, id, c, false) {
+                    if !arm(t.port, id, c, false) {
                         return Step::Done;
                     }
-                    self.deadlines.set(id, until.min(exchange_end));
+                    if !t.file(id, until.min(exchange_end)) {
+                        return Step::Done;
+                    }
                     return Step::Waits;
                 }
             }
@@ -358,7 +379,6 @@ impl Server {
                             wr_armed: false,
                         },
                     );
-                    self.deadlines.set(id, now + HEAD_TIMEOUT);
                     self.serve(id, now);
                 }
                 Err(NetError::TimedOut) => break,
@@ -376,7 +396,7 @@ impl Server {
         }
         if !self.paused && !self.listener_armed {
             let r = sys::port_bind_flags(
-                self.port,
+                self.t.port,
                 listener.channel(),
                 signals::READABLE | signals::PEER_CLOSED,
                 KEY_LISTENER,
@@ -386,7 +406,7 @@ impl Server {
                 self.listener_armed = true;
             } else {
                 // (already bound: arm it again)
-                let r = sys::port_rearm(self.port, KEY_LISTENER);
+                let r = sys::port_rearm(self.t.port, KEY_LISTENER);
                 self.listener_armed = r.status == 0;
             }
         }
@@ -447,10 +467,12 @@ pub fn app_main() -> i32 {
         return 8;
     }
     let mut srv = Server {
-        port: port_h.a1 as u64,
-        www,
+        t: Tables {
+            port: port_h.a1 as u64,
+            www,
+            deadlines: Deadlines::new(),
+        },
         conns: BTreeMap::new(),
-        deadlines: Deadlines::new(),
         next_id: 1,
         finished: 0,
         paused: false,
@@ -467,8 +489,8 @@ pub fn app_main() -> i32 {
             return 0;
         }
         // wait for an event, or until the first deadline (none: for ever)
-        let until = srv.deadlines.next().unwrap_or(u64::MAX);
-        let w = sys::port_wait_many(srv.port, &mut packets, until);
+        let until = srv.t.deadlines.next().unwrap_or(u64::MAX);
+        let w = sys::port_wait_many(srv.t.port, &mut packets, until);
         let now = sys::clock_get();
         let n = if w.status == 0 { w.a1 } else { 0 };
         let mut listener_fired = false;
@@ -489,7 +511,7 @@ pub fn app_main() -> i32 {
             }
         }
         // the connections whose deadline has come
-        for id in srv.deadlines.pop_due(now) {
+        for id in srv.t.deadlines.pop_due(now) {
             srv.serve(id, now);
         }
         // (a connection that ended makes room; the listener's event, or an unpaused server, takes what waits)

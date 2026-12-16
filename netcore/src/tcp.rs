@@ -192,6 +192,8 @@ struct Entry {
     from: Option<ListenerId>,
     /// It is in its listener's accept queue.
     in_queue: bool,
+    /// Its place in that queue (the order it was established in).
+    qseq: u64,
     /// What the listener's owner has admitted for this connection (`Admission::admit`).
     admitted: usize,
     established: bool,
@@ -220,6 +222,7 @@ fn entry(conn: Conn, from: Option<ListenerId>) -> Entry {
         conn,
         from,
         in_queue: false,
+        qseq: 0,
         admitted: 0,
         established: false,
         orphan_since: None,
@@ -262,7 +265,8 @@ struct Listener {
     posted_seq: BTreeMap<u32, u64>,
     next_seq: u64,
     /// The established connections no accept has taken, oldest first.
-    queue: VecDeque<ConnId>,
+    queue: BTreeMap<u64, ConnId>,
+    next_qseq: u64,
     /// The connections in SYN-RECEIVED.
     half_open: BTreeSet<ConnId>,
     last_starved: Option<Instant>,
@@ -620,7 +624,7 @@ impl Core {
                     l.half_open
                 ));
             }
-            let queue: Vec<ConnId> = l.queue.iter().copied().collect();
+            let queue: Vec<ConnId> = l.queue.values().copied().collect();
             let mut scan: Vec<ConnId> = t
                 .conns
                 .iter()
@@ -894,7 +898,8 @@ impl Core {
                 posted: BTreeMap::new(),
                 posted_seq: BTreeMap::new(),
                 next_seq: 0,
-                queue: VecDeque::new(),
+                queue: BTreeMap::new(),
+                next_qseq: 0,
                 half_open: BTreeSet::new(),
                 last_starved: None,
             },
@@ -921,7 +926,7 @@ impl Core {
         if lst.posted_seq.contains_key(&cookie) {
             return Err(AcceptError::Duplicate);
         }
-        if let Some(id) = lst.queue.pop_front() {
+        if let Some((_, id)) = lst.queue.pop_first() {
             self.tcp_hand_over(l, cookie, &cfg, id, true);
             return Ok(());
         }
@@ -985,7 +990,7 @@ impl Core {
             return;
         };
         self.tcp.listen_ports.remove(&gone.port);
-        for id in gone.half_open.iter().chain(gone.queue.iter()).copied() {
+        for id in gone.half_open.iter().chain(gone.queue.values()).copied() {
             self.tcp.visits += 1;
             if let Some(e) = self.tcp.conns.get_mut(&id) {
                 e.from = None;
@@ -1198,7 +1203,7 @@ impl Core {
                 if let Some(l) = self.tcp.listeners.get_mut(&lid) {
                     l.half_open.remove(&id);
                     if e.in_queue {
-                        l.queue.retain(|&c| c != id);
+                        l.queue.remove(&e.qseq);
                     }
                 }
             }
@@ -1428,10 +1433,7 @@ impl Core {
         };
         let iss = siphash::isn(&self.tcp.secret, dst, seg.dst_port, src, seg.src_port, now);
         let made = Conn::try_accept_unbuffered(tuple, seg, iss, cfg, now);
-        // (each connection waiting in the queue was put there with room: the queue has a place for every record of the listener)
-        let l = self.tcp.listeners.get_mut(&lid).expect("looked up above");
-        let want = l.half_open.len() + 1;
-        let Some(mut conn) = made.filter(|_| l.queue.try_reserve(want).is_ok()) else {
+        let Some(mut conn) = made else {
             adm.refund(lid, bytes);
             self.counters.tcp_no_memory += 1;
             return;
@@ -1568,8 +1570,25 @@ impl Core {
                                     self.tcp_hand_over(listener, cookie, &cfg, id, false);
                                 }
                                 None => {
-                                    l.queue.push_back(id);
-                                    e.in_queue = true;
+                                    // (a row of the queue may need a node, which the heap may refuse: the connection is reset then)
+                                    if tree_room(
+                                        self.tcp.room,
+                                        core::mem::size_of::<(u64, ConnId)>(),
+                                        l.queue.len(),
+                                    ) {
+                                        let q = l.next_qseq;
+                                        l.next_qseq += 1;
+                                        l.queue.insert(q, id);
+                                        e.qseq = q;
+                                        e.in_queue = true;
+                                    } else {
+                                        self.counters.tcp_no_memory += 1;
+                                        e.conn.abort();
+                                        if !e.queued {
+                                            e.queued = true;
+                                            self.tcp.work.push(id);
+                                        }
+                                    }
                                 }
                             }
                         }
