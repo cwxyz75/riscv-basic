@@ -4101,6 +4101,21 @@ impl Channel {
     }
 }
 
+/// `debug_stat` 390 to 392 (KLIM15): the channel ends alive (390), those whose maps hold their floor (391) and those with room kept for the kernel's messages
+/// (392, `channel_reserve_queue`: the user end of an exception channel). A walk of every live object: for the suite's report of what the floors cost, not a hot path.
+pub fn channel_floor_stat(reg: &Registry<KObj>, which: u64) -> u64 {
+    let mut n = 0u64;
+    for id in reg.live_ids().iter().copied() {
+        let hit = with_channel(reg, id, |c| match which {
+            390 => true,
+            391 => c.floored,
+            _ => c.reserved != 0,
+        });
+        n = n.saturating_add(u64::from(hit.unwrap_or(false)));
+    }
+    n
+}
+
 // --- ports ---
 
 fn port_of(
