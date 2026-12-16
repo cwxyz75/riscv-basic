@@ -306,8 +306,15 @@ impl Taken {
             let w = slot / 64;
             let upto = to.min((w + 1) * 64);
             let bits = (!0u64 >> (64 - (upto - w * 64))) & (!0u64 << (slot % 64));
+            // (only a slot that was free, and the one the caller reserved, is marked: a slot another thread has reserved or a chunk is in
+            // is not given up, whatever the end of the mapping said, so that trying them again never frees one that is in use)
+            let own = if w == from / 64 {
+                1u64 << (from % 64)
+            } else {
+                0
+            };
+            self.foreign[w] |= bits & (!self.words[w] | own);
             self.words[w] |= bits;
-            self.foreign[w] |= bits;
             if self.words[w] == !0 {
                 self.full[w / 64] |= 1 << (w % 64);
             }
@@ -378,10 +385,18 @@ impl Central {
     /// The chunks filed under `class`, each given to `f` (for the model's checks): the class of every chunk is its longest free run's.
     pub fn each_filed<E: Env>(&self, env: &E, class: usize, mut f: impl FnMut(usize)) {
         let mut chunk = self.filed[class];
+        let mut prev = 0;
         while chunk != 0 {
+            assert_eq!(env.read(chunk + LINK_PREV), prev, "a list's back link");
             f(chunk);
+            prev = chunk;
             chunk = env.read(chunk + LINK_NEXT);
         }
+    }
+
+    /// Whether the slot was given up to a program's own mapping (for the model's checks).
+    pub fn given_up(&self, slot: usize) -> bool {
+        self.taken.foreign[slot / 64] & (1 << (slot % 64)) != 0
     }
 
     /// Whether the summary of the slots says what its words do (for the model's checks).

@@ -143,14 +143,28 @@ impl Env for Sim {
         assert_eq!(len, CHUNK, "only chunks are mapped at an address of ours");
         assert!((addr - BASE).is_multiple_of(CHUNK), "a chunk off its slot");
         self.chunk_asks.lock().unwrap().push(addr);
-        if let Some(&(_, end)) = self
+        let hit = self
             .foreign
             .lock()
             .unwrap()
             .iter()
             .filter(|&&(from, to)| from < addr + len && addr < to)
             .min()
-        {
+            .copied();
+        if let Some((_, mut end)) = hit {
+            // (as `rt` finds it: up to 8 mappings side by side, the heap's own chunks among them)
+            let foreign = self.foreign.lock().unwrap();
+            let regions = self.regions.lock().unwrap();
+            for _ in 0..7 {
+                let next = foreign
+                    .iter()
+                    .find(|&&(from, _)| from == end)
+                    .map(|&(_, to)| to);
+                match next.or_else(|| regions.get(&end).map(|r| end + r.0)) {
+                    Some(to) => end = to,
+                    None => break,
+                }
+            }
             return Err(MapError::Overlap(end));
         }
         let mut r = self.regions.lock().unwrap();
@@ -807,7 +821,7 @@ fn a_foreign_run_of_any_length_is_one_step_and_no_refusal() {
         for i in 0..2000 {
             held.push(take(&sim, None, 100 * 1024, 8, 2 + i).expect("no refusal"));
         }
-        // (the run is not asked for again while the range has a free slot; with one slot left, it is asked again when that is used)
+        // (the run is not asked for again while the range has a free slot; with none left it is asked again, once, for each chunk then placed)
         let again = sim
             .chunk_asks
             .lock()
@@ -815,7 +829,10 @@ fn a_foreign_run_of_any_length_is_one_step_and_no_refusal() {
             .iter()
             .filter(|&&at| at < BASE + k * CHUNK)
             .count();
-        assert!(again == 1 || k >= SLOTS - 2, "k {k}: asked {again} times");
+        assert!(
+            again == 1 || (k >= SLOTS - 2 && again <= sim.maps.load(Ordering::Relaxed) + 1),
+            "k {k}: asked {again} times"
+        );
         for b in held {
             give(&sim, None, b);
         }
@@ -853,6 +870,34 @@ fn the_whole_range_foreign_is_served_by_chunks_the_machine_places() {
     retire(&sim, &mut cache);
     all_returned(&sim);
     assert!(sim.mapped_bytes() <= CHUNK + SPARE_MAX_PAGES * PAGE);
+}
+
+#[test]
+fn a_mapping_that_ends_beside_the_heaps_chunks_gives_up_only_free_slots() {
+    // (T376 review) the machine's end of a program's mapping can run on through the heap's own chunks beside it: those slots are
+    // not given up, so that trying the given-up slots again never frees one that holds a chunk
+    let sim = Sim::new();
+    sim.foreign.lock().unwrap().push((BASE, BASE + CHUNK));
+    let mut held = Vec::new();
+    // (the range fills but for slot 0: slot 1 to the last hold chunks)
+    for i in 0..SLOTS - 1 {
+        held.push(take(&sim, None, MEDIUM_MAX, 8, i + 1).expect("no refusal"));
+    }
+    // (no slot is free: the given-up one is tried, found taken by the program's mapping again, and its end runs through the chunks)
+    for i in 0..50 {
+        held.push(take(&sim, None, MEDIUM_MAX, 8, SLOTS + i).expect("no refusal"));
+    }
+    check_fits(&sim);
+    // (the mapping goes: slot 0 comes back, and no chunk's slot is ever free)
+    sim.foreign.lock().unwrap().clear();
+    let back = take(&sim, None, MEDIUM_MAX, 8, 1).expect("no refusal");
+    assert!(in_window(back.at));
+    check_fits(&sim);
+    held.push(back);
+    for b in held {
+        give(&sim, None, b);
+    }
+    all_returned(&sim);
 }
 
 #[test]
