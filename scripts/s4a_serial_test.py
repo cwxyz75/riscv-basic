@@ -33,10 +33,12 @@ BANNER = (b"riscv-os S4a init ready; image: bin/init bin/crash bin/hello bin/lau
 class Session:
     # more QEMU arguments (the shell test attaches a disk)
     EXTRA_ARGS = []
+    # the machine's memory (the shell test gives itself more)
+    RAM = "256M"
 
     def __init__(self, kernel):
         cmd = ["qemu-system-riscv64", "-machine", os.environ.get("OS_MACHINE", "virt,aia=aplic-imsic,iommu-sys=on"),
-               "-bios", "default", "-m", "256M", "-display", "none", "-serial", "stdio",
+               "-bios", "default", "-m", self.RAM, "-display", "none", "-serial", "stdio",
                "-monitor", "none", "-kernel", kernel]
         cmd[1:1] = ["-cpu", os.environ.get("OS_CPU", "rva23s64")]  # PL1: the profile CPU is the only test CPU
         if os.environ.get("OS_SMP"):

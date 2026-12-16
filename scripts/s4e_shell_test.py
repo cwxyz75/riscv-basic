@@ -115,6 +115,7 @@ def main():
     # admits no virtio-mmio device, and `devmgr` serves disks only on PCI since IOMMU10)
     Session.EXTRA_ARGS = ["-drive", f"file={img},if=none,format=raw,id=pd0",
                           "-device", "virtio-blk-pci,iommu_platform=on,disable-legacy=on,addr=0x5,drive=pd0,num-queues=1"]
+    Session.RAM = "512M"  # (a hundred live `busybox sleep` programs are about 150 MiB, QDEF1; the 256 MiB machine holds 95)
     s = Session(sys.argv[1])
     s.skip_to(BANNER, "the banner")
     step = s.step
@@ -838,6 +839,25 @@ def main():
                 time.sleep(0.002)
         fail(s, "ps did not finish")
 
+    def meminfo():
+        s.prompt()
+        s.p.stdin.write(b"cat /proc/meminfo\n")
+        s.p.stdin.flush()
+        kv, header, deadline = {}, False, time.time() + base.TIMEOUT
+        while time.time() < deadline:
+            if not s.lines.empty():
+                l = s.next_line("meminfo")
+                m = re.fullmatch(rb"(\w+): +(\d+) kB", l)
+                if m:
+                    kv[m.group(1).decode()] = int(m.group(2))
+                header = header or l.startswith(b"MemTotal")
+            elif header and s.partial == b"$ ":
+                return kv
+            else:
+                time.sleep(0.002)
+        fail(s, "cat /proc/meminfo did not finish")
+
+    free_before = meminfo()
     # (it asks for a hundred, and all of them start: a program's account on each file server has no limit of its own (QDEF2, OD409), so the connections of
     # its children are not what stops it.)
     step(b'many = spawn { "out": "discard" } ctest spawnmany 100 30\n', [b'$ many = spawn { "out": "discard" } ctest spawnmany 100 30'], "a program with many live descendants")
@@ -851,6 +871,13 @@ def main():
             fail(s, f"the descendants did not start: {live} live `busybox sleep 30` (want 100, steady)")
         time.sleep(0.2)
     print(f"spawnmany: {live} live descendants of one program", flush=True)
+    # (what a live `busybox sleep` costs the machine, all in: its own copy of the image's pages, its stack and first heap chunk, and what the shell, the file servers and the kernel keep for it; QDEF1 follow-up)
+    free_after = meminfo()
+    if "MemFree" not in free_before or "MemFree" not in free_after:
+        fail(s, "cat /proc/meminfo gave no MemFree")
+    spent = free_before["MemFree"] - free_after["MemFree"]
+    print(f"spawnmany: MemFree {free_before['MemFree']} kB before, {free_after['MemFree']} kB after: {spent / max(live, 1):.0f} kB per live descendant "
+          f"(Committed_AS {free_before.get('Committed_AS')} -> {free_after.get('Committed_AS')} kB)", flush=True)
     slowest = 0.0
     for _ in range(10):
         s.prompt()
@@ -958,8 +985,8 @@ def main():
         fail(s, f"free: {got[2]!r} does not add up")
     got = step_re(b"cat /proc/meminfo\n", [b"$ cat /proc/meminfo", re.compile(rb"MemTotal: +\d+ kB"), re.compile(rb"MemFree: +\d+ kB"), re.compile(rb"MemAvailable: +\d+ kB"), re.compile(rb"CommitLimit: +\d+ kB"), re.compile(rb"Committed_AS: +\d+ kB"), re.compile(rb"Cached: +\d+ kB"), re.compile(rb"SwapTotal: +0 kB"), re.compile(rb"SwapFree: +0 kB")], "meminfo")
     mem_total, commit_limit = (int(got[i].split()[1]) for i in (1, 4))
-    if mem_total != commit_limit or not 131072 <= mem_total <= 262144 or total != mem_total:
-        fail(s, f"meminfo: MemTotal {mem_total} kB, CommitLimit {commit_limit} kB and free's {total}: wanted all three equal, between 131072 and 262144 kB on the 256 MiB machine")
+    if mem_total != commit_limit or not 131072 <= mem_total <= 524288 or total != mem_total:
+        fail(s, f"meminfo: MemTotal {mem_total} kB, CommitLimit {commit_limit} kB and free's {total}: wanted all three equal, between 131072 and 524288 kB on the 512 MiB machine")
     step_re(b"cat /proc/uptime\n", [b"$ cat /proc/uptime", re.compile(rb"\d+\.\d\d 0\.00")], "uptime")
     step_re(b"cat /proc/loadavg\n", [b"$ cat /proc/loadavg", re.compile(rb"0\.00 0\.00 0\.00 1/\d+ \d+")], "loadavg: only cat is running")
     # a program sees itself and nothing else: not the services, not other sessions
