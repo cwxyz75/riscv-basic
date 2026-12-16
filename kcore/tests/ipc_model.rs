@@ -1,7 +1,7 @@
 //! Channels and events: hand-derived scenarios for every status in SYSCALLS.md, and a
 //! random test against a reference model of objects, queues and reference counts.
 mod common;
-use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_MSGS};
+use abi::limits::{CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES};
 use abi::rights::Rights;
 use abi::rights::{ProcessRights, VmoRights};
 use abi::signals;
@@ -9,6 +9,7 @@ use abi::status::Status;
 use abi::Handle;
 use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
+use kcore::ipc::MSG_OVERHEAD;
 use kcore::ipc::*;
 use std::collections::{HashMap, VecDeque};
 
@@ -184,10 +185,20 @@ fn channel_errors() {
         channel_write(&mut reg.cx(), &mut t, a, b"", &many[..MAX_MSG_HANDLES]),
         Ok(())
     );
-    // SHOULD_WAIT: the peer's queue is full (two messages are already queued above)
-    for i in 0..MAX_QUEUED_MSGS - 2 {
-        channel_write(&mut reg.cx(), &mut t, a, &[i as u8], &[]).unwrap();
+    // SHOULD_WAIT: the peer's queue is full to its capacity (KLIM6: the cost of what is queued, not a count; two messages are queued above)
+    let mut queued = 0usize;
+    loop {
+        match channel_write(&mut reg.cx(), &mut t, a, &[queued as u8], &[]) {
+            Ok(()) => queued += 1,
+            Err(Status::ShouldWait) => break,
+            Err(e) => panic!("filling the queue: {e:?}"),
+        }
+        assert!(queued < 100_000, "the capacity bounds the queue");
     }
+    assert!(
+        queued > 100,
+        "a few hundred small messages fit the default capacity"
+    );
     assert_eq!(
         signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE,
         0,
@@ -342,6 +353,9 @@ fn deeply_nested_channels_release_without_recursion() {
     // Each channel is queued inside the previous one; dropping the outermost handle
     // must release them all (iteratively: a recursive release would overflow the stack).
     let (mut reg, mut t) = world();
+    // (each queued message costs the overhead of its entries, a little over 600 bytes: 8,000 of them pass the host's default meter)
+    reg.cx()
+        .set_caps(abi::limits::MAX_OBJECTS, 64 * 1024 * 1024);
     let (mut outer_a, outer_b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     let first_b = outer_b;
     for _ in 0..8_000 {
@@ -402,11 +416,22 @@ struct MMsg {
     handles: Vec<(Obj, Rights)>,
 }
 
+impl MMsg {
+    /// What the message costs its queue (KLIM6): the bytes, the overhead of its entries, and its handle entries.
+    fn cost(&self) -> usize {
+        self.data.len()
+            + MSG_OVERHEAD
+            + self.handles.len() * std::mem::size_of::<kcore::handle::Entry>()
+    }
+}
+
 struct MObj {
     is_event: bool,
     signals: u32,
     peer: Option<Obj>,
     queue: VecDeque<MMsg>,
+    /// The capacity of this end's inbound queue (`channel_set_capacity`).
+    capacity: usize,
     peer_closed: bool,
     refs: u32,
     alive: bool,
@@ -419,10 +444,22 @@ impl MObj {
             signals: 0,
             peer,
             queue: VecDeque::new(),
+            capacity: CHANNEL_CAPACITY_DEFAULT,
             peer_closed: false,
             refs: 1,
             alive: true,
         }
+    }
+
+    /// The cost of what is queued.
+    fn queued_cost(&self) -> usize {
+        self.queue.iter().map(MMsg::cost).sum()
+    }
+
+    /// WRITABLE for this end's peer: room for the largest message that can ever be queued here.
+    fn room_for_largest(&self) -> bool {
+        let need = MAX_MSG_BYTES.min(self.capacity - MSG_OVERHEAD) + MSG_OVERHEAD;
+        self.queued_cost() + need <= self.capacity
     }
 }
 
@@ -507,6 +544,9 @@ impl Model {
     }
 }
 
+/// What one handle entry of a queued message costs.
+const ENTRY: usize = std::mem::size_of::<kcore::handle::Entry>();
+
 fn prefix(t: u8) -> [u8; 4] {
     [t, 0, 0, 0]
 }
@@ -523,7 +563,7 @@ fn random_channels_agree_with_the_model() {
         let mut reg = own_reg.cx();
         // Sometimes a table big enough to reach MAX_MSG_HANDLES.
         let limit = if rng.chance(15) {
-            150
+            300
         } else {
             6 + rng.below(20) as usize
         };
@@ -542,7 +582,7 @@ fn random_channels_agree_with_the_model() {
             let mut handles: Vec<Handle> = m.tables[p].keys().copied().collect();
             handles.sort_by_key(|h| h.0);
             let any = |rng: &mut Rng| handles[rng.below(handles.len() as u64) as usize];
-            match rng.below(13) {
+            match rng.below(14) {
                 0 | 1 => {
                     let result = channel_create(&mut reg, &mut tables[p]);
                     if m.limit - m.tables[p].len() < 2 {
@@ -570,6 +610,7 @@ fn random_channels_agree_with_the_model() {
                             signals: 0,
                             peer: None,
                             queue: VecDeque::new(),
+                            capacity: CHANNEL_CAPACITY_DEFAULT,
                             peer_closed: false,
                             refs: 1,
                             alive: true,
@@ -606,7 +647,7 @@ fn random_channels_agree_with_the_model() {
                     let ch = any(&mut rng);
                     // Now and then a burst of tiny writes, to reach the queue-full limit.
                     let burst = if rng.chance(3) {
-                        MAX_QUEUED_MSGS + 4
+                        CHANNEL_CAPACITY_DEFAULT / MSG_OVERHEAD + 4
                     } else {
                         1
                     };
@@ -675,11 +716,13 @@ fn random_channels_agree_with_the_model() {
                                 }
                             }
                             let peer = peer.ok_or(Status::PeerClosed)?;
-                            let queued_bytes: usize =
-                                m.objs[peer].queue.iter().map(|q| q.data.len()).sum();
-                            if m.objs[peer].queue.len() >= MAX_QUEUED_MSGS
-                                || queued_bytes + data.len() > abi::limits::MAX_QUEUED_BYTES
-                            {
+                            let cost = data.len()
+                                + MSG_OVERHEAD
+                                + list.len() * std::mem::size_of::<kcore::handle::Entry>();
+                            if cost > m.objs[peer].capacity {
+                                return Err(Status::TooBig);
+                            }
+                            if m.objs[peer].queued_cost() + cost > m.objs[peer].capacity {
                                 hit[2] = true;
                                 return Err(Status::ShouldWait);
                             }
@@ -810,6 +853,28 @@ fn random_channels_agree_with_the_model() {
                     m.tables[p].remove(&h);
                     m.tables[p].insert(nh, (o, weaker));
                 }
+                12 if !handles.is_empty() => {
+                    // the reader sets its end's capacity: READ and a figure of at least the least that holds an empty message
+                    let ch = any(&mut rng);
+                    let bytes = match rng.below(4) {
+                        0 => rng.below(2 * MSG_OVERHEAD as u64),
+                        1 => CHANNEL_CAPACITY_DEFAULT as u64,
+                        2 => MSG_OVERHEAD as u64 + 1 + rng.below(4096),
+                        _ => rng.below(1 << 20),
+                    };
+                    let result = kcore::ipc::channel_set_capacity(&mut reg, &tables[p], ch, bytes);
+                    let &(co, cr) = &m.tables[p][&ch];
+                    if m.objs[co].is_event {
+                        assert_eq!(result, Err(Status::WrongType), "{ctx}");
+                    } else if !cr.contains(Rights::READ) {
+                        assert_eq!(result, Err(Status::AccessDenied), "{ctx}");
+                    } else if bytes <= MSG_OVERHEAD as u64 {
+                        assert_eq!(result, Err(Status::InvalidArgs), "{ctx}");
+                    } else {
+                        assert_eq!(result, Ok(()), "{ctx}");
+                        m.objs[co].capacity = bytes as usize;
+                    }
+                }
                 _ => {
                     // The kernel's pressure sweep, from every handle in both tables.
                     if rng.chance(25) {
@@ -874,11 +939,7 @@ fn random_channels_agree_with_the_model() {
                             0
                         }) | if m.objs[o].peer_closed {
                             signals::PEER_CLOSED
-                        } else if m.objs[o].peer.is_some_and(|p| {
-                            m.objs[p].queue.len() < MAX_QUEUED_MSGS
-                                && m.objs[p].queue.iter().map(|q| q.data.len()).sum::<usize>()
-                                    < abi::limits::MAX_QUEUED_BYTES
-                        }) {
+                        } else if m.objs[o].peer.is_some_and(|p| m.objs[p].room_for_largest()) {
                             signals::WRITABLE
                         } else {
                             0
@@ -1091,17 +1152,17 @@ fn a_txid_read_on_a_closed_channel_does_not_wait_forever() {
 }
 
 #[test]
-fn queued_bytes_are_capped_per_endpoint() {
+fn queued_cost_is_capped_per_endpoint() {
     let (mut reg, mut t) = world();
     let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     let chunk = vec![0u8; MAX_MSG_BYTES];
-    for _ in 0..abi::limits::MAX_QUEUED_BYTES / MAX_MSG_BYTES {
+    for _ in 0..CHANNEL_CAPACITY_DEFAULT / (MAX_MSG_BYTES + MSG_OVERHEAD) {
         channel_write(&mut reg.cx(), &mut t, a, &chunk, &[]).unwrap();
     }
     assert_eq!(
-        channel_write(&mut reg.cx(), &mut t, a, b"x", &[]),
+        channel_write(&mut reg.cx(), &mut t, a, &chunk, &[]),
         Err(Status::ShouldWait),
-        "the byte budget is used up, not just the message count"
+        "the capacity is used up"
     );
     assert_eq!(signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE, 0);
     channel_read(&mut reg.cx(), &mut t, b, MAX_MSG_BYTES, 0).unwrap();
@@ -1461,7 +1522,13 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                         &mut jobs,
                         call.then_some((1, u64::from(next) + 1)),
                     );
-                    if m.to_server.len() < MAX_QUEUED_MSGS {
+                    let cost = data.len() + MSG_OVERHEAD + if with { ENTRY } else { 0 };
+                    let queued: usize = m
+                        .to_server
+                        .iter()
+                        .map(|&(_, w, _)| data.len() + MSG_OVERHEAD + if w { ENTRY } else { 0 })
+                        .sum();
+                    if queued + cost <= CHANNEL_CAPACITY_DEFAULT {
                         r.unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
                         m.to_server.push_back((next, with, call));
                     } else {
@@ -1473,7 +1540,8 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                 }
                 // the server replies and waits: the write, then the poll
                 1 => {
-                    let full = m.to_client.len() >= MAX_QUEUED_MSGS;
+                    let full = (m.to_client.len() + 1) * (data.len() + MSG_OVERHEAD)
+                        > CHANNEL_CAPACITY_DEFAULT;
                     ans.fit(own.reg.shared()).unwrap();
                     let hot_write = {
                         let mut v = View::new(own.reg.shared(), &own.reg.timers, &mut ans);
@@ -1616,6 +1684,8 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                 ans.release().is_empty(),
                 "{ctx}: nothing left for the full path"
             );
+            // (KLIM6: no insert of the two maps found no room, whatever step made it: a put-back and a kernel write allocate nothing; the counters are the walk's)
+            kcore::ipc::audit_bound_index(&own.reg).unwrap_or_else(|e| panic!("{ctx}: {e}"));
         }
         // every message read gives its charge back
         while channel_read_in(&mut own.cx(), &mut t, server, 16, 4, &mut jobs).is_ok() {}
@@ -1627,4 +1697,84 @@ fn random_reply_and_wait_agrees_with_the_reference() {
         restored > 0 && taken > 0,
         "the run took and put back ({taken}, {restored}, {refused})"
     );
+}
+
+/// KLIM6: a read by transaction id finds its message by the end's index, not by walking the queue. With 100,000 messages queued (a hundred for each of a thousand
+/// numbers), the read of one number looks at no more than `2 * log2(n)` entries of the end's maps, with two of its messages held by other reads that it steps
+/// over; before, it was linear in the queue.
+#[test]
+fn read_txid_finds_its_message_without_a_scan() {
+    let n = 100_000usize;
+    let mut own = kcore::ipc::KOwned::new();
+    own.cx().set_caps(abi::limits::MAX_OBJECTS, 1 << 30);
+    let mut reg = own.cx();
+    let mut t = HandleTable::new(64);
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    kcore::ipc::channel_set_capacity(&mut reg, &t, b, 1 << 30).unwrap();
+    for i in 0..n {
+        let mut m = ((i % 1000) as u32).to_le_bytes().to_vec();
+        m.extend_from_slice(&(i as u32).to_le_bytes());
+        channel_write(&mut reg, &mut t, a, &m, &[])
+            .unwrap_or_else(|e| panic!("message {i}: {e:?}"));
+    }
+    let bo = t.get(b).unwrap().obj;
+    let bound = 2 * (n.ilog2() as usize + 1);
+    let (found, looked) = kcore::ipc::channel_pick_probe(&reg, bo, Some(999)).unwrap();
+    assert_eq!(found, Some(999), "the oldest message of number 999");
+    assert!(
+        looked <= bound,
+        "looked at {looked} entries of {n}: more than {bound}"
+    );
+    // the oldest of all
+    let (found, looked) = kcore::ipc::channel_pick_probe(&reg, bo, None).unwrap();
+    assert_eq!((found, looked <= bound), (Some(0), true));
+    // two reads hold the first two messages of 999: the third is found, stepping over them
+    let h1 = kcore::ipc::channel_take(&mut reg, &t, b, Some(999), 64, 0).unwrap();
+    let h2 = kcore::ipc::channel_take(&mut reg, &t, b, Some(999), 64, 0).unwrap();
+    let (found, looked) = kcore::ipc::channel_pick_probe(&reg, bo, Some(999)).unwrap();
+    assert_eq!(found, Some(2999), "the third message of number 999");
+    assert!(looked <= bound, "looked at {looked} entries with two held");
+    kcore::ipc::channel_abort(&mut reg, h2);
+    kcore::ipc::channel_abort(&mut reg, h1);
+    let (found, _) = kcore::ipc::channel_pick_probe(&reg, bo, Some(999)).unwrap();
+    assert_eq!(
+        found,
+        Some(999),
+        "the held messages are readable again, in their place"
+    );
+    // and a read by number takes exactly its message
+    let got = channel_read_txid(&mut reg, &mut t, b, 5, 64, 0).unwrap();
+    assert_eq!(&got.data[..4], &5u32.to_le_bytes());
+    assert_eq!(
+        &got.data[4..],
+        &5u32.to_le_bytes(),
+        "the oldest message of number 5 is message 5"
+    );
+}
+
+/// KLIM6: a message of `MAX_MSG_HANDLES` (253) handles moves; one more is TOO_BIG. Before, the limit was 64.
+#[test]
+fn a_message_of_253_handles_moves() {
+    assert_eq!(MAX_MSG_HANDLES, 253, "Linux's SCM_MAX_FD");
+    let (mut reg, mut t) = world();
+    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    let hs: Vec<Handle> = (0..MAX_MSG_HANDLES)
+        .map(|_| event_create(&mut reg.cx(), &mut t).unwrap())
+        .collect();
+    channel_write(&mut reg.cx(), &mut t, a, b"all", &hs).unwrap();
+    assert_eq!(t.len(), 2, "the handles left the sender's table");
+    let got = channel_read(&mut reg.cx(), &mut t, b, 16, MAX_MSG_HANDLES).unwrap();
+    assert_eq!(got.handles.len(), MAX_MSG_HANDLES);
+    assert_eq!(t.len(), 2 + MAX_MSG_HANDLES);
+    let one_more: Vec<Handle> = got
+        .handles
+        .iter()
+        .copied()
+        .chain([event_create(&mut reg.cx(), &mut t).unwrap()])
+        .collect();
+    assert_eq!(
+        channel_write(&mut reg.cx(), &mut t, a, b"x", &one_more),
+        Err(Status::TooBig)
+    );
+    t.drain(&mut reg.cx());
 }

@@ -109,6 +109,7 @@ pub fn reads_handles_only(n: usize) -> bool {
     matches!(
         n,
         nr::OBJECT_SIGNALS
+            | nr::CHANNEL_SET_CAPACITY
             | nr::EVENT_SIGNAL
             | nr::SOCKET_SHUTDOWN
             | nr::TIMER_CANCEL

@@ -168,6 +168,12 @@ impl<K: Ord + Copy, V> FMap<K, V> {
         Ok(())
     }
 
+    /// Is the map kept able to take `entries` entries with no allocation at all ([`FMap::fit_for`] of at least that many was made, and not lowered below it
+    /// since)? Allocates nothing: a caller under a lock asks it, and leaves the `fit_for` to a path that may allocate.
+    pub fn fits(&self, entries: usize) -> bool {
+        self.floor() >= blocks_for(entries)
+    }
+
     /// The lowering half of [`FMap::fit_for`]: the floor is the one `entries` needs if that is less than it was, and the spares beyond it are freed (one is
     /// kept). **Never allocates**, so a removal's caller (under a spin lock, in an interrupt) may make it.
     pub fn lower_for(&mut self, entries: usize) {

@@ -114,7 +114,7 @@ fn another_jobs_objects_do_not_count_and_uncharged_objects_never_credit() {
 #[test]
 fn queued_channel_bytes_are_charged_to_the_endpoint_job_and_credited_on_read() {
     let mut w = world();
-    let j = w.jobs.create(JobId::ROOT, limits(UNLIMITED, 1000)).unwrap();
+    let j = w.jobs.create(JobId::ROOT, limits(UNLIMITED, 5000)).unwrap();
     let (tx, rx) = w.channel(j).unwrap();
     w.send(tx, 100).unwrap();
     let one = w.used(j, Resource::IpcBytes);
@@ -125,8 +125,8 @@ fn queued_channel_bytes_are_charged_to_the_endpoint_job_and_credited_on_read() {
         assert!(sent < 20, "the job's budget never applied");
     }
     assert_eq!(w.send(tx, 100), Err(Status::Quota));
-    assert!(w.used(j, Resource::IpcBytes) <= 1000);
-    assert_eq!(sent as u64, 1000 / one, "as many as the budget holds");
+    assert!(w.used(j, Resource::IpcBytes) <= 5000);
+    assert_eq!(sent as u64, 5000 / one, "as many as the budget holds");
     // reading gives each message's cost back, and then there is room again
     w.recv(rx);
     assert_eq!(w.used(j, Resource::IpcBytes), one * (sent - 1) as u64);
@@ -144,7 +144,7 @@ fn a_writer_from_another_job_does_not_pay_but_cannot_exceed_the_receivers_budget
     // cannot be made to spend more than the client's job allows, and cannot spend the client's
     // allowance on anything but that client's own queues.
     let mut w = world();
-    let client = w.jobs.create(JobId::ROOT, limits(UNLIMITED, 500)).unwrap();
+    let client = w.jobs.create(JobId::ROOT, limits(UNLIMITED, 3000)).unwrap();
     let server = w
         .jobs
         .create(JobId::ROOT, limits(UNLIMITED, UNLIMITED))
@@ -325,7 +325,7 @@ fn port_bindings_are_charged_to_the_ports_job() {
 #[test]
 fn a_charge_sees_the_credits_of_objects_closed_just_before_without_an_explicit_settle() {
     let mut w = world();
-    let j = w.jobs.create(JobId::ROOT, limits(UNLIMITED, 300)).unwrap();
+    let j = w.jobs.create(JobId::ROOT, limits(UNLIMITED, 3000)).unwrap();
     let (tx, rx) = w.channel(j).unwrap();
     let (tx2, _rx2) = w.channel(j).unwrap(); // made before the job fills up
     while w.send(tx, 50).is_ok() {}

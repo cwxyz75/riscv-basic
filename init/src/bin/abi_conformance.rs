@@ -444,6 +444,44 @@ fn channels(lib: &Lib, r: &mut Report) {
         "a write to a channel whose peer closed is PEER_CLOSED",
     );
     lib.call("sys_handle_close", [b, 0, 0, 0, 0, 0]);
+    // KLIM6 (ABI 1.2): the capacity of a channel end's inbound queue, and the CHANNEL topic that reads it
+    let pair = lib.call("sys_channel_create", [0; 6]);
+    let (x, y) = (pair.a1, pair.a2);
+    let mut rec = [0u8; abi::info::MAX_BYTES];
+    let whole = info(lib, y, abi::info::CHANNEL, &mut rec);
+    r.expect(
+        lib,
+        whole.status == 0
+            && whole.a1 == abi::info::ChannelInfo::BYTES
+            && abi::info::ChannelInfo::from_bytes(&rec).capacity
+                == abi::limits::CHANNEL_CAPACITY_DEFAULT as u64,
+        "the CHANNEL topic reads the default capacity",
+    );
+    let set = lib.call("sys_channel_set_capacity", [y, 1 << 20, 0, 0, 0, 0]);
+    r.expect(lib, set.status == 0, "channel_set_capacity");
+    let again = info(lib, y, abi::info::CHANNEL, &mut rec);
+    r.expect(
+        lib,
+        again.status == 0 && abi::info::ChannelInfo::from_bytes(&rec).capacity == 1 << 20,
+        "the capacity is what was set",
+    );
+    let low = lib.call("sys_channel_set_capacity", [y, 1, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        low.status == Status::InvalidArgs.code(),
+        "a capacity below a message's overhead is INVALID_ARGS",
+    );
+    let bad = lib.call(
+        "sys_channel_set_capacity",
+        [0x7777_0001, 1 << 20, 0, 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        bad.status == Status::BadHandle.code(),
+        "channel_set_capacity on no handle is BAD_HANDLE",
+    );
+    lib.call("sys_handle_close", [x, 0, 0, 0, 0, 0]);
+    lib.call("sys_handle_close", [y, 0, 0, 0, 0, 0]);
 }
 
 /// IPF1 (ABI 23.1): `channel_reply_wait` through the library: the message is written and the packets that are ready are taken, `a2` saying the message was
@@ -588,15 +626,15 @@ fn ports(lib: &Lib, r: &mut Report) {
             s.a1 & (1 << 1) != 0
         };
         let mut ok = writable(c.a1);
-        for _ in 0..3 {
+        for _ in 0..2 {
             ok &= lib
                 .call("sys_channel_write", [c.a1, big, 65536, 0, 0, 0])
                 .status
                 == 0;
         }
-        ok &= writable(c.a1); // room for exactly one maximum message
+        ok &= writable(c.a1); // room for one more maximum message (the default capacity holds three and a bit)
         ok &= lib
-            .call("sys_channel_write", [c.a1, big, 1, 0, 0, 0])
+            .call("sys_channel_write", [c.a1, big, 65536, 0, 0, 0])
             .status
             == 0;
         r.expect(

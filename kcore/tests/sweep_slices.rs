@@ -262,7 +262,7 @@ fn a_close_that_frees_a_chain_is_paid_in_bounded_slices() {
         let mut own_reg = kcore::ipc::KOwned::new();
         let mut reg = own_reg.cx();
         let mut sw = Sweep::new();
-        reg.set_caps(4 * n, abi::limits::MAX_IPC_BYTES);
+        reg.set_caps(4 * n, 1 << 30);
         let mut t = HandleTable::new(16);
         let mut next: Option<(Handle, Handle)> = None;
         for _ in 0..n {
@@ -465,4 +465,64 @@ fn a_handle_duplicated_behind_the_scan_whose_source_is_then_closed_is_kept_by_th
         reg.cx().is_alive(obj),
         "the event a duplicated handle names was freed (handle {h:?}): the insert did not shade it"
     );
+}
+
+/// KLIM6 (review M2, M3, M4): destroying an end whose queue holds thousands of messages is paid in slices of the dying list, each of bounded work: the handles the
+/// messages carry (a cursor, not a walk from the front each time) and then the messages themselves (`Object::shed`), not one drop that frees them all. The
+/// object count falls to nothing, nothing is owed, and no call frees more than twice the unit budget of objects.
+#[test]
+fn an_end_with_a_deep_queue_is_destroyed_in_bounded_slices() {
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
+    reg.set_caps(1 << 20, 1 << 30);
+    let mut t = HandleTable::new(1 << 17);
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    kcore::ipc::channel_set_capacity(&mut reg, &t, b, 1 << 40).unwrap();
+    let ev = event_create(&mut reg, &mut t).unwrap();
+    let n = 6000;
+    for i in 0..n {
+        if i % 100 == 0 {
+            let d = t.duplicate(&mut reg, ev, Rights::SAME).unwrap();
+            channel_write(&mut reg, &mut t, a, &(i as u32).to_le_bytes(), &[d]).unwrap();
+        } else {
+            channel_write(&mut reg, &mut t, a, b"", &[]).unwrap();
+        }
+    }
+    t.close(&mut reg, ev).unwrap();
+    t.close(&mut reg, a).unwrap();
+    let before = reg.live();
+    assert_eq!(
+        before, 2,
+        "the queue's end and the event it holds a handle of"
+    );
+    let _ = b;
+    let (mut calls, mut pending_calls) = (0, 0);
+    loop {
+        let live = reg.live();
+        let slices = reg.slices_paid();
+        let done = t.drain_some(&mut reg, 4);
+        calls += 1;
+        if reg.dying().pending() {
+            pending_calls += 1;
+        }
+        assert!(
+            reg.slices_paid() - slices <= 2,
+            "a call paid {} slices",
+            reg.slices_paid() - slices
+        );
+        assert!(
+            live.saturating_sub(reg.live()) <= 2 * kcore::object::RELEASE_UNITS,
+            "freed more than the budget in one call"
+        );
+        if done && !reg.dying().pending() {
+            break;
+        }
+        assert!(calls < 100_000, "no progress");
+    }
+    assert!(
+        pending_calls > 40,
+        "{calls} calls for {n} messages: the queue was dropped in one"
+    );
+    assert_eq!(reg.live(), 0);
+    assert_eq!(reg.dying_owed(), (0, 0), "nothing owed");
 }

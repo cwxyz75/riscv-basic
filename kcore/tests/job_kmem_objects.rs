@@ -14,14 +14,16 @@ fn object_bodies_are_charged_refused_at_the_derived_limit_and_credited_back() {
     let mut reg = own_reg.cx();
     let mut table = HandleTable::new(4000);
     let mut jobs = Jobs::new();
-    // pages 4: a kernel-byte limit of 4 * 512 bytes
+    // a channel end holds its body and what its two maps keep (KLIM6: `CHANNEL_RECORD_BYTES`): a kernel-byte limit of pages * 512 that admits four pairs
+    let per_pair = 2 * (OBJECT_BYTES + ipc::CHANNEL_RECORD_BYTES);
     let mut l = Limits::UNLIMITED;
-    l.pages = 4;
+    l.pages = 4 * per_pair / 512 + 1;
+    let limit = l.pages * 512;
     let j = jobs.create(JobId::ROOT, l).unwrap();
-    let cap = 4 * 512 / OBJECT_BYTES; // objects the limit admits
+    let cap = limit / per_pair; // pairs the limit admits
     assert!(
         cap >= 2,
-        "the limit admits a few objects ({cap} of {OBJECT_BYTES} bytes)"
+        "the limit admits a few pairs ({cap} of {per_pair} bytes)"
     );
     let mut made = vec![];
     loop {
@@ -36,13 +38,9 @@ fn object_bodies_are_charged_refused_at_the_derived_limit_and_credited_back() {
         assert!(made.len() < 1000);
     }
     // a channel is two objects
-    assert_eq!(
-        made.len() as u64 * 2,
-        cap / 2 * 2,
-        "refused exactly at the limit"
-    );
-    assert_eq!(used(&jobs, j), made.len() as u64 * 2 * OBJECT_BYTES);
-    assert!(used(&jobs, j) <= 4 * 512);
+    assert_eq!(made.len() as u64, cap, "refused exactly at the limit");
+    assert_eq!(used(&jobs, j), made.len() as u64 * per_pair);
+    assert!(used(&jobs, j) <= limit);
     assert_eq!(
         used(&jobs, JobId::ROOT),
         used(&jobs, j),
@@ -63,7 +61,9 @@ fn an_ancestors_limit_refuses_the_object_and_a_job_record_outlives_its_credit() 
     let mut table = HandleTable::new(4000);
     let mut jobs = Jobs::new();
     let mut tight = Limits::UNLIMITED;
-    tight.pages = 2; // 1024 kernel bytes
+    let per_pair = 2 * (OBJECT_BYTES + ipc::CHANNEL_RECORD_BYTES);
+    tight.pages = 2 * per_pair / 512 + 1; // two pairs and a bit of kernel bytes
+    let limit = tight.pages * 512;
     let parent = jobs.create(JobId::ROOT, tight).unwrap();
     let child = jobs.create(parent, Limits::UNLIMITED).unwrap(); // no limit of its own
     let mut made = vec![];
@@ -79,7 +79,7 @@ fn an_ancestors_limit_refuses_the_object_and_a_job_record_outlives_its_credit() 
         assert!(made.len() < 1000);
     }
     assert!(!made.is_empty());
-    assert!(used(&jobs, parent) <= 1024);
+    assert!(used(&jobs, parent) <= limit);
     // the creator lets go of the job; the objects still hold it (and their charge) until their credits are applied
     jobs.release(child);
     assert!(jobs.exists(child), "live objects keep the job record");

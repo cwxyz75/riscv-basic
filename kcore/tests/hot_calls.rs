@@ -104,6 +104,7 @@ fn a_read_whose_copy_fails_puts_the_message_and_its_handles_back() {
     assert_eq!(t.get(got.handles[0]).unwrap().obj, ev_obj);
     assert!(ans.is_empty(), "nothing was left for the full path");
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 #[test]
@@ -195,6 +196,7 @@ fn a_queue_at_its_capacity_answers_full_and_the_full_path_grows_it() {
         assert_eq!(got.data, [k]);
     }
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 #[test]
@@ -264,6 +266,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
     assert_eq!(keys(&rest), [3]);
     assert_eq!(reg.cx().meter(), 0);
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 #[test]
@@ -380,6 +383,7 @@ fn a_call_whose_reply_another_read_holds_waits_and_the_holders_abort_wakes_it() 
         let _ = got.commit(&mut v, &mut jobs, &mut |_| {});
     }
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3, review M5: while another read holds the only message of an end whose peer is closed, a read is told SHOULD_WAIT, not PEER_CLOSED (the
@@ -426,6 +430,7 @@ fn a_read_of_a_closed_peers_end_while_another_holds_its_message_should_wait() {
         Some(ReadError::Status(Status::PeerClosed))
     );
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// What a one-section read of `end` (a buffer of four handles) takes, with the reader's table `t`.
@@ -495,6 +500,7 @@ fn a_message_out_with_a_one_section_read_is_not_the_end_of_the_stream() {
     );
     assert!(ans.is_empty(), "nothing was left for the full path");
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// IPF1 (review L1): a reader turned away for a lent message is told of the end of the stream when that read succeeds: an EDGE binding of
@@ -621,6 +627,7 @@ fn a_message_whose_end_closed_while_it_was_out_goes_with_it() {
     assert_eq!(reg.cx().live(), live - 2, "the end and the event went");
     assert_eq!(reg.cx().meter(), 0);
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// A poll (`hot::port_poll`) of `port` whose copy runs `during` on the registry (another thread's calls while the poll copies with no lock held) and
@@ -699,6 +706,7 @@ fn a_poll_put_back_skips_a_binding_unbound_during_its_copy() {
             .is_empty()
     );
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3, re-review B4: an EDGE binding the poll reported (its pending edge taken) is unbound while the poll copies and bound again **with the same
@@ -748,6 +756,7 @@ fn a_poll_put_back_skips_a_binding_bound_again_with_the_same_key_during_its_copy
         1
     );
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3, review M2: a level binding whose object's signals dropped while the poll copied is not put back on the ready list for them.
@@ -778,6 +787,7 @@ fn a_poll_put_back_lists_a_binding_by_its_signals_now() {
         1
     );
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3 (review test gap): `hot::channel_call` queues the request and registers the call's wait on the caller's own end **in one take** of the
@@ -850,6 +860,7 @@ fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
         let _ = got.commit(&mut v, &mut jobs, &mut |_| {});
     }
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3, review M1 (re-review B2: the kernel's branch, `user::hot::call_wait_reply`, decides by `hot::reply_step`): a read that finds nothing

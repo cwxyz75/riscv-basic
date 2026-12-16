@@ -1548,7 +1548,9 @@ fn still_queued(
     client: u64,
 ) -> Option<usize> {
     let obj = handles.get(abi::Handle(client)).ok()?.obj;
-    ipc::channel_queued_check(objs, obj).map(|(bytes, _)| bytes)
+    // (KLIM6: the queue keeps a cost; the data bytes are what it holds beyond one message's overhead)
+    ipc::channel_queued_check(objs, obj)
+        .map(|(cost, _)| cost.saturating_sub(if cost == 0 { 0 } else { ipc::MSG_OVERHEAD }))
 }
 
 /// T335 slice D: the loop of a shared `futex_lock_pi`. Each try holds the owner the last recheck named (the first, the one read before the locks); a try

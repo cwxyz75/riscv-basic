@@ -1173,6 +1173,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "socket_write"
         | "socket_read"
         | "socket_shutdown"
+        | "channel_set_capacity"
         | "port_bind"
         | "port_unbind"
         | "port_rearm"

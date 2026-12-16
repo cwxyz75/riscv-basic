@@ -659,8 +659,10 @@ pub mod info {
     pub const NAME: u64 = 6;
     /// The machine (KLIM9, OD407 (9)): [`MachineInfo`]. Handle 0 is the only handle it takes, and it needs no right: these are machine-wide figures.
     pub const MACHINE: u64 = 7;
+    /// A channel end (KLIM6, OD407 (6)): [`ChannelInfo`], the end's inbound queue. Needs INSPECT, which a channel's default rights include.
+    pub const CHANNEL: u64 = 8;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 8;
+    pub const TOPICS: u64 = 9;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -867,6 +869,19 @@ pub mod info {
             pages_room,
             /// The job's level in the tree: the root is 1.
             depth,
+        }
+    }
+
+    record! {
+        /// CHANNEL (KLIM6, OD407 (6)): a channel end's inbound queue, what `FIONREAD` and `getsockopt(SO_RCVBUF)` read for a channel socket.
+        ChannelInfo {
+            /// The cost of the messages queued, in the bytes the receiving end's job is charged for them (data, the per-message overhead and the handles);
+            /// a message a read is taking is not counted.
+            queued_cost,
+            /// The messages queued (the same exclusion).
+            queued_messages,
+            /// The queue's capacity in the same bytes (`channel_set_capacity`; the default is [`crate::limits::CHANNEL_CAPACITY_DEFAULT`]).
+            capacity,
         }
     }
 
@@ -1159,10 +1174,11 @@ pub mod limits {
     /// The largest record size `port_wait_many` accepts (the rule of the versioned records).
     pub const PORT_PACKET_MAX_RECORD: usize = 4096;
     pub const MAX_MSG_BYTES: usize = 65536;
-    pub const MAX_MSG_HANDLES: usize = 64;
-    pub const MAX_QUEUED_MSGS: usize = 128;
-    /// Bytes a channel endpoint may have queued (so 128 large messages cannot pile up).
-    pub const MAX_QUEUED_BYTES: usize = 256 * 1024;
+    /// Handles one message carries: Linux's `SCM_MAX_FD` (KLIM6, OD407 (6)). It bounds one call's work (the handles one write moves) and is a wire figure.
+    pub const MAX_MSG_HANDLES: usize = 253;
+    /// The default capacity of a channel end's inbound queue, in the cost bytes the receiving job is charged per message (data, the per-message
+    /// overhead and the handles): Linux's `net.core.rmem_default` (KLIM6, OD407 (6)). The end's reader may set it (`channel_set_capacity`).
+    pub const CHANNEL_CAPACITY_DEFAULT: usize = 212_992;
     /// Kernel objects in existence at once; creating more is NO_MEMORY. The floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`,
     /// KERNEL-V1-SPEC 2.5); a job's quota is what a program meets first.
     pub const MAX_OBJECTS: usize = 16384;
@@ -1354,6 +1370,8 @@ pub mod syscall {
         /// `channel_reply_wait(args, size) -> (status, count, sent)` (IPF1, OD364): write one message to a channel, then wait on a port for up to
         /// `capacity` packets, as `port_wait_many` does (seL4's ReplyRecv, QNX's reply-then-receive). `args` is a versioned record ([`reply_wait`]).
         CHANNEL_REPLY_WAIT = 25,
+        /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): set the capacity of this end's inbound queue, in cost bytes; needs READ (SO_RCVBUF's meaning).
+        CHANNEL_SET_CAPACITY = 26,
         EVENT_CREATE = 30,
         EVENT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,
